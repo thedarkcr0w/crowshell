@@ -14,13 +14,15 @@ pub struct App {
     /// Display name: the executable's FileDescription, its file name, or the window title for
     /// shared hosts. UTF-16 without terminator.
     pub name: Vec<u16>,
-    /// Windows in list order.
+    /// Windows in list order; empty for a pinned app that is not running.
     pub windows: Vec<Hwnd>,
+    pub pinned: bool,
 }
 
 #[derive(Default)]
 pub struct Apps {
     pub items: Vec<App>,
+    pub pins: Vec<crate::pins::Pin>,
     /// Keys in first-seen order, so tiles do not jump around.
     order: Vec<String>,
     paths: HashMap<Hwnd, Option<String>>,
@@ -84,6 +86,7 @@ impl Apps {
                     path: path.clone(),
                     name,
                     windows: Vec::new(),
+                    pinned: false,
                 })
                 .windows
                 .push(e.hwnd);
@@ -97,7 +100,48 @@ impl Apps {
                 self.order.push(k.clone());
             }
         }
-        self.items = self.order.iter().filter_map(|k| groups.remove(k)).collect();
+        // Pinned apps first, in pin order (running or not), then the other running apps.
+        let mut items: Vec<App> = self
+            .pins
+            .iter()
+            .map(|pin| {
+                let mut app = groups.remove(&pin.key()).unwrap_or_else(|| App {
+                    key: pin.key(),
+                    path: Some(pin.path.clone()),
+                    name: utf16(if pin.name.is_empty() {
+                        file_name(&pin.path).trim_end_matches(".exe")
+                    } else {
+                        &pin.name
+                    }),
+                    windows: Vec::new(),
+                    pinned: true,
+                });
+                app.pinned = true;
+                app
+            })
+            .collect();
+        items.extend(self.order.iter().filter_map(|k| groups.remove(k)));
+        self.items = items;
+    }
+
+    /// Pins or unpins `app` (shared-host windows cannot be pinned). Returns whether the pin
+    /// list changed.
+    pub fn toggle_pin(&mut self, app: &App) -> bool {
+        if app.key.starts_with("hwnd:") || app.key.starts_with("pid:") {
+            return false;
+        }
+        if let Some(i) = self.pins.iter().position(|p| p.key() == app.key) {
+            self.pins.remove(i);
+            return true;
+        }
+        let Some(path) = app.path.clone() else {
+            return false;
+        };
+        self.pins.push(crate::pins::Pin {
+            path,
+            name: String::from_utf16_lossy(&app.name),
+        });
+        true
     }
 
     /// Records that `h` became the foreground window.

@@ -229,12 +229,13 @@ impl Dock {
     }
 
     fn all_minimized(&self, app: &App) -> bool {
-        app.windows.iter().all(|h| {
-            self.list
-                .entries
-                .iter()
-                .any(|e| e.hwnd == *h && e.minimized)
-        })
+        !app.windows.is_empty()
+            && app.windows.iter().all(|h| {
+                self.list
+                    .entries
+                    .iter()
+                    .any(|e| e.hwnd == *h && e.minimized)
+            })
     }
 
     /// Click on an app: activate its most recent window; if it is already in front, minimize
@@ -243,6 +244,15 @@ impl Dock {
         let Some(app) = self.apps.items.get(i) else {
             return;
         };
+        if app.windows.is_empty() {
+            // A pinned app that is not running: start it.
+            if let Some(p) = &app.path
+                && let Err(e) = crow_win32::shell::open(p)
+            {
+                eprintln!("could not start {p}: {e}");
+            }
+            return;
+        }
         let windows = self.apps.by_recency(app);
         let target: Hwnd = if self.is_active(app) {
             if windows.len() == 1 {
@@ -265,6 +275,9 @@ impl Dock {
                 let mut t = app.name.clone();
                 if app.windows.len() > 1 {
                     t.extend(utf16(&format!("  ·  {} windows", app.windows.len())));
+                }
+                if app.pinned && app.windows.is_empty() {
+                    t.extend(utf16("  ·  pinned"));
                 }
                 Some(t)
             }

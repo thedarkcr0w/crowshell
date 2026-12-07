@@ -30,6 +30,7 @@ mod dock;
 mod glass;
 mod launcher;
 mod layout;
+mod pins;
 mod search;
 mod stock_taskbar;
 mod theme;
@@ -273,6 +274,7 @@ impl App {
                 Err(e) => eprintln!("WinEvent hook {min:#x}-{max:#x} failed: {e}"),
             }
         }
+        self.dock.apps.pins = pins::load();
         self.dock.list.resync();
         self.dock.list.foreground = crow_win32::hwnd::foreground();
         if let Some(fg) = self.dock.list.foreground {
@@ -700,7 +702,32 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_RBUTTONUP => {
-                if self.hit(win, &m) == Some(Hit::Clock) {
+                let hit = self.hit(win, &m);
+                if let Some(Hit::App(i)) = hit
+                    && let Some(app) = self.dock.apps.items.get(i)
+                {
+                    // Right-click pins or unpins (a non-modal menu comes later).
+                    let app = apps::App {
+                        key: app.key.clone(),
+                        path: app.path.clone(),
+                        name: app.name.clone(),
+                        windows: Vec::new(),
+                        pinned: app.pinned,
+                    };
+                    if self.dock.apps.toggle_pin(&app) {
+                        pins::save(&self.dock.apps.pins);
+                        let before = self.dock.apps.items.len();
+                        self.dock.refresh_apps(win.dpi());
+                        if self.dock.apps.items.len() != before {
+                            self.place(win);
+                        } else {
+                            self.request_frame(win);
+                        }
+                        self.tip_for = None;
+                        self.update_tooltip(win);
+                    }
+                }
+                if hit == Some(Hit::Clock) {
                     self.dock.quit_armed = true;
                     win.set_timer(TIMER_QUIT_DISARM, QUIT_ARMED_MS);
                     self.request_frame(win);
@@ -888,6 +915,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
     let mut dock = Dock::new()?;
+    dock.apps.pins = pins::load();
     dock.list.resync();
     dock.list.foreground = crow_win32::hwnd::foreground();
     if let Some(fg) = dock.list.foreground {
