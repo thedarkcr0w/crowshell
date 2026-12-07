@@ -12,10 +12,10 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
-    FOLDERID_Profile, FOLDERID_Videos, IShellItemImageFactory, KF_FLAG_DEFAULT,
-    SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
-    SHGetFileInfoW, SHGetKnownFolderPath, SIIGBF_ICONONLY,
+    FOLDERID_CommonStartup, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Startup, FOLDERID_Videos,
+    IShellItemImageFactory, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHFILEINFOW,
+    SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetKnownFolderPath, SIIGBF_ICONONLY,
 };
 use windows::core::PCWSTR;
 
@@ -30,6 +30,10 @@ pub enum Known {
     Pictures,
     Music,
     Videos,
+    /// Programs started at sign-in for this user.
+    Startup,
+    /// Programs started at sign-in for every user.
+    CommonStartup,
 }
 
 /// The path of a known folder (it may have been moved, for example into OneDrive).
@@ -42,6 +46,8 @@ pub fn known_folder(k: Known) -> Option<String> {
         Known::Pictures => &FOLDERID_Pictures,
         Known::Music => &FOLDERID_Music,
         Known::Videos => &FOLDERID_Videos,
+        Known::Startup => &FOLDERID_Startup,
+        Known::CommonStartup => &FOLDERID_CommonStartup,
     };
     // SAFETY: the returned string is CoTaskMemAlloc'd, read once and freed once.
     unsafe {

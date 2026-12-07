@@ -25,6 +25,7 @@ pub mod network;
 pub mod perf;
 pub mod process;
 pub mod procs;
+pub mod services;
 pub mod session;
 pub mod shell;
 pub mod taskbar;
