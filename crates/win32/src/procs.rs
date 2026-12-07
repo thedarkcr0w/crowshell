@@ -23,6 +23,7 @@ use windows::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetProcessTimes, GetSystemTimes, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
 };
+use windows::core::PCWSTR;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -159,6 +160,217 @@ pub fn terminate(pid: u32) -> crate::Result<()> {
     r
 }
 
+/// Priority classes CrowShell offers. Realtime is deliberately not offered (spec §11: never
+/// force realtime priority).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    Idle,
+    BelowNormal,
+    Normal,
+    AboveNormal,
+    High,
+    /// Realtime or an unknown class: shown, never set.
+    Other,
+}
+
+impl Priority {
+    pub const SETTABLE: [Priority; 5] = [
+        Priority::Idle,
+        Priority::BelowNormal,
+        Priority::Normal,
+        Priority::AboveNormal,
+        Priority::High,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::Idle => "Low",
+            Priority::BelowNormal => "Below normal",
+            Priority::Normal => "Normal",
+            Priority::AboveNormal => "Above normal",
+            Priority::High => "High",
+            Priority::Other => "Realtime",
+        }
+    }
+}
+
+/// An open handle to a process for repeated limited queries, kept across refreshes so each
+/// refresh does not reopen every process. `created` identifies the process instance: a reused
+/// PID gets a new `Proc`. Closed on drop.
+pub struct Proc {
+    handle: HANDLE,
+    pub pid: u32,
+    /// Creation time (file time); 0 when unknown.
+    pub created: u64,
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        // SAFETY: owned handle, closed once.
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
+}
+
+impl Proc {
+    /// Opens `pid` for limited queries, or `None` when access is denied or it is gone.
+    pub fn open(pid: u32) -> Option<Self> {
+        // SAFETY: plain values; the handle is owned by the returned value.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let mut p = Self {
+            handle,
+            pid,
+            created: 0,
+        };
+        p.created = p.times().map_or(0, |(c, _)| c);
+        Some(p)
+    }
+
+    /// (creation time, kernel + user CPU time), file time units.
+    pub fn times(&self) -> Option<(u64, u64)> {
+        let (mut c, mut x, mut k, mut u) = Default::default();
+        // SAFETY: four out-pointers that outlive the call; owned live handle.
+        unsafe { GetProcessTimes(self.handle, &mut c, &mut x, &mut k, &mut u) }.ok()?;
+        Some((ft(c), ft(k) + ft(u)))
+    }
+
+    /// (private bytes, working set, peak working set).
+    pub fn memory(&self) -> Option<(u64, u64, u64)> {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the EX struct begins with PROCESS_MEMORY_COUNTERS; `cb` names which one.
+        unsafe {
+            GetProcessMemoryInfo(
+                self.handle,
+                &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                pmc.cb,
+            )
+        }
+        .ok()?;
+        Some((
+            pmc.PrivateUsage as u64,
+            pmc.WorkingSetSize as u64,
+            pmc.PeakWorkingSetSize as u64,
+        ))
+    }
+
+    pub fn handle_count(&self) -> Option<u32> {
+        let mut n = 0u32;
+        // SAFETY: out-pointer outlives the call.
+        unsafe { windows::Win32::System::Threading::GetProcessHandleCount(self.handle, &mut n) }
+            .ok()?;
+        Some(n)
+    }
+
+    /// (bytes read, bytes written, other bytes) since the process started.
+    pub fn io(&self) -> Option<(u64, u64, u64)> {
+        let mut io = windows::Win32::System::Threading::IO_COUNTERS::default();
+        // SAFETY: out-pointer outlives the call.
+        unsafe { windows::Win32::System::Threading::GetProcessIoCounters(self.handle, &mut io) }
+            .ok()?;
+        Some((
+            io.ReadTransferCount,
+            io.WriteTransferCount,
+            io.OtherTransferCount,
+        ))
+    }
+
+    pub fn priority(&self) -> Option<Priority> {
+        use windows::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass,
+            HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+        };
+        // SAFETY: owned live handle; 0 means failure.
+        let c = unsafe { GetPriorityClass(self.handle) };
+        Some(match c {
+            0 => return None,
+            c if c == IDLE_PRIORITY_CLASS.0 => Priority::Idle,
+            c if c == BELOW_NORMAL_PRIORITY_CLASS.0 => Priority::BelowNormal,
+            c if c == NORMAL_PRIORITY_CLASS.0 => Priority::Normal,
+            c if c == ABOVE_NORMAL_PRIORITY_CLASS.0 => Priority::AboveNormal,
+            c if c == HIGH_PRIORITY_CLASS.0 => Priority::High,
+            _ => Priority::Other,
+        })
+    }
+
+    /// "DOMAIN\user" of the process token, or `None` when it cannot be read.
+    pub fn user(&self) -> Option<String> {
+        use windows::Win32::Security::{
+            GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        };
+        use windows::Win32::System::Threading::OpenProcessToken;
+        let mut token = HANDLE::default();
+        // SAFETY: owned live process handle; the token is closed below.
+        unsafe { OpenProcessToken(self.handle, TOKEN_QUERY, &mut token) }.ok()?;
+        let mut buf = vec![0u64; 64];
+        let mut len = 0u32;
+        // SAFETY: `buf` holds 512 bytes, as passed, aligned for TOKEN_USER.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                (buf.len() * 8) as u32,
+                &mut len,
+            )
+        };
+        // SAFETY: closes the token opened above.
+        let _ = unsafe { CloseHandle(token) };
+        ok.ok()?;
+        // SAFETY: on success `buf` starts with a TOKEN_USER whose SID points inside `buf`.
+        let sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
+        let (mut nl, mut dl) = (256u32, 256u32);
+        let mut use_ = SID_NAME_USE::default();
+        // SAFETY: buffers and their lengths are passed together; `sid` is valid while `buf` is.
+        unsafe {
+            LookupAccountSidW(
+                PCWSTR::null(),
+                sid,
+                Some(windows::core::PWSTR(name.as_mut_ptr())),
+                &mut nl,
+                Some(windows::core::PWSTR(domain.as_mut_ptr())),
+                &mut dl,
+                &mut use_,
+            )
+        }
+        .ok()?;
+        let n = String::from_utf16_lossy(&name[..nl as usize]);
+        let d = String::from_utf16_lossy(&domain[..dl as usize]);
+        Some(if d.is_empty() { n } else { format!("{d}\\{n}") })
+    }
+}
+
+/// Sets a process's priority class (never realtime).
+pub fn set_priority(pid: u32, p: Priority) -> crate::Result<()> {
+    use windows::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+        IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION, SetPriorityClass,
+    };
+    let class = match p {
+        Priority::Idle => IDLE_PRIORITY_CLASS,
+        Priority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+        Priority::Normal => NORMAL_PRIORITY_CLASS,
+        Priority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+        Priority::High => HIGH_PRIORITY_CLASS,
+        Priority::Other => {
+            return Err(crate::Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                "realtime priority is not offered",
+            ));
+        }
+    };
+    // SAFETY: the handle is closed below on every path.
+    let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid)? };
+    // SAFETY: valid handle with set-information access.
+    let r = unsafe { SetPriorityClass(h, class) };
+    // SAFETY: closes the handle opened above.
+    let _ = unsafe { CloseHandle(h) };
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +381,10 @@ mod tests {
         let all = snapshot().unwrap();
         assert!(all.iter().any(|e| e.pid == me));
         let s = stats(me).unwrap();
+        let p = Proc::open(me).unwrap();
+        assert!(p.created > 0 && p.handle_count().unwrap() > 0 && p.io().is_some());
+        assert_eq!(p.priority(), Some(Priority::Normal));
+        assert!(p.user().is_some_and(|u| !u.is_empty()));
         assert!(s.private > 0 && s.working_set > 0);
         assert!(memory().unwrap().total > 0);
         assert!(processor_count() >= 1);

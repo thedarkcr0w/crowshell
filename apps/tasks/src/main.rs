@@ -38,6 +38,7 @@ use crow_win32::dwm::{self, Backdrop};
 use crow_win32::msg::{self, *};
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
 
+use crow_win32::procs;
 use sampler::{Sampler, bytes, uptime};
 use view::{Item, Line, Mode, Sort};
 
@@ -61,18 +62,22 @@ const TABLE_Y: f32 = CARDS_Y + CARDS_H + 16.0;
 const COLS_H: f32 = 32.0;
 const ROW_H: f32 = 34.0;
 const FOOTER_H: f32 = 58.0;
-const COL_PID: f32 = 92.0;
-const COL_CPU: f32 = 84.0;
-const COL_MEM: f32 = 116.0;
+/// Detail pane width, when a process or app is selected.
+const PANE_W: f32 = 330.0;
+const NAME_MIN: f32 = 200.0;
 const ICON: f32 = 20.0;
 const SEG_W: f32 = 104.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
     Mode(Mode),
+    Tree,
     Column(Sort),
     Row(usize),
     EndTask,
+    EndTree,
+    OpenLocation,
+    Priority(procs::Priority),
 }
 
 struct Styles {
@@ -90,6 +95,8 @@ struct Styles {
     glyph: TextStyle,
     button: TextStyle,
     footer: TextStyle,
+    pane_title: TextStyle,
+    small_button: TextStyle,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -113,6 +120,11 @@ struct Model {
     hover: Option<Hit>,
     scroll: f32,
     end_armed: Option<String>,
+    /// Whether the armed end is for the whole process tree.
+    end_tree: bool,
+    tree: bool,
+    /// Owner of the selected process, read when the selection changes.
+    selected_user: Option<(u32, Option<String>)>,
     status: Option<String>,
     opaque: bool,
     perf: Option<crow_win32::perf::Counters>,
@@ -170,6 +182,8 @@ impl Model {
             glyph: r.text_style(FONT_ICONS, 13.0, N, Align::Center)?,
             button: r.text_style(FONT, 12.5, S, Align::Center)?,
             footer: r.text_style(FONT, 12.0, N, Align::Leading)?,
+            pane_title: r.text_style(FONT, 14.0, S, Align::Leading)?,
+            small_button: r.text_style(FONT, 11.5, S, Align::Center)?,
         };
         Ok(Self {
             renderer: r,
@@ -186,6 +200,9 @@ impl Model {
             hover: None,
             scroll: 0.0,
             end_armed: None,
+            end_tree: false,
+            tree: false,
+            selected_user: None,
             status: None,
             opaque: false,
             perf: None,
@@ -259,6 +276,7 @@ impl Model {
         self.lines = view::build(
             &self.sampler.rows,
             self.mode,
+            self.tree,
             &self.query,
             self.sort,
             self.descending,
@@ -273,11 +291,30 @@ impl Model {
         })
     }
 
+    /// Whether the detail pane is shown (something selected in a list view).
+    fn pane_open(&self) -> bool {
+        self.mode != Mode::Performance && self.selected_item().is_some()
+    }
+
+    fn pane(&self, size: (f32, f32)) -> Rect {
+        Rect::new(
+            size.0 - M - PANE_W,
+            TABLE_Y,
+            PANE_W,
+            (size.1 - TABLE_Y - FOOTER_H - 10.0).max(0.0),
+        )
+    }
+
     fn table(&self, size: (f32, f32)) -> Rect {
+        let right = if self.pane_open() {
+            self.pane(size).x - 12.0
+        } else {
+            size.0 - M
+        };
         Rect::new(
             M,
             TABLE_Y + COLS_H,
-            size.0 - 2.0 * M,
+            (right - M).max(0.0),
             (size.1 - TABLE_Y - COLS_H - FOOTER_H).max(0.0),
         )
     }
@@ -286,17 +323,64 @@ impl Model {
         (self.lines.len() as f32 * ROW_H - self.table(size).h).max(0.0)
     }
 
-    fn columns(&self, size: (f32, f32)) -> [(Sort, Rect); 4] {
-        let w = size.0 - 2.0 * M;
-        let x_mem = M + w - COL_MEM;
-        let x_cpu = x_mem - COL_CPU;
-        let x_pid = x_cpu - COL_PID;
-        [
-            (Sort::Name, Rect::new(M, TABLE_Y, x_pid - M, COLS_H)),
-            (Sort::Pid, Rect::new(x_pid, TABLE_Y, COL_PID, COLS_H)),
-            (Sort::Cpu, Rect::new(x_cpu, TABLE_Y, COL_CPU, COLS_H)),
-            (Sort::Memory, Rect::new(x_mem, TABLE_Y, COL_MEM, COLS_H)),
-        ]
+    /// Columns that fit, right to left after the name: least important ones drop first.
+    fn columns(&self, size: (f32, f32)) -> Vec<(Sort, Rect)> {
+        let t = self.table(size);
+        let all = [
+            (Sort::Pid, 76.0),
+            (Sort::Cpu, 70.0),
+            (Sort::Memory, 92.0),
+            (Sort::Disk, 86.0),
+            (Sort::Gpu, 62.0),
+            (Sort::Threads, 70.0),
+            (Sort::Handles, 76.0),
+        ];
+        let mut shown: Vec<(Sort, f32)> = all.to_vec();
+        while shown.len() > 3 && t.w - shown.iter().map(|(_, w)| w).sum::<f32>() < NAME_MIN {
+            shown.pop();
+        }
+        let fixed: f32 = shown.iter().map(|(_, w)| w).sum();
+        let mut x = t.x + (t.w - fixed).max(0.0);
+        let mut out = vec![(Sort::Name, Rect::new(t.x, TABLE_Y, x - t.x, COLS_H))];
+        for (sort, w) in shown {
+            out.push((sort, Rect::new(x, TABLE_Y, w, COLS_H)));
+            x += w;
+        }
+        out
+    }
+
+    fn tree_button(&self) -> Rect {
+        let seg = self.segments();
+        let last = seg[seg.len() - 1].1;
+        Rect::new(last.right() + 12.0, last.y, 72.0, 32.0)
+    }
+
+    /// Detail pane controls: priority choices, then the action buttons.
+    fn pane_controls(&self, size: (f32, f32)) -> Vec<(Hit, Rect)> {
+        let p = self.pane(size);
+        let mut out = Vec::new();
+        let single = self.selected_item().is_some_and(|i| i.pids.len() == 1);
+        let by = p.bottom() - 16.0 - 34.0;
+        if single {
+            let w = (p.w - 32.0 - 4.0 * 4.0) / 5.0;
+            for (i, pr) in procs::Priority::SETTABLE.iter().enumerate() {
+                out.push((
+                    Hit::Priority(*pr),
+                    Rect::new(p.x + 16.0 + i as f32 * (w + 4.0), by - 84.0, w, 30.0),
+                ));
+            }
+        }
+        let half = (p.w - 32.0 - 8.0) / 2.0;
+        out.push((
+            Hit::OpenLocation,
+            Rect::new(p.x + 16.0, by - 42.0, p.w - 32.0, 34.0),
+        ));
+        out.push((Hit::EndTree, Rect::new(p.x + 16.0, by, half, 34.0)));
+        out.push((
+            Hit::EndTask,
+            Rect::new(p.x + 16.0 + half + 8.0, by, half, 34.0),
+        ));
+        out
     }
 
     fn segments(&self) -> [(Mode, Rect); 3] {
@@ -311,21 +395,24 @@ impl Model {
         ]
     }
 
-    fn end_button(&self, size: (f32, f32)) -> Rect {
-        let w = if self.end_armed.is_some() {
-            190.0
-        } else {
-            110.0
-        };
-        Rect::new(size.0 - M - w, size.1 - FOOTER_H + 12.0, w, 34.0)
-    }
-
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
-        if self.end_button(size).contains(x, y) {
-            return Some(Hit::EndTask);
-        }
         if let Some((m, _)) = self.segments().iter().find(|(_, r)| r.contains(x, y)) {
             return Some(Hit::Mode(*m));
+        }
+        if self.mode == Mode::Details && self.tree_button().contains(x, y) {
+            return Some(Hit::Tree);
+        }
+        if self.pane_open() {
+            if let Some((h, _)) = self
+                .pane_controls(size)
+                .into_iter()
+                .find(|(_, r)| r.contains(x, y))
+            {
+                return Some(h);
+            }
+            if self.pane(size).contains(x, y) {
+                return None;
+            }
         }
         if self.mode == Mode::Performance {
             return None;
@@ -456,6 +543,10 @@ impl Model {
                 (Sort::Pid, _) => "Processes",
                 (Sort::Cpu, _) => "CPU",
                 (Sort::Memory, _) => "Memory",
+                (Sort::Disk, _) => "Disk",
+                (Sort::Gpu, _) => "GPU",
+                (Sort::Threads, _) => "Threads",
+                (Sort::Handles, _) => "Handles",
             };
             let arrow = match (self.sort == sort, self.descending) {
                 (true, true) => " \u{2193}",
@@ -482,7 +573,228 @@ impl Model {
         let t = self.table(size);
         c.fill_rect(Rect::new(t.x, t.y - 1.0, t.w, 1.0), BORDER);
         c.clip(t, |c| self.draw_rows(c, size));
+        if self.mode == Mode::Details {
+            let b = self.tree_button();
+            let on = self.tree;
+            c.fill_round_rect(
+                b,
+                10.0,
+                if on {
+                    ACCENT
+                } else if self.hover == Some(Hit::Tree) {
+                    CARD_HOVER
+                } else {
+                    CARD
+                },
+            );
+            c.text(
+                &utf16("Tree"),
+                &self.st.seg,
+                b,
+                if on { TEXT } else { MUTED },
+            );
+        }
+        if self.pane_open() {
+            self.draw_pane(c, size);
+        }
         self.draw_footer(c, size);
+    }
+
+    fn draw_pane(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let Some(item) = self.selected_item() else {
+            return;
+        };
+        let p = self.pane(size);
+        c.fill_round_rect(p, 14.0, CARD);
+        // Icon, name, path.
+        let ir = Rect::new(p.x + 16.0, p.y + 16.0, 36.0, 36.0);
+        match self.icon_for(item) {
+            Some(img) => c.image(img, ir, 1.0),
+            None => c.text(&utf16("\u{E7C4}"), &self.st.glyph, ir, MUTED),
+        }
+        c.text(
+            &utf16(&item.name),
+            &self.st.pane_title,
+            Rect::new(
+                ir.right() + 12.0,
+                ir.y - 2.0,
+                p.right() - ir.right() - 28.0,
+                22.0,
+            ),
+            TEXT,
+        );
+        let path = item
+            .icon_path
+            .clone()
+            .unwrap_or_else(|| "path not readable".into());
+        c.text(
+            &utf16(&path),
+            &self.st.card_sub,
+            Rect::new(
+                ir.right() + 12.0,
+                ir.y + 20.0,
+                p.right() - ir.right() - 28.0,
+                18.0,
+            ),
+            MUTED,
+        );
+
+        let row = self
+            .sampler
+            .rows
+            .iter()
+            .find(|r| Some(&r.pid) == item.pids.first());
+        let single = item.pids.len() == 1;
+        let mut facts: Vec<(&str, String)> = Vec::new();
+        if single {
+            if let Some(r) = row {
+                facts.push(("PID", format!("{}   (parent {})", r.pid, r.parent)));
+                if let Some((pid, user)) = &self.selected_user
+                    && *pid == r.pid
+                {
+                    facts.push((
+                        "User",
+                        user.clone().unwrap_or_else(|| "not readable".into()),
+                    ));
+                }
+                let started = crow_win32::clock::from_file_time(r.created)
+                    .map(|t| {
+                        let mut s = String::from_utf16_lossy(&t.date_short());
+                        s.push_str("  ");
+                        s.push_str(&String::from_utf16_lossy(&t.time_short()));
+                        s
+                    })
+                    .unwrap_or_else(|| "unknown".into());
+                facts.push(("Started", started));
+                facts.push((
+                    "Priority",
+                    r.priority
+                        .map_or("not readable".into(), |p| p.label().to_string()),
+                ));
+            }
+        } else {
+            facts.push(("Processes", item.pids.len().to_string()));
+        }
+        let na = |o: Option<String>| o.unwrap_or_else(|| "denied".into());
+        facts.push(("CPU", na(item.cpu.map(|v| format!("{v:.1}%")))));
+        facts.push(("Memory (private)", na(item.private.map(bytes))));
+        if let (true, Some(r)) = (single, row) {
+            facts.push((
+                "Working set / peak",
+                na(r.working_set
+                    .zip(r.peak_working_set)
+                    .map(|(w, p)| format!("{} / {}", bytes(w), bytes(p)))),
+            ));
+            facts.push((
+                "Disk read / written",
+                na(r.io_total
+                    .map(|(rd, wr)| format!("{} / {}", bytes(rd), bytes(wr)))),
+            ));
+        }
+        facts.push(("Disk now", na(item.io_rate.map(sampler::io_rate))));
+        facts.push(("GPU", na(item.gpu.map(|g| format!("{g:.0}%")))));
+        facts.push(("Threads", item.threads.to_string()));
+        facts.push(("Handles", na(item.handles.map(|h| h.to_string()))));
+        let mut y = ir.bottom() + 16.0;
+        for (k, v) in facts {
+            c.text(
+                &utf16(k),
+                &self.st.card_sub,
+                Rect::new(p.x + 16.0, y, 130.0, 22.0),
+                MUTED,
+            );
+            c.text(
+                &utf16(&v),
+                &self.st.cell,
+                Rect::new(p.x + 146.0, y, p.w - 162.0, 22.0),
+                TEXT,
+            );
+            y += 22.0;
+        }
+
+        // Controls.
+        let current = row.and_then(|r| r.priority);
+        for (hit, r) in self.pane_controls(size) {
+            let hover = self.hover == Some(hit);
+            match hit {
+                Hit::Priority(pr) => {
+                    let on = current == Some(pr);
+                    c.fill_round_rect(
+                        r,
+                        8.0,
+                        if on {
+                            ACCENT
+                        } else if hover {
+                            CARD_HOVER
+                        } else {
+                            CARD
+                        },
+                    );
+                    let label = match pr {
+                        procs::Priority::Idle => "Low",
+                        procs::Priority::BelowNormal => "Below",
+                        procs::Priority::Normal => "Normal",
+                        procs::Priority::AboveNormal => "Above",
+                        procs::Priority::High => "High",
+                        procs::Priority::Other => "RT",
+                    };
+                    c.text(
+                        &utf16(label),
+                        &self.st.small_button,
+                        r,
+                        if on { TEXT } else { MUTED },
+                    );
+                }
+                Hit::OpenLocation => {
+                    c.fill_round_rect(r, 10.0, if hover { CARD_HOVER } else { CARD });
+                    c.text(
+                        &utf16("Open file location"),
+                        &self.st.button,
+                        r,
+                        if item.icon_path.is_some() {
+                            TEXT
+                        } else {
+                            FAINT
+                        },
+                    );
+                }
+                Hit::EndTree | Hit::EndTask => {
+                    let armed = self.end_armed.as_ref() == Some(&item.key)
+                        && self.end_tree == (hit == Hit::EndTree);
+                    let label = match (hit, armed) {
+                        (Hit::EndTree, false) => "End tree",
+                        (Hit::EndTree, true) => "Confirm tree",
+                        (_, false) => {
+                            if single {
+                                "End task"
+                            } else {
+                                "End all"
+                            }
+                        }
+                        (_, true) => "Confirm",
+                    };
+                    let bg = if armed {
+                        RED
+                    } else if hover {
+                        RED.with_alpha(0.85)
+                    } else {
+                        RED.with_alpha(0.6)
+                    };
+                    c.fill_round_rect(r, 10.0, bg);
+                    c.text(&utf16(label), &self.st.button, r, TEXT);
+                }
+                _ => {}
+            }
+        }
+        if single {
+            let r = self.pane_controls(size)[0].1;
+            c.text(
+                &utf16("Priority"),
+                &self.st.card_sub,
+                Rect::new(r.x, r.y - 22.0, 120.0, 20.0),
+                MUTED,
+            );
+        }
     }
 
     fn draw_cards(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
@@ -602,7 +914,12 @@ impl Model {
             } else if self.hover == Some(Hit::Row(k)) {
                 c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, CARD_HOVER);
             }
-            let ir = Rect::new(rr.x + 12.0, y + (ROW_H - ICON) / 2.0, ICON, ICON);
+            let ir = Rect::new(
+                rr.x + 12.0 + item.depth.min(12) as f32 * 16.0,
+                y + (ROW_H - ICON) / 2.0,
+                ICON,
+                ICON,
+            );
             match self.icon_for(item) {
                 Some(img) => c.image(img, ir, 1.0),
                 None => {
@@ -610,7 +927,12 @@ impl Model {
                     c.text(&utf16("\u{E7C4}"), &self.st.glyph, ir, MUTED);
                 }
             }
-            let name_r = Rect::new(ir.right() + 10.0, y, cols[1].1.x - ir.right() - 18.0, ROW_H);
+            let name_r = Rect::new(
+                ir.right() + 10.0,
+                y,
+                (cols[0].1.right() - ir.right() - 18.0).max(0.0),
+                ROW_H,
+            );
             c.text(&utf16(&item.name), &self.st.cell, name_r, TEXT);
             let cell = |c: &mut Canvas<'_>, col: Rect, t: &str, color: Color| {
                 c.text(
@@ -620,23 +942,42 @@ impl Model {
                     color,
                 )
             };
-            let pid_text = match self.mode {
-                Mode::Details => item.pids[0].to_string(),
-                _ => item.pids.len().to_string(),
-            };
-            cell(c, cols[1].1, &pid_text, MUTED);
-            match item.cpu {
-                Some(v) => cell(
-                    c,
-                    cols[2].1,
-                    &format!("{v:.1}%"),
-                    if v >= 10.0 { TEXT } else { MUTED },
-                ),
-                None => cell(c, cols[2].1, "denied", FAINT),
-            }
-            match item.private {
-                Some(b) => cell(c, cols[3].1, &bytes(b), MUTED),
-                None => cell(c, cols[3].1, "denied", FAINT),
+            for (sort, col) in cols.iter().skip(1) {
+                let (text, color) = match sort {
+                    Sort::Pid => (
+                        match self.mode {
+                            Mode::Details => item.pids[0].to_string(),
+                            _ => item.pids.len().to_string(),
+                        },
+                        MUTED,
+                    ),
+                    Sort::Cpu => match item.cpu {
+                        Some(v) => (format!("{v:.1}%"), if v >= 10.0 { TEXT } else { MUTED }),
+                        None => ("denied".into(), FAINT),
+                    },
+                    Sort::Memory => match item.private {
+                        Some(b) => (bytes(b), MUTED),
+                        None => ("denied".into(), FAINT),
+                    },
+                    Sort::Disk => match item.io_rate {
+                        Some(r) => (
+                            sampler::io_rate(r),
+                            if r >= 1_048_576.0 { TEXT } else { MUTED },
+                        ),
+                        None => ("denied".into(), FAINT),
+                    },
+                    Sort::Gpu => match item.gpu {
+                        Some(g) => (format!("{g:.0}%"), if g >= 10.0 { TEXT } else { MUTED }),
+                        None => ("n/a".into(), FAINT),
+                    },
+                    Sort::Threads => (item.threads.to_string(), MUTED),
+                    Sort::Handles => match item.handles {
+                        Some(h) => (h.to_string(), MUTED),
+                        None => ("denied".into(), FAINT),
+                    },
+                    Sort::Name => continue,
+                };
+                cell(c, *col, &text, color);
             }
         }
     }
@@ -844,44 +1185,37 @@ impl Model {
             );
             return;
         }
-        let sel = self.selected_item();
-        let status = self.status.clone().unwrap_or_else(|| match sel {
-            Some(i) if i.pids.len() == 1 => format!("Selected: {} (PID {})", i.name, i.pids[0]),
-            Some(i) => format!("Selected: {} ({} processes)", i.name, i.pids.len()),
-            None => "Click a column to sort · type to search".to_string(),
+        let s = &self.sampler;
+        let status = self.status.clone().unwrap_or_else(|| {
+            format!(
+                "{} processes · {} threads · {} handles · refreshed in {:.1} ms · click a column to sort, type to search",
+                s.rows.len(),
+                s.threads,
+                s.handles,
+                s.last_cost_ms
+            )
         });
         c.text(
             &utf16(&status),
             &self.st.footer,
-            Rect::new(M + 4.0, fy, w - 2.0 * M - 220.0, FOOTER_H),
+            Rect::new(M + 4.0, fy, w - 2.0 * M, FOOTER_H),
             MUTED,
         );
-        let b = self.end_button(size);
-        let enabled = sel.is_some();
-        let label = match (self.end_armed.is_some(), sel) {
-            (true, Some(i)) if i.pids.len() > 1 => {
-                format!("Confirm: end {} processes", i.pids.len())
+    }
+
+    /// Reads the owner of the selected process (once per selection; it never changes).
+    fn refresh_selected_user(&mut self) {
+        let pid = self
+            .selected_item()
+            .filter(|i| i.pids.len() == 1)
+            .map(|i| i.pids[0]);
+        match pid {
+            Some(p) if self.selected_user.as_ref().map(|(q, _)| *q) != Some(p) => {
+                self.selected_user = Some((p, self.sampler.user_of(p)));
             }
-            (true, _) => "Confirm end task".to_string(),
-            _ => "End task".to_string(),
-        };
-        let bg = match (
-            self.end_armed.is_some(),
-            enabled,
-            self.hover == Some(Hit::EndTask),
-        ) {
-            (true, _, _) => RED,
-            (false, true, true) => RED.with_alpha(0.85),
-            (false, true, false) => RED.with_alpha(0.65),
-            (false, false, _) => CARD,
-        };
-        c.fill_round_rect(b, 10.0, bg);
-        c.text(
-            &utf16(&label),
-            &self.st.button,
-            b,
-            if enabled { TEXT } else { FAINT },
-        );
+            Some(_) => {}
+            None => self.selected_user = None,
+        }
     }
 }
 
@@ -950,23 +1284,37 @@ impl App {
         }
         m.end_armed = None;
         m.status = None;
+        m.refresh_selected_user();
         win.invalidate();
     }
 
-    fn end_task(&mut self, win: Win) {
+    fn end_task(&mut self, win: Win, tree: bool) {
         let Some(item) = self.model.selected_item().cloned() else {
             return;
         };
-        if self.model.end_armed.as_ref() != Some(&item.key) {
+        if self.model.end_armed.as_ref() != Some(&item.key) || self.model.end_tree != tree {
             self.model.end_armed = Some(item.key);
+            self.model.end_tree = tree;
             win.set_timer(TIMER_DISARM, 4000);
             win.invalidate();
             return;
         }
         win.kill_timer(TIMER_DISARM);
         self.model.end_armed = None;
+        let mut targets: Vec<u32> = item.pids.clone();
+        if tree {
+            for pid in &item.pids {
+                for d in view::descendants(&self.model.sampler.rows, *pid) {
+                    if !targets.contains(&d) {
+                        targets.push(d);
+                    }
+                }
+            }
+            // Children first, so parents cannot restart them.
+            targets.reverse();
+        }
         let mut failed = Vec::new();
-        for pid in &item.pids {
+        for pid in &targets {
             if let Err(e) = crow_win32::procs::terminate(*pid) {
                 failed.push(format!("PID {pid}: {}", e.message()));
             }
@@ -977,7 +1325,7 @@ impl App {
             format!(
                 "Could not end {} of {}: {}",
                 failed.len(),
-                item.pids.len(),
+                targets.len(),
                 failed[0]
             )
         });
@@ -1101,11 +1449,53 @@ impl WindowHandler for App {
                         if let Some(Line::Item(i)) = self.model.lines.get(k) {
                             self.model.selected = Some(i.key.clone());
                         }
+                        self.model.refresh_selected_user();
                         self.model.end_armed = None;
                         self.model.status = None;
                         win.invalidate();
                     }
-                    Some(Hit::EndTask) => self.end_task(win),
+                    Some(Hit::EndTask) => self.end_task(win, false),
+                    Some(Hit::EndTree) => self.end_task(win, true),
+                    Some(Hit::Tree) => {
+                        self.model.tree = !self.model.tree;
+                        self.model.refresh_view();
+                        win.invalidate();
+                    }
+                    Some(Hit::OpenLocation) => {
+                        if let Some(dir) = self
+                            .model
+                            .selected_item()
+                            .and_then(|i| i.icon_path.clone())
+                            .and_then(|p| {
+                                std::path::Path::new(&p)
+                                    .parent()
+                                    .map(|d| d.to_string_lossy().into_owned())
+                            })
+                            && let Err(e) = crow_win32::shell::open(&dir)
+                        {
+                            self.model.status =
+                                Some(format!("Can't open the folder: {}", e.message()));
+                        }
+                        win.invalidate();
+                    }
+                    Some(Hit::Priority(pr)) => {
+                        if let Some(pid) = self
+                            .model
+                            .selected_item()
+                            .filter(|i| i.pids.len() == 1)
+                            .map(|i| i.pids[0])
+                        {
+                            self.model.status = Some(match procs::set_priority(pid, pr) {
+                                Ok(()) => format!("Priority of PID {pid} set to {}", pr.label()),
+                                Err(e) => format!(
+                                    "Can't change the priority of PID {pid}: {}",
+                                    e.message()
+                                ),
+                            });
+                            self.model.sample();
+                        }
+                        win.invalidate();
+                    }
                     None => {}
                 }
                 Some(0)
@@ -1122,7 +1512,7 @@ impl WindowHandler for App {
                     self.select_step(win, -15);
                 } else if k == 0x2E {
                     // Delete
-                    self.end_task(win);
+                    self.end_task(win, false);
                 } else if k == VK_ESCAPE.0 {
                     self.model.query.clear();
                     self.model.refresh_view();
@@ -1190,8 +1580,8 @@ fn run() -> crow_win32::Result<()> {
     let opts = WindowOptions {
         title: "Tasks".into(),
         kind: Default::default(),
-        width_dips: 980.0,
-        height_dips: 680.0,
+        width_dips: 1240.0,
+        height_dips: 760.0,
         no_redirection_bitmap: false,
     };
     let app = App {
@@ -1235,11 +1625,17 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let size = (980.0, 680.0);
+    let size = (1240.0, 760.0);
     m.ensure_icons(size, d);
+    if std::env::var_os("CROWSHELL_SNAPSHOT_TREE").is_some() {
+        m.mode = Mode::Details;
+        m.tree = true;
+        m.refresh_view();
+    }
     if let Some(Line::Item(i)) = m.lines.get(2) {
         m.selected = Some(i.key.clone());
     }
+    m.refresh_selected_user();
     m.hover = Some(Hit::Row(4));
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
     m.renderer.snapshot(w, h, d, path, |c| m.draw(c))?;
