@@ -15,6 +15,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod analyze;
+mod analyze_view;
 mod listing;
 mod thumbs;
 
@@ -39,6 +41,8 @@ const MENU_CLASS: &str = "CrowShell.Files.Menu";
 const FOLDER_CHANGED: u32 = WM_APP + 1;
 /// Posted by the thumbnail worker.
 const THUMB_READY: u32 = WM_APP + 2;
+/// The disk usage scan made progress or finished.
+const ANALYZE_PROGRESS: u32 = WM_APP + 3;
 /// Coalesces bursts of change notifications into one reload.
 const TIMER_RELOAD: usize = 1;
 const RELOAD_DELAY_MS: u32 = 150;
@@ -75,7 +79,7 @@ const TILE_W: f32 = 132.0;
 const TILE_H: f32 = 132.0;
 const TILE_GAP: f32 = 6.0;
 const THUMB: f32 = 88.0;
-const NAV_BUTTONS: f32 = 6.0;
+const NAV_BUTTONS: f32 = 7.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ViewMode {
@@ -91,6 +95,7 @@ enum Nav {
     Refresh,
     NewFolder,
     ViewMode,
+    Analyze,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,6 +105,7 @@ enum Hit {
     Crumb(usize),
     Column(Sort),
     Row(usize),
+    Analyze(analyze_view::Hit),
 }
 
 struct Place {
@@ -164,6 +170,8 @@ struct Model {
     thumbs: HashMap<String, Option<Image>>,
     pending: HashSet<String>,
     thumb_px: u32,
+    /// The disk usage view of the current folder, while it is open.
+    analysis: Option<analyze_view::Analysis>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -222,6 +230,7 @@ impl Model {
             thumbs: HashMap::new(),
             pending: HashSet::new(),
             thumb_px: 0,
+            analysis: None,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -269,6 +278,9 @@ impl Model {
 
     /// Reads `dir` and shows it; `record` pushes the current folder on the back stack.
     fn open_dir(&mut self, dir: PathBuf, record: bool) {
+        if self.analysis.as_ref().is_some_and(|a| a.root() != dir) {
+            self.analysis = None;
+        }
         match listing::read(&dir, false) {
             Ok(entries) => {
                 if record && !self.cwd.as_os_str().is_empty() && self.cwd != dir {
@@ -318,6 +330,16 @@ impl Model {
                 self.note = Some((format!("Created {}", path.display()), false));
             }
             Err(e) => self.note = Some((format!("Can't create a folder here: {e}"), true)),
+        }
+    }
+
+    /// Opens `dir` and selects `path` in it (from the disk usage view).
+    fn reveal(&mut self, dir: PathBuf, path: &Path) {
+        self.analysis = None;
+        self.open_dir(dir, true);
+        self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
+        if let Some(k) = self.selected {
+            self.scroll = (k as f32 * ROW_H - 120.0).max(0.0);
         }
     }
 
@@ -424,6 +446,27 @@ impl Model {
         SIDEBAR_W + M
     }
 
+    /// Where the disk usage view goes: the column headers and the table together.
+    fn analysis_area(&self, size: (f32, f32)) -> Rect {
+        let x = self.main_x();
+        Rect::new(
+            x,
+            COLS_Y,
+            size.0 - x - M,
+            (size.1 - COLS_Y - STATUS_H - 8.0).max(0.0),
+        )
+    }
+
+    fn set_hover(&mut self, hit: Option<Hit>) {
+        self.hover = hit;
+        if let Some(a) = &mut self.analysis {
+            a.hover = match hit {
+                Some(Hit::Analyze(h)) => Some(h),
+                _ => None,
+            };
+        }
+    }
+
     fn table(&self, size: (f32, f32)) -> Rect {
         let x = self.main_x();
         Rect::new(
@@ -511,7 +554,7 @@ impl Model {
         ]
     }
 
-    fn nav_buttons(&self) -> [(Nav, Rect); 6] {
+    fn nav_buttons(&self) -> [(Nav, Rect); 7] {
         let x = self.main_x();
         let b = |i: f32| Rect::new(x + i * 40.0, BAR_Y, BAR_H, BAR_H);
         [
@@ -521,6 +564,7 @@ impl Model {
             (Nav::Refresh, b(3.0)),
             (Nav::NewFolder, b(4.0)),
             (Nav::ViewMode, b(5.0)),
+            (Nav::Analyze, b(6.0)),
         ]
     }
 
@@ -615,6 +659,9 @@ impl Model {
         {
             return Some(Hit::Crumb(i));
         }
+        if let Some(a) = &self.analysis {
+            return a.hit(self.analysis_area(size), x, y).map(Hit::Analyze);
+        }
         if let Some((s, _)) = self.columns(size).iter().find(|(_, r)| r.contains(x, y)) {
             return Some(Hit::Column(*s));
         }
@@ -691,6 +738,11 @@ impl Model {
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
         self.draw_sidebar(c);
         self.draw_toolbar(c, size);
+        if let Some(a) = &self.analysis {
+            a.draw(c, self.analysis_area(size));
+            self.draw_status(c, size);
+            return;
+        }
 
         // Column headers.
         for (sort, r) in self.columns(size) {
@@ -802,9 +854,11 @@ impl Model {
                 Nav::Back => !self.back.is_empty(),
                 Nav::Forward => !self.forward.is_empty(),
                 Nav::Up => self.cwd.parent().is_some(),
-                Nav::Refresh | Nav::NewFolder | Nav::ViewMode => true,
+                Nav::Refresh | Nav::NewFolder | Nav::ViewMode | Nav::Analyze => true,
             };
-            if enabled && self.hover == Some(Hit::Nav(nav)) {
+            if nav == Nav::Analyze && self.analysis.is_some() {
+                c.fill_round_rect(r, 9.0, SELECTED);
+            } else if enabled && self.hover == Some(Hit::Nav(nav)) {
                 c.fill_round_rect(r, 9.0, CARD_HOVER);
             }
             let g = match nav {
@@ -817,6 +871,7 @@ impl Model {
                     ViewMode::List => '\u{F0E2}',
                     ViewMode::Grid => '\u{EA37}',
                 },
+                Nav::Analyze => '\u{EB05}',
             };
             c.text(
                 &utf16(&g.to_string()),
@@ -986,6 +1041,15 @@ impl Model {
         let x = self.main_x();
         let y = h - STATUS_H;
         c.fill_rect(Rect::new(x, y, w - x - M, 1.0), BORDER);
+        if let Some(a) = &self.analysis {
+            c.text(
+                &utf16(&a.status()),
+                &self.st.status,
+                Rect::new(x + 4.0, y, w - x - M, STATUS_H),
+                MUTED,
+            );
+            return;
+        }
         if let Some((note, error)) = &self.note {
             c.text(
                 &utf16(note),
@@ -1258,6 +1322,13 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            ANALYZE_PROGRESS => {
+                if let Some(a) = &mut self.model.analysis {
+                    a.poll();
+                    win.invalidate();
+                }
+                Some(0)
+            }
             FOLDER_CHANGED => {
                 win.kill_timer(TIMER_RELOAD);
                 win.set_timer(TIMER_RELOAD, RELOAD_DELAY_MS);
@@ -1324,20 +1395,27 @@ impl WindowHandler for App {
                 let (x, y) = Self::point(win, &m);
                 let hit = self.model.hit(Self::size(win), x, y);
                 if hit != self.model.hover {
-                    self.model.hover = hit;
+                    self.model.set_hover(hit);
                     win.invalidate();
                 }
                 Some(0)
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                if self.model.hover.take().is_some() {
+                if self.model.hover.is_some() {
+                    self.model.set_hover(None);
                     win.invalidate();
                 }
                 Some(0)
             }
             WM_MOUSEWHEEL => {
                 let size = Self::size(win);
+                let area = self.model.analysis_area(size);
+                if let Some(a) = &mut self.model.analysis {
+                    a.wheel(m.wheel_delta() as f32 / 120.0, area);
+                    win.invalidate();
+                    return Some(0);
+                }
                 let next = (self.model.scroll - m.wheel_delta() as f32 / 120.0 * ROW_H * 3.0)
                     .clamp(0.0, self.model.max_scroll(size));
                 if next != self.model.scroll {
@@ -1361,6 +1439,30 @@ impl WindowHandler for App {
                     Some(Hit::Nav(Nav::Up)) => self.navigate(win, Model::go_up),
                     Some(Hit::Nav(Nav::Refresh)) => self.navigate(win, Model::reload),
                     Some(Hit::Nav(Nav::NewFolder)) => self.navigate(win, Model::new_folder),
+                    Some(Hit::Nav(Nav::Analyze)) => {
+                        if self.model.analysis.is_some() {
+                            self.model.analysis = None;
+                        } else {
+                            let root = self.model.cwd.clone();
+                            match analyze_view::Analysis::start(
+                                root,
+                                win,
+                                ANALYZE_PROGRESS,
+                                &self.model.renderer,
+                            ) {
+                                Ok(a) => self.model.analysis = Some(a),
+                                Err(e) => self.model.note = Some((e.to_string(), true)),
+                            }
+                        }
+                        self.model.set_hover(None);
+                        win.invalidate();
+                    }
+                    Some(Hit::Analyze(h)) => {
+                        if let Some(a) = &mut self.model.analysis {
+                            a.click(h);
+                        }
+                        win.invalidate();
+                    }
                     Some(Hit::Nav(Nav::ViewMode)) => {
                         self.model.mode = match self.model.mode {
                             ViewMode::List => ViewMode::Grid,
@@ -1395,6 +1497,21 @@ impl WindowHandler for App {
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = Self::point(win, &m);
+                if let Some(Hit::Analyze(h)) = self.model.hit(Self::size(win), x, y) {
+                    let target = self.model.analysis.as_mut().and_then(|a| {
+                        let p = a.path_at(h);
+                        a.double_click(h);
+                        p
+                    });
+                    // A file: show it in its folder.
+                    if let Some((path, false)) = target
+                        && let Some(dir) = path.parent().map(Path::to_path_buf)
+                    {
+                        self.navigate(win, |m| m.reveal(dir, &path));
+                    }
+                    win.invalidate();
+                    return Some(0);
+                }
                 if let Some(Hit::Row(k)) = self.model.hit(Self::size(win), x, y) {
                     self.model.selected = Some(k);
                     let mut note = None;
@@ -1605,7 +1722,15 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
             m.add_thumb(p, t);
         }
     }
-    if m.view.len() > 3 {
+    if std::env::var_os("CROWSHELL_SNAPSHOT_ANALYZE").is_some() {
+        let Some(tree) = analyze::scan_blocking(&m.cwd) else {
+            eprintln!("scan of {} failed", m.cwd.display());
+            return Ok(());
+        };
+        let mut a = analyze_view::Analysis::finished(tree, &m.renderer)?;
+        a.select_largest_file();
+        m.analysis = Some(a);
+    } else if m.view.len() > 3 {
         m.selected = Some(2);
         m.hover = Some(Hit::Row(4));
     }
