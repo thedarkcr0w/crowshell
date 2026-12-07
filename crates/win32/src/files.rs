@@ -155,22 +155,6 @@ pub fn type_name(name: &str, is_dir: bool) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn known_folders_and_system_drive_exist() {
-        let _com = crate::com::init_sta().unwrap();
-        let docs = known_folder(Known::Documents).unwrap();
-        assert!(std::path::Path::new(&docs).is_dir());
-        let d = drives();
-        assert!(d.iter().any(|d| d.root == "C:\\" && d.total.is_some()));
-        assert!(icon("C:\\", 32).is_some());
-        assert!(type_name("a.txt", false).is_some());
-    }
-}
-
 /// Moves items to the Recycle Bin (`IFileOperation` with `FOFX_RECYCLEONDELETE`, undoable).
 /// Windows asks first if an item cannot be recycled and would be deleted permanently
 /// (`FOF_WANTNUKEWARNING`). Returns `Ok(false)` when the user cancelled.
@@ -310,5 +294,21 @@ impl Drop for Watch {
         }
         // SAFETY: as above.
         let _ = unsafe { CloseHandle(stop) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_folders_and_system_drive_exist() {
+        let _com = crate::com::init_sta().unwrap();
+        let docs = known_folder(Known::Documents).unwrap();
+        assert!(std::path::Path::new(&docs).is_dir());
+        let d = drives();
+        assert!(d.iter().any(|d| d.root == "C:\\" && d.total.is_some()));
+        assert!(icon("C:\\", 32).is_some());
+        assert!(type_name("a.txt", false).is_some());
     }
 }
