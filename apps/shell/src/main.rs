@@ -198,6 +198,8 @@ struct App {
     quick: Option<(Window, WindowClass, quick_panel::Mailbox)>,
     quick_open: bool,
     quick_closed_at: Option<std::time::Instant>,
+    /// Endpoint ids of the outputs listed in quick settings, in order.
+    quick_outputs: Vec<String>,
     calendar: Option<(Window, WindowClass, calendar_panel::Mailbox)>,
     calendar_open: bool,
     calendar_closed_at: Option<std::time::Instant>,
@@ -267,6 +269,7 @@ impl App {
             quick: None,
             quick_open: false,
             quick_closed_at: None,
+            quick_outputs: Vec::new(),
             calendar: None,
             calendar_open: false,
             calendar_closed_at: None,
@@ -941,8 +944,18 @@ impl App {
         }
     }
 
-    fn quick_state(&self) -> quick_panel::State {
+    fn quick_state(&mut self) -> quick_panel::State {
         let devices = crow_win32::sound::devices().unwrap_or_default();
+        self.quick_outputs = devices
+            .iter()
+            .filter(|d| d.output)
+            .map(|d| d.id.clone())
+            .collect();
+        let outputs = devices
+            .iter()
+            .filter(|d| d.output)
+            .map(|d| (d.name.clone(), d.default))
+            .collect();
         let out = devices.iter().find(|d| d.output && d.default);
         let mic = devices.iter().find(|d| !d.output && d.default);
         let battery = crow_win32::power::status();
@@ -951,6 +964,7 @@ impl App {
             output: out
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| "No output device".into()),
+            outputs,
             mic_muted: mic.and_then(|m| m.volume.map(|v| v.1)),
             media: self
                 .media
@@ -1001,6 +1015,16 @@ impl App {
             Pick::Volume => {
                 if let Some(a) = &self.audio {
                     a.set_level(l as f32 / 100.0);
+                }
+            }
+            Pick::Output => {
+                // -1: the list opened or closed (fresh data and placement below).
+                if l >= 0
+                    && let Some(id) = self.quick_outputs.get(l as usize).cloned()
+                    && let Err(e) = crow_win32::sound::set_default(&id)
+                {
+                    eprintln!("default output not changed ({e}); opening Sound settings");
+                    let _ = crow_win32::shell::open("ms-settings:sound");
                 }
             }
             Pick::Mute => {
@@ -2066,6 +2090,11 @@ fn main() -> ExitCode {
             let state = quick_panel::State {
                 volume: out.and_then(|d| d.volume),
                 output: out.map(|d| d.name.clone()).unwrap_or_default(),
+                outputs: devices
+                    .iter()
+                    .filter(|d| d.output)
+                    .map(|d| (d.name.clone(), d.default))
+                    .collect(),
                 mic_muted: Some(false),
                 media: crow_win32::media::peek().map(|n| (n.title, n.artist, n.playing)),
                 network: crow_win32::network::current()

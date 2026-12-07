@@ -45,6 +45,8 @@ pub enum Pick {
     Sleep = 9,
     Restart = 10,
     ShutDown = 11,
+    /// Make output `lparam` (index in [`State::outputs`]) the default.
+    Output = 12,
 }
 
 impl Pick {
@@ -62,6 +64,7 @@ impl Pick {
             9 => Sleep,
             10 => Restart,
             11 => ShutDown,
+            12 => Output,
             _ => return None,
         })
     }
@@ -89,6 +92,8 @@ pub struct State {
     /// Output level 0..=1 and mute; `None` without an output device.
     pub volume: Option<(f32, bool)>,
     pub output: String,
+    /// Every output device: (name, is default), in the dock's order.
+    pub outputs: Vec<(String, bool)>,
     /// Microphone mute; `None` without one.
     pub mic_muted: Option<bool>,
     /// (title, artist, playing)
@@ -118,6 +123,10 @@ enum Hit {
     Next,
     Tile(usize),
     Power(usize),
+    /// The output device name: opens the device list.
+    Devices,
+    /// A device in the list.
+    Device(usize),
 }
 
 struct Styles {
@@ -142,6 +151,8 @@ pub struct Panel {
     hover: Option<Hit>,
     armed: Option<(usize, Instant)>,
     dragging: bool,
+    /// The output device list is shown instead of the tiles.
+    picking: bool,
     frame_pending: bool,
 }
 
@@ -181,6 +192,7 @@ impl Panel {
             hover: None,
             armed: None,
             dragging: false,
+            picking: false,
             frame_pending: false,
         })
     }
@@ -224,6 +236,20 @@ impl Panel {
                 110.0
             }
     }
+    fn devices_button() -> Rect {
+        let r = Self::volume_row();
+        Rect::new(r.x + 40.0, r.y - 2.0, r.w - 96.0, 20.0)
+    }
+
+    fn device_row(&self, i: usize) -> Rect {
+        Rect::new(
+            Self::x0(),
+            self.tiles_y() + i as f32 * 42.0,
+            Self::inner_w(),
+            38.0,
+        )
+    }
+
     fn tile(&self, i: usize) -> Rect {
         let w = (Self::inner_w() - 2.0 * 8.0) / 3.0;
         let (row, col) = (i / 3, i % 3);
@@ -235,7 +261,9 @@ impl Panel {
         )
     }
     fn status_y(&self) -> f32 {
-        self.tiles_y() + 3.0 * (TILE_H + 8.0) + 4.0
+        let tiles = 3.0 * (TILE_H + 8.0);
+        let list = self.state.outputs.len() as f32 * 42.0 + 4.0;
+        self.tiles_y() + if self.picking { list.max(tiles) } else { tiles } + 4.0
     }
     fn power(&self, i: usize) -> Rect {
         let w = (Self::inner_w() - 3.0 * 6.0) / 4.0;
@@ -259,6 +287,19 @@ impl Panel {
         }
         if Self::mute_button().contains(x, y) {
             return Some(Hit::Mute);
+        }
+        if Self::devices_button().contains(x, y) {
+            return Some(Hit::Devices);
+        }
+        if self.picking {
+            if let Some(i) =
+                (0..self.state.outputs.len()).find(|&i| self.device_row(i).contains(x, y))
+            {
+                return Some(Hit::Device(i));
+            }
+            return (0..POWER.len())
+                .find(|&i| self.power(i).contains(x, y))
+                .map(Hit::Power);
         }
         if Self::mic_button().contains(x, y) {
             return Some(Hit::Mic);
@@ -317,6 +358,7 @@ impl Panel {
         self.visible = true;
         self.hover = None;
         self.armed = None;
+        self.picking = false;
         self.render(win);
         if !win.show_and_activate() {
             eprintln!("quick settings: activation refused");
@@ -388,11 +430,15 @@ impl Panel {
 
         // Volume.
         let vr = Self::volume_row();
+        let db = Self::devices_button();
+        if self.hover == Some(Hit::Devices) || self.picking {
+            c.fill_round_rect(db, 6.0, CARD_HOVER);
+        }
         c.text(
-            &utf16(&s.output),
+            &utf16(&format!("{}  \u{203A}", s.output)),
             &self.st.small,
-            Rect::new(vr.x + 44.0, vr.y, vr.w - 96.0, 16.0),
-            MUTED,
+            Rect::new(db.x + 4.0, db.y, db.w - 8.0, db.h),
+            if self.picking { TEXT } else { MUTED },
         );
         let m = Self::mute_button();
         if self.hover == Some(Hit::Mute) {
@@ -466,8 +512,37 @@ impl Panel {
             }
         }
 
+        // Output devices (instead of the tiles while picking).
+        if self.picking {
+            for (i, (name, default)) in s.outputs.iter().enumerate() {
+                let r = self.device_row(i);
+                let hover = self.hover == Some(Hit::Device(i));
+                c.fill_round_rect(r, 10.0, if hover { CARD_HOVER } else { CARD });
+                c.text(
+                    &utf16("\u{E767}"),
+                    &self.st.glyph_small,
+                    Rect::new(r.x + 8.0, r.y, 24.0, r.h),
+                    if *default { ACCENT } else { MUTED },
+                );
+                c.text(
+                    &utf16(name),
+                    &self.st.title,
+                    Rect::new(r.x + 38.0, r.y, r.w - 80.0, r.h),
+                    TEXT,
+                );
+                if *default {
+                    c.text(
+                        &utf16("\u{E73E}"),
+                        &self.st.glyph_small,
+                        Rect::new(r.right() - 34.0, r.y, 24.0, r.h),
+                        ACCENT,
+                    );
+                }
+            }
+        }
+
         // Tiles.
-        for (i, (g, label, _)) in TILES.iter().enumerate() {
+        for (i, (g, label, _)) in TILES.iter().enumerate().filter(|_| !self.picking) {
             let t = self.tile(i);
             let hover = self.hover == Some(Hit::Tile(i));
             let active = i == 0 && s.network.1;
@@ -626,6 +701,16 @@ impl WindowHandler for Panel {
                 let (pw, ph) = self.size();
                 match self.hit(x, y) {
                     Some(Hit::Mute) => self.pick(Pick::Mute, 0),
+                    Some(Hit::Devices) => {
+                        self.picking = !self.picking;
+                        self.hover = None;
+                        // The height changes: the dock places the panel again with fresh data.
+                        self.pick(Pick::Output, -1);
+                    }
+                    Some(Hit::Device(i)) => {
+                        self.picking = false;
+                        self.pick(Pick::Output, i as isize);
+                    }
                     Some(Hit::Mic) => self.pick(Pick::MicMute, 0),
                     Some(Hit::Play) => self.pick(Pick::PlayPause, 0),
                     Some(Hit::Next) => self.pick(Pick::Next, 0),

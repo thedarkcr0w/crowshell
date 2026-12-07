@@ -20,6 +20,8 @@ pub enum Hit {
     Level(usize, u32),
     Mute(usize),
     Link(usize),
+    /// "Make default" on a device row.
+    MakeDefault(usize),
 }
 
 pub const LINKS: [(&str, &str); 3] = [
@@ -145,6 +147,10 @@ impl SoundPage {
         )
     }
 
+    fn make_default(row: Rect) -> Rect {
+        Rect::new(row.x + 50.0, row.y + 29.0, 96.0, 20.0)
+    }
+
     fn mute_button(row: Rect) -> Rect {
         Rect::new(row.right() - 52.0, row.y + (ROW_H - 36.0) / 2.0, 36.0, 36.0)
     }
@@ -167,6 +173,13 @@ impl SoundPage {
             }
             if Self::mute_button(r).contains(x, y) {
                 return Some(Hit::Mute(i));
+            }
+            let lines = self.lines();
+            if let Some(Line::Device(d)) = lines.get(i)
+                && !self.devices[*d].default
+                && Self::make_default(r).contains(x, y)
+            {
+                return Some(Hit::MakeDefault(i));
             }
         }
         self.links(area)
@@ -205,6 +218,15 @@ impl SoundPage {
                     let a = &mut self.apps[*a];
                     a.muted = !a.muted;
                     sound::set_session_mute(a.pid, a.system_sounds, a.muted)
+                }
+                _ => Ok(()),
+            },
+            Hit::MakeDefault(i) => match lines.get(i) {
+                Some(Line::Device(d)) => {
+                    let id = self.devices[*d].id.clone();
+                    let r = sound::set_default(&id);
+                    self.refresh();
+                    r
                 }
                 _ => Ok(()),
             },
@@ -255,7 +277,7 @@ impl SoundPage {
                             "Default input"
                         }
                     } else {
-                        ""
+                        "Make default"
                     };
                     self.draw_row(
                         c,
@@ -348,7 +370,17 @@ impl SoundPage {
                 &utf16(sub),
                 &self.st.sub,
                 Rect::new(r.x + 54.0, r.y + 29.0, tw, 18.0),
-                if highlight { GREEN } else { MUTED },
+                if highlight {
+                    GREEN
+                } else if sub == "Make default" {
+                    if hover == Some(Hit::MakeDefault(i)) {
+                        TEXT
+                    } else {
+                        ACCENT
+                    }
+                } else {
+                    MUTED
+                },
             );
         }
         let Some((level, muted)) = volume else {

@@ -146,6 +146,47 @@ pub fn set_mute(id: &str, mute: bool) -> crate::Result<()> {
     unsafe { e.SetMute(mute, core::ptr::null()) }
 }
 
+// IPolicyConfig: undocumented, the interface Windows' own sound settings and apps such as
+// EarTrumpet use to change the default device (ADR-0005). Definitions from EarTrumpet
+// (MIT): EarTrumpet/Interop/MMDeviceAPI/IPolicyConfig.cs and PolicyConfigClient.cs, the
+// variant for Windows 10 RS1 and later (and 7/8).
+const CLSID_POLICY_CONFIG_CLIENT: windows::core::GUID =
+    windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_POLICY_CONFIG: windows::core::GUID =
+    windows::core::GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+/// Vtable slot of `SetDefaultEndpoint(PCWSTR, ERole)`: IUnknown (3), eight methods,
+/// GetPropertyValue, SetPropertyValue, then this one.
+const SET_DEFAULT_ENDPOINT_SLOT: usize = 13;
+
+/// Makes `id` the default device (console and multimedia roles, as Windows' Sound settings
+/// does). Uses the undocumented IPolicyConfig (ADR-0005); fails cleanly if Windows no longer
+/// offers it, and the caller then opens Windows' Sound settings.
+pub fn set_default(id: &str) -> crate::Result<()> {
+    use windows::core::{HRESULT, IUnknown, PCWSTR};
+    let w = crate::wide(id);
+    // SAFETY: COM is initialized on this thread. The object is created and queried for the
+    // IID; only if that succeeds is the vtable slot called, with the signature EarTrumpet
+    // declares (this pointer, a NUL-terminated id, a role). The interface is released when
+    // `policy` drops.
+    unsafe {
+        let unk: IUnknown = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)?;
+        let mut raw: *mut core::ffi::c_void = core::ptr::null_mut();
+        unk.query(&IID_POLICY_CONFIG, &mut raw).ok()?;
+        if raw.is_null() {
+            return Err(crate::Error::empty());
+        }
+        let policy = IUnknown::from_raw(raw);
+        let vtbl = *(raw as *const *const usize);
+        type SetDefault = unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, i32) -> HRESULT;
+        let f: SetDefault = core::mem::transmute(*vtbl.add(SET_DEFAULT_ENDPOINT_SLOT));
+        for role in [0, 1] {
+            // eConsole = 0, eMultimedia = 1
+            f(policy.as_raw(), PCWSTR(w.as_ptr()), role).ok()?;
+        }
+    }
+    Ok(())
+}
+
 /// Visits each audio session on the default output with its controls.
 fn for_sessions(
     mut f: impl FnMut(&IAudioSessionControl2, &ISimpleAudioVolume),
@@ -256,6 +297,25 @@ pub fn set_session_mute(pid: u32, system_sounds: bool, mute: bool) -> crate::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Re-applies the current default output (no change) through IPolicyConfig.
+    #[test]
+    #[ignore = "touches the audio policy (harmless: same device)"]
+    fn sets_the_current_default_again() {
+        let _com = crate::com::init_sta().unwrap();
+        let d = devices().unwrap();
+        let cur = d
+            .iter()
+            .find(|d| d.output && d.default)
+            .expect("a default output");
+        set_default(&cur.id).unwrap();
+        let after = devices().unwrap();
+        assert!(
+            after
+                .iter()
+                .any(|d| d.output && d.default && d.id == cur.id)
+        );
+    }
 
     #[test]
     fn lists_devices_and_sessions() {
