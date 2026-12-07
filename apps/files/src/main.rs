@@ -25,6 +25,7 @@
 mod analyze;
 mod analyze_view;
 mod listing;
+mod pathbar;
 mod preview;
 mod thumbs;
 
@@ -123,6 +124,8 @@ enum Hit {
     Tab(usize),
     TabClose(usize),
     NewTab,
+    /// The path bar outside its folder buttons: click to edit the path.
+    PathField,
 }
 
 /// A tab that is not shown: where it was, so switching back restores it.
@@ -211,6 +214,8 @@ struct Model {
     opaque: bool,
     /// A message for the status bar (result of the last action), and whether it is an error.
     note: Option<(String, bool)>,
+    /// The path bar in edit mode.
+    path_edit: Option<pathbar::PathEdit>,
     mode: ViewMode,
     /// Grid thumbnails by path; `None` when the shell had none. `pending` were requested.
     thumbs: HashMap<String, Option<Image>>,
@@ -283,6 +288,7 @@ impl Model {
             icon_px: 0,
             opaque: false,
             note: None,
+            path_edit: None,
             mode: ViewMode::List,
             thumbs: HashMap::new(),
             pending: HashSet::new(),
@@ -990,12 +996,16 @@ impl Model {
         if let Some((n, _)) = self.nav_buttons().iter().find(|(_, r)| r.contains(x, y)) {
             return Some(Hit::Nav(*n));
         }
-        if let Some(i) = self
-            .crumbs(size)
-            .iter()
-            .position(|(_, _, r)| r.contains(x, y))
+        if self.path_edit.is_none()
+            && let Some(i) = self
+                .crumbs(size)
+                .iter()
+                .position(|(_, _, r)| r.contains(x, y))
         {
             return Some(Hit::Crumb(i));
+        }
+        if self.path_field(size).contains(x, y) {
+            return Some(Hit::PathField);
         }
         if let Some(a) = &self.analysis {
             return a.hit(self.analysis_area(size), x, y).map(Hit::Analyze);
@@ -1272,8 +1282,17 @@ impl Model {
         }
         let f = self.path_field(size);
         c.fill_round_rect(f, 10.0, CARD);
-        c.stroke_round_rect(f.inset(0.5, 0.5), 9.5, BORDER, 1.0);
-        let crumbs = self.crumbs(size);
+        if let Some(e) = &self.path_edit {
+            c.stroke_round_rect(f.inset(0.5, 0.5), 9.5, ACCENT, 1.5);
+            self.draw_path_edit(c, f, e);
+        } else {
+            c.stroke_round_rect(f.inset(0.5, 0.5), 9.5, BORDER, 1.0);
+        }
+        let crumbs = if self.path_edit.is_some() {
+            Vec::new()
+        } else {
+            self.crumbs(size)
+        };
         for (i, (label, _, r)) in crumbs.iter().enumerate() {
             if self.hover == Some(Hit::Crumb(i)) {
                 c.fill_round_rect(*r, 7.0, CARD_HOVER);
@@ -1323,6 +1342,55 @@ impl Model {
             let qw = self.renderer.measure(&q, &self.st.search).min(tr.w);
             c.fill_rect(Rect::new(tr.x + qw + 1.0, s.y + 10.0, 1.5, 16.0), ACCENT);
         }
+    }
+
+    /// The path as text: selected (all of it) or with the caret, scrolled to keep the caret
+    /// in view.
+    fn draw_path_edit(&self, c: &mut Canvas<'_>, f: Rect, e: &pathbar::PathEdit) {
+        let tr = f.inset(12.0, 0.0);
+        let text = utf16(&e.text);
+        let full = self.renderer.measure(&text, &self.st.crumb);
+        let caret_x = self
+            .renderer
+            .measure(&utf16(&e.text[..e.caret]), &self.st.crumb);
+        let shift = (caret_x - (tr.w - 8.0)).max(0.0);
+        c.clip(tr, |c| {
+            if e.all && !e.text.is_empty() {
+                c.fill_round_rect(
+                    Rect::new(tr.x - shift - 2.0, f.y + 8.0, full + 4.0, f.h - 16.0),
+                    4.0,
+                    ACCENT.with_alpha(0.45),
+                );
+            }
+            c.text(
+                &text,
+                &self.st.crumb,
+                Rect::new(tr.x - shift, f.y, full + 40.0, f.h),
+                TEXT,
+            );
+            if !e.all {
+                c.fill_rect(
+                    Rect::new(tr.x - shift + caret_x, f.y + 9.0, 1.5, f.h - 18.0),
+                    ACCENT,
+                );
+            }
+        });
+    }
+
+    /// The byte offset in the edited path nearest to `x`.
+    fn path_caret_at(&self, size: (f32, f32), x: f32) -> usize {
+        let Some(e) = &self.path_edit else { return 0 };
+        let tr = self.path_field(size).inset(12.0, 0.0);
+        let x = x - tr.x;
+        let mut best = 0;
+        for (i, _) in e.text.char_indices().chain([(e.text.len(), ' ')]) {
+            let w = self.renderer.measure(&utf16(&e.text[..i]), &self.st.crumb);
+            if w - 3.0 > x {
+                break;
+            }
+            best = i;
+        }
+        best
     }
 
     fn draw_rows(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
@@ -1573,6 +1641,7 @@ impl App {
     }
 
     fn navigate(&mut self, win: Win, f: impl FnOnce(&mut Model)) {
+        self.model.path_edit = None;
         f(&mut self.model);
         // In disk usage mode every folder opened is analyzed.
         if self.model.disk_mode && self.model.analysis.is_none() {
@@ -1580,6 +1649,61 @@ impl App {
         }
         win.set_title(&self.window_title());
         self.rewatch(win);
+        win.invalidate();
+    }
+
+    fn start_path_edit(&mut self) {
+        let path = self.model.cwd.to_string_lossy().into_owned();
+        self.model.path_edit = Some(pathbar::PathEdit::new(path));
+    }
+
+    /// A key while the path bar is being edited.
+    fn path_key(&mut self, win: Win, k: u16) {
+        let ctrl = msg::key_down(VK_CONTROL);
+        let Some(e) = self.model.path_edit.as_mut() else {
+            return;
+        };
+        match k {
+            _ if k == VK_RETURN.0 => {
+                let target = e.target();
+                if target.is_empty() {
+                    return;
+                }
+                let p = PathBuf::from(&target);
+                if p.is_dir() {
+                    self.navigate(win, |m| m.open_dir(p, true));
+                } else if p.is_file() || target.contains("://") || target.starts_with("shell:") {
+                    self.model.path_edit = None;
+                    if let Err(err) = crow_win32::shell::open(&target) {
+                        self.model.note = Some((format!("Could not open {target}: {err}"), true));
+                    }
+                } else {
+                    self.model.note = Some((format!("Can't find \u{201C}{target}\u{201D}"), true));
+                }
+            }
+            _ if k == VK_ESCAPE.0 => self.model.path_edit = None,
+            _ if k == VK_LEFT.0 => e.left(),
+            _ if k == VK_RIGHT.0 => e.right(),
+            _ if k == VK_HOME.0 => e.home(),
+            _ if k == VK_END.0 => e.end(),
+            _ if k == VK_BACK.0 => e.backspace(),
+            0x2E => e.delete(),
+            0x41 if ctrl => e.all = true,
+            0x43 | 0x58 if ctrl => {
+                let _ = crow_win32::clipboard::set_text(win, &e.text);
+                if k == 0x58 {
+                    e.text.clear();
+                    e.caret = 0;
+                    e.all = false;
+                }
+            }
+            0x56 if ctrl => {
+                if let Some(t) = crow_win32::clipboard::get_text(win) {
+                    e.insert(&pathbar::clean_paste(&t));
+                }
+            }
+            _ => return,
+        }
         win.invalidate();
     }
 
@@ -1792,6 +1916,12 @@ impl WindowHandler for App {
                 let (x, y) = Self::point(win, &m);
                 let size = Self::size(win);
                 match self.model.hit(size, x, y) {
+                    Some(Hit::PathField | Hit::Crumb(_)) => {
+                        // Right-click on the path: edit it with everything selected, ready
+                        // to copy.
+                        self.start_path_edit();
+                        win.invalidate();
+                    }
                     Some(Hit::Row(k)) => {
                         self.model.selected = Some(k);
                         let p = self.model.selected_entry().map(|e| e.path.clone());
@@ -1871,7 +2001,22 @@ impl WindowHandler for App {
             WM_LBUTTONUP => {
                 let (x, y) = Self::point(win, &m);
                 let size = Self::size(win);
-                match self.model.hit(size, x, y) {
+                let hit = self.model.hit(size, x, y);
+                if hit != Some(Hit::PathField) && self.model.path_edit.take().is_some() {
+                    win.invalidate();
+                }
+                match hit {
+                    Some(Hit::PathField) => {
+                        if self.model.path_edit.is_some() {
+                            let at = self.model.path_caret_at(size, x);
+                            if let Some(e) = self.model.path_edit.as_mut() {
+                                e.set_caret(at);
+                            }
+                        } else {
+                            self.start_path_edit();
+                        }
+                        win.invalidate();
+                    }
                     Some(Hit::Side(i)) => {
                         if let Some(SideLine::Place(p)) = self.model.sidebar.get(i) {
                             let path = p.path.clone();
@@ -1981,7 +2126,10 @@ impl WindowHandler for App {
             }
             WM_SYSKEYDOWN => {
                 let k = m.vkey();
-                if k == VK_LEFT.0 {
+                if k == b'D' as u16 {
+                    self.start_path_edit();
+                    win.invalidate();
+                } else if k == VK_LEFT.0 {
                     self.navigate(win, Model::go_back);
                 } else if k == VK_RIGHT.0 {
                     self.navigate(win, Model::go_forward);
@@ -1990,6 +2138,31 @@ impl WindowHandler for App {
                 } else {
                     return None;
                 }
+                Some(0)
+            }
+            WM_KEYDOWN if self.model.path_edit.is_some() => {
+                self.path_key(win, m.vkey());
+                Some(0)
+            }
+            WM_CHAR if self.model.path_edit.is_some() => {
+                if let Some(c) =
+                    char::from_u32(m.wparam as u32).filter(|&c| c >= ' ' && c != '\u{7f}')
+                    && let Some(e) = self.model.path_edit.as_mut()
+                {
+                    e.insert(c.encode_utf8(&mut [0; 4]));
+                    win.invalidate();
+                }
+                Some(0)
+            }
+            WM_KEYDOWN if msg::key_down(VK_CONTROL) && m.vkey() == b'L' as u16 => {
+                self.start_path_edit();
+                win.invalidate();
+                Some(0)
+            }
+            WM_KEYDOWN if m.vkey() == 0x73 => {
+                // F4, as in Explorer.
+                self.start_path_edit();
+                win.invalidate();
                 Some(0)
             }
             WM_KEYDOWN if msg::key_down(VK_CONTROL) => {
@@ -2199,6 +2372,15 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         .unwrap_or_else(dpi::system_dpi);
     let size = (1120.0, 700.0);
     m.ensure_icons(size, d);
+    // CROWSHELL_SNAPSHOT_PATH_EDIT=1: the path bar in edit mode, all selected; any other
+    // value: that text with the caret at its end.
+    if let Ok(v) = std::env::var("CROWSHELL_SNAPSHOT_PATH_EDIT") {
+        let mut e = pathbar::PathEdit::new(m.cwd.to_string_lossy().into_owned());
+        if v != "1" {
+            e.insert(&v);
+        }
+        m.path_edit = Some(e);
+    }
     if std::env::var_os("CROWSHELL_SNAPSHOT_GRID").is_some() {
         m.mode = ViewMode::Grid;
         let px = dpi::to_px(THUMB, d) as u32;

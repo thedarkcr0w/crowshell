@@ -1,9 +1,9 @@
-//! Plain-text clipboard writes (Microsoft Learn: "Using the Clipboard", `SetClipboardData` with
-//! `CF_UNICODETEXT`).
+//! Plain-text clipboard reads and writes (Microsoft Learn: "Using the Clipboard",
+//! `GetClipboardData` and `SetClipboardData` with `CF_UNICODETEXT`).
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -36,5 +36,32 @@ pub fn set_text(win: Win, text: &str) -> crate::Result<()> {
         })();
         let _ = CloseClipboard();
         result
+    }
+}
+
+/// The clipboard's text, if it holds any.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboarddata>
+pub fn get_text(win: Win) -> Option<String> {
+    // SAFETY: the clipboard is closed on every path; the data block is locked only while read
+    // and stays owned by the clipboard.
+    unsafe {
+        OpenClipboard(Some(win.hwnd().raw())).ok()?;
+        let text = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+            let mem = HGLOBAL(h.0);
+            let p = GlobalLock(mem) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0usize;
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(core::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(mem);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        text
     }
 }
