@@ -108,7 +108,6 @@ pub struct Dock {
     pub cal: Calendar,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
-    pub quit_armed: bool,
     /// Speaker level and mute; `None` when there is no output device (shown as unavailable,
     /// not as zero).
     pub volume: Option<(f32, bool)>,
@@ -132,7 +131,6 @@ impl Dock {
             cal: Calendar::default(),
             hover: None,
             pressed: None,
-            quit_armed: false,
             volume: None,
             media: None,
             network: None,
@@ -550,13 +548,8 @@ impl Dock {
             MUTED,
         );
 
-        // Clock card (or the armed quit button).
+        // Clock card.
         let k = at(l.clock);
-        if self.quit_armed {
-            c.fill_round_rect(k, CARD_RADIUS, RED.with_alpha(0.92));
-            c.text(&utf16("Quit"), &self.styles.card_title, k, TEXT);
-            return;
-        }
         c.fill_round_rect(k, CARD_RADIUS, tile_bg(Hit::Clock, false).unwrap_or(CARD));
         c.text(
             &self.cal.time,

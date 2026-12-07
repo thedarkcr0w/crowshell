@@ -8,7 +8,8 @@
 //! - Start tile, one tile per running app (windows grouped by executable) with running dots,
 //!   a calendar card and a clock card. Tooltips name the app under the cursor.
 //! - Click an app to bring it forward; click the app in front to minimize it, or to cycle
-//!   through its windows. Right-click the clock to arm "Quit", then click it.
+//!   through its windows. Right-click an app for its menu (new window, pin, close) and the
+//!   clock for date settings and Quit.
 //! - The bar is a shaped layered window: blurred wallpaper glass, tint, hairline border and
 //!   a soft shadow, drawn with Direct2D in software (no GPU driver in the process).
 //! - Event-driven: WinEvents for windows, appbar notifications for layout, one one-shot timer
@@ -30,6 +31,7 @@ mod dock;
 mod glass;
 mod launcher;
 mod layout;
+mod menu;
 mod pins;
 mod search;
 mod stock_taskbar;
@@ -57,6 +59,14 @@ use theme::{BAR_H, EDGE, GLASS_BLUR, GLASS_SATURATION, SHADOW_X};
 const CLASS: &str = "CrowShell.Dock";
 const TOOLTIP_CLASS: &str = "CrowShell.Tooltip";
 const LAUNCHER_CLASS: &str = "CrowShell.Launcher";
+const MENU_CLASS: &str = "CrowShell.Menu";
+
+// Context menu item ids.
+const MI_NEW_WINDOW: usize = 1;
+const MI_PIN: usize = 2;
+const MI_CLOSE: usize = 3;
+const MI_DATE_SETTINGS: usize = 10;
+const MI_QUIT: usize = 11;
 
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
 const NOTIFY_APPBAR: u32 = WM_APP + 2;
@@ -69,8 +79,6 @@ const NOTIFY_NETWORK: u32 = WM_APP + 7;
 const HOTKEY_RESTORE: i32 = 1;
 
 const TIMER_CLOCK: usize = 1;
-const TIMER_QUIT_DISARM: usize = 2;
-const QUIT_ARMED_MS: u32 = 3000;
 
 /// Margin around the tooltip box for its shadow, and its gap above the bar, in DIPs.
 const TIP_MARGIN: f32 = 12.0;
@@ -146,6 +154,9 @@ impl Tooltip {
 }
 
 struct App {
+    menu: Option<(Window, WindowClass, menu::Mailbox)>,
+    /// The app a context menu was opened for (its key).
+    menu_for: Option<String>,
     network: Option<crow_win32::network::Watch>,
     media: Option<crow_win32::media::Media>,
     audio: Option<crow_win32::audio::Volume>,
@@ -173,6 +184,8 @@ struct App {
 impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         Ok(Self {
+            menu: None,
+            menu_for: None,
             network: None,
             media: None,
             audio: None,
@@ -239,6 +252,10 @@ impl App {
             Ok(w) => self.network = Some(w),
             Err(e) => eprintln!("network status changes unavailable: {e}"),
         }
+        match create_menu() {
+            Ok(m) => self.menu = Some(m),
+            Err(e) => eprintln!("context menus unavailable: {e}"),
+        }
         match create_launcher(win.dpi()) {
             Ok(l) => self.launcher = Some(l),
             Err(e) => eprintln!("launcher unavailable: {e}"),
@@ -304,6 +321,156 @@ impl App {
                     .post(launcher::TOGGLE, bar_top as u32 as usize, center as isize);
             }
             _ => win.post(WM_SYSCOMMAND, SC_TASKLIST, 0),
+        }
+    }
+
+    /// Opens the context menu above `anchor` (a bar-relative rect).
+    fn open_menu(&mut self, win: Win, anchor: Rect, entries: Vec<menu::Entry>) {
+        let (Some((w, _, mailbox)), Some(rect)) = (&self.menu, self.rect) else {
+            return;
+        };
+        let d = win.dpi();
+        let cx = rect.left + dpi::to_px(SHADOW_X + anchor.x + anchor.w / 2.0, d);
+        let bottom = rect.top + dpi::to_px(EDGE - TIP_GAP, d);
+        *mailbox.borrow_mut() = Some(menu::Request {
+            entries,
+            bottom_center: (cx, bottom),
+            reply_to: win,
+        });
+        w.win().post(menu::SHOW, 0, 0);
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
+    }
+
+    fn app_menu(&mut self, win: Win, i: usize) {
+        use menu::Entry::*;
+        let Some(app) = self.dock.apps.items.get(i) else {
+            return;
+        };
+        let mut entries = vec![Header(String::from_utf16_lossy(&app.name))];
+        if app.path.is_some() {
+            entries.push(Item {
+                id: MI_NEW_WINDOW,
+                glyph: '\u{E710}',
+                label: if app.windows.is_empty() {
+                    "Open"
+                } else {
+                    "New window"
+                }
+                .into(),
+                danger: false,
+            });
+        }
+        if !(app.key.starts_with("hwnd:") || app.key.starts_with("pid:")) {
+            entries.push(Item {
+                id: MI_PIN,
+                glyph: if app.pinned { '\u{E77A}' } else { '\u{E718}' },
+                label: if app.pinned {
+                    "Unpin from dock"
+                } else {
+                    "Pin to dock"
+                }
+                .into(),
+                danger: false,
+            });
+        }
+        if !app.windows.is_empty() {
+            entries.push(Separator);
+            entries.push(Item {
+                id: MI_CLOSE,
+                glyph: '\u{E8BB}',
+                label: match app.windows.len() {
+                    1 => "Close window".to_string(),
+                    n => format!("Close all {n} windows"),
+                },
+                danger: true,
+            });
+        }
+        self.menu_for = Some(app.key.clone());
+        let Some(anchor) = self.layout(win).apps.get(i).copied() else {
+            return;
+        };
+        self.open_menu(win, anchor, entries);
+    }
+
+    fn clock_menu(&mut self, win: Win) {
+        use menu::Entry::*;
+        let entries = vec![
+            Header("CrowShell".into()),
+            Item {
+                id: MI_DATE_SETTINGS,
+                glyph: '\u{E787}',
+                label: "Date and time settings".into(),
+                danger: false,
+            },
+            Separator,
+            Item {
+                id: MI_QUIT,
+                glyph: '\u{E711}',
+                label: if self.stock.is_some() {
+                    "Quit and restore the taskbar"
+                } else {
+                    "Quit CrowShell"
+                }
+                .into(),
+                danger: true,
+            },
+        ];
+        let anchor = self.layout(win).clock;
+        self.open_menu(win, anchor, entries);
+    }
+
+    fn on_menu_pick(&mut self, win: Win, id: usize) {
+        match id {
+            MI_QUIT => win.close(),
+            MI_DATE_SETTINGS => {
+                if let Err(e) = crow_win32::shell::open("ms-settings:dateandtime") {
+                    eprintln!("date settings: {e}");
+                }
+            }
+            MI_NEW_WINDOW | MI_PIN | MI_CLOSE => {
+                let Some(key) = self.menu_for.take() else {
+                    return;
+                };
+                let Some(app) = self.dock.apps.items.iter().find(|a| a.key == key) else {
+                    return;
+                };
+                match id {
+                    MI_NEW_WINDOW => {
+                        if let Some(p) = &app.path
+                            && let Err(e) = crow_win32::shell::open(p)
+                        {
+                            eprintln!("could not start {p}: {e}");
+                        }
+                    }
+                    MI_CLOSE => {
+                        for h in &app.windows {
+                            h.request_close();
+                        }
+                    }
+                    _ => {
+                        let app = apps::App {
+                            key: app.key.clone(),
+                            path: app.path.clone(),
+                            name: app.name.clone(),
+                            windows: Vec::new(),
+                            pinned: app.pinned,
+                        };
+                        if self.dock.apps.toggle_pin(&app) {
+                            pins::save(&self.dock.apps.pins);
+                            let before = self.dock.apps.items.len();
+                            self.dock.refresh_apps(win.dpi());
+                            if self.dock.apps.items.len() != before {
+                                self.place(win);
+                            } else {
+                                self.request_frame(win);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -692,7 +859,6 @@ impl WindowHandler for App {
                                 a.set_mute(!muted);
                             }
                         }
-                        Some(Hit::Clock) if self.dock.quit_armed => win.close(),
                         _ => {}
                     }
                 }
@@ -702,46 +868,19 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_RBUTTONUP => {
-                let hit = self.hit(win, &m);
-                if let Some(Hit::App(i)) = hit
-                    && let Some(app) = self.dock.apps.items.get(i)
-                {
-                    // Right-click pins or unpins (a non-modal menu comes later).
-                    let app = apps::App {
-                        key: app.key.clone(),
-                        path: app.path.clone(),
-                        name: app.name.clone(),
-                        windows: Vec::new(),
-                        pinned: app.pinned,
-                    };
-                    if self.dock.apps.toggle_pin(&app) {
-                        pins::save(&self.dock.apps.pins);
-                        let before = self.dock.apps.items.len();
-                        self.dock.refresh_apps(win.dpi());
-                        if self.dock.apps.items.len() != before {
-                            self.place(win);
-                        } else {
-                            self.request_frame(win);
-                        }
-                        self.tip_for = None;
-                        self.update_tooltip(win);
-                    }
+                match self.hit(win, &m) {
+                    Some(Hit::App(i)) => self.app_menu(win, i),
+                    Some(Hit::Clock) => self.clock_menu(win),
+                    _ => {}
                 }
-                if hit == Some(Hit::Clock) {
-                    self.dock.quit_armed = true;
-                    win.set_timer(TIMER_QUIT_DISARM, QUIT_ARMED_MS);
-                    self.request_frame(win);
-                }
+                Some(0)
+            }
+            menu::PICKED => {
+                self.on_menu_pick(win, m.wparam);
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_CLOCK => {
                 self.update_clock(win);
-                Some(0)
-            }
-            WM_TIMER if m.wparam == TIMER_QUIT_DISARM => {
-                win.kill_timer(TIMER_QUIT_DISARM);
-                self.dock.quit_armed = false;
-                self.request_frame(win);
                 Some(0)
             }
             WM_SETTINGCHANGE => {
@@ -766,8 +905,8 @@ impl WindowHandler for App {
             }
             WM_DESTROY => {
                 win.kill_timer(TIMER_CLOCK);
-                win.kill_timer(TIMER_QUIT_DISARM);
                 self.tooltip = None;
+                self.menu = None;
                 self.launcher = None;
                 self.audio = None;
                 self.network = None;
@@ -788,6 +927,7 @@ enum Mode {
     RestoreTaskbar,
     Snapshot(String),
     SnapshotLauncher(String, String),
+    SnapshotMenu(String),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -807,6 +947,9 @@ fn parse_args() -> Result<Mode, String> {
             "--snapshot-launcher" => {
                 let path = it.next().ok_or("--snapshot-launcher needs a file path")?;
                 mode = Mode::SnapshotLauncher(path, it.next().unwrap_or_default());
+            }
+            "--snapshot-menu" => {
+                mode = Mode::SnapshotMenu(it.next().ok_or("--snapshot-menu needs a file path")?);
             }
             "-h" | "--help" => return Err(String::new()),
             v => return Err(format!("unknown argument {v}")),
@@ -859,6 +1002,7 @@ fn main() -> ExitCode {
         }
         Mode::Snapshot(path) => snapshot(&path),
         Mode::SnapshotLauncher(path, query) => launcher::snapshot(&path, &query),
+        Mode::SnapshotMenu(path) => menu::snapshot(&path),
     };
     match result {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
@@ -867,6 +1011,21 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Creates the (hidden) context menu window and its mailbox.
+fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
+    let class = WindowClass::register(MENU_CLASS)?;
+    let mailbox: menu::Mailbox = Default::default();
+    let opts = WindowOptions {
+        title: "CrowShell menu".into(),
+        kind: WindowKind::LayeredPopup,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(menu::Menu::new(mailbox.clone())?))?;
+    Ok((window, class, mailbox))
 }
 
 /// Creates the (hidden) launcher window and starts loading the app list in the background.
