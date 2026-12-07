@@ -297,6 +297,30 @@ impl Drop for Watch {
     }
 }
 
+/// A thumbnail of `path` fitting in `px` x `px` (photos, videos, documents with previews), or
+/// its icon when there is no thumbnail. Can take a while the first time (the shell generates
+/// and caches thumbnails): call it from a worker thread with its own COM apartment.
+pub fn thumbnail(path: &str, px: u32) -> Option<Bgra> {
+    use windows::Win32::UI::Shell::SIIGBF_RESIZETOFIT;
+    let w = crate::wide(path);
+    // SAFETY: NUL-terminated path; interfaces are released on drop; the bitmap is deleted by
+    // `take_bitmap`.
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+        let hbm = factory
+            .GetImage(
+                SIZE {
+                    cx: px as i32,
+                    cy: px as i32,
+                },
+                SIIGBF_RESIZETOFIT,
+            )
+            .ok()?;
+        crate::shell::take_bitmap(hbm)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

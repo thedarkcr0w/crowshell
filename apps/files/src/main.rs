@@ -16,8 +16,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod listing;
+mod thumbs;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -36,6 +37,8 @@ const CLASS: &str = "CrowShell.Files";
 const MENU_CLASS: &str = "CrowShell.Files.Menu";
 /// Posted by the folder watcher.
 const FOLDER_CHANGED: u32 = WM_APP + 1;
+/// Posted by the thumbnail worker.
+const THUMB_READY: u32 = WM_APP + 2;
 /// Coalesces bursts of change notifications into one reload.
 const TIMER_RELOAD: usize = 1;
 const RELOAD_DELAY_MS: u32 = 150;
@@ -68,6 +71,17 @@ const COL_DATE: f32 = 170.0;
 const COL_TYPE: f32 = 170.0;
 const COL_SIZE: f32 = 100.0;
 const SEARCH_W: f32 = 230.0;
+const TILE_W: f32 = 132.0;
+const TILE_H: f32 = 132.0;
+const TILE_GAP: f32 = 6.0;
+const THUMB: f32 = 88.0;
+const NAV_BUTTONS: f32 = 6.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ViewMode {
+    List,
+    Grid,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Nav {
@@ -76,6 +90,7 @@ enum Nav {
     Up,
     Refresh,
     NewFolder,
+    ViewMode,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,6 +128,7 @@ struct Styles {
     cell_r: TextStyle,
     status: TextStyle,
     empty: TextStyle,
+    tile: TextStyle,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -143,6 +159,11 @@ struct Model {
     opaque: bool,
     /// A message for the status bar (result of the last action), and whether it is an error.
     note: Option<(String, bool)>,
+    mode: ViewMode,
+    /// Grid thumbnails by path; `None` when the shell had none. `pending` were requested.
+    thumbs: HashMap<String, Option<Image>>,
+    pending: HashSet<String>,
+    thumb_px: u32,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -174,6 +195,7 @@ impl Model {
             cell_r: r.text_style(FONT, 12.5, N, Align::Trailing)?,
             status: r.text_style(FONT, 11.5, N, Align::Leading)?,
             empty: r.text_style(FONT, 13.0, N, Align::Center)?,
+            tile: r.text_style(FONT, 11.5, N, Align::Center)?,
         };
         let mut m = Self {
             renderer: r,
@@ -196,6 +218,10 @@ impl Model {
             icon_px: 0,
             opaque: false,
             note: None,
+            mode: ViewMode::List,
+            thumbs: HashMap::new(),
+            pending: HashSet::new(),
+            thumb_px: 0,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -265,6 +291,8 @@ impl Model {
         self.selected = None;
         self.scroll = 0.0;
         self.note = None;
+        self.thumbs.clear();
+        self.pending.clear();
         self.refresh_view();
     }
 
@@ -407,7 +435,66 @@ impl Model {
     }
 
     fn max_scroll(&self, size: (f32, f32)) -> f32 {
-        (self.view.len() as f32 * ROW_H - self.table(size).h).max(0.0)
+        let content = match self.mode {
+            ViewMode::List => self.view.len() as f32 * ROW_H,
+            ViewMode::Grid => {
+                let rows = self.view.len().div_ceil(self.grid_cols(size));
+                rows as f32 * (TILE_H + TILE_GAP)
+            }
+        };
+        (content - self.table(size).h).max(0.0)
+    }
+
+    fn grid_cols(&self, size: (f32, f32)) -> usize {
+        (((self.table(size).w + TILE_GAP) / (TILE_W + TILE_GAP)) as usize).max(1)
+    }
+
+    /// Rectangle of item `k` in the grid (before clipping).
+    fn tile(&self, k: usize, size: (f32, f32)) -> Rect {
+        let t = self.table(size);
+        let cols = self.grid_cols(size);
+        let (row, col) = (k / cols, k % cols);
+        Rect::new(
+            t.x + col as f32 * (TILE_W + TILE_GAP),
+            t.y + row as f32 * (TILE_H + TILE_GAP) - self.scroll,
+            TILE_W,
+            TILE_H,
+        )
+    }
+
+    /// Grid thumbnails that should be requested now (visible, not loaded, not pending).
+    fn wanted_thumbs(&self, size: (f32, f32)) -> Vec<String> {
+        if self.mode != ViewMode::Grid {
+            return Vec::new();
+        }
+        self.visible(size)
+            .map(|k| {
+                self.entries[self.view[k]]
+                    .path
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|p| !self.thumbs.contains_key(p) && !self.pending.contains(p))
+            .collect()
+    }
+
+    fn add_thumb(&mut self, path: String, px: Option<crow_win32::shell::Bgra>) {
+        if !self.pending.remove(&path) {
+            return; // from a folder we left
+        }
+        let img = px.and_then(|b| {
+            self.renderer
+                .image_from_pixels(
+                    &Pixels {
+                        width: b.width,
+                        height: b.height,
+                        data: b.data,
+                    },
+                    dpi::BASE_DPI as f32,
+                )
+                .ok()
+        });
+        self.thumbs.insert(path, img);
     }
 
     fn columns(&self, size: (f32, f32)) -> [(Sort, Rect); 4] {
@@ -424,7 +511,7 @@ impl Model {
         ]
     }
 
-    fn nav_buttons(&self) -> [(Nav, Rect); 5] {
+    fn nav_buttons(&self) -> [(Nav, Rect); 6] {
         let x = self.main_x();
         let b = |i: f32| Rect::new(x + i * 40.0, BAR_Y, BAR_H, BAR_H);
         [
@@ -433,11 +520,12 @@ impl Model {
             (Nav::Up, b(2.0)),
             (Nav::Refresh, b(3.0)),
             (Nav::NewFolder, b(4.0)),
+            (Nav::ViewMode, b(5.0)),
         ]
     }
 
     fn path_field(&self, size: (f32, f32)) -> Rect {
-        let x = self.main_x() + 5.0 * 40.0 + 4.0;
+        let x = self.main_x() + NAV_BUTTONS * 40.0 + 4.0;
         Rect::new(x, BAR_Y, size.0 - M - SEARCH_W - 10.0 - x, BAR_H)
     }
 
@@ -532,16 +620,31 @@ impl Model {
         }
         let t = self.table(size);
         if t.contains(x, y) {
-            let i = ((y - t.y + self.scroll) / ROW_H) as usize;
-            return (i < self.view.len()).then_some(Hit::Row(i));
+            return match self.mode {
+                ViewMode::List => {
+                    let i = ((y - t.y + self.scroll) / ROW_H) as usize;
+                    (i < self.view.len()).then_some(Hit::Row(i))
+                }
+                ViewMode::Grid => self
+                    .visible(size)
+                    .find(|&k| self.tile(k, size).contains(x, y))
+                    .map(Hit::Row),
+            };
         }
         None
     }
 
     fn visible(&self, size: (f32, f32)) -> core::ops::Range<usize> {
         let t = self.table(size);
-        let first = (self.scroll / ROW_H) as usize;
-        let n = (t.h / ROW_H) as usize + 2;
+        let (first, n) = match self.mode {
+            ViewMode::List => ((self.scroll / ROW_H) as usize, (t.h / ROW_H) as usize + 2),
+            ViewMode::Grid => {
+                let cols = self.grid_cols(size);
+                let step = TILE_H + TILE_GAP;
+                let row = (self.scroll / step) as usize;
+                (row * cols, ((t.h / step) as usize + 2) * cols)
+            }
+        };
         first.min(self.view.len())..(first + n).min(self.view.len())
     }
 
@@ -634,7 +737,10 @@ impl Model {
             };
             c.text(&utf16(msg), &self.st.empty, t, MUTED);
         } else {
-            c.clip(t, |c| self.draw_rows(c, size));
+            c.clip(t, |c| match self.mode {
+                ViewMode::List => self.draw_rows(c, size),
+                ViewMode::Grid => self.draw_grid(c, size),
+            });
         }
         self.draw_status(c, size);
     }
@@ -696,7 +802,7 @@ impl Model {
                 Nav::Back => !self.back.is_empty(),
                 Nav::Forward => !self.forward.is_empty(),
                 Nav::Up => self.cwd.parent().is_some(),
-                Nav::Refresh | Nav::NewFolder => true,
+                Nav::Refresh | Nav::NewFolder | Nav::ViewMode => true,
             };
             if enabled && self.hover == Some(Hit::Nav(nav)) {
                 c.fill_round_rect(r, 9.0, CARD_HOVER);
@@ -707,6 +813,10 @@ impl Model {
                 Nav::Up => '\u{E74A}',
                 Nav::Refresh => '\u{E72C}',
                 Nav::NewFolder => '\u{E8F4}',
+                Nav::ViewMode => match self.mode {
+                    ViewMode::List => '\u{F0E2}',
+                    ViewMode::Grid => '\u{EA37}',
+                },
             };
             c.text(
                 &utf16(&g.to_string()),
@@ -830,6 +940,47 @@ impl Model {
         }
     }
 
+    fn draw_grid(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        for k in self.visible(size) {
+            let e = &self.entries[self.view[k]];
+            let r = self.tile(k, size);
+            if self.selected == Some(k) {
+                c.fill_round_rect(r, 12.0, SELECTED);
+            } else if self.hover == Some(Hit::Row(k)) {
+                c.fill_round_rect(r, 12.0, CARD_HOVER);
+            }
+            let area = Rect::new(r.x + (r.w - THUMB) / 2.0, r.y + 10.0, THUMB, THUMB);
+            let path = e.path.to_string_lossy();
+            match self.thumbs.get(path.as_ref()) {
+                Some(Some(img)) => {
+                    let (iw, ih) = img.size();
+                    let (iw, ih) = (iw.max(1) as f32, ih.max(1) as f32);
+                    let s = (area.w / iw).min(area.h / ih);
+                    let (w, h) = (iw * s, ih * s);
+                    let dst = Rect::new(area.x + (area.w - w) / 2.0, area.bottom() - h, w, h);
+                    c.image(img, dst, 1.0);
+                }
+                _ => match self.icons.get(&icon_key(e)) {
+                    Some(Some(img)) => {
+                        let d =
+                            Rect::new(area.x + 20.0, area.y + 20.0, area.w - 40.0, area.h - 40.0);
+                        c.image(img, d, 1.0);
+                    }
+                    _ => {
+                        let g = if e.is_dir { "\u{E8B7}" } else { "\u{E7C3}" };
+                        c.text(&utf16(g), &self.st.glyph, area, MUTED);
+                    }
+                },
+            }
+            c.text(
+                &utf16(&e.name),
+                &self.st.tile,
+                Rect::new(r.x + 6.0, area.bottom() + 6.0, r.w - 12.0, 22.0),
+                if e.hidden { MUTED } else { TEXT },
+            );
+        }
+    }
+
     fn draw_status(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         let (w, h) = size;
         let x = self.main_x();
@@ -880,6 +1031,7 @@ struct App {
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     /// What the open context menu is about: an entry, or `None` for the folder itself.
     menu_target: Option<PathBuf>,
+    thumbs: Option<thumbs::Thumbs>,
 }
 
 impl App {
@@ -898,6 +1050,18 @@ impl App {
     fn paint(&mut self, win: Win) {
         let size = Self::size(win);
         self.model.ensure_icons(size, win.dpi());
+        if let Some(t) = &self.thumbs {
+            let px = dpi::to_px(THUMB, win.dpi()).max(32) as u32;
+            if px != self.model.thumb_px {
+                self.model.thumbs.clear();
+                self.model.pending.clear();
+                self.model.thumb_px = px;
+            }
+            for p in self.model.wanted_thumbs(size) {
+                self.model.pending.insert(p.clone());
+                t.request(p, px);
+            }
+        }
         let App { model, surface, .. } = self;
         let Some(surface) = surface.as_mut() else {
             win.paint(|| ());
@@ -1078,10 +1242,20 @@ impl WindowHandler for App {
                 self.surface = Some(Surface::new(win, Backend::Software));
                 win.set_title(&self.window_title());
                 self.rewatch(win);
+                self.thumbs = Some(thumbs::Thumbs::start(win, THUMB_READY));
                 match create_menu() {
                     Ok(m) => self.menu = Some(m),
                     Err(e) => eprintln!("context menus unavailable: {e}"),
                 }
+                Some(0)
+            }
+            THUMB_READY => {
+                if let Some(t) = &self.thumbs {
+                    for (path, px) in t.take() {
+                        self.model.add_thumb(path, px);
+                    }
+                }
+                win.invalidate();
                 Some(0)
             }
             FOLDER_CHANGED => {
@@ -1187,6 +1361,14 @@ impl WindowHandler for App {
                     Some(Hit::Nav(Nav::Up)) => self.navigate(win, Model::go_up),
                     Some(Hit::Nav(Nav::Refresh)) => self.navigate(win, Model::reload),
                     Some(Hit::Nav(Nav::NewFolder)) => self.navigate(win, Model::new_folder),
+                    Some(Hit::Nav(Nav::ViewMode)) => {
+                        self.model.mode = match self.model.mode {
+                            ViewMode::List => ViewMode::Grid,
+                            ViewMode::Grid => ViewMode::List,
+                        };
+                        self.model.scroll = 0.0;
+                        win.invalidate();
+                    }
                     Some(Hit::Crumb(i)) => {
                         if let Some((_, p, _)) = self.model.crumbs(size).get(i) {
                             let p = p.clone();
@@ -1248,9 +1430,17 @@ impl WindowHandler for App {
             }
             WM_KEYDOWN => {
                 let k = m.vkey();
+                let cols = match self.model.mode {
+                    ViewMode::List => 1,
+                    ViewMode::Grid => self.model.grid_cols(Self::size(win)) as isize,
+                };
                 if k == VK_DOWN.0 {
-                    self.select_step(win, 1);
+                    self.select_step(win, cols);
                 } else if k == VK_UP.0 {
+                    self.select_step(win, -cols);
+                } else if k == VK_RIGHT.0 && self.model.mode == ViewMode::Grid {
+                    self.select_step(win, 1);
+                } else if k == VK_LEFT.0 && self.model.mode == ViewMode::Grid {
                     self.select_step(win, -1);
                 } else if k == VK_NEXT.0 {
                     self.select_step(win, 15);
@@ -1378,6 +1568,7 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         watching: PathBuf::new(),
         menu: None,
         menu_target: None,
+        thumbs: None,
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
@@ -1405,6 +1596,15 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         .unwrap_or_else(dpi::system_dpi);
     let size = (1120.0, 700.0);
     m.ensure_icons(size, d);
+    if std::env::var_os("CROWSHELL_SNAPSHOT_GRID").is_some() {
+        m.mode = ViewMode::Grid;
+        let px = dpi::to_px(THUMB, d) as u32;
+        for p in m.wanted_thumbs(size) {
+            m.pending.insert(p.clone());
+            let t = files::thumbnail(&p, px);
+            m.add_thumb(p, t);
+        }
+    }
     if m.view.len() > 3 {
         m.selected = Some(2);
         m.hover = Some(Hit::Row(4));
