@@ -62,6 +62,7 @@ const NOTIFY_APPBAR: u32 = WM_APP + 2;
 const RELAYOUT: u32 = WM_APP + 3;
 const FRAME: u32 = WM_APP + 4;
 const NOTIFY_AUDIO: u32 = WM_APP + 5;
+const NOTIFY_MEDIA: u32 = WM_APP + 6;
 
 const HOTKEY_RESTORE: i32 = 1;
 
@@ -143,6 +144,7 @@ impl Tooltip {
 }
 
 struct App {
+    media: Option<crow_win32::media::Media>,
     audio: Option<crow_win32::audio::Volume>,
     launcher: Option<(Window, WindowClass)>,
     hide_taskbar: bool,
@@ -168,6 +170,7 @@ struct App {
 impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         Ok(Self {
+            media: None,
             audio: None,
             launcher: None,
             hide_taskbar,
@@ -226,6 +229,7 @@ impl App {
             }
             Err(e) => eprintln!("volume unavailable: {e}"),
         }
+        self.media = Some(crow_win32::media::Media::start(win, NOTIFY_MEDIA));
         match create_launcher(win.dpi()) {
             Ok(l) => self.launcher = Some(l),
             Err(e) => eprintln!("launcher unavailable: {e}"),
@@ -417,6 +421,7 @@ impl App {
                 Some(r) => *r,
                 None => return tip.hide(),
             },
+            Hit::Media => l.media,
             Hit::Volume => l.volume,
             Hit::Date => l.date,
             Hit::Clock => l.clock,
@@ -539,6 +544,18 @@ impl WindowHandler for App {
                 win.close(); // WM_DESTROY restores the stock taskbar
                 Some(0)
             }
+            NOTIFY_MEDIA => {
+                let now = self.media.as_ref().and_then(|m| m.current());
+                if now != self.dock.media {
+                    self.dock.media = now;
+                    self.request_frame(win);
+                    if self.dock.hover == Some(Hit::Media) {
+                        self.tip_for = None;
+                        self.update_tooltip(win);
+                    }
+                }
+                Some(0)
+            }
             NOTIFY_AUDIO => {
                 if let Some(a) = self.audio.as_mut() {
                     if m.wparam == crow_win32::audio::DEVICE_CHANGED {
@@ -641,6 +658,11 @@ impl WindowHandler for App {
                     match hit {
                         Some(Hit::App(i)) => self.dock.click_app(i),
                         Some(Hit::Start) => self.toggle_launcher(win),
+                        Some(Hit::Media) => {
+                            if let Some(m) = &self.media {
+                                m.toggle();
+                            }
+                        }
                         Some(Hit::Volume) => {
                             if let (Some(a), Some((_, muted))) = (&self.audio, self.dock.volume) {
                                 a.set_mute(!muted);
@@ -851,6 +873,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
     dock.refresh_apps(d);
     dock.cal = Calendar::now().0;
     dock.volume = crow_win32::audio::peek();
+    dock.media = crow_win32::media::peek();
 
     let band = PxRect {
         top: mon.work.bottom - dpi::to_px(band_h(), d),

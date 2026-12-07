@@ -90,6 +90,9 @@ fn capitalize(v: Vec<u16>) -> Vec<u16> {
     }
 }
 
+/// Width of the media card, in DIPs (titles are trimmed to fit).
+const MEDIA_W: f32 = 196.0;
+
 pub fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
@@ -109,6 +112,8 @@ pub struct Dock {
     /// Speaker level and mute; `None` when there is no output device (shown as unavailable,
     /// not as zero).
     pub volume: Option<(f32, bool)>,
+    /// What is playing; `None` when nothing is.
+    pub media: Option<crow_win32::media::NowPlaying>,
 }
 
 impl Dock {
@@ -127,6 +132,7 @@ impl Dock {
             pressed: None,
             quit_armed: false,
             volume: None,
+            media: None,
         })
     }
 
@@ -175,7 +181,14 @@ impl Dock {
             .ceil();
         let volume_w =
             (12.0 + 18.0 + 6.0 + r.measure(&utf16("100%"), &st.card_value) + 12.0).ceil();
-        Layout::new(self.apps.items.len(), volume_w, date_w, clock_w, max_w)
+        Layout::new(
+            self.apps.items.len(),
+            MEDIA_W,
+            volume_w,
+            date_w,
+            clock_w,
+            max_w,
+        )
     }
 
     /// Everything about the apps that the bar shows. Window list changes that leave this
@@ -249,6 +262,22 @@ impl Dock {
                 Some(t)
             }
             Hit::Start => Some(utf16("Start")),
+            Hit::Media => Some(match &self.media {
+                Some(m) => {
+                    let what = if m.artist.is_empty() {
+                        m.title.clone()
+                    } else {
+                        format!("{} — {}", m.title, m.artist)
+                    };
+                    let action = if m.playing {
+                        "click to pause"
+                    } else {
+                        "click to play"
+                    };
+                    utf16(&format!("{what}  ·  {action}"))
+                }
+                None => utf16("Nothing playing"),
+            }),
             Hit::Volume => Some(utf16(match self.volume {
                 Some((_, true)) => "Muted  ·  click to unmute",
                 Some(_) => "Volume  ·  scroll to change, click to mute",
@@ -358,6 +387,43 @@ impl Dock {
         }
 
         c.fill_rect(at(l.sep), BORDER);
+
+        // Media card: play state glyph, title and artist.
+        let md = at(l.media);
+        c.fill_round_rect(md, CARD_RADIUS, tile_bg(Hit::Media, false).unwrap_or(CARD));
+        let mt = Rect::new(md.x + 4.0, md.y + 4.0, 30.0, 30.0);
+        c.fill_round_rect(mt, 8.0, Color::rgba(255, 255, 255, 0.10));
+        let (glyph, title, sub) = match &self.media {
+            Some(m) => (
+                if m.playing { '\u{E769}' } else { '\u{E768}' },
+                m.title.clone(),
+                if m.artist.is_empty() {
+                    if m.playing { "Playing" } else { "Paused" }.to_string()
+                } else {
+                    m.artist.clone()
+                },
+            ),
+            None => (
+                '\u{E8D6}',
+                "No media".to_string(),
+                "Nothing playing".to_string(),
+            ),
+        };
+        c.text(&utf16(&glyph.to_string()), &self.styles.glyph, mt, TEXT);
+        let tx = mt.right() + 9.0;
+        let tw = (md.right() - tx - 10.0).max(0.0);
+        c.text(
+            &utf16(&title),
+            &self.styles.card_title,
+            Rect::new(tx, md.y + 3.0, tw, 18.0),
+            TEXT,
+        );
+        c.text(
+            &utf16(&sub),
+            &self.styles.card_sub,
+            Rect::new(tx, md.y + 19.0, tw, 15.0),
+            MUTED,
+        );
 
         // Volume card: Segoe Fluent Icons speaker glyph and level.
         let v = at(l.volume);

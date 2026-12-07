@@ -16,6 +16,7 @@ pub mod dwm;
 pub mod hotkey;
 pub mod hwnd;
 pub mod icon;
+pub mod media;
 pub mod monitor;
 pub mod msg;
 pub mod process;
