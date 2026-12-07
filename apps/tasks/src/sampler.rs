@@ -9,6 +9,12 @@ pub const HISTORY: usize = 60;
 
 pub struct Row {
     pub pid: u32,
+    /// Full executable path; `None` when access is denied.
+    pub path: Option<String>,
+    /// The app's display name (FileDescription), or the file name.
+    pub app_name: String,
+    /// Owns a window that the dock would list (an "app" rather than a background process).
+    pub has_window: bool,
     pub name: Vec<u16>,
     pub name_lower: String,
     /// Percent of all processors; `None` when access is denied.
@@ -19,6 +25,8 @@ pub struct Row {
 
 pub struct Sampler {
     ncpu: u32,
+    paths: HashMap<u32, Option<String>>,
+    names: HashMap<String, String>,
     prev_cpu: HashMap<u32, u64>,
     prev_sys: Option<(u64, u64)>,
     prev_at: Option<Instant>,
@@ -35,6 +43,8 @@ impl Sampler {
     pub fn new() -> Self {
         Self {
             ncpu: procs::processor_count(),
+            paths: HashMap::new(),
+            names: HashMap::new(),
             prev_cpu: HashMap::new(),
             prev_sys: None,
             prev_at: None,
@@ -56,6 +66,16 @@ impl Sampler {
         self.prev_at = Some(now);
 
         let entries = procs::snapshot().unwrap_or_default();
+        let live: std::collections::HashSet<u32> = entries.iter().map(|e| e.pid).collect();
+        self.paths.retain(|p, _| live.contains(p));
+        // Processes that own a window the dock would list.
+        let with_windows: std::collections::HashSet<u32> = crow_win32::toplevel::enumerate()
+            .into_iter()
+            .filter(|h| {
+                crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
+            })
+            .filter_map(|h| h.process_id())
+            .collect();
         let mut cpu_now = HashMap::with_capacity(entries.len());
         let mut rows = Vec::with_capacity(entries.len());
         let mut threads = 0u64;
@@ -79,8 +99,27 @@ impl Sampler {
             if stats.is_none() {
                 denied += 1;
             }
+            let path = self
+                .paths
+                .entry(e.pid)
+                .or_insert_with(|| crow_win32::process::image_path(e.pid).ok())
+                .clone();
+            let app_name = match &path {
+                Some(p) => self
+                    .names
+                    .entry(p.to_lowercase())
+                    .or_insert_with(|| {
+                        crow_win32::process::file_description(p)
+                            .unwrap_or_else(|| e.exe.trim_end_matches(".exe").to_string())
+                    })
+                    .clone(),
+                None => e.exe.trim_end_matches(".exe").to_string(),
+            };
             rows.push(Row {
                 pid: e.pid,
+                path,
+                app_name,
+                has_window: with_windows.contains(&e.pid),
                 name_lower: e.exe.to_lowercase(),
                 name: e.exe.encode_utf16().collect(),
                 cpu,

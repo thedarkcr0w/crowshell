@@ -2,9 +2,15 @@
 //! replacement, standalone for now).
 //!
 //! A native window (Mica backdrop, dark mode, Direct2D in software) with summary cards for CPU
-//! (with a minute of history), memory, processes and up time, and a sortable, searchable process
-//! list with icons, CPU and private memory. Processes that refuse a limited query show "access
-//! denied", never zero. End task needs a second click to confirm.
+//! (with a minute of history), memory, processes and up time, and a process list:
+//!
+//! - **Apps**: processes grouped by app (display name from the executable), CPU and memory
+//!   summed, split into apps with windows and background processes. End task ends all of an
+//!   app's processes.
+//! - **Details**: one row per process with its PID.
+//!
+//! Sortable by any column, searchable by name or PID. Processes that refuse a limited query show
+//! "denied", never zero. End task needs a second click within 4 seconds to confirm.
 //!
 //! Sampling runs once a second only while the window is visible: minimized or closed, the app
 //! costs nothing (spec §2: on-demand tools, zero idle cost when closed).
@@ -18,6 +24,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod sampler;
+mod view;
 
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -30,6 +37,7 @@ use crow_win32::msg::{self, *};
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
 
 use sampler::{Sampler, bytes, uptime};
+use view::{Item, Line, Mode, Sort};
 
 const CLASS: &str = "CrowShell.Tasks";
 const TIMER_SAMPLE: usize = 1;
@@ -63,21 +71,15 @@ const TABLE_Y: f32 = CARDS_Y + CARDS_H + 16.0;
 const COLS_H: f32 = 32.0;
 const ROW_H: f32 = 34.0;
 const FOOTER_H: f32 = 58.0;
-const COL_PID: f32 = 84.0;
+const COL_PID: f32 = 92.0;
 const COL_CPU: f32 = 84.0;
 const COL_MEM: f32 = 116.0;
 const ICON: f32 = 20.0;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Sort {
-    Name,
-    Pid,
-    Cpu,
-    Memory,
-}
+const SEG_W: f32 = 86.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
+    Mode(Mode),
     Column(Sort),
     Row(usize),
     EndTask,
@@ -86,11 +88,13 @@ enum Hit {
 struct Styles {
     title: TextStyle,
     search: TextStyle,
+    seg: TextStyle,
     card_label: TextStyle,
     card_value: TextStyle,
     card_sub: TextStyle,
     col: TextStyle,
     col_r: TextStyle,
+    section: TextStyle,
     cell: TextStyle,
     cell_r: TextStyle,
     glyph: TextStyle,
@@ -106,18 +110,19 @@ struct Model {
     renderer: Renderer,
     st: Styles,
     sampler: Sampler,
-    /// Icons by lowercase executable path; pid -> path is cached while the pid lives.
+    /// Icons by lowercase executable path.
     icons: HashMap<String, Option<Image>>,
-    paths: HashMap<u32, Option<String>>,
     icon_px: u32,
     query: String,
+    mode: Mode,
     sort: Sort,
     descending: bool,
-    view: Vec<usize>,
-    selected: Option<u32>,
+    lines: Vec<Line>,
+    /// Selected item key (stays selected across samples).
+    selected: Option<String>,
     hover: Option<Hit>,
     scroll: f32,
-    end_armed: Option<u32>,
+    end_armed: Option<String>,
     status: Option<String>,
     opaque: bool,
 }
@@ -129,11 +134,13 @@ impl Model {
         let st = Styles {
             title: r.text_style(FONT_DISPLAY, 22.0, S, Align::Leading)?,
             search: r.text_style(FONT, 13.0, N, Align::Leading)?,
+            seg: r.text_style(FONT, 12.5, S, Align::Center)?,
             card_label: r.text_style(FONT, 11.0, N, Align::Leading)?,
             card_value: r.text_style(FONT_DISPLAY, 21.0, S, Align::Leading)?,
             card_sub: r.text_style(FONT, 11.0, N, Align::Leading)?,
             col: r.text_style(FONT, 11.5, S, Align::Leading)?,
             col_r: r.text_style(FONT, 11.5, S, Align::Trailing)?,
+            section: r.text_style(FONT, 12.0, S, Align::Leading)?,
             cell: r.text_style(FONT, 12.5, N, Align::Leading)?,
             cell_r: r.text_style(FONT, 12.5, N, Align::Trailing)?,
             glyph: r.text_style(FONT_ICONS, 13.0, N, Align::Center)?,
@@ -145,12 +152,12 @@ impl Model {
             st,
             sampler: Sampler::new(),
             icons: HashMap::new(),
-            paths: HashMap::new(),
             icon_px: 0,
             query: String::new(),
+            mode: Mode::Apps,
             sort: Sort::Cpu,
             descending: true,
-            view: Vec::new(),
+            lines: Vec::new(),
             selected: None,
             hover: None,
             scroll: 0.0,
@@ -162,40 +169,33 @@ impl Model {
 
     fn sample(&mut self) {
         self.sampler.sample();
-        let live: std::collections::HashSet<u32> =
-            self.sampler.rows.iter().map(|r| r.pid).collect();
-        self.paths.retain(|p, _| live.contains(p));
-        if self.selected.is_some_and(|p| !live.contains(&p)) {
+        self.refresh_view();
+        if let Some(k) = &self.selected
+            && !self
+                .lines
+                .iter()
+                .any(|l| matches!(l, Line::Item(i) if &i.key == k))
+        {
             self.selected = None;
         }
-        self.refresh_view();
     }
 
     fn refresh_view(&mut self) {
-        let q = self.query.trim().to_lowercase();
-        let rows = &self.sampler.rows;
-        let mut v: Vec<usize> = (0..rows.len())
-            .filter(|&i| {
-                q.is_empty() || rows[i].name_lower.contains(&q) || rows[i].pid.to_string() == q
-            })
-            .collect();
-        let key_cmp = |a: &usize, b: &usize| {
-            let (ra, rb) = (&rows[*a], &rows[*b]);
-            let o = match self.sort {
-                Sort::Name => ra.name_lower.cmp(&rb.name_lower),
-                Sort::Pid => ra.pid.cmp(&rb.pid),
-                Sort::Cpu => ra
-                    .cpu
-                    .unwrap_or(-1.0)
-                    .partial_cmp(&rb.cpu.unwrap_or(-1.0))
-                    .unwrap_or(core::cmp::Ordering::Equal),
-                Sort::Memory => ra.private.unwrap_or(0).cmp(&rb.private.unwrap_or(0)),
-            };
-            let o = if self.descending { o.reverse() } else { o };
-            o.then_with(|| ra.name_lower.cmp(&rb.name_lower))
-        };
-        v.sort_by(key_cmp);
-        self.view = v;
+        self.lines = view::build(
+            &self.sampler.rows,
+            self.mode,
+            &self.query,
+            self.sort,
+            self.descending,
+        );
+    }
+
+    fn selected_item(&self) -> Option<&Item> {
+        let k = self.selected.as_ref()?;
+        self.lines.iter().find_map(|l| match l {
+            Line::Item(i) if &i.key == k => Some(i),
+            _ => None,
+        })
     }
 
     fn table(&self, size: (f32, f32)) -> Rect {
@@ -208,7 +208,7 @@ impl Model {
     }
 
     fn max_scroll(&self, size: (f32, f32)) -> f32 {
-        (self.view.len() as f32 * ROW_H - self.table(size).h).max(0.0)
+        (self.lines.len() as f32 * ROW_H - self.table(size).h).max(0.0)
     }
 
     fn columns(&self, size: (f32, f32)) -> [(Sort, Rect); 4] {
@@ -224,9 +224,17 @@ impl Model {
         ]
     }
 
+    fn segments(&self) -> [(Mode, Rect); 2] {
+        let y = HEADER_Y + 4.0;
+        [
+            (Mode::Apps, Rect::new(M + 92.0, y, SEG_W, 32.0)),
+            (Mode::Details, Rect::new(M + 92.0 + SEG_W, y, SEG_W, 32.0)),
+        ]
+    }
+
     fn end_button(&self, size: (f32, f32)) -> Rect {
         let w = if self.end_armed.is_some() {
-            150.0
+            190.0
         } else {
             110.0
         };
@@ -237,53 +245,55 @@ impl Model {
         if self.end_button(size).contains(x, y) {
             return Some(Hit::EndTask);
         }
+        if let Some((m, _)) = self.segments().iter().find(|(_, r)| r.contains(x, y)) {
+            return Some(Hit::Mode(*m));
+        }
         if let Some((s, _)) = self.columns(size).iter().find(|(_, r)| r.contains(x, y)) {
             return Some(Hit::Column(*s));
         }
         let t = self.table(size);
         if t.contains(x, y) {
             let i = ((y - t.y + self.scroll) / ROW_H) as usize;
-            return (i < self.view.len()).then_some(Hit::Row(i));
+            if matches!(self.lines.get(i), Some(Line::Item(_))) {
+                return Some(Hit::Row(i));
+            }
         }
         None
     }
 
-    /// Loads icons for the rows that are about to be drawn.
+    fn visible_lines(&self, size: (f32, f32)) -> core::ops::Range<usize> {
+        let t = self.table(size);
+        let first = (self.scroll / ROW_H) as usize;
+        let count = (t.h / ROW_H) as usize + 2;
+        first.min(self.lines.len())..(first + count).min(self.lines.len())
+    }
+
+    /// Loads icons for the rows about to be drawn.
     fn ensure_icons(&mut self, size: (f32, f32), d: u32) {
         let px = dpi::to_px(ICON, d).max(16) as u32;
         if px != self.icon_px {
             self.icons.clear();
             self.icon_px = px;
         }
-        let t = self.table(size);
-        let first = (self.scroll / ROW_H) as usize;
-        let count = (t.h / ROW_H) as usize + 2;
-        let pids: Vec<u32> = self
-            .view
+        let paths: Vec<String> = self.lines[self.visible_lines(size)]
             .iter()
-            .skip(first)
-            .take(count)
-            .map(|&i| self.sampler.rows[i].pid)
+            .filter_map(|l| match l {
+                Line::Item(i) => i.icon_path.clone(),
+                Line::Header(_) => None,
+            })
             .collect();
-        for pid in pids {
-            let path = self
-                .paths
-                .entry(pid)
-                .or_insert_with(|| crow_win32::process::image_path(pid).ok())
-                .clone();
-            if let Some(p) = path {
-                let key = p.to_lowercase();
-                if !self.icons.contains_key(&key) {
-                    let img = crow_win32::icon::file_icon_sized(&p, px)
-                        .and_then(|i| self.renderer.image_from_icon(&i).ok());
-                    self.icons.insert(key, img);
-                }
+        for p in paths {
+            let key = p.to_lowercase();
+            if !self.icons.contains_key(&key) {
+                let img = crow_win32::icon::file_icon_sized(&p, px)
+                    .and_then(|i| self.renderer.image_from_icon(&i).ok());
+                self.icons.insert(key, img);
             }
         }
     }
 
-    fn icon_for(&self, pid: u32) -> Option<&Image> {
-        let p = self.paths.get(&pid)?.as_ref()?;
+    fn icon_for(&self, item: &Item) -> Option<&Image> {
+        let p = item.icon_path.as_ref()?;
         self.icons.get(&p.to_lowercase())?.as_ref()
     }
 
@@ -296,13 +306,34 @@ impl Model {
             if self.opaque { BASE_OPAQUE } else { BASE_MICA },
         );
 
-        // Header: title and search.
+        // Header: title, Apps/Details switch, search.
         c.text(
             &utf16("Tasks"),
             &self.st.title,
-            Rect::new(M, HEADER_Y, 200.0, HEADER_H),
+            Rect::new(M, HEADER_Y, 90.0, HEADER_H),
             TEXT,
         );
+        let segs = self.segments();
+        let track = Rect::new(segs[0].1.x, segs[0].1.y, 2.0 * SEG_W, 32.0);
+        c.fill_round_rect(track, 10.0, CARD);
+        for (mode, r) in segs {
+            let on = self.mode == mode;
+            if on {
+                c.fill_round_rect(r.inset(3.0, 3.0), 8.0, CARD_HOVER);
+            } else if self.hover == Some(Hit::Mode(mode)) {
+                c.fill_round_rect(r.inset(3.0, 3.0), 8.0, CARD);
+            }
+            let label = match mode {
+                Mode::Apps => "Apps",
+                Mode::Details => "Details",
+            };
+            c.text(
+                &utf16(label),
+                &self.st.seg,
+                r,
+                if on { TEXT } else { MUTED },
+            );
+        }
         let sf = Rect::new(w - M - 280.0, HEADER_Y + 2.0, 280.0, 36.0);
         c.fill_round_rect(sf, 10.0, CARD);
         c.stroke_round_rect(sf.inset(0.5, 0.5), 9.5, BORDER, 1.0);
@@ -323,7 +354,50 @@ impl Model {
             c.fill_rect(Rect::new(tr.x + qw + 1.0, sf.y + 10.0, 1.5, 16.0), ACCENT);
         }
 
-        // Summary cards.
+        self.draw_cards(c, size);
+
+        // Column headers.
+        for (sort, r) in self.columns(size) {
+            if self.hover == Some(Hit::Column(sort)) {
+                c.fill_round_rect(r.inset(0.0, 2.0), 8.0, CARD);
+            }
+            let name = match (sort, self.mode) {
+                (Sort::Name, _) => "Name",
+                (Sort::Pid, Mode::Details) => "PID",
+                (Sort::Pid, Mode::Apps) => "Processes",
+                (Sort::Cpu, _) => "CPU",
+                (Sort::Memory, _) => "Memory",
+            };
+            let arrow = match (self.sort == sort, self.descending) {
+                (true, true) => " \u{2193}",
+                (true, false) => " \u{2191}",
+                _ => "",
+            };
+            let t = utf16(&format!("{name}{arrow}"));
+            let color = if self.sort == sort { TEXT } else { MUTED };
+            match sort {
+                Sort::Name => c.text(
+                    &t,
+                    &self.st.col,
+                    Rect::new(r.x + 12.0, r.y, r.w - 12.0, r.h),
+                    color,
+                ),
+                _ => c.text(
+                    &t,
+                    &self.st.col_r,
+                    Rect::new(r.x, r.y, r.w - 12.0, r.h),
+                    color,
+                ),
+            }
+        }
+        let t = self.table(size);
+        c.fill_rect(Rect::new(t.x, t.y - 1.0, t.w, 1.0), BORDER);
+        c.clip(t, |c| self.draw_rows(c, size));
+        self.draw_footer(c, size);
+    }
+
+    fn draw_cards(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let w = size.0;
         let gap = 12.0;
         let cw = (w - 2.0 * M - 3.0 * gap) / 4.0;
         let card = |i: usize| Rect::new(M + i as f32 * (cw + gap), CARDS_Y, cw, CARDS_H);
@@ -331,10 +405,11 @@ impl Model {
         for i in 0..4 {
             c.fill_round_rect(card(i), 14.0, CARD);
         }
+        let st = &self.st;
         let label = |c: &mut Canvas<'_>, r: Rect, t: &str| {
             c.text(
                 &utf16(t),
-                &self.st.card_label,
+                &st.card_label,
                 Rect::new(r.x + 14.0, r.y + 10.0, r.w - 28.0, 16.0),
                 MUTED,
             )
@@ -342,7 +417,7 @@ impl Model {
         let value = |c: &mut Canvas<'_>, r: Rect, t: &str| {
             c.text(
                 &utf16(t),
-                &self.st.card_value,
+                &st.card_value,
                 Rect::new(r.x + 14.0, r.y + 28.0, r.w - 28.0, 30.0),
                 TEXT,
             )
@@ -350,12 +425,12 @@ impl Model {
         let sub = |c: &mut Canvas<'_>, r: Rect, t: &str| {
             c.text(
                 &utf16(t),
-                &self.st.card_sub,
+                &st.card_sub,
                 Rect::new(r.x + 14.0, r.y + 60.0, r.w - 28.0, 16.0),
                 MUTED,
             )
         };
-        // CPU with sparkline.
+        // CPU with a minute of history.
         let r = card(0);
         label(c, r, "CPU");
         value(c, r, &format!("{:.0}%", s.cpu));
@@ -383,7 +458,7 @@ impl Model {
                 c.line(pt(k, *a), pt(k + 1, *b), ACCENT, 1.6);
             }
         }
-        // Memory with bar.
+        // Memory with a bar.
         let r = card(1);
         label(c, r, "Memory");
         match s.memory {
@@ -401,87 +476,45 @@ impl Model {
             }
             None => value(c, r, "unavailable"),
         }
-        // Processes.
         let r = card(2);
         label(c, r, "Processes");
-        value(c, r, &format!("{}", s.rows.len()));
+        value(c, r, &s.rows.len().to_string());
         sub(
             c,
             r,
             &format!("{} threads · {} not readable", s.threads, s.denied),
         );
-        // Up time.
         let r = card(3);
         label(c, r, "Up time");
         value(c, r, &uptime(crow_win32::procs::uptime_ms()));
         sub(c, r, "since the last restart");
-
-        // Column headers.
-        for (sort, r) in self.columns(size) {
-            if self.hover == Some(Hit::Column(sort)) {
-                c.fill_round_rect(r.inset(0.0, 2.0), 8.0, CARD);
-            }
-            let name = match sort {
-                Sort::Name => "Name",
-                Sort::Pid => "PID",
-                Sort::Cpu => "CPU",
-                Sort::Memory => "Memory",
-            };
-            let arrow = if self.sort == sort {
-                if self.descending {
-                    " \u{2193}"
-                } else {
-                    " \u{2191}"
-                }
-            } else {
-                ""
-            };
-            let t = utf16(&format!("{name}{arrow}"));
-            let color = if self.sort == sort { TEXT } else { MUTED };
-            match sort {
-                Sort::Name => c.text(
-                    &t,
-                    &self.st.col,
-                    Rect::new(r.x + 12.0, r.y, r.w - 12.0, r.h),
-                    color,
-                ),
-                _ => c.text(
-                    &t,
-                    &self.st.col_r,
-                    Rect::new(r.x, r.y, r.w - 12.0, r.h),
-                    color,
-                ),
-            }
-        }
-        let t = self.table(size);
-        c.fill_rect(Rect::new(t.x, t.y - 1.0, t.w, 1.0), BORDER);
-
-        // Rows (virtualized, clipped to the table).
-        c.clip(t, |c| self.draw_rows(c, size));
-
-        self.draw_footer(c, size);
     }
 
     fn draw_rows(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
-        let s = &self.sampler;
         let t = self.table(size);
         let cols = self.columns(size);
-        let first = (self.scroll / ROW_H) as usize;
-        let count = (t.h / ROW_H) as usize + 2;
-        for (k, &ri) in self.view.iter().enumerate().skip(first).take(count) {
+        for k in self.visible_lines(size) {
             let y = t.y + k as f32 * ROW_H - self.scroll;
-            if y + ROW_H <= t.y || y >= t.bottom() {
-                continue;
-            }
-            let row = &s.rows[ri];
             let rr = Rect::new(t.x, y, t.w, ROW_H);
-            if self.selected == Some(row.pid) {
+            let item = match &self.lines[k] {
+                Line::Header(title) => {
+                    c.text(
+                        &utf16(title),
+                        &self.st.section,
+                        Rect::new(rr.x + 12.0, y + 6.0, rr.w - 24.0, ROW_H - 6.0),
+                        MUTED,
+                    );
+                    continue;
+                }
+                Line::Item(i) => i,
+            };
+            if self.selected.as_ref() == Some(&item.key) {
                 c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, SELECTED);
             } else if self.hover == Some(Hit::Row(k)) {
                 c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, CARD_HOVER);
             }
             let ir = Rect::new(rr.x + 12.0, y + (ROW_H - ICON) / 2.0, ICON, ICON);
-            match self.icon_for(row.pid) {
+            match self.icon_for(item) {
                 Some(img) => c.image(img, ir, 1.0),
                 None => {
                     c.fill_round_rect(ir, 5.0, CARD_HOVER);
@@ -489,7 +522,7 @@ impl Model {
                 }
             }
             let name_r = Rect::new(ir.right() + 10.0, y, cols[1].1.x - ir.right() - 18.0, ROW_H);
-            c.text(&row.name, &self.st.cell, name_r, TEXT);
+            c.text(&utf16(&item.name), &self.st.cell, name_r, TEXT);
             let cell = |c: &mut Canvas<'_>, col: Rect, t: &str, color: Color| {
                 c.text(
                     &utf16(t),
@@ -498,8 +531,12 @@ impl Model {
                     color,
                 )
             };
-            cell(c, cols[1].1, &row.pid.to_string(), MUTED);
-            match row.cpu {
+            let pid_text = match self.mode {
+                Mode::Details => item.pids[0].to_string(),
+                Mode::Apps => item.pids.len().to_string(),
+            };
+            cell(c, cols[1].1, &pid_text, MUTED);
+            match item.cpu {
                 Some(v) => cell(
                     c,
                     cols[2].1,
@@ -508,7 +545,7 @@ impl Model {
                 ),
                 None => cell(c, cols[2].1, "denied", FAINT),
             }
-            match row.private {
+            match item.private {
                 Some(b) => cell(c, cols[3].1, &bytes(b), MUTED),
                 None => cell(c, cols[3].1, "denied", FAINT),
             }
@@ -517,43 +554,42 @@ impl Model {
 
     fn draw_footer(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         let (w, h) = size;
-        let s = &self.sampler;
         let fy = h - FOOTER_H;
         c.fill_rect(Rect::new(M, fy, w - 2.0 * M, 1.0), BORDER);
-        let sel = self
-            .selected
-            .and_then(|p| s.rows.iter().find(|r| r.pid == p))
-            .map(|r| format!("{} (PID {})", String::from_utf16_lossy(&r.name), r.pid));
-        let status = self.status.clone().unwrap_or_else(|| match &sel {
-            Some(s) => format!("Selected: {s}"),
-            None => format!(
-                "{} shown · click a column to sort · type to search",
-                self.view.len()
-            ),
+        let sel = self.selected_item();
+        let status = self.status.clone().unwrap_or_else(|| match sel {
+            Some(i) if i.pids.len() == 1 => format!("Selected: {} (PID {})", i.name, i.pids[0]),
+            Some(i) => format!("Selected: {} ({} processes)", i.name, i.pids.len()),
+            None => "Click a column to sort · type to search".to_string(),
         });
         c.text(
             &utf16(&status),
             &self.st.footer,
-            Rect::new(M + 4.0, fy, w - 2.0 * M - 180.0, FOOTER_H),
+            Rect::new(M + 4.0, fy, w - 2.0 * M - 220.0, FOOTER_H),
             MUTED,
         );
         let b = self.end_button(size);
-        let enabled = self.selected.is_some();
-        let (bg, label) = match (self.end_armed.is_some(), enabled) {
-            (true, _) => (RED, "Confirm end task"),
-            (false, true) => (
-                if self.hover == Some(Hit::EndTask) {
-                    RED.with_alpha(0.85)
-                } else {
-                    RED.with_alpha(0.65)
-                },
-                "End task",
-            ),
-            (false, false) => (CARD, "End task"),
+        let enabled = sel.is_some();
+        let label = match (self.end_armed.is_some(), sel) {
+            (true, Some(i)) if i.pids.len() > 1 => {
+                format!("Confirm: end {} processes", i.pids.len())
+            }
+            (true, _) => "Confirm end task".to_string(),
+            _ => "End task".to_string(),
+        };
+        let bg = match (
+            self.end_armed.is_some(),
+            enabled,
+            self.hover == Some(Hit::EndTask),
+        ) {
+            (true, _, _) => RED,
+            (false, true, true) => RED.with_alpha(0.85),
+            (false, true, false) => RED.with_alpha(0.65),
+            (false, false, _) => CARD,
         };
         c.fill_round_rect(b, 10.0, bg);
         c.text(
-            &utf16(label),
+            &utf16(&label),
             &self.st.button,
             b,
             if enabled { TEXT } else { FAINT },
@@ -598,46 +634,78 @@ impl App {
 
     fn select_step(&mut self, win: Win, delta: isize) {
         let m = &mut self.model;
-        if m.view.is_empty() {
+        let items: Vec<usize> = (0..m.lines.len())
+            .filter(|&i| matches!(m.lines[i], Line::Item(_)))
+            .collect();
+        if items.is_empty() {
             return;
         }
-        let cur = m
-            .selected
-            .and_then(|p| m.view.iter().position(|&i| m.sampler.rows[i].pid == p));
+        let cur = m.selected.as_ref().and_then(|k| {
+            items
+                .iter()
+                .position(|&i| matches!(&m.lines[i], Line::Item(it) if &it.key == k))
+        });
         let next = match cur {
-            Some(c) => (c as isize + delta).clamp(0, m.view.len() as isize - 1) as usize,
+            Some(c) => (c as isize + delta).clamp(0, items.len() as isize - 1) as usize,
             None => 0,
         };
-        m.selected = Some(m.sampler.rows[m.view[next]].pid);
+        let line = items[next];
+        if let Line::Item(it) = &m.lines[line] {
+            m.selected = Some(it.key.clone());
+        }
         let t = m.table(Self::size(win));
-        let top = next as f32 * ROW_H;
+        let top = line as f32 * ROW_H;
         if top < m.scroll {
             m.scroll = top;
         } else if top + ROW_H > m.scroll + t.h {
             m.scroll = top + ROW_H - t.h;
         }
         m.end_armed = None;
+        m.status = None;
         win.invalidate();
     }
 
     fn end_task(&mut self, win: Win) {
-        let Some(pid) = self.model.selected else {
+        let Some(item) = self.model.selected_item().cloned() else {
             return;
         };
-        if self.model.end_armed != Some(pid) {
-            self.model.end_armed = Some(pid);
+        if self.model.end_armed.as_ref() != Some(&item.key) {
+            self.model.end_armed = Some(item.key);
             win.set_timer(TIMER_DISARM, 4000);
             win.invalidate();
             return;
         }
         win.kill_timer(TIMER_DISARM);
         self.model.end_armed = None;
-        self.model.status = Some(match crow_win32::procs::terminate(pid) {
-            Ok(()) => format!("Ended PID {pid}"),
-            Err(e) => format!("Could not end PID {pid}: {}", e.message()),
+        let mut failed = Vec::new();
+        for pid in &item.pids {
+            if let Err(e) = crow_win32::procs::terminate(*pid) {
+                failed.push(format!("PID {pid}: {}", e.message()));
+            }
+        }
+        self.model.status = Some(if failed.is_empty() {
+            format!("Ended {}", item.name)
+        } else {
+            format!(
+                "Could not end {} of {}: {}",
+                failed.len(),
+                item.pids.len(),
+                failed[0]
+            )
         });
         self.model.sample();
         win.invalidate();
+    }
+
+    fn set_mode(&mut self, win: Win, mode: Mode) {
+        if self.model.mode != mode {
+            self.model.mode = mode;
+            self.model.selected = None;
+            self.model.end_armed = None;
+            self.model.scroll = 0.0;
+            self.model.refresh_view();
+            win.invalidate();
+        }
     }
 }
 
@@ -724,6 +792,7 @@ impl WindowHandler for App {
             WM_LBUTTONUP => {
                 let (x, y) = Self::point(win, &m);
                 match self.model.hit(Self::size(win), x, y) {
+                    Some(Hit::Mode(mode)) => self.set_mode(win, mode),
                     Some(Hit::Column(s)) => {
                         if self.model.sort == s {
                             self.model.descending = !self.model.descending;
@@ -735,8 +804,9 @@ impl WindowHandler for App {
                         win.invalidate();
                     }
                     Some(Hit::Row(k)) => {
-                        let pid = self.model.sampler.rows[self.model.view[k]].pid;
-                        self.model.selected = Some(pid);
+                        if let Some(Line::Item(i)) = self.model.lines.get(k) {
+                            self.model.selected = Some(i.key.clone());
+                        }
                         self.model.end_armed = None;
                         self.model.status = None;
                         win.invalidate();
@@ -830,15 +900,12 @@ fn run() -> crow_win32::Result<()> {
         height_dips: 680.0,
         no_redirection_bitmap: false,
     };
-    let window = Window::create(
-        &class,
-        &opts,
-        Box::new(App {
-            model: Model::new()?,
-            surface: None,
-            tracking: false,
-        }),
-    )?;
+    let app = App {
+        model: Model::new()?,
+        surface: None,
+        tracking: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(app))?;
     window.show();
     msg::run_message_loop();
     drop(window);
@@ -846,9 +913,13 @@ fn run() -> crow_win32::Result<()> {
 }
 
 /// Renders the window offscreen after two samples (one second apart) to review the design.
+/// `CROWSHELL_SNAPSHOT_MODE=details` shows the Details view.
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
     m.opaque = true;
+    if std::env::var("CROWSHELL_SNAPSHOT_MODE").is_ok_and(|v| v == "details") {
+        m.mode = Mode::Details;
+    }
     m.sample();
     std::thread::sleep(std::time::Duration::from_millis(1000));
     m.sample();
@@ -858,12 +929,16 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .unwrap_or_else(dpi::system_dpi);
     let size = (980.0, 680.0);
     m.ensure_icons(size, d);
-    if m.view.len() > 3 {
-        m.selected = Some(m.sampler.rows[m.view[1]].pid);
-        m.hover = Some(Hit::Row(3));
+    if let Some(Line::Item(i)) = m.lines.get(2) {
+        m.selected = Some(i.key.clone());
     }
+    m.hover = Some(Hit::Row(4));
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
     m.renderer.snapshot(w, h, d, path, |c| m.draw(c))?;
-    println!("tasks snapshot {path}: {} processes", m.sampler.rows.len());
+    println!(
+        "tasks snapshot {path}: {} processes, {} lines",
+        m.sampler.rows.len(),
+        m.lines.len()
+    );
     Ok(())
 }
