@@ -26,6 +26,8 @@
 mod sampler;
 mod view;
 
+use std::collections::VecDeque;
+
 use std::collections::HashMap;
 use std::process::ExitCode;
 
@@ -45,7 +47,9 @@ const TIMER_DISARM: usize = 2;
 const SAMPLE_MS: u32 = 1000;
 
 use crow_theme::window::{BASE_MICA, BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED};
-use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, GREEN, MUTED, RED, TEXT};
+use crow_theme::{
+    ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, GREEN, MUTED, PURPLE, RED, TEXT,
+};
 
 // Layout, DIPs.
 const M: f32 = 20.0;
@@ -61,7 +65,7 @@ const COL_PID: f32 = 92.0;
 const COL_CPU: f32 = 84.0;
 const COL_MEM: f32 = 116.0;
 const ICON: f32 = 20.0;
-const SEG_W: f32 = 86.0;
+const SEG_W: f32 = 104.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
@@ -111,6 +115,40 @@ struct Model {
     end_armed: Option<String>,
     status: Option<String>,
     opaque: bool,
+    perf: Option<crow_win32::perf::Counters>,
+    hist: PerfHistory,
+}
+
+/// A minute of history per graph, newest last.
+#[derive(Default)]
+struct PerfHistory {
+    cores: Vec<VecDeque<f32>>,
+    memory: VecDeque<f32>,
+    disk_read: VecDeque<f32>,
+    disk_write: VecDeque<f32>,
+    network: VecDeque<f32>,
+    gpu: VecDeque<f32>,
+    has_gpu: bool,
+    last: crow_win32::perf::Sample,
+    /// Readings still to drop after opening the counters.
+    warmup: u8,
+}
+
+fn push(q: &mut VecDeque<f32>, v: f32) {
+    if q.len() == sampler::HISTORY {
+        q.pop_front();
+    }
+    q.push_back(v);
+}
+
+/// "12.3 MB/s", "840 KB/s".
+fn rate(bytes_per_s: f64) -> String {
+    let kb = bytes_per_s / 1024.0;
+    if kb >= 1024.0 {
+        format!("{:.1} MB/s", kb / 1024.0)
+    } else {
+        format!("{kb:.0} KB/s")
+    }
 }
 
 impl Model {
@@ -150,11 +188,16 @@ impl Model {
             end_armed: None,
             status: None,
             opaque: false,
+            perf: None,
+            hist: PerfHistory::default(),
         })
     }
 
     fn sample(&mut self) {
         self.sampler.sample();
+        if self.mode == Mode::Performance {
+            self.sample_perf();
+        }
         self.refresh_view();
         if let Some(k) = &self.selected
             && !self
@@ -164,6 +207,52 @@ impl Model {
         {
             self.selected = None;
         }
+    }
+
+    /// Reads the performance counters (opened the first time the view is shown).
+    fn sample_perf(&mut self) {
+        if self.perf.is_none() {
+            match crow_win32::perf::Counters::open() {
+                Ok(c) => {
+                    // The first reading after opening is not settled (rate counters need two
+                    // collections a moment apart): take it and drop it.
+                    let _ = c.sample();
+                    self.perf = Some(c);
+                    self.hist.warmup = 1;
+                    return;
+                }
+                Err(e) => {
+                    self.status =
+                        Some(format!("Performance counters unavailable: {}", e.message()));
+                    return;
+                }
+            }
+        }
+        let Some(c) = &self.perf else { return };
+        let s = c.sample();
+        if self.hist.warmup > 0 {
+            self.hist.warmup -= 1;
+            return;
+        }
+        let h = &mut self.hist;
+        if h.cores.len() != s.cores.len() {
+            h.cores = vec![VecDeque::new(); s.cores.len()];
+        }
+        for (q, v) in h.cores.iter_mut().zip(&s.cores) {
+            push(q, *v as f32);
+        }
+        if let Some(m) = self.sampler.memory {
+            push(
+                &mut h.memory,
+                (m.total - m.available) as f32 / m.total.max(1) as f32 * 100.0,
+            );
+        }
+        push(&mut h.disk_read, s.disk_read as f32);
+        push(&mut h.disk_write, s.disk_write as f32);
+        push(&mut h.network, s.network as f32);
+        h.has_gpu = s.gpu.is_some();
+        push(&mut h.gpu, s.gpu.unwrap_or(0.0) as f32);
+        h.last = s;
     }
 
     fn refresh_view(&mut self) {
@@ -210,11 +299,15 @@ impl Model {
         ]
     }
 
-    fn segments(&self) -> [(Mode, Rect); 2] {
+    fn segments(&self) -> [(Mode, Rect); 3] {
         let y = HEADER_Y + 4.0;
         [
             (Mode::Apps, Rect::new(M + 92.0, y, SEG_W, 32.0)),
             (Mode::Details, Rect::new(M + 92.0 + SEG_W, y, SEG_W, 32.0)),
+            (
+                Mode::Performance,
+                Rect::new(M + 92.0 + 2.0 * SEG_W, y, SEG_W, 32.0),
+            ),
         ]
     }
 
@@ -233,6 +326,9 @@ impl Model {
         }
         if let Some((m, _)) = self.segments().iter().find(|(_, r)| r.contains(x, y)) {
             return Some(Hit::Mode(*m));
+        }
+        if self.mode == Mode::Performance {
+            return None;
         }
         if let Some((s, _)) = self.columns(size).iter().find(|(_, r)| r.contains(x, y)) {
             return Some(Hit::Column(*s));
@@ -300,7 +396,7 @@ impl Model {
             TEXT,
         );
         let segs = self.segments();
-        let track = Rect::new(segs[0].1.x, segs[0].1.y, 2.0 * SEG_W, 32.0);
+        let track = Rect::new(segs[0].1.x, segs[0].1.y, 3.0 * SEG_W, 32.0);
         c.fill_round_rect(track, 10.0, CARD);
         for (mode, r) in segs {
             let on = self.mode == mode;
@@ -312,6 +408,7 @@ impl Model {
             let label = match mode {
                 Mode::Apps => "Apps",
                 Mode::Details => "Details",
+                Mode::Performance => "Performance",
             };
             c.text(
                 &utf16(label),
@@ -342,6 +439,12 @@ impl Model {
 
         self.draw_cards(c, size);
 
+        if self.mode == Mode::Performance {
+            self.draw_perf(c, size);
+            self.draw_footer(c, size);
+            return;
+        }
+
         // Column headers.
         for (sort, r) in self.columns(size) {
             if self.hover == Some(Hit::Column(sort)) {
@@ -350,7 +453,7 @@ impl Model {
             let name = match (sort, self.mode) {
                 (Sort::Name, _) => "Name",
                 (Sort::Pid, Mode::Details) => "PID",
-                (Sort::Pid, Mode::Apps) => "Processes",
+                (Sort::Pid, _) => "Processes",
                 (Sort::Cpu, _) => "CPU",
                 (Sort::Memory, _) => "Memory",
             };
@@ -519,7 +622,7 @@ impl Model {
             };
             let pid_text = match self.mode {
                 Mode::Details => item.pids[0].to_string(),
-                Mode::Apps => item.pids.len().to_string(),
+                _ => item.pids.len().to_string(),
             };
             cell(c, cols[1].1, &pid_text, MUTED);
             match item.cpu {
@@ -538,10 +641,209 @@ impl Model {
         }
     }
 
+    /// One graph card: title, current value, gridlines and up to two series (area + line).
+    #[allow(clippy::too_many_arguments)]
+    fn chart(
+        &self,
+        c: &mut Canvas<'_>,
+        r: Rect,
+        title: &str,
+        value: &str,
+        series: &[(&VecDeque<f32>, Color)],
+        max: f32,
+        compact: bool,
+    ) {
+        c.fill_round_rect(r, 12.0, CARD);
+        let head = if compact { 18.0 } else { 34.0 };
+        let (ts, vs) = if compact {
+            (&self.st.card_sub, &self.st.card_sub)
+        } else {
+            (&self.st.section, &self.st.cell_r)
+        };
+        c.text(
+            &utf16(title),
+            ts,
+            Rect::new(r.x + 10.0, r.y + 2.0, r.w * 0.6, head),
+            MUTED,
+        );
+        let vr = Rect::new(r.x + r.w * 0.4, r.y + 2.0, r.w * 0.6 - 10.0, head);
+        let vs_trailing = if compact { &self.st.cell_r } else { vs };
+        c.text(&utf16(value), vs_trailing, vr, TEXT);
+        let g = Rect::new(r.x + 10.0, r.y + head + 2.0, r.w - 20.0, r.h - head - 10.0);
+        if !compact {
+            for k in 1..4 {
+                let y = g.y + g.h * k as f32 / 4.0;
+                c.fill_rect(Rect::new(g.x, y, g.w, 1.0), BORDER.with_alpha(0.05));
+            }
+        }
+        c.fill_rect(Rect::new(g.x, g.bottom(), g.w, 1.0), BORDER);
+        let step = g.w / (sampler::HISTORY - 1) as f32;
+        let max = max.max(1e-3);
+        for (q, color) in series {
+            let n = q.len();
+            if n < 2 {
+                continue;
+            }
+            let x0 = g.right() - (n - 1) as f32 * step;
+            let y_of = |v: f32| g.bottom() - g.h * (v / max).clamp(0.0, 1.0);
+            for (k, v) in q.iter().enumerate() {
+                let x = x0 + k as f32 * step;
+                let y = y_of(*v);
+                c.fill_rect(
+                    Rect::new(x - step / 2.0, y, step + 0.5, g.bottom() - y),
+                    color.with_alpha(0.14),
+                );
+            }
+            for (k, (a, b)) in q.iter().zip(q.iter().skip(1)).enumerate() {
+                c.line(
+                    (x0 + k as f32 * step, y_of(*a)),
+                    (x0 + (k + 1) as f32 * step, y_of(*b)),
+                    *color,
+                    if compact { 1.2 } else { 1.6 },
+                );
+            }
+        }
+    }
+
+    fn draw_perf(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let (w, h) = size;
+        let area = Rect::new(M, TABLE_Y, w - 2.0 * M, h - TABLE_Y - FOOTER_H - 10.0);
+        let gap = 12.0;
+        let top_h = (area.h * 0.58).floor();
+        let hist = &self.hist;
+        let s = &self.sampler;
+
+        // CPU overall (from the sampler's history) and each logical processor.
+        let cpu_r = Rect::new(area.x, area.y, area.w * 0.42, top_h);
+        self.chart(
+            c,
+            cpu_r,
+            "CPU",
+            &format!("{:.0}%", s.cpu),
+            &[(&s.history, ACCENT)],
+            100.0,
+            false,
+        );
+        let grid = Rect::new(
+            cpu_r.right() + gap,
+            area.y,
+            area.right() - cpu_r.right() - gap,
+            top_h,
+        );
+        let n = hist.cores.len().max(1);
+        let cols = (n as f32).sqrt().ceil() as usize;
+        let rows = n.div_ceil(cols);
+        let (cw, ch) = (
+            (grid.w - (cols - 1) as f32 * 6.0) / cols as f32,
+            (grid.h - (rows - 1) as f32 * 6.0) / rows as f32,
+        );
+        if hist.cores.is_empty() {
+            c.fill_round_rect(grid, 12.0, CARD);
+            c.text(
+                &utf16("Collecting per-processor data…"),
+                &self.st.footer,
+                grid.inset(14.0, 0.0),
+                MUTED,
+            );
+        }
+        for (i, q) in hist.cores.iter().enumerate() {
+            let r = Rect::new(
+                grid.x + (i % cols) as f32 * (cw + 6.0),
+                grid.y + (i / cols) as f32 * (ch + 6.0),
+                cw,
+                ch,
+            );
+            let v = q.back().copied().unwrap_or(0.0);
+            self.chart(
+                c,
+                r,
+                &format!("CPU {i}"),
+                &format!("{v:.0}%"),
+                &[(q, ACCENT)],
+                100.0,
+                true,
+            );
+        }
+
+        // Memory, disk, network, GPU.
+        let by = area.y + top_h + gap;
+        let bh = area.bottom() - by;
+        let bw = (area.w - 3.0 * gap) / 4.0;
+        let b = |i: usize| Rect::new(area.x + i as f32 * (bw + gap), by, bw, bh);
+        let mem_text = match s.memory {
+            Some(m) => format!("{} / {}", bytes(m.total - m.available), bytes(m.total)),
+            None => "unavailable".into(),
+        };
+        self.chart(
+            c,
+            b(0),
+            "Memory",
+            &mem_text,
+            &[(&hist.memory, GREEN)],
+            100.0,
+            false,
+        );
+        let disk_max = hist
+            .disk_read
+            .iter()
+            .chain(&hist.disk_write)
+            .copied()
+            .fold(1_048_576.0f32, f32::max);
+        let disk_text = format!(
+            "R {} · W {}",
+            rate(hist.last.disk_read),
+            rate(hist.last.disk_write)
+        );
+        self.chart(
+            c,
+            b(1),
+            "Disk",
+            &disk_text,
+            &[(&hist.disk_read, ACCENT), (&hist.disk_write, RED)],
+            disk_max,
+            false,
+        );
+        let net_max = hist.network.iter().copied().fold(262_144.0f32, f32::max);
+        self.chart(
+            c,
+            b(2),
+            "Network",
+            &rate(hist.last.network),
+            &[(&hist.network, PURPLE)],
+            net_max,
+            false,
+        );
+        let gpu_text = match hist.last.gpu {
+            Some(g) => format!("{g:.0}%"),
+            None => "unavailable".into(),
+        };
+        self.chart(
+            c,
+            b(3),
+            "GPU (3D)",
+            &gpu_text,
+            &[(&hist.gpu, AMBER)],
+            100.0,
+            false,
+        );
+    }
+
     fn draw_footer(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         let (w, h) = size;
         let fy = h - FOOTER_H;
         c.fill_rect(Rect::new(M, fy, w - 2.0 * M, 1.0), BORDER);
+        if self.mode == Mode::Performance {
+            let note = self.status.clone().unwrap_or_else(|| {
+                "Performance counters, sampled once a second while this view is open".into()
+            });
+            c.text(
+                &utf16(&note),
+                &self.st.footer,
+                Rect::new(M + 4.0, fy, w - 2.0 * M, FOOTER_H),
+                MUTED,
+            );
+            return;
+        }
         let sel = self.selected_item();
         let status = self.status.clone().unwrap_or_else(|| match sel {
             Some(i) if i.pids.len() == 1 => format!("Selected: {} (PID {})", i.name, i.pids[0]),
@@ -686,6 +988,12 @@ impl App {
     fn set_mode(&mut self, win: Win, mode: Mode) {
         if self.model.mode != mode {
             self.model.mode = mode;
+            self.model.status = None;
+            if mode == Mode::Performance {
+                self.model.sample_perf();
+            } else {
+                self.model.perf = None; // close the counters when not shown
+            }
             self.model.selected = None;
             self.model.end_armed = None;
             self.model.scroll = 0.0;
@@ -912,12 +1220,17 @@ fn run() -> crow_win32::Result<()> {
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
     m.opaque = true;
-    if std::env::var("CROWSHELL_SNAPSHOT_MODE").is_ok_and(|v| v == "details") {
-        m.mode = Mode::Details;
+    match std::env::var("CROWSHELL_SNAPSHOT_MODE").as_deref() {
+        Ok("details") => m.mode = Mode::Details,
+        Ok("performance") => m.mode = Mode::Performance,
+        _ => {}
     }
     m.sample();
-    std::thread::sleep(std::time::Duration::from_millis(1000));
-    m.sample();
+    let rounds = if m.mode == Mode::Performance { 12 } else { 1 };
+    for _ in 0..rounds {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        m.sample();
+    }
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()
         .and_then(|v| v.parse().ok())

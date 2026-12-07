@@ -12,6 +12,8 @@ use crate::sampler::Row;
 pub enum Mode {
     Apps,
     Details,
+    /// Graphs instead of a list (see main.rs); the list is empty.
+    Performance,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,6 +78,7 @@ pub fn build(rows: &[Row], mode: Mode, query: &str, sort: Sort, descending: bool
             || r.pid.to_string() == q
     };
     match mode {
+        Mode::Performance => Vec::new(),
         Mode::Details => {
             let mut items: Vec<Item> = rows
                 .iter()

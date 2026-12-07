@@ -22,6 +22,7 @@ pub mod media;
 pub mod monitor;
 pub mod msg;
 pub mod network;
+pub mod perf;
 pub mod process;
 pub mod procs;
 pub mod session;

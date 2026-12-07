@@ -27,6 +27,8 @@ pub const FAINT: Color = Color::rgba(235, 235, 245, 0.34);
 pub const ACCENT: Color = Color::rgba(10, 132, 255, 1.0);
 pub const RED: Color = Color::rgba(255, 69, 58, 1.0);
 pub const GREEN: Color = Color::rgba(48, 209, 88, 1.0);
+pub const AMBER: Color = Color::rgba(255, 179, 64, 1.0);
+pub const PURPLE: Color = Color::rgba(191, 90, 242, 1.0);
 pub const MENU: Color = Color::rgba(28, 28, 32, 0.94);
 pub const SHADOW: Color = Color::rgba(0, 0, 0, 0.40);
 
