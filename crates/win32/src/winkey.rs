@@ -343,6 +343,8 @@ const MSG_NOTIFY: u32 = WM_APP + 5;
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+/// `CROWSHELL_DEBUG`: trace the Windows key decisions to stderr.
+static TRACE: AtomicBool = AtomicBool::new(false);
 static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -355,6 +357,10 @@ impl WinKey {
     /// Installs the hook; `msg` is posted to `notify` with an [`Action`] in `wparam`.
     pub fn start(notify: Win, msg: u32) -> crate::Result<Self> {
         NOTIFY_HWND.store(notify.hwnd().raw().0 as isize, Ordering::SeqCst);
+        TRACE.store(
+            std::env::var_os("CROWSHELL_DEBUG").is_some(),
+            Ordering::SeqCst,
+        );
         NOTIFY_MSG.store(msg, Ordering::SeqCst);
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = LoneWin::new();
         let (tx, rx) = std::sync::mpsc::channel::<bool>();
@@ -556,11 +562,24 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 && key_held(VK_SHIFT)
                 && !key_held(VK_MENU)
                 && dock_responding();
+            let was_down = state.down;
             let verdict = if tasks_chord {
                 state.take_chord(info.vkCode)
             } else {
                 state.key(info.vkCode, pressed, take_over)
             };
+            if TRACE.load(Ordering::Relaxed) && (is_win || was_down.is_some()) {
+                eprintln!(
+                    "winkey: vk={:#x} {} held={:?} fresh={fresh} take_over={take_over}                      [enabled={enabled} fullscreen={} mods={} dock={} fg={}] -> {verdict:?}",
+                    info.vkCode,
+                    if pressed { "down" } else { "up" },
+                    was_down,
+                    FULLSCREEN.load(Ordering::SeqCst),
+                    modifiers_held(),
+                    dock_responding(),
+                    foreground_accepts_input(),
+                );
+            }
             drop(state);
             // SAFETY: plain messages to our hook thread.
             let post = |m: u32, w: usize, l: isize| unsafe {

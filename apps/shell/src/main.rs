@@ -1683,9 +1683,15 @@ impl App {
     /// Hides the dock on the monitor a fullscreen app (game, video) covers, and shows it again
     /// when that app leaves the foreground or fullscreen.
     fn update_fullscreen(&mut self, win: Win) {
-        let fs = crow_win32::hwnd::foreground()
-            .and_then(monitor::fullscreen_monitor)
-            .map(|m| m.monitor);
+        let fg = crow_win32::hwnd::foreground();
+        let fs = fg.and_then(monitor::fullscreen_monitor).map(|m| m.monitor);
+        if debug() && fs != self.fullscreen_on {
+            eprintln!(
+                "fullscreen: {:?} (foreground class {:?})",
+                fs,
+                fg.map(|h| h.class_name())
+            );
+        }
         if fs == self.fullscreen_on {
             return;
         }
@@ -2301,6 +2307,13 @@ impl WindowHandler for App {
                         eprintln!("could not start {exe}: {e}");
                     }
                 };
+                if debug() {
+                    eprintln!(
+                        "winkey action {:?}, dock rect {:?}",
+                        Action::from_wparam(m.wparam),
+                        self.rect
+                    );
+                }
                 match Action::from_wparam(m.wparam) {
                     Some(Action::Launcher) => self.toggle_launcher(win),
                     Some(Action::Files) => companion("crowshell-files.exe", "explorer.exe"),

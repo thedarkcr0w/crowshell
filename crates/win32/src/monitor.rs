@@ -101,9 +101,48 @@ pub fn cursor() -> Option<(i32, i32)> {
         .map(|()| (p.x, p.y))
 }
 
+/// Windows' own shell surfaces: the desktop, the stock taskbar, and the Start menu, search,
+/// Win+X menu, task view, notification center and input switcher. Several of them are windows
+/// as large as the monitor, so they would pass for a fullscreen app.
+fn is_shell_surface(h: crate::Hwnd) -> bool {
+    const CLASSES: [&str; 12] = [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+        "XamlExplorerHostIslandWindow",
+        "ForegroundStaging",
+        "MultitaskingViewFrame",
+        "TaskSwitcherWnd",
+        "Shell_InputSwitchTopLevelWindow",
+        "LauncherTipWnd",
+        "TopLevelWindowForOverflowXamlIsland",
+    ];
+    const PROCESSES: [&str; 7] = [
+        "startmenuexperiencehost.exe",
+        "searchhost.exe",
+        "searchapp.exe",
+        "shellexperiencehost.exe",
+        "shellhost.exe",
+        "textinputhost.exe",
+        "lockapp.exe",
+    ];
+    if CLASSES.contains(&h.class_name().as_str()) {
+        return true;
+    }
+    let exe = h
+        .process_id()
+        .and_then(|p| crate::process::image_path(p).ok())
+        .unwrap_or_default()
+        .to_lowercase();
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or("");
+    PROCESSES.contains(&name)
+}
+
 /// The monitor a fullscreen window covers, when `h` is one: its window rectangle covers the
 /// whole monitor (games, videos, F11). Maximized windows stop at the work area, so they do not
-/// count; the desktop (`Progman`, `WorkerW`) and this process's windows are not apps.
+/// count; Windows' shell surfaces and this process's windows are not apps.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrect>
 /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-monitorfromwindow>
 pub fn fullscreen_monitor(h: crate::Hwnd) -> Option<MonitorRects> {
@@ -112,11 +151,7 @@ pub fn fullscreen_monitor(h: crate::Hwnd) -> Option<MonitorRects> {
     if h.process_id() == Some(std::process::id()) {
         return None;
     }
-    let class = h.class_name();
-    if matches!(
-        class.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    ) {
+    if is_shell_surface(h) {
         return None;
     }
     if !h.is_visible() || h.is_minimized() {
