@@ -1,0 +1,145 @@
+<#
+.SYNOPSIS
+Installs CrowShell for the current user, or removes it.
+
+.DESCRIPTION
+Builds the release, copies the programs to %LOCALAPPDATA%\Programs\CrowShell, adds this
+user's sign-in entry (HKCU Run "CrowShell" = crowshell.exe --supervise, the same entry as
+the switch in CrowShell Settings), adds Start menu shortcuts, and switches the running dock
+to the installed copy. Only the current user's settings are touched: no shell, Winlogon,
+policy or default-app changes (AGENTS.md).
+
+A program that is running from the install folder is renamed aside (Windows allows that)
+and replaced; the old copy is deleted at the next install.
+
+.EXAMPLE
+.\scripts\install.ps1               # build, install, start at sign-in, switch the dock
+.\scripts\install.ps1 -NoBuild      # install what is already in target\release
+.\scripts\install.ps1 -Uninstall    # remove the sign-in entry, shortcuts and files
+#>
+param(
+    [switch]$Uninstall,
+    [switch]$NoBuild,
+    [switch]$NoStart
+)
+$ErrorActionPreference = 'Stop'
+
+$repo = Split-Path -Parent $PSScriptRoot
+$dest = Join-Path $env:LOCALAPPDATA 'Programs\CrowShell'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$runName = 'CrowShell'
+$menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrowShell'
+$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowfetch'
+$shortcuts = @(
+    @{ Name = 'Files'; Exe = 'crowshell-files.exe'; Info = 'CrowShell Files' },
+    @{ Name = 'Terminal'; Exe = 'crowshell-terminal.exe'; Info = 'CrowShell Terminal' },
+    @{ Name = 'Tasks'; Exe = 'crowshell-tasks.exe'; Info = 'CrowShell Tasks' },
+    @{ Name = 'CrowShell Settings'; Exe = 'crowshell-settings.exe'; Info = 'CrowShell Settings' }
+)
+
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class CrowInstall {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+}
+"@
+
+# Asks the running dock to quit (it restores the stock taskbar) and waits for every dock and
+# supervisor process to end. A supervisor stops by itself when the dock quits normally.
+function Stop-Dock {
+    $h = [CrowInstall]::FindWindowW('CrowShell.Dock', [NullString]::Value)
+    if ($h -ne [IntPtr]::Zero) {
+        Write-Host 'Closing the running dock...'
+        [void][CrowInstall]::PostMessageW($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    }
+    for ($i = 0; $i -lt 50; $i++) {
+        if (-not (Get-Process crowshell -ErrorAction SilentlyContinue)) { return }
+        Start-Sleep -Milliseconds 200
+    }
+    Write-Warning 'A CrowShell dock process is still running; continuing anyway.'
+}
+
+# Replaces (or removes) a file that may be in use: a running .exe is renamed aside first.
+function Remove-OrSetAside([string]$path) {
+    if (-not (Test-Path $path)) { return }
+    try {
+        Remove-Item $path -Force
+    } catch {
+        $aside = "$path.old-$([DateTime]::Now.Ticks)"
+        Rename-Item $path (Split-Path $aside -Leaf) -Force
+        Write-Host "  $(Split-Path $path -Leaf) is running; the old copy was set aside"
+    }
+}
+
+if ($Uninstall) {
+    Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
+    Write-Host 'Removed the sign-in entry.'
+    Stop-Dock
+    if (Test-Path $menu) { Remove-Item $menu -Recurse -Force; Write-Host 'Removed the Start menu shortcuts.' }
+    if (Test-Path $dest) {
+        Get-ChildItem $dest -File | ForEach-Object { Remove-OrSetAside $_.FullName }
+        Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host 'CrowShell is uninstalled. The stock taskbar is back.'
+    return
+}
+
+# The dock may be running from target\release, which would lock its file during the build.
+Stop-Dock
+
+if (-not $NoBuild) {
+    Write-Host 'Building the release...'
+    Push-Location $repo
+    try {
+        # cargo reports progress on stderr, which Windows PowerShell would turn into errors.
+        $ErrorActionPreference = 'Continue'
+        cargo build --release --workspace --exclude crowshell-spike 2>&1 |
+            ForEach-Object { "$_" } | Where-Object { $_ -match 'error|warning: unused|Finished' } |
+            ForEach-Object { Write-Host "  $_" }
+        $built = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($built -ne 0) { throw 'cargo build failed' }
+    } finally {
+        Pop-Location
+    }
+}
+$release = Join-Path $repo 'target\release'
+foreach ($a in $apps) {
+    if (-not (Test-Path (Join-Path $release "$a.exe"))) { throw "$a.exe is not built in $release" }
+}
+
+Stop-Dock
+
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+# Copies set aside by an earlier install, if nothing uses them any more.
+Get-ChildItem $dest -Filter '*.old-*' -File -ErrorAction SilentlyContinue |
+    ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+Write-Host "Installing to $dest"
+foreach ($a in $apps) {
+    $target = Join-Path $dest "$a.exe"
+    Remove-OrSetAside $target
+    Copy-Item (Join-Path $release "$a.exe") $target
+}
+
+$command = "`"$(Join-Path $dest 'crowshell.exe')`" --supervise"
+New-Item -Path $runKey -Force | Out-Null
+Set-ItemProperty -Path $runKey -Name $runName -Value $command
+Write-Host "Sign-in entry: $command"
+
+New-Item -ItemType Directory -Force -Path $menu | Out-Null
+$shell = New-Object -ComObject WScript.Shell
+foreach ($s in $shortcuts) {
+    $lnk = $shell.CreateShortcut((Join-Path $menu "$($s.Name).lnk"))
+    $lnk.TargetPath = Join-Path $dest $s.Exe
+    $lnk.WorkingDirectory = $dest
+    $lnk.Description = $s.Info
+    $lnk.Save()
+}
+Write-Host "Start menu shortcuts: $menu"
+
+if (-not $NoStart) {
+    Start-Process (Join-Path $dest 'crowshell.exe') -ArgumentList '--supervise'
+    Write-Host 'Started the installed dock.'
+}
+Write-Host 'Done.'
