@@ -83,6 +83,8 @@ pub enum Action {
     PowerMenu = 18,
     /// Win+V: clipboard history.
     Clipboard = 19,
+    /// Win+Tab: the overview of open windows.
+    TaskView = 20,
 }
 
 impl Action {
@@ -108,6 +110,7 @@ impl Action {
             17 => Action::MediaPrevious,
             18 => Action::PowerMenu,
             19 => Action::Clipboard,
+            20 => Action::TaskView,
             _ => return None,
         })
     }
@@ -134,6 +137,7 @@ impl Action {
             0x4E => Some(Action::Calendar),        // N
             0x58 => Some(Action::PowerMenu),       // X
             0x56 => Some(Action::Clipboard),       // V
+            0x09 => Some(Action::TaskView),        // Tab
             0x53 | 0x52 => Some(Action::Launcher), // S (search), R (run)
             _ => None,
         }

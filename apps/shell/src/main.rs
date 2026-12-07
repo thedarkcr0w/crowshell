@@ -43,6 +43,7 @@ mod quick_panel;
 mod search;
 mod stock_taskbar;
 mod switcher;
+mod taskview;
 mod theme;
 mod tray_panel;
 
@@ -77,6 +78,7 @@ const MONITOR_CLASS: &str = "CrowShell.SystemMonitor";
 const QUICK_CLASS: &str = "CrowShell.QuickSettings";
 const CALENDAR_CLASS: &str = "CrowShell.Calendar";
 const CLIP_CLASS: &str = "CrowShell.Clipboard";
+const TASKVIEW_CLASS: &str = "CrowShell.TaskView";
 const MIRROR_CLASS: &str = "CrowShell.DockMirror";
 const SWITCHER_CLASS: &str = "CrowShell.Switcher";
 const OSD_CLASS: &str = "CrowShell.Osd";
@@ -267,6 +269,8 @@ struct App {
     clip: clip_panel::Shared,
     clip_panel: Option<(Window, WindowClass, clip_panel::Mailbox)>,
     clip_open: bool,
+    taskview: Option<(Window, WindowClass, taskview::Mailbox)>,
+    taskview_open: bool,
     clip_closed_at: Option<std::time::Instant>,
     /// The window in front when the clipboard panel opened: a pick pastes there.
     clip_target: Option<crow_win32::Hwnd>,
@@ -350,6 +354,8 @@ impl App {
             clip: std::rc::Rc::new(std::cell::RefCell::new(load_clip_history())),
             clip_panel: None,
             clip_open: false,
+            taskview: None,
+            taskview_open: false,
             clip_closed_at: None,
             clip_target: None,
             monitor_closed_at: None,
@@ -453,6 +459,14 @@ impl App {
         }) {
             Ok(p) => self.clip_panel = Some(p),
             Err(e) => eprintln!("clipboard history unavailable: {e}"),
+        }
+        match create_panel(
+            TASKVIEW_CLASS,
+            "CrowShell task view",
+            taskview::TaskView::new,
+        ) {
+            Ok(p) => self.taskview = Some(p),
+            Err(e) => eprintln!("task view unavailable: {e}"),
         }
         if let Err(e) = crow_win32::clipboard::listen(win) {
             eprintln!("clipboard history not listening: {e}");
@@ -1357,6 +1371,42 @@ impl App {
     }
 
     /// The calendar above the date card (also Win+N), or closes it.
+    /// Task View over the monitor under the cursor, or closes it.
+    fn toggle_taskview(&mut self, win: Win) {
+        let Some((w, _, mailbox)) = &self.taskview else {
+            return;
+        };
+        if self.taskview_open {
+            w.win().post(taskview::HIDE, 0, 0);
+            return;
+        }
+        let me = std::process::id();
+        let windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
+            .into_iter()
+            .filter(|h| {
+                crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
+            })
+            .filter(|h| h.process_id() != Some(me))
+            .collect();
+        let Some(work) = monitor::cursor()
+            .and_then(|(x, y)| monitor::containing(x, y))
+            .or_else(monitor::primary)
+            .map(|m| m.work)
+        else {
+            return;
+        };
+        *mailbox.borrow_mut() = Some(taskview::Request {
+            windows,
+            work,
+            reply_to: win,
+        });
+        w.win().post(taskview::SHOW, 0, 0);
+        self.taskview_open = true;
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
+    }
+
     /// Opens clipboard history above the Start tile, or closes it.
     fn toggle_clipboard(&mut self, win: Win) {
         if self.clip_open {
@@ -2415,6 +2465,7 @@ impl WindowHandler for App {
                     Some(Action::Calendar) => self.toggle_calendar(win),
                     Some(Action::PowerMenu) => self.winx_menu(win),
                     Some(Action::Clipboard) => self.toggle_clipboard(win),
+                    Some(Action::TaskView) => self.toggle_taskview(win),
                     Some(Action::SwitchOpenNext) => self.open_switcher(true),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false),
                     Some(Action::SwitchNext | Action::SwitchPrev) => {
@@ -2469,6 +2520,10 @@ impl WindowHandler for App {
                 if let Some(c) = crow_win32::clipboard::read(win) {
                     self.clip.borrow_mut().add(c);
                 }
+                Some(0)
+            }
+            taskview::CLOSED => {
+                self.taskview_open = false;
                 Some(0)
             }
             clip_panel::CLOSED => {
@@ -2575,6 +2630,7 @@ impl WindowHandler for App {
                 crow_win32::clipboard::stop_listening(win);
                 win.kill_timer(TIMER_PASTE);
                 self.clip_panel = None;
+                self.taskview = None;
                 win.kill_timer(TIMER_CLOCK);
                 win.kill_timer(TIMER_PC);
                 win.kill_timer(TIMER_TRAY_QUIT);
@@ -2618,6 +2674,7 @@ enum Mode {
     SnapshotQuick(String),
     SnapshotCalendar(String),
     SnapshotClipboard(String),
+    SnapshotTaskView(String),
     SnapshotOsd(String),
 }
 
@@ -2644,6 +2701,11 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--snapshot-osd" => {
                 mode = Mode::SnapshotOsd(it.next().ok_or("--snapshot-osd needs a file path")?);
+            }
+            "--snapshot-taskview" => {
+                mode = Mode::SnapshotTaskView(
+                    it.next().ok_or("--snapshot-taskview needs a file path")?,
+                );
             }
             "--snapshot-clipboard" => {
                 mode = Mode::SnapshotClipboard(
@@ -2723,6 +2785,7 @@ fn main() -> ExitCode {
         Mode::SnapshotMonitor(path) => snapshot_monitor(&path).map(|()| 0),
         Mode::SnapshotCalendar(path) => calendar_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotClipboard(path) => clip_panel::snapshot(&path).map(|()| 0),
+        Mode::SnapshotTaskView(path) => taskview::snapshot(&path).map(|()| 0),
         Mode::SnapshotOsd(path) => {
             osd::snapshot(&path, osd::Content::Volume(crow_win32::audio::peek())).map(|()| 0)
         }
