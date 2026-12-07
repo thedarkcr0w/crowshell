@@ -85,6 +85,8 @@ const FRAME: u32 = WM_APP + 4;
 const NOTIFY_AUDIO: u32 = WM_APP + 5;
 const NOTIFY_MEDIA: u32 = WM_APP + 6;
 const NOTIFY_NETWORK: u32 = WM_APP + 7;
+/// The tray host's icons changed (ADR-0004).
+const NOTIFY_TRAY: u32 = WM_APP + 8;
 
 const HOTKEY_RESTORE: i32 = 1;
 
@@ -180,6 +182,10 @@ struct App {
     tray_panel: Option<(Window, WindowClass, tray_panel::Mailbox)>,
     /// The background apps shown in the panel, and the one a menu was opened for.
     tray_apps: Vec<crow_win32::tray::TrayApp>,
+    /// The tray host (setting `dock.tray_host`, off by default; ADR-0004).
+    tray_host: Option<crow_win32::trayhost::TrayHost>,
+    /// Hosted icons shown first in the background apps panel, by id.
+    tray_hosted: Vec<u64>,
     tray_menu_for: Option<String>,
     /// Processes of a background app asked to quit, and their executable: ended when
     /// [`TIMER_TRAY_QUIT`] fires if they are still running.
@@ -227,6 +233,8 @@ impl App {
             pc_counters: None,
             tray_panel: None,
             tray_apps: Vec::new(),
+            tray_host: None,
+            tray_hosted: Vec::new(),
             tray_menu_for: None,
             tray_quitting: None,
             hide_taskbar: hide_taskbar && settings.replace_taskbar,
@@ -359,6 +367,7 @@ impl App {
         self.dock.refresh_apps(win.dpi());
         self.update_clock(win);
         self.apply_pc_info(win);
+        self.apply_tray_host(win);
         win.post(RELAYOUT, 0, 0);
     }
 
@@ -384,21 +393,85 @@ impl App {
         }
     }
 
+    /// Starts or stops the tray host to match the setting.
+    fn apply_tray_host(&mut self, win: Win) {
+        if self.settings.tray_host && self.tray_host.is_none() {
+            match crow_win32::trayhost::TrayHost::start(Some((win, NOTIFY_TRAY))) {
+                Ok(h) => self.tray_host = Some(h),
+                Err(e) => eprintln!("tray host not started: {e}"),
+            }
+            self.update_tray_geometry(win);
+        } else if !self.settings.tray_host && self.tray_host.is_some() {
+            self.tray_host = None; // hands the icons back to Explorer
+            self.tray_hosted.clear();
+        }
+    }
+
+    /// Tells the tray host where the dock and its background-apps button are.
+    fn update_tray_geometry(&mut self, win: Win) {
+        let (Some(host), Some(rect)) = (&self.tray_host, self.rect) else {
+            return;
+        };
+        let a = self.layout(win).tray;
+        let d = win.dpi();
+        let left = rect.left + dpi::to_px(SHADOW_X + a.x, d);
+        let anchor = PxRect {
+            left,
+            top: rect.top + dpi::to_px(EDGE, d),
+            right: left + dpi::to_px(a.w, d),
+            bottom: rect.bottom,
+        };
+        host.set_geometry(rect, anchor);
+    }
+
     fn open_tray_panel(&mut self, win: Win) {
+        self.update_tray_geometry(win);
         let (Some((w, _, mailbox)), Some(rect)) = (&self.tray_panel, self.rect) else {
             return;
         };
-        self.tray_apps = crow_win32::tray::running();
         let px = dpi::to_px(32.0, win.dpi()).max(16) as u32;
-        let apps = self
-            .tray_apps
-            .iter()
-            .map(|a| tray_panel::App {
+        // Hosted icons first (real icons, tooltips and menus), then recorded tray apps that
+        // have not sent an icon to the host (Open and Quit only).
+        let mut apps = Vec::new();
+        let mut hosted_exes = std::collections::HashSet::new();
+        self.tray_hosted.clear();
+        if let Some(host) = &self.tray_host {
+            for icon in host.icons() {
+                let exe = crow_win32::process::image_path(icon.pid).ok();
+                let name = icon
+                    .tip
+                    .lines()
+                    .next()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        exe.as_deref()
+                            .and_then(crow_win32::process::file_description)
+                    })
+                    .unwrap_or_else(|| "App".into());
+                if let Some(e) = exe {
+                    hosted_exes.insert(e.to_lowercase());
+                }
+                apps.push(tray_panel::App {
+                    name: dock::utf16(&name),
+                    icon: host
+                        .with_icon(icon.id, |i| self.dock.renderer.image_from_icon(i).ok())
+                        .flatten(),
+                });
+                self.tray_hosted.push(icon.id);
+            }
+        }
+        self.tray_apps = crow_win32::tray::running()
+            .into_iter()
+            .filter(|a| !hosted_exes.contains(&a.exe.to_lowercase()))
+            .collect();
+        apps.extend(self.tray_apps.iter().map(|a| {
+            tray_panel::App {
                 name: dock::utf16(&tray_name(a)),
                 icon: crow_win32::icon::file_icon_sized(&a.exe, px)
                     .and_then(|i| self.dock.renderer.image_from_icon(&i).ok()),
-            })
-            .collect();
+            }
+        }));
         let anchor = self.layout(win).tray;
         let d = win.dpi();
         let cx = rect.left + dpi::to_px(SHADOW_X + anchor.x + anchor.w / 2.0, d);
@@ -407,6 +480,7 @@ impl App {
             apps,
             bottom_center: (cx, bottom),
             reply_to: win,
+            host_on: self.tray_host.is_some(),
         });
         w.win().post(tray_panel::SHOW, 0, 0);
         if let Some(t) = self.tooltip.as_mut() {
@@ -477,6 +551,21 @@ impl App {
     }
 
     fn on_tray_pick(&mut self, win: Win, i: usize, right: bool) {
+        if i == tray_panel::TOGGLE_HOST {
+            self.settings.tray_host = !self.settings.tray_host;
+            if let Err(e) = self.settings.save() {
+                eprintln!("settings not saved: {e}");
+            }
+            self.apply_tray_host(win);
+            return;
+        }
+        if let Some(&id) = self.tray_hosted.get(i) {
+            if let Some(h) = &self.tray_host {
+                h.click(id, right);
+            }
+            return;
+        }
+        let i = i - self.tray_hosted.len();
         let Some(app) = self.tray_apps.get(i).cloned() else {
             return;
         };
@@ -788,6 +877,7 @@ impl App {
         self.tip_for = None;
         let pc_changed = old.pc_info != self.settings.pc_info;
         self.apply_pc_info(win);
+        self.apply_tray_host(win);
         if old.dock_display != self.settings.dock_display
             || old.replace_taskbar != self.settings.replace_taskbar
             || pc_changed
@@ -1341,6 +1431,7 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            NOTIFY_TRAY => Some(0), // read when the panel opens
             tray_panel::PICKED => {
                 self.on_tray_pick(win, m.wparam, m.lparam != 0);
                 Some(0)
@@ -1421,6 +1512,7 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_PREVIEW_SHOW);
                 win.kill_timer(TIMER_PREVIEW_HIDE);
                 self.preview = None;
+                self.tray_host = None;
                 self.tray_panel = None;
                 self.tooltip = None;
                 self.menu = None;

@@ -21,6 +21,14 @@ pub struct Icon {
 }
 
 impl Icon {
+    /// Borrows an icon owned elsewhere (not destroyed on drop).
+    pub(crate) fn borrowed(handle: HICON) -> Self {
+        Self {
+            handle,
+            owned: false,
+        }
+    }
+
     /// The raw handle, for `crow-render`'s reviewed FFI.
     pub fn raw(&self) -> HICON {
         self.handle

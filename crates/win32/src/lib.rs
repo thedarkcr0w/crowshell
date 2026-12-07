@@ -32,6 +32,7 @@ pub mod startup;
 pub mod taskbar;
 pub mod toplevel;
 pub mod tray;
+pub mod trayhost;
 pub mod wallpaper;
 pub mod window;
 pub mod winevent;
