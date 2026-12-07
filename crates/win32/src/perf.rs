@@ -230,6 +230,30 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "timing, prints numbers"]
+    fn sample_cost() {
+        let c = Counters::open().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = c.sample();
+        }
+        eprintln!(
+            "Counters::sample: {:.1} ms each",
+            t.elapsed().as_secs_f64() * 100.0
+        );
+        let p = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = crate::procs::system_times();
+            let _ = crate::procs::memory();
+        }
+        eprintln!(
+            "system_times + memory: {:.3} ms each",
+            p.elapsed().as_secs_f64() * 100.0
+        );
+    }
+
+    #[test]
     fn counters_read() {
         let c = Counters::open().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));

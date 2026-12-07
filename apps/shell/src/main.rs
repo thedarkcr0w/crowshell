@@ -94,6 +94,9 @@ const TIMER_PREVIEW_SHOW: usize = 3;
 const TIMER_PC: usize = 5;
 const PC_MS: u32 = 2000;
 const TIMER_PREVIEW_HIDE: usize = 4;
+/// One-shot: a background app asked to quit has had time to exit.
+const TIMER_TRAY_QUIT: usize = 6;
+const TRAY_QUIT_MS: u32 = 3000;
 const PREVIEW_DELAY_MS: u32 = 450;
 const PREVIEW_GRACE_MS: u32 = 250;
 
@@ -178,6 +181,9 @@ struct App {
     /// The background apps shown in the panel, and the one a menu was opened for.
     tray_apps: Vec<crow_win32::tray::TrayApp>,
     tray_menu_for: Option<String>,
+    /// Processes of a background app asked to quit, and their executable: ended when
+    /// [`TIMER_TRAY_QUIT`] fires if they are still running.
+    tray_quitting: Option<(std::collections::HashSet<u32>, String)>,
     settings: Settings,
     settings_msg: u32,
     /// `--keep-taskbar` forces the stock taskbar to stay, whatever the settings say.
@@ -222,6 +228,7 @@ impl App {
             tray_panel: None,
             tray_apps: Vec::new(),
             tray_menu_for: None,
+            tray_quitting: None,
             hide_taskbar: hide_taskbar && settings.replace_taskbar,
             keep_taskbar: !hide_taskbar,
             settings,
@@ -438,13 +445,33 @@ impl App {
         }
     }
 
-    /// Asks a background app to quit by closing all its windows (it may keep running or ask
-    /// to save; Tasks can end it).
-    fn quit_tray_app(&self, app: &crow_win32::tray::TrayApp) {
+    /// Quits a background app: asks first by closing all its windows (hidden ones too), then
+    /// ends whatever is still running after [`TRAY_QUIT_MS`]. Tray apps usually treat a
+    /// closed window as "hide to the tray", so asking alone rarely quits them.
+    fn quit_tray_app(&mut self, win: Win, app: &crow_win32::tray::TrayApp) {
         let pids = pids_of(&app.exe);
+        if pids.is_empty() {
+            return;
+        }
         for h in crow_win32::toplevel::enumerate() {
             if h.process_id().is_some_and(|p| pids.contains(&p)) {
                 h.post(WM_CLOSE, 0, 0);
+            }
+        }
+        self.tray_quitting = Some((pids, app.exe.clone()));
+        win.kill_timer(TIMER_TRAY_QUIT);
+        win.set_timer(TIMER_TRAY_QUIT, TRAY_QUIT_MS);
+    }
+
+    /// Ends the processes of an app asked to quit that are still running (same executable,
+    /// so a reused PID is never hit).
+    fn finish_tray_quit(&mut self) {
+        let Some((pids, exe)) = self.tray_quitting.take() else {
+            return;
+        };
+        for pid in pids_of(&exe).intersection(&pids) {
+            if let Err(e) = crow_win32::procs::terminate(*pid) {
+                eprintln!("could not end {exe} (PID {pid}): {e}");
             }
         }
     }
@@ -470,7 +497,7 @@ impl App {
             Item {
                 id: MI_TRAY_QUIT,
                 glyph: '\u{E711}',
-                label: "Quit (close its windows)".into(),
+                label: "Quit".into(),
                 danger: true,
             },
         ];
@@ -609,7 +636,7 @@ impl App {
                     if id == MI_TRAY_OPEN {
                         self.open_tray_app(&app);
                     } else {
-                        self.quit_tray_app(&app);
+                        self.quit_tray_app(win, &app);
                     }
                 }
             }
@@ -1354,6 +1381,11 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_TIMER if m.wparam == TIMER_TRAY_QUIT => {
+                win.kill_timer(TIMER_TRAY_QUIT);
+                self.finish_tray_quit();
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_PC => {
                 self.sample_pc(win);
                 Some(0)
@@ -1385,6 +1417,7 @@ impl WindowHandler for App {
             WM_DESTROY => {
                 win.kill_timer(TIMER_CLOCK);
                 win.kill_timer(TIMER_PC);
+                win.kill_timer(TIMER_TRAY_QUIT);
                 win.kill_timer(TIMER_PREVIEW_SHOW);
                 win.kill_timer(TIMER_PREVIEW_HIDE);
                 self.preview = None;
