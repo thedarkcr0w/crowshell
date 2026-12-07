@@ -234,6 +234,22 @@ impl Renderer {
         Ok(TextStyle { format })
     }
 
+    /// Height of `text` laid out in `style` within `width` DIPs (wrapping if the style wraps).
+    pub fn measure_height(&self, text: &[u16], style: &TextStyle, width: f32) -> f32 {
+        // SAFETY: `text` and the format are valid for the call; the layout is released on drop.
+        let layout = unsafe {
+            self.dwrite
+                .CreateTextLayout(text, &style.format, width.max(1.0), 100_000.0)
+        };
+        let Ok(layout) = layout else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `m` outlives the call.
+        match unsafe { layout.GetMetrics(&mut m) } {
+            Ok(()) => m.height,
+            Err(_) => 0.0,
+        }
+    }
+
     /// Width of `text` laid out on one line in `style`, in DIPs.
     pub fn measure(&self, text: &[u16], style: &TextStyle) -> f32 {
         // SAFETY: `text` and the format are valid for the call; the layout is released on drop.

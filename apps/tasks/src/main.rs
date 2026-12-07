@@ -8,6 +8,11 @@
 //!   summed, split into apps with windows and background processes. End task ends all of an
 //!   app's processes.
 //! - **Details**: one row per process with its PID.
+//! - **Performance**: graphs for CPU (per core), memory, disk, network and GPU.
+//! - **Services**: every Win32 service with state, startup type, process, account, path,
+//!   dependencies and description; "Go to process" opens its process in Details. Read-only.
+//! - **Startup**: the Run keys and Startup folders, with programs that are missing marked;
+//!   turning entries on or off is left to Windows' Startup apps page.
 //!
 //! Sortable by any column, searchable by name or PID. Processes that refuse a limited query show
 //! "denied", never zero. End task needs a second click within 4 seconds to confirm.
@@ -24,6 +29,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod sampler;
+mod sysviews;
+mod table;
 mod view;
 
 use std::collections::VecDeque;
@@ -78,6 +85,8 @@ enum Hit {
     EndTree,
     OpenLocation,
     Priority(procs::Priority),
+    /// Services or Startup table.
+    Table(table::Hit),
 }
 
 struct Styles {
@@ -129,6 +138,8 @@ struct Model {
     opaque: bool,
     perf: Option<crow_win32::perf::Counters>,
     hist: PerfHistory,
+    services: Option<sysviews::ServicesView>,
+    startup: Option<sysviews::StartupView>,
 }
 
 /// A minute of history per graph, newest last.
@@ -207,6 +218,8 @@ impl Model {
             opaque: false,
             perf: None,
             hist: PerfHistory::default(),
+            services: None,
+            startup: None,
         })
     }
 
@@ -214,6 +227,9 @@ impl Model {
         self.sampler.sample();
         if self.mode == Mode::Performance {
             self.sample_perf();
+        }
+        if let Some(v) = &mut self.services {
+            v.refresh();
         }
         self.refresh_view();
         if let Some(k) = &self.selected
@@ -281,6 +297,53 @@ impl Model {
             self.sort,
             self.descending,
         );
+        if let Some(v) = &mut self.services {
+            v.table.set_query(&self.query);
+        }
+        if let Some(v) = &mut self.startup {
+            v.table.set_query(&self.query);
+        }
+    }
+
+    /// Whether the view is a process list (Apps or Details).
+    fn is_list(&self) -> bool {
+        matches!(self.mode, Mode::Apps | Mode::Details)
+    }
+
+    /// Where the Services and Startup tables go.
+    fn sys_area(&self, size: (f32, f32)) -> Rect {
+        Rect::new(
+            M,
+            TABLE_Y,
+            (size.0 - 2.0 * M).max(0.0),
+            (size.1 - TABLE_Y - FOOTER_H).max(0.0),
+        )
+    }
+
+    /// The table and pane of the Services or Startup view.
+    fn sys_table(&self) -> Option<(&table::Table, Option<table::Pane>)> {
+        match self.mode {
+            Mode::Services => self.services.as_ref().map(|v| {
+                let names = |pid: u32| {
+                    self.sampler
+                        .rows
+                        .iter()
+                        .find(|r| r.pid == pid)
+                        .map(|r| String::from_utf16_lossy(&r.name))
+                };
+                (&v.table, v.pane(&names))
+            }),
+            Mode::Startup => self.startup.as_ref().map(|v| (&v.table, v.pane())),
+            _ => None,
+        }
+    }
+
+    fn sys_table_mut(&mut self) -> Option<&mut table::Table> {
+        match self.mode {
+            Mode::Services => self.services.as_mut().map(|v| &mut v.table),
+            Mode::Startup => self.startup.as_mut().map(|v| &mut v.table),
+            _ => None,
+        }
     }
 
     fn selected_item(&self) -> Option<&Item> {
@@ -293,7 +356,7 @@ impl Model {
 
     /// Whether the detail pane is shown (something selected in a list view).
     fn pane_open(&self) -> bool {
-        self.mode != Mode::Performance && self.selected_item().is_some()
+        self.is_list() && self.selected_item().is_some()
     }
 
     fn pane(&self, size: (f32, f32)) -> Rect {
@@ -383,15 +446,15 @@ impl Model {
         out
     }
 
-    fn segments(&self) -> [(Mode, Rect); 3] {
+    fn segments(&self) -> [(Mode, Rect); 5] {
         let y = HEADER_Y + 4.0;
+        let s = |i: f32| Rect::new(M + 92.0 + i * SEG_W, y, SEG_W, 32.0);
         [
-            (Mode::Apps, Rect::new(M + 92.0, y, SEG_W, 32.0)),
-            (Mode::Details, Rect::new(M + 92.0 + SEG_W, y, SEG_W, 32.0)),
-            (
-                Mode::Performance,
-                Rect::new(M + 92.0 + 2.0 * SEG_W, y, SEG_W, 32.0),
-            ),
+            (Mode::Apps, s(0.0)),
+            (Mode::Details, s(1.0)),
+            (Mode::Performance, s(2.0)),
+            (Mode::Services, s(3.0)),
+            (Mode::Startup, s(4.0)),
         ]
     }
 
@@ -401,6 +464,11 @@ impl Model {
         }
         if self.mode == Mode::Details && self.tree_button().contains(x, y) {
             return Some(Hit::Tree);
+        }
+        if let Some((t, pane)) = self.sys_table() {
+            return t
+                .hit(self.sys_area(size), pane.as_ref(), x, y)
+                .map(Hit::Table);
         }
         if self.pane_open() {
             if let Some((h, _)) = self
@@ -459,6 +527,30 @@ impl Model {
                 self.icons.insert(key, img);
             }
         }
+        // Startup entries can be shortcuts and documents: use the shell's icon for those.
+        let shell: Vec<String> = self
+            .sys_table()
+            .map(|(t, _)| {
+                t.visible(self.sys_area(size))
+                    .filter_map(|r| r.icon.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for p in shell {
+            let key = p.to_lowercase();
+            if !self.icons.contains_key(&key) {
+                let img = crow_win32::files::icon(&p, px).and_then(|b| {
+                    let scale = dpi::BASE_DPI as f32 * b.width as f32 / ICON;
+                    let pixels = crow_render::Pixels {
+                        width: b.width,
+                        height: b.height,
+                        data: b.data,
+                    };
+                    self.renderer.image_from_pixels(&pixels, scale).ok()
+                });
+                self.icons.insert(key, img);
+            }
+        }
     }
 
     fn icon_for(&self, item: &Item) -> Option<&Image> {
@@ -483,7 +575,7 @@ impl Model {
             TEXT,
         );
         let segs = self.segments();
-        let track = Rect::new(segs[0].1.x, segs[0].1.y, 3.0 * SEG_W, 32.0);
+        let track = Rect::new(segs[0].1.x, segs[0].1.y, segs.len() as f32 * SEG_W, 32.0);
         c.fill_round_rect(track, 10.0, CARD);
         for (mode, r) in segs {
             let on = self.mode == mode;
@@ -496,6 +588,8 @@ impl Model {
                 Mode::Apps => "Apps",
                 Mode::Details => "Details",
                 Mode::Performance => "Performance",
+                Mode::Services => "Services",
+                Mode::Startup => "Startup",
             };
             c.text(
                 &utf16(label),
@@ -528,6 +622,12 @@ impl Model {
 
         if self.mode == Mode::Performance {
             self.draw_perf(c, size);
+            self.draw_footer(c, size);
+            return;
+        }
+        if let Some((t, pane)) = self.sys_table() {
+            let icon = |p: &str| self.icons.get(&p.to_lowercase()).and_then(|o| o.as_ref());
+            t.draw(c, &self.renderer, self.sys_area(size), pane.as_ref(), &icon);
             self.draw_footer(c, size);
             return;
         }
@@ -1173,9 +1273,19 @@ impl Model {
         let (w, h) = size;
         let fy = h - FOOTER_H;
         c.fill_rect(Rect::new(M, fy, w - 2.0 * M, 1.0), BORDER);
-        if self.mode == Mode::Performance {
-            let note = self.status.clone().unwrap_or_else(|| {
-                "Performance counters, sampled once a second while this view is open".into()
+        if !self.is_list() {
+            let note = self.status.clone().unwrap_or_else(|| match self.mode {
+                Mode::Services => self
+                    .services
+                    .as_ref()
+                    .map(|v| v.footer())
+                    .unwrap_or_default(),
+                Mode::Startup => self
+                    .startup
+                    .as_ref()
+                    .map(|v| v.footer())
+                    .unwrap_or_default(),
+                _ => "Performance counters, sampled once a second while this view is open".into(),
             });
             c.text(
                 &utf16(&note),
@@ -1333,6 +1443,50 @@ impl App {
         win.invalidate();
     }
 
+    /// A button in the Services or Startup pane.
+    fn sys_action(&mut self, win: Win, i: usize) {
+        use sysviews::{ServiceAction, StartupAction};
+        let svc = self.model.services.as_ref().and_then(|v| v.action(i));
+        let st = self.model.startup.as_ref().and_then(|v| v.action(i));
+        let open = |what: &str, target: &str| {
+            crow_win32::shell::open(target)
+                .err()
+                .map(|e| format!("Can't open {what}: {}", e.message()))
+        };
+        match (svc, st) {
+            (Some(ServiceAction::GoToProcess(pid)), _) => {
+                self.set_mode(win, Mode::Details);
+                self.model.query.clear();
+                self.model.tree = false;
+                self.model.refresh_view();
+                let key = format!("pid:{pid}");
+                if let Some(k) = self
+                    .model
+                    .lines
+                    .iter()
+                    .position(|l| matches!(l, Line::Item(it) if it.key == key))
+                {
+                    self.model.selected = Some(key);
+                    self.model.scroll = (k as f32 * ROW_H - 3.0 * ROW_H).max(0.0);
+                    self.model.refresh_selected_user();
+                } else {
+                    self.model.status = Some(format!("PID {pid} is no longer running"));
+                }
+            }
+            (Some(ServiceAction::OpenConsole), _) => {
+                self.model.status = open("the Services console", "services.msc");
+            }
+            (_, Some(StartupAction::OpenLocation(dir))) => {
+                self.model.status = open("the folder", &dir);
+            }
+            (_, Some(StartupAction::OpenSettings)) => {
+                self.model.status = open("Startup apps", "ms-settings:startupapps");
+            }
+            (None, None) => {}
+        }
+        win.invalidate();
+    }
+
     fn set_mode(&mut self, win: Win, mode: Mode) {
         if self.model.mode != mode {
             self.model.mode = mode;
@@ -1341,6 +1495,19 @@ impl App {
                 self.model.sample_perf();
             } else {
                 self.model.perf = None; // close the counters when not shown
+            }
+            // The Services and Startup data is read only while its view is shown.
+            self.model.services = None;
+            self.model.startup = None;
+            let opened = match mode {
+                Mode::Services => sysviews::ServicesView::open(&self.model.renderer)
+                    .map(|v| self.model.services = Some(v)),
+                Mode::Startup => sysviews::StartupView::open(&self.model.renderer)
+                    .map(|v| self.model.startup = Some(v)),
+                _ => Ok(()),
+            };
+            if let Err(e) = opened {
+                self.model.status = Some(format!("Can't show this view: {}", e.message()));
             }
             self.model.selected = None;
             self.model.end_armed = None;
@@ -1410,12 +1577,21 @@ impl WindowHandler for App {
                 let hit = self.model.hit(Self::size(win), x, y);
                 if hit != self.model.hover {
                     self.model.hover = hit;
+                    if let Some(t) = self.model.sys_table_mut() {
+                        t.hover = match hit {
+                            Some(Hit::Table(h)) => Some(h),
+                            _ => None,
+                        };
+                    }
                     win.invalidate();
                 }
                 Some(0)
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
+                if let Some(t) = self.model.sys_table_mut() {
+                    t.hover = None;
+                }
                 if self.model.hover.take().is_some() {
                     win.invalidate();
                 }
@@ -1423,6 +1599,12 @@ impl WindowHandler for App {
             }
             WM_MOUSEWHEEL => {
                 let size = Self::size(win);
+                let area = self.model.sys_area(size);
+                if let Some(t) = self.model.sys_table_mut() {
+                    t.wheel(m.wheel_delta() as f32 / 120.0, area);
+                    win.invalidate();
+                    return Some(0);
+                }
                 let next = (self.model.scroll - m.wheel_delta() as f32 / 120.0 * ROW_H * 3.0)
                     .clamp(0.0, self.model.max_scroll(size));
                 if next != self.model.scroll {
@@ -1451,6 +1633,14 @@ impl WindowHandler for App {
                         }
                         self.model.refresh_selected_user();
                         self.model.end_armed = None;
+                        self.model.status = None;
+                        win.invalidate();
+                    }
+                    Some(Hit::Table(table::Hit::Action(i))) => self.sys_action(win, i),
+                    Some(Hit::Table(h)) => {
+                        if let Some(t) = self.model.sys_table_mut() {
+                            t.click(h);
+                        }
                         self.model.status = None;
                         win.invalidate();
                     }
@@ -1502,6 +1692,21 @@ impl WindowHandler for App {
             }
             WM_KEYDOWN => {
                 let k = m.vkey();
+                let step = match k {
+                    _ if k == VK_DOWN.0 => 1,
+                    _ if k == VK_UP.0 => -1,
+                    _ if k == VK_NEXT.0 => 15,
+                    _ if k == VK_PRIOR.0 => -15,
+                    _ => 0,
+                };
+                let area = self.model.sys_area(Self::size(win));
+                if step != 0
+                    && let Some(t) = self.model.sys_table_mut()
+                {
+                    t.step(step, area);
+                    win.invalidate();
+                    return Some(0);
+                }
                 if k == VK_DOWN.0 {
                     self.select_step(win, 1);
                 } else if k == VK_UP.0 {
@@ -1606,13 +1811,21 @@ fn run() -> crow_win32::Result<()> {
 }
 
 /// Renders the window offscreen after two samples (one second apart) to review the design.
-/// `CROWSHELL_SNAPSHOT_MODE=details` shows the Details view.
+/// `CROWSHELL_SNAPSHOT_MODE=details|performance|services|startup` shows that view.
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
     m.opaque = true;
     match std::env::var("CROWSHELL_SNAPSHOT_MODE").as_deref() {
         Ok("details") => m.mode = Mode::Details,
         Ok("performance") => m.mode = Mode::Performance,
+        Ok("services") => {
+            m.mode = Mode::Services;
+            m.services = Some(sysviews::ServicesView::open(&m.renderer)?);
+        }
+        Ok("startup") => {
+            m.mode = Mode::Startup;
+            m.startup = Some(sysviews::StartupView::open(&m.renderer)?);
+        }
         _ => {}
     }
     m.sample();
@@ -1637,6 +1850,13 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
     }
     m.refresh_selected_user();
     m.hover = Some(Hit::Row(4));
+    let area = m.sys_area(size);
+    if let Some(t) = m.sys_table_mut() {
+        t.step(2, area);
+        t.step(1, area);
+        t.hover = Some(table::Hit::Row(5));
+    }
+    m.ensure_icons(size, d);
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
     m.renderer.snapshot(w, h, d, path, |c| m.draw(c))?;
     println!(

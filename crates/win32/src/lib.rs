@@ -28,6 +28,7 @@ pub mod procs;
 pub mod services;
 pub mod session;
 pub mod shell;
+pub mod startup;
 pub mod taskbar;
 pub mod toplevel;
 pub mod tray;

@@ -15,6 +15,10 @@ pub enum Mode {
     Details,
     /// Graphs instead of a list (see main.rs); the list is empty.
     Performance,
+    /// Windows services (see sysviews.rs); the process list is empty.
+    Services,
+    /// Programs started at sign-in (see sysviews.rs); the process list is empty.
+    Startup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,7 +123,7 @@ pub fn build(
             || r.pid.to_string() == q
     };
     match mode {
-        Mode::Performance => Vec::new(),
+        Mode::Performance | Mode::Services | Mode::Startup => Vec::new(),
         Mode::Details if tree && q.is_empty() => {
             // Children under parents. A parent PID that is gone (or reused by a younger
             // process) makes the child a root.

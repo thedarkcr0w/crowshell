@@ -1,0 +1,260 @@
+//! Programs Windows starts at sign-in: the `Run` registry keys and the Startup folders.
+//!
+//! - <https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys>
+//! - <https://learn.microsoft.com/en-us/windows/win32/shell/knownfolderid> (`FOLDERID_Startup`,
+//!   `FOLDERID_CommonStartup`)
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regenumvaluew>
+//!
+//! Read-only. Whether Windows' Startup apps page has turned an entry off is kept in a registry
+//! format Microsoft does not document, so it is not read here; the Settings page
+//! (`ms-settings:startupapps`) is the place to turn entries on or off.
+
+use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
+    RegEnumValueW, RegOpenKeyExW,
+};
+use windows::core::{PCWSTR, PWSTR};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Location {
+    /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+    UserRun,
+    /// `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`
+    MachineRun,
+    /// `HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run` (32-bit programs)
+    MachineRun32,
+    /// The user's Startup folder.
+    UserFolder,
+    /// The Startup folder for all users.
+    CommonFolder,
+}
+
+impl Location {
+    pub fn label(self) -> &'static str {
+        match self {
+            Location::UserRun => "Registry (user)",
+            Location::MachineRun => "Registry (machine)",
+            Location::MachineRun32 => "Registry (machine, 32-bit)",
+            Location::UserFolder => "Startup folder",
+            Location::CommonFolder => "Startup folder (all users)",
+        }
+    }
+
+    /// Applies to every user of the PC (rather than only the signed-in user).
+    pub fn all_users(self) -> bool {
+        matches!(
+            self,
+            Location::MachineRun | Location::MachineRun32 | Location::CommonFolder
+        )
+    }
+
+    pub fn where_text(self) -> &'static str {
+        match self {
+            Location::UserRun => r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            Location::MachineRun => r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+            Location::MachineRun32 => {
+                r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
+            }
+            Location::UserFolder | Location::CommonFolder => "",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    /// The value name, or the file name without extension for folder entries.
+    pub name: String,
+    /// The command line (registry), or the file's full path (folder).
+    pub command: String,
+    pub location: Location,
+    /// The program the command runs (or the file itself), when it can be told.
+    pub program: Option<String>,
+}
+
+/// Every startup entry, user entries first.
+pub fn list() -> Vec<Entry> {
+    let mut out = Vec::new();
+    let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let run32 = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+    for (root, sub, loc) in [
+        (HKEY_CURRENT_USER, run, Location::UserRun),
+        (HKEY_LOCAL_MACHINE, run, Location::MachineRun),
+        (HKEY_LOCAL_MACHINE, run32, Location::MachineRun32),
+    ] {
+        for (name, command) in string_values(root, sub) {
+            let program = program_of(&command);
+            out.push(Entry {
+                name,
+                command,
+                location: loc,
+                program,
+            });
+        }
+    }
+    for (k, loc) in [
+        (crate::files::Known::Startup, Location::UserFolder),
+        (crate::files::Known::CommonStartup, Location::CommonFolder),
+    ] {
+        let Some(dir) = crate::files::known_folder(k) else {
+            continue;
+        };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("desktop.ini"))
+                || !path.is_file()
+            {
+                continue;
+            }
+            let full = path.to_string_lossy().into_owned();
+            out.push(Entry {
+                name: path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                command: full.clone(),
+                location: loc,
+                program: Some(full),
+            });
+        }
+    }
+    out
+}
+
+/// The `REG_SZ` and `REG_EXPAND_SZ` values of a key (expanded), in registry order.
+fn string_values(root: HKEY, sub: &str) -> Vec<(String, String)> {
+    let mut key = HKEY::default();
+    let w = crate::wide(sub);
+    // SAFETY: well-known root, NUL-terminated subkey; the key is closed below.
+    if unsafe { RegOpenKeyExW(root, PCWSTR(w.as_ptr()), None, KEY_READ, &mut key) } != ERROR_SUCCESS
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut name = vec![0u16; 16384];
+    let mut data = vec![0u16; 16384];
+    for i in 0.. {
+        let mut name_len = name.len() as u32;
+        let mut data_len = (data.len() * 2) as u32;
+        let mut kind = 0u32;
+        // SAFETY: both buffers hold the lengths passed; the reserved pointer is unused.
+        let r = unsafe {
+            RegEnumValueW(
+                key,
+                i,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut name_len,
+                None,
+                Some(&mut kind),
+                Some(data.as_mut_ptr().cast()),
+                Some(&mut data_len),
+            )
+        };
+        if r == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if r != ERROR_SUCCESS || (kind != REG_SZ.0 && kind != REG_EXPAND_SZ.0) {
+            continue; // too long for the buffers, or not a string
+        }
+        let units = (data_len as usize / 2).min(data.len());
+        let mut value = String::from_utf16_lossy(&data[..units]);
+        while value.ends_with('\0') {
+            value.pop();
+        }
+        if kind == REG_EXPAND_SZ.0 {
+            value = expand_env(&value);
+        }
+        out.push((String::from_utf16_lossy(&name[..name_len as usize]), value));
+    }
+    // SAFETY: closes the key opened above.
+    let _ = unsafe { RegCloseKey(key) };
+    out
+}
+
+/// Replaces `%NAME%` with environment variables (unknown names are left as they are).
+pub fn expand_env(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + 1..];
+        match after.find('%') {
+            Some(b) => {
+                let name = &after[..b];
+                match std::env::var(name) {
+                    Ok(v) if !name.is_empty() => out.push_str(&v),
+                    _ => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[b + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The program a command line runs: the quoted first token, or everything up to `.exe`, or
+/// the first word. `None` when nothing that looks like a path is found.
+pub fn program_of(command: &str) -> Option<String> {
+    let c = expand_env(command.trim());
+    let p = if let Some(rest) = c.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").to_string()
+    } else if let Some(i) = c.to_ascii_lowercase().find(".exe") {
+        c[..i + 4].to_string()
+    } else {
+        c.split_whitespace().next().unwrap_or("").to_string()
+    };
+    (!p.is_empty()).then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_program_in_a_command() {
+        assert_eq!(
+            program_of(r#""C:\Program Files\App\app.exe" --min"#).as_deref(),
+            Some(r"C:\Program Files\App\app.exe")
+        );
+        assert_eq!(
+            program_of(r"C:\Program Files\App\app.exe /background").as_deref(),
+            Some(r"C:\Program Files\App\app.exe")
+        );
+        assert_eq!(
+            program_of("rundll32 x.dll,Run").as_deref(),
+            Some("rundll32")
+        );
+        assert_eq!(program_of("  ").as_deref(), None);
+    }
+
+    #[test]
+    fn expands_environment_variables() {
+        let windir = std::env::var("windir").unwrap();
+        assert_eq!(expand_env(r"%windir%\x"), format!(r"{windir}\x"));
+        assert_eq!(expand_env("100% sure"), "100% sure");
+        assert_eq!(expand_env("%NO_SUCH_VAR_123%"), "%NO_SUCH_VAR_123%");
+    }
+
+    #[test]
+    fn lists_without_failing() {
+        let all = list();
+        assert!(
+            all.iter()
+                .all(|e| !e.name.is_empty() || !e.command.is_empty())
+        );
+    }
+}
