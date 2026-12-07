@@ -34,6 +34,7 @@ mod launcher;
 mod layout;
 mod mirror;
 mod monitor_panel;
+mod osd;
 mod pins;
 mod preview;
 mod quick_panel;
@@ -75,6 +76,7 @@ const QUICK_CLASS: &str = "CrowShell.QuickSettings";
 const CALENDAR_CLASS: &str = "CrowShell.Calendar";
 const MIRROR_CLASS: &str = "CrowShell.DockMirror";
 const SWITCHER_CLASS: &str = "CrowShell.Switcher";
+const OSD_CLASS: &str = "CrowShell.Osd";
 /// Samples of PC history kept for the system monitor (2 s each: a minute).
 const PC_HISTORY: usize = 30;
 
@@ -202,6 +204,8 @@ struct App {
     quick: Option<(Window, WindowClass, quick_panel::Mailbox)>,
     /// The Alt+Tab window switcher.
     switcher: Option<(Window, WindowClass, switcher::Mailbox)>,
+    /// The volume and media pop-up.
+    osd: Option<(Window, WindowClass, osd::Mailbox)>,
     /// Docks on the other monitors (setting `dock.all_displays`).
     mirrors: Vec<mirror::Mirror>,
     mirror_class: Option<WindowClass>,
@@ -281,6 +285,7 @@ impl App {
             monitor_open: false,
             quick: None,
             switcher: None,
+            osd: None,
             mirrors: Vec::new(),
             mirror_class: None,
             input_from: None,
@@ -385,6 +390,10 @@ impl App {
         }) {
             Ok(p) => self.calendar = Some(p),
             Err(e) => eprintln!("calendar unavailable: {e}"),
+        }
+        match create_osd() {
+            Ok(p) => self.osd = Some(p),
+            Err(e) => eprintln!("volume pop-up unavailable: {e}"),
         }
         match create_switcher() {
             Ok(p) => self.switcher = Some(p),
@@ -944,6 +953,84 @@ impl App {
         let d = win.dpi();
         let cx = rect.left + dpi::to_px(SHADOW_X + anchor.x + anchor.w / 2.0, d);
         Some((cx, rect.top + dpi::to_px(EDGE - TIP_GAP, d)))
+    }
+
+    /// A volume or media key: apply it and show the pop-up above the dock under the cursor.
+    fn media_key(&mut self, win: Win, a: crow_win32::winkey::Action) {
+        use crow_win32::winkey::Action;
+        let content = match a {
+            Action::VolumeUp | Action::VolumeDown | Action::VolumeMute => {
+                let Some(audio) = &self.audio else {
+                    return;
+                };
+                let now = audio.get();
+                if let Some((level, muted)) = now {
+                    match a {
+                        Action::VolumeMute => audio.set_mute(!muted),
+                        _ => {
+                            let step = if a == Action::VolumeUp { 0.02 } else { -0.02 };
+                            audio.set_level(((level + step) * 50.0).round() / 50.0);
+                            if muted {
+                                audio.set_mute(false); // as Windows does
+                            }
+                        }
+                    }
+                }
+                osd::Content::Volume(audio.get())
+            }
+            _ => {
+                let Some(m) = &self.media else { return };
+                let cur = m.current();
+                let what = match a {
+                    Action::MediaNext => {
+                        m.next();
+                        "Next track"
+                    }
+                    Action::MediaPrevious => {
+                        m.previous();
+                        "Previous track"
+                    }
+                    _ => {
+                        m.toggle();
+                        if cur.as_ref().is_some_and(|c| c.playing) {
+                            "Paused"
+                        } else {
+                            "Playing"
+                        }
+                    }
+                };
+                let (title, artist, playing) = cur
+                    .map(|c| (c.title, c.artist, c.playing))
+                    .unwrap_or_default();
+                osd::Content::Media(title, artist, playing, what)
+            }
+        };
+        // Above the dock on the monitor under the cursor (a mirror's, or this one).
+        let cursor = monitor::cursor();
+        let rect = cursor
+            .and_then(|(x, y)| {
+                self.mirrors.iter().find(|m| {
+                    x >= m.mon.monitor.left
+                        && x < m.mon.monitor.right
+                        && y >= m.mon.monitor.top
+                        && y < m.mon.monitor.bottom
+                })
+            })
+            .and_then(|m| m.rect)
+            .or(self.rect);
+        let (Some(rect), Some((w, _, mailbox))) = (rect, &self.osd) else {
+            return;
+        };
+        let d = win.dpi();
+        let at = (
+            (rect.left + rect.right) / 2,
+            rect.top + dpi::to_px(EDGE - TIP_GAP, d),
+        );
+        *mailbox.borrow_mut() = Some(osd::Request {
+            content,
+            bottom_center: at,
+        });
+        w.win().post(osd::SHOW, 0, 0);
     }
 
     /// Opens the window switcher (Alt+Tab) on the monitor under the cursor, with the windows
@@ -2102,6 +2189,14 @@ impl WindowHandler for App {
                             w.win().post(switcher::COMMIT, 0, 0);
                         }
                     }
+                    Some(
+                        a @ (Action::VolumeUp
+                        | Action::VolumeDown
+                        | Action::VolumeMute
+                        | Action::MediaPlayPause
+                        | Action::MediaNext
+                        | Action::MediaPrevious),
+                    ) => self.media_key(win, a),
                     Some(Action::SwitchCancel) => {
                         if let Some((w, _, _)) = &self.switcher {
                             w.win().post(switcher::HIDE, 0, 0);
@@ -2230,6 +2325,7 @@ impl WindowHandler for App {
                 self.monitor = None;
                 self.mirrors.clear();
                 self.switcher = None;
+                self.osd = None;
                 self.quick = None;
                 self.calendar = None;
                 self.tooltip = None;
@@ -2259,6 +2355,7 @@ enum Mode {
     SnapshotMonitor(String),
     SnapshotQuick(String),
     SnapshotCalendar(String),
+    SnapshotOsd(String),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -2281,6 +2378,9 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--snapshot-quick" => {
                 mode = Mode::SnapshotQuick(it.next().ok_or("--snapshot-quick needs a file path")?);
+            }
+            "--snapshot-osd" => {
+                mode = Mode::SnapshotOsd(it.next().ok_or("--snapshot-osd needs a file path")?);
             }
             "--snapshot-calendar" => {
                 mode = Mode::SnapshotCalendar(
@@ -2354,6 +2454,9 @@ fn main() -> ExitCode {
         Mode::SnapshotTray(path) => snapshot_tray(&path),
         Mode::SnapshotMonitor(path) => snapshot_monitor(&path).map(|()| 0),
         Mode::SnapshotCalendar(path) => calendar_panel::snapshot(&path).map(|()| 0),
+        Mode::SnapshotOsd(path) => {
+            osd::snapshot(&path, osd::Content::Volume(crow_win32::audio::peek())).map(|()| 0)
+        }
         Mode::SnapshotQuick(path) => {
             let devices = crow_win32::sound::devices().unwrap_or_default();
             let out = devices.iter().find(|d| d.output && d.default);
@@ -2731,6 +2834,21 @@ fn create_panel<H: WindowHandler + 'static, M: Default + Clone>(
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(make(mailbox.clone())?))?;
+    Ok((window, class, mailbox))
+}
+
+/// The volume and media pop-up: shown without taking the focus.
+fn create_osd() -> crow_win32::Result<(Window, WindowClass, osd::Mailbox)> {
+    let class = WindowClass::register(OSD_CLASS)?;
+    let mailbox: osd::Mailbox = Default::default();
+    let opts = WindowOptions {
+        title: "CrowShell volume".into(),
+        kind: WindowKind::LayeredDock,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(osd::Osd::new(mailbox.clone())?))?;
     Ok((window, class, mailbox))
 }
 

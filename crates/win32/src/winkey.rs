@@ -7,7 +7,8 @@
 //! quick settings and calendar, and Ctrl+Shift+Esc opens Tasks ([`Action`]). Any other key
 //! first (Win+R, Win+Shift+S...): the held press is replayed just before that key, so every
 //! other shortcut still works. Alt+Tab opens CrowShell's window switcher: Tab and Shift+Tab
-//! (or the arrows) move while Alt is held, Esc cancels, releasing Alt switches. The hook steps aside (the key
+//! (or the arrows) move while Alt is held, Esc cancels, releasing Alt switches. The volume and
+//! media keys are applied by the dock, which shows its own pop-up instead of Windows'. The hook steps aside (the key
 //! goes to Windows as usual) when it is off, when a fullscreen app is in front (games), when
 //! Ctrl, Alt or Shift is already down, and when the foreground window is elevated (UIPI would
 //! drop the replayed keys there). Safety fallback: while the dock is not responding
@@ -71,6 +72,13 @@ pub enum Action {
     SwitchCommit = 10,
     /// Esc while Alt is held: close the switcher.
     SwitchCancel = 11,
+    /// Volume keys and media keys (the dock shows its own pop-up instead of Windows').
+    VolumeUp = 12,
+    VolumeDown = 13,
+    VolumeMute = 14,
+    MediaPlayPause = 15,
+    MediaNext = 16,
+    MediaPrevious = 17,
 }
 
 impl Action {
@@ -88,8 +96,27 @@ impl Action {
             9 => Action::SwitchPrev,
             10 => Action::SwitchCommit,
             11 => Action::SwitchCancel,
+            12 => Action::VolumeUp,
+            13 => Action::VolumeDown,
+            14 => Action::VolumeMute,
+            15 => Action::MediaPlayPause,
+            16 => Action::MediaNext,
+            17 => Action::MediaPrevious,
             _ => return None,
         })
+    }
+
+    /// The volume and media keys CrowShell handles (VK_VOLUME_*, VK_MEDIA_*).
+    pub fn for_media_key(vk: u32) -> Option<Self> {
+        match vk {
+            0xAF => Some(Action::VolumeUp),
+            0xAE => Some(Action::VolumeDown),
+            0xAD => Some(Action::VolumeMute),
+            0xB3 => Some(Action::MediaPlayPause),
+            0xB0 => Some(Action::MediaNext),
+            0xB1 => Some(Action::MediaPrevious),
+            _ => None,
+        }
     }
 
     /// The Win+<key> shortcuts CrowShell takes over.
@@ -306,6 +333,8 @@ const MSG_REPLAY: u32 = WM_APP + 2;
 static STATE: Mutex<LoneWin> = Mutex::new(LoneWin::new());
 static SWITCH: Mutex<AltTab> = Mutex::new(AltTab::new());
 const MSG_COMMIT: u32 = WM_APP + 4;
+/// Tell the dock without the masking key (it takes no foreground).
+const MSG_NOTIFY: u32 = WM_APP + 5;
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
@@ -393,6 +422,7 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
                         notify(a);
                     });
                 }
+                MSG_NOTIFY => notify(msg.wParam.0),
                 MSG_COMMIT => {
                     // The masking key, then the Alt release the hook held back, then switch.
                     let (vk, ext) = (msg.wParam.0 as u16, msg.lParam.0 != 0);
@@ -446,6 +476,20 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         if info.dwExtraInfo != OWN_INPUT {
             let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let tid = HOOK_THREAD.load(Ordering::SeqCst);
+            // Volume and media keys: the dock applies them and shows its pop-up. Presses (and
+            // auto-repeats) are posted; releases are swallowed too.
+            if let Some(a) = Action::for_media_key(info.vkCode)
+                && ENABLED.load(Ordering::SeqCst)
+                && dock_responding()
+            {
+                if pressed {
+                    // SAFETY: a plain message to our hook thread.
+                    let _ = unsafe {
+                        PostThreadMessageW(tid, MSG_NOTIFY, WPARAM(a as usize), LPARAM(0))
+                    };
+                }
+                return LRESULT(1);
+            }
             // The window switcher (Alt+Tab).
             {
                 let mut sw = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
