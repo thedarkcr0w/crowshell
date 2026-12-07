@@ -90,6 +90,24 @@ pub fn is_cloaked(win: Hwnd) -> bool {
     r.is_ok() && cloaked != 0
 }
 
+/// A window's visible bounds (without the invisible resize borders `GetWindowRect`
+/// includes), physical pixels.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute>
+pub fn frame_bounds(win: Hwnd) -> Option<crate::PxRect> {
+    let mut r = windows::Win32::Foundation::RECT::default();
+    // SAFETY: `r` is a RECT as documented for DWMWA_EXTENDED_FRAME_BOUNDS and outlives the call.
+    unsafe {
+        DwmGetWindowAttribute(
+            win.raw(),
+            windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut _ as *mut c_void,
+            size_of::<windows::Win32::Foundation::RECT>() as u32,
+        )
+    }
+    .ok()
+    .map(|()| crate::PxRect::from(r))
+}
+
 /// A live DWM thumbnail of another window, drawn by the compositor into one of our windows.
 /// Unregistered on drop (Microsoft Learn: "DWM Thumbnail Overview", `DwmRegisterThumbnail`).
 pub struct Thumbnail(isize);

@@ -85,6 +85,8 @@ pub enum Action {
     Clipboard = 19,
     /// Win+Tab: the overview of open windows.
     TaskView = 20,
+    /// Win+Shift+S or Print Screen: the screenshot tool.
+    Screenshot = 21,
 }
 
 impl Action {
@@ -111,6 +113,7 @@ impl Action {
             18 => Action::PowerMenu,
             19 => Action::Clipboard,
             20 => Action::TaskView,
+            21 => Action::Screenshot,
             _ => return None,
         })
     }
@@ -152,6 +155,9 @@ pub enum Verdict {
     Swallow,
     /// Another key while Win is held back: replay the Win press, then this key.
     ReplayWinThen,
+    /// Another key while Win and Shift are held back (Win+Shift+Left): replay Win, then
+    /// Shift (the vk given), then this key.
+    ReplayWinShiftThen(u32),
     /// Swallowed; the dock does this.
     Do(Action),
 }
@@ -166,6 +172,12 @@ pub struct LoneWin {
     consumed: bool,
     /// A key whose press was taken: its release is swallowed.
     swallow_up: Option<u32>,
+    /// Shift pressed while Win is held back (perhaps Win+Shift+S): held back too.
+    shift: Option<u32>,
+}
+
+fn is_shift(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
 }
 
 impl LoneWin {
@@ -175,12 +187,18 @@ impl LoneWin {
             held_back: false,
             consumed: false,
             swallow_up: None,
+            shift: None,
         }
     }
 
     pub fn key(&mut self, vk: u32, pressed: bool, take_over: bool) -> Verdict {
         if !pressed && self.swallow_up == Some(vk) {
             self.swallow_up = None;
+            return Verdict::Swallow;
+        }
+        // The release of a Shift that Windows never saw.
+        if !pressed && self.shift == Some(vk) {
+            self.shift = None;
             return Verdict::Swallow;
         }
         let is_win = vk == VK_LWIN || vk == VK_RWIN;
@@ -213,6 +231,25 @@ impl LoneWin {
                     (true, true) => Verdict::Swallow, // Windows never saw the press
                     _ => Verdict::Pass,
                 }
+            }
+            // Shift while Win is held back: wait for the next key (Win+Shift+S).
+            (Some(_), false, true) if self.held_back && is_shift(vk) => {
+                self.shift = Some(vk);
+                self.consumed = true;
+                Verdict::Swallow
+            }
+            // Win+Shift+S: CrowShell's screenshot tool.
+            (Some(_), false, true) if self.held_back && self.shift.is_some() && vk == 0x53 => {
+                self.consumed = true;
+                self.swallow_up = Some(vk);
+                Verdict::Do(Action::Screenshot)
+            }
+            // Win+Shift+<another key>: Windows' (move a window to the other monitor ...).
+            (Some(_), _, true) if self.held_back && self.shift.is_some() => {
+                let shift = self.shift.take().unwrap_or(0xA0);
+                self.held_back = false;
+                self.consumed = false;
+                Verdict::ReplayWinShiftThen(shift)
             }
             // Win+E, Win+I, Win+A, Win+N: CrowShell's.
             (Some(_), false, true) if self.held_back && Action::for_key(vk).is_some() => {
@@ -509,6 +546,27 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 return LRESULT(1);
             }
+            // Print Screen (without Alt or Ctrl, which stay Windows'): the screenshot tool.
+            if info.vkCode == 0x2C
+                && ENABLED.load(Ordering::SeqCst)
+                && !FULLSCREEN.load(Ordering::SeqCst)
+                && !key_held(VK_MENU)
+                && !key_held(VK_CONTROL)
+                && dock_responding()
+            {
+                if pressed {
+                    // SAFETY: a plain message to our hook thread.
+                    let _ = unsafe {
+                        PostThreadMessageW(
+                            tid,
+                            MSG_OPEN,
+                            WPARAM(Action::Screenshot as usize),
+                            LPARAM(0),
+                        )
+                    };
+                }
+                return LRESULT(1);
+            }
             // The window switcher (Alt+Tab).
             {
                 let mut sw = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -613,6 +671,18 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                     post(
                         MSG_REPLAY,
                         held as usize | (info.vkCode as usize) << 8 | up << 16,
+                        (info.scanCode as usize | ext << 16) as isize,
+                    )
+                }
+                Verdict::ReplayWinShiftThen(shift) => {
+                    let up = usize::from(!pressed);
+                    let ext = usize::from(info.flags.0 & LLKHF_EXTENDED.0 != 0);
+                    post(
+                        MSG_REPLAY,
+                        held as usize
+                            | (info.vkCode as usize) << 8
+                            | up << 16
+                            | (shift as usize & 0xFF) << 24,
                         (info.scanCode as usize | ext << 16) as isize,
                     )
                 }
@@ -736,10 +806,17 @@ fn replay(w: usize, l: usize) {
     let win = (w & 0xFF) as u16;
     let key = ((w >> 8) & 0xFF) as u16;
     let up = (w >> 16) & 1 == 1;
+    let shift = ((w >> 24) & 0xFF) as u16;
     let scan = (l & 0xFFFF) as u16;
     let ext = (l >> 16) & 1 == 1;
     if key == win {
         send(&[(win, 0, false, true), (win, 0, true, true)]);
+    } else if shift != 0 {
+        send(&[
+            (win, 0, false, true),
+            (shift, 0, false, false),
+            (key, scan, up, ext),
+        ]);
     } else {
         send(&[(win, 0, false, true), (key, scan, up, ext)]);
     }
@@ -840,6 +917,22 @@ mod tests {
         assert_eq!(s.key(0x45, true, false), Verdict::Pass);
         assert_eq!(s.key(0x45, false, false), Verdict::Pass);
         assert_eq!(s.key(VK_RWIN, false, false), Verdict::Pass);
+        // Win+Shift+S: Shift is held back with Win; S opens the screenshot tool; every
+        // release is swallowed.
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(s.key(0xA0, true, true), Verdict::Swallow);
+        assert_eq!(s.key(0xA0, true, true), Verdict::Swallow); // auto-repeat
+        assert_eq!(s.key(0x53, true, true), Verdict::Do(Action::Screenshot));
+        assert_eq!(s.key(0x53, false, true), Verdict::Swallow);
+        assert_eq!(s.key(0xA0, false, true), Verdict::Swallow);
+        assert_eq!(s.key(VK_LWIN, false, true), Verdict::Swallow);
+        // Win+Shift+Left: Windows'; Win and Shift are replayed before Left.
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(s.key(0xA1, true, true), Verdict::Swallow);
+        assert_eq!(s.key(0x25, true, true), Verdict::ReplayWinShiftThen(0xA1));
+        assert_eq!(s.key(0x25, false, true), Verdict::Pass);
+        assert_eq!(s.key(0xA1, false, true), Verdict::Pass);
+        assert_eq!(s.key(VK_LWIN, false, true), Verdict::Pass);
         // Ctrl+Shift+Esc.
         assert_eq!(s.take_chord(0x1B), Verdict::Do(Action::Tasks));
         assert_eq!(s.key(0x1B, false, false), Verdict::Swallow);

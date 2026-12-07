@@ -91,6 +91,18 @@ impl LocalTime {
         self.0.wDay
     }
 
+    pub fn hour(&self) -> u16 {
+        self.0.wHour
+    }
+
+    pub fn minute(&self) -> u16 {
+        self.0.wMinute
+    }
+
+    pub fn second(&self) -> u16 {
+        self.0.wSecond
+    }
+
     /// Milliseconds until the next minute boundary, for a one-shot clock timer.
     pub fn ms_until_next_minute(&self) -> u32 {
         let into = self.0.wSecond as u32 * 1000 + self.0.wMilliseconds as u32;

@@ -41,6 +41,7 @@ mod pins;
 mod preview;
 mod quick_panel;
 mod search;
+mod snip;
 mod stock_taskbar;
 mod switcher;
 mod taskview;
@@ -79,6 +80,7 @@ const QUICK_CLASS: &str = "CrowShell.QuickSettings";
 const CALENDAR_CLASS: &str = "CrowShell.Calendar";
 const CLIP_CLASS: &str = "CrowShell.Clipboard";
 const TASKVIEW_CLASS: &str = "CrowShell.TaskView";
+const SNIP_CLASS: &str = "CrowShell.Screenshot";
 const MIRROR_CLASS: &str = "CrowShell.DockMirror";
 const SWITCHER_CLASS: &str = "CrowShell.Switcher";
 const OSD_CLASS: &str = "CrowShell.Osd";
@@ -271,6 +273,7 @@ struct App {
     clip_open: bool,
     taskview: Option<(Window, WindowClass, taskview::Mailbox)>,
     taskview_open: bool,
+    snip: Option<(Window, WindowClass, snip::Mailbox)>,
     clip_closed_at: Option<std::time::Instant>,
     /// The window in front when the clipboard panel opened: a pick pastes there.
     clip_target: Option<crow_win32::Hwnd>,
@@ -356,6 +359,7 @@ impl App {
             clip_open: false,
             taskview: None,
             taskview_open: false,
+            snip: None,
             clip_closed_at: None,
             clip_target: None,
             monitor_closed_at: None,
@@ -467,6 +471,10 @@ impl App {
         ) {
             Ok(p) => self.taskview = Some(p),
             Err(e) => eprintln!("task view unavailable: {e}"),
+        }
+        match create_snip() {
+            Ok(p) => self.snip = Some(p),
+            Err(e) => eprintln!("screenshot tool unavailable: {e}"),
         }
         if let Err(e) = crow_win32::clipboard::listen(win) {
             eprintln!("clipboard history not listening: {e}");
@@ -1142,6 +1150,11 @@ impl App {
                 osd::Content::Media(title, artist, playing, what)
             }
         };
+        self.show_osd(win, content);
+    }
+
+    /// The pop-up above the dock on the monitor under the cursor.
+    fn show_osd(&self, win: Win, content: osd::Content) {
         // Above the dock on the monitor under the cursor (a mirror's, or this one).
         let cursor = monitor::cursor();
         let rect = cursor
@@ -1371,6 +1384,27 @@ impl App {
     }
 
     /// The calendar above the date card (also Win+N), or closes it.
+    /// The screenshot tool over the monitor under the cursor.
+    fn screenshot(&mut self, win: Win) {
+        let Some((w, _, mailbox)) = &self.snip else {
+            return;
+        };
+        let Some(m) = monitor::cursor()
+            .and_then(|(x, y)| monitor::containing(x, y))
+            .or_else(monitor::primary)
+        else {
+            return;
+        };
+        *mailbox.borrow_mut() = Some(snip::Request {
+            monitor: m.monitor,
+            reply_to: win,
+        });
+        w.win().post(snip::SHOW, 0, 0);
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
+    }
+
     /// Task View over the monitor under the cursor, or closes it.
     fn toggle_taskview(&mut self, win: Win) {
         let Some((w, _, mailbox)) = &self.taskview else {
@@ -2466,6 +2500,7 @@ impl WindowHandler for App {
                     Some(Action::PowerMenu) => self.winx_menu(win),
                     Some(Action::Clipboard) => self.toggle_clipboard(win),
                     Some(Action::TaskView) => self.toggle_taskview(win),
+                    Some(Action::Screenshot) => self.screenshot(win),
                     Some(Action::SwitchOpenNext) => self.open_switcher(true),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false),
                     Some(Action::SwitchNext | Action::SwitchPrev) => {
@@ -2522,6 +2557,19 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            snip::SAVED => {
+                let detail = if m.wparam == 1 {
+                    "Copied, and saved to Pictures\\Screenshots"
+                } else {
+                    "Copied to the clipboard"
+                };
+                self.show_osd(
+                    win,
+                    osd::Content::Notice('\u{E722}', "Screenshot taken".into(), detail.into()),
+                );
+                Some(0)
+            }
+            snip::CLOSED => Some(0),
             taskview::CLOSED => {
                 self.taskview_open = false;
                 Some(0)
@@ -2631,6 +2679,7 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_PASTE);
                 self.clip_panel = None;
                 self.taskview = None;
+                self.snip = None;
                 win.kill_timer(TIMER_CLOCK);
                 win.kill_timer(TIMER_PC);
                 win.kill_timer(TIMER_TRAY_QUIT);
@@ -2675,6 +2724,7 @@ enum Mode {
     SnapshotCalendar(String),
     SnapshotClipboard(String),
     SnapshotTaskView(String),
+    SnapshotScreenshot(String),
     SnapshotOsd(String),
 }
 
@@ -2701,6 +2751,11 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--snapshot-osd" => {
                 mode = Mode::SnapshotOsd(it.next().ok_or("--snapshot-osd needs a file path")?);
+            }
+            "--snapshot-screenshot" => {
+                mode = Mode::SnapshotScreenshot(
+                    it.next().ok_or("--snapshot-screenshot needs a file path")?,
+                );
             }
             "--snapshot-taskview" => {
                 mode = Mode::SnapshotTaskView(
@@ -2786,6 +2841,7 @@ fn main() -> ExitCode {
         Mode::SnapshotCalendar(path) => calendar_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotClipboard(path) => clip_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotTaskView(path) => taskview::snapshot(&path).map(|()| 0),
+        Mode::SnapshotScreenshot(path) => snip::snapshot(&path).map(|()| 0),
         Mode::SnapshotOsd(path) => {
             osd::snapshot(&path, osd::Content::Volume(crow_win32::audio::peek())).map(|()| 0)
         }
@@ -3195,6 +3251,21 @@ fn create_osd() -> crow_win32::Result<(Window, WindowClass, osd::Mailbox)> {
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(osd::Osd::new(mailbox.clone())?))?;
+    Ok((window, class, mailbox))
+}
+
+/// The screenshot overlay: an opaque topmost popup that takes the keyboard.
+fn create_snip() -> crow_win32::Result<(Window, WindowClass, snip::Mailbox)> {
+    let class = WindowClass::register(SNIP_CLASS)?;
+    let mailbox: snip::Mailbox = Default::default();
+    let opts = WindowOptions {
+        title: "CrowShell screenshot".into(),
+        kind: WindowKind::Popup,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(snip::Snip::new(mailbox.clone())?))?;
     Ok((window, class, mailbox))
 }
 

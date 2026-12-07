@@ -9,6 +9,7 @@
 pub mod adapters;
 pub mod appbar;
 pub mod audio;
+pub mod capture;
 pub mod clipboard;
 pub mod clock;
 pub mod com;

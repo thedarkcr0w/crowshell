@@ -141,6 +141,9 @@ pub enum WindowKind {
     /// topmost, out of Alt+Tab, per-pixel alpha. Created hidden; show it with
     /// [`Win::show_and_activate`].
     LayeredPopup,
+    /// An opaque, topmost popup that takes focus and keyboard input, out of Alt+Tab
+    /// (screenshot overlay): drawn with an ordinary `Surface`. Created hidden.
+    Popup,
     /// A layered, click-through overlay (tooltips): like `LayeredDock`, plus
     /// `WS_EX_TRANSPARENT`, so it never takes mouse input. Created hidden.
     Overlay,
@@ -212,6 +215,7 @@ impl Window {
             WindowKind::LayeredPopup => {
                 (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED)
             }
+            WindowKind::Popup => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST),
             WindowKind::Overlay => (
                 WS_POPUP,
                 WS_EX_TOOLWINDOW

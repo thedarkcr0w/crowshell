@@ -27,6 +27,8 @@ pub enum Content {
     Volume(Option<(f32, bool)>),
     /// (title, artist, playing, what happened: "Next track" ...)
     Media(String, String, bool, &'static str),
+    /// A short confirmation (screenshot taken): glyph, title, detail.
+    Notice(char, String, String),
 }
 
 pub struct Request {
@@ -184,6 +186,23 @@ impl Osd {
                 };
                 c.text(
                     &utf16(&sub),
+                    &self.sub,
+                    Rect::new(tx, p.y + 33.0, tw, 18.0),
+                    MUTED,
+                );
+            }
+            Some(Content::Notice(glyph, title, detail)) => {
+                c.text(&utf16(&glyph.to_string()), &self.glyph, gr, ACCENT);
+                let tx = gr.right() + 12.0;
+                let tw = p.right() - tx - 14.0;
+                c.text(
+                    &utf16(title),
+                    &self.title,
+                    Rect::new(tx, p.y + 12.0, tw, 20.0),
+                    TEXT,
+                );
+                c.text(
+                    &utf16(detail),
                     &self.sub,
                     Rect::new(tx, p.y + 33.0, tw, 18.0),
                     MUTED,
