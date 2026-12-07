@@ -139,7 +139,14 @@ foreach ($s in $shortcuts) {
 Write-Host "Start menu shortcuts: $menu"
 
 if (-not $NoStart) {
-    Start-Process (Join-Path $dest 'crowshell.exe') -ArgumentList '--supervise'
+    # Started through WMI (Win32_Process.Create), not as a child of this shell: a terminal
+    # or tool that runs its children in a job object would end the dock when it exits.
+    $exe = Join-Path $dest 'crowshell.exe'
+    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine      = "`"$exe`" --supervise"
+        CurrentDirectory = $dest
+    }
+    if ($r.ReturnValue -ne 0) { throw "could not start the dock (Win32_Process.Create $($r.ReturnValue))" }
     Write-Host 'Started the installed dock.'
 }
 Write-Host 'Done.'
