@@ -130,6 +130,7 @@ enum Toggle {
     Previews,
     PcInfo,
     WinKey,
+    AllDisplays,
 }
 
 const SEC_SYSTEM: usize = 0;
@@ -403,7 +404,7 @@ impl Model {
             .collect()
     }
 
-    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 5] {
+    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 6] {
         let s = &self.settings;
         [
             (
@@ -435,6 +436,12 @@ impl Model {
                 "Windows key opens the launcher",
                 "Press Windows alone for CrowShell's launcher; Win+ shortcuts still work.",
                 s.win_key,
+            ),
+            (
+                Toggle::AllDisplays,
+                "Dock on every display",
+                "A dock at the bottom of each monitor; the main one on the display chosen above.",
+                s.all_displays,
             ),
         ]
     }
@@ -653,6 +660,9 @@ impl Model {
             Hit::Toggle(Toggle::Previews) => self.settings.previews = !self.settings.previews,
             Hit::Toggle(Toggle::PcInfo) => self.settings.pc_info = !self.settings.pc_info,
             Hit::Toggle(Toggle::WinKey) => self.settings.win_key = !self.settings.win_key,
+            Hit::Toggle(Toggle::AllDisplays) => {
+                self.settings.all_displays = !self.settings.all_displays
+            }
             Hit::Link(i) => {
                 if let Err(e) = crow_win32::shell::open(LINKS[i].3) {
                     self.note = Some((format!("Can't open {}: {}", LINKS[i].1, e.message()), true));

@@ -32,6 +32,7 @@ mod dock;
 mod glass;
 mod launcher;
 mod layout;
+mod mirror;
 mod monitor_panel;
 mod pins;
 mod preview;
@@ -71,6 +72,7 @@ const TRAY_CLASS: &str = "CrowShell.TrayPanel";
 const MONITOR_CLASS: &str = "CrowShell.SystemMonitor";
 const QUICK_CLASS: &str = "CrowShell.QuickSettings";
 const CALENDAR_CLASS: &str = "CrowShell.Calendar";
+const MIRROR_CLASS: &str = "CrowShell.DockMirror";
 /// Samples of PC history kept for the system monitor (2 s each: a minute).
 const PC_HISTORY: usize = 30;
 
@@ -196,6 +198,13 @@ struct App {
     monitor: Option<(Window, WindowClass, monitor_panel::Mailbox)>,
     monitor_open: bool,
     quick: Option<(Window, WindowClass, quick_panel::Mailbox)>,
+    /// Docks on the other monitors (setting `dock.all_displays`).
+    mirrors: Vec<mirror::Mirror>,
+    mirror_class: Option<WindowClass>,
+    /// The mirror whose input is being handled (`None`: this dock's own).
+    input_from: Option<usize>,
+    /// Where the hover is shown (`None`: this dock).
+    hover_on: Option<usize>,
     quick_open: bool,
     quick_closed_at: Option<std::time::Instant>,
     /// Endpoint ids of the outputs listed in quick settings, in order.
@@ -267,6 +276,10 @@ impl App {
             monitor: None,
             monitor_open: false,
             quick: None,
+            mirrors: Vec::new(),
+            mirror_class: None,
+            input_from: None,
+            hover_on: None,
             quick_open: false,
             quick_closed_at: None,
             quick_outputs: Vec::new(),
@@ -1280,6 +1293,7 @@ impl App {
         self.apply_pc_info(win);
         self.apply_tray_host(win);
         if old.dock_display != self.settings.dock_display
+            || old.all_displays != self.settings.all_displays
             || old.replace_taskbar != self.settings.replace_taskbar
             || pc_changed
         {
@@ -1300,6 +1314,7 @@ impl App {
         }
         self.register_appbar(win);
         self.band = None;
+        self.mirrors.clear(); // re-created with fresh appbars by reserve
         self.reserve(win);
     }
 
@@ -1334,6 +1349,152 @@ impl App {
         self.mon = Some(mon);
         self.band = Some(band);
         self.place(win);
+        self.sync_mirrors(win);
+    }
+
+    /// Creates, moves or removes the docks on the other monitors.
+    fn sync_mirrors(&mut self, win: Win) {
+        let others: Vec<MonitorRects> = if self.settings.all_displays {
+            monitor::all()
+                .into_iter()
+                .map(|(m, _)| m)
+                .filter(|m| Some(m.monitor) != self.mon.map(|x| x.monitor))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if self.mirrors.len() != others.len()
+            || self
+                .mirrors
+                .iter()
+                .zip(&others)
+                .any(|(a, b)| a.mon.monitor != b.monitor)
+        {
+            self.mirrors.clear(); // drops windows and appbars
+            if self.mirror_class.is_none() && !others.is_empty() {
+                self.mirror_class = WindowClass::register(MIRROR_CLASS).ok();
+            }
+            let Some(class) = &self.mirror_class else {
+                return;
+            };
+            for (i, mon) in others.into_iter().enumerate() {
+                let opts = WindowOptions {
+                    title: "CrowShell dock".into(),
+                    kind: WindowKind::LayeredDock,
+                    width_dips: 200.0,
+                    height_dips: band_h(),
+                    no_redirection_bitmap: false,
+                };
+                let Ok(window) =
+                    Window::create(class, &opts, Box::new(mirror::Handler::new(i, win)))
+                else {
+                    continue;
+                };
+                let w = window.win();
+                let appbar = AppBar::register(w, mirror::APPBAR).ok();
+                let surface = LayeredSurface::new(w);
+                window.show();
+                self.mirrors.push(mirror::Mirror {
+                    window,
+                    surface,
+                    appbar,
+                    mon,
+                    band: None,
+                    rect: None,
+                    glass: None,
+                    glass_image: None,
+                });
+            }
+        }
+        for i in 0..self.mirrors.len() {
+            self.reserve_mirror(i);
+        }
+        if let Some(st) = &self.stock {
+            st.set_secondaries(!self.mirrors.is_empty());
+        }
+    }
+
+    /// Reserves a mirror's band on its monitor, builds its glass and places it.
+    fn reserve_mirror(&mut self, i: usize) {
+        let width = {
+            let Some(m) = self.mirrors.get(i) else { return };
+            let d = m.window.win().dpi();
+            let thickness = dpi::to_px(band_h(), d);
+            let band = match &m.appbar {
+                Some(ab) => {
+                    let wanted = ab.query_bottom(m.mon.monitor, thickness);
+                    if Some(wanted) == m.band {
+                        wanted
+                    } else {
+                        ab.reserve_bottom(m.mon.monitor, thickness)
+                    }
+                }
+                None => PxRect {
+                    top: m.mon.work.bottom - thickness,
+                    ..m.mon.work
+                },
+            };
+            (band, d)
+        };
+        let (band, d) = width;
+        let rebuild = self.mirrors[i].band != Some(band) || self.mirrors[i].glass.is_none();
+        if rebuild {
+            let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
+            let mon = self.mirrors[i].mon;
+            self.mirrors[i].glass =
+                Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION);
+            self.mirrors[i].glass_image = None;
+        }
+        let bar_w = self.dock.layout(max_bar_w(band, d)).width;
+        let rect = window_rect(band, bar_w, d);
+        let m = &mut self.mirrors[i];
+        m.band = Some(band);
+        m.window.win().place(rect, self.topmost);
+        m.rect = Some(rect);
+    }
+
+    /// Handles a mirror's forwarded message as if it happened on that monitor: its rectangle
+    /// and band stand in for this dock's while the handler runs.
+    fn on_mirror_input(&mut self, win: Win, wparam: usize, lparam: isize) {
+        let (i, m) = mirror::decode(wparam, lparam);
+        if i >= self.mirrors.len() {
+            return;
+        }
+        match m.id {
+            mirror::APPBAR => {
+                if matches!(
+                    appbar::decode(&Msg {
+                        id: NOTIFY_APPBAR,
+                        ..m
+                    }),
+                    Notification::PosChanged
+                ) {
+                    self.reserve_mirror(i);
+                    self.request_frame(win);
+                }
+                return;
+            }
+            WM_ACTIVATE => {
+                if let Some(ab) = &self.mirrors[i].appbar {
+                    ab.activate();
+                }
+                return;
+            }
+            WM_WINDOWPOSCHANGED => {
+                if let Some(ab) = &self.mirrors[i].appbar {
+                    ab.window_pos_changed();
+                }
+                return;
+            }
+            _ => {}
+        }
+        std::mem::swap(&mut self.rect, &mut self.mirrors[i].rect);
+        std::mem::swap(&mut self.band, &mut self.mirrors[i].band);
+        self.input_from = Some(i);
+        let _ = self.on_message(win, m);
+        self.input_from = None;
+        std::mem::swap(&mut self.rect, &mut self.mirrors[i].rect);
+        std::mem::swap(&mut self.band, &mut self.mirrors[i].band);
     }
 
     fn rebuild_glass(&mut self, mon: MonitorRects, band: PxRect, d: u32) {
@@ -1381,9 +1542,40 @@ impl App {
             return;
         };
         let glass = glass_image.as_ref().map(|(_, img)| img);
+        // The hover and the press show only on the dock under the cursor.
+        let (hover, pressed) = (dock.hover, dock.pressed);
+        if self.hover_on.is_some() {
+            dock.hover = None;
+            dock.pressed = None;
+        }
         let result = surface.draw(&dock.renderer, rect, d, |c| {
             dock.draw(c, (SHADOW_X, EDGE), &l, glass);
         });
+        for (i, m) in self.mirrors.iter_mut().enumerate() {
+            let Some(mrect) = m.rect else { continue };
+            let md = m.window.win().dpi();
+            if m.glass_image.as_ref().map(|(r, _)| *r) != Some(mrect)
+                && let Some(g) = &m.glass
+            {
+                m.glass_image = dock
+                    .renderer
+                    .image_from_pixels(&g.crop(mrect), md as f32)
+                    .ok()
+                    .map(|img| (mrect, img));
+            }
+            let here = self.hover_on == Some(i);
+            dock.hover = if here { hover } else { None };
+            dock.pressed = if here { pressed } else { None };
+            let ml = dock.layout(m.band.map_or(0.0, |b| max_bar_w(b, md)));
+            let g = m.glass_image.as_ref().map(|(_, img)| img);
+            if let Err(e) = m.surface.draw(&dock.renderer, mrect, md, |c| {
+                dock.draw(c, (SHADOW_X, EDGE), &ml, g);
+            }) {
+                eprintln!("mirror draw failed: {e}");
+            }
+        }
+        dock.hover = hover;
+        dock.pressed = pressed;
         if debug() {
             eprintln!("frame: {result:?} {rect:?} dpi {d}");
         }
@@ -1770,18 +1962,31 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_MOUSEMOVE => {
-                if !self.tracking_leave {
+                if self.input_from.is_none() && !self.tracking_leave {
                     win.track_mouse_leave();
                     self.tracking_leave = true;
                 }
                 let hit = self.hit(win, &m);
+                if self.hover_on != self.input_from {
+                    self.hover_on = self.input_from;
+                    self.request_frame(win);
+                }
                 self.set_hover(win, hit);
                 Some(0)
             }
             WM_MOUSELEAVE => {
-                self.tracking_leave = false;
-                self.dock.pressed = None;
-                self.set_hover(win, None);
+                if self.input_from.is_none() {
+                    self.tracking_leave = false;
+                }
+                // Only the dock that has the hover clears it.
+                if self.hover_on == self.input_from {
+                    self.dock.pressed = None;
+                    self.set_hover(win, None);
+                }
+                Some(0)
+            }
+            mirror::INPUT => {
+                self.on_mirror_input(win, m.wparam, m.lparam);
                 Some(0)
             }
             WM_LBUTTONDOWN => {
@@ -1960,6 +2165,7 @@ impl WindowHandler for App {
                 self.tray_host = None;
                 self.tray_panel = None;
                 self.monitor = None;
+                self.mirrors.clear();
                 self.quick = None;
                 self.calendar = None;
                 self.tooltip = None;

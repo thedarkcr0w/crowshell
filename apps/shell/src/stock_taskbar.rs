@@ -3,8 +3,8 @@
 //! While the dock runs, the taskbar is set to auto-hide (so Windows releases its screen space)
 //! and its window is hidden. The original setting is saved to a file before anything changes,
 //! and restored on exit, by the Ctrl+Alt+Shift+R hotkey, or, after a crash, at the next start
-//! (also `crowshell --restore-taskbar`). Only the primary taskbar is hidden: the dock is on the
-//! primary monitor, and taskbars on other monitors stay (auto-hiding, like the primary one).
+//! (also `crowshell --restore-taskbar`). The taskbars of other monitors are hidden too while the
+//! dock has mirrors there (`set_secondaries`); otherwise they stay, auto-hiding.
 
 use std::path::PathBuf;
 
@@ -34,6 +34,9 @@ pub fn repair() -> bool {
     if let Some(p) = taskbar::primary() {
         taskbar::set_visible(p, true);
     }
+    for s in taskbar::secondaries() {
+        taskbar::set_visible(s, true);
+    }
     let _ = std::fs::remove_file(&path);
     true
 }
@@ -41,6 +44,8 @@ pub fn repair() -> bool {
 /// Hides the stock taskbar for as long as it lives.
 pub struct StockTaskbar {
     original: u32,
+    /// The other monitors' taskbars are hidden too (the dock has mirrors there).
+    secondaries: std::cell::Cell<bool>,
 }
 
 impl StockTaskbar {
@@ -59,12 +64,27 @@ impl StockTaskbar {
         taskbar::set_state(taskbar::ABS_AUTOHIDE | (original & taskbar::ABS_ALWAYSONTOP));
         taskbar::set_visible(primary, false);
         taskbar::hide_thumbnails();
-        Ok(Self { original })
+        Ok(Self {
+            original,
+            secondaries: std::cell::Cell::new(false),
+        })
     }
 
-    /// Whether `h` is the primary taskbar window.
+    /// Hides (or shows again) the other monitors' taskbars.
+    pub fn set_secondaries(&self, hide: bool) {
+        if self.secondaries.replace(hide) != hide || hide {
+            for s in taskbar::secondaries() {
+                if s.is_visible() == hide {
+                    taskbar::set_visible(s, !hide);
+                }
+            }
+        }
+    }
+
+    /// Whether `h` is a taskbar window this keeps hidden.
     pub fn is_taskbar(&self, h: Hwnd) -> bool {
         taskbar::primary() == Some(h)
+            || (self.secondaries.get() && taskbar::secondaries().contains(&h))
     }
 
     /// Whether `h` is one of the taskbar's popups that must stay hidden with it.
@@ -78,6 +98,13 @@ impl StockTaskbar {
             && p.is_visible()
         {
             taskbar::set_visible(p, false);
+        }
+        if self.secondaries.get() {
+            for s in taskbar::secondaries() {
+                if s.is_visible() {
+                    taskbar::set_visible(s, false);
+                }
+            }
         }
         taskbar::hide_thumbnails();
     }
@@ -94,6 +121,9 @@ impl Drop for StockTaskbar {
         taskbar::set_state(self.original);
         if let Some(p) = taskbar::primary() {
             taskbar::set_visible(p, true);
+        }
+        for s in taskbar::secondaries() {
+            taskbar::set_visible(s, true);
         }
         if let Some(path) = state_file() {
             let _ = std::fs::remove_file(path);

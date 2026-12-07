@@ -40,6 +40,8 @@ pub struct Settings {
     pub tray_host: bool,
     /// The Windows key opens CrowShell's launcher instead of Windows' Start.
     pub win_key: bool,
+    /// A dock on every display (the main one on `dock_display`).
+    pub all_displays: bool,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -54,6 +56,7 @@ impl Default for Settings {
             pc_info: true,
             tray_host: true,
             win_key: true,
+            all_displays: true,
             extra: Vec::new(),
         }
     }
@@ -97,6 +100,7 @@ impl Settings {
                 "dock.pc_info" => parse_bool(v).map(|b| s.pc_info = b).is_some(),
                 "dock.tray_host" => parse_bool(v).map(|b| s.tray_host = b).is_some(),
                 "dock.win_key" => parse_bool(v).map(|b| s.win_key = b).is_some(),
+                "dock.all_displays" => parse_bool(v).map(|b| s.all_displays = b).is_some(),
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -123,13 +127,15 @@ impl Settings {
              dock.previews = {}\n\
              dock.pc_info = {}\n\
              dock.tray_host = {}\n\
-             dock.win_key = {}\n",
+             dock.win_key = {}\n\
+             dock.all_displays = {}\n",
             self.replace_taskbar,
             self.tooltips,
             self.previews,
             self.pc_info,
             self.tray_host,
-            self.win_key
+            self.win_key,
+            self.all_displays
         );
         for l in &self.extra {
             out.push_str(l);
