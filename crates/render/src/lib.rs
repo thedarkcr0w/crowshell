@@ -547,6 +547,37 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Fills a rounded rectangle with `img` scaled to cover it (centered, cropped, aspect kept):
+    /// photos and wallpapers in cards. (`fill_round_rect_image` keeps the image at the canvas
+    /// origin, for backdrops that cover the whole surface.)
+    pub fn fill_round_rect_image_cover(&mut self, img: &Image, r: Rect, radius: f32) {
+        let Some(bitmap) = self.bitmap(img) else {
+            return;
+        };
+        let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        // SAFETY: live target and bitmap; property structs outlive the calls.
+        unsafe {
+            let size = bitmap.GetSize();
+            if size.width <= 0.0 || size.height <= 0.0 {
+                return;
+            }
+            let Ok(brush) = self.rt.CreateBitmapBrush(&bitmap, Some(&props), None) else {
+                return;
+            };
+            let s = (r.w / size.width).max(r.h / size.height);
+            let (dx, dy) = (
+                r.x + (r.w - size.width * s) / 2.0,
+                r.y + (r.h - size.height * s) / 2.0,
+            );
+            brush.SetTransform(&(Matrix3x2::scale(s, s) * Matrix3x2::translation(dx, dy)));
+            self.rt.FillRoundedRectangle(&rounded(r, radius), &brush);
+        }
+    }
+
     /// Draws UTF-16 text in `r`, clipped and trimmed to it.
     pub fn text(&mut self, text: &[u16], style: &TextStyle, r: Rect, c: Color) {
         let b = self.brush(c);

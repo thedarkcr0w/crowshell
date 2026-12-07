@@ -8,6 +8,10 @@
 //! - **Sound**: output and input devices (default marked) and the apps playing, each with a
 //!   level slider and mute.
 //! - **Network**: adapters with link speed, addresses, gateway, DNS and MAC; Copy.
+//! - **Power**: status, power plan, screen and sleep timeouts, lock / sign out / sleep /
+//!   restart / shut down (the last three need a second click).
+//! - **Personalization**: light or dark mode for apps and for Windows, transparency, accent
+//!   color, and a wallpaper grid (a click applies it to every monitor).
 //! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
 //!   window previews. Saved to the user's settings file on every change; the running dock is
 //!   told to re-read it (registered message `CrowShell.SettingsChanged`).
@@ -17,7 +21,7 @@
 //!
 //! ```text
 //! crowshell-settings                    # open the window
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..6)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..8)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -25,6 +29,8 @@
 
 mod apps_page;
 mod network_page;
+mod personal_page;
+mod power_page;
 mod sound_page;
 mod system;
 
@@ -53,11 +59,13 @@ const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 38.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 7] = [
+const SECTIONS: [(char, &str); 9] = [
     ('\u{E7F8}', "System"),
     ('\u{E71D}', "Apps"),
     ('\u{E767}', "Sound"),
     ('\u{E839}', "Network"),
+    ('\u{E945}', "Power"),
+    ('\u{E771}', "Personalization"),
     ('\u{E75B}', "Dock"),
     ('\u{E713}', "Windows settings"),
     ('\u{E946}', "About"),
@@ -127,8 +135,10 @@ const SEC_SYSTEM: usize = 0;
 const SEC_APPS: usize = 1;
 const SEC_SOUND: usize = 2;
 const SEC_NETWORK: usize = 3;
-const SEC_DOCK: usize = 4;
-const SEC_LINKS: usize = 5;
+const SEC_POWER: usize = 4;
+const SEC_PERSONAL: usize = 5;
+const SEC_DOCK: usize = 6;
+const SEC_LINKS: usize = 7;
 const TIMER_DISARM: usize = 1;
 /// Content starts below the page title.
 const PAGE_Y: f32 = 92.0;
@@ -140,6 +150,8 @@ enum Hit {
     Table(table::Hit),
     Sound(sound_page::Hit),
     Net(network_page::Hit),
+    Power(power_page::Hit),
+    Personal(personal_page::Hit),
     Display(DockDisplay),
     Toggle(Toggle),
     Link(usize),
@@ -177,6 +189,8 @@ struct Model {
     sound: Option<sound_page::SoundPage>,
     network: Option<network_page::NetworkPage>,
     net_copied: Option<usize>,
+    power: Option<power_page::PowerPage>,
+    personal: Option<personal_page::PersonalPage>,
     /// Vertical scroll of the System, Sound and Network pages.
     scroll: f32,
 }
@@ -212,6 +226,8 @@ impl Model {
             sound: None,
             network: None,
             net_copied: None,
+            power: None,
+            personal: None,
             scroll: 0.0,
         })
         .map(|mut m| {
@@ -231,6 +247,18 @@ impl Model {
             match &mut self.sound {
                 Some(p) => p.refresh(),
                 None => self.sound = sound_page::SoundPage::new(&self.renderer).ok(),
+            }
+        }
+        if i == SEC_POWER {
+            match &mut self.power {
+                Some(p) => p.refresh(),
+                None => self.power = power_page::PowerPage::new(&self.renderer).ok(),
+            }
+        }
+        if i == SEC_PERSONAL {
+            match &mut self.personal {
+                Some(p) => p.refresh(),
+                None => self.personal = personal_page::PersonalPage::new(&self.renderer).ok(),
             }
         }
         if i == SEC_NETWORK {
@@ -271,6 +299,11 @@ impl Model {
             SEC_SYSTEM => self.system.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_SOUND => self.sound.as_ref().map_or(0.0, |p| p.content_height()),
             SEC_NETWORK => self.network.as_ref().map_or(0.0, |p| p.content_height()),
+            SEC_POWER => self.power.as_ref().map_or(0.0, |p| p.content_height(area)),
+            SEC_PERSONAL => self
+                .personal
+                .as_ref()
+                .map_or(0.0, |p| p.content_height(area)),
             _ => 0.0,
         }
     }
@@ -427,7 +460,10 @@ impl Model {
         }
         match self.section {
             _ if !self.page_area(size).contains(x, y)
-                && matches!(self.section, SEC_SYSTEM | SEC_SOUND | SEC_NETWORK) =>
+                && matches!(
+                    self.section,
+                    SEC_SYSTEM | SEC_SOUND | SEC_NETWORK | SEC_POWER | SEC_PERSONAL
+                ) =>
             {
                 None
             }
@@ -446,6 +482,16 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Net),
+            SEC_POWER => self
+                .power
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
+                .map(Hit::Power),
+            SEC_PERSONAL => self
+                .personal
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
+                .map(Hit::Personal),
             SEC_APPS => self.apps.as_ref().and_then(|a| {
                 a.table
                     .hit(self.page_area(size), self.apps_pane().as_ref(), x, y)
@@ -510,6 +556,35 @@ impl Model {
             Hit::Sound(h) => {
                 if let Some(p) = &mut self.sound {
                     self.note = p.apply(h).map(|m| (m, true));
+                }
+                return true;
+            }
+            Hit::Power(power_page::Hit::Link(i)) => {
+                if let Err(e) = crow_win32::shell::open(power_page::LINKS[i].1) {
+                    self.note = Some((format!("Can't open it: {}", e.message()), true));
+                }
+                return true;
+            }
+            Hit::Power(h) => {
+                if let Some(p) = &mut self.power {
+                    let (note, armed) = p.apply(h);
+                    self.note = note;
+                    if armed {
+                        win.kill_timer(TIMER_DISARM);
+                        win.set_timer(TIMER_DISARM, 4000);
+                    }
+                }
+                return true;
+            }
+            Hit::Personal(personal_page::Hit::Link(i)) => {
+                if let Err(e) = crow_win32::shell::open(personal_page::LINKS[i].1) {
+                    self.note = Some((format!("Can't open it: {}", e.message()), true));
+                }
+                return true;
+            }
+            Hit::Personal(h) => {
+                if let Some(p) = &mut self.personal {
+                    self.note = p.apply(h, &self.renderer);
                 }
                 return true;
             }
@@ -673,6 +748,26 @@ impl Model {
                             RED,
                         );
                     }
+                }
+            }
+            SEC_POWER => {
+                if let Some(p) = &self.power {
+                    let hover = match self.hover {
+                        Some(Hit::Power(h)) => Some(h),
+                        _ => None,
+                    };
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
+                }
+            }
+            SEC_PERSONAL => {
+                if let Some(p) = &self.personal {
+                    let hover = match self.hover {
+                        Some(Hit::Personal(h)) => Some(h),
+                        _ => None,
+                    };
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
                 }
             }
             SEC_NETWORK => {
@@ -1027,6 +1122,16 @@ impl WindowHandler for App {
                         }
                         SEC_NETWORK => {
                             if let Some(p) = &mut self.model.network {
+                                p.refresh();
+                            }
+                        }
+                        SEC_POWER => {
+                            if let Some(p) = &mut self.model.power {
+                                p.refresh();
+                            }
+                        }
+                        SEC_PERSONAL => {
+                            if let Some(p) = &mut self.model.personal {
                                 p.refresh();
                             }
                         }

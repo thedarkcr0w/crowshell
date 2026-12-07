@@ -26,6 +26,8 @@ pub mod msg;
 pub mod network;
 pub mod nvidia;
 pub mod perf;
+pub mod personalize;
+pub mod power;
 pub mod process;
 pub mod procs;
 pub mod services;

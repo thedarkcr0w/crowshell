@@ -78,3 +78,13 @@ pub fn for_monitor(monitor: PxRect) -> crate::Result<Wallpaper> {
         })
     }
 }
+
+/// Shows `path` on every monitor (`IDesktopWallpaper::SetWallpaper` with no monitor id).
+pub fn set_all(path: &str) -> crate::Result<()> {
+    let w = crate::wide(path);
+    // SAFETY: COM is initialized on this thread; a null monitor id means all monitors.
+    unsafe {
+        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
+        dw.SetWallpaper(PCWSTR::null(), PCWSTR(w.as_ptr()))
+    }
+}
