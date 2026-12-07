@@ -19,6 +19,8 @@ pub struct Styles {
     pub time: TextStyle,
     pub date: TextStyle,
     pub tooltip: TextStyle,
+    pub glyph: TextStyle,
+    pub card_value: TextStyle,
 }
 
 impl Styles {
@@ -33,6 +35,8 @@ impl Styles {
             time: r.text_style(FONT_DISPLAY, 13.0, S, Align::Center)?,
             date: r.text_style(FONT, 10.0, N, Align::Center)?,
             tooltip: r.text_style(FONT, 12.0, N, Align::Center)?,
+            glyph: r.text_style(FONT_ICONS, 16.0, N, Align::Center)?,
+            card_value: r.text_style(FONT, 12.0, S, Align::Leading)?,
         })
     }
 }
@@ -102,6 +106,9 @@ pub struct Dock {
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
     pub quit_armed: bool,
+    /// Speaker level and mute; `None` when there is no output device (shown as unavailable,
+    /// not as zero).
+    pub volume: Option<(f32, bool)>,
 }
 
 impl Dock {
@@ -119,6 +126,7 @@ impl Dock {
             hover: None,
             pressed: None,
             quit_armed: false,
+            volume: None,
         })
     }
 
@@ -165,7 +173,9 @@ impl Dock {
             + 24.0)
             .max(64.0)
             .ceil();
-        Layout::new(self.apps.items.len(), date_w, clock_w, max_w)
+        let volume_w =
+            (12.0 + 18.0 + 6.0 + r.measure(&utf16("100%"), &st.card_value) + 12.0).ceil();
+        Layout::new(self.apps.items.len(), volume_w, date_w, clock_w, max_w)
     }
 
     /// Everything about the apps that the bar shows. Window list changes that leave this
@@ -239,6 +249,11 @@ impl Dock {
                 Some(t)
             }
             Hit::Start => Some(utf16("Start")),
+            Hit::Volume => Some(utf16(match self.volume {
+                Some((_, true)) => "Muted  ·  click to unmute",
+                Some(_) => "Volume  ·  scroll to change, click to mute",
+                None => "No audio output device",
+            })),
             Hit::Date | Hit::Clock => None,
         }
     }
@@ -343,6 +358,40 @@ impl Dock {
         }
 
         c.fill_rect(at(l.sep), BORDER);
+
+        // Volume card: Segoe Fluent Icons speaker glyph and level.
+        let v = at(l.volume);
+        c.fill_round_rect(v, CARD_RADIUS, tile_bg(Hit::Volume, false).unwrap_or(CARD));
+        let (glyph, label) = match self.volume {
+            None => ('\u{E74F}', "—".to_string()),
+            Some((_, true)) => ('\u{E74F}', "Muted".to_string()),
+            Some((level, false)) => {
+                let g = match level {
+                    l if l <= 0.0 => '\u{E992}',
+                    l if l < 0.34 => '\u{E993}',
+                    l if l < 0.67 => '\u{E994}',
+                    _ => '\u{E995}',
+                };
+                (g, format!("{}%", (level * 100.0).round() as u32))
+            }
+        };
+        let gc = if matches!(self.volume, Some((_, false))) {
+            TEXT
+        } else {
+            MUTED
+        };
+        c.text(
+            &utf16(&glyph.to_string()),
+            &self.styles.glyph,
+            Rect::new(v.x + 10.0, v.y, 22.0, v.h),
+            gc,
+        );
+        c.text(
+            &utf16(&label),
+            &self.styles.card_value,
+            Rect::new(v.x + 36.0, v.y, v.w - 40.0, v.h),
+            gc,
+        );
 
         // Calendar card.
         let d = at(l.date);

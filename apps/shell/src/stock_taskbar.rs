@@ -58,6 +58,7 @@ impl StockTaskbar {
             .map_err(|e| format!("{}: {e}", path.display()))?;
         taskbar::set_state(taskbar::ABS_AUTOHIDE | (original & taskbar::ABS_ALWAYSONTOP));
         taskbar::set_visible(primary, false);
+        taskbar::hide_thumbnails();
         Ok(Self { original })
     }
 
@@ -66,13 +67,19 @@ impl StockTaskbar {
         taskbar::primary() == Some(h)
     }
 
-    /// Hides the taskbar again after Explorer showed it.
+    /// Whether `h` is one of the taskbar's popups that must stay hidden with it.
+    pub fn is_taskbar_popup(&self, h: Hwnd) -> bool {
+        h.class_name() == taskbar::THUMBNAIL_CLASS
+    }
+
+    /// Hides the taskbar (and its thumbnail popups) again after Explorer showed them.
     pub fn enforce(&self) {
         if let Some(p) = taskbar::primary()
             && p.is_visible()
         {
             taskbar::set_visible(p, false);
         }
+        taskbar::hide_thumbnails();
     }
 
     /// After Explorer restarted (new taskbar window): auto-hide and hide again.

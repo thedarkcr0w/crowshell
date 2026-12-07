@@ -8,7 +8,7 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SC_CLOSE,
     SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WM_SYSCOMMAND,
 };
@@ -57,6 +57,14 @@ impl Hwnd {
         let mut buf = vec![0u16; len as usize + 1];
         // SAFETY: the buffer length is passed by the binding from the slice.
         let n = unsafe { GetWindowTextW(self.raw(), &mut buf) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    /// The window's class name (empty for a stale handle).
+    pub fn class_name(self) -> String {
+        let mut buf = [0u16; 256];
+        // SAFETY: the binding passes the buffer length; a stale handle returns 0.
+        let n = unsafe { GetClassNameW(self.raw(), &mut buf) };
         String::from_utf16_lossy(&buf[..n.max(0) as usize])
     }
 

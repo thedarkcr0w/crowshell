@@ -61,6 +61,7 @@ const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
 const NOTIFY_APPBAR: u32 = WM_APP + 2;
 const RELAYOUT: u32 = WM_APP + 3;
 const FRAME: u32 = WM_APP + 4;
+const NOTIFY_AUDIO: u32 = WM_APP + 5;
 
 const HOTKEY_RESTORE: i32 = 1;
 
@@ -142,6 +143,7 @@ impl Tooltip {
 }
 
 struct App {
+    audio: Option<crow_win32::audio::Volume>,
     launcher: Option<(Window, WindowClass)>,
     hide_taskbar: bool,
     stock: Option<StockTaskbar>,
@@ -166,6 +168,7 @@ struct App {
 impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         Ok(Self {
+            audio: None,
             launcher: None,
             hide_taskbar,
             stock: None,
@@ -216,6 +219,13 @@ impl App {
             Err(e) => eprintln!("Ctrl+Alt+Shift+R unavailable: {e}"),
         }
         self.register_appbar(win);
+        match crow_win32::audio::Volume::open(win, NOTIFY_AUDIO) {
+            Ok(v) => {
+                self.dock.volume = v.get();
+                self.audio = Some(v);
+            }
+            Err(e) => eprintln!("volume unavailable: {e}"),
+        }
         match create_launcher(win.dpi()) {
             Ok(l) => self.launcher = Some(l),
             Err(e) => eprintln!("launcher unavailable: {e}"),
@@ -407,6 +417,7 @@ impl App {
                 Some(r) => *r,
                 None => return tip.hide(),
             },
+            Hit::Volume => l.volume,
             Hit::Date => l.date,
             Hit::Clock => l.clock,
         };
@@ -528,13 +539,46 @@ impl WindowHandler for App {
                 win.close(); // WM_DESTROY restores the stock taskbar
                 Some(0)
             }
+            NOTIFY_AUDIO => {
+                if let Some(a) = self.audio.as_mut() {
+                    if m.wparam == crow_win32::audio::DEVICE_CHANGED {
+                        a.rebind();
+                    }
+                    let v = a.get();
+                    if v != self.dock.volume {
+                        self.dock.volume = v;
+                        self.request_frame(win);
+                        if self.dock.hover == Some(Hit::Volume) {
+                            self.tip_for = None;
+                            self.update_tooltip(win);
+                        }
+                    }
+                }
+                Some(0)
+            }
+            WM_MOUSEWHEEL => {
+                // Wheel coordinates are screen coordinates.
+                let (sx, sy) = m.point();
+                if let Some(rect) = self.rect {
+                    let d = win.dpi();
+                    let x = dpi::to_dips(sx - rect.left, d) - SHADOW_X;
+                    let y = dpi::to_dips(sy - rect.top, d) - EDGE;
+                    if self.layout(win).hit(x, y) == Some(Hit::Volume)
+                        && let (Some(a), Some((level, _))) = (&self.audio, self.dock.volume)
+                    {
+                        let step = 0.02 * m.wheel_delta() as f32 / 120.0;
+                        a.set_level(((level + step) * 50.0).round() / 50.0);
+                    }
+                }
+                Some(0)
+            }
             NOTIFY_WINEVENTS => {
                 let (events, overflowed) = winevent::drain();
                 if let Some(s) = &self.stock
                     && events.iter().any(|e| {
                         e.event == winevent::EVENT_OBJECT_SHOW
                             && e.is_window_itself()
-                            && s.is_taskbar(e.hwnd)
+                            && (s.is_taskbar(e.hwnd) || s.is_taskbar_popup(e.hwnd))
                     })
                 {
                     s.enforce();
@@ -597,6 +641,11 @@ impl WindowHandler for App {
                     match hit {
                         Some(Hit::App(i)) => self.dock.click_app(i),
                         Some(Hit::Start) => self.toggle_launcher(win),
+                        Some(Hit::Volume) => {
+                            if let (Some(a), Some((_, muted))) = (&self.audio, self.dock.volume) {
+                                a.set_mute(!muted);
+                            }
+                        }
                         Some(Hit::Clock) if self.dock.quit_armed => win.close(),
                         _ => {}
                     }
@@ -649,6 +698,7 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_QUIT_DISARM);
                 self.tooltip = None;
                 self.launcher = None;
+                self.audio = None;
                 self.hotkey = None;
                 self.appbar = None; // ABM_REMOVE: give the band back
                 self.stock = None; // restore the stock taskbar
@@ -800,6 +850,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
     }
     dock.refresh_apps(d);
     dock.cal = Calendar::now().0;
+    dock.volume = crow_win32::audio::peek();
 
     let band = PxRect {
         top: mon.work.bottom - dpi::to_px(band_h(), d),

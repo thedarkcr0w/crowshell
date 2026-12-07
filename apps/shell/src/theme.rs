@@ -5,6 +5,8 @@ use crow_render::Color;
 
 pub const FONT: &str = "Segoe UI Variable Text";
 pub const FONT_DISPLAY: &str = "Segoe UI Variable Display";
+/// Windows 11's icon font (falls back through DirectWrite if missing).
+pub const FONT_ICONS: &str = "Segoe Fluent Icons";
 
 /// Bar height and inner padding: tiles are `BAR_H - 2 * PAD_Y` tall.
 pub const BAR_H: f32 = 48.0;

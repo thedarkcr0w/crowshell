@@ -1,7 +1,7 @@
 //! Dock geometry in DIPs, relative to the bar's top-left corner. Pure, so it is unit tested.
 //!
 //! ```text
-//! | PAD | start | GAP | app app app ... | GAP | sep | GAP | date card | GAP | clock card | PAD |
+//! | PAD | start | GAP | apps ... | GAP | sep | GAP | volume | GAP | date | GAP | clock | PAD |
 //! ```
 //!
 //! When the apps do not fit, the trailing ones are not shown (no overflow menu yet).
@@ -21,6 +21,7 @@ pub struct Layout {
     /// Visible app tiles, in app order.
     pub apps: Vec<Rect>,
     pub sep: Rect,
+    pub volume: Rect,
     pub date: Rect,
     pub clock: Rect,
 }
@@ -29,16 +30,17 @@ pub struct Layout {
 pub enum Hit {
     Start,
     App(usize),
+    Volume,
     Date,
     Clock,
 }
 
 impl Layout {
-    /// Lays out `apps` tiles and the two cards in a bar at most `max_w` wide.
-    pub fn new(apps: usize, date_w: f32, clock_w: f32, max_w: f32) -> Self {
+    /// Lays out `apps` tiles and the cards in a bar at most `max_w` wide.
+    pub fn new(apps: usize, volume_w: f32, date_w: f32, clock_w: f32, max_w: f32) -> Self {
         let start = Rect::new(PAD_X, PAD_Y, TILE, TILE);
         let first = start.right() + GAP;
-        let right = GAP + 1.0 + GAP + date_w + GAP + clock_w + PAD_X;
+        let right = GAP + 1.0 + GAP + volume_w + GAP + date_w + GAP + clock_w + PAD_X;
         let avail = (max_w - first - right).max(0.0);
         let fit = ((avail + APP_GAP) / (TILE + APP_GAP)).floor() as usize;
         let visible = apps.min(fit);
@@ -47,13 +49,15 @@ impl Layout {
             .collect();
         let end = tiles.last().map_or(start.right(), |r| r.right());
         let sep = Rect::new(end + GAP, (BAR_H - SEP_H) / 2.0, 1.0, SEP_H);
-        let date = Rect::new(sep.right() + GAP, PAD_Y, date_w, TILE);
+        let volume = Rect::new(sep.right() + GAP, PAD_Y, volume_w, TILE);
+        let date = Rect::new(volume.right() + GAP, PAD_Y, date_w, TILE);
         let clock = Rect::new(date.right() + GAP, PAD_Y, clock_w, TILE);
         Self {
             width: clock.right() + PAD_X,
             start,
             apps: tiles,
             sep,
+            volume,
             date,
             clock,
         }
@@ -65,6 +69,9 @@ impl Layout {
         }
         if let Some(i) = self.apps.iter().position(|r| r.contains(x, y)) {
             return Some(Hit::App(i));
+        }
+        if self.volume.contains(x, y) {
+            return Some(Hit::Volume);
         }
         if self.date.contains(x, y) {
             return Some(Hit::Date);
@@ -79,7 +86,7 @@ mod tests {
 
     #[test]
     fn no_apps_is_start_and_cards() {
-        let l = Layout::new(0, 120.0, 70.0, 2000.0);
+        let l = Layout::new(0, 70.0, 120.0, 70.0, 2000.0);
         assert!(l.apps.is_empty());
         assert_eq!(l.sep.x, l.start.right() + GAP);
         assert_eq!(l.width, l.clock.right() + PAD_X);
@@ -87,7 +94,7 @@ mod tests {
 
     #[test]
     fn apps_sit_between_start_and_separator() {
-        let l = Layout::new(5, 120.0, 70.0, 2000.0);
+        let l = Layout::new(5, 70.0, 120.0, 70.0, 2000.0);
         assert_eq!(l.apps.len(), 5);
         assert!(l.apps[0].x > l.start.right());
         assert!(l.apps[4].right() < l.sep.x);
@@ -98,14 +105,14 @@ mod tests {
 
     #[test]
     fn too_many_apps_are_cut_to_fit() {
-        let l = Layout::new(80, 120.0, 70.0, 1000.0);
+        let l = Layout::new(80, 70.0, 120.0, 70.0, 1000.0);
         assert!(l.apps.len() < 80);
         assert!(l.width <= 1000.0);
     }
 
     #[test]
     fn tiny_width_shows_no_apps() {
-        let l = Layout::new(3, 120.0, 70.0, 100.0);
+        let l = Layout::new(3, 70.0, 120.0, 70.0, 100.0);
         assert!(l.apps.is_empty());
     }
 }

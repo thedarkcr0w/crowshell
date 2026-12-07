@@ -29,14 +29,31 @@ pub fn primary() -> Option<Hwnd> {
     (!h.is_null()).then_some(h)
 }
 
+/// Explorer's taskbar button thumbnail popup. It can be left on screen when the taskbar is
+/// hidden while the popup is open.
+pub const THUMBNAIL_CLASS: &str = "TaskListThumbnailWnd";
+
 /// Taskbars of the other monitors (`Shell_SecondaryTrayWnd`).
 pub fn secondaries() -> Vec<Hwnd> {
+    all_of_class(w!("Shell_SecondaryTrayWnd"))
+}
+
+/// Hides any taskbar thumbnail popups that are showing.
+pub fn hide_thumbnails() {
+    for h in all_of_class(w!("TaskListThumbnailWnd")) {
+        if h.is_visible() {
+            set_visible(h, false);
+        }
+    }
+}
+
+fn all_of_class(class: PCWSTR) -> Vec<Hwnd> {
     let mut out = Vec::new();
     let mut after = None;
     loop {
-        // SAFETY: as above; `after` is a previously returned top-level window or None.
-        let next =
-            unsafe { FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) };
+        // SAFETY: `class` is a static NUL-terminated literal; `after` is a previously returned
+        // top-level window or None.
+        let next = unsafe { FindWindowExW(None, after, class, PCWSTR::null()) };
         match next {
             Ok(h) if !h.is_invalid() => {
                 out.push(Hwnd::from_raw(h));
