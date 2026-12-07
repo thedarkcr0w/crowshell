@@ -1,7 +1,7 @@
 //! Dock geometry in DIPs, relative to the bar's top-left corner. Pure, so it is unit tested.
 //!
 //! ```text
-//! | PAD | start | GAP | apps ... | GAP | sep | GAP | media | GAP | volume | GAP | date | GAP | clock | PAD |
+//! | PAD | start | GAP | apps ... | GAP | sep | GAP | media | GAP | tray | GAP | status | GAP | date | GAP | clock | PAD |
 //! ```
 //!
 //! When the apps do not fit, the trailing ones are not shown (no overflow menu yet).
@@ -15,6 +15,8 @@ pub const APP_GAP: f32 = 2.0;
 const SEP_H: f32 = 22.0;
 /// Width of the network part at the left of the quick-status card.
 pub const NETWORK_W: f32 = 34.0;
+/// Width of the background apps chevron.
+pub const TRAY_W: f32 = 30.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
@@ -24,6 +26,8 @@ pub struct Layout {
     pub apps: Vec<Rect>,
     pub sep: Rect,
     pub media: Rect,
+    /// The chevron that opens the background (tray) apps panel.
+    pub tray: Rect,
     /// The quick-status card; `network` is its left part, the rest is volume.
     pub volume: Rect,
     pub network: Rect,
@@ -36,6 +40,7 @@ pub enum Hit {
     Start,
     App(usize),
     Media,
+    Tray,
     Network,
     Volume,
     Date,
@@ -54,8 +59,19 @@ impl Layout {
     ) -> Self {
         let start = Rect::new(PAD_X, PAD_Y, TILE, TILE);
         let first = start.right() + GAP;
-        let right =
-            GAP + 1.0 + GAP + media_w + GAP + volume_w + GAP + date_w + GAP + clock_w + PAD_X;
+        let right = GAP
+            + 1.0
+            + GAP
+            + media_w
+            + GAP
+            + TRAY_W
+            + GAP
+            + volume_w
+            + GAP
+            + date_w
+            + GAP
+            + clock_w
+            + PAD_X;
         let avail = (max_w - first - right).max(0.0);
         let fit = ((avail + APP_GAP) / (TILE + APP_GAP)).floor() as usize;
         let visible = apps.min(fit);
@@ -65,7 +81,8 @@ impl Layout {
         let end = tiles.last().map_or(start.right(), |r| r.right());
         let sep = Rect::new(end + GAP, (BAR_H - SEP_H) / 2.0, 1.0, SEP_H);
         let media = Rect::new(sep.right() + GAP, PAD_Y, media_w, TILE);
-        let volume = Rect::new(media.right() + GAP, PAD_Y, volume_w, TILE);
+        let tray = Rect::new(media.right() + GAP, PAD_Y, TRAY_W, TILE);
+        let volume = Rect::new(tray.right() + GAP, PAD_Y, volume_w, TILE);
         let network = Rect::new(volume.x, volume.y, NETWORK_W.min(volume_w), TILE);
         let date = Rect::new(volume.right() + GAP, PAD_Y, date_w, TILE);
         let clock = Rect::new(date.right() + GAP, PAD_Y, clock_w, TILE);
@@ -75,6 +92,7 @@ impl Layout {
             apps: tiles,
             sep,
             media,
+            tray,
             volume,
             network,
             date,
@@ -91,6 +109,9 @@ impl Layout {
         }
         if self.media.contains(x, y) {
             return Some(Hit::Media);
+        }
+        if self.tray.contains(x, y) {
+            return Some(Hit::Tray);
         }
         if self.network.contains(x, y) {
             return Some(Hit::Network);

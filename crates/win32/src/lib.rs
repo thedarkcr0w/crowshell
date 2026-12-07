@@ -28,6 +28,7 @@ pub mod session;
 pub mod shell;
 pub mod taskbar;
 pub mod toplevel;
+pub mod tray;
 pub mod wallpaper;
 pub mod window;
 pub mod winevent;

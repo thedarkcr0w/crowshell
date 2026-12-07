@@ -280,6 +280,7 @@ impl Dock {
                 Some(t)
             }
             Hit::Start => Some(utf16("Start")),
+            Hit::Tray => Some(utf16("Background apps")),
             Hit::Media => Some(match &self.media {
                 Some(m) => {
                     let what = if m.artist.is_empty() {
@@ -454,6 +455,13 @@ impl Dock {
             Rect::new(tx, md.y + 19.0, tw, 15.0),
             MUTED,
         );
+
+        // Background apps chevron.
+        let tr = at(l.tray);
+        if let Some(bg) = tile_bg(Hit::Tray, false) {
+            c.fill_round_rect(tr, TILE_RADIUS, bg);
+        }
+        c.text(&utf16("\u{E70E}"), &self.styles.glyph, tr, MUTED);
 
         // Volume card: Segoe Fluent Icons speaker glyph and level.
         let v = at(l.volume);

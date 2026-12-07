@@ -90,6 +90,25 @@ impl Hwnd {
         unsafe { SetForegroundWindow(self.raw()).as_bool() }
     }
 
+    /// Whether the window has a title bar (`WS_CAPTION`): a main window rather than a helper.
+    pub fn has_caption(self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WS_CAPTION};
+        // SAFETY: reads a window field; a stale handle returns 0.
+        let style = unsafe { GetWindowLongPtrW(self.raw(), GWL_STYLE) } as u32;
+        style & WS_CAPTION.0 == WS_CAPTION.0
+    }
+
+    /// Shows a hidden window (for example a tray app's main window) and restores it, without
+    /// waiting for it.
+    pub fn show_restored(self) {
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+        // SAFETY: validated handle; the calls only post the requests.
+        unsafe {
+            let _ = ShowWindowAsync(self.raw(), SW_SHOW);
+            let _ = ShowWindowAsync(self.raw(), SW_RESTORE);
+        }
+    }
+
     /// Minimizes the window without waiting for it (`ShowWindowAsync`).
     pub fn minimize(self) {
         // SAFETY: validated handle; the return value only says whether it was posted.

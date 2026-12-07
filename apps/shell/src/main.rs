@@ -36,6 +36,7 @@ mod preview;
 mod search;
 mod stock_taskbar;
 mod theme;
+mod tray_panel;
 
 use std::process::ExitCode;
 
@@ -63,6 +64,7 @@ const TOOLTIP_CLASS: &str = "CrowShell.Tooltip";
 const LAUNCHER_CLASS: &str = "CrowShell.Launcher";
 const MENU_CLASS: &str = "CrowShell.Menu";
 const PREVIEW_CLASS: &str = "CrowShell.Preview";
+const TRAY_CLASS: &str = "CrowShell.TrayPanel";
 
 // Context menu item ids.
 const MI_NEW_WINDOW: usize = 1;
@@ -72,6 +74,8 @@ const MI_DATE_SETTINGS: usize = 10;
 const MI_TASKS: usize = 12;
 const MI_FILES: usize = 13;
 const MI_SETTINGS: usize = 14;
+const MI_TRAY_OPEN: usize = 20;
+const MI_TRAY_QUIT: usize = 21;
 const MI_QUIT: usize = 11;
 
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
@@ -164,6 +168,10 @@ impl Tooltip {
 }
 
 struct App {
+    tray_panel: Option<(Window, WindowClass, tray_panel::Mailbox)>,
+    /// The background apps shown in the panel, and the one a menu was opened for.
+    tray_apps: Vec<crow_win32::tray::TrayApp>,
+    tray_menu_for: Option<String>,
     settings: Settings,
     settings_msg: u32,
     /// `--keep-taskbar` forces the stock taskbar to stay, whatever the settings say.
@@ -203,6 +211,9 @@ impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         let settings = Settings::load();
         Ok(Self {
+            tray_panel: None,
+            tray_apps: Vec::new(),
+            tray_menu_for: None,
             hide_taskbar: hide_taskbar && settings.replace_taskbar,
             keep_taskbar: !hide_taskbar,
             settings,
@@ -276,6 +287,10 @@ impl App {
         match crow_win32::network::Watch::start(win, NOTIFY_NETWORK) {
             Ok(w) => self.network = Some(w),
             Err(e) => eprintln!("network status changes unavailable: {e}"),
+        }
+        match create_tray_panel() {
+            Ok(p) => self.tray_panel = Some(p),
+            Err(e) => eprintln!("background apps panel unavailable: {e}"),
         }
         match create_preview() {
             Ok(p) => self.preview = Some(p),
@@ -351,6 +366,108 @@ impl App {
             }
             _ => win.post(WM_SYSCOMMAND, SC_TASKLIST, 0),
         }
+    }
+
+    fn open_tray_panel(&mut self, win: Win) {
+        let (Some((w, _, mailbox)), Some(rect)) = (&self.tray_panel, self.rect) else {
+            return;
+        };
+        self.tray_apps = crow_win32::tray::running();
+        let px = dpi::to_px(32.0, win.dpi()).max(16) as u32;
+        let apps = self
+            .tray_apps
+            .iter()
+            .map(|a| tray_panel::App {
+                name: dock::utf16(&tray_name(a)),
+                icon: crow_win32::icon::file_icon_sized(&a.exe, px)
+                    .and_then(|i| self.dock.renderer.image_from_icon(&i).ok()),
+            })
+            .collect();
+        let anchor = self.layout(win).tray;
+        let d = win.dpi();
+        let cx = rect.left + dpi::to_px(SHADOW_X + anchor.x + anchor.w / 2.0, d);
+        let bottom = rect.top + dpi::to_px(EDGE - TIP_GAP, d);
+        *mailbox.borrow_mut() = Some(tray_panel::Request {
+            apps,
+            bottom_center: (cx, bottom),
+            reply_to: win,
+        });
+        w.win().post(tray_panel::SHOW, 0, 0);
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
+    }
+
+    /// Brings a background app forward: its main window if it has one (shown again if hidden),
+    /// otherwise start its executable again (tray apps are single-instance and then show their
+    /// window).
+    fn open_tray_app(&self, app: &crow_win32::tray::TrayApp) {
+        let pids = pids_of(&app.exe);
+        let windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
+            .into_iter()
+            .filter(|h| h.process_id().is_some_and(|p| pids.contains(&p)))
+            .collect();
+        let visible = windows.iter().find(|h| {
+            crow_win32::toplevel::eligibility(**h) == crow_win32::toplevel::Eligibility::Listed
+        });
+        let hidden = windows
+            .iter()
+            .find(|h| !h.is_visible() && h.has_caption() && !h.title().is_empty());
+        match (visible, hidden) {
+            (Some(h), _) => {
+                h.activate();
+            }
+            (None, Some(h)) => {
+                h.show_restored();
+                h.activate();
+            }
+            (None, None) => {
+                if let Err(e) = crow_win32::shell::open(&app.exe) {
+                    eprintln!("could not open {}: {e}", app.exe);
+                }
+            }
+        }
+    }
+
+    /// Asks a background app to quit by closing all its windows (it may keep running or ask
+    /// to save; Tasks can end it).
+    fn quit_tray_app(&self, app: &crow_win32::tray::TrayApp) {
+        let pids = pids_of(&app.exe);
+        for h in crow_win32::toplevel::enumerate() {
+            if h.process_id().is_some_and(|p| pids.contains(&p)) {
+                h.post(WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
+    fn on_tray_pick(&mut self, win: Win, i: usize, right: bool) {
+        let Some(app) = self.tray_apps.get(i).cloned() else {
+            return;
+        };
+        if !right {
+            self.open_tray_app(&app);
+            return;
+        }
+        use menu::Entry::*;
+        let entries = vec![
+            Header(tray_name(&app)),
+            Item {
+                id: MI_TRAY_OPEN,
+                glyph: '\u{E8A7}',
+                label: "Open".into(),
+                danger: false,
+            },
+            Separator,
+            Item {
+                id: MI_TRAY_QUIT,
+                glyph: '\u{E711}',
+                label: "Quit (close its windows)".into(),
+                danger: true,
+            },
+        ];
+        self.tray_menu_for = Some(app.exe);
+        let anchor = self.layout(win).tray;
+        self.open_menu(win, anchor, entries);
     }
 
     /// Opens the context menu above `anchor` (a bar-relative rect).
@@ -472,6 +589,21 @@ impl App {
     fn on_menu_pick(&mut self, win: Win, id: usize) {
         match id {
             MI_QUIT => win.close(),
+            MI_TRAY_OPEN | MI_TRAY_QUIT => {
+                let exe = self.tray_menu_for.take();
+                if let Some(app) = self
+                    .tray_apps
+                    .iter()
+                    .find(|a| Some(&a.exe) == exe.as_ref())
+                    .cloned()
+                {
+                    if id == MI_TRAY_OPEN {
+                        self.open_tray_app(&app);
+                    } else {
+                        self.quit_tray_app(&app);
+                    }
+                }
+            }
             MI_TASKS => {
                 if let Err(e) = open_companion("crowshell-tasks.exe", "taskmgr.exe") {
                     eprintln!("could not start Tasks: {e}");
@@ -699,6 +831,7 @@ impl App {
                 None => return tip.hide(),
             },
             Hit::Media => l.media,
+            Hit::Tray => l.tray,
             Hit::Network => l.network,
             Hit::Volume => l.volume,
             Hit::Date => l.date,
@@ -1071,6 +1204,7 @@ impl WindowHandler for App {
                     match hit {
                         Some(Hit::App(i)) => self.dock.click_app(i),
                         Some(Hit::Start) => self.toggle_launcher(win),
+                        Some(Hit::Tray) => self.open_tray_panel(win),
                         Some(Hit::Network) => {
                             if let Err(e) = crow_win32::shell::open("ms-settings:network-status") {
                                 eprintln!("network settings: {e}");
@@ -1101,6 +1235,10 @@ impl WindowHandler for App {
                     Some(Hit::Clock) => self.clock_menu(win),
                     _ => {}
                 }
+                Some(0)
+            }
+            tray_panel::PICKED => {
+                self.on_tray_pick(win, m.wparam, m.lparam != 0);
                 Some(0)
             }
             menu::PICKED => {
@@ -1168,6 +1306,7 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_PREVIEW_SHOW);
                 win.kill_timer(TIMER_PREVIEW_HIDE);
                 self.preview = None;
+                self.tray_panel = None;
                 self.tooltip = None;
                 self.menu = None;
                 self.launcher = None;
@@ -1191,6 +1330,7 @@ enum Mode {
     Snapshot(String),
     SnapshotLauncher(String, String),
     SnapshotMenu(String),
+    SnapshotTray(String),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -1210,6 +1350,9 @@ fn parse_args() -> Result<Mode, String> {
             "--snapshot-launcher" => {
                 let path = it.next().ok_or("--snapshot-launcher needs a file path")?;
                 mode = Mode::SnapshotLauncher(path, it.next().unwrap_or_default());
+            }
+            "--snapshot-tray" => {
+                mode = Mode::SnapshotTray(it.next().ok_or("--snapshot-tray needs a file path")?);
             }
             "--snapshot-menu" => {
                 mode = Mode::SnapshotMenu(it.next().ok_or("--snapshot-menu needs a file path")?);
@@ -1266,6 +1409,7 @@ fn main() -> ExitCode {
         Mode::Snapshot(path) => snapshot(&path),
         Mode::SnapshotLauncher(path, query) => launcher::snapshot(&path, &query),
         Mode::SnapshotMenu(path) => menu::snapshot(&path),
+        Mode::SnapshotTray(path) => snapshot_tray(&path),
     };
     match result {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
@@ -1527,4 +1671,62 @@ mod tests {
         );
         assert!(dock_monitor(&[], DockDisplay::Primary).is_none());
     }
+}
+
+/// A background app's display name: the executable's description, else its first tooltip,
+/// else the file name.
+fn tray_name(a: &crow_win32::tray::TrayApp) -> String {
+    crow_win32::process::file_description(&a.exe)
+        .or_else(|| (!a.tooltip.is_empty()).then(|| a.tooltip.clone()))
+        .unwrap_or_else(|| {
+            std::path::Path::new(&a.exe)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+}
+
+/// Processes running `exe` (full path, case-insensitive).
+fn pids_of(exe: &str) -> std::collections::HashSet<u32> {
+    let exe = exe.to_lowercase();
+    crow_win32::procs::snapshot()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| crow_win32::process::image_path(e.pid).is_ok_and(|p| p.to_lowercase() == exe))
+        .map(|e| e.pid)
+        .collect()
+}
+
+/// Creates the (hidden) background apps panel window and its mailbox.
+fn create_tray_panel() -> crow_win32::Result<(Window, WindowClass, tray_panel::Mailbox)> {
+    let class = WindowClass::register(TRAY_CLASS)?;
+    let mailbox: tray_panel::Mailbox = Default::default();
+    let opts = WindowOptions {
+        title: "CrowShell background apps".into(),
+        kind: WindowKind::LayeredPopup,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(
+        &class,
+        &opts,
+        Box::new(tray_panel::Panel::new(mailbox.clone())?),
+    )?;
+    Ok((window, class, mailbox))
+}
+
+/// Renders the background apps panel with the apps running now, for design review.
+fn snapshot_tray(path: &str) -> crow_win32::Result<i32> {
+    let r = crow_render::Renderer::new()?;
+    let px = dpi::to_px(32.0, dpi::system_dpi()) as u32;
+    let apps = crow_win32::tray::running()
+        .iter()
+        .map(|a| tray_panel::App {
+            name: dock::utf16(&tray_name(a)),
+            icon: crow_win32::icon::file_icon_sized(&a.exe, px)
+                .and_then(|i| r.image_from_icon(&i).ok()),
+        })
+        .collect();
+    tray_panel::snapshot(path, apps)
 }
