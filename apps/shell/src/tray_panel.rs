@@ -3,8 +3,9 @@
 //!
 //! Its own window and handler, like the menu: the dock fills the [`Mailbox`] and posts [`SHOW`];
 //! the panel posts [`PICKED`] back with the app's index in `wparam` and `lparam` = 1 for a
-//! right-click, or [`TOGGLE_HOST`] in `wparam` for the "Real tray icons" switch in its footer
-//! (ADR-0004). It takes focus while open and closes on a pick, Esc, or a click elsewhere.
+//! right-click. It takes focus while open and closes on a pick, Esc, or a click elsewhere.
+//! A right-click on a hosted icon (ADR-0004) keeps it open while the app shows its own menu;
+//! the dock posts [`HIDE`] when that menu closes or another app comes to the front.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,15 +18,14 @@ use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
 pub const SHOW: u32 = WM_APP + 50;
 pub const PICKED: u32 = WM_APP + 51;
 const FRAME: u32 = WM_APP + 52;
-/// `wparam` of [`PICKED`] for the footer switch.
-pub const TOGGLE_HOST: usize = usize::MAX;
+/// Closes the panel (the dock, after an app's menu closed).
+pub const HIDE: u32 = WM_APP + 53;
 
 const COLS: usize = 4;
 const TILE: f32 = 78.0;
 const GAP: f32 = 4.0;
 const PAD: f32 = 10.0;
 const HEADER: f32 = 34.0;
-const FOOTER: f32 = 44.0;
 const ICON: f32 = 32.0;
 const RADIUS: f32 = 16.0;
 const MARGIN: f32 = 20.0;
@@ -40,8 +40,8 @@ pub struct Request {
     /// Bottom center of the panel, virtual-screen pixels.
     pub bottom_center: (i32, i32),
     pub reply_to: Win,
-    /// The tray host is on (footer switch state).
-    pub host_on: bool,
+    /// The first `hosted` apps are icons in the tray host: right-clicks open their own menus.
+    pub hosted: usize,
 }
 
 pub type Mailbox = Rc<RefCell<Option<Request>>>;
@@ -53,10 +53,10 @@ pub struct Panel {
     header: TextStyle,
     empty: TextStyle,
     glyph: TextStyle,
-    small: TextStyle,
     surface: Option<LayeredSurface>,
-    host_on: bool,
-    footer_hover: bool,
+    hosted: usize,
+    /// An app's own menu is open over the panel: losing focus does not close it.
+    menu_open: bool,
     apps: Vec<App>,
     reply_to: Option<Win>,
     rect: Option<PxRect>,
@@ -78,12 +78,11 @@ impl Panel {
             header: renderer.text_style(FONT, 12.0, S, Align::Leading)?,
             empty: renderer.text_style(FONT, 12.0, N, Align::Center)?,
             glyph: renderer.text_style(FONT_ICONS, 18.0, N, Align::Center)?,
-            small: renderer.text_style(FONT, 11.5, N, Align::Leading)?,
-            host_on: false,
-            footer_hover: false,
             renderer,
             mailbox,
             surface: None,
+            hosted: 0,
+            menu_open: false,
             apps: Vec::new(),
             reply_to: None,
             rect: None,
@@ -98,18 +97,7 @@ impl Panel {
         let rows = self.apps.len().div_ceil(COLS).max(1) as f32;
         (
             2.0 * PAD + cols * TILE + (cols - 1.0) * GAP,
-            HEADER + PAD + rows * TILE + (rows - 1.0) * GAP + FOOTER,
-        )
-    }
-
-    /// The footer switch row, in window DIPs.
-    fn footer(&self) -> Rect {
-        let (pw, ph) = self.panel_size();
-        Rect::new(
-            MARGIN + 6.0,
-            MARGIN + ph - FOOTER + 4.0,
-            pw - 12.0,
-            FOOTER - 10.0,
+            HEADER + PAD + rows * TILE + (rows - 1.0) * GAP,
         )
     }
 
@@ -139,8 +127,8 @@ impl Panel {
             return;
         };
         self.apps = req.apps;
-        self.host_on = req.host_on;
-        self.footer_hover = false;
+        self.hosted = req.hosted;
+        self.menu_open = false;
         self.reply_to = Some(req.reply_to);
         self.hover = None;
         let d = win.dpi();
@@ -170,7 +158,12 @@ impl Panel {
     }
 
     fn pick(&mut self, win: Win, i: usize, right: bool) {
-        self.hide(win);
+        if right && i < self.hosted {
+            // The app shows its own menu now; stay open behind it.
+            self.menu_open = true;
+        } else {
+            self.hide(win);
+        }
         if let Some(to) = self.reply_to {
             to.post(PICKED, i, right as isize);
         }
@@ -235,38 +228,6 @@ impl Panel {
                 TEXT,
             );
         }
-        let f = self.footer();
-        c.fill_rect(Rect::new(f.x + 4.0, f.y - 4.0, f.w - 8.0, 1.0), BORDER);
-        if self.footer_hover {
-            c.fill_round_rect(f, 10.0, CARD_HOVER);
-        }
-        c.text(
-            &utf16("Real tray icons and menus"),
-            &self.small,
-            Rect::new(f.x + 10.0, f.y, f.w - 70.0, f.h),
-            TEXT,
-        );
-        let sw = Rect::new(
-            f.right() - 10.0 - 34.0,
-            f.y + (f.h - 18.0) / 2.0,
-            34.0,
-            18.0,
-        );
-        c.fill_round_rect(
-            sw,
-            9.0,
-            if self.host_on {
-                ACCENT
-            } else {
-                Color::rgba(255, 255, 255, 0.16)
-            },
-        );
-        let kx = if self.host_on {
-            sw.right() - 9.0
-        } else {
-            sw.x + 9.0
-        };
-        c.fill_ellipse(kx, sw.y + 9.0, 6.5, 6.5, TEXT);
     }
 
     fn point(&self, win: Win, m: &Msg) -> (f32, f32) {
@@ -293,9 +254,18 @@ impl WindowHandler for Panel {
             }
             WM_ACTIVATE => {
                 if (m.wparam & 0xFFFF) as u32 == WA_INACTIVE {
-                    self.hide(win);
+                    if !self.menu_open {
+                        self.hide(win);
+                    }
+                } else {
+                    self.menu_open = false;
                 }
                 None
+            }
+            HIDE => {
+                self.menu_open = false;
+                self.hide(win);
+                Some(0)
             }
             WM_KEYDOWN if m.vkey() == VK_ESCAPE.0 => {
                 self.hide(win);
@@ -304,10 +274,8 @@ impl WindowHandler for Panel {
             WM_MOUSEMOVE => {
                 let (x, y) = self.point(win, &m);
                 let h = self.tile_at(x, y);
-                let fh = self.footer().contains(x, y);
-                if h != self.hover || fh != self.footer_hover {
+                if h != self.hover {
                     self.hover = h;
-                    self.footer_hover = fh;
                     self.request_frame(win);
                 }
                 Some(0)
@@ -316,7 +284,6 @@ impl WindowHandler for Panel {
                 let (x, y) = self.point(win, &m);
                 match self.tile_at(x, y) {
                     Some(i) => self.pick(win, i, m.id == WM_RBUTTONUP),
-                    None if self.footer().contains(x, y) => self.pick(win, TOGGLE_HOST, false),
                     None => {
                         let (pw, ph) = self.panel_size();
                         if !Rect::new(MARGIN, MARGIN, pw, ph).contains(x, y) {
@@ -335,7 +302,6 @@ impl WindowHandler for Panel {
 pub fn snapshot(path: &str, apps: Vec<App>) -> crow_win32::Result<i32> {
     let mut p = Panel::new(Default::default())?;
     p.apps = apps;
-    p.host_on = std::env::var_os("CROWSHELL_SNAPSHOT_TRAY_HOST").is_some();
     p.hover = (p.apps.len() > 1).then_some(1);
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()

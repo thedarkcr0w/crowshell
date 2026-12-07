@@ -44,7 +44,7 @@ workspace `Cargo.toml`; bump it deliberately and in its own change.
 
 | Path | What it is |
 |---|---|
-| `crates/win32` (`crow-win32`) | Safe, reviewed wrappers: owned windows and wndproc, message loop, DPI, documented DWM attributes, WinEvent hooks, top-level window eligibility, process queries, appbars, icons, monitors, wallpaper, clock and date formatting, app names, COM apartment, console, services (read-only), startup entries, tray host (`trayhost`, ADR-0004, behind `dock.tray_host`), fast folder listing (`files::DirReader`). **The only crate besides `crow-render` that may contain `unsafe`.** |
+| `crates/win32` (`crow-win32`) | Safe, reviewed wrappers: owned windows and wndproc, message loop, DPI, documented DWM attributes, WinEvent hooks, top-level window eligibility, process queries, appbars, icons, monitors, wallpaper, clock and date formatting, app names, COM apartment, console, services (read-only), startup entries, tray host (`trayhost`, ADR-0004; on unless `dock.tray_host = false`), fast folder listing (`files::DirReader`). **The only crate besides `crow-render` that may contain `unsafe`.** |
 | `crates/render` (`crow-render`) | Direct2D/DirectWrite `Surface` per HWND, device-loss handling, hardware or software backend; `LayeredSurface` for shaped translucent shell surfaces (`UpdateLayeredWindow`); offscreen PNG snapshots; text styles and measuring, gradients, shadows, WIC images. |
 | `crates/config` (`crow-config`) | User settings in `%LOCALAPPDATA%\CrowShell\settings.ini` (key = value, unknown lines kept, bad values fall back), atomic save, the `CrowShell.SettingsChanged` message name. |
 | `crates/theme` (`crow-theme`) | Visual tokens (Lucent): colors, fonts; `window` tokens for app windows over Mica. |

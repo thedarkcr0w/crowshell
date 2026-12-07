@@ -184,8 +184,10 @@ struct App {
     tray_apps: Vec<crow_win32::tray::TrayApp>,
     /// The tray host (setting `dock.tray_host`, off by default; ADR-0004).
     tray_host: Option<crow_win32::trayhost::TrayHost>,
-    /// Hosted icons shown first in the background apps panel, by id.
-    tray_hosted: Vec<u64>,
+    /// Hosted icons shown first in the background apps panel: (id, pid).
+    tray_hosted: Vec<(u64, u32)>,
+    /// The app whose own tray menu is open over the panel.
+    tray_menu_pid: Option<u32>,
     tray_menu_for: Option<String>,
     /// Processes of a background app asked to quit, and their executable: ended when
     /// [`TIMER_TRAY_QUIT`] fires if they are still running.
@@ -235,6 +237,7 @@ impl App {
             tray_apps: Vec::new(),
             tray_host: None,
             tray_hosted: Vec::new(),
+            tray_menu_pid: None,
             tray_menu_for: None,
             tray_quitting: None,
             hide_taskbar: hide_taskbar && settings.replace_taskbar,
@@ -339,6 +342,10 @@ impl App {
                 winevent::EVENT_SYSTEM_FOREGROUND,
             ),
             (
+                winevent::EVENT_SYSTEM_MENUPOPUPEND,
+                winevent::EVENT_SYSTEM_MENUPOPUPEND,
+            ),
+            (
                 winevent::EVENT_SYSTEM_MINIMIZESTART,
                 winevent::EVENT_SYSTEM_MINIMIZEEND,
             ),
@@ -390,6 +397,29 @@ impl App {
                     .post(launcher::TOGGLE, bar_top as u32 as usize, center as isize);
             }
             _ => win.post(WM_SYSCOMMAND, SC_TASKLIST, 0),
+        }
+    }
+
+    /// While an app's own tray menu is open over the panel: close the panel when the menu
+    /// closes (a standard menu) or when another app comes to the front (custom menus such as
+    /// Steam's have no menu events).
+    fn follow_tray_menu(&mut self, events: &[winevent::WinEvent]) {
+        let Some(pid) = self.tray_menu_pid else {
+            return;
+        };
+        let me = std::process::id();
+        let done = events.iter().any(|e| match e.event {
+            winevent::EVENT_SYSTEM_MENUPOPUPEND => true,
+            winevent::EVENT_SYSTEM_FOREGROUND => {
+                e.hwnd.process_id().is_some_and(|p| p != pid && p != me)
+            }
+            _ => false,
+        });
+        if done {
+            self.tray_menu_pid = None;
+            if let Some((w, _, _)) = &self.tray_panel {
+                w.win().post(tray_panel::HIDE, 0, 0);
+            }
         }
     }
 
@@ -458,7 +488,7 @@ impl App {
                         .with_icon(icon.id, |i| self.dock.renderer.image_from_icon(i).ok())
                         .flatten(),
                 });
-                self.tray_hosted.push(icon.id);
+                self.tray_hosted.push((icon.id, icon.pid));
             }
         }
         self.tray_apps = crow_win32::tray::running()
@@ -480,7 +510,7 @@ impl App {
             apps,
             bottom_center: (cx, bottom),
             reply_to: win,
-            host_on: self.tray_host.is_some(),
+            hosted: self.tray_hosted.len(),
         });
         w.win().post(tray_panel::SHOW, 0, 0);
         if let Some(t) = self.tooltip.as_mut() {
@@ -551,18 +581,11 @@ impl App {
     }
 
     fn on_tray_pick(&mut self, win: Win, i: usize, right: bool) {
-        if i == tray_panel::TOGGLE_HOST {
-            self.settings.tray_host = !self.settings.tray_host;
-            if let Err(e) = self.settings.save() {
-                eprintln!("settings not saved: {e}");
-            }
-            self.apply_tray_host(win);
-            return;
-        }
-        if let Some(&id) = self.tray_hosted.get(i) {
+        if let Some(&(id, pid)) = self.tray_hosted.get(i) {
             if let Some(h) = &self.tray_host {
                 h.click(id, right);
             }
+            self.tray_menu_pid = right.then_some(pid);
             return;
         }
         let i = i - self.tray_hosted.len();
@@ -1307,6 +1330,7 @@ impl WindowHandler for App {
             }
             NOTIFY_WINEVENTS => {
                 let (events, overflowed) = winevent::drain();
+                self.follow_tray_menu(&events);
                 if let Some(s) = &self.stock
                     && events.iter().any(|e| {
                         e.event == winevent::EVENT_OBJECT_SHOW

@@ -35,8 +35,8 @@ pub struct Settings {
     pub previews: bool,
     /// CPU, RAM and GPU load in the dock (samples every 2 seconds).
     pub pc_info: bool,
-    /// Host the notification area so tray icons show with their own menus (ADR-0004;
-    /// experimental, off by default).
+    /// Host the notification area so tray icons show with their own menus (ADR-0004). On by
+    /// default; `false` is an escape hatch if a Windows update breaks it.
     pub tray_host: bool,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
@@ -50,7 +50,7 @@ impl Default for Settings {
             tooltips: true,
             previews: true,
             pc_info: true,
-            tray_host: false,
+            tray_host: true,
             extra: Vec::new(),
         }
     }
