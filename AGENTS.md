@@ -1,0 +1,72 @@
+# AGENTS.md: CrowShell
+
+Native Rust replacement desktop environment for Windows 11 x64. The source of truth is
+[docs/spec/CrowShell-Specification-v0.1.md](docs/spec/CrowShell-Specification-v0.1.md); open questions
+and corrections are in [docs/spec/spec-review-v0.1.md](docs/spec/spec-review-v0.1.md). Decisions
+are recorded in [docs/adr/](docs/adr/).
+
+## Build and test
+
+```powershell
+cargo build                     # debug
+cargo build --release           # LTO, PDBs next to binaries
+cargo clippy --all-targets      # must be warning-free
+cargo fmt --check
+cargo test
+.\target\release\crowshell-spike.exe                       # interactive spike
+.\target\release\crowshell-spike.exe --measure hardware    # prints memory JSON after 3 s
+```
+
+Toolchain is pinned to `stable-x86_64-pc-windows-msvc` in `rust-toolchain.toml`. Needs the MSVC
+Build Tools (VS 2022) for `link.exe`. The `windows` crate is pinned to an exact version in the
+workspace `Cargo.toml`; bump it deliberately and in its own change.
+
+## Module map
+
+| Path | What it is |
+|---|---|
+| `crates/win32` (`crow-win32`) | Safe, reviewed wrappers: owned windows and wndproc, message loop, DPI, documented DWM attributes, WinEvent hooks, top-level window eligibility, process queries. **The only crate besides `crow-render` that may contain `unsafe`.** |
+| `crates/render` (`crow-render`) | Direct2D/DirectWrite `Surface` per HWND, device-loss handling, hardware or software backend, text styles. |
+| `apps/spike` (`crowshell-spike`) | M0 spike: glass window with an event-driven list of open windows; `--measure` mode. `#![forbid(unsafe_code)]`. |
+| `docs/` | Spec, review, ADRs, measurements. |
+
+Add crates only when a second consumer needs a boundary (review R2). Planned next: `ui`
+(retained layer, after ADR-0002), `sysmon` (not `telemetry`; spec §12 forbids telemetry by
+default), `ipc`, `config`.
+
+## Hard rules (from spec §1, §12, §15)
+
+- **No web runtime of any kind** in first-party code: no WebView2, Tauri, Electron, HTML/CSS, JS.
+- **Never change shell, Winlogon, IFEO, policy, services or default-app configuration on the
+  development machine.** Shell takeover work happens only in a disposable VM with snapshots.
+  Unit tests never modify OS state.
+- No DLL injection, no binary patching, no kernel drivers, no bypassing signing or UAC, no
+  undocumented composition APIs (`SetWindowCompositionAttribute`) outside a feature flag that
+  is off by default.
+- Do not invent Win32 APIs or guess internal offsets. Cite the Microsoft Learn page for any
+  new API in the PR. Check signatures in the pinned `windows` crate source, not from memory.
+- Never mark an unsupported case as done. Report PARTIAL with the exact exception.
+- No process-killing loops to hide stock UI.
+
+## Code rules
+
+- `unsafe` only in `crow-win32` and `crow-render`. Every block has a `// SAFETY:` comment
+  (`clippy::undocumented_unsafe_blocks` is on). Apps use `#![forbid(unsafe_code)]`.
+- Handles live in RAII types. Window-thread objects are `!Send`.
+- **Window handlers are not re-entrant.** A message caused synchronously by the handler itself
+  goes to `DefWindowProcW`. Read state at paint time; close windows with `Win::close()`
+  (posted `WM_CLOSE`), never a synchronous `DestroyWindow`.
+- **Every `WM_PAINT` path must call `Win::paint`** (BeginPaint/EndPaint), or the window
+  repaints forever.
+- No timers or polling for UI state. Use WinEvents, change notifications and invalidation.
+  One-shot timers are allowed for bounded work and must be killed.
+- WinEvent hook ranges stay narrow; never include `EVENT_OBJECT_LOCATIONCHANGE` (0x800B)
+  unless that is the event you need.
+- Distinguish "access denied" or "unavailable" from zero or absent in anything shown to users.
+- `panic = "abort"` everywhere: panics in callbacks abort anyway, so they abort uniformly.
+
+## Performance evidence
+
+Performance-sensitive changes include numbers: machine, build, driver, mode, runs, median and
+range. Record them in `docs/measurements/`. Reference machine: Ryzen 7 9800X3D, RTX 4090,
+Windows 11 Pro 25H2 build 26200.

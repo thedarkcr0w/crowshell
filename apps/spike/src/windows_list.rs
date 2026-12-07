@@ -1,0 +1,144 @@
+//! The model: the set of listed top-level windows, kept current from WinEvents.
+//!
+//! The list is built once by enumeration, then updated per event. Within one batch every
+//! affected window is re-evaluated once, however many events it produced.
+
+use std::collections::HashSet;
+
+use crow_win32::Hwnd;
+use crow_win32::process;
+use crow_win32::toplevel::{self, Eligibility};
+use crow_win32::winevent::{self, WinEvent};
+
+pub struct Entry {
+    pub hwnd: Hwnd,
+    /// UTF-16 without terminator, ready for DirectWrite.
+    pub title: Vec<u16>,
+    pub process: Vec<u16>,
+}
+
+#[derive(Default)]
+pub struct WindowList {
+    pub entries: Vec<Entry>,
+    pub foreground: Option<Hwnd>,
+    /// Number of full rebuilds (initial one, plus one per event-queue overflow).
+    pub resyncs: u64,
+}
+
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// Executable file name, or a reason it is unknown. "Unavailable" is not the same as
+/// "no process": protected processes refuse even limited queries (spec §7).
+fn process_label(h: Hwnd) -> Vec<u16> {
+    let Some(pid) = h.process_id() else {
+        return utf16("(gone)");
+    };
+    match process::image_path(pid) {
+        Ok(path) => utf16(path.rsplit('\\').next().unwrap_or(&path)),
+        Err(_) => utf16(&format!("pid {pid} (unavailable)")),
+    }
+}
+
+impl WindowList {
+    /// Rebuilds from scratch by enumerating all top-level windows.
+    pub fn resync(&mut self) {
+        self.resyncs += 1;
+        let previous: Vec<Entry> = core::mem::take(&mut self.entries);
+        // EnumWindows returns z-order; list bottom-most first so that new windows, which
+        // are appended, end up after older ones, approximating taskbar order.
+        for h in toplevel::enumerate().into_iter().rev() {
+            if toplevel::eligibility(h) == Eligibility::Listed {
+                // Keep the process label if we had it; it cannot change for a live HWND.
+                let process = previous
+                    .iter()
+                    .find(|e| e.hwnd == h)
+                    .map(|e| e.process.clone())
+                    .unwrap_or_else(|| process_label(h));
+                self.entries.push(Entry {
+                    hwnd: h,
+                    title: utf16(&h.title()),
+                    process,
+                });
+            }
+        }
+    }
+
+    fn position(&self, h: Hwnd) -> Option<usize> {
+        self.entries.iter().position(|e| e.hwnd == h)
+    }
+
+    /// Re-evaluates one window. Returns whether the list changed.
+    fn refresh(&mut self, h: Hwnd) -> bool {
+        let listed = toplevel::eligibility(h) == Eligibility::Listed;
+        match (self.position(h), listed) {
+            (Some(i), true) => {
+                let title = utf16(&h.title());
+                if self.entries[i].title != title {
+                    self.entries[i].title = title;
+                    return true;
+                }
+                false
+            }
+            (Some(i), false) => {
+                self.entries.remove(i);
+                true
+            }
+            (None, true) => {
+                self.entries.push(Entry {
+                    hwnd: h,
+                    title: utf16(&h.title()),
+                    process: process_label(h),
+                });
+                true
+            }
+            (None, false) => false,
+        }
+    }
+
+    /// Applies one batch of events. Returns whether anything visible changed.
+    pub fn apply(&mut self, events: &[WinEvent], overflowed: bool) -> bool {
+        if overflowed {
+            self.resync();
+            return true;
+        }
+        let mut changed = false;
+        let mut dirty: Vec<Hwnd> = Vec::new();
+        let mut seen: HashSet<Hwnd> = HashSet::new();
+        for ev in events.iter().filter(|e| e.is_window_itself()) {
+            match ev.event {
+                winevent::EVENT_OBJECT_DESTROY => {
+                    // The handle is already invalid and may be recycled; drop it now.
+                    if let Some(i) = self.position(ev.hwnd) {
+                        self.entries.remove(i);
+                        changed = true;
+                    }
+                    if self.foreground == Some(ev.hwnd) {
+                        self.foreground = None;
+                    }
+                    seen.remove(&ev.hwnd);
+                    dirty.retain(|h| *h != ev.hwnd);
+                }
+                winevent::EVENT_SYSTEM_FOREGROUND => {
+                    if self.foreground != Some(ev.hwnd) {
+                        self.foreground = Some(ev.hwnd);
+                        changed = true;
+                    }
+                    if seen.insert(ev.hwnd) {
+                        dirty.push(ev.hwnd);
+                    }
+                }
+                _ => {
+                    if seen.insert(ev.hwnd) {
+                        dirty.push(ev.hwnd);
+                    }
+                }
+            }
+        }
+        for h in dirty {
+            changed |= self.refresh(h);
+        }
+        changed
+    }
+}

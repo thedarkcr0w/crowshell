@@ -1,0 +1,387 @@
+//! Window classes, owned windows and the window procedure.
+//!
+//! Each window owns a heap-allocated state holding its handler. The pointer lives in
+//! `GWLP_USERDATA` from `WM_NCCREATE` until `WM_NCDESTROY`. Two hazards are handled here so
+//! that handlers can be written in safe Rust:
+//!
+//! - **Re-entrancy.** A handler that calls an API which sends a message back to the same
+//!   window (for example `SetWindowPos` sending `WM_SIZE`) would alias `&mut self`. The handler
+//!   sits in a `RefCell`; a nested message that finds it borrowed goes to `DefWindowProcW`.
+//!   Handlers must therefore not depend on seeing messages they cause themselves; for
+//!   example, re-read the client size at paint time instead of trusting `WM_SIZE` alone,
+//!   and close windows with [`Win::close`], never a synchronous `DestroyWindow`.
+//! - **Destruction during a call.** `WM_NCDESTROY` can arrive while an outer frame is still
+//!   inside the handler. The state is only freed when the last frame using it returns.
+
+use core::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassExW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_NCCREATE,
+    WM_NCDESTROY, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+};
+use windows::core::PCWSTR;
+
+use crate::{Hwnd, Msg, dpi, wide};
+
+/// Receives the messages of one window. Return `Some(result)` to handle a message, or
+/// `None` to let `DefWindowProcW` handle it.
+pub trait WindowHandler {
+    fn on_message(&mut self, win: Win, msg: Msg) -> Option<isize>;
+}
+
+/// A registered window class. Keep it alive for as long as windows of the class exist.
+pub struct WindowClass {
+    name: Vec<u16>,
+    hinstance: HINSTANCE,
+}
+
+impl WindowClass {
+    pub fn register(name: &str) -> crate::Result<Self> {
+        let name = wide(name);
+        // SAFETY: a null module name returns the handle of the current executable.
+        let hinstance: HINSTANCE = unsafe { GetModuleHandleW(PCWSTR::null())? }.into();
+        // SAFETY: IDC_ARROW is a predefined system cursor; no instance handle is needed.
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinstance,
+            hCursor: cursor,
+            lpszClassName: PCWSTR(name.as_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: `wc` and the class name buffer are valid for the call; the name is copied.
+        let atom = unsafe { RegisterClassExW(&wc) };
+        if atom == 0 {
+            return Err(crate::Error::from_thread());
+        }
+        Ok(Self { name, hinstance })
+    }
+}
+
+/// How to create a window. Sizes are client-area sizes in device-independent pixels.
+#[derive(Clone, Debug)]
+pub struct WindowOptions {
+    pub title: String,
+    pub width_dips: f32,
+    pub height_dips: f32,
+    /// Set for windows drawn entirely through DirectComposition. Leave off for
+    /// `ID2D1HwndRenderTarget`, which presents through the redirection surface.
+    pub no_redirection_bitmap: bool,
+}
+
+struct State {
+    handler: RefCell<Box<dyn WindowHandler>>,
+    /// Number of `wndproc` frames currently using this state.
+    depth: Cell<u32>,
+    /// Set by `WM_NCDESTROY`; the state is freed when `depth` returns to zero.
+    dead: Cell<bool>,
+    alive: Rc<Cell<bool>>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.alive.set(false);
+    }
+}
+
+/// An owned top-level window. Dropping it destroys the window if it still exists.
+/// Not `Send`: a window belongs to the thread that created it.
+pub struct Window {
+    hwnd: Hwnd,
+    alive: Rc<Cell<bool>>,
+}
+
+impl Window {
+    pub fn create(
+        class: &WindowClass,
+        opts: &WindowOptions,
+        handler: Box<dyn WindowHandler>,
+    ) -> crate::Result<Self> {
+        let alive = Rc::new(Cell::new(true));
+        let state = Box::into_raw(Box::new(State {
+            handler: RefCell::new(handler),
+            depth: Cell::new(0),
+            dead: Cell::new(false),
+            alive: alive.clone(),
+        }));
+
+        let style = WS_OVERLAPPEDWINDOW;
+        let ex_style = if opts.no_redirection_bitmap {
+            WS_EX_NOREDIRECTIONBITMAP
+        } else {
+            WINDOW_EX_STYLE(0)
+        };
+        let dpi_guess = dpi::system_dpi();
+        let (w, h) = outer_size(
+            opts.width_dips,
+            opts.height_dips,
+            style,
+            ex_style,
+            dpi_guess,
+        );
+        let title = wide(&opts.title);
+
+        // SAFETY: class name and title buffers outlive the call. `state` is a valid pointer
+        // passed through CREATESTRUCTW and adopted by wndproc at WM_NCCREATE.
+        let created = unsafe {
+            CreateWindowExW(
+                ex_style,
+                PCWSTR(class.name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                style,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                w,
+                h,
+                None,
+                None,
+                Some(class.hinstance),
+                Some(state as *const core::ffi::c_void),
+            )
+        };
+        let hwnd = match created {
+            Ok(h) => Hwnd::from_raw(h),
+            Err(e) => {
+                // If WM_NCCREATE ran, WM_NCDESTROY also ran and freed the state. Otherwise
+                // we still own it.
+                if alive.get() {
+                    // SAFETY: wndproc never adopted the pointer, so this is the only owner.
+                    drop(unsafe { Box::from_raw(state) });
+                }
+                return Err(e);
+            }
+        };
+
+        // The window was created at the system DPI. If it landed on a monitor with a
+        // different DPI, resize it so the client area matches the requested DIP size.
+        let win = Win(hwnd);
+        let actual = win.dpi();
+        if actual != dpi_guess {
+            let (w, h) = outer_size(opts.width_dips, opts.height_dips, style, ex_style, actual);
+            // SAFETY: valid owned window; only size changes.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd.raw(),
+                    None,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
+                )
+            };
+        }
+        Ok(Self { hwnd, alive })
+    }
+
+    pub fn win(&self) -> Win {
+        Win(self.hwnd)
+    }
+
+    pub fn show(&self) {
+        // SAFETY: valid owned window; the return value is the previous visibility state.
+        let _ = unsafe { ShowWindow(self.hwnd.raw(), SW_SHOWNORMAL) };
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if self.alive.get() {
+            // SAFETY: `alive` guarantees WM_NCDESTROY has not run, so the handle still
+            // refers to this window and has not been recycled.
+            let _ = unsafe { DestroyWindow(self.hwnd.raw()) };
+        }
+    }
+}
+
+fn outer_size(
+    w: f32,
+    h: f32,
+    style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+    ex: WINDOW_EX_STYLE,
+    dpi: u32,
+) -> (i32, i32) {
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: dpi::to_px(w, dpi),
+        bottom: dpi::to_px(h, dpi),
+    };
+    // SAFETY: `r` outlives the call. On failure the client size is used unchanged.
+    let _ = unsafe { AdjustWindowRectExForDpi(&mut r, style, false, ex, dpi) };
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// A handle to one of our own windows, passed to handlers. Copyable; operations on a
+/// destroyed window fail harmlessly.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Win(Hwnd);
+
+impl Win {
+    pub fn hwnd(self) -> Hwnd {
+        self.0
+    }
+
+    pub fn dpi(self) -> u32 {
+        // SAFETY: returns 0 for an invalid handle, which we map to the base DPI.
+        let d = unsafe { GetDpiForWindow(self.0.raw()) };
+        if d == 0 { dpi::BASE_DPI } else { d }
+    }
+
+    /// Client area size in physical pixels.
+    pub fn client_size_px(self) -> (u32, u32) {
+        let mut r = RECT::default();
+        // SAFETY: `r` outlives the call.
+        if unsafe { GetClientRect(self.0.raw(), &mut r) }.is_err() {
+            return (0, 0);
+        }
+        (
+            (r.right - r.left).max(0) as u32,
+            (r.bottom - r.top).max(0) as u32,
+        )
+    }
+
+    /// Schedules a repaint. Nothing is drawn until the message loop delivers `WM_PAINT`,
+    /// so many invalidations in one batch produce one frame.
+    pub fn invalidate(self) {
+        // SAFETY: null rect means the whole client area.
+        let _ = unsafe { InvalidateRect(Some(self.0.raw()), None, false) };
+    }
+
+    /// Validates the update region around `f`. Every `WM_PAINT` handler must call this,
+    /// or Windows keeps sending `WM_PAINT` and the window renders continuously.
+    pub fn paint<R>(self, f: impl FnOnce() -> R) -> R {
+        let mut ps = PAINTSTRUCT::default();
+        // SAFETY: `ps` outlives both calls; BeginPaint/EndPaint are paired on all paths
+        // because `f` cannot unwind (panic = "abort").
+        unsafe { BeginPaint(self.0.raw(), &mut ps) };
+        let r = f();
+        // SAFETY: as above.
+        let _ = unsafe { EndPaint(self.0.raw(), &ps) };
+        r
+    }
+
+    pub fn set_rect_px(self, left: i32, top: i32, right: i32, bottom: i32) {
+        // SAFETY: valid owned window; geometry only.
+        let _ = unsafe {
+            SetWindowPos(
+                self.0.raw(),
+                None,
+                left,
+                top,
+                right - left,
+                bottom - top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    /// One-shot or repeating timer delivered as `WM_TIMER` with `wparam == id`. Timers wake
+    /// the thread; use them only for bounded work and kill them when done.
+    pub fn set_timer(self, id: usize, ms: u32) {
+        // SAFETY: no callback; WM_TIMER is posted to this window.
+        unsafe { SetTimer(Some(self.0.raw()), id, ms, None) };
+    }
+
+    pub fn kill_timer(self, id: usize) {
+        // SAFETY: killing an unknown timer id fails harmlessly.
+        let _ = unsafe { KillTimer(Some(self.0.raw()), id) };
+    }
+
+    /// Requests a single `WM_MOUSELEAVE` when the cursor leaves the client area.
+    pub fn track_mouse_leave(self) {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.0.raw(),
+            dwHoverTime: 0,
+        };
+        // SAFETY: `tme` is fully initialized and outlives the call.
+        let _ = unsafe { TrackMouseEvent(&mut tme) };
+    }
+
+    pub fn post(self, msg: u32, wparam: usize, lparam: isize) {
+        // SAFETY: posting copies the values; no pointers are transferred.
+        let _ = unsafe { PostMessageW(Some(self.0.raw()), msg, WPARAM(wparam), LPARAM(lparam)) };
+    }
+
+    /// Asks the window to close by posting `WM_CLOSE`. Default handling destroys it on a
+    /// later dispatch, when no handler frame is active, so the handler sees `WM_DESTROY`.
+    ///
+    /// There is deliberately no synchronous `destroy()`: `DestroyWindow` called from inside
+    /// a handler sends `WM_DESTROY` re-entrantly, the handler is still borrowed, and the
+    /// message silently falls through to `DefWindowProcW` (so, for example, the quit
+    /// message is never posted).
+    pub fn close(self) {
+        self.post(crate::msg::WM_CLOSE, 0, 0);
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        // SAFETY: for WM_NCCREATE, lparam points to the CREATESTRUCTW of this window, and
+        // lpCreateParams is the `State` pointer passed by `Window::create`.
+        unsafe {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
+        }
+    }
+
+    // SAFETY: GWLP_USERDATA holds either 0 or a live `State` pointer installed above.
+    let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const State;
+    if state.is_null() {
+        // Messages before WM_NCCREATE (such as WM_GETMINMAXINFO) and after WM_NCDESTROY.
+        // SAFETY: default processing with the original arguments.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    // SAFETY: the state is freed only when `depth` is zero and `dead` is set, so it stays
+    // valid for the whole of this frame.
+    let st = unsafe { &*state };
+    st.depth.set(st.depth.get() + 1);
+
+    let handled = match st.handler.try_borrow_mut() {
+        Ok(mut h) => h.on_message(
+            Win(Hwnd::from_raw(hwnd)),
+            Msg {
+                id: msg,
+                wparam: wparam.0,
+                lparam: lparam.0,
+            },
+        ),
+        Err(_) => None, // re-entrant message while the handler is running
+    };
+
+    if msg == WM_NCDESTROY {
+        // SAFETY: detaching the pointer so no later message can reach the state.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        st.dead.set(true);
+    }
+
+    let result = match handled {
+        Some(r) => LRESULT(r),
+        // SAFETY: default processing with the original arguments.
+        None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    };
+
+    st.depth.set(st.depth.get() - 1);
+    if st.dead.get() && st.depth.get() == 0 {
+        // SAFETY: the pointer came from Box::into_raw in `Window::create`, it has been
+        // detached from the window, and no other frame is using it.
+        drop(unsafe { Box::from_raw(state as *mut State) });
+    }
+    result
+}

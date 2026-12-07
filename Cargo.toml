@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+# License is undecided (see docs/spec/spec-review-v0.1.md, C8). Do not publish.
+
+[workspace.dependencies]
+# Bindings: pin the exact minor. Each crate enables only the API features it uses.
+windows = { version = "=0.101.0", default-features = false, features = ["std"] }
+crow-win32 = { path = "crates/win32" }
+crow-render = { path = "crates/render" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# Panics already abort when they reach an extern "system" callback (wndproc, WinEvent);
+# make that the rule everywhere so behavior does not depend on where the panic started.
+panic = "abort"
+# PDBs are produced next to the binaries and kept out of the shipped package (spec §11).
+debug = "line-tables-only"
+
+[profile.dev]
+panic = "abort"

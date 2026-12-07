@@ -1,0 +1,141 @@
+//! Window messages and the thread message loop.
+
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, MSG, PostQuitMessage, TranslateMessage,
+};
+
+pub use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+pub use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
+};
+pub use windows::Win32::UI::WindowsAndMessaging::{
+    WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_TIMER,
+};
+
+/// One window message, as delivered to a [`crate::WindowHandler`].
+#[derive(Clone, Copy, Debug)]
+pub struct Msg {
+    pub id: u32,
+    pub wparam: usize,
+    pub lparam: isize,
+}
+
+impl Msg {
+    /// Client-area cursor position (physical pixels) for mouse messages.
+    pub fn point(&self) -> (i32, i32) {
+        let x = (self.lparam & 0xFFFF) as u16 as i16 as i32;
+        let y = ((self.lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+        (x, y)
+    }
+
+    /// Wheel delta for `WM_MOUSEWHEEL`, in multiples of 120 per notch.
+    pub fn wheel_delta(&self) -> i32 {
+        ((self.wparam >> 16) & 0xFFFF) as u16 as i16 as i32
+    }
+
+    /// Virtual-key code for keyboard messages.
+    pub fn vkey(&self) -> u16 {
+        self.wparam as u16
+    }
+
+    /// Suggested new window rectangle for `WM_DPICHANGED`, as (left, top, right, bottom).
+    ///
+    /// # Safety contract
+    /// Only meaningful for `WM_DPICHANGED`, where Windows guarantees `lparam` points to a
+    /// RECT valid for the duration of the message. Returns `None` for any other message.
+    pub fn dpi_changed_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        if self.id != WM_DPICHANGED || self.lparam == 0 {
+            return None;
+        }
+        // SAFETY: for WM_DPICHANGED, lparam is a pointer to a RECT owned by the system and
+        // valid while the message is being handled; we copy it out immediately.
+        let r = unsafe { *(self.lparam as *const windows::Win32::Foundation::RECT) };
+        Some((r.left, r.top, r.right, r.bottom))
+    }
+
+    /// New DPI for `WM_DPICHANGED`.
+    pub fn new_dpi(&self) -> u32 {
+        (self.wparam & 0xFFFF) as u32
+    }
+}
+
+/// Runs the thread's message loop until `WM_QUIT`. The thread sleeps in `GetMessageW` while
+/// there is nothing to do: no polling, no timers unless a window asks for one.
+pub fn run_message_loop() -> i32 {
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: `msg` outlives the call. GetMessageW returns -1 on error, 0 on WM_QUIT.
+        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+        if r == 0 {
+            return msg.wParam.0 as i32;
+        }
+        if r == -1 {
+            return -1;
+        }
+        // SAFETY: `msg` was filled by GetMessageW. TranslateMessage's BOOL only reports
+        // whether a character message was generated.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Ends the current thread's message loop.
+pub fn post_quit(code: i32) {
+    // SAFETY: no pointers; affects only the calling thread's queue.
+    unsafe { PostQuitMessage(code) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mouse(x: i16, y: i16) -> Msg {
+        let lparam = ((y as u16 as isize) << 16) | (x as u16 as isize);
+        Msg {
+            id: WM_MOUSEMOVE,
+            wparam: 0,
+            lparam,
+        }
+    }
+
+    #[test]
+    fn point_decodes_signed_coordinates() {
+        // Negative coordinates occur on monitors left of or above the primary one.
+        assert_eq!(mouse(10, 20).point(), (10, 20));
+        assert_eq!(mouse(-5, -1).point(), (-5, -1));
+        assert_eq!(
+            mouse(i16::MIN, i16::MAX).point(),
+            (i16::MIN as i32, i16::MAX as i32)
+        );
+    }
+
+    #[test]
+    fn wheel_delta_is_signed() {
+        let up = Msg {
+            id: WM_MOUSEWHEEL,
+            wparam: (120usize) << 16,
+            lparam: 0,
+        };
+        let down = Msg {
+            id: WM_MOUSEWHEEL,
+            wparam: ((-240i16 as u16) as usize) << 16,
+            lparam: 0,
+        };
+        assert_eq!(up.wheel_delta(), 120);
+        assert_eq!(down.wheel_delta(), -240);
+    }
+
+    #[test]
+    fn dpi_changed_rect_ignores_other_messages() {
+        let m = Msg {
+            id: WM_SIZE,
+            wparam: 0,
+            lparam: 1234,
+        };
+        assert_eq!(m.dpi_changed_rect(), None);
+    }
+}

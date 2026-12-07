@@ -1,0 +1,14 @@
+[package]
+name = "crowshell-spike"
+description = "M0 spike: native Direct2D window with a live, event-driven list of top-level windows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crow-win32.workspace = true
+crow-render.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "crow-render"
+description = "Direct2D/DirectWrite drawing for CrowShell surfaces: event-driven, device-loss aware."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crow-win32.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+]
+
+[lints]
+workspace = true

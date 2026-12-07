@@ -1,0 +1,86 @@
+//! A copyable reference to any window, including windows of other processes.
+//!
+//! An `Hwnd` does not own the window. Win32 validates window handles on every call, so using
+//! a stale `Hwnd` is safe at the Rust level: calls fail or return empty values. Handles can be
+//! recycled after a window is destroyed, so long-lived references must be dropped when
+//! `EVENT_OBJECT_DESTROY` arrives.
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Hwnd(isize);
+
+impl Hwnd {
+    pub fn from_raw(h: HWND) -> Self {
+        Self(h.0 as isize)
+    }
+
+    /// The raw handle, for crates that make their own reviewed FFI calls (`crow-render`).
+    pub fn raw(self) -> HWND {
+        HWND(self.0 as *mut core::ffi::c_void)
+    }
+
+    pub fn is_null(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn is_window(self) -> bool {
+        // SAFETY: IsWindow accepts any value, including stale or null handles.
+        unsafe { IsWindow(Some(self.raw())).as_bool() }
+    }
+
+    pub fn is_visible(self) -> bool {
+        // SAFETY: validated by the window manager; stale handles return FALSE.
+        unsafe { IsWindowVisible(self.raw()).as_bool() }
+    }
+
+    pub fn is_minimized(self) -> bool {
+        // SAFETY: as above.
+        unsafe { IsIconic(self.raw()).as_bool() }
+    }
+
+    /// Window text. For windows of other processes this reads the text the window manager
+    /// stores and does not send `WM_GETTEXT`, so a hung target cannot block the caller.
+    pub fn title(self) -> String {
+        // SAFETY: as above; a stale handle returns 0.
+        let len = unsafe { GetWindowTextLengthW(self.raw()) };
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        // SAFETY: the buffer length is passed by the binding from the slice.
+        let n = unsafe { GetWindowTextW(self.raw(), &mut buf) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    /// Owning process ID, or `None` for a stale handle.
+    pub fn process_id(self) -> Option<u32> {
+        let mut pid = 0u32;
+        // SAFETY: `pid` outlives the call; a stale handle returns thread id 0.
+        let tid = unsafe { GetWindowThreadProcessId(self.raw(), Some(&mut pid)) };
+        (tid != 0).then_some(pid)
+    }
+
+    /// Restores (if minimized) and activates the window. Windows only allows this when the
+    /// calling process is allowed to set the foreground (for example, it received the last
+    /// input event). Returns whether activation was granted.
+    pub fn activate(self) -> bool {
+        if self.is_minimized() {
+            // SAFETY: validated handle; the return value is the previous visibility, not an error.
+            let _ = unsafe { ShowWindow(self.raw(), SW_RESTORE) };
+        }
+        // SAFETY: validated handle; failure is reported through the BOOL.
+        unsafe { SetForegroundWindow(self.raw()).as_bool() }
+    }
+}
+
+/// The current foreground window, if any (none while the secure desktop is shown, for example).
+pub fn foreground() -> Option<Hwnd> {
+    // SAFETY: no arguments; may return null.
+    let h = Hwnd::from_raw(unsafe { GetForegroundWindow() });
+    (!h.is_null()).then_some(h)
+}

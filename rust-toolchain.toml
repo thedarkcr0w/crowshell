@@ -1,0 +1,5 @@
+[toolchain]
+# MSVC target: PDB symbols for WPA/ETW stack resolution and separately kept debug info (spec §11).
+channel = "stable-x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc"]
+components = ["clippy", "rustfmt"]
