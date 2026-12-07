@@ -36,7 +36,61 @@ pub fn now() -> LocalTime {
     LocalTime(unsafe { GetLocalTime() })
 }
 
+/// A date (no time), for formatting month and day names.
+pub fn date(year: u16, month: u16, day: u16) -> LocalTime {
+    LocalTime(SYSTEMTIME {
+        wYear: year,
+        wMonth: month,
+        wDay: day,
+        wDayOfWeek: weekday(year, month, day) as u16,
+        ..Default::default()
+    })
+}
+
+/// Day of the week, 0 = Sunday (Sakamoto's method).
+pub fn weekday(year: u16, month: u16, day: u16) -> u32 {
+    const T: [u32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = year as u32 - u32::from(month < 3);
+    (y + y / 4 - y / 100 + y / 400 + T[(month as usize - 1).min(11)] + day as u32) % 7
+}
+
+pub fn days_in_month(year: u16, month: u16) -> u16 {
+    match month {
+        2 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The user's first day of the week, 0 = Sunday ... 6 = Saturday (`LOCALE_IFIRSTDAYOFWEEK`,
+/// which counts from Monday).
+pub fn first_day_of_week() -> u32 {
+    use windows::Win32::Globalization::LOCALE_IFIRSTDAYOFWEEK;
+    let mut buf = [0u16; 4];
+    // SAFETY: null locale = user default; `buf` holds the answer.
+    let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_IFIRSTDAYOFWEEK, Some(&mut buf)) };
+    let monday_based = String::from_utf16_lossy(&buf[..(n.max(1) as usize - 1).min(4)])
+        .parse::<u32>()
+        .unwrap_or(0);
+    (monday_based + 1) % 7
+}
+
 impl LocalTime {
+    pub fn year(&self) -> u16 {
+        self.0.wYear
+    }
+
+    pub fn month(&self) -> u16 {
+        self.0.wMonth
+    }
+
+    pub fn day(&self) -> u16 {
+        self.0.wDay
+    }
+
     /// Milliseconds until the next minute boundary, for a one-shot clock timer.
     pub fn ms_until_next_minute(&self) -> u32 {
         let into = self.0.wSecond as u32 * 1000 + self.0.wMilliseconds as u32;
@@ -133,6 +187,16 @@ fn format(mut f: impl FnMut(Option<&mut [u16]>) -> i32) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weekdays_and_month_lengths() {
+        assert_eq!(weekday(2026, 12, 7), 1); // a Monday
+        assert_eq!(weekday(2000, 1, 1), 6); // a Saturday
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(days_in_month(2026, 4), 30);
+        assert!(first_day_of_week() < 7);
+    }
 
     #[test]
     fn next_minute_is_within_a_minute() {

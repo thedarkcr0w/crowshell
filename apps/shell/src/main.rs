@@ -27,6 +27,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
+mod calendar_panel;
 mod dock;
 mod glass;
 mod launcher;
@@ -34,6 +35,7 @@ mod layout;
 mod monitor_panel;
 mod pins;
 mod preview;
+mod quick_panel;
 mod search;
 mod stock_taskbar;
 mod theme;
@@ -67,6 +69,8 @@ const MENU_CLASS: &str = "CrowShell.Menu";
 const PREVIEW_CLASS: &str = "CrowShell.Preview";
 const TRAY_CLASS: &str = "CrowShell.TrayPanel";
 const MONITOR_CLASS: &str = "CrowShell.SystemMonitor";
+const QUICK_CLASS: &str = "CrowShell.QuickSettings";
+const CALENDAR_CLASS: &str = "CrowShell.Calendar";
 /// Samples of PC history kept for the system monitor (2 s each: a minute).
 const PC_HISTORY: usize = 30;
 
@@ -191,6 +195,12 @@ struct App {
     pc_hist: PcHistory,
     monitor: Option<(Window, WindowClass, monitor_panel::Mailbox)>,
     monitor_open: bool,
+    quick: Option<(Window, WindowClass, quick_panel::Mailbox)>,
+    quick_open: bool,
+    quick_closed_at: Option<std::time::Instant>,
+    calendar: Option<(Window, WindowClass, calendar_panel::Mailbox)>,
+    calendar_open: bool,
+    calendar_closed_at: Option<std::time::Instant>,
     /// When the monitor closed itself (a click on the PC card then must not reopen it).
     monitor_closed_at: Option<std::time::Instant>,
     tray_panel: Option<(Window, WindowClass, tray_panel::Mailbox)>,
@@ -254,6 +264,12 @@ impl App {
             pc_hist: PcHistory::default(),
             monitor: None,
             monitor_open: false,
+            quick: None,
+            quick_open: false,
+            quick_closed_at: None,
+            calendar: None,
+            calendar_open: false,
+            calendar_closed_at: None,
             monitor_closed_at: None,
             tray_panel: None,
             tray_apps: Vec::new(),
@@ -336,6 +352,18 @@ impl App {
         match crow_win32::network::Watch::start(win, NOTIFY_NETWORK) {
             Ok(w) => self.network = Some(w),
             Err(e) => eprintln!("network status changes unavailable: {e}"),
+        }
+        match create_panel(QUICK_CLASS, "CrowShell quick settings", |mb| {
+            quick_panel::Panel::new(mb)
+        }) {
+            Ok(p) => self.quick = Some(p),
+            Err(e) => eprintln!("quick settings unavailable: {e}"),
+        }
+        match create_panel(CALENDAR_CLASS, "CrowShell calendar", |mb| {
+            calendar_panel::Panel::new(mb)
+        }) {
+            Ok(p) => self.calendar = Some(p),
+            Err(e) => eprintln!("calendar unavailable: {e}"),
         }
         match create_monitor() {
             Ok(p) => self.monitor = Some(p),
@@ -882,6 +910,188 @@ impl App {
             if let Some((w, _, _)) = &self.monitor {
                 w.win().post(monitor_panel::HIDE, 0, 0);
             }
+        }
+    }
+
+    /// Where a panel opens: centered above the card `anchor` (dock layout DIPs).
+    fn panel_anchor(&self, win: Win, anchor: crow_render::Rect) -> Option<(i32, i32)> {
+        let rect = self.rect?;
+        let d = win.dpi();
+        let cx = rect.left + dpi::to_px(SHADOW_X + anchor.x + anchor.w / 2.0, d);
+        Some((cx, rect.top + dpi::to_px(EDGE - TIP_GAP, d)))
+    }
+
+    /// Quick settings above the status card (also Win+A), or closes it.
+    fn toggle_quick(&mut self, win: Win) {
+        if self.quick_open {
+            if let Some((w, _, _)) = &self.quick {
+                w.win().post(quick_panel::HIDE, 0, 0);
+            }
+            return;
+        }
+        if self
+            .quick_closed_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400))
+        {
+            return;
+        }
+        self.quick_open = self.push_quick(win, quick_panel::SHOW);
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
+    }
+
+    fn quick_state(&self) -> quick_panel::State {
+        let devices = crow_win32::sound::devices().unwrap_or_default();
+        let out = devices.iter().find(|d| d.output && d.default);
+        let mic = devices.iter().find(|d| !d.output && d.default);
+        let battery = crow_win32::power::status();
+        quick_panel::State {
+            volume: self.audio.as_ref().and_then(|a| a.get()),
+            output: out
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "No output device".into()),
+            mic_muted: mic.and_then(|m| m.volume.map(|v| v.1)),
+            media: self
+                .media
+                .as_ref()
+                .and_then(|m| m.current())
+                .map(|n| (n.title, n.artist, n.playing)),
+            network: match &self.dock.network {
+                Some(n) => (
+                    if n.name.is_empty() {
+                        "Connected".into()
+                    } else {
+                        n.name.clone()
+                    },
+                    true,
+                ),
+                None => ("Offline".into(), false),
+            },
+            battery: battery.battery.map(|b| (b, battery.charging)),
+            user: crow_win32::session::display_name(),
+        }
+    }
+
+    fn push_quick(&mut self, win: Win, msg: u32) -> bool {
+        let anchor = self.layout(win).volume;
+        let Some(at) = self.panel_anchor(win, anchor) else {
+            return false;
+        };
+        let state = self.quick_state();
+        let Some((w, _, mailbox)) = &self.quick else {
+            return false;
+        };
+        *mailbox.borrow_mut() = Some(quick_panel::Request {
+            state,
+            bottom_center: at,
+            reply_to: win,
+        });
+        w.win().post(msg, 0, 0);
+        true
+    }
+
+    fn on_quick_pick(&mut self, win: Win, w: usize, l: isize) {
+        use quick_panel::Pick;
+        let Some(p) = Pick::from_wparam(w) else {
+            return;
+        };
+        let mut refresh = true;
+        match p {
+            Pick::Volume => {
+                if let Some(a) = &self.audio {
+                    a.set_level(l as f32 / 100.0);
+                }
+            }
+            Pick::Mute => {
+                if let (Some(a), Some((_, muted))) =
+                    (&self.audio, self.audio.as_ref().and_then(|a| a.get()))
+                {
+                    a.set_mute(!muted);
+                }
+            }
+            Pick::MicMute => {
+                let devices = crow_win32::sound::devices().unwrap_or_default();
+                if let Some(m) = devices.iter().find(|d| !d.output && d.default)
+                    && let Some((_, muted)) = m.volume
+                {
+                    let _ = crow_win32::sound::set_mute(&m.id, !muted);
+                }
+            }
+            Pick::PlayPause => {
+                if let Some(m) = &self.media {
+                    m.toggle();
+                }
+            }
+            Pick::Next => {
+                if let Some(m) = &self.media {
+                    m.next();
+                }
+            }
+            Pick::Previous => {
+                if let Some(m) = &self.media {
+                    m.previous();
+                }
+            }
+            Pick::Tile => {
+                refresh = false;
+                if let Some((_, _, target)) = quick_panel::TILES.get(l as usize) {
+                    let r = match target.strip_prefix("crowshell:") {
+                        Some(exe) => open_companion(exe, "ms-settings:"),
+                        None => crow_win32::shell::open(target),
+                    };
+                    if let Err(e) = r {
+                        eprintln!("could not open {target}: {e}");
+                    }
+                }
+            }
+            Pick::Lock | Pick::Sleep | Pick::Restart | Pick::ShutDown => {
+                refresh = false;
+                use crow_win32::session;
+                let r = match p {
+                    Pick::Lock => session::lock(),
+                    Pick::Sleep => session::sleep(),
+                    Pick::Restart => session::restart(),
+                    _ => session::shut_down(),
+                };
+                if let Err(e) = r {
+                    eprintln!("power action failed: {e}");
+                }
+            }
+        }
+        if refresh && self.quick_open && p != Pick::Volume {
+            self.push_quick(win, quick_panel::UPDATE);
+        }
+    }
+
+    /// The calendar above the date card (also Win+N), or closes it.
+    fn toggle_calendar(&mut self, win: Win) {
+        if self.calendar_open {
+            if let Some((w, _, _)) = &self.calendar {
+                w.win().post(calendar_panel::HIDE, 0, 0);
+            }
+            return;
+        }
+        if self
+            .calendar_closed_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400))
+        {
+            return;
+        }
+        let anchor = self.layout(win).date;
+        let Some(at) = self.panel_anchor(win, anchor) else {
+            return;
+        };
+        if let Some((w, _, mailbox)) = &self.calendar {
+            *mailbox.borrow_mut() = Some(calendar_panel::Request {
+                bottom_center: at,
+                reply_to: win,
+            });
+            w.win().post(calendar_panel::SHOW, 0, 0);
+            self.calendar_open = true;
+        }
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
         }
     }
 
@@ -1566,19 +1776,11 @@ impl WindowHandler for App {
                         Some(Hit::Start) => self.toggle_launcher(win),
                         Some(Hit::Tray) => self.open_tray_panel(win),
                         Some(Hit::Pc) => self.toggle_monitor(win),
-                        Some(Hit::Network) => {
-                            if let Err(e) = crow_win32::shell::open("ms-settings:network-status") {
-                                eprintln!("network settings: {e}");
-                            }
-                        }
+                        Some(Hit::Network | Hit::Volume) => self.toggle_quick(win),
+                        Some(Hit::Date | Hit::Clock) => self.toggle_calendar(win),
                         Some(Hit::Media) => {
                             if let Some(m) = &self.media {
                                 m.toggle();
-                            }
-                        }
-                        Some(Hit::Volume) => {
-                            if let (Some(a), Some((_, muted))) = (&self.audio, self.dock.volume) {
-                                a.set_mute(!muted);
                             }
                         }
                         _ => {}
@@ -1600,7 +1802,41 @@ impl WindowHandler for App {
             }
             NOTIFY_TRAY => Some(0), // read when the panel opens
             NOTIFY_WINKEY => {
-                self.toggle_launcher(win);
+                use crow_win32::winkey::Action;
+                let companion = |exe: &str, fallback: &str| {
+                    if let Err(e) = open_companion(exe, fallback) {
+                        eprintln!("could not start {exe}: {e}");
+                    }
+                };
+                match Action::from_wparam(m.wparam) {
+                    Some(Action::Launcher) => self.toggle_launcher(win),
+                    Some(Action::Files) => companion("crowshell-files.exe", "explorer.exe"),
+                    Some(Action::Settings) => companion("crowshell-settings.exe", "ms-settings:"),
+                    Some(Action::Tasks) => companion("crowshell-tasks.exe", "taskmgr.exe"),
+                    Some(Action::QuickSettings) => self.toggle_quick(win),
+                    Some(Action::Calendar) => self.toggle_calendar(win),
+                    None => {}
+                }
+                Some(0)
+            }
+            quick_panel::PICKED => {
+                self.on_quick_pick(win, m.wparam, m.lparam);
+                Some(0)
+            }
+            quick_panel::CLOSED => {
+                self.quick_open = false;
+                self.quick_closed_at = Some(std::time::Instant::now());
+                Some(0)
+            }
+            calendar_panel::PICKED => {
+                if let Err(e) = crow_win32::shell::open("ms-settings:dateandtime") {
+                    eprintln!("date settings: {e}");
+                }
+                Some(0)
+            }
+            calendar_panel::CLOSED => {
+                self.calendar_open = false;
+                self.calendar_closed_at = Some(std::time::Instant::now());
                 Some(0)
             }
             monitor_panel::PICKED => {
@@ -1700,6 +1936,8 @@ impl WindowHandler for App {
                 self.tray_host = None;
                 self.tray_panel = None;
                 self.monitor = None;
+                self.quick = None;
+                self.calendar = None;
                 self.tooltip = None;
                 self.menu = None;
                 self.launcher = None;
@@ -1725,6 +1963,8 @@ enum Mode {
     SnapshotMenu(String),
     SnapshotTray(String),
     SnapshotMonitor(String),
+    SnapshotQuick(String),
+    SnapshotCalendar(String),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -1744,6 +1984,14 @@ fn parse_args() -> Result<Mode, String> {
             "--snapshot-launcher" => {
                 let path = it.next().ok_or("--snapshot-launcher needs a file path")?;
                 mode = Mode::SnapshotLauncher(path, it.next().unwrap_or_default());
+            }
+            "--snapshot-quick" => {
+                mode = Mode::SnapshotQuick(it.next().ok_or("--snapshot-quick needs a file path")?);
+            }
+            "--snapshot-calendar" => {
+                mode = Mode::SnapshotCalendar(
+                    it.next().ok_or("--snapshot-calendar needs a file path")?,
+                );
             }
             "--snapshot-monitor" => {
                 mode =
@@ -1811,6 +2059,32 @@ fn main() -> ExitCode {
         Mode::SnapshotMenu(path) => menu::snapshot(&path),
         Mode::SnapshotTray(path) => snapshot_tray(&path),
         Mode::SnapshotMonitor(path) => snapshot_monitor(&path).map(|()| 0),
+        Mode::SnapshotCalendar(path) => calendar_panel::snapshot(&path).map(|()| 0),
+        Mode::SnapshotQuick(path) => {
+            let devices = crow_win32::sound::devices().unwrap_or_default();
+            let out = devices.iter().find(|d| d.output && d.default);
+            let state = quick_panel::State {
+                volume: out.and_then(|d| d.volume),
+                output: out.map(|d| d.name.clone()).unwrap_or_default(),
+                mic_muted: Some(false),
+                media: crow_win32::media::peek().map(|n| (n.title, n.artist, n.playing)),
+                network: crow_win32::network::current()
+                    .map(|n| {
+                        (
+                            if n.name.is_empty() {
+                                "Connected".into()
+                            } else {
+                                n.name
+                            },
+                            true,
+                        )
+                    })
+                    .unwrap_or(("Offline".into(), false)),
+                battery: None,
+                user: crow_win32::session::display_name(),
+            };
+            quick_panel::snapshot(&path, state).map(|()| 0)
+        }
     };
     match result {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
@@ -2140,6 +2414,25 @@ fn top_memory(n: usize) -> Vec<(String, usize, u64)> {
     v.sort_by_key(|x| std::cmp::Reverse(x.2));
     v.truncate(n);
     v
+}
+
+/// Creates a hidden glass panel window with its mailbox (`make` builds the handler).
+fn create_panel<H: WindowHandler + 'static, M: Default + Clone>(
+    class_name: &str,
+    title: &str,
+    make: impl FnOnce(M) -> crow_render::Result<H>,
+) -> crow_win32::Result<(Window, WindowClass, M)> {
+    let class = WindowClass::register(class_name)?;
+    let mailbox = M::default();
+    let opts = WindowOptions {
+        title: title.into(),
+        kind: WindowKind::LayeredPopup,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(make(mailbox.clone())?))?;
+    Ok((window, class, mailbox))
 }
 
 fn create_monitor() -> crow_win32::Result<(Window, WindowClass, monitor_panel::Mailbox)> {

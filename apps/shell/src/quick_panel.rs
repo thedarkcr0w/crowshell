@@ -1,0 +1,685 @@
+//! Quick settings (replaces Windows' Win+A panel): output volume and mute, the microphone,
+//! what is playing, the network, battery, tiles for the system pages, and power actions.
+//!
+//! Its own window and handler, like the other panels: the dock fills the [`Mailbox`] and posts
+//! [`SHOW`] or [`UPDATE`] (after a change); the panel posts [`PICKED`] with a [`Pick`] code in
+//! `wparam` (and the level in `lparam` for the volume) and [`CLOSED`]. Volume changes keep it
+//! open; tiles and power actions close it. Restart and shut down need a second click.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use crow_render::{Align, Canvas, Color, LayeredSurface, Rect, Renderer, TextStyle};
+use crow_theme::*;
+use crow_win32::msg::*;
+use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
+
+pub const SHOW: u32 = WM_APP + 70;
+pub const UPDATE: u32 = WM_APP + 71;
+pub const PICKED: u32 = WM_APP + 72;
+pub const CLOSED: u32 = WM_APP + 73;
+pub const HIDE: u32 = WM_APP + 74;
+const FRAME: u32 = WM_APP + 75;
+
+const W: f32 = 380.0;
+const PAD: f32 = 14.0;
+const RADIUS: f32 = 16.0;
+const MARGIN: f32 = 20.0;
+const TILE_H: f32 = 64.0;
+const CONFIRM: Duration = Duration::from_secs(4);
+
+/// What a click asks the dock to do (`wparam` of [`PICKED`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum Pick {
+    Volume = 1,
+    Mute = 2,
+    MicMute = 3,
+    PlayPause = 4,
+    Next = 5,
+    Previous = 6,
+    /// A tile: `lparam` is its index in [`TILES`].
+    Tile = 7,
+    Lock = 8,
+    Sleep = 9,
+    Restart = 10,
+    ShutDown = 11,
+}
+
+impl Pick {
+    pub fn from_wparam(w: usize) -> Option<Self> {
+        use Pick::*;
+        Some(match w {
+            1 => Volume,
+            2 => Mute,
+            3 => MicMute,
+            4 => PlayPause,
+            5 => Next,
+            6 => Previous,
+            7 => Tile,
+            8 => Lock,
+            9 => Sleep,
+            10 => Restart,
+            11 => ShutDown,
+            _ => return None,
+        })
+    }
+}
+
+/// Tiles: glyph, label, what they open (`crowshell:` = a CrowShell app).
+pub const TILES: [(char, &str, &str); 9] = [
+    ('\u{E701}', "Network", "ms-settings:network-status"),
+    ('\u{E702}', "Bluetooth", "ms-settings:bluetooth"),
+    ('\u{E706}', "Night light", "ms-settings:nightlight"),
+    ('\u{E708}', "Focus", "ms-settings:quiethours"),
+    ('\u{E776}', "Accessibility", "ms-settings:easeofaccess"),
+    (
+        '\u{E7F4}',
+        "Project",
+        "ms-settings-displays-topology:projection",
+    ),
+    ('\u{F406}', "Snip", "ms-screenclip:"),
+    ('\u{E713}', "Settings", "crowshell:crowshell-settings.exe"),
+    ('\u{E8B7}', "Files", "crowshell:crowshell-files.exe"),
+];
+
+#[derive(Clone, Default)]
+pub struct State {
+    /// Output level 0..=1 and mute; `None` without an output device.
+    pub volume: Option<(f32, bool)>,
+    pub output: String,
+    /// Microphone mute; `None` without one.
+    pub mic_muted: Option<bool>,
+    /// (title, artist, playing)
+    pub media: Option<(String, String, bool)>,
+    /// (label, connected)
+    pub network: (String, bool),
+    /// (percent, charging)
+    pub battery: Option<(u8, bool)>,
+    pub user: String,
+}
+
+pub struct Request {
+    pub state: State,
+    pub bottom_center: (i32, i32),
+    pub reply_to: Win,
+}
+
+pub type Mailbox = Rc<RefCell<Option<Request>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    Slider(u32),
+    Mute,
+    Mic,
+    Prev,
+    Play,
+    Next,
+    Tile(usize),
+    Power(usize),
+}
+
+struct Styles {
+    title: TextStyle,
+    small: TextStyle,
+    small_r: TextStyle,
+    glyph: TextStyle,
+    glyph_small: TextStyle,
+    tile: TextStyle,
+    value: TextStyle,
+}
+
+pub struct Panel {
+    mailbox: Mailbox,
+    renderer: Renderer,
+    st: Styles,
+    surface: Option<LayeredSurface>,
+    state: State,
+    reply_to: Option<Win>,
+    rect: Option<PxRect>,
+    visible: bool,
+    hover: Option<Hit>,
+    armed: Option<(usize, Instant)>,
+    dragging: bool,
+    frame_pending: bool,
+}
+
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+const POWER: [(char, &str, Pick); 4] = [
+    ('\u{E72E}', "Lock", Pick::Lock),
+    ('\u{E708}', "Sleep", Pick::Sleep),
+    ('\u{E777}', "Restart", Pick::Restart),
+    ('\u{E7E8}', "Shut down", Pick::ShutDown),
+];
+
+impl Panel {
+    pub fn new(mailbox: Mailbox) -> crow_render::Result<Self> {
+        let r = Renderer::new()?;
+        use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
+        let st = Styles {
+            title: r.text_style(FONT, 13.0, S, Align::Leading)?,
+            small: r.text_style(FONT, 11.0, N, Align::Leading)?,
+            small_r: r.text_style(FONT, 11.0, N, Align::Trailing)?,
+            glyph: r.text_style(FONT_ICONS, 16.0, N, Align::Center)?,
+            glyph_small: r.text_style(FONT_ICONS, 13.0, N, Align::Center)?,
+            tile: r.text_style(FONT, 11.0, S, Align::Center)?,
+            value: r.text_style(FONT, 12.0, S, Align::Trailing)?,
+        };
+        Ok(Self {
+            mailbox,
+            renderer: r,
+            st,
+            surface: None,
+            state: State::default(),
+            reply_to: None,
+            rect: None,
+            visible: false,
+            hover: None,
+            armed: None,
+            dragging: false,
+            frame_pending: false,
+        })
+    }
+
+    // Layout (window DIPs).
+    fn x0() -> f32 {
+        MARGIN + PAD
+    }
+    fn inner_w() -> f32 {
+        W - 2.0 * PAD
+    }
+    fn header() -> Rect {
+        Rect::new(Self::x0(), MARGIN + 10.0, Self::inner_w(), 30.0)
+    }
+    fn volume_row() -> Rect {
+        Rect::new(Self::x0(), MARGIN + 48.0, Self::inner_w(), 52.0)
+    }
+    fn slider() -> Rect {
+        let r = Self::volume_row();
+        Rect::new(r.x + 44.0, r.y + 32.0, r.w - 44.0 - 92.0, 6.0)
+    }
+    fn mute_button() -> Rect {
+        let r = Self::volume_row();
+        Rect::new(r.x, r.y + 16.0, 34.0, 34.0)
+    }
+    fn mic_button() -> Rect {
+        let r = Self::volume_row();
+        Rect::new(r.right() - 34.0, r.y + 16.0, 34.0, 34.0)
+    }
+    fn media_row(&self) -> Option<Rect> {
+        self.state
+            .media
+            .as_ref()
+            .map(|_| Rect::new(Self::x0(), MARGIN + 110.0, Self::inner_w(), 56.0))
+    }
+    fn tiles_y(&self) -> f32 {
+        MARGIN
+            + if self.state.media.is_some() {
+                176.0
+            } else {
+                110.0
+            }
+    }
+    fn tile(&self, i: usize) -> Rect {
+        let w = (Self::inner_w() - 2.0 * 8.0) / 3.0;
+        let (row, col) = (i / 3, i % 3);
+        Rect::new(
+            Self::x0() + col as f32 * (w + 8.0),
+            self.tiles_y() + row as f32 * (TILE_H + 8.0),
+            w,
+            TILE_H,
+        )
+    }
+    fn status_y(&self) -> f32 {
+        self.tiles_y() + 3.0 * (TILE_H + 8.0) + 4.0
+    }
+    fn power(&self, i: usize) -> Rect {
+        let w = (Self::inner_w() - 3.0 * 6.0) / 4.0;
+        Rect::new(
+            Self::x0() + i as f32 * (w + 6.0),
+            self.status_y() + 30.0,
+            w,
+            40.0,
+        )
+    }
+    fn size(&self) -> (f32, f32) {
+        (W, self.status_y() + 30.0 + 40.0 + PAD - MARGIN)
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        let s = Self::slider();
+        if Rect::new(s.x - 8.0, s.y - 12.0, s.w + 16.0, 30.0).contains(x, y) {
+            return Some(Hit::Slider(
+                (((x - s.x) / s.w).clamp(0.0, 1.0) * 100.0).round() as u32,
+            ));
+        }
+        if Self::mute_button().contains(x, y) {
+            return Some(Hit::Mute);
+        }
+        if Self::mic_button().contains(x, y) {
+            return Some(Hit::Mic);
+        }
+        if let Some(m) = self.media_row() {
+            let b = |i: f32| Rect::new(m.right() - 3.0 * 34.0 + i * 34.0, m.y + 11.0, 34.0, 34.0);
+            if b(0.0).contains(x, y) {
+                return Some(Hit::Prev);
+            }
+            if b(1.0).contains(x, y) {
+                return Some(Hit::Play);
+            }
+            if b(2.0).contains(x, y) {
+                return Some(Hit::Next);
+            }
+        }
+        if let Some(i) = (0..TILES.len()).find(|&i| self.tile(i).contains(x, y)) {
+            return Some(Hit::Tile(i));
+        }
+        (0..POWER.len())
+            .find(|&i| self.power(i).contains(x, y))
+            .map(Hit::Power)
+    }
+
+    fn request_frame(&mut self, win: Win) {
+        if self.visible && !self.frame_pending {
+            self.frame_pending = true;
+            win.post(FRAME, 0, 0);
+        }
+    }
+
+    fn take(&mut self) -> Option<(i32, i32)> {
+        let req = self.mailbox.borrow_mut().take()?;
+        self.state = req.state;
+        self.reply_to = Some(req.reply_to);
+        Some(req.bottom_center)
+    }
+
+    fn place(&mut self, win: Win, (cx, bottom): (i32, i32)) {
+        let d = win.dpi();
+        let (pw, ph) = self.size();
+        let w = dpi::to_px(pw + 2.0 * MARGIN, d);
+        let h = dpi::to_px(ph + 2.0 * MARGIN, d);
+        let bottom = bottom + dpi::to_px(MARGIN, d);
+        self.rect = Some(PxRect {
+            left: cx - w / 2,
+            top: bottom - h,
+            right: cx - w / 2 + w,
+            bottom,
+        });
+    }
+
+    fn show(&mut self, win: Win) {
+        let Some(at) = self.take() else { return };
+        self.place(win, at);
+        self.visible = true;
+        self.hover = None;
+        self.armed = None;
+        self.render(win);
+        if !win.show_and_activate() {
+            eprintln!("quick settings: activation refused");
+        }
+    }
+
+    fn update(&mut self, win: Win) {
+        let Some(at) = self.take() else { return };
+        if self.visible {
+            self.place(win, at);
+            self.request_frame(win);
+        }
+    }
+
+    fn hide(&mut self, win: Win) {
+        if self.visible {
+            self.visible = false;
+            self.dragging = false;
+            win.set_visible(false);
+            if let Some(to) = self.reply_to {
+                to.post(CLOSED, 0, 0);
+            }
+        }
+    }
+
+    fn pick(&self, p: Pick, value: isize) {
+        if let Some(to) = self.reply_to {
+            to.post(PICKED, p as usize, value);
+        }
+    }
+
+    fn render(&mut self, win: Win) {
+        self.frame_pending = false;
+        let (Some(rect), true) = (self.rect, self.visible) else {
+            return;
+        };
+        let mut surface = self
+            .surface
+            .take()
+            .unwrap_or_else(|| LayeredSurface::new(win));
+        let r = surface.draw(&self.renderer, rect, win.dpi(), |c| self.draw(c));
+        self.surface = Some(surface);
+        if let Err(e) = r {
+            eprintln!("quick settings draw failed: {e}");
+        }
+    }
+
+    pub fn draw(&self, c: &mut Canvas<'_>) {
+        let (pw, ph) = self.size();
+        let p = Rect::new(MARGIN, MARGIN, pw, ph);
+        c.shadow(p, RADIUS, 6.0, 20.0, Color::rgba(0, 0, 0, 0.45));
+        c.fill_round_rect(p, RADIUS, MENU);
+        c.fill_round_rect_vgradient(
+            Rect::new(p.x + 1.0, p.y + 1.0, p.w - 2.0, 40.0),
+            RADIUS - 1.0,
+            HIGHLIGHT,
+            HIGHLIGHT.with_alpha(0.0),
+        );
+        c.stroke_round_rect(p.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
+        let s = &self.state;
+
+        // Header: user and battery.
+        let h = Self::header();
+        c.text(&utf16(&format!("Hi, {}", s.user)), &self.st.title, h, TEXT);
+        if let Some((pct, charging)) = s.battery {
+            let t = format!("{}{pct}%", if charging { "\u{26A1} " } else { "" });
+            c.text(&utf16(&t), &self.st.small_r, h, MUTED);
+        }
+
+        // Volume.
+        let vr = Self::volume_row();
+        c.text(
+            &utf16(&s.output),
+            &self.st.small,
+            Rect::new(vr.x + 44.0, vr.y, vr.w - 96.0, 16.0),
+            MUTED,
+        );
+        let m = Self::mute_button();
+        if self.hover == Some(Hit::Mute) {
+            c.fill_round_rect(m, 8.0, CARD_HOVER);
+        }
+        let (level, muted) = s.volume.unwrap_or((0.0, true));
+        let g = if s.volume.is_none() || muted {
+            "\u{E74F}"
+        } else {
+            "\u{E767}"
+        };
+        c.text(&utf16(g), &self.st.glyph, m, if muted { RED } else { TEXT });
+        let sl = Self::slider();
+        c.fill_round_rect(sl, 3.0, BORDER);
+        let color = if muted { FAINT } else { ACCENT };
+        c.fill_round_rect(Rect::new(sl.x, sl.y, sl.w * level, sl.h), 3.0, color);
+        c.fill_ellipse(sl.x + sl.w * level, sl.y + 3.0, 8.0, 8.0, TEXT);
+        c.text(
+            &utf16(&format!("{:.0}", level * 100.0)),
+            &self.st.value,
+            Rect::new(sl.right() + 4.0, vr.y + 22.0, 36.0, 26.0),
+            TEXT,
+        );
+        let mic = Self::mic_button();
+        if self.hover == Some(Hit::Mic) {
+            c.fill_round_rect(mic, 8.0, CARD_HOVER);
+        }
+        let (mg, mc) = match s.mic_muted {
+            Some(true) => ("\u{F781}", RED),
+            Some(false) => ("\u{E720}", TEXT),
+            None => ("\u{F781}", FAINT),
+        };
+        c.text(&utf16(mg), &self.st.glyph, mic, mc);
+
+        // Media.
+        if let (Some(mr), Some((title, artist, playing))) = (self.media_row(), &s.media) {
+            c.fill_round_rect(mr, 12.0, CARD);
+            let tw = mr.w - 3.0 * 34.0 - 24.0;
+            c.text(
+                &utf16(title),
+                &self.st.title,
+                Rect::new(mr.x + 12.0, mr.y + 8.0, tw, 20.0),
+                TEXT,
+            );
+            c.text(
+                &utf16(artist),
+                &self.st.small,
+                Rect::new(mr.x + 12.0, mr.y + 29.0, tw, 18.0),
+                MUTED,
+            );
+            let glyphs = [
+                "\u{E892}",
+                if *playing { "\u{E769}" } else { "\u{E768}" },
+                "\u{E893}",
+            ];
+            for (i, (g, hit)) in glyphs
+                .iter()
+                .zip([Hit::Prev, Hit::Play, Hit::Next])
+                .enumerate()
+            {
+                let b = Rect::new(
+                    mr.right() - 3.0 * 34.0 + i as f32 * 34.0 - 6.0,
+                    mr.y + 11.0,
+                    34.0,
+                    34.0,
+                );
+                if self.hover == Some(hit) {
+                    c.fill_round_rect(b, 8.0, CARD_HOVER);
+                }
+                c.text(&utf16(g), &self.st.glyph_small, b, TEXT);
+            }
+        }
+
+        // Tiles.
+        for (i, (g, label, _)) in TILES.iter().enumerate() {
+            let t = self.tile(i);
+            let hover = self.hover == Some(Hit::Tile(i));
+            let active = i == 0 && s.network.1;
+            let bg = if active {
+                ACCENT.with_alpha(if hover { 0.9 } else { 0.75 })
+            } else if hover {
+                CARD_HOVER
+            } else {
+                CARD
+            };
+            c.fill_round_rect(t, 12.0, bg);
+            c.text(
+                &utf16(&g.to_string()),
+                &self.st.glyph,
+                Rect::new(t.x, t.y + 8.0, t.w, 24.0),
+                TEXT,
+            );
+            let label = if i == 0 && !s.network.0.is_empty() {
+                s.network.0.as_str()
+            } else {
+                label
+            };
+            c.text(
+                &utf16(label),
+                &self.st.tile,
+                Rect::new(t.x + 4.0, t.y + 36.0, t.w - 8.0, 20.0),
+                TEXT,
+            );
+        }
+
+        // Power.
+        let y = self.status_y();
+        c.text(
+            &utf16("Power"),
+            &self.st.small,
+            Rect::new(Self::x0(), y, 200.0, 26.0),
+            MUTED,
+        );
+        for (i, (g, label, _)) in POWER.iter().enumerate() {
+            let r = self.power(i);
+            let armed = self
+                .armed
+                .is_some_and(|(k, t)| k == i && t.elapsed() < CONFIRM);
+            let bg = if armed {
+                Color::rgba(255, 69, 58, 0.35)
+            } else if self.hover == Some(Hit::Power(i)) {
+                CARD_HOVER
+            } else {
+                CARD
+            };
+            c.fill_round_rect(r, 10.0, bg);
+            if armed {
+                c.text(&utf16("Again"), &self.st.tile, r, RED);
+            } else {
+                c.text(
+                    &utf16(&g.to_string()),
+                    &self.st.glyph_small,
+                    Rect::new(r.x + 4.0, r.y, 22.0, r.h),
+                    TEXT,
+                );
+                c.text(
+                    &utf16(label),
+                    &self.st.tile,
+                    Rect::new(r.x + 22.0, r.y, r.w - 24.0, r.h),
+                    TEXT,
+                );
+            }
+        }
+    }
+
+    fn point(&self, win: Win, m: &Msg) -> (f32, f32) {
+        let (x, y) = m.point();
+        let d = win.dpi();
+        (dpi::to_dips(x, d), dpi::to_dips(y, d))
+    }
+
+    fn set_level(&mut self, win: Win, pct: u32) {
+        if let Some(v) = self.state.volume.as_mut() {
+            v.0 = pct as f32 / 100.0;
+            self.pick(Pick::Volume, pct as isize);
+            self.request_frame(win);
+        }
+    }
+}
+
+impl WindowHandler for Panel {
+    fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        match m.id {
+            SHOW => {
+                self.show(win);
+                Some(0)
+            }
+            UPDATE => {
+                self.update(win);
+                Some(0)
+            }
+            HIDE => {
+                self.hide(win);
+                Some(0)
+            }
+            FRAME => {
+                self.render(win);
+                Some(0)
+            }
+            WM_PAINT => {
+                win.paint(|| ());
+                Some(0)
+            }
+            WM_ACTIVATE => {
+                if (m.wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                    self.hide(win);
+                }
+                None
+            }
+            WM_KEYDOWN if m.vkey() == VK_ESCAPE.0 => {
+                self.hide(win);
+                Some(0)
+            }
+            WM_MOUSEWHEEL => {
+                if let Some((level, _)) = self.state.volume {
+                    let step = m.wheel_delta() as f32 / 120.0 * 2.0;
+                    let pct = (level * 100.0 + step).round().clamp(0.0, 100.0) as u32;
+                    self.set_level(win, pct);
+                }
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = self.point(win, &m);
+                if let Some(Hit::Slider(pct)) = self.hit(x, y) {
+                    self.dragging = true;
+                    self.set_level(win, pct);
+                }
+                Some(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = self.point(win, &m);
+                if self.dragging && m.wparam & 1 != 0 {
+                    let s = Self::slider();
+                    let pct = (((x - s.x) / s.w).clamp(0.0, 1.0) * 100.0).round() as u32;
+                    self.set_level(win, pct);
+                    return Some(0);
+                }
+                let h = self.hit(x, y);
+                if h != self.hover {
+                    self.hover = h;
+                    self.request_frame(win);
+                }
+                Some(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = self.point(win, &m);
+                if self.dragging {
+                    self.dragging = false;
+                    return Some(0);
+                }
+                let (pw, ph) = self.size();
+                match self.hit(x, y) {
+                    Some(Hit::Mute) => self.pick(Pick::Mute, 0),
+                    Some(Hit::Mic) => self.pick(Pick::MicMute, 0),
+                    Some(Hit::Play) => self.pick(Pick::PlayPause, 0),
+                    Some(Hit::Next) => self.pick(Pick::Next, 0),
+                    Some(Hit::Prev) => self.pick(Pick::Previous, 0),
+                    Some(Hit::Tile(i)) => {
+                        self.hide(win);
+                        self.pick(Pick::Tile, i as isize);
+                    }
+                    Some(Hit::Power(i)) => {
+                        let needs_confirm = matches!(POWER[i].2, Pick::Restart | Pick::ShutDown);
+                        let armed = self
+                            .armed
+                            .is_some_and(|(k, t)| k == i && t.elapsed() < CONFIRM);
+                        if needs_confirm && !armed {
+                            self.armed = Some((i, Instant::now()));
+                            self.request_frame(win);
+                        } else {
+                            self.hide(win);
+                            self.pick(POWER[i].2, 0);
+                        }
+                    }
+                    Some(Hit::Slider(_)) => {}
+                    None => {
+                        if !Rect::new(MARGIN, MARGIN, pw, ph).contains(x, y) {
+                            self.hide(win);
+                        }
+                    }
+                }
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Renders the panel with a sample state, for design review.
+pub fn snapshot(path: &str, state: State) -> crow_win32::Result<()> {
+    let mut p = Panel::new(Default::default())?;
+    p.state = state;
+    p.hover = Some(Hit::Tile(4));
+    let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(dpi::system_dpi);
+    let (pw, ph) = p.size();
+    let (w, h) = (
+        dpi::to_px(pw + 2.0 * MARGIN, d) as u32,
+        dpi::to_px(ph + 2.0 * MARGIN, d) as u32,
+    );
+    p.renderer.snapshot(w, h, d, path, |c| {
+        let (cw, ch) = c.size();
+        c.fill_rect(Rect::new(0.0, 0.0, cw, ch), Color::rgba(70, 90, 120, 1.0));
+        p.draw(c);
+    })?;
+    println!("quick settings snapshot {path}");
+    Ok(())
+}

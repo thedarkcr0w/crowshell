@@ -3,8 +3,10 @@
 //!
 //! A `WH_KEYBOARD_LL` hook on its own thread holds a Windows key press back until it is clear
 //! what it is for. Released alone: Windows never saw it, so Start cannot open, and the dock is
-//! told to open its launcher. Any other key first (Win+E, Win+Shift+S...): the held press is
-//! replayed just before that key, so every shortcut still works. The hook steps aside (the key
+//! told to open its launcher. Win+E, Win+I, Win+A and Win+N open CrowShell's Files, Settings,
+//! quick settings and calendar, and Ctrl+Shift+Esc opens Tasks ([`Action`]). Any other key
+//! first (Win+R, Win+Shift+S...): the held press is replayed just before that key, so every
+//! other shortcut still works. The hook steps aside (the key
 //! goes to Windows as usual) when it is off, when a fullscreen app is in front (games), when
 //! Ctrl, Alt or Shift is already down, and when the foreground window is elevated (UIPI would
 //! drop the replayed keys there). Safety fallback: while the dock is not responding
@@ -40,26 +42,71 @@ use crate::Win;
 pub const VK_LWIN: u32 = 0x5B;
 pub const VK_RWIN: u32 = 0x5C;
 
-/// `wparam` of the dock's notification: open (or close) the launcher.
-pub const OPEN: usize = 0;
+/// What the dock is asked to do (`wparam` of its notification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Action {
+    /// Win alone: open (or close) the launcher.
+    Launcher = 0,
+    /// Win+E.
+    Files = 1,
+    /// Win+I.
+    Settings = 2,
+    /// Ctrl+Shift+Esc.
+    Tasks = 3,
+    /// Win+A.
+    QuickSettings = 4,
+    /// Win+N.
+    Calendar = 5,
+}
+
+impl Action {
+    pub fn from_wparam(w: usize) -> Option<Self> {
+        Some(match w {
+            0 => Action::Launcher,
+            1 => Action::Files,
+            2 => Action::Settings,
+            3 => Action::Tasks,
+            4 => Action::QuickSettings,
+            5 => Action::Calendar,
+            _ => return None,
+        })
+    }
+
+    /// The Win+<key> shortcuts CrowShell takes over.
+    fn for_key(vk: u32) -> Option<Self> {
+        match vk {
+            0x45 => Some(Action::Files),         // E
+            0x49 => Some(Action::Settings),      // I
+            0x41 => Some(Action::QuickSettings), // A
+            0x4E => Some(Action::Calendar),      // N
+            _ => None,
+        }
+    }
+}
 
 /// What the hook does with one key event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
-    /// A Win press (or its auto-repeat) held back: Windows does not see it yet.
+    /// Held back or consumed: Windows does not see it.
     Swallow,
     /// Another key while Win is held back: replay the Win press, then this key.
     ReplayWinThen,
-    /// The release of a held-back lone Win press: swallowed, open the launcher.
-    Open,
+    /// Swallowed; the dock does this.
+    Do(Action),
 }
 
-/// The lone-Win detector (pure; unit tested). `take_over` is read only when Win goes down.
+/// The Windows key detector (pure; unit tested). `take_over` is read only when Win goes down.
 #[derive(Debug, Default)]
 pub struct LoneWin {
     down: Option<u32>,
+    /// The Win press has not reached Windows (not replayed).
     held_back: bool,
+    /// A shortcut used the held-back press: its release is swallowed too, no launcher.
+    consumed: bool,
+    /// A key whose press was taken: its release is swallowed.
+    swallow_up: Option<u32>,
 }
 
 impl LoneWin {
@@ -67,15 +114,22 @@ impl LoneWin {
         Self {
             down: None,
             held_back: false,
+            consumed: false,
+            swallow_up: None,
         }
     }
 
     pub fn key(&mut self, vk: u32, pressed: bool, take_over: bool) -> Verdict {
+        if !pressed && self.swallow_up == Some(vk) {
+            self.swallow_up = None;
+            return Verdict::Swallow;
+        }
         let is_win = vk == VK_LWIN || vk == VK_RWIN;
         match (self.down, is_win, pressed) {
             (None, true, true) => {
                 self.down = Some(vk);
                 self.held_back = take_over;
+                self.consumed = false;
                 if take_over {
                     Verdict::Swallow
                 } else {
@@ -91,17 +145,36 @@ impl LoneWin {
                 }
             }
             (Some(held), true, false) if held == vk => {
-                let lone = self.held_back;
-                *self = LoneWin::default();
-                if lone { Verdict::Open } else { Verdict::Pass }
+                let (held_back, consumed) = (self.held_back, self.consumed);
+                self.down = None;
+                self.held_back = false;
+                self.consumed = false;
+                match (held_back, consumed) {
+                    (true, false) => Verdict::Do(Action::Launcher),
+                    (true, true) => Verdict::Swallow, // Windows never saw the press
+                    _ => Verdict::Pass,
+                }
             }
-            // Any other key (or the other Win key) pressed while Win is held: a shortcut.
+            // Win+E, Win+I, Win+A, Win+N: CrowShell's.
+            (Some(_), false, true) if self.held_back && Action::for_key(vk).is_some() => {
+                self.consumed = true;
+                self.swallow_up = Some(vk);
+                Verdict::Do(Action::for_key(vk).unwrap_or(Action::Launcher))
+            }
+            // Any other key (or the other Win key) pressed while Win is held: Windows' shortcut.
             (Some(_), _, true) if self.held_back => {
                 self.held_back = false;
+                self.consumed = false;
                 Verdict::ReplayWinThen
             }
             _ => Verdict::Pass,
         }
+    }
+
+    /// Ctrl+Shift+Esc (checked by the caller): taken, and its release swallowed.
+    pub fn take_chord(&mut self, vk: u32) -> Verdict {
+        self.swallow_up = Some(vk);
+        Verdict::Do(Action::Tasks)
     }
 }
 
@@ -126,7 +199,7 @@ pub struct WinKey {
 }
 
 impl WinKey {
-    /// Installs the hook; `msg` is posted to `notify` with [`OPEN`].
+    /// Installs the hook; `msg` is posted to `notify` with an [`Action`] in `wparam`.
     pub fn start(notify: Win, msg: u32) -> crate::Result<Self> {
         NOTIFY_HWND.store(notify.hwnd().raw().0 as isize, Ordering::SeqCst);
         NOTIFY_MSG.store(msg, Ordering::SeqCst);
@@ -194,10 +267,13 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             match msg.message {
-                MSG_OPEN => spawn(|| {
-                    send(&[(VK_MASK, 0, false, false), (VK_MASK, 0, true, false)]);
-                    notify(OPEN);
-                }),
+                MSG_OPEN => {
+                    let a = msg.wParam.0;
+                    spawn(move || {
+                        send(&[(VK_MASK, 0, false, false), (VK_MASK, 0, true, false)]);
+                        notify(a);
+                    });
+                }
                 MSG_REPLAY => {
                     let (w, l) = (msg.wParam.0, msg.lParam.0 as usize);
                     spawn(move || replay(w, l));
@@ -249,7 +325,21 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 && dock_responding()
                 && foreground_accepts_input();
             let held = state.down.unwrap_or(0);
-            let verdict = state.key(info.vkCode, pressed, take_over);
+            // Ctrl+Shift+Esc opens Tasks instead of Task Manager.
+            let tasks_chord = pressed
+                && info.vkCode == 0x1B
+                && state.down.is_none()
+                && enabled
+                && !FULLSCREEN.load(Ordering::SeqCst)
+                && key_held(VK_CONTROL)
+                && key_held(VK_SHIFT)
+                && !key_held(VK_MENU)
+                && dock_responding();
+            let verdict = if tasks_chord {
+                state.take_chord(info.vkCode)
+            } else {
+                state.key(info.vkCode, pressed, take_over)
+            };
             drop(state);
             let tid = HOOK_THREAD.load(Ordering::SeqCst);
             // SAFETY: plain messages to our hook thread.
@@ -259,8 +349,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             let swallow = match verdict {
                 Verdict::Pass => false,
                 Verdict::Swallow => true,
-                Verdict::Open => {
-                    post(MSG_OPEN, 0, 0) || {
+                Verdict::Do(a) => {
+                    post(MSG_OPEN, a as usize, 0) || a != Action::Launcher || {
                         // The hook thread is gone: give Windows its key back.
                         post(
                             MSG_REPLAY,
@@ -302,11 +392,13 @@ fn dock_responding() -> bool {
         .as_bool()
 }
 
+fn key_held(k: VIRTUAL_KEY) -> bool {
+    // SAFETY: plain query.
+    (unsafe { GetAsyncKeyState(k.0 as i32) } as u16) & 0x8000 != 0
+}
+
 fn modifiers_held() -> bool {
-    [VK_CONTROL, VK_MENU, VK_SHIFT].iter().any(|k| {
-        // SAFETY: plain query.
-        (unsafe { GetAsyncKeyState(k.0 as i32) } as u16) & 0x8000 != 0
-    })
+    [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(key_held)
 }
 
 /// Only when our replayed keys can reach the foreground window (UIPI drops input into an
@@ -415,14 +507,24 @@ mod tests {
         let mut s = LoneWin::new();
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow); // auto-repeat
-        assert_eq!(s.key(VK_LWIN, false, true), Verdict::Open);
-        // Win+E: the E press replays Win first; the rest passes.
+        assert_eq!(s.key(VK_LWIN, false, true), Verdict::Do(Action::Launcher));
+        // Win+R: Windows' shortcut, the R press replays Win first; the rest passes.
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
-        assert_eq!(s.key(0x45, true, true), Verdict::ReplayWinThen);
-        assert_eq!(s.key(0x45, false, true), Verdict::Pass);
+        assert_eq!(s.key(0x52, true, true), Verdict::ReplayWinThen);
+        assert_eq!(s.key(0x52, false, true), Verdict::Pass);
         assert_eq!(s.key(VK_LWIN, false, true), Verdict::Pass);
-        // Not taken over (fullscreen, modifier, off): everything passes.
+        // Win+E: CrowShell's; E and the Win release are swallowed, no launcher.
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(s.key(0x45, true, true), Verdict::Do(Action::Files));
+        assert_eq!(s.key(0x45, false, true), Verdict::Swallow);
+        assert_eq!(s.key(VK_LWIN, false, true), Verdict::Swallow);
+        // Not taken over (fullscreen, modifier, off): everything passes, E included.
         assert_eq!(s.key(VK_RWIN, true, false), Verdict::Pass);
+        assert_eq!(s.key(0x45, true, false), Verdict::Pass);
+        assert_eq!(s.key(0x45, false, false), Verdict::Pass);
         assert_eq!(s.key(VK_RWIN, false, false), Verdict::Pass);
+        // Ctrl+Shift+Esc.
+        assert_eq!(s.take_chord(0x1B), Verdict::Do(Action::Tasks));
+        assert_eq!(s.key(0x1B, false, false), Verdict::Swallow);
     }
 }

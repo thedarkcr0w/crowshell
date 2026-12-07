@@ -33,6 +33,8 @@ pub struct NowPlaying {
 enum Cmd {
     Refresh,
     Toggle,
+    Next,
+    Previous,
 }
 
 /// Handle to the media worker. The worker lives as long as the process.
@@ -63,6 +65,16 @@ impl Media {
     /// Play or pause the current session.
     pub fn toggle(&self) {
         let _ = self.tx.send(Cmd::Toggle);
+    }
+
+    /// Next track of the current session.
+    pub fn next(&self) {
+        let _ = self.tx.send(Cmd::Next);
+    }
+
+    /// Previous track of the current session.
+    pub fn previous(&self) {
+        let _ = self.tx.send(Cmd::Previous);
     }
 }
 
@@ -95,10 +107,16 @@ fn worker(
     let _ = tx.send(Cmd::Refresh);
 
     while let Ok(cmd) = rx.recv() {
-        if let (Cmd::Toggle, Some((s, ..))) = (&cmd, &session)
-            && let Ok(op) = s.TryTogglePlayPauseAsync()
-        {
-            let _ = op.join();
+        if let Some((s, ..)) = &session {
+            let op = match cmd {
+                Cmd::Toggle => s.TryTogglePlayPauseAsync().ok(),
+                Cmd::Next => s.TrySkipNextAsync().ok(),
+                Cmd::Previous => s.TrySkipPreviousAsync().ok(),
+                _ => None,
+            };
+            if let Some(op) = op {
+                let _ = op.join();
+            }
         }
         let current = manager.GetCurrentSession().ok();
         let same = match (&session, &current) {
