@@ -1690,9 +1690,12 @@ impl App {
         let fs = fg.and_then(monitor::fullscreen_monitor).map(|m| m.monitor);
         if debug() && fs != self.fullscreen_on {
             eprintln!(
-                "fullscreen: {:?} (foreground class {:?})",
+                "fullscreen: {:?} (foreground class {:?}, {:?}, title {:?})",
                 fs,
-                fg.map(|h| h.class_name())
+                fg.map(|h| h.class_name()),
+                fg.and_then(|h| h.process_id())
+                    .and_then(|p| crow_win32::process::image_path(p).ok()),
+                fg.map(|h| h.title()),
             );
         }
         if fs == self.fullscreen_on {

@@ -154,6 +154,11 @@ pub fn fullscreen_monitor(h: crate::Hwnd) -> Option<MonitorRects> {
     if is_shell_surface(h) {
         return None;
     }
+    // Only windows that would get a taskbar button (games, players, browsers): popups,
+    // menus and shell surfaces never count, whatever their size.
+    if crate::toplevel::eligibility(h) != crate::toplevel::Eligibility::Listed {
+        return None;
+    }
     if !h.is_visible() || h.is_minimized() {
         return None;
     }
