@@ -12,8 +12,8 @@
 //! crowshell-files --snapshot out.png [folder] # render offscreen to a PNG and exit
 //! ```
 //!
-//! The Analyze (disk usage) button shows only with `files.analyze = true` in settings.ini
-//! (CrowShell Settings > Apps); it is re-read whenever the window is activated.
+//! The Disk usage switch at the bottom of the sidebar (off at start) shows each folder opened
+//! as a WinDirStat-style analysis instead of a file list.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -82,6 +82,7 @@ const TILE_W: f32 = 132.0;
 const TILE_H: f32 = 132.0;
 const TILE_GAP: f32 = 6.0;
 const THUMB: f32 = 88.0;
+const NAV_BUTTONS: f32 = 6.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ViewMode {
@@ -97,7 +98,6 @@ enum Nav {
     Refresh,
     NewFolder,
     ViewMode,
-    Analyze,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +108,8 @@ enum Hit {
     Column(Sort),
     Row(usize),
     Analyze(analyze_view::Hit),
+    /// The Disk usage switch at the bottom of the sidebar.
+    DiskUsage,
 }
 
 struct Place {
@@ -174,8 +176,9 @@ struct Model {
     thumb_px: u32,
     /// The disk usage view of the current folder, while it is open.
     analysis: Option<analyze_view::Analysis>,
-    /// The Analyze button is shown (setting `files.analyze`, off by default).
-    analyze_enabled: bool,
+    /// Disk usage mode (the sidebar switch, off at start): the current folder is shown as an
+    /// analysis instead of a file list, and each folder opened is analyzed.
+    disk_mode: bool,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -235,7 +238,7 @@ impl Model {
             pending: HashSet::new(),
             thumb_px: 0,
             analysis: None,
-            analyze_enabled: crow_config::Settings::load().files_analyze,
+            disk_mode: false,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -341,18 +344,11 @@ impl Model {
     /// Opens `dir` and selects `path` in it (from the disk usage view).
     fn reveal(&mut self, dir: PathBuf, path: &Path) {
         self.analysis = None;
+        self.disk_mode = false;
         self.open_dir(dir, true);
         self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
         if let Some(k) = self.selected {
             self.scroll = (k as f32 * ROW_H - 120.0).max(0.0);
-        }
-    }
-
-    /// Re-reads the settings this app uses (changed in CrowShell Settings meanwhile).
-    fn reload_settings(&mut self) {
-        self.analyze_enabled = crow_config::Settings::load().files_analyze;
-        if !self.analyze_enabled {
-            self.analysis = None;
         }
     }
 
@@ -567,25 +563,21 @@ impl Model {
         ]
     }
 
-    fn nav_buttons(&self) -> Vec<(Nav, Rect)> {
+    fn nav_buttons(&self) -> [(Nav, Rect); 6] {
         let x = self.main_x();
         let b = |i: f32| Rect::new(x + i * 40.0, BAR_Y, BAR_H, BAR_H);
-        let mut v = vec![
+        [
             (Nav::Back, b(0.0)),
             (Nav::Forward, b(1.0)),
             (Nav::Up, b(2.0)),
             (Nav::Refresh, b(3.0)),
             (Nav::NewFolder, b(4.0)),
             (Nav::ViewMode, b(5.0)),
-        ];
-        if self.analyze_enabled {
-            v.push((Nav::Analyze, b(6.0)));
-        }
-        v
+        ]
     }
 
     fn path_field(&self, size: (f32, f32)) -> Rect {
-        let x = self.main_x() + self.nav_buttons().len() as f32 * 40.0 + 4.0;
+        let x = self.main_x() + NAV_BUTTONS * 40.0 + 4.0;
         Rect::new(x, BAR_Y, size.0 - M - SEARCH_W - 10.0 - x, BAR_H)
     }
 
@@ -656,7 +648,15 @@ impl Model {
             .collect()
     }
 
+    /// The Disk usage switch row at the bottom of the sidebar.
+    fn disk_toggle(&self, size: (f32, f32)) -> Rect {
+        Rect::new(10.0, size.1 - 14.0 - 40.0, SIDEBAR_W - 20.0, 40.0)
+    }
+
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
+        if self.disk_toggle(size).contains(x, y) {
+            return Some(Hit::DiskUsage);
+        }
         if x < SIDEBAR_W {
             return self
                 .side_rows()
@@ -753,6 +753,7 @@ impl Model {
         );
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
         self.draw_sidebar(c);
+        self.draw_disk_toggle(c, size);
         self.draw_toolbar(c, size);
         if let Some(a) = &self.analysis {
             a.draw(c, self.analysis_area(size));
@@ -813,6 +814,49 @@ impl Model {
         self.draw_status(c, size);
     }
 
+    fn draw_disk_toggle(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let r = self.disk_toggle(size);
+        c.fill_rect(Rect::new(r.x + 6.0, r.y - 8.0, r.w - 12.0, 1.0), BORDER);
+        if self.disk_mode {
+            c.fill_round_rect(r, 8.0, SELECTED);
+        } else if self.hover == Some(Hit::DiskUsage) {
+            c.fill_round_rect(r, 8.0, CARD);
+        }
+        c.text(
+            &utf16("\u{EB05}"),
+            &self.st.glyph,
+            Rect::new(r.x + 8.0, r.y, 22.0, r.h),
+            if self.disk_mode { ACCENT } else { TEXT },
+        );
+        c.text(
+            &utf16("Disk usage"),
+            &self.st.side,
+            Rect::new(r.x + 38.0, r.y, r.w - 90.0, r.h),
+            TEXT,
+        );
+        let sw = Rect::new(
+            r.right() - 10.0 - 36.0,
+            r.y + (r.h - 20.0) / 2.0,
+            36.0,
+            20.0,
+        );
+        c.fill_round_rect(
+            sw,
+            10.0,
+            if self.disk_mode {
+                ACCENT
+            } else {
+                Color::rgba(255, 255, 255, 0.16)
+            },
+        );
+        let kx = if self.disk_mode {
+            sw.right() - 10.0
+        } else {
+            sw.x + 10.0
+        };
+        c.fill_ellipse(kx, sw.y + 10.0, 7.0, 7.0, TEXT);
+    }
+
     fn draw_sidebar(&self, c: &mut Canvas<'_>) {
         for (i, (line, r)) in self.sidebar.iter().zip(self.side_rows()).enumerate() {
             match line {
@@ -870,11 +914,9 @@ impl Model {
                 Nav::Back => !self.back.is_empty(),
                 Nav::Forward => !self.forward.is_empty(),
                 Nav::Up => self.cwd.parent().is_some(),
-                Nav::Refresh | Nav::NewFolder | Nav::ViewMode | Nav::Analyze => true,
+                Nav::Refresh | Nav::NewFolder | Nav::ViewMode => true,
             };
-            if nav == Nav::Analyze && self.analysis.is_some() {
-                c.fill_round_rect(r, 9.0, SELECTED);
-            } else if enabled && self.hover == Some(Hit::Nav(nav)) {
+            if enabled && self.hover == Some(Hit::Nav(nav)) {
                 c.fill_round_rect(r, 9.0, CARD_HOVER);
             }
             let g = match nav {
@@ -887,7 +929,6 @@ impl Model {
                     ViewMode::List => '\u{F0E2}',
                     ViewMode::Grid => '\u{EA37}',
                 },
-                Nav::Analyze => '\u{EB05}',
             };
             c.text(
                 &utf16(&g.to_string()),
@@ -1175,8 +1216,24 @@ impl App {
         win.invalidate();
     }
 
+    /// Analyzes the current folder (disk usage mode).
+    fn start_analysis(&mut self, win: Win) {
+        let root = self.model.cwd.clone();
+        match analyze_view::Analysis::start(root, win, ANALYZE_PROGRESS, &self.model.renderer) {
+            Ok(a) => self.model.analysis = Some(a),
+            Err(e) => {
+                self.model.disk_mode = false;
+                self.model.note = Some((e.to_string(), true));
+            }
+        }
+    }
+
     fn navigate(&mut self, win: Win, f: impl FnOnce(&mut Model)) {
         f(&mut self.model);
+        // In disk usage mode every folder opened is analyzed.
+        if self.model.disk_mode && self.model.analysis.is_none() {
+            self.start_analysis(win);
+        }
         win.set_title(&self.window_title());
         self.rewatch(win);
         win.invalidate();
@@ -1398,7 +1455,6 @@ impl WindowHandler for App {
             WM_ACTIVATE => {
                 // Coming back to the window: show changes made meanwhile.
                 if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE {
-                    self.model.reload_settings();
                     self.model.reload();
                     win.invalidate();
                 }
@@ -1456,20 +1512,12 @@ impl WindowHandler for App {
                     Some(Hit::Nav(Nav::Up)) => self.navigate(win, Model::go_up),
                     Some(Hit::Nav(Nav::Refresh)) => self.navigate(win, Model::reload),
                     Some(Hit::Nav(Nav::NewFolder)) => self.navigate(win, Model::new_folder),
-                    Some(Hit::Nav(Nav::Analyze)) => {
-                        if self.model.analysis.is_some() {
-                            self.model.analysis = None;
+                    Some(Hit::DiskUsage) => {
+                        self.model.disk_mode = !self.model.disk_mode;
+                        if self.model.disk_mode {
+                            self.start_analysis(win);
                         } else {
-                            let root = self.model.cwd.clone();
-                            match analyze_view::Analysis::start(
-                                root,
-                                win,
-                                ANALYZE_PROGRESS,
-                                &self.model.renderer,
-                            ) {
-                                Ok(a) => self.model.analysis = Some(a),
-                                Err(e) => self.model.note = Some((e.to_string(), true)),
-                            }
+                            self.model.analysis = None;
                         }
                         self.model.set_hover(None);
                         win.invalidate();
@@ -1740,7 +1788,7 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         }
     }
     if std::env::var_os("CROWSHELL_SNAPSHOT_ANALYZE").is_some() {
-        m.analyze_enabled = true;
+        m.disk_mode = true;
         let Some(tree) = analyze::scan_blocking(&m.cwd) else {
             eprintln!("scan of {} failed", m.cwd.display());
             return Ok(());

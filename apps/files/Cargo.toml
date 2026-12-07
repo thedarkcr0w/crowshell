@@ -14,7 +14,6 @@ path = "src/main.rs"
 crow-win32.workspace = true
 crow-render.workspace = true
 crow-theme.workspace = true
-crow-config.workspace = true
 crow-ui.workspace = true
 
 [lints]
