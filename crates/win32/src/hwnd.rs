@@ -6,10 +6,13 @@
 //! `EVENT_OBJECT_DESTROY` arrives.
 
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    FindWindowW, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SC_CLOSE,
+    SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WM_SYSCOMMAND,
 };
+use windows::core::PCWSTR;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Hwnd(isize);
@@ -68,13 +71,45 @@ impl Hwnd {
     /// Restores (if minimized) and activates the window. Windows only allows this when the
     /// calling process is allowed to set the foreground (for example, it received the last
     /// input event). Returns whether activation was granted.
+    ///
+    /// The restore is asynchronous (`ShowWindowAsync`), so a hung window cannot block us.
     pub fn activate(self) -> bool {
         if self.is_minimized() {
-            // SAFETY: validated handle; the return value is the previous visibility, not an error.
-            let _ = unsafe { ShowWindow(self.raw(), SW_RESTORE) };
+            // SAFETY: validated handle; the return value only says whether it was posted.
+            let _ = unsafe { ShowWindowAsync(self.raw(), SW_RESTORE) };
         }
         // SAFETY: validated handle; failure is reported through the BOOL.
         unsafe { SetForegroundWindow(self.raw()).as_bool() }
+    }
+
+    /// Minimizes the window without waiting for it (`ShowWindowAsync`).
+    pub fn minimize(self) {
+        // SAFETY: validated handle; the return value only says whether it was posted.
+        let _ = unsafe { ShowWindowAsync(self.raw(), SW_MINIMIZE) };
+    }
+
+    /// Asks the window to close, as its title-bar Close command would (`WM_SYSCOMMAND` /
+    /// `SC_CLOSE`, posted). The application may still ask to save, or refuse.
+    pub fn request_close(self) {
+        // SAFETY: posting copies the values; no pointers are transferred.
+        let _ = unsafe {
+            PostMessageW(
+                Some(self.raw()),
+                WM_SYSCOMMAND,
+                WPARAM(SC_CLOSE as usize),
+                LPARAM(0),
+            )
+        };
+    }
+
+    /// The first top-level window of a window class, for example to detect a second
+    /// instance of our own program.
+    pub fn find_by_class(class: &str) -> Option<Hwnd> {
+        let class = crate::wide(class);
+        // SAFETY: the class name is NUL-terminated and outlives the call; null title matches any.
+        let h = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) }.ok()?;
+        let h = Hwnd::from_raw(h);
+        (!h.is_null()).then_some(h)
     }
 }
 

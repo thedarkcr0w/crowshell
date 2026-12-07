@@ -6,28 +6,41 @@
 //! - [`Backend`] chooses hardware or software rasterization so the cost of loading the GPU
 //!   driver into the process can be measured (review B3).
 //!
+//! - Images (icons) are kept as device-independent WIC bitmaps; each [`Image`] caches the
+//!   Direct2D bitmap for the render target that last drew it and rebuilds it after device loss.
+//!   WIC needs a COM apartment on the thread (`crow_win32::com::init_sta`).
+//!
 //! This is the M0 spike API. The retained-mode UI layer (review R3) will sit above it.
 
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crow_win32::Win;
-use windows::Win32::Foundation::D2DERR_RECREATE_TARGET;
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, E_NOINTERFACE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_HARDWARE, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-    IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICImagingFactory,
+    WICBitmapCacheOnLoad, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 
 pub use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL as WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD as WEIGHT_SEMIBOLD,
@@ -114,6 +127,7 @@ pub enum Backend {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Align {
     Leading,
+    Center,
     Trailing,
 }
 
@@ -121,6 +135,8 @@ pub enum Align {
 pub struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
+    /// `None` when COM is not initialized on this thread; images are then unavailable.
+    wic: Option<IWICImagingFactory>,
 }
 
 impl Renderer {
@@ -131,7 +147,37 @@ impl Renderer {
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         // SAFETY: as above. The shared factory reuses the system font cache.
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        Ok(Self { d2d, dwrite })
+        // SAFETY: in-process class creation; fails cleanly (CO_E_NOTINITIALIZED) without COM.
+        let wic: Option<IWICImagingFactory> =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
+        Ok(Self { d2d, dwrite, wic })
+    }
+
+    /// Copies an icon's pixels into a device-independent image (premultiplied BGRA).
+    pub fn image_from_icon(&self, icon: &crow_win32::icon::Icon) -> Result<Image> {
+        let wic = self.wic.as_ref().ok_or_else(|| {
+            crow_win32::Error::new(E_NOINTERFACE, "WIC unavailable: no COM apartment")
+        })?;
+        // SAFETY: `wic` is live. CreateBitmapFromHICON copies the icon's pixels, so the
+        // icon may be destroyed afterwards; a stale handle makes it fail. The converter and
+        // bitmap are reference counted and released on drop.
+        let bitmap = unsafe {
+            let source = wic.CreateBitmapFromHICON(icon.raw())?;
+            let converter = wic.CreateFormatConverter()?;
+            converter.Initialize(
+                &source,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )?;
+            wic.CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)?
+        };
+        Ok(Image {
+            wic: bitmap,
+            cache: RefCell::new(None),
+        })
     }
 
     /// A single-line text style: no wrapping, trimmed with an ellipsis, vertically centered.
@@ -169,6 +215,7 @@ impl Renderer {
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             format.SetTextAlignment(match align {
                 Align::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
             let sign = self.dwrite.CreateEllipsisTrimmingSign(&format).ok();
@@ -182,7 +229,19 @@ pub struct TextStyle {
     format: IDWriteTextFormat,
 }
 
+/// A device-independent bitmap, such as a window icon. Not `Send` (COM objects of the UI
+/// thread's apartment).
+pub struct Image {
+    wic: IWICBitmap,
+    /// Direct2D copy for the render target with this id. Bitmaps belong to one target and
+    /// die with it, so a new target (after device loss) rebuilds the copy on first draw.
+    cache: RefCell<Option<(u64, ID2D1Bitmap)>>,
+}
+
+static NEXT_TARGET_ID: AtomicU64 = AtomicU64::new(1);
+
 struct Target {
+    id: u64,
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     size: (u32, u32),
@@ -262,6 +321,7 @@ impl Surface {
                 rt.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?
             };
             self.target = Some(Target {
+                id: NEXT_TARGET_ID.fetch_add(1, Ordering::Relaxed),
                 rt,
                 brush,
                 size,
@@ -358,6 +418,34 @@ impl Canvas<'_> {
         let b = self.brush(c);
         // SAFETY: as above.
         unsafe { self.t.rt.FillRoundedRectangle(&rr, b) };
+    }
+
+    /// Draws an image scaled into `r` with linear filtering. Images that cannot be uploaded
+    /// to this target are skipped.
+    pub fn image(&mut self, img: &Image, r: Rect, opacity: f32) {
+        let mut cache = img.cache.borrow_mut();
+        if cache.as_ref().map(|(id, _)| *id) != Some(self.t.id) {
+            // SAFETY: live target and WIC bitmap; the bitmap properties default to the WIC
+            // pixel format (premultiplied BGRA, converted in `image_from_icon`).
+            match unsafe { self.t.rt.CreateBitmapFromWicBitmap(&img.wic, None) } {
+                Ok(b) => *cache = Some((self.t.id, b)),
+                Err(_) => return,
+            }
+        }
+        let Some((_, bitmap)) = cache.as_ref() else {
+            return;
+        };
+        // SAFETY: between BeginDraw and EndDraw on the target that owns `bitmap`; the
+        // destination rect temporary outlives the call.
+        unsafe {
+            self.t.rt.DrawBitmap(
+                bitmap,
+                Some(&r.d2d()),
+                opacity,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            )
+        };
     }
 
     /// Draws UTF-16 text in `r`, clipped and trimmed to it.

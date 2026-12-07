@@ -11,6 +11,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "crow-tasklist"
+version = "0.0.1"
+dependencies = [
+ "crow-win32",
+]
+
+[[package]]
 name = "crow-win32"
 version = "0.0.1"
 dependencies = [
@@ -18,10 +25,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-shell"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-tasklist",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-spike"
 version = "0.0.1"
 dependencies = [
  "crow-render",
+ "crow-tasklist",
  "crow-win32",
 ]
 

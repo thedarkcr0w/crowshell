@@ -14,8 +14,6 @@
 
 #![forbid(unsafe_code)]
 
-mod windows_list;
-
 use std::process::ExitCode;
 
 use crow_render::{Align, Backend, Canvas, Color, Frame, Rect, Renderer, Surface, TextStyle};
@@ -25,7 +23,7 @@ use crow_win32::process;
 use crow_win32::winevent::{self, WinEventHook};
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, dpi};
 
-use windows_list::WindowList;
+use crow_tasklist::WindowList;
 
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
 const TIMER_MEASURE: usize = 1;
@@ -558,6 +556,7 @@ fn run(args: Args) -> crow_win32::Result<i32> {
     let class = WindowClass::register("CrowShell.Spike")?;
     let opts = WindowOptions {
         title: "CrowShell spike".into(),
+        kind: Default::default(),
         width_dips: 520.0,
         height_dips: 600.0,
         no_redirection_bitmap: false,

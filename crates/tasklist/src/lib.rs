@@ -1,7 +1,10 @@
-//! The model: the set of listed top-level windows, kept current from WinEvents.
+//! The set of taskbar-eligible top-level windows, kept current from WinEvents.
 //!
 //! The list is built once by enumeration, then updated per event. Within one batch every
-//! affected window is re-evaluated once, however many events it produced.
+//! affected window is re-evaluated once, however many events it produced. Shared by the
+//! spike and the shell's dock.
+
+#![forbid(unsafe_code)]
 
 use std::collections::HashSet;
 
@@ -14,7 +17,9 @@ pub struct Entry {
     pub hwnd: Hwnd,
     /// UTF-16 without terminator, ready for DirectWrite.
     pub title: Vec<u16>,
+    /// Executable file name, or why it is unknown.
     pub process: Vec<u16>,
+    pub minimized: bool,
 }
 
 #[derive(Default)]
@@ -60,12 +65,13 @@ impl WindowList {
                     hwnd: h,
                     title: utf16(&h.title()),
                     process,
+                    minimized: h.is_minimized(),
                 });
             }
         }
     }
 
-    fn position(&self, h: Hwnd) -> Option<usize> {
+    pub fn position(&self, h: Hwnd) -> Option<usize> {
         self.entries.iter().position(|e| e.hwnd == h)
     }
 
@@ -74,12 +80,13 @@ impl WindowList {
         let listed = toplevel::eligibility(h) == Eligibility::Listed;
         match (self.position(h), listed) {
             (Some(i), true) => {
+                let e = &mut self.entries[i];
                 let title = utf16(&h.title());
-                if self.entries[i].title != title {
-                    self.entries[i].title = title;
-                    return true;
-                }
-                false
+                let minimized = h.is_minimized();
+                let changed = e.title != title || e.minimized != minimized;
+                e.title = title;
+                e.minimized = minimized;
+                changed
             }
             (Some(i), false) => {
                 self.entries.remove(i);
@@ -90,6 +97,7 @@ impl WindowList {
                     hwnd: h,
                     title: utf16(&h.title()),
                     process: process_label(h),
+                    minimized: h.is_minimized(),
                 });
                 true
             }

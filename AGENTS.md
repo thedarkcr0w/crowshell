@@ -15,7 +15,12 @@ cargo fmt --check
 cargo test
 .\target\release\crowshell-spike.exe                       # interactive spike
 .\target\release\crowshell-spike.exe --measure hardware    # prints memory JSON after 3 s
+.\target\release\crowshell.exe                             # the dock (beside Explorer)
 ```
+
+The dock reserves a band above Explorer's taskbar through the appbar API and gives it back
+on exit (also on Ctrl+C in the launching terminal). To quit it, right-click the clock, then
+click "Quit dock". Set `CROWSHELL_DEBUG=1` to trace paints and icon loading to stderr.
 
 Toolchain is pinned to `stable-x86_64-pc-windows-msvc` in `rust-toolchain.toml`. Needs the MSVC
 Build Tools (VS 2022) for `link.exe`. The `windows` crate is pinned to an exact version in the
@@ -25,8 +30,10 @@ workspace `Cargo.toml`; bump it deliberately and in its own change.
 
 | Path | What it is |
 |---|---|
-| `crates/win32` (`crow-win32`) | Safe, reviewed wrappers: owned windows and wndproc, message loop, DPI, documented DWM attributes, WinEvent hooks, top-level window eligibility, process queries. **The only crate besides `crow-render` that may contain `unsafe`.** |
-| `crates/render` (`crow-render`) | Direct2D/DirectWrite `Surface` per HWND, device-loss handling, hardware or software backend, text styles. |
+| `crates/win32` (`crow-win32`) | Safe, reviewed wrappers: owned windows and wndproc, message loop, DPI, documented DWM attributes, WinEvent hooks, top-level window eligibility, process queries, appbars, icons, monitors, clock formatting, COM apartment, console. **The only crate besides `crow-render` that may contain `unsafe`.** |
+| `crates/render` (`crow-render`) | Direct2D/DirectWrite `Surface` per HWND, device-loss handling, hardware or software backend, text styles, WIC images (icons). |
+| `crates/tasklist` (`crow-tasklist`) | The set of taskbar-eligible windows, kept current from WinEvents. Safe Rust only. |
+| `apps/shell` (`crowshell-shell`, binary `crowshell`) | The persistent shell process. Now: the floating dock (window buttons with icons, clock), an appbar beside Explorer. `#![forbid(unsafe_code)]`. |
 | `apps/spike` (`crowshell-spike`) | M0 spike: glass window with an event-driven list of open windows; `--measure` mode. `#![forbid(unsafe_code)]`. |
 | `docs/` | Spec, review, ADRs, measurements. |
 
@@ -59,7 +66,11 @@ default), `ipc`, `config`.
 - **Every `WM_PAINT` path must call `Win::paint`** (BeginPaint/EndPaint), or the window
   repaints forever.
 - No timers or polling for UI state. Use WinEvents, change notifications and invalidation.
-  One-shot timers are allowed for bounded work and must be killed.
+  One-shot timers are allowed for bounded work and must be killed. The one standing
+  exception is the clock: a one-shot timer re-armed at each minute boundary.
+- No modal loops inside a handler (`TrackPopupMenu`, `DoDragDrop`, `MessageBox`): nested
+  messages fall through to `DefWindowProcW`, which swallows posted notifications such as the
+  WinEvent queue's, and the queue then stalls. Menus need a non-modal design first.
 - WinEvent hook ranges stay narrow; never include `EVENT_OBJECT_LOCATIONCHANGE` (0x800B)
   unless that is the event you need.
 - Distinguish "access denied" or "unavailable" from zero or absent in anything shown to users.

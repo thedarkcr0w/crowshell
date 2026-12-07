@@ -6,9 +6,15 @@
 //! - The public API is safe. Callers outside this crate and `crow-render` should not need `unsafe`.
 //! - Objects that belong to a UI thread are `!Send`; that is deliberate.
 
+pub mod appbar;
+pub mod clock;
+pub mod com;
+pub mod console;
 pub mod dpi;
 pub mod dwm;
 pub mod hwnd;
+pub mod icon;
+pub mod monitor;
 pub mod msg;
 pub mod process;
 pub mod toplevel;
@@ -17,7 +23,7 @@ pub mod winevent;
 
 pub use hwnd::Hwnd;
 pub use msg::Msg;
-pub use window::{Win, Window, WindowClass, WindowHandler, WindowOptions};
+pub use window::{Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
 
 /// Errors from Win32 calls carry the HRESULT (or `GetLastError` mapped to one).
 pub type Error = windows::core::Error;
@@ -26,4 +32,35 @@ pub type Result<T> = core::result::Result<T, Error>;
 /// Converts a Rust string to a NUL-terminated UTF-16 buffer.
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+/// A rectangle in physical pixels (virtual-screen or client coordinates, as documented where
+/// used). `right` and `bottom` are exclusive, as in Win32.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct PxRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl PxRect {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+impl From<windows::Win32::Foundation::RECT> for PxRect {
+    fn from(r: windows::Win32::Foundation::RECT) -> Self {
+        Self {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    }
 }

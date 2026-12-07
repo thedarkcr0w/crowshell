@@ -14,6 +14,7 @@ publish = false
 windows = { version = "=0.101.0", default-features = false, features = ["std"] }
 crow-win32 = { path = "crates/win32" }
 crow-render = { path = "crates/render" }
+crow-tasklist = { path = "crates/tasklist" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

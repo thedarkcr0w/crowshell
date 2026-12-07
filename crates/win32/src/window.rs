@@ -23,14 +23,16 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassExW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_NCCREATE,
-    WM_NCDESTROY, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE, WM_NCDESTROY, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
-use crate::{Hwnd, Msg, dpi, wide};
+use crate::{Hwnd, Msg, PxRect, dpi, wide};
 
 /// Receives the messages of one window. Return `Some(result)` to handle a message, or
 /// `None` to let `DefWindowProcW` handle it.
@@ -69,10 +71,23 @@ impl WindowClass {
     }
 }
 
+/// What kind of top-level window to create.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WindowKind {
+    /// An ordinary application window with a frame, shown in Alt+Tab and taskbars.
+    #[default]
+    Normal,
+    /// A shell surface: borderless popup, topmost, never activated by clicks
+    /// (`WS_EX_NOACTIVATE`, so the user's foreground window keeps focus), and kept out of
+    /// Alt+Tab and taskbars (`WS_EX_TOOLWINDOW`). Created at (0, 0); position it yourself.
+    Dock,
+}
+
 /// How to create a window. Sizes are client-area sizes in device-independent pixels.
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
     pub title: String,
+    pub kind: WindowKind,
     pub width_dips: f32,
     pub height_dips: f32,
     /// Set for windows drawn entirely through DirectComposition. Leave off for
@@ -99,6 +114,7 @@ impl Drop for State {
 /// Not `Send`: a window belongs to the thread that created it.
 pub struct Window {
     hwnd: Hwnd,
+    kind: WindowKind,
     alive: Rc<Cell<bool>>,
 }
 
@@ -116,11 +132,19 @@ impl Window {
             alive: alive.clone(),
         }));
 
-        let style = WS_OVERLAPPEDWINDOW;
-        let ex_style = if opts.no_redirection_bitmap {
-            WS_EX_NOREDIRECTIONBITMAP
-        } else {
-            WINDOW_EX_STYLE(0)
+        let (style, mut ex_style) = match opts.kind {
+            WindowKind::Normal => (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0)),
+            WindowKind::Dock => (
+                WS_POPUP,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            ),
+        };
+        if opts.no_redirection_bitmap {
+            ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+        }
+        let (x, y) = match opts.kind {
+            WindowKind::Normal => (CW_USEDEFAULT, CW_USEDEFAULT),
+            WindowKind::Dock => (0, 0),
         };
         let dpi_guess = dpi::system_dpi();
         let (w, h) = outer_size(
@@ -140,8 +164,8 @@ impl Window {
                 PCWSTR(class.name.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                x,
+                y,
                 w,
                 h,
                 None,
@@ -184,16 +208,25 @@ impl Window {
                 )
             };
         }
-        Ok(Self { hwnd, alive })
+        Ok(Self {
+            hwnd,
+            kind: opts.kind,
+            alive,
+        })
     }
 
     pub fn win(&self) -> Win {
         Win(self.hwnd)
     }
 
+    /// Shows the window. Dock windows are shown without taking activation.
     pub fn show(&self) {
+        let cmd = match self.kind {
+            WindowKind::Normal => SW_SHOWNORMAL,
+            WindowKind::Dock => SW_SHOWNOACTIVATE,
+        };
         // SAFETY: valid owned window; the return value is the previous visibility state.
-        let _ = unsafe { ShowWindow(self.hwnd.raw(), SW_SHOWNORMAL) };
+        let _ = unsafe { ShowWindow(self.hwnd.raw(), cmd) };
     }
 }
 
@@ -207,13 +240,7 @@ impl Drop for Window {
     }
 }
 
-fn outer_size(
-    w: f32,
-    h: f32,
-    style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
-    ex: WINDOW_EX_STYLE,
-    dpi: u32,
-) -> (i32, i32) {
+fn outer_size(w: f32, h: f32, style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, dpi: u32) -> (i32, i32) {
     let mut r = RECT {
         left: 0,
         top: 0,
@@ -285,6 +312,28 @@ impl Win {
                 right - left,
                 bottom - top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    /// Moves and sizes the window (virtual-screen pixels) and sets whether it stays above
+    /// normal windows, without activating it.
+    pub fn place(self, r: PxRect, topmost: bool) {
+        let after = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        // SAFETY: valid owned window; geometry and z-order only.
+        let _ = unsafe {
+            SetWindowPos(
+                self.0.raw(),
+                Some(after),
+                r.left,
+                r.top,
+                r.width(),
+                r.height(),
+                SWP_NOACTIVATE,
             )
         };
     }

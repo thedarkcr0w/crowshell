@@ -1,0 +1,91 @@
+//! Window and file icons.
+//!
+//! Icons of other processes' windows are borrowed: the owning window can destroy them at
+//! any time. `HICON`s are USER handles validated by the system, so a stale one makes the
+//! consumer (for example WIC) fail instead of reading freed memory. Copy the pixels out
+//! immediately and do not keep an [`Icon`] around.
+
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::Shell::ExtractIconExW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, HICON, ICON_BIG, ICON_SMALL,
+    ICON_SMALL2, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+};
+use windows::core::PCWSTR;
+
+use crate::{Hwnd, wide};
+
+pub struct Icon {
+    handle: HICON,
+    owned: bool,
+}
+
+impl Icon {
+    /// The raw handle, for `crow-render`'s reviewed FFI.
+    pub fn raw(&self) -> HICON {
+        self.handle
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        if self.owned {
+            // SAFETY: owned icons come from ExtractIconExW, which hands ownership to us.
+            let _ = unsafe { DestroyIcon(self.handle) };
+        }
+    }
+}
+
+/// The icon a window shows for itself, largest first: `WM_GETICON` (big, small2, small), then
+/// the window class icons. `timeout_ms` bounds the wait for a busy window; hung windows
+/// return at once (`SMTO_ABORTIFHUNG`). Returns `None` when the window has no icon.
+pub fn window_icon(h: Hwnd, timeout_ms: u32) -> Option<Icon> {
+    for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+        let mut result = 0usize;
+        // SAFETY: WM_GETICON carries no pointers; `result` outlives the call.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                h.raw(),
+                WM_GETICON,
+                WPARAM(kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                timeout_ms,
+                Some(&mut result),
+            )
+        };
+        if sent.0 == 0 {
+            break; // timed out or hung: do not wait again for the other sizes
+        }
+        if result != 0 {
+            return Some(Icon {
+                handle: HICON(result as *mut core::ffi::c_void),
+                owned: false,
+            });
+        }
+    }
+    for index in [GCLP_HICON, GCLP_HICONSM] {
+        // SAFETY: reads a class field; a stale handle returns 0.
+        let v = unsafe { GetClassLongPtrW(h.raw(), index) };
+        if v != 0 {
+            return Some(Icon {
+                handle: HICON(v as *mut core::ffi::c_void),
+                owned: false,
+            });
+        }
+    }
+    None
+}
+
+/// The first large icon embedded in an executable or other file.
+pub fn file_icon(path: &str) -> Option<Icon> {
+    let path = wide(path);
+    let mut large = HICON::default();
+    // SAFETY: the path is NUL-terminated and outlives the call; one icon is written to
+    // `large`, which we then own.
+    let n = unsafe { ExtractIconExW(PCWSTR(path.as_ptr()), 0, Some(&mut large), None, 1) };
+    (n != 0 && n != u32::MAX && !large.is_invalid()).then_some(Icon {
+        handle: large,
+        owned: true,
+    })
+}
