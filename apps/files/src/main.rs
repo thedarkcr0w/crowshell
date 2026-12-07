@@ -64,6 +64,7 @@ const MI_DELETE: usize = 4;
 const MI_NEW_FOLDER: usize = 5;
 const MI_REFRESH: usize = 6;
 const MI_NEW_TAB: usize = 7;
+const MI_TERMINAL: usize = 8;
 
 use crow_theme::window::{
     BASE_MICA, BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED, SIDEBAR_TINT,
@@ -1746,6 +1747,7 @@ impl App {
                         false,
                     ),
                     item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false),
+                    item(MI_TERMINAL, '\u{E756}', "Open in Terminal", false),
                     item(MI_COPY_PATH, '\u{E8C8}', "Copy path", false),
                     item(MI_PROPERTIES, '\u{E946}', "Properties", false),
                     Separator,
@@ -1755,6 +1757,7 @@ impl App {
             None => vec![
                 item(MI_NEW_FOLDER, '\u{E8F4}', "New folder", false),
                 item(MI_REFRESH, '\u{E72C}', "Refresh", false),
+                item(MI_TERMINAL, '\u{E756}', "Open in Terminal", false),
                 Separator,
                 item(MI_COPY_PATH, '\u{E8C8}', "Copy folder path", false),
                 item(MI_PROPERTIES, '\u{E946}', "Folder properties", false),
@@ -1817,6 +1820,16 @@ impl App {
                 }
             }
             MI_DELETE => self.delete(win, path),
+            MI_TERMINAL => {
+                let dir = if path.is_dir() {
+                    path
+                } else {
+                    path.parent().map(Path::to_path_buf).unwrap_or(path)
+                };
+                if let Err(e) = open_terminal(&dir) {
+                    self.model.note = Some((format!("Could not open the terminal: {e}"), true));
+                }
+            }
             MI_NEW_TAB => {
                 let dir = if path.is_dir() {
                     path
@@ -2274,6 +2287,27 @@ impl WindowHandler for App {
             }
             _ => None,
         }
+    }
+}
+
+/// CrowShell Terminal in `dir` (next to this executable), or Windows PowerShell there.
+fn open_terminal(dir: &Path) -> crow_win32::Result<()> {
+    let ours = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.parent()?.join("crowshell-terminal.exe")))
+        .filter(|p| p.is_file());
+    // A trailing backslash ("C:\") would escape the closing quote: double it.
+    let mut d = dir.display().to_string();
+    if d.ends_with('\\') {
+        d.push('\\');
+    }
+    let quoted = format!("\"{d}\"");
+    match ours {
+        Some(t) => crow_win32::shell::run(&t.to_string_lossy(), &format!("--cwd {quoted}")),
+        None => crow_win32::shell::run(
+            "powershell.exe",
+            &format!("-NoExit -Command Set-Location -LiteralPath {quoted}"),
+        ),
     }
 }
 

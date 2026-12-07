@@ -15,6 +15,7 @@
 //! Known gaps: no mouse reporting to programs, no IME composition window of our own, lines are
 //! not re-wrapped on resize (ConPTY repaints the screen), no ligatures.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
 mod vt;
@@ -44,6 +45,11 @@ const PAD: f32 = 14.0;
 const TAB_W: f32 = 210.0;
 const TAB_MIN_W: f32 = 120.0;
 const BTN: f32 = 32.0;
+/// Caption buttons: width and height.
+const CAP_W: f32 = 46.0;
+const CAP_H: f32 = 36.0;
+/// Free title bar left of the caption buttons, to drag the window by.
+const DRAG_ROOM: f32 = 72.0;
 const DEFAULT_FONT: f32 = 13.0;
 const SNAPSHOT_SIZE: (f32, f32) = (1100.0, 680.0);
 
@@ -170,6 +176,10 @@ enum Hit {
     New,
     Profiles,
     Grid,
+    /// The window's own caption buttons (the title bar is ours).
+    Minimize,
+    Maximize,
+    CloseWindow,
 }
 
 struct Model {
@@ -195,6 +205,8 @@ struct Model {
     focused: bool,
     hover: Option<Hit>,
     opaque: bool,
+    /// The window is maximized (the caption shows Restore).
+    maximized: bool,
     snapshot: Option<String>,
     cwd: Option<String>,
     last_title: String,
@@ -294,6 +306,7 @@ impl Model {
             focused: true,
             hover: None,
             opaque: snapshot.is_some(),
+            maximized: false,
             snapshot,
             cwd,
             last_title: String::new(),
@@ -322,7 +335,7 @@ impl Model {
 
     fn tab_strip_widths(&self, size: (f32, f32)) -> f32 {
         let n = self.tabs.len().max(1) as f32;
-        let room = size.0 - 2.0 * PAD - 2.0 * BTN - 16.0;
+        let room = size.0 - 2.0 * PAD - 2.0 * BTN - 16.0 - 3.0 * CAP_W - DRAG_ROOM;
         (room / n).clamp(TAB_MIN_W, TAB_W)
     }
 
@@ -372,7 +385,24 @@ impl Model {
         (cols, rows)
     }
 
+    /// Minimize, maximize and close, at the top right.
+    fn caption_rects(&self, size: (f32, f32)) -> [(Rect, Hit); 3] {
+        let r = |i: f32| Rect::new(size.0 - (3.0 - i) * CAP_W, 0.0, CAP_W, CAP_H);
+        [
+            (r(0.0), Hit::Minimize),
+            (r(1.0), Hit::Maximize),
+            (r(2.0), Hit::CloseWindow),
+        ]
+    }
+
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
+        if let Some((_, h)) = self
+            .caption_rects(size)
+            .into_iter()
+            .find(|(r, _)| r.contains(x, y))
+        {
+            return Some(h);
+        }
         if y < TAB_H {
             for i in 0..self.tabs.len() {
                 if self.close_rect(i, size).contains(x, y) {
@@ -627,7 +657,36 @@ impl Model {
         }
     }
 
+    fn draw_caption(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        for (r, h) in self.caption_rects(size) {
+            let glyph = match h {
+                Hit::Minimize => "\u{E921}",
+                Hit::Maximize if self.maximized => "\u{E923}",
+                Hit::Maximize => "\u{E922}",
+                _ => "\u{E8BB}",
+            };
+            let hover = self.hover == Some(h);
+            if hover {
+                c.fill_rect(
+                    r,
+                    if h == Hit::CloseWindow {
+                        Color::rgba(196, 43, 28, 1.0)
+                    } else {
+                        Color::rgba(255, 255, 255, 0.08)
+                    },
+                );
+            }
+            c.text(
+                &utf16(glyph),
+                &self.glyph_small,
+                r,
+                if hover || self.focused { TEXT } else { FAINT },
+            );
+        }
+    }
+
     fn draw_tabs(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        self.draw_caption(c, size);
         for (i, t) in self.tabs.iter().enumerate() {
             let r = self.tab_rect(i, size);
             let active = i == self.active;
@@ -949,8 +1008,42 @@ impl App {
         win.invalidate();
     }
 
+    /// Where the window's frame is: resize edges at the top, the caption buttons, the tabs
+    /// (client), and the free title bar (caption: drag, double-click, window menu).
+    fn hit_test(&self, win: Win, m: &Msg) -> Option<isize> {
+        let (sx, sy) = m.point();
+        let (cx, cy) = win.screen_to_client(sx, sy);
+        let (w, h) = win.client_size_px();
+        if cx < 0 || cy < 0 || cx >= w as i32 || cy >= h as i32 {
+            return None; // the side and bottom borders: Windows' own
+        }
+        let frame = crow_win32::window::frame_thickness(win.dpi());
+        if !win.hwnd().is_maximized() && cy < frame {
+            return Some(if cx < 2 * frame {
+                HTTOPLEFT
+            } else if cx >= w as i32 - 2 * frame {
+                HTTOPRIGHT
+            } else {
+                HTTOP
+            });
+        }
+        let d = win.dpi();
+        let (x, y) = (dpi::to_dips(cx, d), dpi::to_dips(cy, d));
+        if y >= TAB_H {
+            return Some(HTCLIENT);
+        }
+        Some(match self.model.hit(self.size(win), x, y) {
+            Some(Hit::Minimize) => HTMINBUTTON,
+            Some(Hit::Maximize) => HTMAXBUTTON,
+            Some(Hit::CloseWindow) => HTCLOSE,
+            Some(_) => HTCLIENT,
+            None => HTCAPTION,
+        })
+    }
+
     fn paint(&mut self, win: Win) {
         let size = self.size(win);
+        self.model.maximized = win.hwnd().is_maximized();
         self.model.scale = win.dpi() as f32 / 96.0;
         let App { model, surface, .. } = self;
         let Some(surface) = surface.as_mut() else {
@@ -1148,6 +1241,10 @@ impl WindowHandler for App {
                     self.model.opaque = true;
                 }
                 self.surface = Some(Surface::new(win, Backend::Hardware));
+                // The title bar is ours: tabs and caption buttons in one row.
+                if self.model.snapshot.is_none() {
+                    win.set_custom_caption();
+                }
                 let size = self.size(win);
                 self.model.resize_grid(size);
                 let (p, cmd) = (self.start_profile, self.start_command.take());
@@ -1192,6 +1289,49 @@ impl WindowHandler for App {
                 win.close();
                 Some(0)
             }
+            WM_NCHITTEST if self.model.snapshot.is_none() => self.hit_test(win, &m),
+            WM_NCMOUSEMOVE => {
+                let h = caption_hit(m.wparam as isize);
+                if h.is_some() {
+                    win.track_mouse_leave_nonclient();
+                }
+                if h != self.model.hover {
+                    self.model.hover = h;
+                    win.invalidate();
+                }
+                h.map(|_| 0)
+            }
+            WM_NCMOUSELEAVE => {
+                if matches!(
+                    self.model.hover,
+                    Some(Hit::Minimize | Hit::Maximize | Hit::CloseWindow)
+                ) {
+                    self.model.hover = None;
+                    win.invalidate();
+                }
+                Some(0)
+            }
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => caption_hit(m.wparam as isize).map(|_| 0),
+            WM_NCLBUTTONUP => match caption_hit(m.wparam as isize) {
+                Some(Hit::Minimize) => {
+                    win.post(WM_SYSCOMMAND, SC_MINIMIZE, 0);
+                    Some(0)
+                }
+                Some(Hit::Maximize) => {
+                    let cmd = if win.hwnd().is_maximized() {
+                        SC_RESTORE
+                    } else {
+                        SC_MAXIMIZE
+                    };
+                    win.post(WM_SYSCOMMAND, cmd, 0);
+                    Some(0)
+                }
+                Some(_) => {
+                    win.close();
+                    Some(0)
+                }
+                None => None,
+            },
             WM_ERASEBKGND => Some(1),
             WM_PAINT => {
                 self.paint(win);
@@ -1288,7 +1428,8 @@ impl WindowHandler for App {
                             win.invalidate();
                         }
                     }
-                    None => {}
+                    // Caption buttons arrive as non-client messages.
+                    Some(Hit::Minimize | Hit::Maximize | Hit::CloseWindow) | None => {}
                 }
                 Some(0)
             }
@@ -1381,6 +1522,16 @@ impl WindowHandler for App {
             }
             _ => None,
         }
+    }
+}
+
+/// The caption button a non-client hit code stands for.
+fn caption_hit(code: isize) -> Option<Hit> {
+    match code {
+        HTMINBUTTON => Some(Hit::Minimize),
+        HTMAXBUTTON => Some(Hit::Maximize),
+        HTCLOSE => Some(Hit::CloseWindow),
+        _ => None,
     }
 }
 

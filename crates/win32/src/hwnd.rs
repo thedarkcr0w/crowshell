@@ -41,6 +41,11 @@ impl Hwnd {
         unsafe { IsWindowVisible(self.raw()).as_bool() }
     }
 
+    pub fn is_maximized(self) -> bool {
+        // SAFETY: a plain query; stale handles report false.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(self.raw()).as_bool() }
+    }
+
     pub fn is_minimized(self) -> bool {
         // SAFETY: as above.
         unsafe { IsIconic(self.raw()).as_bool() }

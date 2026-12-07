@@ -34,6 +34,48 @@ use windows::core::PCWSTR;
 
 use crate::{Hwnd, Msg, PxRect, dpi, wide};
 
+/// For a window that draws its own title bar: answers `WM_NCCALCSIZE` (with `wparam` 1) so
+/// the client area takes the caption, while the side and bottom resize borders stay Windows'.
+/// When maximized, the top is moved down by the frame Windows pushes off-screen, so nothing is
+/// cut off. Returns the message result.
+/// <https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-nccalcsize>
+/// <https://learn.microsoft.com/en-us/windows/win32/dwm/customframe>
+pub fn client_takes_caption(win: Win, m: &Msg) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
+    if m.wparam == 0 || m.lparam == 0 {
+        return 0;
+    }
+    let p = m.lparam as *mut NCCALCSIZE_PARAMS;
+    // SAFETY: for WM_NCCALCSIZE with wparam TRUE, lparam points at an NCCALCSIZE_PARAMS that is
+    // valid for the duration of the message; we only read and write its first rectangle, and
+    // DefWindowProcW is the documented default handler for the same pointer.
+    unsafe {
+        let top = (*p).rgrc[0].top;
+        let r = DefWindowProcW(
+            win.0.raw(),
+            crate::msg::WM_NCCALCSIZE,
+            WPARAM(m.wparam),
+            LPARAM(m.lparam),
+        );
+        (*p).rgrc[0].top = top;
+        if win.0.is_maximized() {
+            (*p).rgrc[0].top += frame_thickness(win.dpi());
+        }
+        r.0
+    }
+}
+
+/// The resize border's thickness in pixels at `dpi` (sizing frame plus padding).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getsystemmetricsfordpi>
+pub fn frame_thickness(dpi: u32) -> i32 {
+    use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows::Win32::UI::WindowsAndMessaging::{SM_CXPADDEDBORDER, SM_CYSIZEFRAME};
+    // SAFETY: plain queries.
+    unsafe {
+        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    }
+}
+
 /// Receives the messages of one window. Return `Some(result)` to handle a message, or
 /// `None` to let `DefWindowProcW` handle it.
 pub trait WindowHandler {
@@ -123,6 +165,9 @@ struct State {
     /// Set by `WM_NCDESTROY`; the state is freed when `depth` returns to zero.
     dead: Cell<bool>,
     alive: Rc<Cell<bool>>,
+    /// The window draws its own title bar: `wndproc` answers `WM_NCCALCSIZE` itself, also
+    /// when the message arrives while the handler is running (a frame change it caused).
+    custom_caption: Cell<bool>,
 }
 
 impl Drop for State {
@@ -151,6 +196,7 @@ impl Window {
             depth: Cell::new(0),
             dead: Cell::new(false),
             alive: alive.clone(),
+            custom_caption: Cell::new(false),
         }));
 
         let (style, mut ex_style) = match opts.kind {
@@ -409,6 +455,62 @@ impl Win {
         (p.x, p.y)
     }
 
+    pub fn screen_to_client(self, x: i32, y: i32) -> (i32, i32) {
+        let mut p = windows::Win32::Foundation::POINT { x, y };
+        // SAFETY: valid owned window; `p` outlives the call.
+        let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(self.0.raw(), &mut p) };
+        (p.x, p.y)
+    }
+
+    /// Makes Windows ask the window for its frame again (`WM_NCCALCSIZE`), after it changes
+    /// how much of the frame it draws itself.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos>
+    pub fn frame_changed(self) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        // SAFETY: valid owned window; position and size are kept.
+        let _ = unsafe {
+            SetWindowPos(
+                self.0.raw(),
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    /// The window draws its own title bar from now on: the client area takes the caption
+    /// (see [`client_takes_caption`]) and the frame is recalculated. Safe to call from a
+    /// handler (`WM_CREATE`): the frame message is answered without the handler.
+    pub fn set_custom_caption(self) {
+        // SAFETY: GWLP_USERDATA holds 0 or the live `State` of this window (installed at
+        // WM_NCCREATE, detached at WM_NCDESTROY); only a `Cell` is written.
+        unsafe {
+            let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
+            if let Some(st) = st.as_ref() {
+                st.custom_caption.set(true);
+            }
+        }
+        self.frame_changed();
+    }
+
+    /// Requests `WM_NCMOUSELEAVE` when the cursor leaves the window's non-client parts
+    /// (custom caption buttons).
+    pub fn track_mouse_leave_nonclient(self) {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE | windows::Win32::UI::Input::KeyboardAndMouse::TME_NONCLIENT,
+            hwndTrack: self.0.raw(),
+            dwHoverTime: 0,
+        };
+        // SAFETY: `tme` is fully initialized and outlives the call.
+        let _ = unsafe { TrackMouseEvent(&mut tme) };
+    }
+
     /// Sets the window's title (shown in its title bar and in Alt+Tab).
     pub fn set_title(self, title: &str) {
         let t = wide(title);
@@ -513,6 +615,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     // valid for the whole of this frame.
     let st = unsafe { &*state };
     st.depth.set(st.depth.get() + 1);
+
+    if msg == crate::msg::WM_NCCALCSIZE && wparam.0 == 1 && st.custom_caption.get() {
+        let r = client_takes_caption(
+            Win(Hwnd::from_raw(hwnd)),
+            &Msg {
+                id: msg,
+                wparam: wparam.0,
+                lparam: lparam.0,
+            },
+        );
+        st.depth.set(st.depth.get() - 1);
+        return LRESULT(r);
+    }
 
     let handled = match st.handler.try_borrow_mut() {
         Ok(mut h) => h.on_message(

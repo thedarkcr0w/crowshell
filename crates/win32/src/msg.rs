@@ -25,8 +25,23 @@ pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP,
 };
 pub use windows::Win32::UI::WindowsAndMessaging::{
-    WM_KILLFOCUS, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SYSCHAR,
+    WM_KILLFOCUS, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SYSCHAR,
 };
+
+/// `WM_NCHITTEST` results.
+pub const HTCLIENT: isize = 1;
+pub const HTCAPTION: isize = 2;
+pub const HTMINBUTTON: isize = 8;
+pub const HTMAXBUTTON: isize = 9;
+pub const HTTOP: isize = 12;
+pub const HTTOPLEFT: isize = 13;
+pub const HTTOPRIGHT: isize = 14;
+pub const HTCLOSE: isize = 20;
+/// `WM_SYSCOMMAND` commands.
+pub const SC_MINIMIZE: usize = 0xF020;
+pub const SC_MAXIMIZE: usize = 0xF030;
+pub const SC_RESTORE: usize = 0xF120;
 
 /// `WM_SYSCOMMAND` command that opens the Start menu when passed to `DefWindowProcW`
 /// (Microsoft Learn: `WM_SYSCOMMAND`, `SC_TASKLIST`).
