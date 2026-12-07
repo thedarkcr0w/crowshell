@@ -8,6 +8,7 @@
 
 pub mod appbar;
 pub mod audio;
+pub mod clipboard;
 pub mod clock;
 pub mod com;
 pub mod console;

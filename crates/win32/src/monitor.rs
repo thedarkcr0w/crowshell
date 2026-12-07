@@ -82,3 +82,11 @@ pub fn secondary() -> Option<MonitorRects> {
         .find(|(_, primary)| !primary)
         .map(|(m, _)| m)
 }
+
+/// The display containing (or nearest to) a point in virtual-screen pixels.
+pub fn containing(x: i32, y: i32) -> Option<MonitorRects> {
+    use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
+    // SAFETY: plain value arguments; DEFAULTTONEAREST always returns a monitor.
+    let h = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    rects(h).map(|(m, _)| m)
+}

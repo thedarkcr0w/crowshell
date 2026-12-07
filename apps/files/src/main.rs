@@ -3,7 +3,9 @@
 //! A Mica window with a sidebar (home, known folders, drives with free space), back / forward /
 //! up / refresh, a clickable breadcrumb path, a filter field, and a sortable details list with
 //! the shell's own icons and type names. Double-click or Enter opens files with their default
-//! app and enters folders. The folder is read again on F5 and whenever the window is activated.
+//! app and enters folders. Right-click for Open, Copy path, Properties and Delete (to the
+//! Recycle Bin, undoable), or on empty space for New folder. The folder refreshes itself when its
+//! contents change (a change notification on a worker thread; no polling).
 //!
 //! ```text
 //! crowshell-files [folder]                   # open the window
@@ -22,6 +24,7 @@ use std::process::ExitCode;
 use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, Pixels, Rect, Renderer, Surface, TextStyle,
 };
+use crow_ui::menu;
 use crow_win32::dwm::{self, Backdrop};
 use crow_win32::files::{self, Known};
 use crow_win32::msg::{self, *};
@@ -30,22 +33,25 @@ use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, co
 use listing::{Entry, Sort};
 
 const CLASS: &str = "CrowShell.Files";
+const MENU_CLASS: &str = "CrowShell.Files.Menu";
+/// Posted by the folder watcher.
+const FOLDER_CHANGED: u32 = WM_APP + 1;
+/// Coalesces bursts of change notifications into one reload.
+const TIMER_RELOAD: usize = 1;
+const RELOAD_DELAY_MS: u32 = 150;
 
-// Lucent tokens (kept in step with apps/shell/src/theme.rs until a shared theme crate exists).
-const FONT: &str = "Segoe UI Variable Text";
-const FONT_ICONS: &str = "Segoe Fluent Icons";
-const TEXT: Color = Color::rgba(245, 245, 247, 1.0);
-const MUTED: Color = Color::rgba(235, 235, 245, 0.62);
-const FAINT: Color = Color::rgba(235, 235, 245, 0.34);
-const CARD: Color = Color::rgba(255, 255, 255, 0.06);
-const CARD_HOVER: Color = Color::rgba(255, 255, 255, 0.10);
-const SELECTED: Color = Color::rgba(10, 132, 255, 0.28);
-const BORDER: Color = Color::rgba(255, 255, 255, 0.10);
-const ACCENT: Color = Color::rgba(10, 132, 255, 1.0);
-const RED: Color = Color::rgba(255, 69, 58, 1.0);
-const BASE_OPAQUE: Color = Color::rgba(28, 28, 32, 1.0);
-const BASE_MICA: Color = Color::rgba(20, 20, 24, 0.35);
-const SIDEBAR_TINT: Color = Color::rgba(0, 0, 0, 0.18);
+// Context menu item ids.
+const MI_OPEN: usize = 1;
+const MI_COPY_PATH: usize = 2;
+const MI_PROPERTIES: usize = 3;
+const MI_DELETE: usize = 4;
+const MI_NEW_FOLDER: usize = 5;
+const MI_REFRESH: usize = 6;
+
+use crow_theme::window::{
+    BASE_MICA, BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED, SIDEBAR_TINT,
+};
+use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, MUTED, RED, TEXT};
 
 // Layout, DIPs.
 const SIDEBAR_W: f32 = 232.0;
@@ -69,6 +75,7 @@ enum Nav {
     Forward,
     Up,
     Refresh,
+    NewFolder,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,6 +141,8 @@ struct Model {
     types: HashMap<String, String>,
     icon_px: u32,
     opaque: bool,
+    /// A message for the status bar (result of the last action), and whether it is an error.
+    note: Option<(String, bool)>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -186,6 +195,7 @@ impl Model {
             types: HashMap::new(),
             icon_px: 0,
             opaque: false,
+            note: None,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -254,7 +264,33 @@ impl Model {
         self.query.clear();
         self.selected = None;
         self.scroll = 0.0;
+        self.note = None;
         self.refresh_view();
+    }
+
+    /// Creates "New folder" (or "New folder (2)", ...) here and selects it.
+    fn new_folder(&mut self) {
+        let mut n = 1;
+        let path = loop {
+            let name = if n == 1 {
+                "New folder".to_string()
+            } else {
+                format!("New folder ({n})")
+            };
+            let p = self.cwd.join(&name);
+            if !p.exists() {
+                break p;
+            }
+            n += 1;
+        };
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                self.reload();
+                self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
+                self.note = Some((format!("Created {}", path.display()), false));
+            }
+            Err(e) => self.note = Some((format!("Can't create a folder here: {e}"), true)),
+        }
     }
 
     fn reload(&mut self) {
@@ -388,7 +424,7 @@ impl Model {
         ]
     }
 
-    fn nav_buttons(&self) -> [(Nav, Rect); 4] {
+    fn nav_buttons(&self) -> [(Nav, Rect); 5] {
         let x = self.main_x();
         let b = |i: f32| Rect::new(x + i * 40.0, BAR_Y, BAR_H, BAR_H);
         [
@@ -396,11 +432,12 @@ impl Model {
             (Nav::Forward, b(1.0)),
             (Nav::Up, b(2.0)),
             (Nav::Refresh, b(3.0)),
+            (Nav::NewFolder, b(4.0)),
         ]
     }
 
     fn path_field(&self, size: (f32, f32)) -> Rect {
-        let x = self.main_x() + 4.0 * 40.0 + 4.0;
+        let x = self.main_x() + 5.0 * 40.0 + 4.0;
         Rect::new(x, BAR_Y, size.0 - M - SEARCH_W - 10.0 - x, BAR_H)
     }
 
@@ -659,7 +696,7 @@ impl Model {
                 Nav::Back => !self.back.is_empty(),
                 Nav::Forward => !self.forward.is_empty(),
                 Nav::Up => self.cwd.parent().is_some(),
-                Nav::Refresh => true,
+                Nav::Refresh | Nav::NewFolder => true,
             };
             if enabled && self.hover == Some(Hit::Nav(nav)) {
                 c.fill_round_rect(r, 9.0, CARD_HOVER);
@@ -669,6 +706,7 @@ impl Model {
                 Nav::Forward => '\u{E72A}',
                 Nav::Up => '\u{E74A}',
                 Nav::Refresh => '\u{E72C}',
+                Nav::NewFolder => '\u{E8F4}',
             };
             c.text(
                 &utf16(&g.to_string()),
@@ -797,6 +835,15 @@ impl Model {
         let x = self.main_x();
         let y = h - STATUS_H;
         c.fill_rect(Rect::new(x, y, w - x - M, 1.0), BORDER);
+        if let Some((note, error)) = &self.note {
+            c.text(
+                &utf16(note),
+                &self.st.status,
+                Rect::new(x + 4.0, y, w - x - M, STATUS_H),
+                if *error { RED } else { MUTED },
+            );
+            return;
+        }
         let mut parts = vec![match self.view.len() {
             1 => "1 item".to_string(),
             n => format!("{n} items"),
@@ -828,6 +875,11 @@ struct App {
     surface: Option<Surface>,
     tracking: bool,
     status_note: Option<String>,
+    watch: Option<files::Watch>,
+    watching: PathBuf,
+    menu: Option<(Window, WindowClass, menu::Mailbox)>,
+    /// What the open context menu is about: an entry, or `None` for the folder itself.
+    menu_target: Option<PathBuf>,
 }
 
 impl App {
@@ -882,6 +934,123 @@ impl App {
     fn navigate(&mut self, win: Win, f: impl FnOnce(&mut Model)) {
         f(&mut self.model);
         win.set_title(&self.window_title());
+        self.rewatch(win);
+        win.invalidate();
+    }
+
+    /// Watches the current folder (and stops watching the previous one).
+    fn rewatch(&mut self, win: Win) {
+        if self.watching == self.model.cwd && self.watch.is_some() {
+            return;
+        }
+        self.watch = None;
+        self.watching = self.model.cwd.clone();
+        match files::Watch::start(&self.model.cwd, win, FOLDER_CHANGED) {
+            Ok(w) => self.watch = Some(w),
+            Err(e) => eprintln!("not watching {}: {e}", self.model.cwd.display()),
+        }
+    }
+
+    fn open_menu(&mut self, win: Win, m: &Msg, target: Option<PathBuf>) {
+        let Some((w, _, mailbox)) = &self.menu else {
+            return;
+        };
+        use menu::Entry::{Item, Separator};
+        let item = |id, glyph, label: &str, danger| Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger,
+        };
+        let entries = match &target {
+            Some(p) => {
+                let is_dir = p.is_dir();
+                vec![
+                    item(
+                        MI_OPEN,
+                        '\u{E8E5}',
+                        if is_dir {
+                            "Open"
+                        } else {
+                            "Open with default app"
+                        },
+                        false,
+                    ),
+                    item(MI_COPY_PATH, '\u{E8C8}', "Copy path", false),
+                    item(MI_PROPERTIES, '\u{E946}', "Properties", false),
+                    Separator,
+                    item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
+                ]
+            }
+            None => vec![
+                item(MI_NEW_FOLDER, '\u{E8F4}', "New folder", false),
+                item(MI_REFRESH, '\u{E72C}', "Refresh", false),
+                Separator,
+                item(MI_COPY_PATH, '\u{E8C8}', "Copy folder path", false),
+                item(MI_PROPERTIES, '\u{E946}', "Folder properties", false),
+            ],
+        };
+        let (x, y) = m.point();
+        *mailbox.borrow_mut() = Some(menu::Request {
+            entries,
+            at: win.client_to_screen(x, y),
+            placement: menu::Placement::AtCursor,
+            reply_to: win,
+        });
+        self.menu_target = target;
+        w.win().post(menu::SHOW, 0, 0);
+    }
+
+    fn delete_selected(&mut self, win: Win) {
+        let Some(e) = self.model.selected_entry().cloned() else {
+            return;
+        };
+        self.delete(win, e.path);
+    }
+
+    fn delete(&mut self, win: Win, path: PathBuf) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.model.note = Some(match files::recycle(win, &[path]) {
+            Ok(true) => (format!("Moved {name} to the Recycle Bin"), false),
+            Ok(false) => (format!("Deleting {name} was cancelled"), false),
+            Err(e) => (format!("Can't delete {name}: {}", e.message()), true),
+        });
+        self.model.reload();
+        win.invalidate();
+    }
+
+    fn on_menu_pick(&mut self, win: Win, id: usize) {
+        let target = self.menu_target.take();
+        let path = target.clone().unwrap_or_else(|| self.model.cwd.clone());
+        match id {
+            MI_OPEN => {
+                let mut note = None;
+                self.navigate(win, |m| note = m.activate());
+                if let Some(n) = note {
+                    self.model.note = Some((n, true));
+                }
+            }
+            MI_COPY_PATH => {
+                self.model.note = Some(
+                    match crow_win32::clipboard::set_text(win, &path.to_string_lossy()) {
+                        Ok(()) => (format!("Copied {}", path.display()), false),
+                        Err(e) => (format!("Can't copy: {}", e.message()), true),
+                    },
+                );
+            }
+            MI_PROPERTIES => {
+                if !files::properties(win, &path.to_string_lossy()) {
+                    self.model.note = Some(("Properties are not available here".into(), true));
+                }
+            }
+            MI_DELETE => self.delete(win, path),
+            MI_NEW_FOLDER => self.model.new_folder(),
+            MI_REFRESH => self.model.reload(),
+            _ => {}
+        }
         win.invalidate();
     }
 
@@ -908,6 +1077,45 @@ impl WindowHandler for App {
                 }
                 self.surface = Some(Surface::new(win, Backend::Software));
                 win.set_title(&self.window_title());
+                self.rewatch(win);
+                match create_menu() {
+                    Ok(m) => self.menu = Some(m),
+                    Err(e) => eprintln!("context menus unavailable: {e}"),
+                }
+                Some(0)
+            }
+            FOLDER_CHANGED => {
+                win.kill_timer(TIMER_RELOAD);
+                win.set_timer(TIMER_RELOAD, RELOAD_DELAY_MS);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_RELOAD => {
+                win.kill_timer(TIMER_RELOAD);
+                self.model.reload();
+                win.invalidate();
+                Some(0)
+            }
+            menu::PICKED => {
+                self.on_menu_pick(win, m.wparam);
+                Some(0)
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = Self::point(win, &m);
+                let size = Self::size(win);
+                match self.model.hit(size, x, y) {
+                    Some(Hit::Row(k)) => {
+                        self.model.selected = Some(k);
+                        let p = self.model.selected_entry().map(|e| e.path.clone());
+                        win.invalidate();
+                        self.open_menu(win, &m, p);
+                    }
+                    _ if self.model.table(size).contains(x, y) => {
+                        self.model.selected = None;
+                        win.invalidate();
+                        self.open_menu(win, &m, None);
+                    }
+                    _ => {}
+                }
                 Some(0)
             }
             WM_ERASEBKGND => Some(1),
@@ -978,6 +1186,7 @@ impl WindowHandler for App {
                     Some(Hit::Nav(Nav::Forward)) => self.navigate(win, Model::go_forward),
                     Some(Hit::Nav(Nav::Up)) => self.navigate(win, Model::go_up),
                     Some(Hit::Nav(Nav::Refresh)) => self.navigate(win, Model::reload),
+                    Some(Hit::Nav(Nav::NewFolder)) => self.navigate(win, Model::new_folder),
                     Some(Hit::Crumb(i)) => {
                         if let Some((_, p, _)) = self.model.crumbs(size).get(i) {
                             let p = p.clone();
@@ -1059,6 +1268,9 @@ impl WindowHandler for App {
                     self.navigate(win, Model::go_up);
                 } else if k == VK_F5.0 {
                     self.navigate(win, Model::reload);
+                } else if k == 0x2E {
+                    // Delete: to the Recycle Bin, as in Explorer.
+                    self.delete_selected(win);
                 } else if k == VK_ESCAPE.0 {
                     self.model.query.clear();
                     self.model.refresh_view();
@@ -1088,12 +1300,31 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_DESTROY => {
+                win.kill_timer(TIMER_RELOAD);
+                self.watch = None;
+                self.menu = None;
                 msg::post_quit(0);
                 Some(0)
             }
             _ => None,
         }
     }
+}
+
+/// Creates the (hidden) context menu window and its mailbox.
+fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
+    use crow_win32::WindowKind;
+    let class = WindowClass::register(MENU_CLASS)?;
+    let mailbox: menu::Mailbox = Default::default();
+    let opts = WindowOptions {
+        title: "Files menu".into(),
+        kind: WindowKind::LayeredPopup,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(menu::Menu::new(mailbox.clone())?))?;
+    Ok((window, class, mailbox))
 }
 
 fn start_folder(arg: Option<&String>) -> PathBuf {
@@ -1143,6 +1374,10 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         surface: None,
         tracking: false,
         status_note: None,
+        watch: None,
+        watching: PathBuf::new(),
+        menu: None,
+        menu_target: None,
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so

@@ -3,10 +3,7 @@
 
 use crow_render::Color;
 
-pub const FONT: &str = "Segoe UI Variable Text";
-pub const FONT_DISPLAY: &str = "Segoe UI Variable Display";
-/// Windows 11's icon font (falls back through DirectWrite if missing).
-pub const FONT_ICONS: &str = "Segoe Fluent Icons";
+pub use crow_theme::*;
 
 /// Bar height and inner padding: tiles are `BAR_H - 2 * PAD_Y` tall.
 pub const BAR_H: f32 = 48.0;
@@ -23,22 +20,6 @@ pub const TILE_RADIUS: f32 = 12.0;
 pub const EDGE: f32 = 8.0;
 /// Room left and right of the bar for its shadow (the window is wider than the bar).
 pub const SHADOW_X: f32 = 24.0;
-
-pub const SURFACE: Color = Color::rgba(22, 22, 26, 0.72);
-/// Surface when no glass backdrop is available: denser, so busy content behind stays calm.
-pub const SURFACE_SOLID: Color = Color::rgba(24, 24, 28, 0.94);
-pub const HIGHLIGHT: Color = Color::rgba(255, 255, 255, 0.06);
-pub const BORDER: Color = Color::rgba(255, 255, 255, 0.14);
-pub const CARD: Color = Color::rgba(255, 255, 255, 0.07);
-pub const CARD_HOVER: Color = Color::rgba(255, 255, 255, 0.12);
-pub const CARD_PRESSED: Color = Color::rgba(255, 255, 255, 0.05);
-pub const TEXT: Color = Color::rgba(245, 245, 247, 1.0);
-pub const MUTED: Color = Color::rgba(235, 235, 245, 0.62);
-pub const FAINT: Color = Color::rgba(235, 235, 245, 0.34);
-pub const ACCENT: Color = Color::rgba(10, 132, 255, 1.0);
-pub const RED: Color = Color::rgba(255, 69, 58, 1.0);
-pub const MENU: Color = Color::rgba(28, 28, 32, 0.94);
-pub const SHADOW: Color = Color::rgba(0, 0, 0, 0.40);
 
 /// Start tile logo: the Windows 11 mark, four squares under one diagonal blue gradient,
 /// sized like the stock taskbar's Start button glyph.

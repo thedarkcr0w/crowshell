@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 crow-win32.workspace = true
 crow-render.workspace = true
+crow-theme.workspace = true
+crow-ui.workspace = true
 
 [lints]
 workspace = true

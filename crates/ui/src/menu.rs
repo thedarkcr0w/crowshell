@@ -1,4 +1,4 @@
-//! A small glass context menu, used by the dock (right-click on apps and the clock).
+//! A small glass context menu (dock apps and clock, Files items).
 //!
 //! Its own window and handler. The dock puts a [`Request`] into the shared [`Mailbox`] and
 //! posts [`SHOW`]; the menu posts [`PICKED`] back to the dock with the item id in `wparam`.
@@ -12,7 +12,7 @@ use crow_render::{Align, Canvas, Color, LayeredSurface, Rect, Renderer, TextStyl
 use crow_win32::msg::*;
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
 
-use crate::theme::*;
+use crow_theme::*;
 
 pub const SHOW: u32 = WM_APP + 30;
 /// Posted to the requesting window: `wparam` = the picked item's id.
@@ -39,11 +39,20 @@ pub enum Entry {
     Separator,
 }
 
-/// What to show: entries, where (the menu's bottom center, screen pixels), and who gets the
-/// pick.
+/// Where the menu goes relative to `Request::at` (virtual-screen pixels).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Placement {
+    /// Centered above the point (for the dock).
+    Above,
+    /// Top-left corner at the point, flipped to stay on its display (context menus).
+    AtCursor,
+}
+
+/// What to show, where, and who gets the pick.
 pub struct Request {
     pub entries: Vec<Entry>,
-    pub bottom_center: (i32, i32),
+    pub at: (i32, i32),
+    pub placement: Placement,
     pub reply_to: Win,
 }
 
@@ -139,13 +148,30 @@ impl Menu {
         let d = win.dpi();
         let w = dpi::to_px(WIDTH + 2.0 * MARGIN, d);
         let h = dpi::to_px(self.panel_h() + 2.0 * MARGIN, d);
-        let (cx, bottom) = req.bottom_center;
-        let bottom = bottom + dpi::to_px(MARGIN, d);
+        let m = dpi::to_px(MARGIN, d);
+        let (x, y) = req.at;
+        let (left, top) = match req.placement {
+            Placement::Above => (x - w / 2, y + m - h),
+            Placement::AtCursor => {
+                // The panel sits `m` inside the window; keep the panel on the display.
+                let (mut l, mut t) = (x - m, y - m);
+                if let Some(mon) = crow_win32::monitor::containing(x, y) {
+                    let work = mon.work;
+                    if t + h - m > work.bottom {
+                        t = y - h + m; // open upward
+                    }
+                    if l + w - m > work.right {
+                        l = x - w + m; // open leftward
+                    }
+                }
+                (l, t)
+            }
+        };
         self.rect = Some(PxRect {
-            left: cx - w / 2,
-            top: bottom - h,
-            right: cx - w / 2 + w,
-            bottom,
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
         });
         self.visible = true;
         self.render(win);

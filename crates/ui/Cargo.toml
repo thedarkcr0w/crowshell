@@ -1,0 +1,15 @@
+[package]
+name = "crow-ui"
+description = "Shared CrowShell widgets (context menu), drawn with crow-render in the Lucent style."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crow-win32.workspace = true
+crow-render.workspace = true
+crow-theme.workspace = true
+
+[lints]
+workspace = true

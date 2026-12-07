@@ -44,22 +44,8 @@ const TIMER_SAMPLE: usize = 1;
 const TIMER_DISARM: usize = 2;
 const SAMPLE_MS: u32 = 1000;
 
-// Lucent tokens (kept in step with apps/shell/src/theme.rs until a shared theme crate exists).
-const FONT: &str = "Segoe UI Variable Text";
-const FONT_DISPLAY: &str = "Segoe UI Variable Display";
-const FONT_ICONS: &str = "Segoe Fluent Icons";
-const TEXT: Color = Color::rgba(245, 245, 247, 1.0);
-const MUTED: Color = Color::rgba(235, 235, 245, 0.62);
-const FAINT: Color = Color::rgba(235, 235, 245, 0.34);
-const CARD: Color = Color::rgba(255, 255, 255, 0.06);
-const CARD_HOVER: Color = Color::rgba(255, 255, 255, 0.10);
-const SELECTED: Color = Color::rgba(10, 132, 255, 0.28);
-const BORDER: Color = Color::rgba(255, 255, 255, 0.10);
-const ACCENT: Color = Color::rgba(10, 132, 255, 1.0);
-const GREEN: Color = Color::rgba(48, 209, 88, 1.0);
-const RED: Color = Color::rgba(255, 69, 58, 1.0);
-const BASE_OPAQUE: Color = Color::rgba(28, 28, 32, 1.0);
-const BASE_MICA: Color = Color::rgba(20, 20, 24, 0.35);
+use crow_theme::window::{BASE_MICA, BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED};
+use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, GREEN, MUTED, RED, TEXT};
 
 // Layout, DIPs.
 const M: f32 = 20.0;

@@ -19,6 +19,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "crow-theme"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+]
+
+[[package]]
+name = "crow-ui"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-win32",
+]
+
+[[package]]
 name = "crow-win32"
 version = "0.0.1"
 dependencies = [
@@ -31,6 +47,8 @@ name = "crowshell-files"
 version = "0.0.1"
 dependencies = [
  "crow-render",
+ "crow-theme",
+ "crow-ui",
  "crow-win32",
 ]
 
@@ -40,6 +58,8 @@ version = "0.0.1"
 dependencies = [
  "crow-render",
  "crow-tasklist",
+ "crow-theme",
+ "crow-ui",
  "crow-win32",
 ]
 
@@ -57,6 +77,7 @@ name = "crowshell-tasks"
 version = "0.0.1"
 dependencies = [
  "crow-render",
+ "crow-theme",
  "crow-win32",
 ]
 

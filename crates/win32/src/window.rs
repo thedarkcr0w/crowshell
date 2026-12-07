@@ -401,6 +401,14 @@ impl Win {
         };
     }
 
+    /// Converts a client-area point (physical pixels) to virtual-screen pixels.
+    pub fn client_to_screen(self, x: i32, y: i32) -> (i32, i32) {
+        let mut p = windows::Win32::Foundation::POINT { x, y };
+        // SAFETY: valid owned window; `p` outlives the call.
+        let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(self.0.raw(), &mut p) };
+        (p.x, p.y)
+    }
+
     /// Sets the window's title (shown in its title bar and in Alt+Tab).
     pub fn set_title(self, title: &str) {
         let t = wide(title);

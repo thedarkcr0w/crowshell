@@ -17,6 +17,8 @@ windows-numerics = { version = "=0.101.0", default-features = false }
 crow-win32 = { path = "crates/win32" }
 crow-render = { path = "crates/render" }
 crow-tasklist = { path = "crates/tasklist" }
+crow-theme = { path = "crates/theme" }
+crow-ui = { path = "crates/ui" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

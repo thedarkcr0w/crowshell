@@ -31,7 +31,6 @@ mod dock;
 mod glass;
 mod launcher;
 mod layout;
-mod menu;
 mod pins;
 mod preview;
 mod search;
@@ -51,6 +50,7 @@ use crow_win32::{
     dpi,
 };
 
+use crow_ui::menu;
 use dock::{Calendar, Dock};
 use glass::Glass;
 use layout::{Hit, Layout};
@@ -353,7 +353,8 @@ impl App {
         let bottom = rect.top + dpi::to_px(EDGE - TIP_GAP, d);
         *mailbox.borrow_mut() = Some(menu::Request {
             entries,
-            bottom_center: (cx, bottom),
+            at: (cx, bottom),
+            placement: menu::Placement::Above,
             reply_to: win,
         });
         w.win().post(menu::SHOW, 0, 0);

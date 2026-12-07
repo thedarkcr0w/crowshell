@@ -170,3 +170,145 @@ mod tests {
         assert!(type_name("a.txt", false).is_some());
     }
 }
+
+/// Moves items to the Recycle Bin (`IFileOperation` with `FOFX_RECYCLEONDELETE`, undoable).
+/// Windows asks first if an item cannot be recycled and would be deleted permanently
+/// (`FOF_WANTNUKEWARNING`). Returns `Ok(false)` when the user cancelled.
+pub fn recycle(owner: crate::Win, paths: &[std::path::PathBuf]) -> crate::Result<bool> {
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::Win32::UI::Shell::{
+        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE,
+        FileOperation, IFileOperation, IShellItem,
+    };
+    // SAFETY: COM is initialized on this thread; interfaces are released on drop; every path is
+    // NUL-terminated and outlives its call. PerformOperations may show the shell's progress or
+    // warning UI owned by `owner`.
+    unsafe {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        op.SetOperationFlags(
+            FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE,
+        )?;
+        op.SetOwnerWindow(owner.hwnd().raw())?;
+        for p in paths {
+            let w = crate::wide(&p.to_string_lossy());
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None)?;
+            op.DeleteItem(&item, None)?;
+        }
+        op.PerformOperations()?;
+        Ok(!op.GetAnyOperationsAborted()?.as_bool())
+    }
+}
+
+/// Opens the shell's Properties dialog for a file or folder (non-modal, owned by the shell).
+pub fn properties(owner: crate::Win, path: &str) -> bool {
+    use windows::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
+    let w = crate::wide(path);
+    // SAFETY: NUL-terminated path; no specific page.
+    unsafe {
+        SHObjectProperties(
+            Some(owner.hwnd().raw()),
+            SHOP_FILEPATH,
+            PCWSTR(w.as_ptr()),
+            PCWSTR::null(),
+        )
+    }
+    .as_bool()
+}
+
+/// Watches one folder (not its subfolders) for added, removed, renamed or rewritten entries and
+/// posts `msg` to a window on each change, from a worker thread blocked in
+/// `WaitForMultipleObjects`. Stops and joins on drop. Changes may arrive in bursts; coalesce
+/// them on the window side.
+pub struct Watch {
+    stop: isize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watch {
+    pub fn start(dir: &std::path::Path, win: crate::Win, msg: u32) -> crate::Result<Self> {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification,
+            FindFirstChangeNotificationW, FindNextChangeNotification,
+        };
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
+
+        let w = crate::wide(&dir.to_string_lossy());
+        // SAFETY: NUL-terminated path; the handle is closed by the worker when it ends.
+        let change = unsafe {
+            FindFirstChangeNotificationW(
+                PCWSTR(w.as_ptr()),
+                false,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )?
+        };
+        // SAFETY: a manual-reset, initially clear event; closed in Drop after the worker ends.
+        let stop = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            Ok(h) => h,
+            Err(e) => {
+                // SAFETY: closes the notification handle created above.
+                let _ = unsafe { FindCloseChangeNotification(change) };
+                return Err(e);
+            }
+        };
+        // Handles are plain kernel handles; the worker owns `change` and only waits on `stop`.
+        let (c, s) = (change.0 as isize, stop.0 as isize);
+        let spawned = std::thread::Builder::new()
+            .name("folder-watch".into())
+            .spawn(move || {
+                let change = HANDLE(c as *mut core::ffi::c_void);
+                let stop = HANDLE(s as *mut core::ffi::c_void);
+                loop {
+                    // SAFETY: both handles stay valid until this loop ends (Drop joins before
+                    // closing `stop`; `change` is closed below).
+                    let r = unsafe { WaitForMultipleObjects(&[change, stop], false, INFINITE) };
+                    if r != WAIT_OBJECT_0 {
+                        break; // stop signalled, or an error
+                    }
+                    win.post(msg, 0, 0);
+                    // SAFETY: re-arms the notification handle owned by this thread.
+                    if unsafe { FindNextChangeNotification(change) }.is_err() {
+                        break;
+                    }
+                }
+                // SAFETY: closes the notification handle owned by this thread.
+                let _ = unsafe { FindCloseChangeNotification(change) };
+            });
+        match spawned {
+            Ok(t) => Ok(Self {
+                stop: s,
+                thread: Some(t),
+            }),
+            Err(_) => {
+                // SAFETY: the worker never started; close both handles here.
+                unsafe {
+                    let _ = FindCloseChangeNotification(change);
+                    let _ = CloseHandle(stop);
+                }
+                Err(crate::Error::from_thread())
+            }
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Threading::SetEvent;
+        let stop = HANDLE(self.stop as *mut core::ffi::c_void);
+        // SAFETY: `stop` is the event created in `start`; it is closed only after the worker
+        // has been joined.
+        unsafe {
+            let _ = SetEvent(stop);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        // SAFETY: as above.
+        let _ = unsafe { CloseHandle(stop) };
+    }
+}
