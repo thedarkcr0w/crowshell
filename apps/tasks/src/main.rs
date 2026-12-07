@@ -30,7 +30,6 @@
 
 mod sampler;
 mod sysviews;
-mod table;
 mod view;
 
 use std::collections::VecDeque;
@@ -86,7 +85,7 @@ enum Hit {
     OpenLocation,
     Priority(procs::Priority),
     /// Services or Startup table.
-    Table(table::Hit),
+    Table(crow_ui::table::Hit),
 }
 
 struct Styles {
@@ -321,7 +320,7 @@ impl Model {
     }
 
     /// The table and pane of the Services or Startup view.
-    fn sys_table(&self) -> Option<(&table::Table, Option<table::Pane>)> {
+    fn sys_table(&self) -> Option<(&crow_ui::table::Table, Option<crow_ui::table::Pane>)> {
         match self.mode {
             Mode::Services => self.services.as_ref().map(|v| {
                 let names = |pid: u32| {
@@ -338,7 +337,7 @@ impl Model {
         }
     }
 
-    fn sys_table_mut(&mut self) -> Option<&mut table::Table> {
+    fn sys_table_mut(&mut self) -> Option<&mut crow_ui::table::Table> {
         match self.mode {
             Mode::Services => self.services.as_mut().map(|v| &mut v.table),
             Mode::Startup => self.startup.as_mut().map(|v| &mut v.table),
@@ -1636,7 +1635,7 @@ impl WindowHandler for App {
                         self.model.status = None;
                         win.invalidate();
                     }
-                    Some(Hit::Table(table::Hit::Action(i))) => self.sys_action(win, i),
+                    Some(Hit::Table(crow_ui::table::Hit::Action(i))) => self.sys_action(win, i),
                     Some(Hit::Table(h)) => {
                         if let Some(t) = self.model.sys_table_mut() {
                             t.click(h);
@@ -1854,7 +1853,7 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
     if let Some(t) = m.sys_table_mut() {
         t.step(2, area);
         t.step(1, area);
-        t.hover = Some(table::Hit::Row(5));
+        t.hover = Some(crow_ui::table::Hit::Row(5));
     }
     m.ensure_icons(size, d);
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);

@@ -9,7 +9,7 @@ use crow_theme::{AMBER, FAINT, GREEN, PURPLE, RED};
 use crow_win32::services::{self, StartType, State};
 use crow_win32::startup;
 
-use crate::table::{Col, Key, Pane, Row, Table};
+use crow_ui::table::{Col, Key, Pane, Row, Table};
 
 fn col(title: &'static str, width: f32, right: bool, desc_first: bool) -> Col {
     Col {

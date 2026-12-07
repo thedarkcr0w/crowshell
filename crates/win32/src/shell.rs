@@ -199,6 +199,24 @@ pub fn open(target: &str) -> crate::Result<()> {
     unsafe { ShellExecuteExW(&mut info) }
 }
 
+/// Runs `program` with `args` (a command line split by the caller), as the shell would; the
+/// program may ask for elevation itself.
+pub fn run(program: &str, args: &str) -> crate::Result<()> {
+    let program = crate::wide(program);
+    let args = crate::wide(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(program.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: `info` and both strings outlive the call; no process handle is requested.
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::fix_alpha;

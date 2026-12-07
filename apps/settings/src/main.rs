@@ -1,6 +1,10 @@
 //! CrowShell Settings (spec §8): the shell's own settings, and shortcuts to the Windows settings
 //! pages people need most.
 //!
+//! - **System**: what this PC is (Windows edition and build, device name, processor, memory,
+//!   graphics, motherboard and BIOS, displays with their model names, drives), "Copy specs".
+//! - **Apps**: installed programs from the Uninstall registry keys, searchable and sortable,
+//!   with the program's own uninstaller behind a second click.
 //! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
 //!   window previews. Saved to the user's settings file on every change; the running dock is
 //!   told to re-read it (registered message `CrowShell.SettingsChanged`).
@@ -10,18 +14,25 @@
 //!
 //! ```text
 //! crowshell-settings                    # open the window
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..2)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..4)
 //! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apps_page;
+mod system;
+
+use std::collections::HashMap;
 use std::process::ExitCode;
 
 use crow_config::{DockDisplay, Settings};
-use crow_render::{Align, Backend, Canvas, Color, Frame, Rect, Renderer, Surface, TextStyle};
+use crow_render::{
+    Align, Backend, Canvas, Color, Frame, Image, Pixels, Rect, Renderer, Surface, TextStyle,
+};
 use crow_theme::window::{BASE_MICA, BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
+use crow_ui::table;
 use crow_win32::dwm::{self, Backdrop};
 use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::{self, *};
@@ -37,7 +48,9 @@ const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 38.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 3] = [
+const SECTIONS: [(char, &str); 5] = [
+    ('\u{E7F8}', "System"),
+    ('\u{E71D}', "Apps"),
     ('\u{E75B}', "Dock"),
     ('\u{E713}', "Windows settings"),
     ('\u{E946}', "About"),
@@ -103,9 +116,19 @@ enum Toggle {
     PcInfo,
 }
 
+const SEC_SYSTEM: usize = 0;
+const SEC_APPS: usize = 1;
+const SEC_DOCK: usize = 2;
+const SEC_LINKS: usize = 3;
+const TIMER_DISARM: usize = 1;
+/// Content starts below the page title.
+const PAGE_Y: f32 = 92.0;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
     Nav(usize),
+    System(system::Hit),
+    Table(table::Hit),
     Display(DockDisplay),
     Toggle(Toggle),
     Link(usize),
@@ -135,6 +158,11 @@ struct Model {
     hover: Option<Hit>,
     note: Option<(String, bool)>,
     opaque: bool,
+    system: Option<system::SystemPage>,
+    apps: Option<apps_page::AppsPage>,
+    query: String,
+    copied: bool,
+    icons: HashMap<String, Option<Image>>,
 }
 
 impl Model {
@@ -160,7 +188,81 @@ impl Model {
             hover: None,
             note: None,
             opaque: false,
+            system: None,
+            apps: None,
+            query: String::new(),
+            copied: false,
+            icons: HashMap::new(),
         })
+        .map(|mut m| {
+            m.open_section(SEC_SYSTEM);
+            m
+        })
+    }
+
+    /// Shows a section, reading its data the first time.
+    fn open_section(&mut self, i: usize) {
+        self.section = i;
+        self.note = None;
+        self.copied = false;
+        if i == SEC_SYSTEM && self.system.is_none() {
+            self.system = system::SystemPage::new(&self.renderer).ok();
+        }
+        if i == SEC_APPS && self.apps.is_none() {
+            match apps_page::AppsPage::open(&self.renderer) {
+                Ok(mut a) => {
+                    a.table.set_query(&self.query);
+                    self.apps = Some(a);
+                }
+                Err(e) => self.note = Some((format!("Can't show apps: {e}"), true)),
+            }
+        }
+    }
+
+    /// The area under the page title.
+    fn page_area(&self, size: (f32, f32)) -> Rect {
+        let x = self.content_x();
+        Rect::new(
+            x,
+            PAGE_Y,
+            (size.0 - x - PAD).max(0.0),
+            (size.1 - PAGE_Y - 44.0).max(0.0),
+        )
+    }
+
+    fn apps_pane(&self) -> Option<table::Pane> {
+        self.apps.as_ref().and_then(|a| a.pane())
+    }
+
+    /// Loads icons for the app rows about to be drawn.
+    fn ensure_icons(&mut self, size: (f32, f32), d: u32) {
+        let area = self.page_area(size);
+        let Some(a) = &self.apps else { return };
+        if self.section != SEC_APPS {
+            return;
+        }
+        let px = dpi::to_px(20.0, d).max(16) as u32;
+        let paths: Vec<String> = a
+            .table
+            .visible(area)
+            .filter_map(|r| r.icon.clone())
+            .collect();
+        for p in paths {
+            let key = p.to_lowercase();
+            if self.icons.contains_key(&key) {
+                continue;
+            }
+            let img = crow_win32::files::icon(&p, px).and_then(|b| {
+                let scale = dpi::BASE_DPI as f32 * b.width as f32 / 20.0;
+                let pixels = Pixels {
+                    width: b.width,
+                    height: b.height,
+                    data: b.data,
+                };
+                self.renderer.image_from_pixels(&pixels, scale).ok()
+            });
+            self.icons.insert(key, img);
+        }
     }
 
     fn content_x(&self) -> f32 {
@@ -268,7 +370,17 @@ impl Model {
             return Some(Hit::Nav(i));
         }
         match self.section {
-            0 => {
+            SEC_SYSTEM => self
+                .system
+                .as_ref()
+                .and_then(|p| p.hit(self.page_area(size), x, y))
+                .map(Hit::System),
+            SEC_APPS => self.apps.as_ref().and_then(|a| {
+                a.table
+                    .hit(self.page_area(size), self.apps_pane().as_ref(), x, y)
+                    .map(Hit::Table)
+            }),
+            SEC_DOCK => {
                 if let Some((d, _)) = self
                     .display_pills(size)
                     .into_iter()
@@ -282,7 +394,7 @@ impl Model {
                     .find(|(i, _)| self.row(i + 1, size).contains(x, y))
                     .map(|(_, t)| Hit::Toggle(t.0))
             }
-            1 => (0..LINKS.len())
+            SEC_LINKS => (0..LINKS.len())
                 .find(|&i| self.link_rect(i, size).contains(x, y))
                 .map(Hit::Link),
             _ => None,
@@ -303,10 +415,53 @@ impl Model {
     }
 
     /// Applies a click: changes and saves the settings, then tells the dock.
-    fn apply(&mut self, hit: Hit) -> bool {
+    fn apply(&mut self, win: Win, hit: Hit) -> bool {
         match hit {
             Hit::Nav(i) => {
-                self.section = i;
+                self.open_section(i);
+                return true;
+            }
+            Hit::System(system::Hit::CopySpecs) => {
+                if let Some(p) = &self.system {
+                    match crow_win32::clipboard::set_text(win, &p.specs_text()) {
+                        Ok(()) => self.copied = true,
+                        Err(e) => self.note = Some((format!("Can't copy: {}", e.message()), true)),
+                    }
+                }
+                return true;
+            }
+            Hit::Table(table::Hit::Action(i)) => {
+                use apps_page::Action;
+                let act = self.apps.as_mut().and_then(|a| a.action(i));
+                let open = |what: &str, target: &str| {
+                    crow_win32::shell::open(target)
+                        .err()
+                        .map(|e| (format!("Can't open {what}: {}", e.message()), true))
+                };
+                self.note = match act {
+                    Some(Action::Armed) => {
+                        win.kill_timer(TIMER_DISARM);
+                        win.set_timer(TIMER_DISARM, 4000);
+                        None
+                    }
+                    Some(Action::Uninstall(p)) => {
+                        Some(match crow_win32::installed::uninstall(&p) {
+                            Ok(()) => (format!("Started the uninstaller of {}", p.name), false),
+                            Err(e) => {
+                                (format!("Can't uninstall {}: {}", p.name, e.message()), true)
+                            }
+                        })
+                    }
+                    Some(Action::OpenLocation(l)) => open("the folder", &l),
+                    Some(Action::OpenSettings) => open("Apps", "ms-settings:appsfeatures"),
+                    None => None,
+                };
+                return true;
+            }
+            Hit::Table(h) => {
+                if let Some(a) = &mut self.apps {
+                    a.table.click(h);
+                }
                 self.note = None;
                 return true;
             }
@@ -390,8 +545,39 @@ impl Model {
         );
 
         match self.section {
-            0 => self.draw_dock(c, size),
-            1 => self.draw_links(c, size),
+            SEC_SYSTEM => {
+                if let Some(p) = &self.system {
+                    let hover = match self.hover {
+                        Some(Hit::System(h)) => Some(h),
+                        _ => None,
+                    };
+                    p.draw(c, self.page_area(size), hover, self.copied);
+                }
+            }
+            SEC_APPS => {
+                if let Some(a) = &self.apps {
+                    self.draw_search(c, size);
+                    let icon = |p: &str| self.icons.get(&p.to_lowercase()).and_then(|o| o.as_ref());
+                    let pane = self.apps_pane();
+                    a.table.draw(
+                        c,
+                        &self.renderer,
+                        self.page_area(size),
+                        pane.as_ref(),
+                        &icon,
+                    );
+                    if self.note.is_none() {
+                        c.text(
+                            &utf16(&a.footer()),
+                            &self.st.row_sub,
+                            Rect::new(x, h - 40.0, w - x - PAD, 30.0),
+                            MUTED,
+                        );
+                    }
+                }
+            }
+            SEC_DOCK => self.draw_dock(c, size),
+            SEC_LINKS => self.draw_links(c, size),
             _ => self.draw_about(c, size),
         }
 
@@ -402,6 +588,34 @@ impl Model {
                 Rect::new(x, h - 40.0, w - x - PAD, 30.0),
                 if *error { RED } else { MUTED },
             );
+        }
+    }
+
+    /// The search field of the Apps page, right of the title.
+    fn draw_search(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let f = Rect::new(size.0 - PAD - 260.0, 34.0, 260.0, 36.0);
+        c.fill_round_rect(f, 10.0, CARD);
+        c.stroke_ellipse(f.x + 18.0, f.y + 17.0, 5.5, 5.5, MUTED, 1.5);
+        c.line(
+            (f.x + 22.0, f.y + 21.0),
+            (f.x + 25.5, f.y + 24.5),
+            MUTED,
+            1.6,
+        );
+        let tr = Rect::new(f.x + 34.0, f.y, f.w - 44.0, f.h);
+        if self.query.is_empty() {
+            c.text(&utf16("Search apps"), &self.st.body, tr, FAINT);
+        } else {
+            let q = utf16(&self.query);
+            c.text(&q, &self.st.body, tr, TEXT);
+            let qw = self.renderer.measure(&q, &self.st.body).min(tr.w);
+            c.fill_rect(Rect::new(tr.x + qw + 1.0, f.y + 10.0, 1.5, 16.0), ACCENT);
+        }
+    }
+
+    fn set_query(&mut self) {
+        if let Some(a) = &mut self.apps {
+            a.table.set_query(&self.query);
         }
     }
 
@@ -573,6 +787,8 @@ impl WindowHandler for App {
             }
             WM_ERASEBKGND => Some(1),
             WM_PAINT => {
+                let size = Self::size(win);
+                self.model.ensure_icons(size, win.dpi());
                 let App { model, surface, .. } = self;
                 match surface.as_mut() {
                     Some(s) => {
@@ -613,6 +829,12 @@ impl WindowHandler for App {
                     .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d));
                 if hit != self.model.hover {
                     self.model.hover = hit;
+                    if let Some(a) = &mut self.model.apps {
+                        a.table.hover = match hit {
+                            Some(Hit::Table(h)) => Some(h),
+                            _ => None,
+                        };
+                    }
                     win.invalidate();
                 }
                 Some(0)
@@ -630,13 +852,78 @@ impl WindowHandler for App {
                 if let Some(hit) =
                     self.model
                         .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d))
-                    && self.model.apply(hit)
+                    && self.model.apply(win, hit)
                 {
                     win.invalidate();
                 }
                 Some(0)
             }
+            WM_TIMER if m.wparam == TIMER_DISARM => {
+                win.kill_timer(TIMER_DISARM);
+                win.invalidate();
+                Some(0)
+            }
+            WM_ACTIVATE => {
+                // Back from an uninstaller (or anything else): show what changed.
+                if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE
+                    && let Some(a) = &mut self.model.apps
+                {
+                    a.refresh();
+                    win.invalidate();
+                }
+                None
+            }
+            WM_MOUSEWHEEL => {
+                let area = self.model.page_area(Self::size(win));
+                if self.model.section == SEC_APPS
+                    && let Some(a) = &mut self.model.apps
+                {
+                    a.table.wheel(m.wheel_delta() as f32 / 120.0, area);
+                    win.invalidate();
+                }
+                Some(0)
+            }
+            WM_KEYDOWN if self.model.section == SEC_APPS => {
+                let k = m.vkey();
+                let area = self.model.page_area(Self::size(win));
+                let step = match k {
+                    _ if k == VK_DOWN.0 => 1,
+                    _ if k == VK_UP.0 => -1,
+                    _ if k == VK_NEXT.0 => 12,
+                    _ if k == VK_PRIOR.0 => -12,
+                    _ => 0,
+                };
+                if step != 0 {
+                    if let Some(a) = &mut self.model.apps {
+                        a.table.step(step, area);
+                    }
+                } else if k == VK_ESCAPE.0 {
+                    self.model.query.clear();
+                    self.model.set_query();
+                } else {
+                    return None;
+                }
+                win.invalidate();
+                Some(0)
+            }
+            WM_CHAR if self.model.section == SEC_APPS => {
+                match m.wparam as u32 {
+                    0x08 => {
+                        self.model.query.pop();
+                    }
+                    c if c >= 0x20 && c != 0x7F => {
+                        if let Some(c) = char::from_u32(c) {
+                            self.model.query.push(c);
+                        }
+                    }
+                    _ => return Some(0),
+                }
+                self.model.set_query();
+                win.invalidate();
+                Some(0)
+            }
             WM_DESTROY => {
+                win.kill_timer(TIMER_DISARM);
                 msg::post_quit(0);
                 Some(0)
             }
@@ -674,8 +961,8 @@ fn run() -> crow_win32::Result<()> {
     let opts = WindowOptions {
         title: "Settings".into(),
         kind: Default::default(),
-        width_dips: 920.0,
-        height_dips: 600.0,
+        width_dips: 1180.0,
+        height_dips: 760.0,
         no_redirection_bitmap: false,
     };
     let app = App {
@@ -698,22 +985,40 @@ fn run() -> crow_win32::Result<()> {
     Ok(())
 }
 
-/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=0, 1 or 2) for design review.
+/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=0 to 4) for design review.
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
     m.opaque = true;
-    m.section = std::env::var("CROWSHELL_SNAPSHOT_SECTION")
+    let section = std::env::var("CROWSHELL_SNAPSHOT_SECTION")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
         .min(SECTIONS.len() - 1);
+    m.open_section(section);
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let size = (920.0, 600.0);
+    let size = (1180.0, 760.0);
+    let area = m.page_area(size);
+    if let Some(a) = &mut m.apps {
+        a.table.step(3, area);
+        a.table.hover = Some(table::Hit::Row(6));
+    }
+    m.ensure_icons(size, d);
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
     m.renderer.snapshot(w, h, d, path, |c| m.draw(c))?;
     println!("settings snapshot {path}: section {}", m.section);
     Ok(())
+}
+
+/// "3d 4h 12m", "4h 12m" or "12m".
+pub fn uptime_text(ms: u64) -> String {
+    let m = ms / 60_000;
+    let (d, h, m) = (m / 1440, (m / 60) % 24, m % 60);
+    match (d, h) {
+        (0, 0) => format!("{m}m"),
+        (0, _) => format!("{h}h {m}m"),
+        _ => format!("{d}d {h}h {m}m"),
+    }
 }

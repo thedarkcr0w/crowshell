@@ -1,4 +1,4 @@
-//! A sortable, searchable table with a detail pane, for the Services and Startup views.
+//! A sortable, searchable table with a detail pane (Tasks: Services, Startup; Settings: Apps).
 //! The owner fills rows and describes the pane of the selected row; this draws and hit-tests.
 
 use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextStyle};
@@ -9,6 +9,8 @@ const COLS_H: f32 = 32.0;
 const ROW_H: f32 = 34.0;
 const PANE_W: f32 = 340.0;
 const BUTTON_H: f32 = 34.0;
+/// The flexible (name) column keeps at least this width.
+const MIN_FILL: f32 = 220.0;
 
 pub struct Col {
     pub title: &'static str,
@@ -172,14 +174,27 @@ impl Table {
         }
     }
 
+    /// Column rectangles. When the flexible column would get less than [`MIN_FILL`], columns
+    /// are dropped from the right (they get zero width and are not drawn).
     fn col_rects(&self, t: Rect) -> Vec<Rect> {
-        let fixed: f32 = self.cols.iter().map(|c| c.width).sum();
-        let fill = (t.w - fixed).max(80.0);
+        let mut shown = self.cols.len();
+        let fixed_of = |n: usize| -> f32 { self.cols[..n].iter().map(|c| c.width).sum() };
+        while shown > 1 && t.w - fixed_of(shown) < MIN_FILL {
+            shown -= 1;
+        }
+        let fill = (t.w - fixed_of(shown)).max(80.0);
         let mut x = t.x;
         self.cols
             .iter()
-            .map(|c| {
-                let w = if c.width == 0.0 { fill } else { c.width };
+            .enumerate()
+            .map(|(i, c)| {
+                let w = if i >= shown {
+                    0.0
+                } else if c.width == 0.0 {
+                    fill
+                } else {
+                    c.width
+                };
                 let r = Rect::new(x, t.y, w, COLS_H);
                 x += w;
                 r
@@ -214,7 +229,11 @@ impl Table {
                 return None;
             }
         }
-        if let Some(i) = self.col_rects(t).iter().position(|r| r.contains(x, y)) {
+        if let Some(i) = self
+            .col_rects(t)
+            .iter()
+            .position(|r| r.w > 0.0 && r.contains(x, y))
+        {
             return Some(Hit::Column(i));
         }
         let body = Rect::new(t.x, t.y + COLS_H, t.w, t.h - COLS_H);
@@ -290,6 +309,9 @@ impl Table {
         let (t, p) = self.split(area);
         let cols = self.col_rects(t);
         for (i, (col, r)) in self.cols.iter().zip(&cols).enumerate() {
+            if r.w <= 0.0 {
+                continue;
+            }
             if self.hover == Some(Hit::Column(i)) {
                 c.fill_round_rect(r.inset(0.0, 2.0), 8.0, CARD);
             }
@@ -339,6 +361,9 @@ impl Table {
                     c.fill_round_rect(rr, 8.0, CARD_HOVER);
                 }
                 for (i, (col, r)) in self.cols.iter().zip(&cols).enumerate() {
+                    if r.w <= 0.0 {
+                        continue;
+                    }
                     let text = row.cells.get(i).map(String::as_str).unwrap_or("");
                     let cell = Rect::new(r.x, y, r.w, ROW_H);
                     if col.right {
