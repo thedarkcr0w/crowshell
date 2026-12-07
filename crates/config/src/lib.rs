@@ -38,6 +38,8 @@ pub struct Settings {
     /// Host the notification area so tray icons show with their own menus (ADR-0004). On by
     /// default; `false` is an escape hatch if a Windows update breaks it.
     pub tray_host: bool,
+    /// The Windows key opens CrowShell's launcher instead of Windows' Start.
+    pub win_key: bool,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -51,6 +53,7 @@ impl Default for Settings {
             previews: true,
             pc_info: true,
             tray_host: true,
+            win_key: true,
             extra: Vec::new(),
         }
     }
@@ -93,6 +96,7 @@ impl Settings {
                 "dock.previews" => parse_bool(v).map(|b| s.previews = b).is_some(),
                 "dock.pc_info" => parse_bool(v).map(|b| s.pc_info = b).is_some(),
                 "dock.tray_host" => parse_bool(v).map(|b| s.tray_host = b).is_some(),
+                "dock.win_key" => parse_bool(v).map(|b| s.win_key = b).is_some(),
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -118,8 +122,14 @@ impl Settings {
              dock.tooltips = {}\n\
              dock.previews = {}\n\
              dock.pc_info = {}\n\
-             dock.tray_host = {}\n",
-            self.replace_taskbar, self.tooltips, self.previews, self.pc_info, self.tray_host
+             dock.tray_host = {}\n\
+             dock.win_key = {}\n",
+            self.replace_taskbar,
+            self.tooltips,
+            self.previews,
+            self.pc_info,
+            self.tray_host,
+            self.win_key
         );
         for l in &self.extra {
             out.push_str(l);

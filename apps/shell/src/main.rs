@@ -91,6 +91,8 @@ const NOTIFY_MEDIA: u32 = WM_APP + 6;
 const NOTIFY_NETWORK: u32 = WM_APP + 7;
 /// The tray host's icons changed (ADR-0004).
 const NOTIFY_TRAY: u32 = WM_APP + 8;
+/// The Windows key was pressed alone (`crow_win32::winkey`).
+const NOTIFY_WINKEY: u32 = WM_APP + 9;
 
 const HOTKEY_RESTORE: i32 = 1;
 
@@ -196,6 +198,8 @@ struct App {
     tray_apps: Vec<crow_win32::tray::TrayApp>,
     /// The tray host (setting `dock.tray_host`, off by default; ADR-0004).
     tray_host: Option<crow_win32::trayhost::TrayHost>,
+    /// The Windows key hook (setting `dock.win_key`).
+    win_key: Option<crow_win32::winkey::WinKey>,
     /// Hosted icons shown first in the background apps panel: (id, pid).
     tray_hosted: Vec<(u64, u32)>,
     /// The app whose own tray menu is open over the panel.
@@ -254,6 +258,7 @@ impl App {
             tray_panel: None,
             tray_apps: Vec::new(),
             tray_host: None,
+            win_key: None,
             tray_hosted: Vec::new(),
             tray_menu_pid: None,
             tray_menu_for: None,
@@ -397,6 +402,8 @@ impl App {
         self.update_clock(win);
         self.apply_pc_info(win);
         self.apply_tray_host(win);
+        self.apply_win_key(win);
+        self.apply_win_key(win);
         win.post(RELAYOUT, 0, 0);
     }
 
@@ -442,6 +449,22 @@ impl App {
             if let Some((w, _, _)) = &self.tray_panel {
                 w.win().post(tray_panel::HIDE, 0, 0);
             }
+        }
+    }
+
+    /// Starts or stops the Windows key hook to match the setting (only with a launcher to open).
+    fn apply_win_key(&mut self, win: Win) {
+        let want = self.settings.win_key && self.launcher.is_some();
+        match (&self.win_key, want) {
+            (None, true) => match crow_win32::winkey::WinKey::start(win, NOTIFY_WINKEY) {
+                Ok(k) => {
+                    k.set_fullscreen(!self.topmost);
+                    self.win_key = Some(k);
+                }
+                Err(e) => eprintln!("Windows key hook not installed: {e}"),
+            },
+            (Some(_), false) => self.win_key = None,
+            _ => {}
         }
     }
 
@@ -1366,6 +1389,9 @@ impl WindowHandler for App {
                     Notification::PosChanged => self.reserve(win),
                     Notification::FullScreen(open) => {
                         self.topmost = !open;
+                        if let Some(k) = &self.win_key {
+                            k.set_fullscreen(open);
+                        }
                         self.place(win);
                     }
                     Notification::StateChange | Notification::Other => {}
@@ -1573,6 +1599,10 @@ impl WindowHandler for App {
                 Some(0)
             }
             NOTIFY_TRAY => Some(0), // read when the panel opens
+            NOTIFY_WINKEY => {
+                self.toggle_launcher(win);
+                Some(0)
+            }
             monitor_panel::PICKED => {
                 if m.wparam == monitor_panel::PICK_TASKS
                     && let Err(e) = open_companion("crowshell-tasks.exe", "taskmgr.exe")
@@ -1666,6 +1696,7 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_PREVIEW_SHOW);
                 win.kill_timer(TIMER_PREVIEW_HIDE);
                 self.preview = None;
+                self.win_key = None;
                 self.tray_host = None;
                 self.tray_panel = None;
                 self.monitor = None;

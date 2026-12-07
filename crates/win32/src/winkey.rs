@@ -1,0 +1,428 @@
+//! The Windows key opens CrowShell's launcher instead of Windows' Start (Lucent's approach,
+//! `src-tauri/src/win32/win_key.rs`).
+//!
+//! A `WH_KEYBOARD_LL` hook on its own thread holds a Windows key press back until it is clear
+//! what it is for. Released alone: Windows never saw it, so Start cannot open, and the dock is
+//! told to open its launcher. Any other key first (Win+E, Win+Shift+S...): the held press is
+//! replayed just before that key, so every shortcut still works. The hook steps aside (the key
+//! goes to Windows as usual) when it is off, when a fullscreen app is in front (games), when
+//! Ctrl, Alt or Shift is already down, and when the foreground window is elevated (UIPI would
+//! drop the replayed keys there). Safety fallback: while the dock is not responding
+//! (`IsHungAppWindow`) the key goes to Windows, so a frozen dock never takes Start away.
+//!
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-ishungappwindow>
+//!
+//! - <https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowshookexw>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput>
+//!
+//! No DLL is injected: a low-level hook runs in this process. The hook procedure only reads
+//! state and posts messages; replaying keys and telling the dock happen on short worker threads,
+//! so Windows never waits on it (a slow low-level hook is skipped and then removed).
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
+    PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_QUIT,
+    WM_SYSKEYDOWN, WM_USER,
+};
+
+use crate::Win;
+
+pub const VK_LWIN: u32 = 0x5B;
+pub const VK_RWIN: u32 = 0x5C;
+
+/// `wparam` of the dock's notification: open (or close) the launcher.
+pub const OPEN: usize = 0;
+
+/// What the hook does with one key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    /// A Win press (or its auto-repeat) held back: Windows does not see it yet.
+    Swallow,
+    /// Another key while Win is held back: replay the Win press, then this key.
+    ReplayWinThen,
+    /// The release of a held-back lone Win press: swallowed, open the launcher.
+    Open,
+}
+
+/// The lone-Win detector (pure; unit tested). `take_over` is read only when Win goes down.
+#[derive(Debug, Default)]
+pub struct LoneWin {
+    down: Option<u32>,
+    held_back: bool,
+}
+
+impl LoneWin {
+    pub const fn new() -> Self {
+        Self {
+            down: None,
+            held_back: false,
+        }
+    }
+
+    pub fn key(&mut self, vk: u32, pressed: bool, take_over: bool) -> Verdict {
+        let is_win = vk == VK_LWIN || vk == VK_RWIN;
+        match (self.down, is_win, pressed) {
+            (None, true, true) => {
+                self.down = Some(vk);
+                self.held_back = take_over;
+                if take_over {
+                    Verdict::Swallow
+                } else {
+                    Verdict::Pass
+                }
+            }
+            // Auto-repeat of the held Win key.
+            (Some(held), true, true) if held == vk => {
+                if self.held_back {
+                    Verdict::Swallow
+                } else {
+                    Verdict::Pass
+                }
+            }
+            (Some(held), true, false) if held == vk => {
+                let lone = self.held_back;
+                *self = LoneWin::default();
+                if lone { Verdict::Open } else { Verdict::Pass }
+            }
+            // Any other key (or the other Win key) pressed while Win is held: a shortcut.
+            (Some(_), _, true) if self.held_back => {
+                self.held_back = false;
+                Verdict::ReplayWinThen
+            }
+            _ => Verdict::Pass,
+        }
+    }
+}
+
+/// `dwExtraInfo` of our own replayed events, so the hook lets them through.
+const OWN_INPUT: usize = 0x4352_4F57; // "CROW"
+/// An unassigned key tapped before the dock takes the foreground: Windows lets the process that
+/// sent the last input bring a window forward.
+const VK_MASK: u16 = 0xE8;
+const MSG_OPEN: u32 = WM_APP + 1;
+const MSG_REPLAY: u32 = WM_APP + 2;
+
+static STATE: Mutex<LoneWin> = Mutex::new(LoneWin::new());
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
+static NOTIFY_MSG: AtomicU32 = AtomicU32::new(0);
+
+/// The running hook. Dropping it removes the hook (Windows also drops it with the process).
+pub struct WinKey {
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WinKey {
+    /// Installs the hook; `msg` is posted to `notify` with [`OPEN`].
+    pub fn start(notify: Win, msg: u32) -> crate::Result<Self> {
+        NOTIFY_HWND.store(notify.hwnd().raw().0 as isize, Ordering::SeqCst);
+        NOTIFY_MSG.store(msg, Ordering::SeqCst);
+        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = LoneWin::new();
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let thread = std::thread::Builder::new()
+            .name("win-key".into())
+            .spawn(move || run(tx))
+            .map_err(|_| crate::Error::from_thread())?;
+        if rx.recv() != Ok(true) {
+            let _ = thread.join();
+            return Err(crate::Error::from_thread());
+        }
+        Ok(Self {
+            thread: Some(thread),
+        })
+    }
+
+    /// On or off (setting `dock.win_key`); off, every key goes to Windows.
+    pub fn set_enabled(&self, on: bool) {
+        ENABLED.store(on, Ordering::SeqCst);
+        if !on {
+            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = LoneWin::new();
+        }
+    }
+
+    /// A fullscreen app is in front (the dock is hidden): the key goes to Windows.
+    pub fn set_fullscreen(&self, on: bool) {
+        FULLSCREEN.store(on, Ordering::SeqCst);
+    }
+}
+
+impl Drop for WinKey {
+    fn drop(&mut self) {
+        let tid = HOOK_THREAD.swap(0, Ordering::SeqCst);
+        if tid != 0 {
+            // SAFETY: a plain message to our hook thread.
+            let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run(tx: std::sync::mpsc::Sender<bool>) {
+    let mut msg = MSG::default();
+    // SAFETY: creates this thread's message queue before its id is published.
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+    }
+    // SAFETY: plain query.
+    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    // SAFETY: a global low-level hook in this process (no module injection); removed below.
+    let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0) } {
+        Ok(h) => h,
+        Err(_) => {
+            let _ = tx.send(false);
+            return;
+        }
+    };
+    HOOK_THREAD.store(tid, Ordering::SeqCst);
+    let _ = tx.send(true);
+    // SAFETY: a standard message loop; work is handed to short threads so the hook stays free.
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            match msg.message {
+                MSG_OPEN => spawn(|| {
+                    send(&[(VK_MASK, 0, false, false), (VK_MASK, 0, true, false)]);
+                    notify(OPEN);
+                }),
+                MSG_REPLAY => {
+                    let (w, l) = (msg.wParam.0, msg.lParam.0 as usize);
+                    spawn(move || replay(w, l));
+                }
+                _ => {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        let _ = UnhookWindowsHookEx(hook);
+    }
+}
+
+fn spawn(f: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .name("win-key-work".into())
+        .spawn(f);
+}
+
+fn notify(what: usize) {
+    let hwnd = NOTIFY_HWND.load(Ordering::SeqCst);
+    let msg = NOTIFY_MSG.load(Ordering::SeqCst);
+    // SAFETY: a plain posted message; a stale window makes it fail harmlessly.
+    let _ = unsafe {
+        PostMessageW(
+            Some(windows::Win32::Foundation::HWND(hwnd as *mut _)),
+            msg,
+            WPARAM(what),
+            LPARAM(0),
+        )
+    };
+}
+
+unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: for HC_ACTION, lParam points at a KBDLLHOOKSTRUCT for the call's duration.
+        let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        if info.dwExtraInfo != OWN_INPUT {
+            let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let is_win = info.vkCode == VK_LWIN || info.vkCode == VK_RWIN;
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let fresh = is_win && pressed && state.down.is_none();
+            let enabled = ENABLED.load(Ordering::SeqCst);
+            let take_over = fresh
+                && enabled
+                && !FULLSCREEN.load(Ordering::SeqCst)
+                && !modifiers_held()
+                && dock_responding()
+                && foreground_accepts_input();
+            let held = state.down.unwrap_or(0);
+            let verdict = state.key(info.vkCode, pressed, take_over);
+            drop(state);
+            let tid = HOOK_THREAD.load(Ordering::SeqCst);
+            // SAFETY: plain messages to our hook thread.
+            let post = |m: u32, w: usize, l: isize| unsafe {
+                PostThreadMessageW(tid, m, WPARAM(w), LPARAM(l)).is_ok()
+            };
+            let swallow = match verdict {
+                Verdict::Pass => false,
+                Verdict::Swallow => true,
+                Verdict::Open => {
+                    post(MSG_OPEN, 0, 0) || {
+                        // The hook thread is gone: give Windows its key back.
+                        post(
+                            MSG_REPLAY,
+                            held as usize | (held as usize) << 8 | 1 << 16,
+                            0,
+                        );
+                        true
+                    }
+                }
+                Verdict::ReplayWinThen => {
+                    let up = usize::from(!pressed);
+                    let ext = usize::from(info.flags.0 & LLKHF_EXTENDED.0 != 0);
+                    post(
+                        MSG_REPLAY,
+                        held as usize | (info.vkCode as usize) << 8 | up << 16,
+                        (info.scanCode as usize | ext << 16) as isize,
+                    )
+                }
+            };
+            if swallow {
+                return LRESULT(1);
+            }
+        }
+    }
+    // SAFETY: passes the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+/// The dock answers messages (a hung dock could not open the launcher).
+fn dock_responding() -> bool {
+    let hwnd = NOTIFY_HWND.load(Ordering::SeqCst);
+    // SAFETY: a plain query on a window handle; a stale one reports not hung.
+    hwnd != 0
+        && !unsafe {
+            windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(
+                windows::Win32::Foundation::HWND(hwnd as *mut _),
+            )
+        }
+        .as_bool()
+}
+
+fn modifiers_held() -> bool {
+    [VK_CONTROL, VK_MENU, VK_SHIFT].iter().any(|k| {
+        // SAFETY: plain query.
+        (unsafe { GetAsyncKeyState(k.0 as i32) } as u16) & 0x8000 != 0
+    })
+}
+
+/// Only when our replayed keys can reach the foreground window (UIPI drops input into an
+/// elevated one from a normal process).
+fn foreground_accepts_input() -> bool {
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    fn elevated(process: HANDLE) -> Option<bool> {
+        let mut token = HANDLE::default();
+        // SAFETY: a query-only token handle, closed below.
+        unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+        let mut info = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        // SAFETY: `info` is the size passed; the token is live.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut info as *mut TOKEN_ELEVATION).cast()),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+        };
+        // SAFETY: closes the token opened above.
+        let _ = unsafe { CloseHandle(token) };
+        ok.ok().map(|_| info.TokenIsElevated != 0)
+    }
+    // SAFETY: plain queries; the process handle is closed below.
+    unsafe {
+        if elevated(GetCurrentProcess()) == Some(true) {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return true;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let answer = elevated(process) == Some(false);
+        let _ = CloseHandle(process);
+        answer
+    }
+}
+
+/// (vk, scan, key up, extended)
+fn send(keys: &[(u16, u16, bool, bool)]) {
+    let inputs: Vec<INPUT> = keys
+        .iter()
+        .map(|&(vk, scan, up, ext)| {
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            if up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            if ext {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: scan,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: OWN_INPUT,
+                    },
+                },
+            }
+        })
+        .collect();
+    // SAFETY: a slice of complete INPUT records.
+    unsafe {
+        SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+/// The held-back Win press, then the key that made it a shortcut. When both are the same Win
+/// key (the launcher could not be told) it is a press and release.
+fn replay(w: usize, l: usize) {
+    let win = (w & 0xFF) as u16;
+    let key = ((w >> 8) & 0xFF) as u16;
+    let up = (w >> 16) & 1 == 1;
+    let scan = (l & 0xFFFF) as u16;
+    let ext = (l >> 16) & 1 == 1;
+    if key == win {
+        send(&[(win, 0, false, true), (win, 0, true, true)]);
+    } else {
+        send(&[(win, 0, false, true), (key, scan, up, ext)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lone_win_opens_and_shortcuts_replay() {
+        let mut s = LoneWin::new();
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow); // auto-repeat
+        assert_eq!(s.key(VK_LWIN, false, true), Verdict::Open);
+        // Win+E: the E press replays Win first; the rest passes.
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(s.key(0x45, true, true), Verdict::ReplayWinThen);
+        assert_eq!(s.key(0x45, false, true), Verdict::Pass);
+        assert_eq!(s.key(VK_LWIN, false, true), Verdict::Pass);
+        // Not taken over (fullscreen, modifier, off): everything passes.
+        assert_eq!(s.key(VK_RWIN, true, false), Verdict::Pass);
+        assert_eq!(s.key(VK_RWIN, false, false), Verdict::Pass);
+    }
+}

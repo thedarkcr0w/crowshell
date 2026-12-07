@@ -43,6 +43,7 @@ pub mod trayhost;
 pub mod wallpaper;
 pub mod window;
 pub mod winevent;
+pub mod winkey;
 
 pub use hwnd::Hwnd;
 pub use msg::Msg;

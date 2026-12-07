@@ -129,6 +129,7 @@ enum Toggle {
     Tooltips,
     Previews,
     PcInfo,
+    WinKey,
 }
 
 const SEC_SYSTEM: usize = 0;
@@ -402,7 +403,7 @@ impl Model {
             .collect()
     }
 
-    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 4] {
+    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 5] {
         let s = &self.settings;
         [
             (
@@ -428,6 +429,12 @@ impl Model {
                 "PC info",
                 "CPU, RAM and GPU load in the dock, updated every 2 seconds.",
                 s.pc_info,
+            ),
+            (
+                Toggle::WinKey,
+                "Windows key opens the launcher",
+                "Press Windows alone for CrowShell's launcher; Win+ shortcuts still work.",
+                s.win_key,
             ),
         ]
     }
@@ -645,6 +652,7 @@ impl Model {
             Hit::Toggle(Toggle::Tooltips) => self.settings.tooltips = !self.settings.tooltips,
             Hit::Toggle(Toggle::Previews) => self.settings.previews = !self.settings.previews,
             Hit::Toggle(Toggle::PcInfo) => self.settings.pc_info = !self.settings.pc_info,
+            Hit::Toggle(Toggle::WinKey) => self.settings.win_key = !self.settings.win_key,
             Hit::Link(i) => {
                 if let Err(e) = crow_win32::shell::open(LINKS[i].3) {
                     self.note = Some((format!("Can't open {}: {}", LINKS[i].1, e.message()), true));
