@@ -220,6 +220,78 @@ pub fn program_of(command: &str) -> Option<String> {
     (!p.is_empty()).then_some(p)
 }
 
+const USER_RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// The command of this user's `Run` entry `name`, if there is one.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-reggetvaluew>
+pub fn user_run(name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+    let key = crate::wide(USER_RUN);
+    let value = crate::wide(name);
+    let mut buf = vec![0u16; 2048];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: NUL-terminated names; `buf` holds `len` bytes; the value is read as a string.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    if r != ERROR_SUCCESS {
+        return None;
+    }
+    let n = (len as usize / 2).saturating_sub(1).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// Adds (`Some(command)`) or removes (`None`) this user's `Run` entry `name`: what Windows
+/// starts when this user signs in. Only the current user's key is touched.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regsetkeyvaluew>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regdeletekeyvaluew>
+pub fn set_user_run(name: &str, command: Option<&str>) -> crate::Result<()> {
+    use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW};
+    let key = crate::wide(USER_RUN);
+    let value = crate::wide(name);
+    let r = match command {
+        Some(cmd) => {
+            let data = crate::wide(cmd);
+            // SAFETY: NUL-terminated names; `data` is a NUL-terminated UTF-16 string of the
+            // byte length passed.
+            unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(key.as_ptr()),
+                    PCWSTR(value.as_ptr()),
+                    REG_SZ.0,
+                    Some(data.as_ptr().cast()),
+                    (data.len() * 2) as u32,
+                )
+            }
+        }
+        None => {
+            // SAFETY: NUL-terminated names.
+            let r = unsafe {
+                RegDeleteKeyValueW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(key.as_ptr()),
+                    PCWSTR(value.as_ptr()),
+                )
+            };
+            if r == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                ERROR_SUCCESS
+            } else {
+                r
+            }
+        }
+    };
+    r.ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

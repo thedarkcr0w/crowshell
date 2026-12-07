@@ -51,6 +51,8 @@ use crow_win32::{Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowOptio
 
 const CLASS: &str = "CrowShell.Settings";
 const DOCK_CLASS: &str = "CrowShell.Dock";
+/// The name of this user's sign-in (Run) entry for CrowShell.
+const RUN_NAME: &str = "CrowShell";
 
 const SIDEBAR_W: f32 = 220.0;
 const PAD: f32 = 28.0;
@@ -125,6 +127,7 @@ const LINKS: [(char, &str, &str, &str); 8] = [
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Toggle {
+    StartAtSignIn,
     ReplaceTaskbar,
     Tooltips,
     Previews,
@@ -182,6 +185,8 @@ struct Model {
     monitors: Vec<(MonitorRects, bool)>,
     hover: Option<Hit>,
     note: Option<(String, bool)>,
+    /// This user's sign-in entry for CrowShell exists (read from the registry).
+    start_at_sign_in: bool,
     opaque: bool,
     system: Option<system::SystemPage>,
     apps: Option<apps_page::AppsPage>,
@@ -219,6 +224,7 @@ impl Model {
             monitors: monitor::all(),
             hover: None,
             note: None,
+            start_at_sign_in: crow_win32::startup::user_run(RUN_NAME).is_some(),
             opaque: false,
             system: None,
             apps: None,
@@ -404,9 +410,15 @@ impl Model {
             .collect()
     }
 
-    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 6] {
+    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 7] {
         let s = &self.settings;
         [
+            (
+                Toggle::StartAtSignIn,
+                "Start CrowShell when I sign in",
+                "Starts the dock at sign-in and starts it again if it crashes. Only your account.",
+                self.start_at_sign_in,
+            ),
             (
                 Toggle::ReplaceTaskbar,
                 "Replace the Windows taskbar",
@@ -653,6 +665,10 @@ impl Model {
                 return true;
             }
             Hit::Display(d) => self.settings.dock_display = d,
+            Hit::Toggle(Toggle::StartAtSignIn) => {
+                self.toggle_sign_in();
+                return true;
+            }
             Hit::Toggle(Toggle::ReplaceTaskbar) => {
                 self.settings.replace_taskbar = !self.settings.replace_taskbar
             }
@@ -684,6 +700,38 @@ impl Model {
             Err(e) => (format!("Couldn't save the settings: {e}"), true),
         });
         true
+    }
+
+    /// Adds or removes this user's sign-in entry, which runs the dock's supervisor
+    /// (`crowshell.exe --supervise`, next to this app).
+    fn toggle_sign_in(&mut self) {
+        let want = !self.start_at_sign_in;
+        let dock = std::env::current_exe()
+            .ok()
+            .and_then(|p| Some(p.parent()?.join("crowshell.exe")))
+            .filter(|p| p.is_file());
+        let r = match (want, dock) {
+            (true, Some(d)) => crow_win32::startup::set_user_run(
+                RUN_NAME,
+                Some(&format!("\"{}\" --supervise", d.display())),
+            ),
+            (true, None) => {
+                self.note = Some(("crowshell.exe is not next to Settings.".into(), true));
+                return;
+            }
+            (false, _) => crow_win32::startup::set_user_run(RUN_NAME, None),
+        };
+        self.start_at_sign_in = crow_win32::startup::user_run(RUN_NAME).is_some();
+        self.note = Some(match r {
+            Ok(()) if self.start_at_sign_in => {
+                ("CrowShell will start when you sign in.".into(), false)
+            }
+            Ok(()) => ("CrowShell will no longer start at sign-in.".into(), false),
+            Err(e) => (
+                format!("Couldn't change the sign-in entry: {}", e.message()),
+                true,
+            ),
+        });
     }
 
     fn draw(&self, c: &mut Canvas<'_>) {

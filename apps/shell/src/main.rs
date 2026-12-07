@@ -19,6 +19,7 @@
 //! crowshell                    # run the dock in place of the taskbar
 //! crowshell --keep-taskbar     # run the dock above the stock taskbar
 //! crowshell --restore-taskbar  # put the stock taskbar back (after a crash) and exit
+//! crowshell --supervise        # run the dock and start it again if it crashes (sign-in)
 //! crowshell --snapshot out.png # render the dock over the wallpaper to a PNG and exit
 //! crowshell --snapshot-launcher out.png [query]  # the same for the launcher
 //! ```
@@ -2783,6 +2784,7 @@ enum Mode {
     SnapshotScreenshot(String),
     SnapshotEmoji(String),
     SnapshotOsd(String),
+    Supervise,
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -2796,6 +2798,7 @@ fn parse_args() -> Result<Mode, String> {
                 }
             }
             "--restore-taskbar" => mode = Mode::RestoreTaskbar,
+            "--supervise" => mode = Mode::Supervise,
             "--snapshot" => {
                 mode = Mode::Snapshot(it.next().ok_or("--snapshot needs a file path")?);
             }
@@ -2849,6 +2852,83 @@ fn parse_args() -> Result<Mode, String> {
     Ok(mode)
 }
 
+/// Crashes within this window count toward giving up.
+const CRASH_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+/// After this many crashes inside the window, the supervisor stops and gives the stock
+/// taskbar back instead of looping.
+const MAX_CRASHES: usize = 3;
+
+/// What the supervisor does after the dock exits.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterExit {
+    /// The user quit (0), or another dock is already running (1): stop.
+    Stop,
+    Restart,
+    /// Too many crashes in a row: restore the stock taskbar and stop.
+    GiveUp,
+}
+
+/// Decides from the dock's exit code and the recent crash times (pure; unit tested).
+fn after_exit(
+    code: Option<i32>,
+    crashes: &mut std::collections::VecDeque<std::time::Instant>,
+    now: std::time::Instant,
+) -> AfterExit {
+    if matches!(code, Some(0 | 1)) {
+        return AfterExit::Stop;
+    }
+    crashes.push_back(now);
+    while crashes
+        .front()
+        .is_some_and(|t| now.duration_since(*t) > CRASH_WINDOW)
+    {
+        crashes.pop_front();
+    }
+    if crashes.len() >= MAX_CRASHES {
+        AfterExit::GiveUp
+    } else {
+        AfterExit::Restart
+    }
+}
+
+/// `--supervise` (what the sign-in entry runs): starts the dock and waits for it; after a
+/// crash it starts it again (the new dock repairs the taskbar state the old one left), up to
+/// [`MAX_CRASHES`] within [`CRASH_WINDOW`]. Blocking waits only; no window of its own.
+fn supervise() -> crow_win32::Result<i32> {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("supervisor: where is the dock? {e}");
+            return Ok(1);
+        }
+    };
+    let mut crashes = std::collections::VecDeque::new();
+    loop {
+        let status = std::process::Command::new(&exe).status();
+        let code = match status {
+            Ok(s) => s.code(),
+            Err(e) => {
+                eprintln!("supervisor: could not start the dock: {e}");
+                return Ok(1);
+            }
+        };
+        match after_exit(code, &mut crashes, std::time::Instant::now()) {
+            AfterExit::Stop => return Ok(0),
+            AfterExit::Restart => {
+                eprintln!("supervisor: the dock ended with {code:?}; starting it again");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            AfterExit::GiveUp => {
+                eprintln!("supervisor: the dock keeps crashing; restoring the stock taskbar");
+                let _ = std::process::Command::new(&exe)
+                    .arg("--restore-taskbar")
+                    .status();
+                return Ok(1);
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     console::attach_parent();
     let mode = match parse_args() {
@@ -2893,6 +2973,7 @@ fn main() -> ExitCode {
             crow_win32::trayhost::broadcast_taskbar_created();
             Ok(0)
         }
+        Mode::Supervise => supervise(),
         Mode::Snapshot(path) => snapshot(&path),
         Mode::SnapshotLauncher(path, query) => launcher::snapshot(&path, &query),
         Mode::SnapshotMenu(path) => menu::snapshot(&path),
@@ -3440,6 +3521,30 @@ fn snapshot_tray(path: &str) -> crow_win32::Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn supervisor_restarts_crashes_but_not_quits() {
+        use super::{AfterExit, MAX_CRASHES, after_exit};
+        use std::time::{Duration, Instant};
+        let mut crashes = std::collections::VecDeque::new();
+        let t0 = Instant::now();
+        assert_eq!(after_exit(Some(0), &mut crashes, t0), AfterExit::Stop);
+        assert_eq!(after_exit(Some(1), &mut crashes, t0), AfterExit::Stop);
+        // 0xC0000409 (abort) reads as a negative code.
+        assert_eq!(
+            after_exit(Some(-1073740791), &mut crashes, t0),
+            AfterExit::Restart
+        );
+        assert_eq!(after_exit(None, &mut crashes, t0), AfterExit::Restart);
+        assert_eq!(after_exit(Some(3), &mut crashes, t0), AfterExit::GiveUp);
+        assert_eq!(crashes.len(), MAX_CRASHES);
+        // Crashes far apart never give up.
+        let mut crashes = std::collections::VecDeque::new();
+        for i in 0..10u64 {
+            let t = t0 + Duration::from_secs(i * 200);
+            assert_eq!(after_exit(Some(5), &mut crashes, t), AfterExit::Restart);
+        }
+    }
+
     use super::*;
 
     fn mon(x: i32, w: i32, h: i32) -> monitor::MonitorRects {
