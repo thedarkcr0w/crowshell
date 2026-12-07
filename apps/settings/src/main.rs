@@ -1,0 +1,711 @@
+//! CrowShell Settings (spec §8): the shell's own settings, and shortcuts to the Windows settings
+//! pages people need most.
+//!
+//! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
+//!   window previews. Saved to the user's settings file on every change; the running dock is
+//!   told to re-read it (registered message `CrowShell.SettingsChanged`).
+//! - **Windows settings**: Display, Sound, Network, Bluetooth, Personalization, Apps, Power,
+//!   Windows Update (`ms-settings:` pages).
+//! - **About**.
+//!
+//! ```text
+//! crowshell-settings                    # open the window
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..2)
+//! ```
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::process::ExitCode;
+
+use crow_config::{DockDisplay, Settings};
+use crow_render::{Align, Backend, Canvas, Color, Frame, Rect, Renderer, Surface, TextStyle};
+use crow_theme::window::{BASE_MICA, BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
+use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
+use crow_win32::dwm::{self, Backdrop};
+use crow_win32::monitor::{self, MonitorRects};
+use crow_win32::msg::{self, *};
+use crow_win32::{Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
+
+const CLASS: &str = "CrowShell.Settings";
+const DOCK_CLASS: &str = "CrowShell.Dock";
+
+const SIDEBAR_W: f32 = 220.0;
+const PAD: f32 = 28.0;
+const ROW_H: f32 = 68.0;
+const ROW_GAP: f32 = 8.0;
+const NAV_ROW: f32 = 38.0;
+const CONTENT_W: f32 = 600.0;
+
+const SECTIONS: [(char, &str); 3] = [
+    ('\u{E75B}', "Dock"),
+    ('\u{E713}', "Windows settings"),
+    ('\u{E946}', "About"),
+];
+
+/// Windows settings shortcuts: glyph, title, description, `ms-settings:` page.
+const LINKS: [(char, &str, &str, &str); 8] = [
+    (
+        '\u{E7F4}',
+        "Display",
+        "Resolution, scale, night light, HDR",
+        "ms-settings:display",
+    ),
+    (
+        '\u{E767}',
+        "Sound",
+        "Output and input devices, volume mixer",
+        "ms-settings:sound",
+    ),
+    (
+        '\u{E701}',
+        "Network & internet",
+        "Wi-Fi, Ethernet, VPN, proxy",
+        "ms-settings:network-status",
+    ),
+    (
+        '\u{E702}',
+        "Bluetooth & devices",
+        "Pair and manage devices",
+        "ms-settings:bluetooth",
+    ),
+    (
+        '\u{E771}',
+        "Personalization",
+        "Wallpaper, colors, themes",
+        "ms-settings:personalization",
+    ),
+    (
+        '\u{E71D}',
+        "Apps",
+        "Installed apps, default apps, startup",
+        "ms-settings:appsfeatures",
+    ),
+    (
+        '\u{E7E8}',
+        "Power",
+        "Sleep, screen timeout, power mode",
+        "ms-settings:powersleep",
+    ),
+    (
+        '\u{E895}',
+        "Windows Update",
+        "Updates and update history",
+        "ms-settings:windowsupdate",
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Toggle {
+    ReplaceTaskbar,
+    Tooltips,
+    Previews,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    Nav(usize),
+    Display(DockDisplay),
+    Toggle(Toggle),
+    Link(usize),
+}
+
+struct Styles {
+    nav: TextStyle,
+    glyph: TextStyle,
+    glyph_big: TextStyle,
+    title: TextStyle,
+    row_title: TextStyle,
+    row_sub: TextStyle,
+    pill: TextStyle,
+    body: TextStyle,
+}
+
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+struct Model {
+    renderer: Renderer,
+    st: Styles,
+    section: usize,
+    settings: Settings,
+    monitors: Vec<(MonitorRects, bool)>,
+    hover: Option<Hit>,
+    note: Option<(String, bool)>,
+    opaque: bool,
+}
+
+impl Model {
+    fn new() -> crow_render::Result<Self> {
+        let r = Renderer::new()?;
+        use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
+        let st = Styles {
+            nav: r.text_style(FONT, 13.0, N, Align::Leading)?,
+            glyph: r.text_style(FONT_ICONS, 15.0, N, Align::Center)?,
+            glyph_big: r.text_style(FONT_ICONS, 20.0, N, Align::Center)?,
+            title: r.text_style(FONT_DISPLAY, 26.0, S, Align::Leading)?,
+            row_title: r.text_style(FONT, 13.5, S, Align::Leading)?,
+            row_sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
+            pill: r.text_style(FONT, 12.0, S, Align::Center)?,
+            body: r.text_style(FONT, 12.5, N, Align::Leading)?,
+        };
+        Ok(Self {
+            renderer: r,
+            st,
+            section: 0,
+            settings: Settings::load(),
+            monitors: monitor::all(),
+            hover: None,
+            note: None,
+            opaque: false,
+        })
+    }
+
+    fn content_x(&self) -> f32 {
+        SIDEBAR_W + PAD
+    }
+
+    fn row(&self, i: usize, size: (f32, f32)) -> Rect {
+        let w = (size.0 - self.content_x() - PAD).min(CONTENT_W + 200.0);
+        Rect::new(
+            self.content_x(),
+            92.0 + i as f32 * (ROW_H + ROW_GAP),
+            w,
+            ROW_H,
+        )
+    }
+
+    fn display_options(&self) -> Vec<(DockDisplay, String)> {
+        let mut v = vec![
+            (DockDisplay::Primary, "Primary".to_string()),
+            (DockDisplay::Largest, "Largest".to_string()),
+        ];
+        for (i, (m, _)) in self.monitors.iter().enumerate() {
+            v.push((
+                DockDisplay::Index(i),
+                format!("{}×{}", m.monitor.width(), m.monitor.height()),
+            ));
+        }
+        v
+    }
+
+    /// Pills of the display chooser, right-aligned in row 0.
+    fn display_pills(&self, size: (f32, f32)) -> Vec<(DockDisplay, Rect)> {
+        let r = self.row(0, size);
+        let opts = self.display_options();
+        let widths: Vec<f32> = opts
+            .iter()
+            .map(|(_, l)| self.renderer.measure(&utf16(l), &self.st.pill) + 24.0)
+            .collect();
+        let total: f32 = widths.iter().sum::<f32>() + 4.0 * (opts.len() - 1) as f32;
+        let mut x = r.right() - 16.0 - total;
+        opts.into_iter()
+            .zip(widths)
+            .map(|((d, _), w)| {
+                let p = Rect::new(x, r.y + (ROW_H - 30.0) / 2.0, w, 30.0);
+                x += w + 4.0;
+                (d, p)
+            })
+            .collect()
+    }
+
+    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 3] {
+        let s = &self.settings;
+        [
+            (
+                Toggle::ReplaceTaskbar,
+                "Replace the Windows taskbar",
+                "Hide the stock taskbar while the dock runs. Off: the dock sits above it.",
+                s.replace_taskbar,
+            ),
+            (
+                Toggle::Tooltips,
+                "Tooltips",
+                "Show the app name above the dock icon under the cursor.",
+                s.tooltips,
+            ),
+            (
+                Toggle::Previews,
+                "Window previews",
+                "Rest the cursor on an app to see live previews of its windows.",
+                s.previews,
+            ),
+        ]
+    }
+
+    fn switch_rect(row: Rect) -> Rect {
+        Rect::new(
+            row.right() - 16.0 - 44.0,
+            row.y + (ROW_H - 22.0) / 2.0,
+            44.0,
+            22.0,
+        )
+    }
+
+    fn nav_rows(&self) -> Vec<Rect> {
+        (0..SECTIONS.len())
+            .map(|i| {
+                Rect::new(
+                    10.0,
+                    52.0 + i as f32 * NAV_ROW,
+                    SIDEBAR_W - 20.0,
+                    NAV_ROW - 4.0,
+                )
+            })
+            .collect()
+    }
+
+    fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
+        if let Some(i) = self.nav_rows().iter().position(|r| r.contains(x, y)) {
+            return Some(Hit::Nav(i));
+        }
+        match self.section {
+            0 => {
+                if let Some((d, _)) = self
+                    .display_pills(size)
+                    .into_iter()
+                    .find(|(_, r)| r.contains(x, y))
+                {
+                    return Some(Hit::Display(d));
+                }
+                self.toggles()
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| self.row(i + 1, size).contains(x, y))
+                    .map(|(_, t)| Hit::Toggle(t.0))
+            }
+            1 => (0..LINKS.len())
+                .find(|&i| self.link_rect(i, size).contains(x, y))
+                .map(Hit::Link),
+            _ => None,
+        }
+    }
+
+    /// Windows settings shortcuts in two columns.
+    fn link_rect(&self, i: usize, size: (f32, f32)) -> Rect {
+        let full = self.row(0, size);
+        let w = (full.w - 10.0) / 2.0;
+        let (row, col) = (i / 2, i % 2);
+        Rect::new(
+            full.x + col as f32 * (w + 10.0),
+            92.0 + row as f32 * (ROW_H + ROW_GAP),
+            w,
+            ROW_H,
+        )
+    }
+
+    /// Applies a click: changes and saves the settings, then tells the dock.
+    fn apply(&mut self, hit: Hit) -> bool {
+        match hit {
+            Hit::Nav(i) => {
+                self.section = i;
+                self.note = None;
+                return true;
+            }
+            Hit::Display(d) => self.settings.dock_display = d,
+            Hit::Toggle(Toggle::ReplaceTaskbar) => {
+                self.settings.replace_taskbar = !self.settings.replace_taskbar
+            }
+            Hit::Toggle(Toggle::Tooltips) => self.settings.tooltips = !self.settings.tooltips,
+            Hit::Toggle(Toggle::Previews) => self.settings.previews = !self.settings.previews,
+            Hit::Link(i) => {
+                if let Err(e) = crow_win32::shell::open(LINKS[i].3) {
+                    self.note = Some((format!("Can't open {}: {}", LINKS[i].1, e.message()), true));
+                }
+                return true;
+            }
+        }
+        self.note = Some(match self.settings.save() {
+            Ok(()) => match Hwnd::find_by_class(DOCK_CLASS) {
+                Some(dock) => {
+                    dock.post(msg::register(crow_config::CHANGED_MESSAGE), 0, 0);
+                    ("Saved. The dock has been updated.".into(), false)
+                }
+                None => (
+                    "Saved. The dock will use it the next time it starts.".into(),
+                    false,
+                ),
+            },
+            Err(e) => (format!("Couldn't save the settings: {e}"), true),
+        });
+        true
+    }
+
+    fn draw(&self, c: &mut Canvas<'_>) {
+        let size = c.size();
+        let (w, h) = size;
+        c.clear(Color::TRANSPARENT);
+        c.fill_rect(
+            Rect::new(0.0, 0.0, w, h),
+            if self.opaque { BASE_OPAQUE } else { BASE_MICA },
+        );
+        c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
+
+        // Sidebar.
+        c.text(
+            &utf16("Settings"),
+            &self.st.row_title,
+            Rect::new(22.0, 12.0, 180.0, 32.0),
+            TEXT,
+        );
+        for (i, r) in self.nav_rows().into_iter().enumerate() {
+            let active = i == self.section;
+            if active {
+                c.fill_round_rect(r, 8.0, CARD_HOVER);
+                c.fill_round_rect(Rect::new(r.x, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
+            } else if self.hover == Some(Hit::Nav(i)) {
+                c.fill_round_rect(r, 8.0, CARD);
+            }
+            let (glyph, label) = SECTIONS[i];
+            c.text(
+                &utf16(&glyph.to_string()),
+                &self.st.glyph,
+                Rect::new(r.x + 8.0, r.y, 24.0, r.h),
+                TEXT,
+            );
+            c.text(
+                &utf16(label),
+                &self.st.nav,
+                Rect::new(r.x + 40.0, r.y, r.w - 44.0, r.h),
+                TEXT,
+            );
+        }
+
+        // Title.
+        let x = self.content_x();
+        c.text(
+            &utf16(SECTIONS[self.section].1),
+            &self.st.title,
+            Rect::new(x, 30.0, w - x - PAD, 44.0),
+            TEXT,
+        );
+
+        match self.section {
+            0 => self.draw_dock(c, size),
+            1 => self.draw_links(c, size),
+            _ => self.draw_about(c, size),
+        }
+
+        if let Some((note, error)) = &self.note {
+            c.text(
+                &utf16(note),
+                &self.st.row_sub,
+                Rect::new(x, h - 40.0, w - x - PAD, 30.0),
+                if *error { RED } else { MUTED },
+            );
+        }
+    }
+
+    fn row_text(&self, c: &mut Canvas<'_>, r: Rect, title: &str, sub: &str, right: f32) {
+        c.text(
+            &utf16(title),
+            &self.st.row_title,
+            Rect::new(r.x + 18.0, r.y + 13.0, right - r.x - 30.0, 22.0),
+            TEXT,
+        );
+        c.text(
+            &utf16(sub),
+            &self.st.row_sub,
+            Rect::new(r.x + 18.0, r.y + 35.0, right - r.x - 30.0, 18.0),
+            MUTED,
+        );
+    }
+
+    fn draw_dock(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let r = self.row(0, size);
+        c.fill_round_rect(r, 12.0, CARD);
+        let pills = self.display_pills(size);
+        let first_pill = pills.first().map_or(r.right(), |(_, p)| p.x);
+        self.row_text(
+            c,
+            r,
+            "Dock display",
+            "Where the dock lives. Primary follows Windows.",
+            first_pill,
+        );
+        let labels = self.display_options();
+        for ((d, p), (_, label)) in pills.iter().zip(labels) {
+            let on = self.settings.dock_display == *d;
+            let bg = if on {
+                ACCENT
+            } else if self.hover == Some(Hit::Display(*d)) {
+                CARD_HOVER
+            } else {
+                CARD
+            };
+            c.fill_round_rect(*p, 8.0, bg);
+            c.text(
+                &utf16(&label),
+                &self.st.pill,
+                *p,
+                if on { TEXT } else { MUTED },
+            );
+        }
+        for (i, (t, title, sub, on)) in self.toggles().into_iter().enumerate() {
+            let r = self.row(i + 1, size);
+            let hover = self.hover == Some(Hit::Toggle(t));
+            c.fill_round_rect(r, 12.0, if hover { CARD_HOVER } else { CARD });
+            let sw = Self::switch_rect(r);
+            self.row_text(c, r, title, sub, sw.x);
+            c.fill_round_rect(
+                sw,
+                11.0,
+                if on {
+                    ACCENT
+                } else {
+                    Color::rgba(255, 255, 255, 0.16)
+                },
+            );
+            let kx = if on { sw.right() - 11.0 } else { sw.x + 11.0 };
+            c.fill_ellipse(kx, sw.y + 11.0, 8.0, 8.0, TEXT);
+        }
+    }
+
+    fn draw_links(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        for (i, (glyph, title, sub, _)) in LINKS.iter().enumerate() {
+            let r = self.link_rect(i, size);
+            let hover = self.hover == Some(Hit::Link(i));
+            c.fill_round_rect(r, 12.0, if hover { CARD_HOVER } else { CARD });
+            let g = Rect::new(r.x + 14.0, r.y + (ROW_H - 36.0) / 2.0, 36.0, 36.0);
+            c.fill_round_rect(g, 10.0, Color::rgba(10, 132, 255, 0.18));
+            c.text(&utf16(&glyph.to_string()), &self.st.glyph_big, g, ACCENT);
+            let tx = g.right() + 12.0;
+            c.text(
+                &utf16(title),
+                &self.st.row_title,
+                Rect::new(tx, r.y + 13.0, r.right() - tx - 34.0, 22.0),
+                TEXT,
+            );
+            c.text(
+                &utf16(sub),
+                &self.st.row_sub,
+                Rect::new(tx, r.y + 35.0, r.right() - tx - 34.0, 18.0),
+                MUTED,
+            );
+            c.text(
+                &utf16("\u{E8A7}"),
+                &self.st.glyph,
+                Rect::new(r.right() - 34.0, r.y, 24.0, r.h),
+                FAINT,
+            );
+        }
+    }
+
+    fn draw_about(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let r = self.row(0, size);
+        let card = Rect::new(r.x, r.y, r.w, 200.0);
+        c.fill_round_rect(card, 12.0, CARD);
+        let lines = [
+            format!("CrowShell {}", env!("CARGO_PKG_VERSION")),
+            "A native Rust desktop for Windows 11: dock, launcher, Files, Tasks, Settings.".into(),
+            "No web runtime: every surface is Win32 + Direct2D, drawn by CrowShell.".into(),
+            format!(
+                "Settings file: {}",
+                Settings::path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "unavailable".into())
+            ),
+            format!(
+                "Build: {}",
+                if cfg!(debug_assertions) {
+                    "debug"
+                } else {
+                    "release"
+                }
+            ),
+        ];
+        for (i, l) in lines.iter().enumerate() {
+            let style = if i == 0 {
+                &self.st.row_title
+            } else {
+                &self.st.body
+            };
+            c.text(
+                &utf16(l),
+                style,
+                Rect::new(
+                    card.x + 18.0,
+                    card.y + 16.0 + i as f32 * 34.0,
+                    card.w - 36.0,
+                    26.0,
+                ),
+                if i == 0 { TEXT } else { MUTED },
+            );
+        }
+    }
+}
+
+struct App {
+    model: Model,
+    surface: Option<Surface>,
+    tracking: bool,
+}
+
+impl App {
+    fn size(win: Win) -> (f32, f32) {
+        let (w, h) = win.client_size_px();
+        let d = win.dpi();
+        (dpi::to_dips(w as i32, d), dpi::to_dips(h as i32, d))
+    }
+}
+
+impl WindowHandler for App {
+    fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        match m.id {
+            WM_CREATE => {
+                if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
+                    eprintln!("dark mode: {e}");
+                }
+                if dwm::set_backdrop(win.hwnd(), Backdrop::Mica).is_err() {
+                    self.model.opaque = true;
+                }
+                self.surface = Some(Surface::new(win, Backend::Software));
+                Some(0)
+            }
+            WM_ERASEBKGND => Some(1),
+            WM_PAINT => {
+                let App { model, surface, .. } = self;
+                match surface.as_mut() {
+                    Some(s) => {
+                        let r = win.paint(|| s.draw(&model.renderer, |c| model.draw(c)));
+                        if let Ok(Frame::DeviceLost) = r {
+                            win.invalidate();
+                        }
+                    }
+                    None => win.paint(|| ()),
+                }
+                Some(0)
+            }
+            WM_SIZE => {
+                win.invalidate();
+                Some(0)
+            }
+            WM_DPICHANGED => {
+                if let Some((l, t, r, b)) = m.dpi_changed_rect() {
+                    win.set_rect_px(l, t, r, b);
+                }
+                win.invalidate();
+                Some(0)
+            }
+            WM_DISPLAYCHANGE => {
+                self.model.monitors = monitor::all();
+                win.invalidate();
+                Some(0)
+            }
+            WM_MOUSEMOVE => {
+                if !self.tracking {
+                    win.track_mouse_leave();
+                    self.tracking = true;
+                }
+                let (x, y) = m.point();
+                let d = win.dpi();
+                let hit = self
+                    .model
+                    .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d));
+                if hit != self.model.hover {
+                    self.model.hover = hit;
+                    win.invalidate();
+                }
+                Some(0)
+            }
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                if self.model.hover.take().is_some() {
+                    win.invalidate();
+                }
+                Some(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = m.point();
+                let d = win.dpi();
+                if let Some(hit) =
+                    self.model
+                        .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d))
+                    && self.model.apply(hit)
+                {
+                    win.invalidate();
+                }
+                Some(0)
+            }
+            WM_DESTROY => {
+                msg::post_quit(0);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    console::attach_parent();
+    if let Err(e) = dpi::enable_per_monitor_v2() {
+        eprintln!("per-monitor DPI awareness not set: {e}");
+    }
+    let _com = crow_win32::com::init_sta().ok();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.as_slice() {
+        [flag, path] if flag == "--snapshot" => snapshot(path),
+        [] => run(),
+        _ => {
+            eprintln!("usage: crowshell-settings [--snapshot out.png]");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> crow_win32::Result<()> {
+    let class = WindowClass::register(CLASS)?;
+    let opts = WindowOptions {
+        title: "Settings".into(),
+        kind: Default::default(),
+        width_dips: 920.0,
+        height_dips: 600.0,
+        no_redirection_bitmap: false,
+    };
+    let app = App {
+        model: Model::new()?,
+        surface: None,
+        tracking: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(app))?;
+    // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus.
+    match std::env::var("CROWSHELL_TEST_MONITOR")
+        .ok()
+        .filter(|v| v == "secondary")
+        .and_then(|_| monitor::secondary())
+    {
+        Some(m) => window.show_inactive_in(m.work),
+        None => window.show(),
+    }
+    msg::run_message_loop();
+    drop(window);
+    Ok(())
+}
+
+/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=0, 1 or 2) for design review.
+fn snapshot(path: &str) -> crow_win32::Result<()> {
+    let mut m = Model::new()?;
+    m.opaque = true;
+    m.section = std::env::var("CROWSHELL_SNAPSHOT_SECTION")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+        .min(SECTIONS.len() - 1);
+    let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(dpi::system_dpi);
+    let size = (920.0, 600.0);
+    let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
+    m.renderer.snapshot(w, h, d, path, |c| m.draw(c))?;
+    println!("settings snapshot {path}: section {}", m.section);
+    Ok(())
+}

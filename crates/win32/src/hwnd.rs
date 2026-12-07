@@ -110,6 +110,12 @@ impl Hwnd {
         };
     }
 
+    /// Posts a message to the window (any process's), without waiting.
+    pub fn post(self, msg: u32, wparam: usize, lparam: isize) -> bool {
+        // SAFETY: posting copies the values; the handle is validated by the system.
+        unsafe { PostMessageW(Some(self.raw()), msg, WPARAM(wparam), LPARAM(lparam)) }.is_ok()
+    }
+
     /// The first top-level window of a window class, for example to detect a second
     /// instance of our own program.
     pub fn find_by_class(class: &str) -> Option<Hwnd> {

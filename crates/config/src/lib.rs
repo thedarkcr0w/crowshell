@@ -1,0 +1,177 @@
+//! CrowShell user settings (spec §2: per-user settings, separate from machine policy).
+//!
+//! Stored as `key = value` lines in `%LOCALAPPDATA%\CrowShell\settings.ini`, so they are easy to
+//! read and to fix by hand. Unknown keys are kept when saving; bad values fall back to defaults
+//! (and are reported by [`Settings::parse`]), never to a broken state.
+//!
+//! Apps notify the running shell after saving by posting the registered window message named
+//! [`CHANGED_MESSAGE`] to the dock window, which then re-reads the file.
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
+/// Name of the registered window message that tells the shell the settings file changed.
+pub const CHANGED_MESSAGE: &str = "CrowShell.SettingsChanged";
+
+/// Which display the dock lives on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DockDisplay {
+    /// The primary display (Windows' choice).
+    #[default]
+    Primary,
+    /// The display with the most pixels.
+    Largest,
+    /// The n-th display in Windows' enumeration order (0-based).
+    Index(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub dock_display: DockDisplay,
+    /// Hide the stock taskbar while the dock runs (compatibility mode).
+    pub replace_taskbar: bool,
+    pub tooltips: bool,
+    pub previews: bool,
+    /// Lines this version does not understand, kept verbatim when saving.
+    extra: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            dock_display: DockDisplay::Primary,
+            replace_taskbar: true,
+            tooltips: true,
+            previews: true,
+            extra: Vec::new(),
+        }
+    }
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+impl Settings {
+    /// Parses settings text. Returns the settings and a list of problems (bad lines), each of
+    /// which left the default in place.
+    pub fn parse(text: &str) -> (Self, Vec<String>) {
+        let mut s = Self::default();
+        let mut problems = Vec::new();
+        for raw in text.trim_start_matches('\u{FEFF}').lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                problems.push(format!("not a key = value line: {line}"));
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            let ok = match k {
+                "dock.display" => match v {
+                    "primary" => Some(DockDisplay::Primary),
+                    "largest" => Some(DockDisplay::Largest),
+                    n => n.parse().ok().map(DockDisplay::Index),
+                }
+                .map(|d| s.dock_display = d)
+                .is_some(),
+                "dock.replace_taskbar" => parse_bool(v).map(|b| s.replace_taskbar = b).is_some(),
+                "dock.tooltips" => parse_bool(v).map(|b| s.tooltips = b).is_some(),
+                "dock.previews" => parse_bool(v).map(|b| s.previews = b).is_some(),
+                _ => {
+                    s.extra.push(raw.to_string());
+                    true
+                }
+            };
+            if !ok {
+                problems.push(format!("bad value for {k}: {v}"));
+            }
+        }
+        (s, problems)
+    }
+
+    pub fn to_text(&self) -> String {
+        let display = match self.dock_display {
+            DockDisplay::Primary => "primary".to_string(),
+            DockDisplay::Largest => "largest".to_string(),
+            DockDisplay::Index(n) => n.to_string(),
+        };
+        let mut out = format!(
+            "# CrowShell settings. Edit here or in CrowShell Settings.\n\
+             dock.display = {display}\n\
+             dock.replace_taskbar = {}\n\
+             dock.tooltips = {}\n\
+             dock.previews = {}\n",
+            self.replace_taskbar, self.tooltips, self.previews
+        );
+        for l in &self.extra {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn path() -> Option<PathBuf> {
+        Some(
+            PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                .join("CrowShell")
+                .join("settings.ini"),
+        )
+    }
+
+    /// Reads the user's settings (defaults if there is no file yet).
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| Self::parse(&t).0)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let p = Self::path().ok_or_else(|| std::io::Error::other("LOCALAPPDATA is not set"))?;
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Write then rename, so a crash never leaves a half-written file.
+        let tmp = p.with_extension("ini.tmp");
+        std::fs::write(&tmp, self.to_text())?;
+        std::fs::rename(&tmp, &p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_round_trip() {
+        let s = Settings::default();
+        let (back, problems) = Settings::parse(&s.to_text());
+        assert_eq!(back, s);
+        assert!(problems.is_empty());
+    }
+
+    #[test]
+    fn parses_values_and_keeps_unknown_lines() {
+        let (s, problems) = Settings::parse(
+            "\u{FEFF}dock.display = 1\ndock.replace_taskbar=off\nfuture.key = x\n# comment\n",
+        );
+        assert_eq!(s.dock_display, DockDisplay::Index(1));
+        assert!(!s.replace_taskbar);
+        assert!(problems.is_empty());
+        assert!(s.to_text().contains("future.key = x"));
+    }
+
+    #[test]
+    fn bad_values_fall_back_and_are_reported() {
+        let (s, problems) = Settings::parse("dock.tooltips = maybe\ngarbage\n");
+        assert!(s.tooltips);
+        assert_eq!(problems.len(), 2);
+    }
+}

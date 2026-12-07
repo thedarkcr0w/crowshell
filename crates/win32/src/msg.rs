@@ -72,6 +72,17 @@ impl Msg {
     }
 }
 
+/// A message id shared between processes and windows by name (`RegisterWindowMessageW`).
+pub fn register(name: &str) -> u32 {
+    let w = crate::wide(name);
+    // SAFETY: NUL-terminated name that outlives the call.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::PCWSTR(
+            w.as_ptr(),
+        ))
+    }
+}
+
 /// Runs the thread's message loop until `WM_QUIT`. The thread sleeps in `GetMessageW` while
 /// there is nothing to do: no polling, no timers unless a window asks for one.
 pub fn run_message_loop() -> i32 {

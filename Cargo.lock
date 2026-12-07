@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "crow-config"
+version = "0.0.1"
+
+[[package]]
 name = "crow-render"
 version = "0.0.1"
 dependencies = [
@@ -53,9 +57,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-settings"
+version = "0.0.1"
+dependencies = [
+ "crow-config",
+ "crow-render",
+ "crow-theme",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-shell"
 version = "0.0.1"
 dependencies = [
+ "crow-config",
  "crow-render",
  "crow-tasklist",
  "crow-theme",

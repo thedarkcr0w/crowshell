@@ -667,7 +667,7 @@ impl Launcher {
             }
             Foot::Settings => {
                 self.hide(win);
-                shell::open("ms-settings:")
+                crate::open_companion("crowshell-settings.exe", "ms-settings:")
             }
             Foot::Explorer => {
                 self.hide(win);

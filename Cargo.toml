@@ -16,6 +16,7 @@ windows-core = { version = "=0.101.0", default-features = false, features = ["st
 windows-numerics = { version = "=0.101.0", default-features = false }
 crow-win32 = { path = "crates/win32" }
 crow-render = { path = "crates/render" }
+crow-config = { path = "crates/config" }
 crow-tasklist = { path = "crates/tasklist" }
 crow-theme = { path = "crates/theme" }
 crow-ui = { path = "crates/ui" }

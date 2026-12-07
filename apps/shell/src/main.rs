@@ -50,6 +50,7 @@ use crow_win32::{
     dpi,
 };
 
+use crow_config::{DockDisplay, Settings};
 use crow_ui::menu;
 use dock::{Calendar, Dock};
 use glass::Glass;
@@ -70,6 +71,7 @@ const MI_CLOSE: usize = 3;
 const MI_DATE_SETTINGS: usize = 10;
 const MI_TASKS: usize = 12;
 const MI_FILES: usize = 13;
+const MI_SETTINGS: usize = 14;
 const MI_QUIT: usize = 11;
 
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
@@ -162,6 +164,10 @@ impl Tooltip {
 }
 
 struct App {
+    settings: Settings,
+    settings_msg: u32,
+    /// `--keep-taskbar` forces the stock taskbar to stay, whatever the settings say.
+    keep_taskbar: bool,
     preview: Option<(Window, WindowClass, preview::Mailbox)>,
     /// The app whose previews are showing (its key), and whether the cursor is over them.
     preview_for: Option<String>,
@@ -195,7 +201,12 @@ struct App {
 
 impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
+        let settings = Settings::load();
         Ok(Self {
+            hide_taskbar: hide_taskbar && settings.replace_taskbar,
+            keep_taskbar: !hide_taskbar,
+            settings,
+            settings_msg: msg::register(crow_config::CHANGED_MESSAGE),
             preview: None,
             preview_for: None,
             preview_hovered: false,
@@ -205,7 +216,6 @@ impl App {
             media: None,
             audio: None,
             launcher: None,
-            hide_taskbar,
             stock: None,
             hotkey: None,
             taskbar_created: crow_win32::taskbar::taskbar_created_message(),
@@ -419,6 +429,12 @@ impl App {
         let entries = vec![
             Header("CrowShell".into()),
             Item {
+                id: MI_SETTINGS,
+                glyph: '\u{E713}',
+                label: "Settings".into(),
+                danger: false,
+            },
+            Item {
                 id: MI_FILES,
                 glyph: '\u{EC50}',
                 label: "Files".into(),
@@ -464,6 +480,11 @@ impl App {
             MI_FILES => {
                 if let Err(e) = open_companion("crowshell-files.exe", "explorer.exe") {
                     eprintln!("could not start Files: {e}");
+                }
+            }
+            MI_SETTINGS => {
+                if let Err(e) = open_companion("crowshell-settings.exe", "ms-settings:") {
+                    eprintln!("could not start Settings: {e}");
                 }
             }
             MI_DATE_SETTINGS => {
@@ -516,6 +537,41 @@ impl App {
         }
     }
 
+    /// Settings saved by CrowShell Settings: re-read and apply what changed.
+    fn on_settings_changed(&mut self, win: Win) {
+        let new = Settings::load();
+        let old = core::mem::replace(&mut self.settings, new);
+        let want_hidden = self.settings.replace_taskbar && !self.keep_taskbar;
+        if want_hidden && self.stock.is_none() {
+            match StockTaskbar::hide() {
+                Ok(s) => self.stock = Some(s),
+                Err(e) => eprintln!("stock taskbar left as it is: {e}"),
+            }
+        } else if !want_hidden && self.stock.is_some() {
+            self.stock = None; // restores the stock taskbar
+        }
+        if !self.settings.previews {
+            self.hide_preview(win);
+        }
+        if !self.settings.tooltips
+            && let Some(t) = self.tooltip.as_mut()
+        {
+            t.hide();
+        }
+        self.tip_for = None;
+        if old.dock_display != self.settings.dock_display
+            || old.replace_taskbar != self.settings.replace_taskbar
+        {
+            // Move the band (new display, or the taskbar's space changed): register afresh.
+            self.register_appbar(win);
+            self.band = None;
+            self.glass = None;
+            self.reserve(win);
+        } else {
+            self.request_frame(win);
+        }
+    }
+
     /// Explorer restarted: its new taskbar forgot our appbar and is visible again.
     fn on_taskbar_created(&mut self, win: Win) {
         if let Some(s) = &self.stock {
@@ -529,7 +585,7 @@ impl App {
     /// Reserves the band at the bottom of the primary monitor, rebuilds the glass for it, and
     /// places the dock.
     fn reserve(&mut self, win: Win) {
-        let Some(mon) = monitor::primary() else {
+        let Some(mon) = dock_monitor(&monitor::all(), self.settings.dock_display) else {
             eprintln!("primary monitor unavailable");
             return;
         };
@@ -618,10 +674,9 @@ impl App {
     }
 
     fn update_tooltip(&mut self, win: Win) {
-        let hit = self
-            .dock
-            .hover
-            .filter(|_| self.dock.pressed.is_none() && self.preview_for.is_none());
+        let hit = self.dock.hover.filter(|_| {
+            self.settings.tooltips && self.dock.pressed.is_none() && self.preview_for.is_none()
+        });
         if hit == self.tip_for {
             return;
         }
@@ -727,6 +782,10 @@ impl App {
     }
 
     fn update_preview(&mut self, win: Win) {
+        if !self.settings.previews {
+            self.hide_preview(win);
+            return;
+        }
         match self.hovered_app_with_windows() {
             Some(i) => {
                 win.kill_timer(TIMER_PREVIEW_HIDE);
@@ -858,6 +917,10 @@ impl WindowHandler for App {
                     ab.window_pos_changed();
                 }
                 None
+            }
+            id if id == self.settings_msg && id != 0 => {
+                self.on_settings_changed(win);
+                Some(0)
             }
             id if id == self.taskbar_created && id != 0 => {
                 self.on_taskbar_created(win);
@@ -1388,5 +1451,80 @@ pub(crate) fn open_companion(exe: &str, fallback: &str) -> crow_win32::Result<()
     match ours {
         Some(p) => crow_win32::shell::open(&p.to_string_lossy()),
         None => crow_win32::shell::open(fallback),
+    }
+}
+
+/// The display the dock should use for `choice`, falling back to the primary display (or the
+/// first one) when the choice is not available, for example after a monitor was unplugged.
+fn dock_monitor(
+    all: &[(monitor::MonitorRects, bool)],
+    choice: DockDisplay,
+) -> Option<monitor::MonitorRects> {
+    let primary = || {
+        all.iter()
+            .find(|(_, p)| *p)
+            .or(all.first())
+            .map(|(m, _)| *m)
+    };
+    match choice {
+        DockDisplay::Primary => primary(),
+        DockDisplay::Largest => all
+            .iter()
+            .max_by_key(|(m, _)| m.monitor.width() as i64 * m.monitor.height() as i64)
+            .map(|(m, _)| *m),
+        DockDisplay::Index(n) => all.get(n).map(|(m, _)| *m).or_else(primary),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon(x: i32, w: i32, h: i32) -> monitor::MonitorRects {
+        let r = PxRect {
+            left: x,
+            top: 0,
+            right: x + w,
+            bottom: h,
+        };
+        monitor::MonitorRects {
+            monitor: r,
+            work: r,
+        }
+    }
+
+    #[test]
+    fn dock_display_choices() {
+        let all = vec![(mon(0, 1280, 1024), true), (mon(1280, 2560, 1440), false)];
+        assert_eq!(
+            dock_monitor(&all, DockDisplay::Primary)
+                .unwrap()
+                .monitor
+                .left,
+            0
+        );
+        assert_eq!(
+            dock_monitor(&all, DockDisplay::Largest)
+                .unwrap()
+                .monitor
+                .left,
+            1280
+        );
+        assert_eq!(
+            dock_monitor(&all, DockDisplay::Index(1))
+                .unwrap()
+                .monitor
+                .left,
+            1280
+        );
+        // A display that is gone falls back to the primary one.
+        assert_eq!(
+            dock_monitor(&all, DockDisplay::Index(5))
+                .unwrap()
+                .monitor
+                .left,
+            0
+        );
+        assert!(dock_monitor(&[], DockDisplay::Primary).is_none());
     }
 }

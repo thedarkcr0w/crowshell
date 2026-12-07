@@ -1,0 +1,20 @@
+[package]
+name = "crowshell-settings"
+description = "CrowShell Settings: the shell's own settings and shortcuts to Windows settings (spec §8)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crowshell-settings"
+path = "src/main.rs"
+
+[dependencies]
+crow-win32.workspace = true
+crow-render.workspace = true
+crow-theme.workspace = true
+crow-config.workspace = true
+
+[lints]
+workspace = true
