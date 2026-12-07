@@ -28,6 +28,8 @@
 
 mod apps;
 mod calendar_panel;
+mod clip_history;
+mod clip_panel;
 mod dock;
 mod glass;
 mod launcher;
@@ -74,6 +76,7 @@ const TRAY_CLASS: &str = "CrowShell.TrayPanel";
 const MONITOR_CLASS: &str = "CrowShell.SystemMonitor";
 const QUICK_CLASS: &str = "CrowShell.QuickSettings";
 const CALENDAR_CLASS: &str = "CrowShell.Calendar";
+const CLIP_CLASS: &str = "CrowShell.Clipboard";
 const MIRROR_CLASS: &str = "CrowShell.DockMirror";
 const SWITCHER_CLASS: &str = "CrowShell.Switcher";
 const OSD_CLASS: &str = "CrowShell.Osd";
@@ -149,6 +152,9 @@ const PC_MS: u32 = 2000;
 const TIMER_PREVIEW_HIDE: usize = 4;
 /// One-shot: a background app asked to quit has had time to exit.
 const TIMER_TRAY_QUIT: usize = 6;
+/// One-shot, after a clipboard history pick: Ctrl+V once the target window is in front.
+const TIMER_PASTE: usize = 7;
+const PASTE_DELAY_MS: u32 = 60;
 const TRAY_QUIT_MS: u32 = 3000;
 const PREVIEW_DELAY_MS: u32 = 450;
 const PREVIEW_GRACE_MS: u32 = 250;
@@ -257,6 +263,13 @@ struct App {
     calendar: Option<(Window, WindowClass, calendar_panel::Mailbox)>,
     calendar_open: bool,
     calendar_closed_at: Option<std::time::Instant>,
+    /// Clipboard history (Win+V): the items, shared with its panel.
+    clip: clip_panel::Shared,
+    clip_panel: Option<(Window, WindowClass, clip_panel::Mailbox)>,
+    clip_open: bool,
+    clip_closed_at: Option<std::time::Instant>,
+    /// The window in front when the clipboard panel opened: a pick pastes there.
+    clip_target: Option<crow_win32::Hwnd>,
     /// When the monitor closed itself (a click on the PC card then must not reopen it).
     monitor_closed_at: Option<std::time::Instant>,
     tray_panel: Option<(Window, WindowClass, tray_panel::Mailbox)>,
@@ -334,6 +347,11 @@ impl App {
             calendar: None,
             calendar_open: false,
             calendar_closed_at: None,
+            clip: std::rc::Rc::new(std::cell::RefCell::new(load_clip_history())),
+            clip_panel: None,
+            clip_open: false,
+            clip_closed_at: None,
+            clip_target: None,
             monitor_closed_at: None,
             tray_panel: None,
             tray_apps: Vec::new(),
@@ -428,6 +446,16 @@ impl App {
         }) {
             Ok(p) => self.calendar = Some(p),
             Err(e) => eprintln!("calendar unavailable: {e}"),
+        }
+        let shared = self.clip.clone();
+        match create_panel(CLIP_CLASS, "CrowShell clipboard", |mb| {
+            clip_panel::Panel::new(mb, shared)
+        }) {
+            Ok(p) => self.clip_panel = Some(p),
+            Err(e) => eprintln!("clipboard history unavailable: {e}"),
+        }
+        if let Err(e) = crow_win32::clipboard::listen(win) {
+            eprintln!("clipboard history not listening: {e}");
         }
         match create_osd() {
             Ok(p) => self.osd = Some(p),
@@ -1329,6 +1357,64 @@ impl App {
     }
 
     /// The calendar above the date card (also Win+N), or closes it.
+    /// Opens clipboard history above the Start tile, or closes it.
+    fn toggle_clipboard(&mut self, win: Win) {
+        if self.clip_open {
+            if let Some((w, _, _)) = &self.clip_panel {
+                w.win().post(clip_panel::HIDE, 0, 0);
+            }
+            return;
+        }
+        if self
+            .clip_closed_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400))
+        {
+            return;
+        }
+        let anchor = self.layout(win).start;
+        let Some(at) = self.panel_anchor(win, anchor) else {
+            return;
+        };
+        self.clip_target =
+            crow_win32::hwnd::foreground().filter(|h| h.process_id() != Some(std::process::id()));
+        if let Some((w, _, mailbox)) = &self.clip_panel {
+            *mailbox.borrow_mut() = Some(clip_panel::Request {
+                bottom_center: at,
+                reply_to: win,
+            });
+            w.win().post(clip_panel::SHOW, 0, 0);
+            self.clip_open = true;
+        }
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
+    }
+
+    /// Puts a history item on the clipboard, brings back the window the user came from, and
+    /// pastes into it (Ctrl+V a moment later, once it is in front).
+    fn paste_clip(&mut self, win: Win, id: u64) {
+        let content = self.clip.borrow().get(id).map(|i| i.content.clone());
+        let r = match content {
+            Some(clip_history::Content::Text(t)) => crow_win32::clipboard::set_text(win, &t),
+            Some(clip_history::Content::Image { dib, .. }) => {
+                crow_win32::clipboard::set_dib(win, &dib)
+            }
+            None => return,
+        };
+        if let Err(e) = r {
+            eprintln!("clipboard: could not set the item: {e}");
+            return;
+        }
+        if let Some(h) = self.clip_target.take() {
+            if h.is_minimized() {
+                h.show_restored();
+            }
+            h.activate();
+            win.kill_timer(TIMER_PASTE);
+            win.set_timer(TIMER_PASTE, PASTE_DELAY_MS);
+        }
+    }
+
     fn toggle_calendar(&mut self, win: Win) {
         if self.calendar_open {
             if let Some((w, _, _)) = &self.calendar {
@@ -2328,6 +2414,7 @@ impl WindowHandler for App {
                     Some(Action::QuickSettings) => self.toggle_quick(win),
                     Some(Action::Calendar) => self.toggle_calendar(win),
                     Some(Action::PowerMenu) => self.winx_menu(win),
+                    Some(Action::Clipboard) => self.toggle_clipboard(win),
                     Some(Action::SwitchOpenNext) => self.open_switcher(true),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false),
                     Some(Action::SwitchNext | Action::SwitchPrev) => {
@@ -2376,6 +2463,26 @@ impl WindowHandler for App {
             calendar_panel::CLOSED => {
                 self.calendar_open = false;
                 self.calendar_closed_at = Some(std::time::Instant::now());
+                Some(0)
+            }
+            crow_win32::clipboard::WM_CLIPBOARDUPDATE => {
+                if let Some(c) = crow_win32::clipboard::read(win) {
+                    self.clip.borrow_mut().add(c);
+                }
+                Some(0)
+            }
+            clip_panel::CLOSED => {
+                self.clip_open = false;
+                self.clip_closed_at = Some(std::time::Instant::now());
+                Some(0)
+            }
+            clip_panel::PASTE => {
+                self.paste_clip(win, m.wparam as u64);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_PASTE => {
+                win.kill_timer(TIMER_PASTE);
+                crow_win32::input::send_paste();
                 Some(0)
             }
             monitor_panel::PICKED => {
@@ -2465,6 +2572,9 @@ impl WindowHandler for App {
                 None
             }
             WM_DESTROY => {
+                crow_win32::clipboard::stop_listening(win);
+                win.kill_timer(TIMER_PASTE);
+                self.clip_panel = None;
                 win.kill_timer(TIMER_CLOCK);
                 win.kill_timer(TIMER_PC);
                 win.kill_timer(TIMER_TRAY_QUIT);
@@ -2507,6 +2617,7 @@ enum Mode {
     SnapshotMonitor(String),
     SnapshotQuick(String),
     SnapshotCalendar(String),
+    SnapshotClipboard(String),
     SnapshotOsd(String),
 }
 
@@ -2533,6 +2644,11 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--snapshot-osd" => {
                 mode = Mode::SnapshotOsd(it.next().ok_or("--snapshot-osd needs a file path")?);
+            }
+            "--snapshot-clipboard" => {
+                mode = Mode::SnapshotClipboard(
+                    it.next().ok_or("--snapshot-clipboard needs a file path")?,
+                );
             }
             "--snapshot-calendar" => {
                 mode = Mode::SnapshotCalendar(
@@ -2606,6 +2722,7 @@ fn main() -> ExitCode {
         Mode::SnapshotTray(path) => snapshot_tray(&path),
         Mode::SnapshotMonitor(path) => snapshot_monitor(&path).map(|()| 0),
         Mode::SnapshotCalendar(path) => calendar_panel::snapshot(&path).map(|()| 0),
+        Mode::SnapshotClipboard(path) => clip_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotOsd(path) => {
             osd::snapshot(&path, osd::Content::Volume(crow_win32::audio::peek())).map(|()| 0)
         }
@@ -2837,6 +2954,15 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
 
 /// Starts a CrowShell app that ships next to `crowshell.exe` (Files, Tasks), or `fallback` (the
 /// stock app) when it is missing.
+/// Clipboard history with the pins saved last time.
+fn load_clip_history() -> clip_history::History {
+    let mut h = clip_history::History::new();
+    if let Some(text) = clip_panel::pins_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        h.load_pins(&text);
+    }
+    h
+}
+
 pub(crate) fn open_companion(exe: &str, fallback: &str) -> crow_win32::Result<()> {
     match companion_path(exe) {
         Some(p) => crow_win32::shell::open(&p),

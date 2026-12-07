@@ -81,6 +81,8 @@ pub enum Action {
     MediaPrevious = 17,
     /// Win+X: the power menu.
     PowerMenu = 18,
+    /// Win+V: clipboard history.
+    Clipboard = 19,
 }
 
 impl Action {
@@ -105,6 +107,7 @@ impl Action {
             16 => Action::MediaNext,
             17 => Action::MediaPrevious,
             18 => Action::PowerMenu,
+            19 => Action::Clipboard,
             _ => return None,
         })
     }
@@ -130,6 +133,7 @@ impl Action {
             0x41 => Some(Action::QuickSettings),   // A
             0x4E => Some(Action::Calendar),        // N
             0x58 => Some(Action::PowerMenu),       // X
+            0x56 => Some(Action::Clipboard),       // V
             0x53 | 0x52 => Some(Action::Launcher), // S (search), R (run)
             _ => None,
         }
