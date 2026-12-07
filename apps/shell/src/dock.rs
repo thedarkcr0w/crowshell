@@ -114,6 +114,8 @@ pub struct Dock {
     pub volume: Option<(f32, bool)>,
     /// What is playing; `None` when nothing is.
     pub media: Option<crow_win32::media::NowPlaying>,
+    /// Internet connection; `None` when offline.
+    pub network: Option<crow_win32::network::Status>,
 }
 
 impl Dock {
@@ -133,6 +135,7 @@ impl Dock {
             quit_armed: false,
             volume: None,
             media: None,
+            network: None,
         })
     }
 
@@ -179,8 +182,12 @@ impl Dock {
             + 24.0)
             .max(64.0)
             .ceil();
-        let volume_w =
-            (12.0 + 18.0 + 6.0 + r.measure(&utf16("100%"), &st.card_value) + 12.0).ceil();
+        let volume_w = (crate::layout::NETWORK_W
+            + 22.0
+            + 6.0
+            + r.measure(&utf16("100%"), &st.card_value)
+            + 12.0)
+            .ceil();
         Layout::new(
             self.apps.items.len(),
             MEDIA_W,
@@ -278,6 +285,18 @@ impl Dock {
                 }
                 None => utf16("Nothing playing"),
             }),
+            Hit::Network => Some(utf16(&match &self.network {
+                Some(n) => {
+                    let kind = match n.kind {
+                        crow_win32::network::Kind::Wifi(_) => "Wi-Fi",
+                        crow_win32::network::Kind::Cellular => "Cellular",
+                        crow_win32::network::Kind::Ethernet => "Ethernet",
+                    };
+                    let access = if n.internet { "" } else { " (no internet)" };
+                    format!("{kind}: {}{access}  ·  click for settings", n.name)
+                }
+                None => "Not connected  ·  click for settings".to_string(),
+            })),
             Hit::Volume => Some(utf16(match self.volume {
                 Some((_, true)) => "Muted  ·  click to unmute",
                 Some(_) => "Volume  ·  scroll to change, click to mute",
@@ -427,7 +446,34 @@ impl Dock {
 
         // Volume card: Segoe Fluent Icons speaker glyph and level.
         let v = at(l.volume);
-        c.fill_round_rect(v, CARD_RADIUS, tile_bg(Hit::Volume, false).unwrap_or(CARD));
+        let status_bg = tile_bg(Hit::Volume, false)
+            .or(tile_bg(Hit::Network, false))
+            .unwrap_or(CARD);
+        c.fill_round_rect(v, CARD_RADIUS, status_bg);
+        // Network glyph (Segoe Fluent Icons): Wi-Fi bars, cellular, Ethernet, or offline.
+        use crow_win32::network::Kind;
+        let (net_glyph, net_color) = match &self.network {
+            None => ('\u{F384}', MUTED),
+            Some(n) => {
+                let g = match n.kind {
+                    Kind::Wifi(Some(b)) if b <= 1 => '\u{E872}',
+                    Kind::Wifi(Some(b)) if b <= 2 => '\u{E873}',
+                    Kind::Wifi(Some(b)) if b <= 3 => '\u{E874}',
+                    Kind::Wifi(_) => '\u{E701}',
+                    Kind::Cellular => '\u{EC3B}',
+                    Kind::Ethernet => '\u{E839}',
+                };
+                (g, if n.internet { TEXT } else { MUTED })
+            }
+        };
+        let n = at(l.network);
+        c.text(
+            &utf16(&net_glyph.to_string()),
+            &self.styles.glyph,
+            Rect::new(n.x + 8.0, n.y, 22.0, n.h),
+            net_color,
+        );
+        let v = Rect::new(n.right(), v.y, v.right() - n.right(), v.h);
         let (glyph, label) = match self.volume {
             None => ('\u{E74F}', "—".to_string()),
             Some((_, true)) => ('\u{E74F}', "Muted".to_string()),
@@ -449,13 +495,13 @@ impl Dock {
         c.text(
             &utf16(&glyph.to_string()),
             &self.styles.glyph,
-            Rect::new(v.x + 10.0, v.y, 22.0, v.h),
+            Rect::new(v.x, v.y, 22.0, v.h),
             gc,
         );
         c.text(
             &utf16(&label),
             &self.styles.card_value,
-            Rect::new(v.x + 36.0, v.y, v.w - 40.0, v.h),
+            Rect::new(v.x + 26.0, v.y, v.w - 30.0, v.h),
             gc,
         );
 

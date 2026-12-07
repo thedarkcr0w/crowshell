@@ -15,6 +15,7 @@ workspace = true
 features = [
     "Foundation",
     "Media_Control",
+    "Networking_Connectivity",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Media_Audio",

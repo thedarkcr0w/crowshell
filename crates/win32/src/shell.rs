@@ -174,7 +174,13 @@ fn fix_alpha(data: &mut [u8]) {
 
 /// Starts an app by the parsing name from [`installed_apps`].
 pub fn open_app(parsing: &str) -> crate::Result<()> {
-    let target = crate::wide(&format!("shell:AppsFolder\\{parsing}"));
+    open(&format!("shell:AppsFolder\\{parsing}"))
+}
+
+/// Opens a file, folder, program or URI (such as `ms-settings:network-status`) the way the
+/// shell would on a double-click.
+pub fn open(target: &str) -> crate::Result<()> {
+    let target = crate::wide(target);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,

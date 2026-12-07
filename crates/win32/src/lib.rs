@@ -19,6 +19,7 @@ pub mod icon;
 pub mod media;
 pub mod monitor;
 pub mod msg;
+pub mod network;
 pub mod process;
 pub mod shell;
 pub mod taskbar;

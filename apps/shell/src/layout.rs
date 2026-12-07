@@ -13,6 +13,8 @@ use crate::theme::{BAR_H, GAP, PAD_X, PAD_Y, TILE};
 /// Space between app tiles.
 pub const APP_GAP: f32 = 2.0;
 const SEP_H: f32 = 22.0;
+/// Width of the network part at the left of the quick-status card.
+pub const NETWORK_W: f32 = 34.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
@@ -22,7 +24,9 @@ pub struct Layout {
     pub apps: Vec<Rect>,
     pub sep: Rect,
     pub media: Rect,
+    /// The quick-status card; `network` is its left part, the rest is volume.
     pub volume: Rect,
+    pub network: Rect,
     pub date: Rect,
     pub clock: Rect,
 }
@@ -32,6 +36,7 @@ pub enum Hit {
     Start,
     App(usize),
     Media,
+    Network,
     Volume,
     Date,
     Clock,
@@ -61,6 +66,7 @@ impl Layout {
         let sep = Rect::new(end + GAP, (BAR_H - SEP_H) / 2.0, 1.0, SEP_H);
         let media = Rect::new(sep.right() + GAP, PAD_Y, media_w, TILE);
         let volume = Rect::new(media.right() + GAP, PAD_Y, volume_w, TILE);
+        let network = Rect::new(volume.x, volume.y, NETWORK_W.min(volume_w), TILE);
         let date = Rect::new(volume.right() + GAP, PAD_Y, date_w, TILE);
         let clock = Rect::new(date.right() + GAP, PAD_Y, clock_w, TILE);
         Self {
@@ -70,6 +76,7 @@ impl Layout {
             sep,
             media,
             volume,
+            network,
             date,
             clock,
         }
@@ -84,6 +91,9 @@ impl Layout {
         }
         if self.media.contains(x, y) {
             return Some(Hit::Media);
+        }
+        if self.network.contains(x, y) {
+            return Some(Hit::Network);
         }
         if self.volume.contains(x, y) {
             return Some(Hit::Volume);

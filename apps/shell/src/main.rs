@@ -63,6 +63,7 @@ const RELAYOUT: u32 = WM_APP + 3;
 const FRAME: u32 = WM_APP + 4;
 const NOTIFY_AUDIO: u32 = WM_APP + 5;
 const NOTIFY_MEDIA: u32 = WM_APP + 6;
+const NOTIFY_NETWORK: u32 = WM_APP + 7;
 
 const HOTKEY_RESTORE: i32 = 1;
 
@@ -144,6 +145,7 @@ impl Tooltip {
 }
 
 struct App {
+    network: Option<crow_win32::network::Watch>,
     media: Option<crow_win32::media::Media>,
     audio: Option<crow_win32::audio::Volume>,
     launcher: Option<(Window, WindowClass)>,
@@ -170,6 +172,7 @@ struct App {
 impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         Ok(Self {
+            network: None,
             media: None,
             audio: None,
             launcher: None,
@@ -230,6 +233,11 @@ impl App {
             Err(e) => eprintln!("volume unavailable: {e}"),
         }
         self.media = Some(crow_win32::media::Media::start(win, NOTIFY_MEDIA));
+        self.dock.network = crow_win32::network::current();
+        match crow_win32::network::Watch::start(win, NOTIFY_NETWORK) {
+            Ok(w) => self.network = Some(w),
+            Err(e) => eprintln!("network status changes unavailable: {e}"),
+        }
         match create_launcher(win.dpi()) {
             Ok(l) => self.launcher = Some(l),
             Err(e) => eprintln!("launcher unavailable: {e}"),
@@ -422,6 +430,7 @@ impl App {
                 None => return tip.hide(),
             },
             Hit::Media => l.media,
+            Hit::Network => l.network,
             Hit::Volume => l.volume,
             Hit::Date => l.date,
             Hit::Clock => l.clock,
@@ -544,6 +553,14 @@ impl WindowHandler for App {
                 win.close(); // WM_DESTROY restores the stock taskbar
                 Some(0)
             }
+            NOTIFY_NETWORK => {
+                let now = crow_win32::network::current();
+                if now != self.dock.network {
+                    self.dock.network = now;
+                    self.request_frame(win);
+                }
+                Some(0)
+            }
             NOTIFY_MEDIA => {
                 let now = self.media.as_ref().and_then(|m| m.current());
                 if now != self.dock.media {
@@ -658,6 +675,11 @@ impl WindowHandler for App {
                     match hit {
                         Some(Hit::App(i)) => self.dock.click_app(i),
                         Some(Hit::Start) => self.toggle_launcher(win),
+                        Some(Hit::Network) => {
+                            if let Err(e) = crow_win32::shell::open("ms-settings:network-status") {
+                                eprintln!("network settings: {e}");
+                            }
+                        }
                         Some(Hit::Media) => {
                             if let Some(m) = &self.media {
                                 m.toggle();
@@ -721,6 +743,7 @@ impl WindowHandler for App {
                 self.tooltip = None;
                 self.launcher = None;
                 self.audio = None;
+                self.network = None;
                 self.hotkey = None;
                 self.appbar = None; // ABM_REMOVE: give the band back
                 self.stock = None; // restore the stock taskbar
@@ -874,6 +897,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
     dock.cal = Calendar::now().0;
     dock.volume = crow_win32::audio::peek();
     dock.media = crow_win32::media::peek();
+    dock.network = crow_win32::network::current();
 
     let band = PxRect {
         top: mon.work.bottom - dpi::to_px(band_h(), d),
