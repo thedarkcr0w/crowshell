@@ -49,3 +49,28 @@ unsafe extern "system" fn handler(_ctrl: u32) -> BOOL {
     }
     BOOL::from(true)
 }
+
+/// Turns on VT sequence processing (colors, cursor moves) for this console's output, so a
+/// console program can print styled text in conhost too. Returns false without a console.
+/// <https://learn.microsoft.com/en-us/windows/console/console-virtual-terminal-sequences>
+pub fn enable_vt() -> bool {
+    use windows::Win32::System::Console::{
+        CONSOLE_MODE, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
+        GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleMode,
+    };
+    // SAFETY: plain queries on our own standard output handle; `mode` outlives the call.
+    unsafe {
+        let Ok(h) = GetStdHandle(STD_OUTPUT_HANDLE) else {
+            return false;
+        };
+        let mut mode = CONSOLE_MODE::default();
+        if GetConsoleMode(h, &mut mode).is_err() {
+            return false;
+        }
+        SetConsoleMode(
+            h,
+            mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        )
+        .is_ok()
+    }
+}

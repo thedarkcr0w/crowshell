@@ -47,6 +47,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowfetch"
+version = "0.0.1"
+dependencies = [
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-files"
 version = "0.0.1"
 dependencies = [
@@ -90,6 +97,16 @@ dependencies = [
 
 [[package]]
 name = "crowshell-tasks"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-terminal"
 version = "0.0.1"
 dependencies = [
  "crow-render",

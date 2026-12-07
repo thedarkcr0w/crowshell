@@ -97,8 +97,8 @@ const MI_WINX: usize = 100;
 /// The Win+X power menu: glyph, label, what it opens (`crowshell:` a CrowShell app,
 /// `admin:` elevated, `launcher`, `session:` a power action), and a separator before it.
 const WINX: [(char, &str, &str, bool); 18] = [
-    ('\u{E756}', "Terminal", "wt.exe", false),
-    ('\u{E7EF}', "Terminal (Admin)", "admin:wt.exe", false),
+    ('\u{E756}', "Terminal", "terminal", false),
+    ('\u{E7EF}', "Terminal (Admin)", "terminal-admin", false),
     ('\u{E9D9}', "Tasks", "crowshell:crowshell-tasks.exe", true),
     (
         '\u{E713}',
@@ -873,9 +873,12 @@ impl App {
                 "restart" => session::restart(),
                 _ => session::shut_down(),
             }
-        } else if *target == "wt.exe" {
-            // Windows Terminal, or PowerShell where it is not installed.
-            crow_win32::shell::open("wt.exe").or_else(|_| crow_win32::shell::open("powershell.exe"))
+        } else if *target == "terminal" {
+            // CrowShell Terminal, or PowerShell where it is not next to the dock.
+            open_companion("crowshell-terminal.exe", "powershell.exe")
+        } else if *target == "terminal-admin" {
+            let ours = companion_path("crowshell-terminal.exe");
+            crow_win32::shell::run_as(ours.as_deref().unwrap_or("powershell.exe"), "")
         } else {
             crow_win32::shell::open(target)
         };
@@ -2832,14 +2835,19 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
 /// Starts a CrowShell app that ships next to `crowshell.exe` (Files, Tasks), or `fallback` (the
 /// stock app) when it is missing.
 pub(crate) fn open_companion(exe: &str, fallback: &str) -> crow_win32::Result<()> {
-    let ours = std::env::current_exe()
-        .ok()
-        .and_then(|p| Some(p.parent()?.join(exe)))
-        .filter(|p| p.is_file());
-    match ours {
-        Some(p) => crow_win32::shell::open(&p.to_string_lossy()),
+    match companion_path(exe) {
+        Some(p) => crow_win32::shell::open(&p),
         None => crow_win32::shell::open(fallback),
     }
+}
+
+/// A CrowShell app next to the dock's executable, when it is there.
+fn companion_path(exe: &str) -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.parent()?.join(exe)))
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 /// The display the dock should use for `choice`, falling back to the primary display (or the

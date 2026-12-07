@@ -327,6 +327,12 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "crowshell:crowshell-tasks.exe",
     ),
     (
+        "Terminal",
+        "terminal powershell cmd command prompt console shell crowshell",
+        '\u{E756}',
+        "crowshell:crowshell-terminal.exe",
+    ),
+    (
         "CrowShell Settings",
         "settings crowshell dock",
         '\u{E713}',

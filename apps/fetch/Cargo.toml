@@ -1,0 +1,17 @@
+[package]
+name = "crowfetch"
+description = "crowfetch: this PC at a glance, in the terminal (CrowShell's own system summary)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crowfetch"
+path = "src/main.rs"
+
+[dependencies]
+crow-win32.workspace = true
+
+[lints]
+workspace = true

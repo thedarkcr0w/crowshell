@@ -30,6 +30,7 @@ pub mod personalize;
 pub mod power;
 pub mod process;
 pub mod procs;
+pub mod pty;
 pub mod services;
 pub mod session;
 pub mod shell;

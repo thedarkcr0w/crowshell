@@ -6,8 +6,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 pub use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 
 /// Whether a key (for example [`VK_CONTROL`]) is down for the message being handled
@@ -23,6 +23,9 @@ pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND,
     WM_SYSKEYDOWN, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP,
+};
+pub use windows::Win32::UI::WindowsAndMessaging::{
+    WM_KILLFOCUS, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SYSCHAR,
 };
 
 /// `WM_SYSCOMMAND` command that opens the Start menu when passed to `DefWindowProcW`

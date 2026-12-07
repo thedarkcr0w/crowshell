@@ -461,6 +461,19 @@ impl Win {
         let _ = unsafe { TrackMouseEvent(&mut tme) };
     }
 
+    /// Sends mouse input to this window while a button is held, even outside it (dragging).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setcapture>
+    pub fn set_capture(self) {
+        // SAFETY: a plain call on our own window.
+        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.0.raw()) };
+    }
+
+    /// Ends [`Win::set_capture`].
+    pub fn release_capture(self) {
+        // SAFETY: no arguments; harmless without capture.
+        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
+    }
+
     pub fn post(self, msg: u32, wparam: usize, lparam: isize) {
         // SAFETY: posting copies the values; no pointers are transferred.
         let _ = unsafe { PostMessageW(Some(self.0.raw()), msg, WPARAM(wparam), LPARAM(lparam)) };
