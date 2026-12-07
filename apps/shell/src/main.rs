@@ -91,6 +91,41 @@ const MI_SETTINGS: usize = 14;
 const MI_TRAY_OPEN: usize = 20;
 const MI_TRAY_QUIT: usize = 21;
 const MI_QUIT: usize = 11;
+/// Win+X menu items: `MI_WINX + index` into [`WINX`].
+const MI_WINX: usize = 100;
+
+/// The Win+X power menu: glyph, label, what it opens (`crowshell:` a CrowShell app,
+/// `admin:` elevated, `launcher`, `session:` a power action), and a separator before it.
+const WINX: [(char, &str, &str, bool); 18] = [
+    ('\u{E756}', "Terminal", "wt.exe", false),
+    ('\u{E7EF}', "Terminal (Admin)", "admin:wt.exe", false),
+    ('\u{E9D9}', "Tasks", "crowshell:crowshell-tasks.exe", true),
+    (
+        '\u{E713}',
+        "Settings",
+        "crowshell:crowshell-settings.exe",
+        false,
+    ),
+    ('\u{EC50}', "Files", "crowshell:crowshell-files.exe", false),
+    ('\u{E721}', "Search and run", "launcher", false),
+    ('\u{E772}', "Device Manager", "devmgmt.msc", true),
+    ('\u{EDA2}', "Disk Management", "diskmgmt.msc", false),
+    ('\u{E7F8}', "Computer Management", "compmgmt.msc", false),
+    ('\u{E7BA}', "Event Viewer", "eventvwr.msc", false),
+    ('\u{E839}', "Network Connections", "ncpa.cpl", false),
+    ('\u{E945}', "Power Options", "ms-settings:powersleep", false),
+    (
+        '\u{E7EE}',
+        "Installed apps",
+        "ms-settings:appsfeatures",
+        false,
+    ),
+    ('\u{E72E}', "Lock", "session:lock", true),
+    ('\u{F3B1}', "Sign out", "session:signout", false),
+    ('\u{E708}', "Sleep", "session:sleep", false),
+    ('\u{E777}', "Restart", "session:restart", false),
+    ('\u{E7E8}', "Shut down", "session:shutdown", false),
+];
 
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
 const NOTIFY_APPBAR: u32 = WM_APP + 2;
@@ -799,6 +834,56 @@ impl App {
         self.open_menu(win, anchor, entries);
     }
 
+    /// The Win+X power menu above the Start tile.
+    fn winx_menu(&mut self, win: Win) {
+        use menu::Entry::*;
+        let mut entries = vec![Header("Power menu".into())];
+        for (i, (glyph, label, target, sep)) in WINX.iter().enumerate() {
+            if *sep {
+                entries.push(Separator);
+            }
+            entries.push(Item {
+                id: MI_WINX + i,
+                glyph: *glyph,
+                label: (*label).into(),
+                danger: target.starts_with("session:") && *label != "Lock",
+            });
+        }
+        let anchor = self.layout(win).start;
+        self.open_menu(win, anchor, entries);
+    }
+
+    fn winx_pick(&mut self, win: Win, i: usize) {
+        let Some((_, _, target, _)) = WINX.get(i) else {
+            return;
+        };
+        let r = if let Some(exe) = target.strip_prefix("crowshell:") {
+            open_companion(exe, "ms-settings:")
+        } else if let Some(exe) = target.strip_prefix("admin:") {
+            crow_win32::shell::run_as(exe, "")
+        } else if *target == "launcher" {
+            self.toggle_launcher(win);
+            Ok(())
+        } else if let Some(action) = target.strip_prefix("session:") {
+            use crow_win32::session;
+            match action {
+                "lock" => session::lock(),
+                "signout" => session::sign_out(),
+                "sleep" => session::sleep(),
+                "restart" => session::restart(),
+                _ => session::shut_down(),
+            }
+        } else if *target == "wt.exe" {
+            // Windows Terminal, or PowerShell where it is not installed.
+            crow_win32::shell::open("wt.exe").or_else(|_| crow_win32::shell::open("powershell.exe"))
+        } else {
+            crow_win32::shell::open(target)
+        };
+        if let Err(e) = r {
+            eprintln!("could not open {target}: {e}");
+        }
+    }
+
     fn clock_menu(&mut self, win: Win) {
         use menu::Entry::*;
         let entries = vec![
@@ -845,6 +930,10 @@ impl App {
     }
 
     fn on_menu_pick(&mut self, win: Win, id: usize) {
+        if (MI_WINX..MI_WINX + WINX.len()).contains(&id) {
+            self.winx_pick(win, id - MI_WINX);
+            return;
+        }
         match id {
             MI_QUIT => win.close(),
             MI_TRAY_OPEN | MI_TRAY_QUIT => {
@@ -2219,6 +2308,7 @@ impl WindowHandler for App {
                     Some(Action::Tasks) => companion("crowshell-tasks.exe", "taskmgr.exe"),
                     Some(Action::QuickSettings) => self.toggle_quick(win),
                     Some(Action::Calendar) => self.toggle_calendar(win),
+                    Some(Action::PowerMenu) => self.winx_menu(win),
                     Some(Action::SwitchOpenNext) => self.open_switcher(true),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false),
                     Some(Action::SwitchNext | Action::SwitchPrev) => {

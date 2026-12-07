@@ -217,6 +217,24 @@ pub fn run(program: &str, args: &str) -> crate::Result<()> {
     unsafe { ShellExecuteExW(&mut info) }
 }
 
+/// Runs `program` elevated: Windows shows its UAC prompt (`runas` verb), nothing is bypassed.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw>
+pub fn run_as(program: &str, args: &str) -> crate::Result<()> {
+    let program = crate::wide(program);
+    let args = crate::wide(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(program.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: `info` and both strings outlive the call; no process handle is requested.
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::fix_alpha;

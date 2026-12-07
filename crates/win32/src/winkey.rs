@@ -3,8 +3,8 @@
 //!
 //! A `WH_KEYBOARD_LL` hook on its own thread holds a Windows key press back until it is clear
 //! what it is for. Released alone: Windows never saw it, so Start cannot open, and the dock is
-//! told to open its launcher. Win+E, Win+I, Win+A and Win+N open CrowShell's Files, Settings,
-//! quick settings and calendar, and Ctrl+Shift+Esc opens Tasks ([`Action`]). Any other key
+//! told to open its launcher (also Win+S and Win+R). Win+E, Win+I, Win+A, Win+N and Win+X
+//! open CrowShell's Files, Settings, quick settings, calendar and power menu, and Ctrl+Shift+Esc opens Tasks ([`Action`]). Any other key
 //! first (Win+R, Win+Shift+S...): the held press is replayed just before that key, so every
 //! other shortcut still works. Alt+Tab opens CrowShell's window switcher: Tab and Shift+Tab
 //! (or the arrows) move while Alt is held, Esc cancels, releasing Alt switches. The volume and
@@ -79,6 +79,8 @@ pub enum Action {
     MediaPlayPause = 15,
     MediaNext = 16,
     MediaPrevious = 17,
+    /// Win+X: the power menu.
+    PowerMenu = 18,
 }
 
 impl Action {
@@ -102,6 +104,7 @@ impl Action {
             15 => Action::MediaPlayPause,
             16 => Action::MediaNext,
             17 => Action::MediaPrevious,
+            18 => Action::PowerMenu,
             _ => return None,
         })
     }
@@ -122,10 +125,12 @@ impl Action {
     /// The Win+<key> shortcuts CrowShell takes over.
     fn for_key(vk: u32) -> Option<Self> {
         match vk {
-            0x45 => Some(Action::Files),         // E
-            0x49 => Some(Action::Settings),      // I
-            0x41 => Some(Action::QuickSettings), // A
-            0x4E => Some(Action::Calendar),      // N
+            0x45 => Some(Action::Files),           // E
+            0x49 => Some(Action::Settings),        // I
+            0x41 => Some(Action::QuickSettings),   // A
+            0x4E => Some(Action::Calendar),        // N
+            0x58 => Some(Action::PowerMenu),       // X
+            0x53 | 0x52 => Some(Action::Launcher), // S (search), R (run)
             _ => None,
         }
     }
@@ -793,10 +798,10 @@ mod tests {
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow); // auto-repeat
         assert_eq!(s.key(VK_LWIN, false, true), Verdict::Do(Action::Launcher));
-        // Win+R: Windows' shortcut, the R press replays Win first; the rest passes.
+        // Win+D: Windows' shortcut, the D press replays Win first; the rest passes.
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
-        assert_eq!(s.key(0x52, true, true), Verdict::ReplayWinThen);
-        assert_eq!(s.key(0x52, false, true), Verdict::Pass);
+        assert_eq!(s.key(0x44, true, true), Verdict::ReplayWinThen);
+        assert_eq!(s.key(0x44, false, true), Verdict::Pass);
         assert_eq!(s.key(VK_LWIN, false, true), Verdict::Pass);
         // Win+E: CrowShell's; E and the Win release are swallowed, no launcher.
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);

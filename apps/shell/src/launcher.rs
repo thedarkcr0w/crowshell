@@ -12,6 +12,9 @@
 //! The footer shows the user, Settings, File Explorer and a power button; the power row (lock,
 //! sign out, sleep, restart, shut down) needs a second click, which is the confirmation.
 //!
+//! Typing also finds Windows Settings pages and CrowShell's apps (not listed under "All apps"),
+//! and when nothing matches, Enter runs what was typed (a command, a path or a URL), like Win+R.
+//!
 //! Known gaps: no IME composition UI of our own (the default IME window is used), no pinned
 //! apps, no recent items; the app list is read once at startup.
 
@@ -137,6 +140,8 @@ struct LApp {
     search_name: String,
     parsing: String,
     icon: Option<Image>,
+    /// A Settings page or CrowShell app (found by typing only), drawn with this glyph.
+    glyph: Option<char>,
 }
 
 struct Styles {
@@ -150,6 +155,184 @@ struct Styles {
     avatar: TextStyle,
     pill: TextStyle,
 }
+
+/// Settings pages (and CrowShell's apps) the launcher finds: name, extra words, glyph, target.
+const PAGES: &[(&str, &str, char, &str)] = &[
+    (
+        "Display",
+        "screen resolution scale monitor hdr",
+        '\u{E7F4}',
+        "uri:ms-settings:display",
+    ),
+    (
+        "Sound",
+        "audio volume speakers microphone output",
+        '\u{E767}',
+        "uri:ms-settings:sound",
+    ),
+    (
+        "Bluetooth & devices",
+        "bluetooth devices pair",
+        '\u{E702}',
+        "uri:ms-settings:bluetooth",
+    ),
+    (
+        "Wi-Fi",
+        "wifi wireless network",
+        '\u{E701}',
+        "uri:ms-settings:network-wifi",
+    ),
+    (
+        "Network & internet",
+        "network ethernet internet vpn proxy",
+        '\u{E839}',
+        "uri:ms-settings:network-status",
+    ),
+    (
+        "Personalization",
+        "personalize wallpaper colors themes",
+        '\u{E771}',
+        "uri:ms-settings:personalization",
+    ),
+    (
+        "Background",
+        "wallpaper desktop picture",
+        '\u{E91B}',
+        "uri:ms-settings:personalization-background",
+    ),
+    (
+        "Colors",
+        "accent dark light mode",
+        '\u{E790}',
+        "uri:ms-settings:colors",
+    ),
+    (
+        "Installed apps",
+        "apps uninstall programs features",
+        '\u{E71D}',
+        "uri:ms-settings:appsfeatures",
+    ),
+    (
+        "Default apps",
+        "defaults browser open with",
+        '\u{E7AC}',
+        "uri:ms-settings:defaultapps",
+    ),
+    (
+        "Startup apps",
+        "startup login boot",
+        '\u{E7B5}',
+        "uri:ms-settings:startupapps",
+    ),
+    (
+        "Your account",
+        "account user profile sign-in",
+        '\u{E77B}',
+        "uri:ms-settings:yourinfo",
+    ),
+    (
+        "Date & time",
+        "date time clock timezone",
+        '\u{E787}',
+        "uri:ms-settings:dateandtime",
+    ),
+    (
+        "Language & region",
+        "language region keyboard layout locale",
+        '\u{E775}',
+        "uri:ms-settings:regionlanguage",
+    ),
+    (
+        "Gaming",
+        "game bar mode capture",
+        '\u{E7FC}',
+        "uri:ms-settings:gaming-gamebar",
+    ),
+    (
+        "Accessibility",
+        "ease of access narrator magnifier",
+        '\u{E776}',
+        "uri:ms-settings:easeofaccess",
+    ),
+    (
+        "Privacy & security",
+        "privacy permissions security",
+        '\u{E72E}',
+        "uri:ms-settings:privacy",
+    ),
+    (
+        "Windows Update",
+        "update upgrade patch",
+        '\u{E895}',
+        "uri:ms-settings:windowsupdate",
+    ),
+    (
+        "Storage",
+        "storage disk space cleanup",
+        '\u{EDA2}',
+        "uri:ms-settings:storagesense",
+    ),
+    (
+        "Power & battery",
+        "power sleep battery screen timeout",
+        '\u{E945}',
+        "uri:ms-settings:powersleep",
+    ),
+    (
+        "Mouse",
+        "mouse pointer cursor",
+        '\u{E962}',
+        "uri:ms-settings:mousetouchpad",
+    ),
+    (
+        "Keyboard and typing",
+        "keyboard typing",
+        '\u{E765}',
+        "uri:ms-settings:typing",
+    ),
+    (
+        "Notifications",
+        "notifications focus do not disturb",
+        '\u{EA8F}',
+        "uri:ms-settings:notifications",
+    ),
+    (
+        "Night light",
+        "night light blue warm",
+        '\u{E706}',
+        "uri:ms-settings:nightlight",
+    ),
+    (
+        "Printers & scanners",
+        "printer scanner print",
+        '\u{E749}',
+        "uri:ms-settings:printers",
+    ),
+    (
+        "Control Panel",
+        "control panel classic",
+        '\u{E713}',
+        "uri:control",
+    ),
+    (
+        "Files",
+        "file explorer folders crowshell",
+        '\u{EC50}',
+        "crowshell:crowshell-files.exe",
+    ),
+    (
+        "Tasks",
+        "task manager processes crowshell",
+        '\u{E9D9}',
+        "crowshell:crowshell-tasks.exe",
+    ),
+    (
+        "CrowShell Settings",
+        "settings crowshell dock",
+        '\u{E713}',
+        "crowshell:crowshell-settings.exe",
+    ),
+];
 
 /// The launcher's state and drawing, shared by the window and `--snapshot-launcher`.
 pub struct Model {
@@ -186,7 +369,7 @@ impl Model {
             avatar: renderer.text_style(FONT, 13.0, S, Align::Center)?,
             pill: renderer.text_style(FONT, 11.5, N, Align::Leading)?,
         };
-        Ok(Self {
+        let mut m = Self {
             renderer,
             styles,
             apps: Vec::new(),
@@ -199,7 +382,9 @@ impl Model {
             user: utf16(&session::display_name()),
             power_open: false,
             foot_hover: None,
-        })
+        };
+        m.add_pages();
+        Ok(m)
     }
 
     /// Footer controls and their rectangles (relative to the panel).
@@ -258,6 +443,7 @@ impl Model {
                 search_name: a.name.to_lowercase(),
                 parsing: a.parsing,
                 icon,
+                glyph: None,
             },
         );
     }
@@ -267,11 +453,32 @@ impl Model {
         self.refilter();
     }
 
+    /// Settings pages and CrowShell's apps, found by typing (not shown under "All apps").
+    fn add_pages(&mut self) {
+        for (name, keywords, glyph, target) in PAGES {
+            let pos = self
+                .apps
+                .partition_point(|x| x.search_name < name.to_lowercase());
+            self.apps.insert(
+                pos,
+                LApp {
+                    name: utf16(name),
+                    search_name: format!("{} {}", name.to_lowercase(), keywords),
+                    parsing: target.to_string(),
+                    icon: None,
+                    glyph: Some(*glyph),
+                },
+            );
+        }
+    }
+
     fn refilter(&mut self) {
+        let typed = !self.query.is_empty();
         let mut scored: Vec<(u32, usize)> = self
             .apps
             .iter()
             .enumerate()
+            .filter(|(_, a)| typed || a.glyph.is_none())
             .filter_map(|(i, a)| search::score(&a.search_name, &self.query).map(|s| (s, i)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -463,10 +670,13 @@ impl Model {
             HEADER_H,
         ));
         let title = if self.query.is_empty() {
-            "All apps"
+            "All apps".to_string()
+        } else if self.results.is_empty() && !self.loading {
+            format!("Press Enter to run \u{201C}{}\u{201D}", self.query.trim())
         } else {
-            "Best matches"
+            "Best matches".to_string()
         };
+        let title = title.as_str();
         c.text(&utf16(title), &self.styles.header, header, TEXT);
         let count = if self.loading {
             format!("{} apps · loading", self.apps.len())
@@ -511,9 +721,13 @@ impl Model {
                 );
             }
             let ir = Rect::new(t.x + (t.w - APP_ICON) / 2.0, t.y + 12.0, APP_ICON, APP_ICON);
-            match &app.icon {
-                Some(img) => c.image(img, ir, 1.0),
-                None => c.fill_round_rect(ir, 10.0, CARD_HOVER),
+            match (&app.icon, app.glyph) {
+                (Some(img), _) => c.image(img, ir, 1.0),
+                (None, Some(g)) => {
+                    c.fill_round_rect(ir, 10.0, ACCENT.with_alpha(0.22));
+                    c.text(&utf16(&g.to_string()), &self.styles.glyph, ir, ACCENT);
+                }
+                (None, None) => c.fill_round_rect(ir, 10.0, CARD_HOVER),
             }
             c.text(
                 &app.name,
@@ -702,9 +916,36 @@ impl Launcher {
     fn launch(&mut self, win: Win, result: usize) {
         if let Some(p) = self.model.parsing(result).map(str::to_string) {
             self.hide(win);
-            if let Err(e) = shell::open_app(&p) {
+            let r = if let Some(uri) = p.strip_prefix("uri:") {
+                shell::open(uri)
+            } else if let Some(exe) = p.strip_prefix("crowshell:") {
+                crate::open_companion(exe, "ms-settings:")
+            } else {
+                shell::open_app(&p)
+            };
+            if let Err(e) = r {
                 eprintln!("could not start {p}: {e}");
             }
+        }
+    }
+
+    /// Enter with no match: runs what was typed, like Win+R (a URL or path opens; otherwise
+    /// the first word is the program and the rest its arguments).
+    fn run_query(&mut self, win: Win) {
+        let q = self.model.query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.hide(win);
+        let expanded = crow_win32::startup::expand_env(&q);
+        let r = if expanded.contains("://") || std::path::Path::new(&expanded).exists() {
+            shell::open(&expanded)
+        } else {
+            let (program, args) = crow_win32::installed::split_command(&expanded);
+            shell::run(&program, &args)
+        };
+        if let Err(e) = r {
+            eprintln!("could not run {q}: {e}");
         }
     }
 
@@ -819,6 +1060,10 @@ impl WindowHandler for Launcher {
                         self.request_frame(win);
                     }
                 } else if k == VK_RETURN.0 {
+                    if self.model.results.is_empty() {
+                        self.run_query(win);
+                        return Some(0);
+                    }
                     let sel = self.model.selected;
                     self.launch(win, sel);
                 } else if k == VK_RIGHT.0 {
