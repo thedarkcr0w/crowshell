@@ -45,6 +45,7 @@ workspace `Cargo.toml`; bump it deliberately and in its own change.
 | `crates/render` (`crow-render`) | Direct2D/DirectWrite `Surface` per HWND, device-loss handling, hardware or software backend; `LayeredSurface` for shaped translucent shell surfaces (`UpdateLayeredWindow`); offscreen PNG snapshots; text styles and measuring, gradients, shadows, WIC images. |
 | `crates/tasklist` (`crow-tasklist`) | The set of taskbar-eligible windows, kept current from WinEvents. Safe Rust only. |
 | `apps/shell` (`crowshell-shell`, binary `crowshell`) | The persistent shell process. Now: the floating dock styled after Lucent (start tile, apps grouped per executable with running dots, calendar and clock cards, tooltips, wallpaper glass), a layered appbar that replaces the stock taskbar (compatibility mode). The launcher (`src/launcher.rs`) is a second window behind the Start tile: installed apps from the shell's Applications folder, loaded on a worker thread, fuzzy search (`src/search.rs`). Visual tokens in `src/theme.rs`. `#![forbid(unsafe_code)]`. |
+| `apps/tasks` (`crowshell-tasks`) | Tasks: Task Manager replacement (standalone). Summary cards, sortable/searchable process list with icons, CPU and private memory, two-step End task. Samples once a second only while visible. `--snapshot`. `#![forbid(unsafe_code)]`. |
 | `apps/spike` (`crowshell-spike`) | M0 spike: glass window with an event-driven list of open windows; `--measure` mode. `#![forbid(unsafe_code)]`. |
 | `docs/` | Spec, review, ADRs, measurements. |
 
@@ -77,8 +78,9 @@ default), `ipc`, `config`.
 - **Every `WM_PAINT` path must call `Win::paint`** (BeginPaint/EndPaint), or the window
   repaints forever.
 - No timers or polling for UI state. Use WinEvents, change notifications and invalidation.
-  One-shot timers are allowed for bounded work and must be killed. The one standing
-  exception is the clock: a one-shot timer re-armed at each minute boundary.
+  One-shot timers are allowed for bounded work and must be killed. Standing exceptions: the
+  dock clock (a one-shot timer re-armed at each minute boundary) and Tasks, which samples once
+  a second only while its window is visible (on-demand tool, spec §2).
 - No modal loops inside a handler (`TrackPopupMenu`, `DoDragDrop`, `MessageBox`): nested
   messages fall through to `DefWindowProcW`, which swallows posted notifications such as the
   WinEvent queue's, and the queue then stalls. Menus need a non-modal design first.

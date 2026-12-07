@@ -68,6 +68,7 @@ const MI_NEW_WINDOW: usize = 1;
 const MI_PIN: usize = 2;
 const MI_CLOSE: usize = 3;
 const MI_DATE_SETTINGS: usize = 10;
+const MI_TASKS: usize = 12;
 const MI_QUIT: usize = 11;
 
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
@@ -416,6 +417,12 @@ impl App {
         let entries = vec![
             Header("CrowShell".into()),
             Item {
+                id: MI_TASKS,
+                glyph: '\u{E9D9}',
+                label: "Tasks".into(),
+                danger: false,
+            },
+            Item {
                 id: MI_DATE_SETTINGS,
                 glyph: '\u{E787}',
                 label: "Date and time settings".into(),
@@ -441,6 +448,20 @@ impl App {
     fn on_menu_pick(&mut self, win: Win, id: usize) {
         match id {
             MI_QUIT => win.close(),
+            MI_TASKS => {
+                // crowshell-tasks.exe ships next to crowshell.exe.
+                let tasks = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| Some(p.parent()?.join("crowshell-tasks.exe")));
+                match tasks {
+                    Some(p) => {
+                        if let Err(e) = crow_win32::shell::open(&p.to_string_lossy()) {
+                            eprintln!("could not start Tasks: {e}");
+                        }
+                    }
+                    None => eprintln!("could not locate crowshell-tasks.exe"),
+                }
+            }
             MI_DATE_SETTINGS => {
                 if let Err(e) = crow_win32::shell::open("ms-settings:dateandtime") {
                     eprintln!("date settings: {e}");
