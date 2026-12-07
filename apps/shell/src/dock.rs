@@ -259,19 +259,28 @@ impl Dock {
             }
         };
 
-        // Start tile: four rounded squares.
+        // Start tile: the Windows logo, as on the stock taskbar button (hover state only).
         let s = at(l.start);
-        c.fill_round_rect(s, TILE_RADIUS, tile_bg(Hit::Start, false).unwrap_or(CARD));
-        let (q, g) = (7.0, 3.0);
-        let gx = s.x + (s.w - 2.0 * q - g) / 2.0;
-        let gy = s.y + (s.h - 2.0 * q - g) / 2.0;
-        for (dx, dy) in [(0.0, 0.0), (q + g, 0.0), (0.0, q + g), (q + g, q + g)] {
-            c.fill_round_rect(
-                Rect::new(gx + dx, gy + dy, q, q),
-                2.0,
-                TEXT.with_alpha(0.92),
-            );
+        if let Some(bg) = tile_bg(Hit::Start, false) {
+            c.fill_round_rect(s, TILE_RADIUS, bg);
         }
+        let (q, g) = (START_LOGO_SQUARE, START_LOGO_GAP);
+        let size = 2.0 * q + g;
+        let (lx, ly) = (s.x + (s.w - size) / 2.0, s.y + (s.h - size) / 2.0);
+        let squares = [
+            Rect::new(lx, ly, q, q),
+            Rect::new(lx + q + g, ly, q, q),
+            Rect::new(lx, ly + q + g, q, q),
+            Rect::new(lx + q + g, ly + q + g, q, q),
+        ];
+        c.fill_round_rects_linear(
+            &squares,
+            1.0,
+            (lx, ly),
+            (lx + size, ly + size),
+            START_LOGO_LIGHT,
+            START_LOGO_DARK,
+        );
 
         // Apps.
         for (i, (app, r)) in self.apps.items.iter().zip(&l.apps).enumerate() {

@@ -350,22 +350,36 @@ impl<'a> Canvas<'a> {
 
     /// Fills a rounded rectangle with a vertical gradient from `top` to `bottom`.
     pub fn fill_round_rect_vgradient(&mut self, r: Rect, radius: f32, top: Color, bottom: Color) {
+        self.fill_round_rects_linear(&[r], radius, (r.x, r.y), (r.x, r.bottom()), top, bottom);
+    }
+
+    /// Fills several rounded rectangles with one linear gradient running from `from` (color
+    /// `c0`) to `to` (color `c1`), so the gradient continues across the shapes.
+    pub fn fill_round_rects_linear(
+        &mut self,
+        rects: &[Rect],
+        radius: f32,
+        from: (f32, f32),
+        to: (f32, f32),
+        c0: Color,
+        c1: Color,
+    ) {
         let stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
-                color: top.d2d(),
+                color: c0.d2d(),
             },
             D2D1_GRADIENT_STOP {
                 position: 1.0,
-                color: bottom.d2d(),
+                color: c1.d2d(),
             },
         ];
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: Vector2 { x: r.x, y: r.y },
-            endPoint: Vector2 {
-                x: r.x,
-                y: r.bottom(),
+            startPoint: Vector2 {
+                x: from.0,
+                y: from.1,
             },
+            endPoint: Vector2 { x: to.0, y: to.1 },
         };
         // SAFETY: live target; the stop array and property struct outlive the calls. The brush
         // is created per call: frames are rare, and gradients are few.
@@ -380,7 +394,9 @@ impl<'a> Canvas<'a> {
             let Ok(brush) = self.rt.CreateLinearGradientBrush(&props, None, &coll) else {
                 return;
             };
-            self.rt.FillRoundedRectangle(&rounded(r, radius), &brush);
+            for r in rects {
+                self.rt.FillRoundedRectangle(&rounded(*r, radius), &brush);
+            }
         }
     }
 

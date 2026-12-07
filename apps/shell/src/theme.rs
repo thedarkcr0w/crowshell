@@ -37,6 +37,13 @@ pub const RED: Color = Color::rgba(255, 69, 58, 1.0);
 pub const MENU: Color = Color::rgba(28, 28, 32, 0.94);
 pub const SHADOW: Color = Color::rgba(0, 0, 0, 0.40);
 
+/// Start tile logo: the Windows 11 mark, four squares under one diagonal blue gradient,
+/// sized like the stock taskbar's Start button glyph.
+pub const START_LOGO_SQUARE: f32 = 9.0;
+pub const START_LOGO_GAP: f32 = 2.0;
+pub const START_LOGO_LIGHT: Color = Color::rgba(93, 206, 255, 1.0);
+pub const START_LOGO_DARK: Color = Color::rgba(0, 104, 212, 1.0);
+
 /// Gaussian blur of the glass, in DIPs (Lucent: `blur(28px) saturate(180%)`; a little less
 /// blur reads better without its live refraction).
 pub const GLASS_BLUR: f32 = 20.0;
