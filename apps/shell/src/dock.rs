@@ -1,0 +1,402 @@
+//! The dock's model and drawing, shared by the live window and `--snapshot`.
+
+use std::collections::HashMap;
+
+use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextStyle};
+use crow_tasklist::WindowList;
+use crow_win32::{Hwnd, clock, icon};
+
+use crate::apps::{App, Apps};
+use crate::layout::{Hit, Layout};
+use crate::theme::*;
+
+pub struct Styles {
+    pub letter: TextStyle,
+    pub cal_head: TextStyle,
+    pub cal_day: TextStyle,
+    pub card_title: TextStyle,
+    pub card_sub: TextStyle,
+    pub time: TextStyle,
+    pub date: TextStyle,
+    pub tooltip: TextStyle,
+}
+
+impl Styles {
+    fn new(r: &Renderer) -> crow_render::Result<Self> {
+        use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
+        Ok(Self {
+            letter: r.text_style(FONT, 13.0, S, Align::Center)?,
+            cal_head: r.text_style(FONT, 8.0, S, Align::Center)?,
+            cal_day: r.text_style(FONT_DISPLAY, 14.0, S, Align::Center)?,
+            card_title: r.text_style(FONT, 12.0, S, Align::Leading)?,
+            card_sub: r.text_style(FONT, 10.0, N, Align::Leading)?,
+            time: r.text_style(FONT_DISPLAY, 13.0, S, Align::Center)?,
+            date: r.text_style(FONT, 10.0, N, Align::Center)?,
+            tooltip: r.text_style(FONT, 12.0, N, Align::Center)?,
+        })
+    }
+}
+
+/// Text the cards show, refreshed each minute.
+#[derive(Default, PartialEq)]
+pub struct Calendar {
+    pub time: Vec<u16>,
+    pub date: Vec<u16>,
+    pub weekday: Vec<u16>,
+    pub weekday_abbr: Vec<u16>,
+    pub day: Vec<u16>,
+    pub month_day: Vec<u16>,
+}
+
+impl Calendar {
+    pub fn now() -> (Self, u32) {
+        let t = clock::now();
+        let upper = |v: Vec<u16>| -> Vec<u16> {
+            String::from_utf16_lossy(&v)
+                .trim_end_matches('.')
+                .to_uppercase()
+                .encode_utf16()
+                .collect()
+        };
+        (
+            Self {
+                time: t.time_short(),
+                date: t.date_short(),
+                weekday: capitalize(t.date_picture("dddd")),
+                weekday_abbr: upper(t.date_picture("ddd")),
+                day: t.date_picture("d"),
+                month_day: t.month_day(),
+            },
+            t.ms_until_next_minute(),
+        )
+    }
+}
+
+fn capitalize(v: Vec<u16>) -> Vec<u16> {
+    let s = String::from_utf16_lossy(&v);
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f
+            .to_uppercase()
+            .chain(c)
+            .collect::<String>()
+            .encode_utf16()
+            .collect(),
+        None => v,
+    }
+}
+
+pub fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+pub struct Dock {
+    pub renderer: Renderer,
+    pub styles: Styles,
+    pub list: WindowList,
+    pub apps: Apps,
+    /// Icon per app key; `None` when no icon could be read (an initial is drawn).
+    icons: HashMap<String, Option<Image>>,
+    icon_px: u32,
+    pub cal: Calendar,
+    pub hover: Option<Hit>,
+    pub pressed: Option<Hit>,
+    pub quit_armed: bool,
+}
+
+impl Dock {
+    pub fn new() -> crow_render::Result<Self> {
+        let renderer = Renderer::new()?;
+        let styles = Styles::new(&renderer)?;
+        Ok(Self {
+            renderer,
+            styles,
+            list: WindowList::default(),
+            apps: Apps::default(),
+            icons: HashMap::new(),
+            icon_px: 0,
+            cal: Calendar::default(),
+            hover: None,
+            pressed: None,
+            quit_armed: false,
+        })
+    }
+
+    /// Regroups apps and loads icons for new ones, at the size `dpi` needs.
+    pub fn refresh_apps(&mut self, dpi: u32) {
+        self.apps.rebuild(&self.list);
+        let px = crow_win32::dpi::to_px(ICON, dpi).max(16) as u32;
+        if px != self.icon_px {
+            self.icons.clear();
+            self.icon_px = px;
+        }
+        let keys: std::collections::HashSet<&str> =
+            self.apps.items.iter().map(|a| a.key.as_str()).collect();
+        self.icons.retain(|k, _| keys.contains(k.as_str()));
+        for app in &self.apps.items {
+            if !self.icons.contains_key(&app.key) {
+                let img = load_icon(&self.renderer, app, px);
+                if std::env::var_os("CROWSHELL_DEBUG").is_some() {
+                    eprintln!(
+                        "icon {}: {}",
+                        String::from_utf16_lossy(&app.name),
+                        if img.is_some() {
+                            "loaded"
+                        } else {
+                            "unavailable"
+                        }
+                    );
+                }
+                self.icons.insert(app.key.clone(), img);
+            }
+        }
+    }
+
+    pub fn layout(&self, max_w: f32) -> Layout {
+        let r = &self.renderer;
+        let st = &self.styles;
+        let text_w = r
+            .measure(&self.cal.weekday, &st.card_title)
+            .max(r.measure(&self.cal.month_day, &st.card_sub));
+        let date_w = (4.0 + 30.0 + 9.0 + text_w + 12.0).ceil();
+        let clock_w = (r
+            .measure(&self.cal.time, &st.time)
+            .max(r.measure(&self.cal.date, &st.date))
+            + 24.0)
+            .max(64.0)
+            .ceil();
+        Layout::new(self.apps.items.len(), date_w, clock_w, max_w)
+    }
+
+    /// Whether `app` owns the foreground window (and it is not minimized).
+    pub fn is_active(&self, app: &App) -> bool {
+        self.list.foreground.is_some_and(|fg| {
+            app.windows.contains(&fg)
+                && self
+                    .list
+                    .entries
+                    .iter()
+                    .any(|e| e.hwnd == fg && !e.minimized)
+        })
+    }
+
+    fn all_minimized(&self, app: &App) -> bool {
+        app.windows.iter().all(|h| {
+            self.list
+                .entries
+                .iter()
+                .any(|e| e.hwnd == *h && e.minimized)
+        })
+    }
+
+    /// Click on an app: activate its most recent window; if it is already in front, minimize
+    /// it (one window) or switch to its least recent window (several).
+    pub fn click_app(&self, i: usize) {
+        let Some(app) = self.apps.items.get(i) else {
+            return;
+        };
+        let windows = self.apps.by_recency(app);
+        let target: Hwnd = if self.is_active(app) {
+            if windows.len() == 1 {
+                windows[0].minimize();
+                return;
+            }
+            *windows.last().expect("at least two windows")
+        } else {
+            windows[0]
+        };
+        if !target.activate() {
+            eprintln!("activation refused for {target:?} (foreground lock)");
+        }
+    }
+
+    pub fn tooltip_text(&self, hit: Hit) -> Option<Vec<u16>> {
+        match hit {
+            Hit::App(i) => {
+                let app = self.apps.items.get(i)?;
+                let mut t = app.name.clone();
+                if app.windows.len() > 1 {
+                    t.extend(utf16(&format!("  ·  {} windows", app.windows.len())));
+                }
+                Some(t)
+            }
+            Hit::Start => Some(utf16("Apps  ·  launcher coming next")),
+            Hit::Date | Hit::Clock => None,
+        }
+    }
+
+    /// Draws the bar with its top-left corner at `origin` (DIPs). `glass` is the blurred
+    /// backdrop for the whole surface, drawn at the canvas origin.
+    pub fn draw(&self, c: &mut Canvas<'_>, origin: (f32, f32), l: &Layout, glass: Option<&Image>) {
+        let bar = Rect::new(origin.0, origin.1, l.width, BAR_H);
+        c.shadow(bar, RADIUS, 4.0, 16.0, SHADOW);
+        match glass {
+            Some(img) => {
+                c.fill_round_rect_image(img, bar, RADIUS);
+                c.fill_round_rect(bar, RADIUS, SURFACE);
+            }
+            None => c.fill_round_rect(bar, RADIUS, SURFACE_SOLID),
+        }
+        c.fill_round_rect_vgradient(
+            Rect::new(bar.x + 1.0, bar.y + 1.0, bar.w - 2.0, BAR_H / 2.0),
+            RADIUS - 1.0,
+            HIGHLIGHT,
+            HIGHLIGHT.with_alpha(0.0),
+        );
+        c.stroke_round_rect(bar.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
+
+        let (ox, oy) = origin;
+        let at = |r: Rect| r.offset(ox, oy);
+        let tile_bg = |hit: Hit, active: bool| -> Option<Color> {
+            if self.pressed == Some(hit) && self.hover == Some(hit) {
+                Some(CARD_PRESSED)
+            } else if self.hover == Some(hit) {
+                Some(CARD_HOVER)
+            } else if active {
+                Some(CARD)
+            } else {
+                None
+            }
+        };
+
+        // Start tile: four rounded squares.
+        let s = at(l.start);
+        c.fill_round_rect(s, TILE_RADIUS, tile_bg(Hit::Start, false).unwrap_or(CARD));
+        let (q, g) = (7.0, 3.0);
+        let gx = s.x + (s.w - 2.0 * q - g) / 2.0;
+        let gy = s.y + (s.h - 2.0 * q - g) / 2.0;
+        for (dx, dy) in [(0.0, 0.0), (q + g, 0.0), (0.0, q + g), (q + g, q + g)] {
+            c.fill_round_rect(
+                Rect::new(gx + dx, gy + dy, q, q),
+                2.0,
+                TEXT.with_alpha(0.92),
+            );
+        }
+
+        // Apps.
+        for (i, (app, r)) in self.apps.items.iter().zip(&l.apps).enumerate() {
+            let r = at(*r);
+            let active = self.is_active(app);
+            if let Some(bg) = tile_bg(Hit::App(i), active) {
+                c.fill_round_rect(r, TILE_RADIUS, bg);
+            }
+            let ir = Rect::new(r.x + (r.w - ICON) / 2.0, r.y + 3.0, ICON, ICON);
+            match self.icons.get(&app.key) {
+                Some(Some(img)) => c.image(img, ir, 1.0),
+                _ => {
+                    c.fill_round_rect(ir, 8.0, CARD_HOVER);
+                    let initial: Vec<u16> = String::from_utf16_lossy(&app.name)
+                        .chars()
+                        .next()
+                        .map(|ch| ch.to_uppercase().collect::<String>())
+                        .unwrap_or_default()
+                        .encode_utf16()
+                        .collect();
+                    c.text(&initial, &self.styles.letter, ir, TEXT);
+                }
+            }
+            // Running indicator under the icon.
+            let y = r.bottom() - 4.0;
+            let cx = r.x + r.w / 2.0;
+            if active {
+                c.fill_round_rect(Rect::new(cx - 7.0, y, 14.0, 3.0), 1.5, TEXT);
+            } else {
+                let color = if self.all_minimized(app) {
+                    FAINT
+                } else {
+                    MUTED
+                };
+                let n = app.windows.len().min(3) as f32;
+                let span = (n - 1.0) * 6.0;
+                for k in 0..n as usize {
+                    let x = cx - span / 2.0 + k as f32 * 6.0;
+                    c.fill_round_rect(Rect::new(x - 1.5, y, 3.0, 3.0), 1.5, color);
+                }
+            }
+        }
+
+        c.fill_rect(at(l.sep), BORDER);
+
+        // Calendar card.
+        let d = at(l.date);
+        c.fill_round_rect(d, CARD_RADIUS, tile_bg(Hit::Date, false).unwrap_or(CARD));
+        let t = Rect::new(d.x + 4.0, d.y + 4.0, 30.0, 30.0);
+        c.fill_round_rect(t, 8.0, Color::rgba(255, 255, 255, 0.10));
+        c.text(
+            &self.cal.weekday_abbr,
+            &self.styles.cal_head,
+            Rect::new(t.x, t.y + 2.0, t.w, 9.0),
+            RED,
+        );
+        c.text(
+            &self.cal.day,
+            &self.styles.cal_day,
+            Rect::new(t.x, t.y + 9.0, t.w, 20.0),
+            TEXT,
+        );
+        let tx = t.right() + 9.0;
+        let tw = (d.right() - tx - 8.0).max(0.0);
+        c.text(
+            &self.cal.weekday,
+            &self.styles.card_title,
+            Rect::new(tx, d.y + 3.0, tw, 18.0),
+            TEXT,
+        );
+        c.text(
+            &self.cal.month_day,
+            &self.styles.card_sub,
+            Rect::new(tx, d.y + 19.0, tw, 15.0),
+            MUTED,
+        );
+
+        // Clock card (or the armed quit button).
+        let k = at(l.clock);
+        if self.quit_armed {
+            c.fill_round_rect(k, CARD_RADIUS, RED.with_alpha(0.92));
+            c.text(&utf16("Quit"), &self.styles.card_title, k, TEXT);
+            return;
+        }
+        c.fill_round_rect(k, CARD_RADIUS, tile_bg(Hit::Clock, false).unwrap_or(CARD));
+        c.text(
+            &self.cal.time,
+            &self.styles.time,
+            Rect::new(k.x, k.y + 3.0, k.w, 18.0),
+            TEXT,
+        );
+        c.text(
+            &self.cal.date,
+            &self.styles.date,
+            Rect::new(k.x, k.y + 19.0, k.w, 15.0),
+            MUTED,
+        );
+    }
+
+    /// Tooltip box size for `text`, in DIPs.
+    pub fn tooltip_size(&self, text: &[u16]) -> (f32, f32) {
+        let w = (self.renderer.measure(text, &self.styles.tooltip) + 24.0).clamp(48.0, 360.0);
+        (w.ceil(), 30.0)
+    }
+
+    pub fn draw_tooltip(&self, c: &mut Canvas<'_>, text: &[u16], r: Rect) {
+        c.shadow(r, 10.0, 3.0, 12.0, Color::rgba(0, 0, 0, 0.35));
+        c.fill_round_rect(r, 10.0, MENU);
+        c.stroke_round_rect(r.inset(0.5, 0.5), 9.5, BORDER, 1.0);
+        c.text(text, &self.styles.tooltip, r.inset(10.0, 0.0), TEXT);
+    }
+}
+
+/// Reads an app's icon at `px` pixels: the executable's own icon rendered at that size (crisp
+/// at any DPI), else the window's icon. Shared hosts use the window's icon.
+fn load_icon(r: &Renderer, app: &App, px: u32) -> Option<Image> {
+    let window_icon = || app.windows.first().and_then(|h| icon::window_icon(*h, 50));
+    let icon = if app.key.starts_with("hwnd:") {
+        window_icon()
+    } else {
+        app.path
+            .as_deref()
+            .and_then(|p| icon::file_icon_sized(p, px))
+            .or_else(window_icon)
+            .or_else(|| app.path.as_deref().and_then(icon::file_icon))
+    }?;
+    r.image_from_icon(&icon).ok()
+}

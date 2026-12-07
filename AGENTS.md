@@ -16,11 +16,15 @@ cargo test
 .\target\release\crowshell-spike.exe                       # interactive spike
 .\target\release\crowshell-spike.exe --measure hardware    # prints memory JSON after 3 s
 .\target\release\crowshell.exe                             # the dock (beside Explorer)
+.\target\release\crowshell.exe --snapshot dock.png         # render the dock to a PNG, no display needed
 ```
 
 The dock reserves a band above Explorer's taskbar through the appbar API and gives it back
 on exit (also on Ctrl+C in the launching terminal). To quit it, right-click the clock, then
-click "Quit dock". Set `CROWSHELL_DEBUG=1` to trace paints and icon loading to stderr.
+click "Quit". Set `CROWSHELL_DEBUG=1` to trace frames and icon loading to stderr, and
+`CROWSHELL_SNAPSHOT_DPI=144` to render a snapshot at 150 %. **Review UI changes with a
+snapshot**: it uses the same `Canvas` drawing as the live window, and works when the display
+is off (DWM stops composing then, so screen captures and `PrintWindow` show stale content).
 
 Toolchain is pinned to `stable-x86_64-pc-windows-msvc` in `rust-toolchain.toml`. Needs the MSVC
 Build Tools (VS 2022) for `link.exe`. The `windows` crate is pinned to an exact version in the
@@ -30,15 +34,15 @@ workspace `Cargo.toml`; bump it deliberately and in its own change.
 
 | Path | What it is |
 |---|---|
-| `crates/win32` (`crow-win32`) | Safe, reviewed wrappers: owned windows and wndproc, message loop, DPI, documented DWM attributes, WinEvent hooks, top-level window eligibility, process queries, appbars, icons, monitors, clock formatting, COM apartment, console. **The only crate besides `crow-render` that may contain `unsafe`.** |
-| `crates/render` (`crow-render`) | Direct2D/DirectWrite `Surface` per HWND, device-loss handling, hardware or software backend, text styles, WIC images (icons). |
+| `crates/win32` (`crow-win32`) | Safe, reviewed wrappers: owned windows and wndproc, message loop, DPI, documented DWM attributes, WinEvent hooks, top-level window eligibility, process queries, appbars, icons, monitors, wallpaper, clock and date formatting, app names, COM apartment, console. **The only crate besides `crow-render` that may contain `unsafe`.** |
+| `crates/render` (`crow-render`) | Direct2D/DirectWrite `Surface` per HWND, device-loss handling, hardware or software backend; `LayeredSurface` for shaped translucent shell surfaces (`UpdateLayeredWindow`); offscreen PNG snapshots; text styles and measuring, gradients, shadows, WIC images. |
 | `crates/tasklist` (`crow-tasklist`) | The set of taskbar-eligible windows, kept current from WinEvents. Safe Rust only. |
-| `apps/shell` (`crowshell-shell`, binary `crowshell`) | The persistent shell process. Now: the floating dock (window buttons with icons, clock), an appbar beside Explorer. `#![forbid(unsafe_code)]`. |
+| `apps/shell` (`crowshell-shell`, binary `crowshell`) | The persistent shell process. Now: the floating dock styled after Lucent (start tile, apps grouped per executable with running dots, calendar and clock cards, tooltips, wallpaper glass), a layered appbar beside Explorer. Visual tokens in `src/theme.rs`. `#![forbid(unsafe_code)]`. |
 | `apps/spike` (`crowshell-spike`) | M0 spike: glass window with an event-driven list of open windows; `--measure` mode. `#![forbid(unsafe_code)]`. |
 | `docs/` | Spec, review, ADRs, measurements. |
 
 Add crates only when a second consumer needs a boundary (review R2). Planned next: `ui`
-(retained layer, after ADR-0002), `sysmon` (not `telemetry`; spec §12 forbids telemetry by
+(retained layer, after the UI bake-off ADR), `sysmon` (not `telemetry`; spec §12 forbids telemetry by
 default), `ipc`, `config`.
 
 ## Hard rules (from spec §1, §12, §15)

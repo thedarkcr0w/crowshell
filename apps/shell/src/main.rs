@@ -1,186 +1,191 @@
-//! CrowShell shell process. For now: the floating dock (spec §5, M1).
+//! CrowShell shell process. For now: the floating dock (spec §5, M1), styled after Lucent.
 //!
 //! On the development machine the dock runs *beside* Explorer: it registers as an appbar so
 //! Explorer reserves a band above its own taskbar, and maximized windows stop above the dock.
 //! Nothing about the session's shell configuration is changed.
 //!
-//! - One button per taskbar-eligible window (icon, and title when there is room). Click to
-//!   activate; click the active window to minimize it; middle-click to ask it to close.
-//! - Clock and date in the user's locale. Right-click the clock to arm "Quit", then click it.
-//! - Event-driven like the spike: WinEvents for windows, appbar notifications for layout,
-//!   one one-shot timer per minute for the clock. Idle CPU should be zero between minutes.
+//! - Start tile, one tile per running app (windows grouped by executable) with running dots,
+//!   a calendar card and a clock card. Tooltips name the app under the cursor.
+//! - Click an app to bring it forward; click the app in front to minimize it, or to cycle
+//!   through its windows. Right-click the clock to arm "Quit", then click it.
+//! - The bar is a shaped layered window: blurred wallpaper glass, tint, hairline border and
+//!   a soft shadow, drawn with Direct2D in software (no GPU driver in the process).
+//! - Event-driven: WinEvents for windows, appbar notifications for layout, one one-shot timer
+//!   per minute for the clock.
 //!
 //! ```text
-//! crowshell [--backend software|hardware]
+//! crowshell                    # run the dock
+//! crowshell --snapshot out.png # render the dock over the wallpaper to a PNG and exit
 //! ```
-//!
-//! Software Direct2D is the default: the dock redraws only on change, and the hardware path
-//! costs about 55 MiB per process on the reference machine (docs/measurements).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apps;
+mod dock;
+mod glass;
 mod layout;
+mod theme;
 
-use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
 
-use crow_render::{
-    Align, Backend, Canvas, Color, Frame, Image, Rect, Renderer, Surface, TextStyle,
-};
-use crow_tasklist::WindowList;
+use crow_render::{Frame, Image, LayeredSurface, Rect};
 use crow_win32::appbar::{self, AppBar, Notification};
-use crow_win32::dwm::{self, Backdrop};
+use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::{self, *};
 use crow_win32::winevent::{self, WinEventHook};
 use crow_win32::{
-    Hwnd, Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions, clock,
-    console, dpi, icon, monitor, process,
+    Hwnd, Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions, console,
+    dpi,
 };
 
-use layout::{BAND_H, DOCK_H, EDGE_GAP, Layout};
+use dock::{Calendar, Dock};
+use glass::Glass;
+use layout::{Hit, Layout};
+use theme::{BAR_H, EDGE, GLASS_BLUR, GLASS_SATURATION, SHADOW_X};
 
 const CLASS: &str = "CrowShell.Dock";
+const TOOLTIP_CLASS: &str = "CrowShell.Tooltip";
 
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
 const NOTIFY_APPBAR: u32 = WM_APP + 2;
 const RELAYOUT: u32 = WM_APP + 3;
+const FRAME: u32 = WM_APP + 4;
 
 const TIMER_CLOCK: usize = 1;
 const TIMER_QUIT_DISARM: usize = 2;
 const QUIT_ARMED_MS: u32 = 3000;
-/// Upper bound on waiting for a busy window to answer `WM_GETICON`.
-const ICON_TIMEOUT_MS: u32 = 50;
 
-struct Palette {
-    base: Color,
-    panel: Color,
-    text: Color,
-    text_dim: Color,
-    hover: Color,
-    active: Color,
-    accent: Color,
-    running: Color,
-    separator: Color,
-    placeholder: Color,
-    danger: Color,
+/// Margin around the tooltip box for its shadow, and its gap above the bar, in DIPs.
+const TIP_MARGIN: f32 = 12.0;
+const TIP_GAP: f32 = 8.0;
+
+fn debug() -> bool {
+    std::env::var_os("CROWSHELL_DEBUG").is_some()
 }
 
-const GLASS: Palette = Palette {
-    base: Color::TRANSPARENT,
-    panel: Color::rgba(20, 20, 24, 0.30),
-    text: Color::rgba(255, 255, 255, 0.92),
-    text_dim: Color::rgba(255, 255, 255, 0.55),
-    hover: Color::rgba(255, 255, 255, 0.08),
-    active: Color::rgba(255, 255, 255, 0.15),
-    accent: Color::rgba(96, 165, 250, 1.0),
-    running: Color::rgba(255, 255, 255, 0.40),
-    separator: Color::rgba(255, 255, 255, 0.14),
-    placeholder: Color::rgba(255, 255, 255, 0.16),
-    danger: Color::rgba(220, 38, 38, 0.90),
-};
-
-const OPAQUE: Palette = Palette {
-    base: Color::rgba(32, 32, 36, 1.0),
-    panel: Color::TRANSPARENT,
-    ..GLASS
-};
-
-struct Styles {
-    label: TextStyle,
-    time: TextStyle,
-    date: TextStyle,
-    letter: TextStyle,
-    quit: TextStyle,
+/// The band reserved at the bottom of the screen, in DIPs.
+fn band_h() -> f32 {
+    BAR_H + 2.0 * EDGE
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Hit {
-    Item(usize),
-    Clock,
+/// The window rectangle for a bar `bar_w` DIPs wide centered in `band`.
+fn window_rect(band: PxRect, bar_w: f32, d: u32) -> PxRect {
+    let w = dpi::to_px(bar_w + 2.0 * SHADOW_X, d);
+    let left = band.left + (band.width() - w) / 2;
+    PxRect {
+        left,
+        top: band.top,
+        right: left + w,
+        bottom: band.bottom,
+    }
 }
 
-struct App {
-    backend: Backend,
-    opaque: bool,
-    renderer: Renderer,
-    styles: Styles,
-    surface: Option<Surface>,
-    hooks: Vec<WinEventHook>,
-    list: WindowList,
-    /// Icon per window; `None` means none could be read (a letter is drawn instead).
-    icons: HashMap<Hwnd, Option<Image>>,
-    appbar: Option<AppBar>,
-    band: Option<PxRect>,
-    /// Lowered while a fullscreen application runs on the monitor.
-    topmost: bool,
-    hover: Option<Hit>,
-    pressed: Option<Hit>,
-    tracking_leave: bool,
-    time: Vec<u16>,
-    date: Vec<u16>,
-    quit_armed: bool,
+fn max_bar_w(band: PxRect, d: u32) -> f32 {
+    dpi::to_dips(band.width(), d) - 2.0 * SHADOW_X
 }
 
-fn utf16(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+/// The tooltip window: a click-through layered overlay drawn by the dock.
+struct Tooltip {
+    window: Window,
+    surface: LayeredSurface,
+    visible: bool,
+    _class: WindowClass, // declared last: dropped after the window
 }
 
-impl App {
-    fn new(backend: Backend) -> crow_render::Result<Self> {
-        let renderer = Renderer::new()?;
-        let font = "Segoe UI";
-        let styles = Styles {
-            label: renderer.text_style(font, 12.5, crow_render::WEIGHT_NORMAL, Align::Leading)?,
-            time: renderer.text_style(font, 13.0, crow_render::WEIGHT_SEMIBOLD, Align::Center)?,
-            date: renderer.text_style(font, 11.5, crow_render::WEIGHT_NORMAL, Align::Center)?,
-            letter: renderer.text_style(font, 12.0, crow_render::WEIGHT_SEMIBOLD, Align::Center)?,
-            quit: renderer.text_style(font, 13.0, crow_render::WEIGHT_SEMIBOLD, Align::Center)?,
+struct Passive;
+
+impl WindowHandler for Passive {
+    fn on_message(&mut self, _win: Win, _msg: Msg) -> Option<isize> {
+        None
+    }
+}
+
+impl Tooltip {
+    fn create() -> crow_win32::Result<Self> {
+        let class = WindowClass::register(TOOLTIP_CLASS)?;
+        let opts = WindowOptions {
+            title: "CrowShell tooltip".into(),
+            kind: WindowKind::Overlay,
+            width_dips: 1.0,
+            height_dips: 1.0,
+            no_redirection_bitmap: false,
         };
+        let window = Window::create(&class, &opts, Box::new(Passive))?;
+        let surface = LayeredSurface::new(window.win());
         Ok(Self {
-            backend,
-            opaque: false,
-            renderer,
-            styles,
-            surface: None,
-            hooks: Vec::new(),
-            list: WindowList::default(),
-            icons: HashMap::new(),
-            appbar: None,
-            band: None,
-            topmost: true,
-            hover: None,
-            pressed: None,
-            tracking_leave: false,
-            time: Vec::new(),
-            date: Vec::new(),
-            quit_armed: false,
+            window,
+            surface,
+            visible: false,
+            _class: class,
         })
     }
 
-    fn palette(&self) -> &'static Palette {
-        if self.opaque { &OPAQUE } else { &GLASS }
+    fn hide(&mut self) {
+        if self.visible {
+            self.window.win().set_visible(false);
+            self.visible = false;
+        }
+    }
+}
+
+struct App {
+    dock: Dock,
+    surface: Option<LayeredSurface>,
+    tooltip: Option<Tooltip>,
+    tip_for: Option<Hit>,
+    hooks: Vec<WinEventHook>,
+    appbar: Option<AppBar>,
+    mon: Option<MonitorRects>,
+    band: Option<PxRect>,
+    rect: Option<PxRect>,
+    glass: Option<Glass>,
+    glass_image: Option<(PxRect, Image)>,
+    topmost: bool,
+    frame_pending: bool,
+    tracking_leave: bool,
+}
+
+impl App {
+    fn new() -> crow_render::Result<Self> {
+        Ok(Self {
+            dock: Dock::new()?,
+            surface: None,
+            tooltip: None,
+            tip_for: None,
+            hooks: Vec::new(),
+            appbar: None,
+            mon: None,
+            band: None,
+            rect: None,
+            glass: None,
+            glass_image: None,
+            topmost: true,
+            frame_pending: false,
+            tracking_leave: false,
+        })
+    }
+
+    /// Schedules one frame; many changes in one batch draw once.
+    fn request_frame(&mut self, win: Win) {
+        if !self.frame_pending {
+            self.frame_pending = true;
+            win.post(FRAME, 0, 0);
+        }
     }
 
     fn on_create(&mut self, win: Win) {
-        if let Err(e) =
-            dwm::set_dark_mode(win.hwnd(), true).and_then(|_| dwm::set_round_corners(win.hwnd()))
-        {
-            eprintln!("dwm attributes: {e}");
-        }
-        if let Err(e) = dwm::set_backdrop(win.hwnd(), Backdrop::Acrylic) {
-            eprintln!("backdrop unavailable, drawing opaque: {e}");
-            self.opaque = true;
-        }
-        self.surface = Some(Surface::new(win, self.backend));
-
+        self.surface = Some(LayeredSurface::new(win));
         match AppBar::register(win, NOTIFY_APPBAR) {
             Ok(ab) => self.appbar = Some(ab),
             Err(e) => eprintln!("appbar registration failed, not reserving screen space: {e}"),
         }
-
+        match Tooltip::create() {
+            Ok(t) => self.tooltip = Some(t),
+            Err(e) => eprintln!("tooltips unavailable: {e}"),
+        }
         winevent::set_notify(win, NOTIFY_WINEVENTS);
-        // Same narrow ranges as the spike; LOCATIONCHANGE (0x800B) stays outside all of them.
+        // Narrow ranges; LOCATIONCHANGE (0x800B) stays outside all of them.
         let ranges = [
             (
                 winevent::EVENT_SYSTEM_FOREGROUND,
@@ -206,49 +211,29 @@ impl App {
                 Err(e) => eprintln!("WinEvent hook {min:#x}-{max:#x} failed: {e}"),
             }
         }
-        self.list.resync();
-        self.list.foreground = crow_win32::hwnd::foreground();
-        self.sync_icons();
+        self.dock.list.resync();
+        self.dock.list.foreground = crow_win32::hwnd::foreground();
+        if let Some(fg) = self.dock.list.foreground {
+            self.dock.apps.touch(fg);
+        }
+        self.dock.refresh_apps(win.dpi());
         self.update_clock(win);
-        // Position after creation returns, outside WM_CREATE.
         win.post(RELAYOUT, 0, 0);
     }
 
-    /// Loads icons for new windows and forgets icons of windows that left the list.
-    fn sync_icons(&mut self) {
-        let live: HashSet<Hwnd> = self.list.entries.iter().map(|e| e.hwnd).collect();
-        self.icons.retain(|h, _| live.contains(h));
-        for e in &self.list.entries {
-            if !self.icons.contains_key(&e.hwnd) {
-                let img = load_icon(&self.renderer, e.hwnd);
-                if std::env::var_os("CROWSHELL_DEBUG").is_some() {
-                    eprintln!(
-                        "icon {:?} {}: {}",
-                        e.hwnd,
-                        String::from_utf16_lossy(&e.process),
-                        if img.is_some() {
-                            "loaded"
-                        } else {
-                            "unavailable"
-                        }
-                    );
-                }
-                self.icons.insert(e.hwnd, img);
-            }
-        }
-    }
-
-    /// Reserves the band at the bottom of the primary monitor, then places the dock in it.
+    /// Reserves the band at the bottom of the primary monitor, rebuilds the glass for it, and
+    /// places the dock.
     fn reserve(&mut self, win: Win) {
         let Some(mon) = monitor::primary() else {
             eprintln!("primary monitor unavailable");
             return;
         };
-        let thickness = dpi::to_px(BAND_H, win.dpi());
+        let d = win.dpi();
+        let thickness = dpi::to_px(band_h(), d);
         let band = match &self.appbar {
             Some(ab) => {
-                // An appbar notification can follow our own SETPOS; only set again when the
-                // answer changed, so two appbars cannot ping-pong.
+                // A notification can follow our own SETPOS; set again only if the answer
+                // changed, so two appbars cannot ping-pong.
                 let wanted = ab.query_bottom(mon.monitor, thickness);
                 if Some(wanted) == self.band {
                     wanted
@@ -261,234 +246,155 @@ impl App {
                 ..mon.work
             },
         };
+        if self.band != Some(band) || self.mon != Some(mon) || self.glass.is_none() {
+            self.rebuild_glass(mon, band, d);
+        }
+        self.mon = Some(mon);
         self.band = Some(band);
         self.place(win);
     }
 
+    fn rebuild_glass(&mut self, mon: MonitorRects, band: PxRect, d: u32) {
+        let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
+        self.glass = Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION);
+        self.glass_image = None;
+    }
+
     fn layout(&self, win: Win) -> Layout {
-        let band_w = self.band.map_or(0, |b| b.width());
-        let max_w = dpi::to_dips(band_w, win.dpi()) - 2.0 * EDGE_GAP;
-        Layout::new(self.list.entries.len(), max_w)
+        let max = self.band.map_or(0.0, |b| max_bar_w(b, win.dpi()));
+        self.dock.layout(max)
     }
 
     /// Sizes the dock to its content and centers it in the band.
-    fn place(&self, win: Win) {
+    fn place(&mut self, win: Win) {
         let Some(band) = self.band else { return };
+        let rect = window_rect(band, self.layout(win).width, win.dpi());
+        win.place(rect, self.topmost);
+        self.rect = Some(rect);
+        self.request_frame(win);
+    }
+
+    fn render(&mut self, win: Win) {
+        self.frame_pending = false;
+        let Some(rect) = self.rect else { return };
         let d = win.dpi();
-        let w = dpi::to_px(self.layout(win).width, d);
-        let h = dpi::to_px(DOCK_H, d);
-        let left = band.left + (band.width() - w) / 2;
-        let top = band.top + (band.height() - h) / 2;
-        win.place(
-            PxRect {
-                left,
-                top,
-                right: left + w,
-                bottom: top + h,
-            },
-            self.topmost,
-        );
-        win.invalidate();
-    }
-
-    fn update_clock(&mut self, win: Win) {
-        let now = clock::now();
-        let (time, date) = (now.time_short(), now.date_short());
-        if time != self.time || date != self.date {
-            self.time = time;
-            self.date = date;
-            win.invalidate();
+        if self.glass_image.as_ref().map(|(r, _)| *r) != Some(rect)
+            && let Some(g) = &self.glass
+        {
+            self.glass_image = self
+                .dock
+                .renderer
+                .image_from_pixels(&g.crop(rect), d as f32)
+                .ok()
+                .map(|img| (rect, img));
         }
-        // One-shot, re-armed each minute: the only periodic wake-up in the dock.
-        win.kill_timer(TIMER_CLOCK);
-        win.set_timer(TIMER_CLOCK, now.ms_until_next_minute() + 20);
-    }
-
-    fn hit(&self, win: Win, m: &Msg) -> Option<Hit> {
-        let (x, y) = m.point();
-        let d = win.dpi();
-        let (x, y) = (dpi::to_dips(x, d), dpi::to_dips(y, d));
-        let l = self.layout(win);
-        if l.clock().contains(x, y) {
-            return Some(Hit::Clock);
-        }
-        (0..l.visible)
-            .find(|&i| l.item(i).contains(x, y))
-            .map(Hit::Item)
-    }
-
-    fn click_item(&self, i: usize) {
-        let Some(e) = self.list.entries.get(i) else {
-            return;
-        };
-        if self.list.foreground == Some(e.hwnd) && !e.minimized {
-            e.hwnd.minimize();
-        } else if !e.hwnd.activate() {
-            eprintln!("activation refused for {:?} (foreground lock)", e.hwnd);
-        }
-    }
-
-    fn paint(&mut self, win: Win) {
-        let pal = self.palette();
         let l = self.layout(win);
         let App {
+            dock,
             surface,
-            renderer,
-            styles,
-            list,
-            icons,
-            hover,
-            time,
-            date,
-            quit_armed,
+            glass_image,
             ..
         } = self;
         let Some(surface) = surface.as_mut() else {
-            win.paint(|| ());
             return;
         };
-        let result = win.paint(|| {
-            surface.draw(renderer, |c| {
-                let view = View {
-                    pal,
-                    st: styles,
-                    l: &l,
-                    list,
-                    icons,
-                    hover: *hover,
-                    time,
-                    date,
-                    quit_armed: *quit_armed,
-                };
-                view.draw(c);
-            })
+        let glass = glass_image.as_ref().map(|(_, img)| img);
+        let result = surface.draw(&dock.renderer, rect, d, |c| {
+            dock.draw(c, (SHADOW_X, EDGE), &l, glass);
         });
-        if std::env::var_os("CROWSHELL_DEBUG").is_some() {
-            eprintln!(
-                "paint: {result:?} client {:?} dpi {}",
-                win.client_size_px(),
-                win.dpi()
-            );
+        if debug() {
+            eprintln!("frame: {result:?} {rect:?} dpi {d}");
         }
         match result {
-            Ok(Frame::DeviceLost) => win.invalidate(),
+            Ok(Frame::DeviceLost) => self.request_frame(win),
             Ok(_) => {}
             Err(e) => eprintln!("draw failed: {e}"),
         }
     }
 
-    fn set_hover(&mut self, win: Win, hover: Option<Hit>) {
-        if hover != self.hover {
-            self.hover = hover;
-            win.invalidate();
-        }
-    }
-}
-
-/// Reads a window's icon, falling back to its executable's icon.
-fn load_icon(r: &Renderer, h: Hwnd) -> Option<Image> {
-    let icon = icon::window_icon(h, ICON_TIMEOUT_MS).or_else(|| {
-        let path = process::image_path(h.process_id()?).ok()?;
-        icon::file_icon(&path)
-    })?;
-    r.image_from_icon(&icon).ok()
-}
-
-/// Everything one frame needs, borrowed.
-struct View<'a> {
-    pal: &'a Palette,
-    st: &'a Styles,
-    l: &'a Layout,
-    list: &'a WindowList,
-    icons: &'a HashMap<Hwnd, Option<Image>>,
-    hover: Option<Hit>,
-    time: &'a [u16],
-    date: &'a [u16],
-    quit_armed: bool,
-}
-
-impl View<'_> {
-    fn draw(&self, c: &mut Canvas<'_>) {
-        let (w, h) = c.size();
-        let pal = self.pal;
-        c.clear(pal.base);
-        c.fill_rect(Rect::new(0.0, 0.0, w, h), pal.panel);
-
-        for (i, e) in self.list.entries.iter().enumerate().take(self.l.visible) {
-            let r = self.l.item(i);
-            let active = self.list.foreground == Some(e.hwnd) && !e.minimized;
-            if active {
-                c.fill_round_rect(r, 6.0, pal.active);
-            } else if self.hover == Some(Hit::Item(i)) {
-                c.fill_round_rect(r, 6.0, pal.hover);
-            }
-
-            let icon_r = self.l.icon(r);
-            let opacity = if e.minimized { 0.5 } else { 1.0 };
-            match self.icons.get(&e.hwnd) {
-                Some(Some(img)) => c.image(img, icon_r, opacity),
-                _ => {
-                    c.fill_round_rect(icon_r, 5.0, pal.placeholder);
-                    let letter: Vec<u16> = e
-                        .process
-                        .iter()
-                        .copied()
-                        .take(1)
-                        .map(|u| {
-                            char::from_u32(u as u32).map_or(u, |ch| ch.to_ascii_uppercase() as u16)
-                        })
-                        .collect();
-                    c.text(&letter, &self.st.letter, icon_r, pal.text);
-                }
-            }
-            if let Some(label) = self.l.label(r) {
-                let color = if e.minimized { pal.text_dim } else { pal.text };
-                c.text(&e.title, &self.st.label, label, color);
-            }
-
-            // Indicator: a wide accent pill for the active window, a short one for the rest.
-            let (iw, color) = if active {
-                (16.0, pal.accent)
-            } else if e.minimized {
-                (0.0, pal.running)
-            } else {
-                (6.0, pal.running)
-            };
-            if iw > 0.0 {
-                c.fill_round_rect(
-                    Rect::new(r.x + (r.w - iw) / 2.0, r.y + r.h - 3.5, iw, 3.0),
-                    1.5,
-                    color,
-                );
-            }
-        }
-
-        if let Some(sep) = self.l.separator() {
-            c.fill_rect(sep, pal.separator);
-        }
-
-        let clock = self.l.clock();
-        if self.quit_armed {
-            c.fill_round_rect(clock, 6.0, pal.danger);
-            c.text(&utf16("Quit dock"), &self.st.quit, clock, pal.text);
+    fn update_tooltip(&mut self, win: Win) {
+        let hit = self.dock.hover.filter(|_| self.dock.pressed.is_none());
+        if hit == self.tip_for {
             return;
         }
-        if self.hover == Some(Hit::Clock) {
-            c.fill_round_rect(clock, 6.0, pal.hover);
+        self.tip_for = hit;
+        let (Some(tip), Some(rect)) = (self.tooltip.as_mut(), self.rect) else {
+            return;
+        };
+        let text = hit.and_then(|h| self.dock.tooltip_text(h));
+        let (Some(hit), Some(text)) = (hit, text) else {
+            tip.hide();
+            return;
+        };
+        let l = self
+            .dock
+            .layout(self.band.map_or(0.0, |b| max_bar_w(b, win.dpi())));
+        let anchor = match hit {
+            Hit::Start => l.start,
+            Hit::App(i) => match l.apps.get(i) {
+                Some(r) => *r,
+                None => return tip.hide(),
+            },
+            Hit::Date => l.date,
+            Hit::Clock => l.clock,
+        };
+        let d = win.dpi();
+        let (w, h) = self.dock.tooltip_size(&text);
+        let cx = rect.left + dpi::to_px(SHADOW_X + anchor.x + anchor.w / 2.0, d);
+        let bar_top = rect.top + dpi::to_px(EDGE, d);
+        let ww = dpi::to_px(w + 2.0 * TIP_MARGIN, d);
+        let wh = dpi::to_px(h + 2.0 * TIP_MARGIN, d);
+        let bottom = bar_top - dpi::to_px(TIP_GAP - TIP_MARGIN, d);
+        let trect = PxRect {
+            left: cx - ww / 2,
+            top: bottom - wh,
+            right: cx - ww / 2 + ww,
+            bottom,
+        };
+        let dock = &self.dock;
+        let r = tip.surface.draw(&dock.renderer, trect, d, |c| {
+            dock.draw_tooltip(c, &text, Rect::new(TIP_MARGIN, TIP_MARGIN, w, h));
+        });
+        if let Err(e) = r {
+            eprintln!("tooltip draw failed: {e}");
         }
-        let half = clock.h / 2.0;
-        c.text(
-            self.time,
-            &self.st.time,
-            Rect::new(clock.x, clock.y + 2.0, clock.w, half),
-            pal.text,
-        );
-        c.text(
-            self.date,
-            &self.st.date,
-            Rect::new(clock.x, clock.y + half - 2.0, clock.w, half),
-            pal.text_dim,
-        );
+        if !tip.visible {
+            tip.window.win().set_visible(true);
+            tip.visible = true;
+        }
+    }
+
+    fn update_clock(&mut self, win: Win) {
+        let (cal, ms) = Calendar::now();
+        if cal != self.dock.cal {
+            let width_may_change = cal.weekday != self.dock.cal.weekday
+                || cal.month_day != self.dock.cal.month_day
+                || cal.time.len() != self.dock.cal.time.len();
+            self.dock.cal = cal;
+            if width_may_change {
+                self.place(win);
+            } else {
+                self.request_frame(win);
+            }
+        }
+        // One-shot, re-armed each minute: the only periodic wake-up in the dock.
+        win.kill_timer(TIMER_CLOCK);
+        win.set_timer(TIMER_CLOCK, ms + 20);
+    }
+
+    fn hit(&self, win: Win, m: &Msg) -> Option<Hit> {
+        let (x, y) = m.point();
+        let d = win.dpi();
+        let (x, y) = (dpi::to_dips(x, d) - SHADOW_X, dpi::to_dips(y, d) - EDGE);
+        self.layout(win).hit(x, y)
+    }
+
+    fn set_hover(&mut self, win: Win, hover: Option<Hit>) {
+        if hover != self.dock.hover {
+            self.dock.hover = hover;
+            self.request_frame(win);
+        }
+        self.update_tooltip(win);
     }
 }
 
@@ -500,10 +406,22 @@ impl WindowHandler for App {
                 Some(0)
             }
             RELAYOUT | WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                // The suggested WM_DPICHANGED rect is ignored: the dock sizes itself.
+                if m.id == WM_DPICHANGED {
+                    self.dock.refresh_apps(win.dpi());
+                    self.glass = None;
+                }
                 self.reserve(win);
                 Some(0)
             }
+            FRAME => {
+                self.render(win);
+                Some(0)
+            }
+            WM_PAINT => {
+                win.paint(|| ()); // layered: contents come from UpdateLayeredWindow
+                Some(0)
+            }
+            WM_ERASEBKGND => Some(1),
             NOTIFY_APPBAR => {
                 match appbar::decode(&m) {
                     Notification::PosChanged => self.reserve(win),
@@ -529,26 +447,29 @@ impl WindowHandler for App {
             }
             NOTIFY_WINEVENTS => {
                 let (events, overflowed) = winevent::drain();
-                let before = self.list.entries.len();
-                if self.list.apply(&events, overflowed) {
-                    self.sync_icons();
-                    let n = self.list.entries.len();
-                    if let Some(Hit::Item(i)) = self.hover
+                let before = self.dock.apps.items.len();
+                let fg_before = self.dock.list.foreground;
+                if self.dock.list.apply(&events, overflowed) {
+                    if self.dock.list.foreground != fg_before
+                        && let Some(fg) = self.dock.list.foreground
+                    {
+                        self.dock.apps.touch(fg);
+                    }
+                    self.dock.refresh_apps(win.dpi());
+                    let n = self.dock.apps.items.len();
+                    if let Some(Hit::App(i)) = self.dock.hover
                         && i >= n
                     {
-                        self.hover = None;
+                        self.dock.hover = None;
                     }
                     if n != before {
                         self.place(win);
+                        self.tip_for = None;
+                        self.update_tooltip(win);
                     } else {
-                        win.invalidate();
+                        self.request_frame(win);
                     }
                 }
-                Some(0)
-            }
-            WM_ERASEBKGND => Some(1),
-            WM_PAINT => {
-                self.paint(win);
                 Some(0)
             }
             WM_MOUSEMOVE => {
@@ -562,38 +483,36 @@ impl WindowHandler for App {
             }
             WM_MOUSELEAVE => {
                 self.tracking_leave = false;
-                self.pressed = None;
+                self.dock.pressed = None;
                 self.set_hover(win, None);
                 Some(0)
             }
             WM_LBUTTONDOWN => {
-                self.pressed = self.hit(win, &m);
+                self.dock.pressed = self.hit(win, &m);
+                self.request_frame(win);
+                self.update_tooltip(win);
                 Some(0)
             }
             WM_LBUTTONUP => {
                 let hit = self.hit(win, &m);
-                if hit.is_some() && hit == self.pressed.take() {
+                let pressed = self.dock.pressed.take();
+                if hit.is_some() && hit == pressed {
                     match hit {
-                        Some(Hit::Item(i)) => self.click_item(i),
-                        Some(Hit::Clock) if self.quit_armed => win.close(),
+                        Some(Hit::App(i)) => self.dock.click_app(i),
+                        Some(Hit::Clock) if self.dock.quit_armed => win.close(),
                         _ => {}
                     }
                 }
+                self.request_frame(win);
+                self.tip_for = None;
+                self.update_tooltip(win);
                 Some(0)
             }
             WM_RBUTTONUP => {
                 if self.hit(win, &m) == Some(Hit::Clock) {
-                    self.quit_armed = true;
+                    self.dock.quit_armed = true;
                     win.set_timer(TIMER_QUIT_DISARM, QUIT_ARMED_MS);
-                    win.invalidate();
-                }
-                Some(0)
-            }
-            WM_MBUTTONUP => {
-                if let Some(Hit::Item(i)) = self.hit(win, &m)
-                    && let Some(e) = self.list.entries.get(i)
-                {
-                    e.hwnd.request_close();
+                    self.request_frame(win);
                 }
                 Some(0)
             }
@@ -603,11 +522,21 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_QUIT_DISARM => {
                 win.kill_timer(TIMER_QUIT_DISARM);
-                self.quit_armed = false;
-                win.invalidate();
+                self.dock.quit_armed = false;
+                self.request_frame(win);
                 Some(0)
             }
-            WM_TIMECHANGE | WM_SETTINGCHANGE => {
+            WM_SETTINGCHANGE => {
+                if m.wparam == msg::SPI_SETDESKWALLPAPER
+                    && let (Some(mon), Some(band)) = (self.mon, self.band)
+                {
+                    self.rebuild_glass(mon, band, win.dpi());
+                    self.request_frame(win);
+                }
+                self.update_clock(win);
+                None
+            }
+            WM_TIMECHANGE => {
                 self.update_clock(win);
                 None
             }
@@ -620,6 +549,7 @@ impl WindowHandler for App {
             WM_DESTROY => {
                 win.kill_timer(TIMER_CLOCK);
                 win.kill_timer(TIMER_QUIT_DISARM);
+                self.tooltip = None;
                 self.appbar = None; // ABM_REMOVE: give the band back
                 self.hooks.clear();
                 msg::post_quit(0);
@@ -630,42 +560,56 @@ impl WindowHandler for App {
     }
 }
 
-fn parse_args() -> Result<Backend, String> {
-    let mut backend = Backend::Software;
+enum Mode {
+    Run,
+    Snapshot(String),
+}
+
+fn parse_args() -> Result<Mode, String> {
+    let mut mode = Mode::Run;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--backend" => {
-                backend = match it.next().as_deref() {
-                    Some("software") => Backend::Software,
-                    Some("hardware") => Backend::Hardware,
-                    v => return Err(format!("unknown backend {v:?}")),
-                }
+            "--snapshot" => {
+                mode = Mode::Snapshot(it.next().ok_or("--snapshot needs a file path")?);
             }
             "-h" | "--help" => return Err(String::new()),
             v => return Err(format!("unknown argument {v}")),
         }
     }
-    Ok(backend)
+    Ok(mode)
 }
 
 fn main() -> ExitCode {
     console::attach_parent();
-    let backend = match parse_args() {
-        Ok(b) => b,
+    let mode = match parse_args() {
+        Ok(m) => m,
         Err(e) => {
             if !e.is_empty() {
                 eprintln!("error: {e}");
             }
-            eprintln!("usage: crowshell [--backend software|hardware]");
+            eprintln!("usage: crowshell [--snapshot out.png]");
             return ExitCode::from(2);
         }
     };
-    if Hwnd::find_by_class(CLASS).is_some() {
-        eprintln!("CrowShell dock is already running");
-        return ExitCode::from(1);
+    if let Err(e) = dpi::enable_per_monitor_v2() {
+        eprintln!("per-monitor DPI awareness not set: {e}");
     }
-    match run(backend) {
+    // Keep the apartment alive until every window and image is gone.
+    let _com = crow_win32::com::init_sta()
+        .inspect_err(|e| eprintln!("COM unavailable, icons and glass disabled: {e}"))
+        .ok();
+    let result = match mode {
+        Mode::Run => {
+            if Hwnd::find_by_class(CLASS).is_some() {
+                eprintln!("CrowShell dock is already running");
+                return ExitCode::from(1);
+            }
+            run()
+        }
+        Mode::Snapshot(path) => snapshot(&path),
+    };
+    match result {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             eprintln!("fatal: {e}");
@@ -674,23 +618,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(backend: Backend) -> crow_win32::Result<i32> {
-    if let Err(e) = dpi::enable_per_monitor_v2() {
-        eprintln!("per-monitor DPI awareness not set: {e}");
-    }
-    // Keep the apartment alive until after the window and its images are gone.
-    let _com = crow_win32::com::init_sta()
-        .inspect_err(|e| eprintln!("COM unavailable, icons disabled: {e}"))
-        .ok();
+fn run() -> crow_win32::Result<i32> {
     let class = WindowClass::register(CLASS)?;
     let opts = WindowOptions {
         title: "CrowShell dock".into(),
-        kind: WindowKind::Dock,
-        width_dips: layout::PAD * 2.0 + layout::CLOCK_W,
-        height_dips: DOCK_H,
+        kind: WindowKind::LayeredDock,
+        width_dips: 200.0,
+        height_dips: band_h(),
         no_redirection_bitmap: false,
     };
-    let window = Window::create(&class, &opts, Box::new(App::new(backend)?))?;
+    let window = Window::create(&class, &opts, Box::new(App::new()?))?;
     if let Err(e) = console::close_on_ctrl(window.win()) {
         eprintln!("Ctrl+C handler not installed: {e}");
     }
@@ -698,4 +635,96 @@ fn run(backend: Backend) -> crow_win32::Result<i32> {
     let code = msg::run_message_loop();
     drop(window);
     Ok(code)
+}
+
+/// Renders what the dock would look like right now, over the wallpaper, with a tooltip on the
+/// first app, and writes it to `path`. Needs no display: used to review the design.
+fn snapshot(path: &str) -> crow_win32::Result<i32> {
+    let mon = monitor::primary().ok_or_else(crow_win32::Error::empty)?;
+    // CROWSHELL_SNAPSHOT_DPI renders at another scale (for example 144 for 150 %) to review
+    // crispness; geometry is then approximate, the drawing is exact.
+    let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(dpi::system_dpi);
+    let mut dock = Dock::new()?;
+    dock.list.resync();
+    dock.list.foreground = crow_win32::hwnd::foreground();
+    if let Some(fg) = dock.list.foreground {
+        dock.apps.touch(fg);
+    }
+    dock.refresh_apps(d);
+    dock.cal = Calendar::now().0;
+
+    let band = PxRect {
+        top: mon.work.bottom - dpi::to_px(band_h(), d),
+        ..mon.work
+    };
+    let l = dock.layout(max_bar_w(band, d));
+    let rect = window_rect(band, l.width, d);
+    let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
+    let glass = Glass::build(&dock.renderer, mon, band, sigma, GLASS_SATURATION);
+    let above = dpi::to_px(56.0, d);
+    let area = PxRect {
+        top: rect.top - above,
+        ..rect
+    };
+    let plain = Glass::build(
+        &dock.renderer,
+        mon,
+        PxRect {
+            top: area.top,
+            ..band
+        },
+        0.0,
+        1.0,
+    );
+    let bg = plain.as_ref().and_then(|g| {
+        dock.renderer
+            .image_from_pixels(&g.crop(area), d as f32)
+            .ok()
+    });
+    let glass_img = glass.as_ref().and_then(|g| {
+        dock.renderer
+            .image_from_pixels(&g.crop(rect), d as f32)
+            .ok()
+    });
+
+    let hover = if l.apps.is_empty() {
+        Hit::Start
+    } else {
+        Hit::App(0)
+    };
+    dock.hover = Some(hover);
+    let tip = dock.tooltip_text(hover);
+    let above_dips = dpi::to_dips(above, d);
+
+    dock.renderer
+        .snapshot(area.width() as u32, area.height() as u32, d, path, |c| {
+            let (w, h) = c.size();
+            match &bg {
+                Some(img) => c.image(img, Rect::new(0.0, 0.0, w, h), 1.0),
+                None => c.clear(crow_render::Color::rgba(40, 60, 90, 1.0)),
+            }
+            c.set_origin(0.0, above_dips);
+            dock.draw(c, (SHADOW_X, EDGE), &l, glass_img.as_ref());
+            if let Some(text) = &tip {
+                let anchor = match hover {
+                    Hit::App(i) => l.apps[i],
+                    _ => l.start,
+                };
+                let (tw, th) = dock.tooltip_size(text);
+                let x = SHADOW_X + anchor.x + anchor.w / 2.0 - tw / 2.0;
+                let y = EDGE - TIP_GAP - th;
+                dock.draw_tooltip(c, text, Rect::new(x, y, tw, th));
+            }
+        })?;
+    println!(
+        "snapshot {path}: {}x{} px at {d} dpi, {} apps, glass {}",
+        area.width(),
+        area.height(),
+        dock.apps.items.len(),
+        if glass_img.is_some() { "on" } else { "off" }
+    );
+    Ok(0)
 }

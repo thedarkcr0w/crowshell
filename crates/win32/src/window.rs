@@ -24,11 +24,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_SHOWNOACTIVATE,
+    IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE, WM_NCDESTROY, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -81,6 +81,13 @@ pub enum WindowKind {
     /// (`WS_EX_NOACTIVATE`, so the user's foreground window keeps focus), and kept out of
     /// Alt+Tab and taskbars (`WS_EX_TOOLWINDOW`). Created at (0, 0); position it yourself.
     Dock,
+    /// [`WindowKind::Dock`] drawn with per-pixel alpha (`WS_EX_LAYERED`, presented with
+    /// `UpdateLayeredWindow` by `crow_render::LayeredSurface`). Fully transparent pixels let
+    /// clicks through.
+    LayeredDock,
+    /// A layered, click-through overlay (tooltips): like `LayeredDock`, plus
+    /// `WS_EX_TRANSPARENT`, so it never takes mouse input. Created hidden.
+    Overlay,
 }
 
 /// How to create a window. Sizes are client-area sizes in device-independent pixels.
@@ -138,13 +145,25 @@ impl Window {
                 WS_POPUP,
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             ),
+            WindowKind::LayeredDock => (
+                WS_POPUP,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            ),
+            WindowKind::Overlay => (
+                WS_POPUP,
+                WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
+            ),
         };
         if opts.no_redirection_bitmap {
             ex_style |= WS_EX_NOREDIRECTIONBITMAP;
         }
         let (x, y) = match opts.kind {
             WindowKind::Normal => (CW_USEDEFAULT, CW_USEDEFAULT),
-            WindowKind::Dock => (0, 0),
+            _ => (0, 0),
         };
         let dpi_guess = dpi::system_dpi();
         let (w, h) = outer_size(
@@ -223,7 +242,7 @@ impl Window {
     pub fn show(&self) {
         let cmd = match self.kind {
             WindowKind::Normal => SW_SHOWNORMAL,
-            WindowKind::Dock => SW_SHOWNOACTIVATE,
+            _ => SW_SHOWNOACTIVATE,
         };
         // SAFETY: valid owned window; the return value is the previous visibility state.
         let _ = unsafe { ShowWindow(self.hwnd.raw(), cmd) };
@@ -336,6 +355,13 @@ impl Win {
                 SWP_NOACTIVATE,
             )
         };
+    }
+
+    /// Shows the window without activating it, or hides it.
+    pub fn set_visible(self, visible: bool) {
+        let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+        // SAFETY: valid owned window; the return value is the previous visibility state.
+        let _ = unsafe { ShowWindow(self.0.raw(), cmd) };
     }
 
     /// One-shot or repeating timer delivered as `WM_TIMER` with `wparam == id`. Timers wake

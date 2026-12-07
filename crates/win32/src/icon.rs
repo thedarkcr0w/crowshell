@@ -6,7 +6,7 @@
 //! immediately and do not keep an [`Icon`] around.
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::Shell::ExtractIconExW;
+use windows::Win32::UI::Shell::{ExtractIconExW, SHDefExtractIconW};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, HICON, ICON_BIG, ICON_SMALL,
     ICON_SMALL2, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
@@ -85,6 +85,29 @@ pub fn file_icon(path: &str) -> Option<Icon> {
     // `large`, which we then own.
     let n = unsafe { ExtractIconExW(PCWSTR(path.as_ptr()), 0, Some(&mut large), None, 1) };
     (n != 0 && n != u32::MAX && !large.is_invalid()).then_some(Icon {
+        handle: large,
+        owned: true,
+    })
+}
+
+/// The first icon of a file rendered at `px` x `px` pixels (`SHDefExtractIconW`), picking the
+/// best embedded size. Use this for crisp icons at high DPI.
+pub fn file_icon_sized(path: &str, px: u32) -> Option<Icon> {
+    let path = wide(path);
+    let mut large = HICON::default();
+    // SAFETY: the path is NUL-terminated and outlives the call; only the large icon is
+    // requested (low word of the size), and we own it on success.
+    let hr = unsafe {
+        SHDefExtractIconW(
+            PCWSTR(path.as_ptr()),
+            0,
+            0,
+            Some(&mut large),
+            None,
+            px & 0xFFFF,
+        )
+    };
+    (hr.is_ok() && hr.0 == 0 && !large.is_invalid()).then_some(Icon {
         handle: large,
         owned: true,
     })

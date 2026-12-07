@@ -15,6 +15,10 @@ pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_SIZE, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
 
+/// `wparam` of `WM_SETTINGCHANGE` when the desktop wallpaper changed.
+pub const SPI_SETDESKWALLPAPER: usize =
+    windows::Win32::UI::WindowsAndMessaging::SPI_SETDESKWALLPAPER.0 as usize;
+
 /// One window message, as delivered to a [`crate::WindowHandler`].
 #[derive(Clone, Copy, Debug)]
 pub struct Msg {

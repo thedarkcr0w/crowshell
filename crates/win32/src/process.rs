@@ -80,3 +80,69 @@ pub fn current_memory() -> MemoryInfo {
         page_faults: pmc.PageFaultCount,
     }
 }
+
+/// The "FileDescription" of an executable's version resource, which is the name apps are
+/// shown under (for example "Google Chrome"). `None` when the file has no version resource.
+pub fn file_description(path: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    use windows::core::PCWSTR;
+
+    let wpath = crate::wide(path);
+    // SAFETY: the path is NUL-terminated; no handle is requested.
+    let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wpath.as_ptr()), None) };
+    if size == 0 {
+        return None;
+    }
+    let mut block = vec![0u8; size as usize];
+    // SAFETY: `block` has exactly `size` bytes, as passed.
+    unsafe {
+        GetFileVersionInfoW(
+            PCWSTR(wpath.as_ptr()),
+            None,
+            size,
+            block.as_mut_ptr().cast(),
+        )
+    }
+    .ok()?;
+
+    let query = |sub: &str| -> Option<(*const u8, u32)> {
+        let sub = crate::wide(sub);
+        let mut ptr = core::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: `block` holds the version resource read above; on success `ptr` points
+        // inside `block` and `len` counts the value's units.
+        let ok = unsafe {
+            VerQueryValueW(
+                block.as_ptr().cast(),
+                PCWSTR(sub.as_ptr()),
+                &mut ptr,
+                &mut len,
+            )
+        };
+        (ok.as_bool() && !ptr.is_null() && len > 0).then_some((ptr as *const u8, len))
+    };
+
+    // The first language/code page pair names the string table to read.
+    let (ptr, len) = query("\\VarFileInfo\\Translation")?;
+    if len < 4 {
+        return None;
+    }
+    // SAFETY: the translation value is at least 4 bytes inside `block` (checked above); read
+    // unaligned because resource data has no alignment guarantee.
+    let (lang, cp) = unsafe {
+        (
+            core::ptr::read_unaligned(ptr as *const u16),
+            core::ptr::read_unaligned(ptr.add(2) as *const u16),
+        )
+    };
+    let (ptr, len) = query(&format!(
+        "\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription"
+    ))?;
+    // SAFETY: string values are `len` UTF-16 units (including the terminator) inside `block`.
+    let units = unsafe { core::slice::from_raw_parts(ptr as *const u16, len as usize) };
+    let s = String::from_utf16_lossy(units);
+    let s = s.trim_end_matches('\0').trim();
+    (!s.is_empty()).then(|| s.to_string())
+}

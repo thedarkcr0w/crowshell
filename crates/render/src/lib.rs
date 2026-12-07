@@ -1,49 +1,54 @@
-//! Direct2D + DirectWrite drawing for HWND surfaces (spec §3).
+//! Direct2D + DirectWrite drawing for CrowShell surfaces (spec §3).
 //!
-//! - Drawing happens only inside `WM_PAINT`, so a static surface presents nothing.
+//! - Drawing happens only when something changed, so a static surface presents nothing.
 //! - Device resources are created lazily and dropped on `D2DERR_RECREATE_TARGET` (GPU reset,
-//!   driver update, remote-desktop switch); the next paint recreates them.
-//! - [`Backend`] chooses hardware or software rasterization so the cost of loading the GPU
-//!   driver into the process can be measured (review B3).
+//!   driver update, remote-desktop switch); the next frame recreates them.
+//! - Three targets share one [`Canvas`]: [`Surface`] (a normal window, hardware or software),
+//!   [`LayeredSurface`] (a shaped, per-pixel translucent shell surface presented with
+//!   `UpdateLayeredWindow`), and [`Renderer::snapshot`] (offscreen, saved as PNG, so the UI can
+//!   be checked without a display).
+//! - Images are device-independent WIC bitmaps; each [`Image`] caches the Direct2D bitmap for
+//!   the target that last drew it and rebuilds it after device loss. WIC needs a COM apartment
+//!   on the thread (`crow_win32::com::init_sta`).
 //!
-//! - Images (icons) are kept as device-independent WIC bitmaps; each [`Image`] caches the
-//!   Direct2D bitmap for the render target that last drew it and rebuilds it after device loss.
-//!   WIC needs a COM apartment on the thread (`crow_win32::com::init_sta`).
-//!
-//! This is the M0 spike API. The retained-mode UI layer (review R3) will sit above it.
+//! This is still the spike-level API. The retained-mode UI layer (review R3) will sit above it.
+
+mod image;
+mod layered;
+mod surface;
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crow_win32::Win;
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, E_NOINTERFACE};
+use windows::Win32::Foundation::E_NOINTERFACE;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_HARDWARE, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICImagingFactory,
-    WICBitmapCacheOnLoad, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
-};
+use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows_numerics::{Matrix3x2, Vector2};
 
+pub use image::{Image, Pixels};
+pub use layered::LayeredSurface;
+pub use surface::Surface;
 pub use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_WEIGHT_NORMAL as WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD as WEIGHT_SEMIBOLD,
+    DWRITE_FONT_WEIGHT_BOLD as WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL as WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD as WEIGHT_SEMIBOLD,
 };
 
 pub type Result<T> = crow_win32::Result<T>;
@@ -67,6 +72,10 @@ impl Color {
             b: b as f32 / 255.0,
             a,
         }
+    }
+
+    pub const fn with_alpha(self, a: f32) -> Self {
+        Self { a, ..self }
     }
 
     fn d2d(self) -> D2D1_COLOR_F {
@@ -93,8 +102,16 @@ impl Rect {
         Self { x, y, w, h }
     }
 
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
 
     pub fn inset(&self, dx: f32, dy: f32) -> Self {
@@ -104,6 +121,10 @@ impl Rect {
             (self.w - 2.0 * dx).max(0.0),
             (self.h - 2.0 * dy).max(0.0),
         )
+    }
+
+    pub fn offset(&self, dx: f32, dy: f32) -> Self {
+        Self::new(self.x + dx, self.y + dy, self.w, self.h)
     }
 
     fn d2d(self) -> D2D_RECT_F {
@@ -131,6 +152,16 @@ pub enum Align {
     Trailing,
 }
 
+/// What happened to a frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Frame {
+    Presented,
+    /// The device was lost; resources were dropped. Draw again.
+    DeviceLost,
+    /// The surface has no area (minimized); nothing was drawn.
+    Empty,
+}
+
 /// Process-wide factories. Create one per UI thread and share it between surfaces.
 pub struct Renderer {
     d2d: ID2D1Factory,
@@ -153,35 +184,14 @@ impl Renderer {
         Ok(Self { d2d, dwrite, wic })
     }
 
-    /// Copies an icon's pixels into a device-independent image (premultiplied BGRA).
-    pub fn image_from_icon(&self, icon: &crow_win32::icon::Icon) -> Result<Image> {
-        let wic = self.wic.as_ref().ok_or_else(|| {
+    fn wic(&self) -> Result<&IWICImagingFactory> {
+        self.wic.as_ref().ok_or_else(|| {
             crow_win32::Error::new(E_NOINTERFACE, "WIC unavailable: no COM apartment")
-        })?;
-        // SAFETY: `wic` is live. CreateBitmapFromHICON copies the icon's pixels, so the
-        // icon may be destroyed afterwards; a stale handle makes it fail. The converter and
-        // bitmap are reference counted and released on drop.
-        let bitmap = unsafe {
-            let source = wic.CreateBitmapFromHICON(icon.raw())?;
-            let converter = wic.CreateFormatConverter()?;
-            converter.Initialize(
-                &source,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeMedianCut,
-            )?;
-            wic.CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)?
-        };
-        Ok(Image {
-            wic: bitmap,
-            cache: RefCell::new(None),
         })
     }
 
     /// A single-line text style: no wrapping, trimmed with an ellipsis, vertically centered.
-    /// The family falls back through DirectWrite's system font fallback for missing glyphs.
+    /// Missing families and glyphs fall back through DirectWrite's system font fallback.
     pub fn text_style(
         &self,
         family: &str,
@@ -208,8 +218,7 @@ impl Renderer {
             delimiter: 0,
             delimiterCount: 0,
         };
-        // SAFETY: `format` is a live text format; `trimming` outlives the call. A null
-        // trimming sign means "trim without a sign" and is replaced below where possible.
+        // SAFETY: `format` is a live text format; `trimming` outlives the call.
         unsafe {
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -223,223 +232,205 @@ impl Renderer {
         }
         Ok(TextStyle { format })
     }
+
+    /// Width of `text` laid out on one line in `style`, in DIPs.
+    pub fn measure(&self, text: &[u16], style: &TextStyle) -> f32 {
+        // SAFETY: `text` and the format are valid for the call; the layout is released on drop.
+        let layout = unsafe {
+            self.dwrite
+                .CreateTextLayout(text, &style.format, 100_000.0, 1_000.0)
+        };
+        let Ok(layout) = layout else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `m` outlives the call.
+        match unsafe { layout.GetMetrics(&mut m) } {
+            Ok(()) => m.widthIncludingTrailingWhitespace,
+            Err(_) => 0.0,
+        }
+    }
 }
 
 pub struct TextStyle {
     format: IDWriteTextFormat,
 }
 
-/// A device-independent bitmap, such as a window icon. Not `Send` (COM objects of the UI
-/// thread's apartment).
-pub struct Image {
-    wic: IWICBitmap,
-    /// Direct2D copy for the render target with this id. Bitmaps belong to one target and
-    /// die with it, so a new target (after device loss) rebuilds the copy on first draw.
-    cache: RefCell<Option<(u64, ID2D1Bitmap)>>,
+/// Unique id per render target, so images can tell whether their cached bitmap belongs to the
+/// target drawing them now.
+fn next_target_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-static NEXT_TARGET_ID: AtomicU64 = AtomicU64::new(1);
-
-struct Target {
-    id: u64,
-    rt: ID2D1HwndRenderTarget,
-    brush: ID2D1SolidColorBrush,
-    size: (u32, u32),
-    dpi: u32,
-}
-
-/// What happened to a frame.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Frame {
-    Presented,
-    /// The device was lost; resources were dropped. Invalidate to draw again.
-    DeviceLost,
-    /// The window has no area (minimized); nothing was drawn.
-    Empty,
-}
-
-/// Drawing state for one window.
-pub struct Surface {
-    win: Win,
-    backend: Backend,
-    target: Option<Target>,
-    frames: u64,
-}
-
-impl Surface {
-    pub fn new(win: Win, backend: Backend) -> Self {
-        Self {
-            win,
-            backend,
-            target: None,
-            frames: 0,
-        }
-    }
-
-    pub fn backend(&self) -> Backend {
-        self.backend
-    }
-
-    /// Frames presented since creation. A static UI must not increase this.
-    pub fn frames(&self) -> u64 {
-        self.frames
-    }
-
-    fn ensure_target(&mut self, r: &Renderer) -> Result<&Target> {
-        let size = self.win.client_size_px();
-        let dpi = self.win.dpi();
-        if self.target.is_none() {
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: match self.backend {
-                    Backend::Hardware => D2D1_RENDER_TARGET_TYPE_HARDWARE,
-                    Backend::Software => D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                },
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: dpi as f32,
-                dpiY: dpi as f32,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                hwnd: self.win.hwnd().raw(),
-                pixelSize: D2D_SIZE_U {
-                    width: size.0,
-                    height: size.1,
-                },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-            };
-            // SAFETY: both property structs are initialized and outlive the call; the HWND
-            // is our own live window.
-            let rt = unsafe { r.d2d.CreateHwndRenderTarget(&props, &hwnd_props)? };
-            // SAFETY: `rt` is live. Grayscale text antialiasing is required on targets with
-            // an alpha channel; ClearType assumes an opaque background.
-            let brush = unsafe {
-                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                rt.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?
-            };
-            self.target = Some(Target {
-                id: NEXT_TARGET_ID.fetch_add(1, Ordering::Relaxed),
-                rt,
-                brush,
-                size,
-                dpi,
-            });
-        }
-        let t = self.target.as_mut().expect("target was just created");
-        if t.size != size {
-            // SAFETY: live target; the size struct outlives the call.
-            unsafe {
-                t.rt.Resize(&D2D_SIZE_U {
-                    width: size.0,
-                    height: size.1,
-                })?
-            };
-            t.size = size;
-        }
-        if t.dpi != dpi {
-            // SAFETY: live target.
-            unsafe { t.rt.SetDpi(dpi as f32, dpi as f32) };
-            t.dpi = dpi;
-        }
-        Ok(t)
-    }
-
-    /// Draws one frame. Call only from `WM_PAINT`, inside [`Win::paint`].
-    pub fn draw(&mut self, r: &Renderer, f: impl FnOnce(&mut Canvas<'_>)) -> Result<Frame> {
-        let (w, h) = self.win.client_size_px();
-        if w == 0 || h == 0 {
-            return Ok(Frame::Empty);
-        }
-        let dpi = self.win.dpi();
-        let t = self.ensure_target(r)?;
-        let mut canvas = Canvas {
-            t,
-            size: (
-                crow_win32::dpi::to_dips(w as i32, dpi),
-                crow_win32::dpi::to_dips(h as i32, dpi),
-            ),
-        };
-        // SAFETY: live target; BeginDraw/EndDraw are paired because `f` cannot unwind.
-        unsafe { canvas.t.rt.BeginDraw() };
-        f(&mut canvas);
-        // SAFETY: as above.
-        let end = unsafe { canvas.t.rt.EndDraw(None, None) };
-        match end {
-            Ok(()) => {
-                self.frames += 1;
-                Ok(Frame::Presented)
-            }
-            Err(e) if e.code() == D2DERR_RECREATE_TARGET => {
-                self.target = None;
-                Ok(Frame::DeviceLost)
-            }
-            Err(e) => Err(e),
-        }
+fn premultiplied_bgra() -> D2D1_PIXEL_FORMAT {
+    D2D1_PIXEL_FORMAT {
+        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
     }
 }
+
+/// The per-image cache of the Direct2D copy, keyed by render target id.
+type BitmapCache = RefCell<Option<(u64, ID2D1Bitmap)>>;
 
 /// Drawing operations for one frame. Coordinates are DIPs.
 pub struct Canvas<'a> {
-    t: &'a Target,
+    rt: &'a ID2D1RenderTarget,
+    brush: &'a ID2D1SolidColorBrush,
+    target_id: u64,
     size: (f32, f32),
 }
 
-impl Canvas<'_> {
+impl<'a> Canvas<'a> {
+    fn new(
+        rt: &'a ID2D1RenderTarget,
+        brush: &'a ID2D1SolidColorBrush,
+        target_id: u64,
+        size: (f32, f32),
+    ) -> Self {
+        Self {
+            rt,
+            brush,
+            target_id,
+            size,
+        }
+    }
+
     pub fn size(&self) -> (f32, f32) {
         self.size
     }
 
     fn brush(&self, c: Color) -> &ID2D1SolidColorBrush {
         // SAFETY: live brush; the color struct outlives the call.
-        unsafe { self.t.brush.SetColor(&c.d2d()) };
-        &self.t.brush
+        unsafe { self.brush.SetColor(&c.d2d()) };
+        self.brush
+    }
+
+    /// Moves the origin for the drawing calls that follow (absolute, not cumulative).
+    pub fn set_origin(&mut self, x: f32, y: f32) {
+        // SAFETY: called between BeginDraw and EndDraw on a live target.
+        unsafe { self.rt.SetTransform(&Matrix3x2::translation(x, y)) };
     }
 
     pub fn clear(&mut self, c: Color) {
         // SAFETY: called between BeginDraw and EndDraw on a live target.
-        unsafe { self.t.rt.Clear(Some(&c.d2d())) };
+        unsafe { self.rt.Clear(Some(&c.d2d())) };
     }
 
     pub fn fill_rect(&mut self, r: Rect, c: Color) {
         let b = self.brush(c);
         // SAFETY: as above; `r` is converted to a temporary that outlives the call.
-        unsafe { self.t.rt.FillRectangle(&r.d2d(), b) };
+        unsafe { self.rt.FillRectangle(&r.d2d(), b) };
     }
 
     pub fn fill_round_rect(&mut self, r: Rect, radius: f32, c: Color) {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: r.d2d(),
-            radiusX: radius,
-            radiusY: radius,
+        let b = self.brush(c);
+        // SAFETY: as above.
+        unsafe { self.rt.FillRoundedRectangle(&rounded(r, radius), b) };
+    }
+
+    /// Strokes a rounded rectangle. For a crisp hairline, pass `r` inset by half the width.
+    pub fn stroke_round_rect(&mut self, r: Rect, radius: f32, c: Color, width: f32) {
+        let b = self.brush(c);
+        // SAFETY: as above; no stroke style (solid).
+        unsafe {
+            self.rt
+                .DrawRoundedRectangle(&rounded(r, radius), b, width, None)
+        };
+    }
+
+    pub fn fill_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: Color) {
+        let e = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: rx,
+            radiusY: ry,
         };
         let b = self.brush(c);
         // SAFETY: as above.
-        unsafe { self.t.rt.FillRoundedRectangle(&rr, b) };
+        unsafe { self.rt.FillEllipse(&e, b) };
+    }
+
+    /// Fills a rounded rectangle with a vertical gradient from `top` to `bottom`.
+    pub fn fill_round_rect_vgradient(&mut self, r: Rect, radius: f32, top: Color, bottom: Color) {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: top.d2d(),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: bottom.d2d(),
+            },
+        ];
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { x: r.x, y: r.y },
+            endPoint: Vector2 {
+                x: r.x,
+                y: r.bottom(),
+            },
+        };
+        // SAFETY: live target; the stop array and property struct outlive the calls. The brush
+        // is created per call: frames are rare, and gradients are few.
+        unsafe {
+            let Ok(coll) = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let Ok(brush) = self.rt.CreateLinearGradientBrush(&props, None, &coll) else {
+                return;
+            };
+            self.rt.FillRoundedRectangle(&rounded(r, radius), &brush);
+        }
+    }
+
+    /// A soft drop shadow for a rounded rectangle, approximated by stacked translucent layers
+    /// (no effects pipeline needed). `blur` is the spread in DIPs; `c.a` the peak opacity.
+    pub fn shadow(&mut self, r: Rect, radius: f32, dy: f32, blur: f32, c: Color) {
+        let steps = (blur / 1.5).ceil().clamp(4.0, 24.0) as usize;
+        let a = 1.0 - (1.0 - c.a.clamp(0.0, 0.99)).powf(1.0 / steps as f32);
+        for i in 0..steps {
+            let t = (i as f32 + 0.5) / steps as f32; // 0 = outermost layer
+            let spread = blur * (0.5 - t);
+            let layer = Rect::new(
+                r.x - spread,
+                r.y + dy - spread,
+                r.w + 2.0 * spread,
+                r.h + 2.0 * spread,
+            );
+            self.fill_round_rect(layer, (radius + spread).max(0.0), c.with_alpha(a));
+        }
+    }
+
+    fn bitmap(&self, img: &Image) -> Option<ID2D1Bitmap> {
+        let mut cache = img.cache.borrow_mut();
+        if let Some((id, b)) = cache.as_ref()
+            && *id == self.target_id
+        {
+            return Some(b.clone());
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: premultiplied_bgra(),
+            dpiX: img.dpi,
+            dpiY: img.dpi,
+        };
+        // SAFETY: live target and WIC bitmap (premultiplied BGRA); `props` outlives the call.
+        let b = unsafe { self.rt.CreateBitmapFromWicBitmap(&img.wic, Some(&props)) }.ok()?;
+        *cache = Some((self.target_id, b.clone()));
+        Some(b)
     }
 
     /// Draws an image scaled into `r` with linear filtering. Images that cannot be uploaded
     /// to this target are skipped.
     pub fn image(&mut self, img: &Image, r: Rect, opacity: f32) {
-        let mut cache = img.cache.borrow_mut();
-        if cache.as_ref().map(|(id, _)| *id) != Some(self.t.id) {
-            // SAFETY: live target and WIC bitmap; the bitmap properties default to the WIC
-            // pixel format (premultiplied BGRA, converted in `image_from_icon`).
-            match unsafe { self.t.rt.CreateBitmapFromWicBitmap(&img.wic, None) } {
-                Ok(b) => *cache = Some((self.t.id, b)),
-                Err(_) => return,
-            }
-        }
-        let Some((_, bitmap)) = cache.as_ref() else {
+        let Some(bitmap) = self.bitmap(img) else {
             return;
         };
         // SAFETY: between BeginDraw and EndDraw on the target that owns `bitmap`; the
         // destination rect temporary outlives the call.
         unsafe {
-            self.t.rt.DrawBitmap(
-                bitmap,
+            self.rt.DrawBitmap(
+                &bitmap,
                 Some(&r.d2d()),
                 opacity,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -448,12 +439,32 @@ impl Canvas<'_> {
         };
     }
 
+    /// Fills a rounded rectangle with an image placed at the current origin at its own DPI
+    /// (a backdrop the size of the surface), so only the shape shows.
+    pub fn fill_round_rect_image(&mut self, img: &Image, r: Rect, radius: f32) {
+        let Some(bitmap) = self.bitmap(img) else {
+            return;
+        };
+        let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        // SAFETY: live target and bitmap; property structs outlive the calls.
+        unsafe {
+            let Ok(brush) = self.rt.CreateBitmapBrush(&bitmap, Some(&props), None) else {
+                return;
+            };
+            self.rt.FillRoundedRectangle(&rounded(r, radius), &brush);
+        }
+    }
+
     /// Draws UTF-16 text in `r`, clipped and trimmed to it.
     pub fn text(&mut self, text: &[u16], style: &TextStyle, r: Rect, c: Color) {
         let b = self.brush(c);
         // SAFETY: as above; `text` is a valid slice for the duration of the call.
         unsafe {
-            self.t.rt.DrawText(
+            self.rt.DrawText(
                 text,
                 &style.format,
                 &r.d2d(),
@@ -462,5 +473,14 @@ impl Canvas<'_> {
                 DWRITE_MEASURING_MODE_NATURAL,
             )
         };
+    }
+}
+
+fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+    let radius = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    D2D1_ROUNDED_RECT {
+        rect: r.d2d(),
+        radiusX: radius,
+        radiusY: radius,
     }
 }

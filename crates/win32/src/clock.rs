@@ -3,7 +3,8 @@
 
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Globalization::{
-    DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
+    DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx,
+    LOCALE_SMONTHDAY, TIME_NOSECONDS,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::core::PCWSTR;
@@ -42,12 +43,52 @@ impl LocalTime {
 
     /// Short date, for example "07/12/2026". UTF-16, no terminator.
     pub fn date_short(&self) -> Vec<u16> {
+        self.date_flags(DATE_SHORTDATE)
+    }
+
+    /// Month and day in the user's locale order, for example "December 7" or "7 December",
+    /// using the locale's month/day pattern (`LOCALE_SMONTHDAY`).
+    pub fn month_day(&self) -> Vec<u16> {
+        let pattern = format(|buf| {
+            // SAFETY: null locale = user default; the binding passes the buffer length.
+            unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_SMONTHDAY, buf) }
+        });
+        let pattern = String::from_utf16_lossy(&pattern);
+        self.date_picture(if pattern.is_empty() {
+            "MMMM d"
+        } else {
+            &pattern
+        })
+    }
+
+    /// A custom date picture in the user's language: "dddd" weekday, "ddd" abbreviated
+    /// weekday, "d" day of month, "MMMM" month (Microsoft Learn: "Day, Month, Year, and Era
+    /// Format Pictures").
+    pub fn date_picture(&self, picture: &str) -> Vec<u16> {
+        let picture = crate::wide(picture);
+        format(|buf| {
+            // SAFETY: null locale = user default; the picture is NUL-terminated; `self.0` and
+            // `buf` outlive the call; null calendar = default.
+            unsafe {
+                GetDateFormatEx(
+                    PCWSTR::null(),
+                    ENUM_DATE_FORMATS_FLAGS(0),
+                    Some(&self.0),
+                    PCWSTR(picture.as_ptr()),
+                    buf,
+                    PCWSTR::null(),
+                )
+            }
+        })
+    }
+
+    fn date_flags(&self, flags: ENUM_DATE_FORMATS_FLAGS) -> Vec<u16> {
         format(|buf| {
             // SAFETY: as above; null calendar = default.
             unsafe {
                 GetDateFormatEx(
                     PCWSTR::null(),
-                    DATE_SHORTDATE,
+                    flags,
                     Some(&self.0),
                     PCWSTR::null(),
                     buf,
@@ -81,5 +122,8 @@ mod tests {
         assert!((1..=60_000).contains(&ms));
         assert!(!t.time_short().is_empty());
         assert!(!t.date_short().is_empty());
+        assert!(!t.date_picture("dddd").is_empty());
+        let md = String::from_utf16_lossy(&t.month_day());
+        assert!(!md.is_empty(), "month_day empty");
     }
 }

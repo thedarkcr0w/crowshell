@@ -18,6 +18,7 @@ pub mod monitor;
 pub mod msg;
 pub mod process;
 pub mod toplevel;
+pub mod wallpaper;
 pub mod window;
 pub mod winevent;
 

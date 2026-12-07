@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 crow-win32.workspace = true
+windows-numerics.workspace = true
 
 [dependencies.windows]
 workspace = true
@@ -17,8 +18,10 @@ features = [
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_UI_WindowsAndMessaging",
 ]
 
