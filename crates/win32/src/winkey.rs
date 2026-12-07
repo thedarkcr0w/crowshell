@@ -6,7 +6,8 @@
 //! told to open its launcher. Win+E, Win+I, Win+A and Win+N open CrowShell's Files, Settings,
 //! quick settings and calendar, and Ctrl+Shift+Esc opens Tasks ([`Action`]). Any other key
 //! first (Win+R, Win+Shift+S...): the held press is replayed just before that key, so every
-//! other shortcut still works. The hook steps aside (the key
+//! other shortcut still works. Alt+Tab opens CrowShell's window switcher: Tab and Shift+Tab
+//! (or the arrows) move while Alt is held, Esc cancels, releasing Alt switches. The hook steps aside (the key
 //! goes to Windows as usual) when it is off, when a fullscreen app is in front (games), when
 //! Ctrl, Alt or Shift is already down, and when the foreground window is elevated (UIPI would
 //! drop the replayed keys there). Safety fallback: while the dock is not responding
@@ -58,6 +59,18 @@ pub enum Action {
     QuickSettings = 4,
     /// Win+N.
     Calendar = 5,
+    /// Alt+Tab pressed: open the switcher on the next window.
+    SwitchOpenNext = 6,
+    /// Alt+Shift+Tab pressed: open the switcher on the previous window.
+    SwitchOpenPrev = 7,
+    /// Tab again (or Right) while Alt is held.
+    SwitchNext = 8,
+    /// Shift+Tab again (or Left) while Alt is held.
+    SwitchPrev = 9,
+    /// Alt released: switch to the selected window.
+    SwitchCommit = 10,
+    /// Esc while Alt is held: close the switcher.
+    SwitchCancel = 11,
 }
 
 impl Action {
@@ -69,6 +82,12 @@ impl Action {
             3 => Action::Tasks,
             4 => Action::QuickSettings,
             5 => Action::Calendar,
+            6 => Action::SwitchOpenNext,
+            7 => Action::SwitchOpenPrev,
+            8 => Action::SwitchNext,
+            9 => Action::SwitchPrev,
+            10 => Action::SwitchCommit,
+            11 => Action::SwitchCancel,
             _ => return None,
         })
     }
@@ -178,6 +197,104 @@ impl LoneWin {
     }
 }
 
+const VK_TAB: u32 = 0x09;
+const VK_ESC: u32 = 0x1B;
+const VK_LEFT: u32 = 0x25;
+const VK_RIGHT: u32 = 0x27;
+const VK_ALT: u32 = 0x12;
+const VK_LALT: u32 = 0xA4;
+const VK_RALT: u32 = 0xA5;
+
+/// What the hook does with a key for the window switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchVerdict {
+    /// Not the switcher's: pass on to the Windows key logic.
+    NotMine,
+    Swallow,
+    Do(Action),
+    /// Alt released: swallowed; the release is replayed after a masking key (so the app behind
+    /// does not open its menu bar), then the switch happens.
+    Commit,
+}
+
+/// The Alt+Tab detector (pure; unit tested). `take_over` is read when a session starts.
+#[derive(Debug, Default)]
+pub struct AltTab {
+    active: bool,
+    swallow_up: Option<u32>,
+}
+
+impl AltTab {
+    pub const fn new() -> Self {
+        Self {
+            active: false,
+            swallow_up: None,
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    pub fn key(
+        &mut self,
+        vk: u32,
+        pressed: bool,
+        alt_down: bool,
+        shift: bool,
+        take_over: bool,
+    ) -> SwitchVerdict {
+        if !pressed && self.swallow_up == Some(vk) {
+            self.swallow_up = None;
+            return SwitchVerdict::Swallow;
+        }
+        let is_alt = matches!(vk, VK_ALT | VK_LALT | VK_RALT);
+        if !self.active {
+            if pressed && vk == VK_TAB && alt_down && take_over {
+                self.active = true;
+                self.swallow_up = Some(vk);
+                return SwitchVerdict::Do(if shift {
+                    Action::SwitchOpenPrev
+                } else {
+                    Action::SwitchOpenNext
+                });
+            }
+            return SwitchVerdict::NotMine;
+        }
+        match (vk, pressed) {
+            (_, false) if is_alt => {
+                self.active = false;
+                SwitchVerdict::Commit
+            }
+            (VK_TAB, true) => {
+                self.swallow_up = Some(vk);
+                SwitchVerdict::Do(if shift {
+                    Action::SwitchPrev
+                } else {
+                    Action::SwitchNext
+                })
+            }
+            (VK_RIGHT, true) => {
+                self.swallow_up = Some(vk);
+                SwitchVerdict::Do(Action::SwitchNext)
+            }
+            (VK_LEFT, true) => {
+                self.swallow_up = Some(vk);
+                SwitchVerdict::Do(Action::SwitchPrev)
+            }
+            (VK_ESC, true) => {
+                // Alt is still held: its release later passes on normally.
+                self.active = false;
+                self.swallow_up = Some(vk);
+                SwitchVerdict::Do(Action::SwitchCancel)
+            }
+            // Alt auto-repeat and Shift pass; other keys while switching are swallowed.
+            (_, true) if is_alt || matches!(vk, 0x10 | 0xA0 | 0xA1) => SwitchVerdict::NotMine,
+            _ => SwitchVerdict::Swallow,
+        }
+    }
+}
+
 /// `dwExtraInfo` of our own replayed events, so the hook lets them through.
 const OWN_INPUT: usize = 0x4352_4F57; // "CROW"
 /// An unassigned key tapped before the dock takes the foreground: Windows lets the process that
@@ -187,6 +304,8 @@ const MSG_OPEN: u32 = WM_APP + 1;
 const MSG_REPLAY: u32 = WM_APP + 2;
 
 static STATE: Mutex<LoneWin> = Mutex::new(LoneWin::new());
+static SWITCH: Mutex<AltTab> = Mutex::new(AltTab::new());
+const MSG_COMMIT: u32 = WM_APP + 4;
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
@@ -274,6 +393,18 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
                         notify(a);
                     });
                 }
+                MSG_COMMIT => {
+                    // The masking key, then the Alt release the hook held back, then switch.
+                    let (vk, ext) = (msg.wParam.0 as u16, msg.lParam.0 != 0);
+                    spawn(move || {
+                        send(&[
+                            (VK_MASK, 0, false, false),
+                            (VK_MASK, 0, true, false),
+                            (vk, 0, true, ext),
+                        ]);
+                        notify(Action::SwitchCommit as usize);
+                    });
+                }
                 MSG_REPLAY => {
                     let (w, l) = (msg.wParam.0, msg.lParam.0 as usize);
                     spawn(move || replay(w, l));
@@ -314,6 +445,47 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         let info = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         if info.dwExtraInfo != OWN_INPUT {
             let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let tid = HOOK_THREAD.load(Ordering::SeqCst);
+            // The window switcher (Alt+Tab).
+            {
+                let mut sw = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+                let alt_down =
+                    info.flags.0 & windows::Win32::UI::WindowsAndMessaging::LLKHF_ALTDOWN.0 != 0;
+                let starting = !sw.active() && pressed && info.vkCode == VK_TAB && alt_down;
+                let take_over = starting
+                    && ENABLED.load(Ordering::SeqCst)
+                    && !FULLSCREEN.load(Ordering::SeqCst)
+                    && !key_held(VK_CONTROL)
+                    && !key_held(windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN)
+                    && !key_held(windows::Win32::UI::Input::KeyboardAndMouse::VK_RWIN)
+                    && dock_responding()
+                    && foreground_accepts_input();
+                let v = sw.key(
+                    info.vkCode,
+                    pressed,
+                    alt_down,
+                    key_held(VK_SHIFT),
+                    take_over,
+                );
+                drop(sw);
+                // SAFETY: plain messages to our hook thread.
+                let post = |m: u32, w: usize, l: isize| unsafe {
+                    PostThreadMessageW(tid, m, WPARAM(w), LPARAM(l)).is_ok()
+                };
+                match v {
+                    SwitchVerdict::NotMine => {}
+                    SwitchVerdict::Swallow => return LRESULT(1),
+                    SwitchVerdict::Do(a) => {
+                        post(MSG_OPEN, a as usize, 0);
+                        return LRESULT(1);
+                    }
+                    SwitchVerdict::Commit => {
+                        let ext = usize::from(info.flags.0 & LLKHF_EXTENDED.0 != 0);
+                        post(MSG_COMMIT, info.vkCode as usize, ext as isize);
+                        return LRESULT(1);
+                    }
+                }
+            }
             let is_win = info.vkCode == VK_LWIN || info.vkCode == VK_RWIN;
             let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
             let fresh = is_win && pressed && state.down.is_none();
@@ -341,7 +513,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 state.key(info.vkCode, pressed, take_over)
             };
             drop(state);
-            let tid = HOOK_THREAD.load(Ordering::SeqCst);
             // SAFETY: plain messages to our hook thread.
             let post = |m: u32, w: usize, l: isize| unsafe {
                 PostThreadMessageW(tid, m, WPARAM(w), LPARAM(l)).is_ok()
@@ -501,6 +672,76 @@ fn replay(w: usize, l: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alt_tab_opens_steps_and_commits() {
+        let mut a = AltTab::new();
+        // Alt alone (no session): not the switcher's.
+        assert_eq!(
+            a.key(VK_LALT, true, true, false, false),
+            SwitchVerdict::NotMine
+        );
+        // Alt+Tab, Tab, Shift+Tab, release Alt.
+        assert_eq!(
+            a.key(VK_TAB, true, true, false, true),
+            SwitchVerdict::Do(Action::SwitchOpenNext)
+        );
+        assert_eq!(
+            a.key(VK_TAB, false, true, false, true),
+            SwitchVerdict::Swallow
+        );
+        assert_eq!(
+            a.key(VK_TAB, true, true, false, true),
+            SwitchVerdict::Do(Action::SwitchNext)
+        );
+        assert_eq!(
+            a.key(VK_TAB, false, true, false, true),
+            SwitchVerdict::Swallow
+        );
+        assert_eq!(
+            a.key(VK_TAB, true, true, true, true),
+            SwitchVerdict::Do(Action::SwitchPrev)
+        );
+        assert_eq!(
+            a.key(VK_TAB, false, true, true, true),
+            SwitchVerdict::Swallow
+        );
+        assert_eq!(
+            a.key(VK_LALT, false, false, false, true),
+            SwitchVerdict::Commit
+        );
+        assert!(!a.active());
+        // Not taken over (fullscreen game): Alt+Tab goes to Windows.
+        assert_eq!(
+            a.key(VK_TAB, true, true, false, false),
+            SwitchVerdict::NotMine
+        );
+        assert_eq!(
+            a.key(VK_TAB, false, true, false, false),
+            SwitchVerdict::NotMine
+        );
+        // Esc cancels; Alt's release then passes.
+        assert_eq!(
+            a.key(VK_TAB, true, true, false, true),
+            SwitchVerdict::Do(Action::SwitchOpenNext)
+        );
+        assert_eq!(
+            a.key(VK_TAB, false, true, false, true),
+            SwitchVerdict::Swallow
+        );
+        assert_eq!(
+            a.key(VK_ESC, true, true, false, true),
+            SwitchVerdict::Do(Action::SwitchCancel)
+        );
+        assert_eq!(
+            a.key(VK_ESC, false, true, false, true),
+            SwitchVerdict::Swallow
+        );
+        assert_eq!(
+            a.key(VK_LALT, false, false, false, true),
+            SwitchVerdict::NotMine
+        );
+    }
 
     #[test]
     fn lone_win_opens_and_shortcuts_replay() {

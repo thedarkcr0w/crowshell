@@ -90,3 +90,13 @@ pub fn containing(x: i32, y: i32) -> Option<MonitorRects> {
     let h = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
     rects(h).map(|(m, _)| m)
 }
+
+/// The cursor's position on the virtual screen, physical pixels.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcursorpos>
+pub fn cursor() -> Option<(i32, i32)> {
+    let mut p = windows::Win32::Foundation::POINT::default();
+    // SAFETY: `p` outlives the call.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }
+        .ok()
+        .map(|()| (p.x, p.y))
+}

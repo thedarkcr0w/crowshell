@@ -39,6 +39,7 @@ mod preview;
 mod quick_panel;
 mod search;
 mod stock_taskbar;
+mod switcher;
 mod theme;
 mod tray_panel;
 
@@ -73,6 +74,7 @@ const MONITOR_CLASS: &str = "CrowShell.SystemMonitor";
 const QUICK_CLASS: &str = "CrowShell.QuickSettings";
 const CALENDAR_CLASS: &str = "CrowShell.Calendar";
 const MIRROR_CLASS: &str = "CrowShell.DockMirror";
+const SWITCHER_CLASS: &str = "CrowShell.Switcher";
 /// Samples of PC history kept for the system monitor (2 s each: a minute).
 const PC_HISTORY: usize = 30;
 
@@ -198,6 +200,8 @@ struct App {
     monitor: Option<(Window, WindowClass, monitor_panel::Mailbox)>,
     monitor_open: bool,
     quick: Option<(Window, WindowClass, quick_panel::Mailbox)>,
+    /// The Alt+Tab window switcher.
+    switcher: Option<(Window, WindowClass, switcher::Mailbox)>,
     /// Docks on the other monitors (setting `dock.all_displays`).
     mirrors: Vec<mirror::Mirror>,
     mirror_class: Option<WindowClass>,
@@ -276,6 +280,7 @@ impl App {
             monitor: None,
             monitor_open: false,
             quick: None,
+            switcher: None,
             mirrors: Vec::new(),
             mirror_class: None,
             input_from: None,
@@ -380,6 +385,10 @@ impl App {
         }) {
             Ok(p) => self.calendar = Some(p),
             Err(e) => eprintln!("calendar unavailable: {e}"),
+        }
+        match create_switcher() {
+            Ok(p) => self.switcher = Some(p),
+            Err(e) => eprintln!("window switcher unavailable: {e}"),
         }
         match create_monitor() {
             Ok(p) => self.monitor = Some(p),
@@ -935,6 +944,42 @@ impl App {
         let d = win.dpi();
         let cx = rect.left + dpi::to_px(SHADOW_X + anchor.x + anchor.w / 2.0, d);
         Some((cx, rect.top + dpi::to_px(EDGE - TIP_GAP, d)))
+    }
+
+    /// Opens the window switcher (Alt+Tab) on the monitor under the cursor, with the windows
+    /// in z-order (most recently used first) and the next (or last) one selected.
+    fn open_switcher(&mut self, forward: bool) {
+        let Some((w, _, mailbox)) = &self.switcher else {
+            return;
+        };
+        let me = std::process::id();
+        let windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
+            .into_iter()
+            .filter(|h| {
+                crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
+            })
+            .filter(|h| h.process_id() != Some(me))
+            .collect();
+        let n = windows.len();
+        let selected = match (forward, n) {
+            (_, 0 | 1) => 0,
+            (true, _) => 1,
+            (false, _) => n - 1,
+        };
+        let work = monitor::cursor()
+            .and_then(|(x, y)| monitor::containing(x, y))
+            .or_else(monitor::primary)
+            .map(|m| m.work)
+            .unwrap_or_default();
+        *mailbox.borrow_mut() = Some(switcher::Request {
+            windows,
+            selected,
+            work,
+        });
+        w.win().post(switcher::SHOW, 0, 0);
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
     }
 
     /// Quick settings above the status card (also Win+A), or closes it.
@@ -2044,6 +2089,24 @@ impl WindowHandler for App {
                     Some(Action::Tasks) => companion("crowshell-tasks.exe", "taskmgr.exe"),
                     Some(Action::QuickSettings) => self.toggle_quick(win),
                     Some(Action::Calendar) => self.toggle_calendar(win),
+                    Some(Action::SwitchOpenNext) => self.open_switcher(true),
+                    Some(Action::SwitchOpenPrev) => self.open_switcher(false),
+                    Some(Action::SwitchNext | Action::SwitchPrev) => {
+                        if let Some((w, _, _)) = &self.switcher {
+                            let next = Action::from_wparam(m.wparam) == Some(Action::SwitchNext);
+                            w.win().post(switcher::STEP, next as usize, 0);
+                        }
+                    }
+                    Some(Action::SwitchCommit) => {
+                        if let Some((w, _, _)) = &self.switcher {
+                            w.win().post(switcher::COMMIT, 0, 0);
+                        }
+                    }
+                    Some(Action::SwitchCancel) => {
+                        if let Some((w, _, _)) = &self.switcher {
+                            w.win().post(switcher::HIDE, 0, 0);
+                        }
+                    }
                     None => {}
                 }
                 Some(0)
@@ -2166,6 +2229,7 @@ impl WindowHandler for App {
                 self.tray_panel = None;
                 self.monitor = None;
                 self.mirrors.clear();
+                self.switcher = None;
                 self.quick = None;
                 self.calendar = None;
                 self.tooltip = None;
@@ -2667,6 +2731,25 @@ fn create_panel<H: WindowHandler + 'static, M: Default + Clone>(
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(make(mailbox.clone())?))?;
+    Ok((window, class, mailbox))
+}
+
+/// The switcher shows without taking the focus (like the previews).
+fn create_switcher() -> crow_win32::Result<(Window, WindowClass, switcher::Mailbox)> {
+    let class = WindowClass::register(SWITCHER_CLASS)?;
+    let mailbox: switcher::Mailbox = Default::default();
+    let opts = WindowOptions {
+        title: "CrowShell switcher".into(),
+        kind: WindowKind::LayeredDock,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(
+        &class,
+        &opts,
+        Box::new(switcher::Switcher::new(mailbox.clone())?),
+    )?;
     Ok((window, class, mailbox))
 }
 
