@@ -9,14 +9,18 @@
 //! The panel is its own window with its own handler. The dock talks to it only by posting
 //! [`TOGGLE`], never by calling into it, so neither handler can re-enter the other.
 //!
+//! The footer shows the user, Settings, File Explorer and a power button; the power row (lock,
+//! sign out, sleep, restart, shut down) needs a second click, which is the confirmation.
+//!
 //! Known gaps: no IME composition UI of our own (the default IME window is used), no pinned
-//! apps, no recent items, no power menu yet; the app list is read once at startup.
+//! apps, no recent items; the app list is read once at startup.
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Pixels, Rect, Renderer, TextStyle};
 use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::*;
+use crow_win32::session;
 use crow_win32::shell::{self, AppEntry};
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
 
@@ -42,7 +46,11 @@ const ROWS: usize = 4;
 const PANEL_W: f32 = 2.0 * PAD + COLS as f32 * TILE_W + (COLS - 1) as f32 * GAP;
 const GRID_Y: f32 = PAD + SEARCH_H + HEADER_H;
 const GRID_H: f32 = ROWS as f32 * (TILE_H + GAP) - GAP;
-const PANEL_H: f32 = GRID_Y + GRID_H + PAD;
+const FOOTER_GAP: f32 = 12.0;
+const FOOTER_H: f32 = 52.0;
+const FOOTER_Y: f32 = GRID_Y + GRID_H + FOOTER_GAP;
+const PANEL_H: f32 = FOOTER_Y + FOOTER_H + 8.0;
+const FOOT_BTN: f32 = 38.0;
 const PANEL_RADIUS: f32 = 20.0;
 /// Shadow margins around the panel; small at the bottom so the shadow never covers the dock.
 const M_SIDE: f32 = 28.0;
@@ -72,6 +80,58 @@ fn is_clutter(a: &AppEntry) -> bool {
     }
 }
 
+/// Footer controls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Foot {
+    Settings,
+    Explorer,
+    Power,
+    Back,
+    Lock,
+    SignOut,
+    Sleep,
+    Restart,
+    ShutDown,
+}
+
+impl Foot {
+    fn glyph(self) -> char {
+        match self {
+            Foot::Settings => '\u{E713}',
+            Foot::Explorer => '\u{EC50}',
+            Foot::Power | Foot::ShutDown => '\u{E7E8}',
+            Foot::Back => '\u{E72B}',
+            Foot::Lock => '\u{E72E}',
+            Foot::SignOut => '\u{E748}',
+            Foot::Sleep => '\u{E708}',
+            Foot::Restart => '\u{E777}',
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Foot::Settings => "Settings",
+            Foot::Explorer => "File Explorer",
+            Foot::Power => "Power",
+            Foot::Back => "Back",
+            Foot::Lock => "Lock",
+            Foot::SignOut => "Sign out",
+            Foot::Sleep => "Sleep",
+            Foot::Restart => "Restart",
+            Foot::ShutDown => "Shut down",
+        }
+    }
+}
+
+const POWER_ROW: [Foot; 6] = [
+    Foot::Back,
+    Foot::Lock,
+    Foot::SignOut,
+    Foot::Sleep,
+    Foot::Restart,
+    Foot::ShutDown,
+];
+
 struct LApp {
     name: Vec<u16>,
     search_name: String,
@@ -85,6 +145,10 @@ struct Styles {
     count: TextStyle,
     tile: TextStyle,
     empty: TextStyle,
+    glyph: TextStyle,
+    name: TextStyle,
+    avatar: TextStyle,
+    pill: TextStyle,
 }
 
 /// The launcher's state and drawing, shared by the window and `--snapshot-launcher`.
@@ -98,6 +162,9 @@ pub struct Model {
     selected: usize,
     hover: Option<usize>,
     scroll: f32,
+    user: Vec<u16>,
+    power_open: bool,
+    foot_hover: Option<Foot>,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -114,6 +181,10 @@ impl Model {
             count: renderer.text_style(FONT, 11.0, N, Align::Trailing)?,
             tile: renderer.text_style(FONT, 11.0, N, Align::Center)?,
             empty: renderer.text_style(FONT, 13.0, N, Align::Center)?,
+            glyph: renderer.text_style(FONT_ICONS, 15.0, N, Align::Center)?,
+            name: renderer.text_style(FONT, 12.5, S, Align::Leading)?,
+            avatar: renderer.text_style(FONT, 13.0, S, Align::Center)?,
+            pill: renderer.text_style(FONT, 11.5, N, Align::Leading)?,
         };
         Ok(Self {
             renderer,
@@ -125,7 +196,40 @@ impl Model {
             selected: 0,
             hover: None,
             scroll: 0.0,
+            user: utf16(&session::display_name()),
+            power_open: false,
+            foot_hover: None,
         })
+    }
+
+    /// Footer controls and their rectangles (relative to the panel).
+    fn footer(&self) -> Vec<(Foot, Rect)> {
+        let y = FOOTER_Y + (FOOTER_H - FOOT_BTN) / 2.0;
+        if self.power_open {
+            let n = POWER_ROW.len() as f32;
+            let w = (PANEL_W - 2.0 * PAD - (n - 1.0) * 6.0) / n;
+            POWER_ROW
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (*f, Rect::new(PAD + i as f32 * (w + 6.0), y, w, FOOT_BTN)))
+                .collect()
+        } else {
+            [Foot::Settings, Foot::Explorer, Foot::Power]
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let x = PANEL_W - PAD - (3 - i) as f32 * (FOOT_BTN + 4.0) + 4.0;
+                    (*f, Rect::new(x, y, FOOT_BTN, FOOT_BTN))
+                })
+                .collect()
+        }
+    }
+
+    fn foot_at(&self, x: f32, y: f32) -> Option<Foot> {
+        self.footer()
+            .into_iter()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(f, _)| f)
     }
 
     pub fn add(&mut self, a: AppEntry) {
@@ -228,6 +332,83 @@ impl Model {
         Some(&self.apps[i].parsing)
     }
 
+    fn draw_footer(&self, c: &mut Canvas<'_>, o: (f32, f32)) {
+        let at = |r: Rect| r.offset(o.0, o.1);
+        c.fill_rect(
+            at(Rect::new(
+                PAD,
+                FOOTER_Y - FOOTER_GAP / 2.0,
+                PANEL_W - 2.0 * PAD,
+                1.0,
+            )),
+            BORDER.with_alpha(0.08),
+        );
+        if !self.power_open {
+            // The user: avatar with initial, display name.
+            let a = at(Rect::new(
+                PAD + 2.0,
+                FOOTER_Y + (FOOTER_H - 32.0) / 2.0,
+                32.0,
+                32.0,
+            ));
+            c.fill_round_rects_linear(
+                &[a],
+                16.0,
+                (a.x, a.y),
+                (a.right(), a.bottom()),
+                START_LOGO_LIGHT,
+                START_LOGO_DARK,
+            );
+            let initial: Vec<u16> = String::from_utf16_lossy(&self.user)
+                .chars()
+                .next()
+                .map(|ch| ch.to_uppercase().collect::<String>())
+                .unwrap_or_default()
+                .encode_utf16()
+                .collect();
+            c.text(&initial, &self.styles.avatar, a, TEXT);
+            c.text(
+                &self.user,
+                &self.styles.name,
+                Rect::new(a.right() + 10.0, a.y, 260.0, a.h),
+                TEXT,
+            );
+        }
+        for (f, r) in self.footer() {
+            let r = at(r);
+            let hover = self.foot_hover == Some(f);
+            if self.power_open {
+                let bg = match (hover, f) {
+                    (true, Foot::ShutDown | Foot::Restart) => RED.with_alpha(0.85),
+                    (true, _) => CARD_HOVER,
+                    _ => CARD,
+                };
+                c.fill_round_rect(r, 10.0, bg);
+                let label = utf16(f.label());
+                let lw = self.renderer.measure(&label, &self.styles.pill);
+                let cw = 18.0 + 6.0 + lw;
+                let x = r.x + ((r.w - cw) / 2.0).max(4.0);
+                c.text(
+                    &utf16(&f.glyph().to_string()),
+                    &self.styles.glyph,
+                    Rect::new(x, r.y, 18.0, r.h),
+                    TEXT,
+                );
+                c.text(
+                    &label,
+                    &self.styles.pill,
+                    Rect::new(x + 24.0, r.y, lw + 2.0, r.h),
+                    TEXT,
+                );
+            } else {
+                if hover {
+                    c.fill_round_rect(r, 10.0, CARD_HOVER);
+                }
+                c.text(&utf16(&f.glyph().to_string()), &self.styles.glyph, r, TEXT);
+            }
+        }
+    }
+
     /// Draws the panel with its top-left corner at `o` (DIPs). `glass` covers the whole
     /// surface and is drawn at the canvas origin.
     pub fn draw(&self, c: &mut Canvas<'_>, o: (f32, f32), glass: Option<&Image>) {
@@ -293,6 +474,8 @@ impl Model {
             format!("{} apps", self.results.len())
         };
         c.text(&utf16(&count), &self.styles.count, header, MUTED);
+
+        self.draw_footer(c, o);
 
         // Grid (only visible rows are drawn).
         let grid = at(Rect::new(PAD, GRID_Y, PANEL_W - 2.0 * PAD, GRID_H));
@@ -437,6 +620,8 @@ impl Launcher {
         self.rect = Some(rect);
         self.drain();
         self.model.set_query("");
+        self.model.power_open = false;
+        self.model.foot_hover = None;
         self.visible = true;
         self.render(win); // draw before showing, so the first frame is complete
         if !win.show_and_activate() {
@@ -465,6 +650,52 @@ impl Launcher {
         });
         if let Err(e) = r {
             eprintln!("launcher draw failed: {e}");
+        }
+    }
+
+    fn footer_action(&mut self, win: Win, f: Foot) {
+        let result = match f {
+            Foot::Power => {
+                self.model.power_open = true;
+                self.request_frame(win);
+                return;
+            }
+            Foot::Back => {
+                self.model.power_open = false;
+                self.request_frame(win);
+                return;
+            }
+            Foot::Settings => {
+                self.hide(win);
+                shell::open("ms-settings:")
+            }
+            Foot::Explorer => {
+                self.hide(win);
+                shell::open("explorer.exe")
+            }
+            Foot::Lock => {
+                self.hide(win);
+                session::lock()
+            }
+            Foot::SignOut => {
+                self.hide(win);
+                session::sign_out()
+            }
+            Foot::Sleep => {
+                self.hide(win);
+                session::sleep()
+            }
+            Foot::Restart => {
+                self.hide(win);
+                session::restart()
+            }
+            Foot::ShutDown => {
+                self.hide(win);
+                session::shut_down()
+            }
+        };
+        if let Err(e) = result {
+            eprintln!("{}: {e}", f.label());
         }
     }
 
@@ -579,7 +810,9 @@ impl WindowHandler for Launcher {
             WM_KEYDOWN => {
                 let k = m.vkey();
                 if k == VK_ESCAPE.0 {
-                    if self.model.query.is_empty() {
+                    if self.model.power_open {
+                        self.model.power_open = false;
+                    } else if self.model.query.is_empty() {
                         self.hide(win);
                     } else {
                         self.model.set_query("");
@@ -613,15 +846,19 @@ impl WindowHandler for Launcher {
                 }
                 let (x, y) = self.panel_point(win, &m);
                 let hover = self.model.tile_at(x, y);
-                if hover != self.model.hover {
+                let foot = self.model.foot_at(x, y);
+                if hover != self.model.hover || foot != self.model.foot_hover {
                     self.model.hover = hover;
+                    self.model.foot_hover = foot;
                     self.request_frame(win);
                 }
                 Some(0)
             }
             WM_MOUSELEAVE => {
                 self.tracking_leave = false;
-                if self.model.hover.take().is_some() {
+                let had =
+                    self.model.hover.take().is_some() | self.model.foot_hover.take().is_some();
+                if had {
                     self.request_frame(win);
                 }
                 Some(0)
@@ -644,6 +881,11 @@ impl WindowHandler for Launcher {
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.panel_point(win, &m);
+                if let Some(f) = self.model.foot_at(x, y) {
+                    self.pressed = None;
+                    self.footer_action(win, f);
+                    return Some(0);
+                }
                 let hit = self.model.tile_at(x, y);
                 if hit.is_some() && hit == self.pressed.take() {
                     self.launch(win, hit.unwrap_or(0));
@@ -669,6 +911,10 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
     model.set_query(query);
     if model.results.len() > 2 {
         model.hover = Some(2);
+    }
+    if std::env::var_os("CROWSHELL_SNAPSHOT_POWER").is_some() {
+        model.power_open = true;
+        model.foot_hover = Some(Foot::Restart);
     }
     let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);
     let h = dpi::to_px(PANEL_H + M_SIDE + M_BOTTOM, d);
