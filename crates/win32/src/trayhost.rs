@@ -2,11 +2,13 @@
 //! menus (ADR-0004; experimental, behind the `dock.tray_host` setting, off by default).
 //!
 //! A thread owns a hidden top-level window of class `Shell_TrayWnd` kept at the top of the
-//! topmost band, so `Shell_NotifyIcon` finds it before Explorer's. Each notify-icon message is
-//! applied to the icon list here, then forwarded unchanged to Explorer's `Shell_TrayWnd` (a tee:
-//! Explorer stays in sync, and keeps every icon if the dock exits or crashes). Appbar and other
-//! messages are forwarded unchanged. Clicks from the dock go to the app as the callback messages
-//! documented for `NOTIFYICONDATAW`.
+//! topmost band, so `Shell_NotifyIcon` finds it before Explorer's. Notify-icon messages are
+//! handled here and not forwarded: Explorer passes them on to the window `FindWindow` returns,
+//! which is this one, so forwarding them loops. When the host stops, the `TaskbarCreated`
+//! broadcast makes apps add their icons to Explorer again. Appbar and other messages are
+//! forwarded unchanged, and a message that comes back while forwarding is never forwarded
+//! again. Clicks from the dock go to the app as the callback messages documented for
+//! `NOTIFYICONDATAW`.
 //!
 //! The `WM_COPYDATA` payload layouts are not documented by Microsoft; they are taken from
 //! ManagedShell (`TrayService.cs`, `NativeMethods.Shell32.cs`) and checked against `cbData`
@@ -98,6 +100,9 @@ struct ThreadCtx {
 
 thread_local! {
     static CTX: RefCell<Option<ThreadCtx>> = const { RefCell::new(None) };
+    /// Inside [`forward`]. Explorer sends tray messages on to the window `FindWindow` returns
+    /// (this one), so a message arriving now is a bounce and is never forwarded again.
+    static FORWARDING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// The running tray host. Dropping it removes the window and hands icons back to Explorer.
@@ -205,7 +210,9 @@ fn ensure_top(own: isize) -> bool {
     true
 }
 
-fn broadcast_taskbar_created() {
+/// Asks running apps to add their notify icons again (to whichever tray `FindWindow` finds).
+/// Used after the host stops, and by `--restore-taskbar` after a crash.
+pub fn broadcast_taskbar_created() {
     // SAFETY: a static name; the broadcast carries no pointers and does not wait.
     unsafe {
         let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
@@ -215,7 +222,18 @@ fn broadcast_taskbar_created() {
 
 /// Forwards a message to Explorer's tray unchanged and returns its answer.
 fn forward(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    if FORWARDING.with(|f| f.get()) {
+        return None;
+    }
     let target = explorer_tray()?;
+    FORWARDING.with(|f| f.set(true));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORWARDING.with(|f| f.set(false));
+        }
+    }
+    let _reset = Reset;
     let mut result = 0usize;
     // SAFETY: the message and parameters are the ones we received; WM_COPYDATA is marshalled
     // again by the system for the target process. Hung targets return at once.
@@ -390,7 +408,8 @@ unsafe extern "system" fn host_wndproc(
                     if let Some((win, m)) = notify {
                         win.post(m, 0, 0);
                     }
-                    forward(msg, wparam, lparam).unwrap_or(LRESULT(1))
+                    // Handled here, not forwarded: Explorer would send it straight back.
+                    LRESULT(1)
                 }
                 COPYDATA_ICON_RECT => {
                     let answer = shared.lock().ok().and_then(|st| icon_rect(&st, data));
@@ -689,8 +708,8 @@ fn run(shared: Shared, tx: std::sync::mpsc::Sender<crate::Result<isize>>) {
         }
         st.icons.clear();
     }
-    // Explorer is again the window apps find; it already has every icon (the tee), and apps
-    // that handle TaskbarCreated refresh theirs.
+    // Explorer is again the window apps find: apps that handle TaskbarCreated add their icons
+    // there.
     broadcast_taskbar_created();
 }
 

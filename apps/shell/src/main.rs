@@ -1771,6 +1771,8 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("nothing to restore");
             }
+            // Tray icons sent to a dock that crashed come back to Explorer's tray.
+            crow_win32::trayhost::broadcast_taskbar_created();
             Ok(0)
         }
         Mode::Snapshot(path) => snapshot(&path),
