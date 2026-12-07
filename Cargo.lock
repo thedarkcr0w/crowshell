@@ -27,6 +27,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-files"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-shell"
 version = "0.0.1"
 dependencies = [

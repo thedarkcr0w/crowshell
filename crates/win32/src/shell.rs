@@ -92,10 +92,16 @@ fn icon(item: &IShellItem, px: u32) -> Option<Bgra> {
             cy: px as i32,
         };
         let hbm = factory.GetImage(size, SIIGBF_ICONONLY).ok()?;
-        let out = read_bitmap(hbm);
-        let _ = DeleteObject(hbm.into());
-        out
+        take_bitmap(hbm)
     }
+}
+
+/// Reads a bitmap returned by the shell into premultiplied pixels and deletes it.
+pub(crate) fn take_bitmap(hbm: HBITMAP) -> Option<Bgra> {
+    let out = read_bitmap(hbm);
+    // SAFETY: the caller owns `hbm` and hands it over; it is deleted exactly once.
+    let _ = unsafe { DeleteObject(hbm.into()) };
+    out
 }
 
 /// Copies a 32-bit bitmap's pixels, premultiplying them if they are straight alpha and making

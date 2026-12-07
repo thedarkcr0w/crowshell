@@ -69,6 +69,7 @@ const MI_PIN: usize = 2;
 const MI_CLOSE: usize = 3;
 const MI_DATE_SETTINGS: usize = 10;
 const MI_TASKS: usize = 12;
+const MI_FILES: usize = 13;
 const MI_QUIT: usize = 11;
 
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
@@ -417,6 +418,12 @@ impl App {
         let entries = vec![
             Header("CrowShell".into()),
             Item {
+                id: MI_FILES,
+                glyph: '\u{EC50}',
+                label: "Files".into(),
+                danger: false,
+            },
+            Item {
                 id: MI_TASKS,
                 glyph: '\u{E9D9}',
                 label: "Tasks".into(),
@@ -449,17 +456,13 @@ impl App {
         match id {
             MI_QUIT => win.close(),
             MI_TASKS => {
-                // crowshell-tasks.exe ships next to crowshell.exe.
-                let tasks = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| Some(p.parent()?.join("crowshell-tasks.exe")));
-                match tasks {
-                    Some(p) => {
-                        if let Err(e) = crow_win32::shell::open(&p.to_string_lossy()) {
-                            eprintln!("could not start Tasks: {e}");
-                        }
-                    }
-                    None => eprintln!("could not locate crowshell-tasks.exe"),
+                if let Err(e) = open_companion("crowshell-tasks.exe", "taskmgr.exe") {
+                    eprintln!("could not start Tasks: {e}");
+                }
+            }
+            MI_FILES => {
+                if let Err(e) = open_companion("crowshell-files.exe", "explorer.exe") {
+                    eprintln!("could not start Files: {e}");
                 }
             }
             MI_DATE_SETTINGS => {
@@ -1372,4 +1375,17 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
         if glass_img.is_some() { "on" } else { "off" }
     );
     Ok(0)
+}
+
+/// Starts a CrowShell app that ships next to `crowshell.exe` (Files, Tasks), or `fallback` (the
+/// stock app) when it is missing.
+pub(crate) fn open_companion(exe: &str, fallback: &str) -> crow_win32::Result<()> {
+    let ours = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.parent()?.join(exe)))
+        .filter(|p| p.is_file());
+    match ours {
+        Some(p) => crow_win32::shell::open(&p.to_string_lossy()),
+        None => crow_win32::shell::open(fallback),
+    }
 }

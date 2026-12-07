@@ -1,9 +1,11 @@
 //! Monitor geometry.
 
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint,
 };
+use windows::core::BOOL;
 
 use crate::PxRect;
 
@@ -31,4 +33,52 @@ pub fn primary() -> Option<MonitorRects> {
         monitor: PxRect::from(mi.rcMonitor),
         work: PxRect::from(mi.rcWork),
     })
+}
+
+fn rects(hmon: HMONITOR) -> Option<(MonitorRects, bool)> {
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mi` has cbSize set and outlives the call.
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        return None;
+    }
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    Some((
+        MonitorRects {
+            monitor: PxRect::from(mi.rcMonitor),
+            work: PxRect::from(mi.rcWork),
+        },
+        mi.dwFlags & MONITORINFOF_PRIMARY != 0,
+    ))
+}
+
+/// Every display, with whether it is the primary one.
+pub fn all() -> Vec<(MonitorRects, bool)> {
+    unsafe extern "system" fn push(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the `&mut Vec` passed below, valid for the whole enumeration.
+        let v = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+        v.push(h);
+        BOOL::from(true)
+    }
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    // SAFETY: the callback only uses `data` as the vector above, which outlives the call.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(push),
+            LPARAM(&mut handles as *mut Vec<HMONITOR> as isize),
+        )
+    };
+    handles.into_iter().filter_map(rects).collect()
+}
+
+/// The first display that is not the primary one.
+pub fn secondary() -> Option<MonitorRects> {
+    all()
+        .into_iter()
+        .find(|(_, primary)| !primary)
+        .map(|(m, _)| m)
 }

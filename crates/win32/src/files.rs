@@ -1,0 +1,172 @@
+//! File-system locations for the Files app: known folders, drives, free space, and icons for
+//! any path (the same icons Explorer shows).
+//!
+//! Microsoft Learn: `SHGetKnownFolderPath`, `SHCreateItemFromParsingName`,
+//! `IShellItemImageFactory::GetImage`, `GetLogicalDrives`, `GetVolumeInformationW`,
+//! `GetDiskFreeSpaceExW`. Icon reads need a COM apartment.
+
+use windows::Win32::Foundation::SIZE;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, GetDiskFreeSpaceExW, GetLogicalDrives,
+    GetVolumeInformationW,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
+    FOLDERID_Profile, FOLDERID_Videos, IShellItemImageFactory, KF_FLAG_DEFAULT,
+    SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
+    SHGetFileInfoW, SHGetKnownFolderPath, SIIGBF_ICONONLY,
+};
+use windows::core::PCWSTR;
+
+use crate::shell::Bgra;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Known {
+    Profile,
+    Desktop,
+    Documents,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
+}
+
+/// The path of a known folder (it may have been moved, for example into OneDrive).
+pub fn known_folder(k: Known) -> Option<String> {
+    let id = match k {
+        Known::Profile => &FOLDERID_Profile,
+        Known::Desktop => &FOLDERID_Desktop,
+        Known::Documents => &FOLDERID_Documents,
+        Known::Downloads => &FOLDERID_Downloads,
+        Known::Pictures => &FOLDERID_Pictures,
+        Known::Music => &FOLDERID_Music,
+        Known::Videos => &FOLDERID_Videos,
+    };
+    // SAFETY: the returned string is CoTaskMemAlloc'd, read once and freed once.
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
+        s
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drive {
+    /// "C:\".
+    pub root: String,
+    /// Volume label; empty when the volume has none or is not ready.
+    pub label: String,
+    pub free: Option<u64>,
+    pub total: Option<u64>,
+}
+
+/// Mounted drive letters with their labels and space (`None` when not ready, for example an
+/// empty card reader).
+pub fn drives() -> Vec<Drive> {
+    // SAFETY: no arguments.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u32)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| {
+            let root = format!("{}:\\", (b'A' + i as u8) as char);
+            let w = crate::wide(&root);
+            let mut label = [0u16; 261];
+            // SAFETY: NUL-terminated root; the binding passes the label buffer length; the
+            // other outputs are not requested.
+            let ok = unsafe {
+                GetVolumeInformationW(PCWSTR(w.as_ptr()), Some(&mut label), None, None, None, None)
+            }
+            .is_ok();
+            let label = if ok {
+                let n = label.iter().position(|&c| c == 0).unwrap_or(0);
+                String::from_utf16_lossy(&label[..n])
+            } else {
+                String::new()
+            };
+            let (free, total) = free_space(&root).unzip();
+            Drive {
+                root,
+                label,
+                free,
+                total,
+            }
+        })
+        .collect()
+}
+
+/// (free bytes available to the user, total bytes) of the volume holding `path`.
+pub fn free_space(path: &str) -> Option<(u64, u64)> {
+    let w = crate::wide(path);
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: NUL-terminated path; out-pointers outlive the call.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None) }
+        .ok()?;
+    Some((free, total))
+}
+
+/// The icon Explorer shows for `path` (file, folder or drive), `px` pixels square.
+pub fn icon(path: &str, px: u32) -> Option<Bgra> {
+    let w = crate::wide(path);
+    // SAFETY: NUL-terminated path; interfaces are released on drop; the bitmap is deleted by
+    // `bitmap_pixels`.
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+        let hbm = factory
+            .GetImage(
+                SIZE {
+                    cx: px as i32,
+                    cy: px as i32,
+                },
+                SIIGBF_ICONONLY,
+            )
+            .ok()?;
+        crate::shell::take_bitmap(hbm)
+    }
+}
+
+/// The shell's type name for a file name or extension ("Text Document"), without touching the
+/// disk (`SHGFI_USEFILEATTRIBUTES`).
+pub fn type_name(name: &str, is_dir: bool) -> Option<String> {
+    let w = crate::wide(name);
+    let mut info = SHFILEINFOW::default();
+    let attrs = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    // SAFETY: NUL-terminated name; `info` and its size are passed together.
+    let ok = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(w.as_ptr()),
+            attrs,
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let n = info.szTypeName.iter().position(|&c| c == 0).unwrap_or(0);
+    let s = String::from_utf16_lossy(&info.szTypeName[..n]);
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_folders_and_system_drive_exist() {
+        let _com = crate::com::init_sta().unwrap();
+        let docs = known_folder(Known::Documents).unwrap();
+        assert!(std::path::Path::new(&docs).is_dir());
+        let d = drives();
+        assert!(d.iter().any(|d| d.root == "C:\\" && d.total.is_some()));
+        assert!(icon("C:\\", 32).is_some());
+        assert!(type_name("a.txt", false).is_some());
+    }
+}

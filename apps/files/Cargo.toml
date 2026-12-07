@@ -1,0 +1,18 @@
+[package]
+name = "crowshell-files"
+description = "CrowShell Files: native file browser (File Explorer replacement, spec §6)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crowshell-files"
+path = "src/main.rs"
+
+[dependencies]
+crow-win32.workspace = true
+crow-render.workspace = true
+
+[lints]
+workspace = true

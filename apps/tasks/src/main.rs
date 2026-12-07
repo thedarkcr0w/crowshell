@@ -906,7 +906,16 @@ fn run() -> crow_win32::Result<()> {
         tracking: false,
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
-    window.show();
+    // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
+    // automated checks never pull the user out of what they are doing.
+    match std::env::var("CROWSHELL_TEST_MONITOR")
+        .ok()
+        .filter(|v| v == "secondary")
+        .and_then(|_| crow_win32::monitor::secondary())
+    {
+        Some(m) => window.show_inactive_in(m.work),
+        None => window.show(),
+    }
     msg::run_message_loop();
     drop(window);
     Ok(())

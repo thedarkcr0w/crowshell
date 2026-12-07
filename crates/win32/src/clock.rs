@@ -12,6 +12,25 @@ use windows::core::PCWSTR;
 #[derive(Clone, Copy, Debug)]
 pub struct LocalTime(SYSTEMTIME);
 
+/// A file time (100 ns units since 1601, UTC) in local time, or `None` if it cannot be
+/// converted.
+pub fn from_file_time(t: u64) -> Option<LocalTime> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ft = FILETIME {
+        dwLowDateTime: t as u32,
+        dwHighDateTime: (t >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: in and out structs outlive the calls; null time zone = the current one.
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some(LocalTime(local))
+}
+
 pub fn now() -> LocalTime {
     // SAFETY: no arguments; returns the structure by value.
     LocalTime(unsafe { GetLocalTime() })

@@ -22,13 +22,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE, WM_NCDESTROY, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE, WM_NCDESTROY,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -48,6 +48,12 @@ pub struct WindowClass {
 
 impl WindowClass {
     pub fn register(name: &str) -> crate::Result<Self> {
+        Self::register_with(name, false)
+    }
+
+    /// Like [`WindowClass::register`]; `double_clicks` makes the class receive
+    /// `WM_LBUTTONDBLCLK` (`CS_DBLCLKS`).
+    pub fn register_with(name: &str, double_clicks: bool) -> crate::Result<Self> {
         let name = wide(name);
         // SAFETY: a null module name returns the handle of the current executable.
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(PCWSTR::null())? }.into();
@@ -55,7 +61,11 @@ impl WindowClass {
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: if double_clicks {
+                CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS
+            } else {
+                CS_HREDRAW | CS_VREDRAW
+            },
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance,
             hCursor: cursor,
@@ -245,6 +255,33 @@ impl Window {
         Win(self.hwnd)
     }
 
+    /// Centers the window in `area` (virtual-screen pixels) and shows it without taking focus.
+    /// Used to run test windows on another display without disturbing what the user is doing.
+    pub fn show_inactive_in(&self, area: PxRect) {
+        let mut r = RECT::default();
+        // SAFETY: valid owned window; `r` outlives the call.
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd.raw(), &mut r)
+        };
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let left = area.left + (area.width() - w).max(0) / 2;
+        let top = area.top + (area.height() - h).max(0) / 2;
+        // SAFETY: valid owned window; position only, no activation or z-order change.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd.raw(),
+                None,
+                left,
+                top,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+            )
+        };
+        // SAFETY: as above; SW_SHOWNOACTIVATE does not change the foreground window.
+        let _ = unsafe { ShowWindow(self.hwnd.raw(), SW_SHOWNOACTIVATE) };
+    }
+
     /// Shows the window. Dock windows are shown without taking activation.
     pub fn show(&self) {
         let cmd = match self.kind {
@@ -360,6 +397,18 @@ impl Win {
                 r.width(),
                 r.height(),
                 SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    /// Sets the window's title (shown in its title bar and in Alt+Tab).
+    pub fn set_title(self, title: &str) {
+        let t = wide(title);
+        // SAFETY: valid owned window; the NUL-terminated title outlives the call.
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                self.0.raw(),
+                PCWSTR(t.as_ptr()),
             )
         };
     }

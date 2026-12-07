@@ -13,6 +13,7 @@ pub mod com;
 pub mod console;
 pub mod dpi;
 pub mod dwm;
+pub mod files;
 pub mod hotkey;
 pub mod hwnd;
 pub mod icon;

@@ -29,7 +29,10 @@ taskbar to auto-hide and hides it, saving the original state to
 the launching terminal, on Ctrl+Alt+Shift+R, or at the next start after a crash. It reserves
 its own band through the appbar API. To quit it, right-click the clock, then
 click "Quit". Set `CROWSHELL_DEBUG=1` to trace frames and icon loading to stderr, and
-`CROWSHELL_SNAPSHOT_DPI=144` to render a snapshot at 150 %. **Review UI changes with a
+`CROWSHELL_SNAPSHOT_DPI=144` to render a snapshot at 150 %. **Never take focus from the user during checks**: run app windows with
+`CROWSHELL_TEST_MONITOR=secondary` (opens on the non-primary display without activation),
+close them with a posted `WM_CLOSE`, and do not restart the dock while the user is in a
+fullscreen app (restarting shows the stock taskbar for a moment). **Review UI changes with a
 snapshot**: it uses the same `Canvas` drawing as the live window, and works when the display
 is off (DWM stops composing then, so screen captures and `PrintWindow` show stale content).
 
@@ -45,6 +48,7 @@ workspace `Cargo.toml`; bump it deliberately and in its own change.
 | `crates/render` (`crow-render`) | Direct2D/DirectWrite `Surface` per HWND, device-loss handling, hardware or software backend; `LayeredSurface` for shaped translucent shell surfaces (`UpdateLayeredWindow`); offscreen PNG snapshots; text styles and measuring, gradients, shadows, WIC images. |
 | `crates/tasklist` (`crow-tasklist`) | The set of taskbar-eligible windows, kept current from WinEvents. Safe Rust only. |
 | `apps/shell` (`crowshell-shell`, binary `crowshell`) | The persistent shell process. Now: the floating dock styled after Lucent (start tile, apps grouped per executable with running dots, calendar and clock cards, tooltips, wallpaper glass), a layered appbar that replaces the stock taskbar (compatibility mode). The launcher (`src/launcher.rs`) is a second window behind the Start tile: installed apps from the shell's Applications folder, loaded on a worker thread, fuzzy search (`src/search.rs`). Visual tokens in `src/theme.rs`. `#![forbid(unsafe_code)]`. |
+| `apps/files` (`crowshell-files`) | Files: File Explorer replacement (standalone). Sidebar (known folders, drives with free space), back/forward/up, breadcrumb, filter, sortable details list with shell icons and type names, natural name order. `--snapshot`. `#![forbid(unsafe_code)]`. |
 | `apps/tasks` (`crowshell-tasks`) | Tasks: Task Manager replacement (standalone). Summary cards, sortable/searchable process list with icons, CPU and private memory, two-step End task. Samples once a second only while visible. `--snapshot`. `#![forbid(unsafe_code)]`. |
 | `apps/spike` (`crowshell-spike`) | M0 spike: glass window with an event-driven list of open windows; `--measure` mode. `#![forbid(unsafe_code)]`. |
 | `docs/` | Spec, review, ADRs, measurements. |

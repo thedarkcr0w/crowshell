@@ -111,7 +111,7 @@ impl Foot {
     fn label(self) -> &'static str {
         match self {
             Foot::Settings => "Settings",
-            Foot::Explorer => "File Explorer",
+            Foot::Explorer => "Files",
             Foot::Power => "Power",
             Foot::Back => "Back",
             Foot::Lock => "Lock",
@@ -671,7 +671,7 @@ impl Launcher {
             }
             Foot::Explorer => {
                 self.hide(win);
-                shell::open("explorer.exe")
+                crate::open_companion("crowshell-files.exe", "explorer.exe")
             }
             Foot::Lock => {
                 self.hide(win);
