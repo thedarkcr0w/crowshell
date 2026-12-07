@@ -33,6 +33,7 @@ mod launcher;
 mod layout;
 mod menu;
 mod pins;
+mod preview;
 mod search;
 mod stock_taskbar;
 mod theme;
@@ -60,6 +61,7 @@ const CLASS: &str = "CrowShell.Dock";
 const TOOLTIP_CLASS: &str = "CrowShell.Tooltip";
 const LAUNCHER_CLASS: &str = "CrowShell.Launcher";
 const MENU_CLASS: &str = "CrowShell.Menu";
+const PREVIEW_CLASS: &str = "CrowShell.Preview";
 
 // Context menu item ids.
 const MI_NEW_WINDOW: usize = 1;
@@ -79,6 +81,10 @@ const NOTIFY_NETWORK: u32 = WM_APP + 7;
 const HOTKEY_RESTORE: i32 = 1;
 
 const TIMER_CLOCK: usize = 1;
+const TIMER_PREVIEW_SHOW: usize = 3;
+const TIMER_PREVIEW_HIDE: usize = 4;
+const PREVIEW_DELAY_MS: u32 = 450;
+const PREVIEW_GRACE_MS: u32 = 250;
 
 /// Margin around the tooltip box for its shadow, and its gap above the bar, in DIPs.
 const TIP_MARGIN: f32 = 12.0;
@@ -154,6 +160,10 @@ impl Tooltip {
 }
 
 struct App {
+    preview: Option<(Window, WindowClass, preview::Mailbox)>,
+    /// The app whose previews are showing (its key), and whether the cursor is over them.
+    preview_for: Option<String>,
+    preview_hovered: bool,
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     /// The app a context menu was opened for (its key).
     menu_for: Option<String>,
@@ -184,6 +194,9 @@ struct App {
 impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         Ok(Self {
+            preview: None,
+            preview_for: None,
+            preview_hovered: false,
             menu: None,
             menu_for: None,
             network: None,
@@ -251,6 +264,10 @@ impl App {
         match crow_win32::network::Watch::start(win, NOTIFY_NETWORK) {
             Ok(w) => self.network = Some(w),
             Err(e) => eprintln!("network status changes unavailable: {e}"),
+        }
+        match create_preview() {
+            Ok(p) => self.preview = Some(p),
+            Err(e) => eprintln!("window previews unavailable: {e}"),
         }
         match create_menu() {
             Ok(m) => self.menu = Some(m),
@@ -576,7 +593,10 @@ impl App {
     }
 
     fn update_tooltip(&mut self, win: Win) {
-        let hit = self.dock.hover.filter(|_| self.dock.pressed.is_none());
+        let hit = self
+            .dock
+            .hover
+            .filter(|_| self.dock.pressed.is_none() && self.preview_for.is_none());
         if hit == self.tip_for {
             return;
         }
@@ -659,8 +679,98 @@ impl App {
         if hover != self.dock.hover {
             self.dock.hover = hover;
             self.request_frame(win);
+            self.update_preview(win);
         }
         self.update_tooltip(win);
+    }
+
+    /// The app under the cursor, if it has windows to preview.
+    fn hovered_app_with_windows(&self) -> Option<usize> {
+        match self.dock.hover {
+            Some(Hit::App(i))
+                if self
+                    .dock
+                    .apps
+                    .items
+                    .get(i)
+                    .is_some_and(|a| !a.windows.is_empty()) =>
+            {
+                Some(i)
+            }
+            _ => None,
+        }
+    }
+
+    fn update_preview(&mut self, win: Win) {
+        match self.hovered_app_with_windows() {
+            Some(i) => {
+                win.kill_timer(TIMER_PREVIEW_HIDE);
+                let key = self.dock.apps.items[i].key.clone();
+                if self.preview_for.as_ref().is_some_and(|k| *k != key) {
+                    self.show_preview(win, i); // already open: follow the cursor at once
+                } else if self.preview_for.is_none() {
+                    win.set_timer(TIMER_PREVIEW_SHOW, PREVIEW_DELAY_MS);
+                }
+            }
+            None => {
+                win.kill_timer(TIMER_PREVIEW_SHOW);
+                if self.preview_for.is_some() && !self.preview_hovered {
+                    win.set_timer(TIMER_PREVIEW_HIDE, PREVIEW_GRACE_MS);
+                }
+            }
+        }
+    }
+
+    fn show_preview(&mut self, win: Win, i: usize) {
+        let (Some((w, _, mailbox)), Some(rect)) = (&self.preview, self.rect) else {
+            return;
+        };
+        let Some(app) = self.dock.apps.items.get(i) else {
+            return;
+        };
+        let Some(anchor) = self.layout(win).apps.get(i).copied() else {
+            return;
+        };
+        let windows = app
+            .windows
+            .iter()
+            .map(|h| {
+                let title = self
+                    .dock
+                    .list
+                    .entries
+                    .iter()
+                    .find(|e| e.hwnd == *h)
+                    .map(|e| e.title.clone())
+                    .unwrap_or_default();
+                (*h, title)
+            })
+            .collect();
+        let d = win.dpi();
+        let cx = rect.left + dpi::to_px(SHADOW_X + anchor.x + anchor.w / 2.0, d);
+        let bottom = rect.top + dpi::to_px(EDGE - TIP_GAP, d);
+        *mailbox.borrow_mut() = Some(preview::Request {
+            windows,
+            bottom_center: (cx, bottom),
+            reply_to: win,
+        });
+        w.win().post(preview::SHOW, 0, 0);
+        self.preview_for = Some(app.key.clone());
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
+        self.tip_for = None;
+    }
+
+    fn hide_preview(&mut self, win: Win) {
+        win.kill_timer(TIMER_PREVIEW_SHOW);
+        win.kill_timer(TIMER_PREVIEW_HIDE);
+        if self.preview_for.take().is_some()
+            && let Some((w, _, _)) = &self.preview
+        {
+            w.win().post(preview::HIDE, 0, 0);
+        }
+        self.preview_hovered = false;
     }
 }
 
@@ -677,6 +787,16 @@ impl WindowHandler for App {
                     self.glass = None;
                 }
                 self.reserve(win);
+                // Debug builds only: open the previews of app N at startup, to check them
+                // without moving the user's cursor.
+                #[cfg(debug_assertions)]
+                if m.id == RELAYOUT
+                    && let Some(i) = std::env::var("CROWSHELL_DEMO_PREVIEW")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                {
+                    self.show_preview(win, i);
+                }
                 Some(0)
             }
             FRAME => {
@@ -788,6 +908,16 @@ impl WindowHandler for App {
                 }
                 let before = self.dock.apps.items.len();
                 let sig_before = self.dock.signature();
+                let previewed = |dock: &Dock, key: &Option<String>| {
+                    key.as_ref().and_then(|k| {
+                        dock.apps
+                            .items
+                            .iter()
+                            .find(|a| a.key == *k)
+                            .map(|a| a.windows.clone())
+                    })
+                };
+                let preview_before = previewed(&self.dock, &self.preview_for);
                 let fg_before = self.dock.list.foreground;
                 let changed = self.dock.list.apply(&events, overflowed);
                 if debug() && changed {
@@ -806,11 +936,19 @@ impl WindowHandler for App {
                     {
                         self.dock.hover = None;
                     }
+                    let sig = self.dock.signature();
+                    if self.preview_for.is_some()
+                        && previewed(&self.dock, &self.preview_for) != preview_before
+                    {
+                        // The previewed app's windows changed: close rather than show stale
+                        // cards.
+                        self.hide_preview(win);
+                    }
                     if n != before {
                         self.place(win);
                         self.tip_for = None;
                         self.update_tooltip(win);
-                    } else if self.dock.signature() != sig_before {
+                    } else if sig != sig_before {
                         self.request_frame(win);
                     }
                 }
@@ -832,6 +970,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_LBUTTONDOWN => {
+                self.hide_preview(win);
                 self.dock.pressed = self.hit(win, &m);
                 self.request_frame(win);
                 self.update_tooltip(win);
@@ -868,6 +1007,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_RBUTTONUP => {
+                self.hide_preview(win);
                 match self.hit(win, &m) {
                     Some(Hit::App(i)) => self.app_menu(win, i),
                     Some(Hit::Clock) => self.clock_menu(win),
@@ -877,6 +1017,38 @@ impl WindowHandler for App {
             }
             menu::PICKED => {
                 self.on_menu_pick(win, m.wparam);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_PREVIEW_SHOW => {
+                win.kill_timer(TIMER_PREVIEW_SHOW);
+                if let Some(i) = self.hovered_app_with_windows()
+                    && self.dock.pressed.is_none()
+                {
+                    self.show_preview(win, i);
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_PREVIEW_HIDE => {
+                win.kill_timer(TIMER_PREVIEW_HIDE);
+                let over_its_tile = self.hovered_app_with_windows().is_some_and(|i| {
+                    self.preview_for.as_ref() == Some(&self.dock.apps.items[i].key)
+                });
+                if !self.preview_hovered && !over_its_tile {
+                    self.hide_preview(win);
+                    self.update_tooltip(win);
+                }
+                Some(0)
+            }
+            preview::ENTERED => {
+                self.preview_hovered = true;
+                win.kill_timer(TIMER_PREVIEW_HIDE);
+                Some(0)
+            }
+            preview::LEFT => {
+                self.preview_hovered = false;
+                if self.preview_for.is_some() {
+                    win.set_timer(TIMER_PREVIEW_HIDE, PREVIEW_GRACE_MS);
+                }
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_CLOCK => {
@@ -905,6 +1077,9 @@ impl WindowHandler for App {
             }
             WM_DESTROY => {
                 win.kill_timer(TIMER_CLOCK);
+                win.kill_timer(TIMER_PREVIEW_SHOW);
+                win.kill_timer(TIMER_PREVIEW_HIDE);
+                self.preview = None;
                 self.tooltip = None;
                 self.menu = None;
                 self.launcher = None;
@@ -1011,6 +1186,25 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Creates the (hidden) window preview window and its mailbox.
+fn create_preview() -> crow_win32::Result<(Window, WindowClass, preview::Mailbox)> {
+    let class = WindowClass::register(PREVIEW_CLASS)?;
+    let mailbox: preview::Mailbox = Default::default();
+    let opts = WindowOptions {
+        title: "CrowShell previews".into(),
+        kind: WindowKind::LayeredDock,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(
+        &class,
+        &opts,
+        Box::new(preview::Preview::new(mailbox.clone())?),
+    )?;
+    Ok((window, class, mailbox))
 }
 
 /// Creates the (hidden) context menu window and its mailbox.

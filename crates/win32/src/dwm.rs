@@ -89,3 +89,60 @@ pub fn is_cloaked(win: Hwnd) -> bool {
     };
     r.is_ok() && cloaked != 0
 }
+
+/// A live DWM thumbnail of another window, drawn by the compositor into one of our windows.
+/// Unregistered on drop (Microsoft Learn: "DWM Thumbnail Overview", `DwmRegisterThumbnail`).
+pub struct Thumbnail(isize);
+
+impl Thumbnail {
+    /// Registers a thumbnail of `source` drawn into `destination` (one of our top-level
+    /// windows). It stays invisible until [`Thumbnail::place`].
+    pub fn register(destination: Hwnd, source: Hwnd) -> crate::Result<Self> {
+        // SAFETY: both handles are validated by DWM; the returned id is ours to unregister.
+        let id = unsafe {
+            windows::Win32::Graphics::Dwm::DwmRegisterThumbnail(destination.raw(), source.raw())?
+        };
+        Ok(Self(id))
+    }
+
+    /// The source window's size in pixels.
+    pub fn source_size(&self) -> Option<(i32, i32)> {
+        // SAFETY: live thumbnail id.
+        let s =
+            unsafe { windows::Win32::Graphics::Dwm::DwmQueryThumbnailSourceSize(self.0) }.ok()?;
+        Some((s.cx, s.cy))
+    }
+
+    /// Shows the thumbnail in `rect` (client pixels of the destination window).
+    pub fn place(&self, rect: crate::PxRect) -> crate::Result<()> {
+        use windows::Win32::Graphics::Dwm::{
+            DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+            DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmUpdateThumbnailProperties,
+        };
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION
+                | DWM_TNP_VISIBLE
+                | DWM_TNP_OPACITY
+                | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: windows::Win32::Foundation::RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            },
+            opacity: 255,
+            fVisible: true.into(),
+            fSourceClientAreaOnly: false.into(),
+            ..Default::default()
+        };
+        // SAFETY: live thumbnail id; `props` outlives the call.
+        unsafe { DwmUpdateThumbnailProperties(self.0, &props) }
+    }
+}
+
+impl Drop for Thumbnail {
+    fn drop(&mut self) {
+        // SAFETY: unregisters the id returned by `register`, once.
+        let _ = unsafe { windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(self.0) };
+    }
+}
