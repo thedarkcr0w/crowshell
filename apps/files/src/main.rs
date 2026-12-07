@@ -12,6 +12,10 @@
 //! crowshell-files --snapshot out.png [folder] # render offscreen to a PNG and exit
 //! ```
 //!
+//! Tabs: "+", Ctrl+T, a middle click on a folder (opens behind) or "Open in new tab"; Ctrl+W or
+//! the tab's close button closes, Ctrl+Tab / Ctrl+Shift+Tab switch. Each tab keeps its folder,
+//! history, sort, view and Disk usage mode. The preview pane (toolbar) shows the selection.
+//!
 //! The Disk usage switch at the bottom of the sidebar (off at start) shows each folder opened
 //! as a WinDirStat-style analysis instead of a file list.
 
@@ -21,6 +25,7 @@
 mod analyze;
 mod analyze_view;
 mod listing;
+mod preview;
 mod thumbs;
 
 use std::collections::{HashMap, HashSet};
@@ -57,6 +62,7 @@ const MI_PROPERTIES: usize = 3;
 const MI_DELETE: usize = 4;
 const MI_NEW_FOLDER: usize = 5;
 const MI_REFRESH: usize = 6;
+const MI_NEW_TAB: usize = 7;
 
 use crow_theme::window::{
     BASE_MICA, BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED, SIDEBAR_TINT,
@@ -66,7 +72,10 @@ use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, MUTED, RED, TEXT};
 // Layout, DIPs.
 const SIDEBAR_W: f32 = 232.0;
 const M: f32 = 16.0;
-const BAR_Y: f32 = 12.0;
+const TAB_Y: f32 = 8.0;
+const TAB_H: f32 = 32.0;
+const TAB_W: f32 = 210.0;
+const BAR_Y: f32 = TAB_Y + TAB_H + 8.0;
 const BAR_H: f32 = 36.0;
 const COLS_Y: f32 = BAR_Y + BAR_H + 14.0;
 const COLS_H: f32 = 30.0;
@@ -82,7 +91,7 @@ const TILE_W: f32 = 132.0;
 const TILE_H: f32 = 132.0;
 const TILE_GAP: f32 = 6.0;
 const THUMB: f32 = 88.0;
-const NAV_BUTTONS: f32 = 6.0;
+const NAV_BUTTONS: f32 = 7.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ViewMode {
@@ -98,6 +107,7 @@ enum Nav {
     Refresh,
     NewFolder,
     ViewMode,
+    Preview,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,6 +120,38 @@ enum Hit {
     Analyze(analyze_view::Hit),
     /// The Disk usage switch at the bottom of the sidebar.
     DiskUsage,
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
+}
+
+/// A tab that is not shown: where it was, so switching back restores it.
+struct TabState {
+    cwd: PathBuf,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    sort: Sort,
+    descending: bool,
+    mode: ViewMode,
+    scroll: f32,
+    selected: Option<PathBuf>,
+    disk_mode: bool,
+}
+
+impl TabState {
+    fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            back: Vec::new(),
+            forward: Vec::new(),
+            sort: Sort::Name,
+            descending: false,
+            mode: ViewMode::List,
+            scroll: 0.0,
+            selected: None,
+            disk_mode: false,
+        }
+    }
 }
 
 struct Place {
@@ -179,6 +221,13 @@ struct Model {
     /// Disk usage mode (the sidebar switch, off at start): the current folder is shown as an
     /// analysis instead of a file list, and each folder opened is analyzed.
     disk_mode: bool,
+    /// Every tab; the active one's entry is a placeholder (its state is the model's own).
+    tabs: Vec<TabState>,
+    active: usize,
+    /// The preview pane is open, and what it shows.
+    preview_on: bool,
+    preview: Option<preview::Info>,
+    pst: preview::Styles,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -212,6 +261,7 @@ impl Model {
             empty: r.text_style(FONT, 13.0, N, Align::Center)?,
             tile: r.text_style(FONT, 11.5, N, Align::Center)?,
         };
+        let pst = preview::Styles::new(&r)?;
         let mut m = Self {
             renderer: r,
             st,
@@ -239,6 +289,11 @@ impl Model {
             thumb_px: 0,
             analysis: None,
             disk_mode: false,
+            tabs: vec![TabState::new(PathBuf::new())],
+            active: 0,
+            preview_on: false,
+            preview: None,
+            pst,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -456,6 +511,244 @@ impl Model {
     }
 
     /// Where the disk usage view goes: the column headers and the table together.
+    /// Right edge of the list (left of the preview pane when it is open).
+    fn content_right(&self, size: (f32, f32)) -> f32 {
+        size.0
+            - M
+            - if self.preview_shown() {
+                preview::WIDTH + 12.0
+            } else {
+                0.0
+            }
+    }
+
+    fn preview_shown(&self) -> bool {
+        self.preview_on && self.analysis.is_none()
+    }
+
+    fn preview_rect(&self, size: (f32, f32)) -> Rect {
+        Rect::new(
+            size.0 - M - preview::WIDTH,
+            COLS_Y,
+            preview::WIDTH,
+            (size.1 - COLS_Y - STATUS_H - 8.0).max(0.0),
+        )
+    }
+
+    // --- tabs -------------------------------------------------------------------------------
+
+    fn snapshot_tab(&self) -> TabState {
+        TabState {
+            cwd: self.cwd.clone(),
+            back: self.back.clone(),
+            forward: self.forward.clone(),
+            sort: self.sort,
+            descending: self.descending,
+            mode: self.mode,
+            scroll: self.scroll,
+            selected: self.selected_entry().map(|e| e.path.clone()),
+            disk_mode: self.disk_mode,
+        }
+    }
+
+    fn restore_tab(&mut self, t: TabState) {
+        self.analysis = None;
+        self.open_dir(t.cwd, false);
+        self.back = t.back;
+        self.forward = t.forward;
+        self.sort = t.sort;
+        self.descending = t.descending;
+        self.mode = t.mode;
+        self.disk_mode = t.disk_mode;
+        self.refresh_view();
+        self.selected = t
+            .selected
+            .and_then(|p| self.view.iter().position(|&i| self.entries[i].path == p));
+        self.scroll = t.scroll;
+    }
+
+    fn switch_tab(&mut self, i: usize) {
+        if i == self.active || i >= self.tabs.len() {
+            return;
+        }
+        let cur = self.snapshot_tab();
+        let target = std::mem::replace(&mut self.tabs[i], TabState::new(PathBuf::new()));
+        self.tabs[self.active] = cur;
+        self.active = i;
+        self.restore_tab(target);
+    }
+
+    /// Opens `dir` in a new tab right of the current one, shown now or left in the background.
+    fn new_tab(&mut self, dir: PathBuf, show: bool) {
+        if show {
+            let cur = self.snapshot_tab();
+            self.tabs[self.active] = cur;
+            self.tabs
+                .insert(self.active + 1, TabState::new(PathBuf::new()));
+            self.active += 1;
+            self.restore_tab(TabState::new(dir));
+        } else {
+            self.tabs.insert(self.active + 1, TabState::new(dir));
+        }
+    }
+
+    /// Closes tab `i`; returns false for the last tab (the window closes instead).
+    fn close_tab(&mut self, i: usize) -> bool {
+        if self.tabs.len() <= 1 || i >= self.tabs.len() {
+            return false;
+        }
+        if i == self.active {
+            let next = if i + 1 < self.tabs.len() {
+                i + 1
+            } else {
+                i - 1
+            };
+            let target = std::mem::replace(&mut self.tabs[next], TabState::new(PathBuf::new()));
+            self.tabs.remove(i);
+            self.active = if next > i { i } else { next };
+            self.restore_tab(target);
+        } else {
+            self.tabs.remove(i);
+            if i < self.active {
+                self.active -= 1;
+            }
+        }
+        true
+    }
+
+    fn tab_title(&self, i: usize) -> String {
+        let p = if i == self.active {
+            &self.cwd
+        } else {
+            &self.tabs[i].cwd
+        };
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.to_string_lossy().into_owned())
+    }
+
+    /// Tab rectangles and the "+" button.
+    fn tab_rects(&self, size: (f32, f32)) -> (Vec<Rect>, Rect) {
+        let x0 = self.main_x();
+        let avail = size.0 - M - x0 - 40.0;
+        let n = self.tabs.len().max(1) as f32;
+        let w = (avail / n).clamp(96.0, TAB_W);
+        let rects: Vec<Rect> = (0..self.tabs.len())
+            .map(|i| Rect::new(x0 + i as f32 * (w + 4.0), TAB_Y, w, TAB_H))
+            .collect();
+        let px = rects.last().map_or(x0, |r| r.right() + 4.0);
+        (rects, Rect::new(px, TAB_Y, TAB_H, TAB_H))
+    }
+
+    fn tab_close(r: Rect) -> Rect {
+        Rect::new(r.right() - 28.0, r.y + 4.0, 24.0, r.h - 8.0)
+    }
+
+    fn draw_tabs(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let (rects, plus) = self.tab_rects(size);
+        for (i, r) in rects.iter().enumerate() {
+            let active = i == self.active;
+            let hover = matches!(self.hover, Some(Hit::Tab(k) | Hit::TabClose(k)) if k == i);
+            if active {
+                c.fill_round_rect(*r, 9.0, CARD_HOVER);
+                c.fill_round_rect(
+                    Rect::new(r.x + 12.0, r.bottom() - 3.0, r.w - 24.0, 2.0),
+                    1.0,
+                    ACCENT,
+                );
+            } else if hover {
+                c.fill_round_rect(*r, 9.0, CARD);
+            }
+            c.text(
+                &utf16("\u{E8B7}"),
+                &self.st.glyph_small,
+                Rect::new(r.x + 8.0, r.y, 18.0, r.h),
+                if active { ACCENT } else { MUTED },
+            );
+            let show_close = active || hover;
+            let tw = r.w - 34.0 - if show_close { 26.0 } else { 6.0 };
+            c.text(
+                &utf16(&self.tab_title(i)),
+                &self.st.crumb,
+                Rect::new(r.x + 30.0, r.y, tw, r.h),
+                if active { TEXT } else { MUTED },
+            );
+            if show_close {
+                let cr = Self::tab_close(*r);
+                if self.hover == Some(Hit::TabClose(i)) {
+                    c.fill_round_rect(cr, 6.0, CARD_HOVER);
+                }
+                c.text(&utf16("\u{E711}"), &self.st.glyph_small, cr, MUTED);
+            }
+        }
+        if self.hover == Some(Hit::NewTab) {
+            c.fill_round_rect(plus, 9.0, CARD);
+        }
+        c.text(&utf16("\u{E710}"), &self.st.glyph_small, plus, TEXT);
+    }
+
+    /// Reads what the preview pane shows for the selection (when it changed). Returns the
+    /// thumbnail to ask the worker for: (key, path).
+    fn update_preview(&mut self, d: u32) -> Option<(String, String)> {
+        if !self.preview_shown() {
+            return None;
+        }
+        let Some(e) = self.selected_entry().cloned() else {
+            self.preview = None;
+            return None;
+        };
+        if self.preview.as_ref().is_some_and(|p| p.path == e.path) {
+            return None;
+        }
+        let px = dpi::to_px(96.0, d).max(32) as u32;
+        let icon = files::icon(&e.path.to_string_lossy(), px).and_then(|b| {
+            let scale = dpi::BASE_DPI as f32 * b.width as f32 / 96.0;
+            self.renderer
+                .image_from_pixels(
+                    &Pixels {
+                        width: b.width,
+                        height: b.height,
+                        data: b.data,
+                    },
+                    scale,
+                )
+                .ok()
+        });
+        let mut info = preview::Info::read(
+            e.path.clone(),
+            e.name.clone(),
+            self.type_text(&e),
+            e.is_dir,
+            e.size,
+            e.modified,
+            &self.renderer,
+            icon,
+        );
+        let want = (!e.is_dir).then(|| (info.key(), e.path.to_string_lossy().into_owned()));
+        info.thumb_pending = want.is_some();
+        self.preview = Some(info);
+        want
+    }
+
+    fn set_preview_thumb(&mut self, key: &str, px: Option<crow_win32::shell::Bgra>) {
+        let Some(p) = self.preview.as_mut().filter(|p| p.key() == key) else {
+            return; // the selection moved on
+        };
+        p.thumb_pending = false;
+        p.thumb = px.and_then(|b| {
+            self.renderer
+                .image_from_pixels(
+                    &Pixels {
+                        width: b.width,
+                        height: b.height,
+                        data: b.data,
+                    },
+                    dpi::BASE_DPI as f32,
+                )
+                .ok()
+        });
+    }
+
     fn analysis_area(&self, size: (f32, f32)) -> Rect {
         let x = self.main_x();
         Rect::new(
@@ -481,7 +774,7 @@ impl Model {
         Rect::new(
             x,
             COLS_Y + COLS_H,
-            size.0 - x - M,
+            self.content_right(size) - x,
             (size.1 - COLS_Y - COLS_H - STATUS_H).max(0.0),
         )
     }
@@ -551,19 +844,31 @@ impl Model {
 
     fn columns(&self, size: (f32, f32)) -> [(Sort, Rect); 4] {
         let x = self.main_x();
-        let right = size.0 - M;
+        let right = self.content_right(size);
+        // When the name would get too narrow (the preview pane is open), drop Type, then Date.
+        let room = right - x - COL_SIZE;
+        let type_w = if room - COL_TYPE - COL_DATE >= 240.0 {
+            COL_TYPE
+        } else {
+            0.0
+        };
+        let date_w = if room - type_w - COL_DATE >= 200.0 {
+            COL_DATE
+        } else {
+            0.0
+        };
         let x_size = right - COL_SIZE;
-        let x_type = x_size - COL_TYPE;
-        let x_date = x_type - COL_DATE;
+        let x_type = x_size - type_w;
+        let x_date = x_type - date_w;
         [
             (Sort::Name, Rect::new(x, COLS_Y, x_date - x, COLS_H)),
-            (Sort::Modified, Rect::new(x_date, COLS_Y, COL_DATE, COLS_H)),
-            (Sort::Type, Rect::new(x_type, COLS_Y, COL_TYPE, COLS_H)),
+            (Sort::Modified, Rect::new(x_date, COLS_Y, date_w, COLS_H)),
+            (Sort::Type, Rect::new(x_type, COLS_Y, type_w, COLS_H)),
             (Sort::Size, Rect::new(x_size, COLS_Y, COL_SIZE, COLS_H)),
         ]
     }
 
-    fn nav_buttons(&self) -> [(Nav, Rect); 6] {
+    fn nav_buttons(&self) -> [(Nav, Rect); 7] {
         let x = self.main_x();
         let b = |i: f32| Rect::new(x + i * 40.0, BAR_Y, BAR_H, BAR_H);
         [
@@ -573,6 +878,7 @@ impl Model {
             (Nav::Refresh, b(3.0)),
             (Nav::NewFolder, b(4.0)),
             (Nav::ViewMode, b(5.0)),
+            (Nav::Preview, b(6.0)),
         ]
     }
 
@@ -632,7 +938,7 @@ impl Model {
     }
 
     fn side_rows(&self) -> Vec<Rect> {
-        let mut y = BAR_Y;
+        let mut y = 12.0;
         self.sidebar
             .iter()
             .map(|l| {
@@ -656,6 +962,22 @@ impl Model {
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
         if self.disk_toggle(size).contains(x, y) {
             return Some(Hit::DiskUsage);
+        }
+        if x >= SIDEBAR_W && (TAB_Y..TAB_Y + TAB_H).contains(&y) {
+            let (rects, plus) = self.tab_rects(size);
+            for (i, r) in rects.iter().enumerate() {
+                if r.contains(x, y) {
+                    let close_shown = i == self.active
+                        || self
+                            .hover
+                            .is_some_and(|h| matches!(h, Hit::Tab(k) | Hit::TabClose(k) if k == i));
+                    if close_shown && Self::tab_close(*r).contains(x, y) {
+                        return Some(Hit::TabClose(i));
+                    }
+                    return Some(Hit::Tab(i));
+                }
+            }
+            return plus.contains(x, y).then_some(Hit::NewTab);
         }
         if x < SIDEBAR_W {
             return self
@@ -754,6 +1076,11 @@ impl Model {
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
         self.draw_sidebar(c);
         self.draw_disk_toggle(c, size);
+        self.draw_tabs(c, size);
+        if self.preview_shown() {
+            let r = self.preview_rect(size);
+            preview::draw(c, r, self.preview.as_ref(), &self.pst, &listing::size_text);
+        }
         self.draw_toolbar(c, size);
         if let Some(a) = &self.analysis {
             a.draw(c, self.analysis_area(size));
@@ -763,6 +1090,9 @@ impl Model {
 
         // Column headers.
         for (sort, r) in self.columns(size) {
+            if r.w <= 0.0 {
+                continue;
+            }
             if self.hover == Some(Hit::Column(sort)) {
                 c.fill_round_rect(r.inset(0.0, 2.0), 8.0, CARD);
             }
@@ -914,9 +1244,11 @@ impl Model {
                 Nav::Back => !self.back.is_empty(),
                 Nav::Forward => !self.forward.is_empty(),
                 Nav::Up => self.cwd.parent().is_some(),
-                Nav::Refresh | Nav::NewFolder | Nav::ViewMode => true,
+                Nav::Refresh | Nav::NewFolder | Nav::ViewMode | Nav::Preview => true,
             };
-            if enabled && self.hover == Some(Hit::Nav(nav)) {
+            if nav == Nav::Preview && self.preview_on {
+                c.fill_round_rect(r, 9.0, SELECTED);
+            } else if enabled && self.hover == Some(Hit::Nav(nav)) {
                 c.fill_round_rect(r, 9.0, CARD_HOVER);
             }
             let g = match nav {
@@ -929,6 +1261,7 @@ impl Model {
                     ViewMode::List => '\u{F0E2}',
                     ViewMode::Grid => '\u{EA37}',
                 },
+                Nav::Preview => '\u{E8A1}',
             };
             c.text(
                 &utf16(&g.to_string()),
@@ -1029,18 +1362,22 @@ impl Model {
                     s
                 })
                 .unwrap_or_default();
-            c.text(
-                &date,
-                &self.st.cell,
-                Rect::new(cols[1].1.x + 12.0, y, COL_DATE - 12.0, ROW_H),
-                MUTED,
-            );
-            c.text(
-                &utf16(&self.type_text(e)),
-                &self.st.cell,
-                Rect::new(cols[2].1.x + 12.0, y, COL_TYPE - 16.0, ROW_H),
-                MUTED,
-            );
+            if cols[1].1.w > 0.0 {
+                c.text(
+                    &date,
+                    &self.st.cell,
+                    Rect::new(cols[1].1.x + 12.0, y, cols[1].1.w - 12.0, ROW_H),
+                    MUTED,
+                );
+            }
+            if cols[2].1.w > 0.0 {
+                c.text(
+                    &utf16(&self.type_text(e)),
+                    &self.st.cell,
+                    Rect::new(cols[2].1.x + 12.0, y, cols[2].1.w - 16.0, ROW_H),
+                    MUTED,
+                );
+            }
             if let Some(sz) = e.size {
                 c.text(
                     &utf16(&listing::size_text(sz)),
@@ -1171,6 +1508,13 @@ impl App {
     fn paint(&mut self, win: Win) {
         let size = Self::size(win);
         self.model.ensure_icons(size, win.dpi());
+        if let (Some((key, path)), Some(t)) = (self.model.update_preview(win.dpi()), &self.thumbs) {
+            t.request_keyed(
+                key,
+                path,
+                dpi::to_px(preview::THUMB, win.dpi()).max(64) as u32,
+            );
+        }
         if let Some(t) = &self.thumbs {
             let px = dpi::to_px(THUMB, win.dpi()).max(32) as u32;
             if px != self.model.thumb_px {
@@ -1277,6 +1621,7 @@ impl App {
                         },
                         false,
                     ),
+                    item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false),
                     item(MI_COPY_PATH, '\u{E8C8}', "Copy path", false),
                     item(MI_PROPERTIES, '\u{E946}', "Properties", false),
                     Separator,
@@ -1348,11 +1693,33 @@ impl App {
                 }
             }
             MI_DELETE => self.delete(win, path),
+            MI_NEW_TAB => {
+                let dir = if path.is_dir() {
+                    path
+                } else {
+                    path.parent().map(Path::to_path_buf).unwrap_or(path)
+                };
+                self.model.new_tab(dir, false);
+            }
             MI_NEW_FOLDER => self.model.new_folder(),
             MI_REFRESH => self.model.reload(),
             _ => {}
         }
         win.invalidate();
+    }
+
+    /// Closes a tab, or the window when it is the last one.
+    fn close_tab(&mut self, win: Win, i: usize) {
+        let active = i == self.model.active;
+        if !self.model.close_tab(i) {
+            win.close();
+            return;
+        }
+        if active {
+            self.navigate(win, |_| {});
+        } else {
+            win.invalidate();
+        }
     }
 
     fn window_title(&self) -> String {
@@ -1388,8 +1755,12 @@ impl WindowHandler for App {
             }
             THUMB_READY => {
                 if let Some(t) = &self.thumbs {
-                    for (path, px) in t.take() {
-                        self.model.add_thumb(path, px);
+                    for (key, px) in t.take() {
+                        if key.starts_with(preview::KEY) {
+                            self.model.set_preview_thumb(&key, px);
+                        } else {
+                            self.model.add_thumb(key, px);
+                        }
                     }
                 }
                 win.invalidate();
@@ -1528,6 +1899,17 @@ impl WindowHandler for App {
                         }
                         win.invalidate();
                     }
+                    Some(Hit::Tab(i)) => self.navigate(win, |m| m.switch_tab(i)),
+                    Some(Hit::TabClose(i)) => self.close_tab(win, i),
+                    Some(Hit::NewTab) => {
+                        let dir = self.model.cwd.clone();
+                        self.navigate(win, |m| m.new_tab(dir, true));
+                    }
+                    Some(Hit::Nav(Nav::Preview)) => {
+                        self.model.preview_on = !self.model.preview_on;
+                        self.model.preview = None;
+                        win.invalidate();
+                    }
                     Some(Hit::Nav(Nav::ViewMode)) => {
                         self.model.mode = match self.model.mode {
                             ViewMode::List => ViewMode::Grid,
@@ -1607,6 +1989,45 @@ impl WindowHandler for App {
                     self.navigate(win, Model::go_up);
                 } else {
                     return None;
+                }
+                Some(0)
+            }
+            WM_KEYDOWN if msg::key_down(VK_CONTROL) => {
+                let k = m.vkey();
+                if k == b'T' as u16 {
+                    let dir = self.model.cwd.clone();
+                    self.navigate(win, |m| m.new_tab(dir, true));
+                } else if k == b'W' as u16 {
+                    let i = self.model.active;
+                    self.close_tab(win, i);
+                } else if k == VK_TAB.0 {
+                    let n = self.model.tabs.len();
+                    let i = if msg::key_down(VK_SHIFT) {
+                        (self.model.active + n - 1) % n
+                    } else {
+                        (self.model.active + 1) % n
+                    };
+                    self.navigate(win, |m| m.switch_tab(i));
+                } else {
+                    return None;
+                }
+                Some(0)
+            }
+            WM_MBUTTONUP => {
+                // Middle click: a folder opens in a new tab behind this one; a tab closes.
+                let (x, y) = Self::point(win, &m);
+                match self.model.hit(Self::size(win), x, y) {
+                    Some(Hit::Row(k)) => {
+                        if let Some(e) = self.model.view.get(k).map(|&i| &self.model.entries[i])
+                            && e.is_dir
+                        {
+                            let p = e.path.clone();
+                            self.model.new_tab(p, false);
+                            win.invalidate();
+                        }
+                    }
+                    Some(Hit::Tab(i) | Hit::TabClose(i)) => self.close_tab(win, i),
+                    _ => {}
                 }
                 Some(0)
             }
@@ -1808,6 +2229,26 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
     } else if m.view.len() > 3 {
         m.selected = Some(2);
         m.hover = Some(Hit::Row(4));
+    }
+    // CROWSHELL_SNAPSHOT_TABS: two more tabs (Downloads, Pictures) behind this one.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_TABS").is_some() {
+        for k in [Known::Pictures, Known::Downloads] {
+            if let Some(p) = files::known_folder(k) {
+                m.new_tab(PathBuf::from(p), false);
+            }
+        }
+    }
+    // CROWSHELL_SNAPSHOT_PREVIEW=n: the preview pane for item n, with its thumbnail.
+    if let Some(k) = std::env::var("CROWSHELL_SNAPSHOT_PREVIEW")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        m.preview_on = true;
+        m.selected = Some(k.min(m.view.len().saturating_sub(1)));
+        if let Some((key, path)) = m.update_preview(d) {
+            let t = files::thumbnail(&path, dpi::to_px(preview::THUMB, d) as u32);
+            m.set_preview_thumb(&key, t);
+        }
     }
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
     m.renderer.snapshot(w, h, d, path, |c| m.draw(c))?;
