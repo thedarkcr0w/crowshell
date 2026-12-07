@@ -28,6 +28,8 @@ pub struct Layout {
     pub media: Rect,
     /// The chevron that opens the background (tray) apps panel.
     pub tray: Rect,
+    /// CPU / RAM / GPU card; zero width when turned off.
+    pub pc: Rect,
     /// The quick-status card; `network` is its left part, the rest is volume.
     pub volume: Rect,
     pub network: Rect,
@@ -41,6 +43,7 @@ pub enum Hit {
     App(usize),
     Media,
     Tray,
+    Pc,
     Network,
     Volume,
     Date,
@@ -51,6 +54,7 @@ impl Layout {
     /// Lays out `apps` tiles and the cards in a bar at most `max_w` wide.
     pub fn new(
         apps: usize,
+        pc_w: f32,
         media_w: f32,
         volume_w: f32,
         date_w: f32,
@@ -66,6 +70,7 @@ impl Layout {
             + GAP
             + TRAY_W
             + GAP
+            + if pc_w > 0.0 { pc_w + GAP } else { 0.0 }
             + volume_w
             + GAP
             + date_w
@@ -82,7 +87,9 @@ impl Layout {
         let sep = Rect::new(end + GAP, (BAR_H - SEP_H) / 2.0, 1.0, SEP_H);
         let media = Rect::new(sep.right() + GAP, PAD_Y, media_w, TILE);
         let tray = Rect::new(media.right() + GAP, PAD_Y, TRAY_W, TILE);
-        let volume = Rect::new(tray.right() + GAP, PAD_Y, volume_w, TILE);
+        let pc = Rect::new(tray.right() + GAP, PAD_Y, pc_w, TILE);
+        let after_pc = if pc_w > 0.0 { pc.right() } else { tray.right() };
+        let volume = Rect::new(after_pc + GAP, PAD_Y, volume_w, TILE);
         let network = Rect::new(volume.x, volume.y, NETWORK_W.min(volume_w), TILE);
         let date = Rect::new(volume.right() + GAP, PAD_Y, date_w, TILE);
         let clock = Rect::new(date.right() + GAP, PAD_Y, clock_w, TILE);
@@ -93,6 +100,7 @@ impl Layout {
             sep,
             media,
             tray,
+            pc,
             volume,
             network,
             date,
@@ -113,6 +121,9 @@ impl Layout {
         if self.tray.contains(x, y) {
             return Some(Hit::Tray);
         }
+        if self.pc.w > 0.0 && self.pc.contains(x, y) {
+            return Some(Hit::Pc);
+        }
         if self.network.contains(x, y) {
             return Some(Hit::Network);
         }
@@ -132,7 +143,7 @@ mod tests {
 
     #[test]
     fn no_apps_is_start_and_cards() {
-        let l = Layout::new(0, 190.0, 70.0, 120.0, 70.0, 2000.0);
+        let l = Layout::new(0, 0.0, 190.0, 70.0, 120.0, 70.0, 2000.0);
         assert!(l.apps.is_empty());
         assert_eq!(l.sep.x, l.start.right() + GAP);
         assert_eq!(l.width, l.clock.right() + PAD_X);
@@ -140,7 +151,7 @@ mod tests {
 
     #[test]
     fn apps_sit_between_start_and_separator() {
-        let l = Layout::new(5, 190.0, 70.0, 120.0, 70.0, 2000.0);
+        let l = Layout::new(5, 0.0, 190.0, 70.0, 120.0, 70.0, 2000.0);
         assert_eq!(l.apps.len(), 5);
         assert!(l.apps[0].x > l.start.right());
         assert!(l.apps[4].right() < l.sep.x);
@@ -151,14 +162,14 @@ mod tests {
 
     #[test]
     fn too_many_apps_are_cut_to_fit() {
-        let l = Layout::new(80, 190.0, 70.0, 120.0, 70.0, 1000.0);
+        let l = Layout::new(80, 0.0, 190.0, 70.0, 120.0, 70.0, 1000.0);
         assert!(l.apps.len() < 80);
         assert!(l.width <= 1000.0);
     }
 
     #[test]
     fn tiny_width_shows_no_apps() {
-        let l = Layout::new(3, 190.0, 70.0, 120.0, 70.0, 100.0);
+        let l = Layout::new(3, 0.0, 190.0, 70.0, 120.0, 70.0, 100.0);
         assert!(l.apps.is_empty());
     }
 }

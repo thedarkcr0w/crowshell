@@ -100,6 +100,7 @@ enum Toggle {
     ReplaceTaskbar,
     Tooltips,
     Previews,
+    PcInfo,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -210,7 +211,7 @@ impl Model {
             .collect()
     }
 
-    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 3] {
+    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 4] {
         let s = &self.settings;
         [
             (
@@ -230,6 +231,12 @@ impl Model {
                 "Window previews",
                 "Rest the cursor on an app to see live previews of its windows.",
                 s.previews,
+            ),
+            (
+                Toggle::PcInfo,
+                "PC info",
+                "CPU, RAM and GPU load in the dock, updated every 2 seconds.",
+                s.pc_info,
             ),
         ]
     }
@@ -309,6 +316,7 @@ impl Model {
             }
             Hit::Toggle(Toggle::Tooltips) => self.settings.tooltips = !self.settings.tooltips,
             Hit::Toggle(Toggle::Previews) => self.settings.previews = !self.settings.previews,
+            Hit::Toggle(Toggle::PcInfo) => self.settings.pc_info = !self.settings.pc_info,
             Hit::Link(i) => {
                 if let Err(e) = crow_win32::shell::open(LINKS[i].3) {
                     self.note = Some((format!("Can't open {}: {}", LINKS[i].1, e.message()), true));

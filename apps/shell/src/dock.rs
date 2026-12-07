@@ -21,6 +21,7 @@ pub struct Styles {
     pub tooltip: TextStyle,
     pub glyph: TextStyle,
     pub card_value: TextStyle,
+    pub pc_value: TextStyle,
 }
 
 impl Styles {
@@ -37,6 +38,7 @@ impl Styles {
             tooltip: r.text_style(FONT, 12.0, N, Align::Center)?,
             glyph: r.text_style(FONT_ICONS, 16.0, N, Align::Center)?,
             card_value: r.text_style(FONT, 12.0, S, Align::Leading)?,
+            pc_value: r.text_style(FONT_DISPLAY, 12.5, S, Align::Center)?,
         })
     }
 }
@@ -92,6 +94,8 @@ fn capitalize(v: Vec<u16>) -> Vec<u16> {
 
 /// Width of the media card, in DIPs (titles are trimmed to fit).
 const MEDIA_W: f32 = 196.0;
+/// Width of the CPU / RAM / GPU card.
+const PC_W: f32 = 168.0;
 
 pub fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -115,6 +119,8 @@ pub struct Dock {
     pub media: Option<crow_win32::media::NowPlaying>,
     /// Internet connection; `None` when offline.
     pub network: Option<crow_win32::network::Status>,
+    /// CPU %, RAM %, GPU % (None without GPU counters); `None` when the card is off.
+    pub pc: Option<(f32, f32, Option<f32>)>,
 }
 
 impl Dock {
@@ -134,6 +140,7 @@ impl Dock {
             volume: None,
             media: None,
             network: None,
+            pc: None,
         })
     }
 
@@ -186,8 +193,10 @@ impl Dock {
             + r.measure(&utf16("100%"), &st.card_value)
             + 12.0)
             .ceil();
+        let pc_w = if self.pc.is_some() { PC_W } else { 0.0 };
         Layout::new(
             self.apps.items.len(),
+            pc_w,
             MEDIA_W,
             volume_w,
             date_w,
@@ -281,6 +290,7 @@ impl Dock {
             }
             Hit::Start => Some(utf16("Start")),
             Hit::Tray => Some(utf16("Background apps")),
+            Hit::Pc => Some(utf16("CPU, memory and GPU load  ·  click for Tasks")),
             Hit::Media => Some(match &self.media {
                 Some(m) => {
                     let what = if m.artist.is_empty() {
@@ -462,6 +472,43 @@ impl Dock {
             c.fill_round_rect(tr, TILE_RADIUS, bg);
         }
         c.text(&utf16("\u{E70E}"), &self.styles.glyph, tr, MUTED);
+
+        // PC info card: three gauges (value, label, thin bar).
+        if let Some((cpu, ram, gpu)) = self.pc {
+            let pc = at(l.pc);
+            c.fill_round_rect(pc, CARD_RADIUS, tile_bg(Hit::Pc, false).unwrap_or(CARD));
+            let cw = (pc.w - 16.0) / 3.0;
+            let gauges = [
+                ("CPU", Some(cpu), ACCENT),
+                ("RAM", Some(ram), GREEN),
+                ("GPU", gpu, AMBER),
+            ];
+            for (i, (label, v, color)) in gauges.into_iter().enumerate() {
+                let x = pc.x + 8.0 + i as f32 * cw;
+                let text = v.map_or("—".to_string(), |v| format!("{:.0}%", v));
+                c.text(
+                    &utf16(&text),
+                    &self.styles.pc_value,
+                    Rect::new(x, pc.y + 4.0, cw, 18.0),
+                    TEXT,
+                );
+                c.text(
+                    &utf16(label),
+                    &self.styles.date,
+                    Rect::new(x, pc.y + 20.0, cw, 12.0),
+                    MUTED,
+                );
+                let bar = Rect::new(x + 8.0, pc.y + 33.0, cw - 16.0, 2.5);
+                c.fill_round_rect(bar, 1.25, BORDER);
+                if let Some(v) = v {
+                    c.fill_round_rect(
+                        Rect::new(bar.x, bar.y, bar.w * (v / 100.0).clamp(0.0, 1.0), bar.h),
+                        1.25,
+                        if v > 90.0 { RED } else { color },
+                    );
+                }
+            }
+        }
 
         // Volume card: Segoe Fluent Icons speaker glyph and level.
         let v = at(l.volume);

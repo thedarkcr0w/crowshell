@@ -87,8 +87,9 @@ default), `ipc`, `config`.
   repaints forever.
 - No timers or polling for UI state. Use WinEvents, change notifications and invalidation.
   One-shot timers are allowed for bounded work and must be killed. Standing exceptions: the
-  dock clock (a one-shot timer re-armed at each minute boundary) and Tasks, which samples once
-  a second only while its window is visible (on-demand tool, spec §2).
+  dock clock (a one-shot timer re-armed at each minute boundary), the dock's PC info card
+  (every 2 s, only while `dock.pc_info` is on; the user asked for it), and Tasks, which samples
+  once a second only while its window is visible (on-demand tool, spec §2).
 - No modal loops inside a handler (`TrackPopupMenu`, `DoDragDrop`, `MessageBox`): nested
   messages fall through to `DefWindowProcW`, which swallows posted notifications such as the
   WinEvent queue's, and the queue then stalls. Menus need a non-modal design first.

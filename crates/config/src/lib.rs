@@ -33,6 +33,8 @@ pub struct Settings {
     pub replace_taskbar: bool,
     pub tooltips: bool,
     pub previews: bool,
+    /// CPU, RAM and GPU load in the dock (samples every 2 seconds).
+    pub pc_info: bool,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -44,6 +46,7 @@ impl Default for Settings {
             replace_taskbar: true,
             tooltips: true,
             previews: true,
+            pc_info: true,
             extra: Vec::new(),
         }
     }
@@ -84,6 +87,7 @@ impl Settings {
                 "dock.replace_taskbar" => parse_bool(v).map(|b| s.replace_taskbar = b).is_some(),
                 "dock.tooltips" => parse_bool(v).map(|b| s.tooltips = b).is_some(),
                 "dock.previews" => parse_bool(v).map(|b| s.previews = b).is_some(),
+                "dock.pc_info" => parse_bool(v).map(|b| s.pc_info = b).is_some(),
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -107,8 +111,9 @@ impl Settings {
              dock.display = {display}\n\
              dock.replace_taskbar = {}\n\
              dock.tooltips = {}\n\
-             dock.previews = {}\n",
-            self.replace_taskbar, self.tooltips, self.previews
+             dock.previews = {}\n\
+             dock.pc_info = {}\n",
+            self.replace_taskbar, self.tooltips, self.previews, self.pc_info
         );
         for l in &self.extra {
             out.push_str(l);

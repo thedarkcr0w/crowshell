@@ -90,6 +90,9 @@ const HOTKEY_RESTORE: i32 = 1;
 
 const TIMER_CLOCK: usize = 1;
 const TIMER_PREVIEW_SHOW: usize = 3;
+/// PC info sampling (only while the PC info card is on).
+const TIMER_PC: usize = 5;
+const PC_MS: u32 = 2000;
 const TIMER_PREVIEW_HIDE: usize = 4;
 const PREVIEW_DELAY_MS: u32 = 450;
 const PREVIEW_GRACE_MS: u32 = 250;
@@ -168,6 +171,9 @@ impl Tooltip {
 }
 
 struct App {
+    /// Previous (idle, busy) system CPU times, and the GPU counters, for the PC info card.
+    pc_prev: Option<(u64, u64)>,
+    pc_counters: Option<crow_win32::perf::Counters>,
     tray_panel: Option<(Window, WindowClass, tray_panel::Mailbox)>,
     /// The background apps shown in the panel, and the one a menu was opened for.
     tray_apps: Vec<crow_win32::tray::TrayApp>,
@@ -211,6 +217,8 @@ impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         let settings = Settings::load();
         Ok(Self {
+            pc_prev: None,
+            pc_counters: None,
             tray_panel: None,
             tray_apps: Vec::new(),
             tray_menu_for: None,
@@ -343,6 +351,7 @@ impl App {
         }
         self.dock.refresh_apps(win.dpi());
         self.update_clock(win);
+        self.apply_pc_info(win);
         win.post(RELAYOUT, 0, 0);
     }
 
@@ -669,6 +678,65 @@ impl App {
         }
     }
 
+    /// Starts or stops PC info sampling to match the settings.
+    fn apply_pc_info(&mut self, win: Win) {
+        if self.settings.pc_info {
+            if self.dock.pc.is_none() {
+                self.dock.pc = Some((0.0, 0.0, None));
+                self.sample_pc(win);
+                win.set_timer(TIMER_PC, PC_MS);
+            }
+        } else {
+            win.kill_timer(TIMER_PC);
+            self.dock.pc = None;
+            self.pc_counters = None;
+            self.pc_prev = None;
+        }
+    }
+
+    fn sample_pc(&mut self, win: Win) {
+        let mut cpu = self.dock.pc.map_or(0.0, |p| p.0);
+        if let Some((idle, busy)) = crow_win32::procs::system_times() {
+            if let Some((pi, pb)) = self.pc_prev {
+                let (di, db) = (
+                    idle.saturating_sub(pi) as f32,
+                    busy.saturating_sub(pb) as f32,
+                );
+                if di + db > 0.0 {
+                    cpu = db / (di + db) * 100.0;
+                }
+            }
+            self.pc_prev = Some((idle, busy));
+        }
+        let ram = crow_win32::procs::memory().map_or(0.0, |m| {
+            (m.total - m.available) as f32 / m.total.max(1) as f32 * 100.0
+        });
+        if self.pc_counters.is_none() {
+            self.pc_counters = crow_win32::perf::Counters::open().ok();
+        }
+        let gpu = self
+            .pc_counters
+            .as_ref()
+            .and_then(|c| c.sample().gpu)
+            .map(|g| g as f32);
+        let new = Some((cpu, ram, gpu));
+        let rounded = |p: Option<(f32, f32, Option<f32>)>| {
+            p.map(|(a, b, c)| {
+                (
+                    a.round() as i32,
+                    b.round() as i32,
+                    c.map(|c| c.round() as i32),
+                )
+            })
+        };
+        if rounded(new) != rounded(self.dock.pc) {
+            self.dock.pc = new;
+            self.request_frame(win);
+        } else {
+            self.dock.pc = new;
+        }
+    }
+
     /// Settings saved by CrowShell Settings: re-read and apply what changed.
     fn on_settings_changed(&mut self, win: Win) {
         let new = Settings::load();
@@ -691,8 +759,11 @@ impl App {
             t.hide();
         }
         self.tip_for = None;
+        let pc_changed = old.pc_info != self.settings.pc_info;
+        self.apply_pc_info(win);
         if old.dock_display != self.settings.dock_display
             || old.replace_taskbar != self.settings.replace_taskbar
+            || pc_changed
         {
             // Move the band (new display, or the taskbar's space changed): register afresh.
             self.register_appbar(win);
@@ -832,6 +903,7 @@ impl App {
             },
             Hit::Media => l.media,
             Hit::Tray => l.tray,
+            Hit::Pc => l.pc,
             Hit::Network => l.network,
             Hit::Volume => l.volume,
             Hit::Date => l.date,
@@ -1205,6 +1277,11 @@ impl WindowHandler for App {
                         Some(Hit::App(i)) => self.dock.click_app(i),
                         Some(Hit::Start) => self.toggle_launcher(win),
                         Some(Hit::Tray) => self.open_tray_panel(win),
+                        Some(Hit::Pc) => {
+                            if let Err(e) = open_companion("crowshell-tasks.exe", "taskmgr.exe") {
+                                eprintln!("could not start Tasks: {e}");
+                            }
+                        }
                         Some(Hit::Network) => {
                             if let Err(e) = crow_win32::shell::open("ms-settings:network-status") {
                                 eprintln!("network settings: {e}");
@@ -1277,6 +1354,10 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_TIMER if m.wparam == TIMER_PC => {
+                self.sample_pc(win);
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_CLOCK => {
                 self.update_clock(win);
                 Some(0)
@@ -1303,6 +1384,7 @@ impl WindowHandler for App {
             }
             WM_DESTROY => {
                 win.kill_timer(TIMER_CLOCK);
+                win.kill_timer(TIMER_PC);
                 win.kill_timer(TIMER_PREVIEW_SHOW);
                 win.kill_timer(TIMER_PREVIEW_HIDE);
                 self.preview = None;
@@ -1511,6 +1593,27 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
     dock.volume = crow_win32::audio::peek();
     dock.media = crow_win32::media::peek();
     dock.network = crow_win32::network::current();
+    if crow_config::Settings::load().pc_info {
+        let a = crow_win32::procs::system_times();
+        let counters = crow_win32::perf::Counters::open().ok();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let b = crow_win32::procs::system_times();
+        let cpu = match (a, b) {
+            (Some((ia, ba)), Some((ib, bb))) => {
+                let (di, db) = ((ib - ia) as f32, (bb - ba) as f32);
+                db / (di + db).max(1.0) * 100.0
+            }
+            _ => 0.0,
+        };
+        let ram = crow_win32::procs::memory().map_or(0.0, |m| {
+            (m.total - m.available) as f32 / m.total as f32 * 100.0
+        });
+        let gpu = counters
+            .as_ref()
+            .and_then(|c| c.sample().gpu)
+            .map(|g| g as f32);
+        dock.pc = Some((cpu, ram, gpu));
+    }
 
     let band = PxRect {
         top: mon.work.bottom - dpi::to_px(band_h(), d),
