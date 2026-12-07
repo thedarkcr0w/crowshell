@@ -63,6 +63,7 @@ dependencies = [
  "crow-config",
  "crow-render",
  "crow-theme",
+ "crow-ui",
  "crow-win32",
 ]
 
@@ -93,6 +94,7 @@ version = "0.0.1"
 dependencies = [
  "crow-render",
  "crow-theme",
+ "crow-ui",
  "crow-win32",
 ]
 
