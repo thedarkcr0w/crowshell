@@ -149,7 +149,7 @@ impl Analysis {
         let Some(t) = &self.tree else { return };
         let mut id = 0u32;
         while t.nodes[id as usize].is_dir {
-            let Some(&c) = t.nodes[id as usize].children.first() else {
+            let Some(&c) = t.children(id).first() else {
                 return;
             };
             self.expanded.insert(id);
@@ -180,7 +180,7 @@ impl Analysis {
         while let Some((id, depth)) = stack.pop() {
             out.push((id, depth));
             if self.expanded.contains(&id) {
-                let kids = &t.nodes[id as usize].children;
+                let kids = t.children(id);
                 for &c in kids.iter().take(MAX_CHILDREN).rev() {
                     stack.push((c, depth.saturating_add(1)));
                 }
@@ -329,7 +329,7 @@ impl Analysis {
             "{} in {} files and {} folders · scanned in {:.2} s · double-click a folder to zoom",
             size_text(t.nodes[0].size),
             t.nodes[0].files,
-            t.nodes.iter().filter(|n| n.is_dir).count(),
+            t.dirs,
             t.elapsed.as_secs_f32()
         );
         if t.denied > 0 {
@@ -432,7 +432,7 @@ impl Analysis {
                 let name = if *id == 0 {
                     self.root.display().to_string()
                 } else {
-                    n.name.clone()
+                    tree.name(*id).to_string()
                 };
                 let bar_x = r.right() - 178.0;
                 c.text(

@@ -1,14 +1,20 @@
-//! Disk usage analysis (WinDirStat-style): a parallel folder scan, a size tree, and a squarified
-//! treemap layout.
+//! Disk usage analysis (WinDirStat-style): a parallel folder scan, a compact size tree, and a
+//! squarified treemap layout.
 //!
-//! The scan runs on one worker per hardware thread pulling folders from a shared queue.
-//! `std::fs::read_dir` on Windows returns each entry's size and attributes from the directory
-//! listing itself, so there is no extra call per file. Junctions and symbolic links are not
-//! followed (no loops, no counting a folder twice). Progress counters are atomics the window
-//! reads when the scanner posts a notification (at most ten times a second).
+//! The scan runs one worker per hardware thread, pulling folders from a shared stack. Each
+//! folder is read in 256 KB batches (`files::DirReader`), so sizes and attributes come from the
+//! listing itself with no call per file. Workers keep their results in local chunks (no shared
+//! lock per entry) and add to the progress counters once per folder; the window reads those
+//! when the scanner posts a notification (at most ten times a second).
+//!
+//! Folders that are reparse points (junctions, symbolic links, mount points) are not entered:
+//! no loops and no counting a folder twice. Files that are reparse points (cloud placeholders,
+//! deduplicated files) are counted with their logical size.
+//!
+//! The tree keeps names in one arena and children in one flat array (each node owns a range),
+//! about 45 bytes per entry plus its name.
 
-use std::collections::{HashMap, VecDeque};
-use std::os::windows::fs::MetadataExt;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -16,48 +22,72 @@ use std::time::{Duration, Instant};
 
 use crow_render::Rect;
 use crow_win32::Win;
+use crow_win32::files::{ATTR_DIRECTORY, ATTR_REPARSE_POINT, DirReader};
 
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const BACKSLASH: u16 = 0x5C;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Node {
-    pub name: String,
     pub size: u64,
     /// Files below (1 for a file).
-    pub files: u64,
-    pub is_dir: bool,
+    pub files: u32,
+    pub parent: u32,
+    first: u32,
+    count: u32,
+    name_off: u32,
+    name_len: u16,
     /// Index into [`Tree::exts`] for files.
     pub ext: u16,
-    /// Children, largest first.
-    pub children: Vec<u32>,
-    pub parent: u32,
+    pub is_dir: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
     pub root: PathBuf,
-    /// Node 0 is the root folder.
+    /// Node 0 is the root folder; folders come first, then files.
     pub nodes: Vec<Node>,
+    /// Number of folders (nodes `0..dirs`).
+    pub dirs: u32,
+    names: String,
+    /// Children of every node, each node's range sorted largest first.
+    kids: Vec<u32>,
     /// Extensions by id ("" for none), and their total sizes, largest first in `top_exts`.
     pub exts: Vec<String>,
     pub top_exts: Vec<(u16, u64)>,
-    /// Folders that could not be read (permissions).
+    /// Folders that could not be read (access denied or gone).
     pub denied: u64,
     pub elapsed: Duration,
 }
 
 impl Tree {
+    pub fn name(&self, id: u32) -> &str {
+        let n = &self.nodes[id as usize];
+        &self.names[n.name_off as usize..n.name_off as usize + n.name_len as usize]
+    }
+
+    pub fn children(&self, id: u32) -> &[u32] {
+        let n = &self.nodes[id as usize];
+        &self.kids[n.first as usize..(n.first + n.count) as usize]
+    }
+
     pub fn path_of(&self, mut id: u32) -> PathBuf {
         let mut parts = Vec::new();
         while id != 0 {
-            parts.push(self.nodes[id as usize].name.clone());
+            parts.push(id);
             id = self.nodes[id as usize].parent;
         }
         let mut p = self.root.clone();
         for part in parts.into_iter().rev() {
-            p.push(part);
+            p.push(self.name(part));
         }
         p
+    }
+
+    /// Approximate heap use, for measurements.
+    pub fn heap_bytes(&self) -> usize {
+        self.nodes.capacity() * std::mem::size_of::<Node>()
+            + self.kids.capacity() * 4
+            + self.names.capacity()
     }
 }
 
@@ -90,22 +120,31 @@ impl Drop for Scan {
     }
 }
 
-struct DirRec {
-    id: u32,
-    parent: u32,
-    name: String,
-    files: Vec<(String, u64, String)>,
+/// What one worker found: folder and file records with names in a local arena.
+#[derive(Default)]
+struct Chunk {
+    names: String,
+    /// (id, parent, name offset, name length)
+    dirs: Vec<(u32, u32, u32, u16)>,
+    files: Vec<FileRec>,
+    denied: u64,
 }
 
-/// A folder to read: path, id, parent id, name.
-type Job = (PathBuf, u32, u32, String);
+struct FileRec {
+    size: u64,
+    parent: u32,
+    name_off: u32,
+    name_len: u16,
+}
+
+/// A folder to read: its full path (UTF-16, no NUL) and node id.
+type Job = (Vec<u16>, u32);
 
 struct Shared {
-    queue: Mutex<(VecDeque<Job>, usize)>,
+    /// Pending folders, and the number of workers reading one (who may add more).
+    queue: Mutex<(Vec<Job>, usize)>,
     wake: Condvar,
     next_id: AtomicU32,
-    records: Mutex<Vec<DirRec>>,
-    denied: AtomicU64,
     progress: Arc<Progress>,
 }
 
@@ -140,17 +179,30 @@ pub fn scan_blocking(root: &Path) -> Option<Tree> {
     scan(root, &Arc::new(Progress::default()), None)
 }
 
+/// `\\?\` + the absolute path, so paths longer than MAX_PATH work.
+fn long_path(root: &Path) -> Vec<u16> {
+    let s = std::path::absolute(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\") {
+        if rest.starts_with("?\\") {
+            s.encode_utf16().collect()
+        } else {
+            // \\server\share -> \\?\UNC\server\share
+            format!("\\\\?\\UNC\\{rest}").encode_utf16().collect()
+        }
+    } else {
+        format!("\\\\?\\{s}").encode_utf16().collect()
+    }
+}
+
 fn scan(root: &Path, progress: &Arc<Progress>, notify: Option<(&Win, u32)>) -> Option<Tree> {
     let started = Instant::now();
     let shared = Arc::new(Shared {
-        queue: Mutex::new((
-            VecDeque::from([(root.to_path_buf(), 0, 0, String::new())]),
-            0,
-        )),
+        queue: Mutex::new((vec![(long_path(root), 0)], 0)),
         wake: Condvar::new(),
         next_id: AtomicU32::new(1),
-        records: Mutex::new(Vec::new()),
-        denied: AtomicU64::new(0),
         progress: progress.clone(),
     });
     let workers = std::thread::available_parallelism()
@@ -163,166 +215,206 @@ fn scan(root: &Path, progress: &Arc<Progress>, notify: Option<(&Win, u32)>) -> O
         })
         .collect();
     // Progress notifications while the workers run.
-    loop {
-        std::thread::sleep(Duration::from_millis(100));
-        let finished = handles.iter().all(|h| h.is_finished());
+    while !handles.iter().all(|h| h.is_finished()) {
+        std::thread::sleep(Duration::from_millis(if notify.is_some() {
+            100
+        } else {
+            5
+        }));
         if let Some((win, msg)) = notify {
             win.post(msg, 0, 0);
         }
-        if finished {
-            break;
-        }
     }
-    for h in handles {
-        let _ = h.join();
-    }
+    let chunks: Vec<Chunk> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
     if progress.cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let mut records = std::mem::take(&mut *shared.records.lock().ok()?);
-    Some(assemble(
-        root,
-        &mut records,
-        shared.denied.load(Ordering::Relaxed),
-        started.elapsed(),
-    ))
+    let ndirs = shared.next_id.load(Ordering::Relaxed);
+    Some(assemble(root, chunks, ndirs, started.elapsed()))
 }
 
-fn worker(s: &Shared) {
+fn push_name(arena: &mut String, name: &[u16]) -> (u32, u16) {
+    let off = arena.len();
+    arena.extend(char::decode_utf16(name.iter().copied()).map(|c| c.unwrap_or('\u{FFFD}')));
+    (
+        off as u32,
+        (arena.len() - off).min(u16::MAX as usize) as u16,
+    )
+}
+
+fn worker(s: &Shared) -> Chunk {
+    let mut out = Chunk::default();
+    let mut reader = DirReader::new();
+    let mut found: Vec<Job> = Vec::new();
     loop {
-        let job = {
-            let Ok(mut q) = s.queue.lock() else { return };
+        let (mut path, id) = {
+            let Ok(mut q) = s.queue.lock() else {
+                return out;
+            };
             loop {
                 if s.progress.cancel.load(Ordering::Relaxed) {
                     q.0.clear();
                     s.wake.notify_all();
-                    return;
+                    return out;
                 }
-                if let Some(j) = q.0.pop_front() {
+                if let Some(j) = q.0.pop() {
                     q.1 += 1; // busy workers
                     break j;
                 }
                 if q.1 == 0 {
                     s.wake.notify_all();
-                    return; // queue empty and nobody can add more
+                    return out; // nothing queued and nobody can add more
                 }
                 q = match s.wake.wait_timeout(q, Duration::from_millis(50)) {
                     Ok((g, _)) => g,
-                    Err(_) => return,
+                    Err(_) => return out,
                 };
             }
         };
-        let (dir, id, parent, dir_name) = job;
-        let mut files = Vec::new();
-        let mut subdirs = Vec::new();
-        match std::fs::read_dir(&dir) {
-            Ok(rd) => {
-                for e in rd.flatten() {
-                    let Ok(meta) = e.metadata() else { continue };
-                    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                        continue; // junctions, symlinks, cloud placeholders of folders
-                    }
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if meta.is_dir() {
-                        let child = s.next_id.fetch_add(1, Ordering::Relaxed);
-                        subdirs.push((e.path(), child, name));
-                    } else {
-                        let size = meta.len();
-                        s.progress.bytes.fetch_add(size, Ordering::Relaxed);
-                        let ext = Path::new(&name)
-                            .extension()
-                            .map(|x| x.to_string_lossy().to_lowercase())
-                            .unwrap_or_default();
-                        files.push((name, size, ext));
-                    }
+        let (mut files, mut bytes) = (0u64, 0u64);
+        let base = path.len();
+        if path.last() != Some(&BACKSLASH) {
+            path.push(BACKSLASH);
+        }
+        path.push(0);
+        let r = reader.read(&path, |e| {
+            if e.attributes & ATTR_DIRECTORY != 0 {
+                if e.attributes & ATTR_REPARSE_POINT != 0 {
+                    return; // junctions, symbolic links, mount points
                 }
+                let child = s.next_id.fetch_add(1, Ordering::Relaxed);
+                let (off, len) = push_name(&mut out.names, e.name);
+                out.dirs.push((child, id, off, len));
+                let mut p = Vec::with_capacity(path.len() + e.name.len());
+                p.extend_from_slice(&path[..path.len() - 1]);
+                p.extend_from_slice(e.name);
+                found.push((p, child));
+            } else {
+                let (off, len) = push_name(&mut out.names, e.name);
+                out.files.push(FileRec {
+                    size: e.size,
+                    parent: id,
+                    name_off: off,
+                    name_len: len,
+                });
+                files += 1;
+                bytes += e.size;
             }
-            Err(_) => {
-                s.denied.fetch_add(1, Ordering::Relaxed);
-            }
+        });
+        if r.is_err() {
+            out.denied += 1;
         }
-        s.progress
-            .files
-            .fetch_add(files.len() as u64, Ordering::Relaxed);
-        s.progress.dirs.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut r) = s.records.lock() {
-            r.push(DirRec {
-                id,
-                parent,
-                name: dir_name,
-                files,
-            });
-        }
+        path.truncate(base);
+        let p = &s.progress;
+        p.files.fetch_add(files, Ordering::Relaxed);
+        p.bytes.fetch_add(bytes, Ordering::Relaxed);
+        p.dirs.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut q) = s.queue.lock() {
-            for (path, child, name) in subdirs {
-                q.0.push_back((path, child, id, name));
-            }
+            q.0.append(&mut found);
             q.1 -= 1;
             s.wake.notify_all();
         }
     }
 }
 
-/// Builds the node tree: folders first (node id = folder id), then files; sizes summed
-/// bottom-up (a child folder's id is always greater than its parent's).
-fn assemble(root: &Path, records: &mut [DirRec], denied: u64, elapsed: Duration) -> Tree {
-    records.sort_by_key(|r| r.id);
-    let ndirs = records.last().map_or(1, |r| r.id as usize + 1);
-    let mut nodes: Vec<Node> = (0..ndirs)
-        .map(|_| Node {
-            name: String::new(),
-            size: 0,
-            files: 0,
+/// The extension of a file name, as `Path::extension` does it ("" for ".gitignore").
+fn ext_of(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(i) if i > 0 => &name[i + 1..],
+        _ => "",
+    }
+}
+
+/// Builds the tree: folders are nodes `0..ndirs` (by id), files follow. Sizes are summed
+/// bottom-up; a child folder's id is always greater than its parent's, so walking ids
+/// downwards finishes every folder before its parent.
+fn assemble(root: &Path, chunks: Vec<Chunk>, ndirs: u32, elapsed: Duration) -> Tree {
+    let nfiles: usize = chunks.iter().map(|c| c.files.len()).sum();
+    let total = ndirs as usize + nfiles;
+    let mut names = String::with_capacity(chunks.iter().map(|c| c.names.len()).sum());
+    let mut nodes = vec![
+        Node {
             is_dir: true,
-            ext: 0,
-            children: Vec::new(),
-            parent: 0,
-        })
-        .collect();
-    let mut ext_ids: HashMap<String, u16> = HashMap::new();
+            ..Node::default()
+        };
+        ndirs as usize
+    ];
+    nodes.reserve_exact(nfiles);
+    let mut denied = 0;
+    let mut exact: HashMap<String, u16> = HashMap::new();
+    let mut canonical: HashMap<String, u16> = HashMap::new();
     let mut exts: Vec<String> = Vec::new();
     let mut ext_sizes: Vec<u64> = Vec::new();
-    for r in records.iter_mut() {
-        let id = r.id as usize;
-        nodes[id].name = std::mem::take(&mut r.name);
-        nodes[id].parent = r.parent;
-        if id != 0 {
-            nodes[r.parent as usize].children.push(r.id);
+    for c in chunks {
+        let base = names.len() as u32;
+        names.push_str(&c.names);
+        denied += c.denied;
+        for (id, parent, off, len) in c.dirs {
+            let n = &mut nodes[id as usize];
+            n.parent = parent;
+            n.name_off = base + off;
+            n.name_len = len;
         }
-        for (name, size, ext) in r.files.drain(..) {
-            let e = *ext_ids.entry(ext.clone()).or_insert_with(|| {
-                exts.push(ext);
-                ext_sizes.push(0);
-                (exts.len() - 1).min(u16::MAX as usize) as u16
-            });
-            ext_sizes[e as usize] += size;
-            let fid = nodes.len() as u32;
+        for f in c.files {
+            let name = &c.names[f.name_off as usize..f.name_off as usize + f.name_len as usize];
+            let ext = ext_of(name);
+            let e = match exact.get(ext) {
+                Some(&e) => e,
+                None => {
+                    let lower = ext.to_lowercase();
+                    let e = *canonical.entry(lower.clone()).or_insert_with(|| {
+                        exts.push(lower);
+                        ext_sizes.push(0);
+                        (exts.len() - 1).min(u16::MAX as usize) as u16
+                    });
+                    exact.insert(ext.to_string(), e);
+                    e
+                }
+            };
+            ext_sizes[e as usize] += f.size;
             nodes.push(Node {
-                name,
-                size,
+                size: f.size,
                 files: 1,
-                is_dir: false,
+                parent: f.parent,
+                first: 0,
+                count: 0,
+                name_off: base + f.name_off,
+                name_len: f.name_len,
                 ext: e,
-                children: Vec::new(),
-                parent: r.id,
+                is_dir: false,
             });
-            nodes[id].children.push(fid);
         }
     }
-    // Folder sizes, deepest first.
-    for id in (0..ndirs).rev() {
-        let (size, files) = nodes[id]
-            .children
-            .iter()
-            .map(|&c| (nodes[c as usize].size, nodes[c as usize].files))
-            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        nodes[id].size = size;
-        nodes[id].files = files;
+    // Child ranges (counting sort by parent).
+    for id in 1..total {
+        let p = nodes[id].parent as usize;
+        nodes[p].count += 1;
     }
-    for id in 0..ndirs {
-        let mut kids = std::mem::take(&mut nodes[id].children);
-        kids.sort_by_key(|&c| std::cmp::Reverse(nodes[c as usize].size));
-        nodes[id].children = kids;
+    let mut next = 0u32;
+    for n in nodes.iter_mut() {
+        n.first = next;
+        next += n.count;
+    }
+    let mut fill: Vec<u32> = nodes.iter().map(|n| n.first).collect();
+    let mut kids = vec![0u32; total.saturating_sub(1)];
+    for (id, n) in nodes.iter().enumerate().skip(1) {
+        let p = n.parent as usize;
+        kids[fill[p] as usize] = id as u32;
+        fill[p] += 1;
+    }
+    drop(fill);
+    // Folder sizes: files were added to their own nodes; push totals up, deepest ids first.
+    for id in (1..total).rev() {
+        let (p, size, files) = (nodes[id].parent as usize, nodes[id].size, nodes[id].files);
+        nodes[p].size += size;
+        nodes[p].files += files;
+    }
+    for id in 0..ndirs as usize {
+        let (a, b) = (
+            nodes[id].first as usize,
+            (nodes[id].first + nodes[id].count) as usize,
+        );
+        kids[a..b].sort_unstable_by_key(|&c| std::cmp::Reverse(nodes[c as usize].size));
     }
     let mut top_exts: Vec<(u16, u64)> = ext_sizes
         .iter()
@@ -333,6 +425,9 @@ fn assemble(root: &Path, records: &mut [DirRec], denied: u64, elapsed: Duration)
     Tree {
         root: root.to_path_buf(),
         nodes,
+        dirs: ndirs,
+        names,
+        kids,
         exts,
         top_exts,
         denied,
@@ -407,12 +502,12 @@ pub fn squarify(items: &[(u32, f64)], r: Rect) -> Vec<(u32, Rect)> {
 /// Folders are inset by a pixel so their outline shows.
 pub fn layout(tree: &Tree, node: u32, r: Rect, min_side: f32, out: &mut Vec<(u32, Rect)>) {
     let n = &tree.nodes[node as usize];
-    if !n.is_dir || n.children.is_empty() || r.w < min_side * 2.0 || r.h < min_side * 2.0 {
+    if !n.is_dir || n.count == 0 || r.w < min_side * 2.0 || r.h < min_side * 2.0 {
         out.push((node, r));
         return;
     }
-    let items: Vec<(u32, f64)> = n
-        .children
+    let items: Vec<(u32, f64)> = tree
+        .children(node)
         .iter()
         .map(|&c| (c, tree.nodes[c as usize].size as f64))
         .filter(|(_, s)| *s > 0.0)
@@ -460,36 +555,36 @@ mod tests {
     }
 
     #[test]
-    fn scan_sums_sizes_and_skips_nothing() {
+    fn scan_sums_sizes_and_sorts_largest_first() {
         let dir = std::env::temp_dir().join("crowshell-analyze-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
-        std::fs::write(dir.join("one.bin"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join("one.BIN"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join(".hidden"), vec![0u8; 7]).unwrap();
         std::fs::write(dir.join("a").join("two.txt"), vec![0u8; 300]).unwrap();
         std::fs::write(dir.join("a").join("b").join("three.txt"), vec![0u8; 200]).unwrap();
-        let progress = Arc::new(Progress::default());
-        let shared = Shared {
-            queue: Mutex::new((VecDeque::from([(dir.clone(), 0, 0, String::new())]), 0)),
-            wake: Condvar::new(),
-            next_id: AtomicU32::new(1),
-            records: Mutex::new(Vec::new()),
-            denied: AtomicU64::new(0),
-            progress: progress.clone(),
-        };
-        worker(&shared);
-        let mut recs = shared.records.into_inner().unwrap();
-        let t = assemble(&dir, &mut recs, 0, Duration::ZERO);
-        assert_eq!(t.nodes[0].size, 1500);
-        assert_eq!(t.nodes[0].files, 3);
-        let first = &t.nodes[t.nodes[0].children[0] as usize];
-        assert_eq!(first.name, "one.bin", "largest first");
-        let a = t.nodes[0]
-            .children
-            .iter()
-            .find(|&&c| t.nodes[c as usize].name == "a")
-            .unwrap();
-        assert_eq!(t.nodes[*a as usize].size, 500);
-        assert!(t.path_of(*a).ends_with("a"));
+        let t = scan_blocking(&dir).unwrap();
+        assert_eq!(t.nodes[0].size, 1507);
+        assert_eq!(t.nodes[0].files, 4);
+        assert_eq!(t.dirs, 3);
+        let kids = t.children(0);
+        assert_eq!(t.name(kids[0]), "one.BIN", "largest first");
+        assert_eq!(t.exts[t.nodes[kids[0] as usize].ext as usize], "bin");
+        let a = *kids.iter().find(|&&c| t.name(c) == "a").unwrap();
+        assert_eq!(t.nodes[a as usize].size, 500);
+        assert!(t.path_of(a).ends_with("a"));
+        let txt = t.exts.iter().position(|e| e == "txt").unwrap() as u16;
+        assert_eq!(t.top_exts.iter().find(|(e, _)| *e == txt).unwrap().1, 500);
+        let hidden = *kids.iter().find(|&&c| t.name(c) == ".hidden").unwrap();
+        assert_eq!(t.exts[t.nodes[hidden as usize].ext as usize], "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_paths_get_the_prefix() {
+        let p = String::from_utf16(&long_path(Path::new(r"C:\Users"))).unwrap();
+        assert_eq!(p, r"\\?\C:\Users");
+        let unc = String::from_utf16(&long_path(Path::new(r"\\server\share"))).unwrap();
+        assert_eq!(unc, r"\\?\UNC\server\share");
     }
 }

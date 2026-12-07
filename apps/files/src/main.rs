@@ -1727,6 +1727,15 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
             eprintln!("scan of {} failed", m.cwd.display());
             return Ok(());
         };
+        println!(
+            "analyze {}: {} nodes ({} MiB tree), {} files, {} bytes in {:.2} s",
+            m.cwd.display(),
+            tree.nodes.len(),
+            tree.heap_bytes() / 1_048_576,
+            tree.nodes[0].files,
+            tree.nodes[0].size,
+            tree.elapsed.as_secs_f64()
+        );
         let mut a = analyze_view::Analysis::finished(tree, &m.renderer)?;
         a.select_largest_file();
         m.analysis = Some(a);

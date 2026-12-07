@@ -297,6 +297,129 @@ impl Drop for Watch {
     }
 }
 
+/// One entry of a folder listing from [`DirReader`].
+pub struct DirEntry<'a> {
+    /// The name, UTF-16, not NUL-terminated.
+    pub name: &'a [u16],
+    /// End of file in bytes (0 for folders).
+    pub size: u64,
+    /// `FILE_ATTRIBUTE_*` bits.
+    pub attributes: u32,
+}
+
+pub const ATTR_DIRECTORY: u32 = 0x10;
+pub const ATTR_REPARSE_POINT: u32 = 0x400;
+
+/// Fast folder listing for scans: opens the folder once and reads its entries in 256 KB
+/// batches with `GetFileInformationByHandleEx(FileFullDirectoryInfo)`, so a folder of any
+/// size costs a handful of calls and no allocation per entry. Reuse one reader per thread.
+///
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_full_dir_info>
+pub struct DirReader {
+    buf: Vec<u64>,
+}
+
+impl Default for DirReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirReader {
+    pub fn new() -> Self {
+        Self {
+            buf: vec![0u64; 256 * 1024 / 8],
+        }
+    }
+
+    /// Lists `dir` (UTF-16, NUL-terminated; prefix `\\?\` for long paths), calling `f` for
+    /// each entry except `.` and `..`. Fails when the folder cannot be opened (for example
+    /// access denied), so callers can tell an unreadable folder from an empty one.
+    pub fn read(&mut self, dir: &[u16], mut f: impl FnMut(DirEntry<'_>)) -> crate::Result<()> {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo,
+            GetFileInformationByHandleEx, OPEN_EXISTING,
+        };
+        struct Guard(HANDLE);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: the handle was opened by CreateFileW below and is closed once.
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+        debug_assert_eq!(dir.last(), Some(&0));
+        // SAFETY: `dir` is NUL-terminated; BACKUP_SEMANTICS is required to open a folder.
+        let h = Guard(unsafe {
+            CreateFileW(
+                PCWSTR(dir.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )?
+        });
+        let bytes = (self.buf.len() * 8) as u32;
+        loop {
+            // SAFETY: the buffer is `bytes` long, 8-byte aligned as FILE_FULL_DIR_INFO needs,
+            // and outlives the call.
+            let r = unsafe {
+                GetFileInformationByHandleEx(
+                    h.0,
+                    FileFullDirectoryInfo,
+                    self.buf.as_mut_ptr().cast(),
+                    bytes,
+                )
+            };
+            if let Err(e) = r {
+                if e.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            let base = self.buf.as_ptr().cast::<u8>();
+            let mut off = 0usize;
+            loop {
+                let header = core::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+                if off + header > bytes as usize {
+                    break;
+                }
+                // SAFETY: `off` is inside the buffer and the system wrote a whole record there
+                // (records are chained by NextEntryOffset within the bytes it returned).
+                let info = unsafe {
+                    core::ptr::read_unaligned(base.add(off).cast::<FILE_FULL_DIR_INFO>())
+                };
+                let len = (info.FileNameLength / 2) as usize;
+                if off + header + len * 2 > bytes as usize {
+                    break;
+                }
+                // SAFETY: the name directly follows the fixed part of the record, `len` UTF-16
+                // units long, inside the buffer (checked above); u16 alignment holds because
+                // records are 8-byte aligned and the name offset is even.
+                let name = unsafe {
+                    core::slice::from_raw_parts(base.add(off + header).cast::<u16>(), len)
+                };
+                let dots = name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16];
+                if !dots {
+                    f(DirEntry {
+                        name,
+                        size: info.EndOfFile.max(0) as u64,
+                        attributes: info.FileAttributes,
+                    });
+                }
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                off += info.NextEntryOffset as usize;
+            }
+        }
+    }
+}
+
 /// A thumbnail of `path` fitting in `px` x `px` (photos, videos, documents with previews), or
 /// its icon when there is no thumbnail. Can take a while the first time (the shell generates
 /// and caches thumbnails): call it from a worker thread with its own COM apartment.
@@ -323,6 +446,37 @@ pub fn thumbnail(path: &str, px: u32) -> Option<Bgra> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn dir_reader_lists_entries_with_sizes() {
+        let dir = std::env::temp_dir().join("crowshell-dirreader-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![0u8; 1234]).unwrap();
+        let mut seen = Vec::new();
+        let w = crate::wide(&dir.to_string_lossy());
+        DirReader::new()
+            .read(&w, |e| {
+                seen.push((
+                    String::from_utf16_lossy(e.name),
+                    e.size,
+                    e.attributes & ATTR_DIRECTORY != 0,
+                ))
+            })
+            .unwrap();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![("a.bin".into(), 1234, false), ("sub".into(), 0, true)]
+        );
+        assert!(
+            DirReader::new()
+                .read(&crate::wide(&dir.join("missing").to_string_lossy()), |_| {})
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
