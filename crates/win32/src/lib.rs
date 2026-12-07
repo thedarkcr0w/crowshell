@@ -23,6 +23,7 @@ pub mod media;
 pub mod monitor;
 pub mod msg;
 pub mod network;
+pub mod nvidia;
 pub mod perf;
 pub mod process;
 pub mod procs;

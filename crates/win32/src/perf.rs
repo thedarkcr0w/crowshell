@@ -18,6 +18,13 @@ pub struct Sample {
     pub disk_write: f64,
     /// Bytes per second over all network interfaces.
     pub network: f64,
+    /// Received and sent bytes per second over all interfaces.
+    pub net_down: f64,
+    pub net_up: f64,
+    /// Hottest ACPI thermal zone, °C; `None` when the firmware reports none (common on desktops).
+    pub thermal_c: Option<f64>,
+    /// Dedicated video memory in use on the busiest adapter, bytes.
+    pub vram_used: Option<u64>,
     /// 3D engine load summed over processes, percent; `None` without GPU counters.
     pub gpu: Option<f64>,
 }
@@ -30,9 +37,33 @@ pub struct Counters {
     disk_write: PDH_HCOUNTER,
     network: PDH_HCOUNTER,
     gpu: Option<PDH_HCOUNTER>,
+    net_down: Option<PDH_HCOUNTER>,
+    net_up: Option<PDH_HCOUNTER>,
+    zone_tenths: Option<PDH_HCOUNTER>,
+    zone_kelvin: Option<PDH_HCOUNTER>,
+    vram: Option<PDH_HCOUNTER>,
 }
 
 const SUCCESS: u32 = 0;
+
+/// Hottest thermal zone in °C: per zone the tenths-of-kelvin reading, else the whole-kelvin one
+/// (older builds have only that). Readings outside -20..150 °C are sensor noise.
+fn hottest_zone(tenths: &[(String, f64)], kelvin: &[(String, f64)]) -> Option<f64> {
+    let precise = |z: &str| tenths.iter().any(|(n, v)| n == z && *v > 0.0);
+    tenths
+        .iter()
+        .filter(|(_, v)| *v > 0.0)
+        .map(|(_, v)| v / 10.0)
+        .chain(
+            kelvin
+                .iter()
+                .filter(|(z, k)| *k > 0.0 && !precise(z))
+                .map(|(_, k)| *k),
+        )
+        .map(|k| k - 273.15)
+        .filter(|c| (-20.0..150.0).contains(c))
+        .fold(None, |m: Option<f64>, c| Some(m.map_or(c, |m| m.max(c))))
+}
 
 impl Counters {
     pub fn open() -> crate::Result<Self> {
@@ -62,6 +93,13 @@ impl Counters {
             ));
         };
         let gpu = add(w!(r"\GPU Engine(*engtype_3D)\Utilization Percentage"));
+        let net_down = add(w!(r"\Network Interface(*)\Bytes Received/sec"));
+        let net_up = add(w!(r"\Network Interface(*)\Bytes Sent/sec"));
+        let zone_tenths = add(w!(
+            r"\Thermal Zone Information(*)\High Precision Temperature"
+        ));
+        let zone_kelvin = add(w!(r"\Thermal Zone Information(*)\Temperature"));
+        let vram = add(w!(r"\GPU Adapter Memory(*)\Dedicated Usage"));
         // SAFETY: live query. The first collection only primes rate counters.
         unsafe { PdhCollectQueryData(query) };
         Ok(Self {
@@ -71,6 +109,11 @@ impl Counters {
             disk_write,
             network,
             gpu,
+            net_down,
+            net_up,
+            zone_tenths,
+            zone_kelvin,
+            vram,
         })
     }
 
@@ -111,6 +154,23 @@ impl Counters {
             gpu: self
                 .gpu
                 .map(|g| self.array(g).iter().map(|(_, v)| v).sum::<f64>().min(100.0)),
+            net_down: self
+                .net_down
+                .map_or(0.0, |c| self.array(c).iter().map(|(_, v)| v).sum()),
+            net_up: self
+                .net_up
+                .map_or(0.0, |c| self.array(c).iter().map(|(_, v)| v).sum()),
+            thermal_c: hottest_zone(
+                &self.zone_tenths.map(|c| self.array(c)).unwrap_or_default(),
+                &self.zone_kelvin.map(|c| self.array(c)).unwrap_or_default(),
+            ),
+            vram_used: self.vram.and_then(|c| {
+                self.array(c)
+                    .iter()
+                    .map(|(_, v)| *v as u64)
+                    .max()
+                    .filter(|v| *v > 0)
+            }),
         }
     }
 }
@@ -228,6 +288,19 @@ impl Drop for GpuByProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hottest_zone_prefers_tenths_and_drops_noise() {
+        let tenths = vec![("z1".to_string(), 3300.0), ("z2".to_string(), 0.0)];
+        let kelvin = vec![
+            ("z1".to_string(), 300.0),
+            ("z2".to_string(), 320.0),
+            ("z3".to_string(), 600.0),
+        ];
+        let t = hottest_zone(&tenths, &kelvin).unwrap();
+        assert!((t - 56.85).abs() < 0.01, "{t}");
+        assert_eq!(hottest_zone(&[], &[]), None);
+    }
 
     #[test]
     #[ignore = "timing, prints numbers"]

@@ -31,6 +31,7 @@ mod dock;
 mod glass;
 mod launcher;
 mod layout;
+mod monitor_panel;
 mod pins;
 mod preview;
 mod search;
@@ -65,6 +66,9 @@ const LAUNCHER_CLASS: &str = "CrowShell.Launcher";
 const MENU_CLASS: &str = "CrowShell.Menu";
 const PREVIEW_CLASS: &str = "CrowShell.Preview";
 const TRAY_CLASS: &str = "CrowShell.TrayPanel";
+const MONITOR_CLASS: &str = "CrowShell.SystemMonitor";
+/// Samples of PC history kept for the system monitor (2 s each: a minute).
+const PC_HISTORY: usize = 30;
 
 // Context menu item ids.
 const MI_NEW_WINDOW: usize = 1;
@@ -179,6 +183,14 @@ struct App {
     /// Previous (idle, busy) system CPU times, and the GPU counters, for the PC info card.
     pc_prev: Option<(u64, u64)>,
     pc_counters: Option<crow_win32::perf::Counters>,
+    /// NVIDIA sensors (temperature, power, fan, clock, VRAM); opened with the PC card.
+    nvml: Option<crow_win32::nvidia::Nvml>,
+    nvml_tried: bool,
+    pc_hist: PcHistory,
+    monitor: Option<(Window, WindowClass, monitor_panel::Mailbox)>,
+    monitor_open: bool,
+    /// When the monitor closed itself (a click on the PC card then must not reopen it).
+    monitor_closed_at: Option<std::time::Instant>,
     tray_panel: Option<(Window, WindowClass, tray_panel::Mailbox)>,
     /// The background apps shown in the panel, and the one a menu was opened for.
     tray_apps: Vec<crow_win32::tray::TrayApp>,
@@ -233,6 +245,12 @@ impl App {
         Ok(Self {
             pc_prev: None,
             pc_counters: None,
+            nvml: None,
+            nvml_tried: false,
+            pc_hist: PcHistory::default(),
+            monitor: None,
+            monitor_open: false,
+            monitor_closed_at: None,
             tray_panel: None,
             tray_apps: Vec::new(),
             tray_host: None,
@@ -313,6 +331,10 @@ impl App {
         match crow_win32::network::Watch::start(win, NOTIFY_NETWORK) {
             Ok(w) => self.network = Some(w),
             Err(e) => eprintln!("network status changes unavailable: {e}"),
+        }
+        match create_monitor() {
+            Ok(p) => self.monitor = Some(p),
+            Err(e) => eprintln!("system monitor unavailable: {e}"),
         }
         match create_tray_panel() {
             Ok(p) => self.tray_panel = Some(p),
@@ -828,9 +850,76 @@ impl App {
         } else {
             win.kill_timer(TIMER_PC);
             self.dock.pc = None;
+            self.dock.pc_temp = None;
             self.pc_counters = None;
             self.pc_prev = None;
+            self.nvml = None;
+            self.nvml_tried = false;
+            self.pc_hist = PcHistory::default();
+            if let Some((w, _, _)) = &self.monitor {
+                w.win().post(monitor_panel::HIDE, 0, 0);
+            }
         }
+    }
+
+    /// Opens the system monitor above the PC card, or closes it.
+    fn toggle_monitor(&mut self, win: Win) {
+        if self.monitor_open {
+            if let Some((w, _, _)) = &self.monitor {
+                w.win().post(monitor_panel::HIDE, 0, 0);
+            }
+            return;
+        }
+        // The click that closed it (by taking focus away) must not open it again.
+        if self
+            .monitor_closed_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400))
+        {
+            return;
+        }
+        self.monitor_open = self.push_monitor(win, monitor_panel::SHOW);
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
+    }
+
+    /// Sends the monitor its data (`msg`: SHOW or UPDATE). Returns whether it was sent.
+    fn push_monitor(&mut self, win: Win, msg: u32) -> bool {
+        let (Some((w, _, mailbox)), Some(rect)) = (&self.monitor, self.rect) else {
+            return false;
+        };
+        let anchor = self.layout(win).pc;
+        let d = win.dpi();
+        let cx = rect.left + dpi::to_px(SHADOW_X + anchor.x + anchor.w / 2.0, d);
+        let bottom = rect.top + dpi::to_px(EDGE - TIP_GAP, d);
+        let h = &self.pc_hist;
+        let mem = crow_win32::procs::memory();
+        let snap = monitor_panel::Snapshot {
+            cpu: h.cpu.iter().copied().collect(),
+            ram: h.ram.iter().copied().collect(),
+            gpu: h.gpu.iter().copied().collect(),
+            down: h.down.iter().copied().collect(),
+            up: h.up.iter().copied().collect(),
+            cores: h.cores.clone(),
+            cpu_name: h.cpu_name.clone(),
+            cpu_temp: h.cpu_temp,
+            ram_used: mem.map_or(0, |m| m.total - m.available),
+            ram_total: mem.map_or(0, |m| m.total),
+            gpu_name: h.gpu_name.clone(),
+            sensors: h.sensors,
+            top: top_memory(5),
+            drives: crow_win32::files::drives()
+                .into_iter()
+                .filter_map(|d| Some((d.root, d.free?, d.total?)))
+                .collect(),
+        };
+        *mailbox.borrow_mut() = Some(monitor_panel::Request {
+            snap,
+            bottom_center: (cx, bottom),
+            reply_to: win,
+        });
+        w.win().post(msg, 0, 0);
+        true
     }
 
     fn sample_pc(&mut self, win: Win) {
@@ -853,11 +942,43 @@ impl App {
         if self.pc_counters.is_none() {
             self.pc_counters = crow_win32::perf::Counters::open().ok();
         }
-        let gpu = self
-            .pc_counters
-            .as_ref()
-            .and_then(|c| c.sample().gpu)
-            .map(|g| g as f32);
+        if !self.nvml_tried {
+            self.nvml_tried = true;
+            self.nvml = crow_win32::nvidia::Nvml::open();
+            self.pc_hist.cpu_name = crow_win32::sysinfo::cpu().name;
+            self.pc_hist.gpu_name = match &self.nvml {
+                Some(n) => n.name.clone(),
+                None => crow_win32::sysinfo::gpus()
+                    .first()
+                    .map(|g| g.name.clone())
+                    .unwrap_or_default(),
+            };
+        }
+        let sample = self.pc_counters.as_ref().map(|c| c.sample());
+        let sensors = self.nvml.as_ref().map(|n| n.sample());
+        let gpu = sample.as_ref().and_then(|s| s.gpu).map(|g| g as f32);
+        let h = &mut self.pc_hist;
+        h.push(cpu, ram, gpu, sample.as_ref());
+        h.sensors = sensors;
+        h.cpu_temp = sample.as_ref().and_then(|s| s.thermal_c).map(|t| t as f32);
+        let temp = match (h.cpu_temp, sensors.and_then(|s| s.temp_c)) {
+            (Some(t), _) => Some((t, "CPU °C")),
+            (None, Some(g)) => Some((g as f32, "GPU °C")),
+            _ => None,
+        };
+        let temp_changed = temp.map(|t| t.0.round() as i32)
+            != self.dock.pc_temp.map(|t| t.0.round() as i32)
+            || temp.is_some() != self.dock.pc_temp.is_some();
+        let width_changed = temp.is_some() != self.dock.pc_temp.is_some();
+        self.dock.pc_temp = temp;
+        if self.monitor_open {
+            self.push_monitor(win, monitor_panel::UPDATE);
+        }
+        if width_changed {
+            win.post(RELAYOUT, 0, 0);
+        } else if temp_changed {
+            self.request_frame(win);
+        }
         let new = Some((cpu, ram, gpu));
         let rounded = |p: Option<(f32, f32, Option<f32>)>| {
             p.map(|(a, b, c)| {
@@ -1418,11 +1539,7 @@ impl WindowHandler for App {
                         Some(Hit::App(i)) => self.dock.click_app(i),
                         Some(Hit::Start) => self.toggle_launcher(win),
                         Some(Hit::Tray) => self.open_tray_panel(win),
-                        Some(Hit::Pc) => {
-                            if let Err(e) = open_companion("crowshell-tasks.exe", "taskmgr.exe") {
-                                eprintln!("could not start Tasks: {e}");
-                            }
-                        }
+                        Some(Hit::Pc) => self.toggle_monitor(win),
                         Some(Hit::Network) => {
                             if let Err(e) = crow_win32::shell::open("ms-settings:network-status") {
                                 eprintln!("network settings: {e}");
@@ -1456,6 +1573,19 @@ impl WindowHandler for App {
                 Some(0)
             }
             NOTIFY_TRAY => Some(0), // read when the panel opens
+            monitor_panel::PICKED => {
+                if m.wparam == monitor_panel::PICK_TASKS
+                    && let Err(e) = open_companion("crowshell-tasks.exe", "taskmgr.exe")
+                {
+                    eprintln!("could not start Tasks: {e}");
+                }
+                Some(0)
+            }
+            monitor_panel::CLOSED => {
+                self.monitor_open = false;
+                self.monitor_closed_at = Some(std::time::Instant::now());
+                Some(0)
+            }
             tray_panel::PICKED => {
                 self.on_tray_pick(win, m.wparam, m.lparam != 0);
                 Some(0)
@@ -1538,6 +1668,7 @@ impl WindowHandler for App {
                 self.preview = None;
                 self.tray_host = None;
                 self.tray_panel = None;
+                self.monitor = None;
                 self.tooltip = None;
                 self.menu = None;
                 self.launcher = None;
@@ -1562,6 +1693,7 @@ enum Mode {
     SnapshotLauncher(String, String),
     SnapshotMenu(String),
     SnapshotTray(String),
+    SnapshotMonitor(String),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -1581,6 +1713,10 @@ fn parse_args() -> Result<Mode, String> {
             "--snapshot-launcher" => {
                 let path = it.next().ok_or("--snapshot-launcher needs a file path")?;
                 mode = Mode::SnapshotLauncher(path, it.next().unwrap_or_default());
+            }
+            "--snapshot-monitor" => {
+                mode =
+                    Mode::SnapshotMonitor(it.next().ok_or("--snapshot-monitor needs a file path")?);
             }
             "--snapshot-tray" => {
                 mode = Mode::SnapshotTray(it.next().ok_or("--snapshot-tray needs a file path")?);
@@ -1641,6 +1777,7 @@ fn main() -> ExitCode {
         Mode::SnapshotLauncher(path, query) => launcher::snapshot(&path, &query),
         Mode::SnapshotMenu(path) => menu::snapshot(&path),
         Mode::SnapshotTray(path) => snapshot_tray(&path),
+        Mode::SnapshotMonitor(path) => snapshot_monitor(&path).map(|()| 0),
     };
     match result {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
@@ -1913,6 +2050,137 @@ fn create_tray_panel() -> crow_win32::Result<(Window, WindowClass, tray_panel::M
         Box::new(tray_panel::Panel::new(mailbox.clone())?),
     )?;
     Ok((window, class, mailbox))
+}
+
+/// A minute of PC history for the system monitor, plus the latest details.
+#[derive(Default)]
+struct PcHistory {
+    cpu: std::collections::VecDeque<f32>,
+    ram: std::collections::VecDeque<f32>,
+    gpu: std::collections::VecDeque<f32>,
+    down: std::collections::VecDeque<f32>,
+    up: std::collections::VecDeque<f32>,
+    cores: Vec<f32>,
+    cpu_temp: Option<f32>,
+    sensors: Option<crow_win32::nvidia::Sensors>,
+    cpu_name: String,
+    gpu_name: String,
+}
+
+impl PcHistory {
+    fn push(&mut self, cpu: f32, ram: f32, gpu: Option<f32>, s: Option<&crow_win32::perf::Sample>) {
+        let add = |q: &mut std::collections::VecDeque<f32>, v: f32| {
+            if q.len() == PC_HISTORY {
+                q.pop_front();
+            }
+            q.push_back(v);
+        };
+        add(&mut self.cpu, cpu);
+        add(&mut self.ram, ram);
+        add(&mut self.gpu, gpu.unwrap_or(0.0));
+        add(&mut self.down, s.map_or(0.0, |s| s.net_down as f32));
+        add(&mut self.up, s.map_or(0.0, |s| s.net_up as f32));
+        if let Some(s) = s {
+            self.cores = s.cores.iter().map(|v| *v as f32).collect();
+        }
+    }
+}
+
+/// The apps using the most memory (private bytes), grouped by executable name.
+fn top_memory(n: usize) -> Vec<(String, usize, u64)> {
+    let mut by: std::collections::HashMap<String, (String, usize, u64)> = Default::default();
+    for e in crow_win32::procs::snapshot().unwrap_or_default() {
+        if e.pid == 0 {
+            continue;
+        }
+        let Some(st) = crow_win32::procs::stats(e.pid) else {
+            continue;
+        };
+        let name = e.exe.trim_end_matches(".exe").to_string();
+        let entry = by
+            .entry(name.to_lowercase())
+            .or_insert_with(|| (name, 0, 0));
+        entry.1 += 1;
+        entry.2 += st.private;
+    }
+    let mut v: Vec<_> = by.into_values().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.2));
+    v.truncate(n);
+    v
+}
+
+fn create_monitor() -> crow_win32::Result<(Window, WindowClass, monitor_panel::Mailbox)> {
+    let class = WindowClass::register(MONITOR_CLASS)?;
+    let mailbox: monitor_panel::Mailbox = Default::default();
+    let opts = WindowOptions {
+        title: "CrowShell system monitor".into(),
+        kind: WindowKind::LayeredPopup,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(
+        &class,
+        &opts,
+        Box::new(monitor_panel::Panel::new(mailbox.clone())?),
+    )?;
+    Ok((window, class, mailbox))
+}
+
+/// Renders the system monitor with live readings (about 8 seconds of samples).
+fn snapshot_monitor(path: &str) -> crow_win32::Result<()> {
+    let counters = crow_win32::perf::Counters::open()?;
+    let nvml = crow_win32::nvidia::Nvml::open();
+    let mut h = PcHistory {
+        cpu_name: crow_win32::sysinfo::cpu().name,
+        gpu_name: nvml.as_ref().map(|n| n.name.clone()).unwrap_or_default(),
+        ..Default::default()
+    };
+    let mut prev = crow_win32::procs::system_times();
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let s = counters.sample();
+        let now = crow_win32::procs::system_times();
+        let cpu = match (prev, now) {
+            (Some((pi, pb)), Some((i, b))) => {
+                let (di, db) = (i.saturating_sub(pi) as f32, b.saturating_sub(pb) as f32);
+                if di + db > 0.0 {
+                    db / (di + db) * 100.0
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+        prev = now;
+        let ram = crow_win32::procs::memory().map_or(0.0, |m| {
+            (m.total - m.available) as f32 / m.total.max(1) as f32 * 100.0
+        });
+        h.push(cpu, ram, s.gpu.map(|g| g as f32), Some(&s));
+        h.cpu_temp = s.thermal_c.map(|t| t as f32);
+    }
+    h.sensors = nvml.as_ref().map(|n| n.sample());
+    let mem = crow_win32::procs::memory();
+    let snap = monitor_panel::Snapshot {
+        cpu: h.cpu.into(),
+        ram: h.ram.into(),
+        gpu: h.gpu.into(),
+        down: h.down.into(),
+        up: h.up.into(),
+        cores: h.cores,
+        cpu_name: h.cpu_name,
+        cpu_temp: h.cpu_temp,
+        ram_used: mem.map_or(0, |m| m.total - m.available),
+        ram_total: mem.map_or(0, |m| m.total),
+        gpu_name: h.gpu_name,
+        sensors: h.sensors,
+        top: top_memory(5),
+        drives: crow_win32::files::drives()
+            .into_iter()
+            .filter_map(|d| Some((d.root, d.free?, d.total?)))
+            .collect(),
+    };
+    monitor_panel::snapshot(path, snap)
 }
 
 /// Renders the background apps panel with the apps running now, for design review.

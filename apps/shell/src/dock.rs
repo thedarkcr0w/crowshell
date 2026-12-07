@@ -96,6 +96,8 @@ fn capitalize(v: Vec<u16>) -> Vec<u16> {
 const MEDIA_W: f32 = 196.0;
 /// Width of the CPU / RAM / GPU card.
 const PC_W: f32 = 168.0;
+/// The PC card with the temperature gauge.
+const PC_TEMP_W: f32 = 222.0;
 
 pub fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -121,6 +123,9 @@ pub struct Dock {
     pub network: Option<crow_win32::network::Status>,
     /// CPU %, RAM %, GPU % (None without GPU counters); `None` when the card is off.
     pub pc: Option<(f32, f32, Option<f32>)>,
+    /// Temperature shown as a fourth gauge, °C: the CPU's when the firmware reports it, else
+    /// the GPU's (label "GPU °C").
+    pub pc_temp: Option<(f32, &'static str)>,
 }
 
 impl Dock {
@@ -141,6 +146,7 @@ impl Dock {
             media: None,
             network: None,
             pc: None,
+            pc_temp: None,
         })
     }
 
@@ -193,7 +199,11 @@ impl Dock {
             + r.measure(&utf16("100%"), &st.card_value)
             + 12.0)
             .ceil();
-        let pc_w = if self.pc.is_some() { PC_W } else { 0.0 };
+        let pc_w = match (self.pc.is_some(), self.pc_temp.is_some()) {
+            (false, _) => 0.0,
+            (true, false) => PC_W,
+            (true, true) => PC_TEMP_W,
+        };
         Layout::new(
             self.apps.items.len(),
             pc_w,
@@ -290,7 +300,9 @@ impl Dock {
             }
             Hit::Start => Some(utf16("Start")),
             Hit::Tray => Some(utf16("Background apps")),
-            Hit::Pc => Some(utf16("CPU, memory and GPU load  ·  click for Tasks")),
+            Hit::Pc => Some(utf16(
+                "CPU, memory, GPU and temperature  ·  click for the system monitor",
+            )),
             Hit::Media => Some(match &self.media {
                 Some(m) => {
                     let what = if m.artist.is_empty() {
@@ -477,15 +489,29 @@ impl Dock {
         if let Some((cpu, ram, gpu)) = self.pc {
             let pc = at(l.pc);
             c.fill_round_rect(pc, CARD_RADIUS, tile_bg(Hit::Pc, false).unwrap_or(CARD));
-            let cw = (pc.w - 16.0) / 3.0;
-            let gauges = [
-                ("CPU", Some(cpu), ACCENT),
-                ("RAM", Some(ram), GREEN),
-                ("GPU", gpu, AMBER),
+            let mut gauges = vec![
+                ("CPU", Some(cpu), ACCENT, false),
+                ("RAM", Some(ram), GREEN, false),
+                ("GPU", gpu, AMBER, false),
             ];
-            for (i, (label, v, color)) in gauges.into_iter().enumerate() {
+            if let Some((t, label)) = self.pc_temp {
+                gauges.push((label, Some(t), RED, true));
+            }
+            let cw = (pc.w - 16.0) / gauges.len() as f32;
+            for (i, (label, v, color, is_temp)) in gauges.into_iter().enumerate() {
                 let x = pc.x + 8.0 + i as f32 * cw;
-                let text = v.map_or("—".to_string(), |v| format!("{:.0}%", v));
+                let text = match (v, is_temp) {
+                    (None, _) => "—".to_string(),
+                    (Some(v), true) => format!("{v:.0}°"),
+                    (Some(v), false) => format!("{v:.0}%"),
+                };
+                // Temperatures: green below 70 °C, amber to 85, red above.
+                let color = match (v, is_temp) {
+                    (Some(t), true) if t >= 85.0 => RED,
+                    (Some(t), true) if t >= 70.0 => AMBER,
+                    (_, true) => GREEN,
+                    _ => color,
+                };
                 c.text(
                     &utf16(&text),
                     &self.styles.pc_value,
@@ -504,7 +530,7 @@ impl Dock {
                     c.fill_round_rect(
                         Rect::new(bar.x, bar.y, bar.w * (v / 100.0).clamp(0.0, 1.0), bar.h),
                         1.25,
-                        if v > 90.0 { RED } else { color },
+                        if v > 90.0 && !is_temp { RED } else { color },
                     );
                 }
             }
