@@ -168,6 +168,24 @@ impl Dock {
         Layout::new(self.apps.items.len(), date_w, clock_w, max_w)
     }
 
+    /// Everything about the apps that the bar shows. Window list changes that leave this
+    /// unchanged (for example a title updating every second) do not redraw.
+    pub fn signature(&self) -> Vec<(String, Vec<u16>, usize, bool, bool)> {
+        self.apps
+            .items
+            .iter()
+            .map(|a| {
+                (
+                    a.key.clone(),
+                    a.name.clone(),
+                    a.windows.len(),
+                    self.is_active(a),
+                    self.all_minimized(a),
+                )
+            })
+            .collect()
+    }
+
     /// Whether `app` owns the foreground window (and it is not minimized).
     pub fn is_active(&self, app: &App) -> bool {
         self.list.foreground.is_some_and(|fg| {
@@ -220,7 +238,7 @@ impl Dock {
                 }
                 Some(t)
             }
-            Hit::Start => Some(utf16("Apps  ·  launcher coming next")),
+            Hit::Start => Some(utf16("Start")),
             Hit::Date | Hit::Clock => None,
         }
     }

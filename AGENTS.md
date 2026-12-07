@@ -15,12 +15,17 @@ cargo fmt --check
 cargo test
 .\target\release\crowshell-spike.exe                       # interactive spike
 .\target\release\crowshell-spike.exe --measure hardware    # prints memory JSON after 3 s
-.\target\release\crowshell.exe                             # the dock (beside Explorer)
+.\target\release\crowshell.exe                             # the dock, in place of the stock taskbar
+.\target\release\crowshell.exe --keep-taskbar              # the dock above the stock taskbar
+.\target\release\crowshell.exe --restore-taskbar           # put the stock taskbar back after a crash
 .\target\release\crowshell.exe --snapshot dock.png         # render the dock to a PNG, no display needed
 ```
 
-The dock reserves a band above Explorer's taskbar through the appbar API and gives it back
-on exit (also on Ctrl+C in the launching terminal). To quit it, right-click the clock, then
+The dock runs in place of the stock taskbar (compatibility mode, ADR-0003): it sets the
+taskbar to auto-hide and hides it, saving the original state to
+`%LOCALAPPDATA%\CrowShell\stock-taskbar-state` first, and restores it on exit, on Ctrl+C in
+the launching terminal, on Ctrl+Alt+Shift+R, or at the next start after a crash. It reserves
+its own band through the appbar API. To quit it, right-click the clock, then
 click "Quit". Set `CROWSHELL_DEBUG=1` to trace frames and icon loading to stderr, and
 `CROWSHELL_SNAPSHOT_DPI=144` to render a snapshot at 150 %. **Review UI changes with a
 snapshot**: it uses the same `Canvas` drawing as the live window, and works when the display

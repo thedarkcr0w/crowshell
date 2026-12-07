@@ -1,8 +1,9 @@
 //! CrowShell shell process. For now: the floating dock (spec §5, M1), styled after Lucent.
 //!
-//! On the development machine the dock runs *beside* Explorer: it registers as an appbar so
-//! Explorer reserves a band above its own taskbar, and maximized windows stop above the dock.
-//! Nothing about the session's shell configuration is changed.
+//! The dock runs in place of the stock taskbar while Explorer runs (compatibility mode): the
+//! taskbar is set to auto-hide and hidden, and restored on exit, by Ctrl+Alt+Shift+R, or after a
+//! crash at the next start (see `stock_taskbar`). The dock reserves its band as an appbar, so
+//! maximized windows stop above it. The session's shell (Winlogon) configuration is not changed.
 //!
 //! - Start tile, one tile per running app (windows grouped by executable) with running dots,
 //!   a calendar card and a clock card. Tooltips name the app under the cursor.
@@ -14,7 +15,9 @@
 //!   per minute for the clock.
 //!
 //! ```text
-//! crowshell                    # run the dock
+//! crowshell                    # run the dock in place of the taskbar
+//! crowshell --keep-taskbar     # run the dock above the stock taskbar
+//! crowshell --restore-taskbar  # put the stock taskbar back (after a crash) and exit
 //! crowshell --snapshot out.png # render the dock over the wallpaper to a PNG and exit
 //! ```
 
@@ -25,12 +28,14 @@ mod apps;
 mod dock;
 mod glass;
 mod layout;
+mod stock_taskbar;
 mod theme;
 
 use std::process::ExitCode;
 
 use crow_render::{Frame, Image, LayeredSurface, Rect};
 use crow_win32::appbar::{self, AppBar, Notification};
+use crow_win32::hotkey::{HotKey, Mods};
 use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::{self, *};
 use crow_win32::winevent::{self, WinEventHook};
@@ -42,6 +47,7 @@ use crow_win32::{
 use dock::{Calendar, Dock};
 use glass::Glass;
 use layout::{Hit, Layout};
+use stock_taskbar::StockTaskbar;
 use theme::{BAR_H, EDGE, GLASS_BLUR, GLASS_SATURATION, SHADOW_X};
 
 const CLASS: &str = "CrowShell.Dock";
@@ -51,6 +57,8 @@ const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
 const NOTIFY_APPBAR: u32 = WM_APP + 2;
 const RELAYOUT: u32 = WM_APP + 3;
 const FRAME: u32 = WM_APP + 4;
+
+const HOTKEY_RESTORE: i32 = 1;
 
 const TIMER_CLOCK: usize = 1;
 const TIMER_QUIT_DISARM: usize = 2;
@@ -130,6 +138,10 @@ impl Tooltip {
 }
 
 struct App {
+    hide_taskbar: bool,
+    stock: Option<StockTaskbar>,
+    hotkey: Option<HotKey>,
+    taskbar_created: u32,
     dock: Dock,
     surface: Option<LayeredSurface>,
     tooltip: Option<Tooltip>,
@@ -147,8 +159,12 @@ struct App {
 }
 
 impl App {
-    fn new() -> crow_render::Result<Self> {
+    fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         Ok(Self {
+            hide_taskbar,
+            stock: None,
+            hotkey: None,
+            taskbar_created: crow_win32::taskbar::taskbar_created_message(),
             dock: Dock::new()?,
             surface: None,
             tooltip: None,
@@ -176,10 +192,24 @@ impl App {
 
     fn on_create(&mut self, win: Win) {
         self.surface = Some(LayeredSurface::new(win));
-        match AppBar::register(win, NOTIFY_APPBAR) {
-            Ok(ab) => self.appbar = Some(ab),
-            Err(e) => eprintln!("appbar registration failed, not reserving screen space: {e}"),
+        if self.hide_taskbar {
+            // Before the appbar registers, so its first position already sees the space the
+            // auto-hiding taskbar gave back.
+            match StockTaskbar::hide() {
+                Ok(s) => self.stock = Some(s),
+                Err(e) => eprintln!("stock taskbar left as it is: {e}"),
+            }
         }
+        let restore = Mods {
+            ctrl: true,
+            alt: true,
+            shift: true,
+        };
+        match HotKey::register(win, HOTKEY_RESTORE, restore, b'R' as u32) {
+            Ok(h) => self.hotkey = Some(h),
+            Err(e) => eprintln!("Ctrl+Alt+Shift+R unavailable: {e}"),
+        }
+        self.register_appbar(win);
         match Tooltip::create() {
             Ok(t) => self.tooltip = Some(t),
             Err(e) => eprintln!("tooltips unavailable: {e}"),
@@ -219,6 +249,24 @@ impl App {
         self.dock.refresh_apps(win.dpi());
         self.update_clock(win);
         win.post(RELAYOUT, 0, 0);
+    }
+
+    fn register_appbar(&mut self, win: Win) {
+        self.appbar = None; // unregister first (no-op after an Explorer restart)
+        match AppBar::register(win, NOTIFY_APPBAR) {
+            Ok(ab) => self.appbar = Some(ab),
+            Err(e) => eprintln!("appbar registration failed, not reserving screen space: {e}"),
+        }
+    }
+
+    /// Explorer restarted: its new taskbar forgot our appbar and is visible again.
+    fn on_taskbar_created(&mut self, win: Win) {
+        if let Some(s) = &self.stock {
+            s.reapply();
+        }
+        self.register_appbar(win);
+        self.band = None;
+        self.reserve(win);
     }
 
     /// Reserves the band at the bottom of the primary monitor, rebuilds the glass for it, and
@@ -423,6 +471,9 @@ impl WindowHandler for App {
             }
             WM_ERASEBKGND => Some(1),
             NOTIFY_APPBAR => {
+                if debug() {
+                    eprintln!("appbar: {:?}", appbar::decode(&m));
+                }
                 match appbar::decode(&m) {
                     Notification::PosChanged => self.reserve(win),
                     Notification::FullScreen(open) => {
@@ -445,11 +496,33 @@ impl WindowHandler for App {
                 }
                 None
             }
+            id if id == self.taskbar_created && id != 0 => {
+                self.on_taskbar_created(win);
+                Some(0)
+            }
+            WM_HOTKEY if m.wparam == HOTKEY_RESTORE as usize => {
+                win.close(); // WM_DESTROY restores the stock taskbar
+                Some(0)
+            }
             NOTIFY_WINEVENTS => {
                 let (events, overflowed) = winevent::drain();
+                if let Some(s) = &self.stock
+                    && events.iter().any(|e| {
+                        e.event == winevent::EVENT_OBJECT_SHOW
+                            && e.is_window_itself()
+                            && s.is_taskbar(e.hwnd)
+                    })
+                {
+                    s.enforce();
+                }
                 let before = self.dock.apps.items.len();
+                let sig_before = self.dock.signature();
                 let fg_before = self.dock.list.foreground;
-                if self.dock.list.apply(&events, overflowed) {
+                let changed = self.dock.list.apply(&events, overflowed);
+                if debug() && changed {
+                    eprintln!("winevents: {} events changed the list", events.len());
+                }
+                if changed {
                     if self.dock.list.foreground != fg_before
                         && let Some(fg) = self.dock.list.foreground
                     {
@@ -466,7 +539,7 @@ impl WindowHandler for App {
                         self.place(win);
                         self.tip_for = None;
                         self.update_tooltip(win);
-                    } else {
+                    } else if self.dock.signature() != sig_before {
                         self.request_frame(win);
                     }
                 }
@@ -499,6 +572,9 @@ impl WindowHandler for App {
                 if hit.is_some() && hit == pressed {
                     match hit {
                         Some(Hit::App(i)) => self.dock.click_app(i),
+                        // Until CrowShell has its own launcher, the Start tile opens the
+                        // Windows Start menu (DefWindowProc handles SC_TASKLIST).
+                        Some(Hit::Start) => win.post(WM_SYSCOMMAND, SC_TASKLIST, 0),
                         Some(Hit::Clock) if self.dock.quit_armed => win.close(),
                         _ => {}
                     }
@@ -550,7 +626,9 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_CLOCK);
                 win.kill_timer(TIMER_QUIT_DISARM);
                 self.tooltip = None;
+                self.hotkey = None;
                 self.appbar = None; // ABM_REMOVE: give the band back
+                self.stock = None; // restore the stock taskbar
                 self.hooks.clear();
                 msg::post_quit(0);
                 Some(0)
@@ -561,15 +639,22 @@ impl WindowHandler for App {
 }
 
 enum Mode {
-    Run,
+    Run { hide_taskbar: bool },
+    RestoreTaskbar,
     Snapshot(String),
 }
 
 fn parse_args() -> Result<Mode, String> {
-    let mut mode = Mode::Run;
+    let mut mode = Mode::Run { hide_taskbar: true };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--keep-taskbar" => {
+                mode = Mode::Run {
+                    hide_taskbar: false,
+                }
+            }
+            "--restore-taskbar" => mode = Mode::RestoreTaskbar,
             "--snapshot" => {
                 mode = Mode::Snapshot(it.next().ok_or("--snapshot needs a file path")?);
             }
@@ -588,7 +673,7 @@ fn main() -> ExitCode {
             if !e.is_empty() {
                 eprintln!("error: {e}");
             }
-            eprintln!("usage: crowshell [--snapshot out.png]");
+            eprintln!("usage: crowshell [--keep-taskbar | --restore-taskbar | --snapshot out.png]");
             return ExitCode::from(2);
         }
     };
@@ -600,12 +685,27 @@ fn main() -> ExitCode {
         .inspect_err(|e| eprintln!("COM unavailable, icons and glass disabled: {e}"))
         .ok();
     let result = match mode {
-        Mode::Run => {
+        Mode::Run { hide_taskbar } => {
             if Hwnd::find_by_class(CLASS).is_some() {
                 eprintln!("CrowShell dock is already running");
                 return ExitCode::from(1);
             }
-            run()
+            if stock_taskbar::repair() {
+                eprintln!("restored the stock taskbar left hidden by a previous run");
+            }
+            run(hide_taskbar)
+        }
+        Mode::RestoreTaskbar => {
+            if Hwnd::find_by_class(CLASS).is_some() {
+                eprintln!("the dock is running: quit it to restore the taskbar");
+                return ExitCode::from(1);
+            }
+            if stock_taskbar::repair() {
+                eprintln!("stock taskbar restored");
+            } else {
+                eprintln!("nothing to restore");
+            }
+            Ok(0)
         }
         Mode::Snapshot(path) => snapshot(&path),
     };
@@ -618,7 +718,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> crow_win32::Result<i32> {
+fn run(hide_taskbar: bool) -> crow_win32::Result<i32> {
     let class = WindowClass::register(CLASS)?;
     let opts = WindowOptions {
         title: "CrowShell dock".into(),
@@ -627,7 +727,7 @@ fn run() -> crow_win32::Result<i32> {
         height_dips: band_h(),
         no_redirection_bitmap: false,
     };
-    let window = Window::create(&class, &opts, Box::new(App::new()?))?;
+    let window = Window::create(&class, &opts, Box::new(App::new(hide_taskbar)?))?;
     if let Err(e) = console::close_on_ctrl(window.win()) {
         eprintln!("Ctrl+C handler not installed: {e}");
     }

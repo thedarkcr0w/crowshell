@@ -1,0 +1,88 @@
+//! The stock Windows taskbar, for running the dock in its place while Explorer runs
+//! (compatibility mode, spec §4; not the strict takeover, which has no Explorer at all).
+//!
+//! Hiding uses documented calls only: `SHAppBarMessage(ABM_SETSTATE, ABS_AUTOHIDE)` releases the
+//! taskbar's reserved screen space, and `ShowWindowAsync(SW_HIDE)` hides its window. Explorer
+//! shows the window again in some situations (and on restart), so callers re-hide it on
+//! `EVENT_OBJECT_SHOW` and on the `TaskbarCreated` broadcast. `ABM_SETSTATE` changes a stored
+//! user setting: callers must save the original state and restore it.
+//!
+//! Microsoft Learn: `SHAppBarMessage` (`ABM_GETSTATE`, `ABM_SETSTATE`), `FindWindowExW`,
+//! `RegisterWindowMessageW` ("TaskbarCreated" is documented under `Shell_NotifyIcon`).
+
+use windows::Win32::Foundation::LPARAM;
+use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_SETSTATE, APPBARDATA, SHAppBarMessage};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNA, ShowWindowAsync,
+};
+use windows::core::{PCWSTR, w};
+
+pub use windows::Win32::UI::Shell::{ABS_ALWAYSONTOP, ABS_AUTOHIDE};
+
+use crate::Hwnd;
+
+/// The primary taskbar window (`Shell_TrayWnd`), if Explorer's taskbar exists.
+pub fn primary() -> Option<Hwnd> {
+    // SAFETY: class name is a static NUL-terminated literal; null title matches any.
+    let h = unsafe { FindWindowExW(None, None, w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
+    let h = Hwnd::from_raw(h);
+    (!h.is_null()).then_some(h)
+}
+
+/// Taskbars of the other monitors (`Shell_SecondaryTrayWnd`).
+pub fn secondaries() -> Vec<Hwnd> {
+    let mut out = Vec::new();
+    let mut after = None;
+    loop {
+        // SAFETY: as above; `after` is a previously returned top-level window or None.
+        let next =
+            unsafe { FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) };
+        match next {
+            Ok(h) if !h.is_invalid() => {
+                out.push(Hwnd::from_raw(h));
+                after = Some(h);
+            }
+            _ => break,
+        }
+        if out.len() > 16 {
+            break; // defensive bound
+        }
+    }
+    out
+}
+
+fn data() -> APPBARDATA {
+    APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: primary().map(|h| h.raw()).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// The taskbar's `ABS_AUTOHIDE` / `ABS_ALWAYSONTOP` state bits.
+pub fn state() -> u32 {
+    let mut d = data();
+    // SAFETY: `d` is initialized and outlives the call.
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut d) as u32 & (ABS_AUTOHIDE | ABS_ALWAYSONTOP) }
+}
+
+/// Sets the taskbar's state bits (a stored user setting).
+pub fn set_state(bits: u32) {
+    let mut d = data();
+    d.lParam = LPARAM((bits & (ABS_AUTOHIDE | ABS_ALWAYSONTOP)) as isize);
+    // SAFETY: as above.
+    unsafe { SHAppBarMessage(ABM_SETSTATE, &mut d) };
+}
+
+/// Hides or shows a taskbar window without waiting for Explorer.
+pub fn set_visible(h: Hwnd, visible: bool) {
+    let cmd = if visible { SW_SHOWNA } else { SW_HIDE };
+    // SAFETY: Explorer's window, validated by the system; the call only posts the request.
+    let _ = unsafe { ShowWindowAsync(h.raw(), cmd) };
+}
+
+/// The message Explorer broadcasts to top-level windows when its taskbar is (re)created.
+pub fn taskbar_created_message() -> u32 {
+    // SAFETY: static NUL-terminated literal.
+    unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
+}
