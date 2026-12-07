@@ -33,6 +33,7 @@ pub const CARD_PRESSED: Color = Color::rgba(255, 255, 255, 0.05);
 pub const TEXT: Color = Color::rgba(245, 245, 247, 1.0);
 pub const MUTED: Color = Color::rgba(235, 235, 245, 0.62);
 pub const FAINT: Color = Color::rgba(235, 235, 245, 0.34);
+pub const ACCENT: Color = Color::rgba(10, 132, 255, 1.0);
 pub const RED: Color = Color::rgba(255, 69, 58, 1.0);
 pub const MENU: Color = Color::rgba(28, 28, 32, 0.94);
 pub const SHADOW: Color = Color::rgba(0, 0, 0, 0.40);

@@ -348,6 +348,34 @@ impl<'a> Canvas<'a> {
         unsafe { self.rt.FillEllipse(&e, b) };
     }
 
+    pub fn stroke_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, c: Color, width: f32) {
+        let e = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: rx,
+            radiusY: ry,
+        };
+        let b = self.brush(c);
+        // SAFETY: between BeginDraw and EndDraw on a live target; solid stroke.
+        unsafe { self.rt.DrawEllipse(&e, b, width, None) };
+    }
+
+    pub fn line(&mut self, from: (f32, f32), to: (f32, f32), c: Color, width: f32) {
+        let b = self.brush(c);
+        // SAFETY: as above.
+        unsafe {
+            self.rt.DrawLine(
+                Vector2 {
+                    x: from.0,
+                    y: from.1,
+                },
+                Vector2 { x: to.0, y: to.1 },
+                b,
+                width,
+                None,
+            )
+        };
+    }
+
     /// Fills a rounded rectangle with a vertical gradient from `top` to `bottom`.
     pub fn fill_round_rect_vgradient(&mut self, r: Rect, radius: f32, top: Color, bottom: Color) {
         self.fill_round_rects_linear(&[r], radius, (r.x, r.y), (r.x, r.bottom()), top, bottom);

@@ -1,0 +1,235 @@
+//! Installed apps, as the Start menu's "All apps" list shows them, and launching them.
+//!
+//! Apps come from the shell's Applications folder (`FOLDERID_AppsFolder`), which merges Start
+//! menu shortcuts and packaged (Store) apps. Each item has a display name, a parsing name (an
+//! app user model ID or a known-folder relative path), and an icon from
+//! `IShellItemImageFactory`. Launching opens `shell:AppsFolder\<parsing name>` with
+//! `ShellExecuteExW`, which is how the shell itself starts both kinds.
+//!
+//! Microsoft Learn: `SHGetKnownFolderItem`, `IShellItem::BindToHandler` (`BHID_EnumItems`),
+//! `IShellItemImageFactory::GetImage`, `ShellExecuteExW`. Needs a COM apartment.
+
+use windows::Win32::Foundation::SIZE;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
+    ShellExecuteExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{PCWSTR, w};
+
+/// Premultiplied BGRA pixels, top-down rows `width * 4` bytes apart.
+#[derive(Clone, Debug, Default)]
+pub struct Bgra {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppEntry {
+    pub name: String,
+    /// Pass to [`open_app`].
+    pub parsing: String,
+    pub icon: Option<Bgra>,
+}
+
+fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
+    // SAFETY: live item; the returned string is CoTaskMemAlloc'd, read once and freed once.
+    unsafe {
+        let p = item.GetDisplayName(kind).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
+        s
+    }
+}
+
+/// Enumerates installed apps, calling `each` per app as it is read (icons at `icon_px`).
+/// Slow (shell and icon I/O): run it on a worker thread with its own COM apartment.
+pub fn installed_apps(icon_px: u32, mut each: impl FnMut(AppEntry)) -> crate::Result<()> {
+    // SAFETY: COM is initialized on this thread (documented requirement); every interface is
+    // released on drop.
+    unsafe {
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        loop {
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            if items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = batch[0].take() else { break };
+            let (Some(name), Some(parsing)) = (
+                display_name(&item, SIGDN_NORMALDISPLAY),
+                display_name(&item, SIGDN_PARENTRELATIVEPARSING),
+            ) else {
+                continue;
+            };
+            let icon = icon(&item, icon_px);
+            each(AppEntry {
+                name,
+                parsing,
+                icon,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn icon(item: &IShellItem, px: u32) -> Option<Bgra> {
+    use windows::core::Interface;
+    // SAFETY: live item; the returned bitmap is ours and deleted after reading.
+    unsafe {
+        let factory: IShellItemImageFactory = item.cast().ok()?;
+        let size = SIZE {
+            cx: px as i32,
+            cy: px as i32,
+        };
+        let hbm = factory.GetImage(size, SIIGBF_ICONONLY).ok()?;
+        let out = read_bitmap(hbm);
+        let _ = DeleteObject(hbm.into());
+        out
+    }
+}
+
+/// Copies a 32-bit bitmap's pixels, premultiplying them if they are straight alpha and making
+/// bitmaps without any alpha opaque.
+fn read_bitmap(hbm: HBITMAP) -> Option<Bgra> {
+    let mut bm = BITMAP::default();
+    // SAFETY: `bm` has room for a BITMAP; the handle is a live bitmap.
+    let n = unsafe {
+        GetObjectW(
+            hbm.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&mut bm as *mut BITMAP).cast()),
+        )
+    };
+    if n == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return None;
+    }
+    let (w, h) = (bm.bmWidth as u32, bm.bmHeight as u32);
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    // SAFETY: a memory DC is created and deleted here; `data` holds `h` rows of `w * 4` bytes,
+    // matching the 32-bit top-down format requested in `bmi`.
+    let rows = unsafe {
+        let dc = CreateCompatibleDC(None);
+        let r = GetDIBits(
+            dc,
+            hbm,
+            0,
+            h,
+            Some(data.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(dc);
+        r
+    };
+    if rows <= 0 {
+        return None;
+    }
+    fix_alpha(&mut data);
+    Some(Bgra {
+        width: w,
+        height: h,
+        data,
+    })
+}
+
+/// Normalizes shell bitmaps to premultiplied alpha.
+fn fix_alpha(data: &mut [u8]) {
+    let px = data.as_chunks_mut::<4>().0;
+    if px.iter().all(|p| p[3] == 0) {
+        px.iter_mut().for_each(|p| p[3] = 255);
+        return;
+    }
+    let straight = px.iter().any(|p| p[0].max(p[1]).max(p[2]) > p[3]);
+    if straight {
+        for p in px {
+            let a = p[3] as u32;
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// Starts an app by the parsing name from [`installed_apps`].
+pub fn open_app(parsing: &str) -> crate::Result<()> {
+    let target = crate::wide(&format!("shell:AppsFolder\\{parsing}"));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(target.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: `info` and the target string outlive the call; no process handle is requested.
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fix_alpha;
+
+    /// Reads the real app list (machine dependent): `cargo test -p crow-win32 -- --ignored`.
+    #[test]
+    #[ignore]
+    fn lists_installed_apps() {
+        let _com = crate::com::init_sta().unwrap();
+        let mut apps = Vec::new();
+        let t = std::time::Instant::now();
+        super::installed_apps(40, |a| apps.push(a)).unwrap();
+        let with_icons = apps.iter().filter(|a| a.icon.is_some()).count();
+        println!(
+            "{} apps, {} with icons, {:?}",
+            apps.len(),
+            with_icons,
+            t.elapsed()
+        );
+        for a in apps.iter().take(8) {
+            println!("  {} <- {}", a.name, a.parsing);
+        }
+        assert!(!apps.is_empty());
+    }
+
+    #[test]
+    fn opaque_bitmaps_without_alpha_become_opaque() {
+        let mut d = vec![10, 20, 30, 0, 40, 50, 60, 0];
+        fix_alpha(&mut d);
+        assert_eq!(d, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn straight_alpha_is_premultiplied() {
+        let mut d = vec![255, 255, 255, 128, 0, 0, 0, 0];
+        fix_alpha(&mut d);
+        assert_eq!(&d[..4], &[128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn premultiplied_alpha_is_kept() {
+        let mut d = vec![100, 100, 100, 128, 0, 0, 0, 255];
+        fix_alpha(&mut d);
+        assert_eq!(d, vec![100, 100, 100, 128, 0, 0, 0, 255]);
+    }
+}

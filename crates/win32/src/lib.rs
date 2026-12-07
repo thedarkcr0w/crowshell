@@ -18,6 +18,7 @@ pub mod icon;
 pub mod monitor;
 pub mod msg;
 pub mod process;
+pub mod shell;
 pub mod taskbar;
 pub mod toplevel;
 pub mod wallpaper;

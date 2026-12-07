@@ -19,6 +19,8 @@ cargo test
 .\target\release\crowshell.exe --keep-taskbar              # the dock above the stock taskbar
 .\target\release\crowshell.exe --restore-taskbar           # put the stock taskbar back after a crash
 .\target\release\crowshell.exe --snapshot dock.png         # render the dock to a PNG, no display needed
+.\target\release\crowshell.exe --snapshot-launcher l.png dis  # the launcher, optionally with a query
+cargo test -p crow-win32 -- --ignored                      # machine-dependent checks (real app list)
 ```
 
 The dock runs in place of the stock taskbar (compatibility mode, ADR-0003): it sets the

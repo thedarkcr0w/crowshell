@@ -1,0 +1,709 @@
+//! The launcher behind the dock's Start tile (spec §5: installed apps, fuzzy local search).
+//!
+//! A glass panel above the dock: a search field and a grid of every installed app, from the
+//! shell's Applications folder (Start menu shortcuts and Store apps). Apps load on a worker
+//! thread with its own COM apartment, so opening the panel never waits for shell I/O. Typing
+//! filters with local fuzzy matching; Enter or a click starts the app; Esc, a click outside,
+//! or the Start tile closes it.
+//!
+//! The panel is its own window with its own handler. The dock talks to it only by posting
+//! [`TOGGLE`], never by calling into it, so neither handler can re-enter the other.
+//!
+//! Known gaps: no IME composition UI of our own (the default IME window is used), no pinned
+//! apps, no recent items, no power menu yet; the app list is read once at startup.
+
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Pixels, Rect, Renderer, TextStyle};
+use crow_win32::monitor::{self, MonitorRects};
+use crow_win32::msg::*;
+use crow_win32::shell::{self, AppEntry};
+use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
+
+use crate::glass::Glass;
+use crate::search;
+use crate::theme::*;
+
+/// Posted by the dock: `wparam` = top of the bar (screen pixels, as i32), `lparam` = center x.
+pub const TOGGLE: u32 = WM_APP + 20;
+const APPS_READY: u32 = WM_APP + 21;
+const FRAME: u32 = WM_APP + 22;
+
+// Panel geometry, DIPs.
+const COLS: usize = 6;
+const PAD: f32 = 20.0;
+const GAP: f32 = 4.0;
+const TILE_W: f32 = 96.0;
+const TILE_H: f32 = 92.0;
+const APP_ICON: f32 = 40.0;
+const SEARCH_H: f32 = 44.0;
+const HEADER_H: f32 = 34.0;
+const ROWS: usize = 4;
+const PANEL_W: f32 = 2.0 * PAD + COLS as f32 * TILE_W + (COLS - 1) as f32 * GAP;
+const GRID_Y: f32 = PAD + SEARCH_H + HEADER_H;
+const GRID_H: f32 = ROWS as f32 * (TILE_H + GAP) - GAP;
+const PANEL_H: f32 = GRID_Y + GRID_H + PAD;
+const PANEL_RADIUS: f32 = 20.0;
+/// Shadow margins around the panel; small at the bottom so the shadow never covers the dock.
+const M_SIDE: f32 = 28.0;
+const M_BOTTOM: f32 = 10.0;
+/// Space between the panel and the dock bar.
+const ABOVE_BAR: f32 = 12.0;
+
+const PANEL_TINT: Color = Color::rgba(28, 28, 32, 0.78);
+const PANEL_BLUR: f32 = 30.0;
+
+/// Document-like files in the Applications folder that the Start menu also lists but that are
+/// not apps (help files, read-me files, folders of examples).
+fn is_clutter(a: &AppEntry) -> bool {
+    let name = a.name.to_lowercase();
+    if name.starts_with("uninstall") {
+        return true;
+    }
+    let p = a.parsing.to_lowercase();
+    if !p.contains(":\\") {
+        return false; // app user model ID or known-folder path: a real app
+    }
+    match p.rsplit_once('.') {
+        Some((_, ext)) if !ext.contains('\\') => {
+            !matches!(ext, "exe" | "lnk" | "msc" | "bat" | "cmd" | "appref-ms")
+        }
+        _ => true, // a folder
+    }
+}
+
+struct LApp {
+    name: Vec<u16>,
+    search_name: String,
+    parsing: String,
+    icon: Option<Image>,
+}
+
+struct Styles {
+    search: TextStyle,
+    header: TextStyle,
+    count: TextStyle,
+    tile: TextStyle,
+    empty: TextStyle,
+}
+
+/// The launcher's state and drawing, shared by the window and `--snapshot-launcher`.
+pub struct Model {
+    pub renderer: Renderer,
+    styles: Styles,
+    apps: Vec<LApp>,
+    pub loading: bool,
+    query: String,
+    results: Vec<usize>,
+    selected: usize,
+    hover: Option<usize>,
+    scroll: f32,
+}
+
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+impl Model {
+    pub fn new() -> crow_render::Result<Self> {
+        let renderer = Renderer::new()?;
+        use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
+        let styles = Styles {
+            search: renderer.text_style(FONT, 15.0, N, Align::Leading)?,
+            header: renderer.text_style(FONT, 12.0, S, Align::Leading)?,
+            count: renderer.text_style(FONT, 11.0, N, Align::Trailing)?,
+            tile: renderer.text_style(FONT, 11.0, N, Align::Center)?,
+            empty: renderer.text_style(FONT, 13.0, N, Align::Center)?,
+        };
+        Ok(Self {
+            renderer,
+            styles,
+            apps: Vec::new(),
+            loading: true,
+            query: String::new(),
+            results: Vec::new(),
+            selected: 0,
+            hover: None,
+            scroll: 0.0,
+        })
+    }
+
+    pub fn add(&mut self, a: AppEntry) {
+        if is_clutter(&a) || self.apps.iter().any(|x| x.parsing == a.parsing) {
+            return;
+        }
+        let icon = a.icon.and_then(|b| {
+            self.renderer
+                .image_from_pixels(
+                    &Pixels {
+                        width: b.width,
+                        height: b.height,
+                        data: b.data,
+                    },
+                    dpi::BASE_DPI as f32 * b.width as f32 / APP_ICON,
+                )
+                .ok()
+        });
+        let pos = self
+            .apps
+            .partition_point(|x| x.search_name < a.name.to_lowercase());
+        self.apps.insert(
+            pos,
+            LApp {
+                name: utf16(&a.name),
+                search_name: a.name.to_lowercase(),
+                parsing: a.parsing,
+                icon,
+            },
+        );
+    }
+
+    pub fn set_query(&mut self, q: &str) {
+        self.query = q.to_string();
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        let mut scored: Vec<(u32, usize)> = self
+            .apps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| search::score(&a.search_name, &self.query).map(|s| (s, i)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        self.results = scored.into_iter().map(|(_, i)| i).collect();
+        self.selected = 0;
+        self.hover = None;
+        self.scroll = 0.0;
+    }
+
+    fn rows(&self) -> usize {
+        self.results.len().div_ceil(COLS)
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.rows() as f32 * (TILE_H + GAP) - GAP - GRID_H).max(0.0)
+    }
+
+    /// Tile rectangle of result `i`, relative to the panel, before clipping to the grid.
+    fn tile(&self, i: usize) -> Rect {
+        let (row, col) = (i / COLS, i % COLS);
+        Rect::new(
+            PAD + col as f32 * (TILE_W + GAP),
+            GRID_Y + row as f32 * (TILE_H + GAP) - self.scroll,
+            TILE_W,
+            TILE_H,
+        )
+    }
+
+    fn tile_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !(GRID_Y..GRID_Y + GRID_H).contains(&y) {
+            return None;
+        }
+        (0..self.results.len()).find(|&i| self.tile(i).contains(x, y))
+    }
+
+    fn scroll_into_view(&mut self, i: usize) {
+        let t = self.tile(i);
+        if t.y < GRID_Y {
+            self.scroll -= GRID_Y - t.y;
+        } else if t.bottom() > GRID_Y + GRID_H {
+            self.scroll += t.bottom() - (GRID_Y + GRID_H);
+        }
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let n = self.results.len();
+        if n == 0 {
+            return;
+        }
+        let next = (self.selected as isize + delta).clamp(0, n as isize - 1) as usize;
+        self.selected = next;
+        self.scroll_into_view(next);
+    }
+
+    fn parsing(&self, result: usize) -> Option<&str> {
+        let i = *self.results.get(result)?;
+        Some(&self.apps[i].parsing)
+    }
+
+    /// Draws the panel with its top-left corner at `o` (DIPs). `glass` covers the whole
+    /// surface and is drawn at the canvas origin.
+    pub fn draw(&self, c: &mut Canvas<'_>, o: (f32, f32), glass: Option<&Image>) {
+        let panel = Rect::new(o.0, o.1, PANEL_W, PANEL_H);
+        c.shadow(panel, PANEL_RADIUS, 8.0, 28.0, Color::rgba(0, 0, 0, 0.45));
+        match glass {
+            Some(img) => {
+                c.fill_round_rect_image(img, panel, PANEL_RADIUS);
+                c.fill_round_rect(panel, PANEL_RADIUS, PANEL_TINT);
+            }
+            None => c.fill_round_rect(panel, PANEL_RADIUS, SURFACE_SOLID),
+        }
+        c.fill_round_rect_vgradient(
+            Rect::new(panel.x + 1.0, panel.y + 1.0, panel.w - 2.0, 80.0),
+            PANEL_RADIUS - 1.0,
+            HIGHLIGHT,
+            HIGHLIGHT.with_alpha(0.0),
+        );
+        c.stroke_round_rect(panel.inset(0.5, 0.5), PANEL_RADIUS - 0.5, BORDER, 1.0);
+
+        let at = |r: Rect| r.offset(o.0, o.1);
+
+        // Search field.
+        let field = at(Rect::new(PAD, PAD, PANEL_W - 2.0 * PAD, SEARCH_H));
+        c.fill_round_rect(field, 12.0, CARD);
+        c.stroke_round_rect(field.inset(0.5, 0.5), 11.5, BORDER.with_alpha(0.08), 1.0);
+        let (gx, gy) = (field.x + 20.0, field.y + field.h / 2.0 - 1.0);
+        c.stroke_ellipse(gx, gy, 6.0, 6.0, MUTED, 1.6);
+        c.line((gx + 4.4, gy + 4.4), (gx + 8.5, gy + 8.5), MUTED, 1.8);
+        let text_rect = Rect::new(field.x + 38.0, field.y, field.w - 50.0, field.h);
+        if self.query.is_empty() {
+            c.text(&utf16("Search apps"), &self.styles.search, text_rect, FAINT);
+            c.fill_rect(Rect::new(text_rect.x, field.y + 13.0, 1.5, 18.0), ACCENT);
+        } else {
+            let q = utf16(&self.query);
+            c.text(&q, &self.styles.search, text_rect, TEXT);
+            let w = self
+                .renderer
+                .measure(&q, &self.styles.search)
+                .min(text_rect.w);
+            c.fill_rect(
+                Rect::new(text_rect.x + w + 1.0, field.y + 13.0, 1.5, 18.0),
+                ACCENT,
+            );
+        }
+
+        // Header.
+        let header = at(Rect::new(
+            PAD + 4.0,
+            PAD + SEARCH_H,
+            PANEL_W - 2.0 * PAD - 8.0,
+            HEADER_H,
+        ));
+        let title = if self.query.is_empty() {
+            "All apps"
+        } else {
+            "Best matches"
+        };
+        c.text(&utf16(title), &self.styles.header, header, TEXT);
+        let count = if self.loading {
+            format!("{} apps · loading", self.apps.len())
+        } else {
+            format!("{} apps", self.results.len())
+        };
+        c.text(&utf16(&count), &self.styles.count, header, MUTED);
+
+        // Grid (only visible rows are drawn).
+        let grid = at(Rect::new(PAD, GRID_Y, PANEL_W - 2.0 * PAD, GRID_H));
+        if self.results.is_empty() {
+            let msg = if self.loading && self.apps.is_empty() {
+                "Loading apps…"
+            } else {
+                "No apps match"
+            };
+            c.text(&utf16(msg), &self.styles.empty, grid, MUTED);
+            return;
+        }
+        let first_row = (self.scroll / (TILE_H + GAP)) as usize;
+        for i in first_row * COLS..((first_row + ROWS + 1) * COLS).min(self.results.len()) {
+            let t = self.tile(i);
+            if t.bottom() <= GRID_Y || t.y >= GRID_Y + GRID_H {
+                continue;
+            }
+            let t = at(t);
+            let app = &self.apps[self.results[i]];
+            let selected = i == self.selected;
+            if self.hover == Some(i) {
+                c.fill_round_rect(t, TILE_RADIUS, CARD_HOVER);
+            } else if selected {
+                c.fill_round_rect(t, TILE_RADIUS, CARD);
+            }
+            if selected {
+                c.stroke_round_rect(
+                    t.inset(0.5, 0.5),
+                    TILE_RADIUS - 0.5,
+                    ACCENT.with_alpha(0.7),
+                    1.0,
+                );
+            }
+            let ir = Rect::new(t.x + (t.w - APP_ICON) / 2.0, t.y + 12.0, APP_ICON, APP_ICON);
+            match &app.icon {
+                Some(img) => c.image(img, ir, 1.0),
+                None => c.fill_round_rect(ir, 10.0, CARD_HOVER),
+            }
+            c.text(
+                &app.name,
+                &self.styles.tile,
+                Rect::new(t.x + 6.0, t.y + 58.0, t.w - 12.0, 22.0),
+                TEXT,
+            );
+        }
+    }
+}
+
+/// The panel's window handler.
+pub struct Launcher {
+    model: Model,
+    rx: Receiver<AppEntry>,
+    surface: Option<LayeredSurface>,
+    visible: bool,
+    rect: Option<PxRect>,
+    glass: Option<(PxRect, Image)>,
+    frame_pending: bool,
+    tracking_leave: bool,
+    pressed: Option<usize>,
+}
+
+impl Launcher {
+    /// Creates the handler and starts loading apps for the window `win` will be. Call
+    /// [`Launcher::start`] with the window once it exists.
+    pub fn new() -> crow_render::Result<(Self, StartLoad)> {
+        let (tx, rx) = channel();
+        Ok((
+            Self {
+                model: Model::new()?,
+                rx,
+                surface: None,
+                visible: false,
+                rect: None,
+                glass: None,
+                frame_pending: false,
+                tracking_leave: false,
+                pressed: None,
+            },
+            StartLoad { tx },
+        ))
+    }
+
+    fn request_frame(&mut self, win: Win) {
+        if self.visible && !self.frame_pending {
+            self.frame_pending = true;
+            win.post(FRAME, 0, 0);
+        }
+    }
+
+    /// Takes everything the worker produced so far. Also notices when it finished (the
+    /// channel closes), even if its last notification was consumed by a nested loop.
+    fn drain(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(a) => {
+                    self.model.add(a);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    changed |= self.model.loading;
+                    self.model.loading = false;
+                    break;
+                }
+            }
+        }
+        if changed {
+            let (q, sel) = (self.model.query.clone(), self.model.selected);
+            let scroll = self.model.scroll;
+            self.model.set_query(&q);
+            self.model.selected = sel.min(self.model.results.len().saturating_sub(1));
+            self.model.scroll = scroll.min(self.model.max_scroll());
+        }
+        changed
+    }
+
+    fn show(&mut self, win: Win, bar_top: i32, center_x: i32) {
+        let d = win.dpi();
+        let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);
+        let h = dpi::to_px(PANEL_H + M_SIDE + M_BOTTOM, d);
+        let bottom = bar_top - dpi::to_px(ABOVE_BAR - M_BOTTOM, d);
+        let rect = PxRect {
+            left: center_x - w / 2,
+            top: bottom - h,
+            right: center_x - w / 2 + w,
+            bottom,
+        };
+        if self.glass.as_ref().map(|(r, _)| *r) != Some(rect) {
+            self.glass = monitor::primary().and_then(|mon: MonitorRects| {
+                let sigma = PANEL_BLUR * d as f32 / dpi::BASE_DPI as f32;
+                let g = Glass::build(&self.model.renderer, mon, rect, sigma, GLASS_SATURATION)?;
+                let img = self
+                    .model
+                    .renderer
+                    .image_from_pixels(&g.crop(rect), d as f32)
+                    .ok()?;
+                Some((rect, img))
+            });
+        }
+        self.rect = Some(rect);
+        self.drain();
+        self.model.set_query("");
+        self.visible = true;
+        self.render(win); // draw before showing, so the first frame is complete
+        if !win.show_and_activate() {
+            eprintln!("launcher activation refused (foreground lock)");
+        }
+    }
+
+    fn hide(&mut self, win: Win) {
+        if self.visible {
+            self.visible = false;
+            self.pressed = None;
+            win.set_visible(false);
+        }
+    }
+
+    fn render(&mut self, win: Win) {
+        self.frame_pending = false;
+        let (Some(rect), true) = (self.rect, self.visible) else {
+            return;
+        };
+        let surface = self.surface.get_or_insert_with(|| LayeredSurface::new(win));
+        let model = &self.model;
+        let glass = self.glass.as_ref().map(|(_, i)| i);
+        let r = surface.draw(&model.renderer, rect, win.dpi(), |c| {
+            model.draw(c, (M_SIDE, M_SIDE), glass);
+        });
+        if let Err(e) = r {
+            eprintln!("launcher draw failed: {e}");
+        }
+    }
+
+    fn launch(&mut self, win: Win, result: usize) {
+        if let Some(p) = self.model.parsing(result).map(str::to_string) {
+            self.hide(win);
+            if let Err(e) = shell::open_app(&p) {
+                eprintln!("could not start {p}: {e}");
+            }
+        }
+    }
+
+    fn panel_point(&self, win: Win, m: &Msg) -> (f32, f32) {
+        let (x, y) = m.point();
+        let d = win.dpi();
+        (dpi::to_dips(x, d) - M_SIDE, dpi::to_dips(y, d) - M_SIDE)
+    }
+}
+
+/// Starts the app worker once the launcher window exists (it needs the window to notify).
+pub struct StartLoad {
+    tx: std::sync::mpsc::Sender<AppEntry>,
+}
+
+impl StartLoad {
+    pub fn start(self, win: Win, dpi_now: u32) {
+        let px = dpi::to_px(APP_ICON, dpi_now).max(16) as u32;
+        let tx = self.tx;
+        let spawned = std::thread::Builder::new()
+            .name("launcher-apps".into())
+            .spawn(move || {
+                let _com = crow_win32::com::init_sta();
+                let mut n = 0u32;
+                let r = shell::installed_apps(px, |a| {
+                    if tx.send(a).is_ok() {
+                        n += 1;
+                        if n % 24 == 1 {
+                            win.post(APPS_READY, 0, 0);
+                        }
+                    }
+                });
+                if let Err(e) = r {
+                    eprintln!("app list unavailable: {e}");
+                }
+                drop(tx); // closes the channel: the launcher sees loading finished
+                win.post(APPS_READY, 0, 0);
+            });
+        if let Err(e) = spawned {
+            eprintln!("could not start the app worker: {e}");
+        }
+    }
+}
+
+impl WindowHandler for Launcher {
+    fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        match m.id {
+            TOGGLE => {
+                if self.visible {
+                    self.hide(win);
+                } else {
+                    self.show(win, m.wparam as u32 as i32, m.lparam as i32);
+                }
+                Some(0)
+            }
+            APPS_READY => {
+                if self.drain() {
+                    self.request_frame(win);
+                }
+                Some(0)
+            }
+            FRAME => {
+                self.render(win);
+                Some(0)
+            }
+            WM_PAINT => {
+                win.paint(|| ());
+                Some(0)
+            }
+            WM_ACTIVATE => {
+                if (m.wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                    self.hide(win);
+                }
+                None
+            }
+            WM_CHAR => {
+                let ch = m.wparam as u32;
+                let mut q = self.model.query.clone();
+                match ch {
+                    0x08 => {
+                        q.pop();
+                    }
+                    0x7F => {
+                        // Ctrl+Backspace: delete the last word.
+                        let t = q.trim_end().len();
+                        q.truncate(t);
+                        let cut = q.rfind(' ').map_or(0, |i| i + 1);
+                        q.truncate(cut);
+                    }
+                    c if c >= 0x20 => {
+                        if let Some(c) = char::from_u32(c) {
+                            q.push(c);
+                        }
+                    }
+                    _ => return Some(0), // Enter, Esc and other controls come as WM_KEYDOWN
+                }
+                if q != self.model.query {
+                    self.model.set_query(&q);
+                    self.request_frame(win);
+                }
+                Some(0)
+            }
+            WM_KEYDOWN => {
+                let k = m.vkey();
+                if k == VK_ESCAPE.0 {
+                    if self.model.query.is_empty() {
+                        self.hide(win);
+                    } else {
+                        self.model.set_query("");
+                        self.request_frame(win);
+                    }
+                } else if k == VK_RETURN.0 {
+                    let sel = self.model.selected;
+                    self.launch(win, sel);
+                } else if k == VK_RIGHT.0 {
+                    self.model.move_selection(1);
+                } else if k == VK_LEFT.0 {
+                    self.model.move_selection(-1);
+                } else if k == VK_DOWN.0 {
+                    self.model.move_selection(COLS as isize);
+                } else if k == VK_UP.0 {
+                    self.model.move_selection(-(COLS as isize));
+                } else if k == VK_NEXT.0 {
+                    self.model.move_selection((COLS * ROWS) as isize);
+                } else if k == VK_PRIOR.0 {
+                    self.model.move_selection(-((COLS * ROWS) as isize));
+                } else {
+                    return None;
+                }
+                self.request_frame(win);
+                Some(0)
+            }
+            WM_MOUSEMOVE => {
+                if !self.tracking_leave {
+                    win.track_mouse_leave();
+                    self.tracking_leave = true;
+                }
+                let (x, y) = self.panel_point(win, &m);
+                let hover = self.model.tile_at(x, y);
+                if hover != self.model.hover {
+                    self.model.hover = hover;
+                    self.request_frame(win);
+                }
+                Some(0)
+            }
+            WM_MOUSELEAVE => {
+                self.tracking_leave = false;
+                if self.model.hover.take().is_some() {
+                    self.request_frame(win);
+                }
+                Some(0)
+            }
+            WM_MOUSEWHEEL => {
+                let notches = m.wheel_delta() as f32 / 120.0;
+                let next = (self.model.scroll - notches * (TILE_H + GAP))
+                    .clamp(0.0, self.model.max_scroll());
+                if next != self.model.scroll {
+                    self.model.scroll = next;
+                    self.model.hover = None;
+                    self.request_frame(win);
+                }
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = self.panel_point(win, &m);
+                self.pressed = self.model.tile_at(x, y);
+                Some(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = self.panel_point(win, &m);
+                let hit = self.model.tile_at(x, y);
+                if hit.is_some() && hit == self.pressed.take() {
+                    self.launch(win, hit.unwrap_or(0));
+                }
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Renders the launcher over the wallpaper to a PNG (reads the app list synchronously).
+pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
+    let mon = monitor::primary().ok_or_else(crow_win32::Error::empty)?;
+    let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(dpi::system_dpi);
+    let mut model = Model::new()?;
+    let px = dpi::to_px(APP_ICON, d).max(16) as u32;
+    shell::installed_apps(px, |a| model.add(a))?;
+    model.loading = false;
+    model.set_query(query);
+    if model.results.len() > 2 {
+        model.hover = Some(2);
+    }
+    let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);
+    let h = dpi::to_px(PANEL_H + M_SIDE + M_BOTTOM, d);
+    let rect = PxRect {
+        left: mon.monitor.left + (mon.monitor.width() - w) / 2,
+        top: mon.work.bottom - dpi::to_px(BAR_H + 2.0 * EDGE, d) - h,
+        right: mon.monitor.left + (mon.monitor.width() - w) / 2 + w,
+        bottom: mon.work.bottom - dpi::to_px(BAR_H + 2.0 * EDGE, d),
+    };
+    let sigma = PANEL_BLUR * d as f32 / dpi::BASE_DPI as f32;
+    let glass = Glass::build(&model.renderer, mon, rect, sigma, GLASS_SATURATION).and_then(|g| {
+        model
+            .renderer
+            .image_from_pixels(&g.crop(rect), d as f32)
+            .ok()
+    });
+    let bg = Glass::build(&model.renderer, mon, rect, 0.0, 1.0).and_then(|g| {
+        model
+            .renderer
+            .image_from_pixels(&g.crop(rect), d as f32)
+            .ok()
+    });
+    model
+        .renderer
+        .snapshot(rect.width() as u32, rect.height() as u32, d, path, |c| {
+            let (cw, ch) = c.size();
+            if let Some(bg) = &bg {
+                c.image(bg, Rect::new(0.0, 0.0, cw, ch), 1.0);
+            }
+            model.draw(c, (M_SIDE, M_SIDE), glass.as_ref());
+        })?;
+    println!(
+        "launcher snapshot {path}: {} apps, {} shown",
+        model.apps.len(),
+        model.results.len()
+    );
+    Ok(0)
+}

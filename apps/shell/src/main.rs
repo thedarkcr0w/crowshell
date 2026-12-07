@@ -19,6 +19,7 @@
 //! crowshell --keep-taskbar     # run the dock above the stock taskbar
 //! crowshell --restore-taskbar  # put the stock taskbar back (after a crash) and exit
 //! crowshell --snapshot out.png # render the dock over the wallpaper to a PNG and exit
+//! crowshell --snapshot-launcher out.png [query]  # the same for the launcher
 //! ```
 
 #![forbid(unsafe_code)]
@@ -27,7 +28,9 @@
 mod apps;
 mod dock;
 mod glass;
+mod launcher;
 mod layout;
+mod search;
 mod stock_taskbar;
 mod theme;
 
@@ -52,6 +55,7 @@ use theme::{BAR_H, EDGE, GLASS_BLUR, GLASS_SATURATION, SHADOW_X};
 
 const CLASS: &str = "CrowShell.Dock";
 const TOOLTIP_CLASS: &str = "CrowShell.Tooltip";
+const LAUNCHER_CLASS: &str = "CrowShell.Launcher";
 
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
 const NOTIFY_APPBAR: u32 = WM_APP + 2;
@@ -138,6 +142,7 @@ impl Tooltip {
 }
 
 struct App {
+    launcher: Option<(Window, WindowClass)>,
     hide_taskbar: bool,
     stock: Option<StockTaskbar>,
     hotkey: Option<HotKey>,
@@ -161,6 +166,7 @@ struct App {
 impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         Ok(Self {
+            launcher: None,
             hide_taskbar,
             stock: None,
             hotkey: None,
@@ -210,6 +216,10 @@ impl App {
             Err(e) => eprintln!("Ctrl+Alt+Shift+R unavailable: {e}"),
         }
         self.register_appbar(win);
+        match create_launcher(win.dpi()) {
+            Ok(l) => self.launcher = Some(l),
+            Err(e) => eprintln!("launcher unavailable: {e}"),
+        }
         match Tooltip::create() {
             Ok(t) => self.tooltip = Some(t),
             Err(e) => eprintln!("tooltips unavailable: {e}"),
@@ -256,6 +266,20 @@ impl App {
         match AppBar::register(win, NOTIFY_APPBAR) {
             Ok(ab) => self.appbar = Some(ab),
             Err(e) => eprintln!("appbar registration failed, not reserving screen space: {e}"),
+        }
+    }
+
+    /// Opens or closes the launcher above the bar. Without a launcher (creation failed), the
+    /// Start tile opens the Windows Start menu (`DefWindowProc` handles `SC_TASKLIST`).
+    fn toggle_launcher(&self, win: Win) {
+        match (&self.launcher, self.rect) {
+            (Some((w, _)), Some(rect)) => {
+                let bar_top = rect.top + dpi::to_px(EDGE, win.dpi());
+                let center = rect.left + rect.width() / 2;
+                w.win()
+                    .post(launcher::TOGGLE, bar_top as u32 as usize, center as isize);
+            }
+            _ => win.post(WM_SYSCOMMAND, SC_TASKLIST, 0),
         }
     }
 
@@ -572,9 +596,7 @@ impl WindowHandler for App {
                 if hit.is_some() && hit == pressed {
                     match hit {
                         Some(Hit::App(i)) => self.dock.click_app(i),
-                        // Until CrowShell has its own launcher, the Start tile opens the
-                        // Windows Start menu (DefWindowProc handles SC_TASKLIST).
-                        Some(Hit::Start) => win.post(WM_SYSCOMMAND, SC_TASKLIST, 0),
+                        Some(Hit::Start) => self.toggle_launcher(win),
                         Some(Hit::Clock) if self.dock.quit_armed => win.close(),
                         _ => {}
                     }
@@ -626,6 +648,7 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_CLOCK);
                 win.kill_timer(TIMER_QUIT_DISARM);
                 self.tooltip = None;
+                self.launcher = None;
                 self.hotkey = None;
                 self.appbar = None; // ABM_REMOVE: give the band back
                 self.stock = None; // restore the stock taskbar
@@ -642,6 +665,7 @@ enum Mode {
     Run { hide_taskbar: bool },
     RestoreTaskbar,
     Snapshot(String),
+    SnapshotLauncher(String, String),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -657,6 +681,10 @@ fn parse_args() -> Result<Mode, String> {
             "--restore-taskbar" => mode = Mode::RestoreTaskbar,
             "--snapshot" => {
                 mode = Mode::Snapshot(it.next().ok_or("--snapshot needs a file path")?);
+            }
+            "--snapshot-launcher" => {
+                let path = it.next().ok_or("--snapshot-launcher needs a file path")?;
+                mode = Mode::SnapshotLauncher(path, it.next().unwrap_or_default());
             }
             "-h" | "--help" => return Err(String::new()),
             v => return Err(format!("unknown argument {v}")),
@@ -708,6 +736,7 @@ fn main() -> ExitCode {
             Ok(0)
         }
         Mode::Snapshot(path) => snapshot(&path),
+        Mode::SnapshotLauncher(path, query) => launcher::snapshot(&path, &query),
     };
     match result {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
@@ -716,6 +745,22 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Creates the (hidden) launcher window and starts loading the app list in the background.
+fn create_launcher(dpi_now: u32) -> crow_win32::Result<(Window, WindowClass)> {
+    let class = WindowClass::register(LAUNCHER_CLASS)?;
+    let (handler, load) = launcher::Launcher::new()?;
+    let opts = WindowOptions {
+        title: "CrowShell launcher".into(),
+        kind: WindowKind::LayeredPopup,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(handler))?;
+    load.start(window.win(), dpi_now);
+    Ok((window, class))
 }
 
 fn run(hide_taskbar: bool) -> crow_win32::Result<i32> {

@@ -85,6 +85,10 @@ pub enum WindowKind {
     /// `UpdateLayeredWindow` by `crow_render::LayeredSurface`). Fully transparent pixels let
     /// clicks through.
     LayeredDock,
+    /// A layered popup that can take focus and keyboard input (launcher, menus): borderless,
+    /// topmost, out of Alt+Tab, per-pixel alpha. Created hidden; show it with
+    /// [`Win::show_and_activate`].
+    LayeredPopup,
     /// A layered, click-through overlay (tooltips): like `LayeredDock`, plus
     /// `WS_EX_TRANSPARENT`, so it never takes mouse input. Created hidden.
     Overlay,
@@ -149,6 +153,9 @@ impl Window {
                 WS_POPUP,
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             ),
+            WindowKind::LayeredPopup => {
+                (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED)
+            }
             WindowKind::Overlay => (
                 WS_POPUP,
                 WS_EX_TOOLWINDOW
@@ -362,6 +369,15 @@ impl Win {
         let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
         // SAFETY: valid owned window; the return value is the previous visibility state.
         let _ = unsafe { ShowWindow(self.0.raw(), cmd) };
+    }
+
+    /// Shows the window and brings it to the foreground (allowed while our process has the
+    /// user's last input, for example right after a click on the dock). Returns whether
+    /// activation was granted.
+    pub fn show_and_activate(self) -> bool {
+        // SAFETY: valid owned window; the return value is the previous visibility state.
+        let _ = unsafe { ShowWindow(self.0.raw(), SW_SHOWNORMAL) };
+        self.0.activate()
     }
 
     /// One-shot or repeating timer delivered as `WM_TIMER` with `wparam == id`. Timers wake
