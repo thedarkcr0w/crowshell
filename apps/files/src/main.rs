@@ -11,6 +11,9 @@
 //! crowshell-files [folder]                   # open the window
 //! crowshell-files --snapshot out.png [folder] # render offscreen to a PNG and exit
 //! ```
+//!
+//! The Analyze (disk usage) button shows only with `files.analyze = true` in settings.ini
+//! (CrowShell Settings > Apps); it is re-read whenever the window is activated.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -79,7 +82,6 @@ const TILE_W: f32 = 132.0;
 const TILE_H: f32 = 132.0;
 const TILE_GAP: f32 = 6.0;
 const THUMB: f32 = 88.0;
-const NAV_BUTTONS: f32 = 7.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ViewMode {
@@ -172,6 +174,8 @@ struct Model {
     thumb_px: u32,
     /// The disk usage view of the current folder, while it is open.
     analysis: Option<analyze_view::Analysis>,
+    /// The Analyze button is shown (setting `files.analyze`, off by default).
+    analyze_enabled: bool,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -231,6 +235,7 @@ impl Model {
             pending: HashSet::new(),
             thumb_px: 0,
             analysis: None,
+            analyze_enabled: crow_config::Settings::load().files_analyze,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -340,6 +345,14 @@ impl Model {
         self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
         if let Some(k) = self.selected {
             self.scroll = (k as f32 * ROW_H - 120.0).max(0.0);
+        }
+    }
+
+    /// Re-reads the settings this app uses (changed in CrowShell Settings meanwhile).
+    fn reload_settings(&mut self) {
+        self.analyze_enabled = crow_config::Settings::load().files_analyze;
+        if !self.analyze_enabled {
+            self.analysis = None;
         }
     }
 
@@ -554,22 +567,25 @@ impl Model {
         ]
     }
 
-    fn nav_buttons(&self) -> [(Nav, Rect); 7] {
+    fn nav_buttons(&self) -> Vec<(Nav, Rect)> {
         let x = self.main_x();
         let b = |i: f32| Rect::new(x + i * 40.0, BAR_Y, BAR_H, BAR_H);
-        [
+        let mut v = vec![
             (Nav::Back, b(0.0)),
             (Nav::Forward, b(1.0)),
             (Nav::Up, b(2.0)),
             (Nav::Refresh, b(3.0)),
             (Nav::NewFolder, b(4.0)),
             (Nav::ViewMode, b(5.0)),
-            (Nav::Analyze, b(6.0)),
-        ]
+        ];
+        if self.analyze_enabled {
+            v.push((Nav::Analyze, b(6.0)));
+        }
+        v
     }
 
     fn path_field(&self, size: (f32, f32)) -> Rect {
-        let x = self.main_x() + NAV_BUTTONS * 40.0 + 4.0;
+        let x = self.main_x() + self.nav_buttons().len() as f32 * 40.0 + 4.0;
         Rect::new(x, BAR_Y, size.0 - M - SEARCH_W - 10.0 - x, BAR_H)
     }
 
@@ -1382,6 +1398,7 @@ impl WindowHandler for App {
             WM_ACTIVATE => {
                 // Coming back to the window: show changes made meanwhile.
                 if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE {
+                    self.model.reload_settings();
                     self.model.reload();
                     win.invalidate();
                 }
@@ -1723,6 +1740,7 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         }
     }
     if std::env::var_os("CROWSHELL_SNAPSHOT_ANALYZE").is_some() {
+        m.analyze_enabled = true;
         let Some(tree) = analyze::scan_blocking(&m.cwd) else {
             eprintln!("scan of {} failed", m.cwd.display());
             return Ok(());

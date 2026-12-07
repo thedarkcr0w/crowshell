@@ -4,13 +4,14 @@
 //! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
 //!   window previews. Saved to the user's settings file on every change; the running dock is
 //!   told to re-read it (registered message `CrowShell.SettingsChanged`).
+//! - **Apps**: options for CrowShell's apps (the Files disk usage analyzer, off by default).
 //! - **Windows settings**: Display, Sound, Network, Bluetooth, Personalization, Apps, Power,
 //!   Windows Update (`ms-settings:` pages).
 //! - **About**.
 //!
 //! ```text
 //! crowshell-settings                    # open the window
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..2)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..3)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -37,8 +38,9 @@ const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 38.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 3] = [
+const SECTIONS: [(char, &str); 4] = [
     ('\u{E75B}', "Dock"),
+    ('\u{E71D}', "Apps"),
     ('\u{E713}', "Windows settings"),
     ('\u{E946}', "About"),
 ];
@@ -101,6 +103,7 @@ enum Toggle {
     Tooltips,
     Previews,
     PcInfo,
+    FilesAnalyze,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -241,6 +244,16 @@ impl Model {
         ]
     }
 
+    /// Switches for CrowShell's apps.
+    fn app_toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 1] {
+        [(
+            Toggle::FilesAnalyze,
+            "Files: disk usage analyzer",
+            "Show the Analyze button in Files (folder sizes and a treemap, WinDirStat-style).",
+            self.settings.files_analyze,
+        )]
+    }
+
     fn switch_rect(row: Rect) -> Rect {
         Rect::new(
             row.right() - 16.0 - 44.0,
@@ -282,7 +295,13 @@ impl Model {
                     .find(|(i, _)| self.row(i + 1, size).contains(x, y))
                     .map(|(_, t)| Hit::Toggle(t.0))
             }
-            1 => (0..LINKS.len())
+            1 => self
+                .app_toggles()
+                .iter()
+                .enumerate()
+                .find(|(i, _)| self.row(*i, size).contains(x, y))
+                .map(|(_, t)| Hit::Toggle(t.0)),
+            2 => (0..LINKS.len())
                 .find(|&i| self.link_rect(i, size).contains(x, y))
                 .map(Hit::Link),
             _ => None,
@@ -317,6 +336,9 @@ impl Model {
             Hit::Toggle(Toggle::Tooltips) => self.settings.tooltips = !self.settings.tooltips,
             Hit::Toggle(Toggle::Previews) => self.settings.previews = !self.settings.previews,
             Hit::Toggle(Toggle::PcInfo) => self.settings.pc_info = !self.settings.pc_info,
+            Hit::Toggle(Toggle::FilesAnalyze) => {
+                self.settings.files_analyze = !self.settings.files_analyze
+            }
             Hit::Link(i) => {
                 if let Err(e) = crow_win32::shell::open(LINKS[i].3) {
                     self.note = Some((format!("Can't open {}: {}", LINKS[i].1, e.message()), true));
@@ -391,7 +413,12 @@ impl Model {
 
         match self.section {
             0 => self.draw_dock(c, size),
-            1 => self.draw_links(c, size),
+            1 => {
+                for (i, (t, title, sub, on)) in self.app_toggles().into_iter().enumerate() {
+                    self.draw_toggle(c, self.row(i, size), t, title, sub, on);
+                }
+            }
+            2 => self.draw_links(c, size),
             _ => self.draw_about(c, size),
         }
 
@@ -451,7 +478,20 @@ impl Model {
             );
         }
         for (i, (t, title, sub, on)) in self.toggles().into_iter().enumerate() {
-            let r = self.row(i + 1, size);
+            self.draw_toggle(c, self.row(i + 1, size), t, title, sub, on);
+        }
+    }
+
+    fn draw_toggle(
+        &self,
+        c: &mut Canvas<'_>,
+        r: Rect,
+        t: Toggle,
+        title: &str,
+        sub: &str,
+        on: bool,
+    ) {
+        {
             let hover = self.hover == Some(Hit::Toggle(t));
             c.fill_round_rect(r, 12.0, if hover { CARD_HOVER } else { CARD });
             let sw = Self::switch_rect(r);
@@ -698,7 +738,7 @@ fn run() -> crow_win32::Result<()> {
     Ok(())
 }
 
-/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=0, 1 or 2) for design review.
+/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=0 to 3) for design review.
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
     m.opaque = true;

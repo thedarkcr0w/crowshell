@@ -35,6 +35,8 @@ pub struct Settings {
     pub previews: bool,
     /// CPU, RAM and GPU load in the dock (samples every 2 seconds).
     pub pc_info: bool,
+    /// The Analyze (disk usage) button in Files. Off by default.
+    pub files_analyze: bool,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -47,6 +49,7 @@ impl Default for Settings {
             tooltips: true,
             previews: true,
             pc_info: true,
+            files_analyze: false,
             extra: Vec::new(),
         }
     }
@@ -88,6 +91,7 @@ impl Settings {
                 "dock.tooltips" => parse_bool(v).map(|b| s.tooltips = b).is_some(),
                 "dock.previews" => parse_bool(v).map(|b| s.previews = b).is_some(),
                 "dock.pc_info" => parse_bool(v).map(|b| s.pc_info = b).is_some(),
+                "files.analyze" => parse_bool(v).map(|b| s.files_analyze = b).is_some(),
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -112,8 +116,9 @@ impl Settings {
              dock.replace_taskbar = {}\n\
              dock.tooltips = {}\n\
              dock.previews = {}\n\
-             dock.pc_info = {}\n",
-            self.replace_taskbar, self.tooltips, self.previews, self.pc_info
+             dock.pc_info = {}\n\
+             files.analyze = {}\n",
+            self.replace_taskbar, self.tooltips, self.previews, self.pc_info, self.files_analyze
         );
         for l in &self.extra {
             out.push_str(l);
