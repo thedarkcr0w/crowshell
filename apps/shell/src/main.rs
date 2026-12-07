@@ -1620,59 +1620,6 @@ fn dock_monitor(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mon(x: i32, w: i32, h: i32) -> monitor::MonitorRects {
-        let r = PxRect {
-            left: x,
-            top: 0,
-            right: x + w,
-            bottom: h,
-        };
-        monitor::MonitorRects {
-            monitor: r,
-            work: r,
-        }
-    }
-
-    #[test]
-    fn dock_display_choices() {
-        let all = vec![(mon(0, 1280, 1024), true), (mon(1280, 2560, 1440), false)];
-        assert_eq!(
-            dock_monitor(&all, DockDisplay::Primary)
-                .unwrap()
-                .monitor
-                .left,
-            0
-        );
-        assert_eq!(
-            dock_monitor(&all, DockDisplay::Largest)
-                .unwrap()
-                .monitor
-                .left,
-            1280
-        );
-        assert_eq!(
-            dock_monitor(&all, DockDisplay::Index(1))
-                .unwrap()
-                .monitor
-                .left,
-            1280
-        );
-        // A display that is gone falls back to the primary one.
-        assert_eq!(
-            dock_monitor(&all, DockDisplay::Index(5))
-                .unwrap()
-                .monitor
-                .left,
-            0
-        );
-        assert!(dock_monitor(&[], DockDisplay::Primary).is_none());
-    }
-}
-
 /// A background app's display name: the executable's description, else its first tooltip,
 /// else the file name.
 fn tray_name(a: &crow_win32::tray::TrayApp) -> String {
@@ -1729,4 +1676,57 @@ fn snapshot_tray(path: &str) -> crow_win32::Result<i32> {
         })
         .collect();
     tray_panel::snapshot(path, apps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon(x: i32, w: i32, h: i32) -> monitor::MonitorRects {
+        let r = PxRect {
+            left: x,
+            top: 0,
+            right: x + w,
+            bottom: h,
+        };
+        monitor::MonitorRects {
+            monitor: r,
+            work: r,
+        }
+    }
+
+    #[test]
+    fn dock_display_choices() {
+        let all = vec![(mon(0, 1280, 1024), true), (mon(1280, 2560, 1440), false)];
+        assert_eq!(
+            dock_monitor(&all, DockDisplay::Primary)
+                .unwrap()
+                .monitor
+                .left,
+            0
+        );
+        assert_eq!(
+            dock_monitor(&all, DockDisplay::Largest)
+                .unwrap()
+                .monitor
+                .left,
+            1280
+        );
+        assert_eq!(
+            dock_monitor(&all, DockDisplay::Index(1))
+                .unwrap()
+                .monitor
+                .left,
+            1280
+        );
+        // A display that is gone falls back to the primary one.
+        assert_eq!(
+            dock_monitor(&all, DockDisplay::Index(5))
+                .unwrap()
+                .monitor
+                .left,
+            0
+        );
+        assert!(dock_monitor(&[], DockDisplay::Primary).is_none());
+    }
 }
