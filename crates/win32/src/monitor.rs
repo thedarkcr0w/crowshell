@@ -100,3 +100,41 @@ pub fn cursor() -> Option<(i32, i32)> {
         .ok()
         .map(|()| (p.x, p.y))
 }
+
+/// The monitor a fullscreen window covers, when `h` is one: its window rectangle covers the
+/// whole monitor (games, videos, F11). Maximized windows stop at the work area, so they do not
+/// count; the desktop (`Progman`, `WorkerW`) and this process's windows are not apps.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrect>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-monitorfromwindow>
+pub fn fullscreen_monitor(h: crate::Hwnd) -> Option<MonitorRects> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    if h.process_id() == Some(std::process::id()) {
+        return None;
+    }
+    let class = h.class_name();
+    if matches!(
+        class.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return None;
+    }
+    if !h.is_visible() || h.is_minimized() {
+        return None;
+    }
+    let mut r = RECT::default();
+    // SAFETY: `r` outlives the call; a stale handle fails.
+    unsafe { GetWindowRect(h.raw(), &mut r) }.ok()?;
+    // SAFETY: a plain query; DEFAULTTONULL returns null off-screen.
+    let hmon = unsafe { MonitorFromWindow(h.raw(), MONITOR_DEFAULTTONULL) };
+    if hmon.is_invalid() {
+        return None;
+    }
+    let (m, _) = rects(hmon)?;
+    let w = PxRect::from(r);
+    (w.left <= m.monitor.left
+        && w.top <= m.monitor.top
+        && w.right >= m.monitor.right
+        && w.bottom >= m.monitor.bottom)
+        .then_some(m)
+}

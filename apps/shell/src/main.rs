@@ -213,6 +213,8 @@ struct App {
     input_from: Option<usize>,
     /// Where the hover is shown (`None`: this dock).
     hover_on: Option<usize>,
+    /// The monitor a fullscreen app covers: the dock there is hidden.
+    fullscreen_on: Option<PxRect>,
     quick_open: bool,
     quick_closed_at: Option<std::time::Instant>,
     /// Endpoint ids of the outputs listed in quick settings, in order.
@@ -290,6 +292,7 @@ impl App {
             mirror_class: None,
             input_from: None,
             hover_on: None,
+            fullscreen_on: None,
             quick_open: false,
             quick_closed_at: None,
             quick_outputs: Vec::new(),
@@ -1544,6 +1547,9 @@ impl App {
         if let Some(st) = &self.stock {
             st.set_secondaries(!self.mirrors.is_empty());
         }
+        if self.fullscreen_on.is_some() {
+            self.apply_fullscreen(win);
+        }
     }
 
     /// Reserves a mirror's band on its monitor, builds its glass and places it.
@@ -1585,6 +1591,38 @@ impl App {
         m.rect = Some(rect);
     }
 
+    /// Hides the dock on the monitor a fullscreen app (game, video) covers, and shows it again
+    /// when that app leaves the foreground or fullscreen.
+    fn update_fullscreen(&mut self, win: Win) {
+        let fs = crow_win32::hwnd::foreground()
+            .and_then(monitor::fullscreen_monitor)
+            .map(|m| m.monitor);
+        if fs == self.fullscreen_on {
+            return;
+        }
+        self.fullscreen_on = fs;
+        self.apply_fullscreen(win);
+    }
+
+    fn apply_fullscreen(&mut self, win: Win) {
+        let fs = self.fullscreen_on;
+        let main_hidden = fs.is_some() && self.mon.map(|m| m.monitor) == fs;
+        win.set_visible(!main_hidden);
+        if main_hidden {
+            self.hide_preview(win);
+            if let Some(t) = self.tooltip.as_mut() {
+                t.hide();
+            }
+        }
+        for m in &self.mirrors {
+            m.window.win().set_visible(Some(m.mon.monitor) != fs);
+        }
+        if let Some(k) = &self.win_key {
+            k.set_fullscreen(fs.is_some());
+        }
+        self.request_frame(win);
+    }
+
     /// Handles a mirror's forwarded message as if it happened on that monitor: its rectangle
     /// and band stand in for this dock's while the handler runs.
     fn on_mirror_input(&mut self, win: Win, wparam: usize, lparam: isize) {
@@ -1594,15 +1632,16 @@ impl App {
         }
         match m.id {
             mirror::APPBAR => {
-                if matches!(
-                    appbar::decode(&Msg {
-                        id: NOTIFY_APPBAR,
-                        ..m
-                    }),
-                    Notification::PosChanged
-                ) {
-                    self.reserve_mirror(i);
-                    self.request_frame(win);
+                match appbar::decode(&Msg {
+                    id: NOTIFY_APPBAR,
+                    ..m
+                }) {
+                    Notification::PosChanged => {
+                        self.reserve_mirror(i);
+                        self.request_frame(win);
+                    }
+                    Notification::FullScreen(_) => self.update_fullscreen(win),
+                    _ => {}
                 }
                 return;
             }
@@ -1947,9 +1986,7 @@ impl WindowHandler for App {
                     Notification::PosChanged => self.reserve(win),
                     Notification::FullScreen(open) => {
                         self.topmost = !open;
-                        if let Some(k) = &self.win_key {
-                            k.set_fullscreen(open);
-                        }
+                        self.update_fullscreen(win);
                         self.place(win);
                     }
                     Notification::StateChange | Notification::Other => {}
@@ -2035,6 +2072,12 @@ impl WindowHandler for App {
             }
             NOTIFY_WINEVENTS => {
                 let (events, overflowed) = winevent::drain();
+                if events
+                    .iter()
+                    .any(|e| e.event == winevent::EVENT_SYSTEM_FOREGROUND)
+                {
+                    self.update_fullscreen(win);
+                }
                 self.follow_tray_menu(&events);
                 if let Some(s) = &self.stock
                     && events.iter().any(|e| {
