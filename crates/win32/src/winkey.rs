@@ -87,6 +87,8 @@ pub enum Action {
     TaskView = 20,
     /// Win+Shift+S or Print Screen: the screenshot tool.
     Screenshot = 21,
+    /// Win+. or Win+;: the emoji picker.
+    Emoji = 22,
 }
 
 impl Action {
@@ -114,6 +116,7 @@ impl Action {
             19 => Action::Clipboard,
             20 => Action::TaskView,
             21 => Action::Screenshot,
+            22 => Action::Emoji,
             _ => return None,
         })
     }
@@ -141,6 +144,7 @@ impl Action {
             0x58 => Some(Action::PowerMenu),       // X
             0x56 => Some(Action::Clipboard),       // V
             0x09 => Some(Action::TaskView),        // Tab
+            0xBE | 0xBA => Some(Action::Emoji),    // . and ;
             0x53 | 0x52 => Some(Action::Launcher), // S (search), R (run)
             _ => None,
         }

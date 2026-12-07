@@ -3,8 +3,8 @@
 //! <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput>
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL,
 };
 
 fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -36,6 +36,39 @@ pub fn send_paste() {
         key(v, true),
         key(VK_CONTROL, true),
     ];
+    // SAFETY: a slice of complete INPUT records.
+    unsafe {
+        SendInput(&keys, size_of::<INPUT>() as i32);
+    }
+}
+
+/// Types `text` into the foreground window as Unicode characters (`KEYEVENTF_UNICODE`, one
+/// press and release per UTF-16 unit), for the emoji picker.
+pub fn send_text(text: &str) {
+    let mut keys = Vec::new();
+    for unit in text.encode_utf16() {
+        for up in [false, true] {
+            keys.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: if up {
+                            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                        } else {
+                            KEYEVENTF_UNICODE
+                        },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
     // SAFETY: a slice of complete INPUT records.
     unsafe {
         SendInput(&keys, size_of::<INPUT>() as i32);

@@ -31,6 +31,8 @@ mod calendar_panel;
 mod clip_history;
 mod clip_panel;
 mod dock;
+mod emoji_data;
+mod emoji_panel;
 mod glass;
 mod launcher;
 mod layout;
@@ -81,6 +83,7 @@ const CALENDAR_CLASS: &str = "CrowShell.Calendar";
 const CLIP_CLASS: &str = "CrowShell.Clipboard";
 const TASKVIEW_CLASS: &str = "CrowShell.TaskView";
 const SNIP_CLASS: &str = "CrowShell.Screenshot";
+const EMOJI_CLASS: &str = "CrowShell.Emoji";
 const MIRROR_CLASS: &str = "CrowShell.DockMirror";
 const SWITCHER_CLASS: &str = "CrowShell.Switcher";
 const OSD_CLASS: &str = "CrowShell.Osd";
@@ -274,6 +277,9 @@ struct App {
     taskview: Option<(Window, WindowClass, taskview::Mailbox)>,
     taskview_open: bool,
     snip: Option<(Window, WindowClass, snip::Mailbox)>,
+    emoji: Option<(Window, WindowClass, emoji_panel::Mailbox)>,
+    emoji_open: bool,
+    emoji_closed_at: Option<std::time::Instant>,
     clip_closed_at: Option<std::time::Instant>,
     /// The window in front when the clipboard panel opened: a pick pastes there.
     clip_target: Option<crow_win32::Hwnd>,
@@ -360,6 +366,9 @@ impl App {
             taskview: None,
             taskview_open: false,
             snip: None,
+            emoji: None,
+            emoji_open: false,
+            emoji_closed_at: None,
             clip_closed_at: None,
             clip_target: None,
             monitor_closed_at: None,
@@ -475,6 +484,10 @@ impl App {
         match create_snip() {
             Ok(p) => self.snip = Some(p),
             Err(e) => eprintln!("screenshot tool unavailable: {e}"),
+        }
+        match create_panel(EMOJI_CLASS, "CrowShell emoji", emoji_panel::Panel::new) {
+            Ok(p) => self.emoji = Some(p),
+            Err(e) => eprintln!("emoji picker unavailable: {e}"),
         }
         if let Err(e) = crow_win32::clipboard::listen(win) {
             eprintln!("clipboard history not listening: {e}");
@@ -1384,6 +1397,42 @@ impl App {
     }
 
     /// The calendar above the date card (also Win+N), or closes it.
+    /// The emoji picker above the middle of the dock, or closes it.
+    fn toggle_emoji(&mut self, win: Win) {
+        if self.emoji_open {
+            if let Some((w, _, _)) = &self.emoji {
+                w.win().post(emoji_panel::HIDE, 0, 0);
+            }
+            return;
+        }
+        if self
+            .emoji_closed_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400))
+        {
+            return;
+        }
+        let Some(rect) = self.rect else { return };
+        let d = win.dpi();
+        let at = (
+            (rect.left + rect.right) / 2,
+            rect.top + dpi::to_px(EDGE - TIP_GAP, d),
+        );
+        let target =
+            crow_win32::hwnd::foreground().filter(|h| h.process_id() != Some(std::process::id()));
+        if let Some((w, _, mailbox)) = &self.emoji {
+            *mailbox.borrow_mut() = Some(emoji_panel::Request {
+                bottom_center: at,
+                target,
+                reply_to: win,
+            });
+            w.win().post(emoji_panel::SHOW, 0, 0);
+            self.emoji_open = true;
+        }
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
+    }
+
     /// The screenshot tool over the monitor under the cursor.
     fn screenshot(&mut self, win: Win) {
         let Some((w, _, mailbox)) = &self.snip else {
@@ -2501,6 +2550,7 @@ impl WindowHandler for App {
                     Some(Action::Clipboard) => self.toggle_clipboard(win),
                     Some(Action::TaskView) => self.toggle_taskview(win),
                     Some(Action::Screenshot) => self.screenshot(win),
+                    Some(Action::Emoji) => self.toggle_emoji(win),
                     Some(Action::SwitchOpenNext) => self.open_switcher(true),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false),
                     Some(Action::SwitchNext | Action::SwitchPrev) => {
@@ -2570,6 +2620,11 @@ impl WindowHandler for App {
                 Some(0)
             }
             snip::CLOSED => Some(0),
+            emoji_panel::CLOSED => {
+                self.emoji_open = false;
+                self.emoji_closed_at = Some(std::time::Instant::now());
+                Some(0)
+            }
             taskview::CLOSED => {
                 self.taskview_open = false;
                 Some(0)
@@ -2680,6 +2735,7 @@ impl WindowHandler for App {
                 self.clip_panel = None;
                 self.taskview = None;
                 self.snip = None;
+                self.emoji = None;
                 win.kill_timer(TIMER_CLOCK);
                 win.kill_timer(TIMER_PC);
                 win.kill_timer(TIMER_TRAY_QUIT);
@@ -2725,6 +2781,7 @@ enum Mode {
     SnapshotClipboard(String),
     SnapshotTaskView(String),
     SnapshotScreenshot(String),
+    SnapshotEmoji(String),
     SnapshotOsd(String),
 }
 
@@ -2751,6 +2808,9 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--snapshot-osd" => {
                 mode = Mode::SnapshotOsd(it.next().ok_or("--snapshot-osd needs a file path")?);
+            }
+            "--snapshot-emoji" => {
+                mode = Mode::SnapshotEmoji(it.next().ok_or("--snapshot-emoji needs a file path")?);
             }
             "--snapshot-screenshot" => {
                 mode = Mode::SnapshotScreenshot(
@@ -2842,6 +2902,7 @@ fn main() -> ExitCode {
         Mode::SnapshotClipboard(path) => clip_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotTaskView(path) => taskview::snapshot(&path).map(|()| 0),
         Mode::SnapshotScreenshot(path) => snip::snapshot(&path).map(|()| 0),
+        Mode::SnapshotEmoji(path) => emoji_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotOsd(path) => {
             osd::snapshot(&path, osd::Content::Volume(crow_win32::audio::peek())).map(|()| 0)
         }
