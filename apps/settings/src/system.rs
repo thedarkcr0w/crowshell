@@ -210,6 +210,17 @@ impl SystemPage {
         Rect::new(h.right() - 18.0 - 110.0, h.y + 18.0, 110.0, 32.0)
     }
 
+    /// Height of the header and both card columns, for scrolling.
+    pub fn content_height(&self, area: Rect) -> f32 {
+        let mut ys = [0.0f32, 0.0];
+        for card in self.cards() {
+            let col = if ys[0] <= ys[1] { 0 } else { 1 };
+            ys[col] += Self::card_height(&card) + GAP;
+        }
+        let _ = area;
+        92.0 + GAP + ys[0].max(ys[1])
+    }
+
     pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
         Self::copy_button(area)
             .contains(x, y)
@@ -291,9 +302,6 @@ impl SystemPage {
             let ch = Self::card_height(card);
             let r = Rect::new(area.x + col as f32 * (col_w + GAP), ys[col], col_w, ch);
             ys[col] += ch + GAP;
-            if r.y > area.bottom() {
-                continue;
-            }
             self.draw_card(c, r, card);
         }
     }

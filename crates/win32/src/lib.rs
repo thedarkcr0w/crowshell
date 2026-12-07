@@ -6,6 +6,7 @@
 //! - The public API is safe. Callers outside this crate and `crow-render` should not need `unsafe`.
 //! - Objects that belong to a UI thread are `!Send`; that is deliberate.
 
+pub mod adapters;
 pub mod appbar;
 pub mod audio;
 pub mod clipboard;
@@ -30,6 +31,7 @@ pub mod procs;
 pub mod services;
 pub mod session;
 pub mod shell;
+pub mod sound;
 pub mod startup;
 pub mod sysinfo;
 pub mod taskbar;

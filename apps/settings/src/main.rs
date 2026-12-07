@@ -5,6 +5,9 @@
 //!   graphics, motherboard and BIOS, displays with their model names, drives), "Copy specs".
 //! - **Apps**: installed programs from the Uninstall registry keys, searchable and sortable,
 //!   with the program's own uninstaller behind a second click.
+//! - **Sound**: output and input devices (default marked) and the apps playing, each with a
+//!   level slider and mute.
+//! - **Network**: adapters with link speed, addresses, gateway, DNS and MAC; Copy.
 //! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
 //!   window previews. Saved to the user's settings file on every change; the running dock is
 //!   told to re-read it (registered message `CrowShell.SettingsChanged`).
@@ -14,13 +17,15 @@
 //!
 //! ```text
 //! crowshell-settings                    # open the window
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..4)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..6)
 //! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps_page;
+mod network_page;
+mod sound_page;
 mod system;
 
 use std::collections::HashMap;
@@ -48,9 +53,11 @@ const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 38.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 5] = [
+const SECTIONS: [(char, &str); 7] = [
     ('\u{E7F8}', "System"),
     ('\u{E71D}', "Apps"),
+    ('\u{E767}', "Sound"),
+    ('\u{E839}', "Network"),
     ('\u{E75B}', "Dock"),
     ('\u{E713}', "Windows settings"),
     ('\u{E946}', "About"),
@@ -118,8 +125,10 @@ enum Toggle {
 
 const SEC_SYSTEM: usize = 0;
 const SEC_APPS: usize = 1;
-const SEC_DOCK: usize = 2;
-const SEC_LINKS: usize = 3;
+const SEC_SOUND: usize = 2;
+const SEC_NETWORK: usize = 3;
+const SEC_DOCK: usize = 4;
+const SEC_LINKS: usize = 5;
 const TIMER_DISARM: usize = 1;
 /// Content starts below the page title.
 const PAGE_Y: f32 = 92.0;
@@ -129,6 +138,8 @@ enum Hit {
     Nav(usize),
     System(system::Hit),
     Table(table::Hit),
+    Sound(sound_page::Hit),
+    Net(network_page::Hit),
     Display(DockDisplay),
     Toggle(Toggle),
     Link(usize),
@@ -163,6 +174,11 @@ struct Model {
     query: String,
     copied: bool,
     icons: HashMap<String, Option<Image>>,
+    sound: Option<sound_page::SoundPage>,
+    network: Option<network_page::NetworkPage>,
+    net_copied: Option<usize>,
+    /// Vertical scroll of the System, Sound and Network pages.
+    scroll: f32,
 }
 
 impl Model {
@@ -193,6 +209,10 @@ impl Model {
             query: String::new(),
             copied: false,
             icons: HashMap::new(),
+            sound: None,
+            network: None,
+            net_copied: None,
+            scroll: 0.0,
         })
         .map(|mut m| {
             m.open_section(SEC_SYSTEM);
@@ -205,6 +225,20 @@ impl Model {
         self.section = i;
         self.note = None;
         self.copied = false;
+        self.net_copied = None;
+        self.scroll = 0.0;
+        if i == SEC_SOUND {
+            match &mut self.sound {
+                Some(p) => p.refresh(),
+                None => self.sound = sound_page::SoundPage::new(&self.renderer).ok(),
+            }
+        }
+        if i == SEC_NETWORK {
+            match &mut self.network {
+                Some(p) => p.refresh(),
+                None => self.network = network_page::NetworkPage::new(&self.renderer).ok(),
+            }
+        }
         if i == SEC_SYSTEM && self.system.is_none() {
             self.system = system::SystemPage::new(&self.renderer).ok();
         }
@@ -230,6 +264,28 @@ impl Model {
         )
     }
 
+    /// Height of the current page's content, for scrolling (0: the page does not scroll).
+    fn content_height(&self, size: (f32, f32)) -> f32 {
+        let area = self.page_area(size);
+        match self.section {
+            SEC_SYSTEM => self.system.as_ref().map_or(0.0, |p| p.content_height(area)),
+            SEC_SOUND => self.sound.as_ref().map_or(0.0, |p| p.content_height()),
+            SEC_NETWORK => self.network.as_ref().map_or(0.0, |p| p.content_height()),
+            _ => 0.0,
+        }
+    }
+
+    fn scroll_by(&mut self, notches: f32, size: (f32, f32)) {
+        let max = (self.content_height(size) - self.page_area(size).h).max(0.0);
+        self.scroll = (self.scroll - notches * 64.0).clamp(0.0, max);
+    }
+
+    /// The page area moved up by the scroll: where scrolled content is laid out.
+    fn scrolled_area(&self, size: (f32, f32)) -> Rect {
+        let a = self.page_area(size);
+        Rect::new(a.x, a.y - self.scroll, a.w, a.h)
+    }
+
     fn apps_pane(&self) -> Option<table::Pane> {
         self.apps.as_ref().and_then(|a| a.pane())
     }
@@ -237,16 +293,16 @@ impl Model {
     /// Loads icons for the app rows about to be drawn.
     fn ensure_icons(&mut self, size: (f32, f32), d: u32) {
         let area = self.page_area(size);
-        let Some(a) = &self.apps else { return };
-        if self.section != SEC_APPS {
-            return;
-        }
         let px = dpi::to_px(20.0, d).max(16) as u32;
-        let paths: Vec<String> = a
-            .table
-            .visible(area)
-            .filter_map(|r| r.icon.clone())
-            .collect();
+        let paths: Vec<String> = match (self.section, &self.apps, &self.sound) {
+            (SEC_APPS, Some(a), _) => a
+                .table
+                .visible(area)
+                .filter_map(|r| r.icon.clone())
+                .collect(),
+            (SEC_SOUND, _, Some(s)) => s.icon_paths(),
+            _ => return,
+        };
         for p in paths {
             let key = p.to_lowercase();
             if self.icons.contains_key(&key) {
@@ -370,11 +426,26 @@ impl Model {
             return Some(Hit::Nav(i));
         }
         match self.section {
+            _ if !self.page_area(size).contains(x, y)
+                && matches!(self.section, SEC_SYSTEM | SEC_SOUND | SEC_NETWORK) =>
+            {
+                None
+            }
             SEC_SYSTEM => self
                 .system
                 .as_ref()
-                .and_then(|p| p.hit(self.page_area(size), x, y))
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::System),
+            SEC_SOUND => self
+                .sound
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
+                .map(Hit::Sound),
+            SEC_NETWORK => self
+                .network
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
+                .map(Hit::Net),
             SEC_APPS => self.apps.as_ref().and_then(|a| {
                 a.table
                     .hit(self.page_area(size), self.apps_pane().as_ref(), x, y)
@@ -425,6 +496,33 @@ impl Model {
                 if let Some(p) = &self.system {
                     match crow_win32::clipboard::set_text(win, &p.specs_text()) {
                         Ok(()) => self.copied = true,
+                        Err(e) => self.note = Some((format!("Can't copy: {}", e.message()), true)),
+                    }
+                }
+                return true;
+            }
+            Hit::Sound(sound_page::Hit::Link(i)) => {
+                if let Err(e) = crow_win32::shell::open(sound_page::LINKS[i].1) {
+                    self.note = Some((format!("Can't open it: {}", e.message()), true));
+                }
+                return true;
+            }
+            Hit::Sound(h) => {
+                if let Some(p) = &mut self.sound {
+                    self.note = p.apply(h).map(|m| (m, true));
+                }
+                return true;
+            }
+            Hit::Net(network_page::Hit::Link(i)) => {
+                if let Err(e) = crow_win32::shell::open(network_page::LINKS[i].1) {
+                    self.note = Some((format!("Can't open it: {}", e.message()), true));
+                }
+                return true;
+            }
+            Hit::Net(network_page::Hit::Copy(i)) => {
+                if let Some(text) = self.network.as_ref().and_then(|p| p.details(i)) {
+                    match crow_win32::clipboard::set_text(win, &text) {
+                        Ok(()) => self.net_copied = Some(i),
                         Err(e) => self.note = Some((format!("Can't copy: {}", e.message()), true)),
                     }
                 }
@@ -551,7 +649,50 @@ impl Model {
                         Some(Hit::System(h)) => Some(h),
                         _ => None,
                     };
-                    p.draw(c, self.page_area(size), hover, self.copied);
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| {
+                        p.draw(c, area, hover, self.copied)
+                    });
+                }
+            }
+            SEC_SOUND => {
+                if let Some(p) = &self.sound {
+                    let hover = match self.hover {
+                        Some(Hit::Sound(h)) => Some(h),
+                        _ => None,
+                    };
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| {
+                        p.draw(c, area, hover, &self.icons)
+                    });
+                    if let (Some(e), None) = (&p.error, &self.note) {
+                        c.text(
+                            &utf16(e),
+                            &self.st.row_sub,
+                            Rect::new(x, h - 40.0, w - x - PAD, 30.0),
+                            RED,
+                        );
+                    }
+                }
+            }
+            SEC_NETWORK => {
+                if let Some(p) = &self.network {
+                    let hover = match self.hover {
+                        Some(Hit::Net(h)) => Some(h),
+                        _ => None,
+                    };
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| {
+                        p.draw(c, area, hover, self.net_copied)
+                    });
+                    if self.note.is_none() {
+                        c.text(
+                            &utf16(&p.summary()),
+                            &self.st.row_sub,
+                            Rect::new(x, h - 40.0, w - x - PAD, 30.0),
+                            MUTED,
+                        );
+                    }
                 }
             }
             SEC_APPS => {
@@ -827,6 +968,13 @@ impl WindowHandler for App {
                 let hit = self
                     .model
                     .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d));
+                // Dragging a sound slider (left button held).
+                if m.wparam & 0x1 != 0
+                    && let Some(Hit::Sound(h @ sound_page::Hit::Level(..))) = hit
+                {
+                    self.model.apply(win, Hit::Sound(h));
+                    win.invalidate();
+                }
                 if hit != self.model.hover {
                     self.model.hover = hit;
                     if let Some(a) = &mut self.model.apps {
@@ -865,22 +1013,41 @@ impl WindowHandler for App {
             }
             WM_ACTIVATE => {
                 // Back from an uninstaller (or anything else): show what changed.
-                if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE
-                    && let Some(a) = &mut self.model.apps
-                {
-                    a.refresh();
+                if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE {
+                    match self.model.section {
+                        SEC_APPS => {
+                            if let Some(a) = &mut self.model.apps {
+                                a.refresh();
+                            }
+                        }
+                        SEC_SOUND => {
+                            if let Some(p) = &mut self.model.sound {
+                                p.refresh();
+                            }
+                        }
+                        SEC_NETWORK => {
+                            if let Some(p) = &mut self.model.network {
+                                p.refresh();
+                            }
+                        }
+                        _ => {}
+                    }
                     win.invalidate();
                 }
                 None
             }
             WM_MOUSEWHEEL => {
-                let area = self.model.page_area(Self::size(win));
-                if self.model.section == SEC_APPS
-                    && let Some(a) = &mut self.model.apps
-                {
-                    a.table.wheel(m.wheel_delta() as f32 / 120.0, area);
-                    win.invalidate();
+                let size = Self::size(win);
+                let area = self.model.page_area(size);
+                let notches = m.wheel_delta() as f32 / 120.0;
+                if self.model.section == SEC_APPS {
+                    if let Some(a) = &mut self.model.apps {
+                        a.table.wheel(notches, area);
+                    }
+                } else {
+                    self.model.scroll_by(notches, size);
                 }
+                win.invalidate();
                 Some(0)
             }
             WM_KEYDOWN if self.model.section == SEC_APPS => {
