@@ -30,8 +30,9 @@
 //! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
 //!   window previews. Saved to the user's settings file on every change; the running dock is
 //!   told to re-read it (registered message `CrowShell.SettingsChanged`).
-//! - **Windows settings**: Display, Sound, Network, Bluetooth, Personalization, Apps, Power,
-//!   Windows Update (`ms-settings:` pages).
+//! - **Windows settings**: shortcuts to the Windows pages CrowShell doesn't cover itself
+//!   (Wi-Fi & VPN, accounts, privacy, notifications, gaming, accessibility, language, night
+//!   light).
 //! - **About**.
 //!
 //! ```text
@@ -105,55 +106,56 @@ const SECTIONS: [(char, &str); 16] = [
     ('\u{E946}', "About"),
 ];
 
-/// Windows settings shortcuts: glyph, title, description, `ms-settings:` page.
+/// Windows settings shortcuts for what CrowShell Settings doesn't cover itself: glyph, title,
+/// description, `ms-settings:` page.
 const LINKS: [(char, &str, &str, &str); 8] = [
     (
-        '\u{E7F4}',
-        "Display",
-        "Resolution, scale, night light, HDR",
-        "ms-settings:display",
-    ),
-    (
-        '\u{E767}',
-        "Sound",
-        "Output and input devices, volume mixer",
-        "ms-settings:sound",
-    ),
-    (
         '\u{E701}',
-        "Network & internet",
-        "Wi-Fi, Ethernet, VPN, proxy",
-        "ms-settings:network-status",
+        "Wi-Fi & VPN",
+        "Wireless networks, VPN, proxy, mobile hotspot",
+        "ms-settings:network-wifi",
     ),
     (
-        '\u{E702}',
-        "Bluetooth & devices",
-        "Pair and manage devices",
-        "ms-settings:bluetooth",
+        '\u{E77B}',
+        "Accounts",
+        "Your info, sign-in options, other users",
+        "ms-settings:yourinfo",
     ),
     (
-        '\u{E771}',
-        "Personalization",
-        "Wallpaper, colors, themes",
-        "ms-settings:personalization",
+        '\u{E72E}',
+        "Privacy & security",
+        "App permissions, Windows Security",
+        "ms-settings:privacy",
     ),
     (
-        '\u{E71D}',
-        "Apps",
-        "Installed apps, default apps, startup",
-        "ms-settings:appsfeatures",
+        '\u{EA8F}',
+        "Notifications",
+        "Which apps notify, do not disturb",
+        "ms-settings:notifications",
     ),
     (
-        '\u{E7E8}',
-        "Power",
-        "Sleep, screen timeout, power mode",
-        "ms-settings:powersleep",
+        '\u{E7FC}',
+        "Gaming",
+        "Game Mode, Game Bar, captures",
+        "ms-settings:gaming-gamebar",
     ),
     (
-        '\u{E895}',
-        "Windows Update",
-        "Updates and update history",
-        "ms-settings:windowsupdate",
+        '\u{E776}',
+        "Accessibility",
+        "Text size, contrast, narrator, magnifier",
+        "ms-settings:easeofaccess",
+    ),
+    (
+        '\u{E775}',
+        "Language & region",
+        "Display language, keyboards, formats",
+        "ms-settings:regionlanguage",
+    ),
+    (
+        '\u{E706}',
+        "Night light",
+        "Warmer colors in the evening",
+        "ms-settings:nightlight",
     ),
 ];
 
