@@ -161,6 +161,82 @@ pub fn type_name(name: &str, is_dir: bool) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// What [`perform`] does with the items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileOp {
+    /// Into the destination folder; a name already there gets Windows' "Replace or Skip"
+    /// choice, and a copy into the same folder is named "... - Copy".
+    Copy,
+    Move,
+    /// To the Recycle Bin (Windows warns first when an item would be deleted for good).
+    Recycle,
+    /// Permanently, after Windows' own confirmation.
+    Delete,
+}
+
+/// Copies, moves or deletes items with the shell's copy engine (`IFileOperation`), the same
+/// one File Explorer uses: Windows shows its progress window, conflict choices and errors,
+/// owned by `owner`. Blocks until done and runs its own message loop, so call it on a worker
+/// thread with its own COM apartment, never inside a window handler. Returns `Ok(false)` when
+/// the user cancelled part of it.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileoperation>
+pub fn perform(
+    owner: Option<crate::Hwnd>,
+    op: FileOp,
+    items: &[std::path::PathBuf],
+    dest: Option<&std::path::Path>,
+) -> crate::Result<bool> {
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::Win32::UI::Shell::{
+        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING,
+        FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem,
+    };
+    let item = |p: &std::path::Path| -> crate::Result<IShellItem> {
+        let w = crate::wide(&p.to_string_lossy());
+        // SAFETY: NUL-terminated path that outlives the call.
+        unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }
+    };
+    // A copy into the folder an item is already in gets a new name ("... - Copy"), as when
+    // Explorer pastes into the same folder; elsewhere a name conflict asks the user.
+    let same_folder =
+        op == FileOp::Copy && dest.is_some_and(|d| items.iter().any(|p| p.parent() == Some(d)));
+    let flags = match op {
+        FileOp::Copy if same_folder => {
+            FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION
+        }
+        FileOp::Copy | FileOp::Move => FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR,
+        FileOp::Recycle => {
+            FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE
+        }
+        FileOp::Delete => FOF_WANTNUKEWARNING,
+    };
+    // SAFETY: COM is initialized on this thread (documented requirement); interfaces are
+    // released on drop. PerformOperations may show the shell's progress, conflict and
+    // confirmation windows owned by `owner`.
+    unsafe {
+        let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        fo.SetOperationFlags(flags)?;
+        if let Some(h) = owner {
+            fo.SetOwnerWindow(h.raw())?;
+        }
+        let dest = match (op, dest) {
+            (FileOp::Copy | FileOp::Move, Some(d)) => Some(item(d)?),
+            (FileOp::Copy | FileOp::Move, None) => return Err(crate::Error::empty()),
+            _ => None,
+        };
+        for p in items {
+            let it = item(p)?;
+            match (op, &dest) {
+                (FileOp::Copy, Some(d)) => fo.CopyItem(&it, d, PCWSTR::null(), None)?,
+                (FileOp::Move, Some(d)) => fo.MoveItem(&it, d, PCWSTR::null(), None)?,
+                _ => fo.DeleteItem(&it, None)?,
+            }
+        }
+        fo.PerformOperations()?;
+        Ok(!fo.GetAnyOperationsAborted()?.as_bool())
+    }
+}
+
 /// Moves items to the Recycle Bin (`IFileOperation` with `FOFX_RECYCLEONDELETE`, undoable).
 /// Windows asks first if an item cannot be recycled and would be deleted permanently
 /// (`FOF_WANTNUKEWARNING`). Returns `Ok(false)` when the user cancelled.
@@ -499,5 +575,37 @@ mod tests {
         assert!(d.iter().any(|d| d.root == "C:\\" && d.total.is_some()));
         assert!(icon("C:\\", 32).is_some());
         assert!(type_name("a.txt", false).is_some());
+    }
+}
+
+#[cfg(test)]
+mod op_tests {
+    /// Copies and moves real files inside a fresh temp folder (machine dependent; nothing
+    /// outside that folder is touched; no Recycle Bin, no confirmation windows).
+    #[test]
+    #[ignore]
+    fn copies_and_moves_in_a_temp_folder() {
+        use super::{FileOp, perform};
+        let _com = crate::com::init_sta().unwrap();
+        let root = std::env::temp_dir().join(format!("crow-fileop-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let f = a.join("note.txt");
+        std::fs::write(&f, b"hello").unwrap();
+        assert!(perform(None, FileOp::Copy, std::slice::from_ref(&f), Some(&b)).unwrap());
+        assert_eq!(std::fs::read(b.join("note.txt")).unwrap(), b"hello");
+        // A copy into the same folder gets a new name instead of replacing.
+        assert!(perform(None, FileOp::Copy, std::slice::from_ref(&f), Some(&a)).unwrap());
+        let names: Vec<_> = std::fs::read_dir(&a)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        println!("after copy into the same folder: {names:?}");
+        assert_eq!(names.len(), 2);
+        assert!(perform(None, FileOp::Move, std::slice::from_ref(&f), Some(&root)).unwrap());
+        assert!(root.join("note.txt").is_file() && !f.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

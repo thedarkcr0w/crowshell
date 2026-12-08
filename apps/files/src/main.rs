@@ -3,9 +3,21 @@
 //! A Mica window with a sidebar (home, known folders, drives with free space), back / forward /
 //! up / refresh, a clickable breadcrumb path, a filter field, and a sortable details list with
 //! the shell's own icons and type names. Double-click or Enter opens files with their default
-//! app and enters folders. Right-click for Open, Copy path, Properties and Delete (to the
-//! Recycle Bin, undoable), or on empty space for New folder. The folder refreshes itself when its
-//! contents change (a change notification on a worker thread; no polling).
+//! app and enters folders. Right-click for Open, Cut, Copy, Paste, Rename, Copy path,
+//! Properties and Delete, or on empty space for New folder, Paste and Undo. The folder
+//! refreshes itself when its contents change (a change notification on a worker thread; no
+//! polling).
+//!
+//! Selection and file operations work as in Explorer: Ctrl+click and Shift+click select
+//! several, Ctrl+A selects all; Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files (the same
+//! clipboard format as Explorer, so files move between the two and into other apps); F2
+//! renames in place; Delete recycles and Shift+Delete deletes for good after Windows asks;
+//! Ctrl+Shift+N makes a new folder; Ctrl+Z undoes a rename, new folder, copy or move. Copies,
+//! moves and deletes run on a worker thread with Windows' own progress and "Replace or Skip"
+//! windows (`fileops`).
+//!
+//! PARTIAL: no drag and drop yet (OLE `DoDragDrop` is a modal loop; it needs a non-modal
+//! design first), and a recycled item is brought back from the Recycle Bin, not by Ctrl+Z.
 //!
 //! ```text
 //! crowshell-files [folder]                   # open the window
@@ -24,6 +36,7 @@
 
 mod analyze;
 mod analyze_view;
+mod fileops;
 mod listing;
 mod pathbar;
 mod preview;
@@ -52,6 +65,8 @@ const FOLDER_CHANGED: u32 = WM_APP + 1;
 const THUMB_READY: u32 = WM_APP + 2;
 /// The disk usage scan made progress or finished.
 const ANALYZE_PROGRESS: u32 = WM_APP + 3;
+/// A copy, move or delete finished on the file operation worker.
+const FILEOP_DONE: u32 = WM_APP + 4;
 /// Coalesces bursts of change notifications into one reload.
 const TIMER_RELOAD: usize = 1;
 const RELOAD_DELAY_MS: u32 = 150;
@@ -65,6 +80,11 @@ const MI_NEW_FOLDER: usize = 5;
 const MI_REFRESH: usize = 6;
 const MI_NEW_TAB: usize = 7;
 const MI_TERMINAL: usize = 8;
+const MI_CUT: usize = 9;
+const MI_COPY: usize = 10;
+const MI_PASTE: usize = 11;
+const MI_RENAME: usize = 12;
+const MI_UNDO: usize = 13;
 
 use crow_theme::window::{
     BASE_MICA, BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED, SIDEBAR_TINT,
@@ -234,6 +254,17 @@ struct Model {
     preview_on: bool,
     preview: Option<preview::Info>,
     pst: preview::Styles,
+    /// The selection when it is more than the focused entry (Ctrl+click, Shift+click,
+    /// Ctrl+A). Empty: the selection is just `selected`.
+    marked: HashSet<PathBuf>,
+    /// Where a Shift+click range starts.
+    anchor: Option<usize>,
+    /// Entries cut to the clipboard by this window, drawn dimmed until pasted.
+    cut: HashSet<PathBuf>,
+    /// An entry being renamed in place.
+    rename: Option<(PathBuf, pathbar::PathEdit)>,
+    /// Ctrl+Z steps, newest last.
+    undo: Vec<fileops::Undo>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -301,6 +332,11 @@ impl Model {
             preview_on: false,
             preview: None,
             pst,
+            marked: HashSet::new(),
+            anchor: None,
+            cut: HashSet::new(),
+            rename: None,
+            undo: Vec::new(),
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -371,6 +407,9 @@ impl Model {
         }
         self.query.clear();
         self.selected = None;
+        self.marked.clear();
+        self.anchor = None;
+        self.rename = None;
         self.scroll = 0.0;
         self.note = None;
         self.thumbs.clear();
@@ -396,8 +435,12 @@ impl Model {
         match std::fs::create_dir(&path) {
             Ok(()) => {
                 self.reload();
+                self.marked.clear();
                 self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
-                self.note = Some((format!("Created {}", path.display()), false));
+                self.undo.push(fileops::Undo::Created(path.clone()));
+                // Ready to be named, as in Explorer.
+                let name = fileops::file_name(&path);
+                self.rename = Some((path, pathbar::PathEdit::new(name)));
             }
             Err(e) => self.note = Some((format!("Can't create a folder here: {e}"), true)),
         }
@@ -423,6 +466,82 @@ impl Model {
         self.refresh_view();
         self.selected =
             keep.and_then(|p| self.view.iter().position(|&i| self.entries[i].path == p));
+        let present: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
+        self.marked.retain(|p| present.contains(p));
+        self.cut.retain(|p| p.exists());
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|(p, _)| !present.contains(p))
+        {
+            self.rename = None;
+        }
+    }
+
+    // --- selection --------------------------------------------------------------------------
+
+    fn path_at(&self, k: usize) -> Option<&PathBuf> {
+        self.view.get(k).map(|&i| &self.entries[i].path)
+    }
+
+    fn is_sel(&self, k: usize) -> bool {
+        if self.marked.is_empty() {
+            self.selected == Some(k)
+        } else {
+            self.path_at(k).is_some_and(|p| self.marked.contains(p))
+        }
+    }
+
+    /// The selected entries' paths, in the order shown.
+    fn selection(&self) -> Vec<PathBuf> {
+        (0..self.view.len())
+            .filter(|&k| self.is_sel(k))
+            .filter_map(|k| self.path_at(k).cloned())
+            .collect()
+    }
+
+    fn select_only(&mut self, k: usize) {
+        self.marked.clear();
+        self.selected = Some(k);
+        self.anchor = Some(k);
+    }
+
+    /// Ctrl+click: adds or removes one entry.
+    fn toggle(&mut self, k: usize) {
+        let Some(p) = self.path_at(k).cloned() else {
+            return;
+        };
+        if self.marked.is_empty()
+            && let Some(f) = self.selected.and_then(|f| self.path_at(f).cloned())
+        {
+            self.marked.insert(f);
+        }
+        if self.marked.remove(&p) {
+            if self.selected == Some(k) {
+                self.selected = None;
+            }
+        } else {
+            self.marked.insert(p);
+            self.selected = Some(k);
+        }
+        self.anchor = Some(k);
+    }
+
+    /// Shift+click: everything from the anchor to `k`.
+    fn extend_to(&mut self, k: usize) {
+        let a = self.anchor.or(self.selected).unwrap_or(k);
+        let (lo, hi) = (a.min(k), a.max(k));
+        self.marked = (lo..=hi).filter_map(|i| self.path_at(i).cloned()).collect();
+        self.selected = Some(k);
+    }
+
+    fn select_all(&mut self) {
+        self.marked = (0..self.view.len())
+            .filter_map(|i| self.path_at(i).cloned())
+            .collect();
+        if self.selected.is_none() && !self.view.is_empty() {
+            self.selected = Some(0);
+        }
     }
 
     fn type_text(&self, e: &Entry) -> String {
@@ -1378,6 +1497,40 @@ impl Model {
         });
     }
 
+    /// The in-place rename field: a box with the name, selected or with a caret.
+    fn draw_rename(&self, c: &mut Canvas<'_>, f: Rect, e: &pathbar::PathEdit) {
+        let style = &self.st.cell;
+        c.fill_round_rect(f, 6.0, BASE_OPAQUE);
+        c.stroke_round_rect(f.inset(0.5, 0.5), 5.5, ACCENT, 1.0);
+        let tr = f.inset(8.0, 0.0);
+        let text = utf16(&e.text);
+        let full = self.renderer.measure(&text, style);
+        let caret_x = self.renderer.measure(&utf16(&e.text[..e.caret]), style);
+        let shift = (caret_x - (tr.w - 6.0)).max(0.0);
+        let mid = f.y + f.h / 2.0;
+        c.clip(tr, |c| {
+            if e.all && !e.text.is_empty() {
+                c.fill_round_rect(
+                    Rect::new(tr.x - shift - 1.0, mid - 9.0, full + 2.0, 18.0),
+                    3.0,
+                    ACCENT.with_alpha(0.45),
+                );
+            }
+            c.text(
+                &text,
+                &self.st.cell,
+                Rect::new(tr.x - shift, f.y, full + 40.0, f.h),
+                TEXT,
+            );
+            if !e.all {
+                c.fill_rect(
+                    Rect::new(tr.x - shift + caret_x, mid - 8.0, 1.5, 16.0),
+                    ACCENT,
+                );
+            }
+        });
+    }
+
     /// The byte offset in the edited path nearest to `x`.
     fn path_caret_at(&self, size: (f32, f32), x: f32) -> usize {
         let Some(e) = &self.path_edit else { return 0 };
@@ -1401,26 +1554,42 @@ impl Model {
             let e = &self.entries[self.view[k]];
             let y = t.y + k as f32 * ROW_H - self.scroll;
             let rr = Rect::new(t.x, y, t.w, ROW_H);
-            if self.selected == Some(k) {
+            if self.is_sel(k) {
                 c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, SELECTED);
             } else if self.hover == Some(Hit::Row(k)) {
                 c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, CARD_HOVER);
             }
             let ir = Rect::new(rr.x + 10.0, y + (ROW_H - ICON) / 2.0, ICON, ICON);
+            let faded = if self.cut.contains(&e.path) {
+                0.45
+            } else {
+                1.0
+            };
             match self.icons.get(&icon_key(e)) {
-                Some(Some(img)) => c.image(img, ir, 1.0),
+                Some(Some(img)) => c.image(img, ir, faded),
                 _ => {
                     let g = if e.is_dir { "\u{E8B7}" } else { "\u{E7C3}" };
                     c.text(&utf16(g), &self.st.glyph, ir, MUTED);
                 }
             }
-            let name_color = if e.hidden { MUTED } else { TEXT };
-            c.text(
-                &utf16(&e.name),
-                &self.st.cell,
-                Rect::new(ir.right() + 10.0, y, cols[1].1.x - ir.right() - 20.0, ROW_H),
-                name_color,
-            );
+            let name_color = if e.hidden || faded < 1.0 { MUTED } else { TEXT };
+            match &self.rename {
+                Some((p, edit)) if *p == e.path => {
+                    let f = Rect::new(
+                        ir.right() + 6.0,
+                        y + 3.0,
+                        (cols[1].1.x - ir.right() - 14.0).max(120.0),
+                        ROW_H - 6.0,
+                    );
+                    self.draw_rename(c, f, edit);
+                }
+                _ => c.text(
+                    &utf16(&e.name),
+                    &self.st.cell,
+                    Rect::new(ir.right() + 10.0, y, cols[1].1.x - ir.right() - 20.0, ROW_H),
+                    name_color,
+                ),
+            }
             let date = e
                 .modified
                 .and_then(crow_win32::clock::from_file_time)
@@ -1462,7 +1631,7 @@ impl Model {
         for k in self.visible(size) {
             let e = &self.entries[self.view[k]];
             let r = self.tile(k, size);
-            if self.selected == Some(k) {
+            if self.is_sel(k) {
                 c.fill_round_rect(r, 12.0, SELECTED);
             } else if self.hover == Some(Hit::Row(k)) {
                 c.fill_round_rect(r, 12.0, CARD_HOVER);
@@ -1490,12 +1659,22 @@ impl Model {
                     }
                 },
             }
-            c.text(
-                &utf16(&e.name),
-                &self.st.tile,
-                Rect::new(r.x + 6.0, area.bottom() + 6.0, r.w - 12.0, 22.0),
-                if e.hidden { MUTED } else { TEXT },
-            );
+            match &self.rename {
+                Some((p, edit)) if *p == e.path => {
+                    let f = Rect::new(r.x + 2.0, area.bottom() + 4.0, r.w - 4.0, 26.0);
+                    self.draw_rename(c, f, edit);
+                }
+                _ => c.text(
+                    &utf16(&e.name),
+                    &self.st.tile,
+                    Rect::new(r.x + 6.0, area.bottom() + 6.0, r.w - 12.0, 22.0),
+                    if e.hidden || self.cut.contains(&e.path) {
+                        MUTED
+                    } else {
+                        TEXT
+                    },
+                ),
+            }
         }
     }
 
@@ -1526,7 +1705,20 @@ impl Model {
             1 => "1 item".to_string(),
             n => format!("{n} items"),
         }];
-        if let Some(e) = self.selected_entry() {
+        if self.marked.len() > 1 {
+            let sel: Vec<&Entry> = self
+                .view
+                .iter()
+                .map(|&i| &self.entries[i])
+                .filter(|e| self.marked.contains(&e.path))
+                .collect();
+            let bytes: u64 = sel.iter().filter_map(|e| e.size).sum();
+            parts.push(if bytes > 0 {
+                format!("{} selected, {}", sel.len(), listing::size_text(bytes))
+            } else {
+                format!("{} selected", sel.len())
+            });
+        } else if let Some(e) = self.selected_entry() {
             parts.push(match e.size {
                 Some(s) => format!("{} selected, {}", e.name, listing::size_text(s)),
                 None => format!("{} selected", e.name),
@@ -1559,6 +1751,7 @@ struct App {
     /// What the open context menu is about: an entry, or `None` for the folder itself.
     menu_target: Option<PathBuf>,
     thumbs: Option<thumbs::Thumbs>,
+    ops: Option<fileops::Ops>,
 }
 
 impl App {
@@ -1618,7 +1811,7 @@ impl App {
             Some(k) => (k as isize + delta).clamp(0, m.view.len() as isize - 1) as usize,
             None => 0,
         };
-        m.selected = Some(next);
+        m.select_only(next);
         let t = m.table(Self::size(win));
         let top = next as f32 * ROW_H;
         if top < m.scroll {
@@ -1748,7 +1941,11 @@ impl App {
                     ),
                     item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false),
                     item(MI_TERMINAL, '\u{E756}', "Open in Terminal", false),
-                    item(MI_COPY_PATH, '\u{E8C8}', "Copy path", false),
+                    Separator,
+                    item(MI_CUT, '\u{E8C6}', "Cut", false),
+                    item(MI_COPY, '\u{E8C8}', "Copy", false),
+                    item(MI_RENAME, '\u{E8AC}', "Rename", false),
+                    item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
                     item(MI_PROPERTIES, '\u{E946}', "Properties", false),
                     Separator,
                     item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
@@ -1756,6 +1953,8 @@ impl App {
             }
             None => vec![
                 item(MI_NEW_FOLDER, '\u{E8F4}', "New folder", false),
+                item(MI_PASTE, '\u{E77F}', "Paste", false),
+                item(MI_UNDO, '\u{E7A7}', "Undo", false),
                 item(MI_REFRESH, '\u{E72C}', "Refresh", false),
                 item(MI_TERMINAL, '\u{E756}', "Open in Terminal", false),
                 Separator,
@@ -1774,23 +1973,264 @@ impl App {
         w.win().post(menu::SHOW, 0, 0);
     }
 
-    fn delete_selected(&mut self, win: Win) {
+    /// Recycles the selection (or deletes it for good after Windows asks, with Shift).
+    fn delete_selected(&mut self, win: Win, permanently: bool) {
+        let items = self.model.selection();
+        self.delete(win, items, permanently);
+    }
+
+    fn delete(&mut self, win: Win, items: Vec<PathBuf>, permanently: bool) {
+        if items.is_empty() {
+            return;
+        }
+        let op = if permanently {
+            files::FileOp::Delete
+        } else {
+            files::FileOp::Recycle
+        };
+        self.submit(win, op, items, None, true);
+    }
+
+    fn submit(
+        &mut self,
+        win: Win,
+        op: files::FileOp,
+        items: Vec<PathBuf>,
+        dest: Option<PathBuf>,
+        record: bool,
+    ) {
+        let Some(ops) = self.ops.as_mut() else {
+            self.model.note = Some(("File operations are unavailable".into(), true));
+            return;
+        };
+        let what = match items.len() {
+            1 => fileops::file_name(&items[0]),
+            n => format!("{n} items"),
+        };
+        let verb = match op {
+            files::FileOp::Copy => "Copying",
+            files::FileOp::Move => "Moving",
+            files::FileOp::Recycle => "Moving to the Recycle Bin:",
+            files::FileOp::Delete => "Deleting",
+        };
+        ops.submit(fileops::Job {
+            op,
+            items,
+            dest,
+            record,
+        });
+        self.model.note = Some((format!("{verb} {what}…"), false));
+        win.invalidate();
+    }
+
+    /// Ctrl+C / Ctrl+X: the selection to the clipboard, as Explorer does.
+    fn copy_selection(&mut self, win: Win, cut: bool) {
+        let items = self.model.selection();
+        if items.is_empty() {
+            return;
+        }
+        let n = items.len();
+        self.model.note = Some(match crow_win32::clipboard::set_files(win, &items, cut) {
+            Ok(()) => {
+                self.model.cut = if cut {
+                    items.into_iter().collect()
+                } else {
+                    HashSet::new()
+                };
+                let what = if n == 1 {
+                    "1 item".into()
+                } else {
+                    format!("{n} items")
+                };
+                (
+                    format!(
+                        "{} {what}: paste with Ctrl+V",
+                        if cut { "Cut" } else { "Copied" }
+                    ),
+                    false,
+                )
+            }
+            Err(e) => (format!("Can't use the clipboard: {}", e.message()), true),
+        });
+        win.invalidate();
+    }
+
+    /// Ctrl+V: files from the clipboard into the current folder (moved when they were cut).
+    fn paste(&mut self, win: Win) {
+        let Some((items, cut)) = crow_win32::clipboard::get_files(win) else {
+            self.model.note = Some(("There are no files on the clipboard".into(), false));
+            win.invalidate();
+            return;
+        };
+        let dest = self.model.cwd.clone();
+        // Moving items into the folder they are already in does nothing.
+        if cut && items.iter().all(|p| p.parent() == Some(dest.as_path())) {
+            return;
+        }
+        let op = if cut {
+            files::FileOp::Move
+        } else {
+            files::FileOp::Copy
+        };
+        self.submit(win, op, items, Some(dest), true);
+        if cut {
+            self.model.cut.clear();
+            // A cut is pasted once, as in Explorer.
+            let _ = crow_win32::clipboard::set_text(win, "");
+        }
+    }
+
+    fn start_rename(&mut self, win: Win) {
         let Some(e) = self.model.selected_entry().cloned() else {
             return;
         };
-        self.delete(win, e.path);
+        self.model.marked.clear();
+        self.model.rename = Some((e.path, pathbar::PathEdit::new(e.name)));
+        win.invalidate();
     }
 
-    fn delete(&mut self, win: Win, path: PathBuf) {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.model.note = Some(match files::recycle(win, &[path]) {
-            Ok(true) => (format!("Moved {name} to the Recycle Bin"), false),
-            Ok(false) => (format!("Deleting {name} was cancelled"), false),
-            Err(e) => (format!("Can't delete {name}: {}", e.message()), true),
-        });
+    /// Ends an in-place rename; `commit` renames, otherwise the old name stays.
+    fn end_rename(&mut self, win: Win, commit: bool) {
+        let Some((from, edit)) = self.model.rename.take() else {
+            return;
+        };
+        win.invalidate();
+        let name = edit.text.trim().to_string();
+        if !commit || name == fileops::file_name(&from) {
+            return;
+        }
+        if let Some(why) = fileops::bad_name(&name) {
+            self.model.note = Some((why.into(), true));
+            return;
+        }
+        let to = from.with_file_name(&name);
+        // A different name that only differs in case is the same file to Windows.
+        if to.exists() && !name.eq_ignore_ascii_case(&fileops::file_name(&from)) {
+            self.model.note = Some((format!("\u{201C}{name}\u{201D} already exists here"), true));
+            return;
+        }
+        match std::fs::rename(&from, &to) {
+            Ok(()) => {
+                self.model.undo.push(fileops::Undo::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+                self.model.note = Some((format!("Renamed to {name}"), false));
+                self.model.reload();
+                self.model.selected = self
+                    .model
+                    .view
+                    .iter()
+                    .position(|&i| self.model.entries[i].path == to);
+            }
+            Err(e) => {
+                self.model.note = Some((
+                    format!("Can't rename {}: {e}", fileops::file_name(&from)),
+                    true,
+                ));
+            }
+        }
+    }
+
+    /// A key while renaming in place.
+    fn rename_key(&mut self, win: Win, k: u16) {
+        let ctrl = msg::key_down(VK_CONTROL);
+        let Some((_, e)) = self.model.rename.as_mut() else {
+            return;
+        };
+        match k {
+            _ if k == VK_RETURN.0 => return self.end_rename(win, true),
+            _ if k == VK_ESCAPE.0 => return self.end_rename(win, false),
+            _ if k == VK_LEFT.0 => e.left(),
+            _ if k == VK_RIGHT.0 => e.right(),
+            _ if k == VK_HOME.0 => e.home(),
+            _ if k == VK_END.0 => e.end(),
+            _ if k == VK_BACK.0 => e.backspace(),
+            0x2E => e.delete(),
+            0x41 if ctrl => e.all = true,
+            0x43 if ctrl => {
+                let _ = crow_win32::clipboard::set_text(win, &e.text);
+            }
+            0x56 if ctrl => {
+                if let Some(t) = crow_win32::clipboard::get_text(win) {
+                    e.insert(t.lines().next().unwrap_or(""));
+                }
+            }
+            _ => return,
+        }
+        win.invalidate();
+    }
+
+    /// Ctrl+Z: takes back the last rename, new folder, copy or move.
+    fn undo(&mut self, win: Win) {
+        let Some(u) = self.model.undo.pop() else {
+            self.model.note = Some(("Nothing to undo".into(), false));
+            win.invalidate();
+            return;
+        };
+        let text = u.describe();
+        match u {
+            fileops::Undo::Rename { from, to } => {
+                self.model.note = Some(match std::fs::rename(&to, &from) {
+                    Ok(()) => (text, false),
+                    Err(e) => (format!("Can't undo the rename: {e}"), true),
+                });
+                self.model.reload();
+            }
+            fileops::Undo::Created(p) => {
+                self.submit(win, files::FileOp::Recycle, vec![p], None, false);
+                self.model.note = Some((text, false));
+            }
+            fileops::Undo::Copied(items) => {
+                self.submit(win, files::FileOp::Recycle, items, None, false);
+                self.model.note = Some((text, false));
+            }
+            fileops::Undo::Moved { items, back_to } => {
+                self.submit(win, files::FileOp::Move, items, Some(back_to), false);
+                self.model.note = Some((text, false));
+            }
+        }
+        win.invalidate();
+    }
+
+    /// Results from the file operation worker.
+    fn on_ops_done(&mut self, win: Win) {
+        let Some(ops) = self.ops.as_mut() else { return };
+        for d in ops.take() {
+            if let Some(u) = fileops::Undo::for_done(&d) {
+                self.model.undo.push(u);
+            }
+            let n = d.job.items.len();
+            let what = if n == 1 {
+                fileops::file_name(&d.job.items[0])
+            } else {
+                format!("{n} items")
+            };
+            self.model.note = Some(match (&d.result, d.job.op) {
+                (Err(e), _) => (format!("Couldn't finish: {e}"), true),
+                (Ok(false), _) => ("Cancelled; some items may have been done".into(), false),
+                (Ok(true), _) if !d.job.record => ("Undone".into(), false),
+                (Ok(true), files::FileOp::Copy) => (format!("Copied {what}"), false),
+                (Ok(true), files::FileOp::Move) => (format!("Moved {what}"), false),
+                (Ok(true), files::FileOp::Recycle) => {
+                    (format!("Moved {what} to the Recycle Bin"), false)
+                }
+                (Ok(true), files::FileOp::Delete) => (format!("Deleted {what}"), false),
+            });
+            // Select what a copy or move made here.
+            if d.job.dest.as_deref() == Some(self.model.cwd.as_path()) && !d.created.is_empty() {
+                self.model.reload();
+                self.model.marked = d.created.iter().cloned().collect();
+                self.model.selected = self
+                    .model
+                    .view
+                    .iter()
+                    .position(|&i| self.model.entries[i].path == d.created[0]);
+                if self.model.marked.len() == 1 {
+                    self.model.marked.clear();
+                }
+            }
+        }
         self.model.reload();
         win.invalidate();
     }
@@ -1819,7 +2259,19 @@ impl App {
                     self.model.note = Some(("Properties are not available here".into(), true));
                 }
             }
-            MI_DELETE => self.delete(win, path),
+            MI_DELETE => {
+                let items = self.model.selection();
+                let items = if items.contains(&path) {
+                    items
+                } else {
+                    vec![path]
+                };
+                self.delete(win, items, false);
+            }
+            MI_CUT | MI_COPY => self.copy_selection(win, id == MI_CUT),
+            MI_PASTE => self.paste(win),
+            MI_RENAME => self.start_rename(win),
+            MI_UNDO => self.undo(win),
             MI_TERMINAL => {
                 let dir = if path.is_dir() {
                     path
@@ -1884,6 +2336,7 @@ impl WindowHandler for App {
                 win.set_title(&self.window_title());
                 self.rewatch(win);
                 self.thumbs = Some(thumbs::Thumbs::start(win, THUMB_READY));
+                self.ops = Some(fileops::Ops::start(win, FILEOP_DONE));
                 match create_menu() {
                     Ok(m) => self.menu = Some(m),
                     Err(e) => eprintln!("context menus unavailable: {e}"),
@@ -1901,6 +2354,10 @@ impl WindowHandler for App {
                     }
                 }
                 win.invalidate();
+                Some(0)
+            }
+            FILEOP_DONE => {
+                self.on_ops_done(win);
                 Some(0)
             }
             ANALYZE_PROGRESS => {
@@ -1936,13 +2393,20 @@ impl WindowHandler for App {
                         win.invalidate();
                     }
                     Some(Hit::Row(k)) => {
-                        self.model.selected = Some(k);
-                        let p = self.model.selected_entry().map(|e| e.path.clone());
+                        // A right-click inside the selection keeps it (the menu acts on all
+                        // of it); elsewhere it selects that entry alone.
+                        if !self.model.is_sel(k) {
+                            self.model.select_only(k);
+                        } else {
+                            self.model.selected = Some(k);
+                        }
+                        let p = self.model.path_at(k).cloned();
                         win.invalidate();
                         self.open_menu(win, &m, p);
                     }
                     _ if self.model.table(size).contains(x, y) => {
                         self.model.selected = None;
+                        self.model.marked.clear();
                         win.invalidate();
                         self.open_menu(win, &m, None);
                     }
@@ -2017,6 +2481,10 @@ impl WindowHandler for App {
                 let hit = self.model.hit(size, x, y);
                 if hit != Some(Hit::PathField) && self.model.path_edit.take().is_some() {
                     win.invalidate();
+                }
+                // A click anywhere ends an in-place rename with the name typed, as in Explorer.
+                if self.model.rename.is_some() {
+                    self.end_rename(win, true);
                 }
                 match hit {
                     Some(Hit::PathField) => {
@@ -2093,10 +2561,22 @@ impl WindowHandler for App {
                         win.invalidate();
                     }
                     Some(Hit::Row(k)) => {
-                        self.model.selected = Some(k);
+                        if msg::key_down(VK_SHIFT) {
+                            self.model.extend_to(k);
+                        } else if msg::key_down(VK_CONTROL) {
+                            self.model.toggle(k);
+                        } else {
+                            self.model.select_only(k);
+                        }
                         win.invalidate();
                     }
-                    None => {}
+                    None => {
+                        if self.model.table(size).contains(x, y) {
+                            self.model.selected = None;
+                            self.model.marked.clear();
+                            win.invalidate();
+                        }
+                    }
                 }
                 Some(0)
             }
@@ -2118,7 +2598,7 @@ impl WindowHandler for App {
                     return Some(0);
                 }
                 if let Some(Hit::Row(k)) = self.model.hit(Self::size(win), x, y) {
-                    self.model.selected = Some(k);
+                    self.model.select_only(k);
                     let mut note = None;
                     self.navigate(win, |m| note = m.activate());
                     self.status_note = note;
@@ -2150,6 +2630,20 @@ impl WindowHandler for App {
                     self.navigate(win, Model::go_up);
                 } else {
                     return None;
+                }
+                Some(0)
+            }
+            WM_KEYDOWN if self.model.rename.is_some() => {
+                self.rename_key(win, m.vkey());
+                Some(0)
+            }
+            WM_CHAR if self.model.rename.is_some() => {
+                if let Some(c) =
+                    char::from_u32(m.wparam as u32).filter(|&c| c >= ' ' && c != '\u{7f}')
+                    && let Some((_, e)) = self.model.rename.as_mut()
+                {
+                    e.insert(c.encode_utf8(&mut [0; 4]));
+                    win.invalidate();
                 }
                 Some(0)
             }
@@ -2186,6 +2680,17 @@ impl WindowHandler for App {
                 } else if k == b'W' as u16 {
                     let i = self.model.active;
                     self.close_tab(win, i);
+                } else if k == b'C' as u16 || k == b'X' as u16 {
+                    self.copy_selection(win, k == b'X' as u16);
+                } else if k == b'V' as u16 {
+                    self.paste(win);
+                } else if k == b'A' as u16 {
+                    self.model.select_all();
+                    win.invalidate();
+                } else if k == b'Z' as u16 {
+                    self.undo(win);
+                } else if k == b'N' as u16 && msg::key_down(VK_SHIFT) {
+                    self.navigate(win, Model::new_folder);
                 } else if k == VK_TAB.0 {
                     let n = self.model.tabs.len();
                     let i = if msg::key_down(VK_SHIFT) {
@@ -2248,8 +2753,12 @@ impl WindowHandler for App {
                 } else if k == VK_F5.0 {
                     self.navigate(win, Model::reload);
                 } else if k == 0x2E {
-                    // Delete: to the Recycle Bin, as in Explorer.
-                    self.delete_selected(win);
+                    // Delete: to the Recycle Bin, as in Explorer; Shift+Delete: for good,
+                    // after Windows asks.
+                    self.delete_selected(win, msg::key_down(VK_SHIFT));
+                } else if k == 0x71 {
+                    // F2: rename in place.
+                    self.start_rename(win);
                 } else if k == VK_ESCAPE.0 {
                     self.model.query.clear();
                     self.model.refresh_view();
@@ -2273,6 +2782,7 @@ impl WindowHandler for App {
                     _ => return Some(0),
                 }
                 self.model.selected = None;
+                self.model.marked.clear();
                 self.model.scroll = 0.0;
                 self.model.refresh_view();
                 win.invalidate();
@@ -2379,6 +2889,7 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         menu: None,
         menu_target: None,
         thumbs: None,
+        ops: None,
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
@@ -2465,6 +2976,19 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
             let t = files::thumbnail(&path, dpi::to_px(preview::THUMB, d) as u32);
             m.set_preview_thumb(&key, t);
         }
+    }
+    // CROWSHELL_SNAPSHOT_SELECT: items 1 to 3 selected, item 1 cut, item 5 being renamed.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_SELECT").is_some() && m.view.len() > 5 {
+        m.select_only(1);
+        m.extend_to(3);
+        if let Some(p) = m.path_at(1).cloned() {
+            m.cut.insert(p);
+        }
+        if let Some(p) = m.path_at(5).cloned() {
+            let name = fileops::file_name(&p);
+            m.rename = Some((p, pathbar::PathEdit::new(name)));
+        }
+        m.hover = None;
     }
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
     m.renderer.snapshot(w, h, d, path, |c| m.draw(c))?;

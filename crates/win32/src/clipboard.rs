@@ -211,3 +211,179 @@ pub fn set_dib(win: Win, dib: &[u8]) -> crate::Result<()> {
         result
     }
 }
+
+/// The registered "Preferred DropEffect" format: a DWORD that tells a paste whether the files
+/// were cut (`DROPEFFECT_MOVE`, 2) or copied (`DROPEFFECT_COPY`, 1).
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/clipboard#cfstr_preferreddropeffect>
+fn drop_effect_format() -> u32 {
+    let name = crate::wide("Preferred DropEffect");
+    // SAFETY: NUL-terminated name.
+    unsafe {
+        windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows::core::PCWSTR(
+            name.as_ptr(),
+        ))
+    }
+}
+
+/// `CF_HDROP` bytes: a 20-byte `DROPFILES` header (`pFiles` = 20, `fWide` = 1), then each
+/// path in UTF-16 with its NUL, then one more NUL (pure; unit tested).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/ns-shlobj_core-dropfiles>
+fn hdrop_bytes(paths: &[std::path::PathBuf]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+    b.extend_from_slice(&[0u8; 8]); // pt
+    b.extend_from_slice(&0u32.to_le_bytes()); // fNC
+    b.extend_from_slice(&1u32.to_le_bytes()); // fWide
+    for p in paths {
+        for u in p.to_string_lossy().encode_utf16().chain([0]) {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b
+}
+
+/// Paths from `CF_HDROP` bytes (wide or ANSI lists).
+fn parse_hdrop(b: &[u8]) -> Vec<std::path::PathBuf> {
+    let word = |at: usize| {
+        b.get(at..at + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let (Some(start), Some(wide)) = (word(0), word(16)) else {
+        return Vec::new();
+    };
+    let list = b.get(start as usize..).unwrap_or_default();
+    let names: Vec<String> = if wide != 0 {
+        let units: Vec<u16> = list
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        units
+            .split(|&u| u == 0)
+            .take_while(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect()
+    } else {
+        list.split(|&c| c == 0)
+            .take_while(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect()
+    };
+    names.into_iter().map(std::path::PathBuf::from).collect()
+}
+
+/// Puts files on the clipboard as File Explorer does (`CF_HDROP` and "Preferred DropEffect"),
+/// so they paste into Explorer, mail and chat apps, or back into Files. `cut` marks them to be
+/// moved by the paste.
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/clipboard#cf_hdrop>
+pub fn set_files(win: Win, paths: &[std::path::PathBuf], cut: bool) -> crate::Result<()> {
+    use windows::Win32::System::Ole::CF_HDROP;
+    let blocks: [(u32, Vec<u8>); 2] = [
+        (CF_HDROP.0 as u32, hdrop_bytes(paths)),
+        (
+            drop_effect_format(),
+            (if cut { 2u32 } else { 5u32 }).to_le_bytes().to_vec(), // MOVE, or COPY | LINK
+        ),
+    ];
+    // SAFETY: as in `set_text`: the clipboard is closed on every path; each block is handed to
+    // the clipboard (which then owns it) or freed here.
+    unsafe {
+        OpenClipboard(Some(win.hwnd().raw()))?;
+        let result = (|| {
+            EmptyClipboard()?;
+            for (format, bytes) in &blocks {
+                let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+                let p = GlobalLock(mem) as *mut u8;
+                if p.is_null() {
+                    let _ = GlobalFree(Some(mem));
+                    return Err(crate::Error::from_thread());
+                }
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                let _ = GlobalUnlock(mem);
+                if let Err(e) = SetClipboardData(*format, Some(HANDLE(mem.0))) {
+                    let _ = GlobalFree(Some(mem));
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// Files on the clipboard (from Files, File Explorer or any app that copies files), and
+/// whether they were cut. `None` when it holds no files.
+pub fn get_files(win: Win) -> Option<(Vec<std::path::PathBuf>, bool)> {
+    use windows::Win32::System::Memory::GlobalSize;
+    use windows::Win32::System::Ole::CF_HDROP;
+    // SAFETY: the clipboard is closed on every path; data blocks stay owned by the clipboard and
+    // are read only while locked, within the size the system reports.
+    unsafe {
+        OpenClipboard(Some(win.hwnd().raw())).ok()?;
+        let read = |format: u32| -> Option<Vec<u8>> {
+            let h = GetClipboardData(format).ok()?;
+            let mem = HGLOBAL(h.0);
+            let n = GlobalSize(mem);
+            let p = GlobalLock(mem) as *const u8;
+            if p.is_null() {
+                return None;
+            }
+            let v = core::slice::from_raw_parts(p, n).to_vec();
+            let _ = GlobalUnlock(mem);
+            Some(v)
+        };
+        let files = read(CF_HDROP.0 as u32).map(|b| parse_hdrop(&b));
+        let effect = read(drop_effect_format()).and_then(|b| {
+            b.get(..4)
+                .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        });
+        let _ = CloseClipboard();
+        let files = files.filter(|f| !f.is_empty())?;
+        // DROPEFFECT_MOVE without DROPEFFECT_COPY means cut.
+        let cut = effect.is_some_and(|e| e & 2 != 0 && e & 1 == 0);
+        Some((files, cut))
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::{hdrop_bytes, parse_hdrop};
+    use std::path::PathBuf;
+
+    #[test]
+    fn hdrop_round_trips() {
+        let paths = vec![
+            PathBuf::from(r"C:\Users\a\Résumé.docx"),
+            PathBuf::from(r"D:\Games"),
+        ];
+        let b = hdrop_bytes(&paths);
+        assert_eq!(&b[..4], &20u32.to_le_bytes());
+        assert_eq!(parse_hdrop(&b), paths);
+        // A trailing double NUL ends the list.
+        assert_eq!(&b[b.len() - 4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ansi_lists_parse() {
+        let mut b = vec![20, 0, 0, 0];
+        b.extend_from_slice(&[0; 12]); // pt, fNC
+        b.extend_from_slice(&0u32.to_le_bytes()); // fWide = 0
+        b.extend_from_slice(br"C:\a.txt");
+        b.push(0);
+        b.extend_from_slice(br"C:\b.txt");
+        b.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            parse_hdrop(&b),
+            [PathBuf::from(r"C:\a.txt"), PathBuf::from(r"C:\b.txt")]
+        );
+    }
+
+    #[test]
+    fn short_or_empty_data_is_no_files() {
+        assert!(parse_hdrop(&[1, 2, 3]).is_empty());
+        assert!(parse_hdrop(&hdrop_bytes(&[])).is_empty());
+    }
+}
