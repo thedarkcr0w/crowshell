@@ -172,19 +172,19 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "Display",
         "screen resolution scale monitor hdr",
         '\u{E7F4}',
-        "uri:ms-settings:display",
+        "crowshell:crowshell-settings.exe display",
     ),
     (
         "Sound",
         "audio volume speakers microphone output",
         '\u{E767}',
-        "uri:ms-settings:sound",
+        "crowshell:crowshell-settings.exe sound",
     ),
     (
         "Bluetooth & devices",
         "bluetooth devices pair",
         '\u{E702}',
-        "uri:ms-settings:bluetooth",
+        "crowshell:crowshell-settings.exe bluetooth",
     ),
     (
         "Wi-Fi",
@@ -196,37 +196,37 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "Network & internet",
         "network ethernet internet vpn proxy",
         '\u{E839}',
-        "uri:ms-settings:network-status",
+        "crowshell:crowshell-settings.exe network",
     ),
     (
         "Personalization",
         "personalize wallpaper colors themes",
         '\u{E771}',
-        "uri:ms-settings:personalization",
+        "crowshell:crowshell-settings.exe personalization",
     ),
     (
         "Background",
         "wallpaper desktop picture",
         '\u{E91B}',
-        "uri:ms-settings:personalization-background",
+        "crowshell:crowshell-settings.exe personalization",
     ),
     (
         "Colors",
         "accent dark light mode",
         '\u{E790}',
-        "uri:ms-settings:colors",
+        "crowshell:crowshell-settings.exe personalization",
     ),
     (
         "Installed apps",
         "apps uninstall programs features",
         '\u{E71D}',
-        "uri:ms-settings:appsfeatures",
+        "crowshell:crowshell-settings.exe apps",
     ),
     (
         "Default apps",
         "defaults browser open with",
         '\u{E7AC}',
-        "uri:ms-settings:defaultapps",
+        "crowshell:crowshell-settings.exe default-apps",
     ),
     (
         "Startup apps",
@@ -274,31 +274,31 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "Windows Update",
         "update upgrade patch",
         '\u{E895}',
-        "uri:ms-settings:windowsupdate",
+        "crowshell:crowshell-settings.exe windows-update",
     ),
     (
         "Storage",
         "storage disk space cleanup",
         '\u{EDA2}',
-        "uri:ms-settings:storagesense",
+        "crowshell:crowshell-settings.exe storage",
     ),
     (
         "Power & battery",
         "power sleep battery screen timeout",
         '\u{E945}',
-        "uri:ms-settings:powersleep",
+        "crowshell:crowshell-settings.exe power",
     ),
     (
         "Mouse",
         "mouse pointer cursor",
         '\u{E962}',
-        "uri:ms-settings:mousetouchpad",
+        "crowshell:crowshell-settings.exe mouse",
     ),
     (
         "Keyboard and typing",
         "keyboard typing",
         '\u{E765}',
-        "uri:ms-settings:typing",
+        "crowshell:crowshell-settings.exe mouse",
     ),
     (
         "Notifications",
@@ -1062,7 +1062,7 @@ impl Launcher {
             } else if let Some(uri) = p.strip_prefix("uri:") {
                 shell::open(uri)
             } else if let Some(exe) = p.strip_prefix("crowshell:") {
-                crate::open_companion(exe, "ms-settings:")
+                crate::open_companion_args(exe, "ms-settings:")
             } else {
                 shell::open_app(&p)
             };

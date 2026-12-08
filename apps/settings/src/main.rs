@@ -34,6 +34,9 @@
 //!
 //! ```text
 //! crowshell-settings                    # open the window
+//! crowshell-settings bluetooth          # open it on a page (any section name: display,
+//!                                       # sound, network, windows-update, ...); an open
+//!                                       # Settings window switches to it instead
 //! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..14)
 //! ```
 
@@ -1335,6 +1338,8 @@ struct App {
     model: Model,
     surface: Option<Surface>,
     tracking: bool,
+    /// The registered [`SHOW_SECTION`] message.
+    show_section: u32,
 }
 
 impl App {
@@ -1389,6 +1394,13 @@ impl WindowHandler for App {
                     self.model.note = Some(note);
                 }
                 win.invalidate();
+                Some(0)
+            }
+            id if id == self.show_section && id != 0 => {
+                if m.wparam < SECTIONS.len() {
+                    self.model.open_section(m.wparam);
+                    win.invalidate();
+                }
                 Some(0)
             }
             WM_ERASEBKGND => Some(1),
@@ -1637,9 +1649,16 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [flag, path] if flag == "--snapshot" => snapshot(path),
-        [] => run(),
+        [] => run(SEC_SYSTEM),
+        [page] => match section_by_name(page) {
+            Some(i) => run(i),
+            None => {
+                eprintln!("unknown page {page:?}");
+                return ExitCode::from(2);
+            }
+        },
         _ => {
-            eprintln!("usage: crowshell-settings [--snapshot out.png]");
+            eprintln!("usage: crowshell-settings [page] | --snapshot out.png");
             return ExitCode::from(2);
         }
     };
@@ -1652,7 +1671,40 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> crow_win32::Result<()> {
+/// The registered message an open Settings window takes to switch to a section (`wparam`).
+const SHOW_SECTION: &str = "CrowShell.Settings.ShowSection";
+
+/// A section by a name such as "bluetooth", "windows-update" or "mouse": letters and digits
+/// compared, the start of a section's name is enough (pure; unit tested).
+fn section_by_name(name: &str) -> Option<usize> {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let want = norm(name);
+    if want.is_empty() {
+        return None;
+    }
+    SECTIONS
+        .iter()
+        .position(|(_, label)| norm(label) == want)
+        .or_else(|| {
+            SECTIONS
+                .iter()
+                .position(|(_, label)| norm(label).starts_with(&want))
+        })
+}
+
+fn run(section: usize) -> crow_win32::Result<()> {
+    // One Settings window: an open one switches to the page asked for and comes forward.
+    let show_section = msg::register(SHOW_SECTION);
+    if let Some(open) = Hwnd::find_by_class(CLASS) {
+        open.post(show_section, section, 0);
+        open.activate();
+        return Ok(());
+    }
     let class = WindowClass::register(CLASS)?;
     let opts = WindowOptions {
         title: "Settings".into(),
@@ -1661,10 +1713,15 @@ fn run() -> crow_win32::Result<()> {
         height_dips: 760.0,
         no_redirection_bitmap: false,
     };
+    let mut model = Model::new()?;
+    if section != SEC_SYSTEM {
+        model.open_section(section);
+    }
     let app = App {
-        model: Model::new()?,
+        model,
         surface: None,
         tracking: false,
+        show_section,
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus.
@@ -1723,5 +1780,20 @@ pub fn uptime_text(ms: u64) -> String {
         (0, 0) => format!("{m}m"),
         (0, _) => format!("{h}h {m}m"),
         _ => format!("{d}d {h}h {m}m"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SEC_BLUETOOTH, SEC_DISPLAY, SEC_INPUT, SEC_UPDATE, section_by_name};
+
+    #[test]
+    fn pages_by_name() {
+        assert_eq!(section_by_name("bluetooth"), Some(SEC_BLUETOOTH));
+        assert_eq!(section_by_name("Display"), Some(SEC_DISPLAY));
+        assert_eq!(section_by_name("windows-update"), Some(SEC_UPDATE));
+        assert_eq!(section_by_name("mouse"), Some(SEC_INPUT));
+        assert_eq!(section_by_name("nope"), None);
+        assert_eq!(section_by_name(""), None);
     }
 }

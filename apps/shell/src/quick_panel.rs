@@ -70,10 +70,18 @@ impl Pick {
     }
 }
 
-/// Tiles: glyph, label, what they open (`crowshell:` = a CrowShell app).
+/// Tiles: glyph, label, what they open (`crowshell:` = a CrowShell app and its arguments).
 pub const TILES: [(char, &str, &str); 9] = [
-    ('\u{E701}', "Network", "ms-settings:network-status"),
-    ('\u{E702}', "Bluetooth", "ms-settings:bluetooth"),
+    (
+        '\u{E701}',
+        "Network",
+        "crowshell:crowshell-settings.exe network",
+    ),
+    (
+        '\u{E702}',
+        "Bluetooth",
+        "crowshell:crowshell-settings.exe bluetooth",
+    ),
     ('\u{E706}', "Night light", "ms-settings:nightlight"),
     ('\u{E708}', "Focus", "ms-settings:quiethours"),
     ('\u{E776}', "Accessibility", "ms-settings:easeofaccess"),

@@ -1371,7 +1371,7 @@ impl App {
                 refresh = false;
                 if let Some((_, _, target)) = quick_panel::TILES.get(l as usize) {
                     let r = match target.strip_prefix("crowshell:") {
-                        Some(exe) => open_companion(exe, "ms-settings:"),
+                        Some(exe) => open_companion_args(exe, "ms-settings:"),
                         None => crow_win32::shell::open(target),
                     };
                     if let Err(e) = r {
@@ -3247,6 +3247,17 @@ fn load_clip_history() -> clip_history::History {
 pub(crate) fn open_companion(exe: &str, fallback: &str) -> crow_win32::Result<()> {
     match companion_path(exe) {
         Some(p) => crow_win32::shell::open(&p),
+        None => crow_win32::shell::open(fallback),
+    }
+}
+
+/// Like [`open_companion`], for "app.exe args" (a CrowShell app and its command line, such
+/// as "crowshell-settings.exe bluetooth").
+pub(crate) fn open_companion_args(target: &str, fallback: &str) -> crow_win32::Result<()> {
+    let (exe, args) = target.split_once(' ').unwrap_or((target, ""));
+    match companion_path(exe) {
+        Some(p) if args.is_empty() => crow_win32::shell::open(&p),
+        Some(p) => crow_win32::shell::run(&p, args),
         None => crow_win32::shell::open(fallback),
     }
 }
