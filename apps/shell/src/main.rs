@@ -34,6 +34,7 @@ mod clip_panel;
 mod dock;
 mod emoji_data;
 mod emoji_panel;
+mod file_search;
 mod glass;
 mod launcher;
 mod layout;
@@ -3232,7 +3233,7 @@ pub(crate) fn open_companion(exe: &str, fallback: &str) -> crow_win32::Result<()
 }
 
 /// A CrowShell app next to the dock's executable, when it is there.
-fn companion_path(exe: &str) -> Option<String> {
+pub(crate) fn companion_path(exe: &str) -> Option<String> {
     std::env::current_exe()
         .ok()
         .and_then(|p| Some(p.parent()?.join(exe)))

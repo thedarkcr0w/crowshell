@@ -20,6 +20,7 @@ pub mod files;
 pub mod hotkey;
 pub mod hwnd;
 pub mod icon;
+pub mod index;
 pub mod input;
 pub mod installed;
 pub mod media;

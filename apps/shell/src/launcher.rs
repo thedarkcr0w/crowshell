@@ -14,6 +14,8 @@
 //!
 //! Typing also finds Windows Settings pages and CrowShell's apps (not listed under "All apps"),
 //! and when nothing matches, Enter runs what was typed (a command, a path or a URL), like Win+R.
+//! From two characters on, matching files and folders follow the apps as tiles, with their
+//! folder's name under them (`file_search`); Enter opens one, Ctrl+Enter opens its folder.
 //!
 //! Known gaps: no IME composition UI of our own (the default IME window is used), no pinned
 //! apps, no recent items; the app list is read once at startup.
@@ -27,6 +29,7 @@ use crow_win32::session;
 use crow_win32::shell::{self, AppEntry};
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
 
+use crate::file_search;
 use crate::glass::Glass;
 use crate::search;
 use crate::theme::*;
@@ -35,6 +38,10 @@ use crate::theme::*;
 pub const TOGGLE: u32 = WM_APP + 20;
 const APPS_READY: u32 = WM_APP + 21;
 const FRAME: u32 = WM_APP + 22;
+const FILES_READY: u32 = WM_APP + 23;
+
+/// Files are searched once the query has this many characters.
+const MIN_FILE_QUERY: usize = 2;
 
 // Panel geometry, DIPs.
 const COLS: usize = 6;
@@ -142,6 +149,8 @@ struct LApp {
     icon: Option<Image>,
     /// A Settings page or CrowShell app (found by typing only), drawn with this glyph.
     glyph: Option<char>,
+    /// For files: the folder they are in, drawn small under the name (same-named files).
+    folder: Option<Vec<u16>>,
 }
 
 struct Styles {
@@ -149,6 +158,7 @@ struct Styles {
     header: TextStyle,
     count: TextStyle,
     tile: TextStyle,
+    tile_sub: TextStyle,
     empty: TextStyle,
     glyph: TextStyle,
     name: TextStyle,
@@ -347,7 +357,13 @@ pub struct Model {
     apps: Vec<LApp>,
     pub loading: bool,
     query: String,
+    /// Indexes into `apps`, best first; files follow them in the grid.
     results: Vec<usize>,
+    /// Files and folders matching the query, from the file search worker (`parsing` is
+    /// `file:<path>`).
+    files: Vec<LApp>,
+    /// Why files cannot be searched (shown in the header instead of a count).
+    files_note: Option<String>,
     selected: usize,
     hover: Option<usize>,
     scroll: f32,
@@ -369,6 +385,7 @@ impl Model {
             header: renderer.text_style(FONT, 12.0, S, Align::Leading)?,
             count: renderer.text_style(FONT, 11.0, N, Align::Trailing)?,
             tile: renderer.text_style(FONT, 11.0, N, Align::Center)?,
+            tile_sub: renderer.text_style(FONT, 9.5, N, Align::Center)?,
             empty: renderer.text_style(FONT, 13.0, N, Align::Center)?,
             glyph: renderer.text_style(FONT_ICONS, 15.0, N, Align::Center)?,
             name: renderer.text_style(FONT, 12.5, S, Align::Leading)?,
@@ -382,6 +399,8 @@ impl Model {
             loading: true,
             query: String::new(),
             results: Vec::new(),
+            files: Vec::new(),
+            files_note: None,
             selected: 0,
             hover: None,
             scroll: 0.0,
@@ -450,13 +469,73 @@ impl Model {
                 parsing: a.parsing,
                 icon,
                 glyph: None,
+                folder: None,
             },
         );
     }
 
     pub fn set_query(&mut self, q: &str) {
         self.query = q.to_string();
+        // Until the worker answers, keep the files that still match, so tiles do not flash.
+        let words = file_search::query_words(q);
+        if q.trim().chars().count() < MIN_FILE_QUERY {
+            self.files.clear();
+            self.files_note = None;
+        } else {
+            self.files
+                .retain(|f| file_search::contains_all(&String::from_utf16_lossy(&f.name), &words));
+        }
         self.refilter();
+    }
+
+    /// Takes the worker's files for the current query.
+    fn set_files(&mut self, r: file_search::Results) {
+        if r.query != self.query {
+            return; // an answer to an older query
+        }
+        self.files_note = r.unavailable;
+        self.files = r
+            .hits
+            .into_iter()
+            .map(|h| {
+                let icon = h.icon.and_then(|b| {
+                    self.renderer
+                        .image_from_pixels(
+                            &Pixels {
+                                width: b.width,
+                                height: b.height,
+                                data: b.data,
+                            },
+                            dpi::BASE_DPI as f32 * b.width as f32 / APP_ICON,
+                        )
+                        .ok()
+                });
+                let folder = std::path::Path::new(&h.path)
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .map(|n| utf16(&n.to_string_lossy()));
+                LApp {
+                    name: utf16(&h.name),
+                    search_name: h.name.to_lowercase(),
+                    parsing: format!("file:{}", h.path),
+                    icon,
+                    glyph: None,
+                    folder,
+                }
+            })
+            .collect();
+    }
+
+    /// Tiles in the grid: matching apps, then files.
+    fn count(&self) -> usize {
+        self.results.len() + self.files.len()
+    }
+
+    fn item(&self, result: usize) -> Option<&LApp> {
+        match self.results.get(result) {
+            Some(&i) => self.apps.get(i),
+            None => self.files.get(result - self.results.len()),
+        }
     }
 
     /// Settings pages and CrowShell's apps, found by typing (not shown under "All apps").
@@ -473,6 +552,7 @@ impl Model {
                     parsing: target.to_string(),
                     icon: None,
                     glyph: Some(*glyph),
+                    folder: None,
                 },
             );
         }
@@ -495,7 +575,7 @@ impl Model {
     }
 
     fn rows(&self) -> usize {
-        self.results.len().div_ceil(COLS)
+        self.count().div_ceil(COLS)
     }
 
     fn max_scroll(&self) -> f32 {
@@ -517,7 +597,7 @@ impl Model {
         if !(GRID_Y..GRID_Y + GRID_H).contains(&y) {
             return None;
         }
-        (0..self.results.len()).find(|&i| self.tile(i).contains(x, y))
+        (0..self.count()).find(|&i| self.tile(i).contains(x, y))
     }
 
     fn scroll_into_view(&mut self, i: usize) {
@@ -531,7 +611,7 @@ impl Model {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let n = self.results.len();
+        let n = self.count();
         if n == 0 {
             return;
         }
@@ -541,8 +621,7 @@ impl Model {
     }
 
     fn parsing(&self, result: usize) -> Option<&str> {
-        let i = *self.results.get(result)?;
-        Some(&self.apps[i].parsing)
+        Some(&self.item(result)?.parsing)
     }
 
     fn draw_footer(&self, c: &mut Canvas<'_>, o: (f32, f32)) {
@@ -653,7 +732,12 @@ impl Model {
         c.line((gx + 4.4, gy + 4.4), (gx + 8.5, gy + 8.5), MUTED, 1.8);
         let text_rect = Rect::new(field.x + 38.0, field.y, field.w - 50.0, field.h);
         if self.query.is_empty() {
-            c.text(&utf16("Search apps"), &self.styles.search, text_rect, FAINT);
+            c.text(
+                &utf16("Search apps and files"),
+                &self.styles.search,
+                text_rect,
+                FAINT,
+            );
             c.fill_rect(Rect::new(text_rect.x, field.y + 13.0, 1.5, 18.0), ACCENT);
         } else {
             let q = utf16(&self.query);
@@ -677,17 +761,24 @@ impl Model {
         ));
         let title = if self.query.is_empty() {
             "All apps".to_string()
-        } else if self.results.is_empty() && !self.loading {
+        } else if self.count() == 0 && !self.loading {
             format!("Press Enter to run \u{201C}{}\u{201D}", self.query.trim())
         } else {
             "Best matches".to_string()
         };
         let title = title.as_str();
         c.text(&utf16(title), &self.styles.header, header, TEXT);
+        let plural =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let apps = plural(self.results.len(), "app", "apps");
         let count = if self.loading {
             format!("{} apps · loading", self.apps.len())
+        } else if let Some(note) = &self.files_note {
+            format!("{apps} · {note}")
+        } else if !self.files.is_empty() {
+            format!("{apps} · {}", plural(self.files.len(), "file", "files"))
         } else {
-            format!("{} apps", self.results.len())
+            apps
         };
         c.text(&utf16(&count), &self.styles.count, header, MUTED);
 
@@ -695,7 +786,7 @@ impl Model {
 
         // Grid (only visible rows are drawn).
         let grid = at(Rect::new(PAD, GRID_Y, PANEL_W - 2.0 * PAD, GRID_H));
-        if self.results.is_empty() {
+        if self.count() == 0 {
             let msg = if self.loading && self.apps.is_empty() {
                 "Loading apps…"
             } else {
@@ -705,13 +796,13 @@ impl Model {
             return;
         }
         let first_row = (self.scroll / (TILE_H + GAP)) as usize;
-        for i in first_row * COLS..((first_row + ROWS + 1) * COLS).min(self.results.len()) {
+        for i in first_row * COLS..((first_row + ROWS + 1) * COLS).min(self.count()) {
             let t = self.tile(i);
             if t.bottom() <= GRID_Y || t.y >= GRID_Y + GRID_H {
                 continue;
             }
             let t = at(t);
-            let app = &self.apps[self.results[i]];
+            let Some(app) = self.item(i) else { continue };
             let selected = i == self.selected;
             if self.hover == Some(i) {
                 c.fill_round_rect(t, TILE_RADIUS, CARD_HOVER);
@@ -741,6 +832,14 @@ impl Model {
                 Rect::new(t.x + 6.0, t.y + 58.0, t.w - 12.0, 22.0),
                 TEXT,
             );
+            if let Some(folder) = &app.folder {
+                c.text(
+                    folder,
+                    &self.styles.tile_sub,
+                    Rect::new(t.x + 6.0, t.y + 75.0, t.w - 12.0, 13.0),
+                    FAINT,
+                );
+            }
         }
     }
 }
@@ -749,6 +848,8 @@ impl Model {
 pub struct Launcher {
     model: Model,
     rx: Receiver<AppEntry>,
+    files_tx: std::sync::mpsc::Sender<file_search::Request>,
+    files_rx: Receiver<file_search::Results>,
     surface: Option<LayeredSurface>,
     visible: bool,
     rect: Option<PxRect>,
@@ -763,10 +864,14 @@ impl Launcher {
     /// [`Launcher::start`] with the window once it exists.
     pub fn new() -> crow_render::Result<(Self, StartLoad)> {
         let (tx, rx) = channel();
+        let (files_tx, files_requests) = channel();
+        let (files_results, files_rx) = channel();
         Ok((
             Self {
                 model: Model::new()?,
                 rx,
+                files_tx,
+                files_rx,
                 surface: None,
                 visible: false,
                 rect: None,
@@ -775,8 +880,37 @@ impl Launcher {
                 tracking_leave: false,
                 pressed: None,
             },
-            StartLoad { tx },
+            StartLoad {
+                tx,
+                files_requests,
+                files_results,
+            },
         ))
+    }
+
+    /// Sets the query and asks the file worker for matching files.
+    fn set_query(&mut self, q: &str) {
+        self.model.set_query(q);
+        if q.trim().chars().count() >= MIN_FILE_QUERY {
+            let _ = self
+                .files_tx
+                .send(file_search::Request::Query(q.to_string()));
+        }
+    }
+
+    /// Takes the file worker's answers; only one for the current query is kept.
+    fn drain_files(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(r) = self.files_rx.try_recv() {
+            if r.query == self.model.query {
+                let (sel, scroll) = (self.model.selected, self.model.scroll);
+                self.model.set_files(r);
+                self.model.selected = sel.min(self.model.count().saturating_sub(1));
+                self.model.scroll = scroll.min(self.model.max_scroll());
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn request_frame(&mut self, win: Win) {
@@ -808,7 +942,7 @@ impl Launcher {
             let (q, sel) = (self.model.query.clone(), self.model.selected);
             let scroll = self.model.scroll;
             self.model.set_query(&q);
-            self.model.selected = sel.min(self.model.results.len().saturating_sub(1));
+            self.model.selected = sel.min(self.model.count().saturating_sub(1));
             self.model.scroll = scroll.min(self.model.max_scroll());
         }
         changed
@@ -839,7 +973,8 @@ impl Launcher {
         }
         self.rect = Some(rect);
         self.drain();
-        self.model.set_query("");
+        let _ = self.files_tx.send(file_search::Request::Refresh);
+        self.set_query("");
         self.model.power_open = false;
         self.model.foot_hover = None;
         self.visible = true;
@@ -922,7 +1057,9 @@ impl Launcher {
     fn launch(&mut self, win: Win, result: usize) {
         if let Some(p) = self.model.parsing(result).map(str::to_string) {
             self.hide(win);
-            let r = if let Some(uri) = p.strip_prefix("uri:") {
+            let r = if let Some(path) = p.strip_prefix("file:") {
+                shell::open(path)
+            } else if let Some(uri) = p.strip_prefix("uri:") {
                 shell::open(uri)
             } else if let Some(exe) = p.strip_prefix("crowshell:") {
                 crate::open_companion(exe, "ms-settings:")
@@ -932,6 +1069,32 @@ impl Launcher {
             if let Err(e) = r {
                 eprintln!("could not start {p}: {e}");
             }
+        }
+    }
+
+    /// Ctrl+Enter on a file: opens its folder in Files (or File Explorer).
+    fn reveal(&mut self, win: Win, result: usize) {
+        let Some(path) = self
+            .model
+            .parsing(result)
+            .and_then(|p| p.strip_prefix("file:"))
+            .map(str::to_string)
+        else {
+            return self.launch(win, result);
+        };
+        self.hide(win);
+        let dir = std::path::Path::new(&path)
+            .parent()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or(path);
+        let r = match crate::companion_path("crowshell-files.exe") {
+            // A trailing backslash ("C:\") would escape the closing quote: double it.
+            Some(files) if dir.ends_with('\\') => shell::run(&files, &format!("\"{dir}\\\"")),
+            Some(files) => shell::run(&files, &format!("\"{dir}\"")),
+            None => shell::run("explorer.exe", &format!("\"{dir}\"")),
+        };
+        if let Err(e) = r {
+            eprintln!("could not show {dir}: {e}");
         }
     }
 
@@ -965,11 +1128,20 @@ impl Launcher {
 /// Starts the app worker once the launcher window exists (it needs the window to notify).
 pub struct StartLoad {
     tx: std::sync::mpsc::Sender<AppEntry>,
+    files_requests: Receiver<file_search::Request>,
+    files_results: std::sync::mpsc::Sender<file_search::Results>,
 }
 
 impl StartLoad {
     pub fn start(self, win: Win, dpi_now: u32) {
         let px = dpi::to_px(APP_ICON, dpi_now).max(16) as u32;
+        file_search::start(
+            win,
+            FILES_READY,
+            px,
+            self.files_requests,
+            self.files_results,
+        );
         let tx = self.tx;
         let spawned = std::thread::Builder::new()
             .name("launcher-apps".into())
@@ -1004,6 +1176,12 @@ impl WindowHandler for Launcher {
                     self.hide(win);
                 } else {
                     self.show(win, m.wparam as u32 as i32, m.lparam as i32);
+                }
+                Some(0)
+            }
+            FILES_READY => {
+                if self.drain_files() {
+                    self.request_frame(win);
                 }
                 Some(0)
             }
@@ -1049,7 +1227,7 @@ impl WindowHandler for Launcher {
                     _ => return Some(0), // Enter, Esc and other controls come as WM_KEYDOWN
                 }
                 if q != self.model.query {
-                    self.model.set_query(&q);
+                    self.set_query(&q);
                     self.request_frame(win);
                 }
                 Some(0)
@@ -1062,16 +1240,20 @@ impl WindowHandler for Launcher {
                     } else if self.model.query.is_empty() {
                         self.hide(win);
                     } else {
-                        self.model.set_query("");
+                        self.set_query("");
                         self.request_frame(win);
                     }
                 } else if k == VK_RETURN.0 {
-                    if self.model.results.is_empty() {
+                    if self.model.count() == 0 {
                         self.run_query(win);
                         return Some(0);
                     }
                     let sel = self.model.selected;
-                    self.launch(win, sel);
+                    if key_down(VK_CONTROL) {
+                        self.reveal(win, sel);
+                    } else {
+                        self.launch(win, sel);
+                    }
                 } else if k == VK_RIGHT.0 {
                     self.model.move_selection(1);
                 } else if k == VK_LEFT.0 {
@@ -1160,6 +1342,14 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
     shell::installed_apps(px, |a| model.add(a))?;
     model.loading = false;
     model.set_query(query);
+    if query.trim().chars().count() >= MIN_FILE_QUERY {
+        let (hits, unavailable) = file_search::search_now(query, px);
+        model.set_files(file_search::Results {
+            query: query.to_string(),
+            hits,
+            unavailable,
+        });
+    }
     if model.results.len() > 2 {
         model.hover = Some(2);
     }
@@ -1198,9 +1388,10 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
             model.draw(c, (M_SIDE, M_SIDE), glass.as_ref());
         })?;
     println!(
-        "launcher snapshot {path}: {} apps, {} shown",
+        "launcher snapshot {path}: {} apps, {} shown, {} files",
         model.apps.len(),
-        model.results.len()
+        model.results.len(),
+        model.files.len()
     );
     Ok(0)
 }

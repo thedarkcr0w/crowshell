@@ -311,8 +311,12 @@ pub struct DirEntry<'a> {
     pub size: u64,
     /// `FILE_ATTRIBUTE_*` bits.
     pub attributes: u32,
+    /// Last write time, in 100 ns units since 1601 (FILETIME), UTC.
+    pub modified: i64,
 }
 
+pub const ATTR_HIDDEN: u32 = 0x2;
+pub const ATTR_SYSTEM: u32 = 0x4;
 pub const ATTR_DIRECTORY: u32 = 0x10;
 pub const ATTR_REPARSE_POINT: u32 = 0x400;
 
@@ -415,6 +419,7 @@ impl DirReader {
                         name,
                         size: info.EndOfFile.max(0) as u64,
                         attributes: info.FileAttributes,
+                        modified: info.LastWriteTime,
                     });
                 }
                 if info.NextEntryOffset == 0 {
