@@ -159,6 +159,8 @@ pub enum Undo {
     Created(PathBuf),
     /// Copies: recycled by the undo.
     Copied(Vec<PathBuf>),
+    /// Items sent to the Recycle Bin (where they were): restored by the undo.
+    Recycled(Vec<PathBuf>),
     /// Moved items (where they are now) and the folder they came from.
     Moved {
         items: Vec<PathBuf>,
@@ -170,6 +172,9 @@ impl Undo {
     /// The undo step for a finished job, when it can be undone. A move is undone only when
     /// every item came from one folder (the usual case: one selection, one paste).
     pub fn for_done(d: &Done) -> Option<Undo> {
+        if d.job.record && d.job.op == Op::File(FileOp::Recycle) && matches!(d.result, Ok(true)) {
+            return Some(Undo::Recycled(d.job.items.clone()));
+        }
         if !d.job.record || d.created.is_empty() || d.result.is_err() {
             return None;
         }
@@ -201,11 +206,34 @@ impl Undo {
             }
             Undo::Created(p) => format!("Removed {}", file_name(p)),
             Undo::Copied(v) => format!("Removed the copied {}", n(v)),
+            Undo::Recycled(v) => format!("Restored {} from the Recycle Bin", n(v)),
             Undo::Moved { items, back_to } => {
                 format!("Moved {} back to {}", n(items), back_to.display())
             }
         }
     }
+}
+
+/// The Recycle Bin entries (parsing names) for items recycled from `originals`: for each, the
+/// newest entry with its name that was deleted from its folder (pure; unit tested).
+pub fn pick_recycled(bin: &[recycle::Recycled], originals: &[PathBuf]) -> Vec<PathBuf> {
+    originals
+        .iter()
+        .filter_map(|o| {
+            let name = o.file_name()?.to_string_lossy().into_owned();
+            let parent = o.parent()?.to_string_lossy().into_owned();
+            bin.iter()
+                .filter(|r| {
+                    r.name.eq_ignore_ascii_case(&name)
+                        && r.from.as_deref().is_some_and(|f| {
+                            f.trim_end_matches('\\')
+                                .eq_ignore_ascii_case(parent.trim_end_matches('\\'))
+                        })
+                })
+                .max_by_key(|r| r.deleted.unwrap_or(0))
+                .map(|r| PathBuf::from(&r.parsing))
+        })
+        .collect()
 }
 
 /// A name not yet used in `dir`: "stem.ext", then "stem (2).ext" and so on (pure but for the
@@ -396,6 +424,34 @@ mod tests {
         super::return_zip(super::Op::Extract, std::slice::from_ref(&zip), Some(&root)).unwrap();
         assert!(root.join("Archive (2)").join("a.txt").is_file());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recycled_items_are_found_by_name_and_folder() {
+        use crow_win32::recycle::Recycled;
+        let r = |name: &str, from: &str, deleted: i64, parsing: &str| Recycled {
+            name: name.into(),
+            parsing: parsing.into(),
+            from: Some(from.into()),
+            deleted: Some(deleted),
+            size: None,
+            is_dir: false,
+        };
+        let bin = vec![
+            r("a.txt", r"C:\x", 10, r"C:\$R\1"),
+            r("a.txt", r"C:\x", 20, r"C:\$R\2"),
+            r("a.txt", r"C:\y", 30, r"C:\$R\3"),
+            r("B.txt", r"C:\X\", 5, r"C:\$R\4"),
+        ];
+        let got = super::pick_recycled(
+            &bin,
+            &[
+                PathBuf::from(r"C:\x\a.txt"),
+                PathBuf::from(r"c:\x\b.txt"),
+                PathBuf::from(r"C:\z\q"),
+            ],
+        );
+        assert_eq!(got, [PathBuf::from(r"C:\$R\2"), PathBuf::from(r"C:\$R\4")]);
     }
 
     #[test]

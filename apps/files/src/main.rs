@@ -8,6 +8,10 @@
 //! refreshes itself when its contents change (a change notification on a worker thread; no
 //! polling).
 //!
+//! Keys as in Explorer: Ctrl+N new window, Alt+Enter Properties, Ctrl+Shift+C copy as path,
+//! Ctrl+D delete, F2 rename, Ctrl+Z undo (deletes included: the items come back from the
+//! Recycle Bin).
+//!
 //! Selection and file operations work as in Explorer: Ctrl+click and Shift+click select
 //! several, Ctrl+A selects all; Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files (the same
 //! clipboard format as Explorer, so files move between the two and into other apps); F2
@@ -2728,6 +2732,49 @@ impl App {
         win.invalidate();
     }
 
+    /// Ctrl+Shift+C: the selection's paths as text, quoted, one per line (Explorer's "Copy as
+    /// path").
+    fn copy_paths(&mut self, win: Win) {
+        let items = self.model.selection();
+        let items = if items.is_empty() && !is_virtual(&self.model.cwd) {
+            vec![self.model.cwd.clone()]
+        } else {
+            items
+        };
+        if items.is_empty() {
+            return;
+        }
+        let text: Vec<String> = items
+            .iter()
+            .map(|p| format!("\"{}\"", p.display()))
+            .collect();
+        self.model.note = Some(
+            match crow_win32::clipboard::set_text(win, &text.join("\r\n")) {
+                Ok(()) if items.len() == 1 => (format!("Copied {}", items[0].display()), false),
+                Ok(()) => (format!("Copied {} paths", items.len()), false),
+                Err(e) => (format!("Can't copy: {}", e.message()), true),
+            },
+        );
+        win.invalidate();
+    }
+
+    /// Ctrl+N: another Files window on the folder shown.
+    fn new_window(&mut self) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let dir = self.model.cwd.to_string_lossy().into_owned();
+        // A trailing backslash ("C:\") would escape the closing quote: double it.
+        let arg = if dir.ends_with('\\') {
+            format!("\"{dir}\\\"")
+        } else {
+            format!("\"{dir}\"")
+        };
+        if let Err(e) = crow_win32::shell::run(&exe.to_string_lossy(), &arg) {
+            self.model.note = Some((format!("Couldn't open a new window: {}", e.message()), true));
+        }
+    }
+
     /// Ctrl+C / Ctrl+X: the selection to the clipboard, as Explorer does.
     fn copy_selection(&mut self, win: Win, cut: bool) {
         if self.model.in_recycle_bin() {
@@ -2906,6 +2953,19 @@ impl App {
             fileops::Undo::Copied(items) => {
                 self.submit(win, files::FileOp::Recycle, items, None, false);
                 self.model.note = Some((text, false));
+            }
+            fileops::Undo::Recycled(originals) => {
+                let bin = crow_win32::recycle::list().unwrap_or_default();
+                let found = fileops::pick_recycled(&bin, &originals);
+                if found.is_empty() {
+                    self.model.note = Some((
+                        "Those items aren't in the Recycle Bin any more".into(),
+                        true,
+                    ));
+                } else {
+                    self.submit(win, fileops::Op::Restore, found, None, false);
+                    self.model.note = Some((text, false));
+                }
             }
             fileops::Undo::Moved { items, back_to } => {
                 self.submit(win, files::FileOp::Move, items, Some(back_to), false);
@@ -3517,7 +3577,18 @@ impl WindowHandler for App {
             }
             WM_SYSKEYDOWN => {
                 let k = m.vkey();
-                if k == b'D' as u16 {
+                if k == VK_RETURN.0 {
+                    // Alt+Enter: Properties of the selection (or of the folder shown).
+                    let path = self
+                        .model
+                        .selected_entry()
+                        .map(|e| e.path.clone())
+                        .unwrap_or_else(|| self.model.cwd.clone());
+                    if is_virtual(&path) || !files::properties(win, &path.to_string_lossy()) {
+                        self.model.note = Some(("Properties are not available here".into(), true));
+                        win.invalidate();
+                    }
+                } else if k == b'D' as u16 {
                     self.start_path_edit();
                     win.invalidate();
                 } else if k == VK_LEFT.0 {
@@ -3578,8 +3649,14 @@ impl WindowHandler for App {
                 } else if k == b'W' as u16 {
                     let i = self.model.active;
                     self.close_tab(win, i);
+                } else if k == b'C' as u16 && msg::key_down(VK_SHIFT) {
+                    self.copy_paths(win);
                 } else if k == b'C' as u16 || k == b'X' as u16 {
                     self.copy_selection(win, k == b'X' as u16);
+                } else if k == b'D' as u16 {
+                    self.delete_selected(win, false);
+                } else if k == b'N' as u16 && !msg::key_down(VK_SHIFT) {
+                    self.new_window();
                 } else if k == b'V' as u16 {
                     self.paste(win);
                 } else if k == b'A' as u16 {
