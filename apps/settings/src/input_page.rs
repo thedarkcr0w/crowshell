@@ -1,0 +1,476 @@
+//! Settings > Mouse & keyboard: primary button, pointer speed, "Enhance pointer precision"
+//! (mouse acceleration), wheel scrolling, scrolling inactive windows, double-click speed, and
+//! key repeat delay and rate (`crow_win32::inputprefs`).
+//!
+//! Sliders follow the cursor while the button is held and apply when it is let go, so
+//! Windows saves and broadcasts each setting once, not on every mouse move.
+
+use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
+use crow_theme::window::{CARD, CARD_HOVER};
+use crow_theme::{ACCENT, FAINT, FONT, MUTED, TEXT};
+use crow_win32::inputprefs::{self, PAGE_SCROLL, Prefs};
+
+const ROW_H: f32 = 64.0;
+const GAP: f32 = 8.0;
+const HEAD: f32 = 36.0;
+const SLIDER_W: f32 = 260.0;
+
+pub const LINKS: [(&str, &str); 3] = [
+    ("Mouse properties", "main.cpl"),
+    ("Keyboard properties", "control.exe keyboard"),
+    ("Typing in Windows Settings", "ms-settings:typing"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Slider {
+    PointerSpeed,
+    ScrollLines,
+    DoubleClick,
+    RepeatDelay,
+    RepeatRate,
+}
+
+impl Slider {
+    fn range(self) -> (u32, u32) {
+        match self {
+            Slider::PointerSpeed => (1, 20),
+            Slider::ScrollLines => (1, 100),
+            Slider::DoubleClick => (200, 900),
+            Slider::RepeatDelay => (0, 3),
+            Slider::RepeatRate => (0, 31),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Switch {
+    Precision,
+    ScrollInactive,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    /// Left (`false`) or right (`true`) primary button.
+    Primary(bool),
+    /// Lines (`false`) or a screen at a time (`true`).
+    ScrollPage(bool),
+    Slider(Slider, u32),
+    Switch(Switch),
+    Link(usize),
+}
+
+enum Row {
+    Pills(&'static str, &'static str, [(&'static str, Hit); 2]),
+    Slider(Slider, &'static str),
+    Switch(Switch, &'static str, &'static str),
+}
+
+const MOUSE: [Row; 7] = [
+    Row::Pills(
+        "Primary mouse button",
+        "The button that clicks; the other one opens menus",
+        [("Left", Hit::Primary(false)), ("Right", Hit::Primary(true))],
+    ),
+    Row::Slider(Slider::PointerSpeed, "Mouse pointer speed"),
+    Row::Switch(
+        Switch::Precision,
+        "Enhance pointer precision",
+        "Mouse acceleration: fast movements carry the pointer further. Most players turn it off.",
+    ),
+    Row::Pills(
+        "Roll the wheel to scroll",
+        "Several lines at a time, or a whole screen",
+        [
+            ("Lines", Hit::ScrollPage(false)),
+            ("One screen", Hit::ScrollPage(true)),
+        ],
+    ),
+    Row::Slider(Slider::ScrollLines, "Lines to scroll at a time"),
+    Row::Switch(
+        Switch::ScrollInactive,
+        "Scroll inactive windows when hovering over them",
+        "The wheel scrolls the window under the pointer without clicking it first",
+    ),
+    Row::Slider(Slider::DoubleClick, "Double-click speed"),
+];
+
+const KEYBOARD: [Row; 2] = [
+    Row::Slider(Slider::RepeatDelay, "Repeat delay"),
+    Row::Slider(Slider::RepeatRate, "Repeat rate"),
+];
+
+/// Headings (y, title), rows with their rectangles, and the links, top to bottom.
+type Layout = (
+    Vec<(f32, &'static str)>,
+    Vec<(&'static Row, Rect)>,
+    Vec<Rect>,
+);
+
+struct Styles {
+    head: TextStyle,
+    title: TextStyle,
+    sub: TextStyle,
+    value: TextStyle,
+    pill: TextStyle,
+    button: TextStyle,
+}
+
+pub struct InputPage {
+    prefs: Prefs,
+    /// A slider being dragged: shown at this value until the button is let go.
+    preview: Option<(Slider, u32)>,
+    st: Styles,
+}
+
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+impl InputPage {
+    pub fn new(r: &Renderer) -> crow_render::Result<Self> {
+        use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
+        Ok(Self {
+            prefs: inputprefs::read(),
+            preview: None,
+            st: Styles {
+                head: r.text_style(FONT, 13.0, S, Align::Leading)?,
+                title: r.text_style(FONT, 13.0, S, Align::Leading)?,
+                sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
+                value: r.text_style(FONT, 12.0, N, Align::Trailing)?,
+                pill: r.text_style(FONT, 12.0, S, Align::Center)?,
+                button: r.text_style(FONT, 12.0, S, Align::Center)?,
+            },
+        })
+    }
+
+    pub fn refresh(&mut self) {
+        self.prefs = inputprefs::read();
+    }
+
+    /// The slider's value now (the dragged value while dragging).
+    fn value(&self, s: Slider) -> Option<u32> {
+        if let Some((d, v)) = self.preview
+            && d == s
+        {
+            return Some(v);
+        }
+        let p = &self.prefs;
+        match s {
+            Slider::PointerSpeed => p.pointer_speed,
+            Slider::ScrollLines => p.scroll_lines.filter(|&l| l != PAGE_SCROLL),
+            Slider::DoubleClick => Some(p.double_click_ms),
+            Slider::RepeatDelay => p.repeat_delay,
+            Slider::RepeatRate => p.repeat_rate,
+        }
+    }
+
+    fn value_text(s: Slider, v: u32) -> String {
+        match s {
+            Slider::PointerSpeed => format!("{v}{}", if v == 10 { " (default)" } else { "" }),
+            Slider::ScrollLines => format!("{v} line{}", if v == 1 { "" } else { "s" }),
+            Slider::DoubleClick => format!("{v} ms"),
+            Slider::RepeatDelay => format!("about {} ms", 250 * (v + 1)),
+            // 0 is about 2.5 repeats a second, 31 about 30.
+            Slider::RepeatRate => {
+                format!("about {:.0} per second", 2.5 + v as f32 * 27.5 / 31.0)
+            }
+        }
+    }
+
+    fn sub_text(s: Slider) -> &'static str {
+        match s {
+            Slider::PointerSpeed => "How far the pointer moves for a movement of the mouse",
+            Slider::ScrollLines => "Lines moved by one notch of the wheel",
+            Slider::DoubleClick => {
+                "The longest gap between two clicks that still counts as a double-click"
+            }
+            Slider::RepeatDelay => "How long a key is held before it starts repeating",
+            Slider::RepeatRate => "How fast a held key repeats",
+        }
+    }
+
+    // Layout: "Mouse" heading, its rows, "Keyboard" heading, its rows, then links.
+    fn rows(&self, area: Rect) -> Layout {
+        let mut y = area.y;
+        let mut heads = Vec::new();
+        let mut rows = Vec::new();
+        for (title, list) in [("Mouse", &MOUSE[..]), ("Keyboard", &KEYBOARD[..])] {
+            heads.push((y, title));
+            y += HEAD;
+            for r in list {
+                rows.push((r, Rect::new(area.x, y, area.w, ROW_H)));
+                y += ROW_H + GAP;
+            }
+            y += GAP;
+        }
+        let w = (area.w - 2.0 * 8.0) / 3.0;
+        let links = (0..LINKS.len())
+            .map(|i| Rect::new(area.x + i as f32 * (w + 8.0), y, w, 40.0))
+            .collect();
+        (heads, rows, links)
+    }
+
+    fn track(row: Rect) -> Rect {
+        Rect::new(row.right() - 18.0 - SLIDER_W, row.y + 40.0, SLIDER_W, 6.0)
+    }
+
+    fn pills(row: Rect, n: usize) -> Vec<Rect> {
+        let w = 104.0;
+        let x0 = row.right() - 14.0 - n as f32 * (w + 4.0) + 4.0;
+        (0..n)
+            .map(|i| {
+                Rect::new(
+                    x0 + i as f32 * (w + 4.0),
+                    row.y + (ROW_H - 30.0) / 2.0,
+                    w,
+                    30.0,
+                )
+            })
+            .collect()
+    }
+
+    fn switch(row: Rect) -> Rect {
+        Rect::new(
+            row.right() - 16.0 - 44.0,
+            row.y + (ROW_H - 22.0) / 2.0,
+            44.0,
+            22.0,
+        )
+    }
+
+    pub fn content_height(&self, area: Rect) -> f32 {
+        let (_, _, links) = self.rows(area);
+        links.first().map_or(0.0, |l| l.bottom() + 16.0 - area.y)
+    }
+
+    pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
+        let (_, rows, links) = self.rows(area);
+        for (row, r) in rows {
+            if !r.contains(x, y) {
+                continue;
+            }
+            match row {
+                Row::Pills(_, _, opts) => {
+                    return Self::pills(r, 2)
+                        .into_iter()
+                        .zip(opts)
+                        .find(|(p, _)| p.contains(x, y))
+                        .map(|(_, (_, h))| *h);
+                }
+                Row::Slider(s, _) => {
+                    let t = Self::track(r);
+                    if x < t.x - 10.0 || x > t.right() + 10.0 {
+                        return None;
+                    }
+                    if *s == Slider::ScrollLines && self.prefs.scroll_lines == Some(PAGE_SCROLL) {
+                        return None; // off while the wheel scrolls a screen at a time
+                    }
+                    let (lo, hi) = s.range();
+                    let f = ((x - t.x) / t.w).clamp(0.0, 1.0);
+                    let v = lo + (f * (hi - lo) as f32).round() as u32;
+                    return Some(Hit::Slider(*s, v));
+                }
+                Row::Switch(s, _, _) => return Some(Hit::Switch(*s)),
+            }
+        }
+        links.iter().position(|r| r.contains(x, y)).map(Hit::Link)
+    }
+
+    /// The slider being dragged, as the click that would apply its shown value.
+    pub fn dragged(&self) -> Option<Hit> {
+        self.preview.map(|(s, v)| Hit::Slider(s, v))
+    }
+
+    /// Shows a dragged slider's value without applying it.
+    pub fn preview(&mut self, hit: Hit) {
+        if let Hit::Slider(s, v) = hit {
+            self.preview = Some((s, v));
+        }
+    }
+
+    /// Applies a click (or the end of a slider drag); returns an error to show, if any.
+    pub fn apply(&mut self, hit: Hit) -> Option<(String, bool)> {
+        self.preview = None;
+        let r = match hit {
+            Hit::Primary(right) => inputprefs::set_swap_buttons(right),
+            Hit::ScrollPage(page) => {
+                inputprefs::set_scroll_lines(if page { PAGE_SCROLL } else { 3 })
+            }
+            Hit::Slider(s, v) => match s {
+                Slider::PointerSpeed => inputprefs::set_pointer_speed(v),
+                Slider::ScrollLines => inputprefs::set_scroll_lines(v),
+                Slider::DoubleClick => inputprefs::set_double_click(v),
+                Slider::RepeatDelay => inputprefs::set_repeat_delay(v),
+                Slider::RepeatRate => inputprefs::set_repeat_rate(v),
+            },
+            Hit::Switch(Switch::Precision) => {
+                inputprefs::set_precision(!self.prefs.precision.unwrap_or(false))
+            }
+            Hit::Switch(Switch::ScrollInactive) => {
+                inputprefs::set_scroll_inactive(!self.prefs.scroll_inactive.unwrap_or(false))
+            }
+            Hit::Link(i) => {
+                let (program, args) = match LINKS[i].1.split_once(' ') {
+                    Some((p, a)) => (p, a),
+                    None => (LINKS[i].1, ""),
+                };
+                if program.starts_with("ms-settings:") {
+                    crow_win32::shell::open(program)
+                } else {
+                    crow_win32::shell::run(program, args)
+                }
+            }
+        };
+        self.refresh();
+        r.err()
+            .map(|e| (format!("Couldn't change that: {}", e.message()), true))
+    }
+
+    fn row_text(&self, c: &mut Canvas<'_>, r: Rect, title: &str, sub: &str, right: f32) {
+        c.text(
+            &utf16(title),
+            &self.st.title,
+            Rect::new(r.x + 18.0, r.y + 12.0, right - r.x - 28.0, 22.0),
+            TEXT,
+        );
+        c.text(
+            &utf16(sub),
+            &self.st.sub,
+            Rect::new(r.x + 18.0, r.y + 34.0, right - r.x - 28.0, 18.0),
+            MUTED,
+        );
+    }
+
+    pub fn draw(&self, c: &mut Canvas<'_>, area: Rect, hover: Option<Hit>) {
+        let (heads, rows, links) = self.rows(area);
+        for (y, t) in heads {
+            c.text(
+                &utf16(t),
+                &self.st.head,
+                Rect::new(area.x + 4.0, y, area.w, HEAD),
+                TEXT,
+            );
+        }
+        let p = &self.prefs;
+        for (row, r) in rows {
+            match row {
+                Row::Pills(title, sub, opts) => {
+                    c.fill_round_rect(r, 12.0, CARD);
+                    let pills = Self::pills(r, 2);
+                    self.row_text(c, r, title, sub, pills[0].x);
+                    for (pr, (label, h)) in pills.iter().zip(opts) {
+                        let on = match h {
+                            Hit::Primary(right) => p.swap_buttons == *right,
+                            Hit::ScrollPage(page) => {
+                                p.scroll_lines.is_some_and(|l| (l == PAGE_SCROLL) == *page)
+                            }
+                            _ => false,
+                        };
+                        let bg = if on {
+                            ACCENT
+                        } else if hover == Some(*h) {
+                            CARD_HOVER
+                        } else {
+                            Color::rgba(255, 255, 255, 0.06)
+                        };
+                        c.fill_round_rect(*pr, 8.0, bg);
+                        c.text(
+                            &utf16(label),
+                            &self.st.pill,
+                            *pr,
+                            if on { TEXT } else { MUTED },
+                        );
+                    }
+                }
+                Row::Slider(s, title) => {
+                    c.fill_round_rect(r, 12.0, CARD);
+                    let t = Self::track(r);
+                    self.row_text(c, r, title, Self::sub_text(*s), t.x);
+                    let v = self.value(*s);
+                    let disabled = v.is_none();
+                    let text = match v {
+                        Some(v) => Self::value_text(*s, v),
+                        None if *s == Slider::ScrollLines => "Off: a screen at a time".into(),
+                        None => "Not readable".into(),
+                    };
+                    c.text(
+                        &utf16(&text),
+                        &self.st.value,
+                        Rect::new(t.x, r.y + 10.0, t.w, 22.0),
+                        if disabled { FAINT } else { TEXT },
+                    );
+                    c.fill_round_rect(t, 3.0, Color::rgba(255, 255, 255, 0.14));
+                    if let Some(v) = v {
+                        let (lo, hi) = s.range();
+                        let f = (v.saturating_sub(lo)) as f32 / (hi - lo).max(1) as f32;
+                        let kx = t.x + f * t.w;
+                        c.fill_round_rect(Rect::new(t.x, t.y, kx - t.x, t.h), 3.0, ACCENT);
+                        c.fill_ellipse(kx, t.y + 3.0, 8.0, 8.0, TEXT);
+                        c.stroke_ellipse(kx, t.y + 3.0, 8.0, 8.0, ACCENT, 2.0);
+                    }
+                }
+                Row::Switch(s, title, sub) => {
+                    let hov = hover == Some(Hit::Switch(*s));
+                    c.fill_round_rect(r, 12.0, if hov { CARD_HOVER } else { CARD });
+                    let sw = Self::switch(r);
+                    self.row_text(c, r, title, sub, sw.x);
+                    let on = match s {
+                        Switch::Precision => p.precision,
+                        Switch::ScrollInactive => p.scroll_inactive,
+                    };
+                    let Some(on) = on else {
+                        c.text(
+                            &utf16("Not readable"),
+                            &self.st.value,
+                            Rect::new(sw.x - 120.0, r.y, 160.0, r.h),
+                            FAINT,
+                        );
+                        continue;
+                    };
+                    c.fill_round_rect(
+                        sw,
+                        11.0,
+                        if on {
+                            ACCENT
+                        } else {
+                            Color::rgba(255, 255, 255, 0.16)
+                        },
+                    );
+                    let kx = if on { sw.right() - 11.0 } else { sw.x + 11.0 };
+                    c.fill_ellipse(kx, sw.y + 11.0, 8.0, 8.0, TEXT);
+                }
+            }
+        }
+        for (i, r) in links.iter().enumerate() {
+            let bg = if hover == Some(Hit::Link(i)) {
+                CARD_HOVER
+            } else {
+                CARD
+            };
+            c.fill_round_rect(*r, 10.0, bg);
+            c.text(&utf16(LINKS[i].0), &self.st.button, *r, TEXT);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InputPage, Slider};
+
+    #[test]
+    fn value_texts() {
+        assert_eq!(
+            InputPage::value_text(Slider::PointerSpeed, 10),
+            "10 (default)"
+        );
+        assert_eq!(InputPage::value_text(Slider::ScrollLines, 1), "1 line");
+        assert_eq!(
+            InputPage::value_text(Slider::RepeatDelay, 0),
+            "about 250 ms"
+        );
+        assert_eq!(
+            InputPage::value_text(Slider::RepeatRate, 31),
+            "about 30 per second"
+        );
+    }
+}

@@ -24,6 +24,7 @@ pub mod hwnd;
 pub mod icon;
 pub mod index;
 pub mod input;
+pub mod inputprefs;
 pub mod installed;
 pub mod media;
 pub mod monitor;

@@ -10,6 +10,8 @@
 //!   with the program's own uninstaller behind a second click.
 //! - **Sound**: output and input devices (default marked) and the apps playing, each with a
 //!   level slider and mute.
+//! - **Mouse & keyboard**: primary button, pointer speed, enhance pointer precision, wheel
+//!   scrolling, scrolling inactive windows, double-click speed, key repeat delay and rate.
 //! - **Network**: adapters with link speed, addresses, gateway, DNS and MAC; Copy.
 //! - **Power**: status, power plan, screen and sleep timeouts, lock / sign out / sleep /
 //!   restart / shut down (the last three need a second click).
@@ -24,7 +26,7 @@
 //!
 //! ```text
 //! crowshell-settings                    # open the window
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..9)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..10)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -32,6 +34,7 @@
 
 mod apps_page;
 mod display_page;
+mod input_page;
 mod network_page;
 mod personal_page;
 mod power_page;
@@ -65,11 +68,12 @@ const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 38.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 10] = [
+const SECTIONS: [(char, &str); 11] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E71D}', "Apps"),
     ('\u{E767}', "Sound"),
+    ('\u{E962}', "Mouse & keyboard"),
     ('\u{E839}', "Network"),
     ('\u{E945}', "Power"),
     ('\u{E771}', "Personalization"),
@@ -145,11 +149,12 @@ const SEC_SYSTEM: usize = 0;
 const SEC_DISPLAY: usize = 1;
 const SEC_APPS: usize = 2;
 const SEC_SOUND: usize = 3;
-const SEC_NETWORK: usize = 4;
-const SEC_POWER: usize = 5;
-const SEC_PERSONAL: usize = 6;
-const SEC_DOCK: usize = 7;
-const SEC_LINKS: usize = 8;
+const SEC_INPUT: usize = 4;
+const SEC_NETWORK: usize = 5;
+const SEC_POWER: usize = 6;
+const SEC_PERSONAL: usize = 7;
+const SEC_DOCK: usize = 8;
+const SEC_LINKS: usize = 9;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -166,6 +171,7 @@ enum Hit {
     Net(network_page::Hit),
     Power(power_page::Hit),
     Screen(display_page::Hit),
+    Input(input_page::Hit),
     Personal(personal_page::Hit),
     Display(DockDisplay),
     Toggle(Toggle),
@@ -209,6 +215,7 @@ struct Model {
     power: Option<power_page::PowerPage>,
     personal: Option<personal_page::PersonalPage>,
     display: Option<display_page::DisplayPage>,
+    input: Option<input_page::InputPage>,
     /// Vertical scroll of the System, Sound and Network pages.
     scroll: f32,
 }
@@ -248,6 +255,7 @@ impl Model {
             power: None,
             personal: None,
             display: None,
+            input: None,
             scroll: 0.0,
         })
         .map(|mut m| {
@@ -279,6 +287,12 @@ impl Model {
             match &mut self.personal {
                 Some(p) => p.refresh(),
                 None => self.personal = personal_page::PersonalPage::new(&self.renderer).ok(),
+            }
+        }
+        if i == SEC_INPUT {
+            match &mut self.input {
+                Some(p) => p.refresh(),
+                None => self.input = input_page::InputPage::new(&self.renderer).ok(),
             }
         }
         if i == SEC_DISPLAY {
@@ -330,6 +344,7 @@ impl Model {
                 .display
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
+            SEC_INPUT => self.input.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -510,7 +525,13 @@ impl Model {
             _ if !self.page_area(size).contains(x, y)
                 && matches!(
                     self.section,
-                    SEC_SYSTEM | SEC_DISPLAY | SEC_SOUND | SEC_NETWORK | SEC_POWER | SEC_PERSONAL
+                    SEC_SYSTEM
+                        | SEC_DISPLAY
+                        | SEC_SOUND
+                        | SEC_INPUT
+                        | SEC_NETWORK
+                        | SEC_POWER
+                        | SEC_PERSONAL
                 ) =>
             {
                 None
@@ -540,6 +561,11 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Personal),
+            SEC_INPUT => self
+                .input
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
+                .map(Hit::Input),
             SEC_DISPLAY => self
                 .display
                 .as_ref()
@@ -626,6 +652,12 @@ impl Model {
                         win.kill_timer(TIMER_DISARM);
                         win.set_timer(TIMER_DISARM, 4000);
                     }
+                }
+                return true;
+            }
+            Hit::Input(h) => {
+                if let Some(p) = &mut self.input {
+                    self.note = p.apply(h);
                 }
                 return true;
             }
@@ -868,6 +900,16 @@ impl Model {
                 if let Some(p) = &self.personal {
                     let hover = match self.hover {
                         Some(Hit::Personal(h)) => Some(h),
+                        _ => None,
+                    };
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
+                }
+            }
+            SEC_INPUT => {
+                if let Some(p) = &self.input {
+                    let hover = match self.hover {
+                        Some(Hit::Input(h)) => Some(h),
                         _ => None,
                     };
                     let area = self.scrolled_area(size);
@@ -1187,6 +1229,13 @@ impl WindowHandler for App {
                     self.model.apply(win, Hit::Sound(h));
                     win.invalidate();
                 }
+                if m.wparam & 0x1 != 0
+                    && let Some(Hit::Input(h @ input_page::Hit::Slider(..))) = hit
+                    && let Some(p) = &mut self.model.input
+                {
+                    p.preview(h);
+                    win.invalidate();
+                }
                 if hit != self.model.hover {
                     self.model.hover = hit;
                     if let Some(a) = &mut self.model.apps {
@@ -1209,6 +1258,19 @@ impl WindowHandler for App {
             WM_LBUTTONUP => {
                 let (x, y) = m.point();
                 let d = win.dpi();
+                // A slider let go outside its row still applies the value shown.
+                let dragged = self.model.input.as_ref().and_then(|p| p.dragged());
+                if let Some(h) = dragged
+                    && !matches!(
+                        self.model
+                            .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d)),
+                        Some(Hit::Input(input_page::Hit::Slider(..)))
+                    )
+                {
+                    self.model.apply(win, Hit::Input(h));
+                    win.invalidate();
+                    return Some(0);
+                }
                 if let Some(hit) =
                     self.model
                         .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d))
@@ -1268,6 +1330,11 @@ impl WindowHandler for App {
                         }
                         SEC_DISPLAY => {
                             if let Some(p) = &mut self.model.display {
+                                p.refresh();
+                            }
+                        }
+                        SEC_INPUT => {
+                            if let Some(p) = &mut self.model.input {
                                 p.refresh();
                             }
                         }
