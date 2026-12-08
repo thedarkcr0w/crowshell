@@ -15,6 +15,8 @@
 //! - **Network**: adapters with link speed, addresses, gateway, DNS and MAC; Copy.
 //! - **Power**: status, power plan, screen and sleep timeouts, lock / sign out / sleep /
 //!   restart / shut down (the last three need a second click).
+//! - **Storage**: drives and how full they are; cleanup of temporary files (older than a day)
+//!   and crash dumps, Recycle Bin and Downloads sizes (measured and cleaned on a worker).
 //! - **Personalization**: light or dark mode for apps and for Windows, transparency, accent
 //!   color, and a wallpaper grid (a click applies it to every monitor).
 //! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
@@ -26,7 +28,7 @@
 //!
 //! ```text
 //! crowshell-settings                    # open the window
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..10)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..11)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -39,6 +41,7 @@ mod network_page;
 mod personal_page;
 mod power_page;
 mod sound_page;
+mod storage_page;
 mod system;
 
 use std::collections::HashMap;
@@ -68,7 +71,7 @@ const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 38.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 11] = [
+const SECTIONS: [(char, &str); 12] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E71D}', "Apps"),
@@ -76,6 +79,7 @@ const SECTIONS: [(char, &str); 11] = [
     ('\u{E962}', "Mouse & keyboard"),
     ('\u{E839}', "Network"),
     ('\u{E945}', "Power"),
+    ('\u{EDA2}', "Storage"),
     ('\u{E771}', "Personalization"),
     ('\u{E75B}', "Dock"),
     ('\u{E713}', "Windows settings"),
@@ -152,9 +156,10 @@ const SEC_SOUND: usize = 3;
 const SEC_INPUT: usize = 4;
 const SEC_NETWORK: usize = 5;
 const SEC_POWER: usize = 6;
-const SEC_PERSONAL: usize = 7;
-const SEC_DOCK: usize = 8;
-const SEC_LINKS: usize = 9;
+const SEC_STORAGE: usize = 7;
+const SEC_PERSONAL: usize = 8;
+const SEC_DOCK: usize = 9;
+const SEC_LINKS: usize = 10;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -172,6 +177,7 @@ enum Hit {
     Power(power_page::Hit),
     Screen(display_page::Hit),
     Input(input_page::Hit),
+    Storage(storage_page::Hit),
     Personal(personal_page::Hit),
     Display(DockDisplay),
     Toggle(Toggle),
@@ -216,6 +222,9 @@ struct Model {
     personal: Option<personal_page::PersonalPage>,
     display: Option<display_page::DisplayPage>,
     input: Option<input_page::InputPage>,
+    storage: Option<storage_page::StoragePage>,
+    /// The window, once it exists (pages with workers post to it).
+    win: Option<Win>,
     /// Vertical scroll of the System, Sound and Network pages.
     scroll: f32,
 }
@@ -256,6 +265,8 @@ impl Model {
             personal: None,
             display: None,
             input: None,
+            storage: None,
+            win: None,
             scroll: 0.0,
         })
         .map(|mut m| {
@@ -287,6 +298,14 @@ impl Model {
             match &mut self.personal {
                 Some(p) => p.refresh(),
                 None => self.personal = personal_page::PersonalPage::new(&self.renderer).ok(),
+            }
+        }
+        if i == SEC_STORAGE {
+            match &mut self.storage {
+                Some(p) => p.refresh(),
+                None => {
+                    self.storage = storage_page::StoragePage::new(&self.renderer, self.win).ok()
+                }
             }
         }
         if i == SEC_INPUT {
@@ -345,6 +364,10 @@ impl Model {
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
             SEC_INPUT => self.input.as_ref().map_or(0.0, |p| p.content_height(area)),
+            SEC_STORAGE => self
+                .storage
+                .as_ref()
+                .map_or(0.0, |p| p.content_height(area)),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -529,6 +552,7 @@ impl Model {
                         | SEC_DISPLAY
                         | SEC_SOUND
                         | SEC_INPUT
+                        | SEC_STORAGE
                         | SEC_NETWORK
                         | SEC_POWER
                         | SEC_PERSONAL
@@ -561,6 +585,11 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Personal),
+            SEC_STORAGE => self
+                .storage
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
+                .map(Hit::Storage),
             SEC_INPUT => self
                 .input
                 .as_ref()
@@ -646,6 +675,17 @@ impl Model {
             }
             Hit::Power(h) => {
                 if let Some(p) = &mut self.power {
+                    let (note, armed) = p.apply(h);
+                    self.note = note;
+                    if armed {
+                        win.kill_timer(TIMER_DISARM);
+                        win.set_timer(TIMER_DISARM, 4000);
+                    }
+                }
+                return true;
+            }
+            Hit::Storage(h) => {
+                if let Some(p) = &mut self.storage {
                     let (note, armed) = p.apply(h);
                     self.note = note;
                     if armed {
@@ -900,6 +940,16 @@ impl Model {
                 if let Some(p) = &self.personal {
                     let hover = match self.hover {
                         Some(Hit::Personal(h)) => Some(h),
+                        _ => None,
+                    };
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
+                }
+            }
+            SEC_STORAGE => {
+                if let Some(p) = &self.storage {
+                    let hover = match self.hover {
+                        Some(Hit::Storage(h)) => Some(h),
                         _ => None,
                     };
                     let area = self.scrolled_area(size);
@@ -1175,6 +1225,16 @@ impl WindowHandler for App {
                     self.model.opaque = true;
                 }
                 self.surface = Some(Surface::new(win, Backend::Software));
+                self.model.win = Some(win);
+                Some(0)
+            }
+            storage_page::READY => {
+                if let Some(p) = &mut self.model.storage
+                    && let Some(note) = p.poll()
+                {
+                    self.model.note = Some(note);
+                }
+                win.invalidate();
                 Some(0)
             }
             WM_ERASEBKGND => Some(1),
