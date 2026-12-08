@@ -3,6 +3,9 @@
 //!
 //! - **System**: what this PC is (Windows edition and build, device name, processor, memory,
 //!   graphics, motherboard and BIOS, displays with their model names, drives), "Copy specs".
+//! - **Display**: the displays as arranged; resolution, refresh rate, orientation, main display
+//!   and HDR for each, with a 15-second "Keep these display settings?" countdown that goes
+//!   back to the old setting unless kept. Scale is read only (no documented API sets it).
 //! - **Apps**: installed programs from the Uninstall registry keys, searchable and sortable,
 //!   with the program's own uninstaller behind a second click.
 //! - **Sound**: output and input devices (default marked) and the apps playing, each with a
@@ -21,13 +24,14 @@
 //!
 //! ```text
 //! crowshell-settings                    # open the window
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..8)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..9)
 //! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps_page;
+mod display_page;
 mod network_page;
 mod personal_page;
 mod power_page;
@@ -61,8 +65,9 @@ const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 38.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 9] = [
+const SECTIONS: [(char, &str); 10] = [
     ('\u{E7F8}', "System"),
+    ('\u{E7F4}', "Display"),
     ('\u{E71D}', "Apps"),
     ('\u{E767}', "Sound"),
     ('\u{E839}', "Network"),
@@ -137,14 +142,18 @@ enum Toggle {
 }
 
 const SEC_SYSTEM: usize = 0;
-const SEC_APPS: usize = 1;
-const SEC_SOUND: usize = 2;
-const SEC_NETWORK: usize = 3;
-const SEC_POWER: usize = 4;
-const SEC_PERSONAL: usize = 5;
-const SEC_DOCK: usize = 6;
-const SEC_LINKS: usize = 7;
+const SEC_DISPLAY: usize = 1;
+const SEC_APPS: usize = 2;
+const SEC_SOUND: usize = 3;
+const SEC_NETWORK: usize = 4;
+const SEC_POWER: usize = 5;
+const SEC_PERSONAL: usize = 6;
+const SEC_DOCK: usize = 7;
+const SEC_LINKS: usize = 8;
 const TIMER_DISARM: usize = 1;
+/// One second of the display page's "Keep these display settings?" countdown; runs only while
+/// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
+const TIMER_REVERT: usize = 2;
 /// Content starts below the page title.
 const PAGE_Y: f32 = 92.0;
 
@@ -156,6 +165,7 @@ enum Hit {
     Sound(sound_page::Hit),
     Net(network_page::Hit),
     Power(power_page::Hit),
+    Screen(display_page::Hit),
     Personal(personal_page::Hit),
     Display(DockDisplay),
     Toggle(Toggle),
@@ -198,6 +208,7 @@ struct Model {
     net_copied: Option<usize>,
     power: Option<power_page::PowerPage>,
     personal: Option<personal_page::PersonalPage>,
+    display: Option<display_page::DisplayPage>,
     /// Vertical scroll of the System, Sound and Network pages.
     scroll: f32,
 }
@@ -236,6 +247,7 @@ impl Model {
             net_copied: None,
             power: None,
             personal: None,
+            display: None,
             scroll: 0.0,
         })
         .map(|mut m| {
@@ -267,6 +279,12 @@ impl Model {
             match &mut self.personal {
                 Some(p) => p.refresh(),
                 None => self.personal = personal_page::PersonalPage::new(&self.renderer).ok(),
+            }
+        }
+        if i == SEC_DISPLAY {
+            match &mut self.display {
+                Some(p) => p.refresh(),
+                None => self.display = display_page::DisplayPage::new(&self.renderer).ok(),
             }
         }
         if i == SEC_NETWORK {
@@ -308,6 +326,10 @@ impl Model {
             SEC_SOUND => self.sound.as_ref().map_or(0.0, |p| p.content_height()),
             SEC_NETWORK => self.network.as_ref().map_or(0.0, |p| p.content_height()),
             SEC_POWER => self.power.as_ref().map_or(0.0, |p| p.content_height(area)),
+            SEC_DISPLAY => self
+                .display
+                .as_ref()
+                .map_or(0.0, |p| p.content_height(area)),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -488,7 +510,7 @@ impl Model {
             _ if !self.page_area(size).contains(x, y)
                 && matches!(
                     self.section,
-                    SEC_SYSTEM | SEC_SOUND | SEC_NETWORK | SEC_POWER | SEC_PERSONAL
+                    SEC_SYSTEM | SEC_DISPLAY | SEC_SOUND | SEC_NETWORK | SEC_POWER | SEC_PERSONAL
                 ) =>
             {
                 None
@@ -518,6 +540,11 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Personal),
+            SEC_DISPLAY => self
+                .display
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), self.page_area(size), x, y))
+                .map(Hit::Screen),
             SEC_APPS => self.apps.as_ref().and_then(|a| {
                 a.table
                     .hit(self.page_area(size), self.apps_pane().as_ref(), x, y)
@@ -598,6 +625,17 @@ impl Model {
                     if armed {
                         win.kill_timer(TIMER_DISARM);
                         win.set_timer(TIMER_DISARM, 4000);
+                    }
+                }
+                return true;
+            }
+            Hit::Screen(h) => {
+                if let Some(p) = &mut self.display {
+                    self.note = p.apply(h);
+                    if p.counting() {
+                        win.set_timer(TIMER_REVERT, 1000);
+                    } else {
+                        win.kill_timer(TIMER_REVERT);
                     }
                 }
                 return true;
@@ -834,6 +872,16 @@ impl Model {
                     };
                     let area = self.scrolled_area(size);
                     c.clip(self.page_area(size), |c| p.draw(c, area, hover));
+                }
+            }
+            SEC_DISPLAY => {
+                if let Some(p) = &self.display {
+                    let hover = match self.hover {
+                        Some(Hit::Screen(h)) => Some(h),
+                        _ => None,
+                    };
+                    let (area, fixed) = (self.scrolled_area(size), self.page_area(size));
+                    c.clip(fixed, |c| p.draw(c, area, fixed, hover));
                 }
             }
             SEC_NETWORK => {
@@ -1116,6 +1164,9 @@ impl WindowHandler for App {
             }
             WM_DISPLAYCHANGE => {
                 self.model.monitors = monitor::all();
+                if let Some(p) = &mut self.model.display {
+                    p.refresh();
+                }
                 win.invalidate();
                 Some(0)
             }
@@ -1167,6 +1218,20 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_TIMER if m.wparam == TIMER_REVERT => {
+                if let Some(p) = &mut self.model.display {
+                    if let Some(note) = p.tick() {
+                        self.model.note = Some(note);
+                    }
+                    if !p.counting() {
+                        win.kill_timer(TIMER_REVERT);
+                    }
+                } else {
+                    win.kill_timer(TIMER_REVERT);
+                }
+                win.invalidate();
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_DISARM => {
                 win.kill_timer(TIMER_DISARM);
                 win.invalidate();
@@ -1198,6 +1263,11 @@ impl WindowHandler for App {
                         }
                         SEC_PERSONAL => {
                             if let Some(p) = &mut self.model.personal {
+                                p.refresh();
+                            }
+                        }
+                        SEC_DISPLAY => {
+                            if let Some(p) = &mut self.model.display {
                                 p.refresh();
                             }
                         }
@@ -1262,6 +1332,13 @@ impl WindowHandler for App {
             }
             WM_DESTROY => {
                 win.kill_timer(TIMER_DISARM);
+                // Closing with a change still waiting counts as "Revert", as in Windows.
+                win.kill_timer(TIMER_REVERT);
+                if let Some(p) = &mut self.model.display
+                    && p.counting()
+                {
+                    let _ = p.apply(display_page::Hit::Revert);
+                }
                 msg::post_quit(0);
                 Some(0)
             }
@@ -1323,7 +1400,9 @@ fn run() -> crow_win32::Result<()> {
     Ok(())
 }
 
-/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=0 to 4) for design review.
+/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=0 to 9) for design review.
+/// CROWSHELL_SNAPSHOT_DISPLAY_DEMO shows the Display page's countdown and rate list (nothing
+/// is changed).
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
     m.opaque = true;
@@ -1333,6 +1412,11 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .unwrap_or(0)
         .min(SECTIONS.len() - 1);
     m.open_section(section);
+    if std::env::var_os("CROWSHELL_SNAPSHOT_DISPLAY_DEMO").is_some()
+        && let Some(p) = &mut m.display
+    {
+        p.demo();
+    }
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()
         .and_then(|v| v.parse().ok())
