@@ -58,6 +58,7 @@ pub mod wallpaper;
 pub mod window;
 pub mod winevent;
 pub mod winkey;
+pub mod workarea;
 
 pub use hwnd::Hwnd;
 pub use msg::Msg;

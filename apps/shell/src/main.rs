@@ -328,6 +328,9 @@ struct App {
     tip_for: Option<Hit>,
     hooks: Vec<WinEventHook>,
     appbar: Option<AppBar>,
+    /// The work area as it was before the dock set it itself (only when nothing manages
+    /// appbars); restored on exit.
+    own_work_area: Option<PxRect>,
     mon: Option<MonitorRects>,
     band: Option<PxRect>,
     rect: Option<PxRect>,
@@ -405,6 +408,7 @@ impl App {
             tip_for: None,
             hooks: Vec::new(),
             appbar: None,
+            own_work_area: None,
             mon: None,
             band: None,
             rect: None,
@@ -1805,10 +1809,24 @@ impl App {
                     ab.reserve_bottom(mon.monitor, thickness)
                 }
             }
-            None => PxRect {
-                top: mon.work.bottom - thickness,
-                ..mon.work
-            },
+            None => {
+                // Nothing manages appbars (Explorer isn't running): keep the work area
+                // ourselves, so maximized windows stop above the dock; the original comes back
+                // on exit. With Explorer the appbar above does this.
+                let work = crow_win32::workarea::above_bottom_band(mon.monitor, thickness);
+                if self.own_work_area.is_none() {
+                    self.own_work_area = Some(mon.work);
+                }
+                if mon.work != work
+                    && let Err(e) = crow_win32::workarea::set(work)
+                {
+                    eprintln!("work area left as it is: {e}");
+                }
+                PxRect {
+                    top: work.bottom,
+                    ..mon.monitor
+                }
+            }
         };
         if self.band != Some(band) || self.mon != Some(mon) || self.glass.is_none() {
             self.rebuild_glass(mon, band, d);
@@ -2770,6 +2788,10 @@ impl WindowHandler for App {
                 None
             }
             WM_DESTROY => {
+                // A work area we set ourselves (no appbar manager) goes back as it was.
+                if let Some(work) = self.own_work_area.take() {
+                    let _ = crow_win32::workarea::set(work);
+                }
                 // Quitting CrowShell gives Explorer's desktop back.
                 if let Some(h) = crow_win32::Hwnd::find_by_class("CrowShell.Desktop") {
                     h.post(WM_CLOSE, 0, 0);
