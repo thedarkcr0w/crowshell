@@ -15,6 +15,7 @@ pub mod clipboard;
 pub mod clock;
 pub mod com;
 pub mod console;
+pub mod defaults;
 pub mod display;
 pub mod dpi;
 pub mod dragdrop;

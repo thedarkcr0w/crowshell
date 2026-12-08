@@ -8,6 +8,8 @@
 //!   back to the old setting unless kept. Scale is read only (no documented API sets it).
 //! - **Apps**: installed programs from the Uninstall registry keys, searchable and sortable,
 //!   with the program's own uninstaller behind a second click.
+//! - **Default apps**: the app that opens web links, mail, PDFs, pictures, video, music, text
+//!   and archives, and "Change" for each (Windows' own chooser; nothing is written by us).
 //! - **Sound**: output and input devices (default marked) and the apps playing, each with a
 //!   level slider and mute.
 //! - **Mouse & keyboard**: primary button, pointer speed, enhance pointer precision, wheel
@@ -30,7 +32,7 @@
 //!
 //! ```text
 //! crowshell-settings                    # open the window
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..12)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..13)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -38,6 +40,7 @@
 
 mod apps_page;
 mod bluetooth_page;
+mod defaults_page;
 mod display_page;
 mod input_page;
 mod network_page;
@@ -74,10 +77,11 @@ const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 38.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 13] = [
+const SECTIONS: [(char, &str); 14] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E71D}', "Apps"),
+    ('\u{E7AC}', "Default apps"),
     ('\u{E767}', "Sound"),
     ('\u{E962}', "Mouse & keyboard"),
     ('\u{E702}', "Bluetooth & devices"),
@@ -156,15 +160,16 @@ enum Toggle {
 const SEC_SYSTEM: usize = 0;
 const SEC_DISPLAY: usize = 1;
 const SEC_APPS: usize = 2;
-const SEC_SOUND: usize = 3;
-const SEC_INPUT: usize = 4;
-const SEC_BLUETOOTH: usize = 5;
-const SEC_NETWORK: usize = 6;
-const SEC_POWER: usize = 7;
-const SEC_STORAGE: usize = 8;
-const SEC_PERSONAL: usize = 9;
-const SEC_DOCK: usize = 10;
-const SEC_LINKS: usize = 11;
+const SEC_DEFAULTS: usize = 3;
+const SEC_SOUND: usize = 4;
+const SEC_INPUT: usize = 5;
+const SEC_BLUETOOTH: usize = 6;
+const SEC_NETWORK: usize = 7;
+const SEC_POWER: usize = 8;
+const SEC_STORAGE: usize = 9;
+const SEC_PERSONAL: usize = 10;
+const SEC_DOCK: usize = 11;
+const SEC_LINKS: usize = 12;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -184,6 +189,7 @@ enum Hit {
     Input(input_page::Hit),
     Storage(storage_page::Hit),
     Bluetooth(bluetooth_page::Hit),
+    Defaults(defaults_page::Hit),
     Personal(personal_page::Hit),
     Display(DockDisplay),
     Toggle(Toggle),
@@ -230,6 +236,7 @@ struct Model {
     input: Option<input_page::InputPage>,
     storage: Option<storage_page::StoragePage>,
     bluetooth: Option<bluetooth_page::BluetoothPage>,
+    defaults: Option<defaults_page::DefaultsPage>,
     /// The window, once it exists (pages with workers post to it).
     win: Option<Win>,
     /// Vertical scroll of the System, Sound and Network pages.
@@ -274,6 +281,7 @@ impl Model {
             input: None,
             storage: None,
             bluetooth: None,
+            defaults: None,
             win: None,
             scroll: 0.0,
         })
@@ -306,6 +314,14 @@ impl Model {
             match &mut self.personal {
                 Some(p) => p.refresh(),
                 None => self.personal = personal_page::PersonalPage::new(&self.renderer).ok(),
+            }
+        }
+        if i == SEC_DEFAULTS {
+            match &mut self.defaults {
+                Some(p) => p.refresh(),
+                None => {
+                    self.defaults = defaults_page::DefaultsPage::new(&self.renderer, self.win).ok()
+                }
             }
         }
         if i == SEC_BLUETOOTH {
@@ -389,6 +405,10 @@ impl Model {
                 .bluetooth
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
+            SEC_DEFAULTS => self
+                .defaults
+                .as_ref()
+                .map_or(0.0, |p| p.content_height(area)),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -423,6 +443,11 @@ impl Model {
                 .filter_map(|r| r.icon.clone())
                 .collect(),
             (SEC_SOUND, _, Some(s)) => s.icon_paths(),
+            (SEC_DEFAULTS, ..) => self
+                .defaults
+                .as_ref()
+                .map(|p| p.icon_paths())
+                .unwrap_or_default(),
             _ => return,
         };
         for p in paths {
@@ -575,6 +600,7 @@ impl Model {
                         | SEC_INPUT
                         | SEC_STORAGE
                         | SEC_BLUETOOTH
+                        | SEC_DEFAULTS
                         | SEC_NETWORK
                         | SEC_POWER
                         | SEC_PERSONAL
@@ -607,6 +633,11 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Personal),
+            SEC_DEFAULTS => self
+                .defaults
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
+                .map(Hit::Defaults),
             SEC_BLUETOOTH => self
                 .bluetooth
                 .as_ref()
@@ -708,6 +739,12 @@ impl Model {
                         win.kill_timer(TIMER_DISARM);
                         win.set_timer(TIMER_DISARM, 4000);
                     }
+                }
+                return true;
+            }
+            Hit::Defaults(h) => {
+                if let Some(p) = &mut self.defaults {
+                    self.note = p.apply(h);
                 }
                 return true;
             }
@@ -982,6 +1019,18 @@ impl Model {
                     };
                     let area = self.scrolled_area(size);
                     c.clip(self.page_area(size), |c| p.draw(c, area, hover));
+                }
+            }
+            SEC_DEFAULTS => {
+                if let Some(p) = &self.defaults {
+                    let hover = match self.hover {
+                        Some(Hit::Defaults(h)) => Some(h),
+                        _ => None,
+                    };
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| {
+                        p.draw(c, area, hover, &self.icons)
+                    });
                 }
             }
             SEC_BLUETOOTH => {
@@ -1274,6 +1323,13 @@ impl WindowHandler for App {
                 }
                 self.surface = Some(Surface::new(win, Backend::Software));
                 self.model.win = Some(win);
+                Some(0)
+            }
+            defaults_page::READY => {
+                if let Some(p) = &mut self.model.defaults {
+                    p.refresh();
+                }
+                win.invalidate();
                 Some(0)
             }
             bluetooth_page::READY => {
