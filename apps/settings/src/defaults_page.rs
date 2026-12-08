@@ -14,7 +14,7 @@ use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, MUTED, TEXT};
 use crow_win32::Win;
 
 /// Posted when the chooser closed.
-pub const READY: u32 = crow_win32::msg::WM_APP + 32;
+pub const READY: u32 = crow_win32::msg::WM_APP + 42;
 
 const ROW_H: f32 = 60.0;
 const GAP: f32 = 6.0;

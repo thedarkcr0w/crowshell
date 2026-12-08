@@ -43,6 +43,7 @@ pub mod recycle;
 pub mod services;
 pub mod session;
 pub mod shell;
+pub mod shellmenu;
 pub mod sound;
 pub mod startup;
 pub mod sysinfo;

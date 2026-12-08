@@ -15,7 +15,7 @@ use crow_win32::Win;
 use crow_win32::bluetooth::{self, Device};
 
 /// Posted by the worker when a read or change finished.
-pub const READY: u32 = crow_win32::msg::WM_APP + 31;
+pub const READY: u32 = crow_win32::msg::WM_APP + 41;
 
 const ROW_H: f32 = 64.0;
 const GAP: f32 = 8.0;

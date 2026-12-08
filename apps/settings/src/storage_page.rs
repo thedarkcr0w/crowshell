@@ -16,7 +16,7 @@ use crow_win32::Win;
 use crow_win32::files::{self, Drive, Known};
 
 /// Posted by the worker when a measurement or cleanup finished.
-pub const READY: u32 = crow_win32::msg::WM_APP + 30;
+pub const READY: u32 = crow_win32::msg::WM_APP + 40;
 
 const ROW_H: f32 = 64.0;
 const GAP: f32 = 8.0;

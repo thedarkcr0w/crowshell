@@ -26,6 +26,10 @@
 //! Restore all and Empty Recycle Bin (the items' own shell verbs and `SHEmptyRecycleBinW`, on
 //! the worker). Dropping files on the sidebar's Recycle Bin recycles them.
 //!
+//! More options (context menu): the shell's own menu for the selection, with what apps add
+//! to Explorer's (7-Zip, Git, "Open with Code", Send to...), read and run on a worker
+//! (`crow_win32::shellmenu`) and shown in Files' menu.
+//!
 //! Search: the filter field matches the folder shown as you type; Enter then searches every
 //! subfolder too (`deep`, on a worker; results stream in with their location; Esc goes back).
 //!
@@ -88,6 +92,10 @@ const DROP_EVENT: u32 = WM_APP + 5;
 const DRAG_DONE: u32 = WM_APP + 6;
 /// The subfolder search found more, or finished.
 const SEARCH_PROGRESS: u32 = WM_APP + 7;
+/// The shell menu for "More options" was read.
+const SHELL_MENU_READY: u32 = WM_APP + 8;
+/// Menu ids from this one up are shell menu commands (by index).
+const MI_SHELL: usize = 1000;
 /// How far the mouse moves with the button down before a drag starts, in pixels at 96 DPI
 /// (Windows' default `SM_CXDRAG` is 4).
 const DRAG_START_DIPS: f32 = 5.0;
@@ -117,6 +125,7 @@ const MI_EXTRACT: usize = 18;
 const MI_COMPRESS: usize = 19;
 const MI_LOCATION: usize = 20;
 const MI_FORGET: usize = 21;
+const MI_MORE: usize = 22;
 
 /// The Recycle Bin's place in the sidebar and as the "folder" shown.
 const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
@@ -2097,6 +2106,11 @@ struct App {
     press: Option<(i32, i32, usize)>,
     /// A drag out of this window is in progress on its thread.
     dragging: bool,
+    /// Where the last context menu opened (screen pixels).
+    menu_at: (i32, i32),
+    /// "More options": the paths and the shell commands being read or shown.
+    shell_menu: Option<(Vec<PathBuf>, Vec<crow_win32::shellmenu::Item>)>,
+    shell_rx: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<crow_win32::shellmenu::Item>)>>,
 }
 
 impl App {
@@ -2339,6 +2353,7 @@ impl App {
                     },
                     item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
                     item(MI_PROPERTIES, '\u{E946}', "Properties", false),
+                    item(MI_MORE, '\u{E712}', "More options", false),
                     Separator,
                     item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
                 ]
@@ -2355,9 +2370,10 @@ impl App {
             ],
         };
         let (x, y) = m.point();
+        self.menu_at = win.client_to_screen(x, y);
         *mailbox.borrow_mut() = Some(menu::Request {
             entries,
-            at: win.client_to_screen(x, y),
+            at: self.menu_at,
             placement: menu::Placement::AtCursor,
             reply_to: win,
         });
@@ -2465,6 +2481,78 @@ impl App {
             Ok(_) => self.dragging = true,
             Err(e) => eprintln!("could not start the drag: {e}"),
         }
+    }
+
+    /// Reads the shell's menu for `items` on a worker; [`SHELL_MENU_READY`] shows it.
+    fn read_shell_menu(&mut self, win: Win, items: Vec<PathBuf>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.shell_rx = Some(rx);
+        self.model.note = Some(("Reading the menu…".into(), false));
+        win.invalidate();
+        let _ = std::thread::Builder::new()
+            .name("files-shell-menu".into())
+            .spawn(move || {
+                let _com = crow_win32::com::init_sta();
+                let found = crow_win32::shellmenu::items(&items).unwrap_or_default();
+                let _ = tx.send((items, found));
+                win.post(SHELL_MENU_READY, 0, 0);
+            });
+    }
+
+    /// Shows the shell commands read for "More options".
+    fn show_shell_menu(&mut self, win: Win) {
+        let Some((paths, items)) = self.shell_rx.as_ref().and_then(|r| r.try_recv().ok()) else {
+            return;
+        };
+        self.shell_rx = None;
+        self.model.note = None;
+        win.invalidate();
+        if items.is_empty() {
+            self.model.note = Some(("No more options for this item".into(), false));
+            return;
+        }
+        let Some((w, _, mailbox)) = &self.menu else {
+            return;
+        };
+        let entries = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| menu::Entry::Item {
+                id: MI_SHELL + i,
+                glyph: '\u{E8A7}',
+                label: it.label.clone(),
+                danger: false,
+            })
+            .collect();
+        *mailbox.borrow_mut() = Some(menu::Request {
+            entries,
+            at: self.menu_at,
+            placement: menu::Placement::AtCursor,
+            reply_to: win,
+        });
+        self.shell_menu = Some((paths, items));
+        w.win().post(menu::SHOW, 0, 0);
+    }
+
+    /// Runs a shell command on a worker (handlers may open their own windows).
+    fn run_shell_command(&mut self, win: Win, index: usize) {
+        let Some((paths, items)) = self.shell_menu.take() else {
+            return;
+        };
+        let Some(item) = items.get(index).cloned() else {
+            return;
+        };
+        let owner = win.hwnd();
+        let _ = std::thread::Builder::new()
+            .name("files-shell-command".into())
+            .spawn(move || {
+                let _com = crow_win32::com::init_sta();
+                if let Err(e) = crow_win32::shellmenu::invoke(Some(owner), &paths, item.id) {
+                    eprintln!("{}: {e}", item.label);
+                }
+                // Whatever it did to the folder, show it.
+                win.post(FOLDER_CHANGED, 0, 0);
+            });
     }
 
     /// Removes entries from Recent by deleting their shortcuts (the files stay).
@@ -2715,6 +2803,11 @@ impl App {
     }
 
     fn on_menu_pick(&mut self, win: Win, id: usize) {
+        if id >= MI_SHELL {
+            self.run_shell_command(win, id - MI_SHELL);
+            return;
+        }
+        self.shell_menu = None;
         let target = self.menu_target.take();
         let path = target.clone().unwrap_or_else(|| self.model.cwd.clone());
         match id {
@@ -2766,6 +2859,15 @@ impl App {
                 self.submit(win, fileops::Op::Restore, all, None, false);
             }
             MI_EMPTY => self.submit(win, fileops::Op::Empty, Vec::new(), None, false),
+            MI_MORE => {
+                let items = self.model.selection();
+                let items = if items.contains(&path) {
+                    items
+                } else {
+                    vec![path]
+                };
+                self.read_shell_menu(win, items);
+            }
             MI_LOCATION => {
                 if let Some(dir) = path.parent().map(Path::to_path_buf) {
                     self.navigate(win, |m| m.reveal(dir, &path));
@@ -2923,6 +3025,10 @@ impl WindowHandler for App {
                     });
                     win.invalidate();
                 }
+                Some(0)
+            }
+            SHELL_MENU_READY => {
+                self.show_shell_menu(win);
                 Some(0)
             }
             DRAG_DONE => {
@@ -3522,6 +3628,9 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         drop_reg: None,
         press: None,
         dragging: false,
+        menu_at: (0, 0),
+        shell_menu: None,
+        shell_rx: None,
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
