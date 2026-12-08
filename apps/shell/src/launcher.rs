@@ -14,6 +14,7 @@
 //!
 //! Typing also finds Windows Settings pages and CrowShell's apps (not listed under "All apps"),
 //! and when nothing matches, Enter runs what was typed (a command, a path or a URL), like Win+R.
+//! A sum ("12*7+3") shows its answer as the first tile; Enter copies it (`calc`).
 //! From two characters on, matching files and folders follow the apps as tiles, with their
 //! folder's name under them (`file_search`); Enter opens one, Ctrl+Enter opens its folder.
 //!
@@ -364,6 +365,8 @@ pub struct Model {
     files: Vec<LApp>,
     /// Why files cannot be searched (shown in the header instead of a count).
     files_note: Option<String>,
+    /// The answer when the query is a sum: the first tile (`parsing` is `calc:<value>`).
+    calc: Option<LApp>,
     selected: usize,
     hover: Option<usize>,
     scroll: f32,
@@ -401,6 +404,7 @@ impl Model {
             results: Vec::new(),
             files: Vec::new(),
             files_note: None,
+            calc: None,
             selected: 0,
             hover: None,
             scroll: 0.0,
@@ -526,12 +530,17 @@ impl Model {
             .collect();
     }
 
-    /// Tiles in the grid: matching apps, then files.
+    /// Tiles in the grid: the answer to a sum, matching apps, then files.
     fn count(&self) -> usize {
-        self.results.len() + self.files.len()
+        self.calc.is_some() as usize + self.results.len() + self.files.len()
     }
 
     fn item(&self, result: usize) -> Option<&LApp> {
+        let result = match &self.calc {
+            Some(c) if result == 0 => return Some(c),
+            Some(_) => result - 1,
+            None => result,
+        };
         match self.results.get(result) {
             Some(&i) => self.apps.get(i),
             None => self.files.get(result - self.results.len()),
@@ -559,6 +568,17 @@ impl Model {
     }
 
     fn refilter(&mut self) {
+        self.calc = crate::calc::eval(&self.query).map(|v| {
+            let value = crate::calc::format(v);
+            LApp {
+                name: utf16(&format!("= {value}")),
+                search_name: String::new(),
+                parsing: format!("calc:{value}"),
+                icon: None,
+                glyph: Some('\u{E8EF}'),
+                folder: Some(utf16("Enter copies it")),
+            }
+        });
         let typed = !self.query.is_empty();
         let mut scored: Vec<(u32, usize)> = self
             .apps
@@ -1057,6 +1077,12 @@ impl Launcher {
     fn launch(&mut self, win: Win, result: usize) {
         if let Some(p) = self.model.parsing(result).map(str::to_string) {
             self.hide(win);
+            if let Some(value) = p.strip_prefix("calc:") {
+                if let Err(e) = crow_win32::clipboard::set_text(win, value) {
+                    eprintln!("could not copy {value}: {e}");
+                }
+                return;
+            }
             let r = if let Some(path) = p.strip_prefix("file:") {
                 shell::open(path)
             } else if let Some(uri) = p.strip_prefix("uri:") {

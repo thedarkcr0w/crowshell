@@ -28,6 +28,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
+mod calc;
 mod calendar_panel;
 mod clip_history;
 mod clip_panel;
