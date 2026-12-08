@@ -119,3 +119,64 @@ fn enable_shutdown_privilege() -> crate::Result<()> {
     let _ = unsafe { CloseHandle(token) };
     result
 }
+
+/// This process's logon session (the token's `AuthenticationId`): unique for each sign-in, so
+/// "once per sign-in" work can tell a new sign-in from a restart within the same one.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_statistics>
+pub fn logon_id() -> Option<u64> {
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics,
+    };
+    let mut token = HANDLE::default();
+    let mut stats = TOKEN_STATISTICS::default();
+    let mut len = 0u32;
+    // SAFETY: the token handle is ours and closed once; `stats` has room for the class asked.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let r = GetTokenInformation(
+            token,
+            TokenStatistics,
+            Some((&mut stats as *mut TOKEN_STATISTICS).cast()),
+            size_of::<TOKEN_STATISTICS>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        r.ok()?;
+    }
+    let id: LUID = stats.AuthenticationId;
+    Some(((id.HighPart as u32 as u64) << 32) | id.LowPart as u64)
+}
+
+/// The Remote Desktop session a process runs in (`None` when it can't be read).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-processidtosessionid>
+pub fn process_session(pid: u32) -> Option<u32> {
+    let mut s = 0u32;
+    // SAFETY: an out-parameter local.
+    unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut s) }.ok()?;
+    Some(s)
+}
+
+/// Whether Explorer (`explorer.exe`) runs in this session: when it does, it is the shell and
+/// starts the startup apps itself.
+pub fn explorer_running() -> bool {
+    let me = process_session(std::process::id());
+    crate::procs::snapshot().is_ok_and(|v| {
+        v.iter()
+            .any(|p| p.exe.eq_ignore_ascii_case("explorer.exe") && process_session(p.pid) == me)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Reads this session's logon id and whether Explorer runs (changes nothing).
+    #[test]
+    #[ignore]
+    fn reads_session() {
+        println!(
+            "logon {:?}, explorer running: {}",
+            super::logon_id(),
+            super::explorer_running()
+        );
+        assert!(super::logon_id().is_some());
+    }
+}

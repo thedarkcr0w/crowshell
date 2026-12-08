@@ -2959,7 +2959,66 @@ fn after_exit(
 /// `--supervise` (what the sign-in entry runs): starts the dock and waits for it; after a
 /// crash it starts it again (the new dock repairs the taskbar state the old one left), up to
 /// [`MAX_CRASHES`] within [`CRASH_WINDOW`]. Blocking waits only; no window of its own.
+/// Whether the supervisor starts the startup apps: only when Explorer isn't running in this
+/// session (then CrowShell is the shell, and Explorer isn't there to start them), and only
+/// once per sign-in (`last` is the logon session it last ran for). Pure; unit tested.
+fn should_start_apps(explorer: bool, last: Option<u64>, now: Option<u64>) -> bool {
+    !explorer && now.is_some() && last != now
+}
+
+/// Starts what Explorer starts at sign-in when it is the shell: the Run keys (user, machine,
+/// 32-bit) and both Startup folders, CrowShell's own entry left out. Only when CrowShell is
+/// the shell, once per sign-in (the logon session id is kept in
+/// `%LOCALAPPDATA%\CrowShell\startup-ran`).
+///
+/// PARTIAL: entries turned off in Task Manager / Windows' Startup apps page still start
+/// (Windows keeps that switch in an undocumented format); RunOnce keys are not run.
+fn start_startup_apps() {
+    let marker = std::env::var_os("LOCALAPPDATA").map(|l| {
+        std::path::PathBuf::from(l)
+            .join("CrowShell")
+            .join("startup-ran")
+    });
+    let last = marker
+        .as_ref()
+        .and_then(|m| std::fs::read_to_string(m).ok())
+        .and_then(|t| t.trim().parse::<u64>().ok());
+    let now = crow_win32::session::logon_id();
+    if !should_start_apps(crow_win32::session::explorer_running(), last, now) {
+        return;
+    }
+    if let (Some(m), Some(id)) = (&marker, now) {
+        if let Some(dir) = m.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(m, id.to_string());
+    }
+    let me = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_lowercase());
+    use crow_win32::startup::Location;
+    for e in crow_win32::startup::list() {
+        let ours = e.name.eq_ignore_ascii_case("CrowShell")
+            || e.program.as_ref().map(|p| p.to_lowercase()) == me;
+        if ours {
+            continue;
+        }
+        let r = match e.location {
+            Location::UserFolder | Location::CommonFolder => crow_win32::shell::open(&e.command),
+            _ => {
+                let (program, args) = crow_win32::installed::split_command(&e.command);
+                crow_win32::shell::run(&program, &args)
+            }
+        };
+        match r {
+            Ok(()) => eprintln!("supervisor: started {}", e.name),
+            Err(err) => eprintln!("supervisor: could not start {}: {err}", e.name),
+        }
+    }
+}
+
 fn supervise() -> crow_win32::Result<i32> {
+    start_startup_apps();
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -3597,6 +3656,20 @@ fn snapshot_tray(path: &str) -> crow_win32::Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_apps_start_once_and_only_without_explorer() {
+        use super::should_start_apps;
+        // Explorer is the shell: it starts them.
+        assert!(!should_start_apps(true, None, Some(7)));
+        // CrowShell is the shell, first time this sign-in.
+        assert!(should_start_apps(false, None, Some(7)));
+        assert!(should_start_apps(false, Some(6), Some(7)));
+        // A restart of the supervisor in the same sign-in: not again.
+        assert!(!should_start_apps(false, Some(7), Some(7)));
+        // Unknown sign-in: don't guess.
+        assert!(!should_start_apps(false, None, None));
+    }
+
     #[test]
     fn supervisor_restarts_crashes_but_not_quits() {
         use super::{AfterExit, MAX_CRASHES, after_exit};
