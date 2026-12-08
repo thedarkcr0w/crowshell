@@ -147,6 +147,11 @@ pub enum WindowKind {
     /// A layered, click-through overlay (tooltips): like `LayeredDock`, plus
     /// `WS_EX_TRANSPARENT`, so it never takes mouse input. Created hidden.
     Overlay,
+    /// The desktop: a borderless popup out of Alt+Tab and taskbars that takes focus and
+    /// keyboard input but always stays below every other window (`wndproc` puts it at the
+    /// bottom of the z-order on every move, `WM_WINDOWPOSCHANGING`). Drawn with an ordinary
+    /// `Surface`. Created hidden.
+    Desktop,
 }
 
 /// How to create a window. Sizes are client-area sizes in device-independent pixels.
@@ -171,6 +176,8 @@ struct State {
     /// The window draws its own title bar: `wndproc` answers `WM_NCCALCSIZE` itself, also
     /// when the message arrives while the handler is running (a frame change it caused).
     custom_caption: Cell<bool>,
+    /// A desktop window: every z-order change sends it to the bottom.
+    keep_bottom: Cell<bool>,
 }
 
 impl Drop for State {
@@ -200,6 +207,7 @@ impl Window {
             dead: Cell::new(false),
             alive: alive.clone(),
             custom_caption: Cell::new(false),
+            keep_bottom: Cell::new(opts.kind == WindowKind::Desktop),
         }));
 
         let (style, mut ex_style) = match opts.kind {
@@ -216,6 +224,7 @@ impl Window {
                 (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED)
             }
             WindowKind::Popup => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST),
+            WindowKind::Desktop => (WS_POPUP, WS_EX_TOOLWINDOW),
             WindowKind::Overlay => (
                 WS_POPUP,
                 WS_EX_TOOLWINDOW
@@ -619,6 +628,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     // valid for the whole of this frame.
     let st = unsafe { &*state };
     st.depth.set(st.depth.get() + 1);
+
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGING && st.keep_bottom.get()
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_NOZORDER, WINDOWPOS};
+        // SAFETY: for WM_WINDOWPOSCHANGING, lparam points to the WINDOWPOS of the change,
+        // which the window may modify before it happens (documented).
+        unsafe {
+            if let Some(wp) = (lparam.0 as *mut WINDOWPOS).as_mut()
+                && wp.flags.0 & SWP_NOZORDER.0 == 0
+            {
+                wp.hwndInsertAfter = HWND_BOTTOM;
+            }
+        }
+    }
 
     if msg == crate::msg::WM_NCCALCSIZE && wparam.0 == 1 && st.custom_caption.get() {
         let r = client_takes_caption(

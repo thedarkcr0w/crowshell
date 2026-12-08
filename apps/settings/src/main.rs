@@ -172,6 +172,7 @@ enum Toggle {
     PcInfo,
     WinKey,
     AllDisplays,
+    Desktop,
 }
 
 const SEC_SYSTEM: usize = 0;
@@ -563,7 +564,7 @@ impl Model {
             .collect()
     }
 
-    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 7] {
+    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 8] {
         let s = &self.settings;
         [
             (
@@ -607,6 +608,12 @@ impl Model {
                 "Dock on every display",
                 "A dock at the bottom of each monitor; the main one on the display chosen above.",
                 s.all_displays,
+            ),
+            (
+                Toggle::Desktop,
+                "CrowShell desktop",
+                "CrowShell draws the wallpaper and desktop icons on the main display (preview).",
+                s.desktop,
             ),
         ]
     }
@@ -947,6 +954,7 @@ impl Model {
             Hit::Toggle(Toggle::AllDisplays) => {
                 self.settings.all_displays = !self.settings.all_displays
             }
+            Hit::Toggle(Toggle::Desktop) => self.settings.desktop = !self.settings.desktop,
             Hit::Link(i) => {
                 if let Err(e) = crow_win32::shell::open(LINKS[i].3) {
                     self.note = Some((format!("Can't open {}: {}", LINKS[i].1, e.message()), true));

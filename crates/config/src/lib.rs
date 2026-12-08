@@ -42,6 +42,9 @@ pub struct Settings {
     pub win_key: bool,
     /// A dock on every display (the main one on `dock_display`).
     pub all_displays: bool,
+    /// CrowShell draws the desktop (wallpaper and icons, `crowshell-files --desktop`) on the
+    /// main display. Off by default: Explorer's desktop is shown.
+    pub desktop: bool,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -57,6 +60,7 @@ impl Default for Settings {
             tray_host: true,
             win_key: true,
             all_displays: true,
+            desktop: false,
             extra: Vec::new(),
         }
     }
@@ -101,6 +105,7 @@ impl Settings {
                 "dock.tray_host" => parse_bool(v).map(|b| s.tray_host = b).is_some(),
                 "dock.win_key" => parse_bool(v).map(|b| s.win_key = b).is_some(),
                 "dock.all_displays" => parse_bool(v).map(|b| s.all_displays = b).is_some(),
+                "dock.desktop" => parse_bool(v).map(|b| s.desktop = b).is_some(),
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -128,14 +133,16 @@ impl Settings {
              dock.pc_info = {}\n\
              dock.tray_host = {}\n\
              dock.win_key = {}\n\
-             dock.all_displays = {}\n",
+             dock.all_displays = {}\n\
+             dock.desktop = {}\n",
             self.replace_taskbar,
             self.tooltips,
             self.previews,
             self.pc_info,
             self.tray_host,
             self.win_key,
-            self.all_displays
+            self.all_displays,
+            self.desktop
         );
         for l in &self.extra {
             out.push_str(l);

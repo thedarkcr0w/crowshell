@@ -44,7 +44,12 @@
 //! newest first; the entries are the real files (open, copy, drag out work), with Open file
 //! location and Remove from Recent (Delete here removes the entry, never the file).
 //!
+//! Desktop mode (`--desktop`, `desktop.rs`): the wallpaper and the desktop's icons on a
+//! window that covers the main display below every other window, with this app's selection,
+//! menus, file operations and drag and drop.
+//!
 //! ```text
+//! crowshell-files --desktop                  # the desktop (one per session)
 //! crowshell-files [folder]                   # open the window
 //! crowshell-files --snapshot out.png [folder] # render offscreen to a PNG and exit
 //! ```
@@ -62,6 +67,7 @@
 mod analyze;
 mod analyze_view;
 mod deep;
+mod desktop;
 mod fileops;
 mod listing;
 mod pathbar;
@@ -138,6 +144,8 @@ const MI_OPEN_WITH: usize = 23;
 const MI_NEW_TEXT: usize = 24;
 const MI_PIN: usize = 25;
 const MI_UNPIN: usize = 26;
+const MI_DISPLAY: usize = 27;
+const MI_PERSONALIZE: usize = 28;
 
 /// The Recycle Bin's place in the sidebar and as the "folder" shown.
 const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
@@ -372,6 +380,12 @@ struct Model {
     pins: Vec<PathBuf>,
     /// How far the sidebar is scrolled (it scrolls when its places don't fit).
     side_scroll: f32,
+    /// Desktop mode: wallpaper and icons only (`desktop.rs`).
+    desktop: bool,
+    /// The wallpaper, covering the window, in desktop mode.
+    wall: Option<Image>,
+    /// Where the desktop's icons go (the work area, client DIPs).
+    desk_area: Rect,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -451,6 +465,9 @@ impl Model {
             deep: None,
             pins: pins::load(),
             side_scroll: 0.0,
+            desktop: false,
+            wall: None,
+            desk_area: Rect::new(0.0, 0.0, 0.0, 0.0),
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -622,6 +639,8 @@ impl Model {
         }
         let read = if is_recycle_bin(&dir) {
             self.read_recycle_bin()
+        } else if self.desktop {
+            desktop::read(&dir)
         } else if is_recent(&dir) {
             // Newest first, the way Recent is meant to be read.
             self.sort = Sort::Modified;
@@ -764,6 +783,8 @@ impl Model {
             self.read_recycle_bin()
         } else if self.in_recent() {
             self.read_recent()
+        } else if self.desktop {
+            desktop::read(&self.cwd)
         } else {
             listing::read(&self.cwd, false)
         };
@@ -965,6 +986,19 @@ impl Model {
                 "Restore {} to open it (right-click, Restore)",
                 e.name
             ));
+        }
+        if self.desktop && e.is_dir {
+            // The desktop stays the desktop: a folder opens in a Files window.
+            let exe = std::env::current_exe().ok()?;
+            let dir = e.path.to_string_lossy().into_owned();
+            let arg = if dir.ends_with('\\') {
+                format!("\"{dir}\\\"")
+            } else {
+                format!("\"{dir}\"")
+            };
+            return crow_win32::shell::run(&exe.to_string_lossy(), &arg)
+                .err()
+                .map(|err| format!("Can't open {}: {}", e.name, err.message()));
         }
         if e.is_dir {
             self.open_dir(e.path, true);
@@ -1240,6 +1274,9 @@ impl Model {
     }
 
     fn table(&self, size: (f32, f32)) -> Rect {
+        if self.desktop {
+            return self.desk_area;
+        }
         let x = self.main_x();
         Rect::new(
             x,
@@ -1266,6 +1303,16 @@ impl Model {
 
     /// Rectangle of item `k` in the grid (before clipping).
     fn tile(&self, k: usize, size: (f32, f32)) -> Rect {
+        if self.desktop {
+            let a = self.desk_area;
+            let (x, y) = desktop::cell(k, (a.x, a.y, a.w, a.h));
+            return Rect::new(
+                x + 2.0,
+                y + 2.0,
+                desktop::CELL_W - 4.0,
+                desktop::CELL_H - 4.0,
+            );
+        }
         let t = self.table(size);
         let cols = self.grid_cols(size);
         let (row, col) = (k / cols, k % cols);
@@ -1453,6 +1500,11 @@ impl Model {
     }
 
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
+        if self.desktop {
+            return (0..self.view.len())
+                .find(|&k| self.tile(k, size).contains(x, y))
+                .map(Hit::Row);
+        }
         if self.disk_toggle(size).contains(x, y) {
             return Some(Hit::DiskUsage);
         }
@@ -1520,6 +1572,9 @@ impl Model {
     }
 
     fn visible(&self, size: (f32, f32)) -> core::ops::Range<usize> {
+        if self.desktop {
+            return 0..self.view.len();
+        }
         let t = self.table(size);
         let (first, n) = match self.mode {
             ViewMode::List => ((self.scroll / ROW_H) as usize, (t.h / ROW_H) as usize + 2),
@@ -1569,6 +1624,14 @@ impl Model {
         let size = c.size();
         let (w, h) = size;
         c.clear(Color::TRANSPARENT);
+        if self.desktop {
+            match &self.wall {
+                Some(img) => c.image(img, Rect::new(0.0, 0.0, w, h), 1.0),
+                None => c.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 1.0)),
+            }
+            self.draw_desktop(c, size);
+            return;
+        }
         c.fill_rect(
             Rect::new(0.0, 0.0, w, h),
             if self.opaque { BASE_OPAQUE } else { BASE_MICA },
@@ -2011,6 +2074,77 @@ impl Model {
         }
     }
 
+    /// The desktop's icons: big icons (thumbnails for pictures) over the wallpaper, white
+    /// names with a shadow, selection in translucent white.
+    fn draw_desktop(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let white = Color::rgba(255, 255, 255, 1.0);
+        for k in self.visible(size) {
+            let e = &self.entries[self.view[k]];
+            let r = self.tile(k, size);
+            if self.drop_hover.as_ref() == Some(&e.path) {
+                c.fill_round_rect(r, 8.0, ACCENT.with_alpha(0.35));
+                c.stroke_round_rect(r.inset(0.75, 0.75), 7.25, ACCENT, 1.5);
+            } else if self.is_sel(k) {
+                c.fill_round_rect(r, 8.0, Color::rgba(255, 255, 255, 0.22));
+                c.stroke_round_rect(
+                    r.inset(0.5, 0.5),
+                    7.5,
+                    Color::rgba(255, 255, 255, 0.45),
+                    1.0,
+                );
+            } else if self.hover == Some(Hit::Row(k)) {
+                c.fill_round_rect(r, 8.0, Color::rgba(255, 255, 255, 0.12));
+            }
+            let ir = Rect::new(
+                r.x + (r.w - desktop::ICON) / 2.0,
+                r.y + 6.0,
+                desktop::ICON,
+                desktop::ICON,
+            );
+            let faded = if self.cut.contains(&e.path) { 0.5 } else { 1.0 };
+            let path = e.path.to_string_lossy();
+            match self.thumbs.get(path.as_ref()) {
+                Some(Some(img)) => {
+                    let (iw, ih) = img.size();
+                    let (iw, ih) = (iw.max(1) as f32, ih.max(1) as f32);
+                    let s = (ir.w / iw).min(ir.h / ih);
+                    let (w, h) = (iw * s, ih * s);
+                    let dst = Rect::new(ir.x + (ir.w - w) / 2.0, ir.bottom() - h, w, h);
+                    c.image(img, dst, faded);
+                }
+                _ => {
+                    let g = if e.is_dir { "\u{E8B7}" } else { "\u{E7C3}" };
+                    c.text(&utf16(g), &self.st.glyph, ir, white);
+                }
+            }
+            let label = Rect::new(r.x + 3.0, ir.bottom() + 4.0, r.w - 6.0, 22.0);
+            match &self.rename {
+                Some((p, edit)) if *p == e.path => {
+                    let f = Rect::new(r.x - 8.0, ir.bottom() + 2.0, r.w + 16.0, 26.0);
+                    self.draw_rename(c, f, edit);
+                }
+                _ => {
+                    // Shortcuts show without ".lnk" / ".url", as Windows always shows them.
+                    let shown = match e.ext().as_str() {
+                        "lnk" | "url" if !e.is_dir => e
+                            .name
+                            .rsplit_once('.')
+                            .map_or(e.name.as_str(), |(stem, _)| stem),
+                        _ => e.name.as_str(),
+                    };
+                    let name = utf16(shown);
+                    c.text(
+                        &name,
+                        &self.st.tile,
+                        label.offset(1.0, 1.0),
+                        Color::rgba(0, 0, 0, 0.75),
+                    );
+                    c.text(&name, &self.st.tile, label, white.with_alpha(faded));
+                }
+            }
+        }
+    }
+
     fn draw_grid(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         for k in self.visible(size) {
             let e = &self.entries[self.view[k]];
@@ -2103,7 +2237,12 @@ impl Model {
             }
         }
         let side = self.side_area(size);
-        for (line, r) in self.sidebar.iter().zip(self.side_rows()) {
+        for (line, r) in self
+            .sidebar
+            .iter()
+            .zip(self.side_rows())
+            .filter(|_| !self.desktop)
+        {
             let (top, bottom) = (r.y.max(side.y), r.bottom().min(side.bottom()));
             if let SideLine::Place(p) = line
                 && bottom > top
@@ -2429,6 +2568,16 @@ impl App {
                 item(MI_RESTORE, '\u{E777}', "Restore", false),
                 Separator,
                 item(MI_PURGE, '\u{E74D}', "Delete permanently", true),
+            ],
+            None if self.model.desktop => vec![
+                item(MI_NEW_FOLDER, '\u{E8F4}', "New folder", false),
+                item(MI_NEW_TEXT, '\u{E8A5}', "New text document", false),
+                item(MI_PASTE, '\u{E77F}', "Paste", false),
+                item(MI_UNDO, '\u{E7A7}', "Undo", false),
+                item(MI_REFRESH, '\u{E72C}', "Refresh", false),
+                Separator,
+                item(MI_DISPLAY, '\u{E7F4}', "Display settings", false),
+                item(MI_PERSONALIZE, '\u{E771}', "Personalize", false),
             ],
             None if in_bin => vec![
                 item(MI_RESTORE_ALL, '\u{E777}', "Restore all items", false),
@@ -3082,6 +3231,28 @@ impl App {
             }
             MI_EMPTY => self.submit(win, fileops::Op::Empty, Vec::new(), None, false),
             MI_PIN | MI_UNPIN => self.model.set_pinned(&path, id == MI_PIN),
+            MI_DISPLAY | MI_PERSONALIZE => {
+                let page = if id == MI_DISPLAY {
+                    "display"
+                } else {
+                    "personalization"
+                };
+                let settings = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| Some(p.parent()?.join("crowshell-settings.exe")))
+                    .filter(|p| p.is_file());
+                let r = match settings {
+                    Some(s) => crow_win32::shell::run(&s.to_string_lossy(), page),
+                    None => crow_win32::shell::open(if id == MI_DISPLAY {
+                        "ms-settings:display"
+                    } else {
+                        "ms-settings:personalization"
+                    }),
+                };
+                if let Err(e) = r {
+                    self.model.note = Some((format!("Can't open Settings: {}", e.message()), true));
+                }
+            }
             MI_OPEN_WITH => {
                 let owner = win.hwnd();
                 let _ = std::thread::Builder::new()
@@ -3174,7 +3345,30 @@ impl App {
         }
     }
 
+    /// Desktop mode: covers the main display, icons in its work area, its wallpaper behind.
+    fn place_desktop(&mut self, win: Win) {
+        let Some(mon) = crow_win32::monitor::primary() else {
+            return;
+        };
+        let m = mon.monitor;
+        win.set_rect_px(m.left, m.top, m.right, m.bottom);
+        let d = win.dpi();
+        let dips = |px: i32| dpi::to_dips(px, d);
+        let w = mon.work;
+        self.model.desk_area = Rect::new(
+            dips(w.left - m.left) + 8.0,
+            dips(w.top - m.top) + 8.0,
+            dips(w.width()) - 16.0,
+            dips(w.height()) - 16.0,
+        );
+        self.model.wall = desktop::wallpaper_image(&self.model.renderer, m, d);
+        win.invalidate();
+    }
+
     fn window_title(&self) -> String {
+        if self.model.desktop {
+            return "Desktop".into();
+        }
         format!("{} - Files", folder_label(&self.model.cwd))
     }
 }
@@ -3194,6 +3388,9 @@ impl WindowHandler for App {
                 self.rewatch(win);
                 self.thumbs = Some(thumbs::Thumbs::start(win, THUMB_READY));
                 self.ops = Some(fileops::Ops::start(win, FILEOP_DONE));
+                if self.model.desktop {
+                    self.place_desktop(win);
+                }
                 match crow_win32::dragdrop::register(win, DROP_EVENT, self.drop_state.clone()) {
                     Ok(r) => self.drop_reg = Some(r),
                     Err(e) => eprintln!("dropping files here is unavailable: {e}"),
@@ -3403,6 +3600,7 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_MOUSEWHEEL if self.model.desktop => Some(0),
             WM_MOUSEWHEEL => {
                 let size = Self::size(win);
                 // Over the sidebar: scroll it (the wheel's point is in screen pixels).
@@ -3577,6 +3775,11 @@ impl WindowHandler for App {
             }
             WM_SYSKEYDOWN => {
                 let k = m.vkey();
+                // The desktop has no history or path bar.
+                if self.model.desktop && [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, b'D' as u16].contains(&k)
+                {
+                    return Some(0);
+                }
                 if k == VK_RETURN.0 {
                     // Alt+Enter: Properties of the selection (or of the folder shown).
                     let path = self
@@ -3600,6 +3803,30 @@ impl WindowHandler for App {
                 } else {
                     return None;
                 }
+                Some(0)
+            }
+            // The desktop has no path bar, tabs or filter, and isn't closed by keys (the dock
+            // closes it with a posted WM_CLOSE).
+            WM_SYSCOMMAND if self.model.desktop && (m.wparam & 0xFFF0) == 0xF060 => Some(0),
+            WM_DISPLAYCHANGE if self.model.desktop => {
+                self.place_desktop(win);
+                Some(0)
+            }
+            // SPI_SETDESKWALLPAPER (20): the wallpaper changed.
+            WM_SETTINGCHANGE if self.model.desktop && m.wparam == 20 => {
+                self.place_desktop(win);
+                Some(0)
+            }
+            WM_CHAR if self.model.desktop && self.model.rename.is_none() => Some(0),
+            WM_KEYDOWN
+                if self.model.desktop
+                    && self.model.rename.is_none()
+                    && (m.vkey() == VK_BACK.0
+                        || m.vkey() == 0x73
+                        || (msg::key_down(VK_CONTROL)
+                            && [b'W' as u16, b'T' as u16, b'L' as u16, VK_TAB.0]
+                                .contains(&m.vkey()))) =>
+            {
                 Some(0)
             }
             WM_KEYDOWN if self.model.rename.is_some() => {
@@ -3859,6 +4086,14 @@ fn main() -> ExitCode {
     let _com = crow_win32::com::init_ole().ok();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("--desktop") => run_desktop(),
+        Some("--snapshot-desktop") => match args.get(1) {
+            Some(path) => snapshot_desktop(path),
+            None => {
+                eprintln!("usage: crowshell-files --snapshot-desktop out.png");
+                return ExitCode::from(2);
+            }
+        },
         Some("--snapshot") => match args.get(1) {
             Some(path) => snapshot(path, start_folder(args.get(2))),
             None => {
@@ -3875,6 +4110,92 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Renders the desktop of the main display to a PNG: wallpaper, icons (read synchronously).
+fn snapshot_desktop(path: &str) -> crow_win32::Result<()> {
+    let mon = crow_win32::monitor::primary().ok_or_else(crow_win32::Error::empty)?;
+    let d = dpi::system_dpi();
+    let start = files::known_folder(Known::Desktop)
+        .map(PathBuf::from)
+        .ok_or_else(crow_win32::Error::empty)?;
+    let mut m = Model::new(start.clone())?;
+    m.desktop = true;
+    m.mode = ViewMode::Grid;
+    m.open_dir(start, false);
+    let (mm, w) = (mon.monitor, mon.work);
+    let dips = |px: i32| dpi::to_dips(px, d);
+    m.desk_area = Rect::new(
+        dips(w.left - mm.left) + 8.0,
+        dips(w.top - mm.top) + 8.0,
+        dips(w.width()) - 16.0,
+        dips(w.height()) - 16.0,
+    );
+    m.wall = desktop::wallpaper_image(&m.renderer, mm, d);
+    let px = dpi::to_px(THUMB, d) as u32;
+    let paths: Vec<String> = m
+        .view
+        .iter()
+        .map(|&i| m.entries[i].path.to_string_lossy().into_owned())
+        .collect();
+    for p in paths {
+        let t = files::thumbnail(&p, px);
+        m.pending.insert(p.clone());
+        m.add_thumb(p, t);
+    }
+    if m.view.len() > 2 {
+        m.select_only(1);
+    }
+    let (pw, ph) = (mm.width() as u32, mm.height() as u32);
+    m.renderer.snapshot(pw, ph, d, path, |c| m.draw(c))?;
+    println!("desktop snapshot {path}: {} icons", m.view.len());
+    Ok(())
+}
+
+/// The desktop: one per session, on the main display, below every window.
+fn run_desktop() -> crow_win32::Result<()> {
+    if crow_win32::Hwnd::find_by_class(desktop::CLASS).is_some() {
+        return Ok(());
+    }
+    let start = files::known_folder(Known::Desktop)
+        .map(PathBuf::from)
+        .ok_or_else(crow_win32::Error::empty)?;
+    let class = WindowClass::register_with(desktop::CLASS, true)?;
+    let opts = WindowOptions {
+        title: "Desktop".into(),
+        kind: crow_win32::WindowKind::Desktop,
+        width_dips: 800.0,
+        height_dips: 600.0,
+        no_redirection_bitmap: false,
+    };
+    let mut model = Model::new(start.clone())?;
+    model.desktop = true;
+    model.mode = ViewMode::Grid;
+    model.open_dir(start, false);
+    let app = App {
+        model,
+        surface: None,
+        tracking: false,
+        status_note: None,
+        watch: None,
+        watching: PathBuf::new(),
+        menu: None,
+        menu_target: None,
+        thumbs: None,
+        ops: None,
+        drop_state: Default::default(),
+        drop_reg: None,
+        press: None,
+        dragging: false,
+        menu_at: (0, 0),
+        shell_menu: None,
+        shell_rx: None,
+    };
+    let window = Window::create(&class, &opts, Box::new(app))?;
+    window.show();
+    msg::run_message_loop();
+    drop(window);
+    Ok(())
 }
 
 fn run(start: PathBuf) -> crow_win32::Result<()> {

@@ -569,7 +569,7 @@ impl App {
         self.apply_pc_info(win);
         self.apply_tray_host(win);
         self.apply_win_key(win);
-        self.apply_win_key(win);
+        self.apply_desktop();
         win.post(RELAYOUT, 0, 0);
     }
 
@@ -1738,6 +1738,7 @@ impl App {
             t.hide();
         }
         self.tip_for = None;
+        self.apply_desktop();
         let pc_changed = old.pc_info != self.settings.pc_info;
         self.apply_pc_info(win);
         self.apply_tray_host(win);
@@ -1753,6 +1754,23 @@ impl App {
             self.reserve(win);
         } else {
             self.request_frame(win);
+        }
+    }
+
+    /// Starts CrowShell's desktop (`crowshell-files --desktop`) when the setting is on and it
+    /// isn't running; closes it (posted WM_CLOSE) when the setting is off.
+    fn apply_desktop(&self) {
+        let open = crow_win32::Hwnd::find_by_class("CrowShell.Desktop");
+        match (self.settings.desktop, open) {
+            (true, None) => {
+                if let Err(e) = open_companion_args("crowshell-files.exe --desktop", "") {
+                    eprintln!("could not start the desktop: {e}");
+                }
+            }
+            (false, Some(h)) => {
+                h.post(crow_win32::msg::WM_CLOSE, 0, 0);
+            }
+            _ => {}
         }
     }
 
@@ -2752,6 +2770,10 @@ impl WindowHandler for App {
                 None
             }
             WM_DESTROY => {
+                // Quitting CrowShell gives Explorer's desktop back.
+                if let Some(h) = crow_win32::Hwnd::find_by_class("CrowShell.Desktop") {
+                    h.post(WM_CLOSE, 0, 0);
+                }
                 crow_win32::clipboard::stop_listening(win);
                 win.kill_timer(TIMER_PASTE);
                 self.clip_panel = None;
