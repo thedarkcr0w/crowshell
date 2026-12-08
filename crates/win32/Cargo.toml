@@ -13,6 +13,9 @@ windows-core.workspace = true
 [dependencies.windows]
 workspace = true
 features = [
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
+    "Devices_Radios",
     "Foundation",
     "Media_Control",
     "Networking_Connectivity",
