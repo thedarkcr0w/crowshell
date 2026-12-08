@@ -26,6 +26,9 @@
 //! Restore all and Empty Recycle Bin (the items' own shell verbs and `SHEmptyRecycleBinW`, on
 //! the worker). Dropping files on the sidebar's Recycle Bin recycles them.
 //!
+//! Search: the filter field matches the folder shown as you type; Enter then searches every
+//! subfolder too (`deep`, on a worker; results stream in with their location; Esc goes back).
+//!
 //! Recent (sidebar): the files and folders opened lately, from Windows' Recent shortcuts,
 //! newest first; the entries are the real files (open, copy, drag out work), with Open file
 //! location and Remove from Recent (Delete here removes the entry, never the file).
@@ -47,6 +50,7 @@
 
 mod analyze;
 mod analyze_view;
+mod deep;
 mod fileops;
 mod listing;
 mod pathbar;
@@ -82,6 +86,8 @@ const FILEOP_DONE: u32 = WM_APP + 4;
 const DROP_EVENT: u32 = WM_APP + 5;
 /// A drag out of this window ended (posted by its thread).
 const DRAG_DONE: u32 = WM_APP + 6;
+/// The subfolder search found more, or finished.
+const SEARCH_PROGRESS: u32 = WM_APP + 7;
 /// How far the mouse moves with the button down before a drag starts, in pixels at 96 DPI
 /// (Windows' default `SM_CXDRAG` is 4).
 const DRAG_START_DIPS: f32 = 5.0;
@@ -339,6 +345,8 @@ struct Model {
     recycle_bytes: Option<u64>,
     /// In Recent: the shortcut behind each entry (by target path), for removing it.
     recent_links: HashMap<PathBuf, PathBuf>,
+    /// A search of the folder shown and its subfolders: its results are the entries.
+    deep: Option<deep::Search>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -415,6 +423,7 @@ impl Model {
             recycled_from: HashMap::new(),
             recycle_bytes: None,
             recent_links: HashMap::new(),
+            deep: None,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -568,6 +577,7 @@ impl Model {
 
     /// Reads `dir` and shows it; `record` pushes the current folder on the back stack.
     fn open_dir(&mut self, dir: PathBuf, record: bool) {
+        self.deep = None; // stops a search of the previous folder
         if self.analysis.as_ref().is_some_and(|a| a.root() != dir) {
             self.analysis = None;
         }
@@ -655,6 +665,9 @@ impl Model {
     }
 
     fn reload(&mut self) {
+        if self.deep.is_some() {
+            return; // the entries are search results, not the folder's listing
+        }
         let keep = self.selected_entry().map(|e| e.path.clone());
         let read = if self.in_recycle_bin() {
             self.read_recycle_bin()
@@ -752,6 +765,15 @@ impl Model {
         if self.in_recycle_bin() {
             return self.recycled_from.get(&e.path).cloned().unwrap_or_default();
         }
+        if let Some(d) = &self.deep {
+            // Where under the searched folder, which is what tells same-named results apart.
+            let parent = e.path.parent().unwrap_or(&e.path);
+            return match parent.strip_prefix(&d.root) {
+                Ok(rel) if rel.as_os_str().is_empty() => "(this folder)".into(),
+                Ok(rel) => rel.to_string_lossy().replace('/', "\\"),
+                Err(_) => parent.display().to_string(),
+            };
+        }
         if self.in_recent() {
             return e
                 .path
@@ -788,19 +810,19 @@ impl Model {
             }
         }
         let types = &self.types;
-        self.view = listing::view(
-            &self.entries,
-            &self.query,
-            self.sort,
-            self.descending,
-            |e| {
-                if e.is_dir {
-                    "File folder".into()
-                } else {
-                    types.get(&e.ext()).cloned().unwrap_or_default()
-                }
-            },
-        );
+        // Search results already match every word; the filter would match the whole phrase.
+        let query = if self.deep.is_some() {
+            ""
+        } else {
+            self.query.as_str()
+        };
+        self.view = listing::view(&self.entries, query, self.sort, self.descending, |e| {
+            if e.is_dir {
+                "File folder".into()
+            } else {
+                types.get(&e.ext()).cloned().unwrap_or_default()
+            }
+        });
     }
 
     fn selected_entry(&self) -> Option<&Entry> {
@@ -1469,7 +1491,7 @@ impl Model {
                 Sort::Modified if recent => "Opened",
                 Sort::Modified => "Date modified",
                 Sort::Type if bin => "Original location",
-                Sort::Type if recent => "Location",
+                Sort::Type if recent || self.deep.is_some() => "Location",
                 Sort::Type => "Type",
                 Sort::Size => "Size",
             };
@@ -1997,10 +2019,23 @@ impl Model {
             );
             return;
         }
-        let mut parts = vec![match self.view.len() {
-            1 => "1 item".to_string(),
-            n => format!("{n} items"),
+        let mut parts = vec![match (&self.deep, self.view.len()) {
+            (Some(d), n) if !d.done => format!(
+                "Searching subfolders of {}… {n} found",
+                folder_label(&d.root)
+            ),
+            (Some(d), n) => format!(
+                "{n} found for \u{201C}{}\u{201D} in {} and its subfolders{}",
+                d.query,
+                folder_label(&d.root),
+                if d.capped { " (the first 5000)" } else { "" }
+            ),
+            (None, 1) => "1 item".to_string(),
+            (None, n) => format!("{n} items"),
         }];
+        if self.deep.is_none() && !self.query.trim().is_empty() && !is_virtual(&self.cwd) {
+            parts.push("Enter searches subfolders".into());
+        }
         if self.marked.len() > 1 {
             let sel: Vec<&Entry> = self
                 .view
@@ -2865,6 +2900,31 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            SEARCH_PROGRESS => {
+                if let Some(d) = &mut self.model.deep {
+                    let msgs: Vec<deep::Msg> = d.rx.try_iter().collect();
+                    for m in msgs {
+                        match m {
+                            deep::Msg::Found(v) => self.model.entries.extend(v),
+                            deep::Msg::Done { folders, capped } => {
+                                d.done = true;
+                                d.capped = capped;
+                                d.folders = folders;
+                            }
+                        }
+                    }
+                    let keep = self.model.selected_entry().map(|e| e.path.clone());
+                    self.model.refresh_view();
+                    self.model.selected = keep.and_then(|p| {
+                        self.model
+                            .view
+                            .iter()
+                            .position(|&i| self.model.entries[i].path == p)
+                    });
+                    win.invalidate();
+                }
+                Some(0)
+            }
             DRAG_DONE => {
                 self.dragging = false;
                 self.model.reload();
@@ -3280,6 +3340,26 @@ impl WindowHandler for App {
                     self.select_step(win, isize::MIN / 2);
                 } else if k == VK_END.0 {
                     self.select_step(win, isize::MAX / 2);
+                } else if k == VK_RETURN.0
+                    && self.model.selected.is_none()
+                    && self.model.deep.is_none()
+                    && !self.model.query.trim().is_empty()
+                    && !is_virtual(&self.model.cwd)
+                {
+                    // Enter after typing a filter: search the subfolders too.
+                    let m = &mut self.model;
+                    m.entries.clear();
+                    m.deep = Some(deep::start(
+                        win,
+                        SEARCH_PROGRESS,
+                        m.cwd.clone(),
+                        m.query.trim().to_string(),
+                        false,
+                    ));
+                    m.scroll = 0.0;
+                    m.marked.clear();
+                    m.refresh_view();
+                    win.invalidate();
                 } else if k == VK_RETURN.0 {
                     let mut note = None;
                     self.navigate(win, |m| note = m.activate());
@@ -3295,6 +3375,12 @@ impl WindowHandler for App {
                 } else if k == 0x71 {
                     // F2: rename in place.
                     self.start_rename(win);
+                } else if k == VK_ESCAPE.0 && self.model.deep.is_some() {
+                    // Back from the search to the folder, the filter kept.
+                    self.model.deep = None;
+                    self.model.selected = None;
+                    self.model.reload();
+                    win.invalidate();
                 } else if k == VK_ESCAPE.0 {
                     self.model.query.clear();
                     self.model.refresh_view();
@@ -3320,6 +3406,10 @@ impl WindowHandler for App {
                 self.model.selected = None;
                 self.model.marked.clear();
                 self.model.scroll = 0.0;
+                // Typing again goes back to filtering the folder shown.
+                if self.model.deep.take().is_some() {
+                    self.model.reload();
+                }
                 self.model.refresh_view();
                 win.invalidate();
                 Some(0)
@@ -3518,6 +3608,16 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
             let t = files::thumbnail(&path, dpi::to_px(preview::THUMB, d) as u32);
             m.set_preview_thumb(&key, t);
         }
+    }
+    // CROWSHELL_SNAPSHOT_SEARCH=words: the results of searching the folder and its subfolders.
+    if let Ok(q) = std::env::var("CROWSHELL_SNAPSHOT_SEARCH") {
+        let found = deep::search_now(&m.cwd, &q);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        m.query = q.clone();
+        m.entries = found;
+        m.deep = Some(deep::Search::finished(m.cwd.clone(), q, rx));
+        m.refresh_view();
     }
     // CROWSHELL_SNAPSHOT_SELECT: items 1 to 3 selected, item 1 cut, item 5 being renamed.
     if std::env::var_os("CROWSHELL_SNAPSHOT_SELECT").is_some() && m.view.len() > 5 {
