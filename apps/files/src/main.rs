@@ -126,6 +126,8 @@ const MI_COMPRESS: usize = 19;
 const MI_LOCATION: usize = 20;
 const MI_FORGET: usize = 21;
 const MI_MORE: usize = 22;
+const MI_OPEN_WITH: usize = 23;
+const MI_NEW_TEXT: usize = 24;
 
 /// The Recycle Bin's place in the sidebar and as the "folder" shown.
 const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
@@ -659,6 +661,29 @@ impl Model {
                 self.rename = Some((path, pathbar::PathEdit::new(name)));
             }
             Err(e) => self.note = Some((format!("Can't create a folder here: {e}"), true)),
+        }
+    }
+
+    /// Creates "New Text Document.txt" (or "... (2).txt") here, ready to be named.
+    fn new_text_document(&mut self) {
+        if is_virtual(&self.cwd) {
+            return;
+        }
+        let path = fileops::unique(&self.cwd, "New Text Document", "txt");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => {
+                self.reload();
+                self.marked.clear();
+                self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
+                self.undo.push(fileops::Undo::Created(path.clone()));
+                let name = fileops::file_name(&path);
+                self.rename = Some((path, pathbar::PathEdit::new(name)));
+            }
+            Err(e) => self.note = Some((format!("Can't create a file here: {e}"), true)),
         }
     }
 
@@ -2340,7 +2365,11 @@ impl App {
                         },
                         false,
                     ),
-                    item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false),
+                    if is_dir {
+                        item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false)
+                    } else {
+                        item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false)
+                    },
                     item(MI_TERMINAL, '\u{E756}', "Open in Terminal", false),
                     Separator,
                     item(MI_CUT, '\u{E8C6}', "Cut", false),
@@ -2360,6 +2389,7 @@ impl App {
             }
             None => vec![
                 item(MI_NEW_FOLDER, '\u{E8F4}', "New folder", false),
+                item(MI_NEW_TEXT, '\u{E8A5}', "New text document", false),
                 item(MI_PASTE, '\u{E77F}', "Paste", false),
                 item(MI_UNDO, '\u{E7A7}', "Undo", false),
                 item(MI_REFRESH, '\u{E72C}', "Refresh", false),
@@ -2655,7 +2685,15 @@ impl App {
             return;
         };
         win.invalidate();
-        let name = edit.text.trim().to_string();
+        let mut name = edit.text.trim().to_string();
+        // A typed name without an extension keeps the file's (Explorer selects only the part
+        // before it, so typing never drops it there either).
+        if !from.is_dir()
+            && !name.contains('.')
+            && let Some(ext) = from.extension()
+        {
+            name = format!("{name}.{}", ext.to_string_lossy());
+        }
         if !commit || name == fileops::file_name(&from) {
             return;
         }
@@ -2859,6 +2897,18 @@ impl App {
                 self.submit(win, fileops::Op::Restore, all, None, false);
             }
             MI_EMPTY => self.submit(win, fileops::Op::Empty, Vec::new(), None, false),
+            MI_OPEN_WITH => {
+                let owner = win.hwnd();
+                let _ = std::thread::Builder::new()
+                    .name("files-open-with".into())
+                    .spawn(move || {
+                        let _com = crow_win32::com::init_sta();
+                        if let Err(e) = crow_win32::defaults::open_with(Some(owner), &path) {
+                            eprintln!("open with: {e}");
+                        }
+                    });
+            }
+            MI_NEW_TEXT => self.model.new_text_document(),
             MI_MORE => {
                 let items = self.model.selection();
                 let items = if items.contains(&path) {

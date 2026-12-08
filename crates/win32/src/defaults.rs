@@ -78,6 +78,21 @@ pub fn choose(owner: Option<crate::Hwnd>, assoc: &str) -> crate::Result<()> {
     unsafe { SHOpenWithDialog(owner.map(|h| h.raw()), &info) }
 }
 
+/// Shows Windows' "Open with" chooser for one file and opens it with the app picked (the
+/// default changes only if the user ticks "Always"). Blocks until it closes: call it on a
+/// worker thread.
+pub fn open_with(owner: Option<crate::Hwnd>, file: &std::path::Path) -> crate::Result<()> {
+    use windows::Win32::UI::Shell::OAIF_EXEC;
+    let f = crate::wide(&file.to_string_lossy());
+    let info = OPENASINFO {
+        pcszFile: PCWSTR(f.as_ptr()),
+        pcszClass: PCWSTR::null(),
+        oaifInFlags: OPEN_AS_INFO_FLAGS(OAIF_ALLOW_REGISTRATION.0 | OAIF_EXEC.0),
+    };
+    // SAFETY: `info` and the path it points to outlive the call; the dialog is Windows' own.
+    unsafe { SHOpenWithDialog(owner.map(|h| h.raw()), &info) }
+}
+
 #[cfg(test)]
 mod tests {
     /// Reads this user's defaults (machine dependent, changes nothing, shows nothing).
