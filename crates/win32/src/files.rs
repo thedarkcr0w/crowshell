@@ -210,6 +210,13 @@ pub fn perform(
         }
         FileOp::Delete => FOF_WANTNUKEWARNING,
     };
+    // Tests never show the shell's windows: a failure fails instead of asking (they would
+    // pop up over whatever the user is doing).
+    let flags = if cfg!(test) {
+        flags | windows::Win32::UI::Shell::FOF_NO_UI
+    } else {
+        flags
+    };
     // SAFETY: COM is initialized on this thread (documented requirement); interfaces are
     // released on drop. PerformOperations may show the shell's progress, conflict and
     // confirmation windows owned by `owner`.

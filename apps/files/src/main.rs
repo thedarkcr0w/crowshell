@@ -103,6 +103,8 @@ const MI_RESTORE: usize = 14;
 const MI_PURGE: usize = 15;
 const MI_RESTORE_ALL: usize = 16;
 const MI_EMPTY: usize = 17;
+const MI_EXTRACT: usize = 18;
+const MI_COMPRESS: usize = 19;
 
 /// The Recycle Bin's place in the sidebar and as the "folder" shown.
 const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
@@ -2144,6 +2146,11 @@ impl App {
                     item(MI_CUT, '\u{E8C6}', "Cut", false),
                     item(MI_COPY, '\u{E8C8}', "Copy", false),
                     item(MI_RENAME, '\u{E8AC}', "Rename", false),
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                        item(MI_EXTRACT, '\u{E8B7}', "Extract all", false)
+                    } else {
+                        item(MI_COMPRESS, '\u{E7B8}', "Compress to ZIP file", false)
+                    },
                     item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
                     item(MI_PROPERTIES, '\u{E946}', "Properties", false),
                     Separator,
@@ -2225,6 +2232,8 @@ impl App {
             fileops::Op::File(files::FileOp::Delete) | fileops::Op::Purge => "Deleting",
             fileops::Op::Restore => "Restoring",
             fileops::Op::Empty => "Emptying the Recycle Bin:",
+            fileops::Op::Extract => "Extracting",
+            fileops::Op::Compress => "Compressing",
         };
         ops.submit(fileops::Job {
             op,
@@ -2474,6 +2483,8 @@ impl App {
                 }
                 (Ok(true), Op::Restore) => ("Restored to where it was".into(), false),
                 (Ok(true), Op::Empty) => ("The Recycle Bin is empty".into(), false),
+                (Ok(true), Op::Extract) => (format!("Extracted {what}"), false),
+                (Ok(true), Op::Compress) => (format!("Compressed {what}"), false),
             });
             // Select what a copy or move made here.
             if d.job.dest.as_deref() == Some(self.model.cwd.as_path()) && !d.created.is_empty() {
@@ -2545,6 +2556,20 @@ impl App {
                 self.submit(win, fileops::Op::Restore, all, None, false);
             }
             MI_EMPTY => self.submit(win, fileops::Op::Empty, Vec::new(), None, false),
+            MI_EXTRACT => {
+                let dest = path.parent().map(Path::to_path_buf);
+                self.submit(win, fileops::Op::Extract, vec![path], dest, true);
+            }
+            MI_COMPRESS => {
+                let items = self.model.selection();
+                let items = if items.contains(&path) {
+                    items
+                } else {
+                    vec![path]
+                };
+                let dest = Some(self.model.cwd.clone());
+                self.submit(win, fileops::Op::Compress, items, dest, true);
+            }
             MI_CUT | MI_COPY => self.copy_selection(win, id == MI_CUT),
             MI_PASTE => self.paste(win),
             MI_RENAME => self.start_rename(win),
