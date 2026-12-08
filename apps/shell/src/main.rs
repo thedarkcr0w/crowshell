@@ -1896,12 +1896,22 @@ impl App {
                 Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION);
             self.mirrors[i].glass_image = None;
         }
-        let bar_w = self.dock.layout(max_bar_w(band, d)).width;
-        let rect = window_rect(band, bar_w, d);
-        let m = &mut self.mirrors[i];
-        m.band = Some(band);
-        m.window.win().place(rect, self.topmost);
-        m.rect = Some(rect);
+        self.mirrors[i].band = Some(band);
+        self.place_mirror(i);
+    }
+
+    /// Sizes a mirror to the dock's current content and centers it in its band. Called
+    /// whenever this dock is placed, so content that grows (a media card appearing, a new app)
+    /// never draws past a mirror's edge.
+    fn place_mirror(&mut self, i: usize) {
+        let Some(m) = self.mirrors.get(i) else { return };
+        let Some(band) = m.band else { return };
+        let d = m.window.win().dpi();
+        let rect = window_rect(band, self.dock.layout(max_bar_w(band, d)).width, d);
+        if m.rect != Some(rect) {
+            m.window.win().place(rect, self.topmost);
+            self.mirrors[i].rect = Some(rect);
+        }
     }
 
     /// Hides the dock on the monitor a fullscreen app (game, video) covers, and shows it again
@@ -2007,6 +2017,9 @@ impl App {
         let rect = window_rect(band, self.layout(win).width, win.dpi());
         win.place(rect, self.topmost);
         self.rect = Some(rect);
+        for i in 0..self.mirrors.len() {
+            self.place_mirror(i);
+        }
         self.request_frame(win);
     }
 
@@ -2350,8 +2363,14 @@ impl WindowHandler for App {
             NOTIFY_MEDIA => {
                 let now = self.media.as_ref().and_then(|m| m.current());
                 if now != self.dock.media {
+                    // The media card can appear, go or change width: size every dock to it.
+                    let width = self.layout(win).width;
                     self.dock.media = now;
-                    self.request_frame(win);
+                    if self.layout(win).width != width {
+                        self.place(win);
+                    } else {
+                        self.request_frame(win);
+                    }
                     if self.dock.hover == Some(Hit::Media) {
                         self.tip_for = None;
                         self.update_tooltip(win);
