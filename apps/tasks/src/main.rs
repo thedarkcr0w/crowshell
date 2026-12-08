@@ -14,6 +14,10 @@
 //! - **Startup**: the Run keys and Startup folders, with programs that are missing marked;
 //!   turning entries on or off is left to Windows' Startup apps page.
 //!
+//! "Run new task" (beside the search field) turns the field into a command line, as Task
+//! Manager's File > Run new task: Enter runs a program, folder, document or address, Ctrl+Enter
+//! runs it as administrator (Windows' own UAC prompt), Esc cancels.
+//!
 //! Sortable by any column, searchable by name or PID. Processes that refuse a limited query show
 //! "denied", never zero. End task needs a second click within 4 seconds to confirm.
 //!
@@ -86,6 +90,8 @@ enum Hit {
     Priority(procs::Priority),
     /// Services or Startup table.
     Table(crow_ui::table::Hit),
+    /// The "Run new task" button.
+    Run,
 }
 
 struct Styles {
@@ -134,6 +140,8 @@ struct Model {
     /// Owner of the selected process, read when the selection changes.
     selected_user: Option<(u32, Option<String>)>,
     status: Option<String>,
+    /// "Run new task": the command being typed (the search field shows it instead).
+    run: Option<String>,
     opaque: bool,
     perf: Option<crow_win32::perf::Counters>,
     hist: PerfHistory,
@@ -214,6 +222,7 @@ impl Model {
             tree: false,
             selected_user: None,
             status: None,
+            run: None,
             opaque: false,
             perf: None,
             hist: PerfHistory::default(),
@@ -457,7 +466,20 @@ impl Model {
         ]
     }
 
+    /// The search field (or the command line while "Run new task" is open).
+    fn search_field(size: (f32, f32)) -> Rect {
+        Rect::new(size.0 - M - 280.0, HEADER_Y + 2.0, 280.0, 36.0)
+    }
+
+    fn run_button(size: (f32, f32)) -> Rect {
+        let sf = Self::search_field(size);
+        Rect::new(sf.x - 8.0 - 128.0, sf.y, 128.0, sf.h)
+    }
+
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
+        if Self::run_button(size).contains(x, y) {
+            return Some(Hit::Run);
+        }
         if let Some((m, _)) = self.segments().iter().find(|(_, r)| r.contains(x, y)) {
             return Some(Hit::Mode(*m));
         }
@@ -597,18 +619,55 @@ impl Model {
                 if on { TEXT } else { MUTED },
             );
         }
-        let sf = Rect::new(w - M - 280.0, HEADER_Y + 2.0, 280.0, 36.0);
-        c.fill_round_rect(sf, 10.0, CARD);
-        c.stroke_round_rect(sf.inset(0.5, 0.5), 9.5, BORDER, 1.0);
-        c.stroke_ellipse(sf.x + 18.0, sf.y + 17.0, 5.5, 5.5, MUTED, 1.5);
-        c.line(
-            (sf.x + 22.0, sf.y + 21.0),
-            (sf.x + 25.5, sf.y + 24.5),
-            MUTED,
-            1.6,
+        let sf = Self::search_field(size);
+        let rb = Self::run_button(size);
+        let running = self.run.is_some();
+        c.fill_round_rect(
+            rb,
+            10.0,
+            if running {
+                ACCENT
+            } else if self.hover == Some(Hit::Run) {
+                CARD_HOVER
+            } else {
+                CARD
+            },
         );
+        c.text(&utf16("Run new task"), &self.st.seg, rb, TEXT);
+        c.fill_round_rect(sf, 10.0, CARD);
+        c.stroke_round_rect(
+            sf.inset(0.5, 0.5),
+            9.5,
+            if running { ACCENT } else { BORDER },
+            1.0,
+        );
+        if !running {
+            c.stroke_ellipse(sf.x + 18.0, sf.y + 17.0, 5.5, 5.5, MUTED, 1.5);
+            c.line(
+                (sf.x + 22.0, sf.y + 21.0),
+                (sf.x + 25.5, sf.y + 24.5),
+                MUTED,
+                1.6,
+            );
+        }
         let tr = Rect::new(sf.x + 34.0, sf.y, sf.w - 44.0, sf.h);
-        if self.query.is_empty() {
+        if let Some(cmd) = &self.run {
+            let tr = Rect::new(sf.x + 14.0, sf.y, sf.w - 24.0, sf.h);
+            if cmd.is_empty() {
+                c.text(
+                    &utf16("Program, folder, document or address"),
+                    &self.st.search,
+                    tr,
+                    FAINT,
+                );
+                c.fill_rect(Rect::new(tr.x, sf.y + 10.0, 1.5, 16.0), ACCENT);
+            } else {
+                let q = utf16(cmd);
+                c.text(&q, &self.st.search, tr, TEXT);
+                let qw = self.renderer.measure(&q, &self.st.search).min(tr.w);
+                c.fill_rect(Rect::new(tr.x + qw + 1.0, sf.y + 10.0, 1.5, 16.0), ACCENT);
+            }
+        } else if self.query.is_empty() {
             c.text(&utf16("Search by name or PID"), &self.st.search, tr, FAINT);
         } else {
             let q = utf16(&self.query);
@@ -1295,7 +1354,10 @@ impl Model {
             return;
         }
         let s = &self.sampler;
-        let status = self.status.clone().unwrap_or_else(|| {
+        let hint = self.run.as_ref().map(|_| {
+            "Enter runs it · Ctrl+Enter runs it as administrator · Esc cancels".to_string()
+        });
+        let status = hint.or_else(|| self.status.clone()).unwrap_or_else(|| {
             format!(
                 "{} processes · {} threads · {} handles · refreshed in {:.1} ms · click a column to sort, type to search",
                 s.rows.len(),
@@ -1440,6 +1502,40 @@ impl App {
         });
         self.model.sample();
         win.invalidate();
+    }
+
+    /// Runs the "Run new task" command: an address, folder or document opens; otherwise the
+    /// first word is the program and the rest its arguments. `admin` asks Windows to elevate.
+    fn run_task(&mut self, win: Win, admin: bool) {
+        let Some(cmd) = self.model.run.take() else {
+            return;
+        };
+        let cmd = cmd.trim().to_string();
+        win.invalidate();
+        if cmd.is_empty() {
+            return;
+        }
+        let expanded = crow_win32::startup::expand_env(&cmd);
+        let is_target = expanded.contains("://") || std::path::Path::new(&expanded).exists();
+        let r = match (is_target, admin) {
+            (true, false) => crow_win32::shell::open(&expanded),
+            (true, true) => crow_win32::shell::run_as(&expanded, ""),
+            (false, _) => {
+                let (program, args) = crow_win32::installed::split_command(&expanded);
+                if admin {
+                    crow_win32::shell::run_as(&program, &args)
+                } else {
+                    crow_win32::shell::run(&program, &args)
+                }
+            }
+        };
+        self.model.status = Some(match r {
+            Ok(()) => format!(
+                "Started \u{201C}{cmd}\u{201D}{}",
+                if admin { " as administrator" } else { "" }
+            ),
+            Err(e) => format!("Couldn't run \u{201C}{cmd}\u{201D}: {}", e.message()),
+        });
     }
 
     /// A button in the Services or Startup pane.
@@ -1615,6 +1711,13 @@ impl WindowHandler for App {
             WM_LBUTTONUP => {
                 let (x, y) = Self::point(win, &m);
                 match self.model.hit(Self::size(win), x, y) {
+                    Some(Hit::Run) => {
+                        self.model.run = match self.model.run {
+                            Some(_) => None,
+                            None => Some(String::new()),
+                        };
+                        win.invalidate();
+                    }
                     Some(Hit::Mode(mode)) => self.set_mode(win, mode),
                     Some(Hit::Column(s)) => {
                         if self.model.sort == s {
@@ -1687,6 +1790,35 @@ impl WindowHandler for App {
                     }
                     None => {}
                 }
+                Some(0)
+            }
+            WM_KEYDOWN if self.model.run.is_some() => {
+                let k = m.vkey();
+                if k == VK_RETURN.0 {
+                    self.run_task(win, msg::key_down(VK_CONTROL));
+                } else if k == VK_ESCAPE.0 {
+                    self.model.run = None;
+                    win.invalidate();
+                } else {
+                    return None;
+                }
+                Some(0)
+            }
+            WM_CHAR if self.model.run.is_some() => {
+                if let Some(cmd) = self.model.run.as_mut() {
+                    match m.wparam as u32 {
+                        0x08 => {
+                            cmd.pop();
+                        }
+                        c if c >= 0x20 && c != 0x7F => {
+                            if let Some(c) = char::from_u32(c) {
+                                cmd.push(c);
+                            }
+                        }
+                        _ => return Some(0),
+                    }
+                }
+                win.invalidate();
                 Some(0)
             }
             WM_KEYDOWN => {
@@ -1814,6 +1946,10 @@ fn run() -> crow_win32::Result<()> {
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
     m.opaque = true;
+    // CROWSHELL_SNAPSHOT_RUN=text: "Run new task" open with that command typed.
+    if let Ok(t) = std::env::var("CROWSHELL_SNAPSHOT_RUN") {
+        m.run = Some(t);
+    }
     match std::env::var("CROWSHELL_SNAPSHOT_MODE").as_deref() {
         Ok("details") => m.mode = Mode::Details,
         Ok("performance") => m.mode = Mode::Performance,
