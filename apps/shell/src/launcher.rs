@@ -358,6 +358,8 @@ pub struct Model {
     apps: Vec<LApp>,
     pub loading: bool,
     query: String,
+    /// Ctrl+A selected the whole query: typing or pasting replaces it, Backspace clears it.
+    all_selected: bool,
     /// Indexes into `apps`, best first; files follow them in the grid.
     results: Vec<usize>,
     /// Files and folders matching the query, from the file search worker (`parsing` is
@@ -401,6 +403,7 @@ impl Model {
             apps: Vec::new(),
             loading: true,
             query: String::new(),
+            all_selected: false,
             results: Vec::new(),
             files: Vec::new(),
             files_note: None,
@@ -761,15 +764,24 @@ impl Model {
             c.fill_rect(Rect::new(text_rect.x, field.y + 13.0, 1.5, 18.0), ACCENT);
         } else {
             let q = utf16(&self.query);
-            c.text(&q, &self.styles.search, text_rect, TEXT);
             let w = self
                 .renderer
                 .measure(&q, &self.styles.search)
                 .min(text_rect.w);
-            c.fill_rect(
-                Rect::new(text_rect.x + w + 1.0, field.y + 13.0, 1.5, 18.0),
-                ACCENT,
-            );
+            if self.all_selected {
+                c.fill_round_rect(
+                    Rect::new(text_rect.x - 2.0, field.y + 11.0, w + 4.0, 22.0),
+                    4.0,
+                    ACCENT.with_alpha(0.45),
+                );
+            }
+            c.text(&q, &self.styles.search, text_rect, TEXT);
+            if !self.all_selected {
+                c.fill_rect(
+                    Rect::new(text_rect.x + w + 1.0, field.y + 13.0, 1.5, 18.0),
+                    ACCENT,
+                );
+            }
         }
 
         // Header.
@@ -910,6 +922,7 @@ impl Launcher {
 
     /// Sets the query and asks the file worker for matching files.
     fn set_query(&mut self, q: &str) {
+        self.model.all_selected = false;
         self.model.set_query(q);
         if q.trim().chars().count() >= MIN_FILE_QUERY {
             let _ = self
@@ -1126,6 +1139,20 @@ impl Launcher {
 
     /// Enter with no match: runs what was typed, like Win+R (a URL or path opens; otherwise
     /// the first word is the program and the rest its arguments).
+    /// Puts the query on the clipboard; false when there is nothing to copy or it failed.
+    fn copy_query(&self, win: Win) -> bool {
+        if self.model.query.is_empty() {
+            return false;
+        }
+        match crow_win32::clipboard::set_text(win, &self.model.query) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("could not copy the search: {e}");
+                false
+            }
+        }
+    }
+
     fn run_query(&mut self, win: Win) {
         let q = self.model.query.trim().to_string();
         if q.is_empty() {
@@ -1233,18 +1260,50 @@ impl WindowHandler for Launcher {
             }
             WM_CHAR => {
                 let ch = m.wparam as u32;
-                let mut q = self.model.query.clone();
+                let all = self.model.all_selected;
+                // What typing edits: nothing when the whole query is selected (it is replaced).
+                let mut q = if all {
+                    String::new()
+                } else {
+                    self.model.query.clone()
+                };
                 match ch {
-                    0x08 => {
+                    0x01 => {
+                        // Ctrl+A
+                        if !self.model.query.is_empty() && !all {
+                            self.model.all_selected = true;
+                            self.request_frame(win);
+                        }
+                        return Some(0);
+                    }
+                    0x03 => {
+                        // Ctrl+C: the field has no partial selection, so the whole query.
+                        self.copy_query(win);
+                        return Some(0);
+                    }
+                    0x18 => {
+                        // Ctrl+X
+                        if self.copy_query(win) {
+                            q.clear();
+                        } else {
+                            return Some(0);
+                        }
+                    }
+                    0x16 => {
+                        // Ctrl+V
+                        q.push_str(&pasted(win));
+                    }
+                    0x08 if !all => {
                         q.pop();
                     }
-                    0x7F => {
+                    0x7F if !all => {
                         // Ctrl+Backspace: delete the last word.
                         let t = q.trim_end().len();
                         q.truncate(t);
                         let cut = q.rfind(' ').map_or(0, |i| i + 1);
                         q.truncate(cut);
                     }
+                    0x08 | 0x7F => {} // the selected query is deleted
                     c if c >= 0x20 => {
                         if let Some(c) = char::from_u32(c) {
                             q.push(c);
@@ -1252,7 +1311,7 @@ impl WindowHandler for Launcher {
                     }
                     _ => return Some(0), // Enter, Esc and other controls come as WM_KEYDOWN
                 }
-                if q != self.model.query {
+                if q != self.model.query || all {
                     self.set_query(&q);
                     self.request_frame(win);
                 }
@@ -1260,7 +1319,19 @@ impl WindowHandler for Launcher {
             }
             WM_KEYDOWN => {
                 let k = m.vkey();
-                if k == VK_ESCAPE.0 {
+                if k == VK_INSERT.0 && key_down(VK_SHIFT) {
+                    // Shift+Insert pastes, as in Windows' own text fields.
+                    let base = if self.model.all_selected {
+                        String::new()
+                    } else {
+                        self.model.query.clone()
+                    };
+                    let q = base + &pasted(win);
+                    self.set_query(&q);
+                } else if k == VK_INSERT.0 && key_down(VK_CONTROL) {
+                    self.copy_query(win);
+                    return Some(0);
+                } else if k == VK_ESCAPE.0 {
                     if self.model.power_open {
                         self.model.power_open = false;
                     } else if self.model.query.is_empty() {
@@ -1420,4 +1491,36 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
         model.files.len()
     );
     Ok(0)
+}
+
+/// Clipboard text as one line for the search field: line breaks and tabs become spaces.
+fn pasted(win: Win) -> String {
+    crow_win32::clipboard::get_text(win)
+        .map(|t| one_line(&t))
+        .unwrap_or_default()
+}
+
+fn one_line(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for ch in t.trim_matches(|c: char| c == '\r' || c == '\n').chars() {
+        match ch {
+            '\r' => {}
+            '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_line;
+
+    #[test]
+    fn pasted_text_becomes_one_line() {
+        assert_eq!(one_line("notepad\r\n"), "notepad");
+        assert_eq!(one_line("a\r\nb\tc"), "a b c");
+        assert_eq!(one_line("x\u{7}y"), "xy");
+    }
 }
