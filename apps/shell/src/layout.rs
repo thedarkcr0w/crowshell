@@ -1,7 +1,7 @@
 //! Dock geometry in DIPs, relative to the bar's top-left corner. Pure, so it is unit tested.
 //!
 //! ```text
-//! | PAD | start | GAP | apps ... | GAP | sep | GAP | media | GAP | tray | GAP | status | GAP | date | GAP | clock | PAD |
+//! | PAD | start | GAP | apps ... | GAP | sep | GAP | media | GAP | tray | GAP | status | GAP | hdr | GAP | date | GAP | clock | PAD |
 //! ```
 //!
 //! When the apps do not fit, the trailing ones are not shown (no overflow menu yet).
@@ -17,6 +17,8 @@ const SEP_H: f32 = 22.0;
 pub const NETWORK_W: f32 = 34.0;
 /// Width of the background apps chevron.
 pub const TRAY_W: f32 = 30.0;
+/// Width of the HDR switch card.
+pub const HDR_W: f32 = 26.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
@@ -33,6 +35,10 @@ pub struct Layout {
     /// The quick-status card; `network` is its left part, the rest is volume.
     pub volume: Rect,
     pub network: Rect,
+    /// The HDR switch for this dock's monitor; zero width when the monitor has no HDR.
+    pub hdr: Rect,
+    /// Whether HDR is on; `None` when the switch is hidden.
+    pub hdr_on: Option<bool>,
     pub date: Rect,
     pub clock: Rect,
 }
@@ -46,17 +52,21 @@ pub enum Hit {
     Pc,
     Network,
     Volume,
+    Hdr,
     Date,
     Clock,
 }
 
 impl Layout {
-    /// Lays out `apps` tiles and the cards in a bar at most `max_w` wide.
+    /// Lays out `apps` tiles and the cards in a bar at most `max_w` wide. `hdr` is the HDR
+    /// state of the dock's monitor, `None` to leave the switch out.
+    #[allow(clippy::too_many_arguments)] // one width per card, read in bar order
     pub fn new(
         apps: usize,
         pc_w: f32,
         media_w: f32,
         volume_w: f32,
+        hdr: Option<bool>,
         date_w: f32,
         clock_w: f32,
         max_w: f32,
@@ -73,6 +83,7 @@ impl Layout {
             + if pc_w > 0.0 { pc_w + GAP } else { 0.0 }
             + volume_w
             + GAP
+            + if hdr.is_some() { HDR_W + GAP } else { 0.0 }
             + date_w
             + GAP
             + clock_w
@@ -91,7 +102,14 @@ impl Layout {
         let after_pc = if pc_w > 0.0 { pc.right() } else { tray.right() };
         let volume = Rect::new(after_pc + GAP, PAD_Y, volume_w, TILE);
         let network = Rect::new(volume.x, volume.y, NETWORK_W.min(volume_w), TILE);
-        let date = Rect::new(volume.right() + GAP, PAD_Y, date_w, TILE);
+        let hdr_w = if hdr.is_some() { HDR_W } else { 0.0 };
+        let hdr_rect = Rect::new(volume.right() + GAP, PAD_Y, hdr_w, TILE);
+        let after_hdr = if hdr.is_some() {
+            hdr_rect.right()
+        } else {
+            volume.right()
+        };
+        let date = Rect::new(after_hdr + GAP, PAD_Y, date_w, TILE);
         let clock = Rect::new(date.right() + GAP, PAD_Y, clock_w, TILE);
         Self {
             width: clock.right() + PAD_X,
@@ -103,6 +121,8 @@ impl Layout {
             pc,
             volume,
             network,
+            hdr: hdr_rect,
+            hdr_on: hdr,
             date,
             clock,
         }
@@ -130,6 +150,9 @@ impl Layout {
         if self.volume.contains(x, y) {
             return Some(Hit::Volume);
         }
+        if self.hdr.w > 0.0 && self.hdr.contains(x, y) {
+            return Some(Hit::Hdr);
+        }
         if self.date.contains(x, y) {
             return Some(Hit::Date);
         }
@@ -143,7 +166,7 @@ mod tests {
 
     #[test]
     fn no_apps_is_start_and_cards() {
-        let l = Layout::new(0, 0.0, 190.0, 70.0, 120.0, 70.0, 2000.0);
+        let l = Layout::new(0, 0.0, 190.0, 70.0, None, 120.0, 70.0, 2000.0);
         assert!(l.apps.is_empty());
         assert_eq!(l.sep.x, l.start.right() + GAP);
         assert_eq!(l.width, l.clock.right() + PAD_X);
@@ -151,7 +174,7 @@ mod tests {
 
     #[test]
     fn apps_sit_between_start_and_separator() {
-        let l = Layout::new(5, 0.0, 190.0, 70.0, 120.0, 70.0, 2000.0);
+        let l = Layout::new(5, 0.0, 190.0, 70.0, None, 120.0, 70.0, 2000.0);
         assert_eq!(l.apps.len(), 5);
         assert!(l.apps[0].x > l.start.right());
         assert!(l.apps[4].right() < l.sep.x);
@@ -162,14 +185,30 @@ mod tests {
 
     #[test]
     fn too_many_apps_are_cut_to_fit() {
-        let l = Layout::new(80, 0.0, 190.0, 70.0, 120.0, 70.0, 1000.0);
+        let l = Layout::new(80, 0.0, 190.0, 70.0, None, 120.0, 70.0, 1000.0);
         assert!(l.apps.len() < 80);
         assert!(l.width <= 1000.0);
     }
 
     #[test]
+    fn hdr_switch_sits_before_the_date_only_when_present() {
+        let without = Layout::new(2, 0.0, 190.0, 70.0, None, 120.0, 70.0, 2000.0);
+        assert_eq!(without.hdr.w, 0.0);
+        assert_eq!(without.date.x, without.volume.right() + GAP);
+        assert_eq!(without.hit(without.volume.right() + 1.0, 20.0), None);
+
+        let with = Layout::new(2, 0.0, 190.0, 70.0, Some(true), 120.0, 70.0, 2000.0);
+        assert_eq!(with.hdr_on, Some(true));
+        assert_eq!(with.hdr.x, with.volume.right() + GAP);
+        assert_eq!(with.date.x, with.hdr.right() + GAP);
+        assert_eq!(with.width, without.width + HDR_W + GAP);
+        assert_eq!(with.hit(with.hdr.x + 2.0, 20.0), Some(Hit::Hdr));
+        assert_eq!(with.hit(with.date.x + 2.0, 20.0), Some(Hit::Date));
+    }
+
+    #[test]
     fn tiny_width_shows_no_apps() {
-        let l = Layout::new(3, 0.0, 190.0, 70.0, 120.0, 70.0, 100.0);
+        let l = Layout::new(3, 0.0, 190.0, 70.0, None, 120.0, 70.0, 100.0);
         assert!(l.apps.is_empty());
     }
 }

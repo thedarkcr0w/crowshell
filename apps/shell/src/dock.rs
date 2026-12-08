@@ -180,7 +180,9 @@ impl Dock {
         }
     }
 
-    pub fn layout(&self, max_w: f32) -> Layout {
+    /// The bar's layout at most `max_w` wide. `hdr` is the HDR state of the monitor this dock
+    /// is on; `None` (no HDR there, or unknown) leaves the switch out.
+    pub fn layout(&self, max_w: f32, hdr: Option<bool>) -> Layout {
         let r = &self.renderer;
         let st = &self.styles;
         let text_w = r
@@ -209,6 +211,7 @@ impl Dock {
             pc_w,
             MEDIA_W,
             volume_w,
+            hdr,
             date_w,
             clock_w,
             max_w,
@@ -336,8 +339,18 @@ impl Dock {
                 Some(_) => "Volume  ·  scroll to change, click to mute",
                 None => "No audio output device",
             })),
+            Hit::Hdr => None, // depends on the monitor: see `hdr_tooltip`
             Hit::Date | Hit::Clock => None,
         }
+    }
+
+    /// Tooltip of the HDR switch in its state `on`.
+    pub fn hdr_tooltip(on: bool) -> Vec<u16> {
+        utf16(if on {
+            "HDR on  ·  click to turn off"
+        } else {
+            "HDR off  ·  click to turn on"
+        })
     }
 
     /// Draws the bar with its top-left corner at `origin` (DIPs). `glass` is the blurred
@@ -596,6 +609,39 @@ impl Dock {
             Rect::new(v.x + 26.0, v.y, v.w - 30.0, v.h),
             gc,
         );
+
+        // HDR switch: a vertical track whose knob sits up (on, accent) or down (off).
+        if let Some(on) = l.hdr_on {
+            let h = at(l.hdr);
+            c.fill_round_rect(h, CARD_RADIUS, tile_bg(Hit::Hdr, false).unwrap_or(CARD));
+            let (tw, th) = (14.0, 26.0);
+            let track = Rect::new(h.x + (h.w - tw) / 2.0, h.y + (h.h - th) / 2.0, tw, th);
+            if on {
+                c.fill_round_rect_vgradient(track, tw / 2.0, ACCENT, ACCENT.with_alpha(0.75));
+            } else {
+                c.fill_round_rect(track, tw / 2.0, Color::rgba(255, 255, 255, 0.14));
+                c.stroke_round_rect(
+                    track.inset(0.5, 0.5),
+                    tw / 2.0 - 0.5,
+                    Color::rgba(255, 255, 255, 0.10),
+                    1.0,
+                );
+            }
+            let k = tw - 4.0;
+            let ky = if on {
+                track.y + 2.0
+            } else {
+                track.bottom() - 2.0 - k
+            };
+            let knob = Rect::new(track.x + 2.0, ky, k, k);
+            c.shadow(knob, k / 2.0, 1.0, 3.0, Color::rgba(0, 0, 0, 0.35));
+            let knob_color = if on {
+                Color::rgba(255, 255, 255, 1.0)
+            } else {
+                Color::rgba(255, 255, 255, 0.70)
+            };
+            c.fill_round_rect(knob, k / 2.0, knob_color);
+        }
 
         // Calendar card.
         let d = at(l.date);

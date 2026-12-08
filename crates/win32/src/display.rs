@@ -328,6 +328,22 @@ pub fn outputs() -> Vec<Output> {
     out
 }
 
+/// HDR state of each active display that reports one, keyed by the display's top-left corner
+/// on the virtual screen (a monitor rectangle's `left`, `top`). Cheaper than [`outputs`]: no
+/// mode list is read.
+pub fn hdr_at_positions() -> Vec<((i32, i32), Hdr)> {
+    active_paths()
+        .into_iter()
+        .filter_map(|p| {
+            let hdr = p.hdr?;
+            let cur = current_devmode(&crate::wide(&p.gdi))?;
+            // SAFETY: for displays the position and orientation member of the union is valid.
+            let pos = unsafe { cur.Anonymous1.Anonymous2.dmPosition };
+            Some(((pos.x, pos.y), hdr))
+        })
+        .collect()
+}
+
 /// A `DISP_CHANGE_*` result as an error users can read.
 fn disp_result(r: DISP_CHANGE) -> crate::Result<()> {
     let text = match r {
@@ -491,6 +507,12 @@ mod tests {
             println!(
                 "  rates at current {:?}",
                 rates_at(&o.modes, o.current.width, o.current.height)
+            );
+        }
+        for (pos, h) in super::hdr_at_positions() {
+            println!(
+                "hdr at {pos:?}: supported={} enabled={}",
+                h.supported, h.enabled
             );
         }
     }

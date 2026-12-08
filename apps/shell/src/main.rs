@@ -331,6 +331,9 @@ struct App {
     /// The work area as it was before the dock set it itself (only when nothing manages
     /// appbars); restored on exit.
     own_work_area: Option<PxRect>,
+    /// HDR state of each display that reports one, by its top-left corner; read again on
+    /// display changes and after the dock's switch is used.
+    hdr: Vec<((i32, i32), crow_win32::display::Hdr)>,
     mon: Option<MonitorRects>,
     band: Option<PxRect>,
     rect: Option<PxRect>,
@@ -409,6 +412,7 @@ impl App {
             hooks: Vec::new(),
             appbar: None,
             own_work_area: None,
+            hdr: Vec::new(),
             mon: None,
             band: None,
             rect: None,
@@ -1792,6 +1796,7 @@ impl App {
     /// Reserves the band at the bottom of the primary monitor, rebuilds the glass for it, and
     /// places the dock.
     fn reserve(&mut self, win: Win) {
+        self.hdr = crow_win32::display::hdr_at_positions();
         let Some(mon) = dock_monitor(&monitor::all(), self.settings.dock_display) else {
             eprintln!("primary monitor unavailable");
             return;
@@ -1944,7 +1949,10 @@ impl App {
         let Some(m) = self.mirrors.get(i) else { return };
         let Some(band) = m.band else { return };
         let d = m.window.win().dpi();
-        let rect = window_rect(band, self.dock.layout(max_bar_w(band, d)).width, d);
+        let l = self
+            .dock
+            .layout(max_bar_w(band, d), self.hdr_on(Some(m.mon)));
+        let rect = window_rect(band, l.width, d);
         if m.rect != Some(rect) {
             m.window.win().place(rect, self.topmost);
             self.mirrors[i].rect = Some(rect);
@@ -2045,7 +2053,47 @@ impl App {
 
     fn layout(&self, win: Win) -> Layout {
         let max = self.band.map_or(0.0, |b| max_bar_w(b, win.dpi()));
-        self.dock.layout(max)
+        self.dock.layout(max, self.hdr_on(self.input_mon()))
+    }
+
+    /// The HDR state of `mon`, when it supports HDR.
+    fn hdr_of(&self, mon: Option<MonitorRects>) -> Option<crow_win32::display::Hdr> {
+        let m = mon?.monitor;
+        self.hdr
+            .iter()
+            .find(|(at, h)| *at == (m.left, m.top) && h.supported)
+            .map(|(_, h)| *h)
+    }
+
+    /// Whether HDR is on for `mon`; `None` when it has no HDR (the switch is left out).
+    fn hdr_on(&self, mon: Option<MonitorRects>) -> Option<bool> {
+        self.hdr_of(mon).map(|h| h.enabled)
+    }
+
+    /// The monitor of the dock the current input is for: a mirror's while its forwarded
+    /// message is handled, else the main dock's.
+    fn input_mon(&self) -> Option<MonitorRects> {
+        match self.input_from {
+            Some(i) => self.mirrors.get(i).map(|m| m.mon),
+            None => self.mon,
+        }
+    }
+
+    /// Turns HDR on or off for the monitor of the dock that was clicked, then lays every dock
+    /// out again (the switch's state, and a mode change can move the work area).
+    fn toggle_hdr(&mut self, win: Win) {
+        let Some(h) = self.hdr_of(self.input_mon()) else {
+            return;
+        };
+        if let Err(e) = crow_win32::display::set_hdr(&h, !h.enabled) {
+            eprintln!(
+                "could not turn HDR {}: {e}",
+                if h.enabled { "off" } else { "on" }
+            );
+        }
+        self.hdr = crow_win32::display::hdr_at_positions();
+        self.tip_for = None;
+        win.post(RELAYOUT, 0, 0);
     }
 
     /// Sizes the dock to its content and centers it in the band.
@@ -2075,6 +2123,11 @@ impl App {
                 .map(|img| (rect, img));
         }
         let l = self.layout(win);
+        let mirror_hdr: Vec<Option<bool>> = self
+            .mirrors
+            .iter()
+            .map(|m| self.hdr_on(Some(m.mon)))
+            .collect();
         let App {
             dock,
             surface,
@@ -2109,7 +2162,10 @@ impl App {
             let here = self.hover_on == Some(i);
             dock.hover = if here { hover } else { None };
             dock.pressed = if here { pressed } else { None };
-            let ml = dock.layout(m.band.map_or(0.0, |b| max_bar_w(b, md)));
+            let ml = dock.layout(
+                m.band.map_or(0.0, |b| max_bar_w(b, md)),
+                mirror_hdr.get(i).copied().flatten(),
+            );
             let g = m.glass_image.as_ref().map(|(_, img)| img);
             if let Err(e) = m.surface.draw(&dock.renderer, mrect, md, |c| {
                 dock.draw(c, (SHADOW_X, EDGE), &ml, g);
@@ -2137,17 +2193,21 @@ impl App {
             return;
         }
         self.tip_for = hit;
+        let hdr = self.hdr_on(self.input_mon());
         let (Some(tip), Some(rect)) = (self.tooltip.as_mut(), self.rect) else {
             return;
         };
-        let text = hit.and_then(|h| self.dock.tooltip_text(h));
+        let text = hit.and_then(|h| match h {
+            Hit::Hdr => hdr.map(Dock::hdr_tooltip),
+            _ => self.dock.tooltip_text(h),
+        });
         let (Some(hit), Some(text)) = (hit, text) else {
             tip.hide();
             return;
         };
         let l = self
             .dock
-            .layout(self.band.map_or(0.0, |b| max_bar_w(b, win.dpi())));
+            .layout(self.band.map_or(0.0, |b| max_bar_w(b, win.dpi())), hdr);
         let anchor = match hit {
             Hit::Start => l.start,
             Hit::App(i) => match l.apps.get(i) {
@@ -2158,6 +2218,7 @@ impl App {
             Hit::Tray => l.tray,
             Hit::Pc => l.pc,
             Hit::Network => l.network,
+            Hit::Hdr => l.hdr,
             Hit::Volume => l.volume,
             Hit::Date => l.date,
             Hit::Clock => l.clock,
@@ -2560,6 +2621,7 @@ impl WindowHandler for App {
                         Some(Hit::Pc) => self.toggle_monitor(win),
                         Some(Hit::Network | Hit::Volume) => self.toggle_quick(win),
                         Some(Hit::Date | Hit::Clock) => self.toggle_calendar(win),
+                        Some(Hit::Hdr) => self.toggle_hdr(win),
                         Some(Hit::Media) => {
                             if let Some(m) = &self.media {
                                 m.toggle();
@@ -3268,7 +3330,12 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
         top: mon.work.bottom - dpi::to_px(band_h(), d),
         ..mon.work
     };
-    let l = dock.layout(max_bar_w(band, d));
+    // The switch as it is for that monitor now (or forced on with CROWSHELL_SNAPSHOT_HDR=1).
+    let hdr = crow_win32::display::hdr_at_positions()
+        .into_iter()
+        .find(|(at, h)| *at == (mon.monitor.left, mon.monitor.top) && h.supported)
+        .map(|(_, h)| h.enabled || std::env::var_os("CROWSHELL_SNAPSHOT_HDR").is_some());
+    let l = dock.layout(max_bar_w(band, d), hdr);
     let rect = window_rect(band, l.width, d);
     let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
     let glass = Glass::build(&dock.renderer, mon, band, sigma, GLASS_SATURATION);
