@@ -26,6 +26,10 @@
 //! Restore all and Empty Recycle Bin (the items' own shell verbs and `SHEmptyRecycleBinW`, on
 //! the worker). Dropping files on the sidebar's Recycle Bin recycles them.
 //!
+//! Recent (sidebar): the files and folders opened lately, from Windows' Recent shortcuts,
+//! newest first; the entries are the real files (open, copy, drag out work), with Open file
+//! location and Remove from Recent (Delete here removes the entry, never the file).
+//!
 //! ```text
 //! crowshell-files [folder]                   # open the window
 //! crowshell-files --snapshot out.png [folder] # render offscreen to a PNG and exit
@@ -105,6 +109,8 @@ const MI_RESTORE_ALL: usize = 16;
 const MI_EMPTY: usize = 17;
 const MI_EXTRACT: usize = 18;
 const MI_COMPRESS: usize = 19;
+const MI_LOCATION: usize = 20;
+const MI_FORGET: usize = 21;
 
 /// The Recycle Bin's place in the sidebar and as the "folder" shown.
 const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
@@ -113,10 +119,33 @@ fn is_recycle_bin(p: &Path) -> bool {
     p.as_os_str() == RECYCLE_BIN
 }
 
+/// The Recent view's place in the sidebar and as the "folder" shown.
+const RECENT: &str = "shell:Recent";
+/// At most this many recent items are listed.
+const RECENT_MAX: usize = 300;
+
+fn is_recent(p: &Path) -> bool {
+    p.as_os_str() == RECENT
+}
+
+/// A view that is not a real folder (nothing can be pasted, made or renamed in it).
+fn is_virtual(p: &Path) -> bool {
+    is_recycle_bin(p) || is_recent(p)
+}
+
+/// A system time as a FILETIME (100 ns since 1601).
+fn file_time(t: std::time::SystemTime) -> Option<u64> {
+    let unix = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((unix.as_secs() + 11_644_473_600) * 10_000_000 + unix.subsec_nanos() as u64 / 100)
+}
+
 /// A folder's name as shown in tabs, the title and the filter field.
 fn folder_label(p: &Path) -> String {
     if is_recycle_bin(p) {
         return "Recycle Bin".into();
+    }
+    if is_recent(p) {
+        return "Recent".into();
     }
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -308,6 +337,8 @@ struct Model {
     recycled_from: HashMap<PathBuf, String>,
     /// Bytes in the Recycle Bin of every drive (folders included), when Windows answered.
     recycle_bytes: Option<u64>,
+    /// In Recent: the shortcut behind each entry (by target path), for removing it.
+    recent_links: HashMap<PathBuf, PathBuf>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -383,6 +414,7 @@ impl Model {
             drop_hover: None,
             recycled_from: HashMap::new(),
             recycle_bytes: None,
+            recent_links: HashMap::new(),
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -410,6 +442,15 @@ impl Model {
                 }));
             }
         }
+        s.insert(
+            2,
+            SideLine::Place(Place {
+                glyph: '\u{E81C}',
+                label: "Recent".into(),
+                path: RECENT.into(),
+                space: None,
+            }),
+        );
         s.push(SideLine::Place(Place {
             glyph: '\u{E74D}',
             label: "Recycle Bin".into(),
@@ -464,6 +505,67 @@ impl Model {
         is_recycle_bin(&self.cwd)
     }
 
+    fn in_recent(&self) -> bool {
+        is_recent(&self.cwd)
+    }
+
+    /// Recent files and folders: Windows' Recent shortcuts, newest first, as entries for the
+    /// files they point to. Shortcuts to things that are gone are left out; network targets
+    /// are listed without touching them (they could hang).
+    fn read_recent(&mut self) -> std::io::Result<Vec<Entry>> {
+        let dir = files::known_folder(Known::Recent)
+            .map(PathBuf::from)
+            .ok_or_else(|| std::io::Error::other("Windows did not give the Recent folder"))?;
+        let mut links: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)?
+            .flatten()
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
+            })
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        links.sort_by_key(|l| std::cmp::Reverse(l.0));
+        self.recent_links.clear();
+        let mut out = Vec::new();
+        for (used, lnk) in links {
+            if out.len() >= RECENT_MAX {
+                break;
+            }
+            let Some(target) = files::link_target(&lnk) else {
+                continue;
+            };
+            if self.recent_links.contains_key(&target) {
+                continue;
+            }
+            let network = target.to_string_lossy().starts_with("\\\\");
+            let meta = if network {
+                None
+            } else {
+                std::fs::metadata(&target).ok()
+            };
+            if !network && meta.is_none() {
+                continue; // moved or deleted since
+            }
+            let name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| target.to_string_lossy().into_owned());
+            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+            out.push(Entry {
+                name_lower: name.to_lowercase(),
+                name,
+                path: target.clone(),
+                is_dir,
+                size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()),
+                modified: file_time(used),
+                hidden: false,
+            });
+            self.recent_links.insert(target, lnk);
+        }
+        Ok(out)
+    }
+
     /// Reads `dir` and shows it; `record` pushes the current folder on the back stack.
     fn open_dir(&mut self, dir: PathBuf, record: bool) {
         if self.analysis.as_ref().is_some_and(|a| a.root() != dir) {
@@ -471,6 +573,11 @@ impl Model {
         }
         let read = if is_recycle_bin(&dir) {
             self.read_recycle_bin()
+        } else if is_recent(&dir) {
+            // Newest first, the way Recent is meant to be read.
+            self.sort = Sort::Modified;
+            self.descending = true;
+            self.read_recent()
         } else {
             listing::read(&dir, false)
         };
@@ -506,6 +613,9 @@ impl Model {
 
     /// Creates "New folder" (or "New folder (2)", ...) here and selects it.
     fn new_folder(&mut self) {
+        if is_virtual(&self.cwd) {
+            return;
+        }
         let mut n = 1;
         let path = loop {
             let name = if n == 1 {
@@ -548,6 +658,8 @@ impl Model {
         let keep = self.selected_entry().map(|e| e.path.clone());
         let read = if self.in_recycle_bin() {
             self.read_recycle_bin()
+        } else if self.in_recent() {
+            self.read_recent()
         } else {
             listing::read(&self.cwd, false)
         };
@@ -640,6 +752,13 @@ impl Model {
         if self.in_recycle_bin() {
             return self.recycled_from.get(&e.path).cloned().unwrap_or_default();
         }
+        if self.in_recent() {
+            return e
+                .path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+        }
         if e.is_dir {
             return "File folder".into();
         }
@@ -707,6 +826,12 @@ impl Model {
     }
 
     fn go_up(&mut self) {
+        if self.in_recent() {
+            if let Some(d) = files::known_folder(Known::Profile) {
+                self.open_dir(d.into(), true);
+            }
+            return;
+        }
         if self.in_recycle_bin() {
             // Up from the Recycle Bin is the Desktop, as in Explorer.
             if let Some(d) = files::known_folder(Known::Desktop) {
@@ -1128,10 +1253,11 @@ impl Model {
         let field = self.path_field(size);
         let mut parts: Vec<(String, PathBuf)> = Vec::new();
         let mut acc = PathBuf::new();
-        if self.in_recycle_bin() {
-            parts.push(("Recycle Bin".into(), self.cwd.clone()));
+        let virt = is_virtual(&self.cwd);
+        if virt {
+            parts.push((folder_label(&self.cwd), self.cwd.clone()));
         }
-        for c in self.cwd.components().filter(|_| !self.in_recycle_bin()) {
+        for c in self.cwd.components().filter(|_| !virt) {
             acc.push(c.as_os_str());
             let label = match c {
                 std::path::Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
@@ -1336,11 +1462,14 @@ impl Model {
                 c.fill_round_rect(r.inset(0.0, 2.0), 8.0, CARD);
             }
             let bin = self.in_recycle_bin();
+            let recent = self.in_recent();
             let name = match sort {
                 Sort::Name => "Name",
                 Sort::Modified if bin => "Date deleted",
+                Sort::Modified if recent => "Opened",
                 Sort::Modified => "Date modified",
                 Sort::Type if bin => "Original location",
+                Sort::Type if recent => "Location",
                 Sort::Type => "Type",
                 Sort::Size => "Size",
             };
@@ -1818,10 +1947,10 @@ impl Model {
             return z;
         }
         let t = self.table(size);
-        if !self.in_recycle_bin() {
+        if !is_virtual(&self.cwd) {
             z.push(zone(t, &self.cwd));
         }
-        for k in self.visible(size).filter(|_| !self.in_recycle_bin()) {
+        for k in self.visible(size).filter(|_| !is_virtual(&self.cwd)) {
             let e = &self.entries[self.view[k]];
             if !e.is_dir {
                 continue;
@@ -1891,7 +2020,9 @@ impl Model {
                 None => format!("{} selected", e.name),
             });
         }
-        if self.in_recycle_bin() {
+        if self.in_recent() {
+            // No drive to show free space for.
+        } else if self.in_recycle_bin() {
             let bytes = self
                 .recycle_bytes
                 .unwrap_or_else(|| self.entries.iter().filter_map(|e| e.size).sum());
@@ -2090,7 +2221,7 @@ impl App {
         if self.watching == self.model.cwd && self.watch.is_some() {
             return;
         }
-        if self.model.in_recycle_bin() {
+        if is_virtual(&self.model.cwd) {
             self.watch = None;
             self.watching = self.model.cwd.clone();
             return;
@@ -2115,7 +2246,27 @@ impl App {
             danger,
         };
         let in_bin = self.model.in_recycle_bin();
+        let in_recent = self.model.in_recent();
         let entries = match &target {
+            Some(p) if in_recent => vec![
+                item(
+                    MI_OPEN,
+                    '\u{E8E5}',
+                    if p.is_dir() {
+                        "Open"
+                    } else {
+                        "Open with default app"
+                    },
+                    false,
+                ),
+                item(MI_LOCATION, '\u{E838}', "Open file location", false),
+                item(MI_COPY, '\u{E8C8}', "Copy", false),
+                item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
+                item(MI_PROPERTIES, '\u{E946}', "Properties", false),
+                Separator,
+                item(MI_FORGET, '\u{E711}', "Remove from Recent", false),
+            ],
+            None if in_recent => vec![item(MI_REFRESH, '\u{E72C}', "Refresh", false)],
             Some(_) if in_bin => vec![
                 item(MI_RESTORE, '\u{E777}', "Restore", false),
                 Separator,
@@ -2191,6 +2342,11 @@ impl App {
         }
         if self.model.in_recycle_bin() {
             self.submit(win, fileops::Op::Purge, items, None, false);
+            return;
+        }
+        if self.model.in_recent() {
+            // In Recent, Delete forgets the entry; the file itself stays.
+            self.forget(win, &items);
             return;
         }
         let op = if permanently {
@@ -2276,6 +2432,25 @@ impl App {
         }
     }
 
+    /// Removes entries from Recent by deleting their shortcuts (the files stay).
+    fn forget(&mut self, win: Win, items: &[PathBuf]) {
+        let mut n = 0;
+        for p in items {
+            if let Some(lnk) = self.model.recent_links.get(p)
+                && std::fs::remove_file(lnk).is_ok()
+            {
+                n += 1;
+            }
+        }
+        self.model.note = Some(match n {
+            0 => ("Couldn't remove that from Recent".into(), true),
+            1 => ("Removed 1 item from Recent".into(), false),
+            n => (format!("Removed {n} items from Recent"), false),
+        });
+        self.model.reload();
+        win.invalidate();
+    }
+
     /// Ctrl+C / Ctrl+X: the selection to the clipboard, as Explorer does.
     fn copy_selection(&mut self, win: Win, cut: bool) {
         if self.model.in_recycle_bin() {
@@ -2313,7 +2488,7 @@ impl App {
 
     /// Ctrl+V: files from the clipboard into the current folder (moved when they were cut).
     fn paste(&mut self, win: Win) {
-        if self.model.in_recycle_bin() {
+        if is_virtual(&self.model.cwd) {
             return;
         }
         let Some((items, cut)) = crow_win32::clipboard::get_files(win) else {
@@ -2340,7 +2515,7 @@ impl App {
     }
 
     fn start_rename(&mut self, win: Win) {
-        if self.model.in_recycle_bin() {
+        if is_virtual(&self.model.cwd) {
             return;
         }
         let Some(e) = self.model.selected_entry().cloned() else {
@@ -2556,6 +2731,20 @@ impl App {
                 self.submit(win, fileops::Op::Restore, all, None, false);
             }
             MI_EMPTY => self.submit(win, fileops::Op::Empty, Vec::new(), None, false),
+            MI_LOCATION => {
+                if let Some(dir) = path.parent().map(Path::to_path_buf) {
+                    self.navigate(win, |m| m.reveal(dir, &path));
+                }
+            }
+            MI_FORGET => {
+                let items = self.model.selection();
+                let items = if items.contains(&path) {
+                    items
+                } else {
+                    vec![path]
+                };
+                self.forget(win, &items);
+            }
             MI_EXTRACT => {
                 let dest = path.parent().map(Path::to_path_buf);
                 self.submit(win, fileops::Op::Extract, vec![path], dest, true);
@@ -3187,7 +3376,7 @@ fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
 
 fn start_folder(arg: Option<&String>) -> PathBuf {
     arg.map(PathBuf::from)
-        .filter(|p| p.is_dir() || is_recycle_bin(p))
+        .filter(|p| p.is_dir() || is_virtual(p))
         .or_else(|| files::known_folder(Known::Profile).map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("C:\\"))
 }

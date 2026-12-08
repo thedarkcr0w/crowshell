@@ -34,6 +34,8 @@ pub enum Known {
     Startup,
     /// Programs started at sign-in for every user.
     CommonStartup,
+    /// Shortcuts to the files and folders this user opened lately.
+    Recent,
 }
 
 /// The path of a known folder (it may have been moved, for example into OneDrive).
@@ -48,6 +50,7 @@ pub fn known_folder(k: Known) -> Option<String> {
         Known::Videos => &FOLDERID_Videos,
         Known::Startup => &FOLDERID_Startup,
         Known::CommonStartup => &FOLDERID_CommonStartup,
+        Known::Recent => &windows::Win32::UI::Shell::FOLDERID_Recent,
     };
     // SAFETY: the returned string is CoTaskMemAlloc'd, read once and freed once.
     unsafe {
@@ -159,6 +162,31 @@ pub fn type_name(name: &str, is_dir: bool) -> Option<String> {
     let n = info.szTypeName.iter().position(|&c| c == 0).unwrap_or(0);
     let s = String::from_utf16_lossy(&info.szTypeName[..n]);
     (!s.is_empty()).then_some(s)
+}
+
+/// Where a shortcut (.lnk) points, as stored in it (`SLGP_RAWPATH`: environment variables
+/// expanded, nothing resolved or touched on disk, so a missing or network target never
+/// blocks). `None` for shortcuts to things that are not files (an app, a shell folder).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-getpath>
+pub fn link_target(lnk: &std::path::Path) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+    use windows::core::Interface;
+    let w = crate::wide(&lnk.to_string_lossy());
+    let mut buf = [0u16; 1024];
+    // SAFETY: COM is initialized on this thread; the path is NUL-terminated; the buffer's
+    // length is passed with it; no find data is requested; interfaces are released on drop.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+        link.GetPath(&mut buf, core::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (n > 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])))
 }
 
 /// What [`perform`] does with the items.
