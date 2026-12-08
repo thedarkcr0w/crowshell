@@ -26,6 +26,9 @@
 //! Restore all and Empty Recycle Bin (the items' own shell verbs and `SHEmptyRecycleBinW`, on
 //! the worker). Dropping files on the sidebar's Recycle Bin recycles them.
 //!
+//! Pinned folders: "Pin to sidebar" on a folder adds it to the sidebar's Pinned section
+//! (saved, `pins`); right-click a pin to unpin it. Files can be dropped on pins too.
+//!
 //! More options (context menu): the shell's own menu for the selection, with what apps add
 //! to Explorer's (7-Zip, Git, "Open with Code", Send to...), read and run on a worker
 //! (`crow_win32::shellmenu`) and shown in Files' menu.
@@ -58,6 +61,7 @@ mod deep;
 mod fileops;
 mod listing;
 mod pathbar;
+mod pins;
 mod preview;
 mod thumbs;
 
@@ -128,6 +132,8 @@ const MI_FORGET: usize = 21;
 const MI_MORE: usize = 22;
 const MI_OPEN_WITH: usize = 23;
 const MI_NEW_TEXT: usize = 24;
+const MI_PIN: usize = 25;
+const MI_UNPIN: usize = 26;
 
 /// The Recycle Bin's place in the sidebar and as the "folder" shown.
 const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
@@ -358,6 +364,10 @@ struct Model {
     recent_links: HashMap<PathBuf, PathBuf>,
     /// A search of the folder shown and its subfolders: its results are the entries.
     deep: Option<deep::Search>,
+    /// Folders pinned to the sidebar.
+    pins: Vec<PathBuf>,
+    /// How far the sidebar is scrolled (it scrolls when its places don't fit).
+    side_scroll: f32,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -435,6 +445,8 @@ impl Model {
             recycle_bytes: None,
             recent_links: HashMap::new(),
             deep: None,
+            pins: pins::load(),
+            side_scroll: 0.0,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -477,6 +489,17 @@ impl Model {
             path: RECYCLE_BIN.into(),
             space: None,
         }));
+        if !self.pins.is_empty() {
+            s.push(SideLine::Header("Pinned"));
+            for p in &self.pins {
+                s.push(SideLine::Place(Place {
+                    glyph: '\u{E718}',
+                    label: folder_label(p),
+                    path: p.clone(),
+                    space: None,
+                }));
+            }
+        }
         s.push(SideLine::Header("This PC"));
         for d in files::drives() {
             let letter = d.root.trim_end_matches('\\').to_string();
@@ -493,6 +516,7 @@ impl Model {
             }));
         }
         self.sidebar = s;
+        self.side_scroll = 0.0;
     }
 
     /// The Recycle Bin as entries: the original name, the deletion time as the date, and where
@@ -685,6 +709,35 @@ impl Model {
             }
             Err(e) => self.note = Some((format!("Can't create a file here: {e}"), true)),
         }
+    }
+
+    fn is_pinned(&self, p: &Path) -> bool {
+        self.pins.iter().any(|q| pins::same(q, p))
+    }
+
+    /// Pins a folder to the sidebar, or unpins it; saves the list.
+    fn set_pinned(&mut self, p: &Path, pin: bool) {
+        if pin {
+            if self.is_pinned(p) {
+                return;
+            }
+            if self.pins.len() >= pins::MAX {
+                self.note = Some((
+                    format!("The sidebar holds {} pins at most", pins::MAX),
+                    true,
+                ));
+                return;
+            }
+            self.pins.push(p.to_path_buf());
+        } else {
+            self.pins.retain(|q| !pins::same(q, p));
+        }
+        self.build_sidebar();
+        self.note = Some(match pins::save(&self.pins) {
+            Ok(()) if pin => (format!("Pinned {} to the sidebar", folder_label(p)), false),
+            Ok(()) => (format!("Unpinned {}", folder_label(p)), false),
+            Err(e) => (format!("Couldn't save the pins: {e}"), true),
+        });
     }
 
     /// Opens `dir` and selects `path` in it (from the disk usage view).
@@ -1354,8 +1407,27 @@ impl Model {
             .collect()
     }
 
+    /// Where the sidebar's places are drawn: above the Disk usage switch.
+    fn side_area(&self, size: (f32, f32)) -> Rect {
+        Rect::new(
+            0.0,
+            0.0,
+            SIDEBAR_W,
+            (self.disk_toggle(size).y - 8.0).max(0.0),
+        )
+    }
+
+    fn side_max_scroll(&self, size: (f32, f32)) -> f32 {
+        let content = self
+            .side_rows()
+            .last()
+            .map_or(0.0, |r| r.bottom() + self.side_scroll);
+        (content + 8.0 - self.side_area(size).h).max(0.0)
+    }
+
+    /// Sidebar rows, moved up by the sidebar's scroll.
     fn side_rows(&self) -> Vec<Rect> {
-        let mut y = 12.0;
+        let mut y = 12.0 - self.side_scroll;
         self.sidebar
             .iter()
             .map(|l| {
@@ -1397,6 +1469,9 @@ impl Model {
             return plus.contains(x, y).then_some(Hit::NewTab);
         }
         if x < SIDEBAR_W {
+            if y >= self.side_area(size).bottom() {
+                return None;
+            }
             return self
                 .side_rows()
                 .iter()
@@ -1495,7 +1570,8 @@ impl Model {
             if self.opaque { BASE_OPAQUE } else { BASE_MICA },
         );
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
-        self.draw_sidebar(c);
+        let side = self.side_area(size);
+        c.clip(side, |c| self.draw_sidebar(c));
         self.draw_disk_toggle(c, size);
         self.draw_tabs(c, size);
         if self.preview_shown() {
@@ -2022,9 +2098,13 @@ impl Model {
                 z.push(zone(Rect::new(r.x, top, r.w, bottom - top), &e.path));
             }
         }
+        let side = self.side_area(size);
         for (line, r) in self.sidebar.iter().zip(self.side_rows()) {
-            if let SideLine::Place(p) = line {
-                z.push(zone(r, &p.path));
+            let (top, bottom) = (r.y.max(side.y), r.bottom().min(side.bottom()));
+            if let SideLine::Place(p) = line
+                && bottom > top
+            {
+                z.push(zone(Rect::new(r.x, top, r.w, bottom - top), &p.path));
             }
         }
         z
@@ -2365,6 +2445,13 @@ impl App {
                         },
                         false,
                     ),
+                    if is_dir && self.model.is_pinned(p) {
+                        item(MI_UNPIN, '\u{E77A}', "Unpin from sidebar", false)
+                    } else if is_dir {
+                        item(MI_PIN, '\u{E718}', "Pin to sidebar", false)
+                    } else {
+                        item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false)
+                    },
                     if is_dir {
                         item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false)
                     } else {
@@ -2412,6 +2499,43 @@ impl App {
     }
 
     /// Recycles the selection (or deletes it for good after Windows asks, with Shift).
+    /// The menu of a sidebar place: open it, in a new tab, pin or unpin it.
+    fn open_side_menu(&mut self, win: Win, m: &Msg, path: PathBuf) {
+        let Some((w, _, mailbox)) = &self.menu else {
+            return;
+        };
+        use menu::Entry::{Item, Separator};
+        let item = |id, glyph, label: &str| Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger: false,
+        };
+        let pinned = self.model.is_pinned(&path);
+        let entries = vec![
+            item(MI_OPEN, '\u{E8E5}', "Open"),
+            item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab"),
+            item(MI_TERMINAL, '\u{E756}', "Open in Terminal"),
+            Separator,
+            if pinned {
+                item(MI_UNPIN, '\u{E77A}', "Unpin from sidebar")
+            } else {
+                item(MI_PIN, '\u{E718}', "Pin to sidebar")
+            },
+            item(MI_PROPERTIES, '\u{E946}', "Properties"),
+        ];
+        let (x, y) = m.point();
+        self.menu_at = win.client_to_screen(x, y);
+        *mailbox.borrow_mut() = Some(menu::Request {
+            entries,
+            at: self.menu_at,
+            placement: menu::Placement::AtCursor,
+            reply_to: win,
+        });
+        self.menu_target = Some(path);
+        w.win().post(menu::SHOW, 0, 0);
+    }
+
     fn delete_selected(&mut self, win: Win, permanently: bool) {
         let items = self.model.selection();
         self.delete(win, items, permanently);
@@ -2897,6 +3021,7 @@ impl App {
                 self.submit(win, fileops::Op::Restore, all, None, false);
             }
             MI_EMPTY => self.submit(win, fileops::Op::Empty, Vec::new(), None, false),
+            MI_PIN | MI_UNPIN => self.model.set_pinned(&path, id == MI_PIN),
             MI_OPEN_WITH => {
                 let owner = win.hwnd();
                 let _ = std::thread::Builder::new()
@@ -3128,6 +3253,14 @@ impl WindowHandler for App {
                         self.start_path_edit();
                         win.invalidate();
                     }
+                    Some(Hit::Side(i)) => {
+                        if let Some(SideLine::Place(p)) = self.model.sidebar.get(i)
+                            && !is_virtual(&p.path)
+                        {
+                            let path = p.path.clone();
+                            self.open_side_menu(win, &m, path);
+                        }
+                    }
                     Some(Hit::Row(k)) => {
                         // A right-click inside the selection keeps it (the menu acts on all
                         // of it); elsewhere it selects that entry alone.
@@ -3212,6 +3345,19 @@ impl WindowHandler for App {
             }
             WM_MOUSEWHEEL => {
                 let size = Self::size(win);
+                // Over the sidebar: scroll it (the wheel's point is in screen pixels).
+                let (sx, sy) = m.point();
+                let (cx, _) = win.screen_to_client(sx, sy);
+                if dpi::to_dips(cx, win.dpi()) < SIDEBAR_W {
+                    let max = self.model.side_max_scroll(size);
+                    let next = (self.model.side_scroll - m.wheel_delta() as f32 / 120.0 * 48.0)
+                        .clamp(0.0, max);
+                    if next != self.model.side_scroll {
+                        self.model.side_scroll = next;
+                        win.invalidate();
+                    }
+                    return Some(0);
+                }
                 let area = self.model.analysis_area(size);
                 if let Some(a) = &mut self.model.analysis {
                     a.wheel(m.wheel_delta() as f32 / 120.0, area);
@@ -3767,6 +3913,15 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
             let t = files::thumbnail(&path, dpi::to_px(preview::THUMB, d) as u32);
             m.set_preview_thumb(&key, t);
         }
+    }
+    // CROWSHELL_SNAPSHOT_PINS: two pinned folders (shown, not saved).
+    if std::env::var_os("CROWSHELL_SNAPSHOT_PINS").is_some() {
+        m.pins = [Known::Desktop, Known::Documents]
+            .into_iter()
+            .filter_map(files::known_folder)
+            .map(PathBuf::from)
+            .collect();
+        m.build_sidebar();
     }
     // CROWSHELL_SNAPSHOT_SEARCH=words: the results of searching the folder and its subfolders.
     if let Ok(q) = std::env::var("CROWSHELL_SNAPSHOT_SEARCH") {
