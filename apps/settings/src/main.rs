@@ -23,6 +23,8 @@
 //!   and crash dumps, Recycle Bin and Downloads sizes (measured and cleaned on a worker).
 //! - **Personalization**: light or dark mode for apps and for Windows, transparency, accent
 //!   color, and a wallpaper grid (a click applies it to every monitor).
+//! - **Date & time**: the time now, the time zone (Windows' list) and automatic daylight
+//!   saving; setting the clock itself opens Windows Settings (it needs administrator rights).
 //! - **Windows Update**: updates waiting to install and the update history (Windows Update
 //!   Agent, on a worker); installing opens Windows Update (it needs administrator rights).
 //! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
@@ -37,7 +39,7 @@
 //! crowshell-settings bluetooth          # open it on a page (any section name: display,
 //!                                       # sound, network, windows-update, ...); an open
 //!                                       # Settings window switches to it instead
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..14)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..15)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -54,6 +56,7 @@ mod power_page;
 mod sound_page;
 mod storage_page;
 mod system;
+mod time_page;
 mod update_page;
 
 use std::collections::HashMap;
@@ -83,7 +86,7 @@ const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 38.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 15] = [
+const SECTIONS: [(char, &str); 16] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E71D}', "Apps"),
@@ -95,6 +98,7 @@ const SECTIONS: [(char, &str); 15] = [
     ('\u{E945}', "Power"),
     ('\u{EDA2}', "Storage"),
     ('\u{E771}', "Personalization"),
+    ('\u{E787}', "Date & time"),
     ('\u{E895}', "Windows Update"),
     ('\u{E75B}', "Dock"),
     ('\u{E713}', "Windows settings"),
@@ -175,9 +179,10 @@ const SEC_NETWORK: usize = 7;
 const SEC_POWER: usize = 8;
 const SEC_STORAGE: usize = 9;
 const SEC_PERSONAL: usize = 10;
-const SEC_UPDATE: usize = 11;
-const SEC_DOCK: usize = 12;
-const SEC_LINKS: usize = 13;
+const SEC_TIME: usize = 11;
+const SEC_UPDATE: usize = 12;
+const SEC_DOCK: usize = 13;
+const SEC_LINKS: usize = 14;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -199,6 +204,7 @@ enum Hit {
     Bluetooth(bluetooth_page::Hit),
     Defaults(defaults_page::Hit),
     Update(update_page::Hit),
+    Time(time_page::Hit),
     Personal(personal_page::Hit),
     Display(DockDisplay),
     Toggle(Toggle),
@@ -247,6 +253,7 @@ struct Model {
     bluetooth: Option<bluetooth_page::BluetoothPage>,
     defaults: Option<defaults_page::DefaultsPage>,
     update: Option<update_page::UpdatePage>,
+    time: Option<time_page::TimePage>,
     /// The window, once it exists (pages with workers post to it).
     win: Option<Win>,
     /// Vertical scroll of the System, Sound and Network pages.
@@ -293,6 +300,7 @@ impl Model {
             bluetooth: None,
             defaults: None,
             update: None,
+            time: None,
             win: None,
             scroll: 0.0,
         })
@@ -325,6 +333,12 @@ impl Model {
             match &mut self.personal {
                 Some(p) => p.refresh(),
                 None => self.personal = personal_page::PersonalPage::new(&self.renderer).ok(),
+            }
+        }
+        if i == SEC_TIME {
+            match &mut self.time {
+                Some(p) => p.refresh(),
+                None => self.time = time_page::TimePage::new(&self.renderer).ok(),
             }
         }
         if i == SEC_UPDATE && self.update.is_none() {
@@ -424,6 +438,7 @@ impl Model {
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
             SEC_UPDATE => self.update.as_ref().map_or(0.0, |p| p.content_height(area)),
+            SEC_TIME => self.time.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -617,6 +632,7 @@ impl Model {
                         | SEC_BLUETOOTH
                         | SEC_DEFAULTS
                         | SEC_UPDATE
+                        | SEC_TIME
                         | SEC_NETWORK
                         | SEC_POWER
                         | SEC_PERSONAL
@@ -659,6 +675,11 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Update),
+            SEC_TIME => self
+                .time
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
+                .map(Hit::Time),
             SEC_BLUETOOTH => self
                 .bluetooth
                 .as_ref()
@@ -760,6 +781,12 @@ impl Model {
                         win.kill_timer(TIMER_DISARM);
                         win.set_timer(TIMER_DISARM, 4000);
                     }
+                }
+                return true;
+            }
+            Hit::Time(h) => {
+                if let Some(p) = &mut self.time {
+                    self.note = p.apply(h);
                 }
                 return true;
             }
@@ -1042,6 +1069,16 @@ impl Model {
                 if let Some(p) = &self.personal {
                     let hover = match self.hover {
                         Some(Hit::Personal(h)) => Some(h),
+                        _ => None,
+                    };
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
+                }
+            }
+            SEC_TIME => {
+                if let Some(p) = &self.time {
+                    let hover = match self.hover {
+                        Some(Hit::Time(h)) => Some(h),
                         _ => None,
                     };
                     let area = self.scrolled_area(size);

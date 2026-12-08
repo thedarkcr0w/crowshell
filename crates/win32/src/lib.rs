@@ -48,6 +48,7 @@ pub mod sound;
 pub mod startup;
 pub mod sysinfo;
 pub mod taskbar;
+pub mod timezone;
 pub mod toplevel;
 pub mod tray;
 pub mod trayhost;

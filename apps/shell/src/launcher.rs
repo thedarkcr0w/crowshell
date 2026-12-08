@@ -244,7 +244,7 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "Date & time",
         "date time clock timezone",
         '\u{E787}',
-        "uri:ms-settings:dateandtime",
+        "crowshell:crowshell-settings.exe date",
     ),
     (
         "Language & region",
