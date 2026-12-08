@@ -257,6 +257,7 @@ pub struct StartupView {
     pub table: Table,
     list: Vec<startup::Entry>,
     descriptions: HashMap<String, Option<String>>,
+    publishers: HashMap<String, Option<String>>,
     pub cost_ms: f32,
 }
 
@@ -273,7 +274,7 @@ impl StartupView {
             r,
             vec![
                 col("Name", 0.0, false, false),
-                col("Description", 220.0, false, false),
+                col("Publisher", 200.0, false, false),
                 col("Status", 110.0, false, false),
                 col("Location", 200.0, false, false),
                 col("Scope", 100.0, false, false),
@@ -287,6 +288,7 @@ impl StartupView {
             table,
             list: Vec::new(),
             descriptions: HashMap::new(),
+            publishers: HashMap::new(),
             cost_ms: 0.0,
         };
         v.refresh();
@@ -312,6 +314,17 @@ impl StartupView {
                             .clone()
                     })
                     .unwrap_or_default();
+                let publisher = e
+                    .program
+                    .as_ref()
+                    .filter(|p| Path::new(p).is_file())
+                    .and_then(|p| {
+                        self.publishers
+                            .entry(p.to_lowercase())
+                            .or_insert_with(|| crow_win32::process::file_company(p))
+                            .clone()
+                    })
+                    .unwrap_or_default();
                 let ok = exists(e.program.as_deref());
                 let (status, dot, rank) = match ok {
                     Some(true) => ("OK", GREEN, 0),
@@ -322,7 +335,7 @@ impl StartupView {
                     key: format!("{i}:{}", e.name),
                     cells: vec![
                         e.name.clone(),
-                        desc.clone(),
+                        publisher.clone(),
                         status.into(),
                         e.location.label().into(),
                         if e.location.all_users() {
@@ -334,16 +347,17 @@ impl StartupView {
                     ],
                     sort: vec![
                         Key::Text(e.name.to_lowercase()),
-                        Key::Text(desc.to_lowercase()),
+                        Key::Text(publisher.to_lowercase()),
                         Key::Num(rank),
                         Key::Text(e.location.label().into()),
                         Key::Num(e.location.all_users() as i64),
                     ],
                     dot: Some(dot),
                     search: format!(
-                        "{} {} {}",
+                        "{} {} {} {}",
                         e.name.to_lowercase(),
                         desc.to_lowercase(),
+                        publisher.to_lowercase(),
                         e.command.to_lowercase()
                     ),
                     icon: e.program.clone().filter(|_| ok == Some(true)),
@@ -374,6 +388,13 @@ impl StartupView {
             .map(|p| self.descriptions.get(&p.to_lowercase()).cloned().flatten())
         {
             facts.push(("Description", d));
+        }
+        if let Some(Some(p)) = e
+            .program
+            .as_ref()
+            .map(|p| self.publishers.get(&p.to_lowercase()).cloned().flatten())
+        {
+            facts.push(("Publisher", p));
         }
         facts.push((
             "Status",

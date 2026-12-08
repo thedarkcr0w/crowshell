@@ -22,15 +22,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::E_NOINTERFACE;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget,
-    ID2D1SolidColorBrush,
+    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -419,6 +421,63 @@ impl<'a> Canvas<'a> {
                 None,
             )
         };
+    }
+
+    /// Fills the polygon through `points`, closed back to the first (graphs' areas).
+    /// Microsoft Learn: `ID2D1Factory::CreatePathGeometry`, `ID2D1GeometrySink`,
+    /// `ID2D1RenderTarget::FillGeometry`.
+    pub fn fill_polygon(&mut self, points: &[(f32, f32)], c: Color) {
+        if let Some(g) = self.path(points, true) {
+            let b = self.brush(c);
+            // SAFETY: between BeginDraw and EndDraw on a live target; live geometry and brush;
+            // no opacity brush.
+            unsafe { self.rt.FillGeometry(&g, b, None) };
+        }
+    }
+
+    /// Strokes the open line through `points`, solid (graphs' lines).
+    pub fn polyline(&mut self, points: &[(f32, f32)], c: Color, width: f32) {
+        if let Some(g) = self.path(points, false) {
+            let b = self.brush(c);
+            // SAFETY: as above; no stroke style (solid).
+            unsafe { self.rt.DrawGeometry(&g, b, width, None) };
+        }
+    }
+
+    /// A path geometry through `points` (at least two), closed and filled or open.
+    fn path(&self, points: &[(f32, f32)], closed: bool) -> Option<ID2D1PathGeometry> {
+        let (first, rest) = points.split_first()?;
+        if rest.is_empty() {
+            return None;
+        }
+        let v: Vec<Vector2> = rest.iter().map(|p| Vector2 { x: p.0, y: p.1 }).collect();
+        // SAFETY: the render target is live; the factory, geometry and sink are owned COM
+        // references released on drop; `v` outlives AddLines; the sink is closed before the
+        // geometry is returned (documented order: Open, figures, Close).
+        unsafe {
+            let f: ID2D1Factory = self.rt.GetFactory().ok()?;
+            let g = f.CreatePathGeometry().ok()?;
+            let sink = g.Open().ok()?;
+            sink.BeginFigure(
+                Vector2 {
+                    x: first.0,
+                    y: first.1,
+                },
+                if closed {
+                    D2D1_FIGURE_BEGIN_FILLED
+                } else {
+                    D2D1_FIGURE_BEGIN_HOLLOW
+                },
+            );
+            sink.AddLines(&v);
+            sink.EndFigure(if closed {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            });
+            sink.Close().ok()?;
+            Some(g)
+        }
     }
 
     /// Fills a rounded rectangle with a vertical gradient from `top` to `bottom`.

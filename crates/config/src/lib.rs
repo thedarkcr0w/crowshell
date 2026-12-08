@@ -47,6 +47,10 @@ pub struct Settings {
     pub desktop: bool,
     /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
     pub files_show_hidden: bool,
+    /// The page Tasks opens on: one of [`TASKS_PAGES`].
+    pub tasks_start_page: String,
+    /// How often Tasks refreshes, in milliseconds: 500, 1000 or 4000; 0 is paused.
+    pub tasks_update_ms: u32,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -64,10 +68,23 @@ impl Default for Settings {
             all_displays: true,
             desktop: false,
             files_show_hidden: false,
+            tasks_start_page: "processes".into(),
+            tasks_update_ms: 1000,
             extra: Vec::new(),
         }
     }
 }
+
+/// Pages Tasks can open on (`tasks.start_page`).
+pub const TASKS_PAGES: [&str; 7] = [
+    "processes",
+    "performance",
+    "app_history",
+    "startup",
+    "users",
+    "details",
+    "services",
+];
 
 fn parse_bool(v: &str) -> Option<bool> {
     match v.to_ascii_lowercase().as_str() {
@@ -110,6 +127,16 @@ impl Settings {
                 "dock.all_displays" => parse_bool(v).map(|b| s.all_displays = b).is_some(),
                 "dock.desktop" => parse_bool(v).map(|b| s.desktop = b).is_some(),
                 "files.show_hidden" => parse_bool(v).map(|b| s.files_show_hidden = b).is_some(),
+                "tasks.start_page" => TASKS_PAGES
+                    .contains(&v)
+                    .then(|| s.tasks_start_page = v.to_string())
+                    .is_some(),
+                "tasks.update_ms" => v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| [0, 500, 1000, 4000].contains(n))
+                    .map(|n| s.tasks_update_ms = n)
+                    .is_some(),
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -139,7 +166,9 @@ impl Settings {
              dock.win_key = {}\n\
              dock.all_displays = {}\n\
              dock.desktop = {}\n\
-             files.show_hidden = {}\n",
+             files.show_hidden = {}\n\
+             tasks.start_page = {}\n\
+             tasks.update_ms = {}\n",
             self.replace_taskbar,
             self.tooltips,
             self.previews,
@@ -148,7 +177,9 @@ impl Settings {
             self.win_key,
             self.all_displays,
             self.desktop,
-            self.files_show_hidden
+            self.files_show_hidden,
+            self.tasks_start_page,
+            self.tasks_update_ms
         );
         for l in &self.extra {
             out.push_str(l);

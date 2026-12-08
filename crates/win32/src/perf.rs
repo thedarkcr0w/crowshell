@@ -27,6 +27,12 @@ pub struct Sample {
     pub vram_used: Option<u64>,
     /// 3D engine load summed over processes, percent; `None` without GPU counters.
     pub gpu: Option<f64>,
+    /// Processor performance against its base frequency, percent (above 100 while boosting);
+    /// times the base speed gives the current speed. `None` without the counter.
+    pub cpu_perf: Option<f64>,
+    /// Share of time the disks were busy, percent (Task Manager's "Active time"), the busiest
+    /// physical disk; `None` without the counter.
+    pub disk_active: Option<f64>,
 }
 
 /// An open PDH query with the counters CrowShell shows. Closed on drop.
@@ -42,6 +48,8 @@ pub struct Counters {
     zone_tenths: Option<PDH_HCOUNTER>,
     zone_kelvin: Option<PDH_HCOUNTER>,
     vram: Option<PDH_HCOUNTER>,
+    cpu_perf: Option<PDH_HCOUNTER>,
+    disk_idle: Option<PDH_HCOUNTER>,
 }
 
 const SUCCESS: u32 = 0;
@@ -100,6 +108,10 @@ impl Counters {
         ));
         let zone_kelvin = add(w!(r"\Thermal Zone Information(*)\Temperature"));
         let vram = add(w!(r"\GPU Adapter Memory(*)\Dedicated Usage"));
+        let cpu_perf = add(w!(
+            r"\Processor Information(_Total)\% Processor Performance"
+        ));
+        let disk_idle = add(w!(r"\PhysicalDisk(*)\% Idle Time"));
         // SAFETY: live query. The first collection only primes rate counters.
         unsafe { PdhCollectQueryData(query) };
         Ok(Self {
@@ -114,6 +126,8 @@ impl Counters {
             zone_tenths,
             zone_kelvin,
             vram,
+            cpu_perf,
+            disk_idle,
         })
     }
 
@@ -170,6 +184,14 @@ impl Counters {
                     .map(|(_, v)| *v as u64)
                     .max()
                     .filter(|v| *v > 0)
+            }),
+            cpu_perf: self.cpu_perf.map(|c| self.value(c)).filter(|v| *v > 0.0),
+            disk_active: self.disk_idle.and_then(|c| {
+                self.array(c)
+                    .iter()
+                    .filter(|(n, _)| n != "_Total")
+                    .map(|(_, idle)| (100.0 - idle).clamp(0.0, 100.0))
+                    .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
             }),
         }
     }

@@ -20,6 +20,19 @@ pub struct Row {
     pub app_name: String,
     /// Owns a window that the dock would list (an "app" rather than a background process).
     pub has_window: bool,
+    /// One of its windows has stopped answering messages ("Not responding").
+    pub hung: bool,
+    /// Part of Windows: its program is under the Windows folder, or it cannot be read at all
+    /// (protected system processes). Task Manager's "Windows processes" group.
+    pub windows_part: bool,
+    /// The program's publisher (CompanyName); `None` when unknown or not readable.
+    pub publisher: Option<String>,
+    /// Efficiency mode (EcoQoS); `None` when it cannot be read.
+    pub efficiency: Option<bool>,
+    /// Owner ("DOMAIN\user"), read only while a page needs it; `None` when not read or denied.
+    pub user: Option<String>,
+    /// CPU time used since the process started, 100 ns units; `None` when denied.
+    pub cpu_time: Option<u64>,
     pub name: Vec<u16>,
     pub name_lower: String,
     pub threads: u32,
@@ -54,6 +67,12 @@ pub struct Sampler {
     denied_pids: HashSet<u32>,
     paths: HashMap<u32, Option<String>>,
     names: HashMap<String, String>,
+    companies: HashMap<String, Option<String>>,
+    /// Owners by PID with the creation time they were read for.
+    users: HashMap<u32, (u64, Option<String>)>,
+    /// Read process owners in `sample` (the Users and Details pages show them).
+    pub want_users: bool,
+    windows_dir: String,
     gpu: Option<crow_win32::perf::GpuByProcess>,
     prev_sys: Option<(u64, u64)>,
     prev_at: Option<Instant>,
@@ -62,6 +81,8 @@ pub struct Sampler {
     pub cpu: f32,
     pub history: VecDeque<f32>,
     pub memory: Option<procs::Memory>,
+    /// Commit, cache and pools; `None` when it cannot be read.
+    pub performance: Option<procs::Performance>,
     pub threads: u64,
     pub handles: u64,
     pub denied: usize,
@@ -77,6 +98,13 @@ impl Sampler {
             denied_pids: HashSet::new(),
             paths: HashMap::new(),
             names: HashMap::new(),
+            companies: HashMap::new(),
+            users: HashMap::new(),
+            want_users: false,
+            windows_dir: std::env::var("SystemRoot")
+                .unwrap_or_else(|_| r"C:\Windows".into())
+                .to_lowercase()
+                + "\\",
             gpu: crow_win32::perf::GpuByProcess::open().ok(),
             prev_sys: None,
             prev_at: None,
@@ -84,6 +112,7 @@ impl Sampler {
             cpu: 0.0,
             history: VecDeque::with_capacity(HISTORY),
             memory: None,
+            performance: None,
             threads: 0,
             handles: 0,
             denied: 0,
@@ -104,15 +133,21 @@ impl Sampler {
         self.tracked.retain(|p, _| live.contains(p));
         self.denied_pids.retain(|p| live.contains(p));
         self.paths.retain(|p, _| live.contains(p));
+        self.users.retain(|p, _| live.contains(p));
         let gpu = self.gpu.as_ref().map(|g| g.sample());
 
-        let with_windows: HashSet<u32> = crow_win32::toplevel::enumerate()
-            .into_iter()
-            .filter(|h| {
-                crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
-            })
-            .filter_map(|h| h.process_id())
-            .collect();
+        let (mut with_windows, mut hung) = (HashSet::new(), HashSet::new());
+        for h in crow_win32::toplevel::enumerate() {
+            if crow_win32::toplevel::eligibility(h) != crow_win32::toplevel::Eligibility::Listed {
+                continue;
+            }
+            if let Some(pid) = h.process_id() {
+                with_windows.insert(pid);
+                if h.is_hung() {
+                    hung.insert(pid);
+                }
+            }
+        }
 
         let mut rows = Vec::with_capacity(entries.len());
         let (mut threads, mut handles, mut denied) = (0u64, 0u64, 0usize);
@@ -151,12 +186,27 @@ impl Sampler {
                     .clone(),
                 None => e.exe.trim_end_matches(".exe").to_string(),
             };
+            let publisher = path.as_ref().and_then(|p| {
+                self.companies
+                    .entry(p.to_lowercase())
+                    .or_insert_with(|| crow_win32::process::file_company(p))
+                    .clone()
+            });
+            let windows_part = path
+                .as_ref()
+                .is_none_or(|p| p.to_lowercase().starts_with(&self.windows_dir));
             let mut row = Row {
                 pid: e.pid,
                 parent: e.parent,
                 path,
                 app_name,
                 has_window: with_windows.contains(&e.pid),
+                hung: hung.contains(&e.pid),
+                windows_part,
+                publisher,
+                efficiency: None,
+                user: None,
+                cpu_time: None,
                 name_lower: e.exe.to_lowercase(),
                 name: e.exe.encode_utf16().collect(),
                 threads: e.threads,
@@ -201,6 +251,19 @@ impl Sampler {
                     row.io_total = io.map(|(r, w, _)| (r, w));
                     row.created = t.proc.created;
                     row.priority = t.proc.priority();
+                    row.efficiency = t.proc.efficiency();
+                    row.cpu_time = Some(cpu);
+                    if self.want_users {
+                        let created = t.proc.created;
+                        let u = self
+                            .users
+                            .entry(e.pid)
+                            .or_insert_with(|| (created, t.proc.user()));
+                        if u.0 != created {
+                            *u = (created, t.proc.user());
+                        }
+                        row.user = u.1.clone();
+                    }
                 }
                 None => denied += 1,
             }
@@ -226,23 +289,13 @@ impl Sampler {
         }
         self.history.push_back(self.cpu);
         self.memory = procs::memory();
+        self.performance = procs::performance();
         self.last_cost_ms = started.elapsed().as_secs_f32() * 1000.0;
     }
 
     /// The user owning `pid`, read on demand (it is not needed every second).
     pub fn user_of(&self, pid: u32) -> Option<String> {
         self.tracked.get(&pid).and_then(|t| t.proc.user())
-    }
-}
-
-/// "1d 3h 12m", "3h 12m" or "12m".
-pub fn uptime(ms: u64) -> String {
-    let m = ms / 60_000;
-    let (d, h, m) = (m / 1440, (m / 60) % 24, m % 60);
-    match (d, h) {
-        (0, 0) => format!("{m}m"),
-        (0, _) => format!("{h}h {m}m"),
-        _ => format!("{d}d {h}h {m}m"),
     }
 }
 
@@ -256,31 +309,14 @@ pub fn bytes(b: u64) -> String {
     }
 }
 
-/// "0 MB/s", "1.2 MB/s", "340 KB/s".
-pub fn io_rate(bps: f64) -> String {
-    if bps < 1024.0 {
-        "0 MB/s".into()
-    } else if bps < 1_048_576.0 {
-        format!("{:.0} KB/s", bps / 1024.0)
-    } else {
-        format!("{:.1} MB/s", bps / 1_048_576.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn formats() {
-        assert_eq!(uptime(5 * 60_000), "5m");
-        assert_eq!(uptime((3 * 60 + 12) * 60_000), "3h 12m");
-        assert_eq!(uptime((26 * 60 + 1) * 60_000), "1d 2h 1m");
         assert_eq!(bytes(812 * 1_048_576), "812 MB");
         assert_eq!(bytes(1536 * 1_048_576), "1.5 GB");
-        assert_eq!(io_rate(10.0), "0 MB/s");
-        assert_eq!(io_rate(2048.0), "2 KB/s");
-        assert_eq!(io_rate(3.0 * 1_048_576.0), "3.0 MB/s");
     }
 
     #[test]

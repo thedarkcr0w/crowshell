@@ -294,6 +294,35 @@ impl Proc {
         })
     }
 
+    /// Whether Efficiency mode (EcoQoS execution-speed throttling) is on; `None` when it
+    /// cannot be read (Microsoft Learn: `GetProcessInformation`, `ProcessPowerThrottling`).
+    pub fn efficiency(&self) -> Option<bool> {
+        use windows::Win32::System::Threading::{
+            GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+            ProcessPowerThrottling,
+        };
+        let mut s = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ..Default::default()
+        };
+        // SAFETY: owned live handle; `s` is the documented struct for this class, its size is
+        // passed, and it outlives the call.
+        unsafe {
+            GetProcessInformation(
+                self.handle,
+                ProcessPowerThrottling,
+                &mut s as *mut _ as *mut core::ffi::c_void,
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        }
+        .ok()?;
+        Some(
+            s.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0
+                && s.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0,
+        )
+    }
+
     /// "DOMAIN\user" of the process token, or `None` when it cannot be read.
     pub fn user(&self) -> Option<String> {
         use windows::Win32::Security::{
@@ -371,6 +400,93 @@ pub fn set_priority(pid: u32, p: Priority) -> crate::Result<()> {
     r
 }
 
+/// System-wide memory and object counts (Microsoft Learn: `GetPerformanceInfo`). Sizes in
+/// bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Performance {
+    /// Committed memory now, and the most that can be committed (RAM plus page files).
+    pub commit_total: u64,
+    pub commit_limit: u64,
+    /// System cache, standby list included (Task Manager's "Cached").
+    pub cache: u64,
+    pub paged_pool: u64,
+    pub nonpaged_pool: u64,
+    pub handles: u32,
+    pub processes: u32,
+    pub threads: u32,
+}
+
+pub fn performance() -> Option<Performance> {
+    use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut p = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `p` outlives the call and its size is passed.
+    unsafe { GetPerformanceInfo(&mut p, p.cb) }.ok()?;
+    let page = p.PageSize as u64;
+    Some(Performance {
+        commit_total: p.CommitTotal as u64 * page,
+        commit_limit: p.CommitLimit as u64 * page,
+        cache: p.SystemCache as u64 * page,
+        paged_pool: p.KernelPaged as u64 * page,
+        nonpaged_pool: p.KernelNonpaged as u64 * page,
+        handles: p.HandleCount,
+        processes: p.ProcessCount,
+        threads: p.ThreadCount,
+    })
+}
+
+/// Turns Efficiency mode on or off for a process, as Task Manager does (Microsoft Learn:
+/// `SetProcessInformation` with `ProcessPowerThrottling`, and `SetPriorityClass`): on is
+/// EcoQoS execution-speed throttling plus idle priority; off releases the throttling to the
+/// system's choice and restores normal priority.
+pub fn set_efficiency(pid: u32, on: bool) -> crate::Result<()> {
+    use windows::Win32::System::Threading::{
+        IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        PROCESS_SET_INFORMATION, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        // Off: clear the control bit so the system decides again (documented way to release).
+        ControlMask: if on {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+        StateMask: if on {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    // SAFETY: the handle is closed below on every path.
+    let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid)? };
+    // SAFETY: valid handle with set-information access; `state` is the documented struct for
+    // this class and outlives the call.
+    let r = unsafe {
+        SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            &state as *const _ as *const core::ffi::c_void,
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    }
+    .and_then(|()| {
+        let class = if on {
+            IDLE_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        // SAFETY: as above.
+        unsafe { SetPriorityClass(h, class) }
+    });
+    // SAFETY: closes the handle opened above.
+    let _ = unsafe { CloseHandle(h) };
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +505,11 @@ mod tests {
         assert!(memory().unwrap().total > 0);
         assert!(processor_count() >= 1);
         assert!(system_times().is_some());
+        assert!(
+            p.efficiency().is_some(),
+            "own process answers the throttling query"
+        );
+        let perf = performance().unwrap();
+        assert!(perf.commit_total > 0 && perf.processes > 0 && perf.threads > 0);
     }
 }

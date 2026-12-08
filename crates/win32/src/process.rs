@@ -84,6 +84,17 @@ pub fn current_memory() -> MemoryInfo {
 /// The "FileDescription" of an executable's version resource, which is the name apps are
 /// shown under (for example "Google Chrome"). `None` when the file has no version resource.
 pub fn file_description(path: &str) -> Option<String> {
+    version_string(path, "FileDescription")
+}
+
+/// The "CompanyName" of an executable's version resource (Task Manager's "Publisher").
+pub fn file_company(path: &str) -> Option<String> {
+    version_string(path, "CompanyName")
+}
+
+/// A string from the first string table of a file's version resource (Microsoft Learn:
+/// `GetFileVersionInfoW`, `VerQueryValueW`).
+fn version_string(path: &str, field: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
     };
@@ -137,9 +148,7 @@ pub fn file_description(path: &str) -> Option<String> {
             core::ptr::read_unaligned(ptr.add(2) as *const u16),
         )
     };
-    let (ptr, len) = query(&format!(
-        "\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription"
-    ))?;
+    let (ptr, len) = query(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}"))?;
     // SAFETY: string values are `len` UTF-16 units (including the terminator) inside `block`.
     let units = unsafe { core::slice::from_raw_parts(ptr as *const u16, len as usize) };
     let s = String::from_utf16_lossy(units);

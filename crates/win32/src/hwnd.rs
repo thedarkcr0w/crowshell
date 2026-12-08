@@ -51,6 +51,13 @@ impl Hwnd {
         unsafe { IsIconic(self.raw()).as_bool() }
     }
 
+    /// The window has not answered messages for a while (Task Manager's "Not responding";
+    /// Microsoft Learn: `IsHungAppWindow`). Never blocks.
+    pub fn is_hung(self) -> bool {
+        // SAFETY: a plain query on a window handle; a stale one reports not hung.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(self.raw()).as_bool() }
+    }
+
     /// Window text. For windows of other processes this reads the text the window manager
     /// stores and does not send `WM_GETTEXT`, so a hung target cannot block the caller.
     pub fn title(self) -> String {
