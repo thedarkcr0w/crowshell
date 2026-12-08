@@ -45,6 +45,8 @@ pub struct Settings {
     /// CrowShell draws the desktop (wallpaper and icons, `crowshell-files --desktop`) on the
     /// main display. Off by default: Explorer's desktop is shown.
     pub desktop: bool,
+    /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
+    pub files_show_hidden: bool,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -61,6 +63,7 @@ impl Default for Settings {
             win_key: true,
             all_displays: true,
             desktop: false,
+            files_show_hidden: false,
             extra: Vec::new(),
         }
     }
@@ -106,6 +109,7 @@ impl Settings {
                 "dock.win_key" => parse_bool(v).map(|b| s.win_key = b).is_some(),
                 "dock.all_displays" => parse_bool(v).map(|b| s.all_displays = b).is_some(),
                 "dock.desktop" => parse_bool(v).map(|b| s.desktop = b).is_some(),
+                "files.show_hidden" => parse_bool(v).map(|b| s.files_show_hidden = b).is_some(),
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -134,7 +138,8 @@ impl Settings {
              dock.tray_host = {}\n\
              dock.win_key = {}\n\
              dock.all_displays = {}\n\
-             dock.desktop = {}\n",
+             dock.desktop = {}\n\
+             files.show_hidden = {}\n",
             self.replace_taskbar,
             self.tooltips,
             self.previews,
@@ -142,7 +147,8 @@ impl Settings {
             self.tray_host,
             self.win_key,
             self.all_displays,
-            self.desktop
+            self.desktop,
+            self.files_show_hidden
         );
         for l in &self.extra {
             out.push_str(l);

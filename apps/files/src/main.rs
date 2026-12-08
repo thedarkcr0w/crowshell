@@ -8,6 +8,9 @@
 //! refreshes itself when its contents change (a change notification on a worker thread; no
 //! polling).
 //!
+//! Hidden items: the menu's "Show hidden items" (or Ctrl+H) lists hidden and system items,
+//! dimmed; the choice is saved (`files.show_hidden` in CrowShell's settings) for every window.
+//!
 //! Keys as in Explorer: Ctrl+N new window, Alt+Enter Properties, Ctrl+Shift+C copy as path,
 //! Ctrl+D delete, F2 rename, Ctrl+Z undo (deletes included: the items come back from the
 //! Recycle Bin).
@@ -146,6 +149,7 @@ const MI_PIN: usize = 25;
 const MI_UNPIN: usize = 26;
 const MI_DISPLAY: usize = 27;
 const MI_PERSONALIZE: usize = 28;
+const MI_HIDDEN: usize = 29;
 
 /// The Recycle Bin's place in the sidebar and as the "folder" shown.
 const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
@@ -386,6 +390,8 @@ struct Model {
     wall: Option<Image>,
     /// Where the desktop's icons go (the work area, client DIPs).
     desk_area: Rect,
+    /// Hidden and system items are listed (saved setting `files.show_hidden`).
+    show_hidden: bool,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -468,6 +474,7 @@ impl Model {
             desktop: false,
             wall: None,
             desk_area: Rect::new(0.0, 0.0, 0.0, 0.0),
+            show_hidden: crow_config::Settings::load().files_show_hidden,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -647,7 +654,7 @@ impl Model {
             self.descending = true;
             self.read_recent()
         } else {
-            listing::read(&dir, false)
+            listing::read(&dir, self.show_hidden)
         };
         match read {
             Ok(entries) => {
@@ -734,6 +741,20 @@ impl Model {
         }
     }
 
+    /// Shows or hides hidden items here and saves the choice for every Files window.
+    fn toggle_hidden(&mut self) {
+        let mut s = crow_config::Settings::load();
+        s.files_show_hidden = !self.show_hidden;
+        self.show_hidden = s.files_show_hidden;
+        let saved = s.save();
+        self.reload();
+        self.note = Some(match saved {
+            Ok(()) if self.show_hidden => ("Hidden items are shown (dimmed)".into(), false),
+            Ok(()) => ("Hidden items are hidden".into(), false),
+            Err(e) => (format!("Couldn't save the choice: {e}"), true),
+        });
+    }
+
     fn is_pinned(&self, p: &Path) -> bool {
         self.pins.iter().any(|q| pins::same(q, p))
     }
@@ -786,7 +807,7 @@ impl Model {
         } else if self.desktop {
             desktop::read(&self.cwd)
         } else {
-            listing::read(&self.cwd, false)
+            listing::read(&self.cwd, self.show_hidden)
         };
         if let Ok(entries) = read {
             self.entries = entries;
@@ -2628,6 +2649,16 @@ impl App {
                 ]
             }
             None => vec![
+                item(
+                    MI_HIDDEN,
+                    '\u{E7B3}',
+                    if self.model.show_hidden {
+                        "Hide hidden items"
+                    } else {
+                        "Show hidden items"
+                    },
+                    false,
+                ),
                 item(MI_NEW_FOLDER, '\u{E8F4}', "New folder", false),
                 item(MI_NEW_TEXT, '\u{E8A5}', "New text document", false),
                 item(MI_PASTE, '\u{E77F}', "Paste", false),
@@ -3231,6 +3262,7 @@ impl App {
             }
             MI_EMPTY => self.submit(win, fileops::Op::Empty, Vec::new(), None, false),
             MI_PIN | MI_UNPIN => self.model.set_pinned(&path, id == MI_PIN),
+            MI_HIDDEN => self.model.toggle_hidden(),
             MI_DISPLAY | MI_PERSONALIZE => {
                 let page = if id == MI_DISPLAY {
                     "display"
@@ -3557,8 +3589,10 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_ACTIVATE => {
-                // Coming back to the window: show changes made meanwhile.
+                // Coming back to the window: show changes made meanwhile (another window may
+                // have changed the hidden-items choice too).
                 if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE {
+                    self.model.show_hidden = crow_config::Settings::load().files_show_hidden;
                     self.model.reload();
                     win.invalidate();
                 }
@@ -3882,6 +3916,9 @@ impl WindowHandler for App {
                     self.copy_selection(win, k == b'X' as u16);
                 } else if k == b'D' as u16 {
                     self.delete_selected(win, false);
+                } else if k == b'H' as u16 && !self.model.desktop {
+                    self.model.toggle_hidden();
+                    win.invalidate();
                 } else if k == b'N' as u16 && !msg::key_down(VK_SHIFT) {
                     self.new_window();
                 } else if k == b'V' as u16 {
@@ -3960,7 +3997,7 @@ impl WindowHandler for App {
                         SEARCH_PROGRESS,
                         m.cwd.clone(),
                         m.query.trim().to_string(),
-                        false,
+                        m.show_hidden,
                     ));
                     m.scroll = 0.0;
                     m.marked.clear();
