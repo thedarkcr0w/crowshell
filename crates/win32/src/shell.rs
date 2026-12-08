@@ -40,7 +40,7 @@ pub struct AppEntry {
     pub icon: Option<Bgra>,
 }
 
-fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
+pub(crate) fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
     // SAFETY: live item; the returned string is CoTaskMemAlloc'd, read once and freed once.
     unsafe {
         let p = item.GetDisplayName(kind).ok()?;

@@ -37,6 +37,7 @@ pub mod power;
 pub mod process;
 pub mod procs;
 pub mod pty;
+pub mod recycle;
 pub mod services;
 pub mod session;
 pub mod shell;

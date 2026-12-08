@@ -14,10 +14,30 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crow_win32::Win;
 use crow_win32::files::{self, FileOp};
+use crow_win32::recycle;
+
+/// What a job does: a file operation, or one on Recycle Bin items (their `items` are the
+/// shell parsing names from `recycle::list`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    File(FileOp),
+    /// Put recycled items back where they came from.
+    Restore,
+    /// Delete recycled items for good (Windows asks first).
+    Purge,
+    /// Empty the whole Recycle Bin (Windows asks first; `items` is empty).
+    Empty,
+}
+
+impl From<FileOp> for Op {
+    fn from(f: FileOp) -> Self {
+        Op::File(f)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Job {
-    pub op: FileOp,
+    pub op: Op,
     pub items: Vec<PathBuf>,
     /// The destination folder of a copy or move.
     pub dest: Option<PathBuf>,
@@ -58,9 +78,21 @@ impl Ops {
                 let _com = crow_win32::com::init_sta();
                 for job in jobs {
                     let before = job.dest.as_deref().map(names);
-                    let result =
-                        files::perform(Some(owner), job.op, &job.items, job.dest.as_deref())
-                            .map_err(|e| e.message());
+                    let parsing = || -> Vec<String> {
+                        job.items
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect()
+                    };
+                    let result = match job.op {
+                        Op::File(f) => {
+                            files::perform(Some(owner), f, &job.items, job.dest.as_deref())
+                        }
+                        Op::Restore => recycle::restore(Some(owner), &parsing()).map(|()| true),
+                        Op::Purge => recycle::delete(Some(owner), &parsing()).map(|()| true),
+                        Op::Empty => recycle::empty(Some(owner)).map(|()| true),
+                    }
+                    .map_err(|e| e.message());
                     let created = match (&job.dest, before) {
                         (Some(d), Some(before)) => {
                             let mut v: Vec<PathBuf> =
@@ -90,7 +122,7 @@ impl Ops {
     }
 
     pub fn submit(&mut self, job: Job) {
-        if !job.items.is_empty() && self.tx.send(job).is_ok() {
+        if (!job.items.is_empty() || job.op == Op::Empty) && self.tx.send(job).is_ok() {
             self.busy += 1;
         }
     }
@@ -129,8 +161,8 @@ impl Undo {
             return None;
         }
         match d.job.op {
-            FileOp::Copy => Some(Undo::Copied(d.created.clone())),
-            FileOp::Move => {
+            Op::File(FileOp::Copy) => Some(Undo::Copied(d.created.clone())),
+            Op::File(FileOp::Move) => {
                 let mut parents = d.job.items.iter().filter_map(|p| p.parent());
                 let first = parents.next()?.to_path_buf();
                 parents.all(|p| p == first).then(|| Undo::Moved {
@@ -138,7 +170,7 @@ impl Undo {
                     back_to: first,
                 })
             }
-            FileOp::Recycle | FileOp::Delete => None,
+            _ => None,
         }
     }
 
@@ -196,7 +228,7 @@ mod tests {
     fn done(op: FileOp, items: &[&str], created: &[&str]) -> Done {
         Done {
             job: Job {
-                op,
+                op: op.into(),
                 items: items.iter().map(PathBuf::from).collect(),
                 dest: Some(PathBuf::from(r"D:\dest")),
                 record: true,

@@ -22,7 +22,9 @@
 //! drag out to other apps and to Explorer; the drag runs on its own thread (`SHDoDragDrop`
 //! has a modal loop, which must not run in this window's handler).
 //!
-//! PARTIAL: a recycled item is brought back from the Recycle Bin, not by Ctrl+Z.
+//! Recycle Bin (sidebar): what was deleted, from where and when; Restore, Delete permanently,
+//! Restore all and Empty Recycle Bin (the items' own shell verbs and `SHEmptyRecycleBinW`, on
+//! the worker). Dropping files on the sidebar's Recycle Bin recycles them.
 //!
 //! ```text
 //! crowshell-files [folder]                   # open the window
@@ -97,6 +99,27 @@ const MI_COPY: usize = 10;
 const MI_PASTE: usize = 11;
 const MI_RENAME: usize = 12;
 const MI_UNDO: usize = 13;
+const MI_RESTORE: usize = 14;
+const MI_PURGE: usize = 15;
+const MI_RESTORE_ALL: usize = 16;
+const MI_EMPTY: usize = 17;
+
+/// The Recycle Bin's place in the sidebar and as the "folder" shown.
+const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
+
+fn is_recycle_bin(p: &Path) -> bool {
+    p.as_os_str() == RECYCLE_BIN
+}
+
+/// A folder's name as shown in tabs, the title and the filter field.
+fn folder_label(p: &Path) -> String {
+    if is_recycle_bin(p) {
+        return "Recycle Bin".into();
+    }
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.to_string_lossy().into_owned())
+}
 
 use crow_theme::window::{
     BASE_MICA, BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED, SIDEBAR_TINT,
@@ -279,6 +302,10 @@ struct Model {
     undo: Vec<fileops::Undo>,
     /// The folder a drag from another place would drop into (highlighted).
     drop_hover: Option<PathBuf>,
+    /// In the Recycle Bin: where each item (by parsing name) was deleted from.
+    recycled_from: HashMap<PathBuf, String>,
+    /// Bytes in the Recycle Bin of every drive (folders included), when Windows answered.
+    recycle_bytes: Option<u64>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -352,6 +379,8 @@ impl Model {
             rename: None,
             undo: Vec::new(),
             drop_hover: None,
+            recycled_from: HashMap::new(),
+            recycle_bytes: None,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -379,6 +408,12 @@ impl Model {
                 }));
             }
         }
+        s.push(SideLine::Place(Place {
+            glyph: '\u{E74D}',
+            label: "Recycle Bin".into(),
+            path: RECYCLE_BIN.into(),
+            space: None,
+        }));
         s.push(SideLine::Header("This PC"));
         for d in files::drives() {
             let letter = d.root.trim_end_matches('\\').to_string();
@@ -397,12 +432,47 @@ impl Model {
         self.sidebar = s;
     }
 
+    /// The Recycle Bin as entries: the original name, the deletion time as the date, and where
+    /// it came from (kept in `recycled_from`).
+    fn read_recycle_bin(&mut self) -> std::io::Result<Vec<Entry>> {
+        let items = crow_win32::recycle::list().map_err(|e| std::io::Error::other(e.message()))?;
+        self.recycled_from.clear();
+        self.recycle_bytes = crow_win32::recycle::totals().map(|(_, bytes)| bytes);
+        Ok(items
+            .into_iter()
+            .map(|r| {
+                let path = PathBuf::from(&r.parsing);
+                if let Some(from) = r.from {
+                    self.recycled_from.insert(path.clone(), from);
+                }
+                Entry {
+                    name_lower: r.name.to_lowercase(),
+                    name: r.name,
+                    path,
+                    is_dir: r.is_dir,
+                    size: r.size,
+                    modified: r.deleted.map(|t| t as u64),
+                    hidden: false,
+                }
+            })
+            .collect())
+    }
+
+    fn in_recycle_bin(&self) -> bool {
+        is_recycle_bin(&self.cwd)
+    }
+
     /// Reads `dir` and shows it; `record` pushes the current folder on the back stack.
     fn open_dir(&mut self, dir: PathBuf, record: bool) {
         if self.analysis.as_ref().is_some_and(|a| a.root() != dir) {
             self.analysis = None;
         }
-        match listing::read(&dir, false) {
+        let read = if is_recycle_bin(&dir) {
+            self.read_recycle_bin()
+        } else {
+            listing::read(&dir, false)
+        };
+        match read {
             Ok(entries) => {
                 if record && !self.cwd.as_os_str().is_empty() && self.cwd != dir {
                     self.back.push(core::mem::take(&mut self.cwd));
@@ -474,7 +544,12 @@ impl Model {
 
     fn reload(&mut self) {
         let keep = self.selected_entry().map(|e| e.path.clone());
-        if let Ok(entries) = listing::read(&self.cwd, false) {
+        let read = if self.in_recycle_bin() {
+            self.read_recycle_bin()
+        } else {
+            listing::read(&self.cwd, false)
+        };
+        if let Ok(entries) = read {
             self.entries = entries;
             self.error = None;
         }
@@ -560,6 +635,9 @@ impl Model {
     }
 
     fn type_text(&self, e: &Entry) -> String {
+        if self.in_recycle_bin() {
+            return self.recycled_from.get(&e.path).cloned().unwrap_or_default();
+        }
         if e.is_dir {
             return "File folder".into();
         }
@@ -627,6 +705,13 @@ impl Model {
     }
 
     fn go_up(&mut self) {
+        if self.in_recycle_bin() {
+            // Up from the Recycle Bin is the Desktop, as in Explorer.
+            if let Some(d) = files::known_folder(Known::Desktop) {
+                self.open_dir(d.into(), true);
+            }
+            return;
+        }
         if let Some(parent) = self.cwd.parent().map(Path::to_path_buf) {
             self.open_dir(parent, true);
         }
@@ -635,6 +720,12 @@ impl Model {
     /// Opens the selected entry: folders in place, files with their default app.
     fn activate(&mut self) -> Option<String> {
         let e = self.selected_entry()?.clone();
+        if self.in_recycle_bin() {
+            return Some(format!(
+                "Restore {} to open it (right-click, Restore)",
+                e.name
+            ));
+        }
         if e.is_dir {
             self.open_dir(e.path, true);
             None
@@ -763,9 +854,7 @@ impl Model {
         } else {
             &self.tabs[i].cwd
         };
-        p.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.to_string_lossy().into_owned())
+        folder_label(p)
     }
 
     /// Tab rectangles and the "+" button.
@@ -1037,7 +1126,10 @@ impl Model {
         let field = self.path_field(size);
         let mut parts: Vec<(String, PathBuf)> = Vec::new();
         let mut acc = PathBuf::new();
-        for c in self.cwd.components() {
+        if self.in_recycle_bin() {
+            parts.push(("Recycle Bin".into(), self.cwd.clone()));
+        }
+        for c in self.cwd.components().filter(|_| !self.in_recycle_bin()) {
             acc.push(c.as_os_str());
             let label = match c {
                 std::path::Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
@@ -1241,9 +1333,12 @@ impl Model {
             if self.hover == Some(Hit::Column(sort)) {
                 c.fill_round_rect(r.inset(0.0, 2.0), 8.0, CARD);
             }
+            let bin = self.in_recycle_bin();
             let name = match sort {
                 Sort::Name => "Name",
+                Sort::Modified if bin => "Date deleted",
                 Sort::Modified => "Date modified",
+                Sort::Type if bin => "Original location",
                 Sort::Type => "Type",
                 Sort::Size => "Size",
             };
@@ -1468,11 +1563,7 @@ impl Model {
         );
         let tr = Rect::new(s.x + 32.0, s.y, s.w - 40.0, s.h);
         if self.query.is_empty() {
-            let name = self
-                .cwd
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.cwd.to_string_lossy().into_owned());
+            let name = folder_label(&self.cwd);
             c.text(
                 &utf16(&format!("Filter {name}")),
                 &self.st.search,
@@ -1725,8 +1816,10 @@ impl Model {
             return z;
         }
         let t = self.table(size);
-        z.push(zone(t, &self.cwd));
-        for k in self.visible(size) {
+        if !self.in_recycle_bin() {
+            z.push(zone(t, &self.cwd));
+        }
+        for k in self.visible(size).filter(|_| !self.in_recycle_bin()) {
             let e = &self.entries[self.view[k]];
             if !e.is_dir {
                 continue;
@@ -1796,7 +1889,12 @@ impl Model {
                 None => format!("{} selected", e.name),
             });
         }
-        if let Some((free, total)) = files::free_space(&self.cwd.to_string_lossy()) {
+        if self.in_recycle_bin() {
+            let bytes = self
+                .recycle_bytes
+                .unwrap_or_else(|| self.entries.iter().filter_map(|e| e.size).sum());
+            parts.push(format!("{} in the Recycle Bin", listing::size_text(bytes)));
+        } else if let Some((free, total)) = files::free_space(&self.cwd.to_string_lossy()) {
             parts.push(format!(
                 "{} free of {}",
                 listing::size_text(free),
@@ -1990,6 +2088,11 @@ impl App {
         if self.watching == self.model.cwd && self.watch.is_some() {
             return;
         }
+        if self.model.in_recycle_bin() {
+            self.watch = None;
+            self.watching = self.model.cwd.clone();
+            return;
+        }
         self.watch = None;
         self.watching = self.model.cwd.clone();
         match files::Watch::start(&self.model.cwd, win, FOLDER_CHANGED) {
@@ -2009,7 +2112,19 @@ impl App {
             label: label.into(),
             danger,
         };
+        let in_bin = self.model.in_recycle_bin();
         let entries = match &target {
+            Some(_) if in_bin => vec![
+                item(MI_RESTORE, '\u{E777}', "Restore", false),
+                Separator,
+                item(MI_PURGE, '\u{E74D}', "Delete permanently", true),
+            ],
+            None if in_bin => vec![
+                item(MI_RESTORE_ALL, '\u{E777}', "Restore all items", false),
+                item(MI_REFRESH, '\u{E72C}', "Refresh", false),
+                Separator,
+                item(MI_EMPTY, '\u{E74D}', "Empty Recycle Bin", true),
+            ],
             Some(p) => {
                 let is_dir = p.is_dir();
                 vec![
@@ -2067,6 +2182,10 @@ impl App {
         if items.is_empty() {
             return;
         }
+        if self.model.in_recycle_bin() {
+            self.submit(win, fileops::Op::Purge, items, None, false);
+            return;
+        }
         let op = if permanently {
             files::FileOp::Delete
         } else {
@@ -2078,24 +2197,34 @@ impl App {
     fn submit(
         &mut self,
         win: Win,
-        op: files::FileOp,
+        op: impl Into<fileops::Op>,
         items: Vec<PathBuf>,
         dest: Option<PathBuf>,
         record: bool,
     ) {
+        let op = op.into();
         let Some(ops) = self.ops.as_mut() else {
             self.model.note = Some(("File operations are unavailable".into(), true));
             return;
         };
         let what = match items.len() {
-            1 => fileops::file_name(&items[0]),
+            0 => "everything".to_string(),
+            1 => self
+                .model
+                .entries
+                .iter()
+                .find(|e| e.path == items[0])
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| fileops::file_name(&items[0])),
             n => format!("{n} items"),
         };
         let verb = match op {
-            files::FileOp::Copy => "Copying",
-            files::FileOp::Move => "Moving",
-            files::FileOp::Recycle => "Moving to the Recycle Bin:",
-            files::FileOp::Delete => "Deleting",
+            fileops::Op::File(files::FileOp::Copy) => "Copying",
+            fileops::Op::File(files::FileOp::Move) => "Moving",
+            fileops::Op::File(files::FileOp::Recycle) => "Moving to the Recycle Bin:",
+            fileops::Op::File(files::FileOp::Delete) | fileops::Op::Purge => "Deleting",
+            fileops::Op::Restore => "Restoring",
+            fileops::Op::Empty => "Emptying the Recycle Bin:",
         };
         ops.submit(fileops::Job {
             op,
@@ -2110,6 +2239,9 @@ impl App {
     /// Drags the selection (with entry `k` in it) out of the window, on a thread of its own:
     /// `SHDoDragDrop` runs a modal loop until the drop, which must not run in this handler.
     fn start_drag(&mut self, win: Win, k: usize) {
+        if self.model.in_recycle_bin() {
+            return;
+        }
         if !self.model.is_sel(k) {
             self.model.select_only(k);
         }
@@ -2137,6 +2269,9 @@ impl App {
 
     /// Ctrl+C / Ctrl+X: the selection to the clipboard, as Explorer does.
     fn copy_selection(&mut self, win: Win, cut: bool) {
+        if self.model.in_recycle_bin() {
+            return; // restore first
+        }
         let items = self.model.selection();
         if items.is_empty() {
             return;
@@ -2169,6 +2304,9 @@ impl App {
 
     /// Ctrl+V: files from the clipboard into the current folder (moved when they were cut).
     fn paste(&mut self, win: Win) {
+        if self.model.in_recycle_bin() {
+            return;
+        }
         let Some((items, cut)) = crow_win32::clipboard::get_files(win) else {
             self.model.note = Some(("There are no files on the clipboard".into(), false));
             win.invalidate();
@@ -2193,6 +2331,9 @@ impl App {
     }
 
     fn start_rename(&mut self, win: Win) {
+        if self.model.in_recycle_bin() {
+            return;
+        }
         let Some(e) = self.model.selected_entry().cloned() else {
             return;
         };
@@ -2318,16 +2459,21 @@ impl App {
             } else {
                 format!("{n} items")
             };
+            use fileops::Op;
             self.model.note = Some(match (&d.result, d.job.op) {
                 (Err(e), _) => (format!("Couldn't finish: {e}"), true),
                 (Ok(false), _) => ("Cancelled; some items may have been done".into(), false),
                 (Ok(true), _) if !d.job.record => ("Undone".into(), false),
-                (Ok(true), files::FileOp::Copy) => (format!("Copied {what}"), false),
-                (Ok(true), files::FileOp::Move) => (format!("Moved {what}"), false),
-                (Ok(true), files::FileOp::Recycle) => {
+                (Ok(true), Op::File(files::FileOp::Copy)) => (format!("Copied {what}"), false),
+                (Ok(true), Op::File(files::FileOp::Move)) => (format!("Moved {what}"), false),
+                (Ok(true), Op::File(files::FileOp::Recycle)) => {
                     (format!("Moved {what} to the Recycle Bin"), false)
                 }
-                (Ok(true), files::FileOp::Delete) => (format!("Deleted {what}"), false),
+                (Ok(true), Op::File(files::FileOp::Delete) | Op::Purge) => {
+                    ("Deleted for good".into(), false)
+                }
+                (Ok(true), Op::Restore) => ("Restored to where it was".into(), false),
+                (Ok(true), Op::Empty) => ("The Recycle Bin is empty".into(), false),
             });
             // Select what a copy or move made here.
             if d.job.dest.as_deref() == Some(self.model.cwd.as_path()) && !d.created.is_empty() {
@@ -2380,6 +2526,25 @@ impl App {
                 };
                 self.delete(win, items, false);
             }
+            MI_RESTORE | MI_PURGE => {
+                let items = self.model.selection();
+                let items = if items.contains(&path) {
+                    items
+                } else {
+                    vec![path]
+                };
+                let op = if id == MI_RESTORE {
+                    fileops::Op::Restore
+                } else {
+                    fileops::Op::Purge
+                };
+                self.submit(win, op, items, None, false);
+            }
+            MI_RESTORE_ALL => {
+                let all: Vec<PathBuf> = self.model.entries.iter().map(|e| e.path.clone()).collect();
+                self.submit(win, fileops::Op::Restore, all, None, false);
+            }
+            MI_EMPTY => self.submit(win, fileops::Op::Empty, Vec::new(), None, false),
             MI_CUT | MI_COPY => self.copy_selection(win, id == MI_CUT),
             MI_PASTE => self.paste(win),
             MI_RENAME => self.start_rename(win),
@@ -2424,13 +2589,7 @@ impl App {
     }
 
     fn window_title(&self) -> String {
-        let name = self
-            .model
-            .cwd
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.model.cwd.to_string_lossy().into_owned());
-        format!("{name} - Files")
+        format!("{} - Files", folder_label(&self.model.cwd))
     }
 }
 
@@ -2479,6 +2638,10 @@ impl WindowHandler for App {
             DROP_EVENT => {
                 let dropped = std::mem::take(&mut self.drop_state.borrow_mut().dropped);
                 for d in dropped {
+                    if is_recycle_bin(&d.folder) {
+                        self.submit(win, files::FileOp::Recycle, d.paths, None, true);
+                        continue;
+                    }
                     let op = match d.effect {
                         crow_win32::dragdrop::Effect::Copy => files::FileOp::Copy,
                         crow_win32::dragdrop::Effect::Move => files::FileOp::Move,
@@ -2999,7 +3162,7 @@ fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
 
 fn start_folder(arg: Option<&String>) -> PathBuf {
     arg.map(PathBuf::from)
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir() || is_recycle_bin(p))
         .or_else(|| files::known_folder(Known::Profile).map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("C:\\"))
 }
