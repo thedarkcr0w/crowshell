@@ -244,7 +244,7 @@ fn hdrop_bytes(paths: &[std::path::PathBuf]) -> Vec<u8> {
 }
 
 /// Paths from `CF_HDROP` bytes (wide or ANSI lists).
-fn parse_hdrop(b: &[u8]) -> Vec<std::path::PathBuf> {
+pub(crate) fn parse_hdrop(b: &[u8]) -> Vec<std::path::PathBuf> {
     let word = |at: usize| {
         b.get(at..at + 4)
             .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))

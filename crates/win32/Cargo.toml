@@ -46,6 +46,7 @@ features = [
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_Search",
+    "Win32_System_SystemServices",
     "Win32_System_Services",
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
@@ -57,6 +58,7 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]

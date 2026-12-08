@@ -16,6 +16,7 @@ pub mod com;
 pub mod console;
 pub mod display;
 pub mod dpi;
+pub mod dragdrop;
 pub mod dwm;
 pub mod files;
 pub mod hotkey;

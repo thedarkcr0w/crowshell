@@ -16,8 +16,13 @@
 //! moves and deletes run on a worker thread with Windows' own progress and "Replace or Skip"
 //! windows (`fileops`).
 //!
-//! PARTIAL: no drag and drop yet (OLE `DoDragDrop` is a modal loop; it needs a non-modal
-//! design first), and a recycled item is brought back from the Recycle Bin, not by Ctrl+Z.
+//! Drag and drop: files dragged in from Explorer, a browser or anywhere else drop into the
+//! folder shown or onto a folder row or sidebar place (highlighted while over it; move on the
+//! same drive, copy across drives, Ctrl copies, Shift moves, as in Explorer). Selected items
+//! drag out to other apps and to Explorer; the drag runs on its own thread (`SHDoDragDrop`
+//! has a modal loop, which must not run in this window's handler).
+//!
+//! PARTIAL: a recycled item is brought back from the Recycle Bin, not by Ctrl+Z.
 //!
 //! ```text
 //! crowshell-files [folder]                   # open the window
@@ -67,6 +72,13 @@ const THUMB_READY: u32 = WM_APP + 2;
 const ANALYZE_PROGRESS: u32 = WM_APP + 3;
 /// A copy, move or delete finished on the file operation worker.
 const FILEOP_DONE: u32 = WM_APP + 4;
+/// The drop target's highlight changed or something was dropped (`crow_win32::dragdrop`).
+const DROP_EVENT: u32 = WM_APP + 5;
+/// A drag out of this window ended (posted by its thread).
+const DRAG_DONE: u32 = WM_APP + 6;
+/// How far the mouse moves with the button down before a drag starts, in pixels at 96 DPI
+/// (Windows' default `SM_CXDRAG` is 4).
+const DRAG_START_DIPS: f32 = 5.0;
 /// Coalesces bursts of change notifications into one reload.
 const TIMER_RELOAD: usize = 1;
 const RELOAD_DELAY_MS: u32 = 150;
@@ -265,6 +277,8 @@ struct Model {
     rename: Option<(PathBuf, pathbar::PathEdit)>,
     /// Ctrl+Z steps, newest last.
     undo: Vec<fileops::Undo>,
+    /// The folder a drag from another place would drop into (highlighted).
+    drop_hover: Option<PathBuf>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -337,6 +351,7 @@ impl Model {
             cut: HashSet::new(),
             rename: None,
             undo: Vec::new(),
+            drop_hover: None,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -1271,6 +1286,10 @@ impl Model {
                 ViewMode::Grid => self.draw_grid(c, size),
             });
         }
+        // A drag from elsewhere would drop into the folder shown: outline the list.
+        if self.drop_hover.as_ref() == Some(&self.cwd) {
+            c.stroke_round_rect(t.inset(1.0, 1.0), 10.0, ACCENT, 2.0);
+        }
         self.draw_status(c, size);
     }
 
@@ -1340,6 +1359,10 @@ impl Model {
                         );
                     } else if self.hover == Some(Hit::Side(i)) {
                         c.fill_round_rect(row, 8.0, CARD);
+                    }
+                    if self.drop_hover.as_ref() == Some(&p.path) {
+                        c.fill_round_rect(row, 8.0, ACCENT.with_alpha(0.25));
+                        c.stroke_round_rect(row.inset(0.75, 0.75), 7.25, ACCENT, 1.5);
                     }
                     c.text(
                         &utf16(&p.glyph.to_string()),
@@ -1554,7 +1577,10 @@ impl Model {
             let e = &self.entries[self.view[k]];
             let y = t.y + k as f32 * ROW_H - self.scroll;
             let rr = Rect::new(t.x, y, t.w, ROW_H);
-            if self.is_sel(k) {
+            if self.drop_hover.as_ref() == Some(&e.path) {
+                c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, ACCENT.with_alpha(0.25));
+                c.stroke_round_rect(rr.inset(0.5, 1.5), 7.5, ACCENT, 1.5);
+            } else if self.is_sel(k) {
                 c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, SELECTED);
             } else if self.hover == Some(Hit::Row(k)) {
                 c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, CARD_HOVER);
@@ -1631,7 +1657,10 @@ impl Model {
         for k in self.visible(size) {
             let e = &self.entries[self.view[k]];
             let r = self.tile(k, size);
-            if self.is_sel(k) {
+            if self.drop_hover.as_ref() == Some(&e.path) {
+                c.fill_round_rect(r, 12.0, ACCENT.with_alpha(0.25));
+                c.stroke_round_rect(r.inset(0.75, 0.75), 11.25, ACCENT, 1.5);
+            } else if self.is_sel(k) {
                 c.fill_round_rect(r, 12.0, SELECTED);
             } else if self.hover == Some(Hit::Row(k)) {
                 c.fill_round_rect(r, 12.0, CARD_HOVER);
@@ -1676,6 +1705,49 @@ impl Model {
                 ),
             }
         }
+    }
+
+    /// Where drags from elsewhere can drop, in client pixels: the list (the folder shown),
+    /// then each visible folder entry and each sidebar place (checked first).
+    fn drop_zones(&self, size: (f32, f32), d: u32) -> Vec<crow_win32::dragdrop::Zone> {
+        let px = |r: Rect| crow_win32::PxRect {
+            left: dpi::to_px(r.x, d),
+            top: dpi::to_px(r.y, d),
+            right: dpi::to_px(r.right(), d),
+            bottom: dpi::to_px(r.bottom(), d),
+        };
+        let zone = |r: Rect, folder: &Path| crow_win32::dragdrop::Zone {
+            rect: px(r),
+            folder: folder.to_path_buf(),
+        };
+        let mut z = Vec::new();
+        if self.analysis.is_some() || self.error.is_some() {
+            return z;
+        }
+        let t = self.table(size);
+        z.push(zone(t, &self.cwd));
+        for k in self.visible(size) {
+            let e = &self.entries[self.view[k]];
+            if !e.is_dir {
+                continue;
+            }
+            let r = match self.mode {
+                ViewMode::List => Rect::new(t.x, t.y + k as f32 * ROW_H - self.scroll, t.w, ROW_H),
+                ViewMode::Grid => self.tile(k, size),
+            };
+            // Only the part inside the list counts.
+            let top = r.y.max(t.y);
+            let bottom = r.bottom().min(t.bottom());
+            if bottom > top {
+                z.push(zone(Rect::new(r.x, top, r.w, bottom - top), &e.path));
+            }
+        }
+        for (line, r) in self.sidebar.iter().zip(self.side_rows()) {
+            if let SideLine::Place(p) = line {
+                z.push(zone(r, &p.path));
+            }
+        }
+        z
     }
 
     fn draw_status(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
@@ -1752,6 +1824,13 @@ struct App {
     menu_target: Option<PathBuf>,
     thumbs: Option<thumbs::Thumbs>,
     ops: Option<fileops::Ops>,
+    /// Drop target registration and what it shares with this window.
+    drop_state: std::rc::Rc<std::cell::RefCell<crow_win32::dragdrop::DropState>>,
+    drop_reg: Option<crow_win32::dragdrop::Registration>,
+    /// Where the left button went down on an entry (client pixels, entry), for starting a drag.
+    press: Option<(i32, i32, usize)>,
+    /// A drag out of this window is in progress on its thread.
+    dragging: bool,
 }
 
 impl App {
@@ -1770,6 +1849,11 @@ impl App {
     fn paint(&mut self, win: Win) {
         let size = Self::size(win);
         self.model.ensure_icons(size, win.dpi());
+        {
+            let mut st = self.drop_state.borrow_mut();
+            st.zones = self.model.drop_zones(size, win.dpi());
+            self.model.drop_hover = st.hover.clone();
+        }
         if let (Some((key, path)), Some(t)) = (self.model.update_preview(win.dpi()), &self.thumbs) {
             t.request_keyed(
                 key,
@@ -2021,6 +2105,34 @@ impl App {
         });
         self.model.note = Some((format!("{verb} {what}…"), false));
         win.invalidate();
+    }
+
+    /// Drags the selection (with entry `k` in it) out of the window, on a thread of its own:
+    /// `SHDoDragDrop` runs a modal loop until the drop, which must not run in this handler.
+    fn start_drag(&mut self, win: Win, k: usize) {
+        if !self.model.is_sel(k) {
+            self.model.select_only(k);
+        }
+        let items = self.model.selection();
+        if items.is_empty() {
+            return;
+        }
+        win.invalidate();
+        let owner = win.hwnd();
+        let spawned = std::thread::Builder::new()
+            .name("files-drag".into())
+            .spawn(move || {
+                let r = crow_win32::com::init_ole()
+                    .and_then(|_ole| crow_win32::dragdrop::drag_files(owner, &items));
+                if let Err(e) = r {
+                    eprintln!("drag failed: {e}");
+                }
+                win.post(DRAG_DONE, 0, 0);
+            });
+        match spawned {
+            Ok(_) => self.dragging = true,
+            Err(e) => eprintln!("could not start the drag: {e}"),
+        }
     }
 
     /// Ctrl+C / Ctrl+X: the selection to the clipboard, as Explorer does.
@@ -2337,6 +2449,10 @@ impl WindowHandler for App {
                 self.rewatch(win);
                 self.thumbs = Some(thumbs::Thumbs::start(win, THUMB_READY));
                 self.ops = Some(fileops::Ops::start(win, FILEOP_DONE));
+                match crow_win32::dragdrop::register(win, DROP_EVENT, self.drop_state.clone()) {
+                    Ok(r) => self.drop_reg = Some(r),
+                    Err(e) => eprintln!("dropping files here is unavailable: {e}"),
+                }
                 match create_menu() {
                     Ok(m) => self.menu = Some(m),
                     Err(e) => eprintln!("context menus unavailable: {e}"),
@@ -2359,6 +2475,33 @@ impl WindowHandler for App {
             FILEOP_DONE => {
                 self.on_ops_done(win);
                 Some(0)
+            }
+            DROP_EVENT => {
+                let dropped = std::mem::take(&mut self.drop_state.borrow_mut().dropped);
+                for d in dropped {
+                    let op = match d.effect {
+                        crow_win32::dragdrop::Effect::Copy => files::FileOp::Copy,
+                        crow_win32::dragdrop::Effect::Move => files::FileOp::Move,
+                    };
+                    self.submit(win, op, d.paths, Some(d.folder), true);
+                }
+                win.invalidate();
+                Some(0)
+            }
+            DRAG_DONE => {
+                self.dragging = false;
+                self.model.reload();
+                win.invalidate();
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = m.point();
+                let (dx, dy) = Self::point(win, &m);
+                self.press = match self.model.hit(Self::size(win), dx, dy) {
+                    Some(Hit::Row(k)) if self.model.rename.is_none() => Some((x, y, k)),
+                    _ => None,
+                };
+                None
             }
             ANALYZE_PROGRESS => {
                 if let Some(a) = &mut self.model.analysis {
@@ -2443,6 +2586,21 @@ impl WindowHandler for App {
                     win.track_mouse_leave();
                     self.tracking = true;
                 }
+                // Left button held on an entry and moved far enough: drag the selection out.
+                if m.wparam & 0x1 != 0
+                    && !self.dragging
+                    && let Some((px, py, k)) = self.press
+                {
+                    let (x, y) = m.point();
+                    let far = dpi::to_px(DRAG_START_DIPS, win.dpi());
+                    if (x - px).abs() > far || (y - py).abs() > far {
+                        self.press = None;
+                        self.start_drag(win, k);
+                        return Some(0);
+                    }
+                } else if m.wparam & 0x1 == 0 {
+                    self.press = None;
+                }
                 let (x, y) = Self::point(win, &m);
                 let hit = self.model.hit(Self::size(win), x, y);
                 if hit != self.model.hover {
@@ -2476,6 +2634,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_LBUTTONUP => {
+                self.press = None;
                 let (x, y) = Self::point(win, &m);
                 let size = Self::size(win);
                 let hit = self.model.hit(size, x, y);
@@ -2789,6 +2948,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_DESTROY => {
+                self.drop_reg = None; // revokes the drop target while the window exists
                 win.kill_timer(TIMER_RELOAD);
                 self.watch = None;
                 self.menu = None;
@@ -2849,7 +3009,8 @@ fn main() -> ExitCode {
     if let Err(e) = dpi::enable_per_monitor_v2() {
         eprintln!("per-monitor DPI awareness not set: {e}");
     }
-    let _com = crow_win32::com::init_sta().ok();
+    // An OLE apartment (a COM STA that drag and drop also works in).
+    let _com = crow_win32::com::init_ole().ok();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("--snapshot") => match args.get(1) {
@@ -2890,6 +3051,10 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         menu_target: None,
         thumbs: None,
         ops: None,
+        drop_state: Default::default(),
+        drop_reg: None,
+        press: None,
+        dragging: false,
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
@@ -2988,6 +3153,8 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
             let name = fileops::file_name(&p);
             m.rename = Some((p, pathbar::PathEdit::new(name)));
         }
+        // A drag from elsewhere over the first folder.
+        m.drop_hover = m.path_at(0).cloned();
         m.hover = None;
     }
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
