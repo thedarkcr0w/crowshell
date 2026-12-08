@@ -23,6 +23,8 @@
 //!   and crash dumps, Recycle Bin and Downloads sizes (measured and cleaned on a worker).
 //! - **Personalization**: light or dark mode for apps and for Windows, transparency, accent
 //!   color, and a wallpaper grid (a click applies it to every monitor).
+//! - **Accessibility**: Sticky, Filter and Toggle keys and their shortcuts, animation effects,
+//!   always-underlined access keys, how long notifications stay.
 //! - **Date & time**: the time now, the time zone (Windows' list) and automatic daylight
 //!   saving; setting the clock itself opens Windows Settings (it needs administrator rights).
 //! - **Windows Update**: updates waiting to install and the update history (Windows Update
@@ -40,12 +42,13 @@
 //! crowshell-settings bluetooth          # open it on a page (any section name: display,
 //!                                       # sound, network, windows-update, ...); an open
 //!                                       # Settings window switches to it instead
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..15)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..16)
 //! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod access_page;
 mod apps_page;
 mod bluetooth_page;
 mod defaults_page;
@@ -87,7 +90,7 @@ const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 38.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 16] = [
+const SECTIONS: [(char, &str); 17] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E71D}', "Apps"),
@@ -99,6 +102,7 @@ const SECTIONS: [(char, &str); 16] = [
     ('\u{E945}', "Power"),
     ('\u{EDA2}', "Storage"),
     ('\u{E771}', "Personalization"),
+    ('\u{E776}', "Accessibility"),
     ('\u{E787}', "Date & time"),
     ('\u{E895}', "Windows Update"),
     ('\u{E75B}', "Dock"),
@@ -140,10 +144,10 @@ const LINKS: [(char, &str, &str, &str); 8] = [
         "ms-settings:gaming-gamebar",
     ),
     (
-        '\u{E776}',
-        "Accessibility",
-        "Text size, contrast, narrator, magnifier",
-        "ms-settings:easeofaccess",
+        '\u{E749}',
+        "Printers & scanners",
+        "Add a printer, print queues",
+        "ms-settings:printers",
     ),
     (
         '\u{E775}',
@@ -181,10 +185,11 @@ const SEC_NETWORK: usize = 7;
 const SEC_POWER: usize = 8;
 const SEC_STORAGE: usize = 9;
 const SEC_PERSONAL: usize = 10;
-const SEC_TIME: usize = 11;
-const SEC_UPDATE: usize = 12;
-const SEC_DOCK: usize = 13;
-const SEC_LINKS: usize = 14;
+const SEC_ACCESS: usize = 11;
+const SEC_TIME: usize = 12;
+const SEC_UPDATE: usize = 13;
+const SEC_DOCK: usize = 14;
+const SEC_LINKS: usize = 15;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -207,6 +212,7 @@ enum Hit {
     Defaults(defaults_page::Hit),
     Update(update_page::Hit),
     Time(time_page::Hit),
+    Access(access_page::Hit),
     Personal(personal_page::Hit),
     Display(DockDisplay),
     Toggle(Toggle),
@@ -256,6 +262,7 @@ struct Model {
     defaults: Option<defaults_page::DefaultsPage>,
     update: Option<update_page::UpdatePage>,
     time: Option<time_page::TimePage>,
+    access: Option<access_page::AccessPage>,
     /// The window, once it exists (pages with workers post to it).
     win: Option<Win>,
     /// Vertical scroll of the System, Sound and Network pages.
@@ -303,6 +310,7 @@ impl Model {
             defaults: None,
             update: None,
             time: None,
+            access: None,
             win: None,
             scroll: 0.0,
         })
@@ -335,6 +343,12 @@ impl Model {
             match &mut self.personal {
                 Some(p) => p.refresh(),
                 None => self.personal = personal_page::PersonalPage::new(&self.renderer).ok(),
+            }
+        }
+        if i == SEC_ACCESS {
+            match &mut self.access {
+                Some(p) => p.refresh(),
+                None => self.access = access_page::AccessPage::new(&self.renderer).ok(),
             }
         }
         if i == SEC_TIME {
@@ -441,6 +455,7 @@ impl Model {
                 .map_or(0.0, |p| p.content_height(area)),
             SEC_UPDATE => self.update.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_TIME => self.time.as_ref().map_or(0.0, |p| p.content_height(area)),
+            SEC_ACCESS => self.access.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -635,6 +650,7 @@ impl Model {
                         | SEC_DEFAULTS
                         | SEC_UPDATE
                         | SEC_TIME
+                        | SEC_ACCESS
                         | SEC_NETWORK
                         | SEC_POWER
                         | SEC_PERSONAL
@@ -682,6 +698,11 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Time),
+            SEC_ACCESS => self
+                .access
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
+                .map(Hit::Access),
             SEC_BLUETOOTH => self
                 .bluetooth
                 .as_ref()
@@ -783,6 +804,12 @@ impl Model {
                         win.kill_timer(TIMER_DISARM);
                         win.set_timer(TIMER_DISARM, 4000);
                     }
+                }
+                return true;
+            }
+            Hit::Access(h) => {
+                if let Some(p) = &mut self.access {
+                    self.note = p.apply(h);
                 }
                 return true;
             }
@@ -1071,6 +1098,16 @@ impl Model {
                 if let Some(p) = &self.personal {
                     let hover = match self.hover {
                         Some(Hit::Personal(h)) => Some(h),
+                        _ => None,
+                    };
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
+                }
+            }
+            SEC_ACCESS => {
+                if let Some(p) = &self.access {
+                    let hover = match self.hover {
+                        Some(Hit::Access(h)) => Some(h),
                         _ => None,
                     };
                     let area = self.scrolled_area(size);

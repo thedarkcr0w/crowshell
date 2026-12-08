@@ -262,7 +262,7 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "Accessibility",
         "ease of access narrator magnifier",
         '\u{E776}',
-        "uri:ms-settings:easeofaccess",
+        "crowshell:crowshell-settings.exe accessibility",
     ),
     (
         "Privacy & security",
