@@ -2,7 +2,10 @@
 //! mode, Direct2D). Each tab runs its shell in a pseudoconsole (`crow_win32::pty`); the VT
 //! model in [`vt`] keeps the screen and scrollback, and the window draws it.
 //!
-//! Keys: Ctrl+Shift+T new tab (default profile), Ctrl+Shift+1/2/3 a tab of that profile,
+//! Profiles: PowerShell 7 (when installed), Windows PowerShell, Command Prompt, Git Bash
+//! (when Git for Windows is installed) and each WSL distribution; the "v" menu lists them.
+//!
+//! Keys: Ctrl+Shift+T new tab (default profile), Ctrl+Shift+1..9 a tab of that profile,
 //! Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch tabs, Ctrl+C copy (with a
 //! selection; otherwise it goes to the shell), Ctrl+V or Ctrl+Shift+V paste, Ctrl+Shift+C copy,
 //! Shift+PgUp/PgDn scroll, Ctrl+= / Ctrl+- / Ctrl+0 or Ctrl+wheel text size. Mouse: drag to
@@ -79,11 +82,12 @@ type Rgb = (u8, u8, u8);
 type Part = (f32, f32, f32, f32);
 
 struct Profile {
-    name: &'static str,
+    name: String,
     command: String,
 }
 
-/// PowerShell 7 (where installed), Windows PowerShell, Command Prompt.
+/// PowerShell 7 (where installed), Windows PowerShell, Command Prompt, Git Bash (where Git
+/// for Windows is installed) and each WSL distribution.
 fn profiles() -> Vec<Profile> {
     let mut v = Vec::new();
     let pwsh = std::env::var_os("PATH")
@@ -99,18 +103,45 @@ fn profiles() -> Vec<Profile> {
         });
     if let Some(p) = pwsh {
         v.push(Profile {
-            name: "PowerShell",
+            name: "PowerShell".into(),
             command: format!("\"{}\" -NoLogo", p.display()),
         });
     }
     v.push(Profile {
-        name: "Windows PowerShell",
+        name: "Windows PowerShell".into(),
         command: "powershell.exe -NoLogo".into(),
     });
     v.push(Profile {
-        name: "Command Prompt",
+        name: "Command Prompt".into(),
         command: "cmd.exe".into(),
     });
+    // Git for Windows: its bash, as a login shell (so its profile and prompt load).
+    let git_bash = ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .flat_map(|base| {
+            let base = std::path::PathBuf::from(base);
+            [
+                base.join("Git").join("bin").join("bash.exe"),
+                base.join("Programs")
+                    .join("Git")
+                    .join("bin")
+                    .join("bash.exe"),
+            ]
+        })
+        .find(|p| p.is_file());
+    if let Some(bash) = git_bash {
+        v.push(Profile {
+            name: "Git Bash".into(),
+            command: format!("\"{}\" --login -i", bash.display()),
+        });
+    }
+    for d in crow_win32::installed::wsl_distributions() {
+        v.push(Profile {
+            command: format!("wsl.exe -d \"{d}\""),
+            name: d,
+        });
+    }
     v
 }
 
@@ -118,6 +149,7 @@ fn profiles() -> Vec<Profile> {
 fn profile_glyph(profiles: &[Profile], i: usize) -> char {
     match profiles.get(i) {
         Some(p) if p.name == "Command Prompt" => '\u{E756}',
+        Some(p) if p.name == "Git Bash" || p.command.starts_with("wsl.exe") => '\u{E7C3}',
         _ => '\u{E943}',
     }
 }
@@ -163,7 +195,7 @@ impl Tab {
             }
             _ => profiles
                 .get(self.profile)
-                .map_or("Terminal", |p| p.name)
+                .map_or("Terminal", |p| p.name.as_str())
                 .to_string(),
         }
     }
@@ -522,7 +554,7 @@ impl Model {
             return false;
         };
         let active = idx == self.active;
-        let profiles_name = self.profiles[self.tabs[idx].profile].name;
+        let profiles_name = self.profiles[self.tabs[idx].profile].name.clone();
         let tab = &mut self.tabs[idx];
         let Some(pty) = tab.pty.as_ref() else {
             return false;
@@ -1575,7 +1607,10 @@ fn run(
                 "pwsh" => x.name == "PowerShell",
                 "powershell" => x.name == "Windows PowerShell",
                 "cmd" => x.name == "Command Prompt",
-                _ => false,
+                "bash" => x.name == "Git Bash",
+                "wsl" => x.command.starts_with("wsl.exe"),
+                // A WSL distribution by its name, or any profile by its full name.
+                other => x.name.eq_ignore_ascii_case(other),
             })
         })
         .unwrap_or(0);

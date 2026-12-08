@@ -91,6 +91,27 @@ fn subkeys(root: HKEY, sub: &str) -> Vec<String> {
     out
 }
 
+/// WSL distributions registered for this user, by name (`DistributionName` under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss\{guid}`), read only. Empty when WSL
+/// has none.
+/// <https://learn.microsoft.com/en-us/windows/wsl/basic-commands>
+pub fn wsl_distributions() -> Vec<String> {
+    const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+    let mut v: Vec<String> = subkeys(HKEY_CURRENT_USER, LXSS)
+        .into_iter()
+        .filter_map(|k| {
+            crate::sysinfo::reg_string(
+                HKEY_CURRENT_USER,
+                &format!(r"{LXSS}\{k}"),
+                "DistributionName",
+            )
+        })
+        .filter(|n| !n.is_empty() && !n.starts_with("docker-desktop"))
+        .collect();
+    v.sort();
+    v
+}
+
 /// The file part of a `DisplayIcon` value (`"C:\x\app.exe",0` -> `C:\x\app.exe`).
 fn icon_file(v: &str) -> Option<String> {
     let v = v.trim();
