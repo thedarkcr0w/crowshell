@@ -85,19 +85,25 @@ pub fn set(s: Switch, on: bool) -> crate::Result<()> {
     if r != ERROR_SUCCESS {
         return Err(r.to_hresult().into());
     }
-    let mut result = 0usize;
-    // SAFETY: a broadcast with a static string; hung windows are skipped, the wait is bounded.
-    unsafe {
-        SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            WPARAM(0),
-            LPARAM(w!("ImmersiveColorSet").as_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            1000,
-            Some(&mut result),
-        );
-    }
+    // Windows that do not answer are waited for one after the other: not on this thread.
+    let _ = std::thread::Builder::new()
+        .name("theme-broadcast".into())
+        .spawn(|| {
+            let mut result = 0usize;
+            // SAFETY: a broadcast with a static string; hung windows are skipped, the wait
+            // for each is bounded.
+            unsafe {
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    WPARAM(0),
+                    LPARAM(w!("ImmersiveColorSet").as_ptr() as isize),
+                    SMTO_ABORTIFHUNG,
+                    500,
+                    Some(&mut result),
+                );
+            }
+        });
     Ok(())
 }
 

@@ -13,12 +13,15 @@ windows-core.workspace = true
 [dependencies.windows]
 workspace = true
 features = [
+    "ApplicationModel",
     "Devices_Bluetooth",
     "Devices_Enumeration",
     "Devices_Radios",
     "Foundation",
     "Media_Control",
     "Networking_Connectivity",
+    "UI_Notifications",
+    "UI_Notifications_Management",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Media_Audio",

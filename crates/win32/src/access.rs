@@ -14,8 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SPI_GETFILTERKEYS, SPI_GETKEYBOARDCUES, SPI_GETMESSAGEDURATION,
     SPI_GETSTICKYKEYS, SPI_GETTOGGLEKEYS, SPI_SETCLIENTAREAANIMATION, SPI_SETFILTERKEYS,
     SPI_SETKEYBOARDCUES, SPI_SETMESSAGEDURATION, SPI_SETSTICKYKEYS, SPI_SETTOGGLEKEYS,
-    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SYSTEM_PARAMETERS_INFO_ACTION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 
 /// The feature is on (`SKF_STICKYKEYSON`, `FKF_FILTERKEYSON`, `TKF_TOGGLEKEYSON`; WinUser.h).
@@ -23,8 +22,6 @@ const ON: u32 = 0x1;
 /// Its keyboard shortcut is active (`*_HOTKEYACTIVE`, WinUser.h).
 const HOTKEY: u32 = 0x4;
 
-const SAVE: SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS =
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(SPIF_UPDATEINIFILE.0 | SPIF_SENDCHANGE.0);
 const NONE: SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
 
 /// One of the three keyboard helpers.
@@ -158,11 +155,10 @@ pub fn set_helper(k: Keys, h: Helper) -> crate::Result<()> {
                     NONE,
                 )?;
                 s.dwFlags = STICKYKEYS_FLAGS(set(s.dwFlags.0));
-                SystemParametersInfoW(
+                crate::sysparam::save(
                     SPI_SETSTICKYKEYS,
                     s.cbSize,
                     Some((&mut s as *mut STICKYKEYS).cast()),
-                    SAVE,
                 )
             }
             Keys::Filter => {
@@ -177,11 +173,10 @@ pub fn set_helper(k: Keys, h: Helper) -> crate::Result<()> {
                     NONE,
                 )?;
                 s.dwFlags = set(s.dwFlags);
-                SystemParametersInfoW(
+                crate::sysparam::save(
                     SPI_SETFILTERKEYS,
                     s.cbSize,
                     Some((&mut s as *mut FILTERKEYS).cast()),
-                    SAVE,
                 )
             }
             Keys::Toggle => {
@@ -196,11 +191,10 @@ pub fn set_helper(k: Keys, h: Helper) -> crate::Result<()> {
                     NONE,
                 )?;
                 s.dwFlags = set(s.dwFlags);
-                SystemParametersInfoW(
+                crate::sysparam::save(
                     SPI_SETTOGGLEKEYS,
                     s.cbSize,
                     Some((&mut s as *mut TOGGLEKEYS).cast()),
-                    SAVE,
                 )
             }
         }
@@ -211,7 +205,7 @@ pub fn set_helper(k: Keys, h: Helper) -> crate::Result<()> {
 /// parameter is a BOOL variable" / "specifies the message duration").
 fn set_value(action: SYSTEM_PARAMETERS_INFO_ACTION, v: u32) -> crate::Result<()> {
     // SAFETY: the value travels in the pointer; nothing is dereferenced.
-    unsafe { SystemParametersInfoW(action, 0, Some(v as usize as *mut core::ffi::c_void), SAVE) }
+    unsafe { crate::sysparam::save(action, 0, Some(v as usize as *mut core::ffi::c_void)) }
 }
 
 /// Whether the user wants animation effects (Settings > Accessibility > Visual effects);

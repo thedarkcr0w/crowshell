@@ -53,7 +53,7 @@ impl AppBar {
     pub fn query_bottom(&self, monitor: PxRect, thickness: i32) -> PxRect {
         let mut d = bottom_request(self.win, monitor, thickness);
         // SAFETY: as above.
-        unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut d) };
+        crate::trayhost::aside(|| unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut d) });
         d.rc.top = d.rc.bottom - thickness;
         PxRect::from(d.rc)
     }
@@ -64,11 +64,11 @@ impl AppBar {
     pub fn reserve_bottom(&self, monitor: PxRect, thickness: i32) -> PxRect {
         let mut d = bottom_request(self.win, monitor, thickness);
         // SAFETY: as above. QUERYPOS adjusts `rc` for other appbars; SETPOS reserves it.
-        unsafe {
+        crate::trayhost::aside(|| unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut d);
             d.rc.top = d.rc.bottom - thickness;
             SHAppBarMessage(ABM_SETPOS, &mut d);
-        }
+        });
         PxRect::from(d.rc)
     }
 

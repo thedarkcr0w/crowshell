@@ -187,6 +187,26 @@ impl Hwnd {
     }
 
     /// Posts a message to the window (any process's), without waiting.
+    /// Sends `msg` and waits at most `ms` for the answer; `None` when there is none in time.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw>
+    pub fn ask(self, msg: u32, ms: u32) -> Option<isize> {
+        use windows::Win32::UI::WindowsAndMessaging::{SMTO_NORMAL, SendMessageTimeoutW};
+        let mut answer = 0usize;
+        // SAFETY: no pointers are passed with the message; `answer` outlives the call.
+        let r = unsafe {
+            SendMessageTimeoutW(
+                self.raw(),
+                msg,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_NORMAL,
+                ms,
+                Some(&mut answer),
+            )
+        };
+        (r.0 != 0).then_some(answer as isize)
+    }
+
     pub fn post(self, msg: u32, wparam: usize, lparam: isize) -> bool {
         // SAFETY: posting copies the values; the handle is validated by the system.
         unsafe { PostMessageW(Some(self.raw()), msg, WPARAM(wparam), LPARAM(lparam)) }.is_ok()

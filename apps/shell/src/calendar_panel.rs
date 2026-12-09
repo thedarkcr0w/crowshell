@@ -1,24 +1,47 @@
-//! The calendar behind the dock's date card (replaces Windows' clock flyout): today's date in
-//! full, a month grid in the user's language and first day of the week, previous and next
-//! month, and a link to the date and time settings.
+//! The calendar behind the dock's date card (replaces Windows' clock flyout and notification
+//! center): today's date in full, a month grid in the user's language and first day of the
+//! week, previous and next month, and a link to the date and time settings; above it, the
+//! notifications ([`crate::notes`]).
+//!
+//! Windows tells only packaged apps that notifications changed, so the panel watches the
+//! folder where it keeps them (only as a hint; nothing in it is read) and reads the list
+//! again a moment later through the documented listener. Without that folder the list is
+//! read when the panel opens.
 //!
 //! Its own window and handler: the dock posts [`SHOW`] with the anchor in the [`Mailbox`];
 //! the panel posts [`CLOSED`] back, and [`PICKED`] for the settings link.
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crow_render::{Align, Canvas, Color, LayeredSurface, Rect, Renderer, TextStyle};
 use crow_theme::*;
 use crow_win32::clock;
 use crow_win32::msg::*;
-use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
+use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi, files};
+
+use crate::notes::{self, Ask, Notes};
 
 pub const SHOW: u32 = WM_APP + 80;
 pub const PICKED: u32 = WM_APP + 81;
 pub const CLOSED: u32 = WM_APP + 82;
 pub const HIDE: u32 = WM_APP + 83;
 const FRAME: u32 = WM_APP + 84;
+/// Posted to the dock: how many notifications are unread (`wparam`).
+pub const UNREAD: u32 = WM_APP + 85;
+/// A worker read the notifications.
+const NOTES: u32 = WM_APP + 86;
+/// Windows' notification store changed.
+const STORE: u32 = WM_APP + 87;
+/// The moment between a change and reading the list (several changes come together).
+const T_READ: usize = 0x4E01;
+const READ_MS: u32 = 400;
+/// Changes that turn out to be about something else (tiles, badges) are looked at less and
+/// less soon, but always within this time.
+const READ_MAX_MS: u32 = 20_000;
+/// Between the notifications and the calendar.
+const BETWEEN: f32 = 10.0;
 
 const W: f32 = 330.0;
 const H: f32 = 392.0;
@@ -41,6 +64,7 @@ enum Hit {
     Next,
     Today,
     Settings,
+    Note(notes::Hit),
 }
 
 struct Styles {
@@ -67,6 +91,18 @@ pub struct Panel {
     year: u16,
     month: u16,
     frame_pending: bool,
+    notes: Notes,
+    /// Height of the notifications card.
+    notes_h: f32,
+    /// Where the panel's bottom center goes, in pixels.
+    anchor: (i32, i32),
+    /// The dock, told about unread notifications.
+    owner: Option<Win>,
+    watch: Option<files::Watch>,
+    channel: (Sender<notes::Found>, Receiver<notes::Found>),
+    /// From a change to the reading after it.
+    read_ms: u32,
+    read_armed: bool,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -74,7 +110,7 @@ fn utf16(s: &str) -> Vec<u16> {
 }
 
 impl Panel {
-    pub fn new(mailbox: Mailbox) -> crow_render::Result<Self> {
+    pub fn new(mailbox: Mailbox, owner: Option<Win>) -> crow_render::Result<Self> {
         let r = Renderer::new()?;
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         let now = clock::now();
@@ -88,6 +124,14 @@ impl Panel {
                 glyph: r.text_style(FONT_ICONS, 12.0, N, Align::Center)?,
                 link: r.text_style(FONT, 12.0, S, Align::Center)?,
             },
+            notes: Notes::new(&r)?,
+            notes_h: 0.0,
+            anchor: (0, 0),
+            owner,
+            watch: None,
+            channel: channel(),
+            read_ms: READ_MS,
+            read_armed: false,
             renderer: r,
             mailbox,
             surface: None,
@@ -126,7 +170,21 @@ impl Panel {
         Rect::new(t.right() + 8.0, t.y, t.w, t.h)
     }
 
+    /// The notifications card.
+    fn notes_rect(&self) -> Rect {
+        Rect::new(MARGIN, MARGIN, W, self.notes_h)
+    }
+
+    /// How far down the calendar card is moved by them.
+    fn below(&self) -> f32 {
+        self.notes_h + BETWEEN
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if let Some(h) = self.notes.hit(self.notes_rect(), x, y) {
+            return Some(Hit::Note(h));
+        }
+        let y = y - self.below();
         [
             (Self::prev_button(), Hit::Prev),
             (Self::next_button(), Hit::Next),
@@ -159,17 +217,12 @@ impl Panel {
         let now = clock::now();
         self.year = now.year();
         self.month = now.month();
-        let d = win.dpi();
-        let w = dpi::to_px(W + 2.0 * MARGIN, d);
-        let h = dpi::to_px(H + 2.0 * MARGIN, d);
-        let (cx, bottom) = req.bottom_center;
-        let bottom = bottom + dpi::to_px(MARGIN, d);
-        self.rect = Some(PxRect {
-            left: cx - w / 2,
-            top: bottom - h,
-            right: cx - w / 2 + w,
-            bottom,
-        });
+        self.anchor = req.bottom_center;
+        self.notes.mark_seen();
+        self.notes.scroll_to_top();
+        self.tell();
+        self.place(win);
+        self.read(win, Ask::Read);
         self.visible = true;
         self.hover = None;
         self.appear.begin(win);
@@ -177,6 +230,94 @@ impl Panel {
         if !win.show_and_activate() {
             eprintln!("calendar: activation refused");
         }
+    }
+
+    /// Sizes the panel to its notifications, as far as the display has room.
+    fn place(&mut self, win: Win) {
+        let d = win.dpi();
+        let (cx, bottom) = self.anchor;
+        let top = crow_win32::monitor::containing(cx, bottom - 1).map_or(0, |m| m.work.top);
+        let room = dpi::to_dips(bottom - top, d) - H - BETWEEN - 12.0;
+        self.notes_h = self.notes.height(room);
+        self.notes.wheel(0.0, self.notes_rect());
+        let w = dpi::to_px(W + 2.0 * MARGIN, d);
+        let h = dpi::to_px(self.below() + H + 2.0 * MARGIN, d);
+        let bottom = bottom + dpi::to_px(MARGIN, d);
+        self.rect = Some(PxRect {
+            left: cx - w / 2,
+            top: bottom - h,
+            right: cx - w / 2 + w,
+            bottom,
+        });
+    }
+
+    /// Reads the notifications on a worker, after doing `ask`.
+    fn read(&mut self, win: Win, ask: Ask) {
+        let (tx, known) = (self.channel.0.clone(), self.notes.known_icons());
+        if !notes::start(ask, known, tx, win, NOTES) {
+            eprintln!("notifications: worker not started");
+        }
+    }
+
+    fn tell(&self) {
+        if let Some(o) = self.owner {
+            o.post(UNREAD, self.notes.unread(), 0);
+        }
+    }
+
+    /// The worker's results.
+    fn found(&mut self, win: Win) {
+        let mut changed = false;
+        for f in self.channel.1.try_iter() {
+            changed |= self.notes.take(f, &self.renderer, W);
+        }
+        if !changed {
+            self.read_ms = (self.read_ms * 2).min(READ_MAX_MS);
+            return;
+        }
+        self.read_ms = READ_MS;
+        if self.visible {
+            self.notes.mark_seen();
+            self.place(win);
+            self.request_frame(win);
+        }
+        self.tell();
+    }
+
+    fn pick_note(&mut self, win: Win, h: notes::Hit) {
+        match h {
+            notes::Hit::Clear => self.read(win, Ask::Clear),
+            notes::Hit::Dismiss(id) => self.read(win, Ask::Remove(id)),
+            notes::Hit::Open(id) => {
+                if let Some(app) = self.notes.app_id(id)
+                    && let Err(e) = crow_win32::shell::open_app(app)
+                {
+                    eprintln!("notification's app: {e}");
+                }
+                self.read(win, Ask::Remove(id));
+                self.hide(win);
+            }
+            notes::Hit::Allow => {
+                if let Err(e) = crow_win32::shell::open("ms-settings:privacy-notifications") {
+                    eprintln!("notification settings: {e}");
+                }
+                self.hide(win);
+            }
+        }
+    }
+
+    /// Starts listening for notifications (the window was just created).
+    fn listen(&mut self, win: Win) {
+        let dir = std::env::var_os("LOCALAPPDATA")
+            .map(|d| std::path::Path::new(&d).join(r"Microsoft\Windows\Notifications"))
+            .filter(|d| d.is_dir());
+        if let Some(dir) = dir {
+            match files::Watch::start(&dir, win, STORE) {
+                Ok(w) => self.watch = Some(w),
+                Err(e) => eprintln!("not watching notifications: {e}"),
+            }
+        }
+        self.read(win, Ask::Read);
     }
 
     fn hide(&mut self, win: Win) {
@@ -209,7 +350,15 @@ impl Panel {
     }
 
     pub fn draw(&self, c: &mut Canvas<'_>) {
-        let p = Rect::new(MARGIN, MARGIN, W, H);
+        let p = self.notes_rect();
+        Self::draw_glass(c, p);
+        self.notes.draw(c, p);
+        c.set_origin(0.0, self.below());
+        self.draw_calendar(c);
+        c.set_origin(0.0, 0.0);
+    }
+
+    fn draw_glass(c: &mut Canvas<'_>, p: Rect) {
         c.shadow(p, RADIUS, 6.0, 20.0, Color::rgba(0, 0, 0, 0.45));
         c.fill_round_rect(p, RADIUS, MENU);
         c.fill_round_rect_vgradient(
@@ -219,6 +368,11 @@ impl Panel {
             HIGHLIGHT.with_alpha(0.0),
         );
         c.stroke_round_rect(p.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
+    }
+
+    fn draw_calendar(&self, c: &mut Canvas<'_>) {
+        let p = Rect::new(MARGIN, MARGIN, W, H);
+        Self::draw_glass(c, p);
         let x = p.x + PAD;
         let w = W - 2.0 * PAD;
         let now = clock::now();
@@ -335,6 +489,30 @@ impl Panel {
 impl WindowHandler for Panel {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            WM_CREATE => {
+                self.listen(win);
+                None
+            }
+            STORE => {
+                if !self.read_armed {
+                    self.read_armed = true;
+                    win.set_timer(T_READ, self.read_ms);
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == T_READ => {
+                win.kill_timer(T_READ);
+                self.read_armed = false;
+                if crate::debug() {
+                    eprintln!("notifications: reading, {} ms after a change", self.read_ms);
+                }
+                self.read(win, Ask::Read);
+                Some(0)
+            }
+            NOTES => {
+                self.found(win);
+                Some(0)
+            }
             SHOW => {
                 self.show(win);
                 Some(0)
@@ -375,7 +553,15 @@ impl WindowHandler for Panel {
                 Some(0)
             }
             WM_MOUSEWHEEL => {
-                self.step(if m.wheel_delta() > 0 { -1 } else { 1 });
+                let (sx, sy) = m.point();
+                let (cx, cy) = win.screen_to_client(sx, sy);
+                let d = win.dpi();
+                let p = self.notes_rect();
+                if p.contains(dpi::to_dips(cx, d), dpi::to_dips(cy, d)) {
+                    self.notes.wheel(m.wheel_delta() as f32 / 120.0, p);
+                } else {
+                    self.step(if m.wheel_delta() > 0 { -1 } else { 1 });
+                }
                 self.request_frame(win);
                 Some(0)
             }
@@ -384,6 +570,10 @@ impl WindowHandler for Panel {
                 let h = self.hit(x, y);
                 if h != self.hover {
                     self.hover = h;
+                    self.notes.hover = match h {
+                        Some(Hit::Note(n)) => Some(n),
+                        _ => None,
+                    };
                     self.request_frame(win);
                 }
                 Some(0)
@@ -405,8 +595,10 @@ impl WindowHandler for Panel {
                         }
                         return Some(0);
                     }
+                    Some(Hit::Note(n)) => self.pick_note(win, n),
                     None => {
-                        if !Rect::new(MARGIN, MARGIN, W, H).contains(x, y) {
+                        let cal = Rect::new(MARGIN, MARGIN + self.below(), W, H);
+                        if !cal.contains(x, y) && !self.notes_rect().contains(x, y) {
                             self.hide(win);
                         }
                     }
@@ -421,15 +613,20 @@ impl WindowHandler for Panel {
 
 /// Renders the calendar for this month, for design review.
 pub fn snapshot(path: &str) -> crow_win32::Result<()> {
-    let mut p = Panel::new(Default::default())?;
+    let mut p = Panel::new(Default::default(), None)?;
     p.hover = Some(Hit::Next);
+    if std::env::var_os("CROWSHELL_SNAPSHOT_EMPTY").is_none() {
+        p.notes.demo(&p.renderer, W);
+        p.notes.hover = Some(notes::Hit::Open(2));
+    }
+    p.notes_h = p.notes.height(600.0);
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
     let (w, h) = (
         dpi::to_px(W + 2.0 * MARGIN, d) as u32,
-        dpi::to_px(H + 2.0 * MARGIN, d) as u32,
+        dpi::to_px(p.below() + H + 2.0 * MARGIN, d) as u32,
     );
     p.renderer.snapshot(w, h, d, path, |c| {
         let (cw, ch) = c.size();

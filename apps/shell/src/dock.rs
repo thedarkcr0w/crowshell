@@ -18,6 +18,7 @@ pub struct Styles {
     pub card_sub: TextStyle,
     pub time: TextStyle,
     pub date: TextStyle,
+    pub badge: TextStyle,
     pub tooltip: TextStyle,
     pub glyph: TextStyle,
     pub card_value: TextStyle,
@@ -35,6 +36,7 @@ impl Styles {
             card_sub: r.text_style(FONT, 10.0, N, Align::Leading)?,
             time: r.text_style(FONT_DISPLAY, 13.0, S, Align::Center)?,
             date: r.text_style(FONT, 10.0, N, Align::Center)?,
+            badge: r.text_style(FONT, 9.0, S, Align::Center)?,
             tooltip: r.text_style(FONT, 12.0, N, Align::Center)?,
             glyph: r.text_style(FONT_ICONS, 16.0, N, Align::Center)?,
             card_value: r.text_style(FONT, 12.0, S, Align::Leading)?,
@@ -121,6 +123,8 @@ pub struct Dock {
     pub volume: Option<(f32, bool)>,
     /// What is playing; `None` when nothing is.
     pub media: Option<crow_win32::media::NowPlaying>,
+    /// Notifications that arrived since the user last looked.
+    pub unread: usize,
     /// Internet connection; `None` when offline.
     pub network: Option<crow_win32::network::Status>,
     /// CPU %, RAM %, GPU % (None without GPU counters); `None` when the card is off.
@@ -147,6 +151,7 @@ impl Dock {
             lifted: None,
             volume: None,
             media: None,
+            unread: 0,
             network: None,
             pc: None,
             pc_temp: None,
@@ -674,6 +679,16 @@ impl Dock {
             Rect::new(t.x, t.y + 9.0, t.w, 20.0),
             TEXT,
         );
+        if self.unread > 0 {
+            let b = Rect::new(t.right() - 10.0, t.y - 2.0, 14.0, 14.0);
+            c.fill_ellipse(b.x + 7.0, b.y + 7.0, 7.0, 7.0, ACCENT);
+            let n = match self.unread {
+                n @ 1..=9 => n.to_string(),
+                _ => "9+".into(),
+            };
+            let n: Vec<u16> = n.encode_utf16().collect();
+            c.text(&n, &self.styles.badge, b, TEXT);
+        }
         let tx = t.right() + 9.0;
         let tw = (d.right() - tx - 8.0).max(0.0);
         c.text(

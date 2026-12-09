@@ -1,7 +1,7 @@
 //! Mouse and keyboard preferences of the current user: pointer speed, "Enhance pointer
 //! precision" (mouse acceleration), primary button, wheel scrolling, double-click time and key
 //! repeat. Read and written with `SystemParametersInfoW`; every change is saved to the user's
-//! profile and broadcast (`SPIF_UPDATEINIFILE | SPIF_SENDCHANGE`), as Windows Settings does.
+//! profile and announced to every window, as Windows Settings does.
 //!
 //! Microsoft Learn:
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow>
@@ -14,9 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETKEYBOARDDELAY, SPI_GETKEYBOARDSPEED, SPI_GETMOUSE, SPI_GETMOUSESPEED,
     SPI_GETMOUSEWHEELROUTING, SPI_GETWHEELSCROLLLINES, SPI_SETDOUBLECLICKTIME,
     SPI_SETKEYBOARDDELAY, SPI_SETKEYBOARDSPEED, SPI_SETMOUSE, SPI_SETMOUSEBUTTONSWAP,
-    SPI_SETMOUSESPEED, SPI_SETMOUSEWHEELROUTING, SPI_SETWHEELSCROLLLINES, SPIF_SENDCHANGE,
-    SPIF_UPDATEINIFILE, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+    SPI_SETMOUSESPEED, SPI_SETMOUSEWHEELROUTING, SPI_SETWHEELSCROLLLINES,
+    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 
 /// `WHEEL_PAGESCROLL`: the wheel scrolls a screen at a time.
@@ -43,8 +42,6 @@ pub struct Prefs {
     pub repeat_rate: Option<u32>,
 }
 
-const SAVE: SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS =
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(SPIF_UPDATEINIFILE.0 | SPIF_SENDCHANGE.0);
 const NONE: SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
 
 /// A "get" action whose pvParam points to one 32-bit value.
@@ -84,7 +81,7 @@ pub fn read() -> Prefs {
 /// A "set" action that takes its value in uiParam.
 fn set_ui(action: SYSTEM_PARAMETERS_INFO_ACTION, v: u32) -> crate::Result<()> {
     // SAFETY: the actions passed here read only uiParam (pvParam is NULL, as documented).
-    unsafe { SystemParametersInfoW(action, v, None, SAVE) }
+    unsafe { crate::sysparam::save(action, v, None) }
 }
 
 /// Pointer speed, 1 to 20.
@@ -92,14 +89,7 @@ pub fn set_pointer_speed(speed: u32) -> crate::Result<()> {
     let v = speed.clamp(1, 20) as usize;
     // SAFETY: SPI_SETMOUSESPEED takes the speed itself in pvParam (documented: "The pvParam
     // parameter is an integer between 1 (slowest) and 20 (fastest)"); nothing is dereferenced.
-    unsafe {
-        SystemParametersInfoW(
-            SPI_SETMOUSESPEED,
-            0,
-            Some(v as *mut core::ffi::c_void),
-            SAVE,
-        )
-    }
+    unsafe { crate::sysparam::save(SPI_SETMOUSESPEED, 0, Some(v as *mut core::ffi::c_void)) }
 }
 
 /// "Enhance pointer precision". The two thresholds keep their current values (Windows'
@@ -114,7 +104,7 @@ pub fn set_precision(on: bool) -> crate::Result<()> {
             mouse[1] = 10;
         }
         mouse[2] = on as i32;
-        SystemParametersInfoW(SPI_SETMOUSE, 0, Some(mouse.as_mut_ptr().cast()), SAVE)
+        crate::sysparam::save(SPI_SETMOUSE, 0, Some(mouse.as_mut_ptr().cast()))
     }
 }
 
@@ -142,11 +132,10 @@ pub fn set_scroll_inactive(on: bool) -> crate::Result<()> {
     };
     // SAFETY: SPI_SETMOUSEWHEELROUTING reads a DWORD through pvParam; uiParam is zero.
     unsafe {
-        SystemParametersInfoW(
+        crate::sysparam::save(
             SPI_SETMOUSEWHEELROUTING,
             0,
             Some((&mut v as *mut u32).cast()),
-            SAVE,
         )
     }
 }

@@ -42,6 +42,7 @@ mod launcher;
 mod layout;
 mod mirror;
 mod monitor_panel;
+mod notes;
 mod osd;
 mod pins;
 mod preview;
@@ -177,6 +178,16 @@ struct Drag {
 
 /// One-shot, after a clipboard history pick: Ctrl+V once the target window is in front.
 const TIMER_PASTE: usize = 7;
+/// Whether the band reserved through Explorer took effect.
+const TIMER_BAND: usize = 8;
+const BAND_CHECK_MS: u32 = 1500;
+/// The supervisor asks whether the dock still works (a registered message): a dock whose
+/// handler is running normally answers [`ALIVE`]; one that is stuck inside a handler does not.
+const PING: &str = "CrowShell.Ping";
+const ALIVE: isize = 0x0C20;
+/// The supervisor asks this often, and starts the dock again after this many failures.
+const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+const PING_FAILURES: u32 = 3;
 const PASTE_DELAY_MS: u32 = 60;
 const TRAY_QUIT_MS: u32 = 3000;
 const PREVIEW_DELAY_MS: u32 = 450;
@@ -342,6 +353,9 @@ struct App {
     stock: Option<StockTaskbar>,
     hotkey: Option<HotKey>,
     taskbar_created: u32,
+    ping: u32,
+    /// Times the dock's band was asked for again.
+    band_tries: u32,
     dock: Dock,
     surface: Option<LayeredSurface>,
     tooltip: Option<Tooltip>,
@@ -428,6 +442,8 @@ impl App {
             stock: None,
             hotkey: None,
             taskbar_created: crow_win32::taskbar::taskbar_created_message(),
+            ping: msg::register(PING),
+            band_tries: 0,
             dock: Dock::new()?,
             surface: None,
             tooltip: None,
@@ -495,7 +511,7 @@ impl App {
             Err(e) => eprintln!("quick settings unavailable: {e}"),
         }
         match create_panel(CALENDAR_CLASS, "CrowShell calendar", |mb| {
-            calendar_panel::Panel::new(mb)
+            calendar_panel::Panel::new(mb, Some(win))
         }) {
             Ok(p) => self.calendar = Some(p),
             Err(e) => eprintln!("calendar unavailable: {e}"),
@@ -1883,9 +1899,17 @@ impl App {
                 // A notification can follow our own SETPOS; set again only if the answer
                 // changed, so two appbars cannot ping-pong.
                 let wanted = ab.query_bottom(mon.monitor, thickness);
+                if debug() {
+                    eprintln!(
+                        "appbar: band {:?}, granted {wanted:?}, work area {:?}",
+                        self.band, mon.work
+                    );
+                }
                 if Some(wanted) == self.band {
                     wanted
                 } else {
+                    self.band_tries = 0;
+                    win.set_timer(TIMER_BAND, BAND_CHECK_MS);
                     ab.reserve_bottom(mon.monitor, thickness)
                 }
             }
@@ -1915,6 +1939,39 @@ impl App {
         self.band = Some(band);
         self.place(win);
         self.sync_mirrors(win);
+    }
+
+    /// Explorer was asked for the dock's band a moment ago: when the work area still reaches
+    /// into it (the request got lost, or an app that does not answer holds Explorer up), asks
+    /// again, and after a few times takes the band off the work area itself. Otherwise
+    /// maximized windows would cover the dock and count as fullscreen.
+    fn check_band(&mut self, win: Win) {
+        let (Some(ab), Some(band), Some(mon)) = (&self.appbar, self.band, self.mon) else {
+            return;
+        };
+        let now = monitor::all()
+            .into_iter()
+            .map(|(m, _)| m)
+            .find(|m| m.monitor == mon.monitor);
+        let Some(now) = now.filter(|m| m.work.bottom > band.top) else {
+            self.band_tries = 0;
+            return;
+        };
+        self.band_tries += 1;
+        if self.band_tries <= 3 {
+            eprintln!("the dock's band is not reserved: asking again");
+            ab.reserve_bottom(mon.monitor, band.height());
+            win.set_timer(TIMER_BAND, BAND_CHECK_MS * self.band_tries);
+        } else {
+            eprintln!("the dock's band is not reserved: taking it off the work area");
+            let work = PxRect {
+                bottom: band.top,
+                ..now.work
+            };
+            if let Err(e) = crow_win32::workarea::set(work) {
+                eprintln!("work area left as it is: {e}");
+            }
+        }
     }
 
     /// Creates, moves or removes the docks on the other monitors.
@@ -2714,6 +2771,12 @@ impl WindowHandler for App {
                 self.on_settings_changed(win);
                 Some(0)
             }
+            id if id == self.ping && id != 0 => Some(ALIVE),
+            WM_TIMER if m.wparam == TIMER_BAND => {
+                win.kill_timer(TIMER_BAND);
+                self.check_band(win);
+                Some(0)
+            }
             id if id == self.taskbar_created && id != 0 => {
                 self.on_taskbar_created(win);
                 Some(0)
@@ -3035,6 +3098,13 @@ impl WindowHandler for App {
             calendar_panel::PICKED => {
                 if let Err(e) = crow_win32::shell::open("ms-settings:dateandtime") {
                     eprintln!("date settings: {e}");
+                }
+                Some(0)
+            }
+            calendar_panel::UNREAD => {
+                if self.dock.unread != m.wparam {
+                    self.dock.unread = m.wparam;
+                    self.request_frame(win);
                 }
                 Some(0)
             }
@@ -3401,6 +3471,33 @@ fn start_startup_apps() {
     }
 }
 
+/// Waits for the dock to end and returns its exit code, or ends it (`None`) when it stopped
+/// working: it gave no answer several times in a row, stuck inside a handler waiting for
+/// something that never comes.
+fn watch_over(dock: &mut std::process::Child) -> std::io::Result<Option<i32>> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let pid = dock.id();
+    let (ended, rx) = channel::<()>();
+    let watch = std::thread::spawn(move || {
+        let ping = msg::register(PING);
+        let mut failures = 0;
+        while rx.recv_timeout(PING_EVERY) == Err(RecvTimeoutError::Timeout) {
+            // No window yet: it is starting.
+            let alive = Hwnd::find_by_class(CLASS).is_none_or(|h| h.ask(ping, 2000) == Some(ALIVE));
+            failures = if alive { 0 } else { failures + 1 };
+            if failures >= PING_FAILURES {
+                eprintln!("supervisor: the dock stopped answering; starting it again");
+                return crow_win32::procs::terminate(pid).is_ok();
+            }
+        }
+        false
+    });
+    let status = dock.wait();
+    drop(ended);
+    let stuck = watch.join().unwrap_or(false);
+    Ok(if stuck { None } else { status?.code() })
+}
+
 fn supervise() -> crow_win32::Result<i32> {
     start_startup_apps();
     let exe = match std::env::current_exe() {
@@ -3412,9 +3509,11 @@ fn supervise() -> crow_win32::Result<i32> {
     };
     let mut crashes = std::collections::VecDeque::new();
     loop {
-        let status = std::process::Command::new(&exe).status();
+        let status = std::process::Command::new(&exe)
+            .spawn()
+            .and_then(|mut dock| watch_over(&mut dock));
         let code = match status {
-            Ok(s) => s.code(),
+            Ok(code) => code,
             Err(e) => {
                 eprintln!("supervisor: could not start the dock: {e}");
                 return Ok(1);

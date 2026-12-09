@@ -102,7 +102,10 @@ thread_local! {
     static CTX: RefCell<Option<ThreadCtx>> = const { RefCell::new(None) };
     /// Inside [`forward`]. Explorer sends tray messages on to the window `FindWindow` returns
     /// (this one), so a message arriving now is a bounce and is never forwarded again.
-    static FORWARDING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// Other messages that arrive meanwhile (another app's, sent while Explorer thinks) are
+    /// forwarded as usual: dropping them loses appbar requests.
+    static FORWARDING: core::cell::RefCell<Vec<u64>> =
+        const { core::cell::RefCell::new(Vec::new()) };
 }
 
 /// The running tray host. Dropping it removes the window and hands icons back to Explorer.
@@ -210,6 +213,35 @@ fn ensure_top(own: isize) -> bool {
     true
 }
 
+/// The running host's window (0: none), for [`aside`].
+static HOST: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
+
+/// Runs `f` with Explorer's tray as the one `FindWindow` returns. An appbar request of this
+/// process that takes a rectangle cannot go through the host: sender and tray window are then
+/// the same process, so shell32 passes the rectangle as a plain pointer, and Explorer, which
+/// gets it forwarded, cannot read it (it answers yes and does nothing).
+pub(crate) fn aside<R>(f: impl FnOnce() -> R) -> R {
+    let own = HOST.load(core::sync::atomic::Ordering::SeqCst);
+    let (false, Some(tray)) = (own == 0, explorer_tray()) else {
+        return f();
+    };
+    // SAFETY: our own window; z-order only (right below Explorer's tray).
+    let _ = unsafe {
+        SetWindowPos(
+            HWND(own as *mut _),
+            Some(tray),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+    let r = f();
+    ensure_top(own);
+    r
+}
+
 /// Asks running apps to add their notify icons again (to whichever tray `FindWindow` finds).
 /// Used after the host stops, and by `--restore-taskbar` after a crash.
 pub fn broadcast_taskbar_created() {
@@ -220,20 +252,54 @@ pub fn broadcast_taskbar_created() {
     }
 }
 
+/// Messages being forwarded at the same time, at most: a safety stop.
+const MAX_FORWARDS: usize = 8;
+
+/// Tells a message that bounces back from one that merely arrives meanwhile: the same message
+/// with the same contents.
+fn message_key(msg: u32, wparam: WPARAM, lparam: LPARAM) -> u64 {
+    use core::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (msg, wparam.0).hash(&mut h);
+    if msg == WM_COPYDATA {
+        // SAFETY: called while handling WM_COPYDATA, for which the system passes a valid
+        // COPYDATASTRUCT and data for the duration of the call.
+        unsafe {
+            let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+            cds.dwData.hash(&mut h);
+            if !cds.lpData.is_null() {
+                core::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
+                    .hash(&mut h);
+            }
+        }
+    } else {
+        lparam.0.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Forwards a message to Explorer's tray unchanged and returns its answer.
 fn forward(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    if FORWARDING.with(|f| f.get()) {
+    let key = message_key(msg, wparam, lparam);
+    let target = explorer_tray()?;
+    let begin = FORWARDING.with(|f| {
+        let mut f = f.borrow_mut();
+        let fresh = !f.contains(&key) && f.len() < MAX_FORWARDS;
+        if fresh {
+            f.push(key);
+        }
+        fresh
+    });
+    if !begin {
         return None;
     }
-    let target = explorer_tray()?;
-    FORWARDING.with(|f| f.set(true));
-    struct Reset;
-    impl Drop for Reset {
+    struct Done(u64);
+    impl Drop for Done {
         fn drop(&mut self) {
-            FORWARDING.with(|f| f.set(false));
+            FORWARDING.with(|f| f.borrow_mut().retain(|k| *k != self.0));
         }
     }
-    let _reset = Reset;
+    let _done = Done(key);
     let mut result = 0usize;
     // SAFETY: the message and parameters are the ones we received; WM_COPYDATA is marshalled
     // again by the system for the target process. Hung targets return at once.
@@ -675,6 +741,7 @@ fn run(shared: Shared, tx: std::sync::mpsc::Sender<crate::Result<isize>>) {
         })
     });
     ensure_top(own.0 as isize);
+    HOST.store(own.0 as isize, core::sync::atomic::Ordering::SeqCst);
     // SAFETY: out-of-context hook delivered to this thread's message loop; unhooked below.
     let hook = unsafe {
         SetWinEventHook(
@@ -701,6 +768,7 @@ fn run(shared: Shared, tx: std::sync::mpsc::Sender<crate::Result<isize>>) {
             let _ = UnhookWinEvent(hook);
         }
     }
+    HOST.store(0, core::sync::atomic::Ordering::SeqCst);
     CTX.with(|c| *c.borrow_mut() = None);
     if let Ok(mut st) = shared.lock() {
         for e in st.icons.iter_mut() {
