@@ -121,6 +121,13 @@ impl Hwnd {
         }
     }
 
+    /// Restores a minimized window to how it was (maximized stays maximized) without waiting
+    /// for it (`ShowWindowAsync`, `SW_RESTORE`).
+    pub fn restore(self) {
+        // SAFETY: validated handle; the return value only says whether it was posted.
+        let _ = unsafe { ShowWindowAsync(self.raw(), SW_RESTORE) };
+    }
+
     /// Minimizes the window without waiting for it (`ShowWindowAsync`).
     pub fn minimize(self) {
         // SAFETY: validated handle; the return value only says whether it was posted.

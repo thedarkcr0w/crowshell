@@ -262,6 +262,9 @@ struct App {
     mirror_class: Option<WindowClass>,
     /// The mirror whose input is being handled (`None`: this dock's own).
     input_from: Option<usize>,
+    /// Win+D: the windows it minimized and the one that was in front, to bring them back on
+    /// the next Win+D.
+    desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
     /// Where the hover is shown (`None`: this dock).
     hover_on: Option<usize>,
     /// The monitor a fullscreen app covers: the dock there is hidden.
@@ -361,6 +364,7 @@ impl App {
             mirrors: Vec::new(),
             mirror_class: None,
             input_from: None,
+            desktop_shown: None,
             hover_on: None,
             fullscreen_on: None,
             quick_open: false,
@@ -1498,6 +1502,50 @@ impl App {
         self.taskview_open = true;
         if let Some(t) = self.tooltip.as_mut() {
             t.hide();
+        }
+    }
+
+    /// Minimizes every window the dock lists that is not minimized; returns them.
+    fn minimize_all(&mut self) -> Vec<Hwnd> {
+        let shown: Vec<Hwnd> = self
+            .dock
+            .list
+            .entries
+            .iter()
+            .map(|e| e.hwnd)
+            .filter(|h| !h.is_minimized())
+            .collect();
+        for h in &shown {
+            h.minimize();
+        }
+        shown
+    }
+
+    /// Win+D, as Windows does it: minimize every window, and on the next press bring back the
+    /// ones it minimized (with the one that was in front on top), unless one was brought back
+    /// by hand in between, which starts over.
+    fn show_desktop(&mut self) {
+        if let Some((saved, front)) = self.desktop_shown.take() {
+            let listed: Vec<Hwnd> = saved
+                .into_iter()
+                .filter(|h| self.dock.list.entries.iter().any(|e| e.hwnd == *h))
+                .collect();
+            if !listed.is_empty() && listed.iter().all(|h| h.is_minimized()) {
+                for h in listed.iter().rev() {
+                    if Some(*h) != front {
+                        h.restore();
+                    }
+                }
+                if let Some(f) = front.filter(|f| listed.contains(f)) {
+                    f.activate();
+                }
+                return;
+            }
+        }
+        let front = self.dock.list.foreground;
+        let shown = self.minimize_all();
+        if !shown.is_empty() {
+            self.desktop_shown = Some((shown, front));
         }
     }
 
@@ -2671,6 +2719,12 @@ impl WindowHandler for App {
                     Some(Action::TaskView) => self.toggle_taskview(win),
                     Some(Action::Screenshot) => self.screenshot(win),
                     Some(Action::Emoji) => self.toggle_emoji(win),
+                    Some(Action::ShowDesktop) => self.show_desktop(),
+                    Some(Action::MinimizeAll) => {
+                        self.desktop_shown = None;
+                        self.minimize_all();
+                    }
+                    Some(Action::DockApp(i)) => self.dock.click_app(i as usize),
                     Some(Action::SwitchOpenNext) => self.open_switcher(true),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false),
                     Some(Action::SwitchNext | Action::SwitchPrev) => {

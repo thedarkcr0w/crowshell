@@ -46,49 +46,54 @@ pub const VK_RWIN: u32 = 0x5C;
 
 /// What the dock is asked to do (`wparam` of its notification).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
 pub enum Action {
     /// Win alone: open (or close) the launcher.
-    Launcher = 0,
+    Launcher,
     /// Win+E.
-    Files = 1,
+    Files,
     /// Win+I.
-    Settings = 2,
+    Settings,
     /// Ctrl+Shift+Esc.
-    Tasks = 3,
+    Tasks,
     /// Win+A.
-    QuickSettings = 4,
+    QuickSettings,
     /// Win+N.
-    Calendar = 5,
+    Calendar,
     /// Alt+Tab pressed: open the switcher on the next window.
-    SwitchOpenNext = 6,
+    SwitchOpenNext,
     /// Alt+Shift+Tab pressed: open the switcher on the previous window.
-    SwitchOpenPrev = 7,
+    SwitchOpenPrev,
     /// Tab again (or Right) while Alt is held.
-    SwitchNext = 8,
+    SwitchNext,
     /// Shift+Tab again (or Left) while Alt is held.
-    SwitchPrev = 9,
+    SwitchPrev,
     /// Alt released: switch to the selected window.
-    SwitchCommit = 10,
+    SwitchCommit,
     /// Esc while Alt is held: close the switcher.
-    SwitchCancel = 11,
+    SwitchCancel,
     /// Volume keys and media keys (the dock shows its own pop-up instead of Windows').
-    VolumeUp = 12,
-    VolumeDown = 13,
-    VolumeMute = 14,
-    MediaPlayPause = 15,
-    MediaNext = 16,
-    MediaPrevious = 17,
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    MediaPlayPause,
+    MediaNext,
+    MediaPrevious,
     /// Win+X: the power menu.
-    PowerMenu = 18,
+    PowerMenu,
     /// Win+V: clipboard history.
-    Clipboard = 19,
+    Clipboard,
     /// Win+Tab: the overview of open windows.
-    TaskView = 20,
+    TaskView,
     /// Win+Shift+S or Print Screen: the screenshot tool.
-    Screenshot = 21,
+    Screenshot,
     /// Win+. or Win+;: the emoji picker.
-    Emoji = 22,
+    Emoji,
+    /// Win+D: show the desktop (minimize every window), or bring them back.
+    ShowDesktop,
+    /// Win+M: minimize every window.
+    MinimizeAll,
+    /// Win+1 ... Win+9, Win+0: the dock's app at this position (0-based), as a click on it.
+    DockApp(u8),
 }
 
 impl Action {
@@ -117,8 +122,43 @@ impl Action {
             20 => Action::TaskView,
             21 => Action::Screenshot,
             22 => Action::Emoji,
+            23 => Action::ShowDesktop,
+            24 => Action::MinimizeAll,
+            100..=109 => Action::DockApp((w - 100) as u8),
             _ => return None,
         })
+    }
+
+    /// The `wparam` the dock receives for this action (the inverse of `from_wparam`).
+    pub fn to_wparam(self) -> usize {
+        match self {
+            Action::Launcher => 0,
+            Action::Files => 1,
+            Action::Settings => 2,
+            Action::Tasks => 3,
+            Action::QuickSettings => 4,
+            Action::Calendar => 5,
+            Action::SwitchOpenNext => 6,
+            Action::SwitchOpenPrev => 7,
+            Action::SwitchNext => 8,
+            Action::SwitchPrev => 9,
+            Action::SwitchCommit => 10,
+            Action::SwitchCancel => 11,
+            Action::VolumeUp => 12,
+            Action::VolumeDown => 13,
+            Action::VolumeMute => 14,
+            Action::MediaPlayPause => 15,
+            Action::MediaNext => 16,
+            Action::MediaPrevious => 17,
+            Action::PowerMenu => 18,
+            Action::Clipboard => 19,
+            Action::TaskView => 20,
+            Action::Screenshot => 21,
+            Action::Emoji => 22,
+            Action::ShowDesktop => 23,
+            Action::MinimizeAll => 24,
+            Action::DockApp(i) => 100 + (i as usize).min(9),
+        }
     }
 
     /// The volume and media keys CrowShell handles (VK_VOLUME_*, VK_MEDIA_*).
@@ -137,15 +177,19 @@ impl Action {
     /// The Win+<key> shortcuts CrowShell takes over.
     fn for_key(vk: u32) -> Option<Self> {
         match vk {
-            0x45 => Some(Action::Files),           // E
-            0x49 => Some(Action::Settings),        // I
-            0x41 => Some(Action::QuickSettings),   // A
-            0x4E => Some(Action::Calendar),        // N
-            0x58 => Some(Action::PowerMenu),       // X
-            0x56 => Some(Action::Clipboard),       // V
-            0x09 => Some(Action::TaskView),        // Tab
-            0xBE | 0xBA => Some(Action::Emoji),    // . and ;
-            0x53 | 0x52 => Some(Action::Launcher), // S (search), R (run)
+            0x45 => Some(Action::Files),                             // E
+            0x49 => Some(Action::Settings),                          // I
+            0x41 => Some(Action::QuickSettings),                     // A
+            0x4E => Some(Action::Calendar),                          // N
+            0x58 => Some(Action::PowerMenu),                         // X
+            0x56 => Some(Action::Clipboard),                         // V
+            0x09 => Some(Action::TaskView),                          // Tab
+            0xBE | 0xBA => Some(Action::Emoji),                      // . and ;
+            0x53 | 0x52 => Some(Action::Launcher),                   // S (search), R (run)
+            0x44 => Some(Action::ShowDesktop),                       // D
+            0x4D => Some(Action::MinimizeAll),                       // M
+            0x31..=0x39 => Some(Action::DockApp((vk - 0x31) as u8)), // 1 ... 9
+            0x30 => Some(Action::DockApp(9)),                        // 0
             _ => None,
         }
     }
@@ -492,7 +536,7 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
                             (VK_MASK, 0, true, false),
                             (vk, 0, true, ext),
                         ]);
-                        notify(Action::SwitchCommit as usize);
+                        notify(Action::SwitchCommit.to_wparam());
                     });
                 }
                 MSG_REPLAY => {
@@ -545,7 +589,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 if pressed {
                     // SAFETY: a plain message to our hook thread.
                     let _ = unsafe {
-                        PostThreadMessageW(tid, MSG_NOTIFY, WPARAM(a as usize), LPARAM(0))
+                        PostThreadMessageW(tid, MSG_NOTIFY, WPARAM(a.to_wparam()), LPARAM(0))
                     };
                 }
                 return LRESULT(1);
@@ -564,7 +608,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                         PostThreadMessageW(
                             tid,
                             MSG_OPEN,
-                            WPARAM(Action::Screenshot as usize),
+                            WPARAM(Action::Screenshot.to_wparam()),
                             LPARAM(0),
                         )
                     };
@@ -601,7 +645,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                     SwitchVerdict::NotMine => {}
                     SwitchVerdict::Swallow => return LRESULT(1),
                     SwitchVerdict::Do(a) => {
-                        post(MSG_OPEN, a as usize, 0);
+                        post(MSG_OPEN, a.to_wparam(), 0);
                         return LRESULT(1);
                     }
                     SwitchVerdict::Commit => {
@@ -659,7 +703,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 Verdict::Pass => false,
                 Verdict::Swallow => true,
                 Verdict::Do(a) => {
-                    post(MSG_OPEN, a as usize, 0) || a != Action::Launcher || {
+                    post(MSG_OPEN, a.to_wparam(), 0) || a != Action::Launcher || {
                         // The hook thread is gone: give Windows its key back.
                         post(
                             MSG_REPLAY,
@@ -901,15 +945,27 @@ mod tests {
     }
 
     #[test]
+    fn actions_round_trip_through_wparam() {
+        for w in (0..=24).chain(100..=109) {
+            let a = Action::from_wparam(w).expect("a known action");
+            assert_eq!(a.to_wparam(), w);
+        }
+        assert_eq!(Action::from_wparam(25), None);
+        assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
+        assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
+        assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));
+    }
+
+    #[test]
     fn lone_win_opens_and_shortcuts_replay() {
         let mut s = LoneWin::new();
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow); // auto-repeat
         assert_eq!(s.key(VK_LWIN, false, true), Verdict::Do(Action::Launcher));
-        // Win+D: Windows' shortcut, the D press replays Win first; the rest passes.
+        // Win+P: Windows' shortcut, the P press replays Win first; the rest passes.
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
-        assert_eq!(s.key(0x44, true, true), Verdict::ReplayWinThen);
-        assert_eq!(s.key(0x44, false, true), Verdict::Pass);
+        assert_eq!(s.key(0x50, true, true), Verdict::ReplayWinThen);
+        assert_eq!(s.key(0x50, false, true), Verdict::Pass);
         assert_eq!(s.key(VK_LWIN, false, true), Verdict::Pass);
         // Win+E: CrowShell's; E and the Win release are swallowed, no launcher.
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
