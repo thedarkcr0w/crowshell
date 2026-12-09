@@ -1305,6 +1305,12 @@ impl App {
                 ),
                 None => ("Offline".into(), false),
             },
+            wifi_ssid: self
+                .dock
+                .network
+                .as_ref()
+                .filter(|n| matches!(n.kind, crow_win32::network::Kind::Wifi(_)))
+                .map(|n| n.name.clone()),
             battery: battery.battery.map(|b| (b, battery.charging)),
             user: crow_win32::session::display_name(),
         }
@@ -3252,6 +3258,7 @@ fn main() -> ExitCode {
                         )
                     })
                     .unwrap_or(("Offline".into(), false)),
+                wifi_ssid: None,
                 battery: None,
                 user: crow_win32::session::display_name(),
             };

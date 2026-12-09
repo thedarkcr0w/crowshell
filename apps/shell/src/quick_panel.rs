@@ -5,6 +5,10 @@
 //! [`SHOW`] or [`UPDATE`] (after a change); the panel posts [`PICKED`] with a [`Pick`] code in
 //! `wparam` (and the level in `lparam` for the volume) and [`CLOSED`]. Volume changes keep it
 //! open; tiles and power actions close it. Restart and shut down need a second click.
+//!
+//! The Wi-Fi and Bluetooth tiles are switches, as in Windows 11: the tile turns the radio on
+//! or off, its right edge (the arrow) opens the Settings page. The radios are read and switched on
+//! a worker thread (WinRT, blocking), which posts [`RADIOS`] back to the panel.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,6 +25,12 @@ pub const PICKED: u32 = WM_APP + 72;
 pub const CLOSED: u32 = WM_APP + 73;
 pub const HIDE: u32 = WM_APP + 74;
 const FRAME: u32 = WM_APP + 75;
+/// From the radio worker: `wparam` packs the Wi-Fi and Bluetooth states (see [`pack`]).
+const RADIOS: u32 = WM_APP + 76;
+/// Width of the "more" strip on the right of a switch tile.
+const MORE_W: f32 = 30.0;
+/// Tiles that are switches: 0 Wi-Fi, 1 Bluetooth.
+const SWITCHES: usize = 2;
 
 const W: f32 = 380.0;
 const PAD: f32 = 14.0;
@@ -72,11 +82,7 @@ impl Pick {
 
 /// Tiles: glyph, label, what they open (`crowshell:` = a CrowShell app and its arguments).
 pub const TILES: [(char, &str, &str); 9] = [
-    (
-        '\u{E701}',
-        "Network",
-        "crowshell:crowshell-settings.exe network",
-    ),
+    ('\u{E701}', "Wi-Fi", "crowshell:crowshell-settings.exe wifi"),
     (
         '\u{E702}',
         "Bluetooth",
@@ -108,6 +114,8 @@ pub struct State {
     pub media: Option<(String, String, bool)>,
     /// (label, connected)
     pub network: (String, bool),
+    /// The network's name when the connection is Wi-Fi.
+    pub wifi_ssid: Option<String>,
     /// (percent, charging)
     pub battery: Option<(u8, bool)>,
     pub user: String,
@@ -130,6 +138,8 @@ enum Hit {
     Play,
     Next,
     Tile(usize),
+    /// The main part of a switch tile: turns its radio on or off.
+    Toggle(usize),
     Power(usize),
     /// The output device name: opens the device list.
     Devices,
@@ -162,6 +172,44 @@ pub struct Panel {
     /// The output device list is shown instead of the tiles.
     picking: bool,
     frame_pending: bool,
+    /// Wi-Fi and Bluetooth: `None` while unknown or when there is no such radio.
+    radios: [Option<bool>; SWITCHES],
+    /// Whether each radio exists, once read (a missing one shows its tile dimmed).
+    radio_known: bool,
+    radio_busy: bool,
+}
+
+fn pack_one(o: Option<bool>) -> usize {
+    match o {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+fn unpack_one(v: usize) -> Option<bool> {
+    match v & 3 {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Wi-Fi and Bluetooth states in one `wparam`.
+fn pack(r: [Option<bool>; SWITCHES]) -> usize {
+    pack_one(r[0]) | pack_one(r[1]) << 2
+}
+
+fn unpack(w: usize) -> [Option<bool>; SWITCHES] {
+    [unpack_one(w), unpack_one(w >> 2)]
+}
+
+/// Reads both radios (blocking WinRT; worker threads only).
+fn read_radios() -> [Option<bool>; SWITCHES] {
+    [
+        crow_win32::wifi::radio_on().ok().flatten(),
+        crow_win32::bluetooth::radio_on().ok().flatten(),
+    ]
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -202,6 +250,9 @@ impl Panel {
             dragging: false,
             picking: false,
             frame_pending: false,
+            radios: [None; SWITCHES],
+            radio_known: false,
+            radio_busy: false,
         })
     }
 
@@ -325,11 +376,42 @@ impl Panel {
             }
         }
         if let Some(i) = (0..TILES.len()).find(|&i| self.tile(i).contains(x, y)) {
+            let t = self.tile(i);
+            if i < SWITCHES && x < t.right() - MORE_W {
+                return Some(Hit::Toggle(i));
+            }
             return Some(Hit::Tile(i));
         }
         (0..POWER.len())
             .find(|&i| self.power(i).contains(x, y))
             .map(Hit::Power)
+    }
+
+    /// Reads the radios on a worker, or switches radio `toggle` to `to` first.
+    fn radio_work(&mut self, win: Win, toggle: Option<(usize, bool)>) {
+        if self.radio_busy {
+            return;
+        }
+        self.radio_busy = true;
+        let spawned = std::thread::Builder::new()
+            .name("quick-radios".into())
+            .spawn(move || {
+                let _com = crow_win32::com::init_mta();
+                if let Some((i, on)) = toggle {
+                    let r = if i == 0 {
+                        crow_win32::wifi::set_radio(on)
+                    } else {
+                        crow_win32::bluetooth::set_radio(on)
+                    };
+                    if let Err(e) = r {
+                        eprintln!("quick settings: radio {i}: {e}");
+                    }
+                }
+                win.post(RADIOS, pack(read_radios()), 0);
+            });
+        if spawned.is_err() {
+            self.radio_busy = false;
+        }
     }
 
     fn request_frame(&mut self, win: Win) {
@@ -367,6 +449,7 @@ impl Panel {
         self.hover = None;
         self.armed = None;
         self.picking = false;
+        self.radio_work(win, None);
         self.render(win);
         if !win.show_and_activate() {
             eprintln!("quick settings: activation refused");
@@ -431,10 +514,18 @@ impl Panel {
         // Header: user and battery.
         let h = Self::header();
         c.text(&utf16(&format!("Hi, {}", s.user)), &self.st.title, h, TEXT);
+        let mut right = if s.network.1 {
+            s.network.0.clone()
+        } else {
+            "Offline".to_string()
+        };
         if let Some((pct, charging)) = s.battery {
-            let t = format!("{}{pct}%", if charging { "\u{26A1} " } else { "" });
-            c.text(&utf16(&t), &self.st.small_r, h, MUTED);
+            right.push_str(&format!(
+                "  \u{00B7}  {}{pct}%",
+                if charging { "\u{26A1} " } else { "" }
+            ));
         }
+        c.text(&utf16(&right), &self.st.small_r, h, MUTED);
 
         // Volume.
         let vr = Self::volume_row();
@@ -552,27 +643,18 @@ impl Panel {
         // Tiles.
         for (i, (g, label, _)) in TILES.iter().enumerate().filter(|_| !self.picking) {
             let t = self.tile(i);
+            if i < SWITCHES {
+                self.draw_switch(c, i, t, *g, label);
+                continue;
+            }
             let hover = self.hover == Some(Hit::Tile(i));
-            let active = i == 0 && s.network.1;
-            let bg = if active {
-                ACCENT.with_alpha(if hover { 0.9 } else { 0.75 })
-            } else if hover {
-                CARD_HOVER
-            } else {
-                CARD
-            };
-            c.fill_round_rect(t, 12.0, bg);
+            c.fill_round_rect(t, 12.0, if hover { CARD_HOVER } else { CARD });
             c.text(
                 &utf16(&g.to_string()),
                 &self.st.glyph,
                 Rect::new(t.x, t.y + 8.0, t.w, 24.0),
                 TEXT,
             );
-            let label = if i == 0 && !s.network.0.is_empty() {
-                s.network.0.as_str()
-            } else {
-                label
-            };
             c.text(
                 &utf16(label),
                 &self.st.tile,
@@ -621,6 +703,49 @@ impl Panel {
         }
     }
 
+    /// A Wi-Fi or Bluetooth tile: accent when on, dimmed when the radio is missing, with the
+    /// "more" strip on the right.
+    fn draw_switch(&self, c: &mut Canvas<'_>, i: usize, t: Rect, glyph: char, label: &str) {
+        let on = self.radios[i];
+        let hover_main = self.hover == Some(Hit::Toggle(i));
+        let hover_more = self.hover == Some(Hit::Tile(i));
+        let missing = self.radio_known && on.is_none();
+        let bg = match on {
+            Some(true) => ACCENT.with_alpha(if hover_main { 0.92 } else { 0.78 }),
+            _ if hover_main => CARD_HOVER,
+            _ => CARD,
+        };
+        c.fill_round_rect(t, 12.0, bg);
+        let more = Rect::new(t.right() - MORE_W, t.y, MORE_W, t.h);
+        if hover_more {
+            c.fill_round_rect(more, 12.0, Color::rgba(255, 255, 255, 0.10));
+        }
+        c.fill_rect(
+            Rect::new(more.x, t.y + 14.0, 1.0, t.h - 28.0),
+            Color::rgba(255, 255, 255, 0.14),
+        );
+        c.text(&utf16("\u{E76C}"), &self.st.glyph_small, more, TEXT);
+        let main = Rect::new(t.x, t.y, t.w - MORE_W, t.h);
+        let fg = if missing { FAINT } else { TEXT };
+        c.text(
+            &utf16(&glyph.to_string()),
+            &self.st.glyph,
+            Rect::new(main.x, main.y + 8.0, main.w, 24.0),
+            fg,
+        );
+        let text = match (i, on) {
+            (0, Some(true)) => self.state.wifi_ssid.clone().unwrap_or_else(|| label.into()),
+            _ if missing => format!("No {label}"),
+            _ => label.to_string(),
+        };
+        c.text(
+            &utf16(&text),
+            &self.st.tile,
+            Rect::new(main.x + 4.0, main.y + 36.0, main.w - 6.0, 20.0),
+            fg,
+        );
+    }
+
     fn point(&self, win: Win, m: &Msg) -> (f32, f32) {
         let (x, y) = m.point();
         let d = win.dpi();
@@ -653,6 +778,13 @@ impl WindowHandler for Panel {
             }
             FRAME => {
                 self.render(win);
+                Some(0)
+            }
+            RADIOS => {
+                self.radios = unpack(m.wparam);
+                self.radio_known = true;
+                self.radio_busy = false;
+                self.request_frame(win);
                 Some(0)
             }
             WM_PAINT => {
@@ -727,6 +859,16 @@ impl WindowHandler for Panel {
                         self.hide(win);
                         self.pick(Pick::Tile, i as isize);
                     }
+                    Some(Hit::Toggle(i)) => {
+                        // Shown switched at once; the worker's read confirms or undoes it.
+                        if let Some(on) = self.radios[i]
+                            && !self.radio_busy
+                        {
+                            self.radios[i] = Some(!on);
+                            self.radio_work(win, Some((i, !on)));
+                            self.request_frame(win);
+                        }
+                    }
                     Some(Hit::Power(i)) => {
                         let needs_confirm = matches!(POWER[i].2, Pick::Restart | Pick::ShutDown);
                         let armed = self
@@ -759,6 +901,11 @@ pub fn snapshot(path: &str, state: State) -> crow_win32::Result<()> {
     let mut p = Panel::new(Default::default())?;
     p.state = state;
     p.hover = Some(Hit::Tile(4));
+    {
+        let _com = crow_win32::com::init_mta();
+        p.radios = read_radios();
+        p.radio_known = true;
+    }
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -775,4 +922,18 @@ pub fn snapshot(path: &str, state: State) -> crow_win32::Result<()> {
     })?;
     println!("quick settings snapshot {path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radio_states_round_trip() {
+        for a in [None, Some(false), Some(true)] {
+            for b in [None, Some(false), Some(true)] {
+                assert_eq!(unpack(pack([a, b])), [a, b]);
+            }
+        }
+    }
 }
