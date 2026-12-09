@@ -883,6 +883,7 @@ pub struct Launcher {
     files_tx: std::sync::mpsc::Sender<file_search::Request>,
     files_rx: Receiver<file_search::Results>,
     surface: Option<LayeredSurface>,
+    appear: crate::appear::Appear,
     visible: bool,
     rect: Option<PxRect>,
     glass: Option<(PxRect, Image)>,
@@ -905,6 +906,7 @@ impl Launcher {
                 files_tx,
                 files_rx,
                 surface: None,
+                appear: Default::default(),
                 visible: false,
                 rect: None,
                 glass: None,
@@ -1011,6 +1013,7 @@ impl Launcher {
         self.model.power_open = false;
         self.model.foot_hover = None;
         self.visible = true;
+        self.appear.begin(win);
         self.render(win); // draw before showing, so the first frame is complete
         if !win.show_and_activate() {
             eprintln!("launcher activation refused (foreground lock)");
@@ -1018,6 +1021,7 @@ impl Launcher {
     }
 
     fn hide(&mut self, win: Win) {
+        self.appear.stop(win);
         if self.visible {
             self.visible = false;
             self.pressed = None;
@@ -1031,6 +1035,8 @@ impl Launcher {
             return;
         };
         let surface = self.surface.get_or_insert_with(|| LayeredSurface::new(win));
+        let (alpha, dy) = self.appear.state(win.dpi());
+        surface.set_presentation(alpha, dy);
         let model = &self.model;
         let glass = self.glass.as_ref().map(|(_, i)| i);
         let r = surface.draw(&model.renderer, rect, win.dpi(), |c| {
@@ -1246,6 +1252,10 @@ impl WindowHandler for Launcher {
             }
             FRAME => {
                 self.render(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == crate::appear::TIMER => {
+                self.appear.tick(win, self.surface.as_mut());
                 Some(0)
             }
             WM_PAINT => {

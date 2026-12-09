@@ -58,6 +58,7 @@ pub struct Panel {
     renderer: Renderer,
     st: Styles,
     surface: Option<LayeredSurface>,
+    appear: crate::appear::Appear,
     reply_to: Option<Win>,
     rect: Option<PxRect>,
     visible: bool,
@@ -90,6 +91,7 @@ impl Panel {
             renderer: r,
             mailbox,
             surface: None,
+            appear: Default::default(),
             reply_to: None,
             rect: None,
             visible: false,
@@ -170,6 +172,7 @@ impl Panel {
         });
         self.visible = true;
         self.hover = None;
+        self.appear.begin(win);
         self.render(win);
         if !win.show_and_activate() {
             eprintln!("calendar: activation refused");
@@ -177,6 +180,7 @@ impl Panel {
     }
 
     fn hide(&mut self, win: Win) {
+        self.appear.stop(win);
         if self.visible {
             self.visible = false;
             win.set_visible(false);
@@ -195,6 +199,8 @@ impl Panel {
             .surface
             .take()
             .unwrap_or_else(|| LayeredSurface::new(win));
+        let (alpha, dy) = self.appear.state(win.dpi());
+        surface.set_presentation(alpha, dy);
         let r = surface.draw(&self.renderer, rect, win.dpi(), |c| self.draw(c));
         self.surface = Some(surface);
         if let Err(e) = r {
@@ -339,6 +345,10 @@ impl WindowHandler for Panel {
             }
             FRAME => {
                 self.render(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == crate::appear::TIMER => {
+                self.appear.tick(win, self.surface.as_mut());
                 Some(0)
             }
             WM_PAINT => {

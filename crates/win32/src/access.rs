@@ -214,6 +214,12 @@ fn set_value(action: SYSTEM_PARAMETERS_INFO_ACTION, v: u32) -> crate::Result<()>
     unsafe { SystemParametersInfoW(action, 0, Some(v as usize as *mut core::ffi::c_void), SAVE) }
 }
 
+/// Whether the user wants animation effects (Settings > Accessibility > Visual effects);
+/// true when it cannot be read, as Windows' default.
+pub fn animations() -> bool {
+    get_u32(SPI_GETCLIENTAREAANIMATION).is_none_or(|v| v != 0)
+}
+
 /// Animation effects in Windows (windows opening and closing, controls fading).
 pub fn set_animations(on: bool) -> crate::Result<()> {
     set_value(SPI_SETCLIENTAREAANIMATION, on as u32)

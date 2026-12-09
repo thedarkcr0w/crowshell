@@ -98,6 +98,12 @@ pub struct LayeredSurface {
     dib: Option<Dib>,
     target: Option<Target>,
     frames: u64,
+    /// Whole-window opacity and vertical offset (physical pixels, down positive) applied when
+    /// presenting: what an appear animation changes without redrawing.
+    alpha: u8,
+    dy: i32,
+    /// Where the last frame was presented (before `dy`).
+    last: Option<PxRect>,
 }
 
 impl LayeredSurface {
@@ -107,6 +113,67 @@ impl LayeredSurface {
             dib: None,
             target: None,
             frames: 0,
+            alpha: 255,
+            dy: 0,
+            last: None,
+        }
+    }
+
+    /// Sets the opacity and vertical offset used from the next presentation on.
+    pub fn set_presentation(&mut self, alpha: u8, dy: i32) {
+        self.alpha = alpha;
+        self.dy = dy;
+    }
+
+    /// Shows the last drawn frame again with the current opacity and offset, without drawing
+    /// (cheap: one `UpdateLayeredWindow` with the same bitmap). False when nothing was drawn.
+    pub fn present(&mut self) -> Result<bool> {
+        let Some(rect) = self.last else {
+            return Ok(false);
+        };
+        if self.dib.as_ref().map(|d| d.size) != Some((rect.width(), rect.height())) {
+            return Ok(false);
+        }
+        self.update(rect)?;
+        Ok(true)
+    }
+
+    fn update(&self, rect: PxRect) -> Result<()> {
+        let Some(dib) = self.dib.as_ref() else {
+            return Ok(());
+        };
+        let dst = POINT {
+            x: rect.left,
+            y: rect.top + self.dy,
+        };
+        let sz = SIZE {
+            cx: rect.width(),
+            cy: rect.height(),
+        };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: self.alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: the screen DC is released below on every path; all structs outlive the call;
+        // the window is our own layered window.
+        unsafe {
+            let screen = GetDC(None);
+            let r = UpdateLayeredWindow(
+                self.win.hwnd().raw(),
+                Some(screen),
+                Some(&dst),
+                Some(&sz),
+                Some(dib.dc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            ReleaseDC(None, screen);
+            r
         }
     }
 
@@ -191,37 +258,8 @@ impl LayeredSurface {
             Err(e) => return Err(e),
         }
 
-        let dst = POINT {
-            x: rect.left,
-            y: rect.top,
-        };
-        let sz = SIZE { cx: w, cy: h };
-        let src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        // SAFETY: the screen DC is released below on every path; all structs outlive the call;
-        // the window is our own layered window.
-        let result = unsafe {
-            let screen = GetDC(None);
-            let r = UpdateLayeredWindow(
-                self.win.hwnd().raw(),
-                Some(screen),
-                Some(&dst),
-                Some(&sz),
-                Some(dib.dc),
-                Some(&src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            ReleaseDC(None, screen);
-            r
-        };
-        result?;
+        self.last = Some(rect);
+        self.update(rect)?;
         self.frames += 1;
         Ok(Frame::Presented)
     }

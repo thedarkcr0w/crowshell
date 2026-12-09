@@ -54,6 +54,7 @@ pub struct Panel {
     empty: TextStyle,
     glyph: TextStyle,
     surface: Option<LayeredSurface>,
+    appear: crate::appear::Appear,
     hosted: usize,
     /// An app's own menu is open over the panel: losing focus does not close it.
     menu_open: bool,
@@ -81,6 +82,7 @@ impl Panel {
             renderer,
             mailbox,
             surface: None,
+            appear: Default::default(),
             hosted: 0,
             menu_open: false,
             apps: Vec::new(),
@@ -144,6 +146,7 @@ impl Panel {
             bottom,
         });
         self.visible = true;
+        self.appear.begin(win);
         self.render(win);
         if !win.show_and_activate() {
             eprintln!("background apps panel: activation refused");
@@ -151,6 +154,7 @@ impl Panel {
     }
 
     fn hide(&mut self, win: Win) {
+        self.appear.stop(win);
         if self.visible {
             self.visible = false;
             win.set_visible(false);
@@ -178,6 +182,8 @@ impl Panel {
             .surface
             .take()
             .unwrap_or_else(|| LayeredSurface::new(win));
+        let (alpha, dy) = self.appear.state(win.dpi());
+        surface.set_presentation(alpha, dy);
         let r = surface.draw(&self.renderer, rect, win.dpi(), |c| self.draw(c));
         self.surface = Some(surface);
         if let Err(e) = r {
@@ -246,6 +252,10 @@ impl WindowHandler for Panel {
             }
             FRAME => {
                 self.render(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == crate::appear::TIMER => {
+                self.appear.tick(win, self.surface.as_mut());
                 Some(0)
             }
             WM_PAINT => {
