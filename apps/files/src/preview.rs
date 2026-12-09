@@ -56,7 +56,7 @@ const TEXT_EXTS: &[&str] = &[
     "env",
 ];
 const IMAGE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "ico", "heic", "jxr",
+    "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "ico", "heic", "heif", "avif", "jxr",
 ];
 
 /// What the pane shows for one item.

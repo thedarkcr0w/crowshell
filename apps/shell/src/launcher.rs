@@ -332,6 +332,12 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "crowshell:crowshell-files.exe",
     ),
     (
+        "Photos",
+        "photos pictures images viewer crowshell",
+        '\u{E91B}',
+        "crowshell:crowshell-photos.exe",
+    ),
+    (
         "Tasks",
         "task manager processes crowshell",
         '\u{E9D9}',

@@ -15,6 +15,7 @@
 
 mod image;
 mod layered;
+mod photo;
 mod surface;
 
 use core::cell::RefCell;
@@ -30,9 +31,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1PathGeometry,
-    ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -45,10 +47,12 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub use image::{Image, Pixels};
 pub use layered::LayeredSurface;
+pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use surface::Surface;
 pub use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD as WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL as WEIGHT_NORMAL,
@@ -585,6 +589,33 @@ impl<'a> Canvas<'a> {
                 None,
             )
         };
+    }
+
+    /// Draws a photo scaled into `r`: filtered well when made smaller, and with its pixels
+    /// shown as squares when `pixelated` (looking closely). `image` is cheaper, for icons.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/d2d1_1/ne-d2d1_1-d2d1_interpolation_mode>
+    pub fn photo(&mut self, img: &Image, r: Rect, opacity: f32, pixelated: bool) {
+        let Ok(dc) = self.rt.cast::<ID2D1DeviceContext>() else {
+            return self.image(img, r, opacity);
+        };
+        let Some(bitmap) = self.bitmap(img) else {
+            return;
+        };
+        let (w, _) = img.size();
+        let mut dpi = 96.0;
+        let mut dpi_y = 96.0;
+        // SAFETY: live target; out-pointers outlive the call.
+        unsafe { self.rt.GetDpi(&mut dpi, &mut dpi_y) };
+        let mode = if pixelated {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else if r.w * dpi / 96.0 < w as f32 - 0.5 {
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+        } else {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        };
+        // SAFETY: between BeginDraw and EndDraw on the target that owns `bitmap` (the device
+        // context is the same object); the destination rect outlives the call.
+        unsafe { dc.DrawBitmap(&bitmap, Some(&r.d2d()), opacity, mode, None, None) };
     }
 
     /// Fills a rounded rectangle with an image placed at the current origin at its own DPI

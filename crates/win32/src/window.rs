@@ -374,6 +374,10 @@ fn outer_size(w: f32, h: f32, style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, dpi: u32
     (r.right - r.left, r.bottom - r.top)
 }
 
+/// Where a window was before it went fullscreen.
+#[derive(Clone, Copy, Debug)]
+pub struct Placement(windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT);
+
 /// A handle to one of our own windows, passed to handlers. Copyable; operations on a
 /// destroyed window fail harmlessly.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -507,6 +511,57 @@ impl Win {
             if let Some(st) = st.as_ref() {
                 st.custom_caption.set(true);
             }
+        }
+        self.frame_changed();
+    }
+
+    /// Makes the window cover its whole monitor, without a frame, and returns what
+    /// [`Win::leave_fullscreen`] needs to put it back.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowplacement>
+    pub fn enter_fullscreen(self) -> Option<Placement> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowPlacement, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, WINDOWPLACEMENT,
+        };
+        let area = crate::monitor::of_window(self.0)?.monitor;
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own live window; `wp` is initialized with its length and outlives the
+        // call; only the style, position and size change.
+        unsafe {
+            GetWindowPlacement(self.0.raw(), &mut wp).ok()?;
+            let style = GetWindowLongPtrW(self.0.raw(), GWL_STYLE);
+            SetWindowLongPtrW(
+                self.0.raw(),
+                GWL_STYLE,
+                style & !(WS_OVERLAPPEDWINDOW.0 as isize),
+            );
+            let _ = SetWindowPos(
+                self.0.raw(),
+                None,
+                area.left,
+                area.top,
+                area.width(),
+                area.height(),
+                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        Some(Placement(wp))
+    }
+
+    /// Puts the window back as it was before [`Win::enter_fullscreen`].
+    pub fn leave_fullscreen(self, p: &Placement) {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, SetWindowPlacement};
+        // SAFETY: our own live window; the placement was read from it.
+        unsafe {
+            let style = GetWindowLongPtrW(self.0.raw(), GWL_STYLE);
+            SetWindowLongPtrW(
+                self.0.raw(),
+                GWL_STYLE,
+                style | WS_OVERLAPPEDWINDOW.0 as isize,
+            );
+            let _ = SetWindowPlacement(self.0.raw(), &p.0);
         }
         self.frame_changed();
     }

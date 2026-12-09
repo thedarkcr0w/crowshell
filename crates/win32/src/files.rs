@@ -542,6 +542,42 @@ impl DirReader {
     }
 }
 
+/// Compares names so that "file2" sorts before "file10", as Explorer does.
+pub fn natural(a: &str, b: &str) -> core::cmp::Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek(), b.peek()) {
+            (None, None) => return core::cmp::Ordering::Equal,
+            (None, Some(_)) => return core::cmp::Ordering::Less,
+            (Some(_), None) => return core::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let take = |it: &mut core::iter::Peekable<core::str::Chars<'_>>| {
+                    let mut n = String::new();
+                    while let Some(c) = it.peek().filter(|c| c.is_ascii_digit()) {
+                        n.push(*c);
+                        it.next();
+                    }
+                    n
+                };
+                let (na, nb) = (take(&mut a), take(&mut b));
+                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                if o != core::cmp::Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let o = x.cmp(y);
+                if o != core::cmp::Ordering::Equal {
+                    return o;
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
 /// A thumbnail of `path` fitting in `px` x `px` (photos, videos, documents with previews), or
 /// its icon when there is no thumbnail. Can take a while the first time (the shell generates
 /// and caches thumbnails): call it from a worker thread with its own COM apartment.

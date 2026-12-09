@@ -150,6 +150,7 @@ const MI_UNPIN: usize = 26;
 const MI_DISPLAY: usize = 27;
 const MI_PERSONALIZE: usize = 28;
 const MI_HIDDEN: usize = 29;
+const MI_VIEW: usize = 30;
 
 /// The Recycle Bin's place in the sidebar and as the "folder" shown.
 const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
@@ -2608,7 +2609,7 @@ impl App {
             ],
             Some(p) => {
                 let is_dir = p.is_dir();
-                vec![
+                let mut v = vec![
                     item(
                         MI_OPEN,
                         '\u{E8E5}',
@@ -2623,11 +2624,6 @@ impl App {
                         item(MI_UNPIN, '\u{E77A}', "Unpin from sidebar", false)
                     } else if is_dir {
                         item(MI_PIN, '\u{E718}', "Pin to sidebar", false)
-                    } else {
-                        item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false)
-                    },
-                    if is_dir {
-                        item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false)
                     } else {
                         item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false)
                     },
@@ -2646,7 +2642,13 @@ impl App {
                     item(MI_MORE, '\u{E712}', "More options", false),
                     Separator,
                     item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
-                ]
+                ];
+                if is_dir {
+                    v.insert(2, item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false));
+                } else if preview::is_image(p) {
+                    v.insert(1, item(MI_VIEW, '\u{E91B}', "View in Photos", false));
+                }
+                v
             }
             None => vec![
                 item(
@@ -3204,6 +3206,26 @@ impl App {
         win.invalidate();
     }
 
+    /// Opens a picture in CrowShell's Photos (or its default app without it). `quick`: Space
+    /// closes it again.
+    fn view_picture(&mut self, p: &Path, quick: bool) {
+        let photos = std::env::current_exe()
+            .ok()
+            .and_then(|e| Some(e.parent()?.join("crowshell-photos.exe")))
+            .filter(|e| e.is_file());
+        let file = p.to_string_lossy();
+        let r = match photos {
+            Some(exe) => {
+                let quick = if quick { "--quick " } else { "" };
+                crow_win32::shell::run(&exe.to_string_lossy(), &format!("{quick}\"{file}\""))
+            }
+            None => crow_win32::shell::open(&file),
+        };
+        if let Err(e) = r {
+            self.model.note = Some((format!("Can't open {file}: {}", e.message()), true));
+        }
+    }
+
     fn on_menu_pick(&mut self, win: Win, id: usize) {
         if id >= MI_SHELL {
             self.run_shell_command(win, id - MI_SHELL);
@@ -3296,6 +3318,7 @@ impl App {
                         }
                     });
             }
+            MI_VIEW => self.view_picture(&path, false),
             MI_NEW_TEXT => self.model.new_text_document(),
             MI_MORE => {
                 let items = self.model.selection();
@@ -4038,6 +4061,19 @@ impl WindowHandler for App {
                 match ch {
                     0x08 if !self.model.query.is_empty() => {
                         self.model.query.pop();
+                    }
+                    // Space on a picture: a quick look at it.
+                    0x20 if self.model.query.is_empty() => {
+                        let picture = self
+                            .model
+                            .selected_entry()
+                            .filter(|e| !e.is_dir && preview::is_image(&e.path))
+                            .map(|e| e.path.clone());
+                        if let Some(p) = picture {
+                            self.view_picture(&p, true);
+                            win.invalidate();
+                        }
+                        return Some(0);
                     }
                     c if c >= 0x20 && c != 0x7F => {
                         if let Some(c) = char::from_u32(c) {

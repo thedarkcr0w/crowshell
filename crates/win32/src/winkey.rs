@@ -3,7 +3,7 @@
 //!
 //! A `WH_KEYBOARD_LL` hook on its own thread holds a Windows key press back until it is clear
 //! what it is for. Released alone: Windows never saw it, so Start cannot open, and the dock is
-//! told to open its launcher (also Win+S and Win+R). Win+E, Win+I, Win+A, Win+N and Win+X
+//! told to open its launcher (also Win+S and Win+R). Win+E, Win+I, Win+A, Win+N, Win+X, Win+U and Win+Pause
 //! open CrowShell's Files, Settings, quick settings, calendar and power menu, and Ctrl+Shift+Esc opens Tasks ([`Action`]). Any other key
 //! first (Win+R, Win+Shift+S...): the held press is replayed just before that key, so every
 //! other shortcut still works. Alt+Tab opens CrowShell's window switcher: Tab and Shift+Tab
@@ -100,6 +100,16 @@ pub enum Action {
     SnapRight,
     SnapUp,
     SnapDown,
+    /// Win+Shift+Left, Win+Shift+Right: the window in front to the next display (taken with
+    /// the snap keys).
+    MoveLeft,
+    MoveRight,
+    /// Win+Home: minimize every window but the one in front (taken with the snap keys).
+    OnlyThis,
+    /// Win+U: Accessibility settings.
+    Accessibility,
+    /// Win+Pause: this PC's details.
+    About,
 }
 
 impl Action {
@@ -134,6 +144,11 @@ impl Action {
             26 => Action::SnapRight,
             27 => Action::SnapUp,
             28 => Action::SnapDown,
+            29 => Action::MoveLeft,
+            30 => Action::MoveRight,
+            31 => Action::OnlyThis,
+            32 => Action::Accessibility,
+            33 => Action::About,
             100..=109 => Action::DockApp((w - 100) as u8),
             _ => return None,
         })
@@ -171,6 +186,11 @@ impl Action {
             Action::SnapRight => 26,
             Action::SnapUp => 27,
             Action::SnapDown => 28,
+            Action::MoveLeft => 29,
+            Action::MoveRight => 30,
+            Action::OnlyThis => 31,
+            Action::Accessibility => 32,
+            Action::About => 33,
             Action::DockApp(i) => 100 + (i as usize).min(9),
         }
     }
@@ -188,22 +208,35 @@ impl Action {
         }
     }
 
+    /// The Win+Shift+<key> shortcuts CrowShell takes over.
+    fn for_shift_key(vk: u32) -> Option<Self> {
+        match vk {
+            0x53 => Some(Action::Screenshot), // S
+            0x25 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveLeft),
+            0x27 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveRight),
+            _ => None,
+        }
+    }
+
     /// The Win+<key> shortcuts CrowShell takes over.
     fn for_key(vk: u32) -> Option<Self> {
         match vk {
-            0x45 => Some(Action::Files),                             // E
-            0x49 => Some(Action::Settings),                          // I
-            0x41 => Some(Action::QuickSettings),                     // A
-            0x4E => Some(Action::Calendar),                          // N
-            0x58 => Some(Action::PowerMenu),                         // X
-            0x56 => Some(Action::Clipboard),                         // V
-            0x09 => Some(Action::TaskView),                          // Tab
-            0xBE | 0xBA => Some(Action::Emoji),                      // . and ;
-            0x53 | 0x52 => Some(Action::Launcher),                   // S (search), R (run)
-            0x44 => Some(Action::ShowDesktop),                       // D
-            0x4D => Some(Action::MinimizeAll),                       // M
-            0x31..=0x39 => Some(Action::DockApp((vk - 0x31) as u8)), // 1 ... 9
-            0x30 => Some(Action::DockApp(9)),                        // 0
+            0x45 => Some(Action::Files),                                   // E
+            0x49 => Some(Action::Settings),                                // I
+            0x41 => Some(Action::QuickSettings),                           // A
+            0x4E => Some(Action::Calendar),                                // N
+            0x58 => Some(Action::PowerMenu),                               // X
+            0x56 => Some(Action::Clipboard),                               // V
+            0x09 => Some(Action::TaskView),                                // Tab
+            0xBE | 0xBA => Some(Action::Emoji),                            // . and ;
+            0x53 | 0x52 => Some(Action::Launcher),                         // S (search), R (run)
+            0x44 => Some(Action::ShowDesktop),                             // D
+            0x4D => Some(Action::MinimizeAll),                             // M
+            0x31..=0x39 => Some(Action::DockApp((vk - 0x31) as u8)),       // 1 ... 9
+            0x30 => Some(Action::DockApp(9)),                              // 0
+            0x55 => Some(Action::Accessibility),                           // U
+            0x13 => Some(Action::About),                                   // Pause
+            0x24 if SNAP.load(Ordering::SeqCst) => Some(Action::OnlyThis), // Home
             0x25..=0x28 if SNAP.load(Ordering::SeqCst) => Some(match vk {
                 0x25 => Action::SnapLeft,
                 0x26 => Action::SnapUp,
@@ -306,11 +339,15 @@ impl LoneWin {
                 self.consumed = true;
                 Verdict::Swallow
             }
-            // Win+Shift+S: CrowShell's screenshot tool.
-            (Some(_), false, true) if self.held_back && self.shift.is_some() && vk == 0x53 => {
+            // Win+Shift+S and the like: CrowShell's.
+            (Some(_), false, true)
+                if self.held_back
+                    && self.shift.is_some()
+                    && Action::for_shift_key(vk).is_some() =>
+            {
                 self.consumed = true;
                 self.swallow_up = Some(vk);
-                Verdict::Do(Action::Screenshot)
+                Verdict::Do(Action::for_shift_key(vk).unwrap_or(Action::Launcher))
             }
             // Win+Shift+<another key>: Windows' (move a window to the other monitor ...).
             (Some(_), _, true) if self.held_back && self.shift.is_some() => {
@@ -974,11 +1011,11 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=28).chain(100..=109) {
+        for w in (0..=33).chain(100..=109) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(29), None);
+        assert_eq!(Action::from_wparam(34), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));

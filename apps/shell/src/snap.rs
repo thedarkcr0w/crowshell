@@ -73,6 +73,40 @@ pub fn neighbour(monitors: &[PxRect], from: PxRect, side: Side) -> Option<PxRect
         })
 }
 
+/// `frame` (a window's visible rectangle) carried from one display's work area to another's:
+/// the same size where it fits, as far along and down the free space as it was.
+pub fn carried(frame: PxRect, from: PxRect, to: PxRect) -> PxRect {
+    let axis = |at: i32, size: i32, (f0, f): (i32, i32), (t0, t): (i32, i32)| {
+        let new = size.min(t);
+        let (free, room) = (f - size, t - new);
+        let part = if free > 0 {
+            f64::from((at - f0).clamp(0, free)) / f64::from(free)
+        } else {
+            0.0
+        };
+        let start = t0 + (f64::from(room) * part).round() as i32;
+        (start, start + new)
+    };
+    let (left, right) = axis(
+        frame.left,
+        frame.width(),
+        (from.left, from.width()),
+        (to.left, to.width()),
+    );
+    let (top, bottom) = axis(
+        frame.top,
+        frame.height(),
+        (from.top, from.height()),
+        (to.top, to.height()),
+    );
+    PxRect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +133,21 @@ mod tests {
         assert_eq!(snapped(r(0, 0, 1280, 1380), work), Some(Side::Left));
         assert_eq!(snapped(r(1281, 1, 2560, 1380), work), Some(Side::Right));
         assert_eq!(snapped(frame, work), None);
+    }
+
+    #[test]
+    fn carries_windows_between_displays() {
+        let (a, b) = (r(0, 0, 2560, 1400), r(2560, 200, 4480, 1240));
+        // In the corner: in the corner there.
+        let w = r(1960, 1000, 2560, 1400);
+        assert_eq!(carried(w, a, b), r(3880, 840, 4480, 1240));
+        // In the middle, and there and back again.
+        let w = r(980, 500, 1580, 900);
+        let there = carried(w, a, b);
+        assert_eq!(there, r(3220, 520, 3820, 920));
+        assert_eq!(carried(there, b, a), w);
+        // Larger than the other display: as large as it.
+        assert_eq!(carried(a, a, b), b);
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub mod network;
 pub mod nvidia;
 pub mod perf;
 pub mod personalize;
+pub mod photo;
 pub mod power;
 pub mod process;
 pub mod procs;
@@ -63,7 +64,7 @@ pub mod workarea;
 
 pub use hwnd::Hwnd;
 pub use msg::Msg;
-pub use window::{Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
+pub use window::{Placement, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
 
 /// Errors from Win32 calls carry the HRESULT (or `GetLastError` mapped to one).
 pub type Error = windows::core::Error;

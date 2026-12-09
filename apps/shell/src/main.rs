@@ -2413,6 +2413,60 @@ impl App {
         }
     }
 
+    /// Win+Shift+Left and Right without Explorer: the window in front goes to the display on
+    /// that side (or, past the last one, the farthest on the other side), keeping its place,
+    /// its half, or staying maximized.
+    fn move_to_display(&mut self, side: snap::Side) {
+        let Some(h) = self.dock.list.foreground else {
+            return;
+        };
+        if !self.dock.list.entries.iter().any(|e| e.hwnd == h) || h.is_minimized() || h.is_hung() {
+            return;
+        }
+        let (Some(mon), Some(window)) = (monitor::of_window(h), h.rect()) else {
+            return;
+        };
+        let all: Vec<monitor::MonitorRects> = monitor::all().into_iter().map(|(m, _)| m).collect();
+        let rects: Vec<PxRect> = all.iter().map(|m| m.monitor).collect();
+        let next = snap::neighbour(&rects, mon.monitor, side).or_else(|| {
+            let mut last = mon.monitor;
+            while let Some(m) = snap::neighbour(&rects, last, side.opposite()) {
+                last = m;
+            }
+            (last != mon.monitor).then_some(last)
+        });
+        let Some(next) = all.iter().find(|m| Some(m.monitor) == next) else {
+            return;
+        };
+        let maximized = h.is_maximized();
+        if maximized {
+            h.restore();
+            // Any place there: it is maximized again at once.
+            h.move_to(next.work);
+            h.maximize();
+            return;
+        }
+        let frame = crow_win32::dwm::frame_bounds(h).unwrap_or(window);
+        let target = match snap::snapped(frame, mon.work) {
+            Some(half) => snap::half(next.work, half),
+            None => snap::carried(frame, mon.work, next.work),
+        };
+        self.snap_restore.remove(&h);
+        h.move_to(snap::outer(target, window, frame));
+    }
+
+    /// Win+Home: minimizes every window but the one in front.
+    fn only_this(&self) {
+        let Some(front) = self.dock.list.foreground else {
+            return;
+        };
+        for e in &self.dock.list.entries {
+            if e.hwnd != front && !e.hwnd.is_minimized() {
+                e.hwnd.minimize();
+            }
+        }
+    }
+
     /// Starts another instance of app `i` (its executable), if it has one.
     fn new_window(&self, i: usize) {
         if let Some(p) = self.dock.apps.items.get(i).and_then(|a| a.path.as_ref())
@@ -2892,7 +2946,7 @@ impl WindowHandler for App {
             NOTIFY_WINKEY => {
                 use crow_win32::winkey::Action;
                 let companion = |exe: &str, fallback: &str| {
-                    if let Err(e) = open_companion(exe, fallback) {
+                    if let Err(e) = open_companion_args(exe, fallback) {
                         eprintln!("could not start {exe}: {e}");
                     }
                 };
@@ -2927,6 +2981,18 @@ impl WindowHandler for App {
                         | Action::SnapUp
                         | Action::SnapDown),
                     ) => self.snap(a),
+                    Some(Action::MoveLeft) => self.move_to_display(snap::Side::Left),
+                    Some(Action::MoveRight) => self.move_to_display(snap::Side::Right),
+                    Some(Action::OnlyThis) => self.only_this(),
+                    Some(Action::Accessibility) => {
+                        companion(
+                            "crowshell-settings.exe accessibility",
+                            "ms-settings:easeofaccess",
+                        );
+                    }
+                    Some(Action::About) => {
+                        companion("crowshell-settings.exe system", "ms-settings:about");
+                    }
                     Some(Action::SwitchOpenNext) => self.open_switcher(true),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false),
                     Some(Action::SwitchNext | Action::SwitchPrev) => {

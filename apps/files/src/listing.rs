@@ -3,6 +3,8 @@
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+pub use crow_win32::files::natural;
+
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 /// 100 ns intervals between 1601-01-01 (file time epoch) and 1970-01-01.
@@ -100,42 +102,6 @@ pub fn view(
             .then_with(|| natural(&ea.name_lower, &eb.name_lower))
     });
     v
-}
-
-/// Compares names so that "file2" sorts before "file10", as Explorer does.
-pub fn natural(a: &str, b: &str) -> core::cmp::Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (a.peek(), b.peek()) {
-            (None, None) => return core::cmp::Ordering::Equal,
-            (None, Some(_)) => return core::cmp::Ordering::Less,
-            (Some(_), None) => return core::cmp::Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let take = |it: &mut core::iter::Peekable<core::str::Chars<'_>>| {
-                    let mut n = String::new();
-                    while let Some(c) = it.peek().filter(|c| c.is_ascii_digit()) {
-                        n.push(*c);
-                        it.next();
-                    }
-                    n
-                };
-                let (na, nb) = (take(&mut a), take(&mut b));
-                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
-                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                if o != core::cmp::Ordering::Equal {
-                    return o;
-                }
-            }
-            (Some(x), Some(y)) => {
-                let o = x.cmp(y);
-                if o != core::cmp::Ordering::Equal {
-                    return o;
-                }
-                a.next();
-                b.next();
-            }
-        }
-    }
 }
 
 /// Explorer-style size: whole kilobytes, rounded up ("1 KB" for 1 byte), then MB and GB.
