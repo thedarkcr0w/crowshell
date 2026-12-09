@@ -75,6 +75,18 @@ pub fn all() -> Vec<(MonitorRects, bool)> {
     handles.into_iter().filter_map(rects).collect()
 }
 
+/// The display a window is on (or nearest to).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-monitorfromwindow>
+pub fn of_window(h: crate::Hwnd) -> Option<MonitorRects> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    // SAFETY: a plain query; DEFAULTTONEAREST always returns a monitor for a live window.
+    let hmon = unsafe { MonitorFromWindow(h.raw(), MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return None;
+    }
+    rects(hmon).map(|(m, _)| m)
+}
+
 /// The first display that is not the primary one.
 pub fn secondary() -> Option<MonitorRects> {
     all()

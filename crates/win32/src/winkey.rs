@@ -94,6 +94,12 @@ pub enum Action {
     MinimizeAll,
     /// Win+1 ... Win+9, Win+0: the dock's app at this position (0-based), as a click on it.
     DockApp(u8),
+    /// Win+Left, Win+Right, Win+Up, Win+Down: snap the window in front (only taken while
+    /// [`set_snap`] is on, that is without Explorer).
+    SnapLeft,
+    SnapRight,
+    SnapUp,
+    SnapDown,
 }
 
 impl Action {
@@ -124,6 +130,10 @@ impl Action {
             22 => Action::Emoji,
             23 => Action::ShowDesktop,
             24 => Action::MinimizeAll,
+            25 => Action::SnapLeft,
+            26 => Action::SnapRight,
+            27 => Action::SnapUp,
+            28 => Action::SnapDown,
             100..=109 => Action::DockApp((w - 100) as u8),
             _ => return None,
         })
@@ -157,6 +167,10 @@ impl Action {
             Action::Emoji => 22,
             Action::ShowDesktop => 23,
             Action::MinimizeAll => 24,
+            Action::SnapLeft => 25,
+            Action::SnapRight => 26,
+            Action::SnapUp => 27,
+            Action::SnapDown => 28,
             Action::DockApp(i) => 100 + (i as usize).min(9),
         }
     }
@@ -190,6 +204,12 @@ impl Action {
             0x4D => Some(Action::MinimizeAll),                       // M
             0x31..=0x39 => Some(Action::DockApp((vk - 0x31) as u8)), // 1 ... 9
             0x30 => Some(Action::DockApp(9)),                        // 0
+            0x25..=0x28 if SNAP.load(Ordering::SeqCst) => Some(match vk {
+                0x25 => Action::SnapLeft,
+                0x26 => Action::SnapUp,
+                0x27 => Action::SnapRight,
+                _ => Action::SnapDown,
+            }),
             _ => None,
         }
     }
@@ -436,6 +456,14 @@ const MSG_NOTIFY: u32 = WM_APP + 5;
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+/// Win+arrows are CrowShell's (no Explorer to snap windows).
+static SNAP: AtomicBool = AtomicBool::new(false);
+
+/// Takes Win+Left/Right/Up/Down for window snapping, or leaves them to Windows. On only when
+/// Explorer is not running: with it, Windows' Snap (and Snap Assist) is better.
+pub fn set_snap(on: bool) {
+    SNAP.store(on, Ordering::SeqCst);
+}
 /// `CROWSHELL_DEBUG`: trace the Windows key decisions to stderr.
 static TRACE: AtomicBool = AtomicBool::new(false);
 static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -946,11 +974,11 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=24).chain(100..=109) {
+        for w in (0..=28).chain(100..=109) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(25), None);
+        assert_eq!(Action::from_wparam(29), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));

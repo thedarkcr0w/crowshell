@@ -128,6 +128,44 @@ impl Hwnd {
         let _ = unsafe { ShowWindowAsync(self.raw(), SW_RESTORE) };
     }
 
+    /// Maximizes the window without waiting for it (`ShowWindowAsync`, `SW_MAXIMIZE`).
+    pub fn maximize(self) {
+        use windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE;
+        // SAFETY: validated handle; the return value only says whether it was posted.
+        let _ = unsafe { ShowWindowAsync(self.raw(), SW_MAXIMIZE) };
+    }
+
+    /// The window rectangle in virtual-screen pixels (with any invisible resize borders).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrect>
+    pub fn rect(self) -> Option<crate::PxRect> {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut r = windows::Win32::Foundation::RECT::default();
+        // SAFETY: `r` outlives the call; a stale handle fails.
+        unsafe { GetWindowRect(self.raw(), &mut r) }.ok()?;
+        Some(crate::PxRect::from(r))
+    }
+
+    /// Moves and sizes the window to `r` without activating it or changing its z-order, and
+    /// without waiting for it (`SWP_ASYNCWINDOWPOS`: a hung window cannot block us).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos>
+    pub fn move_to(self, r: crate::PxRect) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        };
+        // SAFETY: validated handle; plain values.
+        let _ = unsafe {
+            SetWindowPos(
+                self.raw(),
+                None,
+                r.left,
+                r.top,
+                r.width(),
+                r.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+        };
+    }
+
     /// Minimizes the window without waiting for it (`ShowWindowAsync`).
     pub fn minimize(self) {
         // SAFETY: validated handle; the return value only says whether it was posted.

@@ -47,6 +47,7 @@ mod pins;
 mod preview;
 mod quick_panel;
 mod search;
+mod snap;
 mod snip;
 mod stock_taskbar;
 mod switcher;
@@ -279,6 +280,8 @@ struct App {
     desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
     /// An app tile pressed, and being dragged once the pointer moved far enough.
     drag: Option<Drag>,
+    /// Window rectangles from before a Win+arrow snap, for Win+Down to put them back.
+    snap_restore: std::collections::HashMap<Hwnd, PxRect>,
     /// Where the hover is shown (`None`: this dock).
     hover_on: Option<usize>,
     /// The monitor a fullscreen app covers: the dock there is hidden.
@@ -380,6 +383,7 @@ impl App {
             input_from: None,
             desktop_shown: None,
             drag: None,
+            snap_restore: std::collections::HashMap::new(),
             hover_on: None,
             fullscreen_on: None,
             quick_open: false,
@@ -1866,6 +1870,8 @@ impl App {
     /// places the dock.
     fn reserve(&mut self, win: Win) {
         self.hdr = crow_win32::display::hdr_at_positions();
+        // Win+arrows snap windows only when Explorer is not there to do it.
+        crow_win32::winkey::set_snap(!crow_win32::session::explorer_running());
         let Some(mon) = dock_monitor(&monitor::all(), self.settings.dock_display) else {
             eprintln!("primary monitor unavailable");
             return;
@@ -2334,6 +2340,77 @@ impl App {
         // One-shot, re-armed each minute: the only periodic wake-up in the dock.
         win.kill_timer(TIMER_CLOCK);
         win.set_timer(TIMER_CLOCK, ms + 20);
+    }
+
+    /// Win+Left/Right/Up/Down on the window in front, as Explorer does: a half of the screen,
+    /// then the next monitor's facing half; the other arrow from a half puts it back; Up
+    /// maximizes; Down restores a maximized or snapped window, or minimizes.
+    fn snap(&mut self, a: crow_win32::winkey::Action) {
+        use crow_win32::winkey::Action;
+        use snap::Side;
+        let Some(h) = self.dock.list.foreground else {
+            return;
+        };
+        if !self.dock.list.entries.iter().any(|e| e.hwnd == h) || h.is_minimized() || h.is_hung() {
+            return;
+        }
+        let (Some(mon), Some(window)) = (monitor::of_window(h), h.rect()) else {
+            return;
+        };
+        let frame = crow_win32::dwm::frame_bounds(h).unwrap_or(window);
+        let current = if h.is_maximized() {
+            None
+        } else {
+            snap::snapped(frame, mon.work)
+        };
+        self.snap_restore.retain(|w, _| w.is_window());
+        match a {
+            Action::SnapLeft | Action::SnapRight => {
+                let side = if a == Action::SnapLeft {
+                    Side::Left
+                } else {
+                    Side::Right
+                };
+                let (work, side) = if current == Some(side) {
+                    let monitors: Vec<PxRect> =
+                        monitor::all().into_iter().map(|(m, _)| m.monitor).collect();
+                    match snap::neighbour(&monitors, mon.monitor, side)
+                        .and_then(|m| monitor::containing(m.left + 1, m.top + 1))
+                    {
+                        Some(next) => (next.work, side.opposite()),
+                        None => return,
+                    }
+                } else if current == Some(side.opposite()) {
+                    // From the other half: back to where it was.
+                    if let Some(r) = self.snap_restore.remove(&h) {
+                        h.move_to(r);
+                    }
+                    return;
+                } else {
+                    (mon.work, side)
+                };
+                if current.is_none() && !h.is_maximized() {
+                    self.snap_restore.insert(h, window);
+                }
+                if h.is_maximized() {
+                    h.restore();
+                }
+                h.move_to(snap::outer(snap::half(work, side), window, frame));
+            }
+            Action::SnapUp => h.maximize(),
+            Action::SnapDown => {
+                if h.is_maximized() {
+                    h.restore();
+                } else if current.is_some()
+                    && let Some(r) = self.snap_restore.remove(&h)
+                {
+                    h.move_to(r);
+                } else {
+                    h.minimize();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Starts another instance of app `i` (its executable), if it has one.
@@ -2844,6 +2921,12 @@ impl WindowHandler for App {
                         self.minimize_all();
                     }
                     Some(Action::DockApp(i)) => self.dock.click_app(i as usize),
+                    Some(
+                        a @ (Action::SnapLeft
+                        | Action::SnapRight
+                        | Action::SnapUp
+                        | Action::SnapDown),
+                    ) => self.snap(a),
                     Some(Action::SwitchOpenNext) => self.open_switcher(true),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false),
                     Some(Action::SwitchNext | Action::SwitchPrev) => {
