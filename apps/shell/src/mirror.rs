@@ -74,7 +74,7 @@ impl WindowHandler for Handler {
                 self.main.post(INPUT, encode(self.idx, &m), m.lparam);
                 Some(0)
             }
-            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL => {
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL => {
                 self.main.post(INPUT, encode(self.idx, &m), m.lparam);
                 Some(0)
             }

@@ -163,6 +163,17 @@ const PC_MS: u32 = 2000;
 const TIMER_PREVIEW_HIDE: usize = 4;
 /// One-shot: a background app asked to quit has had time to exit.
 const TIMER_TRAY_QUIT: usize = 6;
+/// An app tile pressed on the dock; dragging it reorders the apps.
+struct Drag {
+    /// Where the press was, in bar DIPs.
+    start_x: f32,
+    /// The tile's position now (it moves while dragged).
+    index: usize,
+    /// Past the threshold: a drag, not a click.
+    active: bool,
+    pins_changed: bool,
+}
+
 /// One-shot, after a clipboard history pick: Ctrl+V once the target window is in front.
 const TIMER_PASTE: usize = 7;
 const PASTE_DELAY_MS: u32 = 60;
@@ -266,6 +277,8 @@ struct App {
     /// Win+D: the windows it minimized and the one that was in front, to bring them back on
     /// the next Win+D.
     desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
+    /// An app tile pressed, and being dragged once the pointer moved far enough.
+    drag: Option<Drag>,
     /// Where the hover is shown (`None`: this dock).
     hover_on: Option<usize>,
     /// The monitor a fullscreen app covers: the dock there is hidden.
@@ -366,6 +379,7 @@ impl App {
             mirror_class: None,
             input_from: None,
             desktop_shown: None,
+            drag: None,
             hover_on: None,
             fullscreen_on: None,
             quick_open: false,
@@ -2322,6 +2336,78 @@ impl App {
         win.set_timer(TIMER_CLOCK, ms + 20);
     }
 
+    /// Starts another instance of app `i` (its executable), if it has one.
+    fn new_window(&self, i: usize) {
+        if let Some(p) = self.dock.apps.items.get(i).and_then(|a| a.path.as_ref())
+            && let Err(e) = crow_win32::shell::open(p)
+        {
+            eprintln!("could not start {p}: {e}");
+        }
+    }
+
+    /// The pointer in bar DIPs.
+    fn point_dips(&self, win: Win, m: &Msg) -> (f32, f32) {
+        let (x, y) = m.point();
+        let d = win.dpi();
+        (dpi::to_dips(x, d) - SHADOW_X, dpi::to_dips(y, d) - EDGE)
+    }
+
+    /// Mouse moved with the button down: starts dragging the pressed app tile past a small
+    /// threshold, then moves it to the tile under the pointer (the others make way at once).
+    /// Returns whether a drag is going on (the move is then the drag's, not a hover).
+    fn drag_to(&mut self, win: Win, m: &Msg) -> bool {
+        const THRESHOLD: f32 = 6.0;
+        let x = self.point_dips(win, m).0;
+        let Some(d) = self.drag.as_mut() else {
+            return false;
+        };
+        if !d.active {
+            if (x - d.start_x).abs() < THRESHOLD {
+                return false;
+            }
+            d.active = true;
+            self.dock.pressed = None;
+            self.dock.lifted = Some(d.index);
+            self.hide_preview(win);
+            if let Some(t) = self.tooltip.as_mut() {
+                t.hide();
+            }
+        }
+        let tiles = self.layout(win).apps;
+        let Some(d) = self.drag.as_mut() else {
+            return false;
+        };
+        let target = tiles
+            .iter()
+            .position(|r| x < r.x + r.w)
+            .unwrap_or(tiles.len().saturating_sub(1));
+        if let Some(pins) = self.dock.apps.move_item(d.index, target) {
+            d.index = target;
+            d.pins_changed |= pins;
+            self.dock.lifted = Some(target);
+        }
+        self.request_frame(win);
+        true
+    }
+
+    /// Ends a drag (button up or the pointer left): saves a changed pin order. Returns whether
+    /// a drag was going on (so the release is not a click).
+    fn end_drag(&mut self, win: Win) -> bool {
+        let Some(d) = self.drag.take() else {
+            return false;
+        };
+        if !d.active {
+            return false;
+        }
+        self.dock.lifted = None;
+        self.dock.pressed = None;
+        if d.pins_changed {
+            pins::save(&self.dock.apps.pins);
+        }
+        self.request_frame(win);
+        true
+    }
+
     fn hit(&self, win: Win, m: &Msg) -> Option<Hit> {
         let (x, y) = m.point();
         let d = win.dpi();
@@ -2635,6 +2721,9 @@ impl WindowHandler for App {
                     win.track_mouse_leave();
                     self.tracking_leave = true;
                 }
+                if m.wparam & 1 != 0 && self.drag_to(win, &m) {
+                    return Some(0);
+                }
                 let hit = self.hit(win, &m);
                 if self.hover_on != self.input_from {
                     self.hover_on = self.input_from;
@@ -2647,6 +2736,7 @@ impl WindowHandler for App {
                 if self.input_from.is_none() {
                     self.tracking_leave = false;
                 }
+                self.end_drag(win);
                 // Only the dock that has the hover clears it.
                 if self.hover_on == self.input_from {
                     self.dock.pressed = None;
@@ -2661,15 +2751,29 @@ impl WindowHandler for App {
             WM_LBUTTONDOWN => {
                 self.hide_preview(win);
                 self.dock.pressed = self.hit(win, &m);
+                self.drag = match self.dock.pressed {
+                    Some(Hit::App(i)) => Some(Drag {
+                        start_x: self.point_dips(win, &m).0,
+                        index: i,
+                        active: false,
+                        pins_changed: false,
+                    }),
+                    _ => None,
+                };
                 self.request_frame(win);
                 self.update_tooltip(win);
                 Some(0)
             }
             WM_LBUTTONUP => {
+                if self.end_drag(win) {
+                    return Some(0);
+                }
                 let hit = self.hit(win, &m);
                 let pressed = self.dock.pressed.take();
                 if hit.is_some() && hit == pressed {
                     match hit {
+                        // Shift+click: another window of the app, as on the Windows taskbar.
+                        Some(Hit::App(i)) if msg::key_down(VK_SHIFT) => self.new_window(i),
                         Some(Hit::App(i)) => self.dock.click_app(i),
                         Some(Hit::Start) => self.toggle_launcher(win),
                         Some(Hit::Tray) => self.open_tray_panel(win),
@@ -2688,6 +2792,14 @@ impl WindowHandler for App {
                 self.request_frame(win);
                 self.tip_for = None;
                 self.update_tooltip(win);
+                Some(0)
+            }
+            WM_MBUTTONUP => {
+                // Middle click: another window of the app.
+                if let Some(Hit::App(i)) = self.hit(win, &m) {
+                    self.hide_preview(win);
+                    self.new_window(i);
+                }
                 Some(0)
             }
             WM_RBUTTONUP => {

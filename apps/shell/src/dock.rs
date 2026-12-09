@@ -114,6 +114,8 @@ pub struct Dock {
     pub cal: Calendar,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
+    /// The app tile being dragged: drawn lifted.
+    pub lifted: Option<usize>,
     /// Speaker level and mute; `None` when there is no output device (shown as unavailable,
     /// not as zero).
     pub volume: Option<(f32, bool)>,
@@ -142,6 +144,7 @@ impl Dock {
             cal: Calendar::default(),
             hover: None,
             pressed: None,
+            lifted: None,
             volume: None,
             media: None,
             network: None,
@@ -412,9 +415,17 @@ impl Dock {
 
         // Apps.
         for (i, (app, r)) in self.apps.items.iter().zip(&l.apps).enumerate() {
-            let r = at(*r);
+            let lifted = self.lifted == Some(i);
+            let r = if lifted {
+                at(*r).offset(0.0, -3.0)
+            } else {
+                at(*r)
+            };
             let active = self.is_active(app);
-            if let Some(bg) = tile_bg(Hit::App(i), active) {
+            if lifted {
+                c.shadow(r, TILE_RADIUS, 2.0, 8.0, Color::rgba(0, 0, 0, 0.35));
+                c.fill_round_rect(r, TILE_RADIUS, CARD_HOVER);
+            } else if let Some(bg) = tile_bg(Hit::App(i), active) {
                 c.fill_round_rect(r, TILE_RADIUS, bg);
             }
             let ir = Rect::new(r.x + (r.w - ICON) / 2.0, r.y + 3.0, ICON, ICON);

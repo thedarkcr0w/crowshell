@@ -144,6 +144,31 @@ impl Apps {
         true
     }
 
+    /// Moves the tile at `from` to `to`, within its group: a pinned app among the pins, a
+    /// running one among the running ones (the order the dock keeps). `None` when nothing
+    /// moved; otherwise whether the pin order changed (and should be saved).
+    pub fn move_item(&mut self, from: usize, to: usize) -> Option<bool> {
+        let pinned = self.items.get(from)?.pinned;
+        if from == to || self.items.get(to)?.pinned != pinned {
+            return None;
+        }
+        let item = self.items.remove(from);
+        self.items.insert(to, item);
+        let keys: Vec<String> = self
+            .items
+            .iter()
+            .filter(|a| a.pinned == pinned)
+            .map(|a| a.key.clone())
+            .collect();
+        let rank = |k: &str| keys.iter().position(|x| x == k).unwrap_or(usize::MAX);
+        if pinned {
+            self.pins.sort_by_key(|p| rank(&p.key()));
+        } else {
+            self.order.sort_by_key(|k| rank(k));
+        }
+        Some(pinned)
+    }
+
     /// Records that `h` became the foreground window.
     pub fn touch(&mut self, h: Hwnd) {
         self.tick += 1;
@@ -155,5 +180,49 @@ impl Apps {
         let mut w = app.windows.clone();
         w.sort_by_key(|h| core::cmp::Reverse(self.recency.get(h).copied().unwrap_or(0)));
         w
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(key: &str, pinned: bool) -> App {
+        App {
+            key: key.into(),
+            path: Some(key.into()),
+            name: utf16(key),
+            windows: Vec::new(),
+            pinned,
+        }
+    }
+
+    #[test]
+    fn moving_stays_in_its_group_and_reorders_the_pins() {
+        let mut a = Apps::default();
+        for k in ["a", "b", "c"] {
+            a.pins.push(crate::pins::Pin {
+                path: k.into(),
+                name: k.into(),
+            });
+        }
+        a.items = vec![
+            app("a", true),
+            app("b", true),
+            app("c", true),
+            app("x", false),
+            app("y", false),
+        ];
+        a.order = vec!["x".into(), "y".into()];
+        assert_eq!(a.move_item(0, 2), Some(true));
+        let keys: Vec<String> = a.pins.iter().map(|p| p.key()).collect();
+        assert_eq!(keys, ["b", "c", "a"]);
+        assert_eq!(
+            a.move_item(2, 3),
+            None,
+            "a pin does not move among running apps"
+        );
+        assert_eq!(a.move_item(4, 3), Some(false));
+        assert_eq!(a.order, ["y", "x"]);
     }
 }
