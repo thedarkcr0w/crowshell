@@ -16,6 +16,9 @@
 //!   scrolling, scrolling inactive windows, double-click speed, key repeat delay and rate.
 //! - **Bluetooth & devices**: Bluetooth on or off, paired devices with their connection state,
 //!   Remove (two clicks), Add device (Windows' pairing flow); read and changed on a worker.
+//! - **Wi-Fi**: the radio, networks in range with signal and security, Connect (saved
+//!   networks at once, new ones with the password typed here), Disconnect, Forget (two
+//!   clicks); work and school networks open Windows' own flyout. On a worker.
 //! - **Network**: adapters with link speed, addresses, gateway, DNS and MAC; Copy.
 //! - **Power**: status, power plan, screen and sleep timeouts, lock / sign out / sleep /
 //!   restart / shut down (the last three need a second click).
@@ -33,7 +36,7 @@
 //!   window previews. Saved to the user's settings file on every change; the running dock is
 //!   told to re-read it (registered message `CrowShell.SettingsChanged`).
 //! - **Windows settings**: shortcuts to the Windows pages CrowShell doesn't cover itself
-//!   (Wi-Fi & VPN, accounts, privacy, notifications, gaming, accessibility, language, night
+//!   (VPN and proxy, accounts, privacy, notifications, gaming, accessibility, language, night
 //!   light).
 //! - **About**.
 //!
@@ -42,7 +45,7 @@
 //! crowshell-settings bluetooth          # open it on a page (any section name: display,
 //!                                       # sound, network, windows-update, ...); an open
 //!                                       # Settings window switches to it instead
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..16)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..17)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -62,6 +65,7 @@ mod storage_page;
 mod system;
 mod time_page;
 mod update_page;
+mod wifi_page;
 
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -87,10 +91,10 @@ const SIDEBAR_W: f32 = 220.0;
 const PAD: f32 = 28.0;
 const ROW_H: f32 = 68.0;
 const ROW_GAP: f32 = 8.0;
-const NAV_ROW: f32 = 38.0;
+const NAV_ROW: f32 = 36.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 17] = [
+const SECTIONS: [(char, &str); 18] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E71D}', "Apps"),
@@ -98,6 +102,7 @@ const SECTIONS: [(char, &str); 17] = [
     ('\u{E767}', "Sound"),
     ('\u{E962}', "Mouse & keyboard"),
     ('\u{E702}', "Bluetooth & devices"),
+    ('\u{E701}', "Wi-Fi"),
     ('\u{E839}', "Network"),
     ('\u{E945}', "Power"),
     ('\u{EDA2}', "Storage"),
@@ -115,9 +120,9 @@ const SECTIONS: [(char, &str); 17] = [
 const LINKS: [(char, &str, &str, &str); 8] = [
     (
         '\u{E701}',
-        "Wi-Fi & VPN",
-        "Wireless networks, VPN, proxy, mobile hotspot",
-        "ms-settings:network-wifi",
+        "VPN & proxy",
+        "VPN connections, proxy, mobile hotspot",
+        "ms-settings:network-vpn",
     ),
     (
         '\u{E77B}',
@@ -182,15 +187,16 @@ const SEC_DEFAULTS: usize = 3;
 const SEC_SOUND: usize = 4;
 const SEC_INPUT: usize = 5;
 const SEC_BLUETOOTH: usize = 6;
-const SEC_NETWORK: usize = 7;
-const SEC_POWER: usize = 8;
-const SEC_STORAGE: usize = 9;
-const SEC_PERSONAL: usize = 10;
-const SEC_ACCESS: usize = 11;
-const SEC_TIME: usize = 12;
-const SEC_UPDATE: usize = 13;
-const SEC_DOCK: usize = 14;
-const SEC_LINKS: usize = 15;
+const SEC_WIFI: usize = 7;
+const SEC_NETWORK: usize = 8;
+const SEC_POWER: usize = 9;
+const SEC_STORAGE: usize = 10;
+const SEC_PERSONAL: usize = 11;
+const SEC_ACCESS: usize = 12;
+const SEC_TIME: usize = 13;
+const SEC_UPDATE: usize = 14;
+const SEC_DOCK: usize = 15;
+const SEC_LINKS: usize = 16;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -210,6 +216,7 @@ enum Hit {
     Input(input_page::Hit),
     Storage(storage_page::Hit),
     Bluetooth(bluetooth_page::Hit),
+    Wifi(wifi_page::Hit),
     Defaults(defaults_page::Hit),
     Update(update_page::Hit),
     Time(time_page::Hit),
@@ -260,6 +267,7 @@ struct Model {
     input: Option<input_page::InputPage>,
     storage: Option<storage_page::StoragePage>,
     bluetooth: Option<bluetooth_page::BluetoothPage>,
+    wifi: Option<wifi_page::WifiPage>,
     defaults: Option<defaults_page::DefaultsPage>,
     update: Option<update_page::UpdatePage>,
     time: Option<time_page::TimePage>,
@@ -308,6 +316,7 @@ impl Model {
             input: None,
             storage: None,
             bluetooth: None,
+            wifi: None,
             defaults: None,
             update: None,
             time: None,
@@ -376,6 +385,12 @@ impl Model {
                     self.bluetooth =
                         bluetooth_page::BluetoothPage::new(&self.renderer, self.win).ok()
                 }
+            }
+        }
+        if i == SEC_WIFI {
+            match &mut self.wifi {
+                Some(p) => p.refresh(),
+                None => self.wifi = wifi_page::WifiPage::new(&self.renderer, self.win).ok(),
             }
         }
         if i == SEC_STORAGE {
@@ -454,6 +469,7 @@ impl Model {
                 .defaults
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
+            SEC_WIFI => self.wifi.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_UPDATE => self.update.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_TIME => self.time.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_ACCESS => self.access.as_ref().map_or(0.0, |p| p.content_height(area)),
@@ -654,6 +670,7 @@ impl Model {
                         | SEC_INPUT
                         | SEC_STORAGE
                         | SEC_BLUETOOTH
+                        | SEC_WIFI
                         | SEC_DEFAULTS
                         | SEC_UPDATE
                         | SEC_TIME
@@ -715,6 +732,11 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Bluetooth),
+            SEC_WIFI => self
+                .wifi
+                .as_ref()
+                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
+                .map(Hit::Wifi),
             SEC_STORAGE => self
                 .storage
                 .as_ref()
@@ -840,6 +862,17 @@ impl Model {
             }
             Hit::Bluetooth(h) => {
                 if let Some(p) = &mut self.bluetooth {
+                    let (note, armed) = p.apply(h);
+                    self.note = note;
+                    if armed {
+                        win.kill_timer(TIMER_DISARM);
+                        win.set_timer(TIMER_DISARM, 4000);
+                    }
+                }
+                return true;
+            }
+            Hit::Wifi(h) => {
+                if let Some(p) = &mut self.wifi {
                     let (note, armed) = p.apply(h);
                     self.note = note;
                     if armed {
@@ -1164,6 +1197,18 @@ impl Model {
                     c.clip(self.page_area(size), |c| p.draw(c, area, hover));
                 }
             }
+            SEC_WIFI => {
+                if let Some(p) = &self.wifi {
+                    let hover = match self.hover {
+                        Some(Hit::Wifi(h)) => Some(h),
+                        _ => None,
+                    };
+                    let area = self.scrolled_area(size);
+                    c.clip(self.page_area(size), |c| {
+                        p.draw(c, &self.renderer, area, hover)
+                    });
+                }
+            }
             SEC_STORAGE => {
                 if let Some(p) = &self.storage {
                     let hover = match self.hover {
@@ -1471,6 +1516,15 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            wifi_page::READY => {
+                if let Some(p) = &mut self.model.wifi
+                    && let Some(note) = p.poll()
+                {
+                    self.model.note = Some(note);
+                }
+                win.invalidate();
+                Some(0)
+            }
             storage_page::READY => {
                 if let Some(p) = &mut self.model.storage
                     && let Some(note) = p.poll()
@@ -1668,6 +1722,42 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            WM_KEYDOWN
+                if self.model.section == SEC_WIFI
+                    && self.model.wifi.as_ref().is_some_and(|p| p.typing()) =>
+            {
+                let k = m.vkey();
+                if k != VK_RETURN.0 && k != VK_ESCAPE.0 {
+                    return None;
+                }
+                if let Some(p) = &mut self.model.wifi {
+                    let (note, _) = p.key(k == VK_RETURN.0);
+                    if note.is_some() {
+                        self.model.note = note;
+                    }
+                }
+                win.invalidate();
+                Some(0)
+            }
+            WM_CHAR
+                if self.model.section == SEC_WIFI
+                    && self.model.wifi.as_ref().is_some_and(|p| p.typing()) =>
+            {
+                let ch = m.wparam as u32;
+                if ch == 0x16 {
+                    // Ctrl+V
+                    let text = crow_win32::clipboard::get_text(win).unwrap_or_default();
+                    if let Some(p) = &mut self.model.wifi {
+                        p.paste(text.trim_end_matches(['\r', '\n']));
+                    }
+                    win.invalidate();
+                } else if let Some(p) = &mut self.model.wifi
+                    && p.type_char(ch)
+                {
+                    win.invalidate();
+                }
+                Some(0)
+            }
             WM_KEYDOWN if self.model.section == SEC_APPS => {
                 let k = m.vkey();
                 let area = self.model.page_area(Self::size(win));
@@ -1834,6 +1924,39 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .unwrap_or(0)
         .min(SECTIONS.len() - 1);
     m.open_section(section);
+    // CROWSHELL_SNAPSHOT_WIFI_DEMO: the Wi-Fi page with made-up networks (nothing is read or
+    // changed), a password being typed for the second one.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_WIFI_DEMO").is_some()
+        && let Some(p) = &mut m.wifi
+    {
+        use crow_win32::wifi::{Network, Security};
+        let net = |ssid: &str, signal, security, connected, profile: bool, aps| Network {
+            ssid: ssid.into(),
+            signal,
+            security,
+            connected,
+            profile: profile.then(|| ssid.to_string()),
+            access_points: aps,
+        };
+        p.set_demo(
+            "Qualcomm FastConnect 7800 Wi-Fi 7",
+            vec![
+                net("Crow's Nest", 92, Security::Wpa3Personal, true, true, 3),
+                net("Neighbor 5G", 61, Security::Wpa2Personal, false, false, 1),
+                net("Cafe Guest", 44, Security::Open, false, true, 2),
+                net("Office", 30, Security::Enterprise, false, false, 1),
+                net(
+                    "Printer-DIRECT",
+                    12,
+                    Security::Wpa2Personal,
+                    false,
+                    false,
+                    1,
+                ),
+            ],
+            Some("Neighbor 5G"),
+        );
+    }
     if std::env::var_os("CROWSHELL_SNAPSHOT_DISPLAY_DEMO").is_some()
         && let Some(p) = &mut m.display
     {
@@ -1869,11 +1992,12 @@ pub fn uptime_text(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SEC_BLUETOOTH, SEC_DISPLAY, SEC_INPUT, SEC_UPDATE, section_by_name};
+    use super::{SEC_BLUETOOTH, SEC_DISPLAY, SEC_INPUT, SEC_UPDATE, SEC_WIFI, section_by_name};
 
     #[test]
     fn pages_by_name() {
         assert_eq!(section_by_name("bluetooth"), Some(SEC_BLUETOOTH));
+        assert_eq!(section_by_name("wifi"), Some(SEC_WIFI));
         assert_eq!(section_by_name("Display"), Some(SEC_DISPLAY));
         assert_eq!(section_by_name("windows-update"), Some(SEC_UPDATE));
         assert_eq!(section_by_name("mouse"), Some(SEC_INPUT));

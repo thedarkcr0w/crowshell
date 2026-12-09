@@ -55,6 +55,7 @@ pub mod tray;
 pub mod trayhost;
 pub mod updates;
 pub mod wallpaper;
+pub mod wifi;
 pub mod window;
 pub mod winevent;
 pub mod winkey;

@@ -191,7 +191,7 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "Wi-Fi",
         "wifi wireless network",
         '\u{E701}',
-        "uri:ms-settings:network-wifi",
+        "crowshell:crowshell-settings.exe wifi",
     ),
     (
         "Network & internet",
