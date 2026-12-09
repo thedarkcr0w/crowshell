@@ -76,8 +76,7 @@ impl Layout {
         let right = GAP
             + 1.0
             + GAP
-            + media_w
-            + GAP
+            + if media_w > 0.0 { media_w + GAP } else { 0.0 }
             + TRAY_W
             + GAP
             + if pc_w > 0.0 { pc_w + GAP } else { 0.0 }
@@ -97,7 +96,12 @@ impl Layout {
         let end = tiles.last().map_or(start.right(), |r| r.right());
         let sep = Rect::new(end + GAP, (BAR_H - SEP_H) / 2.0, 1.0, SEP_H);
         let media = Rect::new(sep.right() + GAP, PAD_Y, media_w, TILE);
-        let tray = Rect::new(media.right() + GAP, PAD_Y, TRAY_W, TILE);
+        let after_media = if media_w > 0.0 {
+            media.right()
+        } else {
+            sep.right()
+        };
+        let tray = Rect::new(after_media + GAP, PAD_Y, TRAY_W, TILE);
         let pc = Rect::new(tray.right() + GAP, PAD_Y, pc_w, TILE);
         let after_pc = if pc_w > 0.0 { pc.right() } else { tray.right() };
         let volume = Rect::new(after_pc + GAP, PAD_Y, volume_w, TILE);
@@ -135,7 +139,7 @@ impl Layout {
         if let Some(i) = self.apps.iter().position(|r| r.contains(x, y)) {
             return Some(Hit::App(i));
         }
-        if self.media.contains(x, y) {
+        if self.media.w > 0.0 && self.media.contains(x, y) {
             return Some(Hit::Media);
         }
         if self.tray.contains(x, y) {

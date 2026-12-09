@@ -212,7 +212,8 @@ impl Dock {
         Layout::new(
             self.apps.items.len(),
             pc_w,
-            MEDIA_W,
+            // Only while something plays: no "nothing playing" card taking room.
+            if self.media.is_some() { MEDIA_W } else { 0.0 },
             volume_w,
             hdr,
             date_w,
@@ -465,42 +466,44 @@ impl Dock {
 
         c.fill_rect(at(l.sep), BORDER);
 
-        // Media card: play state glyph, title and artist.
-        let md = at(l.media);
-        c.fill_round_rect(md, CARD_RADIUS, tile_bg(Hit::Media, false).unwrap_or(CARD));
-        let mt = Rect::new(md.x + 4.0, md.y + 4.0, 30.0, 30.0);
-        c.fill_round_rect(mt, 8.0, Color::rgba(255, 255, 255, 0.10));
-        let (glyph, title, sub) = match &self.media {
-            Some(m) => (
-                if m.playing { '\u{E769}' } else { '\u{E768}' },
-                m.title.clone(),
-                if m.artist.is_empty() {
-                    if m.playing { "Playing" } else { "Paused" }.to_string()
-                } else {
-                    m.artist.clone()
-                },
-            ),
-            None => (
-                '\u{E8D6}',
-                "No media".to_string(),
-                "Nothing playing".to_string(),
-            ),
-        };
-        c.text(&utf16(&glyph.to_string()), &self.styles.glyph, mt, TEXT);
-        let tx = mt.right() + 9.0;
-        let tw = (md.right() - tx - 10.0).max(0.0);
-        c.text(
-            &utf16(&title),
-            &self.styles.card_title,
-            Rect::new(tx, md.y + 3.0, tw, 18.0),
-            TEXT,
-        );
-        c.text(
-            &utf16(&sub),
-            &self.styles.card_sub,
-            Rect::new(tx, md.y + 19.0, tw, 15.0),
-            MUTED,
-        );
+        // Media card (only while something plays): play state glyph, title and artist.
+        if l.media.w > 0.0 {
+            let md = at(l.media);
+            c.fill_round_rect(md, CARD_RADIUS, tile_bg(Hit::Media, false).unwrap_or(CARD));
+            let mt = Rect::new(md.x + 4.0, md.y + 4.0, 30.0, 30.0);
+            c.fill_round_rect(mt, 8.0, Color::rgba(255, 255, 255, 0.10));
+            let (glyph, title, sub) = match &self.media {
+                Some(m) => (
+                    if m.playing { '\u{E769}' } else { '\u{E768}' },
+                    m.title.clone(),
+                    if m.artist.is_empty() {
+                        if m.playing { "Playing" } else { "Paused" }.to_string()
+                    } else {
+                        m.artist.clone()
+                    },
+                ),
+                None => (
+                    '\u{E8D6}',
+                    "No media".to_string(),
+                    "Nothing playing".to_string(),
+                ),
+            };
+            c.text(&utf16(&glyph.to_string()), &self.styles.glyph, mt, TEXT);
+            let tx = mt.right() + 9.0;
+            let tw = (md.right() - tx - 10.0).max(0.0);
+            c.text(
+                &utf16(&title),
+                &self.styles.card_title,
+                Rect::new(tx, md.y + 3.0, tw, 18.0),
+                TEXT,
+            );
+            c.text(
+                &utf16(&sub),
+                &self.styles.card_sub,
+                Rect::new(tx, md.y + 19.0, tw, 15.0),
+                MUTED,
+            );
+        }
 
         // Background apps chevron.
         let tr = at(l.tray);
