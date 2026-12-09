@@ -1624,14 +1624,24 @@ fn run(
         start_profile,
         start_command: snap_cmd,
     };
+    // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
+    // automated checks never pull the user out of what they are doing; without one, not at all.
+    // Snapshots never show the window.
+    let test_area = if snap_path.is_none() {
+        match crow_win32::monitor::test_area() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("{e}");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let window = Window::create(&class, &opts, Box::new(app))?;
     if snap_path.is_none() {
-        match std::env::var("CROWSHELL_TEST_MONITOR")
-            .ok()
-            .filter(|v| v == "secondary")
-            .and_then(|_| crow_win32::monitor::secondary())
-        {
-            Some(m) => window.show_inactive_in(m.work),
+        match test_area {
+            Some(area) => window.show_inactive_in(area),
             None => window.show(),
         }
     }

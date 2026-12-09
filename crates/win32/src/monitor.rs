@@ -95,6 +95,20 @@ pub fn secondary() -> Option<MonitorRects> {
         .map(|(m, _)| m)
 }
 
+/// Where an app window goes for an automated check. With `CROWSHELL_TEST_MONITOR=secondary`
+/// it is the work area of a non-primary display (`Ok(Some(area))`: show it there without
+/// activation); with no such display it is `Err`, and the app must not open at all, since
+/// falling back to the main display is exactly what the check must avoid. `Ok(None)` when
+/// the variable is not set: open normally.
+pub fn test_area() -> Result<Option<PxRect>, &'static str> {
+    match std::env::var("CROWSHELL_TEST_MONITOR").as_deref() {
+        Ok("secondary") => secondary()
+            .map(|m| Some(m.work))
+            .ok_or("CROWSHELL_TEST_MONITOR=secondary: no second display, not opening"),
+        _ => Ok(None),
+    }
+}
+
 /// The display containing (or nearest to) a point in virtual-screen pixels.
 pub fn containing(x: i32, y: i32) -> Option<MonitorRects> {
     use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;

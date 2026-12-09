@@ -1430,17 +1430,13 @@ fn run() -> crow_win32::Result<()> {
         menu: None,
     };
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
-    // automated checks never pull the user out of what they are doing. With no other display
-    // the check does not run at all: falling back to the main display is what it must avoid.
-    let test_area = match std::env::var("CROWSHELL_TEST_MONITOR").as_deref() {
-        Ok("secondary") => match crow_win32::monitor::secondary() {
-            Some(m) => Some(m.work),
-            None => {
-                eprintln!("CROWSHELL_TEST_MONITOR=secondary: no second display, not opening");
-                return Ok(());
-            }
-        },
-        _ => None,
+    // automated checks never pull the user out of what they are doing; without one, not at all.
+    let test_area = match crow_win32::monitor::test_area() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(());
+        }
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
     match test_area {

@@ -4263,15 +4263,18 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         shell_menu: None,
         shell_rx: None,
     };
-    let window = Window::create(&class, &opts, Box::new(app))?;
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
-    // automated checks never pull the user out of what they are doing.
-    match std::env::var("CROWSHELL_TEST_MONITOR")
-        .ok()
-        .filter(|v| v == "secondary")
-        .and_then(|_| crow_win32::monitor::secondary())
-    {
-        Some(m) => window.show_inactive_in(m.work),
+    // automated checks never pull the user out of what they are doing; without one, not at all.
+    let test_area = match crow_win32::monitor::test_area() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(());
+        }
+    };
+    let window = Window::create(&class, &opts, Box::new(app))?;
+    match test_area {
+        Some(area) => window.show_inactive_in(area),
         None => window.show(),
     }
     msg::run_message_loop();
