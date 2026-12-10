@@ -210,6 +210,9 @@ const EXPLORER_MS: u32 = 250;
 const TIMER_CLOSE: usize = 13;
 /// The next wallpaper, while the user lets it change by itself.
 const TIMER_WALLPAPER: usize = 14;
+/// One-shot: windows were minimized, and have arrived where Windows puts them.
+const TIMER_PARK: usize = 15;
+const PARK_MS: u32 = 60;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -2179,6 +2182,9 @@ impl App {
         {
             eprintln!("minimized windows stay visible: {e}");
         }
+        if !self.explorer {
+            crow_win32::taskbar::park_minimized_windows();
+        }
         let banners = !self.explorer || self.settings.banners;
         if !banners {
             self.banner = None;
@@ -3141,6 +3147,8 @@ impl WindowHandler for App {
                     self.dock.refresh_apps(win.dpi());
                     self.glass = None;
                 }
+                // Windows put the minimized windows back on the displays it has now.
+                win.set_timer(TIMER_PARK, 10 * PARK_MS);
                 // A display that changed mode forgot its tint.
                 if m.id == WM_DISPLAYCHANGE && self.night > 0.0 {
                     crow_win32::nightlight::set(self.night);
@@ -3219,6 +3227,13 @@ impl WindowHandler for App {
                 if let Err(e) = crow_win32::shell::start_explorer() {
                     eprintln!("could not start Explorer: {e}");
                     self.calling_explorer = false;
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_PARK => {
+                win.kill_timer(TIMER_PARK);
+                if !self.explorer {
+                    crow_win32::taskbar::park_minimized_windows();
                 }
                 Some(0)
             }
@@ -3337,6 +3352,16 @@ impl WindowHandler for App {
                     .any(|e| e.event == winevent::EVENT_SYSTEM_FOREGROUND || gone(e))
                 {
                     self.update_fullscreen(win);
+                }
+                if !self.explorer
+                    && events.iter().any(|e| {
+                        e.event == winevent::EVENT_SYSTEM_MINIMIZESTART
+                            || e.event == winevent::EVENT_OBJECT_SHOW
+                                && e.is_window_itself()
+                                && e.hwnd.is_minimized()
+                    })
+                {
+                    win.set_timer(TIMER_PARK, PARK_MS);
                 }
                 self.follow_tray_menu(&events);
                 if let Some(s) = &self.stock
