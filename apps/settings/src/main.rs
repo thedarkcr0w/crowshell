@@ -62,6 +62,10 @@
 //! crowshell-settings --lighting         # no window: keeps the RGB lights as set, until
 //!                                       # lighting is turned off (crow_lighting::worker)
 //! crowshell-settings --lighting-devices # prints the devices with lights; only reads
+//! crowshell-settings --fans             # no window: keeps the fans as set, until everything
+//!                                       # is automatic (crow_fans::worker)
+//! crowshell-settings --fans-off         # gives every fan back to the BIOS and the driver
+//! crowshell-settings --fans-list        # prints the fans and temperatures; only reads
 //! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=wifi)
 //! ```
 
@@ -86,6 +90,7 @@ mod display_page;
 mod dock_page;
 mod encryption_page;
 mod errands;
+mod fans_page;
 mod features_page;
 mod firewall_page;
 mod fonts_page;
@@ -168,7 +173,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 51] = [
+const SECTIONS: [(char, &str); 52] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -220,6 +225,7 @@ const SECTIONS: [(char, &str); 51] = [
     ('\u{E8D7}', "App permissions"),
     ('\u{E8A7}', "Drive encryption"),
     ('\u{E720}', "Speech"),
+    ('\u{E9F3}', "Fans"),
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -273,6 +279,7 @@ const SEC_FIREWALL: usize = 47;
 const SEC_PERMISSIONS: usize = 48;
 const SEC_ENCRYPTION: usize = 49;
 const SEC_SPEECH: usize = 50;
+const SEC_FANS: usize = 51;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -535,6 +542,7 @@ impl Model {
             SEC_PERMISSIONS => list(r, permissions_page::PermissionsPage::new(win)),
             SEC_ENCRYPTION => list(r, encryption_page::EncryptionPage::new(win)),
             SEC_SPEECH => list(r, speech_page::SpeechPage::new(win)),
+            SEC_FANS => Some(Box::new(fans_page::FansPage::new(r, win).ok()?)),
             _ => None,
         }
     }
@@ -1673,6 +1681,18 @@ fn main() -> ExitCode {
         }
         [] => run(SEC_SYSTEM),
         [flag] if flag == crow_lighting::worker::ARGUMENT => crow_lighting::worker::run(),
+        [flag] if flag == crow_fans::worker::ARGUMENT => crow_fans::worker::run(),
+        [flag] if flag == crow_fans::worker::KEEP => crow_fans::worker::keep(),
+        [flag] if flag == crow_fans::worker::OFF => {
+            std::process::exit(i32::from(!crow_fans::worker::off()));
+        }
+        [flag] if flag == crow_fans::worker::LIST => {
+            fans_page::print();
+            Ok(())
+        }
+        [flag] if flag == fans_page::START => {
+            std::process::exit(fans_page::start_command() as i32);
+        }
         [flag] if flag == "--lighting-devices" => {
             print_lights();
             Ok(())
@@ -2003,6 +2023,7 @@ mod tests {
             "backup",
             "drive-encryption",
             "experience-index",
+            "fans",
             "firewall",
             "game-controllers",
             "gaming",
