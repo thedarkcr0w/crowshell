@@ -24,11 +24,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
     DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE, WM_NCDESTROY,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE,
+    WM_NCDESTROY, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -101,6 +101,9 @@ impl WindowClass {
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(PCWSTR::null())? }.into();
         // SAFETY: IDC_ARROW is a predefined system cursor; no instance handle is needed.
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
+        // The program's own icon, resource 1 (build/resources.rs); none is not an error.
+        // SAFETY: an integer resource id in the form the API documents; the icon is shared.
+        let icon = unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)) };
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: if double_clicks {
@@ -111,6 +114,7 @@ impl WindowClass {
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance,
             hCursor: cursor,
+            hIcon: icon.unwrap_or_default(),
             lpszClassName: PCWSTR(name.as_ptr()),
             ..Default::default()
         };

@@ -90,6 +90,8 @@ default), `ipc`, `config`.
 - **The user's PC runs without Explorer** (`dock.without_explorer = true`: the dock closes it once
   after it starts). Never start it as the shell; only the dock's "Bring Windows' desktop back" and
   Quit do. Without it `ms-settings:` links and UWP activation do not work: do not add any.
+- **Every app has an icon and a name**: a `build.rs` of three lines (`build/resources.rs`,
+  `describe("icon", "Name")`) and an icon in `assets/icons`, drawn by `scripts/make-icons.py`.
 - **No attribution lines** (Co-Authored-By, "Generated with") in commits or pull requests.
 - **Never start Explorer** unless the user asked for Windows' desktop (`shell::start_explorer`).
   Open everything with `crow_win32::shell` (`open`, `run`, `open_app`): when Explorer is not the
