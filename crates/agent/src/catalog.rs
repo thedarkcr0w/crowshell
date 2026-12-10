@@ -65,7 +65,7 @@ impl Model {
 }
 
 /// From small to large.
-pub const MODELS: &[Model] = &[
+pub static MODELS: &[Model] = &[
     Model {
         id: "qwen3.5-2b",
         name: "Qwen 3.5 mini",
@@ -89,7 +89,7 @@ pub const MODELS: &[Model] = &[
         id: "llama3.2-3b",
         name: "Llama 3.2 small",
         maker: "Meta",
-        about: "Meta's Llama for small PCs. From 2024; newer ones know more",
+        about: "The Llama for small PCs. From 2024: newer models know more",
         repo: "bartowski/Llama-3.2-3B-Instruct-GGUF",
         commit: "5ab33fa94d1d04e903623ae72c95d1696f09f9e8",
         files: &[File {
@@ -127,7 +127,7 @@ pub const MODELS: &[Model] = &[
         id: "llama3.1-8b",
         name: "Llama 3.1",
         maker: "Meta",
-        about: "Meta's best known Llama. From 2024; newer ones know more",
+        about: "The best known Llama. From 2024: newer models know more",
         repo: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
         commit: "bf5b95e96dac0462e2a09145ec66cae9a3f12067",
         files: &[File {
@@ -184,7 +184,7 @@ pub const MODELS: &[Model] = &[
         id: "muse-glimmer-30b",
         name: "Muse Glimmer",
         maker: "Meta",
-        about: "Meta's successor to Llama",
+        about: "The successor to Llama",
         repo: "unsloth/Muse-Glimmer-30B-GGUF",
         commit: "faa5b025c584459c13febfa5c59883516710ae39",
         files: &[File {
@@ -415,14 +415,19 @@ pub struct Fit {
 }
 
 impl Fit {
+    /// How much memory a model needs like this, GB.
+    pub fn needs(&self, m: &Model) -> f32 {
+        m.memory + BESIDES + m.talk * self.context as f32 / 1e6
+    }
+
     /// How it feels.
     pub fn words(&self) -> String {
         let n = (self.speed * 0.75).round();
         match self.speed {
-            s if s >= 25.0 => format!("fast: about {n} words a second"),
-            s if s >= 10.0 => format!("quick: about {n} words a second"),
-            s if s >= 5.0 => "about as fast as you read".into(),
-            _ => "slow: you wait for it".into(),
+            s if s >= 25.0 => format!("Fast: about {n} words a second"),
+            s if s >= 10.0 => format!("Quick: about {n} words a second"),
+            s if s >= 5.0 => "About as fast as you read".into(),
+            _ => "Slow: you wait for it".into(),
         }
     }
 }
@@ -538,14 +543,14 @@ pub fn recommend(h: &Hardware) -> Option<(&'static Model, Fit)> {
         })
 }
 
-/// Where it runs, and how fast, in a line: "Fits on your graphics card, fast: ...".
+/// Where it runs, and how fast, in a line: "Fits on your graphics card. Fast: ...".
 pub fn runs(f: &Fit) -> String {
     let at = match f.on_card {
         true => "Fits on your graphics card",
         false if f.share > 0.0 => "Runs partly on your graphics card",
         false => "Runs on this PC's processor",
     };
-    format!("{at}, {}", f.words())
+    format!("{at}. {}", f.words())
 }
 
 /// A few others worth a look beside the one that is recommended, and why (pure; unit
@@ -673,6 +678,43 @@ mod tests {
         let mut old = pc(Some(("RTX 2060", 6, NVIDIA)), 16);
         old.gpu.as_mut().unwrap().driver = Some(472.1);
         assert_eq!(Engine::of(&old), Engine::Vulkan);
+    }
+
+    /// Whether everything on the list can be had, at the sizes we know: only asks, and
+    /// downloads nothing. `cargo test -p crow-agent everything_is_there -- --ignored`
+    #[test]
+    #[ignore = "asks the internet"]
+    fn everything_is_there() {
+        use crow_win32::http::{Request, Url, request};
+        let mut all: Vec<(String, u64)> = Vec::new();
+        for m in MODELS {
+            all.extend(m.files.iter().map(|f| (m.url(f), f.size)));
+        }
+        for f in CUDA13
+            .iter()
+            .chain(&CUDA12)
+            .chain(&VULKAN)
+            .chain(&PROCESSOR)
+        {
+            all.push((Engine::url(f), f.size));
+        }
+        for (address, size) in all {
+            let url = Url::parse(&address).unwrap();
+            let r = Request {
+                method: "HEAD",
+                url: &url,
+                headers: &[],
+                body: &[],
+                patience: std::time::Duration::from_secs(20),
+            };
+            let mut seen = (0, None);
+            let r = request(&r, |h, _| {
+                seen = (h.status, h.length);
+                true
+            });
+            println!("{address}: {seen:?} {r:?}");
+            assert_eq!(seen, (200, Some(size)), "{address}");
+        }
     }
 
     #[test]

@@ -61,6 +61,7 @@ pub fn tell() {
 pub fn size_text(bytes: u64) -> String {
     let b = bytes as f64;
     match b {
+        b if b >= 999.5e9 => format!("{:.1} TB", b / 1e12),
         b if b >= 99.5e9 => format!("{:.0} GB", b / 1e9),
         b if b >= 1e9 => format!("{:.1} GB", b / 1e9),
         b => format!("{:.0} MB", b / 1e6),

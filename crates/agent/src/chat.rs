@@ -17,8 +17,8 @@ const ROUNDS: usize = 6;
 const AT_ONCE: usize = 4;
 /// How long one question may take.
 const LONGEST: Duration = Duration::from_secs(300);
-/// The longest an answer gets.
-const ANSWER: f64 = 2000.0;
+/// The longest an answer gets, with what the model thinks before it.
+const ANSWER: f64 = 6000.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {

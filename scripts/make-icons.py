@@ -223,6 +223,15 @@ def omega(d):
     rr(d, (554, 708, 794, 796), 34, fill=WHITE)
 
 
+def speech(d):
+    # A bubble that looks back at you.
+    rr(d, (200, 250, 824, 690), 130, fill=WHITE)
+    d.polygon([(330, 650), (330, 840), (520, 670)], fill=WHITE)
+    ink = (30, 96, 150, 255)
+    d.ellipse((370, 400, 462, 520), fill=ink)
+    d.ellipse((562, 400, 654, 520), fill=ink)
+
+
 ICONS = {
     "crowshell": ((58, 70, 96), (18, 22, 34), crow),
     "files": ((255, 205, 92), (240, 150, 32), files),
@@ -244,6 +253,7 @@ ICONS = {
     "charmap": ((178, 130, 250), (106, 58, 200), omega),
     "recorder": ((255, 112, 104), (200, 34, 54), microphone),
     "scan": ((94, 214, 214), (20, 128, 152), scanner),
+    "agent": ((96, 208, 255), (36, 104, 214), speech),
 }
 
 

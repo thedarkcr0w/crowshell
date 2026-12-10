@@ -884,6 +884,11 @@ pub fn run<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
     open(o, r, app, WindowKind::Normal)
 }
 
+/// The same, but the window is minimized at first (what sign-in starts).
+pub fn run_minimized<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
+    open_as(o, r, app, WindowKind::Normal, true)
+}
+
 /// The same for a window that stays above the others and never takes the focus. Where it goes
 /// is up to the app, at [`Ev::Start`].
 pub fn run_aside<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
@@ -891,6 +896,16 @@ pub fn run_aside<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<
 }
 
 fn open<A: App>(o: Options, r: Renderer, app: A, kind: WindowKind) -> crow_win32::Result<()> {
+    open_as(o, r, app, kind, false)
+}
+
+fn open_as<A: App>(
+    o: Options,
+    r: Renderer,
+    app: A,
+    kind: WindowKind,
+    minimized: bool,
+) -> crow_win32::Result<()> {
     let test_area = match crow_win32::monitor::test_area() {
         Ok(a) => a,
         Err(e) => {
@@ -932,6 +947,7 @@ fn open<A: App>(o: Options, r: Renderer, app: A, kind: WindowKind) -> crow_win32
     let window = Window::create(&class, &opts, Box::new(host))?;
     match test_area {
         Some(area) => window.show_inactive_in(area),
+        None if minimized => window.show_minimized(),
         None => window.show(),
     }
     msg::run_message_loop();

@@ -120,20 +120,36 @@ impl Progress {
         (self.done * 100 / self.total.max(1)).min(99)
     }
 
-    /// "Downloading: 43 %, 92 MB/s, 2 min left".
+    /// How long it goes on, seconds.
+    fn left(&self) -> Option<u64> {
+        (self.speed > 10_000).then(|| self.total.saturating_sub(self.done) / self.speed)
+    }
+
+    /// "Downloading 43 %, 2 min left".
+    pub fn short(&self) -> String {
+        match (self.state, self.left()) {
+            (State::Downloading, Some(s)) => {
+                format!("Downloading {} %, {} left", self.percent(), time_text(s))
+            }
+            _ => self.words(),
+        }
+    }
+
+    /// "Downloading: 43 % of 16.6 GB, 92 MB/s, 2 min left".
     pub fn words(&self) -> String {
         let p = self.percent();
         match self.state {
-            State::Downloading if self.speed > 10_000 => {
-                let left = (self.total.saturating_sub(self.done)) / self.speed;
-                format!(
-                    "Downloading: {p} % of {}, {:.0} MB/s, {} left",
-                    size_text(self.total),
-                    (self.speed as f64 / 1e6).max(1.0),
-                    time_text(left)
-                )
+            State::Downloading => {
+                let of = size_text(self.total);
+                match self.left() {
+                    Some(s) => format!(
+                        "Downloading: {p} % of {of}, {:.0} MB/s, {} left",
+                        (self.speed as f64 / 1e6).max(1.0),
+                        time_text(s)
+                    ),
+                    None => format!("Downloading: {p} % of {of}"),
+                }
             }
-            State::Downloading => format!("Downloading: {p} % of {}", size_text(self.total)),
             State::Checking => "Checking that it is whole and unchanged\u{2026}".into(),
             State::Unpacking => "Unpacking\u{2026}".into(),
             State::Paused => format!("Paused at {p} % of {}", size_text(self.total)),
@@ -428,6 +444,7 @@ mod tests {
             p.words(),
             "Downloading: 43 % of 16.6 GB, 92 MB/s, 2 min left"
         );
+        assert_eq!(p.short(), "Downloading 43 %, 2 min left");
         p.state = State::Paused;
         assert_eq!(p.words(), "Paused at 43 % of 16.6 GB");
         p.state = State::Failed;

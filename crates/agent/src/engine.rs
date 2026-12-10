@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crow_win32::child::{Child, secret};
 use crow_win32::http::Url;
+use crow_win32::hw::gpu::Nvml;
 
 use crate::catalog::{self, Engine as Build, Model};
 use crate::config::{self, Config};
@@ -28,6 +29,8 @@ pub struct Engine {
     /// What it was started for.
     pub model: &'static Model,
     pub think: bool,
+    /// How long a conversation it keeps in mind, tokens.
+    context: u32,
 }
 
 /// What the program is started with (pure; unit tested).
@@ -75,6 +78,15 @@ fn last_words(log: &Path, code: u32) -> String {
     }
 }
 
+/// What is free now of the memory of NVIDIA's largest card, bytes.
+fn free_memory() -> Option<u64> {
+    let n = Nvml::open()?;
+    (0..n.cards().count())
+        .filter_map(|i| n.read(i, false)?.memory)
+        .max_by_key(|(_, all)| *all)
+        .map(|(used, all)| all.saturating_sub(used))
+}
+
 impl Engine {
     /// Starts it with the model that is chosen, and waits until it is ready.
     pub fn start(c: &Config, stop: &AtomicBool) -> Result<Self, String> {
@@ -84,14 +96,10 @@ impl Engine {
         let program = install::engine(Build::of(&h))
             .ok_or("The program that runs models is missing: install the model again")?;
         let fit = catalog::fit(m, &h)?;
-        Self::with(
-            &program,
-            &path,
-            m,
-            (fit.context, fit.on_card),
-            c.think,
-            stop,
-        )
+        // What other programs have of the card now counts too: llama.cpp puts as much of the
+        // model there as there is room for.
+        let on_card = fit.on_card && free_memory().is_none_or(|b| fit.needs(m) <= b as f32 / 1e9);
+        Self::with(&program, &path, m, (fit.context, on_card), c.think, stop)
     }
 
     fn with(
@@ -129,6 +137,7 @@ impl Engine {
             },
             model,
             think,
+            context,
         };
         let began = Instant::now();
         let ready = Question {
@@ -158,6 +167,12 @@ impl Engine {
     /// It still runs.
     pub fn alive(&mut self) -> bool {
         self.child.ended().is_none()
+    }
+
+    /// How much of a conversation fits besides its instructions, its tools and its answer,
+    /// in characters.
+    pub fn room(&self) -> usize {
+        self.context.saturating_sub(4500).max(2000) as usize * 3
     }
 
     /// It is what the settings say.
