@@ -17,6 +17,7 @@ pub mod accent;
 mod composed;
 mod display;
 mod edited;
+mod ellipsis;
 mod fontfile;
 mod fonts;
 mod gauge;
@@ -307,37 +308,24 @@ impl Renderer {
         ),
         align: Align,
     ) -> Result<TextStyle> {
-        let family = crow_win32::wide(family);
-        let locale = crow_win32::wide("");
-        // SAFETY: both strings are NUL-terminated and outlive the call.
-        let format = unsafe {
-            self.dwrite.CreateTextFormat(
-                windows::core::PCWSTR(family.as_ptr()),
-                fonts,
-                weight,
-                style,
-                stretch,
-                size_dips,
-                windows::core::PCWSTR(locale.as_ptr()),
-            )?
+        let font = Font {
+            family: crow_win32::wide(family),
+            size: size_dips,
+            weight,
+            style,
+            stretch,
+            fonts: fonts.cloned(),
+            align,
         };
+        let format = font.format(&self.dwrite)?;
         let trimming = DWRITE_TRIMMING {
             granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
             delimiter: 0,
             delimiterCount: 0,
         };
+        let sign = ellipsis::Ellipsis::sign(&self.dwrite, font);
         // SAFETY: `format` is a live text format; `trimming` outlives the call.
-        unsafe {
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format.SetTextAlignment(match align {
-                Align::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
-                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            })?;
-            let sign = self.dwrite.CreateEllipsisTrimmingSign(&format).ok();
-            format.SetTrimming(&trimming, sign.as_ref())?;
-        }
+        unsafe { format.SetTrimming(&trimming, &sign)? };
         Ok(TextStyle { format })
     }
 
@@ -400,6 +388,49 @@ impl Renderer {
             Ok(()) => m.widthIncludingTrailingWhitespace,
             Err(_) => 0.0,
         }
+    }
+}
+
+/// What a [`TextStyle`] is made from.
+struct Font {
+    /// NUL-terminated.
+    family: Vec<u16>,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    style: DWRITE_FONT_STYLE,
+    stretch: DWRITE_FONT_STRETCH,
+    /// Where it is, if not among the system's.
+    fonts: Option<IDWriteFontCollection>,
+    align: Align,
+}
+
+impl Font {
+    /// For a single line, centered from top to bottom, not trimmed.
+    fn format(&self, dwrite: &IDWriteFactory) -> Result<IDWriteTextFormat> {
+        let locale = crow_win32::wide("");
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        let format = unsafe {
+            dwrite.CreateTextFormat(
+                windows::core::PCWSTR(self.family.as_ptr()),
+                self.fonts.as_ref(),
+                self.weight,
+                self.style,
+                self.stretch,
+                self.size,
+                windows::core::PCWSTR(locale.as_ptr()),
+            )?
+        };
+        // SAFETY: `format` is a live text format.
+        unsafe {
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetTextAlignment(match self.align {
+                Align::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+        }
+        Ok(format)
     }
 }
 
