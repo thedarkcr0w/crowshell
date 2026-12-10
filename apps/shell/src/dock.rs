@@ -563,8 +563,7 @@ impl Dock {
             })),
             Hit::Desktop => Some(utf16("Show desktop")),
             Hit::Hdr => None, // depends on the monitor: see `hdr_tooltip`
-            Hit::Clock if !self.zones.is_empty() => Some(utf16(&self.clocks())),
-            Hit::Date | Hit::Clock => None,
+            Hit::Date | Hit::Clock => Some(utf16(&self.clocks())),
             Hit::Search => Some(utf16("Search apps and files")),
             Hit::MediaBack => Some(utf16("Previous")),
             Hit::MediaNext => Some(utf16("Next")),
