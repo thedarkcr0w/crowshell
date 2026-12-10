@@ -3,7 +3,8 @@
 //! - **Software**: the WARP device, kept to the calling thread. It draws into one GDI-compatible
 //!   texture, which is copied to the window with `BitBlt`. Next to a software
 //!   `ID2D1HwndRenderTarget` (also WARP underneath) this takes a third less CPU per frame, less
-//!   memory and no worker threads (`docs/measurements/2026-12-10-app-windows.md`). The texture
+//!   than half the memory and no worker threads
+//!   (`docs/measurements/2026-12-10-app-windows.md`). The texture
 //!   keeps its contents, so [`Surface::draw_part`] can draw and copy only what changed.
 //! - **Hardware**: the GPU, presenting through a blt-model swap chain, which keeps the alpha
 //!   that Mica shows through. Falls back to software when there is no usable GPU.
@@ -30,6 +31,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
     D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_RESOURCE_MISC_GDI_COMPATIBLE, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -166,6 +168,8 @@ struct Target {
     context: ID2D1DeviceContext,
     rt: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
+    /// In software: where drawing waits ([`Canvas::in_pieces`]).
+    queue: Option<ID3D11DeviceContext>,
     output: Output,
     size: (u32, u32),
     dpi: u32,
@@ -201,12 +205,18 @@ impl Target {
             let b = c.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?;
             (c, b)
         };
+        let queue = match device.backend {
+            // SAFETY: live device.
+            Backend::Software => Some(unsafe { device.d3d.GetImmediateContext()? }),
+            Backend::Hardware => None,
+        };
         let mut t = Self {
             id: next_target_id(),
             rt: context.cast()?,
             device,
             context,
             brush,
+            queue,
             output,
             size,
             dpi,
@@ -450,6 +460,9 @@ fn paint(
         bottom: area.bottom(),
     };
     let mut canvas = Canvas::new(&t.rt, &t.brush, t.id, (w as f32 / k, h as f32 / k));
+    if let Some(q) = &t.queue {
+        canvas = canvas.in_pieces(q);
+    }
     // SAFETY: live target; BeginDraw/EndDraw and the clip are paired because `f` cannot unwind.
     unsafe {
         t.rt.BeginDraw();
@@ -529,6 +542,28 @@ mod tests {
         assert_eq!(pixel(&s, at(30.0), at(30.0)), (0, 0, 255));
         assert_eq!(pixel(&s, at(5.0), at(30.0)), (255, 0, 0));
         assert_eq!(pixel(&s, at(30.0), at(65.0)), (255, 0, 0));
+        // More than waits in the queue, inside clips.
+        let style = r
+            .text_style(
+                "Segoe UI",
+                12.0,
+                crate::WEIGHT_NORMAL,
+                crate::Align::Leading,
+            )
+            .unwrap();
+        let text: Vec<u16> = "abcdefghij".encode_utf16().collect();
+        let f = s.draw(&r, |c| {
+            c.clear(red);
+            c.clip(Rect::new(0.0, 0.0, 200.0, 100.0), |c| {
+                for _ in 0..600 {
+                    c.text(&text, &style, Rect::new(100.0, 0.0, 90.0, 20.0), blue);
+                }
+                c.fill_rect(Rect::new(0.0, 0.0, 300.0, 300.0), blue);
+            });
+        });
+        assert_eq!(f.unwrap(), Frame::Presented);
+        assert_eq!(pixel(&s, at(150.0), at(90.0)), (0, 0, 255));
+        assert_eq!(pixel(&s, at(150.0), at(110.0)), (255, 0, 0));
         // Another size: drawn whole again.
         window.win().set_rect_px(0, 0, 900, 700);
         s.draw_part(&r, Some(part), |c, a| {
@@ -538,6 +573,6 @@ mod tests {
         .unwrap();
         assert!(asked.w > 300.0, "{asked:?}");
         assert_eq!(pixel(&s, at(300.0), at(190.0)), (0, 0, 255));
-        assert_eq!(s.frames(), 3);
+        assert_eq!(s.frames(), 4);
     }
 }

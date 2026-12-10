@@ -117,6 +117,7 @@ impl Canvas<'_> {
                 g => g,
             })
             .collect();
+        self.queue(glyphs.len());
         let advances = vec![font.advance; glyphs.len()];
         let (mut dpi, mut dpi_y) = (96.0, 96.0);
         // SAFETY: live target; out-pointers outlive the call.

@@ -19,7 +19,7 @@ mod mono;
 mod photo;
 mod surface;
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::E_NOINTERFACE;
@@ -37,6 +37,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap,
     ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
+use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -369,7 +370,13 @@ pub struct Canvas<'a> {
     brush: &'a ID2D1SolidColorBrush,
     target_id: u64,
     size: (f32, f32),
+    /// Where drawing waits to be done, and about how much of it does.
+    queue: Option<&'a ID3D11DeviceContext>,
+    queued: Cell<usize>,
 }
+
+/// The most that waits, in shapes and characters (a screen of text is several thousand).
+const MAX_QUEUED: usize = 1600;
 
 impl<'a> Canvas<'a> {
     fn new(
@@ -383,6 +390,33 @@ impl<'a> Canvas<'a> {
             brush,
             target_id,
             size,
+            queue: None,
+            queued: Cell::new(0),
+        }
+    }
+
+    /// Has what is drawn done a piece at a time. WARP otherwise keeps a whole frame's work
+    /// (over a kilobyte for every character) until the end, and never gives the memory back:
+    /// three quarters of what a window drawn in software used to take.
+    fn in_pieces(mut self, context: &'a ID3D11DeviceContext) -> Self {
+        self.queue = Some(context);
+        self
+    }
+
+    /// `work` more shapes or characters are about to be drawn.
+    fn queue(&self, work: usize) {
+        let waiting = self.queued.get() + work;
+        self.queued.set(waiting);
+        if let Some(q) = self.queue
+            && waiting > MAX_QUEUED
+        {
+            self.queued.set(work);
+            // SAFETY: between BeginDraw and EndDraw on a live target of this device. A failure
+            // is reported again by EndDraw.
+            unsafe {
+                let _ = self.rt.Flush(None, None);
+                q.Flush();
+            }
         }
     }
 
@@ -391,6 +425,7 @@ impl<'a> Canvas<'a> {
     }
 
     fn brush(&self, c: Color) -> &ID2D1SolidColorBrush {
+        self.queue(8);
         // SAFETY: live brush; the color struct outlives the call.
         unsafe { self.brush.SetColor(&c.d2d()) };
         self.brush
@@ -571,6 +606,7 @@ impl<'a> Canvas<'a> {
             },
             endPoint: Vector2 { x: to.0, y: to.1 },
         };
+        self.queue(32);
         // SAFETY: live target; the stop array and property struct outlive the calls. The brush
         // is created per call: frames are rare, and gradients are few.
         unsafe {
@@ -609,6 +645,7 @@ impl<'a> Canvas<'a> {
     }
 
     fn bitmap(&self, img: &Image) -> Option<ID2D1Bitmap> {
+        self.queue(16);
         let mut cache = img.cache.borrow_mut();
         if let Some((id, b)) = cache.as_ref()
             && *id == self.target_id
@@ -725,6 +762,7 @@ impl<'a> Canvas<'a> {
 
     /// Draws UTF-16 text in `r`, clipped and trimmed to it.
     pub fn text(&mut self, text: &[u16], style: &TextStyle, r: Rect, c: Color) {
+        self.queue(text.len());
         let b = self.brush(c);
         // SAFETY: as above; `text` is a valid slice for the duration of the call.
         unsafe {
