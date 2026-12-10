@@ -22,7 +22,7 @@ const PAGES: [(&str, &str); 47] = [
     ("optionalfeatures", "apps"),
     ("appsforwebsites", "default-apps"),
     ("apps-volume", "sound"),
-    ("autoplay", "default-apps"),
+    ("autoplay", "autoplay"),
     ("backup", "account"),
     ("batterysaver", "power"),
     ("bluetooth", "bluetooth"),
@@ -67,7 +67,8 @@ const PAGES: [(&str, &str); 47] = [
 ];
 
 /// Things other than `ms-settings:` links that are Explorer's, by their file name or URI.
-const OTHERS: [(&str, &str); 16] = [
+const OTHERS: [(&str, &str); 17] = [
+    ("joy.cpl", "game-controllers"),
     ("ms-availablenetworks:", "wifi"),
     ("ms-settings-displays-topology:projection", "display"),
     (

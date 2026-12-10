@@ -175,9 +175,11 @@ pub struct Order {
     pub area: Option<(f32, f32, f32, f32)>,
 }
 
+type Cancel = Box<dyn Fn() + Send>;
+
 /// Stops a scan that goes on.
 #[derive(Clone, Default)]
-pub struct Stop(Arc<Mutex<Option<Box<dyn Fn() + Send>>>>);
+pub struct Stop(Arc<Mutex<Option<Cancel>>>);
 
 impl Stop {
     pub fn stop(&self) {

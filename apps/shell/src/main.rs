@@ -60,6 +60,7 @@ mod osd;
 mod peek;
 mod pins;
 mod place;
+mod plugged;
 mod preview;
 mod programs;
 mod quick;
@@ -485,6 +486,8 @@ struct App {
     own_work: Vec<PxRect>,
     /// Notification banners, where Windows does not show them.
     banner: Option<(Window, WindowClass, banner::Mailbox)>,
+    /// Drives and phones that are in, and what is done about new ones.
+    plugged: plugged::Plugged,
     /// Night light's strength now, 0 to 1.
     night: f32,
     /// Whether Night light's hours were on at the last look; `None` before the first.
@@ -605,6 +608,7 @@ impl App {
             settled: false,
             own_work: Vec::new(),
             banner: None,
+            plugged: Default::default(),
             night: 0.0,
             night_hours: None,
             window_drag: None,
@@ -1114,17 +1118,6 @@ impl App {
         let Some(b) = self.tray_host.as_ref().and_then(|h| h.take_balloon()) else {
             return;
         };
-        if !self.fullscreen.is_empty() {
-            return; // as Windows does
-        }
-        if self.banner.is_none() {
-            self.banner = create_banner()
-                .inspect_err(|e| eprintln!("notification banners unavailable: {e}"))
-                .ok();
-        }
-        let Some((w, _, mailbox)) = &self.banner else {
-            return;
-        };
         let app = crow_win32::process::image_path(b.pid)
             .ok()
             .and_then(|exe| crow_win32::process::file_description(&exe))
@@ -1134,7 +1127,7 @@ impl App {
             .as_ref()
             .and_then(|h| h.with_icon(b.id, |i| self.dock.renderer.image_from_icon(i).ok()))
             .flatten();
-        *mailbox.borrow_mut() = Some(banner::Balloon {
+        self.show_banner(banner::Balloon {
             icon: b.id,
             app,
             image,
@@ -1142,7 +1135,24 @@ impl App {
             text: b.text,
             reply_to: win,
         });
+    }
+
+    /// Shows a message as a banner, unless something fills the screen; whether it did.
+    pub(crate) fn show_banner(&mut self, b: banner::Balloon) -> bool {
+        if !self.fullscreen.is_empty() {
+            return false; // as Windows does
+        }
+        if self.banner.is_none() {
+            self.banner = create_banner()
+                .inspect_err(|e| eprintln!("notification banners unavailable: {e}"))
+                .ok();
+        }
+        let Some((w, _, mailbox)) = &self.banner else {
+            return false;
+        };
+        *mailbox.borrow_mut() = Some(b);
         w.win().post(banner::BALLOON, 0, 0);
+        true
     }
 
     /// Tells the tray host where the dock and its background-apps button are.
@@ -1442,6 +1452,11 @@ impl App {
                 danger: target.starts_with("session:") && *label != "Lock",
             });
         }
+        let eject = self.eject_entries();
+        if !eject.is_empty() {
+            entries.push(Separator);
+            entries.extend(eject);
+        }
         if !self.explorer {
             entries.push(Separator);
             entries.push(Item {
@@ -1570,6 +1585,9 @@ impl App {
 
     fn on_menu_pick(&mut self, win: Win, id: usize) {
         if self.jump_pick(id) || self.folder_pick(id) || self.trick_pick(win, id) {
+            return;
+        }
+        if self.eject_pick(win, id) {
             return;
         }
         if id == MI_EXPLORER {
@@ -3543,6 +3561,7 @@ impl WindowHandler for App {
         match m.id {
             WM_CREATE => {
                 self.on_create(win);
+                self.watch_what_is_plugged(win);
                 Some(0)
             }
             RELAYOUT | WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -4107,8 +4126,21 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_DEVICECHANGE => {
+                self.devices_changed(win, m.wparam);
+                None
+            }
+            WM_TIMER if m.wparam == plugged::TIMER => {
+                self.look_what_is_plugged(win);
+                Some(0)
+            }
+            plugged::READY => {
+                self.plug_news(win);
+                Some(0)
+            }
             banner::BALLOON_GONE => {
-                if let Some(h) = &self.tray_host {
+                let ours = self.plug_banner_gone(m.wparam as u64, m.lparam != 0);
+                if let Some(h) = self.tray_host.as_ref().filter(|_| !ours) {
                     h.balloon_gone(m.wparam as u64, m.lparam != 0);
                 }
                 Some(0)

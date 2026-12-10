@@ -516,7 +516,7 @@ impl Model {
             SEC_RECOVERY => list(r, recovery_page::RecoveryPage::new(win)),
             SEC_TROUBLE => list(r, trouble_page::TroublePage::new(win)),
             SEC_RATING => list(r, rating_page::RatingPage::new(win)),
-            SEC_GAMEPADS => list(r, gamepads_page::GamepadsPage::new(win)),
+            SEC_GAMEPADS => Some(Box::new(gamepads_page::GamepadsPage::new(r).ok()?)),
             SEC_AUTOPLAY => list(r, autoplay_page::AutoplayPage::new(win)),
             SEC_SHARING => list(r, sharing_page::SharingPage::new(win)),
             SEC_REMOTE => list(r, remote_page::RemotePage::new(win)),

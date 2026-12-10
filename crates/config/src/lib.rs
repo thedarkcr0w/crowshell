@@ -163,6 +163,20 @@ named! {
     }
 }
 
+named! {
+    /// What happens when a drive, a card, a disc or a phone is put in.
+    PlugIn {
+        Nothing = "nothing",
+        /// A banner, which a click on opens it.
+        #[default]
+        Ask = "ask",
+        /// It opens in Files.
+        Open = "open",
+        /// Its pictures are copied.
+        Import = "import",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub dock_display: DockDisplay,
@@ -267,6 +281,12 @@ pub struct Settings {
     pub theme_sounds: bool,
     pub theme_saver: bool,
     pub theme_pointers: bool,
+    /// Something happens when a drive is put in, and what, for each kind of it.
+    pub autoplay: bool,
+    pub autoplay_usb: PlugIn,
+    pub autoplay_card: PlugIn,
+    pub autoplay_disc: PlugIn,
+    pub autoplay_phone: PlugIn,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -329,6 +349,11 @@ impl Default for Settings {
             theme_sounds: true,
             theme_saver: true,
             theme_pointers: true,
+            autoplay: true,
+            autoplay_usb: PlugIn::default(),
+            autoplay_card: PlugIn::default(),
+            autoplay_disc: PlugIn::default(),
+            autoplay_phone: PlugIn::default(),
             extra: Vec::new(),
         }
     }
@@ -507,6 +532,11 @@ impl Settings {
                 "theme.change_sounds" => parse_bool(v).map(|b| s.theme_sounds = b).is_some(),
                 "theme.change_saver" => parse_bool(v).map(|b| s.theme_saver = b).is_some(),
                 "theme.change_pointers" => parse_bool(v).map(|b| s.theme_pointers = b).is_some(),
+                "autoplay.on" => parse_bool(v).map(|b| s.autoplay = b).is_some(),
+                "autoplay.usb" => PlugIn::parse(v).map(|x| s.autoplay_usb = x).is_some(),
+                "autoplay.card" => PlugIn::parse(v).map(|x| s.autoplay_card = x).is_some(),
+                "autoplay.disc" => PlugIn::parse(v).map(|x| s.autoplay_disc = x).is_some(),
+                "autoplay.phone" => PlugIn::parse(v).map(|x| s.autoplay_phone = x).is_some(),
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -644,6 +674,15 @@ impl Settings {
             "theme.change_pointers = {}\n",
             self.theme_pointers
         ));
+        out.push_str(&format!("autoplay.on = {}\n", self.autoplay));
+        for (k, v) in [
+            ("usb", self.autoplay_usb),
+            ("card", self.autoplay_card),
+            ("disc", self.autoplay_disc),
+            ("phone", self.autoplay_phone),
+        ] {
+            out.push_str(&format!("autoplay.{k} = {}\n", v.name()));
+        }
         for l in &self.extra {
             out.push_str(l);
             out.push('\n');
@@ -761,6 +800,17 @@ dock.style = pill
         assert_eq!(problems.len(), 1);
         assert_eq!(s.zones.len(), 2);
         assert_eq!(s.zones[1].1, "Eastern Standard Time");
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
+    }
+
+    #[test]
+    fn what_is_put_in_is_played_as_chosen() {
+        let (s, problems) =
+            Settings::parse("autoplay.usb = open\nautoplay.card = import\nautoplay.disc = eat\n");
+        assert_eq!(s.autoplay_usb, PlugIn::Open);
+        assert_eq!(s.autoplay_card, PlugIn::Import);
+        assert_eq!(s.autoplay_disc, PlugIn::Ask);
+        assert_eq!(problems.len(), 1);
         assert_eq!(Settings::parse(&s.to_text()).0, s);
     }
 
