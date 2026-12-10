@@ -31,13 +31,8 @@ impl Model {
             let at = Rect::new(tx, y, r.right() - tx - 10.0, 18.0);
             c.text(&utf16(t), &self.st.status, at, MUTED);
         };
-        let several = self.marked.len();
-        if several > 1 {
-            let chosen = self
-                .entries
-                .iter()
-                .filter(|e| self.marked.contains(&e.path));
-            let bytes: u64 = chosen.filter_map(|e| e.size).sum();
+        if self.marked.len() > 1 {
+            let (several, bytes) = self.marked_sum();
             c.text(&utf16("\u{E8B3}"), &self.st.glyph, pic, MUTED);
             let at = Rect::new(tx, r.y + 22.0, 300.0, 22.0);
             let t = utf16(&format!("{several} items selected"));

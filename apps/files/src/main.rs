@@ -98,11 +98,13 @@ mod rename;
 mod rows;
 mod sendto;
 mod shutdown;
+mod stamped;
 mod strip;
 mod thumbs;
 mod transfer;
 mod worker;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -126,6 +128,7 @@ use crow_win32::{
 
 use listing::{Entry, Sort};
 use options::{Options, ViewMode};
+use stamped::Stamped;
 
 const CLASS: &str = "CrowShell.Files";
 const PICK_CLASS: &str = "CrowShell.Pick";
@@ -441,9 +444,11 @@ struct Model {
     cwd: PathBuf,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
-    entries: Vec<Entry>,
+    entries: Stamped<Vec<Entry>>,
     error: Option<String>,
-    view: Vec<usize>,
+    view: Stamped<Vec<usize>>,
+    /// All entries in the order they were last put in: the stamp of the entries, and how.
+    sorted: Option<(u64, listing::Order, Vec<usize>)>,
     query: String,
     sort: Sort,
     descending: bool,
@@ -481,7 +486,10 @@ struct Model {
     pst: preview::Styles,
     /// The selection when it is more than the focused entry (Ctrl+click, Shift+click,
     /// Ctrl+A). Empty: the selection is just `selected`.
-    marked: HashSet<PathBuf>,
+    marked: Stamped<HashSet<PathBuf>>,
+    /// How many of them are shown and their bytes, for the stamps of `marked`, the view and
+    /// the entries.
+    marked_sum: Cell<([u64; 3], (usize, u64))>,
     /// Where a Shift+click range starts.
     anchor: Option<usize>,
     /// Entries cut to the clipboard by this window, drawn dimmed until pasted.
@@ -636,9 +644,10 @@ impl Model {
             cwd: PathBuf::new(),
             back: Vec::new(),
             forward: Vec::new(),
-            entries: Vec::new(),
+            entries: Stamped::default(),
             error: None,
-            view: Vec::new(),
+            view: Stamped::default(),
+            sorted: None,
             query: String::new(),
             sort: Sort::Name,
             descending: false,
@@ -663,7 +672,8 @@ impl Model {
             preview_on: false,
             preview: None,
             pst,
-            marked: HashSet::new(),
+            marked: Stamped::default(),
+            marked_sum: Cell::default(),
             anchor: None,
             cut: HashSet::new(),
             rename: None,
@@ -1036,7 +1046,7 @@ impl Model {
         let found = a.find(&inner, &deep::words(&query), deep::MAX_RESULTS);
         let mut d = deep::Search::finished(self.cwd.clone(), query, std::sync::mpsc::channel().1);
         d.capped = found.len() >= deep::MAX_RESULTS;
-        self.entries = found;
+        *self.entries = found;
         self.deep = Some(d);
         self.scroll = 0.0;
         self.marked.clear();
@@ -1081,7 +1091,7 @@ impl Model {
                     self.forward.clear();
                 }
                 self.cwd = dir;
-                self.entries = entries;
+                *self.entries = entries;
                 self.error = None;
                 if let Some(p) = &mut self.pick {
                     p.sure = None;
@@ -1393,20 +1403,22 @@ impl Model {
             listing::read(&self.cwd, self.show_hidden)
         };
         if let Ok(entries) = read {
-            self.entries = entries;
+            // Their order is known, if they are the same.
+            if *self.entries != entries {
+                *self.entries = entries;
+            }
             self.error = None;
         }
         self.refresh_view();
         self.selected =
             keep.and_then(|p| self.view.iter().position(|&i| self.entries[i].path == p));
-        let present: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
-        self.marked.retain(|p| present.contains(p));
+        if !self.marked.is_empty() {
+            let present: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
+            self.marked.retain(|p| present.contains(p));
+        }
         self.cut.retain(|p| p.exists());
-        if self
-            .rename
-            .as_ref()
-            .is_some_and(|r| !present.contains(&r.path))
-        {
+        let gone = |r: &rename::Rename| self.entries.iter().all(|e| e.path != r.path);
+        if self.rename.as_ref().is_some_and(gone) {
             self.rename = None;
         }
     }
@@ -1466,12 +1478,27 @@ impl Model {
     fn extend_to(&mut self, k: usize) {
         let a = self.anchor.or(self.selected).unwrap_or(k);
         let (lo, hi) = (a.min(k), a.max(k));
-        self.marked = (lo..=hi).filter_map(|i| self.path_at(i).cloned()).collect();
+        *self.marked = (lo..=hi).filter_map(|i| self.path_at(i).cloned()).collect();
         self.selected = Some(k);
     }
 
+    /// How many of the marked are shown, and how big they are. (Each frame says so.)
+    fn marked_sum(&self) -> (usize, u64) {
+        let stamps = [self.marked.stamp(), self.view.stamp(), self.entries.stamp()];
+        let (known, sum) = self.marked_sum.get();
+        if known == stamps {
+            return sum;
+        }
+        let shown = self.view.iter().map(|&i| &self.entries[i]);
+        let sum = shown
+            .filter(|e| self.marked.contains(&e.path))
+            .fold((0, 0), |(n, b), e| (n + 1, b + e.size.unwrap_or(0)));
+        self.marked_sum.set((stamps, sum));
+        sum
+    }
+
     fn select_all(&mut self) {
-        self.marked = (0..self.view.len())
+        *self.marked = (0..self.view.len())
             .filter_map(|i| self.path_at(i).cloned())
             .collect();
         if self.selected.is_none() && !self.view.is_empty() {
@@ -1648,7 +1675,7 @@ impl Model {
                 last = Some(k);
             }
         }
-        self.marked = marked;
+        *self.marked = marked;
         self.selected = last;
         self.anchor = last;
     }
@@ -1656,7 +1683,9 @@ impl Model {
     fn refresh_view(&mut self) {
         // Type names come from the shell once per extension. The desktop shows none, and is
         // in a hurry.
-        let typed = !self.desktop || self.sort == Sort::Type;
+        let stamp = self.entries.stamp();
+        let seen = self.sorted.as_ref().is_some_and(|k| k.0 == stamp) && !self.types.is_empty();
+        let typed = !seen && (!self.desktop || self.sort == Sort::Type);
         if typed && self.types.is_empty() {
             let kept = kept::items(KEPT_TYPES, "");
             self.types = kept.into_iter().map(|i| (i.name, i.note)).collect();
@@ -1692,18 +1721,28 @@ impl Model {
                 self.options.group
             },
         };
-        let facts = &self.facts;
-        self.view = listing::view(&self.entries, query, &order, |e, column| match column {
-            Sort::Type if e.is_dir => "File folder".into(),
-            Sort::Type => types.get(&e.ext()).cloned().unwrap_or_default(),
-            Sort::Attributes => format!("{:08x}", e.attrs),
-            other => facts.get(&e.path, other).unwrap_or_default().into(),
-        });
+        // What else it goes by may be another now.
+        let passing = self.sort.slow()
+            || (self.sort == Sort::Size && self.options.folder_sizes)
+            || order.group == options::Group::Changed;
+        let known = |k: &(u64, listing::Order, Vec<usize>)| (k.0, k.1) == (stamp, order);
+        if passing || !self.sorted.as_ref().is_some_and(known) {
+            let facts = &self.facts;
+            let all = listing::sorted(&self.entries, &order, |e, column| match column {
+                Sort::Type if e.is_dir => "File folder".into(),
+                Sort::Type => types.get(&e.ext()).cloned().unwrap_or_default(),
+                Sort::Attributes => format!("{:08x}", e.attrs),
+                other => facts.get(&e.path, other).unwrap_or_default().into(),
+            });
+            self.sorted = Some((stamp, order, all));
+        }
+        let sorted = self.sorted.as_ref().map_or(&[][..], |k| &k.2);
+        let mut view = listing::matching(&self.entries, sorted, query);
         if let Some(p) = &self.pick {
             let entries = &self.entries;
-            self.view
-                .retain(|&i| p.shows(&entries[i].name, entries[i].is_dir));
+            view.retain(|&i| p.shows(&entries[i].name, entries[i].is_dir));
         }
+        *self.view = view;
         self.lay_out();
         self.arrange_desk();
     }
@@ -3148,17 +3187,11 @@ impl Model {
             parts.push("Enter searches subfolders".into());
         }
         if self.marked.len() > 1 {
-            let sel: Vec<&Entry> = self
-                .view
-                .iter()
-                .map(|&i| &self.entries[i])
-                .filter(|e| self.marked.contains(&e.path))
-                .collect();
-            let bytes: u64 = sel.iter().filter_map(|e| e.size).sum();
+            let (n, bytes) = self.marked_sum();
             parts.push(if bytes > 0 {
-                format!("{} selected, {}", sel.len(), listing::size_text(bytes))
+                format!("{n} selected, {}", listing::size_text(bytes))
             } else {
-                format!("{} selected", sel.len())
+                format!("{n} selected")
             });
         } else if let Some(e) = self.selected_entry() {
             parts.push(match e.size {
@@ -4192,7 +4225,7 @@ impl App {
     fn look_again(&mut self, win: Win) {
         let Some(t) = &self.thumbs else { return };
         let px = dpi::to_px(self.model.desk.icon, win.dpi()).max(32) as u32;
-        for e in &self.model.entries {
+        for e in self.model.entries.iter() {
             let path = e.path.to_string_lossy().into_owned();
             if self.model.thumbs.contains_key(&path) && self.model.pending.insert(path.clone()) {
                 t.request(path, px, false);
@@ -4227,7 +4260,7 @@ impl App {
     fn refresh_shortcuts(&mut self, win: Win) {
         let Some(t) = &self.thumbs else { return };
         let px = dpi::to_px(self.model.desk.icon, win.dpi()).max(32) as u32;
-        for e in &self.model.entries {
+        for e in self.model.entries.iter() {
             let path = e.path.to_string_lossy().into_owned();
             let ours = desk::is_special(&e.path) || matches!(e.ext().as_str(), "lnk" | "url");
             if ours && self.model.thumbs.contains_key(&path) {
@@ -5233,7 +5266,7 @@ impl App {
             let here = |p: &PathBuf| p.parent() == Some(self.model.cwd.as_path());
             if d.created.first().is_some_and(here) {
                 self.model.reload();
-                self.model.marked = d.created.iter().cloned().collect();
+                *self.model.marked = d.created.iter().cloned().collect();
                 self.model.selected = self
                     .model
                     .view
@@ -7363,7 +7396,7 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         let (tx, rx) = std::sync::mpsc::channel();
         drop(tx);
         m.query = q.clone();
-        m.entries = found;
+        *m.entries = found;
         m.deep = Some(deep::Search::finished(m.cwd.clone(), q, rx));
         m.refresh_view();
     }

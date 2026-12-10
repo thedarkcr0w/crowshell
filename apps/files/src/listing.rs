@@ -165,6 +165,7 @@ pub fn read(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
 }
 
 /// How a list is put in order.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Order {
     pub sort: Sort,
     pub descending: bool,
@@ -234,19 +235,14 @@ pub fn group_of(e: &Entry, group: Group, kind: &str, now: u64) -> (i64, String) 
     }
 }
 
-/// Indices of `entries` matching `query` (substring of the name), in order. `text_of` gives
-/// what a column says of an entry, for those that are sorted by that.
-pub fn view(
+/// Indices of `entries`, in order. `text_of` gives what a column says of an entry, for those
+/// that are sorted by that.
+pub fn sorted(
     entries: &[Entry],
-    query: &str,
     order: &Order,
     text_of: impl Fn(&Entry, Sort) -> String,
 ) -> Vec<usize> {
-    let q = query.trim().to_lowercase();
     let lower: Vec<String> = entries.iter().map(Entry::lower).collect();
-    let mut v: Vec<usize> = (0..entries.len())
-        .filter(|&i| q.is_empty() || lower[i].contains(&q))
-        .collect();
     let now = now();
     let groups: Vec<(i64, String)> = match order.group {
         Group::Off => Vec::new(),
@@ -255,6 +251,20 @@ pub fn view(
             .map(|e| group_of(e, g, &text_of(e, Sort::Type), now))
             .collect(),
     };
+    // What is compared many times is asked for once.
+    let sizes: Vec<Option<u64>> = match order.sort {
+        Sort::Size => entries
+            .iter()
+            // A folder whose size is known.
+            .map(|e| e.size.or_else(|| text_of(e, Sort::Size).parse().ok()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let texts: Vec<String> = match order.sort {
+        Sort::Name | Sort::Modified | Sort::Created | Sort::Opened | Sort::Size => Vec::new(),
+        by => entries.iter().map(|e| text_of(e, by)).collect(),
+    };
+    let mut v: Vec<usize> = (0..entries.len()).collect();
     v.sort_by(|&a, &b| {
         let (ea, eb) = (&entries[a], &entries[b]);
         let grouped = match groups.as_slice() {
@@ -270,15 +280,8 @@ pub fn view(
             Sort::Modified => ea.modified.cmp(&eb.modified),
             Sort::Created => ea.created.cmp(&eb.created),
             Sort::Opened => ea.opened.cmp(&eb.opened),
-            Sort::Size => {
-                let size = |e: &Entry| match e.size {
-                    Some(n) => Some(n),
-                    // A folder whose size is known.
-                    None => text_of(e, Sort::Size).parse().ok(),
-                };
-                size(ea).cmp(&size(eb))
-            }
-            by => natural(&text_of(ea, by), &text_of(eb, by)),
+            Sort::Size => sizes[a].cmp(&sizes[b]),
+            _ => natural(&texts[a], &texts[b]),
         };
         let o = if order.descending { o.reverse() } else { o };
         grouped
@@ -287,6 +290,16 @@ pub fn view(
             .then_with(|| natural(&lower[a], &lower[b]))
     });
     v
+}
+
+/// Those of `sorted` whose name has `query` in it.
+pub fn matching(entries: &[Entry], sorted: &[usize], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return sorted.to_vec();
+    }
+    let all = sorted.iter().copied();
+    all.filter(|&i| entries[i].lower().contains(&q)).collect()
 }
 
 /// Now, as a file time.
@@ -333,6 +346,15 @@ mod tests {
             modified: Some(modified),
             ..Default::default()
         }
+    }
+
+    fn view(
+        entries: &[Entry],
+        query: &str,
+        order: &Order,
+        text_of: impl Fn(&Entry, Sort) -> String,
+    ) -> Vec<usize> {
+        matching(entries, &sorted(entries, order, text_of), query)
     }
 
     fn by(sort: Sort, descending: bool) -> Order {
