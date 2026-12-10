@@ -243,8 +243,9 @@ impl Source for UpdatePage {
         self.take()
     }
 
+    // Asking Windows Update takes long: what it said is kept too.
     fn busy(&self) -> bool {
-        self.progress.is_some()
+        self.progress.is_some() || self.pending.is_some() || self.worker.busy()
     }
 
     fn groups(&mut self) -> Vec<Group> {

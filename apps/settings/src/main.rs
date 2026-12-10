@@ -1798,6 +1798,34 @@ mod tests {
         assert_eq!(section_by_name("Display"), Some(SEC_DISPLAY));
         assert_eq!(section_by_name("windows-update"), Some(SEC_UPDATE));
         assert_eq!(section_by_name("mouse"), Some(SEC_INPUT));
+        // The names other apps, and `crow_win32::explorerless`, ask for.
+        for name in [
+            "about",
+            "accessibility",
+            "account",
+            "aero-glass",
+            "apps",
+            "background",
+            "date",
+            "default-apps",
+            "dock",
+            "fonts",
+            "language",
+            "network",
+            "night-light",
+            "notifications",
+            "personalization",
+            "power",
+            "printers",
+            "privacy",
+            "sound",
+            "startup",
+            "storage",
+            "system",
+            "vpn",
+        ] {
+            assert!(section_by_name(name).is_some(), "{name}");
+        }
         assert_eq!(section_by_name("nope"), None);
         assert_eq!(section_by_name(""), None);
     }
