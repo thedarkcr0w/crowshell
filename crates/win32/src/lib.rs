@@ -59,6 +59,7 @@ pub mod nightlight;
 pub mod notify;
 pub mod nvidia;
 pub mod openwith;
+pub mod otherwin;
 pub mod packages;
 pub mod pairing;
 pub mod perf;

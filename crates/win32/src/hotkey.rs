@@ -1,7 +1,7 @@
 //! System-wide hotkeys (`RegisterHotKey`), delivered to a window as `WM_HOTKEY`.
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey,
 };
 
@@ -19,6 +19,7 @@ pub struct Mods {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    pub win: bool,
 }
 
 impl HotKey {
@@ -34,6 +35,9 @@ impl HotKey {
         }
         if mods.shift {
             m |= MOD_SHIFT;
+        }
+        if mods.win {
+            m |= MOD_WIN;
         }
         // SAFETY: our own window; plain values.
         unsafe { RegisterHotKey(Some(win.hwnd().raw()), id, HOT_KEY_MODIFIERS(m.0), vk)? };

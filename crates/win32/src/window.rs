@@ -556,6 +556,11 @@ impl Win {
         };
     }
 
+    /// The dots per inch any window is at.
+    pub fn dpi_of(h: Hwnd) -> u32 {
+        Win(h).dpi()
+    }
+
     /// Puts an always-on-top window over the other ones of its kind, without activating it.
     pub fn raise_topmost(self) {
         use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE};

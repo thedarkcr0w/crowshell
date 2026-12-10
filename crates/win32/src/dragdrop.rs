@@ -164,7 +164,9 @@ struct Inner {
     msg: u32,
     state: Rc<RefCell<DropState>>,
     paths: RefCell<Vec<PathBuf>>,
-    helper: Option<IDropTargetHelper>,
+    /// Draws the dragged items' picture; made when something is first dragged here, as it
+    /// takes 2 MB (the drop still works without it).
+    helper: core::cell::OnceCell<Option<IDropTargetHelper>>,
 }
 
 /// Lets thread-confined state live in a COM object type, which must be `Send + Sync`.
@@ -187,6 +189,14 @@ impl core::ops::Deref for Target {
 }
 
 impl Inner {
+    fn helper(&self) -> Option<&IDropTargetHelper> {
+        let make = || {
+            // SAFETY: COM/OLE is initialized on this thread (a requirement of `register`).
+            unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok()
+        };
+        self.helper.get_or_init(make).as_ref()
+    }
+
     /// The folder under a screen point, if any zone holds it.
     fn folder_at(&self, pt: &POINTL) -> Option<PathBuf> {
         let (x, y) = self.win.screen_to_client(pt.x, pt.y);
@@ -257,7 +267,7 @@ impl IDropTarget_Impl for Target_Impl {
     ) -> windows_core::Result<()> {
         *self.paths.borrow_mut() = data.as_ref().map(hdrop_paths).unwrap_or_default();
         self.update(keys, pt, effect);
-        if let (Some(h), Some(d)) = (&self.helper, data.as_ref()) {
+        if let (Some(h), Some(d)) = (self.helper(), data.as_ref()) {
             // SAFETY: OLE's data object and effect pointer are valid for this call.
             unsafe {
                 let _ = h.DragEnter(self.hwnd, d, &POINT { x: pt.x, y: pt.y }, *effect);
@@ -273,7 +283,7 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> windows_core::Result<()> {
         self.update(keys, pt, effect);
-        if let Some(h) = &self.helper {
+        if let Some(h) = self.helper() {
             // SAFETY: as in DragEnter.
             unsafe {
                 let _ = h.DragOver(&POINT { x: pt.x, y: pt.y }, *effect);
@@ -287,7 +297,7 @@ impl IDropTarget_Impl for Target_Impl {
         if self.state.borrow_mut().hover.take().is_some() {
             self.win.post(self.msg, 0, 0);
         }
-        if let Some(h) = &self.helper {
+        if let Some(h) = self.helper() {
             // SAFETY: a plain call on the helper.
             unsafe {
                 let _ = h.DragLeave();
@@ -307,7 +317,7 @@ impl IDropTarget_Impl for Target_Impl {
             *self.paths.borrow_mut() = hdrop_paths(d);
         }
         let done = self.update(keys, pt, effect);
-        if let (Some(h), Some(d)) = (&self.helper, data.as_ref()) {
+        if let (Some(h), Some(d)) = (self.helper(), data.as_ref()) {
             // SAFETY: as in DragEnter.
             unsafe {
                 let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, *effect);
@@ -359,17 +369,13 @@ impl Drop for Registration {
 /// ([`crate::com::init_ole`]) and pump messages.
 pub fn register(win: Win, msg: u32, state: Rc<RefCell<DropState>>) -> crate::Result<Registration> {
     let hwnd = win.hwnd().raw();
-    // SAFETY: COM/OLE is initialized on this thread (documented requirement); the helper is
-    // optional (the drop still works without the drag image).
-    let helper: Option<IDropTargetHelper> =
-        unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok();
     let target: IDropTarget = Target(ThreadBound(Inner {
         hwnd,
         win,
         msg,
         state,
         paths: RefCell::new(Vec::new()),
-        helper,
+        helper: Default::default(),
     }))
     .into();
     // SAFETY: our own live window; OLE keeps a reference to the target until revoked.

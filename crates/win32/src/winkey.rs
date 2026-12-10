@@ -113,6 +113,10 @@ pub enum Action {
     Run,
     /// Win+Q, Win+S: search.
     Search,
+    /// Ctrl+Alt and the wheel over a title bar (`lparam` is the window; taken while
+    /// [`set_extras`] is on): more of the window shows, or less.
+    FadeIn,
+    FadeOut,
     /// Win+U: Accessibility settings.
     Accessibility,
     /// Win+Pause: this PC's details.
@@ -162,6 +166,8 @@ impl Action {
             35 => Action::Flip,
             36 => Action::Run,
             37 => Action::Search,
+            38 => Action::FadeIn,
+            39 => Action::FadeOut,
             100..=109 => Action::DockApp((w - 100) as u8),
             _ => return None,
         })
@@ -208,6 +214,8 @@ impl Action {
             Action::Flip => 35,
             Action::Run => 36,
             Action::Search => 37,
+            Action::FadeIn => 38,
+            Action::FadeOut => 39,
             Action::DockApp(i) => 100 + (i as usize).min(9),
         }
     }
@@ -532,6 +540,18 @@ static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 /// Win+arrows are CrowShell's (no Explorer to snap windows).
 static SNAP: AtomicBool = AtomicBool::new(false);
 
+/// Ctrl+Alt and the wheel over a title bar are CrowShell's.
+static EXTRAS: AtomicBool = AtomicBool::new(false);
+/// A mouse hook is installed (only while Ctrl and Alt are held).
+static MOUSE: AtomicBool = AtomicBool::new(false);
+/// To the hook thread: install the mouse hook (`wparam` 1) or remove it.
+const MSG_MOUSE: u32 = WM_APP + 6;
+
+/// Takes Ctrl+Alt and the wheel over a title bar, or leaves them to apps.
+pub fn set_extras(on: bool) {
+    EXTRAS.store(on, Ordering::SeqCst);
+}
+
 /// Takes Win+Left/Right/Up/Down for window snapping, or leaves them to Windows. On only when
 /// Explorer is not running: with it, Windows' Snap (and Snap Assist) is better.
 pub fn set_snap(on: bool) {
@@ -616,6 +636,7 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
     };
     HOOK_THREAD.store(tid, Ordering::SeqCst);
     let _ = tx.send(true);
+    let mut mouse: Option<windows::Win32::UI::WindowsAndMessaging::HHOOK> = None;
     // SAFETY: a standard message loop; work is handed to short threads so the hook stays free.
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -628,6 +649,17 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
                     });
                 }
                 MSG_NOTIFY => notify(msg.wParam.0),
+                MSG_MOUSE => {
+                    use windows::Win32::UI::WindowsAndMessaging::WH_MOUSE_LL;
+                    let on = msg.wParam.0 != 0;
+                    if on && mouse.is_none() {
+                        mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).ok();
+                        MOUSE.store(mouse.is_some(), Ordering::SeqCst);
+                    } else if !on && let Some(h) = mouse.take() {
+                        let _ = UnhookWindowsHookEx(h);
+                        MOUSE.store(false, Ordering::SeqCst);
+                    }
+                }
                 MSG_COMMIT => {
                     // The masking key, then the Alt release the hook held back, then switch.
                     let (vk, ext) = (msg.wParam.0 as u16, msg.lParam.0 != 0);
@@ -651,7 +683,36 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
             }
         }
         let _ = UnhookWindowsHookEx(hook);
+        if let Some(h) = mouse {
+            let _ = UnhookWindowsHookEx(h);
+        }
     }
+}
+
+/// Only while Ctrl and Alt are held: the wheel over a title bar.
+unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{MSLLHOOKSTRUCT, WM_MOUSEWHEEL};
+    if code == HC_ACTION as i32 {
+        let held = key_held(VK_CONTROL) && key_held(VK_MENU);
+        if !held {
+            // The keys were let go where no hook hears it (the lock screen).
+            let tid = HOOK_THREAD.load(Ordering::SeqCst);
+            // SAFETY: a plain message to our hook thread.
+            let _ = unsafe { PostThreadMessageW(tid, MSG_MOUSE, WPARAM(0), LPARAM(0)) };
+        } else if wp.0 as u32 == WM_MOUSEWHEEL {
+            // SAFETY: for HC_ACTION, lParam points at an MSLLHOOKSTRUCT for the call's
+            // duration.
+            let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+            if let Some(h) = crate::otherwin::titled_at(info.pt.x, info.pt.y) {
+                let up = (info.mouseData >> 16) as i16 > 0;
+                let a = if up { Action::FadeIn } else { Action::FadeOut };
+                notify_about(a.to_wparam(), h.to_param() as isize);
+                return LRESULT(1);
+            }
+        }
+    }
+    // SAFETY: passes the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
 fn spawn(f: impl FnOnce() + Send + 'static) {
@@ -661,6 +722,10 @@ fn spawn(f: impl FnOnce() + Send + 'static) {
 }
 
 fn notify(what: usize) {
+    notify_about(what, 0);
+}
+
+fn notify_about(what: usize, lparam: isize) {
     let hwnd = NOTIFY_HWND.load(Ordering::SeqCst);
     let msg = NOTIFY_MSG.load(Ordering::SeqCst);
     // SAFETY: a plain posted message; a stale window makes it fail harmlessly.
@@ -669,7 +734,7 @@ fn notify(what: usize) {
             Some(windows::Win32::Foundation::HWND(hwnd as *mut _)),
             msg,
             WPARAM(what),
-            LPARAM(0),
+            LPARAM(lparam),
         )
     };
 }
@@ -681,6 +746,22 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         if info.dwExtraInfo != OWN_INPUT {
             let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let tid = HOOK_THREAD.load(Ordering::SeqCst);
+            // Ctrl and Alt: the mouse is listened to until one of them is let go.
+            let code = info.vkCode;
+            let (ctrl, alt) = (
+                matches!(code, 0x11 | 0xA2 | 0xA3),
+                matches!(code, 0x12 | 0xA4 | 0xA5),
+            );
+            if ctrl || alt {
+                let other = if ctrl { VK_MENU } else { VK_CONTROL };
+                let want = pressed && key_held(other) && EXTRAS.load(Ordering::Relaxed);
+                if want != MOUSE.load(Ordering::Relaxed) {
+                    // SAFETY: a plain message to our hook thread.
+                    let _ = unsafe {
+                        PostThreadMessageW(tid, MSG_MOUSE, WPARAM(want.into()), LPARAM(0))
+                    };
+                }
+            }
             // Volume and media keys: the dock applies them and shows its pop-up. Presses (and
             // auto-repeats) are posted; releases are swallowed too.
             if let Some(a) = Action::for_media_key(info.vkCode)
@@ -1048,11 +1129,11 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=37).chain(100..=109) {
+        for w in (0..=39).chain(100..=109) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(38), None);
+        assert_eq!(Action::from_wparam(40), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));

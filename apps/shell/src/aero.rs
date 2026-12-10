@@ -161,6 +161,7 @@ impl App {
 
     pub(crate) fn flip_closed(&mut self) {
         self.aero.flip_open = false;
+        self.aero.flip = None; // it is not wanted often
     }
 
     pub(crate) fn drop_aero(&mut self) {

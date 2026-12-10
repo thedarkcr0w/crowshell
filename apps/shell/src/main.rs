@@ -74,6 +74,7 @@ mod switcher;
 mod taskview;
 mod theme;
 mod tray_panel;
+mod tricks;
 
 use std::process::ExitCode;
 
@@ -393,6 +394,7 @@ struct App {
     hide: autohide::AutoHide,
     jump: jump::Jump,
     quick_launch: quick::Quick,
+    tricks: tricks::Tricks,
     /// Win+D: the windows it minimized and the one that was in front, to bring them back on
     /// the next Win+D.
     desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
@@ -431,6 +433,8 @@ struct App {
     tray_panel: Option<(Window, WindowClass, tray_panel::Mailbox)>,
     /// The background apps shown in the panel, and the one a menu was opened for.
     tray_apps: Vec<crow_win32::tray::TrayApp>,
+    /// Windows hidden in the tray, the last ones in the panel.
+    tray_windows: Vec<Hwnd>,
     /// The tray host (setting `dock.tray_host`, off by default; ADR-0004).
     tray_host: Option<crow_win32::trayhost::TrayHost>,
     /// The Windows key hook (setting `dock.win_key`).
@@ -540,6 +544,7 @@ impl App {
             hide: Default::default(),
             jump: Default::default(),
             quick_launch: Default::default(),
+            tricks: Default::default(),
             desktop_shown: None,
             drag: None,
             snap_restore: std::collections::HashMap::new(),
@@ -566,6 +571,7 @@ impl App {
             monitor_closed_at: None,
             tray_panel: None,
             tray_apps: Vec::new(),
+            tray_windows: Vec::new(),
             tray_host: None,
             win_key: None,
             tray_hosted: Vec::new(),
@@ -724,6 +730,7 @@ impl App {
             ctrl: true,
             alt: true,
             shift: true,
+            win: false,
         };
         if self.measure.is_none() {
             match HotKey::register(win, HOTKEY_RESTORE, restore, b'R' as u32) {
@@ -876,6 +883,8 @@ impl App {
         }
         self.apply_tray_host(win);
         self.apply_win_key(win);
+        tricks::clean_up();
+        self.apply_tricks(win);
         self.apply_desktop();
         self.check_night(win);
         if self.explorer && self.settings.without_explorer {
@@ -1018,7 +1027,8 @@ impl App {
             return self.toggle_launcher(win);
         }
         if self.run_box.is_none() {
-            match create_panel(RUN_CLASS, "Run", run_box::RunBox::new) {
+            let make = |mb| run_box::RunBox::new(mb, Some(win));
+            match create_panel(RUN_CLASS, "Run", make) {
                 Ok(r) => self.run_box = Some(r),
                 Err(e) => eprintln!("the Run window is unavailable: {e}"),
             }
@@ -1194,6 +1204,19 @@ impl App {
                     .and_then(|i| self.dock.renderer.image_from_icon(&i).ok()),
             }
         }));
+        // Windows the user hid there.
+        self.tray_windows = self.tricks.hidden();
+        apps.extend(self.tray_windows.iter().map(|h| {
+            let exe = h
+                .process_id()
+                .and_then(|p| crow_win32::process::image_path(p).ok());
+            tray_panel::App {
+                name: dock::utf16(&h.title()),
+                icon: exe
+                    .and_then(|e| crow_win32::icon::file_icon_sized(&e, px))
+                    .and_then(|i| self.dock.renderer.image_from_icon(&i).ok()),
+            }
+        }));
         *mailbox.borrow_mut() = Some(tray_panel::Request {
             apps,
             spot,
@@ -1277,6 +1300,16 @@ impl App {
             return;
         }
         let i = i - self.tray_hosted.len();
+        if let Some(h) = i
+            .checked_sub(self.tray_apps.len())
+            .and_then(|w| self.tray_windows.get(w).copied())
+        {
+            self.bring_back(h);
+            if let Some((w, _, _)) = &self.tray_panel {
+                w.win().post(tray_panel::HIDE, 0, 0);
+            }
+            return;
+        }
         let Some(app) = self.tray_apps.get(i).cloned() else {
             return;
         };
@@ -1365,19 +1398,29 @@ impl App {
                 danger: false,
             });
         }
-        if !app.windows.is_empty() {
+        let (id, windows) = (app.id(), app.windows.clone());
+        if let [one] = windows.as_slice() {
+            let tricks = self.trick_entries(*one);
+            entries.push(Sub {
+                glyph: '\u{E737}',
+                picture: None,
+                label: "Window".into(),
+                entries: tricks,
+            });
+        }
+        if !windows.is_empty() {
             entries.push(Separator);
             entries.push(Item {
                 id: MI_CLOSE,
                 glyph: '\u{E8BB}',
-                label: match app.windows.len() {
+                label: match windows.len() {
                     1 => "Close window".to_string(),
                     n => format!("Close all {n} windows"),
                 },
                 danger: true,
             });
         }
-        self.menu_for = Some(app.id());
+        self.menu_for = Some(id);
         let Some(anchor) = self.layout(win).apps.get(i).copied() else {
             return;
         };
@@ -1526,7 +1569,7 @@ impl App {
     }
 
     fn on_menu_pick(&mut self, win: Win, id: usize) {
-        if self.jump_pick(id) || self.folder_pick(id) {
+        if self.jump_pick(id) || self.folder_pick(id) || self.trick_pick(win, id) {
             return;
         }
         if id == MI_EXPLORER {
@@ -2382,6 +2425,7 @@ impl App {
         self.refresh_apps(win);
         self.apply_pc_info(win);
         self.apply_tray_host(win);
+        self.apply_tricks(win);
         if old.dock_display != self.settings.dock_display
             || old.all_displays != self.settings.all_displays
             || old.replace_taskbar != self.settings.replace_taskbar
@@ -3649,6 +3693,10 @@ impl WindowHandler for App {
                 self.place(win);
                 Some(0)
             }
+            run_box::CLOSED => {
+                self.run_box = None; // it is not wanted often
+                Some(0)
+            }
             classic::RUN => {
                 self.toggle_run(win);
                 Some(0)
@@ -3715,6 +3763,12 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            preview::CONTEXT => {
+                if let Some(h) = Hwnd::from_param(m.wparam) {
+                    self.window_menu(win, h);
+                }
+                Some(0)
+            }
             preview::MEDIA_BUTTON => {
                 if let Some(media) = &self.media {
                     match m.wparam {
@@ -3738,6 +3792,7 @@ impl WindowHandler for App {
                 self.on_shell_changed(win);
                 Some(0)
             }
+            WM_HOTKEY if self.trick_key(win, m.wparam) => Some(0),
             WM_HOTKEY if m.wparam == HOTKEY_RESTORE as usize => {
                 // WM_DESTROY restores the stock taskbar. Without Explorer there is none: the
                 // dock would go and leave nothing.
@@ -4061,6 +4116,11 @@ impl WindowHandler for App {
                     Some(Action::TaskView) if self.settings.flip3d => self.flip(win),
                     Some(Action::TaskView) => self.toggle_taskview(win),
                     Some(Action::Flip) => self.flip(win),
+                    Some(a @ (Action::FadeIn | Action::FadeOut)) => {
+                        if let Some(h) = Hwnd::from_param(m.lparam as usize) {
+                            self.fade_step(h, a == Action::FadeIn);
+                        }
+                    }
                     Some(Action::Run) => self.toggle_run(win),
                     Some(Action::Screenshot) => self.screenshot(win),
                     Some(Action::Emoji) => self.toggle_emoji(win),
@@ -4334,6 +4394,7 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_PASTE);
                 self.clip_panel = None;
                 self.taskview = None;
+                self.undo_tricks();
                 self.drop_aero();
                 self.drop_strips();
                 self.refuse_drops();

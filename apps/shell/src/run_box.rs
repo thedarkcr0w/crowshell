@@ -20,6 +20,8 @@ use crate::theme::*;
 
 pub const SHOW: u32 = WM_APP + 190;
 const FRAME: u32 = WM_APP + 191;
+/// To the dock: the window closed, and can go.
+pub const CLOSED: u32 = WM_APP + 193;
 /// The programs' names were read, or a file was chosen.
 const READY: u32 = WM_APP + 192;
 
@@ -211,6 +213,7 @@ enum Found {
 
 pub struct RunBox {
     mailbox: Mailbox,
+    dock: Option<Win>,
     renderer: Renderer,
     st: kit::Styles,
     surface: Option<LayeredSurface>,
@@ -236,12 +239,14 @@ pub struct RunBox {
 }
 
 impl RunBox {
-    pub fn new(mailbox: Mailbox) -> crow_render::Result<Self> {
+    /// `dock` is told when the window closes.
+    pub fn new(mailbox: Mailbox, dock: Option<Win>) -> crow_render::Result<Self> {
         let renderer = Renderer::new()?;
         Ok(Self {
             st: kit::Styles::new(&renderer)?,
             renderer,
             mailbox,
+            dock,
             surface: None,
             appear: Default::default(),
             spot: None,
@@ -326,6 +331,9 @@ impl RunBox {
             }
             self.programs = Vec::new();
             self.found = None;
+            if let Some(d) = self.dock {
+                d.post(CLOSED, 0, 0);
+            }
         }
     }
 
@@ -635,7 +643,7 @@ impl WindowHandler for RunBox {
 
 /// Renders the window with something typed, for design review.
 pub fn snapshot(path: &str) -> crow_win32::Result<()> {
-    let mut b = RunBox::new(Default::default())?;
+    let mut b = RunBox::new(Default::default(), None)?;
     b.field = Field::with("note");
     b.lines = vec!["notepad".into(), "notepad C:\\Windows\\win.ini".into()];
     b.at = Some(0);
