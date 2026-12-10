@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "crow-agent"
+version = "0.0.1"
+dependencies = [
+ "crow-win32",
+]
+
+[[package]]
 name = "crow-config"
 version = "0.0.1"
 
@@ -76,6 +83,17 @@ dependencies = [
 name = "crowfetch"
 version = "0.0.1"
 dependencies = [
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-agent"
+version = "0.0.1"
+dependencies = [
+ "crow-agent",
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
  "crow-win32",
 ]
 
@@ -245,6 +263,7 @@ dependencies = [
 name = "crowshell-settings"
 version = "0.0.1"
 dependencies = [
+ "crow-agent",
  "crow-config",
  "crow-fans",
  "crow-lighting",

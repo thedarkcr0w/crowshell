@@ -420,6 +420,16 @@ impl Window {
         let _ = unsafe { ShowWindow(self.hwnd.raw(), SW_SHOWNOACTIVATE) };
     }
 
+    /// Shows the window minimized, and leaves the one in front where it is.
+    pub fn show_minimized(&self) {
+        if kept_hidden() {
+            return;
+        }
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
+        // SAFETY: valid owned window; the return value is the previous visibility state.
+        let _ = unsafe { ShowWindow(self.hwnd.raw(), SW_SHOWMINNOACTIVE) };
+    }
+
     /// Shows the window. Dock windows are shown without taking activation.
     pub fn show(&self) {
         if kept_hidden() {

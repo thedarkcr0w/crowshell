@@ -48,6 +48,8 @@
 //! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
 //!   window previews. Saved to the user's settings file on every change; the running dock is
 //!   told to re-read it (registered message `CrowShell.SettingsChanged`).
+//! - **Agents**: the PC helper, a language model that answers questions about this PC: on or
+//!   off, the model that suits this PC, installing it, or one on another PC (`agents_page`).
 //! - **About**.
 //!
 //! What needs an administrator (a service, the clock, updates, DNS, startup apps of everyone)
@@ -74,6 +76,7 @@
 
 mod access_page;
 mod account_page;
+mod agents_page;
 mod apps_page;
 mod autoplay_page;
 mod background_page;
@@ -178,7 +181,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 53] = [
+const SECTIONS: [(char, &str); 54] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -232,6 +235,7 @@ const SECTIONS: [(char, &str); 53] = [
     ('\u{E720}', "Speech"),
     ('\u{E9F3}', "Fans"),
     ('\u{E765}', "Your keyboard"), // not in the sidebar: from "Mouse & keyboard"
+    ('\u{E99A}', "Agents"),
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -287,6 +291,7 @@ const SEC_ENCRYPTION: usize = 49;
 const SEC_SPEECH: usize = 50;
 const SEC_FANS: usize = 51;
 const SEC_KEYBOARD: usize = 52;
+const SEC_AGENTS: usize = 53;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -535,6 +540,7 @@ impl Model {
             SEC_KEYBOARD => Some(Box::new(
                 keyboard_page::KeyboardPage::new(r, win, None).ok()?,
             )),
+            SEC_AGENTS => list(r, agents_page::AgentsPage::new(win)),
             _ => None,
         }
     }
@@ -1213,6 +1219,14 @@ impl WindowHandler for App {
             page::READY => {
                 self.model.woke();
                 win.invalidate();
+                Some(0)
+            }
+            // The PC helper began or ended something.
+            id if id == crow_agent::changed() && id != 0 => {
+                if let Some((SEC_AGENTS, p)) = &mut self.model.page {
+                    p.refresh();
+                    win.invalidate();
+                }
                 Some(0)
             }
             id if id == self.show_section && id != 0 => {
@@ -1925,6 +1939,7 @@ mod tests {
             "accessibility",
             "account",
             "aero-glass",
+            "agents",
             "apps",
             "background",
             "date",

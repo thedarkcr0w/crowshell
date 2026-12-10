@@ -345,6 +345,26 @@ impl Drop for Hash {
     }
 }
 
+/// A file's SHA-256, far quicker than all three of [`hashes`]. `on` hears how many bytes are
+/// done and may stop it (`None`).
+pub fn sha256(path: &Path, on: impl Fn(u64) -> bool) -> crate::Result<Option<String>> {
+    let hash = Hash::new(BCRYPT_SHA256_ALG_HANDLE)?;
+    let mut file = std::fs::File::open(long(path)).map_err(error)?;
+    let mut buf = vec![0u8; 4 << 20];
+    let mut done = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(error)?;
+        if n == 0 {
+            return hash.finish(32).map(Some);
+        }
+        hash.add(&buf[..n])?;
+        done += n as u64;
+        if !on(done) {
+            return Ok(None);
+        }
+    }
+}
+
 /// A file's MD5, SHA-1 and SHA-256. `on` hears how many bytes are done and may stop it
 /// (`None`).
 pub fn hashes(path: &Path, on: impl Fn(u64) -> bool) -> crate::Result<Option<[String; 3]>> {
@@ -395,6 +415,7 @@ mod tests {
             h[2],
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(sha256(&f, |_| true).unwrap().unwrap(), h[2]);
         assert_eq!(hashes(&f, |_| false).unwrap(), None);
         // The mark of the internet, and attributes.
         assert!(!from_internet(&f));

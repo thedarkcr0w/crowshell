@@ -29,7 +29,7 @@ $dest = Join-Path $env:LOCALAPPDATA 'Programs\CrowShell'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = 'CrowShell'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrowShell'
-$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notepad', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-scan', 'crowshell-magnifier', 'crowshell-osk', 'crowshell-charmap', 'crowshell-player', 'crowshell-saver', 'crowfetch'
+$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notepad', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-agent', 'crowshell-scan', 'crowshell-magnifier', 'crowshell-osk', 'crowshell-charmap', 'crowshell-player', 'crowshell-saver', 'crowfetch'
 $shortcuts = @(
     @{ Name = 'Files'; Exe = 'crowshell-files.exe'; Info = 'CrowShell Files' },
     @{ Name = 'Player'; Exe = 'crowshell-player.exe'; Info = 'CrowShell Player: music and films' },
@@ -46,6 +46,7 @@ $shortcuts = @(
     @{ Name = 'Magnifier'; Exe = 'crowshell-magnifier.exe'; Info = 'CrowShell Magnifier: a larger screen, a lens, color filters' },
     @{ Name = 'On-screen keyboard'; Exe = 'crowshell-osk.exe'; Info = 'CrowShell On-screen keyboard: types with the mouse or a finger' },
     @{ Name = 'Character map'; Exe = 'crowshell-charmap.exe'; Info = 'CrowShell Character map: every character of every font' },
+    @{ Name = 'PC helper'; Exe = 'crowshell-agent.exe'; Info = 'CrowShell PC helper: ask what is wrong with this PC' },
     @{ Name = 'Tasks'; Exe = 'crowshell-tasks.exe'; Info = 'CrowShell Tasks' },
     @{ Name = 'Manage'; Exe = 'crowshell-manage.exe'; Info = 'CrowShell Manage: devices, events, tasks, disks, environment, registry' },
     @{ Name = 'CrowShell Settings'; Exe = 'crowshell-settings.exe'; Info = 'CrowShell Settings' }
@@ -88,6 +89,7 @@ function Remove-OrSetAside([string]$path) {
 
 if ($Uninstall) {
     Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $runKey -Name 'CrowShell PC helper' -ErrorAction SilentlyContinue
     Write-Host 'Removed the sign-in entry.'
     Stop-Dock
     if (Test-Path $menu) { Remove-Item $menu -Recurse -Force; Write-Host 'Removed the Start menu shortcuts.' }

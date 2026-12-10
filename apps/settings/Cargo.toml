@@ -15,6 +15,7 @@ crow-win32.workspace = true
 crow-render.workspace = true
 crow-theme.workspace = true
 crow-ui.workspace = true
+crow-agent.workspace = true
 crow-config.workspace = true
 crow-fans.workspace = true
 crow-lighting.workspace = true
