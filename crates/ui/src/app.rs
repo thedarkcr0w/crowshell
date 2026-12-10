@@ -1,0 +1,1018 @@
+//! What a small app's window is made of (the accessories: Notepad, Calculator, Paint, Games):
+//! its own title bar, Aero-glass, drawing that notes where things are, the mouse and the
+//! keyboard as plain events, menus, worker threads, and a picture of it all without a window.
+//!
+//! An app is an [`App`]: it draws itself with a [`Ui`] and answers [`Ev`]ents. Drawing is also
+//! what decides where things are: [`Ui::hit`] notes a place and what it is, and the host looks
+//! points up in the notes of the last frame. [`run`] opens the window, [`snapshot`] draws it
+//! into a PNG.
+
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use crow_render::{Align, Backend, Canvas, Color, Frame, Rect, Renderer, Surface, TextStyle};
+use crow_theme::window::{BASE_OPAQUE, BORDER};
+use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
+use crow_win32::cursor::{self, Cursor};
+use crow_win32::msg::{self, *};
+use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions, dpi};
+
+use crate::caption::Caption;
+use crate::{glass, menu};
+
+/// Posted to the window when a worker has something for the app ([`Cx::work`]).
+pub const READY: u32 = WM_APP + 60;
+
+/// What a place in the window is: the app's own kinds of things, and which one of a kind.
+pub type Id = (u16, usize);
+
+/// Behind a question: swallows the clicks that are not for it.
+pub const SCRIM: Id = (u16::MAX, 0);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Something that happened. Places are DIPs in the window.
+#[derive(Debug)]
+pub enum Ev {
+    /// The window was made.
+    Start,
+    /// A button was pressed; `clicks` counts presses in quick succession. The mouse is the
+    /// window's until it is let go.
+    Down {
+        x: f32,
+        y: f32,
+        id: Option<Id>,
+        button: Button,
+        clicks: u32,
+    },
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Up {
+        x: f32,
+        y: f32,
+        button: Button,
+    },
+    /// The left button was let go over the same thing it was pressed on, when `Down` was not
+    /// wanted.
+    Click(Id),
+    /// The mouse left the window, or something else took it away in the middle of a drag.
+    Leave,
+    Wheel {
+        x: f32,
+        y: f32,
+        notches: f32,
+        across: bool,
+    },
+    Key(u16),
+    Char(char),
+    Timer(usize),
+    /// An entry of the menu was chosen ([`Cx::menu`]).
+    Picked(usize),
+    Focus(bool),
+    Dropped(Vec<PathBuf>),
+    /// A worker is done.
+    Ready,
+    /// A message of the app's own.
+    Posted(Msg),
+    /// The window is asked to close; wanted means it stays.
+    Close,
+    /// It is going away, or Windows is.
+    End,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Mods {
+    fn now() -> Self {
+        Self {
+            // Not with Alt: together they are AltGr, which types.
+            ctrl: key_down(VK_CONTROL) && !key_down(VK_MENU),
+            shift: key_down(VK_SHIFT),
+            alt: key_down(VK_MENU),
+        }
+    }
+}
+
+pub trait App: 'static {
+    fn draw(&mut self, ui: &mut Ui<'_, '_>);
+    /// Whether it was wanted: then the window is drawn again (and, for keys, Windows does
+    /// nothing with them).
+    fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool;
+    /// The pointer over what is at a place.
+    fn cursor(&self, _x: f32, _y: f32, _over: Option<Id>) -> Cursor {
+        Cursor::Arrow
+    }
+}
+
+/// What an app has to work with when something happens.
+pub struct Cx<'a> {
+    /// None while a picture is made, without a window.
+    pub win: Option<Win>,
+    pub r: &'a Renderer,
+    pub st: &'a Styles,
+    pub size: (f32, f32),
+    pub mods: Mods,
+    /// Where the mouse was last.
+    pub at: (f32, f32),
+    menu: Option<(Vec<menu::Entry>, (f32, f32))>,
+}
+
+impl Cx<'_> {
+    pub fn redraw(&self) {
+        if let Some(w) = self.win {
+            w.invalidate();
+        }
+    }
+
+    pub fn timer(&self, id: usize, ms: u32) {
+        if let Some(w) = self.win {
+            w.set_timer(id, ms);
+        }
+    }
+
+    pub fn stop(&self, id: usize) {
+        if let Some(w) = self.win {
+            w.kill_timer(id);
+        }
+    }
+
+    pub fn close(&self) {
+        if let Some(w) = self.win {
+            w.close();
+        }
+    }
+
+    pub fn title(&self, title: &str) {
+        if let Some(w) = self.win {
+            w.set_title(title);
+        }
+    }
+
+    pub fn copy(&self, text: &str) -> bool {
+        self.win
+            .is_some_and(|w| crow_win32::clipboard::set_text(w, text).is_ok())
+    }
+
+    /// Opens a menu with its top left at a place.
+    pub fn menu(&mut self, entries: Vec<menu::Entry>, at: (f32, f32)) {
+        self.menu = Some((entries, at));
+    }
+
+    /// Does `f` on a thread of its own (with a COM apartment), sends on what it returns and
+    /// says [`Ev::Ready`]. Without a window it is done right away.
+    pub fn work<T: Send + 'static>(
+        &self,
+        tx: &Sender<T>,
+        f: impl FnOnce() -> Option<T> + Send + 'static,
+    ) {
+        let tx = tx.clone();
+        let Some(win) = self.win else {
+            if let Some(t) = f() {
+                let _ = tx.send(t);
+            }
+            return;
+        };
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _com = crow_win32::com::init_sta();
+            if let Some(t) = f()
+                && tx.send(t).is_ok()
+            {
+                win.post(READY, 0, 0);
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("worker not started: {e}");
+        }
+    }
+}
+
+// --- Drawing --------------------------------------------------------------------------------
+
+/// The text styles apps have in common. `_c` is centered, `_r` ends at the right.
+pub struct Styles {
+    pub title: TextStyle,
+    pub heading: TextStyle,
+    pub strong: TextStyle,
+    pub strong_c: TextStyle,
+    pub body: TextStyle,
+    pub body_c: TextStyle,
+    pub body_r: TextStyle,
+    pub small: TextStyle,
+    pub small_c: TextStyle,
+    pub small_r: TextStyle,
+    pub wrap: TextStyle,
+    pub glyph: TextStyle,
+    pub glyph_small: TextStyle,
+    pub glyph_big: TextStyle,
+}
+
+impl Styles {
+    pub fn new(r: &Renderer) -> crow_render::Result<Self> {
+        use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
+        Ok(Self {
+            title: r.text_style(FONT_DISPLAY, 22.0, S, Align::Leading)?,
+            heading: r.text_style(FONT, 15.0, S, Align::Leading)?,
+            strong: r.text_style(FONT, 12.5, S, Align::Leading)?,
+            strong_c: r.text_style(FONT, 12.5, S, Align::Center)?,
+            body: r.text_style(FONT, 12.5, N, Align::Leading)?,
+            body_c: r.text_style(FONT, 12.5, N, Align::Center)?,
+            body_r: r.text_style(FONT, 12.5, N, Align::Trailing)?,
+            small: r.text_style(FONT, 11.5, N, Align::Leading)?,
+            small_c: r.text_style(FONT, 11.5, N, Align::Center)?,
+            small_r: r.text_style(FONT, 11.5, N, Align::Trailing)?,
+            wrap: r
+                .text_style(FONT, 12.5, N, Align::Leading)?
+                .untrimmed()?
+                .wrapped()?,
+            glyph: r.text_style(FONT_ICONS, 14.0, N, Align::Center)?,
+            glyph_small: r.text_style(FONT_ICONS, 10.0, N, Align::Center)?,
+            glyph_big: r.text_style(FONT_ICONS, 28.0, N, Align::Center)?,
+        })
+    }
+}
+
+pub fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Normal,
+    Primary,
+    Danger,
+    /// A choice, and whether it is on.
+    Toggle(bool),
+    /// Nothing behind it until the mouse is over it, and whether it is on.
+    Flat(bool),
+    /// Cannot be clicked now.
+    Off,
+}
+
+/// One frame of an app.
+pub struct Ui<'a, 'c> {
+    pub c: &'a mut Canvas<'c>,
+    pub r: &'a Renderer,
+    pub st: &'a Styles,
+    pub hover: Option<Id>,
+    /// What the left button is down on.
+    pub down: Option<Id>,
+    /// The window does not let anything through.
+    pub opaque: bool,
+    hits: &'a mut Vec<(Rect, Id)>,
+    clip: Option<Rect>,
+}
+
+pub fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    Rect::new(
+        x,
+        y,
+        (a.right().min(b.right()) - x).max(0.0),
+        (a.bottom().min(b.bottom()) - y).max(0.0),
+    )
+}
+
+impl<'c> Ui<'_, 'c> {
+    pub fn size(&self) -> (f32, f32) {
+        self.c.size()
+    }
+
+    /// Notes that `id` is at `r`; what is noted later lies on top.
+    pub fn hit(&mut self, r: Rect, id: Id) {
+        let r = self.clip.map_or(r, |c| intersect(c, r));
+        if r.w > 0.0 && r.h > 0.0 {
+            self.hits.push((r, id));
+        }
+    }
+
+    pub fn hot(&self, id: Id) -> bool {
+        self.hover == Some(id)
+    }
+
+    pub fn held(&self, id: Id) -> bool {
+        self.down == Some(id) && self.hot(id)
+    }
+
+    /// Draws with everything clipped to `r`.
+    pub fn clip(&mut self, r: Rect, f: impl FnOnce(&mut Ui<'_, 'c>)) {
+        let inner = self.clip.map_or(r, |c| intersect(c, r));
+        let Ui {
+            c,
+            r: rend,
+            st,
+            hover,
+            down,
+            opaque,
+            hits,
+            ..
+        } = self;
+        c.clip(r, |c| {
+            f(&mut Ui {
+                c,
+                r: rend,
+                st,
+                hover: *hover,
+                down: *down,
+                opaque: *opaque,
+                hits,
+                clip: Some(inner),
+            })
+        });
+    }
+
+    pub fn text(&mut self, s: &str, style: &TextStyle, r: Rect, color: Color) {
+        self.c.text(&utf16(s), style, r, color);
+    }
+
+    pub fn glyph(&mut self, g: char, style: &TextStyle, r: Rect, color: Color) {
+        let mut b = [0u16; 2];
+        self.c.text(g.encode_utf16(&mut b), style, r, color);
+    }
+
+    pub fn width(&self, s: &str, style: &TextStyle) -> f32 {
+        self.r.measure(&utf16(s), style)
+    }
+
+    /// The plate of something that can be clicked; returns the color of what is on it.
+    pub fn plate(&mut self, r: Rect, radius: f32, id: Id, kind: Kind) -> Color {
+        let hot = self.hot(id) && kind != Kind::Off;
+        let held = self.held(id);
+        let white = |a| Color::rgba(255, 255, 255, a);
+        let bg = match kind {
+            Kind::Primary | Kind::Toggle(true) => ACCENT.with_alpha(match (held, hot) {
+                (true, _) => 0.65,
+                (_, true) => 1.0,
+                _ => 0.8,
+            }),
+            Kind::Danger => RED.with_alpha(if held {
+                0.6
+            } else if hot {
+                0.95
+            } else {
+                0.75
+            }),
+            Kind::Normal | Kind::Toggle(false) => white(match (held, hot) {
+                (true, _) => 0.05,
+                (_, true) => 0.14,
+                _ => 0.08,
+            }),
+            Kind::Flat(on) => white(match (held, hot, on) {
+                (true, ..) => 0.06,
+                (_, true, true) => 0.16,
+                (_, true, false) => 0.09,
+                (_, _, true) => 0.12,
+                _ => 0.0,
+            }),
+            Kind::Off => white(0.03),
+        };
+        if bg.a > 0.0 {
+            self.c.fill_round_rect(r, radius, bg);
+        }
+        if kind == Kind::Off {
+            return FAINT;
+        }
+        self.hit(r, id);
+        TEXT
+    }
+
+    pub fn button(&mut self, r: Rect, label: &str, id: Id, kind: Kind) {
+        let color = self.plate(r, 8.0, id, kind);
+        let st = self.st;
+        self.text(label, &st.strong_c, r, color);
+    }
+
+    /// A button with a picture from the icon font.
+    pub fn icon(&mut self, r: Rect, glyph: char, id: Id, kind: Kind) {
+        let color = self.plate(r, 8.0, id, kind);
+        let st = self.st;
+        self.glyph(glyph, &st.glyph, r, color);
+    }
+
+    /// How wide a button is.
+    pub fn button_w(&self, label: &str) -> f32 {
+        (self.width(label, &self.st.strong_c) + 28.0).ceil()
+    }
+
+    /// The bar along something that scrolls up and down: `area` is where it is seen,
+    /// `position` and `shown` are parts of 1 of the whole. Returns the thumb.
+    pub fn scrollbar(&mut self, area: Rect, position: f32, shown: f32, id: Id) -> Rect {
+        let track = Rect::new(area.right() - 12.0, area.y, 12.0, area.h);
+        if shown >= 1.0 {
+            return Rect::new(track.x, track.y, 0.0, 0.0);
+        }
+        let h = (area.h * shown).max(32.0).min(area.h);
+        let y = area.y + (area.h - h) * position.clamp(0.0, 1.0);
+        let wide = self.hot(id) || self.down == Some(id);
+        let w = if wide { 8.0 } else { 4.0 };
+        let thumb = Rect::new(track.right() - 2.0 - w, y + 2.0, w, h - 4.0);
+        let a = if wide { 0.38 } else { 0.24 };
+        self.c
+            .fill_round_rect(thumb, w / 2.0, Color::rgba(255, 255, 255, a));
+        self.hit(track, id);
+        Rect::new(track.x, y, track.w, h)
+    }
+
+    /// A question over the whole window; the choices stand at its right, the last one
+    /// outermost.
+    pub fn ask(&mut self, title: &str, body: &str, choices: &[(&str, Id, Kind)]) {
+        let (w, h) = self.size();
+        self.c
+            .fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 0.45));
+        self.hit(Rect::new(0.0, 0.0, w, h), SCRIM);
+        let st = self.st;
+        let cw = 440.0f32.min(w - 32.0);
+        let bh = self.r.measure_height(&utf16(body), &st.wrap, cw - 48.0);
+        let ch = 24.0 + 26.0 + bh + 24.0 + 34.0 + 20.0;
+        let r = Rect::new((w - cw) / 2.0, ((h - ch) * 0.42).max(8.0), cw, ch);
+        self.c
+            .shadow(r, 14.0, 10.0, 32.0, Color::rgba(0, 0, 0, 0.5));
+        self.c
+            .fill_round_rect(r, 14.0, Color::rgba(38, 38, 44, 1.0));
+        self.c
+            .stroke_round_rect(r.inset(0.5, 0.5), 13.5, BORDER, 1.0);
+        let x = r.x + 24.0;
+        let t = Rect::new(x, r.y + 18.0, cw - 48.0, 28.0);
+        self.text(title, &st.heading, t, TEXT);
+        let b = Rect::new(x, r.y + 52.0, cw - 48.0, bh + 4.0);
+        self.text(body, &st.wrap, b, MUTED);
+        let mut right = r.right() - 20.0;
+        for (label, id, kind) in choices.iter().rev() {
+            let bw = self.button_w(label).max(84.0);
+            let at = Rect::new(right - bw, r.bottom() - 54.0, bw, 34.0);
+            self.button(at, label, *id, *kind);
+            right -= bw + 8.0;
+        }
+    }
+}
+
+// --- The window -----------------------------------------------------------------------------
+
+pub struct Options {
+    /// The window class, such as "CrowShell.Notepad".
+    pub class: &'static str,
+    pub title: String,
+    pub size: (f32, f32),
+    pub min: (f32, f32),
+    /// Height of the title bar, which the window is dragged by where nothing is.
+    pub caption: f32,
+    pub backend: Backend,
+}
+
+struct Host<A: App> {
+    app: A,
+    r: Renderer,
+    st: Styles,
+    surface: Option<Surface>,
+    caption: Caption,
+    backend: Backend,
+    min: (f32, f32),
+    menu_class: String,
+    menu: Option<(Window, WindowClass, menu::Mailbox)>,
+    hits: Vec<(Rect, Id)>,
+    hover: Option<Id>,
+    press: Option<Id>,
+    captured: bool,
+    tracking: bool,
+    opaque: bool,
+    at: (f32, f32),
+    /// When, where and how many times the button was last pressed.
+    clicks: (Option<Instant>, (f32, f32), u32),
+    /// The first half of a character that comes in two.
+    half: Option<u16>,
+}
+
+fn client_size(win: Win) -> (f32, f32) {
+    let (w, h) = win.client_size_px();
+    let d = win.dpi();
+    (dpi::to_dips(w as i32, d), dpi::to_dips(h as i32, d))
+}
+
+/// Draws a frame and notes where things are.
+#[allow(clippy::too_many_arguments)]
+fn frame<A: App>(
+    app: &mut A,
+    c: &mut Canvas<'_>,
+    r: &Renderer,
+    st: &Styles,
+    hits: &mut Vec<(Rect, Id)>,
+    hover: Option<Id>,
+    down: Option<Id>,
+    opaque: bool,
+) {
+    let (w, h) = c.size();
+    c.clear(Color::TRANSPARENT);
+    let base = if opaque {
+        BASE_OPAQUE
+    } else {
+        crow_theme::window::base()
+    };
+    c.fill_rect(Rect::new(0.0, 0.0, w, h), base);
+    glass::sheen(c);
+    hits.clear();
+    app.draw(&mut Ui {
+        c,
+        r,
+        st,
+        hover,
+        down,
+        opaque,
+        hits,
+        clip: None,
+    });
+}
+
+fn find(hits: &[(Rect, Id)], x: f32, y: f32) -> Option<Id> {
+    hits.iter()
+        .rev()
+        .find(|(r, _)| r.contains(x, y))
+        .map(|(_, id)| *id)
+}
+
+impl<A: App> Host<A> {
+    fn point(win: Win, m: &Msg) -> (f32, f32) {
+        let (x, y) = m.point();
+        let d = win.dpi();
+        (dpi::to_dips(x, d), dpi::to_dips(y, d))
+    }
+
+    /// Tells the app, draws again if it wanted to know, opens the menu it asked for.
+    fn tell(&mut self, win: Win, ev: Ev) -> bool {
+        let mut cx = Cx {
+            win: Some(win),
+            r: &self.r,
+            st: &self.st,
+            size: client_size(win),
+            mods: Mods::now(),
+            at: self.at,
+            menu: None,
+        };
+        let wanted = self.app.on(ev, &mut cx);
+        let asked = cx.menu;
+        if let Some((entries, at)) = asked {
+            self.open_menu(win, entries, at);
+        }
+        if wanted {
+            win.invalidate();
+        }
+        wanted
+    }
+
+    fn open_menu(&mut self, win: Win, entries: Vec<menu::Entry>, at: (f32, f32)) {
+        if entries.is_empty() {
+            return;
+        }
+        if self.menu.is_none() {
+            self.menu = create_menu(&self.menu_class).ok();
+        }
+        let Some((w, _, mailbox)) = &self.menu else {
+            return;
+        };
+        let d = win.dpi();
+        *mailbox.borrow_mut() = Some(menu::Request {
+            entries,
+            at: win.client_to_screen(dpi::to_px(at.0, d), dpi::to_px(at.1, d)),
+            placement: menu::Placement::AtCursor,
+            reply_to: win,
+        });
+        w.win().post(menu::SHOW, 0, 0);
+    }
+
+    fn set_hover(&mut self, win: Win, id: Option<Id>) {
+        if id != self.hover {
+            self.hover = id;
+            win.invalidate();
+        }
+    }
+
+    fn down(&mut self, win: Win, m: &Msg, button: Button) {
+        let (x, y) = Self::point(win, m);
+        self.at = (x, y);
+        let id = find(&self.hits, x, y);
+        let (when, (px, py), n) = self.clicks;
+        let again = button == Button::Left
+            && when.is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+            && (x - px).abs() < 4.0
+            && (y - py).abs() < 4.0;
+        let clicks = if again { n + 1 } else { 1 };
+        self.clicks = (Some(Instant::now()), (x, y), clicks);
+        win.set_capture();
+        self.captured = true;
+        let wanted = self.tell(
+            win,
+            Ev::Down {
+                x,
+                y,
+                id,
+                button,
+                clicks,
+            },
+        );
+        self.press = id.filter(|_| button == Button::Left && !wanted);
+        win.invalidate();
+    }
+
+    fn up(&mut self, win: Win, m: &Msg, button: Button) {
+        let (x, y) = Self::point(win, m);
+        self.at = (x, y);
+        self.captured = false;
+        win.release_capture();
+        let press = self.press.take();
+        self.tell(win, Ev::Up { x, y, button });
+        let id = find(&self.hits, x, y);
+        if button == Button::Left
+            && let Some(id) = id.filter(|_| id == press)
+        {
+            self.tell(win, Ev::Click(id));
+        }
+        self.set_hover(win, id);
+        win.invalidate();
+    }
+
+    fn char(&mut self, unit: u16) -> Option<char> {
+        match unit {
+            0xD800..0xDC00 => {
+                self.half = Some(unit);
+                None
+            }
+            0xDC00..0xE000 => char::decode_utf16([self.half.take()?, unit]).next()?.ok(),
+            _ => char::from_u32(u32::from(unit)),
+        }
+    }
+
+    fn paint(&mut self, win: Win) {
+        let Host {
+            app,
+            r,
+            st,
+            surface,
+            caption,
+            hits,
+            hover,
+            press,
+            opaque,
+            ..
+        } = self;
+        let Some(s) = surface.as_mut() else {
+            return win.paint(|| ());
+        };
+        let drawn = win.paint(|| {
+            s.draw(r, |c| {
+                frame(app, c, r, st, hits, *hover, *press, *opaque);
+                caption.draw(c, win);
+            })
+        });
+        match drawn {
+            Ok(Frame::DeviceLost) => win.invalidate(),
+            Ok(_) => {}
+            Err(e) => eprintln!("draw failed: {e}"),
+        }
+    }
+}
+
+fn create_menu(class: &str) -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
+    let class = WindowClass::register(class)?;
+    let mailbox: menu::Mailbox = Default::default();
+    let opts = WindowOptions {
+        title: "Menu".into(),
+        kind: WindowKind::LayeredPopup,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(menu::Menu::new(mailbox.clone())?))?;
+    Ok((window, class, mailbox))
+}
+
+impl<A: App> WindowHandler for Host<A> {
+    fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Host { caption, hits, .. } = self;
+        if let Some(r) = caption.on_message(win, &m, |x, y| find(hits, x, y).is_some()) {
+            return Some(r);
+        }
+        match m.id {
+            id if id == glass::changed() && id != 0 => {
+                self.opaque = !glass::dress(win);
+                win.invalidate();
+            }
+            WM_CREATE => {
+                if let Err(e) = crow_win32::dwm::set_dark_mode(win.hwnd(), true) {
+                    eprintln!("dark mode: {e}");
+                }
+                self.opaque = !glass::dress(win);
+                self.surface = Some(Surface::new(win, self.backend));
+                win.accept_files();
+                self.tell(win, Ev::Start);
+            }
+            WM_GETMINMAXINFO => {
+                let d = win.dpi();
+                m.set_min_size(dpi::to_px(self.min.0, d), dpi::to_px(self.min.1, d));
+                return None;
+            }
+            WM_ERASEBKGND => return Some(1),
+            WM_PAINT => self.paint(win),
+            WM_SIZE | WM_DISPLAYCHANGE => win.invalidate(),
+            WM_DPICHANGED => {
+                if let Some((l, t, r, b)) = m.dpi_changed_rect() {
+                    win.set_rect_px(l, t, r, b);
+                }
+                win.invalidate();
+            }
+            WM_SETCURSOR if m.over_client() => {
+                let (x, y) = self.at;
+                cursor::set(self.app.cursor(x, y, self.hover));
+                return Some(1);
+            }
+            WM_MOUSEMOVE => {
+                if !self.tracking {
+                    win.track_mouse_leave();
+                    self.tracking = true;
+                }
+                let (x, y) = Self::point(win, &m);
+                self.at = (x, y);
+                let id = find(&self.hits, x, y);
+                self.set_hover(win, id);
+                self.tell(win, Ev::Move { x, y });
+                if self.captured {
+                    // Windows does not ask for the pointer while the mouse is captured.
+                    cursor::set(self.app.cursor(x, y, id));
+                }
+            }
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                if !self.captured {
+                    self.set_hover(win, None);
+                    self.tell(win, Ev::Leave);
+                }
+            }
+            WM_CAPTURECHANGED => {
+                if std::mem::take(&mut self.captured) {
+                    self.press = None;
+                    self.tell(win, Ev::Leave);
+                    win.invalidate();
+                }
+            }
+            WM_LBUTTONDOWN => self.down(win, &m, Button::Left),
+            WM_LBUTTONUP => self.up(win, &m, Button::Left),
+            WM_RBUTTONDOWN => self.down(win, &m, Button::Right),
+            WM_RBUTTONUP => self.up(win, &m, Button::Right),
+            WM_MBUTTONDOWN => self.down(win, &m, Button::Middle),
+            WM_MBUTTONUP => self.up(win, &m, Button::Middle),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let (sx, sy) = m.point();
+                let (cx, cy) = win.screen_to_client(sx, sy);
+                let d = win.dpi();
+                let notches = m.wheel_delta() as f32 / 120.0;
+                let across = m.id == WM_MOUSEHWHEEL;
+                self.tell(
+                    win,
+                    Ev::Wheel {
+                        x: dpi::to_dips(cx, d),
+                        y: dpi::to_dips(cy, d),
+                        notches: if across { -notches } else { notches },
+                        across,
+                    },
+                );
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                return self.tell(win, Ev::Key(m.vkey())).then_some(0);
+            }
+            WM_CHAR => {
+                if let Some(c) = self.char(m.wparam as u16) {
+                    self.tell(win, Ev::Char(c));
+                }
+            }
+            WM_TIMER => {
+                self.tell(win, Ev::Timer(m.wparam));
+            }
+            WM_DROPFILES => {
+                let files = m.dropped_files();
+                self.tell(win, Ev::Dropped(files));
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                self.tell(win, Ev::Focus(m.id == WM_SETFOCUS));
+                return None;
+            }
+            menu::PICKED => {
+                self.tell(win, Ev::Picked(m.wparam));
+            }
+            READY => {
+                self.tell(win, Ev::Ready);
+            }
+            WM_CLOSE => return self.tell(win, Ev::Close).then_some(0),
+            WM_ENDSESSION if m.wparam != 0 => {
+                self.tell(win, Ev::End);
+            }
+            WM_DESTROY => {
+                self.tell(win, Ev::End);
+                self.menu = None;
+                msg::post_quit(0);
+            }
+            id if (WM_APP..0xC000).contains(&id) || id >= 0xC000 => {
+                self.tell(win, Ev::Posted(m));
+            }
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+
+/// Opens the app's window and stays until it is closed. `CROWSHELL_TEST_MONITOR=secondary`
+/// opens it on the other display without taking focus; without one, not at all.
+pub fn run<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
+    let test_area = match crow_win32::monitor::test_area() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(());
+        }
+    };
+    let host = Host {
+        app,
+        st: Styles::new(&r)?,
+        surface: None,
+        caption: Caption::new(&r, o.caption)?,
+        r,
+        backend: o.backend,
+        min: o.min,
+        menu_class: format!("{}.Menu", o.class),
+        menu: None,
+        hits: Vec::new(),
+        hover: None,
+        press: None,
+        captured: false,
+        tracking: false,
+        opaque: false,
+        at: (0.0, 0.0),
+        clicks: (None, (0.0, 0.0), 0),
+        half: None,
+    };
+    let class = WindowClass::register(o.class)?;
+    let opts = WindowOptions {
+        title: o.title,
+        kind: Default::default(),
+        width_dips: o.size.0,
+        height_dips: o.size.1,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(host))?;
+    match test_area {
+        Some(area) => window.show_inactive_in(area),
+        None => window.show(),
+    }
+    msg::run_message_loop();
+    drop(window);
+    Ok(())
+}
+
+/// Draws the app into a PNG, after `prepare` did to it what a user would have.
+/// `CROWSHELL_SNAPSHOT_DPI` sets the scale.
+pub fn snapshot<A: App>(
+    out: &str,
+    size: (f32, f32),
+    r: &Renderer,
+    app: &mut A,
+    prepare: impl FnOnce(&mut Driver<'_, A>),
+) -> crow_win32::Result<()> {
+    let d: u32 = std::env::var("CROWSHELL_SNAPSHOT_DPI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(dpi::system_dpi);
+    let st = Styles::new(r)?;
+    let mut driver = Driver {
+        app,
+        r,
+        st: &st,
+        size,
+        mods: Mods::default(),
+        hover: None,
+        out,
+        dpi: d,
+        hits: Vec::new(),
+    };
+    driver.draw()?;
+    prepare(&mut driver);
+    driver.draw()
+}
+
+/// Uses an app as a user would, without a window (snapshots).
+pub struct Driver<'a, A: App> {
+    pub app: &'a mut A,
+    r: &'a Renderer,
+    st: &'a Styles,
+    size: (f32, f32),
+    pub mods: Mods,
+    pub hover: Option<Id>,
+    out: &'a str,
+    dpi: u32,
+    hits: Vec<(Rect, Id)>,
+}
+
+impl<A: App> Driver<'_, A> {
+    pub fn draw(&mut self) -> crow_win32::Result<()> {
+        let px = |v| dpi::to_px(v, self.dpi) as u32;
+        let (w, h) = (px(self.size.0), px(self.size.1));
+        let Driver {
+            app,
+            r,
+            st,
+            hover,
+            out,
+            dpi,
+            hits,
+            ..
+        } = self;
+        r.snapshot(w, h, *dpi, out, |c| {
+            frame(*app, c, r, st, hits, *hover, None, true)
+        })
+    }
+
+    pub fn tell(&mut self, ev: Ev) -> bool {
+        let mut cx = Cx {
+            win: None,
+            r: self.r,
+            st: self.st,
+            size: self.size,
+            mods: self.mods,
+            at: (0.0, 0.0),
+            menu: None,
+        };
+        self.app.on(ev, &mut cx)
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.tell(Ev::Char(c));
+        }
+    }
+
+    /// Clicks on something that was drawn.
+    pub fn click(&mut self, id: Id) {
+        let at = self.hits.iter().rev().find(|(_, i)| *i == id);
+        let Some((x, y)) = at.map(|(r, _)| (r.x + r.w / 2.0, r.y + r.h / 2.0)) else {
+            eprintln!("nothing to click: {id:?}");
+            return;
+        };
+        let (id, button) = (Some(id), Button::Left);
+        let down = Ev::Down {
+            x,
+            y,
+            id,
+            button,
+            clicks: 1,
+        };
+        let wanted = self.tell(down);
+        self.tell(Ev::Up { x, y, button });
+        if let Some(id) = id.filter(|_| !wanted) {
+            self.tell(Ev::Click(id));
+        }
+        let _ = self.draw();
+    }
+
+    /// Presses the left button, moves through points and lets go.
+    pub fn drag(&mut self, points: &[(f32, f32)]) {
+        let button = Button::Left;
+        let Some((&(x, y), rest)) = points.split_first() else {
+            return;
+        };
+        let id = find(&self.hits, x, y);
+        self.tell(Ev::Down {
+            x,
+            y,
+            id,
+            button,
+            clicks: 1,
+        });
+        let mut last = (x, y);
+        for &(x, y) in rest {
+            self.tell(Ev::Move { x, y });
+            last = (x, y);
+        }
+        let (x, y) = last;
+        self.tell(Ev::Up { x, y, button });
+        let _ = self.draw();
+    }
+}
+
+/// The path snapshots are drawn to, when that is what the program was started for; the
+/// arguments that are left in `args`.
+pub fn snapshot_arg(args: &mut Vec<String>) -> Option<String> {
+    if args.first().is_some_and(|a| a == "--snapshot") && args.len() >= 2 {
+        args.remove(0);
+        return Some(args.remove(0));
+    }
+    None
+}

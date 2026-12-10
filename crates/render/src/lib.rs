@@ -16,6 +16,7 @@
 pub mod glass;
 mod image;
 mod layered;
+mod layout;
 mod photo;
 mod surface;
 
@@ -56,6 +57,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 pub use image::{Image, Pixels};
 pub use layered::{LayeredParts, LayeredSurface};
+pub use layout::TextLayout;
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use surface::Surface;
 pub use windows::Win32::Graphics::DirectWrite::{
