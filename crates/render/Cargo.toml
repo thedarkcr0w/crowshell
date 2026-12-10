@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 crow-win32.workspace = true
+# The `implement` macro for Direct2D's geometry sinks (outline.rs).
+windows-core.workspace = true
 windows-numerics.workspace = true
 
 [dependencies.windows]
@@ -18,6 +20,7 @@ features = [
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",

@@ -274,3 +274,19 @@ pub(crate) fn covered_by(h: crate::Hwnd) -> Option<MonitorRects> {
         && w.bottom >= m.monitor.bottom)
         .then_some(m)
 }
+
+/// How often the main display shows a new frame each second.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumdisplaysettingsw>
+pub fn refresh_rate() -> u32 {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: no name is the main display; `dm` says its size and outlives the call.
+    let ok = unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool();
+    match dm.dmDisplayFrequency {
+        hz if ok && hz > 1 => hz,
+        _ => 60, // the driver's own
+    }
+}

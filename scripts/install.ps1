@@ -29,7 +29,7 @@ $dest = Join-Path $env:LOCALAPPDATA 'Programs\CrowShell'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = 'CrowShell'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrowShell'
-$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowfetch'
+$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-saver', 'crowfetch'
 $shortcuts = @(
     @{ Name = 'Files'; Exe = 'crowshell-files.exe'; Info = 'CrowShell Files' },
     @{ Name = 'Photos'; Exe = 'crowshell-photos.exe'; Info = 'CrowShell Photos' },
@@ -140,6 +140,14 @@ foreach ($a in $apps) {
     $target = Join-Path $dest "$a.exe"
     Remove-OrSetAside $target
     Copy-Item (Join-Path $release "$a.exe") $target
+}
+# Windows calls a screen saver a .scr: another name of the same file.
+$scr = Join-Path $dest 'crowshell-saver.scr'
+Remove-OrSetAside $scr
+try {
+    New-Item -ItemType HardLink -Path $scr -Target (Join-Path $dest 'crowshell-saver.exe') | Out-Null
+} catch {
+    Copy-Item (Join-Path $dest 'crowshell-saver.exe') $scr
 }
 
 $command = "`"$(Join-Path $dest 'crowshell.exe')`" --supervise"

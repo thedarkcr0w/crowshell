@@ -90,12 +90,14 @@ mod power_page;
 mod printers_page;
 mod privacy_page;
 mod region_page;
+mod saver_page;
 mod search;
 mod sound_page;
 mod sounds_page;
 mod startup_page;
 mod storage_page;
 mod system;
+mod tiles;
 mod time_page;
 mod update_page;
 mod vpn_page;
@@ -133,7 +135,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 30] = [
+const SECTIONS: [(char, &str); 31] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -152,6 +154,7 @@ const SECTIONS: [(char, &str); 30] = [
     ('\u{E945}', "Power"),
     ('\u{EDA2}', "Storage"),
     ('\u{E771}', "Personalization"),
+    ('\u{E708}', "Screen saver"),
     ('\u{EA80}', "Lighting"),
     ('\u{E81E}', "Aero-glass"),
     ('\u{E8D2}', "Fonts"),
@@ -196,18 +199,19 @@ const SEC_VPN: usize = 14;
 const SEC_POWER: usize = 15;
 const SEC_STORAGE: usize = 16;
 const SEC_PERSONAL: usize = 17;
-const SEC_LIGHTING: usize = 18;
-const SEC_GLASS: usize = 19;
-const SEC_FONTS: usize = 20;
-const SEC_ACCESS: usize = 21;
-const SEC_ACCOUNT: usize = 22;
-const SEC_TIME: usize = 23;
-const SEC_REGION: usize = 24;
-const SEC_PRIVACY: usize = 25;
-const SEC_UPDATE: usize = 26;
-const SEC_BACKGROUND: usize = 27;
-const SEC_DOCK: usize = 28;
-const SEC_ABOUT: usize = 29;
+const SEC_SAVER: usize = 18;
+const SEC_LIGHTING: usize = 19;
+const SEC_GLASS: usize = 20;
+const SEC_FONTS: usize = 21;
+const SEC_ACCESS: usize = 22;
+const SEC_ACCOUNT: usize = 23;
+const SEC_TIME: usize = 24;
+const SEC_REGION: usize = 25;
+const SEC_PRIVACY: usize = 26;
+const SEC_UPDATE: usize = 27;
+const SEC_BACKGROUND: usize = 28;
+const SEC_DOCK: usize = 29;
+const SEC_ABOUT: usize = 30;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -432,6 +436,9 @@ impl Model {
         fn list<S: page::Source + 'static>(r: &Renderer, s: S) -> Option<Box<dyn page::Page>> {
             Some(Box::new(page::ListPage::new(r, s).ok()?))
         }
+        fn tiled<S: tiles::Tiled + 'static>(r: &Renderer, s: S) -> Option<Box<dyn page::Page>> {
+            Some(Box::new(tiles::TiledPage::new(r, s).ok()?))
+        }
         let (r, win) = (&self.renderer, self.win);
         match section {
             SEC_NIGHT => list(r, lists::Night),
@@ -445,6 +452,7 @@ impl Model {
             SEC_NETWORK => list(r, network_page::NetworkPage::new(win)),
             SEC_VPN => list(r, vpn_page::VpnPage::new(win)),
             SEC_POWER => list(r, power_page::PowerPage::new()),
+            SEC_SAVER => tiled(r, saver_page::SaverPage::new(win)),
             SEC_GLASS => Some(Box::new(glass_page::GlassPage::new(r).ok()?)),
             SEC_LIGHTING => Some(Box::new(lighting_page::LightingPage::new(r).ok()?)),
             SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r).ok()?)),
@@ -2170,6 +2178,8 @@ mod tests {
             "date",
             "default-apps",
             "dock",
+            "screensaver",
+            "sounds",
             "fonts",
             "language",
             "network",

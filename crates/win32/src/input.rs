@@ -50,6 +50,8 @@ pub enum Pointer {
     Text,
     /// Over a corner that resizes.
     Corner,
+    /// None at all.
+    Hidden,
 }
 
 /// Shows a pointer shape; call on `WM_SETCURSOR` in the client area and answer it with 1.
@@ -62,6 +64,11 @@ pub fn set_pointer(p: Pointer) {
         Pointer::Arrow => IDC_ARROW,
         Pointer::Text => IDC_IBEAM,
         Pointer::Corner => IDC_SIZENWSE,
+        Pointer::Hidden => {
+            // SAFETY: no pointer is shown over this window, until another is set.
+            unsafe { SetCursor(None) };
+            return;
+        }
     };
     // SAFETY: predefined system cursors, which are shared and never destroyed.
     unsafe {

@@ -73,6 +73,7 @@ pub mod pty;
 pub mod recycle;
 pub mod region;
 pub mod registry;
+pub mod screensaver;
 pub mod security;
 pub mod services;
 pub mod session;

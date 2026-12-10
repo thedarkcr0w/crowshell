@@ -8,10 +8,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Imaging::{
-    GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICBitmapFrameEncode,
-    IWICBitmapSource, WICBitmapCacheOnLoad, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
-    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
-    WICRect,
+    GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICBitmapFrameEncode, IWICBitmapSource,
+    WICBitmapCacheOnLoad, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut, WICConvertBitmapSource,
+    WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::core::{Interface, PCWSTR};
 
@@ -267,23 +268,64 @@ impl Renderer {
         path: &str,
         f: impl FnOnce(&mut Canvas<'_>),
     ) -> Result<()> {
-        let wic = self.wic()?;
         let bitmap = self.render(width, height, dpi, f)?;
+        // SAFETY: a live bitmap of that size.
+        unsafe { self.write(&bitmap, (width, height), path) }
+    }
+
+    /// Writes a picture to a file: a JPEG if its name ends so, else a PNG.
+    pub fn save(&self, p: &Pixels, path: &str) -> Result<()> {
+        // SAFETY: the pixels and their length travel together; WIC copies them.
+        unsafe {
+            let bitmap = self.wic()?.CreateBitmapFromMemory(
+                p.width,
+                p.height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                p.width * 4,
+                &p.data,
+            )?;
+            self.write(&bitmap, (p.width, p.height), path)
+        }
+    }
+
+    /// # Safety
+    /// `bitmap` must be a live bitmap of that size.
+    unsafe fn write(
+        &self,
+        bitmap: &IWICBitmapSource,
+        (width, height): (u32, u32),
+        path: &str,
+    ) -> Result<()> {
+        let wic = self.wic()?;
+        let jpeg = path.to_lowercase().ends_with(".jpg");
+        let kind = match jpeg {
+            true => &GUID_ContainerFormatJpeg,
+            false => &GUID_ContainerFormatPng,
+        };
         // SAFETY: all objects are released on drop; the bitmap has the size given.
         unsafe {
             let path = crow_win32::wide(path);
             let stream = wic.CreateStream()?;
             stream.InitializeFromFilename(PCWSTR(path.as_ptr()), GENERIC_WRITE.0)?;
-            let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, core::ptr::null())?;
+            let encoder = wic.CreateEncoder(kind, core::ptr::null())?;
             encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
             let mut frame: Option<IWICBitmapFrameEncode> = None;
             encoder.CreateNewFrame(&mut frame, core::ptr::null_mut())?;
             let frame = frame.ok_or_else(crow_win32::Error::empty)?;
             frame.Initialize(None)?;
             frame.SetSize(width, height)?;
-            let mut format = GUID_WICPixelFormat32bppPBGRA;
+            let mut format = match jpeg {
+                true => GUID_WICPixelFormat24bppBGR, // the only kind JPEG has
+                false => GUID_WICPixelFormat32bppPBGRA,
+            };
             frame.SetPixelFormat(&mut format)?;
-            frame.WriteSource(&bitmap, core::ptr::null())?;
+            match jpeg {
+                true => {
+                    let flat = WICConvertBitmapSource(&GUID_WICPixelFormat24bppBGR, bitmap)?;
+                    frame.WriteSource(&flat, core::ptr::null())?;
+                }
+                false => frame.WriteSource(bitmap, core::ptr::null())?,
+            }
             frame.Commit()?;
             encoder.Commit()?;
         }

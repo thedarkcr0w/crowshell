@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod saver;
+
 use std::path::PathBuf;
 
 /// Name of the registered window message that tells the shell the settings file changed.

@@ -22,6 +22,11 @@ impl Hwnd {
         Self(h.0 as isize)
     }
 
+    /// One that another program wrote down (a screen saver's `/p <window>`).
+    pub fn from_isize(h: isize) -> Self {
+        Self::from_raw(HWND(h as *mut core::ffi::c_void))
+    }
+
     /// The raw handle, for crates that make their own reviewed FFI calls (`crow-render`).
     pub fn raw(self) -> HWND {
         HWND(self.0 as *mut core::ffi::c_void)

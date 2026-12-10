@@ -19,6 +19,7 @@ version = "0.0.1"
 dependencies = [
  "crow-win32",
  "windows",
+ "windows-core",
  "windows-numerics",
 ]
 
@@ -101,6 +102,15 @@ dependencies = [
  "crow-render",
  "crow-theme",
  "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-saver"
+version = "0.0.1"
+dependencies = [
+ "crow-config",
+ "crow-render",
  "crow-win32",
 ]
 
