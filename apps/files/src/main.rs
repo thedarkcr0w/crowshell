@@ -3052,9 +3052,11 @@ impl App {
                 self.submit(win, files::FileOp::Copy, items, Some(dir), true);
             }
             Some(sendto::Target::Program(exe)) => {
-                let r = std::process::Command::new(&exe).args(&items).spawn();
-                if let Err(e) = r {
-                    self.model.note = Some((format!("Can't open {}: {e}", exe.display()), true));
+                let all = items.iter().map(|p| format!("\"{}\"", p.display()));
+                let args = all.collect::<Vec<_>>().join(" ");
+                if let Err(e) = crow_win32::shell::run(&exe.to_string_lossy(), &args) {
+                    let t = format!("Can't open {}: {}", exe.display(), e.message());
+                    self.model.note = Some((t, true));
                 }
             }
             None => {}

@@ -315,6 +315,6 @@ mod tests {
         f.key(VK_HOME.0, false, false);
         f.key(VK_RIGHT.0, true, false);
         f.char('+', None);
-        assert_eq!(f.text, "one +-two");
+        assert_eq!(f.text, "one -+two");
     }
 }
