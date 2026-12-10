@@ -917,6 +917,13 @@ mod tests {
             .unwrap();
         assert!(o.status.success());
         assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 4);
+        let o = std::process::Command::new(crow_win32::elevated::system32("tar.exe"))
+            .arg("-xOf")
+            .arg(&zip)
+            .arg("*.txt")
+            .output()
+            .unwrap();
+        assert!(o.status.success() && o.stdout == text);
 
         // Written again with something left out and something renamed.
         let new = dir.join("y.zip");

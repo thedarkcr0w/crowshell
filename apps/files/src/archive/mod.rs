@@ -991,14 +991,20 @@ mod tests {
         }
         show(&t.0);
         let now = std::time::Instant::now();
-        let f = File::create(t.0.join("again.zip")).unwrap();
+        let again = std::env::temp_dir().join(format!("crow-again-{}.zip", std::process::id()));
+        let f = File::create(&again).unwrap();
         let mut n = 0;
-        pack(f, &[(file.clone(), "x".into())], &mut |b, _| {
+        pack(f, &[(t.0.clone(), "x".into())], &mut |b, _| {
             n += b;
             true
         })
         .unwrap();
-        println!("packed {n} bytes in {:?}", now.elapsed());
+        let size = std::fs::metadata(&again).unwrap().len();
+        println!("packed {n} bytes into {size} in {:?}", now.elapsed());
+        let i = Index::read(&again).unwrap();
+        let out = Temp::new("again");
+        i.unpack(&[], "", &out.0, None, &mut |_, _| true).unwrap();
+        let _ = std::fs::remove_file(&again);
     }
 
     #[test]
