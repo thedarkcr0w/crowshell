@@ -120,6 +120,13 @@ const DESK_MENU: u32 = WM_APP + 9;
 const SEARCH_PROGRESS: u32 = WM_APP + 7;
 /// The shell menu for "More options" was read.
 const SHELL_MENU_READY: u32 = WM_APP + 8;
+/// Posted when the drives have been read again.
+const DRIVES_READY: u32 = WM_APP + 10;
+/// Sent to every window when devices come and go.
+/// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
+const WM_DEVICECHANGE: u32 = 0x0219;
+/// What it is about (wparam): a drive or such is there, is gone, or something changed.
+const DEVICES: [usize; 3] = [0x8000, 0x8004, 0x0007];
 /// Menu ids from this one up are shell menu commands (by index).
 const MI_SHELL: usize = 1000;
 /// How far the mouse moves with the button down before a drag starts, in pixels at 96 DPI
@@ -128,6 +135,9 @@ const DRAG_START_DIPS: f32 = 5.0;
 /// Coalesces bursts of change notifications into one reload.
 const TIMER_RELOAD: usize = 1;
 const RELOAD_DELAY_MS: u32 = 150;
+const TIMER_DEVICES: usize = 3;
+/// A device sends several messages, and its drive takes a moment to be ready.
+const DEVICES_DELAY_MS: u32 = 700;
 
 // Context menu item ids.
 const MI_OPEN: usize = 1;
@@ -336,6 +346,7 @@ struct Model {
     renderer: Renderer,
     st: Styles,
     sidebar: Vec<SideLine>,
+    drives: Vec<files::Drive>,
     cwd: PathBuf,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
@@ -361,6 +372,8 @@ struct Model {
     mode: ViewMode,
     /// Grid thumbnails by path; `None` when the shell had none. `pending` were requested.
     thumbs: HashMap<String, Option<Image>>,
+    /// What each of them looks like (a hash), to know when one changed.
+    thumb_looks: HashMap<String, u64>,
     pending: HashSet<String>,
     thumb_px: u32,
     /// The disk usage view of the current folder, while it is open.
@@ -456,6 +469,7 @@ impl Model {
             renderer: r,
             st,
             sidebar: Vec::new(),
+            drives: files::drives(),
             cwd: PathBuf::new(),
             back: Vec::new(),
             forward: Vec::new(),
@@ -476,6 +490,7 @@ impl Model {
             path_edit: None,
             mode: ViewMode::List,
             thumbs: HashMap::new(),
+            thumb_looks: HashMap::new(),
             pending: HashSet::new(),
             thumb_px: 0,
             analysis: None,
@@ -557,7 +572,7 @@ impl Model {
             }
         }
         s.push(SideLine::Header("This PC"));
-        for d in files::drives() {
+        for d in &self.drives {
             let letter = d.root.trim_end_matches('\\').to_string();
             let label = if d.label.is_empty() {
                 format!("Local Disk ({letter})")
@@ -567,12 +582,28 @@ impl Model {
             s.push(SideLine::Place(Place {
                 glyph: '\u{EDA2}',
                 label,
-                path: d.root.into(),
+                path: PathBuf::from(&d.root),
                 space: d.free.zip(d.total),
             }));
         }
         self.sidebar = s;
         self.side_scroll = 0.0;
+    }
+
+    /// Drives came or went. Says whether the folder shown was on one that is gone.
+    fn set_drives(&mut self, drives: Vec<files::Drive>) -> bool {
+        let before = core::mem::replace(&mut self.drives, drives);
+        if before == self.drives {
+            return false;
+        }
+        let scroll = self.side_scroll;
+        self.build_sidebar();
+        self.side_scroll = scroll;
+        self.hover = None;
+        let gone = |root: &str| !self.drives.iter().any(|d| d.root == root);
+        before
+            .iter()
+            .any(|d| gone(&d.root) && self.cwd.starts_with(&d.root))
     }
 
     /// The Recycle Bin as entries: the original name, the deletion time as the date, and where
@@ -1539,6 +1570,12 @@ impl Model {
         if !self.pending.remove(&path) {
             return; // from a folder we left
         }
+        if self.desktop {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            px.as_ref().map(|b| &b.data).hash(&mut h);
+            self.thumb_looks.insert(path.clone(), h.finish());
+        }
         let img = px.and_then(|b| {
             self.renderer
                 .image_from_pixels(
@@ -2371,11 +2408,13 @@ impl Model {
             e.path.hash(&mut h);
             let key = h.finish();
             self.desk.names.get(&e.path).hash(&mut h);
-            let thumb = self.thumbs.get(e.path.to_string_lossy().as_ref());
+            let path = e.path.to_string_lossy();
+            let thumb = self.thumbs.get(path.as_ref());
+            let thumb = thumb.and(self.thumb_looks.get(path.as_ref()));
             let dropping = self.drop_hover.as_ref() == Some(&e.path);
             let hover = self.hover == Some(Hit::Row(k));
             (item.selected, hover, dropping).hash(&mut h);
-            (self.cut.contains(&e.path), thumb.map(Option::is_some)).hash(&mut h);
+            (self.cut.contains(&e.path), thumb).hash(&mut h);
             if let (Some(_), Some(r)) = (edit, &self.rename) {
                 (&r.edit.text, r.edit.caret, r.edit.selection()).hash(&mut h);
             }
@@ -2683,6 +2722,8 @@ struct App {
     /// What the open context menu is about: an entry, or `None` for the folder itself.
     menu_target: Option<PathBuf>,
     thumbs: Option<thumbs::Thumbs>,
+    /// The drives, being read again on a thread.
+    drives_rx: Option<std::sync::mpsc::Receiver<Vec<files::Drive>>>,
     ops: Option<fileops::Ops>,
     /// Drop target registration and what it shares with this window.
     drop_state: std::rc::Rc<std::cell::RefCell<crow_win32::dragdrop::DropState>>,
@@ -2937,6 +2978,44 @@ impl App {
         match files::Watch::start(&self.model.cwd, win, FOLDER_CHANGED) {
             Ok(w) => self.watch = Some(w),
             Err(e) => eprintln!("not watching {}: {e}", self.model.cwd.display()),
+        }
+    }
+
+    /// Devices came or went: the drives are read again (on a thread: one that is not ready
+    /// takes its time), and the desktop's icons that may be on one.
+    fn devices_changed(&mut self, win: Win) {
+        if self.model.desktop {
+            self.model.reload();
+            self.refresh_shortcuts(win);
+            win.invalidate();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("drives".into())
+            .spawn(move || {
+                if tx.send(files::drives()).is_ok() {
+                    win.post(DRIVES_READY, 0, 0);
+                }
+            });
+        match spawned {
+            Ok(_) => self.drives_rx = Some(rx),
+            Err(e) => eprintln!("drives not read: {e}"),
+        }
+    }
+
+    /// Desktop mode: asks for the icons of shortcuts again, whose targets may have come or
+    /// gone. The ones there are stay until then.
+    fn refresh_shortcuts(&mut self, win: Win) {
+        let Some(t) = &self.thumbs else { return };
+        let px = dpi::to_px(self.model.desk.icon, win.dpi()).max(32) as u32;
+        for e in &self.model.entries {
+            let path = e.path.to_string_lossy().into_owned();
+            let ours = desk::is_special(&e.path) || matches!(e.ext().as_str(), "lnk" | "url");
+            if ours && self.model.thumbs.contains_key(&path) {
+                self.model.pending.insert(path.clone());
+                t.request(path, px);
+            }
         }
     }
 
@@ -4187,6 +4266,30 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_DEVICECHANGE if DEVICES.contains(&m.wparam) => {
+                win.kill_timer(TIMER_DEVICES);
+                win.set_timer(TIMER_DEVICES, DEVICES_DELAY_MS);
+                Some(1)
+            }
+            WM_TIMER if m.wparam == TIMER_DEVICES => {
+                win.kill_timer(TIMER_DEVICES);
+                self.devices_changed(win);
+                Some(0)
+            }
+            DRIVES_READY => {
+                let read = self.drives_rx.as_ref().and_then(|r| r.try_recv().ok());
+                let Some(drives) = read else { return Some(0) };
+                self.drives_rx = None;
+                if self.model.set_drives(drives)
+                    && let Some(home) = files::known_folder(Known::Profile)
+                {
+                    self.model.disk_mode = false;
+                    self.navigate(win, |m| m.open_dir(home.into(), false));
+                    self.model.note = Some(("The drive was removed".into(), false));
+                }
+                win.invalidate();
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_RELOAD => {
                 win.kill_timer(TIMER_RELOAD);
                 self.model.reload();
@@ -4833,6 +4936,7 @@ impl WindowHandler for App {
             WM_DESTROY => {
                 self.drop_reg = None; // revokes the drop target while the window exists
                 win.kill_timer(TIMER_RELOAD);
+                win.kill_timer(TIMER_DEVICES);
                 self.watch = None;
                 self.menu = None;
                 msg::post_quit(0);
@@ -5086,6 +5190,7 @@ fn run_desktop() -> crow_win32::Result<()> {
         menu: None,
         menu_target: None,
         thumbs: None,
+        drives_rx: None,
         ops: None,
         drop_state: Default::default(),
         drop_reg: None,
@@ -5147,6 +5252,7 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         menu: None,
         menu_target: None,
         thumbs: None,
+        drives_rx: None,
         ops: None,
         drop_state: Default::default(),
         drop_reg: None,
@@ -5295,4 +5401,32 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         m.cwd.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drives_come_and_go_in_the_sidebar() {
+        let here = std::env::temp_dir();
+        let root = here.ancestors().last().unwrap().display().to_string();
+        let drive = |root: &str| files::Drive {
+            root: root.into(),
+            label: String::new(),
+            free: Some(1),
+            total: Some(2),
+        };
+        let mut m = Model::new(here).unwrap();
+        m.set_drives(vec![drive(&root)]);
+        let lines = m.sidebar.len();
+        // Another drive comes, and goes again: the folder shown stays.
+        assert!(!m.set_drives(vec![drive(&root), drive("?:\\")]));
+        assert_eq!(m.sidebar.len(), lines + 1);
+        assert!(!m.set_drives(vec![drive(&root)]));
+        assert_eq!(m.sidebar.len(), lines);
+        // The drive of the folder shown goes.
+        assert!(m.set_drives(Vec::new()));
+        assert_eq!(m.sidebar.len(), lines - 1);
+    }
 }
