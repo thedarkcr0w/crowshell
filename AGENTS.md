@@ -61,7 +61,9 @@ the kept pictures, `crow_render::kept`), `CROWSHELL_TRACE_START=1` (how long sta
 `CROWSHELL_NOTES_FILE`, `CROWSHELL_NOTEPAD_DIR`, `CROWSHELL_AGENT_DIR`, `CROWSHELL_GADGETS_FILE`
 (another place for what the program keeps), `CROWSHELL_HARNESS*` and `CROWSHELL_TERMINAL*`
 (Terminal's checks against real console hosts), `CROWSHELL_MEASURE_COPY`, `CROWSHELL_TEST_RECYCLE`,
-`CROWSHELL_STEPS` (opt-in machine-dependent tests). The dock's private arguments: `--list-apps`,
+`CROWSHELL_STEPS` (opt-in machine-dependent tests). The dock's exit codes: 0 quit, 3 couldn't run, 4 signing out, 5
+another is there; anything else is a crash, and it is started again. What needs the launcher
+belongs in `start_later` step 3. The dock's private arguments: `--list-apps`,
 `--app-icons`, `--gpu-sensors`, `--emoji`, `--batteries` (helpers that end), `--await-explorer`,
 `--run-once`, `--early`, `--shell`, `--unshell`.
 
@@ -152,6 +154,16 @@ default), `ipc`.
 - **Window handlers are not re-entrant.** A message caused synchronously by the handler itself
   goes to `DefWindowProcW`. Read state at paint time; close windows with `Win::close()`
   (posted `WM_CLOSE`), never a synchronous `DestroyWindow`.
+  Messages with an id of `WM_APP` or above that were *posted* to a busy handler come again when
+  it is done (`window.rs`, `Missed`); sent ones are lost to it.
+- **In the dock, open things with `crate::opening`**, never `shell::open` on its window thread:
+  it waits for the answer to an administrator's question, and the supervisor takes a dock that
+  doesn't answer for dead. `files::drives()` is for worker threads only (`drives_here()` else).
+- **Files are written whole**: the user's with `crow_win32::saving`, settings by `crow_config`;
+  unsaved work of a window with `crow_ui::draft`. Never overwrite what could not be read.
+- A click confirms (`Armed`) only right after the first one, on the same thing: rows are told
+  by what they are, not by their number.
+- `println!` and `eprintln!` are `crow_win32`'s (`say.rs`), which never end the program.
 - **Every `WM_PAINT` path must call `Win::paint`** (BeginPaint/EndPaint), or the window
   repaints forever.
 - No timers or polling for UI state. Use WinEvents, change notifications and invalidation.
