@@ -102,6 +102,7 @@ mod glass_page;
 mod identify;
 mod input_page;
 mod job;
+mod keyboard_page;
 mod lighting_page;
 mod lighting_pictures;
 mod lists;
@@ -111,6 +112,7 @@ mod network_page;
 mod notes_page;
 mod page;
 mod passwords_page;
+mod peripherals_page;
 mod permissions_page;
 mod personal_page;
 mod pointer_art;
@@ -176,7 +178,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 52] = [
+const SECTIONS: [(char, &str); 53] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -229,6 +231,7 @@ const SECTIONS: [(char, &str); 52] = [
     ('\u{E8A7}', "Drive encryption"),
     ('\u{E720}', "Speech"),
     ('\u{E9F3}', "Fans"),
+    ('\u{E765}', "Your keyboard"), // not in the sidebar: from "Mouse & keyboard"
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -283,6 +286,7 @@ const SEC_PERMISSIONS: usize = 48;
 const SEC_ENCRYPTION: usize = 49;
 const SEC_SPEECH: usize = 50;
 const SEC_FANS: usize = 51;
+const SEC_KEYBOARD: usize = 52;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -295,7 +299,6 @@ enum Hit {
     Nav(usize),
     System(system::Hit),
     Table(table::Hit),
-    Input(input_page::Hit),
     Personal(personal_page::Hit),
     /// The search box, its clear button, and one of what was found.
     Find,
@@ -332,7 +335,6 @@ struct Model {
     copied: bool,
     icons: HashMap<String, Option<Image>>,
     personal: Option<personal_page::PersonalPage>,
-    input: Option<input_page::InputPage>,
     /// The open section, when it is one of the simpler pages.
     page: Option<(usize, Box<dyn page::Page>)>,
     /// Pages left while they were in the middle of something.
@@ -378,7 +380,6 @@ impl Model {
             copied: false,
             icons: HashMap::new(),
             personal: None,
-            input: None,
             page: None,
             kept: Vec::new(),
             find: String::new(),
@@ -398,7 +399,7 @@ impl Model {
         if let Some(win) = self.win
             && self.find.is_empty()
         {
-            let at = NAV.iter().position(|&s| s == i).unwrap_or(0);
+            let at = NAV.iter().position(|&s| s == nav::shown(i)).unwrap_or(0);
             let top = at as f32 * NAV_ROW;
             let room = App::size(win).1 - NAV_Y;
             if room > NAV_ROW {
@@ -430,12 +431,6 @@ impl Model {
             };
             if let (Some((_, p)), Some(win)) = (&mut self.page, self.win) {
                 p.window(win);
-            }
-        }
-        if i == SEC_INPUT {
-            match &mut self.input {
-                Some(p) => p.refresh(),
-                None => self.input = input_page::InputPage::new(&self.renderer).ok(),
             }
         }
         if i == SEC_SYSTEM && self.system.is_none() {
@@ -495,6 +490,7 @@ impl Model {
             SEC_DISPLAY => Some(Box::new(display_page::DisplayPage::new(r, win).ok()?)),
             SEC_SOUND => Some(Box::new(sound_page::SoundPage::new(r, win).ok()?)),
             SEC_SOUNDS => list(r, sounds_page::SoundsPage::new(win)),
+            SEC_INPUT => Some(Box::new(peripherals_page::MousePage::new(r, win).ok()?)),
             SEC_NOTES => list(r, notes_page::NotesPage::new(win)),
             SEC_BLUETOOTH => list(r, bluetooth_page::BluetoothPage::new(win)),
             SEC_PRINTERS => Some(Box::new(printers_page::DevicesPage::new(r, win).ok()?)),
@@ -536,6 +532,9 @@ impl Model {
             SEC_ENCRYPTION => list(r, encryption_page::EncryptionPage::new(win)),
             SEC_SPEECH => list(r, speech_page::SpeechPage::new(win)),
             SEC_FANS => Some(Box::new(fans_page::FansPage::new(r, win).ok()?)),
+            SEC_KEYBOARD => Some(Box::new(
+                keyboard_page::KeyboardPage::new(r, win, None).ok()?,
+            )),
             _ => None,
         }
     }
@@ -559,7 +558,6 @@ impl Model {
         }
         match self.section {
             SEC_SYSTEM => self.system.as_ref().map_or(0.0, |p| p.content_height(area)),
-            SEC_INPUT => self.input.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -756,7 +754,7 @@ impl Model {
         }
         match self.section {
             _ if !self.page_area(size).contains(x, y)
-                && matches!(self.section, SEC_SYSTEM | SEC_INPUT | SEC_PERSONAL) =>
+                && matches!(self.section, SEC_SYSTEM | SEC_PERSONAL) =>
             {
                 None
             }
@@ -770,11 +768,6 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Personal),
-            SEC_INPUT => self
-                .input
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Input),
             SEC_APPS => self.apps.as_ref().and_then(|a| {
                 a.table
                     .hit(self.page_area(size), self.apps_pane().as_ref(), x, y)
@@ -800,6 +793,9 @@ impl Model {
             Hit::Page(h) => {
                 if let Some((_, p)) = &mut self.page {
                     self.note = p.click(h, win);
+                    if p.turned() {
+                        self.scroll = 0.0;
+                    }
                 }
                 let size = App::size(win);
                 self.scroll_by(0.0, size);
@@ -815,16 +811,6 @@ impl Model {
                         Ok(()) => self.copied = true,
                         Err(e) => self.note = Some((format!("Can't copy: {}", e.message()), true)),
                     }
-                }
-                true
-            }
-            Hit::Input(input_page::Hit::Link(i)) => {
-                self.note = input_page::LINKS[i].1.run(win);
-                true
-            }
-            Hit::Input(h) => {
-                if let Some(p) = &mut self.input {
-                    self.note = p.apply(h);
                 }
                 true
             }
@@ -961,7 +947,7 @@ impl Model {
                 return self.draw_found(c);
             }
             for (i, r) in self.nav_rows() {
-                let active = i == self.section;
+                let active = i == nav::shown(self.section);
                 if active {
                     c.fill_round_rect(r, 8.0, CARD_HOVER);
                     c.fill_round_rect(Rect::new(r.x, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
@@ -1020,16 +1006,6 @@ impl Model {
                 if let Some(p) = &self.personal {
                     let hover = match self.hover {
                         Some(Hit::Personal(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_INPUT => {
-                if let Some(p) = &self.input {
-                    let hover = match self.hover {
-                        Some(Hit::Input(h)) => Some(h),
                         _ => None,
                     };
                     let area = self.scrolled_area(size);
@@ -1294,7 +1270,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             // Something was plugged in, or taken out.
-            WM_DEVICECHANGE if matches!(self.model.section, SEC_PRINTERS | SEC_AUTOPLAY) => {
+            WM_DEVICECHANGE
+                if matches!(self.model.section, SEC_PRINTERS | SEC_AUTOPLAY | SEC_INPUT) =>
+            {
                 if let Some((_, p)) = &mut self.model.page {
                     p.refresh();
                 }
@@ -1318,13 +1296,6 @@ impl WindowHandler for App {
                 let hit = self
                     .model
                     .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d));
-                if m.wparam & 0x1 != 0
-                    && let Some(Hit::Input(h @ input_page::Hit::Slider(..))) = hit
-                    && let Some(p) = &mut self.model.input
-                {
-                    p.preview(h);
-                    win.invalidate();
-                }
                 if hit != self.model.hover {
                     self.model.hover = hit;
                     if let Some(a) = &mut self.model.apps {
@@ -1347,19 +1318,6 @@ impl WindowHandler for App {
             WM_LBUTTONUP => {
                 let (x, y) = m.point();
                 let d = win.dpi();
-                // A slider let go outside its row still applies the value shown.
-                let dragged = self.model.input.as_ref().and_then(|p| p.dragged());
-                if let Some(h) = dragged
-                    && !matches!(
-                        self.model
-                            .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d)),
-                        Some(Hit::Input(input_page::Hit::Slider(..)))
-                    )
-                {
-                    self.model.apply(win, Hit::Input(h));
-                    win.invalidate();
-                    return Some(0);
-                }
                 if let Some(hit) =
                     self.model
                         .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d))
@@ -1406,11 +1364,6 @@ impl WindowHandler for App {
                         }
                         SEC_PERSONAL => {
                             if let Some(p) = &mut self.model.personal {
-                                p.refresh();
-                            }
-                        }
-                        SEC_INPUT => {
-                            if let Some(p) = &mut self.model.input {
                                 p.refresh();
                             }
                         }
@@ -1884,6 +1837,13 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             SEC_BLUETOOTH,
             Box::new(page::ListPage::new(&m.renderer, source)?),
         ));
+    }
+    // CROWSHELL_SNAPSHOT_KEYBOARD_DEMO=1, does, hold, dynamic, snaptap, lights, colors or
+    // keyboard: a made-up keyboard.
+    if let Ok(tab) = std::env::var("CROWSHELL_SNAPSHOT_KEYBOARD_DEMO") {
+        let p = keyboard_page::KeyboardPage::demo(&m.renderer, &tab)?;
+        m.section = SEC_KEYBOARD;
+        m.page = Some((SEC_KEYBOARD, Box::new(p)));
     }
     // CROWSHELL_SNAPSHOT_PEOPLE_DEMO: the pages about people and security, with made-up things.
     if std::env::var_os("CROWSHELL_SNAPSHOT_PEOPLE_DEMO").is_some() {

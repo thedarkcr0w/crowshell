@@ -35,6 +35,7 @@ mod appear;
 mod apps;
 mod autohide;
 mod banner;
+mod batteries;
 mod calc;
 mod calendar_panel;
 mod classic;
@@ -490,6 +491,7 @@ struct App {
     banner: Option<(Window, WindowClass, banner::Mailbox)>,
     /// Drives and phones that are in, and what is done about new ones.
     plugged: plugged::Plugged,
+    batteries: batteries::Watch,
     /// Night light's strength now, 0 to 1.
     night: f32,
     /// Whether Night light's hours were on at the last look; `None` before the first.
@@ -611,6 +613,7 @@ impl App {
             own_work: Vec::new(),
             banner: None,
             plugged: Default::default(),
+            batteries: Default::default(),
             night: 0.0,
             night_hours: None,
             window_drag: None,
@@ -1979,6 +1982,10 @@ impl App {
                 {
                     let _ = crow_win32::sound::set_mute(&m.id, !muted);
                 }
+            }
+            Pick::Devices => {
+                refresh = false;
+                let _ = open_companion_args("crowshell-settings.exe mouse", "");
             }
             Pick::PlayPause => {
                 if let Some(m) = &self.media {
@@ -3590,6 +3597,7 @@ impl WindowHandler for App {
             WM_CREATE => {
                 self.on_create(win);
                 self.watch_what_is_plugged(win);
+                self.watch_batteries(win);
                 Some(0)
             }
             RELAYOUT | WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -4175,6 +4183,14 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == plugged::TIMER => {
                 self.look_what_is_plugged(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == batteries::TIMER => {
+                self.look_for_empty_batteries(win);
+                Some(0)
+            }
+            batteries::LOOKED => {
+                self.batteries_looked(win);
                 Some(0)
             }
             plugged::READY => {
@@ -4904,6 +4920,9 @@ fn main() -> ExitCode {
         let first: Vec<usize> = first.iter().filter_map(|i| i.parse().ok()).collect();
         let code = emoji_pictures::write(d.parse().unwrap_or(dpi::BASE_DPI), &first);
         return ExitCode::from(code.unwrap_or(1) as u8);
+    }
+    if helper == [batteries::HELPER] {
+        return ExitCode::from(batteries::helper() as u8);
     }
     if helper == [gpu::HELPER] {
         return ExitCode::from(gpu::helper() as u8);

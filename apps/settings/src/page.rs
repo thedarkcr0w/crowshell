@@ -48,6 +48,10 @@ pub trait Page {
     fn searches(&self) -> bool {
         false
     }
+    /// After a click: it shows something else now, from the top.
+    fn turned(&mut self) -> bool {
+        false
+    }
     /// The window, once there is one: pages with workers post to it.
     fn window(&mut self, _win: Win) {}
     /// Do now what a worker would do (snapshots, which have no window).

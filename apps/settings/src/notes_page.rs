@@ -12,6 +12,7 @@ const FULLSCREEN: usize = 3;
 const NEVER: usize = 4;
 const BOX: usize = 5;
 const SET: usize = 6;
+const BATTERIES: usize = 7;
 const TIME: usize = 10;
 const HOURS_ID: usize = 20;
 /// App `i`: whether it shows banners, makes a sound, comes through.
@@ -159,7 +160,13 @@ impl Source for NotesPage {
             "A banner stays for",
             "Unless the pointer is on it",
         );
-        let mut groups = vec![Group::new("", vec![quiet, time.with(times)])];
+        let batteries = Row::new(
+            '\u{E83F}',
+            "When a battery gets empty",
+            "Of a mouse, keyboard, headset or controller: at 15 % and at 5 %",
+        )
+        .switched(s.battery_banners, BATTERIES);
+        let mut groups = vec![Group::new("", vec![quiet, time.with(times), batteries])];
 
         let mut rows = Vec::new();
         match &self.apps {
@@ -248,6 +255,7 @@ impl Source for NotesPage {
                 return None;
             }
             FULLSCREEN => s.quiet_fullscreen = !s.quiet_fullscreen,
+            BATTERIES => s.battery_banners = !s.battery_banners,
             NEVER => s.quiet_schedule = None,
             BOX => {
                 self.hours.focus = Some(0);

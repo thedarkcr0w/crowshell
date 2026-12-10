@@ -3,7 +3,7 @@
 use crate::*;
 
 #[rustfmt::skip]
-pub const NAV: [usize; SECTIONS.len()] = [
+pub const NAV: [usize; SECTIONS.len() - 1] = [
     SEC_SYSTEM, SEC_COMPUTER, SEC_DISPLAY, SEC_NIGHT,
     SEC_APPS, SEC_FEATURES, SEC_STARTUP, SEC_DEFAULTS, SEC_GAMING,
     SEC_SOUND, SEC_SOUNDS, SEC_SPEECH, SEC_NOTES,
@@ -16,14 +16,23 @@ pub const NAV: [usize; SECTIONS.len()] = [
     SEC_UPDATE, SEC_BACKGROUND, SEC_DOCK, SEC_ABOUT,
 ];
 
+/// The line of the sidebar a section belongs to: some are reached from another one.
+pub fn shown(section: usize) -> usize {
+    match section {
+        SEC_KEYBOARD => SEC_INPUT,
+        s => s,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn every_section_is_listed_once() {
-        let mut all = NAV;
+        let mut all: Vec<usize> = NAV.into_iter().chain([SEC_KEYBOARD]).collect();
         all.sort_unstable();
         assert!(all.iter().enumerate().all(|(i, s)| i == *s));
+        assert_eq!(all.len(), SECTIONS.len());
     }
 }
