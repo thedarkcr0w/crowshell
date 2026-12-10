@@ -74,3 +74,71 @@ pub fn enable_vt() -> bool {
         .is_ok()
     }
 }
+
+/// What a console shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Screen {
+    pub cols: usize,
+    pub rows: usize,
+    /// (row, column)
+    pub cursor: (usize, usize),
+    /// Its rows, without the blanks at their ends.
+    pub lines: Vec<String>,
+}
+
+/// What the console of a program shows, as the console itself has it: for comparing with what
+/// we made of its output. This process leaves its own console for that one.
+/// <https://learn.microsoft.com/en-us/windows/console/attachconsole>
+/// <https://learn.microsoft.com/en-us/windows/console/readconsoleoutputcharacter>
+pub fn screen_of(pid: u32) -> crate::Result<Screen> {
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, COORD, FreeConsole, GetConsoleScreenBufferInfo,
+        ReadConsoleOutputCharacterW,
+    };
+    // SAFETY: plain calls on this process's console; the handle is closed once, and every
+    // buffer outlives its call.
+    unsafe {
+        let _ = FreeConsole();
+        AttachConsole(pid)?;
+        let out = CreateFileW(
+            windows::core::w!("CONOUT$"),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )?;
+        let read = || {
+            let mut i = CONSOLE_SCREEN_BUFFER_INFO::default();
+            GetConsoleScreenBufferInfo(out, &mut i)?;
+            let w = i.srWindow;
+            let cols = (w.Right + 1 - w.Left).max(0) as usize;
+            let mut s = Screen {
+                cols,
+                rows: (w.Bottom + 1 - w.Top).max(0) as usize,
+                cursor: (
+                    (i.dwCursorPosition.Y - w.Top).max(0) as usize,
+                    (i.dwCursorPosition.X - w.Left).max(0) as usize,
+                ),
+                lines: Vec::new(),
+            };
+            for y in w.Top..=w.Bottom {
+                let mut buf = vec![0u16; cols];
+                let mut n = 0;
+                ReadConsoleOutputCharacterW(out, &mut buf, COORD { X: w.Left, Y: y }, &mut n)?;
+                let line = String::from_utf16_lossy(&buf[..n as usize]);
+                s.lines.push(line.trim_end().to_string());
+            }
+            Ok(s)
+        };
+        let r = read();
+        let _ = CloseHandle(out);
+        let _ = FreeConsole();
+        r
+    }
+}

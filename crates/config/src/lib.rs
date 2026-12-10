@@ -166,6 +166,8 @@ macro_rules! named {
     };
 }
 
+pub mod terminal;
+
 named! {
     /// The edge of the screen the dock is on.
     Edge {

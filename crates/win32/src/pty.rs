@@ -2,9 +2,11 @@
 //! pseudoconsole whose output is VT text read from a pipe, and whose input is VT text we write.
 //! Used by CrowShell Terminal.
 //!
-//! A reader thread drains the output pipe into a shared buffer and posts one message to the
-//! owner window per batch (it does not post again until the owner takes the output), so a
-//! chatty program never floods the message queue. A waiter thread posts when the program ends.
+//! A reader thread drains the output pipe into a shared buffer and tells the owner once per
+//! batch (not again until the owner takes the output), so a chatty program never floods the
+//! message queue, and waits when too much was not taken. Input is written by a thread, too: a
+//! program that does not read must not stop the window. When the program ends, its console is
+//! closed, which paints what is left; only then the owner is told of the end.
 //!
 //! <https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session>
 //! <https://learn.microsoft.com/en-us/windows/console/createpseudoconsole>
@@ -12,7 +14,8 @@
 //! <https://learn.microsoft.com/en-us/windows/console/closepseudoconsole>
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
@@ -32,7 +35,7 @@ use windows::core::{PCWSTR, PWSTR};
 use crate::Win;
 
 /// A handle closed on drop.
-struct Handle(HANDLE);
+pub(crate) struct Handle(pub(crate) HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -43,43 +46,128 @@ impl Drop for Handle {
     }
 }
 
+impl Handle {
+    /// The handle, which is somebody else's to close from now on.
+    pub(crate) fn into_raw(self) -> HANDLE {
+        let h = self.0;
+        core::mem::forget(self);
+        h
+    }
+}
+
 // SAFETY: a kernel handle may be used and closed from any thread; each `Handle` has one owner.
 unsafe impl Send for Handle {}
 
+/// Called, on a thread of the pseudoconsole's, when there is something to take.
+pub type Notify = Box<dyn Fn() + Send + Sync>;
+
+/// Posts `msg` with `wparam` = `id` to a window.
+pub fn tell(win: Win, msg: u32, id: usize) -> Notify {
+    let hwnd = win.hwnd().raw().0 as isize;
+    Box::new(move || {
+        let hwnd = HWND(hwnd as *mut _);
+        // SAFETY: a plain posted message; a destroyed window makes it fail harmlessly.
+        let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(id), LPARAM(0)) };
+    })
+}
+
 struct Shared {
     output: Mutex<Vec<u8>>,
-    /// A message is in the owner's queue that has not been answered with `take_output`.
+    /// Output was taken, or nobody will any more.
+    room: Condvar,
+    /// The owner was told of something it has not answered with `take_output`.
     posted: AtomicBool,
     exited: AtomicBool,
     exit_code: AtomicU32,
-    hwnd: isize,
-    msg: u32,
-    id: usize,
+    /// The owner is gone.
+    closed: AtomicBool,
+    notify: Notify,
 }
 
 impl Shared {
+    fn new(notify: Notify) -> Arc<Self> {
+        Arc::new(Self {
+            output: Mutex::default(),
+            room: Condvar::new(),
+            posted: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            exit_code: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
+            notify,
+        })
+    }
+
+    fn output(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.output.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn notify(&self) {
         if !self.posted.swap(true, Ordering::SeqCst) {
-            // SAFETY: a plain posted message; a destroyed window makes it fail harmlessly.
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(self.hwnd as *mut _)),
-                    self.msg,
-                    WPARAM(self.id),
-                    LPARAM(0),
-                )
-            };
+            (self.notify)();
         }
     }
+
+    fn end(&self) {
+        self.exited.store(true, Ordering::SeqCst);
+        self.posted.store(false, Ordering::SeqCst);
+        self.notify();
+    }
+}
+
+/// The pseudoconsole itself.
+struct Console(HPCON);
+
+// SAFETY: a pseudoconsole may be resized and closed from any thread; it is closed once, by its
+// one owner.
+unsafe impl Send for Console {}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        // SAFETY: created in `spawn` and closed once. The reader thread keeps draining the
+        // output pipe, so this does not block on a full pipe.
+        unsafe { ClosePseudoConsole(self.0) };
+    }
+}
+
+enum Host {
+    /// One of ours; gone when the program ended.
+    Own(Arc<Mutex<Option<Console>>>),
+    /// A console host that handed its program over to us: what it is told through. Closing it
+    /// closes the console.
+    Handed(Handle),
 }
 
 /// A program running in a pseudoconsole. Dropping it closes the pseudoconsole, which ends the
 /// programs attached to it.
 pub struct Pty {
-    hpc: HPCON,
-    input: Handle,
+    host: Host,
+    input: Sender<Vec<u8>>,
     shared: Arc<Shared>,
     pid: u32,
+}
+
+/// What a console host hands over ([`crate::handoff`]): our ends of its pipes, the pipe it
+/// listens on for sizes, and the program.
+pub struct Handed {
+    pub(crate) input: Handle,
+    pub(crate) output: Handle,
+    pub(crate) signal: Handle,
+    /// Keeps the console while nothing is connected to it.
+    pub(crate) reference: Handle,
+    pub(crate) client: Handle,
+    pub start: Start,
+}
+
+/// How the program that is handed over was started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Start {
+    pub title: String,
+    pub icon: String,
+    /// Its window is to be maximized.
+    pub maximized: bool,
+    pub pid: u32,
+    /// The program's file.
+    pub program: String,
 }
 
 /// What to run.
@@ -96,7 +184,7 @@ pub struct Command<'a> {
 /// Room for output on its way to us, so a chatty program is read in large pieces.
 const BUFFER: usize = 64 * 1024;
 
-fn pipe() -> crate::Result<(Handle, Handle)> {
+pub(crate) fn pipe() -> crate::Result<(Handle, Handle)> {
     let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
     // SAFETY: out-pointers outlive the call; both handles are owned below.
     unsafe { CreatePipe(&mut r, &mut w, None, BUFFER as u32)? };
@@ -128,11 +216,78 @@ fn environment_block(extra: &[(&str, &str)]) -> Vec<u16> {
     block
 }
 
+/// How much output waits for the owner before the program has to.
+const WAITING: usize = 1 << 20;
+
+/// Sends what it gets to the program; ends when the sender is gone.
+fn writer(pipe: Handle) -> Sender<Vec<u8>> {
+    let (tx, rx) = channel::<Vec<u8>>();
+    let _ = std::thread::Builder::new()
+        .name("pty-write".into())
+        .spawn(move || {
+            let pipe = pipe;
+            for bytes in rx {
+                let mut off = 0;
+                while off < bytes.len() {
+                    let mut n = 0u32;
+                    // SAFETY: the slice and `n` outlive the call; the pipe end is ours.
+                    let r = unsafe { WriteFile(pipe.0, Some(&bytes[off..]), Some(&mut n), None) };
+                    if r.is_err() || n == 0 {
+                        break;
+                    }
+                    off += n as usize;
+                }
+            }
+        });
+    tx
+}
+
+/// Reads what the program writes until it ends. `until_then` is let go of with the first of it.
+fn reader(pipe: Handle, s: Arc<Shared>, mut until_then: Option<Handle>) {
+    let _ = std::thread::Builder::new()
+        .name("pty-read".into())
+        .spawn(move || {
+            let pipe = pipe;
+            let mut buf = vec![0u8; BUFFER];
+            loop {
+                let mut n = 0u32;
+                // SAFETY: `buf` and `n` outlive the call; the pipe end is owned here.
+                let r = unsafe { ReadFile(pipe.0, Some(&mut buf), Some(&mut n), None) };
+                drop(until_then.take());
+                if r.is_err() || n == 0 {
+                    break;
+                }
+                let mut out = s.output();
+                // A program that writes faster than we read waits.
+                while out.len() > WAITING && !s.closed.load(Ordering::SeqCst) {
+                    out = s.room.wait(out).unwrap_or_else(|e| e.into_inner());
+                }
+                if !s.closed.load(Ordering::SeqCst) {
+                    out.extend_from_slice(&buf[..n as usize]);
+                }
+                drop(out);
+                s.notify();
+            }
+            s.end();
+        });
+}
+
+/// Waits for a program to end and notes what came of it.
+fn wait_for(program: &Handle, s: &Shared) {
+    // SAFETY: the handle is alive as long as it is borrowed.
+    unsafe { WaitForSingleObject(program.0, INFINITE) };
+    let mut code = 0u32;
+    // SAFETY: as above; `code` outlives the call.
+    if unsafe { GetExitCodeProcess(program.0, &mut code) }.is_ok() {
+        s.exit_code.store(code, Ordering::SeqCst);
+    }
+}
+
 impl Pty {
-    /// Starts `cmd` in a new pseudoconsole. Output arrives as `msg` posted to `notify` with
-    /// `wparam` = `id`; call [`Pty::take_output`] then. The same message is posted once more
-    /// when the program has ended ([`Pty::exited`]).
-    pub fn spawn(cmd: &Command<'_>, notify: Win, msg: u32, id: usize) -> crate::Result<Self> {
+    /// Starts `cmd` in a new pseudoconsole. `notify` is called when there is output (call
+    /// [`Pty::take_output`] then; it is not called again before that), and once more when the
+    /// program has ended ([`Pty::exited`]) and everything it wrote is there.
+    pub fn spawn(cmd: &Command<'_>, notify: Notify) -> crate::Result<Self> {
         let (in_read, in_write) = pipe()?;
         let (out_read, out_write) = pipe()?;
         let size = COORD {
@@ -140,75 +295,47 @@ impl Pty {
             Y: cmd.rows.max(1) as i16,
         };
         // SAFETY: the pipe ends are live; the pseudoconsole duplicates them.
-        let hpc = unsafe { CreatePseudoConsole(size, in_read.0, out_write.0, 0)? };
-        let started = Self::start_process(cmd, hpc);
+        let console = Console(unsafe { CreatePseudoConsole(size, in_read.0, out_write.0, 0)? });
         // The pseudoconsole holds its own copies of these ends.
         drop(in_read);
         drop(out_write);
-        let process = match started {
-            Ok(p) => p,
-            Err(e) => {
-                // SAFETY: created above and not used afterwards.
-                unsafe { ClosePseudoConsole(hpc) };
-                return Err(e);
-            }
-        };
-        let shared = Arc::new(Shared {
-            output: Mutex::new(Vec::new()),
-            posted: AtomicBool::new(false),
-            exited: AtomicBool::new(false),
-            exit_code: AtomicU32::new(0),
-            hwnd: notify.hwnd().raw().0 as isize,
-            msg,
-            id,
-        });
-        let pid = process.1;
-        let s = shared.clone();
-        let _ = std::thread::Builder::new()
-            .name("pty-read".into())
-            .spawn(move || {
-                let out = out_read;
-                let mut buf = vec![0u8; BUFFER];
-                loop {
-                    let mut n = 0u32;
-                    // SAFETY: `buf` and `n` outlive the call; the pipe end is owned here.
-                    let r = unsafe { ReadFile(out.0, Some(&mut buf), Some(&mut n), None) };
-                    if r.is_err() || n == 0 {
-                        break;
-                    }
-                    s.output
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend_from_slice(&buf[..n as usize]);
-                    s.notify();
-                }
-                s.exited.store(true, Ordering::SeqCst);
-                s.posted.store(false, Ordering::SeqCst);
-                s.notify();
-            });
-        let s = shared.clone();
-        let proc_handle = process.0;
+        // Closing the console waits until what it wrote is read.
+        let shared = Shared::new(notify);
+        reader(out_read, shared.clone(), None);
+        let (program, pid) = Self::start_process(cmd, console.0)?;
+        let console = Arc::new(Mutex::new(Some(console)));
+        let (s, c) = (shared.clone(), console.clone());
         let _ = std::thread::Builder::new()
             .name("pty-wait".into())
             .spawn(move || {
-                let h = proc_handle;
-                // SAFETY: the process handle is owned by this thread until it ends.
-                unsafe { WaitForSingleObject(h.0, INFINITE) };
-                let mut code = 0u32;
-                // SAFETY: as above; `code` outlives the call.
-                if unsafe { GetExitCodeProcess(h.0, &mut code) }.is_ok() {
-                    s.exit_code.store(code, Ordering::SeqCst);
-                }
-                s.exited.store(true, Ordering::SeqCst);
-                s.posted.store(false, Ordering::SeqCst);
-                s.notify();
+                wait_for(&program, &s);
+                // The console paints what is left, and goes: then the reader ends, too.
+                let gone = c.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(gone);
             });
         Ok(Self {
-            hpc,
-            input: in_write,
+            host: Host::Own(console),
+            input: writer(in_write),
             shared,
             pid,
         })
+    }
+
+    /// Goes on with a program a console host handed over.
+    pub fn adopt(h: Handed, notify: Notify) -> Self {
+        let shared = Shared::new(notify);
+        reader(h.output, shared.clone(), Some(h.reference));
+        let (s, client) = (shared.clone(), h.client);
+        // The host ends with the last of its programs, not with the first.
+        let _ = std::thread::Builder::new()
+            .name("pty-wait".into())
+            .spawn(move || wait_for(&client, &s));
+        Self {
+            host: Host::Handed(h.signal),
+            input: writer(h.input),
+            shared,
+            pid: h.start.pid,
+        }
     }
 
     fn start_process(cmd: &Command<'_>, hpc: HPCON) -> crate::Result<(Handle, u32)> {
@@ -269,34 +396,52 @@ impl Pty {
     /// Output read since the last call (VT text, UTF-8).
     pub fn take_output(&self) -> Vec<u8> {
         self.shared.posted.store(false, Ordering::SeqCst);
-        std::mem::take(&mut *self.shared.output.lock().unwrap_or_else(|e| e.into_inner()))
+        let out = std::mem::take(&mut *self.shared.output());
+        self.shared.room.notify_all();
+        out
     }
 
     /// Sends input (VT text, UTF-8) to the program.
-    pub fn write(&self, bytes: &[u8]) -> crate::Result<()> {
-        let mut off = 0;
-        while off < bytes.len() {
-            let mut n = 0u32;
-            // SAFETY: the slice and `n` outlive the call; the pipe end is ours.
-            unsafe { WriteFile(self.input.0, Some(&bytes[off..]), Some(&mut n), None)? };
-            if n == 0 {
-                break;
+    pub fn write(&self, bytes: &[u8]) {
+        let _ = self.input.send(bytes.to_vec());
+    }
+
+    /// Tells the console a new size. One of ours says so in its output when it has it
+    /// (`CSI 8 ; rows ; columns t`), and paints its screen again; one that was handed over
+    /// leaves that to the program.
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.clamp(1, 0x7FFF), rows.clamp(1, 0x7FFF));
+        match &self.host {
+            Host::Own(c) => {
+                let c = c.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = &*c {
+                    let size = COORD {
+                        X: cols as i16,
+                        Y: rows as i16,
+                    };
+                    // SAFETY: the pseudoconsole is live while it is locked.
+                    let _ = unsafe { ResizePseudoConsole(c.0, size) };
+                }
             }
-            off += n as usize;
+            Host::Handed(pipe) => signal(pipe, &resize_signal(cols, rows)),
         }
-        Ok(())
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> crate::Result<()> {
-        let size = COORD {
-            X: cols.max(1) as i16,
-            Y: rows.max(1) as i16,
-        };
-        // SAFETY: `hpc` is live until drop.
-        unsafe { ResizePseudoConsole(self.hpc, size) }
+    /// The window the program is in: what a host that handed it over calls the console's.
+    pub fn belongs_to(&self, win: Win) {
+        if let Host::Handed(pipe) = &self.host {
+            let hwnd = win.hwnd().raw().0 as usize as u64;
+            signal(pipe, &owner_signal(hwnd));
+            signal(pipe, &show_signal(true));
+        }
     }
 
-    /// The program has ended (or its output closed).
+    /// It was handed over to us.
+    pub fn handed(&self) -> bool {
+        matches!(self.host, Host::Handed(_))
+    }
+
+    /// The program has ended, and all it wrote is there to be taken.
     pub fn exited(&self) -> bool {
         self.shared.exited.load(Ordering::SeqCst)
     }
@@ -312,8 +457,56 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // SAFETY: created in `spawn` and closed once. The reader thread keeps draining the
-        // output pipe, so this does not block on a full pipe.
-        unsafe { ClosePseudoConsole(self.hpc) };
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.shared.room.notify_all();
+        if let Host::Own(c) = &self.host
+            && let Ok(mut c) = c.try_lock()
+            && let Some(console) = c.take()
+        {
+            // Before Windows 11 24H2 this waits for the programs to end.
+            let _ = std::thread::Builder::new()
+                .name("pty-close".into())
+                .spawn(move || drop(console));
+        }
+    }
+}
+
+// What a console host is told through its signal pipe: a number and what goes with it
+// (microsoft/terminal, MIT: src/winconpty/winconpty.cpp, `_ResizePseudoConsole` and others).
+
+fn signal(pipe: &Handle, bytes: &[u8]) {
+    let mut n = 0u32;
+    // SAFETY: the slice and `n` outlive the call; the pipe end is ours. A host that is gone
+    // makes it fail.
+    let _ = unsafe { WriteFile(pipe.0, Some(bytes), Some(&mut n), None) };
+}
+
+fn words(w: &[u16]) -> Vec<u8> {
+    w.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn resize_signal(cols: u16, rows: u16) -> Vec<u8> {
+    words(&[8, cols, rows])
+}
+
+fn show_signal(shown: bool) -> Vec<u8> {
+    words(&[1, u16::from(shown)])
+}
+
+fn owner_signal(hwnd: u64) -> Vec<u8> {
+    let mut v = words(&[3]);
+    v.extend(hwnd.to_le_bytes());
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signals_are_as_the_host_reads_them() {
+        assert_eq!(resize_signal(120, 30), [8, 0, 120, 0, 30, 0]);
+        assert_eq!(show_signal(true), [1, 0, 1, 0]);
+        assert_eq!(owner_signal(0x1234), [3, 0, 0x34, 0x12, 0, 0, 0, 0, 0, 0]);
     }
 }
