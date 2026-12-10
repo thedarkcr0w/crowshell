@@ -20,6 +20,8 @@ named! {
         Locks = "locks",
         /// A timer to work by.
         Focus = "focus",
+        /// The microphone or the camera, while a program uses it.
+        InUse = "in_use",
         /// The keyboard's language; `dock.language` switches it.
         Language = "language",
         /// Network and volume.
@@ -35,7 +37,7 @@ impl Card {
     /// Not there until it is wanted.
     pub fn extra(self) -> bool {
         use Card::*;
-        matches!(self, Speed | Batteries | Uptime | Locks | Focus)
+        matches!(self, Speed | Batteries | Uptime | Locks | Focus | InUse)
     }
 }
 

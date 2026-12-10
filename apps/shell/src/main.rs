@@ -64,6 +64,7 @@ mod flip;
 mod foreign;
 mod glass;
 mod gpu;
+mod in_use;
 mod jump;
 mod keynav;
 mod languages;
@@ -629,6 +630,8 @@ struct App {
     /// The hour the drives' space was looked at last.
     space_hour: Option<u16>,
     batteries: batteries::Watch,
+    /// Who uses the microphone and the camera, while that is shown.
+    in_use: Option<in_use::Watch>,
     auto_plan: autoplan::AutoPlan,
     numbers: numbers::Numbers,
     /// Night light's strength now, 0 to 1.
@@ -785,6 +788,7 @@ impl App {
             shortcut_keys: Default::default(),
             space_hour: None,
             batteries: Default::default(),
+            in_use: None,
             auto_plan: Default::default(),
             numbers: Default::default(),
             night: 0.0,
@@ -4868,6 +4872,10 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == bar::TIMER_LOCKS => {
                 self.look_at_locks(win);
+                Some(0)
+            }
+            in_use::CHANGED => {
+                self.in_use_changed(win);
                 Some(0)
             }
             batteries::LOOKED => {
