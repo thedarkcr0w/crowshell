@@ -840,6 +840,14 @@ impl Win {
         let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
     }
 
+    /// Files can be dropped on the window from now on; they arrive as `WM_DROPFILES`
+    /// ([`Msg::dropped_files`]).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-dragacceptfiles>
+    pub fn accept_files(self) {
+        // SAFETY: a plain call on our own window.
+        unsafe { windows::Win32::UI::Shell::DragAcceptFiles(self.0.raw(), true) };
+    }
+
     pub fn post(self, msg: u32, wparam: usize, lparam: isize) {
         // SAFETY: posting copies the values; no pointers are transferred.
         let _ = unsafe { PostMessageW(Some(self.0.raw()), msg, WPARAM(wparam), LPARAM(lparam)) };

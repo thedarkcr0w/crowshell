@@ -118,6 +118,60 @@ def clock(d):
     line(d, [(512, 360), (512, 512), (630, 590)], 56)
 
 
+def lines(d):
+    # A sheet of paper with writing on it.
+    rr(d, (270, 220, 754, 804), 56, fill=WHITE)
+    for i, right in enumerate((670, 670, 590, 670, 530)):
+        y = 330 + 92 * i
+        rr(d, (354, y - 22, right, y + 22), 22, fill=(60, 120, 180, 255))
+
+
+def keys(d):
+    rr(d, (270, 210, 754, 814), 66, fill=WHITE)
+    rr(d, (336, 276, 688, 396), 34, fill=(40, 60, 96, 255))
+    for row in range(3):
+        for col in range(3):
+            x, y = 336 + 124 * col, 450 + 108 * row
+            last = row == 2 and col == 2
+            color = (255, 140, 40, 255) if last else (140, 150, 172, 255)
+            rr(d, (x, y, x + 104, y + 82), 26, fill=color)
+
+
+def brush(d):
+    line(d, [(770, 250), (560, 510)], 84)
+    d.polygon([(500, 470), (620, 570), (560, 640), (440, 550)], fill=(255, 255, 255, 215))
+    d.polygon(
+        [(450, 570), (548, 648), (500, 730), (400, 780), (250, 790), (330, 700), (360, 620)],
+        fill=WHITE,
+    )
+
+
+def cards(d):
+    rr(d, (250, 250, 590, 730), 56, fill=(255, 255, 255, 190))
+    rr(d, (400, 300, 780, 820), 60, fill=WHITE)
+    pts = []
+    for i in range(0, 361, 6):
+        a = math.radians(i)
+        x = 16 * math.sin(a) ** 3
+        y = 13 * math.cos(a) - 5 * math.cos(2 * a) - 2 * math.cos(3 * a) - math.cos(4 * a)
+        pts.append((590 + x * 9.2, 560 - y * 9.2))
+    d.polygon(pts, fill=(222, 48, 62, 255))
+
+
+def microphone(d):
+    rr(d, (412, 210, 612, 560), 100, fill=WHITE)
+    d.arc((322, 310, 702, 690), 0, 180, fill=WHITE, width=60)
+    line(d, [(512, 690), (512, 800)], 60)
+    line(d, [(400, 800), (624, 800)], 60)
+
+
+def stopwatch(d):
+    rr(d, (462, 180, 562, 290), 24, fill=WHITE)
+    line(d, [(740, 300), (782, 342)], 64)
+    d.ellipse((240, 262, 784, 806), outline=WHITE, width=66)
+    line(d, [(512, 534), (620, 420)], 58)
+
+
 def crow(d):
     # A bird in flight, seen from the side.
     d.polygon(
@@ -137,6 +191,12 @@ ICONS = {
     "photos": ((86, 190, 255), (26, 108, 226), mountains),
     "manage": ((170, 132, 255), (98, 66, 205), wrench),
     "gadgets": ((255, 134, 150), (214, 52, 92), clock),
+    "notepad": ((104, 196, 255), (34, 118, 214), lines),
+    "calc": ((92, 108, 146), (36, 46, 74), keys),
+    "paint": ((255, 150, 94), (222, 62, 122), brush),
+    "games": ((66, 190, 112), (12, 112, 66), cards),
+    "clock": ((255, 188, 72), (232, 112, 26), stopwatch),
+    "recorder": ((255, 112, 104), (200, 34, 54), microphone),
 }
 
 

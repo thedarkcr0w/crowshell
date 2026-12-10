@@ -63,6 +63,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-calc"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-clock"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-files"
 version = "0.0.1"
 dependencies = [
@@ -84,6 +104,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-games"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-manage"
 version = "0.0.1"
 dependencies = [
@@ -95,7 +125,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-notepad"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-paint"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-photos"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-recorder"
 version = "0.0.1"
 dependencies = [
  "crow-render",

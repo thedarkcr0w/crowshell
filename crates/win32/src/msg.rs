@@ -25,7 +25,8 @@ pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP,
 };
 pub use windows::Win32::UI::WindowsAndMessaging::{
-    WM_CAPTURECHANGED, WM_DEVICECHANGE, WM_ENDSESSION, WM_SETCURSOR,
+    WM_CAPTURECHANGED, WM_DEVICECHANGE, WM_DROPFILES, WM_ENDSESSION, WM_GETMINMAXINFO, WM_KEYUP,
+    WM_MBUTTONDOWN, WM_SETCURSOR,
 };
 pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_KILLFOCUS, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
@@ -76,6 +77,50 @@ impl Msg {
     /// Wheel delta for `WM_MOUSEWHEEL`, in multiples of 120 per notch.
     pub fn wheel_delta(&self) -> i32 {
         ((self.wparam >> 16) & 0xFFFF) as u16 as i16 as i32
+    }
+
+    /// Answers a `WM_GETMINMAXINFO`: the window (frame included) gets no smaller than this.
+    /// <https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-getminmaxinfo>
+    pub fn set_min_size(&self, w: i32, h: i32) {
+        use windows::Win32::UI::WindowsAndMessaging::MINMAXINFO;
+        if self.id != WM_GETMINMAXINFO || self.lparam == 0 {
+            return;
+        }
+        // SAFETY: for WM_GETMINMAXINFO, lparam points to a MINMAXINFO that is ours to change
+        // while the message is being handled.
+        unsafe {
+            let p = self.lparam as *mut MINMAXINFO;
+            (*p).ptMinTrackSize = windows::Win32::Foundation::POINT { x: w, y: h };
+        }
+    }
+
+    /// Whether a `WM_SETCURSOR` is about the client area (the frame's pointers are Windows').
+    pub fn over_client(&self) -> bool {
+        self.lparam & 0xFFFF == HTCLIENT
+    }
+
+    /// The files of a `WM_DROPFILES` ([`crate::Win::accept_files`]), which this ends.
+    /// <https://learn.microsoft.com/en-us/windows/win32/shell/wm-dropfiles>
+    pub fn dropped_files(&self) -> Vec<std::path::PathBuf> {
+        use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+        if self.id != WM_DROPFILES || self.wparam == 0 {
+            return Vec::new();
+        }
+        let drop = HDROP(self.wparam as *mut core::ffi::c_void);
+        // SAFETY: for WM_DROPFILES wparam is a drop handle that is ours to read and, once,
+        // to free; each buffer holds the length asked for plus the terminator.
+        unsafe {
+            let n = DragQueryFileW(drop, u32::MAX, None);
+            let files = (0..n)
+                .map(|i| {
+                    let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+                    let got = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..got]))
+                })
+                .collect();
+            DragFinish(drop);
+            files
+        }
     }
 
     /// Virtual-key code for keyboard messages.

@@ -16,8 +16,10 @@
 pub mod glass;
 mod image;
 mod layered;
+mod layout;
 mod mono;
 mod photo;
+mod raster;
 mod surface;
 mod target;
 mod text;
@@ -60,8 +62,10 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 pub use image::{Image, Pixels};
 pub use layered::{LayeredParts, LayeredSurface};
+pub use layout::TextLayout;
 pub use mono::MonoFont;
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
+pub use raster::{Pen, Raster};
 pub use surface::Surface;
 pub use text::TextBlock;
 pub use windows::Win32::Graphics::DirectWrite::{

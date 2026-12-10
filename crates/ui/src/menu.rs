@@ -193,6 +193,7 @@ pub struct Menu {
     renderer: Renderer,
     label: TextStyle,
     header: TextStyle,
+    key: TextStyle,
     glyph: TextStyle,
     arrow: TextStyle,
     surface: Option<LayeredSurface>,
@@ -219,6 +220,7 @@ impl Menu {
         Ok(Self {
             label: renderer.text_style(FONT, 12.5, N, Align::Leading)?,
             header: renderer.text_style(FONT, 11.5, S, Align::Leading)?,
+            key: renderer.text_style(FONT, 11.5, N, Align::Trailing)?,
             glyph: renderer.text_style(FONT_ICONS, 14.0, N, Align::Center)?,
             arrow: renderer.text_style(FONT_ICONS, 9.0, N, Align::Center)?,
             renderer,
@@ -241,7 +243,8 @@ impl Menu {
             .iter()
             .map(|e| match e {
                 Entry::Item { label, .. } | Entry::Rich { label, .. } => {
-                    self.renderer.measure(&utf16(label), &self.label) + 2.0 * PAD + 56.0
+                    let keys = if label.contains('\t') { 24.0 } else { 0.0 };
+                    self.renderer.measure(&utf16(label), &self.label) + 2.0 * PAD + 56.0 + keys
                 }
                 Entry::Sub { label, .. }
                 | Entry::Pinnable { label, .. }
@@ -573,7 +576,12 @@ impl Menu {
             None => c.text(&utf16(&glyph.to_string()), &self.glyph, at, color),
         }
         let at = Rect::new(r.x + 36.0, r.y, r.w - 44.0, r.h);
+        // What comes after a tab is the key that does the same.
+        let (label, key) = label.split_once('\t').unwrap_or((label, ""));
         c.text(&utf16(label), &self.label, at, color);
+        if !key.is_empty() {
+            c.text(&utf16(key), &self.key, at, FAINT);
+        }
     }
 
     fn point(&self, win: Win, m: &Msg) -> (f32, f32) {
