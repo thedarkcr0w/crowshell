@@ -1,0 +1,789 @@
+//! A gadget's window: a small layered window on the desktop. It moves the gadget with the
+//! mouse (snapping to edges and other gadgets), shows the buttons beside it while the mouse
+//! is over it, has its menu, and keeps its place.
+//!
+//! The window is larger than the gadget by [`MARGIN`] on every side, for the shadow and the
+//! buttons; what is clear there lets clicks through. A gadget's size (Small, Medium, Large)
+//! is a higher DPI it is drawn at, so it stays sharp.
+
+use std::rc::Rc;
+
+use crow_render::{Canvas, Color, Frame as Drawn, LayeredSurface, Rect};
+use crow_ui::menu::{self, Entry, Placement};
+use crow_win32::input::{Pointer, set_pointer};
+use crow_win32::msg::*;
+use crow_win32::{Layer, Msg, PxRect, Win, WindowHandler, dpi, monitor};
+
+use crate::gadget::{
+    Cx, FIRST_ID, Gadget, Grab, Look, TOLD, TOLD_END, Type, choice, submenu, white,
+};
+use crate::host::{self, Shared};
+use crate::place::{self, Place};
+use crate::store::{Item, OPACITIES, SIZES};
+
+/// Shows the window; posted to itself once it is made.
+const START: u32 = WM_APP + 50;
+/// The gadget should look again ([`Gadget::wake`]); from the host.
+pub const WAKE: u32 = WM_APP + 51;
+
+const MARGIN: f32 = 36.0;
+/// How far the mouse moves before a press is a drag, in pixels.
+const SLACK: i32 = 4;
+/// The mouse left: the buttons go away a little later.
+const T_LEAVE: usize = 900;
+const LEAVE_MS: u32 = 350;
+
+const STRIP_W: f32 = 22.0;
+const STRIP_GAP: f32 = 4.0;
+
+const M_TOP: usize = 1;
+const M_ADD: usize = 2;
+const M_CLOSE: usize = 3;
+const M_SIZE: usize = 10;
+const M_OPACITY: usize = 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Button {
+    Close,
+    Size,
+    Settings,
+    Handle,
+}
+
+enum Press {
+    Button(Button),
+    Click(Option<u32>),
+    Take,
+    Move {
+        /// From the gadget's corner to the mouse, in pixels.
+        grab: (i32, i32),
+        from: (i32, i32),
+        moved: bool,
+        hit: Option<u32>,
+    },
+    Resize {
+        from: (i32, i32),
+        size: (f32, f32),
+    },
+}
+
+pub struct Frame {
+    id: u32,
+    shared: Rc<Shared>,
+    item: Item,
+    gadget: Box<dyn Gadget>,
+    surface: Option<LayeredSurface>,
+    /// Where to appear, for a gadget that was dragged here (its center) or just added.
+    drop_at: Option<(i32, i32)>,
+    /// Take the keyboard when it appears.
+    take_focus: bool,
+    /// The gadget's top left corner on the screens.
+    at: (i32, i32),
+    /// The size it was last drawn at (DIPs).
+    size: (f32, f32),
+    look: Look,
+    button: Option<Button>,
+    press: Option<Press>,
+    tracking: bool,
+    /// It has the keyboard and came in front of other windows for it.
+    raised: bool,
+}
+
+impl Frame {
+    pub fn new(
+        id: u32,
+        shared: Rc<Shared>,
+        item: Item,
+        drop_at: Option<(i32, i32)>,
+        take_focus: bool,
+    ) -> Self {
+        let gadget = item.kind.make(&shared.kit, &item.opts);
+        Self {
+            id,
+            shared,
+            item,
+            gadget,
+            surface: None,
+            drop_at,
+            take_focus,
+            at: (0, 0),
+            size: (0.0, 0.0),
+            look: Look::default(),
+            button: None,
+            press: None,
+            tracking: false,
+            raised: false,
+        }
+    }
+
+    /// The DPI the gadget is drawn at.
+    fn dpi(&self, win: Win) -> u32 {
+        (win.dpi() * self.item.size / 100).max(1)
+    }
+
+    /// Pixels around the gadget.
+    fn margin(win: Win) -> i32 {
+        dpi::to_px(MARGIN, win.dpi())
+    }
+
+    fn size_px(&self, win: Win) -> (i32, i32) {
+        let (w, h) = self.gadget.size();
+        let d = self.dpi(win);
+        (dpi::to_px(w, d), dpi::to_px(h, d))
+    }
+
+    /// Where the gadget is, in pixels.
+    fn body(&self, win: Win) -> PxRect {
+        place::rect_at(self.at, self.size_px(win))
+    }
+
+    fn window_rect(&self, win: Win) -> PxRect {
+        let (b, m) = (self.body(win), Self::margin(win));
+        PxRect {
+            left: b.left - m,
+            top: b.top - m,
+            right: b.right + m,
+            bottom: b.bottom + m,
+        }
+    }
+
+    /// Other gadgets' places.
+    fn others(&self) -> Vec<PxRect> {
+        self.shared
+            .bodies
+            .borrow()
+            .iter()
+            .filter(|(id, _)| **id != self.id)
+            .map(|(_, r)| *r)
+            .collect()
+    }
+
+    /// Runs `f` on the gadget, then does what it asked for.
+    fn with<R>(&mut self, win: Win, f: impl FnOnce(&mut dyn Gadget, &mut Cx<'_>) -> R) -> R {
+        let shared = self.shared.clone();
+        let body = self.body(win);
+        let scale = self.dpi(win) as f32 / 96.0;
+        let mut cx = Cx {
+            win,
+            kit: &shared.kit,
+            opts: &mut self.item.opts,
+            shared: &shared,
+            id: self.id,
+            body,
+            scale,
+            redraw: false,
+            save: false,
+        };
+        let r = f(&mut *self.gadget, &mut cx);
+        let (redraw, save) = (cx.redraw, cx.save);
+        if save {
+            self.save();
+        }
+        if self.gadget.size() != self.size {
+            self.settle(win);
+            self.render(win);
+        } else if redraw {
+            self.render(win);
+        }
+        r
+    }
+
+    fn save(&self) {
+        self.shared.store.borrow_mut().update(self.id, &self.item);
+    }
+
+    fn start(&mut self, win: Win) {
+        let screens = place::screens();
+        let Some(main) = screens.first() else {
+            eprintln!("no display for a gadget");
+            return;
+        };
+        // On its display first, so that the window knows that display's DPI.
+        let near = match (self.drop_at, &self.item.place) {
+            (Some(p), _) => p,
+            (None, Some(p)) => p.resolve((0, 0), &screens).unwrap_or((0, 0)),
+            (None, None) => (main.work.left, main.work.top),
+        };
+        win.set_rect_px(near.0, near.1, near.0 + 1, near.1 + 1);
+        let size = self.size_px(win);
+        let fresh = self.item.place.is_none();
+        self.at = match (self.drop_at, &self.item.place) {
+            (Some((x, y)), _) => {
+                let at = place::rect_at((x - size.0 / 2, y - size.1 / 2), size);
+                place::snap(at, &screens, &self.others())
+            }
+            (None, Some(p)) => p.resolve(size, &screens).unwrap_or(near),
+            (None, None) => place::free(size, main, &self.others()),
+        };
+        if fresh {
+            self.keep_place(win);
+        }
+        self.settle(win);
+        self.with(win, |g, cx| g.start(cx));
+        self.render(win);
+        win.set_visible(true);
+        win.set_layer(self.layer());
+        if self.take_focus && std::env::var_os("CROWSHELL_TEST_MONITOR").is_none() {
+            win.show_and_activate();
+            // The messages of it came while this one is being handled.
+            self.set_focus(win, true);
+        }
+    }
+
+    /// Notes where the gadget is, for others to snap to.
+    fn settle(&mut self, win: Win) {
+        self.size = self.gadget.size();
+        let body = self.body(win);
+        self.shared.bodies.borrow_mut().insert(self.id, body);
+    }
+
+    /// Remembers where the gadget is.
+    fn keep_place(&mut self, win: Win) {
+        if let Some(p) = Place::of(self.body(win), &place::screens()) {
+            self.item.place = Some(p);
+            self.save();
+        }
+    }
+
+    /// Goes back to its place, after the displays changed.
+    fn go_back(&mut self, win: Win) {
+        let Some(p) = &self.item.place else { return };
+        let screens = place::screens();
+        let Some(near) = p.resolve((0, 0), &screens) else {
+            return;
+        };
+        if place::screen_at(&screens, near.0, near.1)
+            != place::screen_at(&screens, self.at.0, self.at.1)
+        {
+            win.set_rect_px(near.0, near.1, near.0 + 1, near.1 + 1);
+        }
+        if let Some(at) = p.resolve(self.size_px(win), &screens) {
+            self.at = at;
+        }
+        self.settle(win);
+        self.render(win);
+    }
+
+    fn layer(&self) -> Layer {
+        if self.item.top {
+            Layer::Topmost
+        } else if self.raised {
+            Layer::Front
+        } else {
+            Layer::Desktop
+        }
+    }
+
+    fn set_focus(&mut self, win: Win, on: bool) {
+        if self.look.focus != on {
+            self.look.focus = on;
+            self.with(win, |g, cx| g.focus(cx, on));
+            self.render(win);
+        }
+    }
+
+    fn render(&mut self, win: Win) {
+        let rect = self.window_rect(win);
+        let d = self.dpi(win);
+        let off = dpi::to_dips(Self::margin(win), d);
+        let mut surface = self
+            .surface
+            .take()
+            .unwrap_or_else(|| LayeredSurface::new(win));
+        let alpha = if self.look.over || self.look.focus {
+            255
+        } else {
+            (u32::from(self.item.opacity) * 255 / 100) as u8
+        };
+        surface.set_presentation(alpha, 0);
+        for _ in 0..2 {
+            let r = surface.draw(&self.shared.kit.r, rect, d, |c| self.draw(c, win, off));
+            match r {
+                Ok(Drawn::DeviceLost) => continue,
+                Ok(_) => break,
+                Err(e) => {
+                    eprintln!("gadget draw failed: {e}");
+                    break;
+                }
+            }
+        }
+        self.surface = Some(surface);
+    }
+
+    fn draw(&self, c: &mut Canvas<'_>, win: Win, off: f32) {
+        let strip = self.strip(win);
+        c.set_origin(off, off);
+        if self.look.over {
+            // Nearly nothing, but enough for the mouse to stay over the gadget on its way to
+            // the buttons.
+            let hold = Color::rgba(0, 0, 0, 0.008);
+            c.fill_rect(Rect::new(0.0, 0.0, self.size.0, self.size.1), hold);
+            if let Some((bar, _)) = &strip {
+                c.fill_rect(bar.inset(-STRIP_GAP - 1.0, 0.0), hold);
+            }
+        }
+        self.gadget.draw(c, &self.shared.kit, self.look);
+        if self.look.over
+            && let Some((bar, buttons)) = strip
+        {
+            self.draw_strip(c, bar, &buttons);
+        }
+        c.set_origin(0.0, 0.0);
+    }
+
+    /// The buttons beside the gadget: what they are on, and each. They keep their size
+    /// whatever the gadget's.
+    fn strip(&self, win: Win) -> Option<(Rect, Vec<(Rect, Button)>)> {
+        if self.gadget.own_buttons() {
+            return None;
+        }
+        let u = 100.0 / self.item.size as f32;
+        let mut kinds = vec![Button::Close, Button::Size];
+        if !self.gadget.settings(&self.item.opts).is_empty() {
+            kinds.push(Button::Settings);
+        }
+        kinds.push(Button::Handle);
+        let body = self.body(win);
+        let room = dpi::to_px(STRIP_W + STRIP_GAP, win.dpi());
+        let left = monitor::containing(body.right - 1, body.top)
+            .is_some_and(|m| body.right + room > m.monitor.right);
+        let w = STRIP_W * u;
+        let x = if left {
+            -STRIP_GAP * u - w
+        } else {
+            self.size.0 + STRIP_GAP * u
+        };
+        let bar = Rect::new(x, 0.0, w, (kinds.len() as f32 * 20.0 + 4.0) * u);
+        let buttons = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let y = (2.0 + i as f32 * 20.0) * u;
+                (Rect::new(x + u, y, w - 2.0 * u, 20.0 * u), b)
+            })
+            .collect();
+        Some((bar, buttons))
+    }
+
+    fn draw_strip(&self, c: &mut Canvas<'_>, bar: Rect, buttons: &[(Rect, Button)]) {
+        let u = 100.0 / self.item.size as f32;
+        c.fill_round_rect(bar, 7.0 * u, Color::rgba(24, 26, 32, 0.82));
+        c.stroke_round_rect(bar.inset(0.5 * u, 0.5 * u), 6.5 * u, white(0.18), u);
+        for (r, b) in buttons {
+            let hot = self.button == Some(*b);
+            if hot {
+                let color = match b {
+                    Button::Close => Color::rgba(196, 43, 28, 1.0),
+                    _ => white(0.18),
+                };
+                c.fill_round_rect(r.inset(u, u), 5.0 * u, color);
+            }
+            let color = white(if hot { 1.0 } else { 0.8 });
+            let glyph = match b {
+                Button::Close => "\u{E8BB}",
+                Button::Size => "\u{E740}",
+                Button::Settings => "\u{E90F}",
+                Button::Handle => {
+                    for (dx, dy) in (0..6).map(|i| ((i % 2) as f32, (i / 2) as f32)) {
+                        let x = r.x + r.w / 2.0 + (dx * 4.0 - 2.0) * u;
+                        let y = r.y + r.h / 2.0 + (dy * 4.0 - 4.0) * u;
+                        c.fill_ellipse(x, y, u, u, color);
+                    }
+                    continue;
+                }
+            };
+            let size = if *b == Button::Close { 8.5 } else { 10.0 };
+            self.shared
+                .kit
+                .text(c, glyph, Type::glyph(size * u), *r, color);
+        }
+    }
+
+    /// A point of the window, in the gadget's DIPs.
+    fn point(&self, win: Win, (x, y): (i32, i32)) -> (f32, f32) {
+        let (d, m) = (self.dpi(win), Self::margin(win));
+        (dpi::to_dips(x - m, d), dpi::to_dips(y - m, d))
+    }
+
+    fn button_at(&self, win: Win, (x, y): (f32, f32)) -> Option<Button> {
+        self.strip(win)?
+            .1
+            .into_iter()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, b)| b)
+    }
+
+    fn inside(&self, (x, y): (f32, f32)) -> bool {
+        Rect::new(0.0, 0.0, self.size.0, self.size.1).contains(x, y)
+    }
+
+    fn hit(&self, p: (f32, f32)) -> Option<u32> {
+        if self.inside(p) {
+            self.gadget.hit(p.0, p.1)
+        } else {
+            None
+        }
+    }
+
+    fn mouse_moved(&mut self, win: Win, at: (i32, i32)) {
+        if !self.tracking {
+            self.tracking = true;
+            win.track_mouse_leave();
+        }
+        let p = self.point(win, at);
+        match &mut self.press {
+            Some(Press::Move {
+                grab, from, moved, ..
+            }) => {
+                let Some((x, y)) = monitor::cursor() else {
+                    return;
+                };
+                if !*moved && (x - from.0).abs().max((y - from.1).abs()) < SLACK {
+                    return;
+                }
+                *moved = true;
+                let to = (x - grab.0, y - grab.1);
+                self.move_to(win, to);
+                return;
+            }
+            Some(Press::Resize { from, size }) => {
+                let (from, size) = (*from, *size);
+                let Some((x, y)) = monitor::cursor() else {
+                    return;
+                };
+                let d = self.dpi(win);
+                let w = size.0 + dpi::to_dips(x - from.0, d);
+                let h = size.1 + dpi::to_dips(y - from.1, d);
+                self.with(win, |g, cx| g.resize(cx, w, h));
+                return;
+            }
+            Some(Press::Take) => {
+                self.with(win, |g, cx| g.drag(cx, p.0, p.1));
+                return;
+            }
+            Some(Press::Button(_) | Press::Click(_)) | None => {}
+        }
+        win.kill_timer(T_LEAVE);
+        let button = self.button_at(win, p);
+        let look = Look {
+            over: true,
+            hot: if button.is_none() { self.hit(p) } else { None },
+            ..self.look
+        };
+        if look != self.look || button != self.button {
+            self.look = look;
+            self.button = button;
+            self.render(win);
+        }
+    }
+
+    fn move_to(&mut self, win: Win, to: (i32, i32)) {
+        let at = place::rect_at(to, self.size_px(win));
+        // Alt: exactly there.
+        self.at = if key_down(VK_MENU) {
+            to
+        } else {
+            place::snap(at, &place::screens(), &self.others())
+        };
+        let before = win.dpi();
+        let r = self.window_rect(win);
+        win.set_rect_px(r.left, r.top, r.right, r.bottom);
+        if win.dpi() != before {
+            self.render(win); // on a display with another scale
+        }
+    }
+
+    fn pressed(&mut self, win: Win, at: (i32, i32)) {
+        let p = self.point(win, at);
+        let Some(cursor) = monitor::cursor() else {
+            return;
+        };
+        let moving = |hit| Press::Move {
+            grab: (cursor.0 - self.at.0, cursor.1 - self.at.1),
+            from: cursor,
+            moved: false,
+            hit,
+        };
+        let press = match self.button_at(win, p) {
+            Some(Button::Handle) => moving(None),
+            Some(b) => Press::Button(b),
+            None if !self.inside(p) => return,
+            None => {
+                let hit = self.hit(p);
+                let moving = moving(hit);
+                let size = self.size;
+                match self.with(win, |g, cx| g.grab(cx, hit, p.0, p.1)) {
+                    Grab::Move => moving,
+                    Grab::Click => Press::Click(hit),
+                    Grab::Take => Press::Take,
+                    Grab::Resize => Press::Resize { from: cursor, size },
+                }
+            }
+        };
+        self.press = Some(press);
+        win.set_capture();
+    }
+
+    fn released(&mut self, win: Win, at: (i32, i32)) {
+        let Some(press) = self.press.take() else {
+            return;
+        };
+        win.release_capture();
+        let p = self.point(win, at);
+        match press {
+            Press::Button(b) if self.button_at(win, p) == Some(b) => self.pushed(win, b),
+            Press::Button(_) | Press::Take => {}
+            Press::Click(hit) => {
+                if self.hit(p) == hit {
+                    self.with(win, |g, cx| g.click(cx, hit));
+                }
+            }
+            Press::Move {
+                moved: false, hit, ..
+            } => self.with(win, |g, cx| g.click(cx, hit)),
+            Press::Move { .. } | Press::Resize { .. } => {
+                self.settle(win);
+                self.keep_place(win);
+                self.render(win);
+            }
+        }
+    }
+
+    fn pushed(&mut self, win: Win, b: Button) {
+        match b {
+            Button::Close => self.ask_close(),
+            Button::Size => {
+                let i = SIZES.iter().position(|(n, _)| *n == self.item.size);
+                let next = SIZES[i.map_or(0, |i| (i + 1) % SIZES.len())].0;
+                self.set_size(win, next);
+            }
+            Button::Settings => {
+                let entries = self.gadget.settings(&self.item.opts);
+                let b = self.body(win);
+                self.open_menu(win, entries, (b.right, b.top));
+            }
+            Button::Handle => {}
+        }
+    }
+
+    fn ask_close(&self) {
+        if let Some(h) = self.shared.host.get() {
+            h.post(host::CLOSE, self.id as usize, 0);
+        }
+    }
+
+    fn set_size(&mut self, win: Win, size: u32) {
+        let before = self.body(win);
+        self.item.size = size;
+        // It grows from the corner that is nearest to the display's.
+        let after = self.size_px(win);
+        if let Some(m) = monitor::containing(before.left, before.top) {
+            let w = m.work;
+            if w.right - before.right < before.left - w.left {
+                self.at.0 = before.right - after.0;
+            }
+            if w.bottom - before.bottom < before.top - w.top {
+                self.at.1 = before.bottom - after.1;
+            }
+        }
+        self.settle(win);
+        self.keep_place(win);
+        self.render(win);
+    }
+
+    fn whole_menu(&self) -> Vec<Entry> {
+        let mut v = self.gadget.settings(&self.item.opts);
+        if !v.is_empty() {
+            v.push(Entry::Separator);
+        }
+        if !self.gadget.own_buttons() {
+            let sizes = SIZES.iter().enumerate();
+            v.push(submenu(
+                '\u{E740}',
+                "Size",
+                sizes
+                    .map(|(i, (n, name))| choice(M_SIZE + i, name, self.item.size == *n))
+                    .collect(),
+            ));
+        }
+        let steps = OPACITIES.iter().enumerate();
+        v.push(submenu(
+            '\u{E793}',
+            "Opacity",
+            steps
+                .map(|(i, n)| choice(M_OPACITY + i, &format!("{n} %"), self.item.opacity == *n))
+                .collect(),
+        ));
+        v.push(choice(M_TOP, "Always on top", self.item.top));
+        v.push(Entry::Separator);
+        let item = |id, glyph, label: &str| Entry::Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger: false,
+        };
+        v.push(item(M_ADD, '\u{E710}', "Add gadgets"));
+        v.push(item(M_CLOSE, '\u{E8BB}', "Close gadget"));
+        v
+    }
+
+    fn open_menu(&mut self, win: Win, entries: Vec<Entry>, at: (i32, i32)) {
+        if let Some((menu, mailbox)) = self.shared.menu() {
+            *mailbox.borrow_mut() = Some(menu::Request {
+                entries,
+                at,
+                placement: Placement::AtCursor,
+                reply_to: win,
+            });
+            menu.post(menu::SHOW, 0, 0);
+        }
+    }
+
+    fn picked(&mut self, win: Win, id: usize) {
+        match id {
+            M_TOP => {
+                self.item.top = !self.item.top;
+                self.save();
+                win.set_layer(self.layer());
+            }
+            M_ADD => crate::gallery::launch(),
+            M_CLOSE => self.ask_close(),
+            id if id >= FIRST_ID => self.with(win, |g, cx| g.pick(cx, id)),
+            id => {
+                if let Some((n, _)) = id.checked_sub(M_SIZE).and_then(|i| SIZES.get(i)) {
+                    self.set_size(win, *n);
+                } else if let Some(n) = id.checked_sub(M_OPACITY).and_then(|i| OPACITIES.get(i)) {
+                    self.item.opacity = *n;
+                    self.save();
+                    self.render(win);
+                }
+            }
+        }
+    }
+}
+
+impl WindowHandler for Frame {
+    fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        /// `WM_SETTINGCHANGE` for a new work area (`SPI_SETWORKAREA`).
+        const WORK_AREA: usize = 0x2F;
+        /// `WM_DEVICECHANGE`: a drive came or went (`DBT_DEVICEARRIVAL`,
+        /// `DBT_DEVICEREMOVECOMPLETE`).
+        const DRIVES: [usize; 2] = [0x8000, 0x8004];
+        match m.id {
+            WM_CREATE => win.post(START, 0, 0),
+            START => self.start(win),
+            WAKE => self.with(win, |g, cx| g.wake(cx)),
+            id if id == crow_ui::glass::changed() && id != 0 => {
+                crow_ui::glass::load();
+                self.render(win);
+            }
+            WM_PAINT => win.paint(|| ()),
+            WM_ERASEBKGND => return Some(1),
+            WM_MOUSEMOVE => self.mouse_moved(win, m.point()),
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                win.set_timer(T_LEAVE, LEAVE_MS);
+            }
+            WM_TIMER if m.wparam == T_LEAVE => {
+                win.kill_timer(T_LEAVE);
+                if self.press.is_none() && !self.tracking && self.look.over {
+                    self.look.over = false;
+                    self.look.hot = None;
+                    self.button = None;
+                    self.render(win);
+                }
+            }
+            WM_TIMER => self.with(win, |g, cx| g.timer(cx, m.wparam)),
+            WM_LBUTTONDOWN => self.pressed(win, m.point()),
+            WM_LBUTTONUP => self.released(win, m.point()),
+            WM_LBUTTONDBLCLK => {
+                let p = self.point(win, m.point());
+                if self.button_at(win, p).is_some() {
+                    self.pressed(win, m.point());
+                } else if self.inside(p) {
+                    let hit = self.hit(p);
+                    self.with(win, |g, cx| g.double_click(cx, hit));
+                }
+            }
+            WM_CAPTURECHANGED => {
+                if matches!(
+                    self.press.take(),
+                    Some(Press::Move { moved: true, .. } | Press::Resize { .. })
+                ) {
+                    self.settle(win);
+                    self.keep_place(win);
+                }
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = m.point();
+                let entries = self.whole_menu();
+                self.open_menu(win, entries, win.client_to_screen(x, y));
+            }
+            menu::PICKED => self.picked(win, m.wparam),
+            WM_MOUSEWHEEL => {
+                let n = m.wheel_delta() as f32 / 120.0;
+                self.with(win, |g, cx| g.wheel(cx, n));
+            }
+            WM_SETCURSOR => {
+                // Only the client area is ours (HTCLIENT).
+                if m.lparam & 0xFFFF != HTCLIENT {
+                    return None;
+                }
+                let at = monitor::cursor().map(|(x, y)| win.screen_to_client(x, y));
+                let p = at.map(|at| self.point(win, at));
+                set_pointer(match p {
+                    Some(p) if self.inside(p) => self.gadget.pointer(p.0, p.1),
+                    _ => Pointer::Arrow,
+                });
+                return Some(1);
+            }
+            WM_KEYDOWN => {
+                return self.with(win, |g, cx| g.key(cx, m.vkey())).then_some(0);
+            }
+            WM_CHAR => self.with(win, |g, cx| g.char(cx, m.wparam as u16)),
+            WM_ACTIVATE => {
+                // One that is written on comes in front, and goes back afterwards.
+                self.raised = (m.wparam & 0xFFFF) as u32 != WA_INACTIVE;
+                win.set_layer(self.layer());
+                return None;
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                self.set_focus(win, m.id == WM_SETFOCUS);
+                return None;
+            }
+            WM_DPICHANGED => {
+                if self.press.is_none() {
+                    self.go_back(win);
+                }
+            }
+            WM_DISPLAYCHANGE => self.go_back(win),
+            WM_SETTINGCHANGE if m.wparam == WORK_AREA => self.go_back(win),
+            WM_TIMECHANGE => self.with(win, |g, cx| g.wake(cx)),
+            WM_POWERBROADCAST => {
+                if m.wparam == PBT_APMRESUMEAUTOMATIC as usize {
+                    self.with(win, |g, cx| g.wake(cx));
+                }
+                return None;
+            }
+            WM_DEVICECHANGE => {
+                if DRIVES.contains(&m.wparam) {
+                    self.with(win, |g, cx| g.wake(cx));
+                }
+                return None;
+            }
+            WM_ENDSESSION => {
+                self.with(win, |g, cx| g.focus(cx, false));
+            }
+            // Alt+F4 on a note, and programs that close every window: the gadget stays.
+            WM_CLOSE => {}
+            WM_DESTROY => {
+                self.shared.bodies.borrow_mut().remove(&self.id);
+                self.shared.paused.borrow_mut().remove(&self.id);
+                self.surface = None;
+            }
+            id if (TOLD..TOLD_END).contains(&id) => self.with(win, |g, cx| g.told(cx, id)),
+            _ => return None,
+        }
+        Some(0)
+    }
+}

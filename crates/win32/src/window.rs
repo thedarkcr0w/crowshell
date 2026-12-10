@@ -156,9 +156,20 @@ pub enum WindowKind {
     /// wallpaper shows through) and kept right above the host ([`Win::keep_above`]).
     DesktopIcons,
     /// A gadget on the desktop: a layered popup out of Alt+Tab and taskbars that stays right
-    /// above the desktop's icons and below every other window ([`Win::set_on_desktop`]).
+    /// above the desktop's icons and below every other window ([`Win::set_layer`]).
     /// Never takes focus unless `focus`. Created hidden.
     Gadget { focus: bool },
+}
+
+/// Where a gadget's window is among the others.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layer {
+    /// Right above the desktop's icons, always.
+    Desktop,
+    /// In front of normal windows, until one comes in front of it.
+    Front,
+    /// Above all windows, always.
+    Topmost,
 }
 
 /// How to create a window. Sizes are client-area sizes in device-independent pixels.
@@ -641,21 +652,20 @@ impl Win {
         }
     }
 
-    /// Whether the window stays on the desktop, right above its icons (a gadget), or goes
-    /// where windows go: `topmost` above all of them, otherwise where it is.
-    pub fn set_on_desktop(self, on: bool, topmost: bool) {
+    /// Puts a gadget's window in front or back on the desktop, without activating it.
+    pub fn set_layer(self, layer: Layer) {
         use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE};
         // SAFETY: as in `keep_above`.
         unsafe {
             let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
             if let Some(st) = st.as_ref() {
-                st.on_desktop.set(on);
+                st.on_desktop.set(layer == Layer::Desktop);
             }
         }
-        let after = if topmost {
-            HWND_TOPMOST
-        } else {
-            HWND_NOTOPMOST
+        let after = match layer {
+            Layer::Desktop => HWND_NOTOPMOST,
+            Layer::Front => windows::Win32::UI::WindowsAndMessaging::HWND_TOP,
+            Layer::Topmost => HWND_TOPMOST,
         };
         // SAFETY: valid owned window; z-order only. On the desktop, `wndproc` says where.
         let _ = unsafe {

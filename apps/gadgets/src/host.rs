@@ -1,0 +1,346 @@
+//! The one process that hosts every gadget: a hidden window that opens and closes them, and
+//! what they share. It ends when there are none.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+
+use crow_ui::menu::{Mailbox, Menu};
+use crow_win32::msg::*;
+use crow_win32::power::{DisplayWatch, display_on};
+use crow_win32::process::Only;
+use crow_win32::winevent::{self, WinEventHook};
+use crow_win32::{
+    Hwnd, Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions,
+};
+
+use crate::frame::{self, Frame};
+use crate::gadget::{Kind, Kit};
+use crate::store::{Item, Store};
+
+pub const CLASS: &str = "CrowShell.Gadgets";
+const GADGET_CLASS: &str = "CrowShell.Gadget";
+const MENU_CLASS: &str = "CrowShell.GadgetMenu";
+
+const START: u32 = WM_APP + 1;
+/// Add a gadget: `wparam` is its kind (in [`Kind::ALL`]), `lparam` where ([`pack`]).
+pub const ADD: u32 = WM_APP + 2;
+/// Take a gadget (`wparam`, its id) off the desktop.
+pub const CLOSE: u32 = WM_APP + 3;
+/// Open another one like the gadget `wparam` beside it.
+pub const ANOTHER: u32 = WM_APP + 4;
+/// Gadgets paused or went on.
+pub const PAUSED: u32 = WM_APP + 5;
+const EVENTS: u32 = WM_APP + 6;
+
+/// A point of the screens in a message.
+fn pack(at: Option<(i32, i32)>) -> isize {
+    match at {
+        None => 0,
+        Some((x, y)) => {
+            1 << 32 | (x as u16 as isize) << 16 | y as u16 as isize // 1: there is one
+        }
+    }
+}
+
+fn unpack(v: isize) -> Option<(i32, i32)> {
+    (v >> 32 == 1).then_some(((v >> 16) as u16 as i16 as i32, v as u16 as i16 as i32))
+}
+
+/// What the gadgets share.
+pub struct Shared {
+    pub kit: Kit,
+    pub store: RefCell<Store>,
+    pub host: Cell<Option<Win>>,
+    /// Where each gadget is, in pixels.
+    pub bodies: RefCell<HashMap<u32, PxRect>>,
+    /// Gadgets that wait until they can be seen again.
+    pub paused: RefCell<BTreeSet<u32>>,
+    pub display_on: Cell<bool>,
+    menu: RefCell<Option<(Window, WindowClass, Mailbox)>>,
+}
+
+impl Shared {
+    fn new(store: Store) -> crow_win32::Result<Self> {
+        Ok(Self {
+            kit: Kit::new()?,
+            store: RefCell::new(store),
+            host: Cell::new(None),
+            bodies: Default::default(),
+            paused: Default::default(),
+            display_on: Cell::new(true),
+            menu: RefCell::new(None),
+        })
+    }
+
+    /// The menu's window, made when it is first needed.
+    pub fn menu(&self) -> Option<(Win, Mailbox)> {
+        let mut m = self.menu.borrow_mut();
+        if m.is_none() {
+            let made = (|| {
+                let class = WindowClass::register(MENU_CLASS)?;
+                let mailbox: Mailbox = Default::default();
+                let opts = window_options("Gadget menu", WindowKind::LayeredPopup);
+                let menu = Box::new(Menu::new(mailbox.clone())?);
+                Ok::<_, crow_win32::Error>((Window::create(&class, &opts, menu)?, class, mailbox))
+            })();
+            *m = made
+                .inspect_err(|e| eprintln!("menu unavailable: {e}"))
+                .ok();
+        }
+        m.as_ref().map(|(w, _, b)| (w.win(), b.clone()))
+    }
+}
+
+fn window_options(title: &str, kind: WindowKind) -> WindowOptions {
+    WindowOptions {
+        title: title.into(),
+        kind,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    }
+}
+
+/// How a gadget comes to the desktop.
+#[derive(Clone, Copy, Default)]
+struct Arrival {
+    /// Where its middle goes.
+    at: Option<(i32, i32)>,
+    /// The user just asked for it.
+    asked: bool,
+}
+
+struct Host {
+    shared: Rc<Shared>,
+    class: WindowClass,
+    windows: HashMap<u32, Window>,
+    /// What to add first.
+    first: Option<(Kind, Option<(i32, i32)>)>,
+    _display: Option<DisplayWatch>,
+    /// Windows coming to the front, closing or moving may uncover a paused gadget.
+    hooks: Vec<WinEventHook>,
+}
+
+impl Host {
+    fn open(&mut self, id: u32, arrival: Arrival) {
+        let Some(item) = self.shared.store.borrow().get(id).cloned() else {
+            return;
+        };
+        let kind = item.kind;
+        let note = kind == Kind::Note;
+        let opts = window_options(kind.name(), WindowKind::Gadget { focus: note });
+        let frame = Frame::new(
+            id,
+            self.shared.clone(),
+            item,
+            arrival.at,
+            note && arrival.asked,
+        );
+        match Window::create(&self.class, &opts, Box::new(frame)) {
+            Ok(w) => {
+                self.windows.insert(id, w);
+            }
+            Err(e) => eprintln!("{} not opened: {e}", kind.name()),
+        }
+    }
+
+    fn add(&mut self, item: Item, at: Option<(i32, i32)>) {
+        let id = self.shared.store.borrow_mut().add(item);
+        self.open(id, Arrival { at, asked: true });
+    }
+
+    fn start(&mut self) {
+        let ids: Vec<u32> = {
+            let s = self.shared.store.borrow();
+            s.items.iter().map(|(id, _)| *id).collect()
+        };
+        for id in ids {
+            self.open(id, Arrival::default());
+        }
+        if let Some((kind, at)) = self.first.take() {
+            self.add(Item::new(kind), at);
+        }
+    }
+
+    fn wake(&self, only_paused: bool) {
+        let paused = self.shared.paused.borrow();
+        for (id, w) in &self.windows {
+            if !only_paused || paused.contains(id) {
+                w.win().post(frame::WAKE, 0, 0);
+            }
+        }
+    }
+
+    /// Listens for windows that move away from gadgets, while one waits for that.
+    fn set_hooks(&mut self, win: Win) {
+        let wanted = !self.shared.paused.borrow().is_empty();
+        if wanted && self.hooks.is_empty() {
+            use winevent::*;
+            set_notify(win, EVENTS);
+            for (from, to) in [
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
+            ] {
+                match WinEventHook::install(from, to) {
+                    Ok(h) => self.hooks.push(h),
+                    Err(e) => eprintln!("window events unavailable: {e}"),
+                }
+            }
+        } else if !wanted {
+            self.hooks.clear();
+        }
+    }
+}
+
+impl WindowHandler for Host {
+    fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        match m.id {
+            WM_CREATE => {
+                self.shared.host.set(Some(win));
+                self._display = DisplayWatch::start(win)
+                    .inspect_err(|e| eprintln!("display state unknown: {e}"))
+                    .ok();
+                win.post(START, 0, 0);
+            }
+            START => self.start(),
+            ADD => {
+                if let Some(kind) = Kind::ALL.get(m.wparam) {
+                    self.add(Item::new(*kind), unpack(m.lparam));
+                }
+            }
+            CLOSE => {
+                let id = m.wparam as u32;
+                self.windows.remove(&id);
+                self.shared.store.borrow_mut().remove(id);
+                self.set_hooks(win);
+                if self.windows.is_empty() {
+                    post_quit(0);
+                }
+            }
+            ANOTHER => {
+                let id = m.wparam as u32;
+                let from = self.shared.store.borrow().get(id).cloned();
+                let body = self.shared.bodies.borrow().get(&id).copied();
+                if let (Some(from), Some(b)) = (from, body) {
+                    let mut item = Item::new(from.kind);
+                    // The same paper, with nothing on it.
+                    for key in ["color", "hand"] {
+                        if let Some(v) = from.opts.get(key) {
+                            item.opts.set(key, v);
+                        }
+                    }
+                    let at = ((b.left + b.right) / 2 + 28, (b.top + b.bottom) / 2 + 28);
+                    self.add(item, Some(at));
+                }
+            }
+            PAUSED => self.set_hooks(win),
+            EVENTS => {
+                winevent::drain();
+                self.wake(true);
+            }
+            WM_POWERBROADCAST => {
+                if let Some(on) = display_on(&m)
+                    && self.shared.display_on.replace(on) != on
+                    && on
+                {
+                    self.wake(false);
+                }
+                return None;
+            }
+            WM_PAINT => win.paint(|| ()),
+            WM_DESTROY => {
+                self.shared.host.set(None);
+                self.windows.clear();
+                post_quit(0);
+            }
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+
+/// Shows the gadgets, and one more if asked; a process that already does is told instead.
+pub fn run(add: Option<(Kind, Option<(i32, i32)>)>) -> crow_win32::Result<()> {
+    if tell(add) {
+        return Ok(());
+    }
+    let Some(_only) = Only::one("Local\\CrowShell.Gadgets", 3000) else {
+        tell(add);
+        return Ok(());
+    };
+    let store = Store::load();
+    if store.items.is_empty() && add.is_none() {
+        return Ok(());
+    }
+    if let Err(e) = crow_win32::monitor::test_area() {
+        eprintln!("{e}");
+        return Ok(());
+    }
+    crow_ui::glass::load();
+    let class = WindowClass::register(CLASS)?;
+    let host = Host {
+        shared: Rc::new(Shared::new(store)?),
+        class: WindowClass::register_with(GADGET_CLASS, true)?,
+        windows: HashMap::new(),
+        first: add,
+        _display: None,
+        hooks: Vec::new(),
+    };
+    // Never shown.
+    let opts = window_options("Gadgets", WindowKind::Dock);
+    let window = Window::create(&class, &opts, Box::new(host))?;
+    run_message_loop();
+    drop(window);
+    Ok(())
+}
+
+/// Whether another process hosts the gadgets; it adds the one asked for.
+fn tell(add: Option<(Kind, Option<(i32, i32)>)>) -> bool {
+    let Some(h) = Hwnd::find_by_class(CLASS) else {
+        return false;
+    };
+    if let Some((kind, at)) = add
+        && let Some(i) = Kind::ALL.iter().position(|k| *k == kind)
+    {
+        h.post(ADD, i, pack(at));
+    }
+    true
+}
+
+/// Adds a gadget to the desktop, starting the process that hosts them if it is not there.
+pub fn add(kind: Kind, at: Option<(i32, i32)>) {
+    if tell(Some((kind, at))) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut args = format!("--add {}", kind.key());
+    if let Some((x, y)) = at {
+        args.push_str(&format!(" {x} {y}"));
+    }
+    if let Err(e) = crow_win32::shell::run(&exe.to_string_lossy(), &args) {
+        eprintln!("{} not added: {e}", kind.name());
+    }
+}
+
+/// Closes the gadgets (they come back at the next start).
+pub fn quit() {
+    if let Some(h) = Hwnd::find_by_class(CLASS) {
+        h.post(WM_CLOSE, 0, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_travel_in_messages() {
+        for at in [None, Some((0, 0)), Some((-1200, 30)), Some((5119, -40))] {
+            assert_eq!(unpack(pack(at)), at);
+        }
+    }
+}
