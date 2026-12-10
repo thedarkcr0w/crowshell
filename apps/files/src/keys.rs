@@ -64,8 +64,8 @@ impl App {
         let digit = (b'1' as u16..=b'9' as u16).contains(&k);
         let n = k.wrapping_sub(b'1' as u16) as usize;
         match (ctrl, shift) {
-            (true, false) if k == b'F' as u16 || k == b'E' as u16 => self.model.searching = true,
-            (false, false) if k == VK_F3 => self.model.searching = true,
+            (true, false) if k == b'F' as u16 || k == b'E' as u16 => self.model.begin_search(),
+            (false, false) if k == VK_F3 => self.model.begin_search(),
             (true, false) if k == b'R' as u16 => self.navigate(win, Model::refresh),
             (true, true) if k == b'T' as u16 => {
                 if let Some(dir) = self.model.closed.pop() {
@@ -320,6 +320,14 @@ impl App {
 }
 
 impl Model {
+    /// The filter field has the keyboard.
+    pub(crate) fn begin_search(&mut self) {
+        self.searching = true;
+        if let Some(p) = &mut self.pick {
+            p.typing = false;
+        }
+    }
+
     /// One more character in the filter field.
     pub(crate) fn type_query(&mut self, c: char) {
         self.query.push(c);

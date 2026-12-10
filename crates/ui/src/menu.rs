@@ -147,6 +147,18 @@ impl Entry {
             Entry::Header(_) | Entry::Separator => false,
         }
     }
+
+    fn label(&self) -> &str {
+        match self {
+            Entry::Item { label, .. }
+            | Entry::Rich { label, .. }
+            | Entry::Pinnable { label, .. }
+            | Entry::Folder { label, .. }
+            | Entry::Sub { label, .. }
+            | Entry::Header(label) => label,
+            Entry::Separator => "",
+        }
+    }
 }
 
 /// One open menu: the first, or a submenu. Lengths are DIPs from the first one's top left.
@@ -595,6 +607,19 @@ impl Menu {
     }
 }
 
+/// The entry after `from` whose name begins with a letter, and whether it is the only one.
+/// (Pure; unit tested.)
+fn beginning(labels: &[&str], c: char, from: Option<usize>) -> Option<(usize, bool)> {
+    let first = |s: &str| s.chars().next().and_then(|c| c.to_lowercase().next());
+    let c = c.to_lowercase().next();
+    let all: Vec<usize> = (0..labels.len())
+        .filter(|&i| first(labels[i]).is_some() && first(labels[i]) == c)
+        .collect();
+    let next = all.iter().find(|&&i| from.is_none_or(|f| i > f));
+    let at = next.or(all.first())?;
+    Some((*at, all.len() == 1))
+}
+
 impl WindowHandler for Menu {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
@@ -661,6 +686,26 @@ impl WindowHandler for Menu {
                 } else {
                     return None;
                 }
+                Some(0)
+            }
+            // A letter: the entry that begins with it, or the next of them.
+            WM_CHAR => {
+                let c = char::from_u32(m.wparam as u32).filter(|c| c.is_alphanumeric())?;
+                let l = self.levels.len().checked_sub(1)?;
+                let labels = self.levels[l].entries.iter();
+                let labels: Vec<&str> = labels
+                    .map(|e| if e.live() { e.label() } else { "" })
+                    .collect();
+                let (i, alone) = beginning(&labels, c, self.levels[l].hover)?;
+                self.levels[l].hover = Some(i);
+                self.on_pin = false;
+                if alone {
+                    self.pick(win, l, i);
+                    if let Some(sub) = self.levels.get_mut(l + 1) {
+                        sub.hover = sub.entries.iter().position(Entry::live);
+                    }
+                }
+                self.request_frame(win);
                 Some(0)
             }
             WM_MOUSEMOVE => {
@@ -799,4 +844,20 @@ pub fn snapshot_of(path: &str, entries: Vec<Entry>, open: Option<usize>) -> crow
     })?;
     println!("menu snapshot {path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod letters {
+    #[test]
+    fn letters_lead_to_entries() {
+        use super::beginning;
+        let all = ["Open", "Copy", "", "copy path", "Ünpin", "Delete"];
+        assert_eq!(beginning(&all, 'O', None), Some((0, true)));
+        assert_eq!(beginning(&all, 'c', None), Some((1, false)));
+        assert_eq!(beginning(&all, 'c', Some(1)), Some((3, false)));
+        assert_eq!(beginning(&all, 'c', Some(3)), Some((1, false)));
+        assert_eq!(beginning(&all, 'ü', Some(5)), Some((4, true)));
+        assert_eq!(beginning(&all, 'x', None), None);
+        assert_eq!(beginning(&[], 'x', None), None);
+    }
 }

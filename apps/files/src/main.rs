@@ -76,6 +76,7 @@ mod analyze_view;
 mod archive;
 mod aside;
 mod changes;
+mod cols;
 mod deep;
 mod desk;
 mod desk_menu;
@@ -244,6 +245,7 @@ const MI_ADMIN: usize = 37;
 const MI_SHORTCUT: usize = 38;
 const MI_PASTE_SHORTCUT: usize = 39;
 const MI_NEW_WINDOW: usize = 40;
+const MI_NETWORK_DRIVES: usize = 41;
 
 // "Send to", "New" and the folders of the path, by number.
 const MI_COPY_TO: usize = 598;
@@ -395,6 +397,8 @@ enum Hit {
     Search,
     /// The bar along the list.
     Scroll,
+    /// The left edge of a column.
+    Edge(usize),
 }
 
 /// A tab that is not shown: where it was, so switching back restores it.
@@ -1153,6 +1157,7 @@ impl Model {
                 self.cwd = dir;
                 self.entries = entries;
                 self.error = None;
+                self.take_look();
                 if let Some(p) = &mut self.pick {
                     p.sure = None;
                     p.selected(Some(&self.cwd));
@@ -1390,7 +1395,11 @@ impl Model {
             return;
         }
         self.mode = v;
-        self.options.view = v;
+        if self.options.own_views {
+            self.keep_look();
+        } else {
+            self.options.view = v;
+        }
         self.save_options();
         self.into_view = true;
     }
@@ -2041,9 +2050,12 @@ impl Model {
         self.open_dir(t.cwd, false);
         self.back = t.back;
         self.forward = t.forward;
-        self.sort = t.sort;
-        self.descending = t.descending;
-        self.mode = t.mode;
+        // (Where every folder has its own, this one has them already.)
+        if !self.options.own_views {
+            self.sort = t.sort;
+            self.descending = t.descending;
+            self.mode = t.mode;
+        }
         self.disk_mode = t.disk_mode;
         self.refresh_view();
         self.selected = t
@@ -2535,6 +2547,9 @@ impl Model {
         }
         if is_options(&self.cwd) {
             return self.options_hit(size, x, y);
+        }
+        if let Some(i) = self.edge_at(size, x, y) {
+            return Some(Hit::Edge(i));
         }
         if self.mode.rows()
             && let Some((s, _)) = self.columns(size).iter().find(|(_, r)| r.contains(x, y))
@@ -3439,6 +3454,8 @@ struct App {
     held_over: Option<(drag::Held, std::time::Instant)>,
     /// The tab whose menu is open.
     tab_asked: usize,
+    /// The edge of a column that is being dragged.
+    edge: Option<cols::Dragged>,
     /// What was dropped with the right button, while the user is asked what to do.
     asked: Option<crow_win32::dragdrop::Dropped>,
     /// Where the right button went down on an entry (client pixels, entry).
@@ -3530,6 +3547,7 @@ impl App {
             landing: None,
             held_over: None,
             tab_asked: 0,
+            edge: None,
             asked: None,
             right_press: None,
             watch: None,
@@ -4087,6 +4105,7 @@ impl App {
             _ if (MI_MODE..MI_MODE + 7).contains(&id) => m.set_view(ViewMode::ALL[id - MI_MODE]),
             _ if id == MI_SORT + 20 => {
                 m.descending = !m.descending;
+                m.keep_look();
                 m.view_again();
             }
             MI_SORT => m.sort_by(Sort::Name),
@@ -4538,6 +4557,10 @@ impl App {
                 item(MI_PROPERTIES, '\u{E946}', "Properties", false),
                 Separator,
                 item(MI_FORGET, '\u{E711}', "Remove from Recent", false),
+            ],
+            None if self.model.in_this_pc() => vec![
+                item(MI_NETWORK_DRIVES, '\u{E8CE}', "Network drives…", false),
+                item(MI_REFRESH, '\u{E72C}', "Refresh", false),
             ],
             None if in_recent || pc::holds_places(&self.model.cwd) => {
                 vec![item(MI_REFRESH, '\u{E72C}', "Refresh", false)]
@@ -5651,11 +5674,11 @@ impl App {
                     self.model.note = Some((format!("Can't open Gadgets: {}", e.message()), true));
                 }
             }
-            MI_DISPLAY | MI_PERSONALIZE => {
-                let page = if id == MI_DISPLAY {
-                    "display"
-                } else {
-                    "personalization"
+            MI_DISPLAY | MI_PERSONALIZE | MI_NETWORK_DRIVES => {
+                let page = match id {
+                    MI_DISPLAY => "display",
+                    MI_NETWORK_DRIVES => "sharing",
+                    _ => "personalization",
                 };
                 let settings = std::env::current_exe()
                     .ok()
@@ -6154,6 +6177,10 @@ impl WindowHandler for App {
                     self.press_bar(win, dy);
                     return None;
                 }
+                if let Some(Hit::Edge(i)) = hit {
+                    self.press_edge(win, i, dx);
+                    return None;
+                }
                 // Beside the files: a box to select them with.
                 let quiet = self.model.rename.is_none() && self.model.path_edit.is_none();
                 if quiet && hit.is_none() && self.model.lists(Self::size(win), dx, dy) {
@@ -6321,7 +6348,7 @@ impl WindowHandler for App {
                             self.open_side_menu(win, m.point(), path);
                         }
                     }
-                    Some(Hit::Column(_)) => {
+                    Some(Hit::Column(_) | Hit::Edge(_)) => {
                         let (x, y) = m.point();
                         let at = win.client_to_screen(x, y);
                         let entries = self.column_menu();
@@ -6408,6 +6435,12 @@ impl WindowHandler for App {
                     }
                     self.model.select_in_band();
                     win.invalidate();
+                    return Some(0);
+                }
+                if self.edge.is_some() && m.wparam & 0x1 == 0 {
+                    self.release_edge(win);
+                }
+                if self.move_edge(win, Self::point(win, &m).0) {
                     return Some(0);
                 }
                 if self.model.bar_held.is_some() {
@@ -6547,7 +6580,11 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
-            WM_LBUTTONUP if self.release_bar(win) => Some(0),
+            WM_LBUTTONUP if self.release_bar(win) || self.release_edge(win) => Some(0),
+            WM_SETCURSOR if matches!(self.model.hover, Some(Hit::Edge(_))) => {
+                crow_win32::cursor::set(crow_win32::cursor::Cursor::Horizontal);
+                Some(1)
+            }
             WM_LBUTTONUP if self.model.band.is_some() => {
                 self.end_band(win);
                 Some(0)
@@ -6592,7 +6629,8 @@ impl WindowHandler for App {
                 }
                 match hit {
                     Some(Hit::Pick(id)) => self.click_pick(win, id),
-                    Some(Hit::Search | Hit::Scroll) => {}
+                    Some(Hit::Search) => self.model.begin_search(),
+                    Some(Hit::Scroll | Hit::Edge(_)) => {}
                     Some(Hit::PathField) => {
                         if self.model.path_edit.is_some() {
                             let at = self.model.path_caret_at(size, x);
@@ -6734,6 +6772,10 @@ impl WindowHandler for App {
                 self.down = hit.filter(|h| !matches!(h, Hit::Row(_)));
                 if hit == Some(Hit::Scroll) {
                     self.press_bar(win, y);
+                    return Some(0);
+                }
+                if let Some(Hit::Edge(i)) = hit {
+                    self.fit_edge(win, i);
                     return Some(0);
                 }
                 if let Some(frame) = self.model.rename_frame() {

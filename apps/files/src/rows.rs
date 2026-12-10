@@ -251,7 +251,7 @@ impl Model {
         } else {
             self.options.columns.clone()
         };
-        let wide = |c: &[Sort]| c.iter().map(|c| c.width()).sum::<f32>();
+        let wide = |c: &[Sort]| c.iter().map(|c| self.options.width(*c)).sum::<f32>();
         while !some.is_empty() && right - x - wide(&some) < NAME_W {
             // What matters least goes first; the size stays longest.
             let at = some.iter().rposition(|c| *c != Sort::Size).unwrap_or(0);
@@ -260,8 +260,9 @@ impl Model {
         let mut cx = right - wide(&some);
         let mut out = vec![(Sort::Name, Rect::new(x, COLS_Y, cx - x, COLS_H))];
         for c in some {
-            out.push((c, Rect::new(cx, COLS_Y, c.width(), COLS_H)));
-            cx += c.width();
+            let w = self.options.width(c);
+            out.push((c, Rect::new(cx, COLS_Y, w, COLS_H)));
+            cx += w;
         }
         out
     }
@@ -369,6 +370,11 @@ impl Model {
                 let at = Rect::new(r.x + 12.0, r.y, r.w - 12.0, r.h);
                 c.text(&t, &self.st.col, at, color);
             }
+        }
+        if let Some(Hit::Edge(i)) = self.hover
+            && let Some((_, r)) = self.columns(size).get(i)
+        {
+            c.fill_rect(Rect::new(r.x - 0.5, r.y + 6.0, 1.0, r.h - 12.0), MUTED);
         }
     }
 
@@ -591,6 +597,7 @@ impl Model {
                 Sort::Modified | Sort::Created | Sort::Opened | Sort::Size
             );
         }
+        self.keep_look();
         // Everything has to be known to be put in order.
         let slow = sort.slow() || sort == Sort::Size && self.options.folder_sizes;
         if slow && !self.is_special() {

@@ -102,7 +102,7 @@ impl Group {
     ];
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Options {
     /// For folders opened from now on.
     pub view: ViewMode,
@@ -131,6 +131,10 @@ pub struct Options {
     pub hide_empty: bool,
     /// Names of compressed and encrypted files are in color.
     pub colored: bool,
+    /// Each folder remembers its own view and order.
+    pub own_views: bool,
+    /// Columns of other widths than they begin with.
+    pub widths: Vec<(Sort, f32)>,
 }
 
 impl Default for Options {
@@ -151,12 +155,14 @@ impl Default for Options {
             full_path: false,
             hide_empty: false,
             colored: false,
+            own_views: false,
+            widths: Vec::new(),
         }
     }
 }
 
 /// The switches: what each says, and more about it.
-pub const SWITCHES: [(&str, &str); 12] = [
+pub const SWITCHES: [(&str, &str); 13] = [
     (
         "Folders first",
         "Folders come before files, however they are sorted.",
@@ -202,6 +208,10 @@ pub const SWITCHES: [(&str, &str); 12] = [
         "Compressed and encrypted files in color",
         "By Windows: the names of compressed ones in blue, of encrypted ones in green.",
     ),
+    (
+        "Every folder keeps its view",
+        "Downloads by date, Pictures as large icons: as each was left, the next time too.",
+    ),
 ];
 
 impl Options {
@@ -219,12 +229,25 @@ impl Options {
             9 => &mut self.full_path,
             10 => &mut self.hide_empty,
             11 => &mut self.colored,
+            12 => &mut self.own_views,
             _ => return None,
         })
     }
 
     pub fn is_on(&self, i: usize) -> bool {
         self.clone().switch(i).is_some_and(|b| *b)
+    }
+
+    /// How wide a column is.
+    pub fn width(&self, c: Sort) -> f32 {
+        let own = self.widths.iter().find(|w| w.0 == c);
+        own.map_or(c.width(), |w| w.1)
+    }
+
+    pub fn set_width(&mut self, c: Sort, w: f32) {
+        self.widths.retain(|o| o.0 != c);
+        let w = w.clamp(crate::cols::NARROWEST, crate::cols::WIDEST);
+        self.widths.push((c, w));
     }
 
     fn file() -> Option<PathBuf> {
@@ -268,6 +291,18 @@ impl Options {
                     o.columns = names.filter_map(Sort::named).collect();
                     o.columns.retain(|c| *c != Sort::Name);
                 }
+                "widths" => {
+                    for w in v.split(',') {
+                        let Some((name, w)) = w.split_once(':') else {
+                            continue;
+                        };
+                        let w: Option<f32> = w.trim().parse().ok();
+                        let w = w.filter(|w| w.is_finite());
+                        if let (Some(c), Some(w)) = (Sort::named(name.trim()), w) {
+                            o.set_width(c, w);
+                        }
+                    }
+                }
                 _ => {
                     let i = SWITCHES.iter().position(|(name, _)| *name == k);
                     if let Some(b) = i.and_then(|i| o.switch(i)) {
@@ -288,6 +323,12 @@ impl Options {
             group.map_or("", |g| g.1),
             columns.join(", ")
         );
+        if !self.widths.is_empty() {
+            let all = self.widths.iter();
+            let all = all.map(|(c, w)| format!("{}: {w}", c.title()));
+            let all: Vec<String> = all.collect();
+            t.push_str(&format!("widths = {}\n", all.join(", ")));
+        }
         for (i, (name, _)) in SWITCHES.iter().enumerate() {
             let on = if self.is_on(i) { "yes" } else { "no" };
             t.push_str(&format!("{name} = {on}\n"));
@@ -307,15 +348,19 @@ mod tests {
         o.view = ViewMode::Large;
         o.group = Group::Changed;
         o.columns = vec![Sort::Size, Sort::Owner];
+        o.set_width(Sort::Modified, 210.5);
+        o.set_width(Sort::Size, 1.0);
         for i in 0..SWITCHES.len() {
             let b = o.switch(i).unwrap();
             *b = !*b;
         }
         assert_eq!(Options::parse(&o.text()), o);
-        let odd = "view = Nonsense\ncolumns = Name, Bogus, Size\njunk\nFolders first = no\n";
+        let odd = "view = Nonsense\ncolumns = Name, Bogus, Size\njunk\nFolders first = no\n\
+                   widths = Size, Type: x, Name: 3, Size: NaN\n";
         let o = Options::parse(odd);
         assert_eq!(o.view, ViewMode::Details);
         assert_eq!(o.columns, [Sort::Size]);
+        assert!(o.widths.is_empty());
         assert!(!o.folders_first && o.extensions);
     }
 }

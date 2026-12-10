@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// At most this many pins (the sidebar does not scroll).
-pub const MAX: usize = 10;
+/// At most this many pins.
+pub const MAX: usize = 40;
 
 fn file() -> Option<PathBuf> {
     Some(
