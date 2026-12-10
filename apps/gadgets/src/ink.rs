@@ -151,7 +151,8 @@ impl Ink<'_, '_> {
         match self.back {
             Back::Dark => white(0.10),
             Back::Light => black(0.09),
-            Back::None => black(0.38),
+            // To be seen on any wallpaper.
+            Back::None => Color::rgba(104, 112, 126, 0.55),
             Back::NoneBlack => black(0.20),
         }
     }

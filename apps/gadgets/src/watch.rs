@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 
 use crow_peripherals::{Battery, Info};
 use crow_render::{Canvas, Color, Rect};
@@ -1746,8 +1747,12 @@ impl Gadget for Watch {
 
     fn draw(&self, c: &mut Canvas<'_>, kit: &Kit, look: Look) {
         let (w, h) = self.size();
-        if !self.back.bare() {
-            self.pane(c, Rect::new(0.0, 0.0, w, h), look.part);
+        let all = Rect::new(0.0, 0.0, w, h);
+        if self.back.bare() {
+            // Nearly nothing, but enough for the mouse to find the gadget anywhere on it.
+            c.fill_rect(all, black(0.008));
+        } else {
+            self.pane(c, all, look.part);
         }
         let ink = &mut Ink {
             c,
@@ -1944,11 +1949,9 @@ impl Gadget for Watch {
                 let t = i as f32;
                 let w = (t * 0.17 + seed).sin() * 0.45 + (t * 0.43 + seed * 2.0).sin() * 0.3;
                 // As uneven as life.
-                let mut n = i as u32 * 7919 + (seed * 977.0) as u32 + 1;
-                n ^= n << 13;
-                n ^= n >> 17;
-                n ^= n << 5;
-                let n = n >> 8 & 0xFF;
+                let mut n = std::hash::DefaultHasher::new();
+                (i, seed.to_bits()).hash(&mut n);
+                let n = n.finish() & 0xFF;
                 let rough = (n as f32 / 255.0 - 0.5) * 0.7;
                 (at + by * (w + rough)).clamp(0.01, 1.0)
             };
