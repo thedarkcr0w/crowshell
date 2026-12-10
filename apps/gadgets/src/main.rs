@@ -7,8 +7,11 @@
 //! - `--gallery`: the window to add gadgets from.
 //! - `--add <gadget> [x y]`: adds one (`clock`, `meter`, `calendar`, `note`, `playing`,
 //!   `slides`, `drives`, `puzzle`, `bin`).
+//! - `--front`: brings them in front of the windows, until another one comes to the front;
+//!   once more puts them back (Windows 7's Win+G).
 //! - `--quit`: closes them until the next start.
-//! - `--snapshot out.png [gadget|gallery]`: draws to a file, without a display.
+//! - `--snapshot out.png [gadget|gallery]`: draws to a file, without a display; `--snapshot
+//!   out.png <gadget> menu` draws its menu.
 //!
 //! Nothing here goes to the network: no weather, no feeds.
 
@@ -54,6 +57,10 @@ fn main() -> ExitCode {
     let result = match arg(0) {
         None => host::run(None),
         Some("--gallery") => gallery::run(),
+        Some("--front") => {
+            host::front();
+            Ok(())
+        }
         Some("--quit") => {
             host::quit();
             Ok(())
@@ -66,6 +73,7 @@ fn main() -> ExitCode {
             None => return usage(),
         },
         Some("--snapshot") => match arg(1) {
+            Some(out) if arg(3) == Some("menu") => snapshot_menu(out, arg(2)),
             Some(out) => snapshot(out, arg(2)),
             None => return usage(),
         },
@@ -83,7 +91,7 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.key()).collect();
     eprintln!(
-        "usage: crowshell-gadgets [--gallery | --add <gadget> [x y] | --quit | \
+        "usage: crowshell-gadgets [--gallery | --add <gadget> [x y] | --front | --quit | \
          --snapshot out.png [gadget|gallery]]\ngadgets: {}",
         kinds.join(", ")
     );
@@ -135,6 +143,11 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
         kit.r.snapshot(px(w), px(h), d, out, |c| {
             Scene::Hills.draw(c, Rect::new(0.0, 0.0, w, h));
             draw_at(c, &kit, &*g, (edge, edge), look);
+            if over && !g.own_buttons() {
+                c.set_origin(edge, edge);
+                frame::Strip::new(&*g, false, 1.0).draw(c, &kit, Some(frame::Button::Settings));
+                c.set_origin(0.0, 0.0);
+            }
         })?;
     } else if what.is_none() {
         let (w, h) = (1120.0, 640.0);
@@ -161,6 +174,23 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
     }
     println!("gadgets snapshot {out}");
     Ok(())
+}
+
+/// Draws a gadget's own menu, with its first submenu open.
+fn snapshot_menu(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
+    let kit = Kit::new()?;
+    let opts = snapshot_opts();
+    let Some(kind) = what.and_then(Kind::from_key) else {
+        eprintln!("no such gadget");
+        return Ok(());
+    };
+    let entries = kind.make(&kit, &opts).settings(&opts);
+    let open = std::env::var("CROWSHELL_SNAPSHOT_HOT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .or(Some(0))
+        .filter(|i| matches!(entries.get(*i), Some(crow_ui::menu::Entry::Sub { .. })));
+    crow_ui::menu::snapshot_of(out, entries, open)
 }
 
 fn g_snapshot(

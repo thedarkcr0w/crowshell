@@ -44,6 +44,10 @@ impl Gadget for Playing {
         (W, H)
     }
 
+    fn has_settings(&self) -> bool {
+        false
+    }
+
     fn draw(&self, c: &mut Canvas<'_>, kit: &Kit, look: Look) {
         card(c, Rect::new(0.0, 0.0, W, H), 14.0);
         let cover = Rect::new(PAD, PAD, COVER, COVER);

@@ -21,7 +21,7 @@ pub struct Screen {
 /// Every display, the main one first. In checks (`CROWSHELL_TEST_MONITOR=secondary`), only
 /// the ones that are not the user's main one.
 pub fn screens() -> Vec<Screen> {
-    let test = std::env::var_os("CROWSHELL_TEST_MONITOR").is_some();
+    let test = std::env::var("CROWSHELL_TEST_MONITOR").is_ok_and(|v| v == "secondary");
     monitor::named()
         .into_iter()
         .filter(|m| !test || !m.primary)

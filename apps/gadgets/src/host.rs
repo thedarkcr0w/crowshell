@@ -31,6 +31,9 @@ pub const CLOSE: u32 = WM_APP + 3;
 pub const ANOTHER: u32 = WM_APP + 4;
 /// Gadgets paused or went on.
 pub const PAUSED: u32 = WM_APP + 5;
+/// Bring every gadget in front of the windows, until another window comes to the front
+/// (Windows 7's Win+G); once more puts them back.
+const FRONT: u32 = WM_APP + 7;
 const EVENTS: u32 = WM_APP + 6;
 
 /// A point of the screens in a message.
@@ -57,6 +60,10 @@ pub struct Shared {
     /// Gadgets that wait until they can be seen again.
     pub paused: RefCell<BTreeSet<u32>>,
     pub display_on: Cell<bool>,
+    /// A check (`CROWSHELL_TEST_MONITOR=none`): the windows are made, but never shown.
+    pub hidden: bool,
+    /// `CROWSHELL_DEBUG`: frames are traced to stderr.
+    pub trace: bool,
     menu: RefCell<Option<(Window, WindowClass, Mailbox)>>,
 }
 
@@ -69,6 +76,8 @@ impl Shared {
             bodies: Default::default(),
             paused: Default::default(),
             display_on: Cell::new(true),
+            hidden: std::env::var("CROWSHELL_TEST_MONITOR").is_ok_and(|v| v == "none"),
+            trace: std::env::var_os("CROWSHELL_DEBUG").is_some(),
             menu: RefCell::new(None),
         })
     }
@@ -120,6 +129,8 @@ struct Host {
     _display: Option<DisplayWatch>,
     /// Windows coming to the front, closing or moving may uncover a paused gadget.
     hooks: Vec<WinEventHook>,
+    /// The gadgets are in front of the windows.
+    front: bool,
 }
 
 impl Host {
@@ -172,9 +183,17 @@ impl Host {
         }
     }
 
+    fn set_front(&mut self, win: Win, on: bool) {
+        self.front = on;
+        for w in self.windows.values() {
+            w.win().post(frame::RAISE, usize::from(on), 0);
+        }
+        self.set_hooks(win);
+    }
+
     /// Listens for windows that move away from gadgets, while one waits for that.
     fn set_hooks(&mut self, win: Win) {
-        let wanted = !self.shared.paused.borrow().is_empty();
+        let wanted = self.front || !self.shared.paused.borrow().is_empty();
         if wanted && self.hooks.is_empty() {
             use winevent::*;
             set_notify(win, EVENTS);
@@ -236,8 +255,15 @@ impl WindowHandler for Host {
                 }
             }
             PAUSED => self.set_hooks(win),
+            FRONT => self.set_front(win, !self.front),
             EVENTS => {
-                winevent::drain();
+                let (events, _) = winevent::drain();
+                let came = events
+                    .iter()
+                    .any(|e| e.event == winevent::EVENT_SYSTEM_FOREGROUND);
+                if self.front && came {
+                    self.set_front(win, false);
+                }
                 self.wake(true);
             }
             WM_POWERBROADCAST => {
@@ -287,6 +313,7 @@ pub fn run(add: Option<(Kind, Option<(i32, i32)>)>) -> crow_win32::Result<()> {
         first: add,
         _display: None,
         hooks: Vec::new(),
+        front: false,
     };
     // Never shown.
     let opts = window_options("Gadgets", WindowKind::Dock);
@@ -304,6 +331,7 @@ fn tell(add: Option<(Kind, Option<(i32, i32)>)>) -> bool {
     if let Some((kind, at)) = add
         && let Some(i) = Kind::ALL.iter().position(|k| *k == kind)
     {
+        h.allow_foreground(); // a new note takes the keyboard
         h.post(ADD, i, pack(at));
     }
     true
@@ -323,6 +351,13 @@ pub fn add(kind: Kind, at: Option<(i32, i32)>) {
     }
     if let Err(e) = crow_win32::shell::run(&exe.to_string_lossy(), &args) {
         eprintln!("{} not added: {e}", kind.name());
+    }
+}
+
+/// Brings the gadgets in front of the windows, or puts them back.
+pub fn front() {
+    if let Some(h) = Hwnd::find_by_class(CLASS) {
+        h.post(FRONT, 0, 0);
     }
 }
 

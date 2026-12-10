@@ -35,8 +35,9 @@ struct Found {
     icons: Vec<(String, Pixels)>,
 }
 
-#[derive(Default)]
 pub struct Drives {
+    /// How many there will be, before they are read.
+    expected: usize,
     drives: Vec<Shown>,
     icons: Vec<(String, Image)>,
     reading: Option<Receiver<Found>>,
@@ -61,7 +62,12 @@ fn shown(d: files::Drive) -> Option<Shown> {
 
 impl Drives {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            expected: files::drive_letters(),
+            drives: Vec::new(),
+            icons: Vec::new(),
+            reading: None,
+        }
     }
 
     fn read(&mut self, cx: &mut Cx<'_>) {
@@ -71,7 +77,8 @@ impl Drives {
             return cx.win.kill_timer(T_LOOK);
         }
         cx.win.set_timer(T_LOOK, LOOK_MS);
-        if seen == Seen::Covered || self.reading.is_some() {
+        let known = !self.drives.is_empty();
+        if (seen == Seen::Covered && known) || self.reading.is_some() {
             return;
         }
         let have: Vec<String> = self.icons.iter().map(|(r, _)| r.clone()).collect();
@@ -98,8 +105,15 @@ impl Drives {
 
 impl Gadget for Drives {
     fn size(&self) -> (f32, f32) {
-        let n = self.drives.len().max(1) as f32;
+        let n = match self.drives.len() {
+            0 => self.expected.max(1),
+            n => n,
+        } as f32;
         (W, 2.0 * PAD + n * ROW - 6.0)
+    }
+
+    fn has_settings(&self) -> bool {
+        false
     }
 
     fn draw(&self, c: &mut Canvas<'_>, kit: &Kit, look: Look) {

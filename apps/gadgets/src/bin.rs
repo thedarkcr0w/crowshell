@@ -11,10 +11,10 @@ use crow_render::{Canvas, Color, Image, Pixels, Rect};
 use crow_ui::menu::Entry;
 use crow_win32::dragdrop::{self, DropState, Registration, Zone};
 use crow_win32::files::{self, FileOp, Watch};
-use crow_win32::{PxRect, recycle};
+use crow_win32::{PxRect, account, recycle};
 
 use crate::gadget::{
-    Cx, FIRST_ID, Gadget, Grab, Kit, Look, TOLD, Type, bytes_text, card, open_folder, white, work,
+    Cx, FIRST_ID, Gadget, Kit, Look, TOLD, Type, bytes_text, card, open_folder, white, work,
 };
 use crate::store::Opts;
 
@@ -60,20 +60,15 @@ pub struct Bin {
     registered: Option<Registration>,
 }
 
-/// The bin's folders on each drive (each user's own in one of its own).
+/// The user's own folder in each drive's bin.
 fn folders() -> Vec<PathBuf> {
+    let Some(sid) = account::user_sid() else {
+        return Vec::new();
+    };
     files::drives()
         .iter()
-        .filter(|d| d.total.is_some())
-        .filter_map(|d| std::fs::read_dir(format!("{}$Recycle.Bin", d.root)).ok())
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| std::fs::read_dir(p).is_ok())
-        .filter(|p| {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
-            name.is_some_and(|n| n.starts_with("S-1-5-21-"))
-        })
+        .map(|d| PathBuf::from(format!("{}$Recycle.Bin\\{sid}", d.root)))
+        .filter(|p| p.is_dir())
         .collect()
 }
 
@@ -128,19 +123,6 @@ impl Bin {
             (YES, "Empty", Rect::new(8.0, y, 50.0, 22.0)),
             (NO, "Keep", Rect::new(62.0, y, 42.0, 22.0)),
         ]
-    }
-
-    fn set_zone(&self, cx: &Cx<'_>) {
-        let m = (cx.win.client_size_px().0 as i32 - cx.body.width()) / 2;
-        self.drops.borrow_mut().zones = vec![Zone {
-            rect: PxRect {
-                left: m,
-                top: m,
-                right: m + cx.body.width(),
-                bottom: m + cx.body.height(),
-            },
-            folder: PARSING.into(),
-        }];
     }
 }
 
@@ -207,7 +189,16 @@ impl Gadget for Bin {
     }
 
     fn start(&mut self, cx: &mut Cx<'_>) {
-        self.set_zone(cx);
+        // Anywhere on it: what is clear of the window takes nothing.
+        self.drops.borrow_mut().zones = vec![Zone {
+            rect: PxRect {
+                left: 0,
+                top: 0,
+                right: i32::MAX,
+                bottom: i32::MAX,
+            },
+            folder: PARSING.into(),
+        }];
         self.registered = dragdrop::register(cx.win, DROP, self.drops.clone())
             .inspect_err(|e| eprintln!("the bin takes no drops: {e}"))
             .ok();
@@ -216,16 +207,6 @@ impl Gadget for Bin {
 
     fn wake(&mut self, cx: &mut Cx<'_>) {
         self.read(cx);
-    }
-
-    fn grab(&mut self, cx: &mut Cx<'_>, hit: Option<u32>, _x: f32, _y: f32) -> Grab {
-        // Its size may have changed since the last time.
-        self.set_zone(cx);
-        if hit.is_some() {
-            Grab::Click
-        } else {
-            Grab::Move
-        }
     }
 
     fn timer(&mut self, cx: &mut Cx<'_>, _id: usize) {

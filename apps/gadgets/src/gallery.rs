@@ -42,6 +42,7 @@ pub struct Gallery {
     /// The tile the button went down on, and where (screen pixels).
     press: Option<(usize, (i32, i32))>,
     ghost: Option<Ghost>,
+    ghost_class: Option<WindowClass>,
     /// What was added last.
     said: Option<String>,
     tracking: bool,
@@ -56,7 +57,6 @@ enum Hit {
 /// The gadget under the mouse while it is dragged.
 struct Ghost {
     window: Window,
-    _class: WindowClass,
     size: (i32, i32),
 }
 
@@ -72,11 +72,12 @@ impl WindowHandler for GhostWindow {
 }
 
 impl Ghost {
-    fn new(kit: &Kit, g: &dyn Gadget, dpi_of: Win) -> crow_win32::Result<Self> {
-        let class = WindowClass::register(GHOST_CLASS).or_else(|_| {
-            // Registered by a drag before this one.
-            WindowClass::register(&format!("{GHOST_CLASS}.{}", crate::slides::seed()))
-        })?;
+    fn new(
+        kit: &Kit,
+        class: &WindowClass,
+        g: &dyn Gadget,
+        dpi_of: Win,
+    ) -> crow_win32::Result<Self> {
         let opts = WindowOptions {
             title: "Gadget".into(),
             kind: WindowKind::Overlay,
@@ -84,7 +85,7 @@ impl Ghost {
             height_dips: 1.0,
             no_redirection_bitmap: false,
         };
-        let window = Window::create(&class, &opts, Box::new(GhostWindow))?;
+        let window = Window::create(class, &opts, Box::new(GhostWindow))?;
         const EDGE: f32 = 16.0;
         let d = dpi_of.dpi();
         let (w, h) = g.size();
@@ -97,11 +98,7 @@ impl Ghost {
             g.draw(c, kit, Look::default());
             c.set_origin(0.0, 0.0);
         })?;
-        Ok(Self {
-            window,
-            _class: class,
-            size,
-        })
+        Ok(Self { window, size })
     }
 
     fn follow(&self, (x, y): (i32, i32)) {
@@ -131,6 +128,7 @@ impl Gallery {
             scroll: 0.0,
             press: None,
             ghost: None,
+            ghost_class: None,
             said: None,
             tracking: false,
         })
@@ -347,7 +345,13 @@ impl Gallery {
                 && far
                 && let Some(i) = self.shown().get(at)
             {
-                self.ghost = Ghost::new(&self.kit, &*self.samples[*i].1, win)
+                if self.ghost_class.is_none() {
+                    self.ghost_class = WindowClass::register(GHOST_CLASS).ok();
+                }
+                let Some(class) = &self.ghost_class else {
+                    return;
+                };
+                self.ghost = Ghost::new(&self.kit, class, &*self.samples[*i].1, win)
                     .inspect_err(|e| eprintln!("drag picture: {e}"))
                     .ok();
             }

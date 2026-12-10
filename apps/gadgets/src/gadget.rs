@@ -92,7 +92,7 @@ impl Kind {
 
     pub fn make(self, kit: &Kit, opts: &Opts) -> Box<dyn Gadget> {
         match self {
-            Kind::Calendar => Box::new(crate::calendar::Calendar::new()),
+            Kind::Calendar => Box::new(crate::calendar::Calendar::new(opts)),
             Kind::Clock => Box::new(crate::clock::Clock::new(opts)),
             Kind::Meter => Box::new(crate::meter::Meter::new(opts)),
             Kind::Note => Box::new(crate::note::Note::new(kit, opts)),
@@ -198,6 +198,11 @@ pub trait Gadget {
         Pointer::Arrow
     }
 
+    /// Whether [`Gadget::settings`] has any.
+    fn has_settings(&self) -> bool {
+        true
+    }
+
     /// Its own entries in the menu.
     fn settings(&self, _opts: &Opts) -> Vec<Entry> {
         Vec::new()
@@ -252,7 +257,11 @@ impl Cx<'_> {
         let covered = crow_win32::toplevel::covered(self.win.hwnd(), self.body, |h| {
             glass && h.class_name().starts_with("CrowShell.")
         });
-        if covered { Seen::Covered } else { Seen::Yes }
+        if covered && !self.shared.hidden {
+            Seen::Covered
+        } else {
+            Seen::Yes
+        }
     }
 
     /// Says that the gadget stopped its work because nobody sees it ([`Gadget::wake`] is

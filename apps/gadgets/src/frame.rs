@@ -15,7 +15,7 @@ use crow_win32::msg::*;
 use crow_win32::{Layer, Msg, PxRect, Win, WindowHandler, dpi, monitor};
 
 use crate::gadget::{
-    Cx, FIRST_ID, Gadget, Grab, Look, TOLD, TOLD_END, Type, choice, submenu, white,
+    Cx, FIRST_ID, Gadget, Grab, Kit, Look, TOLD, TOLD_END, Type, choice, submenu, white,
 };
 use crate::host::{self, Shared};
 use crate::place::{self, Place};
@@ -25,6 +25,8 @@ use crate::store::{Item, OPACITIES, SIZES};
 const START: u32 = WM_APP + 50;
 /// The gadget should look again ([`Gadget::wake`]); from the host.
 pub const WAKE: u32 = WM_APP + 51;
+/// Come in front of other windows (`wparam` 1), or go back; from the host.
+pub const RAISE: u32 = WM_APP + 52;
 
 const MARGIN: f32 = 36.0;
 /// How far the mouse moves before a press is a drag, in pixels.
@@ -43,11 +45,85 @@ const M_SIZE: usize = 10;
 const M_OPACITY: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Button {
+pub enum Button {
     Close,
     Size,
     Settings,
     Handle,
+}
+
+/// The buttons beside a gadget. They keep their size whatever the gadget's.
+pub struct Strip {
+    bar: Rect,
+    buttons: Vec<(Rect, Button)>,
+    /// The gadget's DIPs for one of its window's.
+    u: f32,
+}
+
+impl Strip {
+    /// On the gadget's left when there is no room on its right.
+    pub fn new(g: &dyn Gadget, left: bool, u: f32) -> Self {
+        let mut kinds = vec![Button::Close, Button::Size];
+        if g.has_settings() {
+            kinds.push(Button::Settings);
+        }
+        kinds.push(Button::Handle);
+        let w = STRIP_W * u;
+        let x = if left {
+            -STRIP_GAP * u - w
+        } else {
+            g.size().0 + STRIP_GAP * u
+        };
+        Self {
+            bar: Rect::new(x, 0.0, w, (kinds.len() as f32 * 20.0 + 4.0) * u),
+            buttons: kinds
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let y = (2.0 + i as f32 * 20.0) * u;
+                    (Rect::new(x + u, y, w - 2.0 * u, 20.0 * u), b)
+                })
+                .collect(),
+            u,
+        }
+    }
+
+    fn at(&self, (x, y): (f32, f32)) -> Option<Button> {
+        let hit = self.buttons.iter().find(|(r, _)| r.contains(x, y));
+        hit.map(|(_, b)| *b)
+    }
+
+    pub fn draw(&self, c: &mut Canvas<'_>, kit: &Kit, hot: Option<Button>) {
+        let (bar, u) = (self.bar, self.u);
+        c.fill_round_rect(bar, 7.0 * u, Color::rgba(24, 26, 32, 0.82));
+        c.stroke_round_rect(bar.inset(0.5 * u, 0.5 * u), 6.5 * u, white(0.18), u);
+        for (r, b) in &self.buttons {
+            let hot = hot == Some(*b);
+            if hot {
+                let color = match b {
+                    Button::Close => Color::rgba(196, 43, 28, 1.0),
+                    _ => white(0.18),
+                };
+                c.fill_round_rect(r.inset(u, u), 5.0 * u, color);
+            }
+            let color = white(if hot { 1.0 } else { 0.8 });
+            let glyph = match b {
+                Button::Close => "\u{E8BB}",
+                Button::Size => "\u{E740}",
+                Button::Settings => "\u{E90F}",
+                Button::Handle => {
+                    for (dx, dy) in (0..6).map(|i| ((i % 2) as f32, (i / 2) as f32)) {
+                        let x = r.x + r.w / 2.0 + (dx * 4.0 - 2.0) * u;
+                        let y = r.y + r.h / 2.0 + (dy * 4.0 - 4.0) * u;
+                        c.fill_ellipse(x, y, u, u, color);
+                    }
+                    continue;
+                }
+            };
+            let size = if *b == Button::Close { 8.5 } else { 10.0 };
+            kit.text(c, glyph, Type::glyph(size * u), *r, color);
+        }
+    }
 }
 
 enum Press {
@@ -180,6 +256,12 @@ impl Frame {
             self.save();
         }
         if self.gadget.size() != self.size {
+            if self.press.is_none()
+                && let Some(p) = &self.item.place
+                && let Some(at) = p.resolve(self.size_px(win), &place::screens())
+            {
+                self.at = at; // from the edges it keeps to
+            }
             self.settle(win);
             self.render(win);
         } else if redraw {
@@ -221,12 +303,14 @@ impl Frame {
         self.settle(win);
         self.with(win, |g, cx| g.start(cx));
         self.render(win);
-        win.set_visible(true);
+        win.set_visible(!self.shared.hidden);
         win.set_layer(self.layer());
         if self.take_focus && std::env::var_os("CROWSHELL_TEST_MONITOR").is_none() {
-            win.show_and_activate();
-            // The messages of it came while this one is being handled.
-            self.set_focus(win, true);
+            // The messages of it come while this one is being handled.
+            if win.show_and_activate() {
+                self.raise(win, true);
+                self.set_focus(win, true);
+            }
         }
     }
 
@@ -261,7 +345,10 @@ impl Frame {
             self.at = at;
         }
         self.settle(win);
-        self.render(win);
+        // Often it was there already.
+        if win.hwnd().rect() != Some(self.window_rect(win)) {
+            self.render(win);
+        }
     }
 
     fn layer(&self) -> Layer {
@@ -272,6 +359,12 @@ impl Frame {
         } else {
             Layer::Desktop
         }
+    }
+
+    /// In front of other windows, or back on the desktop.
+    fn raise(&mut self, win: Win, on: bool) {
+        self.raised = on;
+        win.set_layer(self.layer());
     }
 
     fn set_focus(&mut self, win: Win, on: bool) {
@@ -296,6 +389,7 @@ impl Frame {
             (u32::from(self.item.opacity) * 255 / 100) as u8
         };
         surface.set_presentation(alpha, 0);
+        let started = std::time::Instant::now();
         for _ in 0..2 {
             let r = surface.draw(&self.shared.kit.r, rect, d, |c| self.draw(c, win, off));
             match r {
@@ -306,6 +400,14 @@ impl Frame {
                     break;
                 }
             }
+        }
+        if self.shared.trace {
+            let name = self.item.kind.name();
+            eprintln!(
+                "{name}: frame {} in {:?}",
+                surface.frames(),
+                started.elapsed()
+            );
         }
         self.surface = Some(surface);
     }
@@ -318,85 +420,29 @@ impl Frame {
             // the buttons.
             let hold = Color::rgba(0, 0, 0, 0.008);
             c.fill_rect(Rect::new(0.0, 0.0, self.size.0, self.size.1), hold);
-            if let Some((bar, _)) = &strip {
-                c.fill_rect(bar.inset(-STRIP_GAP - 1.0, 0.0), hold);
+            if let Some(s) = &strip {
+                c.fill_rect(s.bar.inset(-STRIP_GAP - 1.0, 0.0), hold);
             }
         }
         self.gadget.draw(c, &self.shared.kit, self.look);
         if self.look.over
-            && let Some((bar, buttons)) = strip
+            && let Some(s) = strip
         {
-            self.draw_strip(c, bar, &buttons);
+            s.draw(c, &self.shared.kit, self.button);
         }
         c.set_origin(0.0, 0.0);
     }
 
-    /// The buttons beside the gadget: what they are on, and each. They keep their size
-    /// whatever the gadget's.
-    fn strip(&self, win: Win) -> Option<(Rect, Vec<(Rect, Button)>)> {
+    fn strip(&self, win: Win) -> Option<Strip> {
         if self.gadget.own_buttons() {
             return None;
         }
-        let u = 100.0 / self.item.size as f32;
-        let mut kinds = vec![Button::Close, Button::Size];
-        if !self.gadget.settings(&self.item.opts).is_empty() {
-            kinds.push(Button::Settings);
-        }
-        kinds.push(Button::Handle);
         let body = self.body(win);
         let room = dpi::to_px(STRIP_W + STRIP_GAP, win.dpi());
         let left = monitor::containing(body.right - 1, body.top)
             .is_some_and(|m| body.right + room > m.monitor.right);
-        let w = STRIP_W * u;
-        let x = if left {
-            -STRIP_GAP * u - w
-        } else {
-            self.size.0 + STRIP_GAP * u
-        };
-        let bar = Rect::new(x, 0.0, w, (kinds.len() as f32 * 20.0 + 4.0) * u);
-        let buttons = kinds
-            .into_iter()
-            .enumerate()
-            .map(|(i, b)| {
-                let y = (2.0 + i as f32 * 20.0) * u;
-                (Rect::new(x + u, y, w - 2.0 * u, 20.0 * u), b)
-            })
-            .collect();
-        Some((bar, buttons))
-    }
-
-    fn draw_strip(&self, c: &mut Canvas<'_>, bar: Rect, buttons: &[(Rect, Button)]) {
         let u = 100.0 / self.item.size as f32;
-        c.fill_round_rect(bar, 7.0 * u, Color::rgba(24, 26, 32, 0.82));
-        c.stroke_round_rect(bar.inset(0.5 * u, 0.5 * u), 6.5 * u, white(0.18), u);
-        for (r, b) in buttons {
-            let hot = self.button == Some(*b);
-            if hot {
-                let color = match b {
-                    Button::Close => Color::rgba(196, 43, 28, 1.0),
-                    _ => white(0.18),
-                };
-                c.fill_round_rect(r.inset(u, u), 5.0 * u, color);
-            }
-            let color = white(if hot { 1.0 } else { 0.8 });
-            let glyph = match b {
-                Button::Close => "\u{E8BB}",
-                Button::Size => "\u{E740}",
-                Button::Settings => "\u{E90F}",
-                Button::Handle => {
-                    for (dx, dy) in (0..6).map(|i| ((i % 2) as f32, (i / 2) as f32)) {
-                        let x = r.x + r.w / 2.0 + (dx * 4.0 - 2.0) * u;
-                        let y = r.y + r.h / 2.0 + (dy * 4.0 - 4.0) * u;
-                        c.fill_ellipse(x, y, u, u, color);
-                    }
-                    continue;
-                }
-            };
-            let size = if *b == Button::Close { 8.5 } else { 10.0 };
-            self.shared
-                .kit
-                .text(c, glyph, Type::glyph(size * u), *r, color);
-        }
+        Some(Strip::new(&*self.gadget, left, u))
     }
 
     /// A point of the window, in the gadget's DIPs.
@@ -405,12 +451,8 @@ impl Frame {
         (dpi::to_dips(x - m, d), dpi::to_dips(y - m, d))
     }
 
-    fn button_at(&self, win: Win, (x, y): (f32, f32)) -> Option<Button> {
-        self.strip(win)?
-            .1
-            .into_iter()
-            .find(|(r, _)| r.contains(x, y))
-            .map(|(_, b)| b)
+    fn button_at(&self, win: Win, p: (f32, f32)) -> Option<Button> {
+        self.strip(win)?.at(p)
     }
 
     fn inside(&self, (x, y): (f32, f32)) -> bool {
@@ -593,7 +635,7 @@ impl Frame {
 
     fn whole_menu(&self) -> Vec<Entry> {
         let mut v = self.gadget.settings(&self.item.opts);
-        if !v.is_empty() {
+        if self.gadget.has_settings() {
             v.push(Entry::Separator);
         }
         if !self.gadget.own_buttons() {
@@ -673,6 +715,11 @@ impl WindowHandler for Frame {
             WM_CREATE => win.post(START, 0, 0),
             START => self.start(win),
             WAKE => self.with(win, |g, cx| g.wake(cx)),
+            RAISE => {
+                if !self.look.focus {
+                    self.raise(win, m.wparam != 0);
+                }
+            }
             id if id == crow_ui::glass::changed() && id != 0 => {
                 crow_ui::glass::load();
                 self.render(win);
@@ -743,8 +790,7 @@ impl WindowHandler for Frame {
             WM_CHAR => self.with(win, |g, cx| g.char(cx, m.wparam as u16)),
             WM_ACTIVATE => {
                 // One that is written on comes in front, and goes back afterwards.
-                self.raised = (m.wparam & 0xFFFF) as u32 != WA_INACTIVE;
-                win.set_layer(self.layer());
+                self.raise(win, (m.wparam & 0xFFFF) as u32 != WA_INACTIVE);
                 return None;
             }
             WM_SETFOCUS | WM_KILLFOCUS => {

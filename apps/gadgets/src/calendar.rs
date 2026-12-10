@@ -4,6 +4,7 @@ use crow_render::{Canvas, Color, Rect};
 use crow_win32::clock;
 
 use crate::gadget::{Cx, Gadget, Grab, Kit, Look, Type, black, white};
+use crate::store::Opts;
 
 const W: f32 = 148.0;
 const H: f32 = 156.0;
@@ -67,10 +68,14 @@ fn picture((y, m, d): Date, what: &str) -> String {
 }
 
 impl Calendar {
-    pub fn new() -> Self {
+    pub fn new(opts: &Opts) -> Self {
         let today = today();
         Self {
-            side: Side::Day,
+            side: if opts.is_on("month", false) {
+                Side::Month
+            } else {
+                Side::Day
+            },
             shown: today,
             today,
             flip: None,
@@ -84,6 +89,8 @@ impl Calendar {
         } else {
             self.side = to;
         }
+        cx.opts.set_on("month", to == Side::Month);
+        cx.save = true;
         cx.redraw = true;
     }
 
@@ -237,6 +244,10 @@ impl Calendar {
 impl Gadget for Calendar {
     fn size(&self) -> (f32, f32) {
         (W, H)
+    }
+
+    fn has_settings(&self) -> bool {
+        false
     }
 
     fn draw(&self, c: &mut Canvas<'_>, kit: &Kit, look: Look) {
