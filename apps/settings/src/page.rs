@@ -61,6 +61,8 @@ pub trait Page {
     }
     /// A click on nothing.
     fn click_away(&mut self) {}
+    /// The window was minimized: let go of what pictures keep to be drawn with.
+    fn minimized(&self) {}
     /// `view` is the part of the window the page shows in.
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>);
 }
@@ -597,7 +599,7 @@ impl<S: Source> ListPage<S> {
             sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
             glyph: r.text_style(FONT_ICONS, 18.0, N, Align::Center)?,
             button: r.text_style(FONT, 12.0, B, Align::Center)?,
-            measure: Renderer::new()?,
+            measure: r.clone(),
             icons: Default::default(),
         };
         p.reload();
@@ -813,6 +815,11 @@ enum Part<'a> {
 }
 
 impl<S: Source> Page for ListPage<S> {
+    fn minimized(&self) {
+        let icons = self.icons.borrow();
+        icons.values().flatten().for_each(Image::release);
+    }
+
     fn refresh(&mut self) {
         self.source.refresh();
         self.reload();

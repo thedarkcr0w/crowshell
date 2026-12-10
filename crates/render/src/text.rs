@@ -107,6 +107,7 @@ impl TextBlock {
 impl Canvas<'_> {
     /// Draws a block of text with its top left corner at (`x`, `y`).
     pub fn text_block(&mut self, b: &TextBlock, x: f32, y: f32, c: Color) {
+        self.queue(64);
         let brush = self.brush(c);
         // SAFETY: between BeginDraw and EndDraw on a live target; live layout and brush.
         unsafe {

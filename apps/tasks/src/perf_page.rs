@@ -2,14 +2,17 @@
 //! left; the selected device's graph and figures on the right.
 //!
 //! Counters (PDH) are read at every sample while the window is visible, since the Processes
-//! page shows their totals too; NVML (NVIDIA temperature, power, fan, clocks) only while this
-//! page is shown. System facts (processor name, installed memory, GPUs, the network adapter)
+//! page shows their totals too, on a thread of their own ([`Meter`]: opening the first one
+//! takes Windows a sixth of a second); NVML (NVIDIA temperature, power, fan, clocks) only while
+//! this page is shown. System facts (processor name, installed memory, GPUs, the network adapter)
 //! are read when the page opens.
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crow_render::{Canvas, Color, Rect};
 use crow_theme::{FAINT, MUTED, TEXT};
+use crow_win32::Win;
 use crow_win32::adapters::{self, Adapter};
 use crow_win32::nvidia::{Nvml, Sensors};
 use crow_win32::perf::{Counters, Sample};
@@ -76,12 +79,94 @@ impl Device {
     }
 }
 
+/// What [`Meter`] read.
+pub struct Reading {
+    /// `None`: the counters are not available.
+    pub sample: Option<Sample>,
+    sensors: Option<Sensors>,
+    /// The sensors were asked for; the GPU's name, when it has any.
+    sensors_read: bool,
+    gpu_name: Option<String>,
+}
+
+/// The thread that reads the counters. It sleeps until asked.
+pub struct Meter {
+    ask: Sender<bool>,
+    read: Receiver<Reading>,
+    asked: bool,
+}
+
+impl Meter {
+    /// Starts opening the counters. `msg` is posted to `win` with each reading.
+    pub fn start(win: Option<Win>, msg: u32) -> Self {
+        let (ask, asked) = channel::<bool>();
+        let (tell, read) = channel();
+        let run = move || {
+            let counters = Counters::open_by_process().ok();
+            // The first reading after opening is not settled (rate counters need two
+            // collections a moment apart): take it and drop it.
+            let _ = counters.as_ref().map(Counters::sample);
+            let mut nvml: Option<Option<Nvml>> = None;
+            while let Ok(sensors) = asked.recv() {
+                if sensors {
+                    nvml.get_or_insert_with(Nvml::open);
+                } else {
+                    nvml = None; // not shown: let the driver session go
+                }
+                let session = nvml.iter().flatten().next();
+                let reading = Reading {
+                    sample: counters.as_ref().map(Counters::sample),
+                    sensors: session.map(Nvml::sample),
+                    sensors_read: sensors,
+                    gpu_name: session.map(|n| n.name.clone()),
+                };
+                if tell.send(reading).is_err() {
+                    break;
+                }
+                if let Some(w) = win {
+                    w.post(msg, 0, 0);
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("meter".into()).spawn(run) {
+            eprintln!("no performance counters: {e}");
+        }
+        Self {
+            ask,
+            read,
+            asked: false,
+        }
+    }
+
+    /// Asks for a reading, with the GPU's sensors or without. False when the last one has not
+    /// come yet, or none will.
+    pub fn ask(&mut self, sensors: bool) -> bool {
+        if self.asked {
+            return false;
+        }
+        self.asked = self.ask.send(sensors).is_ok();
+        self.asked
+    }
+
+    pub fn take(&mut self) -> Option<Reading> {
+        let r = self.read.try_recv().ok();
+        self.asked &= r.is_none();
+        r
+    }
+
+    /// Asks and waits (snapshots).
+    pub fn read_now(&mut self, sensors: bool) -> Option<Reading> {
+        self.ask(sensors);
+        let r = self.read.recv().ok();
+        self.asked = false;
+        r
+    }
+}
+
 #[derive(Default)]
 pub struct PerfState {
-    counters: Option<Counters>,
-    /// Readings still to drop after opening the counters.
-    warmup: u8,
-    counters_failed: bool,
+    /// A reading has been seen (the first one is dropped).
+    warm: bool,
     pub last: Sample,
     pub cores: Vec<VecDeque<f32>>,
     /// Memory in use, percent.
@@ -100,9 +185,9 @@ pub struct PerfState {
     pub logical: bool,
     /// The CPU graph shows each logical processor's clock.
     pub clocks: bool,
-    nvml: Option<Nvml>,
-    nvml_tried: bool,
     pub sensors: Option<Sensors>,
+    sensors_read: bool,
+    gpu_name: Option<String>,
     cpu_info: Option<sysinfo::Cpu>,
     gpu_info: Vec<sysinfo::Gpu>,
     installed: u64,
@@ -171,58 +256,40 @@ fn up_time(ms: u64) -> String {
 }
 
 impl PerfState {
-    /// Reads the counters (opened at the first sample), and NVML while `on_page`.
-    pub fn sample(&mut self, s: &Sampler, on_page: bool) {
-        if self.counters.is_none() && !self.counters_failed {
-            match Counters::open() {
-                Ok(c) => {
-                    // The first reading after opening is not settled (rate counters need two
-                    // collections a moment apart): take it and drop it.
-                    let _ = c.sample();
-                    self.counters = Some(c);
-                    self.warmup = 1;
-                }
-                Err(_) => self.counters_failed = true,
-            }
+    /// Takes a reading in; returns the GPU use of each process (`None` without counters).
+    pub fn take(&mut self, r: Reading) -> Option<std::collections::HashMap<u32, f64>> {
+        (self.sensors, self.sensors_read) = (r.sensors, r.sensors_read);
+        self.gpu_name = r.gpu_name.or(self.gpu_name.take());
+        let mut r = r.sample?;
+        let gpu = std::mem::take(&mut r.gpu_by_process);
+        if !std::mem::replace(&mut self.warm, true) {
+            return Some(gpu);
         }
-        if let Some(c) = &self.counters {
-            let r = c.sample();
-            if self.warmup > 0 {
-                self.warmup -= 1;
-            } else {
-                if self.cores.len() != r.cores.len() {
-                    self.cores = vec![VecDeque::new(); r.cores.len()];
-                }
-                for (q, v) in self.cores.iter_mut().zip(&r.cores) {
-                    push(q, *v as f32);
-                }
-                push(&mut self.disk_active, r.disk_active.unwrap_or(0.0) as f32);
-                push(&mut self.disk_read, r.disk_read as f32);
-                push(&mut self.disk_write, r.disk_write as f32);
-                push(&mut self.net_down, r.net_down as f32 * 8.0);
-                push(&mut self.net_up, r.net_up as f32 * 8.0);
-                push(&mut self.gpu, r.gpu.unwrap_or(0.0) as f32);
-                push(&mut self.vram, r.vram_used.unwrap_or(0) as f32);
-                self.last = r;
-            }
+        if self.cores.len() != r.cores.len() {
+            self.cores = vec![VecDeque::new(); r.cores.len()];
         }
+        for (q, v) in self.cores.iter_mut().zip(&r.cores) {
+            push(q, *v as f32);
+        }
+        push(&mut self.disk_active, r.disk_active.unwrap_or(0.0) as f32);
+        push(&mut self.disk_read, r.disk_read as f32);
+        push(&mut self.disk_write, r.disk_write as f32);
+        push(&mut self.net_down, r.net_down as f32 * 8.0);
+        push(&mut self.net_up, r.net_up as f32 * 8.0);
+        push(&mut self.gpu, r.gpu.unwrap_or(0.0) as f32);
+        push(&mut self.vram, r.vram_used.unwrap_or(0) as f32);
+        let has_gpu = r.gpu.is_some();
+        self.last = r;
+        has_gpu.then_some(gpu)
+    }
+
+    /// Adds the memory in use to its graph.
+    pub fn sample(&mut self, s: &Sampler) {
         if let Some(m) = s.memory {
             push(
                 &mut self.memory,
                 m.total.saturating_sub(m.available) as f32 / m.total.max(1) as f32 * 100.0,
             );
-        }
-        if on_page {
-            if !self.nvml_tried {
-                self.nvml_tried = true;
-                self.nvml = Nvml::open();
-            }
-            self.sensors = self.nvml.as_ref().map(|n| n.sample());
-        } else if self.nvml.is_some() {
-            // Not shown: let the driver session go.
-            self.nvml = None;
-            self.nvml_tried = false;
-            self.sensors = None;
         }
     }
 
@@ -504,15 +571,14 @@ impl Model {
                 if let Some(l) = sn.load_pct {
                     small.push(("Load (driver)", format!("{l}%")));
                 }
-                if p.sensors.is_none() {
+                if p.sensors.is_none() && p.sensors_read {
                     small.push(("Sensors", "NVIDIA driver not found".into()));
                 }
                 Facts {
                     title: "GPU 0",
                     name: p
-                        .nvml
-                        .as_ref()
-                        .map(|n| n.name.clone())
+                        .gpu_name
+                        .clone()
                         .or_else(|| p.gpu_info.first().map(|g| g.name.clone()))
                         .unwrap_or_default(),
                     big,
@@ -587,9 +653,8 @@ impl Model {
                 ),
             ),
             Device::Gpu => (
-                p.nvml
-                    .as_ref()
-                    .map(|n| n.name.clone())
+                p.gpu_name
+                    .clone()
                     .or_else(|| p.gpu_info.first().map(|g| g.name.clone()))
                     .unwrap_or_default(),
                 match (p.last.gpu, p.sensors.and_then(|s| s.temp_c)) {

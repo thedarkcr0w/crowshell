@@ -284,6 +284,7 @@ struct Model {
 }
 
 impl Model {
+    /// No page is open yet ([`Model::open_section`]).
     fn new() -> crow_render::Result<Self> {
         let r = Renderer::new()?;
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
@@ -326,10 +327,6 @@ impl Model {
             nav_scroll: 0.0,
             win: None,
             scroll: 0.0,
-        })
-        .map(|mut m| {
-            m.open_section(SEC_SYSTEM);
-            m
         })
     }
 
@@ -1544,6 +1541,16 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_SIZE if m.wparam == SIZE_MINIMIZED => {
+                if let Some(s) = &mut self.surface {
+                    s.release();
+                }
+                self.model.icons.values().flatten().for_each(Image::release);
+                self.model.personal.iter().for_each(|p| p.release());
+                let pages = self.model.page.iter().chain(&self.model.kept);
+                pages.for_each(|(_, p)| p.minimized());
+                Some(0)
+            }
             WM_SIZE => {
                 win.invalidate();
                 Some(0)
@@ -1712,7 +1719,11 @@ impl WindowHandler for App {
                         a.table.wheel(notches, area);
                     }
                 } else {
+                    let before = self.model.scroll;
                     self.model.scroll_by(notches, size);
+                    if self.model.scroll == before {
+                        return Some(0);
+                    }
                 }
                 win.invalidate();
                 Some(0)
@@ -1983,9 +1994,11 @@ fn tell_dock() {
 }
 
 fn run(section: usize) -> crow_win32::Result<()> {
-    // One Settings window: an open one switches to the page asked for and comes forward.
+    // One Settings window: an open one switches to the page asked for and comes forward (but
+    // never in a check, which would pull the user out of what they are doing).
     let show_section = msg::register(SHOW_SECTION);
-    if let Some(open) = Hwnd::find_by_class(CLASS) {
+    let checking = std::env::var_os("CROWSHELL_TEST_MONITOR").is_some();
+    if let Some(open) = Hwnd::find_by_class(CLASS).filter(|_| !checking) {
         open.post(show_section, section, 0);
         open.activate();
         return Ok(());
@@ -2032,12 +2045,12 @@ fn run(section: usize) -> crow_win32::Result<()> {
 /// CROWSHELL_SNAPSHOT_DISPLAY_DEMO shows the Display page's countdown and rate list (nothing
 /// is changed).
 fn snapshot(path: &str) -> crow_win32::Result<()> {
-    let mut m = Model::new()?;
-    m.opaque = true;
     let section = std::env::var("CROWSHELL_SNAPSHOT_SECTION")
         .ok()
         .and_then(|v| section_by_name(&v))
         .unwrap_or(0);
+    let mut m = Model::new()?;
+    m.opaque = true;
     m.open_section(section);
     if let Some((_, p)) = &mut m.page {
         p.settle();

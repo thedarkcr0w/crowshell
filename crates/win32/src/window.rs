@@ -24,11 +24,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
     DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE, WM_NCDESTROY,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE,
+    WM_NCDESTROY, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -101,6 +101,9 @@ impl WindowClass {
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(PCWSTR::null())? }.into();
         // SAFETY: IDC_ARROW is a predefined system cursor; no instance handle is needed.
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
+        // The program's own icon, resource 1 (build/resources.rs); none is not an error.
+        // SAFETY: an integer resource id in the form the API documents; the icon is shared.
+        let icon = unsafe { LoadIconW(Some(hinstance), PCWSTR(core::ptr::without_provenance(1))) };
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: if double_clicks {
@@ -111,6 +114,7 @@ impl WindowClass {
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance,
             hCursor: cursor,
+            hIcon: icon.unwrap_or_default(),
             lpszClassName: PCWSTR(name.as_ptr()),
             ..Default::default()
         };
@@ -355,8 +359,12 @@ impl Window {
     }
 
     /// Centers the window in `area` (virtual-screen pixels) and shows it without taking focus.
-    /// Used to run test windows on another display without disturbing what the user is doing.
+    /// Used to run test windows on another display without disturbing what the user is doing;
+    /// in an empty area it stays hidden.
     pub fn show_inactive_in(&self, area: PxRect) {
+        if area.width() <= 0 {
+            return;
+        }
         let mut r = RECT::default();
         // SAFETY: valid owned window; `r` outlives the call.
         let _ = unsafe {
@@ -457,14 +465,37 @@ impl Win {
         let _ = unsafe { InvalidateRect(Some(self.0.raw()), None, false) };
     }
 
+    /// Schedules a repaint of one part of the client area (physical pixels).
+    pub fn invalidate_rect(self, r: PxRect) {
+        let r = RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        // SAFETY: `r` outlives the call.
+        let _ = unsafe { InvalidateRect(Some(self.0.raw()), Some(&r), false) };
+    }
+
     /// Validates the update region around `f`. Every `WM_PAINT` handler must call this,
     /// or Windows keeps sending `WM_PAINT` and the window renders continuously.
     pub fn paint<R>(self, f: impl FnOnce() -> R) -> R {
+        self.paint_part(|_| f())
+    }
+
+    /// [`Win::paint`], telling `f` which part of the client area (physical pixels) needs
+    /// painting.
+    pub fn paint_part<R>(self, f: impl FnOnce(PxRect) -> R) -> R {
         let mut ps = PAINTSTRUCT::default();
         // SAFETY: `ps` outlives both calls; BeginPaint/EndPaint are paired on all paths
         // because `f` cannot unwind (panic = "abort").
         unsafe { BeginPaint(self.0.raw(), &mut ps) };
-        let r = f();
+        let r = f(PxRect {
+            left: ps.rcPaint.left,
+            top: ps.rcPaint.top,
+            right: ps.rcPaint.right,
+            bottom: ps.rcPaint.bottom,
+        });
         // SAFETY: as above.
         let _ = unsafe { EndPaint(self.0.raw(), &ps) };
         r

@@ -16,11 +16,13 @@
 pub mod glass;
 mod image;
 mod layered;
+mod mono;
 mod photo;
 mod surface;
+mod target;
 mod text;
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::E_NOINTERFACE;
@@ -40,6 +42,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry,
     ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
+use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -57,6 +60,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 pub use image::{Image, Pixels};
 pub use layered::{LayeredParts, LayeredSurface};
+pub use mono::MonoFont;
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use surface::Surface;
 pub use text::TextBlock;
@@ -90,6 +94,21 @@ impl Color {
 
     pub const fn with_alpha(self, a: f32) -> Self {
         Self { a, ..self }
+    }
+
+    /// This color drawn on top of `below`.
+    pub fn over(self, below: Color) -> Color {
+        let a = self.a + below.a * (1.0 - self.a);
+        if a <= 0.0 {
+            return Color::TRANSPARENT;
+        }
+        let mix = |x: f32, y: f32| (x * self.a + y * below.a * (1.0 - self.a)) / a;
+        Color {
+            r: mix(self.r, below.r),
+            g: mix(self.g, below.g),
+            b: mix(self.b, below.b),
+            a,
+        }
     }
 
     fn d2d(self) -> D2D1_COLOR_F {
@@ -176,7 +195,9 @@ pub enum Frame {
     Empty,
 }
 
-/// Process-wide factories. Create one per UI thread and share it between surfaces.
+/// Process-wide factories. Create one per UI thread and share it between surfaces (clones use
+/// the same factories).
+#[derive(Clone)]
 pub struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -363,12 +384,21 @@ pub struct Canvas<'a> {
     brush: &'a ID2D1SolidColorBrush,
     target_id: u64,
     size: (f32, f32),
+    /// Where drawing waits to be done, and about how much of it does.
+    queue: Option<&'a ID3D11DeviceContext>,
+    queued: Cell<usize>,
+    /// The color the frame was cleared to, and whether that is still all there is.
+    base: Option<Color>,
+    bare: bool,
     origin: (f32, f32),
     /// How the surface is see-through; `None` when it is not ([`Canvas::panel`]).
     glass: Option<glass::Glass>,
     /// The panels drawn in this frame, for the glass behind them.
     panels: Vec<(Rect, f32)>,
 }
+
+/// The most that waits, in shapes and characters (a screen of text is several thousand).
+const MAX_QUEUED: usize = 1600;
 
 impl<'a> Canvas<'a> {
     fn new(
@@ -382,9 +412,39 @@ impl<'a> Canvas<'a> {
             brush,
             target_id,
             size,
+            queue: None,
+            queued: Cell::new(0),
+            base: None,
+            bare: false,
             origin: (0.0, 0.0),
             glass: None,
             panels: Vec::new(),
+        }
+    }
+
+    /// Has what is drawn done a piece at a time. WARP otherwise collects a whole frame's work
+    /// (over a kilobyte for every character: several megabytes for a window full of text), and
+    /// keeps the memory.
+    fn in_pieces(mut self, context: &'a ID3D11DeviceContext) -> Self {
+        self.queue = Some(context);
+        self
+    }
+
+    /// `work` more shapes or characters are about to be drawn.
+    fn queue(&mut self, work: usize) {
+        self.bare = false;
+        let waiting = self.queued.get() + work;
+        self.queued.set(waiting);
+        if let Some(q) = self.queue
+            && waiting > MAX_QUEUED
+        {
+            self.queued.set(work);
+            // SAFETY: between BeginDraw and EndDraw on a live target of this device. A failure
+            // is reported again by EndDraw.
+            unsafe {
+                let _ = self.rt.Flush(None, None);
+                q.Flush();
+            }
         }
     }
 
@@ -485,7 +545,8 @@ impl<'a> Canvas<'a> {
         self.size
     }
 
-    fn brush(&self, c: Color) -> &ID2D1SolidColorBrush {
+    fn brush(&mut self, c: Color) -> &'a ID2D1SolidColorBrush {
+        self.queue(8);
         // SAFETY: live brush; the color struct outlives the call.
         unsafe { self.brush.SetColor(&c.d2d()) };
         self.brush
@@ -525,6 +586,7 @@ impl<'a> Canvas<'a> {
 
     /// Runs `f` with drawing clipped to `r`.
     pub fn clip(&mut self, r: Rect, f: impl FnOnce(&mut Self)) {
+        self.bare = false;
         // SAFETY: between BeginDraw and EndDraw; push and pop are paired because `f` cannot
         // unwind (panic = "abort").
         unsafe {
@@ -536,15 +598,60 @@ impl<'a> Canvas<'a> {
         unsafe { self.rt.PopAxisAlignedClip() };
     }
 
+    /// Gives every pixel (inside the clip) this color.
     pub fn clear(&mut self, c: Color) {
+        (self.base, self.bare) = (Some(c), true);
         // SAFETY: called between BeginDraw and EndDraw on a live target.
         unsafe { self.rt.Clear(Some(&c.d2d())) };
     }
 
     pub fn fill_rect(&mut self, r: Rect, c: Color) {
+        // The window's background: blending it with every pixel is dear, and all of them are
+        // the same.
+        let all = r.x <= 0.0 && r.y <= 0.0 && r.right() >= self.size.0 && r.bottom() >= self.size.1;
+        if let (true, true, Some(base)) = (all, self.bare && self.origin == (0.0, 0.0), self.base) {
+            return self.clear(c.over(base));
+        }
         let b = self.brush(c);
         // SAFETY: as above; `r` is converted to a temporary that outlives the call.
         unsafe { self.rt.FillRectangle(&r.d2d(), b) };
+    }
+
+    /// [`Canvas::fill_round_rect`] for a large area in which nothing was drawn since the frame
+    /// was cleared: nearly all of it can be given its color without blending, for a fraction
+    /// of the work in software.
+    pub fn fill_round_rect_on_base(&mut self, r: Rect, radius: f32, c: Color) {
+        let mut dpi = (96.0, 96.0);
+        // SAFETY: live target; out-pointers outlive the call.
+        unsafe { self.rt.GetDpi(&mut dpi.0, &mut dpi.1) };
+        let k = dpi.0 / 96.0;
+        let (ox, oy) = self.origin;
+        // The middle, from pixel to pixel, clear of the corners and the edges.
+        let left = ((r.x + ox) * k).ceil() + 1.0;
+        let right = ((r.right() + ox) * k).floor() - 1.0;
+        let top = ((r.y + oy + radius) * k).ceil();
+        let bottom = ((r.bottom() + oy - radius) * k).floor();
+        let base = match self.base {
+            Some(b) if right > left && bottom > top => b,
+            _ => return self.fill_round_rect(r, radius, c),
+        };
+        let x = (left / k - ox, right / k - ox);
+        let y = (top / k - oy, bottom / k - oy);
+        let edges = [
+            (r.x - 1.0, r.y - 1.0, r.right() + 1.0, y.0),
+            (r.x - 1.0, y.1, r.right() + 1.0, r.bottom() + 1.0),
+            (r.x - 1.0, y.0, x.0, y.1),
+            (x.1, y.0, r.right() + 1.0, y.1),
+        ];
+        for (x0, y0, x1, y1) in edges {
+            self.clip(Rect::new(x0, y0, x1 - x0, y1 - y0), |t| {
+                t.fill_round_rect(r, radius, c)
+            });
+        }
+        let middle = Rect::new(x.0, y.0, x.1 - x.0, y.1 - y.0);
+        let flat = c.over(base);
+        // SAFETY: between BeginDraw and EndDraw on a live target; Clear keeps to the clip.
+        self.clip(middle, |t| unsafe { t.rt.Clear(Some(&flat.d2d())) });
     }
 
     pub fn fill_round_rect(&mut self, r: Rect, radius: f32, c: Color) {
@@ -692,6 +799,7 @@ impl<'a> Canvas<'a> {
             },
             endPoint: Vector2 { x: to.0, y: to.1 },
         };
+        self.queue(32);
         // SAFETY: live target; the stop array and property struct outlive the calls. The brush
         // is created per call: frames are rare, and gradients are few.
         unsafe {
@@ -729,7 +837,8 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn bitmap(&self, img: &Image) -> Option<ID2D1Bitmap> {
+    fn bitmap(&mut self, img: &Image) -> Option<ID2D1Bitmap> {
+        self.queue(16);
         let mut cache = img.cache.borrow_mut();
         if let Some((id, b)) = cache.as_ref()
             && *id == self.target_id
@@ -865,6 +974,7 @@ impl<'a> Canvas<'a> {
 
     /// Draws UTF-16 text in `r`, clipped and trimmed to it.
     pub fn text(&mut self, text: &[u16], style: &TextStyle, r: Rect, c: Color) {
+        self.queue(text.len());
         let b = self.brush(c);
         // SAFETY: as above; `text` is a valid slice for the duration of the call.
         unsafe {
