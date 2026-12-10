@@ -6163,6 +6163,16 @@ impl WindowHandler for App {
                 {
                     self.again = self.model.path_at(k).cloned();
                 }
+                // It is seen at once which one was clicked.
+                if let Some(Hit::Row(k)) = hit
+                    && plain
+                    && self.model.rename.is_none()
+                    && !self.model.is_sel(k)
+                    && !self.model.beside_name(k, Self::size(win), dx)
+                {
+                    self.model.select_only(k);
+                    win.invalidate();
+                }
                 if let (Some(Hit::Pick(pick::Id::Name)), Some(p)) = (hit, &mut self.model.pick) {
                     p.typing = true;
                     p.press(win, &self.model.renderer, (dx, dy), false);

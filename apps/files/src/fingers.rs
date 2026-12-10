@@ -252,6 +252,94 @@ fn names_are_changed_one_after_the_other() {
 }
 
 #[test]
+fn what_is_typed_in_the_fields() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("fields", &["sub/", "a.txt", "b.png", "c.txt"]);
+    h.key(0x72); // F3
+    h.text("*.txt");
+    h.look(|app, _| {
+        assert!(app.model.searching);
+        assert_eq!(app.model.view.len(), 2);
+    });
+    // Nothing happens to files from there, and it doesn't go up.
+    h.key(VK_DELETE.0);
+    h.key(VK_BACK.0);
+    h.text("\u{8}");
+    h.look(|app, _| assert_eq!(app.model.query, "*.tx"));
+    h.text("t");
+    // Into the list, and what is found stays selected when all is seen again.
+    h.key(VK_DOWN.0);
+    h.key(VK_DOWN.0);
+    h.look(|app, _| {
+        assert!(!app.model.searching);
+        assert_eq!(chosen(app), ["c.txt"]);
+    });
+    h.key(VK_ESCAPE.0);
+    h.look(|app, _| {
+        assert_eq!(app.model.view.len(), 4);
+        assert_eq!(chosen(app), ["c.txt"]);
+    });
+    // Sorted another way: still that one.
+    h.look(|app, _| {
+        app.model.sort_by(crate::Sort::Size);
+        assert_eq!(chosen(app), ["c.txt"]);
+    });
+    // The path bar: from here, and back.
+    h.key(0x73); // F4
+    h.text("sub");
+    h.key(VK_RETURN.0);
+    h.look(|app, _| assert!(app.model.cwd.ends_with("sub"), "{:?}", app.model.cwd));
+    h.key(0x73);
+    h.text("..");
+    h.key(VK_RETURN.0);
+    let dir = h.dir.clone();
+    h.look(move |app, _| {
+        assert_eq!(app.model.cwd, dir);
+        assert!(dir.join("c.txt").is_file());
+    });
+    h.end();
+}
+
+#[test]
+fn the_list_is_dragged_by_its_bar() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let many: Vec<String> = (0..80).map(|i| format!("a{i:02}.txt")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let h = Hands::new("bar", &many);
+
+    h.look(move |app, win| {
+        let (_, thumb) = app.model.scrollbar(App::size(win)).unwrap();
+
+        // Where it is now isn't known when the messages are posted: they are sent from here.
+        let post = |id, w, y: f32| {
+            let d = win.dpi();
+            let (x, y) = (dpi::to_px(thumb.x + 4.0, d), dpi::to_px(y, d));
+            win.post(id, w, (y as isize) << 16 | x as isize);
+        };
+        post(WM_LBUTTONDOWN, 1, thumb.y + 4.0);
+        post(WM_MOUSEMOVE, 1, thumb.y + 2000.0);
+        post(WM_LBUTTONUP, 0, thumb.y + 2000.0);
+        win.post(LOOK, 0, 0);
+    });
+    h.checks.borrow_mut().push_back(Box::new(|app, win| {
+        let most = app.model.max_scroll(App::size(win));
+        assert!(most > 500.0 && app.model.scroll == most);
+        assert!(app.model.bar_held.is_none() && chosen(app).is_empty());
+        win.post(WM_CLOSE, 0, 0);
+    }));
+    msg::run_message_loop();
+    let Hands {
+        window,
+        dir,
+        checks,
+        ..
+    } = h;
+    assert!(checks.borrow().is_empty());
+    drop(window);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_new_folder_is_seen() {
     let _com = crow_win32::com::init_ole().unwrap();
     let many: Vec<String> = (0..60).map(|i| format!("a{i:02}/")).collect();

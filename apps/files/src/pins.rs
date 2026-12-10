@@ -60,7 +60,7 @@ mod tests {
     fn parses_skipping_blanks_and_repeats() {
         let p = parse("C:\\Games\n\n  D:\\Music  \nc:\\games\n");
         assert_eq!(p, [PathBuf::from("C:\\Games"), PathBuf::from("D:\\Music")]);
-        let many: String = (0..20).map(|i| format!("C:\\f{i}\n")).collect();
+        let many: String = (0..MAX + 10).map(|i| format!("C:\\f{i}\n")).collect();
         assert_eq!(parse(&many).len(), MAX);
     }
 }
