@@ -15,6 +15,7 @@ windows = { version = "=0.101.0", default-features = false, features = ["std"] }
 windows-core = { version = "=0.101.0", default-features = false, features = ["std", "proc-macros"] }
 windows-numerics = { version = "=0.101.0", default-features = false }
 windows-collections = { version = "=0.101.0", default-features = false }
+crow-agent = { path = "crates/agent" }
 crow-win32 = { path = "crates/win32" }
 crow-render = { path = "crates/render" }
 crow-config = { path = "crates/config" }

@@ -1,6 +1,7 @@
 //! What Windows' Credential Manager keeps for the signed-in user: names for websites, apps and
 //! servers. The passwords themselves are never read here: the list leaves them where they are,
-//! and what is written goes to Windows and is wiped.
+//! and what is written goes to Windows and is wiped. Only secrets that CrowShell itself put
+//! there are read again ([`own`]).
 //!
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credenumeratew>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credwritew>
@@ -11,7 +12,8 @@ use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Security::Credentials::{
     CRED_PERSIST_ENTERPRISE, CRED_PERSIST_SESSION, CRED_TYPE, CRED_TYPE_DOMAIN_CERTIFICATE,
     CRED_TYPE_DOMAIN_EXTENDED, CRED_TYPE_DOMAIN_PASSWORD, CRED_TYPE_GENERIC,
-    CRED_TYPE_GENERIC_CERTIFICATE, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredWriteW,
+    CRED_TYPE_GENERIC_CERTIFICATE, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW,
+    CredWriteW,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -122,6 +124,56 @@ pub fn add(kind: Kind, target: &str, user: &str, password: &str) -> crate::Resul
     let r = unsafe { CredWriteW(&c, 0) };
     wipe(&mut secret);
     r
+}
+
+/// What CrowShell's own secrets are called, followed by what each is for.
+const OURS: &str = "CrowShell: ";
+
+/// Keeps a secret of CrowShell's own, or (`None`) forgets it.
+pub fn set_own(name: &str, secret: Option<&str>) -> crate::Result<()> {
+    let target = format!("{OURS}{name}");
+    if let Some(s) = secret {
+        return add(Kind::Generic, &target, "CrowShell", s);
+    }
+    let target = crate::wide(&target);
+    // SAFETY: a NUL-terminated name.
+    match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) } {
+        Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
+        r => r,
+    }
+}
+
+/// A secret [`set_own`] kept.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credreadw>
+pub fn own(name: &str) -> Option<String> {
+    let target = crate::wide(&format!("{OURS}{name}"));
+    let mut p: *mut CREDENTIALW = core::ptr::null_mut();
+    // SAFETY: a NUL-terminated name and an out-pointer to a local; on success it points at a
+    // valid structure with `CredentialBlobSize` bytes of UTF-16 ([`add`] wrote them), read
+    // before it is freed, once.
+    unsafe {
+        CredReadW(
+            PCWSTR(target.as_ptr()),
+            CRED_TYPE_GENERIC,
+            None,
+            (&raw mut p).cast(),
+        )
+        .ok()?;
+        let c = &*p;
+        let mut units: Vec<u16> = match c.CredentialBlob.is_null() {
+            true => Vec::new(),
+            false => core::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .collect(),
+        };
+        let s = String::from_utf16_lossy(&units);
+        wipe(&mut units);
+        CredFree(p as *const _);
+        Some(s)
+    }
 }
 
 /// Overwrites what was secret.

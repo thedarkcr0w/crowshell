@@ -1,0 +1,13 @@
+[package]
+name = "crow-agent"
+description = "The PC helper: which language model suits this PC, downloading it, running it, talking with it, and what it may look up and suggest."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crow-win32.workspace = true
+
+[lints]
+workspace = true

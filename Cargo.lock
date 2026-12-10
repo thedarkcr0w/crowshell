@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "crow-agent"
+version = "0.0.1"
+dependencies = [
+ "crow-win32",
+]
+
+[[package]]
 name = "crow-config"
 version = "0.0.1"
 
