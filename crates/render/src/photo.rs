@@ -1,6 +1,6 @@
 //! Decoding whole pictures for viewing: scaled while decoding, turned the way the camera was
 //! held (EXIF orientation), converted to sRGB from the picture's own color profile, and
-//! animated GIFs composed into full frames. Slow for big files: call it on a worker thread
+//! animated GIFs and WebPs composed into full frames. Slow for big files: call it on a worker thread
 //! with its own COM apartment and [`Renderer`].
 //!
 //! - <https://learn.microsoft.com/en-us/windows/win32/wic/-wic-lh>
@@ -198,10 +198,13 @@ impl Renderer {
         }
     }
 
-    /// The frames of an animated GIF, composed, or `None` for a still picture (or an
+    /// The frames of an animated GIF or WebP, composed, or `None` for a still picture (or an
     /// animation too large to keep in memory).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/wincodec/ne-wincodec-wicwebpanmfproperties>
     pub fn decode_animation(&self, path: &str) -> Result<Option<Vec<AnimationFrame>>> {
-        if !path.to_ascii_lowercase().ends_with(".gif") {
+        let name = path.to_ascii_lowercase();
+        let webp = name.ends_with(".webp");
+        if !webp && !name.ends_with(".gif") {
             return Ok(None);
         }
         let wic = self.wic()?;
@@ -212,8 +215,29 @@ impl Renderer {
             if count < 2 {
                 return Ok(None);
             }
-            let q = decoder.GetMetadataQueryReader()?;
             let first = frame_size(&decoder.GetFrame(0)?)?;
+            if webp {
+                // Its frames are read as they are seen.
+                let (w, h) = first;
+                if u64::from(w) * u64::from(h) * 4 * u64::from(count) > MAX_ANIMATION {
+                    return Ok(None);
+                }
+                let mut frames = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let f = decoder.GetFrame(i)?;
+                    if frame_size(&f)? != first {
+                        return Ok(None);
+                    }
+                    let ms = f.GetMetadataQueryReader().ok();
+                    let ms = ms.and_then(|q| number(&q, "/ANMF/FrameDuration"));
+                    frames.push(AnimationFrame {
+                        pixels: read_pixels(wic, &f.cast()?, w, h)?,
+                        ms: ms.filter(|ms| (11..60_000).contains(ms)).unwrap_or(100),
+                    });
+                }
+                return Ok(Some(frames));
+            }
+            let q = decoder.GetMetadataQueryReader()?;
             let w = number(&q, "/logscrdesc/Width").filter(|&n| n > 0);
             let h = number(&q, "/logscrdesc/Height").filter(|&n| n > 0);
             let (w, h) = (w.unwrap_or(first.0), h.unwrap_or(first.1));
@@ -431,6 +455,40 @@ mod tests {
         assert_eq!(fit_within((4000, 3000), (1000, 1000)), (1000, 750));
         assert_eq!(fit_within((300, 200), (1000, 1000)), (300, 200));
         assert_eq!(fit_within((10_000, 1), (100, 100)), (100, 1));
+    }
+
+    #[test]
+    fn a_webp_that_moves() {
+        // Two frames, 6 x 4: red for 70 ms; a blue dot in it for 130 ms.
+        #[rustfmt::skip]
+        let webp: &[u8] = &[
+            82, 73, 70, 70, 134, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88,
+            10, 0, 0, 0, 18, 0, 0, 0, 5, 0, 0, 3, 0, 0, 65, 78,
+            73, 77, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65, 78, 77, 70,
+            40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 3, 0, 0,
+            70, 0, 0, 2, 86, 80, 56, 76, 15, 0, 0, 0, 47, 5, 192, 0,
+            0, 7, 16, 253, 143, 254, 7, 34, 162, 255, 1, 0, 65, 78, 77, 70,
+            42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0,
+            130, 0, 0, 0, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 64, 0,
+            16, 15, 16, 49, 255, 243, 31, 140, 17, 136, 232, 127, 8, 0,
+        ];
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let path = std::env::temp_dir().join(format!("crow-anim-{}.webp", std::process::id()));
+        std::fs::write(&path, webp).unwrap();
+        let name = path.to_string_lossy();
+        // Where Windows has the part that reads them (it comes with Windows 11).
+        if r.decode_photo(&name, (100, 100), 0).is_ok() {
+            let frames = r.decode_animation(&name).unwrap().unwrap();
+            let ms: Vec<u32> = frames.iter().map(|f| f.ms).collect();
+            assert_eq!(ms, [70, 130]);
+            let dot = |f: &AnimationFrame| f.pixels.data[28..32].to_vec();
+            assert_eq!(dot(&frames[0]), [0, 0, 255, 255]);
+            assert_eq!(dot(&frames[1]), [255, 0, 0, 255]);
+            // What did not change is there too.
+            assert_eq!(frames[1].pixels.data[..4], [0, 0, 255, 255]);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
