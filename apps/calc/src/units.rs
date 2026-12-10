@@ -199,7 +199,14 @@ pub const KINDS: [Kind; 12] = [
 ];
 
 pub fn convert(v: f64, from: &Unit, to: &Unit) -> f64 {
-    (v + from.offset) * from.factor / to.factor - to.offset
+    let to_zero = (v + from.offset) * from.factor / to.factor;
+    let r = to_zero - to.offset;
+    // Where a scale begins elsewhere, what is left of its zero by rounding is none of it.
+    if r.abs() < to.offset.abs() * 1e-14 {
+        0.0
+    } else {
+        r
+    }
 }
 
 /// A converted number: as many digits as mean something.
@@ -241,6 +248,92 @@ mod tests {
             "62.1371192237"
         );
         assert_eq!(c("Angle", 180.0, "Degrees", "Radians"), "3.14159265359");
+        for (kind, v, from, to, wants) in [
+            ("Length", 1.0, "Inches", "Centimeters", "2.54"),
+            ("Length", 1.0, "Miles", "Feet", "5280"),
+            ("Length", 1.0, "Yards", "Meters", "0.9144"),
+            ("Length", 1.0, "Nautical miles", "Meters", "1852"),
+            ("Length", 1.0, "Meters", "Inches", "39.3700787402"),
+            ("Length", 1.0, "Kilometers", "Miles", "0.621371192237"),
+            ("Length", 1.0, "Millimeters", "Micrometers", "1000"),
+            ("Weight", 1.0, "Pounds", "Ounces", "16"),
+            ("Weight", 1.0, "Stone", "Pounds", "14"),
+            ("Weight", 1.0, "US tons", "Pounds", "2000"),
+            ("Weight", 1.0, "Kilograms", "Pounds", "2.20462262185"),
+            ("Weight", 5.0, "Carats", "Grams", "1"),
+            ("Weight", 1.0, "Tonnes", "Milligrams", "1000000000"),
+            ("Temperature", 98.6, "Fahrenheit", "Celsius", "37"),
+            (
+                "Temperature",
+                451.0,
+                "Fahrenheit",
+                "Celsius",
+                "232.777777778",
+            ),
+            ("Temperature", 0.0, "Kelvin", "Fahrenheit", "-459.67"),
+            ("Temperature", 0.0, "Kelvin", "Celsius", "-273.15"),
+            ("Temperature", 32.0, "Fahrenheit", "Celsius", "0"),
+            ("Temperature", -160.0 / 9.0, "Celsius", "Fahrenheit", "0"),
+            ("Temperature", -273.15, "Celsius", "Kelvin", "0"),
+            ("Temperature", -459.67, "Fahrenheit", "Kelvin", "0"),
+            ("Volume", 1.0, "Gallons (US)", "Fluid ounces (US)", "128"),
+            ("Volume", 1.0, "Gallons (US)", "Pints (US)", "8"),
+            ("Volume", 1.0, "Cups (US)", "Tablespoons (US)", "16"),
+            ("Volume", 1.0, "Tablespoons (US)", "Teaspoons (US)", "3"),
+            ("Volume", 1.0, "Gallons (UK)", "Pints (UK)", "8"),
+            (
+                "Volume",
+                1.0,
+                "Gallons (UK)",
+                "Gallons (US)",
+                "1.2009499255",
+            ),
+            ("Volume", 1.0, "Cubic meters", "Liters", "1000"),
+            ("Area", 1.0, "Acres", "Square feet", "43560"),
+            ("Area", 1.0, "Square miles", "Acres", "640"),
+            ("Area", 1.0, "Square feet", "Square inches", "144"),
+            ("Area", 1.0, "Hectares", "Acres", "2.47105381467"),
+            ("Area", 1.0, "Square kilometers", "Hectares", "100"),
+            ("Speed", 60.0, "Miles per hour", "Feet per second", "88"),
+            ("Speed", 1.0, "Knots", "Kilometers per hour", "1.852"),
+            (
+                "Speed",
+                10.0,
+                "Meters per second",
+                "Kilometers per hour",
+                "36",
+            ),
+            ("Time", 1.0, "Weeks", "Hours", "168"),
+            ("Time", 1.0, "Years", "Days", "365.25"),
+            ("Time", 1.0, "Days", "Milliseconds", "86400000"),
+            ("Data", 1.0, "Gibibytes", "Mebibytes", "1024"),
+            ("Data", 1.0, "Bytes", "Bits", "8"),
+            ("Data", 1.0, "Gigabits", "Megabytes", "125"),
+            ("Data", 500.0, "Gigabytes", "Gibibytes", "465.661287308"),
+            ("Energy", 1.0, "Kilowatt-hours", "Kilojoules", "3600"),
+            ("Energy", 1.0, "Kilocalories", "Joules", "4184"),
+            ("Energy", 1.0, "BTU", "Joules", "1055.05585262"),
+            ("Energy", 1.0, "Electronvolts", "Joules", "1.602176634e-19"),
+            ("Power", 1.0, "Horsepower (US)", "Watts", "745.699871582"),
+            ("Power", 1.0, "Horsepower (metric)", "Watts", "735.49875"),
+            (
+                "Power",
+                100.0,
+                "Kilowatts",
+                "Horsepower (metric)",
+                "135.962161730",
+            ),
+            ("Pressure", 1.0, "Atmospheres", "PSI", "14.6959487755"),
+            ("Pressure", 1.0, "Bar", "Kilopascals", "100"),
+            ("Angle", 1.0, "Turns", "Gradians", "400"),
+            ("Angle", 1.0, "Degrees", "Arcseconds", "3600"),
+        ] {
+            let wants = match wants.contains('.') && !wants.contains('e') {
+                true => wants.trim_end_matches('0'),
+                false => wants,
+            };
+            assert_eq!(c(kind, v, from, to), wants, "{v} {from} in {to}");
+        }
         // There and back is where it was.
         for k in &KINDS {
             for a in k.units {

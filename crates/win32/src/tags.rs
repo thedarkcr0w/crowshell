@@ -168,6 +168,145 @@ mod tests {
         assert!(read(Path::new(r"C:\none.mp3")).is_none());
     }
 
+    /// An MP3 with a title and an artist, before 2 s of silence.
+    fn mp3() -> Vec<u8> {
+        let mut frames = Vec::new();
+        for (id, text) in [(b"TIT2", "Sålt 😀"), (b"TPE1", "Ida; Ole")] {
+            let mut t = vec![1, 0xFF, 0xFE];
+            t.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            frames.extend(id);
+            frames.extend((t.len() as u32).to_be_bytes());
+            frames.extend([0, 0]);
+            frames.extend(t);
+        }
+        let mut b = b"ID3\x03\0\0\0\0\0".to_vec();
+        b.push(frames.len() as u8);
+        b.extend(frames);
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        b.extend(frame.repeat(80));
+        b
+    }
+
+    fn comments() -> Vec<u8> {
+        let mut b = Vec::new();
+        for t in ["crow", "TITLE=Salt", "ARTIST=Ida", "TRACKNUMBER=3/9"] {
+            b.extend((t.len() as u32).to_le_bytes());
+            b.extend(t.as_bytes());
+            if t == "crow" {
+                b.extend(3u32.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    /// The start of a FLAC file, without sound.
+    fn flac() -> Vec<u8> {
+        let mut b = b"fLaC\0\0\0\x22\x10\0\x10\0\0\0\0\0\0\0".to_vec();
+        b.extend([0x0A, 0xC4, 0x42, 0xF0, 0, 1, 0x58, 0x88]);
+        b.extend([0; 16]);
+        let c = comments();
+        b.extend([0x84, 0, 0, c.len() as u8]);
+        b.extend(c);
+        b
+    }
+
+    /// An Ogg file's first pages, with one Opus stream.
+    fn ogg() -> Vec<u8> {
+        let mut head = b"OpusHead\x01\x02\0\0\x80\xBB\0\0\0\0\0".to_vec();
+        let mut tags = b"OpusTags".to_vec();
+        tags.extend(comments());
+        let mut b = Vec::new();
+        for (n, body) in [&mut head, &mut tags].into_iter().enumerate() {
+            b.extend(b"OggS\0");
+            b.push(if n == 0 { 2 } else { 0 });
+            b.extend([0; 8]);
+            b.extend(7u32.to_le_bytes());
+            b.extend((n as u32).to_le_bytes());
+            b.extend([0; 4]);
+            b.push(1);
+            b.push(body.len() as u8);
+            b.append(body);
+        }
+        b
+    }
+
+    /// Boxes of an MP4 in each other, without sound.
+    fn mp4() -> Vec<u8> {
+        let part = |id: &[u8; 4], body: &[u8]| {
+            let mut b = (body.len() as u32 + 8).to_be_bytes().to_vec();
+            b.extend(id);
+            b.extend(body);
+            b
+        };
+        let data = part(b"data", b"\0\0\0\x01\0\0\0\0Salt");
+        let list = part(b"ilst", &part(b"\xA9nam", &data));
+        let handler = part(b"hdlr", b"\0\0\0\0\0\0\0\0mdirappl\0\0\0\0\0\0\0\0\0\0");
+        let meta = part(b"meta", &[b"\0\0\0\0", &handler[..], &list].concat());
+        let mut head = vec![0u8; 100];
+        (head[14], head[19]) = (3, 200);
+        let moov = [part(b"mvhd", &head), part(b"udta", &meta)].concat();
+        [
+            part(b"ftyp", b"M4A \0\0\0\0M4A mp42isom"),
+            part(b"moov", &moov),
+        ]
+        .concat()
+    }
+
+    /// Whole files and broken ones: lengths that can't be, ends in the middle.
+    #[test]
+    fn broken_files_do_no_harm() {
+        let _com = crate::com::init_sta();
+        let mut x = 0x2545_F491u32;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        let name =
+            |e: &str| std::env::temp_dir().join(format!("crow-odd-{}.{e}", std::process::id()));
+        for (ending, whole) in [
+            ("mp3", mp3()),
+            ("flac", flac()),
+            ("opus", ogg()),
+            ("ogg", ogg()),
+            ("m4a", mp4()),
+        ] {
+            let f = name(ending);
+            std::fs::write(&f, &whole).unwrap();
+            let t = read(&f);
+            if ending == "mp3" {
+                let t = t.unwrap();
+                assert_eq!((t.title.as_str(), t.seconds.round()), ("Sålt 😀", 2.0));
+            }
+            for _ in 0..40 {
+                let mut b = whole.clone();
+                // Mostly in what is told, not in what is heard.
+                let told = b.len().min(220);
+                for _ in 0..1 + next(4) {
+                    let at = next(told);
+                    match next(4) {
+                        0 => b[at] = next(256) as u8,
+                        1 => b[at..(at + 4).min(told)].fill(0xFF),
+                        2 => b[at..(at + 4).min(told)].fill(0),
+                        _ => b[at] ^= 1 << next(8),
+                    }
+                }
+                if next(4) == 0 {
+                    b.truncate(next(told));
+                }
+                std::fs::write(&f, b).unwrap();
+                let _ = read(&f);
+                if let Ok(mut d) = crate::decode::Decoder::open(&f) {
+                    let _ = d.seek(1.0);
+                    let _ = (d.read(), d.read());
+                }
+            }
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+
     #[test]
     fn writes_what_changed() {
         let _com = crate::com::init_sta();

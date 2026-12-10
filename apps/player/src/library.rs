@@ -275,7 +275,8 @@ pub fn read_list(file: &Path) -> Vec<PathBuf> {
     let Ok(bytes) = std::fs::read(file) else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&bytes);
+    // Older programs write the names as Windows' code page has them.
+    let text = crate::subtitles::text_of(&bytes);
     let dir = file.parent().unwrap_or(Path::new(""));
     text.trim_start_matches('\u{FEFF}')
         .lines()
@@ -359,6 +360,23 @@ mod tests {
         std::fs::write(&list, "\u{FEFF}#EXTM3U\r\nin/c.FLAC\r\n\r\nD:\\z.mp3\n").unwrap();
         let files = read_list(&list);
         assert_eq!(files, [dir.join(r"in\c.FLAC"), PathBuf::from(r"D:\z.mp3")]);
+        // As older programs write them, and what is no list at all.
+        std::fs::write(&list, b"caf\xE9.mp3\r\n").unwrap();
+        let name = read_list(&list)[0].to_string_lossy().into_owned();
+        assert!(name.ends_with(".mp3") && !name.contains('\u{FFFD}'));
+        let mut x = 0x2545_F491u32;
+        for _ in 0..200 {
+            let b: Vec<u8> = (0..200)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect();
+            std::fs::write(&list, b).unwrap();
+            let _ = read_list(&list).iter().filter(|p| playable(p)).count();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

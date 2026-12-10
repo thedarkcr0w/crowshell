@@ -135,6 +135,8 @@ impl Engine {
 struct Thread<F> {
     shared: Arc<Shared>,
     event: F,
+    /// How the device is opened.
+    open: fn(u32) -> crow_win32::Result<Output>,
     out: Option<Output>,
     song: Option<Decoder>,
     next: Option<PathBuf>,
@@ -161,6 +163,7 @@ impl<F: Fn(Event)> Thread<F> {
         Self {
             shared,
             event,
+            open: Output::open,
             out: None,
             song: None,
             next: None,
@@ -330,7 +333,7 @@ impl<F: Fn(Event)> Thread<F> {
             return Ok(());
         };
         if self.out.as_ref().is_none_or(|o| o.rate != rate) {
-            let mut o = Output::open(rate)?;
+            let mut o = (self.open)(rate)?;
             o.resume()?;
             self.out = Some(o);
         }
@@ -376,5 +379,91 @@ impl<F: Fn(Event)> Thread<F> {
         }
         out.wait(Duration::from_millis(100));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// A second of silence, as a file.
+    fn silence(name: &str) -> PathBuf {
+        let mut b = b"RIFF\x24\x3E\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        b.extend(8000u32.to_le_bytes());
+        b.extend(16_000u32.to_le_bytes());
+        b.extend(b"\x02\0\x10\0data\x80\x3E\0\0");
+        b.resize(44 + 16_000, 0);
+        let f = std::env::temp_dir().join(format!("crow-{name}-{}.wav", std::process::id()));
+        std::fs::write(&f, b).unwrap();
+        f
+    }
+
+    /// On a PC without any sound device (or where they are all gone): that is said, for each
+    /// song, and nothing else goes wrong.
+    #[test]
+    fn without_a_device() {
+        let song = silence("no-device");
+        let shared = Arc::new(Shared::default());
+        let (tx, rx) = channel();
+        let (tell, told) = channel();
+        let s = shared.clone();
+        let thread = std::thread::spawn(move || {
+            let _com = com::init_mta();
+            let mut t = Thread::new(s, move |e| tell.send(e).unwrap());
+            t.open = |_| Err(crow_win32::Error::empty());
+            t.run(&rx);
+        });
+        let failed = || told.recv_timeout(Duration::from_secs(20)) == Ok(Event::Failed);
+        for _ in 0..3 {
+            tx.send(Order::Play(song.clone(), 0.3)).unwrap();
+            assert!(failed());
+            assert!(!shared.playing.load(Relaxed));
+        }
+        // Nothing there to go on with.
+        tx.send(Order::Resume).unwrap();
+        tx.send(Order::Seek(5.0)).unwrap();
+        tx.send(Order::Speed(2.0)).unwrap();
+        tx.send(Order::Volume(0.5)).unwrap();
+        tx.send(Order::Equalizer(Some([6.0; 10]))).unwrap();
+        tx.send(Order::Next(Some(song.clone()))).unwrap();
+        tx.send(Order::Pause).unwrap();
+        tx.send(Order::Stop).unwrap();
+        // Nor a file.
+        tx.send(Order::Play(Path::new(r"C:\none.mp3").into(), 0.0))
+            .unwrap();
+        assert!(failed());
+        drop(tx);
+        thread.join().unwrap();
+        assert!(!shared.playing.load(Relaxed) && shared.at().is_finite());
+        let _ = std::fs::remove_file(song);
+    }
+
+    /// What is read for the device, with no device: all of a song and the next one's start.
+    #[test]
+    fn one_song_goes_into_the_next() {
+        let _com = com::init_mta();
+        let (a, b) = (silence("first"), silence("second"));
+        let mut t = Thread::new(Arc::new(Shared::default()), |_| ());
+        t.open = |_| Err(crow_win32::Error::empty());
+        t.order(Order::Play(a.clone(), 0.0));
+        t.order(Order::Next(Some(b.clone())));
+        let mut heard = 0;
+        while !t.over {
+            t.read().unwrap();
+            heard += t.queue.len() / 2;
+            t.queue.clear();
+        }
+        assert_eq!(heard, 16_000);
+        assert_eq!(t.turn.map(|t| t.0), Some(8000));
+        // The place, in and after a jump.
+        t.order(Order::Seek(0.5));
+        assert!(!t.over && t.turn.is_none() && t.shared.at() == 0.5);
+        t.order(Order::Seek(99.0));
+        assert!((t.shared.at() - 0.8).abs() < 0.01);
+        assert!(t.step().is_err());
+        for f in [a, b] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }

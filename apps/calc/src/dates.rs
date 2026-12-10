@@ -160,6 +160,62 @@ mod tests {
     }
 
     #[test]
+    fn known_days() {
+        for (date, weekday, week) in [
+            (d(1, 1, 1), "Monday", 1),
+            (d(1582, 10, 15), "Friday", 41),
+            (d(1776, 7, 4), "Thursday", 27),
+            (d(1900, 1, 1), "Monday", 1),
+            (d(1945, 5, 8), "Tuesday", 19),
+            (d(1970, 1, 1), "Thursday", 1),
+            (d(1989, 11, 9), "Thursday", 45),
+            (d(2000, 2, 29), "Tuesday", 9),
+            (d(2016, 1, 3), "Sunday", 53),
+            (d(2018, 12, 31), "Monday", 1),
+            (d(2020, 12, 31), "Thursday", 53),
+            (d(2027, 1, 1), "Friday", 53),
+            (d(2100, 3, 1), "Monday", 9),
+            (d(9999, 12, 31), "Friday", 52),
+        ] {
+            assert_eq!((date.weekday(), date.week()), (weekday, week), "{date:?}");
+        }
+        let days = |a: Date, b: Date| b.number() - a.number();
+        assert_eq!(days(d(1970, 1, 1), d(2000, 1, 1)), 10_957);
+        assert_eq!(days(d(1970, 1, 1), d(2038, 1, 19)), 24_855);
+        assert_eq!(days(d(1900, 1, 1), d(1901, 1, 1)), 365);
+        assert_eq!(days(d(2000, 1, 1), d(2001, 1, 1)), 366);
+        assert_eq!(days(d(1, 1, 1), d(9999, 12, 31)), 3_652_058);
+    }
+
+    /// Over four hundred years: what is between two dates leads from one to the other, and it
+    /// is what Windows says about weekdays.
+    #[test]
+    fn spans_lead_there() {
+        let mut x = 0x2545_F491u32;
+        let mut next = move |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x % n
+        };
+        for _ in 0..20_000 {
+            let mut one = || {
+                let (y, m) = (1800 + next(400) as i32, 1 + next(12));
+                d(y, m, 1 + next(days_in(y, m)))
+            };
+            let (a, b) = (one(), one());
+            let (a, b) = (a.min(b), a.max(b));
+            let (years, months, rest, all) = between(a, b);
+            assert!(years >= 0 && (0..12).contains(&months) && (0..31).contains(&rest));
+            assert_eq!(a.plus(years, months, rest), b, "{a:?} {b:?}");
+            assert_eq!(a.plus(0, 0, all), b);
+            assert_eq!(b.plus(0, 0, -all), a);
+            let w = crow_win32::clock::weekday(a.y as u16, a.m as u16, a.d as u16);
+            assert_eq!(WEEKDAYS[(w as usize + 6) % 7], a.weekday());
+        }
+    }
+
+    #[test]
     fn spans() {
         assert_eq!(between(d(2024, 2, 29), d(2025, 2, 28)), (1, 0, 0, 365));
         assert_eq!(between(d(2026, 1, 31), d(2026, 3, 1)), (0, 1, 1, 29));
