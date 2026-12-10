@@ -4673,6 +4673,22 @@ fn start_startup_apps() {
         }
         let _ = std::fs::write(m, id.to_string());
     }
+    // Settings > Startup apps: they may wait a little, on a thread of their own.
+    let wait = crow_config::Settings::load().startup_delay;
+    if wait == 0 {
+        start_them();
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("startup-apps".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(wait.into()));
+            let _com = crow_win32::com::init_sta();
+            start_them();
+        });
+}
+
+fn start_them() {
     let me = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().to_lowercase());

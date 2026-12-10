@@ -117,6 +117,17 @@ pub fn list(assoc: &str) -> Vec<Handler> {
     v
 }
 
+/// Every kind of file this PC knows: ".jpg" and so on.
+pub fn known() -> Vec<String> {
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
+    let mut v = crate::installed::subkeys(HKEY_CLASSES_ROOT, "");
+    v.retain(|k| k.len() > 1 && k.starts_with('.') && !k.contains(' '));
+    v.iter_mut().for_each(|k| *k = k.to_lowercase());
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// Opens a file or link with the program that has this id.
 pub fn open(target: &str, id: &str) -> crate::Result<()> {
     let assoc = assoc_of(target).ok_or_else(crate::Error::empty)?;

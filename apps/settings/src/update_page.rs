@@ -291,8 +291,12 @@ impl UpdatePage {
         }
         for p in &s.policies {
             rows.push(
-                Row::new('\u{E72E}', p, "An administrator's policy on this PC says so")
-                    .tone(Tone::Warning),
+                Row::new(
+                    '\u{E72E}',
+                    p,
+                    "An administrator's policy on this PC says so",
+                )
+                .tone(Tone::Warning),
             );
         }
         if let Some(until) = s.paused.as_deref().and_then(put_off) {
@@ -592,7 +596,10 @@ mod tests {
 
     #[test]
     fn put_off_until_when() {
-        assert_eq!(put_off("2999-03-01T10:38:56Z").as_deref(), Some("2999-03-01"));
+        assert_eq!(
+            put_off("2999-03-01T10:38:56Z").as_deref(),
+            Some("2999-03-01")
+        );
         assert_eq!(put_off("2019-03-01T10:38:56Z"), None);
         assert_eq!(put_off("soon"), None);
         assert!(other_products(&["maybe"]).is_err());
