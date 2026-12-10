@@ -68,10 +68,20 @@ pub fn targets(drives: &[files::Drive]) -> Vec<(String, Target)> {
 /// Puts shortcuts to files on the desktop: how many.
 pub fn to_desktop(items: &[PathBuf]) -> Result<usize, String> {
     let desktop = files::known_folder(files::Known::Desktop).ok_or("There is no desktop")?;
-    let mut n = 0;
+    shortcuts(items, Path::new(&desktop)).map(|v| v.len())
+}
+
+/// Makes shortcuts to files in a folder: where they are.
+pub fn shortcuts(items: &[PathBuf], folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut made = Vec::new();
     for p in items {
-        let name = format!("{} - Shortcut", crate::fileops::file_name(p));
-        let lnk = crate::fileops::unique(Path::new(&desktop), &name, "lnk");
+        let name = match p.file_name() {
+            Some(n) => n.to_string_lossy().into_owned(),
+            // A drive.
+            None => p.display().to_string().replace([':', '\\'], ""),
+        };
+        let name = format!("{name} - Shortcut");
+        let lnk = crate::fileops::unique(folder, &name, "lnk");
         let dir = p.parent().filter(|_| p.is_file());
         let what = crow_win32::shortcut::Shortcut {
             target: p.to_string_lossy().into_owned(),
@@ -79,9 +89,9 @@ pub fn to_desktop(items: &[PathBuf]) -> Result<usize, String> {
             ..Default::default()
         };
         crow_win32::shortcut::create(&lnk, &what).map_err(|e| e.message())?;
-        n += 1;
+        made.push(lnk);
     }
-    Ok(n)
+    Ok(made)
 }
 
 /// What a new document begins with.

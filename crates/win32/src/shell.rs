@@ -257,6 +257,20 @@ pub fn app_target(parsing: &str) -> String {
     }
 }
 
+/// Where a folder of Windows' is that is called "shell:startup" or "::{...}", when it is on a
+/// disk. Needs a COM apartment.
+pub fn folder(name: &str) -> Option<String> {
+    crate::explorerless::folder_path(name)
+}
+
+/// Runs a program in a folder, as Explorer does what is typed into its path bar.
+pub fn run_in(program: &str, args: &str, dir: &std::path::Path) -> crate::Result<()> {
+    let dir = dir.to_string_lossy();
+    let (program, args) = crate::explorerless::instead(program, args)?
+        .unwrap_or_else(|| (program.to_string(), args.to_string()));
+    execute_in(w!("open"), &program, &args, QUIET, Some(&dir))
+}
+
 /// Opens a file, folder, program or URI the way the shell would on a double-click. What is
 /// Explorer's (folders, Windows' Settings) opens in CrowShell's apps, and what the user chose
 /// a program for with that ([`crate::handlers`]).

@@ -34,6 +34,14 @@ pub enum Op {
     RenameIn,
 }
 
+impl Op {
+    /// Whether things go to the Recycle Bin, or leave it.
+    pub fn about_the_bin(self) -> bool {
+        use Op::*;
+        matches!(self, Restore | Purge | Empty | File(FileOp::Recycle))
+    }
+}
+
 impl From<FileOp> for Op {
     fn from(f: FileOp) -> Self {
         Op::File(f)
@@ -142,6 +150,8 @@ pub enum Undo {
         from: PathBuf,
         to: PathBuf,
     },
+    /// Several at once: what each was called, and is now.
+    Renames(Vec<(PathBuf, PathBuf)>),
     /// A new folder: recycled by the undo.
     Created(PathBuf),
     /// Copies: recycled by the undo.
@@ -195,6 +205,7 @@ impl Undo {
         };
         match self {
             Undo::Rename { to, .. } => format!("Undo renaming {}", file_name(to)),
+            Undo::Renames(v) => format!("Undo renaming {} items", v.len()),
             Undo::Created(p) => format!("Undo making {}", file_name(p)),
             Undo::Copied(v) => format!("Undo copying {}", n(v)),
             Undo::Recycled(t) => match t.items.as_slice() {
@@ -217,6 +228,7 @@ impl Undo {
             Undo::Rename { to, from } => {
                 format!("Renamed {} back to {}", file_name(to), file_name(from))
             }
+            Undo::Renames(v) => format!("Renamed {} back", items(v.len() as u64)),
             Undo::Created(p) => format!("Removed {}", file_name(p)),
             Undo::Copied(v) => format!("Removed the copied {}", n(v)),
             Undo::Recycled(t) => {

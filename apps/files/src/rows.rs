@@ -144,6 +144,25 @@ impl Model {
             .clamp(0.0, self.max_scroll(size));
     }
 
+    /// Whether a point is in the list (where one is shown), on an item or beside them.
+    pub(crate) fn lists(&self, size: (f32, f32), x: f32, y: f32) -> bool {
+        let list = !self.desktop && self.analysis.is_none() && !crate::is_options(&self.cwd);
+        list && self.table(size).contains(x, y)
+    }
+
+    /// Where the name of an item in a row ends.
+    pub(crate) fn name_right(&self, e: &Entry, size: (f32, f32)) -> f32 {
+        let icon = match self.mode {
+            ViewMode::Content => self.mode.thumb(),
+            _ => ICON,
+        };
+        let ticks = if self.options.checkboxes { BOX } else { 0.0 };
+        let x = self.main_x() + 10.0 + ticks + icon + 10.0;
+        let end = self.columns(size)[0].1.right() - 10.0;
+        let name = utf16(self.shown_name(e));
+        (x + self.renderer.measure(&name, &self.st.cell)).min(end)
+    }
+
     /// The box to tick of an item.
     fn tick(&self, r: Rect) -> Rect {
         if self.mode.rows() || self.mode == ViewMode::List {
@@ -223,14 +242,16 @@ impl Model {
     pub(crate) fn columns(&self, size: (f32, f32)) -> Vec<(Sort, Rect)> {
         let x = self.main_x();
         let right = self.content_right(size);
-        let mut some: Vec<Sort> = if self.is_special() {
+        let mut some: Vec<Sort> = if self.in_this_pc() {
+            vec![Sort::Type, Sort::Size]
+        } else if self.is_special() {
             vec![Sort::Modified, Sort::Type, Sort::Size]
         } else if self.mode == ViewMode::Content {
             vec![Sort::Modified, Sort::Size]
         } else {
             self.options.columns.clone()
         };
-        let wide = |c: &[Sort]| c.iter().map(|c| c.width()).sum::<f32>();
+        let wide = |c: &[Sort]| c.iter().map(|c| self.options.width(*c)).sum::<f32>();
         while !some.is_empty() && right - x - wide(&some) < NAME_W {
             // What matters least goes first; the size stays longest.
             let at = some.iter().rposition(|c| *c != Sort::Size).unwrap_or(0);
@@ -239,8 +260,9 @@ impl Model {
         let mut cx = right - wide(&some);
         let mut out = vec![(Sort::Name, Rect::new(x, COLS_Y, cx - x, COLS_H))];
         for c in some {
-            out.push((c, Rect::new(cx, COLS_Y, c.width(), COLS_H)));
-            cx += c.width();
+            let w = self.options.width(c);
+            out.push((c, Rect::new(cx, COLS_Y, w, COLS_H)));
+            cx += w;
         }
         out
     }
@@ -250,6 +272,8 @@ impl Model {
             Sort::Modified if self.in_recycle_bin() => "Date deleted",
             Sort::Modified if self.in_recent() => "Opened",
             Sort::Type if self.in_recycle_bin() => "Original location",
+            Sort::Type if self.in_this_pc() => "Free space",
+            Sort::Size if self.in_this_pc() => "Total size",
             Sort::Type if self.in_recent() || self.deep.is_some() => "Location",
             other => other.title(),
         }
@@ -290,6 +314,7 @@ impl Model {
 
     pub(crate) fn draw_list(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         let t = self.table(size);
+        self.rename_at.set(Rect::default());
         if self.mode.rows() {
             self.draw_columns(c, size);
         }
@@ -319,6 +344,7 @@ impl Model {
                 }
             });
         }
+        self.draw_band(c, size);
         // A drag from elsewhere would drop into the folder shown: outline the list.
         if self.drop_hover.as_ref() == Some(&self.cwd) {
             c.stroke_round_rect(t.inset(1.0, 1.0), 10.0, ACCENT, 2.0);
@@ -345,6 +371,11 @@ impl Model {
                 c.text(&t, &self.st.col, at, color);
             }
         }
+        if let Some(Hit::Edge(i)) = self.hover
+            && let Some((_, r)) = self.columns(size).get(i)
+        {
+            c.fill_rect(Rect::new(r.x - 0.5, r.y + 6.0, 1.0, r.h - 12.0), MUTED);
+        }
     }
 
     /// What lies under an item: selected, hovered, or dropped on.
@@ -357,6 +388,10 @@ impl Model {
             c.fill_round_rect(r, radius, SELECTED);
         } else if hover {
             c.fill_round_rect(r, radius, CARD_HOVER);
+        }
+        // Where the keys are, when that isn't selected itself (Ctrl and the arrow keys).
+        if self.selected == Some(k) && !self.is_sel(k) {
+            c.stroke_round_rect(r.inset(0.5, 0.5), radius - 0.5, MUTED, 1.0);
         }
     }
 
@@ -417,6 +452,7 @@ impl Model {
         if let Some(n) = self.rename.as_ref().filter(|n| n.is(&e.path)) {
             let h = r.h.min(26.0);
             let f = Rect::new(r.x - 4.0, r.y + (r.h - h) / 2.0, r.w.max(120.0), h);
+            self.rename_at.set(f);
             return self.draw_rename(c, f, &n.edit);
         }
         let dim = e.hidden || self.faded(e) < 1.0;
@@ -561,6 +597,7 @@ impl Model {
                 Sort::Modified | Sort::Created | Sort::Opened | Sort::Size
             );
         }
+        self.keep_look();
         // Everything has to be known to be put in order.
         let slow = sort.slow() || sort == Sort::Size && self.options.folder_sizes;
         if slow && !self.is_special() {
@@ -574,7 +611,7 @@ impl Model {
                 self.facts.want(&p, sort);
             }
         }
-        self.refresh_view();
+        self.view_again();
     }
 
     /// Something was found out about files.

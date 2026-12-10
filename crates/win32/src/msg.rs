@@ -12,8 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 pub use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_F10, VK_HOME,
-    VK_INSERT, VK_LBUTTON, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_TAB, VK_UP,
+    VK_INSERT, VK_LBUTTON, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_TAB, VK_UP,
 };
 
 /// Whether a key (for example [`VK_CONTROL`]) is down for the message being handled

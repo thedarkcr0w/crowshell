@@ -12,8 +12,15 @@
 //! dimmed; the choice is saved (`files.show_hidden` in CrowShell's settings) for every window.
 //!
 //! Keys as in Explorer: Ctrl+N new window, Alt+Enter Properties, Ctrl+Shift+C copy as path,
-//! Ctrl+D delete, F2 rename, Ctrl+Z undo (deletes included: the items come back from the
-//! Recycle Bin).
+//! Ctrl+D delete, F2 rename (Tab goes on to the next file; `naming`), Ctrl+Z undo (deletes
+//! included: the items come back from the Recycle Bin), Ctrl+Y redo, Shift and Ctrl with the
+//! arrow keys (`select`), Ctrl+F the filter, Ctrl+1 to 9 tabs, F11 (`keys`).
+//!
+//! What is typed into the path bar may be a folder, a program ("cmd") or an address (`goto`);
+//! into the filter, "*.jpg", `kind:music`, `size:>10mb` and the like (`query`).
+//!
+//! This PC and other computers ("\\server") are places with drives and shared folders
+//! (`pc`).
 //!
 //! Selection and file operations work as in Explorer: Ctrl+click and Shift+click select
 //! several, Ctrl+A selects all; Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files (the same
@@ -27,7 +34,9 @@
 //! folder shown or onto a folder row or sidebar place (highlighted while over it; move on the
 //! same drive, copy across drives, Ctrl copies, Shift moves, as in Explorer). Selected items
 //! drag out to other apps and to Explorer; the drag runs on its own thread (`SHDoDragDrop`
-//! has a modal loop, which must not run in this window's handler).
+//! has a modal loop, which must not run in this window's handler). With the right button it
+//! is asked what to do; tabs and folders open while something is held over them (`drag`);
+//! dropped on a program, files open with it (`acts`).
 //!
 //! Recycle Bin (sidebar): what was deleted, from where and when; Restore, Delete permanently,
 //! Restore all and Empty Recycle Bin (the items' own shell verbs and `SHEmptyRecycleBinW`, on
@@ -58,8 +67,9 @@
 //! ```
 //!
 //! Tabs: "+", Ctrl+T, a middle click on a folder (opens behind) or "Open in new tab"; Ctrl+W or
-//! the tab's close button closes, Ctrl+Tab / Ctrl+Shift+Tab switch. Each tab keeps its folder,
-//! history, sort, view and Disk usage mode. The preview pane (toolbar) shows the selection.
+//! the tab's close button closes, Ctrl+Tab / Ctrl+Shift+Tab switch. They can be dragged to
+//! another place, or out of the window. Each tab keeps its folder, history, sort, view and
+//! Disk usage mode. The preview pane (toolbar) shows the selection.
 //!
 //! The Disk usage switch at the bottom of the sidebar (off at start) shows each folder opened
 //! as a WinDirStat-style analysis instead of a file list.
@@ -70,34 +80,47 @@
 #[macro_use]
 extern crate crow_win32;
 
+mod acts;
 mod analyze;
 mod analyze_view;
 mod archive;
 mod aside;
 mod changes;
+mod cols;
 mod deep;
 mod desk;
 mod desk_menu;
 mod desktop;
+mod drag;
 mod facts;
 mod fileops;
+#[cfg(test)]
+mod fingers;
+mod goto;
 mod groups;
 mod held;
 mod import;
+mod keys;
 mod listing;
 mod measure;
+mod naming;
 mod openwith;
 mod options;
 mod pathbar;
+mod pc;
 mod phone;
 mod pick;
 mod pins;
 mod preview;
 mod props;
+mod query;
 mod rename;
 mod rows;
+mod scroll;
+mod select;
 mod sendto;
 mod shutdown;
+mod spot;
 mod strip;
 mod thumbs;
 mod transfer;
@@ -166,6 +189,8 @@ const PHONE_READY: u32 = WM_APP + 16;
 const SETTLE: u32 = WM_APP + 17;
 /// There are icons still to be read ([`Model::ensure_icons`]).
 const MORE_ICONS: u32 = WM_APP + 19;
+/// Posted to the desktop: something went to the Recycle Bin, or left it.
+const BIN: u32 = WM_APP + 20;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 /// Sent to every window when devices come and go.
 /// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
@@ -226,6 +251,11 @@ const MI_EXTRACT_HERE: usize = 33;
 const MI_EXTRACT_TO: usize = 34;
 const MI_INSIDE: usize = 35;
 const MI_PRINT: usize = 36;
+const MI_ADMIN: usize = 37;
+const MI_SHORTCUT: usize = 38;
+const MI_PASTE_SHORTCUT: usize = 39;
+const MI_NEW_WINDOW: usize = 40;
+const MI_NETWORK_DRIVES: usize = 41;
 
 // "Send to", "New" and the folders of the path, by number.
 const MI_COPY_TO: usize = 598;
@@ -251,6 +281,9 @@ fn is_recycle_bin(p: &Path) -> bool {
     p.as_os_str() == RECYCLE_BIN
 }
 
+/// What the drives are under in the sidebar.
+const HEAD_PC: &str = "This PC";
+
 /// The place of Files' own settings.
 const OPTIONS: &str = "crow:FolderOptions";
 
@@ -272,6 +305,7 @@ fn is_virtual(p: &Path) -> bool {
     is_recycle_bin(p)
         || is_recent(p)
         || is_options(p)
+        || pc::holds_places(p)
         || groups::name_of(p).is_some()
         || phone::is_phone(p)
         || archive::inside(p)
@@ -299,6 +333,12 @@ fn folder_label(p: &Path) -> String {
     }
     if p.as_os_str() == phone::ROOT {
         return "Phones".into();
+    }
+    if pc::is_this_pc(p) {
+        return "This PC".into();
+    }
+    if pc::is_server(p) {
+        return p.to_string_lossy().trim_matches('\\').to_string();
     }
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -383,6 +423,12 @@ enum Hit {
     Pick(pick::Id),
     /// The path bar outside its folder buttons: click to edit the path.
     PathField,
+    /// The filter field.
+    Search,
+    /// The bar along the list.
+    Scroll,
+    /// The left edge of a column.
+    Edge(usize),
 }
 
 /// A tab that is not shown: where it was, so switching back restores it.
@@ -495,6 +541,12 @@ struct Model {
     /// Disk usage mode (the sidebar switch, off at start): the current folder is shown as an
     /// analysis instead of a file list, and each folder opened is analyzed.
     disk_mode: bool,
+    /// The bar along the list is being dragged: how far below its top it was taken.
+    bar_held: Option<f32>,
+    /// The filter field has the keyboard, whatever typing does otherwise.
+    searching: bool,
+    /// Folders of tabs that were closed, the last at the end.
+    closed: Vec<PathBuf>,
     /// Every tab; the active one's entry is a placeholder (its state is the model's own).
     tabs: Vec<TabState>,
     active: usize,
@@ -507,12 +559,21 @@ struct Model {
     marked: HashSet<PathBuf>,
     /// Where a Shift+click range starts.
     anchor: Option<usize>,
+    /// A box being drawn around items with the mouse, from the top of the list (scrolled).
+    band: Option<desk::Band>,
     /// Entries cut to the clipboard by this window, drawn dimmed until pasted.
     cut: HashSet<PathBuf>,
-    /// An entry being renamed in place.
+    /// An entry being renamed in place, and where in the list.
     rename: Option<rename::Rename>,
+    rename_at: std::cell::Cell<Rect>,
+    /// Folders one was in.
+    trail: naming::Trail,
+    /// What the list was sorted by before Recent was looked at.
+    before_recent: Option<(Sort, bool)>,
     /// Ctrl+Z steps, newest last.
     undo: Vec<fileops::Undo>,
+    /// What was undone, to do it again, and how many steps were left then.
+    redo: Vec<(usize, fileops::Undo)>,
     /// The folder a drag from another place would drop into (highlighted).
     drop_hover: Option<PathBuf>,
     /// In the Recycle Bin: where each item (by parsing name) was deleted from.
@@ -607,7 +668,8 @@ fn icon_key(e: &Entry) -> String {
 impl Model {
     fn new(start: PathBuf) -> crow_render::Result<Self> {
         let mut m = Self::empty()?;
-        m.drives = files::drives();
+        // Those of other PCs come later: one that is off would keep the window waiting.
+        m.drives = files::drives_here();
         m.build_sidebar();
         m.open_dir(start, false);
         Ok(m)
@@ -681,6 +743,9 @@ impl Model {
             thumb_px: 0,
             analysis: None,
             disk_mode: false,
+            bar_held: None,
+            searching: false,
+            closed: Vec::new(),
             tabs: vec![TabState::new(PathBuf::new(), options.view)],
             active: 0,
             preview_on: false,
@@ -688,9 +753,14 @@ impl Model {
             pst,
             marked: HashSet::new(),
             anchor: None,
+            band: None,
             cut: HashSet::new(),
             rename: None,
+            rename_at: Default::default(),
+            trail: Default::default(),
+            before_recent: None,
             undo: Vec::new(),
+            redo: Vec::new(),
             drop_hover: None,
             recycled_from: HashMap::new(),
             recycle_bytes: None,
@@ -785,7 +855,7 @@ impl Model {
                 }));
             }
         }
-        s.push(SideLine::Header("This PC"));
+        s.push(SideLine::Header(HEAD_PC));
         for d in &self.drives {
             if self.options.hide_empty && d.total.is_none() {
                 continue;
@@ -863,7 +933,7 @@ impl Model {
 
     /// Reads everything again, also what is only read when one asks for it.
     fn refresh(&mut self) {
-        match self.on_phone() {
+        match self.on_phone() || pc::is_server(&self.cwd) {
             true => self.open_dir(self.cwd.clone(), false),
             false => self.reload(),
         }
@@ -884,7 +954,10 @@ impl Model {
         if let Some(r) = done {
             self.phone = None;
             if let (Err(e), true) = (r, here) {
-                self.error = Some(format!("Can't read it: {e}. Is it unlocked?"));
+                self.error = Some(match pc::is_server(&self.cwd) {
+                    true => format!("{} doesn't say what it shares: {e}", self.cwd.display()),
+                    false => format!("Can't read it: {e}. Is it unlocked?"),
+                });
             }
         }
         if here {
@@ -1056,7 +1129,7 @@ impl Model {
         };
         let Some(a) = &self.archive else { return };
         let query = self.query.trim().to_string();
-        let found = a.find(&inner, &deep::words(&query), deep::MAX_RESULTS);
+        let found = a.find(&inner, &query::Query::new(&query), deep::MAX_RESULTS);
         let mut d = deep::Search::finished(self.cwd.clone(), query, std::sync::mpsc::channel().1);
         d.capped = found.len() >= deep::MAX_RESULTS;
         self.entries = found;
@@ -1068,8 +1141,15 @@ impl Model {
 
     /// Reads `dir` and shows it; `record` pushes the current folder on the back stack.
     fn open_dir(&mut self, dir: PathBuf, record: bool) {
+        self.remember_place();
         self.deep = None; // stops a search of the previous folder
         (self.phone, self.phone_wanted) = (None, None);
+        // Recent's order is its own.
+        if !is_recent(&dir)
+            && let Some(before) = self.before_recent.take()
+        {
+            (self.sort, self.descending) = before;
+        }
         if self.analysis.as_ref().is_some_and(|a| a.root() != dir) {
             self.analysis = None;
         }
@@ -1083,14 +1163,18 @@ impl Model {
             self.read_group(name)
         } else if is_recent(&dir) {
             // Newest first, the way Recent is meant to be read.
+            let before = (self.sort, self.descending);
+            self.before_recent.get_or_insert(before);
             self.sort = Sort::Modified;
             self.descending = true;
             self.read_recent()
         } else if dir.as_os_str() == phone::ROOT {
             Ok(phone::devices())
-        } else if phone::is_phone(&dir) {
+        } else if phone::is_phone(&dir) || pc::is_server(&dir) {
             self.phone_wanted = Some(dir.clone());
             Ok(Vec::new())
+        } else if pc::is_this_pc(&dir) {
+            Ok(self.read_this_pc())
         } else if let Some((file, inner)) = archive::split(&dir) {
             self.read_archive(file, &inner)
         } else {
@@ -1106,6 +1190,7 @@ impl Model {
                 self.cwd = dir;
                 self.entries = entries;
                 self.error = None;
+                self.take_look();
                 if let Some(p) = &mut self.pick {
                     p.sure = None;
                     p.selected(Some(&self.cwd));
@@ -1124,6 +1209,7 @@ impl Model {
             }
         }
         self.query.clear();
+        self.searching = false;
         self.selected = None;
         self.marked.clear();
         self.anchor = None;
@@ -1158,7 +1244,7 @@ impl Model {
             Ok(()) => {
                 self.reload();
                 self.marked.clear();
-                self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
+                self.select_path(&path);
                 self.undo.push(fileops::Undo::Created(path.clone()));
                 // Ready to be named, as in Explorer.
                 self.rename = Some(self.renaming(path, true));
@@ -1198,7 +1284,7 @@ impl Model {
             Ok(_) => {
                 self.reload();
                 self.marked.clear();
-                self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
+                self.select_path(&path);
                 self.undo.push(fileops::Undo::Created(path.clone()));
                 self.rename = Some(self.renaming(path, false));
             }
@@ -1209,12 +1295,15 @@ impl Model {
     /// An item whose name is about to be changed in place.
     fn renaming(&self, path: PathBuf, is_dir: bool) -> rename::Rename {
         let name = fileops::file_name(&path);
-        if !self.desktop {
-            return rename::Rename::new(path, name);
-        }
-        let shown = self.desk.names.get(&path).cloned();
+        let shown = match self.desktop {
+            true => self.desk.names.get(&path).cloned(),
+            false => {
+                let e = self.entries.iter().find(|e| e.path == path);
+                e.map(|e| self.shown_name(e).to_string())
+            }
+        };
         let shown = shown.unwrap_or_else(|| name.clone());
-        rename::Rename::on_desktop(path, name, &shown, is_dir)
+        rename::Rename::shown_as(path, name, &shown, is_dir)
     }
 
     /// Desktop mode: the box a name is being changed in.
@@ -1247,9 +1336,14 @@ impl Model {
         self.renderer.measure(&utf16(s), &self.st.desk_edit)
     }
 
-    /// Puts the caret of the name being changed on the desktop at a point; `extend` selects
-    /// up to there. False when there is none.
+    /// Puts the caret of the name being changed at a point; `extend` selects up to there.
+    /// False when there is none.
     fn rename_caret(&mut self, (x, y): (f32, f32), extend: bool) -> bool {
+        if !self.desktop {
+            let at = self.name_caret_at(x);
+            let r = self.rename.as_mut();
+            return r.map(|r| r.edit.go(at, extend)).is_some();
+        }
         let (Some(b), Some(r)) = (self.rename_box(), &self.rename) else {
             return false;
         };
@@ -1334,7 +1428,11 @@ impl Model {
             return;
         }
         self.mode = v;
-        self.options.view = v;
+        if self.options.own_views {
+            self.keep_look();
+        } else {
+            self.options.view = v;
+        }
         self.save_options();
         self.into_view = true;
     }
@@ -1396,16 +1494,19 @@ impl Model {
         if self.deep.is_some() {
             return; // the entries are search results, not the folder's listing
         }
-        if self.on_phone() {
+        if self.on_phone() || pc::is_server(&self.cwd) {
             return; // it takes too long to do it unasked
         }
         let keep = self.selected_entry().map(|e| e.path.clone());
+        let anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
         let read = if self.in_recycle_bin() {
             self.read_recycle_bin()
         } else if self.in_recent() {
             self.read_recent()
         } else if is_options(&self.cwd) {
             Ok(Vec::new())
+        } else if self.in_this_pc() {
+            Ok(self.read_this_pc())
         } else if let Some(name) = groups::name_of(&self.cwd) {
             self.read_group(name)
         } else if self.desktop {
@@ -1422,6 +1523,8 @@ impl Model {
         self.refresh_view();
         self.selected =
             keep.and_then(|p| self.view.iter().position(|&i| self.entries[i].path == p));
+        self.anchor =
+            anchor.and_then(|p| self.view.iter().position(|&i| self.entries[i].path == p));
         let present: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
         self.marked.retain(|p| present.contains(p));
         self.cut.retain(|p| p.exists());
@@ -1450,6 +1553,10 @@ impl Model {
 
     /// The selected entries' paths, in the order shown.
     fn selection(&self) -> Vec<PathBuf> {
+        // Nor are drives, and what other computers share.
+        if pc::holds_places(&self.cwd) {
+            return Vec::new();
+        }
         (0..self.view.len())
             .filter(|&k| self.is_sel(k))
             .filter_map(|k| self.path_at(k).cloned())
@@ -1459,6 +1566,8 @@ impl Model {
     }
 
     fn select_only(&mut self, k: usize) {
+        // The status bar is about what is selected again.
+        self.note = None;
         self.marked.clear();
         self.selected = Some(k);
         self.anchor = Some(k);
@@ -1488,6 +1597,8 @@ impl Model {
     /// Shift+click: everything from the anchor to `k`.
     fn extend_to(&mut self, k: usize) {
         let a = self.anchor.or(self.selected).unwrap_or(k);
+        self.anchor = Some(a);
+        self.note = None;
         let (lo, hi) = (a.min(k), a.max(k));
         self.marked = (lo..=hi).filter_map(|i| self.path_at(i).cloned()).collect();
         self.selected = Some(k);
@@ -1521,6 +1632,9 @@ impl Model {
                 .parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+        }
+        if self.in_this_pc() {
+            return self.drive_text(e);
         }
         if e.is_dir {
             return "File folder".into();
@@ -1676,6 +1790,18 @@ impl Model {
         self.anchor = last;
     }
 
+    /// Another order or other things of the same folder: what is selected stays so.
+    fn view_again(&mut self) {
+        let keep = self.selected_entry().map(|e| e.path.clone());
+        let anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
+        self.refresh_view();
+        let mut at = [keep, anchor].map(|p| {
+            let p = p?;
+            (0..self.view.len()).find(|&k| self.path_at(k) == Some(&p))
+        });
+        (self.selected, self.anchor) = (at[0].take(), at[1].take());
+    }
+
     fn refresh_view(&mut self) {
         // Type names come from the shell once per extension. The desktop shows none, and is
         // in a hurry.
@@ -1727,6 +1853,15 @@ impl Model {
             self.view
                 .retain(|&i| p.shows(&entries[i].name, entries[i].is_dir));
         }
+        if self.in_this_pc() && self.sort == Sort::Name {
+            // By their letters.
+            let entries = &self.entries;
+            self.view
+                .sort_by(|&a, &b| entries[a].path.cmp(&entries[b].path));
+            if self.descending {
+                self.view.reverse();
+            }
+        }
         self.lay_out();
         self.arrange_desk();
     }
@@ -1768,17 +1903,21 @@ impl Model {
 
     fn go_back(&mut self) {
         if let Some(p) = self.back.pop() {
+            self.remember_place();
             let cur = core::mem::take(&mut self.cwd);
-            self.forward.push(cur);
+            self.forward.push(cur.clone());
             self.open_dir(p, false);
+            self.come_back(&cur);
         }
     }
 
     fn go_forward(&mut self) {
         if let Some(p) = self.forward.pop() {
+            self.remember_place();
             let cur = core::mem::take(&mut self.cwd);
-            self.back.push(cur);
+            self.back.push(cur.clone());
             self.open_dir(p, false);
+            self.come_back(&cur);
         }
     }
 
@@ -1811,8 +1950,23 @@ impl Model {
             }
             return;
         }
-        if let Some(parent) = self.cwd.parent().map(Path::to_path_buf) {
-            self.open_dir(parent, true);
+        if pc::holds_places(&self.cwd) {
+            return;
+        }
+        let parent = self.cwd.parent().map(Path::to_path_buf);
+        // For another app it has to be a folder.
+        let above = || pc::above(&self.cwd).filter(|_| self.pick.is_none());
+        if let Some(parent) = parent.or_else(above) {
+            self.open_above(parent);
+        }
+    }
+
+    /// A folder that the one shown is in: that one is selected there.
+    fn open_above(&mut self, dir: PathBuf) {
+        let from = self.cwd.clone();
+        self.open_dir(dir, true);
+        if self.cwd != from {
+            self.come_back(&from);
         }
     }
 
@@ -1830,7 +1984,7 @@ impl Model {
             let r = if desk::is_recycle_bin(&e.path) {
                 crow_win32::shell::run(&exe, RECYCLE_BIN)
             } else if desk::is_this_pc(&e.path) {
-                crow_win32::shell::run(&exe, "")
+                crow_win32::shell::run(&exe, pc::THIS_PC)
             } else {
                 crow_win32::shell::open(&format!("shell:{}", e.path.to_string_lossy()))
             };
@@ -1854,6 +2008,9 @@ impl Model {
         if e.is_dir {
             self.open_dir(e.path, true);
             None
+        } else if let Some(dir) = self.folder_behind(&e) {
+            self.open_dir(dir, true);
+            None
         } else if self.elsewhere() {
             self.look_inside = Some(e.path);
             None
@@ -1864,14 +2021,8 @@ impl Model {
             self.unreadable = None;
             self.open_dir(e.path, true);
             None
-        } else if nothing_opens(&e.path) {
-            crow_win32::filesapp::open_with(&e.path)
-                .err()
-                .map(|err| format!("Can't open {}: {err}", e.name))
         } else {
-            crow_win32::shell::open(&e.path.to_string_lossy())
-                .err()
-                .map(|err| format!("Can't open {}: {}", e.name, err.message()))
+            self.open_file(&e)
         }
     }
 
@@ -1932,9 +2083,12 @@ impl Model {
         self.open_dir(t.cwd, false);
         self.back = t.back;
         self.forward = t.forward;
-        self.sort = t.sort;
-        self.descending = t.descending;
-        self.mode = t.mode;
+        // (Where every folder has its own, this one has them already.)
+        if !self.options.own_views {
+            self.sort = t.sort;
+            self.descending = t.descending;
+            self.mode = t.mode;
+        }
         self.disk_mode = t.disk_mode;
         self.refresh_view();
         self.selected = t
@@ -1974,6 +2128,11 @@ impl Model {
         if self.tabs.len() <= 1 || i >= self.tabs.len() {
             return false;
         }
+        let dir = match i == self.active {
+            true => self.cwd.clone(),
+            false => self.tabs[i].cwd.clone(),
+        };
+        self.closed.push(dir);
         if i == self.active {
             let next = if i + 1 < self.tabs.len() {
                 i + 1
@@ -2256,7 +2415,16 @@ impl Model {
         for c in self.cwd.components().filter(|_| !virt) {
             acc.push(c.as_os_str());
             let label = match c {
-                std::path::Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
+                std::path::Component::Prefix(p) => {
+                    let prefix = p.as_os_str().to_string_lossy().into_owned();
+                    match self.network_crumb(&prefix) {
+                        Some((server, at, share)) => {
+                            parts.push((server, at));
+                            share
+                        }
+                        None => prefix,
+                    }
+                }
                 std::path::Component::RootDir => continue,
                 _ if acc.as_os_str() == phone::ROOT => folder_label(&acc),
                 other => other.as_os_str().to_string_lossy().into_owned(),
@@ -2378,7 +2546,14 @@ impl Model {
                 .side_rows()
                 .iter()
                 .zip(&self.sidebar)
-                .position(|(r, l)| matches!(l, SideLine::Place(_)) && r.contains(x, y))
+                .position(|(r, l)| {
+                    let one = match l {
+                        SideLine::Place(_) => true,
+                        // Its name opens it.
+                        SideLine::Header(h) => *h == HEAD_PC && self.pick.is_none(),
+                    };
+                    one && r.contains(x, y)
+                })
                 .map(Hit::Side);
         }
         if let Some((n, _)) = self
@@ -2409,11 +2584,20 @@ impl Model {
         if self.path_field(size).contains(x, y) {
             return Some(Hit::PathField);
         }
+        if self.search_field(size).contains(x, y) {
+            return Some(Hit::Search);
+        }
+        if self.on_scrollbar(size, x, y) {
+            return Some(Hit::Scroll);
+        }
         if let Some(a) = &self.analysis {
             return a.hit(self.analysis_area(size), x, y).map(Hit::Analyze);
         }
         if is_options(&self.cwd) {
             return self.options_hit(size, x, y);
+        }
+        if let Some(i) = self.edge_at(size, x, y) {
+            return Some(Hit::Edge(i));
         }
         if self.mode.rows()
             && let Some((s, _)) = self.columns(size).iter().find(|(_, r)| r.contains(x, y))
@@ -2593,6 +2777,7 @@ impl Model {
         } else {
             self.draw_list(c, size);
         }
+        self.draw_scrollbar(c, size, self.bar_held.is_some());
         if self.options.strip {
             self.draw_strip(c, size);
         }
@@ -2646,6 +2831,10 @@ impl Model {
         for (i, (line, r)) in self.sidebar.iter().zip(self.side_rows()).enumerate() {
             match line {
                 SideLine::Header(t) => {
+                    if self.hover == Some(Hit::Side(i)) {
+                        let row = Rect::new(r.x, r.y + 4.0, r.w, r.h - 4.0);
+                        c.fill_round_rect(row, 8.0, CARD);
+                    }
                     c.text(
                         &utf16(t),
                         &self.st.side_head,
@@ -2702,7 +2891,13 @@ impl Model {
             let enabled = match nav {
                 Nav::Back => !self.back.is_empty(),
                 Nav::Forward => !self.forward.is_empty(),
-                Nav::Up => self.cwd.parent().is_some(),
+                Nav::Up if pc::holds_places(&self.cwd) => false,
+                Nav::Up => {
+                    self.cwd.parent().is_some()
+                        || self.pick.is_none()
+                            && !is_virtual(&self.cwd)
+                            && pc::above(&self.cwd).is_some()
+                }
                 Nav::Refresh | Nav::NewFolder | Nav::ViewMode | Nav::Preview => true,
             };
             if nav == Nav::Preview && self.preview_on {
@@ -2768,7 +2963,10 @@ impl Model {
         }
         let s = self.search_field(size);
         c.fill_round_rect(s, 10.0, CARD);
-        c.stroke_round_rect(s.inset(0.5, 0.5), 9.5, BORDER, 1.0);
+        match self.searching {
+            true => c.stroke_round_rect(s.inset(0.5, 0.5), 9.5, ACCENT, 1.5),
+            false => c.stroke_round_rect(s.inset(0.5, 0.5), 9.5, BORDER, 1.0),
+        }
         c.stroke_ellipse(s.x + 17.0, s.y + 17.0, 5.5, 5.5, MUTED, 1.5);
         c.line(
             (s.x + 21.0, s.y + 21.0),
@@ -2785,6 +2983,9 @@ impl Model {
                 tr,
                 FAINT,
             );
+            if self.searching {
+                c.fill_rect(Rect::new(tr.x - 2.0, s.y + 10.0, 1.5, 16.0), ACCENT);
+            }
         } else {
             let q = utf16(&self.query);
             c.text(&q, &self.st.search, tr, TEXT);
@@ -2969,7 +3170,7 @@ impl Model {
             let path = e.path.to_string_lossy();
             let thumb = self.thumbs.get(path.as_ref());
             let thumb = thumb.and(self.thumb_looks.get(path.as_ref()));
-            let dropping = self.drop_hover.as_ref() == Some(&e.path);
+            let dropping = self.dropping_on(e);
             let hover = self.hover == Some(Hit::Row(k));
             (item.selected, hover, dropping).hash(&mut h);
             (self.cut.contains(&e.path), thumb).hash(&mut h);
@@ -3012,7 +3213,7 @@ impl Model {
             let name = utf16(self.desk.names.get(&e.path).unwrap_or(&e.name));
             let hover = self.hover == Some(Hit::Row(k));
             let (fill, edge) = match (selected, hover) {
-                _ if self.drop_hover.as_ref() == Some(&e.path) => (0.40, 0.70),
+                _ if self.dropping_on(e) => (0.40, 0.70),
                 (true, true) => (0.42, 0.65),
                 (true, false) => (0.32, 0.50),
                 (false, true) => (0.16, 0.28),
@@ -3062,9 +3263,23 @@ impl Model {
         }
     }
 
+    /// Desktop mode: what is dragged would be dropped on an item.
+    fn dropping_on(&self, e: &Entry) -> bool {
+        let Some(hover) = &self.drop_hover else {
+            return false;
+        };
+        hover == &e.path || is_recycle_bin(hover) && desk::is_recycle_bin(&e.path)
+    }
+
     /// Where drags from elsewhere can drop, in client pixels: the list (the folder shown),
-    /// then each visible folder entry and each sidebar place (checked first).
-    fn drop_zones(&self, size: (f32, f32), d: u32) -> Vec<crow_win32::dragdrop::Zone> {
+    /// then each visible folder entry and each sidebar place (checked first). `dragged` are
+    /// the desktop's icons that are dragged themselves.
+    fn drop_zones(
+        &self,
+        size: (f32, f32),
+        d: u32,
+        dragged: &[usize],
+    ) -> Vec<crow_win32::dragdrop::Zone> {
         let px = |r: Rect| crow_win32::PxRect {
             left: dpi::to_px(r.x, d),
             top: dpi::to_px(r.y, d),
@@ -3088,6 +3303,11 @@ impl Model {
                     z.push(zone(r, folder));
                 }
             }
+            for (_, p, r) in self.crumbs(size) {
+                if self.path_edit.is_none() && !is_virtual(&p) {
+                    z.push(zone(r, &p));
+                }
+            }
         }
         if self.analysis.is_some() || self.error.is_some() {
             return z;
@@ -3097,17 +3317,22 @@ impl Model {
         if takes {
             z.push(zone(t, &self.cwd));
         }
-        for k in self.visible(size).filter(|_| takes) {
+        for k in self.visible(size).filter(|_| takes || self.in_this_pc()) {
             let e = &self.entries[self.view[k]];
-            if !e.is_dir {
+            let Some(to) = self.takes_drops(e).filter(|_| !dragged.contains(&k)) else {
                 continue;
+            };
+            let mut r = self.tile(k, size);
+            if self.desktop {
+                // Beside the icon is the desktop.
+                let (icon, label) = self.desk.parts(r);
+                r = desk::union(icon, label);
             }
-            let r = self.tile(k, size);
             // Only the part inside the list counts.
             let top = r.y.max(t.y);
             let bottom = r.bottom().min(t.bottom());
             if bottom > top {
-                z.push(zone(Rect::new(r.x, top, r.w, bottom - top), &e.path));
+                z.push(zone(Rect::new(r.x, top, r.w, bottom - top), &to));
             }
         }
         let side = self.side_area(size);
@@ -3204,7 +3429,8 @@ impl Model {
                 None => format!("{} selected", e.name),
             });
         }
-        if self.in_recent() || groups::name_of(&self.cwd).is_some() || self.elsewhere() {
+        let places = pc::holds_places(&self.cwd) || groups::name_of(&self.cwd).is_some();
+        if self.in_recent() || places || self.elsewhere() {
             // No drive to show free space for.
         } else if self.in_recycle_bin() {
             let bytes = self
@@ -3248,7 +3474,6 @@ struct App {
     /// What it shows.
     shown: desk::Shown,
     tracking: bool,
-    status_note: Option<String>,
     watch: Option<files::Watch>,
     watching: PathBuf,
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
@@ -3266,6 +3491,31 @@ struct App {
     drop_reg: Option<crow_win32::dragdrop::Registration>,
     /// Where the left button went down on an entry (client pixels, entry), for starting a drag.
     press: Option<(i32, i32, usize)>,
+    /// What was under the left button when it went down: only that is clicked when it goes up.
+    down: Option<Hit>,
+    /// The name of what was selected already was clicked: it is to be changed, unless it is
+    /// a double click.
+    again: Option<PathBuf>,
+    /// When the window was last turned to.
+    activated: std::time::Instant,
+    /// What the mouse is held over with something dragged, and since when.
+    held_over: Option<(drag::Held, std::time::Instant)>,
+    /// The tab whose menu is open.
+    tab_asked: usize,
+    /// The edge of a column that is being dragged.
+    edge: Option<cols::Dragged>,
+    /// What was dropped with the right button, while the user is asked what to do.
+    asked: Option<crow_win32::dragdrop::Dropped>,
+    /// Where the right button went down on an entry (client pixels, entry).
+    right_press: Option<(i32, i32, usize)>,
+    /// It covers the whole display: how it was before.
+    full: Option<crow_win32::Placement>,
+    /// Where the window is, is kept when it is closed.
+    remembers: bool,
+    /// Desktop mode: where what is being made or pasted goes (DIPs).
+    landing: Option<(f32, f32)>,
+    /// Where the mouse is that draws a box.
+    band_at: (f32, f32),
     /// A drag out of this window is in progress on its thread.
     dragging: bool,
     /// Where the button went down for the drag, in client pixels.
@@ -3338,7 +3588,16 @@ impl App {
             layered: None,
             shown: Default::default(),
             tracking: false,
-            status_note: None,
+            again: None,
+            activated: std::time::Instant::now(),
+            full: None,
+            remembers: false,
+            landing: None,
+            held_over: None,
+            tab_asked: 0,
+            edge: None,
+            asked: None,
+            right_press: None,
             watch: None,
             watching: PathBuf::new(),
             menu: None,
@@ -3350,11 +3609,16 @@ impl App {
             drop_state: std::rc::Rc::new(std::cell::RefCell::new(
                 crow_win32::dragdrop::DropState {
                     hold: Some(held::hold),
+                    links: true,
+                    asks: true,
+                    unpack: Some(|| archive::place_to_look().ok()),
                     ..Default::default()
                 },
             )),
             drop_reg: None,
             press: None,
+            down: None,
+            band_at: (0.0, 0.0),
             dragging: false,
             drag_from: (0, 0),
             dragged: Vec::new(),
@@ -3620,7 +3884,10 @@ impl App {
     /// A folder of a phone that is to be shown is read on a thread.
     fn read_phone(&mut self, win: Win) {
         if let Some(dir) = self.model.phone_wanted.take() {
-            self.model.phone = Some(phone::read(win, PHONE_READY, dir));
+            self.model.phone = Some(match pc::is_server(&dir) {
+                true => pc::read(win, PHONE_READY, dir),
+                false => phone::read(win, PHONE_READY, dir),
+            });
         }
     }
 
@@ -3886,7 +4153,8 @@ impl App {
             _ if (MI_MODE..MI_MODE + 7).contains(&id) => m.set_view(ViewMode::ALL[id - MI_MODE]),
             _ if id == MI_SORT + 20 => {
                 m.descending = !m.descending;
-                m.refresh_view();
+                m.keep_look();
+                m.view_again();
             }
             MI_SORT => m.sort_by(Sort::Name),
             _ if (MI_SORT..MI_SORT + 10).contains(&id) => {
@@ -3969,7 +4237,11 @@ impl App {
         }
         {
             let mut st = self.drop_state.borrow_mut();
-            st.zones = self.model.drop_zones(size, win.dpi());
+            let dragged: &[usize] = match self.dragging {
+                true => &self.dragged,
+                false => &[],
+            };
+            st.zones = self.model.drop_zones(size, win.dpi(), dragged);
             self.model.drop_hover = st.hover.clone();
         }
         if let (Some((key, path)), Some(t)) = (self.model.update_preview(win.dpi()), &self.thumbs) {
@@ -4078,20 +4350,6 @@ impl App {
         }
     }
 
-    fn select_step(&mut self, win: Win, delta: isize) {
-        let m = &mut self.model;
-        if m.view.is_empty() {
-            return;
-        }
-        let next = match m.selected {
-            Some(k) => (k as isize + delta).clamp(0, m.view.len() as isize - 1) as usize,
-            None => 0,
-        };
-        m.select_only(next);
-        m.scroll_to(next, Self::size(win));
-        win.invalidate();
-    }
-
     /// Analyzes the current folder (disk usage mode).
     fn start_analysis(&mut self, win: Win) {
         let root = self.model.cwd.clone();
@@ -4112,6 +4370,7 @@ impl App {
         }
         let inside = self.model.elsewhere();
         // In disk usage mode every folder opened is analyzed.
+        let inside = inside || pc::holds_places(&self.model.cwd);
         if self.model.disk_mode && self.model.analysis.is_none() && !inside {
             self.start_analysis(win);
         }
@@ -4133,28 +4392,10 @@ impl App {
         };
         match k {
             _ if k == VK_RETURN.0 => {
-                let target = e.target();
-                if target.is_empty() {
-                    return;
-                }
-                let target = match is_virtual(Path::new(&target)) {
-                    true => target,
-                    false => pathbar::whole(&target, &self.model.cwd),
-                };
-                let p = PathBuf::from(&target);
-                let inside = archive::split(&p);
-                if p.is_dir() || inside.is_some_and(|i| !i.1.is_empty()) || opens_here(&p) {
-                    self.model.unreadable = None;
-                    self.navigate(win, |m| m.open_dir(p, true));
-                } else if p.is_file() || target.contains("://") || target.starts_with("shell:") {
-                    self.model.path_edit = None;
-                    if let Err(err) = crow_win32::shell::open(&target) {
-                        self.model.note = Some((format!("Could not open {target}: {err}"), true));
-                    }
-                } else {
-                    self.model.note = Some((format!("Can't find \u{201C}{target}\u{201D}"), true));
-                }
+                let text = e.text.clone();
+                return self.go_to_typed(win, &text);
             }
+            _ if k == VK_TAB.0 => e.go(e.text.len(), false),
             _ if k == VK_ESCAPE.0 => self.model.path_edit = None,
             _ if k == VK_LEFT.0 && ctrl => e.word_left(shift),
             _ if k == VK_RIGHT.0 && ctrl => e.word_right(shift),
@@ -4317,12 +4558,19 @@ impl App {
         w.win().post(menu::SHOW, 0, 0);
     }
 
-    fn open_menu(&mut self, win: Win, m: &Msg, target: Option<PathBuf>) {
+    /// The menu of an item, or of what is shown, at a point of the window (pixels).
+    fn open_menu(&mut self, win: Win, (x, y): (i32, i32), target: Option<PathBuf>) {
         if self.model.desktop && target.is_none() {
-            let (x, y) = m.point();
             self.menu_at = win.client_to_screen(x, y);
             self.show_desk_menu(win);
             return;
+        }
+        if let Some(p) = target
+            .as_ref()
+            .filter(|_| pc::holds_places(&self.model.cwd))
+        {
+            let p = p.clone();
+            return self.open_side_menu(win, (x, y), p);
         }
         let Some((w, _, mailbox)) = &self.menu else {
             return;
@@ -4358,7 +4606,13 @@ impl App {
                 Separator,
                 item(MI_FORGET, '\u{E711}', "Remove from Recent", false),
             ],
-            None if in_recent => vec![item(MI_REFRESH, '\u{E72C}', "Refresh", false)],
+            None if self.model.in_this_pc() => vec![
+                item(MI_NETWORK_DRIVES, '\u{E8CE}', "Network drives…", false),
+                item(MI_REFRESH, '\u{E72C}', "Refresh", false),
+            ],
+            None if in_recent || pc::holds_places(&self.model.cwd) => {
+                vec![item(MI_REFRESH, '\u{E72C}', "Refresh", false)]
+            }
             Some(_) if in_bin => vec![
                 item(MI_RESTORE, '\u{E777}', "Restore", false),
                 Separator,
@@ -4420,8 +4674,30 @@ impl App {
                     Separator,
                     item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
                 ];
+                let copied = v.iter().position(|e| {
+                    matches!(
+                        e,
+                        menu::Entry::Item {
+                            id: MI_COPY_PATH,
+                            ..
+                        }
+                    )
+                });
+                v.insert(
+                    copied.unwrap_or(v.len()),
+                    item(MI_SHORTCUT, '\u{E71B}', "Create shortcut", false),
+                );
+                if !is_dir && acts::can_run_as(p) {
+                    v.insert(1, item(MI_ADMIN, '\u{E7EF}', "Run as administrator", false));
+                }
                 if is_dir {
-                    v.insert(2, item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false));
+                    if !self.model.desktop {
+                        v.insert(
+                            1,
+                            item(MI_NEW_WINDOW, '\u{E8A7}', "Open in new window", false),
+                        );
+                        v.insert(2, item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false));
+                    }
                     let mut some: Vec<menu::Entry> = groups::load()
                         .iter()
                         .take(20)
@@ -4435,7 +4711,7 @@ impl App {
                         label: "Add to group".into(),
                         entries: some,
                     };
-                    v.insert(4, group);
+                    v.insert(if self.model.desktop { 2 } else { 4 }, group);
                 } else if archive::is_archive(p) {
                     let at = v.iter().position(
                         |e| matches!(e, menu::Entry::Item { id, .. } if *id == MI_EXTRACT),
@@ -4456,6 +4732,12 @@ impl App {
                     v.insert(at.map_or(0, |i| i + 1), more);
                 } else if preview::is_image(p) {
                     v.insert(1, item(MI_VIEW, '\u{E91B}', "View in Photos", false));
+                }
+                if self.model.deep.is_some() {
+                    v.insert(
+                        1,
+                        item(MI_LOCATION, '\u{E838}', "Open file location", false),
+                    );
                 }
                 if preview::prints(p) {
                     let at = v.len() - 5;
@@ -4488,6 +4770,15 @@ impl App {
                     entries: self.new_menu(),
                 },
                 item(MI_PASTE, '\u{E77F}', "Paste", false),
+                menu::Entry::Rich {
+                    id: MI_PASTE_SHORTCUT,
+                    glyph: '\u{E71B}',
+                    picture: None,
+                    label: "Paste shortcut".into(),
+                    checked: false,
+                    enabled: !is_virtual(&self.model.cwd)
+                        && crow_win32::clipboard::get_files(win).is_some(),
+                },
                 match self.model.undo.last() {
                     Some(u) => item(MI_UNDO, '\u{E7A7}', &u.name(), false),
                     None => menu::Entry::Rich {
@@ -4506,7 +4797,6 @@ impl App {
                 item(MI_PROPERTIES, '\u{E946}', "Folder properties", false),
             ],
         };
-        let (x, y) = m.point();
         self.menu_at = win.client_to_screen(x, y);
         *mailbox.borrow_mut() = Some(menu::Request {
             entries,
@@ -4520,7 +4810,7 @@ impl App {
 
     /// Recycles the selection (or deletes it for good after Windows asks, with Shift).
     /// The menu of a sidebar place: open it, in a new tab, pin or unpin it.
-    fn open_side_menu(&mut self, win: Win, m: &Msg, path: PathBuf) {
+    fn open_side_menu(&mut self, win: Win, (x, y): (i32, i32), path: PathBuf) {
         let Some((w, _, mailbox)) = &self.menu else {
             return;
         };
@@ -4548,7 +4838,21 @@ impl App {
         if eject.is_some() {
             entries.insert(3, item(MI_EJECT, '\u{F847}', "Eject"));
         }
-        let (x, y) = m.point();
+        if is_recycle_bin(&path) {
+            entries.truncate(2);
+            entries.extend([
+                Separator,
+                Item {
+                    id: MI_EMPTY,
+                    glyph: '\u{E74D}',
+                    label: "Empty Recycle Bin".into(),
+                    danger: true,
+                },
+            ]);
+        } else if is_virtual(&path) && !archive::inside(&path) {
+            // No folder: nothing to pin, no terminal there.
+            entries.truncate(2);
+        }
         self.menu_at = win.client_to_screen(x, y);
         *mailbox.borrow_mut() = Some(menu::Request {
             entries,
@@ -4924,19 +5228,8 @@ impl App {
 
     /// Ctrl+N: another Files window on the folder shown.
     fn new_window(&mut self) {
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
-        let dir = self.model.cwd.to_string_lossy().into_owned();
-        // A trailing backslash ("C:\") would escape the closing quote: double it.
-        let arg = if dir.ends_with('\\') {
-            format!("\"{dir}\\\"")
-        } else {
-            format!("\"{dir}\"")
-        };
-        if let Err(e) = crow_win32::shell::run(&exe.to_string_lossy(), &arg) {
-            self.model.note = Some((format!("Couldn't open a new window: {}", e.message()), true));
-        }
+        let dir = self.model.cwd.clone();
+        self.open_windows(Some(&dir));
     }
 
     /// Ctrl+C / Ctrl+X: the selection to the clipboard, as Explorer does.
@@ -5004,8 +5297,7 @@ impl App {
             return;
         }
         let Some((items, cut)) = crow_win32::clipboard::get_files(win) else {
-            self.model.note = Some(("There are no files on the clipboard".into(), false));
-            win.invalidate();
+            self.paste_other(win);
             return;
         };
         let dest = self.model.cwd.clone();
@@ -5036,87 +5328,19 @@ impl App {
         if desk::is_special(&e.path) {
             return;
         }
-        self.model.marked.clear();
-        self.model.rename = Some(self.model.renaming(e.path, e.is_dir));
+        let mut others = self.model.selection();
+        others.retain(|p| *p != e.path);
+        if self.model.archive_shown().is_some() || self.model.deep.is_some() {
+            others.clear();
+        }
+        if others.is_empty() {
+            self.model.marked.clear();
+        }
+        let mut r = self.model.renaming(e.path, e.is_dir);
+        r.others = others;
+        self.model.rename = Some(r);
+        self.model.into_view = !self.model.desktop;
         win.invalidate();
-    }
-
-    /// Ends an in-place rename; `commit` renames, otherwise the old name stays.
-    fn end_rename(&mut self, win: Win, commit: bool) {
-        let Some(edited) = self.model.rename.take() else {
-            return;
-        };
-        if std::mem::take(&mut self.selecting_text) {
-            win.release_capture();
-        }
-        win.invalidate();
-        let mut name = edited.name();
-        let from = edited.path;
-        // A typed name without an extension keeps the file's (Explorer selects only the part
-        // before it, so typing never drops it there either).
-        let inside = self.model.archive_shown().is_some();
-        let dir = match inside {
-            true => self
-                .model
-                .entries
-                .iter()
-                .any(|e| e.path == from && e.is_dir),
-            false => from.is_dir(),
-        };
-        if !name.is_empty()
-            && !name.contains('.')
-            && !dir
-            && let Some(ext) = from.extension()
-        {
-            name = format!("{name}.{}", ext.to_string_lossy());
-        }
-        if !commit || name == fileops::file_name(&from) {
-            return;
-        }
-        if let Some(why) = fileops::bad_name(&name) {
-            self.model.note = Some((why.into(), true));
-            return;
-        }
-        // As Windows does.
-        name.truncate(name.trim_end_matches([' ', '.']).len());
-        let to = from.with_file_name(&name);
-        if self.model.archive_shown().is_some() {
-            let taken = |e: &Entry| e.path != from && e.name.eq_ignore_ascii_case(&name);
-            if self.model.entries.iter().any(taken) {
-                let t = format!("\u{201C}{name}\u{201D} already exists here");
-                self.model.note = Some((t, true));
-            } else {
-                self.submit(win, fileops::Op::RenameIn, vec![from], Some(to), false);
-            }
-            return;
-        }
-        match fileops::rename(&from, &to) {
-            Ok(()) => {
-                self.model.undo.push(fileops::Undo::Rename {
-                    from: from.clone(),
-                    to: to.clone(),
-                });
-                self.model.note = Some((format!("Renamed to {name}"), false));
-                self.model.desk.renamed(&from, &to);
-                self.model.reload();
-                self.model.selected = self
-                    .model
-                    .view
-                    .iter()
-                    .position(|&i| self.model.entries[i].path == to);
-            }
-            Err(e) => {
-                let t = match copying::exists(&e) {
-                    true => format!("\u{201C}{name}\u{201D} already exists here"),
-                    false => format!(
-                        "Can't rename {}: {}",
-                        fileops::file_name(&from),
-                        copying::words(&e)
-                    ),
-                };
-                self.model.note = Some((t, true));
-            }
-        }
     }
 
     /// A key while renaming in place.
@@ -5130,7 +5354,10 @@ impl App {
             // The name is on several lines there.
             _ if desktop && k == VK_UP.0 => self.model.rename_step(-1, shift),
             _ if desktop && k == VK_DOWN.0 => self.model.rename_step(1, shift),
-            _ if k == VK_RETURN.0 => return self.end_rename(win, true),
+            _ if k == VK_UP.0 => e.home(shift),
+            _ if k == VK_DOWN.0 => e.end(shift),
+            _ if k == VK_TAB.0 && !ctrl => return self.rename_next(win, shift),
+            _ if k == VK_RETURN.0 => return self.commit_rename(win),
             _ if k == VK_ESCAPE.0 => return self.end_rename(win, false),
             _ if k == VK_LEFT.0 && ctrl => e.word_left(shift),
             _ if k == VK_RIGHT.0 && ctrl => e.word_right(shift),
@@ -5150,7 +5377,7 @@ impl App {
             0x56 if ctrl => {
                 if let Some(t) = crow_win32::clipboard::get_text(win) {
                     let line = t.lines().next().unwrap_or("").chars();
-                    let line = line.filter(|&c| !desktop || !rename::forbidden(c));
+                    let line = line.filter(|&c| !rename::forbidden(c));
                     e.insert(&line.collect::<String>());
                 }
             }
@@ -5167,6 +5394,13 @@ impl App {
             return;
         };
         let text = u.describe();
+        use fileops::Undo;
+        if matches!(
+            u,
+            Undo::Rename { .. } | Undo::Recycled(_) | Undo::Moved { .. }
+        ) {
+            self.model.redo.push((self.model.undo.len(), u.clone()));
+        }
         match u {
             fileops::Undo::Rename { from, to } => {
                 self.model.note = Some(match fileops::rename(&to, &from) {
@@ -5178,6 +5412,7 @@ impl App {
                 });
                 self.model.reload();
             }
+            fileops::Undo::Renames(done) => self.model.note = Some(self.undo_renames(done)),
             fileops::Undo::Created(p) => {
                 self.submit(win, files::FileOp::Recycle, vec![p], None, false);
                 self.model.note = Some((text, false));
@@ -5216,6 +5451,9 @@ impl App {
         let mut added = false;
         for d in ops.take() {
             added |= d.job.op == fileops::Op::AddTo;
+            if d.job.op.about_the_bin() {
+                acts::bin_changed();
+            }
             if let Some(i) = self.held.iter().position(|h| h.has(&d.job.items)) {
                 self.held.remove(i).let_go();
             }
@@ -5275,12 +5513,9 @@ impl App {
             let here = |p: &PathBuf| p.parent() == Some(self.model.cwd.as_path());
             if d.created.first().is_some_and(here) {
                 self.model.reload();
+                self.land(&d.created);
                 self.model.marked = d.created.iter().cloned().collect();
-                self.model.selected = self
-                    .model
-                    .view
-                    .iter()
-                    .position(|&i| self.model.entries[i].path == d.created[0]);
+                self.model.select_path(&d.created[0]);
                 if self.model.marked.len() == 1 {
                     self.model.marked.clear();
                 }
@@ -5357,6 +5592,9 @@ impl App {
         if self.on_view_pick(win, id) || self.on_send_pick(win, id) {
             return;
         }
+        if self.on_past_pick(win, id) || self.on_drop_pick(win, id) || self.on_tab_pick(win, id) {
+            return;
+        }
         if id >= MI_FILTER {
             if let Some(p) = &mut self.model.pick {
                 p.choose_kind(id - MI_FILTER);
@@ -5367,7 +5605,13 @@ impl App {
             return;
         }
         self.shell_menu = None;
+        self.landing = None;
         let target = self.menu_target.take();
+        if self.model.desktop && target.is_none() {
+            let (x, y) = win.screen_to_client(self.menu_at.0, self.menu_at.1);
+            let dip = |px| dpi::to_dips(px, win.dpi());
+            self.landing = Some((dip(x), dip(y)));
+        }
         let path = target.clone().unwrap_or_else(|| self.model.cwd.clone());
         if target.is_none() && needs_a_file(id) {
             return;
@@ -5377,12 +5621,40 @@ impl App {
             win.hwnd().activate();
         }
         match id {
-            MI_OPEN => {
-                let mut note = None;
-                self.navigate(win, |m| note = m.activate());
-                if let Some(n) = note {
-                    self.model.note = Some((n, true));
+            // A place in the sidebar.
+            MI_OPEN if self.model.selected_entry().is_none_or(|e| e.path != path) => {
+                self.navigate(win, |m| m.open_dir(path, true));
+            }
+            MI_OPEN => self.open_selected(win),
+            MI_NEW_WINDOW => {
+                let items = self.model.selection();
+                let several = items.len() > 1 && items.contains(&path);
+                self.open_windows((!several).then_some(path.as_path()));
+            }
+            MI_ADMIN => acts::run_as(&path),
+            MI_SHORTCUT => {
+                let items = self.model.selection();
+                let items = if items.contains(&path) {
+                    items
+                } else {
+                    vec![path]
+                };
+                match items
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+                {
+                    Some(dir) => self.make_shortcuts(win, &items, &dir),
+                    None => return,
                 }
+            }
+            MI_PASTE_SHORTCUT => {
+                if let Some((items, _)) = crow_win32::clipboard::get_files(win) {
+                    self.make_shortcuts(win, &items, &path);
+                }
+            }
+            MI_COPY_PATH if self.model.marked.len() > 1 && self.model.marked.contains(&path) => {
+                self.copy_paths(win);
             }
             MI_COPY_PATH => {
                 self.model.note = Some(
@@ -5450,11 +5722,11 @@ impl App {
                     self.model.note = Some((format!("Can't open Gadgets: {}", e.message()), true));
                 }
             }
-            MI_DISPLAY | MI_PERSONALIZE => {
-                let page = if id == MI_DISPLAY {
-                    "display"
-                } else {
-                    "personalization"
+            MI_DISPLAY | MI_PERSONALIZE | MI_NETWORK_DRIVES => {
+                let page = match id {
+                    MI_DISPLAY => "display",
+                    MI_NETWORK_DRIVES => "sharing",
+                    _ => "personalization",
                 };
                 let settings = std::env::current_exe()
                     .ok()
@@ -5488,7 +5760,10 @@ impl App {
                     self.model.note = Some((format!("Can't print: {}", e.message()), true));
                 }
             }
-            MI_NEW_TEXT => self.model.new_text_document(),
+            MI_NEW_TEXT => {
+                self.model.new_text_document();
+                self.land_selected();
+            }
             MI_MORE => {
                 let items = self.model.selection();
                 let items = if items.contains(&path) {
@@ -5536,6 +5811,7 @@ impl App {
                 };
                 self.send_somewhere(win, fileops::Op::Extract, items);
             }
+            MI_INSIDE if self.model.desktop => self.open_windows(Some(&path)),
             MI_INSIDE => {
                 self.model.unreadable = None;
                 self.navigate(win, |m| m.open_dir(path, true));
@@ -5560,23 +5836,27 @@ impl App {
                 } else {
                     path.parent().map(Path::to_path_buf).unwrap_or(path)
                 };
-                if let Err(e) = open_terminal(&dir) {
+                if let Err(e) = open_terminal(&dir, None) {
                     self.model.note = Some((format!("Could not open the terminal: {e}"), true));
                 }
             }
             MI_NEW_TAB => {
-                let dir = if path.is_dir() {
+                let dir = if path.is_dir() || is_virtual(&path) {
                     path
                 } else {
                     path.parent().map(Path::to_path_buf).unwrap_or(path)
                 };
                 self.model.new_tab(dir, false);
             }
-            MI_NEW_FOLDER => self.model.new_folder(),
+            MI_NEW_FOLDER => {
+                self.model.new_folder();
+                self.land_selected();
+            }
             MI_REFRESH => {
                 self.model.refresh();
                 if self.model.desktop {
                     self.desk_menu.start(win, DESK_MENU);
+                    self.look_at_bin(win);
                     self.draw_afresh();
                 }
             }
@@ -5667,6 +5947,19 @@ impl App {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        if [
+            WM_KEYDOWN,
+            WM_SYSKEYDOWN,
+            WM_LBUTTONDOWN,
+            WM_LBUTTONDBLCLK,
+            WM_RBUTTONDOWN,
+            WM_MOUSEWHEEL,
+            WM_ACTIVATE,
+        ]
+        .contains(&m.id)
+        {
+            self.again = None;
+        }
         let App { caption, model, .. } = self;
         let control = |x, y| model.hit(Self::size(win), x, y).is_some();
         if let Some(t) = caption
@@ -5770,6 +6063,12 @@ impl WindowHandler for App {
             SEND => {
                 let sent: Vec<Sent> = self.sent.1.try_iter().collect();
                 for (op, items, dir) in sent {
+                    if items.is_empty() {
+                        // It was to be pasted.
+                        self.model.note = Some(("There is nothing to paste".into(), false));
+                        win.invalidate();
+                        continue;
+                    }
                     self.submit(win, op, items, Some(dir), true);
                 }
                 Some(0)
@@ -5819,25 +6118,10 @@ impl WindowHandler for App {
                 if let Some(at) = here {
                     self.drop_icons(win, at);
                 }
+                self.watch_drag(win);
                 let dropped = std::mem::take(&mut self.drop_state.borrow_mut().dropped);
                 for d in dropped {
-                    let moved = held::moves(&d.folder, d.effect);
-                    self.held.extend(held::Held::of(&d.paths, d.held, moved));
-                    if phone::is_phone(&d.folder) || archive::inside(&d.folder) {
-                        // What is dropped stays where it was.
-                        let dest = Some(d.folder);
-                        self.submit(win, fileops::Op::AddTo, d.paths, dest, false);
-                        continue;
-                    }
-                    if is_recycle_bin(&d.folder) {
-                        self.submit(win, files::FileOp::Recycle, d.paths, None, true);
-                        continue;
-                    }
-                    let op = match d.effect {
-                        crow_win32::dragdrop::Effect::Copy => files::FileOp::Copy,
-                        crow_win32::dragdrop::Effect::Move => files::FileOp::Move,
-                    };
-                    self.submit(win, op, d.paths, Some(d.folder), true);
+                    self.dropped(win, d);
                 }
                 win.invalidate();
                 Some(0)
@@ -5887,11 +6171,25 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            WM_TIMER if m.wparam == drag::TIMER => {
+                self.drag_goes_on(win);
+                Some(0)
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = m.point();
+                let (dx, dy) = Self::point(win, &m);
+                let hit = self.model.hit(Self::size(win), dx, dy);
+                self.right_press = match hit {
+                    Some(Hit::Row(k)) if self.model.rename.is_none() => Some((x, y, k)),
+                    _ => None,
+                };
+                None
+            }
             WM_LBUTTONDOWN => {
                 let (x, y) = m.point();
                 let (dx, dy) = Self::point(win, &m);
-                if let Some(b) = self.model.rename_box() {
-                    if b.frame.contains(dx, dy) {
+                if let Some(frame) = self.model.rename_frame() {
+                    if frame.contains(dx, dy) {
                         self.model.rename_caret((dx, dy), msg::key_down(VK_SHIFT));
                         self.selecting_text = true;
                         win.set_capture();
@@ -5900,9 +6198,33 @@ impl WindowHandler for App {
                     }
                     // Elsewhere on the desktop: the name typed is taken, and the click does
                     // what it always does.
-                    self.end_rename(win, true);
+                    if self.model.desktop {
+                        self.end_rename(win, true);
+                    }
                 }
                 let hit = self.model.hit(Self::size(win), dx, dy);
+                let plain = !msg::key_down(VK_CONTROL) && !msg::key_down(VK_SHIFT);
+                let turned = self.activated.elapsed() > Duration::from_millis(500);
+                if let Some(Hit::Row(k)) = hit
+                    && plain
+                    && turned
+                    && self.on_name_again(win, k, (dx, dy))
+                {
+                    self.again = self.model.path_at(k).cloned();
+                }
+                if let Some(Hit::Tab(_)) = hit {
+                    win.set_capture();
+                }
+                // It is seen at once which one was clicked.
+                if let Some(Hit::Row(k)) = hit
+                    && plain
+                    && self.model.rename.is_none()
+                    && !self.model.is_sel(k)
+                    && !self.model.beside_name(k, Self::size(win), dx)
+                {
+                    self.model.select_only(k);
+                    win.invalidate();
+                }
                 if let (Some(Hit::Pick(pick::Id::Name)), Some(p)) = (hit, &mut self.model.pick) {
                     p.typing = true;
                     p.press(win, &self.model.renderer, (dx, dy), false);
@@ -5912,6 +6234,23 @@ impl WindowHandler for App {
                     Some(Hit::Row(k)) if self.model.rename.is_none() => Some((x, y, k)),
                     _ => None,
                 };
+                self.down = hit;
+                if hit == Some(Hit::Scroll) {
+                    self.press_bar(win, dy);
+                    return None;
+                }
+                if let Some(Hit::Edge(i)) = hit {
+                    self.press_edge(win, i, dx);
+                    return None;
+                }
+                // Beside the files: a box to select them with.
+                let quiet = self.model.rename.is_none() && self.model.path_edit.is_none();
+                if quiet && hit.is_none() && self.model.lists(Self::size(win), dx, dy) {
+                    let keep = msg::key_down(VK_CONTROL);
+                    self.model.begin_band(Self::size(win), (dx, dy), keep);
+                    win.set_capture();
+                    win.invalidate();
+                }
                 // On the desktop itself: a box to select icons with.
                 if self.model.desktop && self.press.is_none() && self.model.rename.is_none() {
                     let kept = if msg::key_down(VK_CONTROL) {
@@ -5986,9 +6325,11 @@ impl WindowHandler for App {
                 if self.model.cwd.as_os_str() == phone::ROOT {
                     self.model.refresh();
                 }
-                if self.model.set_drives(drives)
-                    && let Some(home) = files::known_folder(Known::Profile)
-                {
+                let gone = self.model.set_drives(drives);
+                if self.model.in_this_pc() {
+                    self.model.reload();
+                }
+                if gone && let Some(home) = files::known_folder(Known::Profile) {
                     self.model.disk_mode = false;
                     self.navigate(win, |m| m.open_dir(home.into(), false));
                     self.model.note = Some(("The drive was removed".into(), false));
@@ -6025,16 +6366,21 @@ impl WindowHandler for App {
                 self.on_menu_pick(win, m.wparam);
                 Some(0)
             }
+            // What was dragged with it was dropped.
+            WM_RBUTTONUP if self.dragging => Some(0),
             WM_RBUTTONUP => {
+                self.right_press = None;
                 let (x, y) = Self::point(win, &m);
                 let size = Self::size(win);
-                if let Some(b) = self.model.rename_box() {
-                    if b.frame.contains(x, y) {
+                if let Some(frame) = self.model.rename_frame() {
+                    if frame.contains(x, y) {
                         return Some(0);
                     }
                     self.end_rename(win, true);
                 }
                 match self.model.hit(size, x, y) {
+                    Some(Hit::Nav(nav @ (Nav::Back | Nav::Forward))) => self.show_past(win, nav),
+                    Some(Hit::Tab(i) | Hit::TabClose(i)) => self.tab_menu(win, m.point(), i),
                     Some(Hit::PathField | Hit::Crumb(_)) => {
                         // Right-click on the path: edit it with everything selected, ready
                         // to copy.
@@ -6059,14 +6405,12 @@ impl WindowHandler for App {
                         self.show_menu(win, vec![remove], at, menu::Placement::AtCursor);
                     }
                     Some(Hit::Side(i)) => {
-                        if let Some(SideLine::Place(p)) = self.model.sidebar.get(i)
-                            && !is_virtual(&p.path)
-                        {
+                        if let Some(SideLine::Place(p)) = self.model.sidebar.get(i) {
                             let path = p.path.clone();
-                            self.open_side_menu(win, &m, path);
+                            self.open_side_menu(win, m.point(), path);
                         }
                     }
-                    Some(Hit::Column(_)) => {
+                    Some(Hit::Column(_) | Hit::Edge(_)) => {
                         let (x, y) = m.point();
                         let at = win.client_to_screen(x, y);
                         let entries = self.column_menu();
@@ -6082,13 +6426,13 @@ impl WindowHandler for App {
                         }
                         let p = self.model.path_at(k).cloned();
                         win.invalidate();
-                        self.open_menu(win, &m, p);
+                        self.open_menu(win, m.point(), p);
                     }
                     _ if self.model.table(size).contains(x, y) => {
                         self.model.selected = None;
                         self.model.marked.clear();
                         win.invalidate();
-                        self.open_menu(win, &m, None);
+                        self.open_menu(win, m.point(), None);
                     }
                     _ => {}
                 }
@@ -6129,6 +6473,7 @@ impl WindowHandler for App {
                 // Coming back to the window: show changes made meanwhile (another window may
                 // have changed the hidden-items choice too).
                 if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE {
+                    self.activated = std::time::Instant::now();
                     self.model.show_hidden = crow_config::Settings::load().files_show_hidden;
                     self.model.reload();
                     win.invalidate();
@@ -6162,6 +6507,42 @@ impl WindowHandler for App {
                     win.invalidate();
                     return Some(0);
                 }
+                if self.edge.is_some() && m.wparam & 0x1 == 0 {
+                    self.release_edge(win);
+                }
+                if m.wparam & 0x1 != 0 && self.drag_tab(win, Self::point(win, &m)) {
+                    return Some(0);
+                }
+                if self.move_edge(win, Self::point(win, &m).0) {
+                    return Some(0);
+                }
+                if self.model.bar_held.is_some() {
+                    if m.wparam & 0x1 == 0 {
+                        self.release_bar(win);
+                    }
+                    self.drag_bar(win, Self::point(win, &m).1);
+                    return Some(0);
+                }
+                if self.model.band.is_some() {
+                    match m.wparam & 0x1 {
+                        0 => self.end_band(win),
+                        _ => self.drag_band(win, Self::point(win, &m)),
+                    }
+                    return Some(0);
+                }
+                if m.wparam & 0x2 == 0 {
+                    self.right_press = None;
+                } else if let Some((px, py, k)) = self.right_press.filter(|_| !self.dragging) {
+                    let (x, y) = m.point();
+                    let far = dpi::to_px(DRAG_START_DIPS, win.dpi());
+                    let file = self.model.path_at(k).is_some_and(|p| !desk::is_special(p));
+                    if file && ((x - px).abs() > far || (y - py).abs() > far) {
+                        self.right_press = None;
+                        self.drag_from = (px, py);
+                        self.start_drag(win, k);
+                    }
+                    return Some(0);
+                }
                 // Left button held on an entry and moved far enough: drag the selection out.
                 if m.wparam & 0x1 != 0
                     && !self.dragging
@@ -6171,6 +6552,18 @@ impl WindowHandler for App {
                     let far = dpi::to_px(DRAG_START_DIPS, win.dpi());
                     if (x - px).abs() > far || (y - py).abs() > far {
                         self.press = None;
+                        self.down = None;
+                        self.again = None;
+                        let d = win.dpi();
+                        let from = (dpi::to_dips(px, d), dpi::to_dips(py, d));
+                        let size = Self::size(win);
+                        if self.model.beside_name(k, size, from.0) {
+                            let keep = msg::key_down(VK_CONTROL);
+                            self.model.begin_band(size, from, keep);
+                            win.set_capture();
+                            self.drag_band(win, Self::point(win, &m));
+                            return Some(0);
+                        }
                         self.drag_from = (px, py);
                         self.start_drag(win, k);
                         return Some(0);
@@ -6260,6 +6653,20 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            WM_LBUTTONUP if self.release_bar(win) || self.release_edge(win) => Some(0),
+            WM_LBUTTONUP if self.drop_tab(win, Self::point(win, &m)) => Some(0),
+            WM_SETCURSOR if matches!(self.model.hover, Some(Hit::Edge(_))) => {
+                crow_win32::cursor::set(crow_win32::cursor::Cursor::Horizontal);
+                Some(1)
+            }
+            WM_LBUTTONUP if self.model.band.is_some() => {
+                self.end_band(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == select::TIMER => {
+                self.scroll_band(win);
+                Some(0)
+            }
             WM_LBUTTONUP if self.moving => {
                 self.moving = false;
                 win.release_capture();
@@ -6271,8 +6678,18 @@ impl WindowHandler for App {
                 self.press = None;
                 let (x, y) = Self::point(win, &m);
                 let size = Self::size(win);
-                let hit = self.model.hit(size, x, y);
+                let down = self.down.take();
+                // What has come under the mouse since (the folder that a double click opened)
+                // isn't clicked.
+                let hit = match self.model.hit(size, x, y) {
+                    Some(Hit::Row(_) | Hit::Tick(_)) if down.is_none() => return Some(0),
+                    hit => hit,
+                };
                 if hit != Some(Hit::PathField) && self.model.path_edit.take().is_some() {
+                    win.invalidate();
+                }
+                let search = hit == Some(Hit::Search);
+                if std::mem::replace(&mut self.model.searching, search) != search {
                     win.invalidate();
                 }
                 // A click anywhere ends an in-place rename with the name typed, as in Explorer
@@ -6286,6 +6703,8 @@ impl WindowHandler for App {
                 }
                 match hit {
                     Some(Hit::Pick(id)) => self.click_pick(win, id),
+                    Some(Hit::Search) => self.model.begin_search(),
+                    Some(Hit::Scroll | Hit::Edge(_)) => {}
                     Some(Hit::PathField) => {
                         if self.model.path_edit.is_some() {
                             let at = self.model.path_caret_at(size, x);
@@ -6296,6 +6715,11 @@ impl WindowHandler for App {
                             self.start_path_edit();
                         }
                         win.invalidate();
+                    }
+                    Some(Hit::Side(i))
+                        if matches!(self.model.sidebar.get(i), Some(SideLine::Header(_))) =>
+                    {
+                        self.navigate(win, |m| m.open_dir(pc::THIS_PC.into(), true));
                     }
                     Some(Hit::Side(i)) => {
                         if let Some(SideLine::Place(p)) = self.model.sidebar.get(i) {
@@ -6337,11 +6761,7 @@ impl WindowHandler for App {
                         let dir = self.model.cwd.clone();
                         self.navigate(win, |m| m.new_tab(dir, true));
                     }
-                    Some(Hit::Nav(Nav::Preview)) => {
-                        self.model.preview_on = !self.model.preview_on;
-                        self.model.preview = None;
-                        win.invalidate();
-                    }
+                    Some(Hit::Nav(Nav::Preview)) => self.toggle_preview(win),
                     Some(Hit::Nav(Nav::ViewMode)) => {
                         let at = self.model.nav_buttons(size).into_iter();
                         let r = at.filter(|b| b.0 == Nav::ViewMode).map(|b| b.1).next();
@@ -6362,7 +6782,11 @@ impl WindowHandler for App {
                     }
                     Some(Hit::CrumbMore(i)) => {
                         let crumbs = self.model.crumbs(size);
-                        if let (Some((_, p, r)), Some((_, next, _))) =
+                        if let Some((_, p, _)) = crumbs.get(i).filter(|c| pc::is_server(&c.1)) {
+                            // It isn't asked what else it has while the window waits.
+                            let p = p.clone();
+                            self.navigate(win, |m| m.open_above(p));
+                        } else if let (Some((_, p, r)), Some((_, next, _))) =
                             (crumbs.get(i), crumbs.get(i + 1))
                         {
                             let d = win.dpi();
@@ -6375,13 +6799,15 @@ impl WindowHandler for App {
                     Some(Hit::Crumb(i)) => {
                         if let Some((_, p, _)) = self.model.crumbs(size).get(i) {
                             let p = p.clone();
-                            self.navigate(win, |m| m.open_dir(p, true));
+                            self.navigate(win, |m| m.open_above(p));
                         }
                     }
                     Some(Hit::Column(s)) => {
                         self.model.sort_by(s);
                         win.invalidate();
                     }
+                    // Another than the one the button went down on.
+                    Some(Hit::Row(_)) if down != hit => {}
                     Some(Hit::Row(k)) => {
                         if msg::key_down(VK_SHIFT) {
                             self.model.extend_to(k);
@@ -6389,6 +6815,10 @@ impl WindowHandler for App {
                             self.model.toggle(k);
                         } else {
                             self.model.select_only(k);
+                            if self.again.is_some() {
+                                let ms = crow_win32::inputprefs::double_click_ms();
+                                win.set_timer(naming::TIMER, ms);
+                            }
                             if self.model.options.single_click && !self.model.desktop {
                                 let mut note = None;
                                 self.navigate(win, |m| note = m.activate());
@@ -6412,8 +6842,18 @@ impl WindowHandler for App {
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = Self::point(win, &m);
-                if let Some(b) = self.model.rename_box() {
-                    if b.frame.contains(x, y) {
+                let hit = self.model.hit(Self::size(win), x, y);
+                self.down = hit.filter(|h| !matches!(h, Hit::Row(_)));
+                if hit == Some(Hit::Scroll) {
+                    self.press_bar(win, y);
+                    return Some(0);
+                }
+                if let Some(Hit::Edge(i)) = hit {
+                    self.fit_edge(win, i);
+                    return Some(0);
+                }
+                if let Some(frame) = self.model.rename_frame() {
+                    if frame.contains(x, y) {
                         self.model.rename_caret((x, y), false);
                         if let Some(r) = &mut self.model.rename {
                             r.edit.select_word(r.edit.caret);
@@ -6445,11 +6885,37 @@ impl WindowHandler for App {
                     let mut note = None;
                     self.navigate(win, |m| note = m.activate());
                     self.pick_done(win);
-                    self.status_note = note;
-                    if let Some(n) = &self.status_note {
+                    if let Some(n) = note {
                         eprintln!("{n}");
+                        self.model.note = Some((n, true));
                     }
                 }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == naming::TIMER => {
+                win.kill_timer(naming::TIMER);
+                let p = self.again.take();
+                let now = self.model.selected_entry().map(|e| &e.path);
+                if p.is_some() && p.as_ref() == now && self.model.marked.len() <= 1 {
+                    self.start_rename(win);
+                }
+                Some(0)
+            }
+            BIN => {
+                self.look_at_bin(win);
+                Some(0)
+            }
+            // The menu key, and what does the same.
+            WM_KEYDOWN
+                if m.vkey() == 0x5D
+                    && self.model.rename.is_none()
+                    && self.model.path_edit.is_none() =>
+            {
+                self.menu_by_key(win);
+                Some(0)
+            }
+            WM_SYSKEYDOWN if m.vkey() == 0x79 && msg::key_down(VK_SHIFT) => {
+                self.menu_by_key(win);
                 Some(0)
             }
             WM_XBUTTONUP => {
@@ -6473,11 +6939,18 @@ impl WindowHandler for App {
                     let mut items = self.model.selection();
                     if items.is_empty() && self.model.selected.is_none() {
                         items.push(self.model.cwd.clone());
+                    } else if items.is_empty()
+                        && self.model.in_this_pc()
+                        && let Some(e) = self.model.selected_entry()
+                    {
+                        items.push(e.path.clone());
                     }
                     self.show_properties(win, items);
                 } else if k == b'D' as u16 {
                     self.start_path_edit();
                     win.invalidate();
+                } else if k == b'P' as u16 && !self.model.desktop {
+                    self.toggle_preview(win);
                 } else if k == VK_LEFT.0 {
                     self.navigate(win, Model::go_back);
                 } else if k == VK_RIGHT.0 {
@@ -6531,7 +7004,7 @@ impl WindowHandler for App {
             WM_CHAR if self.model.rename.is_some() => {
                 if let Some(c) =
                     char::from_u32(m.wparam as u32).filter(|&c| c >= ' ' && c != '\u{7f}')
-                    && !(self.model.desktop && rename::forbidden(c))
+                    && !rename::forbidden(c)
                     && let Some(r) = self.model.rename.as_mut()
                 {
                     r.edit.insert(c.encode_utf8(&mut [0; 4]));
@@ -6548,7 +7021,10 @@ impl WindowHandler for App {
                     char::from_u32(m.wparam as u32).filter(|&c| c >= ' ' && c != '\u{7f}')
                     && let Some(e) = self.model.path_edit.as_mut()
                 {
-                    e.insert(c.encode_utf8(&mut [0; 4]));
+                    e.type_in(c);
+                    if let Some(rest) = e.at_end().then(|| goto::complete(&e.text)).flatten() {
+                        e.offer(&rest);
+                    }
                     win.invalidate();
                 }
                 Some(0)
@@ -6564,6 +7040,8 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_KEYDOWN if self.shortcut(win, m.vkey()) => Some(0),
+            WM_KEYDOWN if self.move_key(win, m.vkey()) => Some(0),
             WM_KEYDOWN if msg::key_down(VK_CONTROL) && m.vkey() == b'L' as u16 => {
                 self.start_path_edit();
                 win.invalidate();
@@ -6587,6 +7065,8 @@ impl WindowHandler for App {
                     self.copy_paths(win);
                 } else if k == b'C' as u16 || k == b'X' as u16 {
                     self.copy_selection(win, k == b'X' as u16);
+                } else if k == VK_RETURN.0 {
+                    self.ctrl_enter(win);
                 } else if k == b'D' as u16 {
                     self.delete_selected(win, false);
                 } else if k == b'H' as u16 && !self.model.desktop {
@@ -6630,52 +7110,29 @@ impl WindowHandler for App {
                         }
                     }
                     Some(Hit::Tab(i) | Hit::TabClose(i)) => self.close_tab(win, i),
+                    Some(Hit::Side(i)) => {
+                        if let Some(SideLine::Place(p)) = self.model.sidebar.get(i)
+                            && self.model.offline_at(&p.path).is_none()
+                        {
+                            let p = p.path.clone();
+                            self.model.new_tab(p, false);
+                            win.invalidate();
+                        }
+                    }
+                    Some(Hit::Crumb(i)) => {
+                        let crumbs = self.model.crumbs(Self::size(win));
+                        if let Some((_, p, _)) = crumbs.get(i) {
+                            self.model.new_tab(p.clone(), false);
+                            win.invalidate();
+                        }
+                    }
                     _ => {}
                 }
                 Some(0)
             }
             WM_KEYDOWN => {
                 let k = m.vkey();
-                let grid = !self.model.mode.rows();
-                let cols = match grid {
-                    false => 1,
-                    true => self.model.grid_cols(Self::size(win)) as isize,
-                };
-                let way = match k {
-                    _ if k == VK_LEFT.0 => Some(desk::Way::Left),
-                    _ if k == VK_RIGHT.0 => Some(desk::Way::Right),
-                    _ if k == VK_UP.0 => Some(desk::Way::Up),
-                    _ if k == VK_DOWN.0 => Some(desk::Way::Down),
-                    _ => None,
-                };
-                if let (true, Some(way)) = (self.model.desktop, way) {
-                    let next = match self.model.selected {
-                        Some(i) => self.model.desk.step(i, way),
-                        None => Some(0),
-                    };
-                    if let Some(i) = next.filter(|&i| i < self.model.view.len()) {
-                        self.model.select_only(i);
-                        win.invalidate();
-                    }
-                    return Some(0);
-                }
-                if k == VK_DOWN.0 {
-                    self.select_step(win, cols);
-                } else if k == VK_UP.0 {
-                    self.select_step(win, -cols);
-                } else if k == VK_RIGHT.0 && grid {
-                    self.select_step(win, 1);
-                } else if k == VK_LEFT.0 && grid {
-                    self.select_step(win, -1);
-                } else if k == VK_NEXT.0 {
-                    self.select_step(win, 15);
-                } else if k == VK_PRIOR.0 {
-                    self.select_step(win, -15);
-                } else if k == VK_HOME.0 {
-                    self.select_step(win, isize::MIN / 2);
-                } else if k == VK_END.0 {
-                    self.select_step(win, isize::MAX / 2);
-                } else if k == VK_RETURN.0
+                if k == VK_RETURN.0
                     && self.model.selected.is_none()
                     && self.model.deep.is_none()
                     && !self.model.query.trim().is_empty()
@@ -6704,13 +7161,11 @@ impl WindowHandler for App {
                     m.refresh_view();
                     win.invalidate();
                 } else if k == VK_RETURN.0 {
-                    let mut note = None;
-                    self.navigate(win, |m| note = m.activate());
-                    self.pick_done(win);
-                    self.status_note = note;
+                    self.open_selected(win);
                 } else if k == VK_BACK.0 && self.model.query.is_empty() {
                     self.navigate(win, Model::go_up);
                 } else if k == VK_F5.0 {
+                    self.look_at_bin(win);
                     self.draw_afresh();
                     self.navigate(win, Model::refresh);
                 } else if k == 0x2E {
@@ -6726,16 +7181,32 @@ impl WindowHandler for App {
                     self.model.selected = None;
                     self.model.reload();
                     win.invalidate();
+                } else if k == VK_ESCAPE.0 && self.model.query.is_empty() {
+                    // What was cut stays after all.
+                    if !self.model.cut.is_empty() {
+                        self.model.cut.clear();
+                        let _ = crow_win32::clipboard::set_text(win, "");
+                        self.model.note = None;
+                        win.invalidate();
+                    }
                 } else if k == VK_ESCAPE.0 {
                     self.model.query.clear();
-                    self.model.refresh_view();
+                    self.model.view_again();
+                    self.model.into_view = self.model.selected.is_some();
                     win.invalidate();
                 } else {
                     return None;
                 }
                 Some(0)
             }
-            WM_CHAR if self.model.options.jump && m.wparam > 0x20 && m.wparam != 0x7F => {
+            // Ctrl+Space selects.
+            WM_CHAR if m.wparam == 0x20 && msg::key_down(VK_CONTROL) => Some(0),
+            WM_CHAR
+                if self.model.options.jump
+                    && !self.model.searching
+                    && m.wparam > 0x20
+                    && m.wparam != 0x7F =>
+            {
                 if let Some(c) = char::from_u32(m.wparam as u32) {
                     self.model.jump_by(c);
                     win.invalidate();
@@ -6749,7 +7220,7 @@ impl WindowHandler for App {
                         self.model.query.pop();
                     }
                     // Space on a picture: a quick look at it.
-                    0x20 if self.model.query.is_empty() => {
+                    0x20 if self.model.query.is_empty() && !self.model.searching => {
                         let picture = self
                             .model
                             .selected_entry()
@@ -6768,15 +7239,16 @@ impl WindowHandler for App {
                     }
                     _ => return Some(0),
                 }
-                self.model.selected = None;
-                self.model.marked.clear();
-                self.model.scroll = 0.0;
-                // Typing again goes back to filtering the folder shown.
-                if self.model.deep.take().is_some() {
-                    self.model.reload();
-                }
-                self.model.refresh_view();
+                self.model.queried();
                 win.invalidate();
+                Some(0)
+            }
+            WM_CLOSE if self.remembers => {
+                crow_ui::place::keep(win, CLASS);
+                None
+            }
+            WM_ENDSESSION if self.remembers && m.wparam != 0 => {
+                crow_ui::place::keep(win, CLASS);
                 Some(0)
             }
             WM_DESTROY => {
@@ -6815,7 +7287,8 @@ fn tick(id: usize, label: &str, checked: bool) -> menu::Entry {
 }
 
 /// CrowShell Terminal in `dir` (next to this executable), or Windows PowerShell there.
-fn open_terminal(dir: &Path) -> crow_win32::Result<()> {
+/// `shell`: which shell, by Terminal's name for it ("cmd").
+fn open_terminal(dir: &Path, shell: Option<&str>) -> crow_win32::Result<()> {
     let ours = std::env::current_exe()
         .ok()
         .and_then(|p| Some(p.parent()?.join("crowshell-terminal.exe")))
@@ -6827,7 +7300,11 @@ fn open_terminal(dir: &Path) -> crow_win32::Result<()> {
     }
     let quoted = format!("\"{d}\"");
     match ours {
-        Some(t) => crow_win32::shell::run(&t.to_string_lossy(), &format!("--cwd {quoted}")),
+        Some(t) => {
+            let args = format!("{} --cwd {quoted}", shell.unwrap_or_default());
+            crow_win32::shell::run(&t.to_string_lossy(), args.trim())
+        }
+        None if shell.is_some() => crow_win32::shell::run_in(shell.unwrap_or_default(), "", dir),
         None => crow_win32::shell::run(
             "powershell.exe",
             &format!("-NoExit -Command Set-Location -LiteralPath {quoted}"),
@@ -7265,7 +7742,7 @@ fn show(class: &str, model: Model, size: (f32, f32)) -> crow_win32::Result<()> {
         no_redirection_bitmap: false,
     };
     let caption = Caption::new(&model.renderer, BAR_Y)?;
-    let app = App::new(model, Some(caption));
+    let mut app = App::new(model, Some(caption));
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
     // automated checks never pull the user out of what they are doing; without one, not at all.
     let test_area = match crow_win32::monitor::test_area() {
@@ -7275,9 +7752,14 @@ fn show(class: &str, model: Model, size: (f32, f32)) -> crow_win32::Result<()> {
             return Ok(());
         }
     };
+    // As the last one was, where it was.
+    let remembers = app.model.pick.is_none();
+    app.remembers = remembers;
+    app.model.preview_on = remembers && app.model.options.preview;
     let window = Window::create(&class, &opts, Box::new(app))?;
     match test_area {
         Some(area) => window.show_inactive_in(area),
+        None if remembers => crow_ui::place::show(&window, CLASS),
         None => window.show(),
     }
     msg::run_message_loop();
@@ -7303,6 +7785,7 @@ fn recycle(args: &[String]) -> bool {
         let _ = tx.send(!o.stopped && o.skipped == 0);
     });
     transfer::finish();
+    acts::bin_changed();
     rx.recv().unwrap_or(false)
 }
 

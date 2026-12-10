@@ -234,7 +234,7 @@ pub fn group_of(e: &Entry, group: Group, kind: &str, now: u64) -> (i64, String) 
     }
 }
 
-/// Indices of `entries` matching `query` (substring of the name), in order. `text_of` gives
+/// Indices of `entries` matching `query` ([`crate::query`]), in order. `text_of` gives
 /// what a column says of an entry, for those that are sorted by that.
 pub fn view(
     entries: &[Entry],
@@ -242,10 +242,10 @@ pub fn view(
     order: &Order,
     text_of: impl Fn(&Entry, Sort) -> String,
 ) -> Vec<usize> {
-    let q = query.trim().to_lowercase();
+    let q = crate::query::Query::new(query);
     let lower: Vec<String> = entries.iter().map(Entry::lower).collect();
     let mut v: Vec<usize> = (0..entries.len())
-        .filter(|&i| q.is_empty() || lower[i].contains(&q))
+        .filter(|&i| q.is_empty() || q.finds(&entries[i]))
         .collect();
     let now = now();
     let groups: Vec<(i64, String)> = match order.group {
@@ -302,7 +302,7 @@ pub fn size_text(bytes: u64) -> String {
         format!("{} KB", group(kb))
     } else if kb < 1024 * 1024 {
         format!("{:.1} MB", kb as f64 / 1024.0)
-    } else if kb < 1024 * 1024 * 1024 {
+    } else if kb < 1 << 30 {
         format!("{:.2} GB", kb as f64 / 1_048_576.0)
     } else {
         format!("{:.2} TB", kb as f64 / 1_073_741_824.0)

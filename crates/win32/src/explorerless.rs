@@ -45,6 +45,12 @@ fn find(program: &str, args: &str, ask: &Ask<'_>) -> Option<Instead> {
         return Some(Instead { exe, args });
     }
     let to = explorers(program, args, ask)?;
+    // Something in the folder is to be selected.
+    let item = selected(args).filter(|_| is_explorer(program.trim()) && !to.is_empty());
+    if let Some(item) = item {
+        let args = format!("--select {}", quoted(item));
+        return Some(Instead { exe: FILES, args });
+    }
     let args = match image(&to) {
         // A disk image becomes a drive.
         true => format!("--mount {}", quoted(&to)),
@@ -253,7 +259,7 @@ fn quoted(path: &str) -> String {
 
 /// Where a shell folder named like `shell:Downloads` or `::{...}` is, when it is on disk.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateitemfromparsingname>
-fn folder_path(name: &str) -> Option<String> {
+pub(crate) fn folder_path(name: &str) -> Option<String> {
     use windows::Win32::UI::Shell::{SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
     let name = crate::wide(name);
     // SAFETY: COM is initialized on this thread, as ShellExecute asks too; the string is
@@ -295,9 +301,10 @@ fn explorers(program: &str, args: &str, ask: &Ask<'_>) -> Option<String> {
         };
         return match name {
             // This PC, Home, Quick access, the libraries: what Explorer shows by itself.
-            "shell:mycomputerfolder"
-            | "::{20d04fe0-3aea-1069-a2d8-08002b30309d}"
-            | "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"
+            "shell:mycomputerfolder" | "::{20d04fe0-3aea-1069-a2d8-08002b30309d}" => {
+                Some("crow:ThisPC".into())
+            }
+            "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"
             | "::{679f85cb-0220-4080-b29b-5540cc05aab6}"
             | "::{031e4825-7b94-4dc3-b131-e946b44c8dd5}" => Some(String::new()),
             "shell:recyclebinfolder" | "::{645ff040-5081-101b-9f08-00aa002f954e}" => {
@@ -336,6 +343,18 @@ fn explorers(program: &str, args: &str, ask: &Ask<'_>) -> Option<String> {
         return Some(resolve(t).filter(|p| is_dir(p)).unwrap_or_default());
     }
     by_explorer(&ext).then(|| t.to_string())
+}
+
+/// What Explorer is told to select: "C:\a\b.txt" of `/select,"C:\a\b.txt"`. (Pure; unit
+/// tested.)
+fn selected(args: &str) -> Option<&str> {
+    let args = args.trim();
+    let word = args
+        .get(..7)
+        .filter(|w| w.eq_ignore_ascii_case("/select"))?;
+    let p = args[word.len()..].trim_start_matches([',', ' ']);
+    let p = p.trim().trim_matches('"');
+    (!p.is_empty()).then_some(p)
 }
 
 /// The folder in Explorer's command line (`/select,"C:\a\b.txt"`, `/e,C:\`, `shell:Downloads`).
@@ -396,6 +415,32 @@ mod tests {
     }
 
     #[test]
+    fn explorer_selects() {
+        for (args, item) in [
+            (r#"/select,"C:\a b\c.txt""#, Some(r"C:\a b\c.txt")),
+            (r"/SELECT, C:\x.txt", Some(r"C:\x.txt")),
+            ("/select,", None),
+            (r"C:\x", None),
+            ("", None),
+        ] {
+            assert_eq!(selected(args), item, "{args}");
+        }
+        let ask = Ask {
+            is_dir: &|p| p == r"C:\a",
+            resolve: &|_| None,
+            by_explorer: &|_| false,
+        };
+        let args = |a: &str| find("explorer.exe", a, &ask).map(|i| i.args);
+        assert_eq!(
+            args(r"/select,C:\a\b.txt").as_deref(),
+            Some(r#"--select "C:\a\b.txt""#)
+        );
+        // Not in a folder that is there.
+        assert_eq!(args(r"/select,C:\gone\b.txt").as_deref(), Some(""));
+        assert_eq!(args(r"C:\a").as_deref(), Some(r#""C:\a""#));
+    }
+
+    #[test]
     fn explorer_hands_on_what_is_no_folder() {
         let is_file = |p: &str| p == r"C:\a b.txt";
         let on = |args: &str| handed_on(args, &is_file);
@@ -443,8 +488,16 @@ mod tests {
                 "shell:RecycleBinFolder",
             ),
             // This PC, and Home, which Explorer starts with.
-            ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "", ""),
-            ("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "", ""),
+            (
+                "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                "",
+                "crow:ThisPC",
+            ),
+            (
+                "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                "",
+                "crow:ThisPC",
+            ),
             ("::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}", "", ""),
             (r"C:\games.lnk", "", r"D:\My Games"),
             // Explorer itself.
