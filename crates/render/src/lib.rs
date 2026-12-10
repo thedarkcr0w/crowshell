@@ -312,7 +312,7 @@ impl Renderer {
         // length asked for plus the terminator.
         unsafe {
             let mut fonts = None;
-            self.dwrite.GetSystemFontCollection(&mut fonts, false)?;
+            self.dwrite.GetSystemFontCollection(&mut fonts, true)?;
             let fonts = fonts.ok_or_else(crow_win32::Error::empty)?;
             for i in 0..fonts.GetFontFamilyCount() {
                 let family = fonts.GetFontFamily(i)?;

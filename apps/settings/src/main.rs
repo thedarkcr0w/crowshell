@@ -501,7 +501,7 @@ impl Model {
             SEC_SAVER => tiled(r, saver_page::SaverPage::new(win)),
             SEC_GLASS => Some(Box::new(glass_page::GlassPage::new(r).ok()?)),
             SEC_LIGHTING => Some(Box::new(lighting_page::LightingPage::new(r).ok()?)),
-            SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r).ok()?)),
+            SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r, win).ok()?)),
             SEC_ACCESS => list(r, access_page::AccessPage::new()),
             SEC_ACCOUNT => list(r, account_page::AccountPage::new()),
             SEC_TIME => list(r, time_page::TimePage::new(win)),

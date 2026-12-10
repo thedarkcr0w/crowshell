@@ -93,6 +93,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Aero-glass", "transparent glass blur clear frosted see-through windows 7", SEC_GLASS),
     ("Glass tint", "dark light transparency opacity color strength", SEC_GLASS),
     ("Fonts", "typeface installed", SEC_FONTS),
+    ("Add fonts", "install remove ttf otf", SEC_FONTS),
     ("Sticky Keys", "shift accessibility ease", SEC_ACCESS),
     ("Filter Keys", "accessibility keyboard", SEC_ACCESS),
     ("Toggle Keys", "caps lock sound", SEC_ACCESS),

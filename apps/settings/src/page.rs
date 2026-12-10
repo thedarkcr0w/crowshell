@@ -145,6 +145,11 @@ impl<T: Send + 'static> Worker<T> {
         }
     }
 
+    /// The window, once there is one.
+    pub fn set_window(&mut self, win: Win) {
+        self.win = Some(win);
+    }
+
     /// Something still runs, or has found something that was not taken yet.
     pub fn busy(&self) -> bool {
         self.rx.is_some()

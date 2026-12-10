@@ -40,6 +40,7 @@ mod explorerless;
 pub mod fileinfo;
 pub mod files;
 pub mod filesapp;
+pub mod fonts;
 pub mod glass;
 pub mod gputemp;
 pub mod handlers;
