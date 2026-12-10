@@ -86,7 +86,8 @@ pub struct Field {
     caret: usize,
     anchor: usize,
     scroll: f32,
-    area: Rect,
+    /// Where the text starts, after it was drawn.
+    origin: f32,
     dragging: bool,
 }
 
@@ -107,6 +108,25 @@ impl Field {
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.caret = self.text.len();
+    }
+
+    pub fn clear(&mut self) {
+        self.set("");
+    }
+
+    /// The caret after everything, with nothing selected.
+    pub fn to_end(&mut self) {
+        self.caret = self.text.len();
+        self.anchor = self.caret;
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.caret != self.anchor
+    }
+
+    /// Everything is selected.
+    pub fn all_selected(&self) -> bool {
+        !self.text.is_empty() && self.selection() == (0, self.text.len())
     }
 
     fn selection(&self) -> (usize, usize) {
@@ -222,13 +242,18 @@ impl Field {
 
     fn at(&self, x: f32, r: &Renderer, style: &TextStyle) -> usize {
         match r.layout(&utf16(&self.text), style, None) {
-            Ok(l) => to_byte(&self.text, l.at(x - self.area.x + self.scroll, 2.0)),
+            Ok(l) => to_byte(&self.text, l.at(x - self.origin, 2.0)),
             Err(_) => self.text.len(),
         }
     }
 
     pub fn press(&mut self, x: f32, clicks: u32, cx: &Cx<'_>) {
-        let at = self.at(x, cx.r, &cx.st.body);
+        self.press_in(x, clicks, cx, &cx.st.body);
+    }
+
+    /// The same for a field drawn with [`Field::paint`] in a style of its own.
+    pub fn press_in(&mut self, x: f32, clicks: u32, cx: &Cx<'_>, style: &TextStyle) {
+        let at = self.at(x, cx.r, style);
         match clicks {
             1 => {
                 self.caret = at;
@@ -267,38 +292,55 @@ impl Field {
         };
         ui.c.stroke_round_rect(r.inset(0.5, 0.5), 6.5, edge, 1.0);
         ui.hit(r, id);
-        self.area = r.inset(PAD, 0.0);
-        let area = self.area;
-        let st = ui.st;
-        let Ok(l) = ui.r.layout(&utf16(&self.text), &st.body, None) else {
+        let (area, st) = (r.inset(PAD, 0.0), ui.st);
+        if self.text.is_empty() {
+            ui.text(hint, &st.body, area, FAINT);
+        }
+        self.paint(ui, area, &st.body, focused, false);
+    }
+
+    /// Draws only the text, its selection and the caret, from the left or (`right`) the right
+    /// end of `area` on.
+    pub fn paint(
+        &mut self,
+        ui: &mut Ui<'_, '_>,
+        area: Rect,
+        style: &TextStyle,
+        focused: bool,
+        right: bool,
+    ) {
+        let Ok(l) = ui.r.layout(&utf16(&self.text), style, None) else {
             return;
         };
-        let caret = l.caret(to_unit(&self.text, self.caret)).x;
-        let w = l.size().0;
+        let caret = l.caret(to_unit(&self.text, self.caret));
+        let (w, h) = l.size();
         self.scroll = self
             .scroll
             .min(w + 2.0 - area.w)
             .max(0.0)
-            .clamp((caret + 2.0 - area.w).max(0.0), caret.max(0.0));
-        let scroll = self.scroll;
+            .clamp((caret.x + 2.0 - area.w).max(0.0), caret.x.max(0.0));
+        let free = if right {
+            (area.w - w - 2.0).max(0.0)
+        } else {
+            0.0
+        };
+        self.origin = area.x + free - self.scroll;
+        let origin = self.origin;
+        // As tall as the letters.
+        let (top, tall) = (area.y + (area.h - h) / 2.0, h);
         let (a, b) = self.selection();
         let (a, b) = (to_unit(&self.text, a), to_unit(&self.text, b));
         ui.clip(area.inset(-1.0, 0.0), |ui| {
             if focused {
                 for s in l.range(a, b) {
-                    let at = Rect::new(area.x + s.x - scroll, r.y + 6.0, s.w, r.h - 12.0);
+                    let at = Rect::new(origin + s.x, top, s.w, tall);
                     ui.c.fill_round_rect(at, 2.0, ACCENT.with_alpha(0.45));
                 }
             }
-            let line = Rect::new(area.x - scroll, r.y, w + 40.0, r.h);
-            if self.text.is_empty() {
-                ui.text(hint, &st.body, area, FAINT);
-            } else {
-                ui.text(&self.text, &st.body, line, TEXT);
-            }
+            let line = Rect::new(origin, area.y, w + 40.0, area.h);
+            ui.text(&self.text, style, line, TEXT);
             if focused {
-                let x = area.x + caret - scroll;
-                let at = Rect::new(x - 0.5, r.y + 7.0, 1.5, r.h - 14.0);
+                let at = Rect::new(origin + caret.x - 0.5, top, 1.5, tall);
                 ui.c.fill_rect(at, TEXT);
             }
         });

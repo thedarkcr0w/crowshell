@@ -125,8 +125,9 @@ pub struct Cx<'a> {
     pub st: &'a Styles,
     pub size: (f32, f32),
     pub mods: Mods,
-    /// Where the mouse was last.
+    /// Where the mouse was last, and over what.
     pub at: (f32, f32),
+    pub hover: Option<Id>,
     menu: Option<(Vec<menu::Entry>, (f32, f32))>,
 }
 
@@ -560,6 +561,7 @@ impl<A: App> Host<A> {
             size: client_size(win),
             mods: Mods::now(),
             at: self.at,
+            hover: self.hover,
             menu: None,
         };
         let wanted = self.app.on(ev, &mut cx);
@@ -955,6 +957,7 @@ impl<A: App> Driver<'_, A> {
             size: self.size,
             mods: self.mods,
             at: (0.0, 0.0),
+            hover: self.hover,
             menu: None,
         };
         self.app.on(ev, &mut cx)
