@@ -25,6 +25,9 @@ pub const CHANGED_MESSAGE: &str = "CrowShell.SettingsChanged";
 /// The registered message that has the dock forget what was copied.
 pub const FORGET_COPIES_MESSAGE: &str = "CrowShell.ForgetCopies";
 
+/// What [`Settings::web_search`] is until the user wants another.
+const WEB_SEARCH: &str = "https://www.google.com/search?q=%s";
+
 /// Which display the dock lives on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DockDisplay {
@@ -388,6 +391,9 @@ pub struct Settings {
     pub windows_apps: bool,
     /// Win+R opens CrowShell's Run window instead of the launcher.
     pub run_box: bool,
+    /// The page the launcher searches the web with, `%s` being what was typed; empty: it
+    /// doesn't offer to.
+    pub web_search: String,
     /// The clock shows seconds.
     pub seconds: bool,
     /// The calendar shows the numbers of the weeks.
@@ -564,6 +570,7 @@ impl Default for Settings {
             startup_delay: 0,
             accent: None,
             theme: String::new(),
+            web_search: WEB_SEARCH.into(),
             theme_sounds: true,
             theme_saver: true,
             theme_pointers: true,
@@ -784,6 +791,11 @@ impl Settings {
                 }
                 "dock.labels" => parse_bool(v).map(|b| s.labels = b).is_some(),
                 "dock.combine" => Combine::parse(v).map(|x| s.combine = x).is_some(),
+                "start.web" => {
+                    let page = v.starts_with("https://") || v.starts_with("http://");
+                    s.web_search = if page { v.into() } else { String::new() };
+                    page || v.eq_ignore_ascii_case("off")
+                }
                 "start.classic" => parse_bool(v).map(|b| s.classic_start = b).is_some(),
                 "start.windows_apps" => parse_bool(v).map(|b| s.windows_apps = b).is_some(),
                 "run.box" => parse_bool(v).map(|b| s.run_box = b).is_some(),
@@ -1051,6 +1063,13 @@ impl Settings {
         out.push_str(&format!("clip.history = {}\n", self.clip_history));
         out.push_str(&format!("clip.most = {}\n", self.clip_most));
         out.push_str(&format!("dock.end_task = {}\n", self.end_task));
+        if self.web_search != WEB_SEARCH {
+            let page = match self.web_search.as_str() {
+                "" => "off",
+                page => page,
+            };
+            out.push_str(&format!("start.web = {page}\n"));
+        }
         out.push_str(&format!("startup.delay = {}\n", self.startup_delay));
         let accent = self.accent.map_or("default".to_string(), |(r, g, b)| {
             format!("#{r:02X}{g:02X}{b:02X}")
