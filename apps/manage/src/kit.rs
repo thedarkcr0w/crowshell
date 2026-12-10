@@ -990,6 +990,20 @@ impl<T: Send + 'static> Worker<T> {
     }
 }
 
+/// Opens a folder in Files. Without Files it stays closed: Windows would start Explorer,
+/// which may be meant to be off.
+pub fn open_folder(path: &str) -> Result<(), String> {
+    let files = std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.join("crowshell-files.exe")))
+        .filter(|p| p.is_file())
+        .ok_or("CrowShell Files is not next to this app.")?;
+    // A trailing backslash ("C:\") would escape the closing quote: double it.
+    let end = if path.ends_with('\\') { "\\" } else { "" };
+    crow_win32::shell::run(&files.to_string_lossy(), &format!("\"{path}{end}\""))
+        .map_err(|e| format!("Can't open Files: {}", e.message()))
+}
+
 // --- Words ----------------------------------------------------------------------------------
 
 /// "Today 14:05", "Yesterday 09:12", or the date and the time, of a `FILETIME`.

@@ -198,8 +198,8 @@ impl Reader {
         // SAFETY: no value paths: one of the two ready-made contexts.
         let context = |flags| unsafe { EvtCreateRenderContext(None, flags) }.map(Handle);
         Ok(Self {
-            system: context(EvtRenderContextSystem.0 as u32)?,
-            user: context(EvtRenderContextUser.0 as u32)?,
+            system: context(EvtRenderContextSystem.0)?,
+            user: context(EvtRenderContextUser.0)?,
             sources: HashMap::new(),
             users: HashMap::new(),
             space: vec![0; 1024],
@@ -218,7 +218,7 @@ impl Reader {
                 EvtRender(
                     Some(context),
                     event.0,
-                    EvtRenderEventValues.0 as u32,
+                    EvtRenderEventValues.0,
                     (self.space.len() * 8) as u32,
                     Some(self.space.as_mut_ptr().cast()),
                     &mut used,
@@ -267,7 +267,7 @@ impl Reader {
                     Some(event.0),
                     0,
                     None,
-                    EvtFormatMessageEvent.0 as u32,
+                    EvtFormatMessageEvent.0,
                     Some(&mut self.text),
                     &mut used,
                 )
@@ -423,7 +423,7 @@ fn each(
             None,
             PCWSTR(log.as_ptr()),
             PCWSTR(xpath.as_ptr()),
-            (EvtQueryChannelPath.0 | EvtQueryReverseDirection.0) as u32,
+            EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
         )?
     });
     let mut reader = Reader::new()?;

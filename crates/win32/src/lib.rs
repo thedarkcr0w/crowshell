@@ -21,6 +21,7 @@ pub mod defaults;
 pub mod desktop_host;
 pub mod desktop_icons;
 pub mod devices;
+pub mod disks;
 pub mod display;
 pub mod dpi;
 pub mod dragdrop;

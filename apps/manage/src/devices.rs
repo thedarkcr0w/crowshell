@@ -31,7 +31,7 @@ const TROUBLE: &str = "!trouble";
 
 enum Reply {
     List(Result<Vec<Device>, String>),
-    Details(String, Result<Details, String>),
+    Details(String, Result<Box<Details>, String>),
     Done(Note),
 }
 
@@ -313,7 +313,7 @@ impl Devices {
             let id = d.id.clone();
             self.reading = Some(id.clone());
             self.worker.run(win, move |send| {
-                let r = devices::details(&id).map_err(|e| e.message());
+                let r = devices::details(&id).map(Box::new).map_err(|e| e.message());
                 send(Reply::Details(id, r));
             });
         }
@@ -443,7 +443,7 @@ impl Tool for Devices {
                         self.reading = None;
                     }
                     if let Ok(d) = r {
-                        self.details.insert(id, d);
+                        self.details.insert(id, *d);
                     }
                     self.show_selected();
                 }

@@ -6,6 +6,8 @@
 //!   day by day, and the logs by level, time, source and text.
 //! - **Scheduled tasks** (Task Scheduler): when each runs and how that went, in words;
 //!   running, ending, turning off and deleting them.
+//! - **Disks** (Disk Management): partitions drawn to scale, how the disks are doing, names
+//!   and drive letters. Formatting and partitioning stay with Windows.
 //!
 //! Every tool reads on worker threads, when it is opened and not before. Whatever changes
 //! something asks for a second click; whatever needs administrator rights says so, and the
@@ -20,6 +22,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod devices;
+mod disks;
 mod events;
 mod kit;
 mod schedule;
@@ -59,7 +62,7 @@ const TIMER_DISARM: usize = 1;
 const TIMER_DEVICES: usize = 2;
 
 /// Glyph, title, other names for the command line.
-const TOOLS: [(char, &str, &[&str]); 3] = [
+const TOOLS: [(char, &str, &[&str]); 4] = [
     (
         '\u{E950}',
         "Devices",
@@ -75,10 +78,16 @@ const TOOLS: [(char, &str, &[&str]); 3] = [
         "Scheduled tasks",
         &["tasks", "taskschd", "taskschd.msc", "task-scheduler"],
     ),
+    (
+        '\u{EDA2}',
+        "Disks",
+        &["diskmgmt", "diskmgmt.msc", "disk-management"],
+    ),
 ];
 const DEVICES: usize = 0;
 const EVENTS: usize = 1;
 const SCHEDULE: usize = 2;
+const DISKS: usize = 3;
 
 /// Where a tool draws.
 #[derive(Clone, Copy)]
@@ -150,6 +159,7 @@ impl Model {
                 DEVICES => Ok(Box::new(devices::Devices::new())),
                 EVENTS => events::Events::new(r).map(|t| Box::new(t) as _),
                 SCHEDULE => schedule::Schedule::new(r).map(|t| Box::new(t) as _),
+                DISKS => Ok(Box::new(disks::Disks::new())),
                 _ => unreachable!(),
             };
             match made {
