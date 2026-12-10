@@ -1,0 +1,3517 @@
+//! CrowShell Paint: what Windows 7's Paint did, done smoothly. Pencil, brushes, marker, spray,
+//! filling, text, shapes; selecting, moving, resizing, cropping, turning; pasting and saving
+//! as PNG, JPEG or BMP.
+//!
+//! What was just drawn as a shape, typed as text or pasted can still be moved and resized
+//! until one clicks elsewhere (or presses Enter; Esc takes it back).
+//!
+//! Keys: P pencil, B brush, I pen, M marker, Y spray, F fill, T text, E eraser, K pick a color,
+//! S select, L line, R rectangle, O ellipse; [ and ] the size, X swaps the colors; Ctrl+Z/Y,
+//! X/C/V/A, N/O/S, Shift+S; Ctrl+wheel, Ctrl+plus and minus zoom, Ctrl+1 100 %, Ctrl+0 all of
+//! it; Space or the middle button and the mouse move the picture about; Ctrl+R turns it.
+//! Shift while drawing: straight lines, squares and circles.
+//!
+//! ```text
+//! crowshell-paint [picture]
+//! crowshell-paint --snapshot out.png [picture]    # CROWSHELL_SNAPSHOT_DEMO=1 draws something
+//! ```
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![forbid(unsafe_code)]
+
+mod pixels;
+mod shapes;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use crow_render::{
+    Align, Backend, Color, Pen, Pixels, Raster, Rect, Renderer, TextStyle, WEIGHT_BOLD,
+    WEIGHT_NORMAL,
+};
+use crow_theme::window::BORDER;
+use crow_theme::{ACCENT, AMBER, FAINT, MUTED, TEXT};
+use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, SCRIM, Ui, utf16};
+use crow_ui::field::{Field, to_byte, to_unit};
+use crow_ui::menu::Entry;
+use crow_win32::cursor::Cursor;
+use crow_win32::msg::*;
+use crow_win32::{PxRect, console, dpi};
+
+use pixels::{Turn, ink};
+use shapes::{Look, Shape};
+
+const CLASS: &str = "CrowShell.Paint";
+const SIZE: (f32, f32) = (1180.0, 780.0);
+const NEW: (u32, u32) = (1000, 600);
+const TITLE_H: f32 = 42.0;
+const RIBBON_H: f32 = 98.0;
+const STATUS_H: f32 = 30.0;
+const ZOOMS: std::ops::RangeInclusive<f32> = 0.05..=32.0;
+/// What can be taken back is kept up to this many bytes.
+const MAX_UNDO: usize = 384 << 20;
+/// The largest side of a picture.
+const MAX_SIDE: u32 = 16384;
+
+const FILE: Id = (1, 0);
+const DO: u16 = 2;
+const TOOL: u16 = 3;
+const SHAPE: u16 = 4;
+const SHEET: Id = (5, 0);
+const SIZER: Id = (6, 0);
+const COLOR: u16 = 7;
+const PALETTE: u16 = 8;
+const EDIT: Id = (9, 0);
+const GRIP: u16 = 10;
+const ZOOM: Id = (11, 0);
+const ZOOM_BTN: u16 = 12;
+const SV: Id = (13, 0);
+const HUE: Id = (14, 0);
+const HEX: Id = (15, 0);
+const ASK: u16 = 16;
+const RESIZE: u16 = 17;
+const FIELD: u16 = 18;
+const CARD: Id = (19, 0);
+const LOOK: u16 = 20;
+const FONT: u16 = 21;
+
+// Commands: buttons and menu entries.
+const C_NEW: usize = 1;
+const C_OPEN: usize = 2;
+const C_SAVE: usize = 3;
+const C_SAVE_AS: usize = 4;
+const C_WALLPAPER: usize = 5;
+const C_EXIT: usize = 6;
+const C_UNDO: usize = 10;
+const C_REDO: usize = 11;
+const C_CUT: usize = 12;
+const C_COPY: usize = 13;
+const C_PASTE: usize = 14;
+const C_DELETE: usize = 15;
+const C_ALL: usize = 16;
+const C_CROP: usize = 20;
+const C_RESIZE: usize = 21;
+const C_ROTATE: usize = 22;
+const C_INVERT: usize = 23;
+const C_TURN: usize = 30;
+const C_FONT: usize = 50;
+
+const T_SPRAY: usize = 1;
+const T_NOTE: usize = 2;
+
+const FONTS: [&str; 10] = [
+    "Segoe UI",
+    "Arial",
+    "Calibri",
+    "Cascadia Mono",
+    "Comic Sans MS",
+    "Georgia",
+    "Impact",
+    "Segoe Print",
+    "Times New Roman",
+    "Verdana",
+];
+
+const COLORS: [(u8, u8, u8); 20] = [
+    (0, 0, 0),
+    (127, 127, 127),
+    (136, 0, 21),
+    (237, 28, 36),
+    (255, 127, 39),
+    (255, 242, 0),
+    (34, 177, 76),
+    (0, 162, 232),
+    (63, 72, 204),
+    (163, 73, 164),
+    (255, 255, 255),
+    (195, 195, 195),
+    (185, 122, 87),
+    (255, 174, 201),
+    (255, 201, 14),
+    (239, 228, 176),
+    (181, 230, 29),
+    (153, 217, 234),
+    (112, 146, 190),
+    (200, 191, 231),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tool {
+    Select,
+    Pencil,
+    Brush,
+    Pen,
+    Marker,
+    Spray,
+    Fill,
+    Text,
+    Eraser,
+    Pick,
+    Shape,
+}
+
+impl Tool {
+    /// The ones with a button: picture, name, key.
+    const ALL: [(Self, char, &'static str, char); 10] = [
+        (Self::Select, '\u{EF20}', "Select", 'S'),
+        (Self::Pencil, '\u{E70F}', "Pencil", 'P'),
+        (Self::Brush, '\u{E771}', "Brush", 'B'),
+        (Self::Pen, '\u{EDFB}', "Pen", 'I'),
+        (Self::Marker, '\u{E7E6}', "Marker", 'M'),
+        (Self::Spray, ' ', "Spray", 'Y'),
+        (Self::Fill, '\u{E88F}', "Fill", 'F'),
+        (Self::Text, '\u{E8D2}', "Text", 'T'),
+        (Self::Eraser, '\u{E75C}', "Eraser", 'E'),
+        (Self::Pick, '\u{EF3C}', "Pick a color", 'K'),
+    ];
+
+    /// Draws as the mouse moves.
+    fn strokes(self) -> bool {
+        matches!(
+            self,
+            Self::Pencil | Self::Brush | Self::Pen | Self::Marker | Self::Spray | Self::Eraser
+        )
+    }
+
+    /// Which of the sizes is its own.
+    fn size_slot(self) -> usize {
+        match self {
+            Self::Pencil => 0,
+            Self::Brush => 1,
+            Self::Pen => 2,
+            Self::Marker => 3,
+            Self::Spray => 4,
+            Self::Eraser => 5,
+            _ => 6,
+        }
+    }
+}
+
+/// What takes a step back (or forward again).
+enum Step {
+    /// What was there before.
+    Patch(PxRect, Vec<u8>),
+    /// The whole picture, which had another size.
+    Whole(Pixels),
+}
+
+struct Undo {
+    step: Step,
+    /// It goes together with the one before it.
+    joined: bool,
+}
+
+impl Undo {
+    fn bytes(&self) -> usize {
+        match &self.step {
+            Step::Patch(_, d) => d.len(),
+            Step::Whole(p) => p.data.len(),
+        }
+    }
+}
+
+/// A stroke being drawn.
+struct Stroke {
+    tool: Tool,
+    color: Color,
+    size: f32,
+    points: Vec<(f32, f32)>,
+    /// The picture before it.
+    before: Pixels,
+    touched: Option<PxRect>,
+}
+
+/// Something that is over the picture and not yet part of it.
+struct Float {
+    /// Two opposite corners, in pixels of the picture.
+    a: (f32, f32),
+    b: (f32, f32),
+    kind: What,
+}
+
+enum What {
+    /// Something cut out or pasted, and whether there is a hole where it was.
+    Pixels {
+        raster: Raster,
+        cut: bool,
+    },
+    Shape(Shape, Look),
+    Text(TextBox),
+}
+
+struct TextBox {
+    text: String,
+    caret: usize,
+    raster: Option<Raster>,
+    style: Option<TextStyle>,
+}
+
+impl Float {
+    fn rect(&self) -> Rect {
+        let ((ax, ay), (bx, by)) = (self.a, self.b);
+        Rect::new(ax.min(bx), ay.min(by), (ax - bx).abs(), (ay - by).abs())
+    }
+
+    /// Where it is held to resize it: the place, and which side each corner's x and y are
+    /// moved by (0: `a`, 1: `b`, 2: none).
+    fn grips(&self) -> Vec<((f32, f32), (u8, u8))> {
+        let ((ax, ay), (bx, by)) = (self.a, self.b);
+        let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0);
+        match self.kind {
+            What::Shape(Shape::Line, _) => vec![((ax, ay), (0, 0)), ((bx, by), (1, 1))],
+            What::Text(_) => vec![
+                ((ax, my), (0, 2)),
+                ((bx, my), (1, 2)),
+                ((bx, by), (1, 1)),
+                ((ax, by), (0, 1)),
+            ],
+            _ => vec![
+                ((ax, ay), (0, 0)),
+                ((mx, ay), (2, 0)),
+                ((bx, ay), (1, 0)),
+                ((bx, my), (1, 2)),
+                ((bx, by), (1, 1)),
+                ((mx, by), (2, 1)),
+                ((ax, by), (0, 1)),
+                ((ax, my), (0, 2)),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drag {
+    None,
+    Stroke,
+    /// Drawing a new shape or text box from a corner.
+    Make(Shape),
+    Select((f32, f32)),
+    Move {
+        from: (f32, f32),
+        a: (f32, f32),
+        b: (f32, f32),
+    },
+    Grip((u8, u8)),
+    /// From where, and how the view was.
+    Pan((f32, f32), (f32, f32)),
+    /// The edge of the sheet: which way.
+    Sheet(bool, bool),
+    Sizer,
+    Zoom,
+    Sv,
+    Hue,
+    Field,
+    Caret,
+}
+
+/// A card over the window.
+enum Over {
+    None,
+    /// The color being mixed: hue, saturation, value.
+    Colors(f32, f32, f32, Field),
+    Resize {
+        w: Field,
+        h: Field,
+        keep: bool,
+        smooth: bool,
+    },
+}
+
+/// What is done once unsaved changes are dealt with.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Then {
+    Close,
+    New,
+    Open(PathBuf),
+    Choose,
+}
+
+enum Done {
+    Opened(PathBuf, Result<Pixels, String>),
+    Chosen(PathBuf),
+    SaveTo(Option<PathBuf>),
+    Saved(PathBuf, usize, Result<(), String>),
+    Note(String, bool),
+}
+
+struct Paint {
+    img: Raster,
+    path: Option<PathBuf>,
+    undo: Vec<Undo>,
+    redo: Vec<Undo>,
+    /// How many steps there were when it was saved; none when there is no way back to that.
+    saved: Option<usize>,
+    /// Steps let go of, at the far end.
+    forgotten: usize,
+    tool: Tool,
+    /// What the color picker goes back to.
+    last: Tool,
+    shape: Shape,
+    outline: bool,
+    filled: bool,
+    sizes: [f32; 7],
+    /// Left and right button.
+    colors: [Color; 2],
+    /// Which of them the palette sets.
+    color_on: usize,
+    stroke: Option<Stroke>,
+    float: Option<Float>,
+    sel: Option<PxRect>,
+    drag: Drag,
+    over: Over,
+    focus: usize,
+    font: usize,
+    font_size: f32,
+    bold: bool,
+    /// DIPs a pixel of the screen is.
+    dip: f32,
+    /// Pixels of the screen a pixel of the picture is.
+    zoom: f32,
+    /// All of it is to be seen.
+    fit: bool,
+    pan: (f32, f32),
+    area: Rect,
+    pointer: Option<(f32, f32)>,
+    space: bool,
+    /// The new size while the sheet's edge is dragged.
+    sheet: Option<(u32, u32)>,
+    ask: Option<Then>,
+    then: Option<Then>,
+    busy: Option<&'static str>,
+    note: Option<(String, bool)>,
+    done: (Sender<Done>, Receiver<Done>),
+    opening: Option<PathBuf>,
+    chance: u32,
+    sizer: Rect,
+    zoomer: Rect,
+    sv: Rect,
+    hue: Rect,
+    title: String,
+}
+
+fn rect(l: f32, t: f32, r: f32, b: f32) -> PxRect {
+    PxRect {
+        left: l.floor() as i32,
+        top: t.floor() as i32,
+        right: r.ceil() as i32,
+        bottom: b.ceil() as i32,
+    }
+}
+
+fn join(a: Option<PxRect>, b: PxRect) -> PxRect {
+    a.map_or(b, |a| PxRect {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    })
+}
+
+/// A part of a picture's pixels.
+fn part(p: &Pixels, r: PxRect) -> Vec<u8> {
+    let row = p.width as usize * 4;
+    let (l, w) = (r.left as usize * 4, r.width() as usize * 4);
+    (r.top as usize..r.bottom as usize)
+        .flat_map(|y| &p.data[y * row + l..y * row + l + w])
+        .copied()
+        .collect()
+}
+
+fn item(id: usize, glyph: char, label: &str) -> Entry {
+    Entry::Item {
+        id,
+        glyph,
+        label: label.into(),
+        danger: false,
+    }
+}
+
+fn is_writable(p: &Path) -> bool {
+    let e = p.extension().unwrap_or_default().to_string_lossy();
+    ["png", "jpg", "jpeg", "jpe", "jfif", "bmp", "dib"]
+        .iter()
+        .any(|w| e.eq_ignore_ascii_case(w))
+}
+
+impl Paint {
+    fn new(r: &Renderer, opening: Option<PathBuf>) -> crow_win32::Result<Self> {
+        let mut img = r.raster(NEW.0, NEW.1)?;
+        let all = img.area();
+        img.draw(all, |c| c.clear(Color::rgba(255, 255, 255, 1.0)));
+        Ok(Self {
+            img,
+            path: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            saved: Some(0),
+            forgotten: 0,
+            tool: Tool::Brush,
+            last: Tool::Brush,
+            shape: Shape::Rectangle,
+            outline: true,
+            filled: false,
+            sizes: [1.0, 6.0, 8.0, 18.0, 24.0, 16.0, 3.0],
+            colors: [Color::rgba(0, 0, 0, 1.0), Color::rgba(255, 255, 255, 1.0)],
+            color_on: 0,
+            stroke: None,
+            float: None,
+            sel: None,
+            drag: Drag::None,
+            over: Over::None,
+            focus: 0,
+            font: 0,
+            font_size: 28.0,
+            bold: false,
+            dip: 1.0,
+            zoom: 1.0,
+            fit: false,
+            pan: (0.0, 0.0),
+            area: Rect::new(0.0, TITLE_H + RIBBON_H, 800.0, 500.0),
+            pointer: None,
+            space: false,
+            sheet: None,
+            ask: None,
+            then: None,
+            busy: None,
+            note: None,
+            done: channel(),
+            opening,
+            chance: 0x9E37_79B9,
+            sizer: Rect::default(),
+            zoomer: Rect::default(),
+            sv: Rect::default(),
+            hue: Rect::default(),
+            title: String::new(),
+        })
+    }
+
+    // --- Where things are ---
+
+    /// DIPs a pixel of the picture is.
+    fn scale(&self) -> f32 {
+        self.zoom * self.dip
+    }
+
+    /// Where the picture's top left is, on a pixel of the screen.
+    fn origin(&self) -> (f32, f32) {
+        let (w, h) = self.img.size();
+        let k = self.scale();
+        let one = |size: u32, start: f32, room: f32, pan: f32| {
+            let s = size as f32 * k;
+            let v = if s <= room - 32.0 {
+                start + (room - s) / 2.0
+            } else {
+                start + 16.0 - pan
+            };
+            (v / self.dip).round() * self.dip
+        };
+        (
+            one(w, self.area.x, self.area.w, self.pan.0),
+            one(h, self.area.y, self.area.h, self.pan.1),
+        )
+    }
+
+    fn keep_pan(&mut self) {
+        let (w, h) = self.img.size();
+        let k = self.scale();
+        let most = |size: u32, room: f32| (size as f32 * k + 32.0 - room).max(0.0);
+        self.pan.0 = self.pan.0.clamp(0.0, most(w, self.area.w));
+        self.pan.1 = self.pan.1.clamp(0.0, most(h, self.area.h));
+    }
+
+    fn to_picture(&self, x: f32, y: f32) -> (f32, f32) {
+        let (ox, oy) = self.origin();
+        let k = self.scale();
+        ((x - ox) / k, (y - oy) / k)
+    }
+
+    fn to_window(&self, p: (f32, f32)) -> (f32, f32) {
+        let (ox, oy) = self.origin();
+        let k = self.scale();
+        (ox + p.0 * k, oy + p.1 * k)
+    }
+
+    fn window_rect(&self, r: Rect) -> Rect {
+        let (x, y) = self.to_window((r.x, r.y));
+        let k = self.scale();
+        Rect::new(x, y, r.w * k, r.h * k)
+    }
+
+    /// Zooms so that what is at a point of the window stays there.
+    fn zoom_to(&mut self, zoom: f32, at: Option<(f32, f32)>) {
+        let a = self.area;
+        let (x, y) = at.unwrap_or((a.x + a.w / 2.0, a.y + a.h / 2.0));
+        let (px, py) = self.to_picture(x, y);
+        self.zoom = zoom.clamp(*ZOOMS.start(), *ZOOMS.end());
+        self.fit = false;
+        let k = self.scale();
+        self.pan = (a.x + 16.0 - (x - px * k), a.y + 16.0 - (y - py * k));
+        self.keep_pan();
+    }
+
+    fn zoom_step(&mut self, up: bool, at: Option<(f32, f32)>) {
+        const STOPS: [f32; 15] = [
+            0.125, 0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 16.0, 32.0,
+        ];
+        let z = self.zoom;
+        let to = if up {
+            STOPS.iter().find(|s| **s > z * 1.01)
+        } else {
+            STOPS.iter().rev().find(|s| **s < z * 0.99)
+        };
+        if let Some(to) = to {
+            self.zoom_to(*to, at);
+        }
+    }
+
+    /// All of it in the window, at most as large as it is.
+    fn zoom_fit(&mut self) {
+        let (w, h) = self.img.size();
+        let room = (self.area.w - 32.0, self.area.h - 32.0);
+        let z = (room.0 / (w as f32 * self.dip)).min(room.1 / (h as f32 * self.dip));
+        self.zoom = z.min(1.0).clamp(*ZOOMS.start(), *ZOOMS.end());
+        self.pan = (0.0, 0.0);
+        self.fit = true;
+    }
+
+    fn size(&self) -> f32 {
+        self.sizes[self.tool.size_slot()]
+    }
+
+    // --- Undo ---
+
+    fn dirty(&self) -> bool {
+        self.saved != Some(self.forgotten + self.undo.len()) || self.float.is_some()
+    }
+
+    fn push(&mut self, step: Step, joined: bool) {
+        self.redo.clear();
+        let now = self.forgotten + self.undo.len();
+        if self.saved.is_some_and(|s| s > now) {
+            self.saved = None;
+        }
+        self.undo.push(Undo { step, joined });
+        let mut all: usize = self.undo.iter().map(Undo::bytes).sum();
+        while all > MAX_UNDO && self.undo.len() > 1 {
+            all -= self.undo.remove(0).bytes();
+            self.forgotten += 1;
+        }
+    }
+
+    /// Remembers what was in a part, from a copy made before it changed.
+    fn push_patch(&mut self, r: PxRect, before: &Pixels, joined: bool) {
+        let r = self.img.within(r);
+        if r.width() > 0 && r.height() > 0 {
+            self.push(Step::Patch(r, part(before, r)), joined);
+        }
+    }
+
+    /// Does a step; what takes it back again is returned.
+    fn swap(&mut self, r: &Renderer, u: Undo) -> Undo {
+        let step = match u.step {
+            Step::Patch(at, data) => {
+                let now = self.img.read(at).data;
+                self.img.write(at, &data);
+                Step::Patch(at, now)
+            }
+            Step::Whole(p) => {
+                let now = self.img.read(self.img.area());
+                if let Ok(i) = r.raster_from(&p) {
+                    self.img = i;
+                }
+                Step::Whole(now)
+            }
+        };
+        Undo {
+            step,
+            joined: u.joined,
+        }
+    }
+
+    fn undo(&mut self, r: &Renderer) {
+        if self.float.is_some() {
+            return self.drop_float(r);
+        }
+        self.sel = None;
+        while let Some(u) = self.undo.pop() {
+            let more = u.joined;
+            let back = self.swap(r, u);
+            self.redo.push(back);
+            if !more {
+                break;
+            }
+        }
+        self.keep_pan();
+    }
+
+    fn redo(&mut self, r: &Renderer) {
+        if self.float.is_some() {
+            return;
+        }
+        self.sel = None;
+        while let Some(u) = self.redo.pop() {
+            let back = self.swap(r, u);
+            self.undo.push(back);
+            if !self.redo.last().is_some_and(|n| n.joined) {
+                break;
+            }
+        }
+        self.keep_pan();
+    }
+
+    /// Puts another picture in place of this one.
+    fn become_(&mut self, r: &Renderer, p: &Pixels) {
+        let before = self.img.read(self.img.area());
+        match r.raster_from(p) {
+            Ok(i) => {
+                self.img = i;
+                self.push(Step::Whole(before), false);
+            }
+            Err(e) => self.note = Some((e.message(), true)),
+        }
+        self.sel = None;
+        self.keep_pan();
+    }
+
+    // --- Floating ---
+
+    /// Makes what floats part of the picture.
+    fn settle(&mut self, r: &Renderer) {
+        let Some(mut f) = self.float.take() else {
+            return;
+        };
+        let box_ = f.rect();
+        // A box nothing was typed into, or a shape of no size, leaves no trace.
+        match &f.kind {
+            What::Text(t) if t.text.trim().is_empty() => return,
+            What::Shape(..) if box_.w < 1.0 && box_.h < 1.0 => return,
+            _ => {}
+        }
+        let joined = matches!(f.kind, What::Pixels { cut: true, .. });
+        let pad = match &f.kind {
+            What::Shape(_, l) => l.width + 2.0,
+            _ => 1.0,
+        };
+        let touched = rect(
+            box_.x - pad,
+            box_.y - pad,
+            box_.right() + pad,
+            box_.bottom() + pad,
+        );
+        // Pasted over the edge: the sheet grows.
+        let (w, h) = self.img.size();
+        let (right, bottom) = (box_.right().ceil() as u32, box_.bottom().ceil() as u32);
+        let grows = matches!(f.kind, What::Pixels { cut: false, .. })
+            && (right > w || bottom > h)
+            && right.max(bottom) <= MAX_SIDE;
+        if grows {
+            let before = self.img.read(self.img.area());
+            let p = pixels::sheet(&before, w.max(right), h.max(bottom), ink(self.colors[1]));
+            if let Ok(i) = r.raster_from(&p) {
+                self.img = i;
+                self.push(Step::Whole(before), false);
+            }
+        }
+        let before = self.img.read(self.img.area());
+        if let What::Text(t) = &mut f.kind {
+            render_text(
+                r,
+                t,
+                box_,
+                self.colors[0],
+                self.font,
+                self.font_size,
+                self.bold,
+            );
+        }
+        self.img.draw(touched, |c| match &f.kind {
+            What::Pixels { raster, .. } => {
+                let at = Rect::new(
+                    box_.x.round(),
+                    box_.y.round(),
+                    box_.w.round().max(1.0),
+                    box_.h.round().max(1.0),
+                );
+                let same = (at.w as u32, at.h as u32) == raster.size();
+                c.raster(raster, at, same);
+            }
+            What::Shape(s, look) => shapes::draw(c, *s, f.a, f.b, *look, 1.0),
+            What::Text(t) => {
+                if let Some(i) = &t.raster {
+                    let (w, h) = i.size();
+                    let at = Rect::new(box_.x.round(), box_.y.round(), w as f32, h as f32);
+                    c.raster(i, at, true);
+                }
+            }
+        });
+        self.push_patch(touched, &before, joined || grows);
+    }
+
+    /// Takes back what floats, and where it came from is whole again.
+    fn drop_float(&mut self, r: &Renderer) {
+        if let Some(f) = self.float.take()
+            && matches!(f.kind, What::Pixels { cut: true, .. })
+            && let Some(u) = self.undo.pop()
+        {
+            self.swap(r, u);
+        }
+    }
+
+    /// Cuts the selection out of the picture, to be moved about.
+    fn lift(&mut self, r: &Renderer) {
+        let Some(s) = self.sel.take() else { return };
+        let s = self.img.within(s);
+        let p = self.img.read(s);
+        let Ok(raster) = r.raster_from(&p) else {
+            return;
+        };
+        self.clear_part(s);
+        self.float = Some(Float {
+            a: (s.left as f32, s.top as f32),
+            b: (s.right as f32, s.bottom as f32),
+            kind: What::Pixels { raster, cut: true },
+        });
+    }
+
+    /// Fills a part with the second color.
+    fn clear_part(&mut self, s: PxRect) {
+        let before = self.img.read(s);
+        let px = ink(self.colors[1]);
+        self.img.rows(s, |_, row| {
+            for p in row.as_chunks_mut::<4>().0 {
+                *p = px;
+            }
+        });
+        self.push(Step::Patch(self.img.within(s), before.data), false);
+    }
+
+    /// Puts pixels over the picture, where one is looking.
+    fn paste(&mut self, r: &Renderer, p: &Pixels) {
+        self.settle(r);
+        self.sel = None;
+        let Ok(raster) = r.raster_from(p) else { return };
+        let (x, y) = self.to_picture(self.area.x + 16.0, self.area.y + 16.0);
+        let (x, y) = (x.max(0.0).round(), y.max(0.0).round());
+        self.float = Some(Float {
+            a: (x, y),
+            b: (x + p.width as f32, y + p.height as f32),
+            kind: What::Pixels { raster, cut: false },
+        });
+        self.tool = Tool::Select;
+    }
+
+    /// The pixels that are selected, or all of them.
+    fn chosen(&self) -> Pixels {
+        match (&self.float, self.sel) {
+            (
+                Some(Float {
+                    kind: What::Pixels { raster, .. },
+                    ..
+                }),
+                _,
+            ) => raster.read(raster.area()),
+            (_, Some(s)) => self.img.read(s),
+            _ => self.img.read(self.img.area()),
+        }
+    }
+
+    fn copy(&mut self, cx: &Cx<'_>) -> bool {
+        let Some(win) = cx.win else { return false };
+        let mut p = self.chosen();
+        // A picture on the clipboard cannot be seen through.
+        for q in p.data.as_chunks_mut::<4>().0 {
+            let rest = 255 - q[3];
+            for c in q.iter_mut().take(3) {
+                *c = c.saturating_add(rest);
+            }
+            q[3] = 255;
+        }
+        let dib = crow_win32::capture::to_dib(&crow_win32::shell::Bgra {
+            width: p.width,
+            height: p.height,
+            data: p.data,
+        });
+        match crow_win32::clipboard::set_dib(win, &dib) {
+            Ok(()) => true,
+            Err(e) => {
+                self.say(cx, format!("Not copied: {}", e.message()), true);
+                false
+            }
+        }
+    }
+
+    fn delete(&mut self, r: &Renderer) {
+        if let Some(f) = self.float.take() {
+            drop(f); // where it was cut from stays empty
+        } else if let Some(s) = self.sel.take() {
+            self.clear_part(self.img.within(s));
+        }
+        let _ = r;
+    }
+
+    fn turn(&mut self, r: &Renderer, t: Turn) {
+        if let Some(Float {
+            a,
+            b,
+            kind: What::Pixels { raster, .. },
+        }) = &mut self.float
+        {
+            let p = pixels::turned(&raster.read(raster.area()), t);
+            if let Ok(i) = r.raster_from(&p) {
+                let (w, h) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
+                let (x, y) = (a.0.min(b.0), a.1.min(b.1));
+                let (w, h) = match t {
+                    Turn::Left | Turn::Right => (h, w),
+                    _ => (w, h),
+                };
+                (*a, *b) = ((x, y), (x + w, y + h));
+                *raster = i;
+            }
+            return;
+        }
+        if self.sel.is_some() {
+            self.lift(r);
+            return self.turn(r, t);
+        }
+        self.settle(r);
+        let p = pixels::turned(&self.img.read(self.img.area()), t);
+        self.become_(r, &p);
+    }
+
+    fn crop(&mut self, r: &Renderer) {
+        if matches!(
+            &self.float,
+            Some(Float {
+                kind: What::Pixels { .. },
+                ..
+            })
+        ) {
+            let p = self.chosen();
+            self.settle(r);
+            return self.become_(r, &p);
+        }
+        if let Some(s) = self.sel.take() {
+            let p = self.img.read(s);
+            if p.width > 0 && p.height > 0 {
+                self.become_(r, &p);
+            }
+        }
+    }
+
+    /// Every color becomes its opposite.
+    fn invert(&mut self) {
+        let s = self.sel.unwrap_or(self.img.area());
+        let s = self.img.within(s);
+        let before = self.img.read(s);
+        self.img.rows(s, |_, row| {
+            for p in row.as_chunks_mut::<4>().0 {
+                for i in 0..3 {
+                    p[i] = p[3] - p[i];
+                }
+            }
+        });
+        self.push(Step::Patch(s, before.data), false);
+    }
+
+    // --- Strokes ---
+
+    fn begin(&mut self, cx: &Cx<'_>, p: (f32, f32), right: bool) {
+        let erase = self.tool == Tool::Eraser;
+        let color = self.colors[usize::from(right || erase)];
+        self.stroke = Some(Stroke {
+            tool: self.tool,
+            color,
+            size: self.size(),
+            points: vec![p],
+            before: self.img.read(self.img.area()),
+            touched: None,
+        });
+        self.drag = Drag::Stroke;
+        self.ink(None);
+        if self.tool == Tool::Spray {
+            cx.timer(T_SPRAY, 24);
+        }
+    }
+
+    fn go_on(&mut self, p: (f32, f32), straight: bool) {
+        let Some(s) = &mut self.stroke else { return };
+        let mut p = p;
+        if straight {
+            // Along the nearest of eight directions, from where it began.
+            let o = s.points[0];
+            let (dx, dy) = (p.0 - o.0, p.1 - o.1);
+            let step = std::f32::consts::FRAC_PI_4;
+            let a = (dy.atan2(dx) / step).round() * step;
+            let d = dx * a.cos() + dy * a.sin();
+            p = (o.0 + d * a.cos(), o.1 + d * a.sin());
+            let t = s.touched.take();
+            if let Some(t) = t {
+                let t = self.img.within(t);
+                self.img.write(t, &part(&s.before, t));
+            }
+            s.points.truncate(1);
+            s.touched = t;
+            s.points.push(p);
+            return self.ink(Some(0));
+        }
+        let last = s.points[s.points.len() - 1];
+        if (p.0 - last.0).abs() + (p.1 - last.1).abs() < 0.4 {
+            return;
+        }
+        s.points.push(p);
+        self.ink(Some(s_len(&self.stroke) - 2));
+    }
+
+    /// Draws the stroke's points from one on (none: the first, as a dot).
+    fn ink(&mut self, from: Option<usize>) {
+        let Some(s) = &mut self.stroke else { return };
+        let half = s.size / 2.0;
+        let bounds = |v: &[(f32, f32)], by: f32| {
+            let f = |g: fn(f32, f32) -> f32, i: fn(&(f32, f32)) -> f32, z: f32| {
+                v.iter().map(i).fold(z, g)
+            };
+            rect(
+                f(f32::min, |p| p.0, f32::MAX) - by,
+                f(f32::min, |p| p.1, f32::MAX) - by,
+                f(f32::max, |p| p.0, f32::MIN) + by,
+                f(f32::max, |p| p.1, f32::MIN) + by,
+            )
+        };
+        let i = from.unwrap_or(0);
+        let dot = from.is_none();
+        let n = s.points.len();
+        let color = s.color;
+        let size = s.size;
+        let pen = Pen {
+            width: size,
+            round: true,
+            ..Pen::default()
+        };
+        let touched = match s.tool {
+            Tool::Pencil => {
+                // Whole pixels, drawn through their middles.
+                let m = |p: (f32, f32)| (p.0.floor() + 0.5, p.1.floor() + 0.5);
+                let v: Vec<(f32, f32)> = s.points[i..].iter().map(|p| m(*p)).collect();
+                let b = bounds(&v, half + 2.0);
+                self.img.draw(b, |c| {
+                    c.jagged(true);
+                    if dot || size <= 1.0 {
+                        let k = size.max(1.0);
+                        let (x, y) = v[v.len() - 1];
+                        let at = Rect::new(x - k / 2.0, y - k / 2.0, k, k);
+                        if size <= 1.0 {
+                            c.fill_rect(at, color);
+                        } else {
+                            c.fill_ellipse(x, y, k / 2.0, k / 2.0, color);
+                        }
+                    }
+                    if !dot {
+                        c.stroke(&v, color, pen);
+                    }
+                    c.jagged(false);
+                });
+                b
+            }
+            Tool::Eraser => {
+                let m = |p: (f32, f32)| (p.0.round(), p.1.round());
+                let v: Vec<(f32, f32)> = s.points[i..].iter().map(|p| m(*p)).collect();
+                let b = bounds(&v, half + 2.0);
+                let px = ink(color);
+                let square = |p: (f32, f32)| rect(p.0 - half, p.1 - half, p.0 + half, p.1 + half);
+                let mut squares = vec![square(v[0])];
+                for w in v.windows(2) {
+                    let d = (w[1].0 - w[0].0).abs().max((w[1].1 - w[0].1).abs());
+                    let steps = (d / (half / 2.0).max(1.0)).ceil().max(1.0);
+                    for k in 1..=steps as usize {
+                        let t = k as f32 / steps;
+                        squares.push(square((
+                            w[0].0 + (w[1].0 - w[0].0) * t,
+                            w[0].1 + (w[1].1 - w[0].1) * t,
+                        )));
+                    }
+                }
+                for q in squares {
+                    self.img.rows(q, |_, row| {
+                        for p in row.as_chunks_mut::<4>().0 {
+                            *p = px;
+                        }
+                    });
+                }
+                b
+            }
+            Tool::Marker => {
+                // Seen through, and not twice where it crosses itself: all of it, anew.
+                let b = bounds(&s.points, half + 2.0);
+                let all = join(s.touched, b);
+                let at = self.img.within(all);
+                self.img.write(at, &part(&s.before, at));
+                let v = smooth(&s.points);
+                self.img.draw(all, |c| {
+                    let color = color.with_alpha(0.38);
+                    if v.len() < 2 {
+                        let (x, y) = v[0];
+                        c.fill_ellipse(x, y, half, half, color);
+                    } else {
+                        c.stroke(&v, color, pen);
+                    }
+                });
+                b
+            }
+            Tool::Pen => {
+                // A broad nib held at a slant.
+                let o = (half * 0.72, -half * 0.72);
+                let v = &s.points[i..];
+                let b = bounds(v, half + 3.0);
+                self.img.draw(b, |c| {
+                    let line = Pen {
+                        width: (size * 0.18).max(1.0),
+                        round: true,
+                        ..Pen::default()
+                    };
+                    for w in v.windows(2) {
+                        let (p, q) = (w[0], w[1]);
+                        let quad = [
+                            (p.0 - o.0, p.1 - o.1),
+                            (p.0 + o.0, p.1 + o.1),
+                            (q.0 + o.0, q.1 + o.1),
+                            (q.0 - o.0, q.1 - o.1),
+                        ];
+                        c.fill_polygon(&quad, color);
+                    }
+                    for p in v {
+                        let nib = [(p.0 - o.0, p.1 - o.1), (p.0 + o.0, p.1 + o.1)];
+                        c.stroke(&nib, color, line);
+                    }
+                });
+                b
+            }
+            Tool::Spray => {
+                let (x, y) = s.points[n - 1];
+                let radius = half.max(3.0);
+                let b = bounds(&[(x, y)], radius + 2.0);
+                let count = (radius * 1.2).clamp(8.0, 90.0) as usize;
+                let chance = &mut self.chance;
+                let mut next = || {
+                    *chance ^= *chance << 13;
+                    *chance ^= *chance >> 17;
+                    *chance ^= *chance << 5;
+                    (*chance >> 8) as f32 / 16_777_216.0
+                };
+                let dots: Vec<(f32, f32)> = (0..count)
+                    .map(|_| {
+                        let (a, d) = (next() * std::f32::consts::TAU, next().sqrt() * radius);
+                        (x + a.cos() * d, y + a.sin() * d)
+                    })
+                    .collect();
+                self.img.draw(b, |c| {
+                    for (x, y) in dots {
+                        let at = Rect::new(x.floor(), y.floor(), 1.0, 1.0);
+                        c.fill_rect(at, color);
+                    }
+                });
+                b
+            }
+            _ if dot => {
+                let (x, y) = s.points[0];
+                let b = bounds(&[(x, y)], half + 2.0);
+                self.img
+                    .draw(b, |c| c.fill_ellipse(x, y, half, half, color));
+                b
+            }
+            _ => {
+                // A curve from the middle of the last piece to the middle of this one.
+                let a = s.points[n.saturating_sub(3)];
+                let m = s.points[n - 2];
+                let z = s.points[n - 1];
+                let mid = |p: (f32, f32), q: (f32, f32)| ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0);
+                let start = if n < 3 { m } else { mid(a, m) };
+                let mut v = vec![start];
+                curve(&mut v, start, m, mid(m, z));
+                v.push(z);
+                let b = bounds(&v, half + 2.0);
+                self.img.draw(b, |c| c.stroke(&v, color, pen));
+                b
+            }
+        };
+        s.touched = Some(join(s.touched, touched));
+    }
+
+    fn finish(&mut self, cx: &Cx<'_>) {
+        cx.stop(T_SPRAY);
+        if let Some(s) = self.stroke.take()
+            && let Some(t) = s.touched
+        {
+            self.push_patch(t, &s.before, false);
+        }
+    }
+
+    // --- Files ---
+
+    fn say(&mut self, cx: &Cx<'_>, text: impl Into<String>, bad: bool) {
+        self.note = Some((text.into(), bad));
+        cx.timer(T_NOTE, if bad { 9000 } else { 3000 });
+    }
+
+    fn name(&self) -> String {
+        match self.path.as_deref().and_then(Path::file_name) {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => "Untitled".into(),
+        }
+    }
+
+    fn retitle(&mut self, cx: &Cx<'_>) {
+        let mark = if self.dirty() { "• " } else { "" };
+        let t = format!("{mark}{} - Paint", self.name());
+        if t != self.title {
+            cx.title(&t);
+            self.title = t;
+        }
+    }
+
+    /// Does something that loses the picture, once it is saved or not wanted.
+    fn first_save(&mut self, cx: &mut Cx<'_>, then: Then) {
+        if self.dirty() {
+            self.ask = Some(then);
+        } else {
+            self.do_then(cx, then);
+        }
+    }
+
+    fn do_then(&mut self, cx: &mut Cx<'_>, then: Then) {
+        match then {
+            Then::Close => {
+                self.saved = Some(self.forgotten + self.undo.len());
+                self.float = None;
+                cx.close();
+            }
+            Then::New => {
+                if let Ok(mut i) = cx.r.raster(NEW.0, NEW.1) {
+                    let all = i.area();
+                    i.draw(all, |c| c.clear(Color::rgba(255, 255, 255, 1.0)));
+                    self.fresh(i, None);
+                }
+            }
+            Then::Open(p) => self.open(cx, p),
+            Then::Choose => self.ask_open(cx),
+        }
+    }
+
+    /// Another picture to work on.
+    fn fresh(&mut self, img: Raster, path: Option<PathBuf>) {
+        self.img = img;
+        self.path = path;
+        (self.undo, self.redo) = (Vec::new(), Vec::new());
+        (self.saved, self.forgotten) = (Some(0), 0);
+        (self.float, self.sel, self.stroke) = (None, None, None);
+        self.zoom = 1.0;
+        self.zoom_fit();
+    }
+
+    fn open(&mut self, cx: &mut Cx<'_>, path: PathBuf) {
+        self.busy = Some("Opening…");
+        cx.work(&self.done.0, move || {
+            let r = Renderer::new()
+                .and_then(|r| r.decode_photo(&path.to_string_lossy(), (MAX_SIDE, MAX_SIDE), 0))
+                .map(|p| p.pixels)
+                .map_err(|e| e.message());
+            Some(Done::Opened(path, r))
+        });
+        if cx.win.is_none() {
+            self.ready(cx);
+        }
+    }
+
+    fn ask_open(&self, cx: &Cx<'_>) {
+        let owner = cx.win.map(|w| w.hwnd());
+        let folder = self.folder();
+        cx.work(&self.done.0, move || {
+            let kinds = [
+                (
+                    "Pictures",
+                    "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.heic;*.ico;*.dib",
+                ),
+                ("All files", "*.*"),
+            ];
+            let mut v = crow_win32::pick::open(owner, &kinds, folder.as_deref(), false);
+            v.pop().map(Done::Chosen)
+        });
+    }
+
+    fn folder(&self) -> Option<PathBuf> {
+        match &self.path {
+            Some(p) => p.parent().map(Path::to_path_buf),
+            None => crow_win32::files::known_folder(crow_win32::files::Known::Pictures)
+                .map(PathBuf::from),
+        }
+    }
+
+    fn save(&mut self, cx: &mut Cx<'_>) {
+        match self.path.clone().filter(|p| is_writable(p)) {
+            Some(p) => self.save_to(cx, p),
+            None => self.ask_where(cx),
+        }
+    }
+
+    fn ask_where(&self, cx: &Cx<'_>) {
+        let owner = cx.win.map(|w| w.hwnd());
+        let folder = self.folder();
+        let stem = self.path.as_deref().and_then(Path::file_stem);
+        let name = match (stem, &self.path) {
+            (Some(s), Some(p)) if is_writable(p) => {
+                let e = p.extension().unwrap_or_default().to_string_lossy();
+                format!("{}.{e}", s.to_string_lossy())
+            }
+            (Some(s), _) => format!("{}.png", s.to_string_lossy()),
+            _ => "Untitled.png".into(),
+        };
+        cx.work(&self.done.0, move || {
+            let kinds = [
+                ("PNG", "*.png"),
+                ("JPEG", "*.jpg;*.jpeg"),
+                ("Bitmap", "*.bmp"),
+            ];
+            let p = crow_win32::pick::save(owner, &kinds, folder.as_deref(), &name, "png");
+            Some(Done::SaveTo(p))
+        });
+    }
+
+    fn save_to(&mut self, cx: &mut Cx<'_>, path: PathBuf) {
+        self.settle(cx.r);
+        let p = self.img.read(self.img.area());
+        let step = self.forgotten + self.undo.len();
+        self.busy = Some("Saving…");
+        cx.work(&self.done.0, move || {
+            let r = Renderer::new()
+                .and_then(|r| r.save_picture(&path, &p))
+                .map_err(|e| e.message());
+            Some(Done::Saved(path, step, r))
+        });
+        if cx.win.is_none() {
+            self.ready(cx);
+        }
+    }
+
+    fn ready(&mut self, cx: &mut Cx<'_>) {
+        while let Ok(d) = self.done.1.try_recv() {
+            match d {
+                Done::Opened(path, r) => {
+                    self.busy = None;
+                    match r.and_then(|p| cx.r.raster_from(&p).map_err(|e| e.message())) {
+                        Ok(i) => self.fresh(i, Some(path)),
+                        Err(e) => {
+                            let n = path.file_name().unwrap_or_default().to_string_lossy();
+                            self.say(cx, format!("Can't open {n}: {e}"), true);
+                        }
+                    }
+                }
+                Done::Chosen(p) => self.open(cx, p),
+                Done::SaveTo(Some(p)) => {
+                    if is_writable(&p) {
+                        self.save_to(cx, p);
+                    } else {
+                        self.say(cx, "Paint saves as PNG, JPEG or BMP", true);
+                    }
+                }
+                Done::SaveTo(None) => self.then = None,
+                Done::Saved(path, step, r) => {
+                    self.busy = None;
+                    match r {
+                        Ok(()) => {
+                            self.path = Some(path);
+                            self.saved = Some(step);
+                            self.say(cx, "Saved", false);
+                            if let Some(t) = self.then.take() {
+                                self.do_then(cx, t);
+                            }
+                        }
+                        Err(e) => {
+                            self.then = None;
+                            self.say(cx, format!("Not saved: {e}"), true);
+                        }
+                    }
+                }
+                Done::Note(t, bad) => self.say(cx, t, bad),
+            }
+        }
+        self.retitle(cx);
+    }
+
+    // --- Commands ---
+
+    fn command(&mut self, cx: &mut Cx<'_>, c: usize) {
+        match c {
+            C_NEW => self.first_save(cx, Then::New),
+            C_OPEN => self.first_save(cx, Then::Choose),
+            C_SAVE => self.save(cx),
+            C_SAVE_AS => self.ask_where(cx),
+            C_WALLPAPER => {
+                if let Some(p) = self.path.clone()
+                    && !self.dirty()
+                {
+                    cx.work(&self.done.0, move || {
+                        Some(match crow_win32::wallpaper::set_all(&p.to_string_lossy()) {
+                            Ok(()) => Done::Note("Wallpaper set".into(), false),
+                            Err(e) => Done::Note(format!("Can't set it: {}", e.message()), true),
+                        })
+                    });
+                } else {
+                    self.say(cx, "Save the picture first", true);
+                }
+            }
+            C_EXIT => cx.close(),
+            C_UNDO => self.undo(cx.r),
+            C_REDO => self.redo(cx.r),
+            C_COPY => {
+                self.copy(cx);
+            }
+            C_CUT => {
+                if self.copy(cx) {
+                    self.delete(cx.r);
+                }
+            }
+            C_PASTE => self.paste_clipboard(cx),
+            C_DELETE => self.delete(cx.r),
+            C_ALL => {
+                self.settle(cx.r);
+                self.tool = Tool::Select;
+                self.sel = Some(self.img.area());
+            }
+            C_CROP => {
+                if self.sel.is_none() && self.float.is_none() {
+                    self.tool = Tool::Select;
+                    self.say(cx, "Select what to keep first", false);
+                }
+                self.crop(cx.r);
+                if self.fit {
+                    self.zoom_fit();
+                }
+            }
+            C_RESIZE => {
+                self.settle(cx.r);
+                let (w, h) = self.img.size();
+                self.over = Over::Resize {
+                    w: Field::with(&w.to_string()),
+                    h: Field::with(&h.to_string()),
+                    keep: true,
+                    smooth: true,
+                };
+                self.focus = 0;
+            }
+            C_ROTATE => self.turn(cx.r, Turn::Right),
+            C_INVERT => self.invert(),
+            c if (C_TURN..C_TURN + 5).contains(&c) => {
+                let t = [
+                    Turn::Right,
+                    Turn::Left,
+                    Turn::Half,
+                    Turn::Mirror,
+                    Turn::Flip,
+                ][c - C_TURN];
+                self.turn(cx.r, t);
+                if self.fit {
+                    self.zoom_fit();
+                }
+            }
+            c if (C_FONT..C_FONT + FONTS.len()).contains(&c) => {
+                self.font = c - C_FONT;
+                self.new_text(cx.r);
+            }
+            _ => {}
+        }
+        self.retitle(cx);
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Cx<'_>) {
+        let Some(win) = cx.win else { return };
+        if let Some((files, _)) = crow_win32::clipboard::get_files(win)
+            && let Some(f) = files.first()
+        {
+            match cx
+                .r
+                .decode_photo(&f.to_string_lossy(), (MAX_SIDE, MAX_SIDE), 0)
+            {
+                Ok(p) => self.paste(cx.r, &p.pixels),
+                Err(_) => self.say(cx, "What was copied is not a picture", true),
+            }
+            return;
+        }
+        match crow_win32::clipboard::read(win) {
+            Some(crow_win32::clipboard::Clip::Dib(d)) => match cx.r.decode_dib(&d) {
+                Ok(p) => self.paste(cx.r, &p),
+                Err(e) => self.say(cx, format!("Can't paste it: {}", e.message()), true),
+            },
+            Some(crow_win32::clipboard::Clip::Text(t)) => {
+                if let Some(Float {
+                    kind: What::Text(b),
+                    ..
+                }) = &mut self.float
+                {
+                    let t = t.replace("\r\n", "\n").replace('\r', "\n");
+                    b.text.insert_str(b.caret, &t);
+                    b.caret += t.len();
+                    self.new_text(cx.r);
+                }
+            }
+            None => self.say(cx, "There is no picture on the clipboard", false),
+        }
+    }
+
+    fn set_tool(&mut self, r: &Renderer, t: Tool) {
+        self.settle(r);
+        self.sel = None;
+        if t == Tool::Pick && self.tool != Tool::Pick {
+            self.last = self.tool;
+        }
+        self.tool = t;
+    }
+
+    fn set_color(&mut self, r: &Renderer, i: usize, c: Color) {
+        self.colors[i] = c;
+        if let Over::Colors(h, s, v, f) = &mut self.over {
+            (*h, *s, *v) = pixels::to_hsv(c);
+            f.set(&pixels::hex(c));
+        }
+        self.relook();
+        self.new_text(r);
+    }
+
+    /// The shape that floats looks as is chosen now.
+    fn relook(&mut self) {
+        let look = self.look(false);
+        if let Some(Float {
+            kind: What::Shape(_, l),
+            ..
+        }) = &mut self.float
+        {
+            *l = look;
+        }
+    }
+
+    fn look(&self, right: bool) -> Look {
+        let (a, b) = if right { (1, 0) } else { (0, 1) };
+        Look {
+            outline: (self.outline || !self.filled).then_some(self.colors[a]),
+            fill: self
+                .filled
+                .then_some(self.colors[if self.outline { b } else { a }]),
+            width: self.sizes[6],
+        }
+    }
+
+    // --- Text ---
+
+    /// Draws the text box's text again, and makes the box as tall as it.
+    fn new_text(&mut self, r: &Renderer) {
+        let (color, font, size, bold) = (self.colors[0], self.font, self.font_size, self.bold);
+        if let Some(f) = &mut self.float {
+            let at = f.rect();
+            if let What::Text(t) = &mut f.kind {
+                let h = render_text(r, t, at, color, font, size, bold);
+                (f.a, f.b) = ((at.x, at.y), (at.right(), at.y + h));
+            }
+        }
+    }
+
+    fn text_box(&mut self) -> Option<&mut TextBox> {
+        match &mut self.float {
+            Some(Float {
+                kind: What::Text(t),
+                ..
+            }) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// A key in the text box; whether it was wanted.
+    fn text_key(&mut self, cx: &mut Cx<'_>, vk: u16) -> bool {
+        let width = self.float.as_ref().map_or(0.0, |f| f.rect().w);
+        let Some(t) = self.text_box() else {
+            return false;
+        };
+        let prev = |t: &TextBox| {
+            t.text[..t.caret]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i)
+        };
+        let next = |t: &TextBox| {
+            t.text[t.caret..]
+                .chars()
+                .next()
+                .map_or(t.caret, |c| t.caret + c.len_utf8())
+        };
+        match vk {
+            k if k == VK_LEFT.0 => t.caret = prev(t),
+            k if k == VK_RIGHT.0 => t.caret = next(t),
+            k if k == VK_UP.0 || k == VK_DOWN.0 || k == VK_HOME.0 || k == VK_END.0 => {
+                let Some(style) = &t.style else { return true };
+                let Ok(l) = cx.r.layout(&utf16(&t.text), style, Some(width)) else {
+                    return true;
+                };
+                let c = l.caret(to_unit(&t.text, t.caret));
+                let (x, y) = match k {
+                    k if k == VK_UP.0 => (c.x, c.y - c.h / 2.0),
+                    k if k == VK_DOWN.0 => (c.x, c.y + c.h * 1.5),
+                    k if k == VK_HOME.0 => (-1.0, c.y + c.h / 2.0),
+                    _ => (1.0e6, c.y + c.h / 2.0),
+                };
+                if y >= 0.0 {
+                    t.caret = to_byte(&t.text, l.at(x, y));
+                }
+            }
+            k if k == VK_BACK.0 => {
+                let a = prev(t);
+                t.text.replace_range(a..t.caret, "");
+                t.caret = a;
+            }
+            0x2E => {
+                let b = next(t);
+                t.text.replace_range(t.caret..b, "");
+            }
+            k if k == VK_RETURN.0 && !cx.mods.ctrl => {
+                t.text.insert(t.caret, '\n');
+                t.caret += 1;
+            }
+            _ => return false,
+        }
+        self.new_text(cx.r);
+        true
+    }
+
+    // --- Mouse ---
+
+    fn press(&mut self, cx: &mut Cx<'_>, x: f32, y: f32, button: Button, clicks: u32) {
+        let right = button == Button::Right;
+        if button == Button::Middle || self.space {
+            self.drag = Drag::Pan((x, y), self.pan);
+            return;
+        }
+        let p = self.to_picture(x, y);
+        if let Some(f) = &self.float {
+            let at = self.window_rect(f.rect());
+            let inside = at.inset(-5.0, -5.0).contains(x, y);
+            if inside && !right {
+                if matches!(f.kind, What::Text(_)) && at.inset(5.0, 5.0).contains(x, y) {
+                    self.drag = Drag::Caret;
+                    return self.place_caret(cx, x, y);
+                }
+                self.drag = Drag::Move {
+                    from: p,
+                    a: f.a,
+                    b: f.b,
+                };
+                return;
+            }
+            let text = matches!(f.kind, What::Text(_));
+            self.settle(cx.r);
+            self.retitle(cx);
+            // The click that ends a text box does not begin another.
+            if text && self.tool == Tool::Text {
+                return;
+            }
+        }
+        match self.tool {
+            Tool::Select => {
+                if right {
+                    return self.context_menu(cx, x, y);
+                }
+                let inside = self.sel.is_some_and(|s| {
+                    let (px, py) = (p.0 as i32, p.1 as i32);
+                    (s.left..s.right).contains(&px) && (s.top..s.bottom).contains(&py)
+                });
+                if inside && clicks == 1 {
+                    self.lift(cx.r);
+                    if let Some(f) = &self.float {
+                        self.drag = Drag::Move {
+                            from: p,
+                            a: f.a,
+                            b: f.b,
+                        };
+                    }
+                } else {
+                    self.sel = None;
+                    self.drag = Drag::Select(p);
+                }
+            }
+            Tool::Fill => {
+                let mut px = self.img.read(self.img.area());
+                let with = ink(self.colors[usize::from(right)]);
+                if let Some(r) = pixels::fill(&mut px, p.0.floor() as i32, p.1.floor() as i32, with)
+                {
+                    let before = self.img.read(r);
+                    self.img.write(r, &part(&px, r));
+                    self.push(Step::Patch(r, before.data), false);
+                }
+            }
+            Tool::Pick => {
+                let at = rect(
+                    p.0.floor(),
+                    p.1.floor(),
+                    p.0.floor() + 1.0,
+                    p.1.floor() + 1.0,
+                );
+                let px = self.img.read(at);
+                if let Some(c) = pixels::at(&px, 0, 0) {
+                    let c = pixels::color(c);
+                    if c.a > 0.0 {
+                        self.set_color(cx.r, usize::from(right), Color { a: 1.0, ..c });
+                    }
+                    self.tool = self.last;
+                }
+            }
+            Tool::Text => {
+                self.float = Some(Float {
+                    a: p,
+                    b: (p.0 + 1.0, p.1 + 1.0),
+                    kind: What::Text(TextBox {
+                        text: String::new(),
+                        caret: 0,
+                        raster: None,
+                        style: None,
+                    }),
+                });
+                self.drag = Drag::Grip((1, 1));
+            }
+            Tool::Shape => {
+                self.float = Some(Float {
+                    a: p,
+                    b: p,
+                    kind: What::Shape(self.shape, self.look(right)),
+                });
+                self.drag = Drag::Make(self.shape);
+            }
+            _ => self.begin(cx, p, right),
+        }
+    }
+
+    fn place_caret(&mut self, cx: &Cx<'_>, x: f32, y: f32) {
+        let p = self.to_picture(x, y);
+        let Some(f) = &mut self.float else { return };
+        let at = f.rect();
+        if let What::Text(t) = &mut f.kind
+            && let Some(style) = &t.style
+            && let Ok(l) = cx.r.layout(&utf16(&t.text), style, Some(at.w))
+        {
+            t.caret = to_byte(&t.text, l.at(p.0 - at.x, p.1 - at.y));
+        }
+    }
+
+    fn moved(&mut self, cx: &mut Cx<'_>, x: f32, y: f32) -> bool {
+        let p = self.to_picture(x, y);
+        let was = self.pointer;
+        self.pointer = self.area.contains(x, y).then_some((x, y));
+        let shift = cx.mods.shift;
+        match self.drag {
+            Drag::None => return self.pointer.is_some() || was.is_some(),
+            Drag::Stroke => self.go_on(p, shift && self.tool != Tool::Spray),
+            Drag::Make(s) => {
+                if let Some(f) = &mut self.float {
+                    f.b = p;
+                    if shift {
+                        let (dx, dy) = (p.0 - f.a.0, p.1 - f.a.1);
+                        if s == Shape::Line {
+                            let step = std::f32::consts::FRAC_PI_4;
+                            let a = (dy.atan2(dx) / step).round() * step;
+                            let d = dx * a.cos() + dy * a.sin();
+                            f.b = (f.a.0 + d * a.cos(), f.a.1 + d * a.sin());
+                        } else {
+                            let d = dx.abs().max(dy.abs());
+                            f.b = (f.a.0 + d * dx.signum(), f.a.1 + d * dy.signum());
+                        }
+                    }
+                }
+            }
+            Drag::Select(from) => {
+                let mut to = p;
+                if shift {
+                    let (dx, dy) = (p.0 - from.0, p.1 - from.1);
+                    let d = dx.abs().max(dy.abs());
+                    to = (from.0 + d * dx.signum(), from.1 + d * dy.signum());
+                }
+                let s = rect(
+                    from.0.min(to.0),
+                    from.1.min(to.1),
+                    from.0.max(to.0),
+                    from.1.max(to.1),
+                );
+                let s = self.img.within(s);
+                let some = s.width() > 0
+                    && s.height() > 0
+                    && (p.0 - from.0).abs().max((p.1 - from.1).abs()) * self.scale() > 3.0;
+                self.sel = some.then_some(s);
+            }
+            Drag::Move { from, a, b } => {
+                if let Some(f) = &mut self.float {
+                    let mut d = (p.0 - from.0, p.1 - from.1);
+                    if !matches!(f.kind, What::Shape(..)) {
+                        d = (d.0.round(), d.1.round());
+                    }
+                    f.a = (a.0 + d.0, a.1 + d.1);
+                    f.b = (b.0 + d.0, b.1 + d.1);
+                }
+            }
+            Drag::Grip((gx, gy)) => {
+                if let Some(f) = &mut self.float {
+                    let whole = !matches!(f.kind, What::Shape(..));
+                    let mut p = if whole { (p.0.round(), p.1.round()) } else { p };
+                    // A picture keeps its proportions with Shift.
+                    if shift
+                        && gx < 2
+                        && gy < 2
+                        && let What::Pixels { raster, .. } = &f.kind
+                    {
+                        let (w, h) = raster.size();
+                        let fixed = (
+                            if gx == 0 { f.b.0 } else { f.a.0 },
+                            if gy == 0 { f.b.1 } else { f.a.1 },
+                        );
+                        let (dx, dy) = (p.0 - fixed.0, p.1 - fixed.1);
+                        let k = (dx.abs() / w as f32).max(dy.abs() / h as f32);
+                        p = (
+                            fixed.0 + (k * w as f32 * dx.signum()).round(),
+                            fixed.1 + (k * h as f32 * dy.signum()).round(),
+                        );
+                    }
+                    match gx {
+                        0 => f.a.0 = p.0,
+                        1 => f.b.0 = p.0,
+                        _ => {}
+                    }
+                    match gy {
+                        0 => f.a.1 = p.1,
+                        1 => f.b.1 = p.1,
+                        _ => {}
+                    }
+                    if matches!(f.kind, What::Text(_)) {
+                        let at = f.rect();
+                        (f.a, f.b) = ((at.x, at.y), (at.x + at.w.max(24.0), at.bottom()));
+                        self.new_text(cx.r);
+                    }
+                }
+            }
+            Drag::Pan(from, pan) => {
+                self.pan = (pan.0 - (x - from.0), pan.1 - (y - from.1));
+                self.keep_pan();
+            }
+            Drag::Sheet(across, down) => {
+                let (w, h) = self.img.size();
+                let one = |v: f32| (v.round().max(1.0) as u32).min(MAX_SIDE);
+                self.sheet = Some((
+                    if across { one(p.0) } else { w },
+                    if down { one(p.1) } else { h },
+                ));
+            }
+            Drag::Sizer => {
+                let t = ((x - self.sizer.x) / self.sizer.w).clamp(0.0, 1.0);
+                // Fine at the small end.
+                let v = (1.0 + t * t * 99.0).round();
+                self.sizes[self.tool.size_slot()] = v;
+                self.relook();
+            }
+            Drag::Zoom => {
+                let t = ((x - self.zoomer.x) / self.zoomer.w).clamp(0.0, 1.0);
+                let z = 2.0f32.powf(t * 8.0 - 3.0); // 12.5 % to 3200 %
+                let z = if (z - 1.0).abs() < 0.07 { 1.0 } else { z };
+                self.zoom_to(z, None);
+            }
+            Drag::Sv | Drag::Hue => self.mix(x, y, cx.r),
+            Drag::Field => {
+                let f = match (&mut self.over, self.focus) {
+                    (Over::Colors(.., f), _) => f,
+                    (Over::Resize { w, .. }, 0) => w,
+                    (Over::Resize { h, .. }, _) => h,
+                    _ => return false,
+                };
+                return f.moved(x, cx);
+            }
+            Drag::Caret => self.place_caret(cx, x, y),
+        }
+        true
+    }
+
+    fn release(&mut self, cx: &mut Cx<'_>) {
+        match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::Stroke => self.finish(cx),
+            Drag::Grip(_) => {
+                // A text box that was only clicked, not dragged out.
+                if let Some(f) = &mut self.float {
+                    let at = f.rect();
+                    if matches!(&f.kind, What::Text(t) if t.style.is_none() || at.w < 40.0) {
+                        f.b.0 = f.a.0 + at.w.max(260.0);
+                    }
+                    self.new_text(cx.r);
+                }
+            }
+            Drag::Make(_) => {
+                if let Some(f) = &self.float {
+                    let at = f.rect();
+                    if at.w < 1.5 && at.h < 1.5 {
+                        self.float = None;
+                    }
+                }
+            }
+            Drag::Sheet(..) => {
+                if let Some((w, h)) = self.sheet.take()
+                    && (w, h) != self.img.size()
+                {
+                    self.settle(cx.r);
+                    let p = self.img.read(self.img.area());
+                    let p = pixels::sheet(&p, w, h, ink(self.colors[1]));
+                    self.become_(cx.r, &p);
+                }
+            }
+            Drag::Field => {
+                if let Over::Colors(.., f) = &mut self.over {
+                    f.release();
+                }
+                if let Over::Resize { w, h, .. } = &mut self.over {
+                    w.release();
+                    h.release();
+                }
+            }
+            _ => {}
+        }
+        self.retitle(cx);
+    }
+
+    fn context_menu(&mut self, cx: &mut Cx<'_>, x: f32, y: f32) {
+        let some = self.sel.is_some()
+            || matches!(
+                &self.float,
+                Some(Float {
+                    kind: What::Pixels { .. },
+                    ..
+                })
+            );
+        let maybe = |id, glyph, label: &str, enabled| Entry::Rich {
+            id,
+            glyph,
+            picture: None,
+            label: label.into(),
+            checked: false,
+            enabled,
+        };
+        cx.menu(
+            vec![
+                maybe(C_CUT, '\u{E8C6}', "Cut\tCtrl+X", some),
+                item(C_COPY, '\u{E8C8}', "Copy\tCtrl+C"),
+                item(C_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
+                maybe(C_DELETE, '\u{E74D}', "Delete\tDel", some),
+                Entry::Separator,
+                item(C_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
+                maybe(C_CROP, '\u{E7A8}', "Crop to this", some),
+                item(C_INVERT, '\u{E7A1}', "Invert colors"),
+            ],
+            (x, y),
+        );
+    }
+
+    /// The color under the mouse in the color card.
+    fn mix(&mut self, x: f32, y: f32, r: &Renderer) {
+        let (sv, hue, drag) = (self.sv, self.hue, self.drag);
+        let Over::Colors(h, s, v, f) = &mut self.over else {
+            return;
+        };
+        if drag == Drag::Hue {
+            *h = ((x - hue.x) / hue.w).clamp(0.0, 0.999) * 360.0;
+        } else {
+            *s = ((x - sv.x) / sv.w).clamp(0.0, 1.0);
+            *v = 1.0 - ((y - sv.y) / sv.h).clamp(0.0, 1.0);
+        }
+        let c = pixels::from_hsv(*h, *s, *v);
+        f.set(&pixels::hex(c));
+        self.colors[self.color_on] = c;
+        self.relook();
+        self.new_text(r);
+    }
+
+    fn do_resize(&mut self, r: &Renderer) {
+        let Over::Resize { w, h, smooth, .. } = &self.over else {
+            return;
+        };
+        let n = |f: &Field| f.text.trim().parse::<u32>().ok();
+        let size = n(w).zip(n(h));
+        let Some((w, h)) =
+            size.filter(|&(w, h)| (1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h))
+        else {
+            return;
+        };
+        let smooth = *smooth;
+        self.over = Over::None;
+        if (w, h) == self.img.size() {
+            return;
+        }
+        let p = self.img.read(self.img.area());
+        match r.resized(&p, w, h, smooth) {
+            Ok(p) => {
+                self.become_(r, &p);
+                if self.fit {
+                    self.zoom_fit();
+                }
+            }
+            Err(e) => self.note = Some((e.message(), true)),
+        }
+    }
+
+    /// One of the size fields changed: the other follows.
+    fn proportion(&mut self) {
+        let (iw, ih) = self.img.size();
+        if let Over::Resize { w, h, keep, .. } = &mut self.over
+            && *keep
+        {
+            let (from, to, k) = if self.focus == 0 {
+                (w, h, ih as f32 / iw as f32)
+            } else {
+                (h, w, iw as f32 / ih as f32)
+            };
+            if let Ok(v) = from.text.trim().parse::<u32>() {
+                to.set(&((v as f32 * k).round().max(1.0) as u32).to_string());
+            }
+        }
+    }
+
+    // --- Drawing ---
+
+    fn draw_title(&mut self, ui: &mut Ui<'_, '_>) {
+        let st = ui.st;
+        let file = Rect::new(8.0, 6.0, 66.0, 30.0);
+        let c = ui.plate(file, 7.0, FILE, Kind::Flat(false));
+        ui.glyph(
+            '\u{E700}',
+            &st.glyph,
+            Rect::new(file.x + 8.0, file.y, 18.0, file.h),
+            c,
+        );
+        let t = Rect::new(file.x + 32.0, file.y, 30.0, file.h);
+        ui.text("File", &st.body, t, c);
+        let mut x = 80.0;
+        for (id, glyph, on) in [
+            (C_SAVE, '\u{E74E}', true),
+            (
+                C_UNDO,
+                '\u{E7A7}',
+                !self.undo.is_empty() || self.float.is_some(),
+            ),
+            (C_REDO, '\u{E7A6}', !self.redo.is_empty()),
+        ] {
+            let r = Rect::new(x, 6.0, 32.0, 30.0);
+            if on {
+                ui.icon(r, glyph, (DO, id), Kind::Flat(false));
+            } else {
+                ui.glyph(glyph, &st.glyph, r, FAINT);
+            }
+            x += 34.0;
+        }
+        let name = if self.dirty() {
+            format!("• {}", self.name())
+        } else {
+            self.name()
+        };
+        let w = ui.size().0 - crow_ui::caption::WIDTH - x - 20.0;
+        let t = Rect::new(x + 10.0, 6.0, w.max(0.0), 30.0);
+        ui.text(&name, &st.body, t, MUTED);
+    }
+
+    /// A group of the ribbon: a label below, a line after it. Returns where the next begins.
+    fn group(&self, ui: &mut Ui<'_, '_>, x: f32, w: f32, label: &str) -> f32 {
+        let st = ui.st;
+        let y = TITLE_H;
+        let l = Rect::new(x, y + 72.0, w, 18.0);
+        ui.text(label, &st.small_c, l, FAINT);
+        let line = x + w + 10.0;
+        ui.c.line(
+            (line, y + 6.0),
+            (line, y + RIBBON_H - 14.0),
+            Color::rgba(255, 255, 255, 0.08),
+            1.0,
+        );
+        x + w + 21.0
+    }
+
+    fn draw_ribbon(&mut self, ui: &mut Ui<'_, '_>) {
+        let st = ui.st;
+        let top = TITLE_H + 2.0;
+        let mut x = 12.0;
+        // The picture as a whole.
+        for (i, (id, glyph)) in [
+            (C_CROP, '\u{E7A8}'),
+            (C_RESIZE, '\u{E744}'),
+            (C_ROTATE, '\u{E7AD}'),
+            (C_TURN, '\u{E70D}'),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = Rect::new(
+                x + (i % 2) as f32 * 35.0,
+                top + (i / 2) as f32 * 35.0,
+                33.0,
+                33.0,
+            );
+            ui.icon(r, glyph, (DO, id), Kind::Flat(false));
+        }
+        x = self.group(ui, x, 68.0, "Picture");
+
+        for (i, (t, glyph, ..)) in Tool::ALL.into_iter().enumerate() {
+            let r = Rect::new(
+                x + (i % 5) as f32 * 35.0,
+                top + (i / 5) as f32 * 35.0,
+                33.0,
+                33.0,
+            );
+            let on = self.tool == t;
+            ui.icon(r, glyph, (TOOL, i), Kind::Flat(on));
+            if t == Tool::Spray {
+                let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                for k in 0..13 {
+                    let a = k as f32 * 2.399;
+                    let d = (k as f32).sqrt() * 2.2;
+                    ui.c.fill_ellipse(cx + a.cos() * d, cy + a.sin() * d, 1.0, 1.0, TEXT);
+                }
+            }
+            if on {
+                mark(ui, r);
+            }
+        }
+        x = self.group(ui, x, 173.0, "Tools");
+
+        for (i, s) in Shape::ALL.into_iter().enumerate() {
+            let r = Rect::new(
+                x + (i % 8) as f32 * 30.0,
+                top + (i / 8) as f32 * 35.0,
+                28.0,
+                33.0,
+            );
+            let on = self.tool == Tool::Shape && self.shape == s;
+            ui.plate(r, 7.0, (SHAPE, i), Kind::Flat(on));
+            let b = Rect::new(r.x + 6.0, r.y + 8.5, 16.0, 16.0);
+            let look = Look {
+                outline: Some(TEXT),
+                fill: None,
+                width: 1.3,
+            };
+            shapes::draw(ui.c, s, (b.x, b.y), (b.right(), b.bottom()), look, 1.0);
+            if on {
+                mark(ui, r);
+            }
+        }
+        x += 246.0;
+        for (i, (label, on)) in [("Outline", self.outline), ("Fill", self.filled)]
+            .into_iter()
+            .enumerate()
+        {
+            let r = Rect::new(x, top + i as f32 * 35.0, 62.0, 33.0);
+            let c = ui.plate(r, 7.0, (LOOK, i), Kind::Flat(on));
+            let c = if on { c } else { MUTED };
+            ui.text(label, &st.small_c, r, c);
+        }
+        x = self.group(ui, x - 246.0, 308.0, "Shapes");
+
+        // How wide.
+        let v = self.size();
+        let r = Rect::new(x, top, 96.0, 33.0);
+        let d = v.min(30.0);
+        ui.c.fill_ellipse(
+            r.x + r.w / 2.0,
+            r.y + r.h / 2.0,
+            (d / 2.0).max(0.7),
+            (d / 2.0).max(0.7),
+            TEXT,
+        );
+        self.sizer = Rect::new(x + 4.0, top + 35.0, 88.0, 24.0);
+        let s = self.sizer;
+        let t = ((v - 1.0) / 99.0).max(0.0).sqrt();
+        slider(ui, s, t, SIZER);
+        let l = Rect::new(x, top + 52.0, 96.0, 18.0);
+        ui.text(&format!("{v:.0} px"), &st.small_c, l, MUTED);
+        x = self.group(ui, x, 96.0, "Size");
+
+        for i in [1, 0] {
+            let o = i as f32 * 17.0;
+            let r = Rect::new(x + o, top + o * 0.9, 38.0, 38.0);
+            ui.c.fill_round_rect(r, 8.0, Color::rgba(40, 40, 46, 1.0));
+            let edge = if self.color_on == i {
+                ACCENT
+            } else {
+                Color::rgba(255, 255, 255, 0.35)
+            };
+            ui.c.fill_round_rect(r.inset(3.0, 3.0), 6.0, self.colors[i]);
+            ui.c.stroke_round_rect(r.inset(0.75, 0.75), 7.5, edge, 1.5);
+            ui.hit(r, (COLOR, i));
+        }
+        let px = x + 70.0;
+        for (i, (r, g, b)) in COLORS.into_iter().enumerate() {
+            let at = Rect::new(
+                px + (i % 10) as f32 * 25.0,
+                top + (i / 10) as f32 * 27.0 + 4.0,
+                22.0,
+                22.0,
+            );
+            ui.c.fill_round_rect(at, 5.0, Color::rgba(r, g, b, 1.0));
+            let hot = ui.hot((PALETTE, i));
+            let edge = Color::rgba(255, 255, 255, if hot { 0.9 } else { 0.16 });
+            ui.c.stroke_round_rect(at.inset(0.5, 0.5), 4.5, edge, 1.0);
+            ui.hit(at.inset(-1.5, -2.5), (PALETTE, i));
+        }
+        let e = Rect::new(px + 254.0, top + 6.0, 44.0, 44.0);
+        ui.icon(
+            e,
+            '\u{E790}',
+            EDIT,
+            Kind::Flat(matches!(self.over, Over::Colors(..))),
+        );
+        let l = Rect::new(x, TITLE_H + 72.0, 368.0, 18.0);
+        ui.text("Colors", &st.small_c, l, FAINT);
+    }
+
+    fn draw_sheet(&mut self, ui: &mut Ui<'_, '_>) {
+        let area = self.area;
+        ui.c.fill_round_rect_on_base(area, 0.0, Color::rgba(0, 0, 0, 0.22));
+        ui.hit(area, SHEET);
+        let (ox, oy) = self.origin();
+        let k = self.scale();
+        let (w, h) = self.img.size();
+        let sheet = Rect::new(ox, oy, w as f32 * k, h as f32 * k);
+        ui.clip(area, |ui| {
+            // What can be seen through shows a light gray.
+            ui.c.fill_rect(sheet, Color::rgba(214, 214, 220, 1.0));
+            ui.c.raster(&self.img, sheet, self.zoom >= 1.0);
+            if self.zoom >= 8.0 {
+                self.draw_grid(ui, sheet, k);
+            }
+            let edge = sheet.inset(-0.5, -0.5);
+            ui.c.stroke_round_rect(edge, 0.0, Color::rgba(0, 0, 0, 0.35), 1.0);
+            // The edges the sheet is made larger by.
+            for (i, (x, y)) in [
+                (sheet.right(), sheet.y + sheet.h / 2.0),
+                (sheet.x + sheet.w / 2.0, sheet.bottom()),
+                (sheet.right(), sheet.bottom()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = Rect::new(x + 2.0, y - 3.5, 7.0, 7.0);
+                let r = match i {
+                    1 => Rect::new(x - 3.5, y + 2.0, 7.0, 7.0),
+                    2 => Rect::new(x + 1.0, y + 1.0, 7.0, 7.0),
+                    _ => r,
+                };
+                ui.c.fill_round_rect(r, 2.0, Color::rgba(255, 255, 255, 0.85));
+                ui.hit(r.inset(-4.0, -4.0), (GRIP, 100 + i));
+            }
+            if let Some((w, h)) = self.sheet {
+                let r = Rect::new(ox, oy, w as f32 * k, h as f32 * k);
+                ants(ui, r);
+            }
+            if let Some(s) = self.sel {
+                let r = Rect::new(
+                    s.left as f32,
+                    s.top as f32,
+                    s.width() as f32,
+                    s.height() as f32,
+                );
+                let r = self.window_rect(r);
+                ants(ui, r);
+                for (i, (x, y)) in eight(r).into_iter().enumerate() {
+                    grip(ui, x, y, (GRIP, 200 + i));
+                }
+            }
+            self.draw_float(ui);
+            self.draw_pointer(ui);
+        });
+    }
+
+    fn draw_grid(&self, ui: &mut Ui<'_, '_>, sheet: Rect, k: f32) {
+        let color = Color::rgba(128, 128, 128, 0.35);
+        let a = app::intersect(sheet, self.area);
+        let mut i = ((a.x - sheet.x) / k).floor();
+        while sheet.x + i * k < a.right() {
+            let x = sheet.x + i * k;
+            ui.c.line((x, a.y), (x, a.bottom()), color, self.dip);
+            i += 1.0;
+        }
+        let mut i = ((a.y - sheet.y) / k).floor();
+        while sheet.y + i * k < a.bottom() {
+            let y = sheet.y + i * k;
+            ui.c.line((a.x, y), (a.right(), y), color, self.dip);
+            i += 1.0;
+        }
+    }
+
+    fn draw_float(&self, ui: &mut Ui<'_, '_>) {
+        let Some(f) = &self.float else { return };
+        let k = self.scale();
+        let at = self.window_rect(f.rect());
+        match &f.kind {
+            What::Pixels { raster, .. } => {
+                let (w, _) = raster.size();
+                ui.c.raster(raster, at, at.w >= w as f32 * self.dip);
+            }
+            What::Shape(s, look) => {
+                let (a, b) = (self.to_window(f.a), self.to_window(f.b));
+                shapes::draw(ui.c, *s, a, b, *look, k);
+            }
+            What::Text(t) => {
+                if let Some(i) = &t.raster {
+                    let (w, h) = i.size();
+                    let r = Rect::new(at.x, at.y, w as f32 * k, h as f32 * k);
+                    ui.c.raster(i, r, self.zoom >= 1.0);
+                }
+                if let Some(style) = &t.style
+                    && let Ok(l) = ui.r.layout(&utf16(&t.text), style, Some(f.rect().w))
+                {
+                    let c = l.caret(to_unit(&t.text, t.caret));
+                    let (x, y) = (at.x + c.x * k, at.y + c.y * k);
+                    let r = Rect::new(x, y, 1.5, c.h * k);
+                    ui.c.fill_rect(r, ACCENT);
+                }
+            }
+        }
+        if matches!(self.drag, Drag::Make(_)) {
+            return;
+        }
+        if !matches!(f.kind, What::Shape(Shape::Line, _)) {
+            ants(ui, at);
+        }
+        for (i, (p, _)) in f.grips().into_iter().enumerate() {
+            let (x, y) = self.to_window(p);
+            grip(ui, x, y, (GRIP, i));
+        }
+        if matches!(f.kind, What::Text(_)) {
+            self.draw_font(ui, at);
+        }
+    }
+
+    /// The bar over a text box.
+    fn draw_font(&self, ui: &mut Ui<'_, '_>, at: Rect) {
+        let st = ui.st;
+        let y = (at.y - 46.0).max(self.area.y + 4.0);
+        let x = at.x.clamp(
+            self.area.x + 4.0,
+            (self.area.right() - 290.0).max(self.area.x + 4.0),
+        );
+        let r = Rect::new(x, y, 284.0, 38.0);
+        ui.c.fill_round_rect(r, 9.0, Color::rgba(40, 40, 46, 0.97));
+        ui.c.stroke_round_rect(r.inset(0.5, 0.5), 8.5, BORDER, 1.0);
+        ui.hit(r, CARD);
+        let b = Rect::new(r.x + 4.0, r.y + 4.0, 142.0, 30.0);
+        let c = ui.plate(b, 6.0, (FONT, 0), Kind::Flat(false));
+        let t = Rect::new(b.x + 10.0, b.y, b.w - 30.0, b.h);
+        ui.text(FONTS[self.font], &st.body, t, c);
+        let g = Rect::new(b.right() - 24.0, b.y, 20.0, b.h);
+        ui.glyph('\u{E70D}', &st.glyph_small, g, MUTED);
+        let minus = Rect::new(r.x + 150.0, r.y + 4.0, 28.0, 30.0);
+        ui.icon(minus, '\u{E738}', (FONT, 1), Kind::Flat(false));
+        let n = Rect::new(r.x + 178.0, r.y + 4.0, 36.0, 30.0);
+        ui.text(&format!("{:.0}", self.font_size), &st.body_c, n, TEXT);
+        let plus = Rect::new(r.x + 214.0, r.y + 4.0, 28.0, 30.0);
+        ui.icon(plus, '\u{E710}', (FONT, 2), Kind::Flat(false));
+        let bold = Rect::new(r.x + 246.0, r.y + 4.0, 32.0, 30.0);
+        ui.icon(bold, '\u{E8DD}', (FONT, 3), Kind::Flat(self.bold));
+    }
+
+    /// How wide the brush is, where the mouse is.
+    fn draw_pointer(&self, ui: &mut Ui<'_, '_>) {
+        let Some((x, y)) = self.pointer else { return };
+        if !self.tool.strokes() || self.over_something(ui) {
+            return;
+        }
+        let r = self.size() * self.scale() / 2.0;
+        if r < 3.0 {
+            return;
+        }
+        let (dark, light) = (Color::rgba(0, 0, 0, 0.6), Color::rgba(255, 255, 255, 0.8));
+        if self.tool == Tool::Eraser {
+            let b = Rect::new(x - r, y - r, 2.0 * r, 2.0 * r);
+            ui.c.stroke_round_rect(b, 0.0, dark, 1.0);
+            ui.c.stroke_round_rect(b.inset(1.0, 1.0), 0.0, light, 1.0);
+        } else {
+            ui.c.stroke_ellipse(x, y, r, r, dark, 1.0);
+            ui.c.stroke_ellipse(x, y, r - 1.0, r - 1.0, light, 1.0);
+        }
+    }
+
+    fn over_something(&self, ui: &Ui<'_, '_>) -> bool {
+        ui.hover.is_some_and(|h| h != SHEET) || self.ask.is_some()
+    }
+
+    fn draw_status(&mut self, ui: &mut Ui<'_, '_>) {
+        let st = ui.st;
+        let (w, h) = ui.size();
+        let y = h - STATUS_H;
+        ui.c.fill_rect(Rect::new(0.0, y, w, STATUS_H), Color::rgba(0, 0, 0, 0.16));
+        let mut x = 14.0;
+        let (iw, ih) = self.sheet.unwrap_or(self.img.size());
+        let mut parts = vec![format!("{iw} × {ih} px")];
+        let chosen = match (&self.float, self.sel) {
+            (Some(f), _) => Some((f.rect().w, f.rect().h)),
+            (_, Some(s)) => Some((s.width() as f32, s.height() as f32)),
+            _ => None,
+        };
+        if let Some((a, b)) = chosen {
+            parts.push(format!("{a:.0} × {b:.0} selected"));
+        }
+        if let Some((px, py)) = self.pointer {
+            let (a, b) = self.to_picture(px, py);
+            if a >= 0.0 && b >= 0.0 && a < iw as f32 && b < ih as f32 {
+                parts.push(format!("{}, {}", a as i32, b as i32));
+            }
+        }
+        let color = match (&self.note, self.busy) {
+            (Some((n, bad)), _) => {
+                parts = vec![n.clone()];
+                if *bad { AMBER } else { TEXT }
+            }
+            (_, Some(b)) => {
+                parts = vec![b.to_string()];
+                TEXT
+            }
+            _ => MUTED,
+        };
+        for p in parts {
+            let tw = ui.width(&p, &st.small) + 4.0;
+            let r = Rect::new(x, y, tw.min(w - 320.0), STATUS_H);
+            ui.text(&p, &st.small, r, color);
+            x += tw + 22.0;
+        }
+        let r = Rect::new(w - 62.0, y + 3.0, 54.0, STATUS_H - 6.0);
+        let c = ui.plate(r, 5.0, (ZOOM_BTN, 2), Kind::Flat(false));
+        ui.text(&format!("{:.0}%", self.zoom * 100.0), &st.small_c, r, c);
+        for (i, gx, g) in [(0, w - 254.0, '\u{E738}'), (1, w - 92.0, '\u{E710}')] {
+            let r = Rect::new(gx, y + 3.0, 26.0, STATUS_H - 6.0);
+            let c = ui.plate(r, 5.0, (ZOOM_BTN, i), Kind::Flat(false));
+            ui.glyph(g, &st.glyph_small, r, c);
+        }
+        self.zoomer = Rect::new(w - 222.0, y + 3.0, 124.0, STATUS_H - 6.0);
+        let t = (self.zoom.log2() + 3.0) / 8.0;
+        slider(ui, self.zoomer, t, ZOOM);
+    }
+
+    fn draw_over(&mut self, ui: &mut Ui<'_, '_>) {
+        let st = ui.st;
+        let w = ui.size().0;
+        let card = |ui: &mut Ui<'_, '_>, r: Rect| {
+            ui.c.shadow(r, 12.0, 6.0, 24.0, Color::rgba(0, 0, 0, 0.5));
+            ui.c.fill_round_rect(r, 12.0, Color::rgba(38, 38, 44, 0.99));
+            ui.c.stroke_round_rect(r.inset(0.5, 0.5), 11.5, BORDER, 1.0);
+            ui.hit(r, CARD);
+        };
+        let img = self.img.size();
+        match &mut self.over {
+            Over::None => {}
+            Over::Colors(h, s, v, f) => {
+                let r = Rect::new(
+                    (w - 296.0).min(850.0),
+                    TITLE_H + RIBBON_H + 4.0,
+                    264.0,
+                    296.0,
+                );
+                card(ui, r);
+                self.sv = Rect::new(r.x + 16.0, r.y + 16.0, r.w - 32.0, 180.0);
+                let sv = self.sv;
+                let pure = pixels::from_hsv(*h, 1.0, 1.0);
+                let white = Color::rgba(255, 255, 255, 1.0);
+                ui.c.fill_round_rects_linear(
+                    &[sv],
+                    6.0,
+                    (sv.x, sv.y),
+                    (sv.right(), sv.y),
+                    white,
+                    pure,
+                );
+                let black = Color::rgba(0, 0, 0, 1.0);
+                ui.c.fill_round_rect_vgradient(sv, 6.0, black.with_alpha(0.0), black);
+                ui.hit(sv, SV);
+                let (x, y) = (sv.x + *s * sv.w, sv.y + (1.0 - *v) * sv.h);
+                let now = pixels::from_hsv(*h, *s, *v);
+                ui.c.fill_ellipse(x, y, 8.0, 8.0, white);
+                ui.c.fill_ellipse(x, y, 6.5, 6.5, now);
+                self.hue = Rect::new(sv.x, sv.bottom() + 14.0, sv.w, 16.0);
+                let hue = self.hue;
+                for i in 0..6 {
+                    let a = pixels::from_hsv(i as f32 * 60.0, 1.0, 1.0);
+                    let b = pixels::from_hsv((i + 1) as f32 * 60.0, 1.0, 1.0);
+                    let x = hue.x + hue.w / 6.0 * i as f32;
+                    let p = Rect::new(x, hue.y, hue.w / 6.0 + 0.5, hue.h);
+                    ui.c.fill_round_rects_linear(
+                        &[p],
+                        0.0,
+                        (p.x, p.y),
+                        (x + hue.w / 6.0, p.y),
+                        a,
+                        b,
+                    );
+                }
+                ui.hit(hue.inset(0.0, -4.0), HUE);
+                let x = hue.x + *h / 360.0 * hue.w;
+                let y = hue.y + hue.h / 2.0;
+                ui.c.fill_ellipse(x, y, 10.0, 10.0, white);
+                ui.c.fill_ellipse(x, y, 8.0, 8.0, pure);
+                let y = hue.bottom() + 16.0;
+                ui.c.fill_round_rect(Rect::new(sv.x, y, 60.0, 32.0), 7.0, now);
+                let field = Rect::new(sv.x + 70.0, y, sv.w - 70.0, 32.0);
+                f.draw(ui, field, HEX, self.focus == 1, "#RRGGBB");
+            }
+            Over::Resize {
+                w: fw,
+                h: fh,
+                keep,
+                smooth,
+            } => {
+                let (ww, wh) = ui.size();
+                ui.c.fill_rect(Rect::new(0.0, 0.0, ww, wh), Color::rgba(0, 0, 0, 0.4));
+                ui.hit(Rect::new(0.0, 0.0, ww, wh), SCRIM);
+                let r = Rect::new((ww - 360.0) / 2.0, (wh - 268.0) * 0.42, 360.0, 268.0);
+                card(ui, r);
+                let x = r.x + 24.0;
+                let t = Rect::new(x, r.y + 16.0, 300.0, 28.0);
+                ui.text("Resize the picture", &st.heading, t, TEXT);
+                let bad = |f: &Field| {
+                    !f.text
+                        .trim()
+                        .parse::<u32>()
+                        .is_ok_and(|v| (1..=MAX_SIDE).contains(&v))
+                };
+                let ok = !bad(fw) && !bad(fh);
+                let half = (r.w - 60.0) / 2.0;
+                for (i, (f, label)) in [(fw, "Width"), (fh, "Height")].into_iter().enumerate() {
+                    let fx = x + i as f32 * (half + 12.0);
+                    let l = Rect::new(fx, r.y + 52.0, half, 20.0);
+                    ui.text(label, &st.small, l, MUTED);
+                    let at = Rect::new(fx, r.y + 74.0, half, 34.0);
+                    f.draw(ui, at, (FIELD, i), self.focus == i, "");
+                }
+                for (i, (label, on)) in [
+                    ("Keep its proportions", *keep),
+                    ("Blend pixels (off: keep them square)", *smooth),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let at = Rect::new(x, r.y + 120.0 + i as f32 * 34.0, r.w - 48.0, 30.0);
+                    check(ui, at, label, on, (RESIZE, 2 + i));
+                }
+                let note = format!("Now {} × {}", img.0, img.1);
+                let n = Rect::new(x, r.bottom() - 50.0, 140.0, 34.0);
+                ui.text(&note, &st.small, n, FAINT);
+                let b = Rect::new(r.right() - 112.0, r.bottom() - 52.0, 90.0, 34.0);
+                let kind = if ok { Kind::Primary } else { Kind::Off };
+                ui.button(b, "Resize", (RESIZE, 0), kind);
+                let b = Rect::new(r.right() - 208.0, r.bottom() - 52.0, 90.0, 34.0);
+                ui.button(b, "Cancel", (RESIZE, 1), Kind::Normal);
+            }
+        }
+    }
+
+    fn click(&mut self, cx: &mut Cx<'_>, id: Id) {
+        match id {
+            (DO, c) => {
+                if c == C_TURN {
+                    let v = vec![
+                        item(C_TURN, '\u{E7AD}', "Turn right\tCtrl+R"),
+                        item(C_TURN + 1, '\u{E7A7}', "Turn left"),
+                        item(C_TURN + 2, '\u{E777}', "Upside down"),
+                        item(C_TURN + 3, '\u{E7EA}', "Mirror left to right"),
+                        item(C_TURN + 4, '\u{E7EB}', "Mirror top to bottom"),
+                        item(C_INVERT, '\u{E7A1}', "Invert colors"),
+                    ];
+                    return cx.menu(v, (46.0, TITLE_H + 70.0));
+                }
+                self.command(cx, c);
+            }
+            (TOOL, i) => self.set_tool(cx.r, Tool::ALL[i].0),
+            (SHAPE, i) => {
+                self.set_tool(cx.r, Tool::Shape);
+                self.shape = Shape::ALL[i];
+            }
+            (LOOK, i) => {
+                if i == 0 {
+                    self.outline = !self.outline;
+                } else {
+                    self.filled = !self.filled;
+                }
+                if !self.outline && !self.filled {
+                    // Something has to be there.
+                    self.outline = i == 1;
+                    self.filled = i == 0;
+                }
+                self.relook();
+            }
+            (COLOR, i) => self.color_on = i,
+            EDIT => {
+                self.over = match self.over {
+                    Over::Colors(..) => Over::None,
+                    _ => {
+                        let c = self.colors[self.color_on];
+                        let (h, s, v) = pixels::to_hsv(c);
+                        Over::Colors(h, s, v, Field::with(&pixels::hex(c)))
+                    }
+                };
+                self.focus = 0;
+            }
+            (ZOOM_BTN, 0) => self.zoom_step(false, None),
+            (ZOOM_BTN, 1) => self.zoom_step(true, None),
+            (ZOOM_BTN, _) => self.zoom_to(1.0, None),
+            (RESIZE, 0) => self.do_resize(cx.r),
+            (RESIZE, 1) => self.over = Over::None,
+            (RESIZE, i) => {
+                if let Over::Resize { keep, smooth, .. } = &mut self.over {
+                    let b = if i == 2 { keep } else { smooth };
+                    *b = !*b;
+                }
+            }
+            (FONT, 0) => {
+                let v = FONTS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| Entry::Rich {
+                        id: C_FONT + i,
+                        glyph: ' ',
+                        picture: None,
+                        label: (*f).into(),
+                        checked: i == self.font,
+                        enabled: true,
+                    })
+                    .collect();
+                cx.menu(v, cx.at);
+            }
+            (FONT, i) => {
+                match i {
+                    1 => self.font_size = (self.font_size * 0.85).round().max(6.0),
+                    2 => self.font_size = (self.font_size * 1.18).round().min(400.0),
+                    _ => self.bold = !self.bold,
+                }
+                self.new_text(cx.r);
+            }
+            (ASK, b) => {
+                let Some(then) = self.ask.take() else { return };
+                match b {
+                    0 => {
+                        self.then = Some(then);
+                        self.save(cx);
+                    }
+                    1 => self.do_then(cx, then),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        self.retitle(cx);
+    }
+
+    fn key(&mut self, cx: &mut Cx<'_>, vk: u16) -> bool {
+        let (ctrl, shift, alt) = (cx.mods.ctrl, cx.mods.shift, cx.mods.alt);
+        if self.ask.is_some() {
+            match vk {
+                k if k == VK_ESCAPE.0 => self.ask = None,
+                k if k == VK_RETURN.0 => self.click(cx, (ASK, 0)),
+                _ => return false,
+            }
+            return true;
+        }
+        if alt {
+            return false;
+        }
+        let typing = self.text_box().is_some();
+        let letter = vk as u8 as char;
+        if ctrl {
+            let c = match (letter, shift) {
+                ('N', _) => C_NEW,
+                ('O', _) => C_OPEN,
+                ('S', false) => C_SAVE,
+                ('S', true) => C_SAVE_AS,
+                ('Z', false) => C_UNDO,
+                ('Z', true) | ('Y', _) => C_REDO,
+                ('X', _) if !typing => C_CUT,
+                ('C', _) if !typing => C_COPY,
+                ('V', _) => C_PASTE,
+                ('A', _) => C_ALL,
+                ('R', _) => C_ROTATE,
+                _ => match vk {
+                    0xBB | 0x6B => {
+                        self.zoom_step(true, self.pointer);
+                        return true;
+                    }
+                    0xBD | 0x6D => {
+                        self.zoom_step(false, self.pointer);
+                        return true;
+                    }
+                    0x30 | 0x60 => {
+                        self.zoom_fit();
+                        return true;
+                    }
+                    0x31 | 0x61 => {
+                        self.zoom_to(1.0, self.pointer);
+                        return true;
+                    }
+                    k if k == VK_RETURN.0 => {
+                        self.settle(cx.r);
+                        self.retitle(cx);
+                        return true;
+                    }
+                    _ => return false,
+                },
+            };
+            self.command(cx, c);
+            return true;
+        }
+        // A card has the keyboard.
+        if self.card_key(cx, vk) {
+            return true;
+        }
+        if typing && self.text_key(cx, vk) {
+            return true;
+        }
+        match vk {
+            k if k == VK_ESCAPE.0 => {
+                if matches!(self.drag, Drag::Stroke) {
+                    // What is being drawn is taken back.
+                    if let Some(s) = self.stroke.take()
+                        && let Some(t) = s.touched
+                    {
+                        let t = self.img.within(t);
+                        self.img.write(t, &part(&s.before, t));
+                    }
+                    self.drag = Drag::None;
+                    cx.stop(T_SPRAY);
+                } else if self.float.is_some() {
+                    self.drop_float(cx.r);
+                } else {
+                    self.sel = None;
+                }
+            }
+            k if k == VK_RETURN.0 && !typing => self.settle(cx.r),
+            0x2E => self.delete(cx.r),
+            k if [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, VK_DOWN.0].contains(&k) => {
+                if self.sel.is_some() {
+                    self.lift(cx.r);
+                }
+                let by = if shift { 10.0 } else { 1.0 };
+                let (dx, dy) = match k {
+                    k if k == VK_LEFT.0 => (-by, 0.0),
+                    k if k == VK_RIGHT.0 => (by, 0.0),
+                    k if k == VK_UP.0 => (0.0, -by),
+                    _ => (0.0, by),
+                };
+                match &mut self.float {
+                    Some(f) => {
+                        f.a = (f.a.0 + dx, f.a.1 + dy);
+                        f.b = (f.b.0 + dx, f.b.1 + dy);
+                    }
+                    None => {
+                        self.pan = (self.pan.0 + dx * 30.0, self.pan.1 + dy * 30.0);
+                        self.keep_pan();
+                    }
+                }
+            }
+            0x20 if !typing => self.space = true,
+            _ => return false,
+        }
+        self.retitle(cx);
+        true
+    }
+
+    /// A key for the card that is open.
+    fn card_key(&mut self, cx: &mut Cx<'_>, vk: u16) -> bool {
+        match &mut self.over {
+            Over::None => false,
+            _ if vk == VK_ESCAPE.0 => {
+                self.over = Over::None;
+                true
+            }
+            Over::Colors(.., f) => {
+                if self.focus != 1 {
+                    return false;
+                }
+                if vk == VK_RETURN.0 {
+                    if let Some(c) = pixels::from_hex(&f.text) {
+                        let i = self.color_on;
+                        self.set_color(cx.r, i, c);
+                    }
+                    self.focus = 0;
+                    return true;
+                }
+                f.key(vk, cx)
+            }
+            Over::Resize { w, h, .. } => {
+                if vk == VK_RETURN.0 {
+                    self.do_resize(cx.r);
+                } else if vk == VK_TAB.0 {
+                    self.focus = 1 - self.focus.min(1);
+                    let f = if self.focus == 0 { w } else { h };
+                    f.select_all();
+                } else {
+                    let f = if self.focus == 0 { w } else { h };
+                    if !f.key(vk, cx) {
+                        return true;
+                    }
+                    self.proportion();
+                }
+                true
+            }
+        }
+    }
+
+    fn char(&mut self, cx: &mut Cx<'_>, c: char) {
+        if self.ask.is_some() {
+            return;
+        }
+        match (&mut self.over, self.focus) {
+            (Over::Colors(.., f), 1) => {
+                f.char(c, cx.win);
+                return;
+            }
+            (Over::Resize { w, h, .. }, i) => {
+                if c.is_ascii_digit() || c.is_control() {
+                    let f = if i == 0 { w } else { h };
+                    if f.char(c, cx.win) {
+                        self.proportion();
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(t) = self.text_box() {
+            if !c.is_control() {
+                t.text.insert(t.caret, c);
+                t.caret += c.len_utf8();
+                self.new_text(cx.r);
+            }
+            return;
+        }
+        let up = c.to_ascii_uppercase();
+        match up {
+            '[' | ']' => {
+                let s = &mut self.sizes[self.tool.size_slot()];
+                let by = (*s * 0.2).max(1.0);
+                *s = (*s + if c == ']' { by } else { -by })
+                    .round()
+                    .clamp(1.0, 100.0);
+                self.relook();
+            }
+            'X' => {
+                self.colors.swap(0, 1);
+                self.relook();
+            }
+            'L' | 'R' | 'O' => {
+                self.set_tool(cx.r, Tool::Shape);
+                self.shape = match up {
+                    'L' => Shape::Line,
+                    'R' => Shape::Rectangle,
+                    _ => Shape::Ellipse,
+                };
+            }
+            _ => {
+                if let Some((t, ..)) = Tool::ALL.iter().find(|t| t.3 == up) {
+                    self.set_tool(cx.r, *t);
+                }
+            }
+        }
+        self.retitle(cx);
+    }
+}
+
+fn s_len(s: &Option<Stroke>) -> usize {
+    s.as_ref().map_or(2, |s| s.points.len().max(2))
+}
+
+/// Adds the curve from `a` to `b` that bends towards `m`.
+fn curve(v: &mut Vec<(f32, f32)>, a: (f32, f32), m: (f32, f32), b: (f32, f32)) {
+    let d = (b.0 - a.0).abs() + (b.1 - a.1).abs();
+    let n = (d / 3.0).ceil().clamp(2.0, 24.0) as usize;
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
+        let u = 1.0 - t;
+        let f = |a: f32, m: f32, b: f32| u * u * a + 2.0 * u * t * m + t * t * b;
+        v.push((f(a.0, m.0, b.0), f(a.1, m.1, b.1)));
+    }
+}
+
+/// A smooth line through (nearly) all the points.
+fn smooth(p: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let Some((&first, rest)) = p.split_first() else {
+        return Vec::new();
+    };
+    let mut v = vec![first];
+    let mut at = first;
+    for w in rest.windows(2) {
+        let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
+        curve(&mut v, at, w[0], mid);
+        at = mid;
+    }
+    if let Some(&last) = rest.last() {
+        v.push(last);
+    }
+    v
+}
+
+/// Draws a text box's text into its picture; returns how tall the box must be.
+fn render_text(
+    r: &Renderer,
+    t: &mut TextBox,
+    at: Rect,
+    color: Color,
+    font: usize,
+    size: f32,
+    bold: bool,
+) -> f32 {
+    let weight = if bold { WEIGHT_BOLD } else { WEIGHT_NORMAL };
+    let style = r
+        .text_style(FONTS[font], size, weight, Align::Leading)
+        .and_then(TextStyle::untrimmed)
+        .and_then(TextStyle::wrapped);
+    let Ok(style) = style else { return at.h };
+    let w = at.w.round().max(8.0);
+    let h = match r.layout(&utf16(&t.text), &style, Some(w)) {
+        Ok(l) => l.size().1.max(size * 1.2).ceil(),
+        Err(_) => at.h,
+    };
+    if let Ok(mut i) = r.raster(w as u32, h as u32) {
+        let all = i.area();
+        let text = utf16(&t.text);
+        if let Ok(l) = r.layout(&text, &style, Some(w)) {
+            i.draw(all, |c| {
+                c.clear(Color::TRANSPARENT);
+                c.text_layout(&l, 0.0, 0.0, color);
+            });
+        }
+        t.raster = Some(i);
+    }
+    t.style = Some(style);
+    h
+}
+
+/// The line that says a button is the one that is on.
+fn mark(ui: &mut Ui<'_, '_>, r: Rect) {
+    let at = Rect::new(r.x + r.w / 2.0 - 7.0, r.bottom() - 3.5, 14.0, 2.5);
+    ui.c.fill_round_rect(at, 1.2, ACCENT);
+}
+
+fn slider(ui: &mut Ui<'_, '_>, r: Rect, t: f32, id: Id) {
+    let y = r.y + r.h / 2.0;
+    let x = r.x + r.w * t.clamp(0.0, 1.0);
+    let white = |a| Color::rgba(255, 255, 255, a);
+    ui.c.fill_round_rect(Rect::new(r.x, y - 1.5, r.w, 3.0), 1.5, white(0.16));
+    ui.c.fill_round_rect(Rect::new(r.x, y - 1.5, x - r.x, 3.0), 1.5, ACCENT);
+    let k = if ui.hot(id) { 7.0 } else { 6.0 };
+    ui.c.fill_ellipse(x, y, k, k, white(0.95));
+    ui.hit(r.inset(-8.0, 0.0), id);
+}
+
+fn check(ui: &mut Ui<'_, '_>, r: Rect, label: &str, on: bool, id: Id) {
+    let st = ui.st;
+    ui.hit(r, id);
+    let b = Rect::new(r.x, r.y + 6.0, 18.0, 18.0);
+    if on {
+        ui.c.fill_round_rect(b, 5.0, ACCENT);
+        ui.glyph('\u{E73E}', &st.glyph_small, b, TEXT);
+    } else {
+        let a = if ui.hot(id) { 0.6 } else { 0.35 };
+        ui.c.stroke_round_rect(b.inset(0.5, 0.5), 4.5, Color::rgba(255, 255, 255, a), 1.0);
+    }
+    let t = Rect::new(r.x + 28.0, r.y, r.w - 28.0, r.h);
+    ui.text(label, &st.body, t, TEXT);
+}
+
+/// A dashed outline that shows on light and on dark.
+fn ants(ui: &mut Ui<'_, '_>, r: Rect) {
+    let v = [
+        (r.x, r.y),
+        (r.right(), r.y),
+        (r.right(), r.bottom()),
+        (r.x, r.bottom()),
+    ];
+    let pen = Pen {
+        width: 1.0,
+        closed: true,
+        ..Pen::default()
+    };
+    ui.c.stroke(&v, Color::rgba(255, 255, 255, 0.9), pen);
+    let dash = Pen {
+        dash: Some((4.0, 4.0)),
+        ..pen
+    };
+    ui.c.stroke(&v, Color::rgba(20, 110, 230, 1.0), dash);
+}
+
+fn eight(r: Rect) -> [(f32, f32); 8] {
+    let (mx, my) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    [
+        (r.x, r.y),
+        (mx, r.y),
+        (r.right(), r.y),
+        (r.right(), my),
+        (r.right(), r.bottom()),
+        (mx, r.bottom()),
+        (r.x, r.bottom()),
+        (r.x, my),
+    ]
+}
+
+fn grip(ui: &mut Ui<'_, '_>, x: f32, y: f32, id: Id) {
+    let r = Rect::new(x - 4.0, y - 4.0, 8.0, 8.0);
+    ui.c.fill_round_rect(r, 4.0, Color::rgba(255, 255, 255, 1.0));
+    ui.c.stroke_round_rect(r.inset(0.5, 0.5), 3.5, Color::rgba(20, 110, 230, 1.0), 1.0);
+    ui.hit(r.inset(-3.0, -3.0), id);
+}
+
+impl App for Paint {
+    fn draw(&mut self, ui: &mut Ui<'_, '_>) {
+        let (w, h) = ui.size();
+        let top = TITLE_H + RIBBON_H;
+        let area = Rect::new(0.0, top, w, (h - top - STATUS_H).max(40.0));
+        if area != self.area {
+            self.area = area;
+            if self.fit {
+                self.zoom_fit();
+            }
+            self.keep_pan();
+        }
+        self.draw_sheet(ui);
+        self.draw_title(ui);
+        self.draw_ribbon(ui);
+        self.draw_status(ui);
+        self.draw_over(ui);
+        if let Some(then) = &self.ask {
+            let no = match then {
+                Then::Close => "Don't save",
+                _ => "Go on without",
+            };
+            let title = format!("Save \"{}\"?", self.name());
+            ui.ask(
+                &title,
+                "The picture has changes that are not saved.",
+                &[
+                    ("Cancel", (ASK, 2), Kind::Normal),
+                    (no, (ASK, 1), Kind::Normal),
+                    ("Save", (ASK, 0), Kind::Primary),
+                ],
+            );
+        }
+    }
+
+    fn cursor(&self, x: f32, y: f32, over: Option<Id>) -> Cursor {
+        let pan = matches!(self.drag, Drag::Pan(..)) || self.space;
+        let way = |g: (u8, u8)| match g {
+            (2, _) => Cursor::Vertical,
+            (_, 2) => Cursor::Horizontal,
+            (a, b) if a == b => Cursor::Falling,
+            _ => Cursor::Rising,
+        };
+        match (self.drag, over) {
+            _ if pan => Cursor::Move,
+            (Drag::Grip(g), _) => way(g),
+            (_, Some((GRIP, i))) => match i {
+                100 => Cursor::Horizontal,
+                101 => Cursor::Vertical,
+                102 => Cursor::Falling,
+                _ if i >= 200 => [
+                    Cursor::Falling,
+                    Cursor::Vertical,
+                    Cursor::Rising,
+                    Cursor::Horizontal,
+                ][(i - 200) % 4],
+                _ => self
+                    .float
+                    .as_ref()
+                    .and_then(|f| f.grips().get(i).map(|g| way(g.1)))
+                    .unwrap_or_default(),
+            },
+            (_, Some(SHEET)) => {
+                if let Some(f) = &self.float {
+                    let at = self.window_rect(f.rect());
+                    if at.inset(-5.0, -5.0).contains(x, y) {
+                        let text = matches!(f.kind, What::Text(_));
+                        return if text && at.inset(5.0, 5.0).contains(x, y) {
+                            Cursor::Text
+                        } else {
+                            Cursor::Move
+                        };
+                    }
+                }
+                let inside = self.sel.is_some_and(|s| {
+                    let (a, b) = self.to_picture(x, y);
+                    (s.left..s.right).contains(&(a as i32))
+                        && (s.top..s.bottom).contains(&(b as i32))
+                });
+                match self.tool {
+                    Tool::Select if inside => Cursor::Move,
+                    Tool::Text => Cursor::Text,
+                    _ => Cursor::Cross,
+                }
+            }
+            (_, Some(SV | HUE)) => Cursor::Cross,
+            (_, Some(HEX | (FIELD, _))) => Cursor::Text,
+            _ => Cursor::Arrow,
+        }
+    }
+
+    fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool {
+        if let Some(w) = cx.win {
+            self.dip = 96.0 / w.dpi() as f32;
+        }
+        match ev {
+            Ev::Start => {
+                if let Some(p) = self.opening.take() {
+                    self.open(cx, p);
+                }
+                self.retitle(cx);
+            }
+            Ev::Ready => self.ready(cx),
+            Ev::Picked(c) => self.command(cx, c),
+            Ev::Dropped(files) => {
+                if let Some(p) = files.into_iter().find(|p| p.is_file()) {
+                    self.first_save(cx, Then::Open(p));
+                }
+            }
+            Ev::Timer(T_SPRAY) => {
+                if self.stroke.is_none() {
+                    cx.stop(T_SPRAY);
+                    return false;
+                }
+                self.ink(Some(0));
+            }
+            Ev::Timer(T_NOTE) => {
+                cx.stop(T_NOTE);
+                self.note = None;
+            }
+            Ev::Down {
+                x,
+                y,
+                id,
+                button,
+                clicks,
+            } => {
+                if self.ask.is_some() {
+                    return id.is_none_or(|i| i.0 != ASK);
+                }
+                // A click elsewhere closes the color card.
+                let on_card = matches!(id, Some(CARD | SV | HUE | HEX | EDIT));
+                let on_colors = matches!(id, Some((PALETTE | COLOR, _)));
+                if matches!(self.over, Over::Colors(..)) && !on_card && !on_colors {
+                    self.over = Over::None;
+                }
+                match id {
+                    Some(SHEET) => self.press(cx, x, y, button, clicks),
+                    Some((GRIP, i)) if button == Button::Left => match i {
+                        100..=102 => self.drag = Drag::Sheet(i != 101, i != 100),
+                        _ => {
+                            if i >= 200 {
+                                self.lift(cx.r);
+                            }
+                            if let Some(f) = &self.float
+                                && let Some(g) = f.grips().get(i % 100)
+                            {
+                                self.drag = Drag::Grip(g.1);
+                            }
+                        }
+                    },
+                    Some(SIZER) => {
+                        self.drag = Drag::Sizer;
+                        self.moved(cx, x, y);
+                    }
+                    Some(ZOOM) => {
+                        self.drag = Drag::Zoom;
+                        self.moved(cx, x, y);
+                    }
+                    Some(i @ (SV | HUE)) => {
+                        self.drag = if i == SV { Drag::Sv } else { Drag::Hue };
+                        self.focus = 0;
+                        self.mix(x, y, cx.r);
+                    }
+                    Some(HEX) => {
+                        self.focus = 1;
+                        self.drag = Drag::Field;
+                        if let Over::Colors(.., f) = &mut self.over {
+                            f.press(x, clicks, cx);
+                        }
+                    }
+                    Some((FIELD, i)) => {
+                        self.focus = i;
+                        self.drag = Drag::Field;
+                        if let Over::Resize { w, h, .. } = &mut self.over {
+                            let f = if i == 0 { w } else { h };
+                            f.press(x, clicks, cx);
+                        }
+                    }
+                    Some((PALETTE, i)) => {
+                        let (r, g, b) = COLORS[i];
+                        let to = match button {
+                            Button::Right => 1 - self.color_on,
+                            _ => self.color_on,
+                        };
+                        self.set_color(cx.r, to, Color::rgba(r, g, b, 1.0));
+                    }
+                    Some(FILE) => {
+                        let v = vec![
+                            item(C_NEW, '\u{E710}', "New\tCtrl+N"),
+                            item(C_OPEN, '\u{E8E5}', "Open…\tCtrl+O"),
+                            Entry::Separator,
+                            item(C_SAVE, '\u{E74E}', "Save\tCtrl+S"),
+                            item(C_SAVE_AS, '\u{E792}', "Save as…\tCtrl+Shift+S"),
+                            Entry::Separator,
+                            item(C_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
+                            item(C_COPY, '\u{E8C8}', "Copy\tCtrl+C"),
+                            item(C_WALLPAPER, '\u{E771}', "Set as wallpaper"),
+                            Entry::Separator,
+                            item(C_EXIT, '\u{E711}', "Exit"),
+                        ];
+                        cx.menu(v, (8.0, TITLE_H - 2.0));
+                    }
+                    Some(SCRIM | CARD) => {}
+                    _ => return false,
+                }
+            }
+            Ev::Move { x, y } => return self.moved(cx, x, y),
+            Ev::Up { .. } => {
+                let was = self.drag;
+                self.release(cx);
+                return was != Drag::None;
+            }
+            Ev::Leave => {
+                self.pointer = None;
+                self.release(cx);
+            }
+            Ev::Click(id) => self.click(cx, id),
+            Ev::Wheel {
+                x,
+                y,
+                notches,
+                across,
+            } => {
+                if cx.mods.ctrl {
+                    self.zoom_step(notches > 0.0, Some((x, y)));
+                } else if across || cx.mods.shift {
+                    self.pan.0 -= notches * 60.0;
+                    self.keep_pan();
+                } else {
+                    self.pan.1 -= notches * 60.0;
+                    self.keep_pan();
+                }
+            }
+            Ev::Key(vk) => return self.key(cx, vk),
+            Ev::Char(c) => self.char(cx, c),
+            Ev::Focus(false) => {
+                self.space = false;
+                return false;
+            }
+            Ev::KeyUp(vk) => {
+                if vk != 0x20 || !self.space {
+                    return false;
+                }
+                self.space = false;
+            }
+            Ev::Hidden => {
+                self.img.release();
+                return false;
+            }
+            Ev::Close => {
+                if self.dirty() && !self.blank() {
+                    self.ask = Some(Then::Close);
+                    return true;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Paint {
+    /// Nothing worth saving was ever there.
+    fn blank(&self) -> bool {
+        self.path.is_none() && self.undo.is_empty() && self.float.is_none()
+    }
+}
+
+fn snapshot(out: &str, file: Option<&String>) -> crow_win32::Result<()> {
+    let r = Renderer::new()?;
+    let mut p = Paint::new(&r, file.map(PathBuf::from))?;
+    app::snapshot(out, SIZE, &r, &mut p, |d| {
+        d.tell(Ev::Start);
+        let _ = d.draw();
+        let demo = std::env::var("CROWSHELL_SNAPSHOT_DEMO").unwrap_or_default();
+        if demo.is_empty() {
+            return;
+        }
+        let wave = |x0: f32, y: f32| -> Vec<(f32, f32)> {
+            (0..40)
+                .map(|i| (x0 + i as f32 * 8.0, y + (i as f32 * 0.45).sin() * 26.0))
+                .collect()
+        };
+        let o = (d.app.area.x + 130.0, d.app.area.y + 60.0);
+        for (i, t) in [
+            Tool::Pencil,
+            Tool::Brush,
+            Tool::Pen,
+            Tool::Marker,
+            Tool::Eraser,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            d.app.tool = t;
+            let (cr, cg, cb) = COLORS[3 + i];
+            d.app.colors[0] = Color::rgba(cr, cg, cb, 1.0);
+            let y = if t == Tool::Eraser {
+                o.1 + 135.0
+            } else {
+                o.1 + 20.0 + i as f32 * 62.0
+            };
+            d.drag(&wave(o.0 + 20.0, y));
+        }
+        for (i, s) in Shape::ALL.into_iter().enumerate() {
+            d.app.tool = Tool::Shape;
+            d.app.shape = s;
+            d.app.filled = i % 2 == 0;
+            let (x, y) = (
+                o.0 + 420.0 + (i % 4) as f32 * 110.0,
+                o.1 + 10.0 + (i / 4) as f32 * 92.0,
+            );
+            let a = [(x, y), (x + 40.0, y + 40.0), (x + 90.0, y + 72.0)];
+            d.drag(&a);
+        }
+        d.app.tool = Tool::Fill;
+        d.app.colors[0] = Color::rgba(255, 201, 14, 1.0);
+        let at = (o.0 + 420.0 + 45.0 + 110.0, o.1 + 45.0);
+        d.drag(&[at, at]);
+        d.app.tool = Tool::Text;
+        d.app.colors[0] = Color::rgba(63, 72, 204, 1.0);
+        let at = (o.0 + 40.0, o.1 + 340.0);
+        d.drag(&[at, at]);
+        d.type_text("Hello from Paint");
+        let _ = d.draw();
+        match demo.as_str() {
+            "colors" => {
+                d.click(EDIT);
+            }
+            "resize" => {
+                d.tell(Ev::Picked(C_RESIZE));
+            }
+            _ => {}
+        }
+    })
+}
+
+fn main() -> ExitCode {
+    console::attach_parent();
+    if let Err(e) = dpi::enable_per_monitor_v2() {
+        eprintln!("per-monitor DPI awareness not set: {e}");
+    }
+    let _com = crow_win32::com::init_sta().ok();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match app::snapshot_arg(&mut args) {
+        Some(out) => snapshot(&out, args.first()),
+        None => (|| {
+            let r = Renderer::new()?;
+            let file = args
+                .first()
+                .map(|a| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a)));
+            let p = Paint::new(&r, file)?;
+            let o = app::Options {
+                class: CLASS,
+                title: "Paint".into(),
+                size: SIZE,
+                min: (1120.0, 480.0),
+                caption: TITLE_H,
+                backend: Backend::Software,
+            };
+            app::run(o, r, p)
+        })(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(f: impl FnOnce(&mut app::Driver<'_, Paint>)) {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut p = Paint::new(&r, None).unwrap();
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out = std::env::temp_dir().join(format!("crow-paint-{}-{n}.png", std::process::id()));
+        app::snapshot(&out.to_string_lossy(), SIZE, &r, &mut p, f).unwrap();
+        let _ = std::fs::remove_file(out);
+    }
+
+    fn all(d: &app::Driver<'_, Paint>) -> Pixels {
+        d.app.img.read(d.app.img.area())
+    }
+
+    /// A point of the picture, in the window.
+    fn at(d: &app::Driver<'_, Paint>, x: f32, y: f32) -> (f32, f32) {
+        d.app.to_window((x + 0.5, y + 0.5))
+    }
+
+    fn ctrl(d: &mut app::Driver<'_, Paint>, c: char) {
+        d.mods.ctrl = true;
+        d.tell(Ev::Key(c as u16));
+        d.mods.ctrl = false;
+    }
+
+    const BLACK: pixels::Px = [0, 0, 0, 255];
+
+    #[test]
+    fn strokes_and_undo() {
+        with(|d| {
+            let blank = all(d).data;
+            for t in [
+                Tool::Pencil,
+                Tool::Brush,
+                Tool::Pen,
+                Tool::Marker,
+                Tool::Spray,
+            ] {
+                d.app.tool = t;
+                let (a, b) = (at(d, 100.0, 100.0), at(d, 140.0, 120.0));
+                d.drag(&[a, (a.0 + 10.0, a.1 + 9.0), b]);
+                assert_ne!(all(d).data, blank, "{t:?}");
+                assert!(d.app.dirty());
+                ctrl(d, 'Z');
+                assert_eq!(all(d).data, blank, "{t:?}");
+                assert!(!d.app.dirty());
+            }
+            // A pencil one pixel wide draws whole pixels.
+            d.app.tool = Tool::Pencil;
+            let (a, b) = (at(d, 10.0, 10.0), at(d, 20.0, 10.0));
+            d.drag(&[a, b]);
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 15, 10), Some(BLACK));
+            assert_eq!(pixels::at(&p, 15, 11), Some([255; 4]));
+            ctrl(d, 'Z');
+            ctrl(d, 'Y');
+            assert_eq!(all(d).data, p.data);
+        });
+    }
+
+    #[test]
+    fn shapes_float_until_clicked_away() {
+        with(|d| {
+            d.app.tool = Tool::Shape;
+            d.app.shape = Shape::Rectangle;
+            let (a, b) = (at(d, 50.0, 50.0), at(d, 150.0, 120.0));
+            d.drag(&[a, b]);
+            assert!(d.app.float.is_some());
+            assert_eq!(pixels::at(&all(d), 51, 80), Some([255; 4]));
+            // Moved, then put down.
+            let (a, b) = (at(d, 100.0, 80.0), at(d, 200.0, 80.0));
+            d.drag(&[a, b]);
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert!(d.app.float.is_none());
+            assert_eq!(pixels::at(&all(d), 151, 80), Some(BLACK));
+            assert_eq!(pixels::at(&all(d), 51, 80), Some([255; 4]));
+            // Filled, then taken back step by step.
+            d.app.tool = Tool::Fill;
+            d.app.colors[0] = Color::rgba(255, 0, 0, 1.0);
+            let a = at(d, 200.0, 80.0);
+            d.drag(&[a, a]);
+            assert_eq!(pixels::at(&all(d), 200, 80), Some([0, 0, 255, 255]));
+            assert_eq!(pixels::at(&all(d), 10, 10), Some([255; 4]));
+            d.tell(Ev::Picked(C_UNDO));
+            assert_eq!(pixels::at(&all(d), 200, 80), Some([255; 4]));
+            d.tell(Ev::Picked(C_UNDO));
+            assert_eq!(pixels::at(&all(d), 151, 80), Some([255; 4]));
+        });
+    }
+
+    #[test]
+    fn a_selection_is_moved() {
+        with(|d| {
+            d.app.tool = Tool::Pencil;
+            d.app.sizes[0] = 5.0;
+            let (a, b) = (at(d, 20.0, 20.0), at(d, 30.0, 20.0));
+            d.drag(&[a, b]);
+            d.app.tool = Tool::Select;
+            let (a, b) = (at(d, 10.0, 10.0), at(d, 60.0, 60.0));
+            d.drag(&[a, b]);
+            let s = d.app.sel.unwrap();
+            assert_eq!((s.left, s.top), (10, 10));
+            let (a, b) = (at(d, 45.0, 45.0), at(d, 145.0, 95.0));
+            d.drag(&[a, b]);
+            assert_eq!(pixels::at(&all(d), 25, 20), Some([255; 4])); // lifted
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert_eq!(pixels::at(&all(d), 125, 70), Some(BLACK));
+            // Lifting and putting down are one step.
+            ctrl(d, 'Z');
+            assert_eq!(pixels::at(&all(d), 125, 70), Some([255; 4]));
+            assert_eq!(pixels::at(&all(d), 25, 20), Some(BLACK));
+            ctrl(d, 'Y');
+            assert_eq!(pixels::at(&all(d), 125, 70), Some(BLACK));
+            assert_eq!(pixels::at(&all(d), 25, 20), Some([255; 4]));
+            // Cropping.
+            d.app.tool = Tool::Select;
+            let (a, b) = (at(d, 100.0, 50.0), at(d, 150.0, 90.0));
+            d.drag(&[a, b]);
+            d.tell(Ev::Picked(C_CROP));
+            assert_eq!(d.app.img.size(), (51, 41));
+            d.tell(Ev::Picked(C_ROTATE));
+            assert_eq!(d.app.img.size(), (41, 51));
+            ctrl(d, 'Z');
+            ctrl(d, 'Z');
+            assert_eq!(d.app.img.size(), NEW);
+            // Esc puts a lifted part back.
+            let _ = d.draw();
+            d.app.tool = Tool::Select;
+            let (a, b) = (at(d, 100.0, 50.0), at(d, 150.0, 90.0));
+            d.drag(&[a, b]);
+            let (a, b) = (at(d, 125.0, 70.0), at(d, 300.0, 300.0));
+            d.drag(&[a, b]);
+            assert_eq!(pixels::at(&all(d), 125, 70), Some([255; 4]));
+            d.tell(Ev::Key(VK_ESCAPE.0));
+            assert_eq!(pixels::at(&all(d), 125, 70), Some(BLACK));
+        });
+    }
+
+    #[test]
+    fn pasting_makes_room() {
+        with(|d| {
+            let r = Renderer::new().unwrap();
+            let p = Pixels {
+                width: 1200,
+                height: 20,
+                data: [9, 9, 9, 255].repeat(1200 * 20),
+            };
+            d.app.paste(&r, &p);
+            d.app.settle(&r);
+            assert_eq!(d.app.img.size(), (1200, NEW.1));
+            assert_eq!(pixels::at(&all(d), 1199, 5), Some([9, 9, 9, 255]));
+            d.app.undo(&r);
+            assert_eq!(d.app.img.size(), NEW);
+            assert!(!d.app.dirty());
+        });
+    }
+
+    #[test]
+    fn text_is_drawn() {
+        with(|d| {
+            d.app.tool = Tool::Text;
+            let a = at(d, 40.0, 40.0);
+            d.drag(&[a, a]);
+            let _ = d.draw();
+            d.type_text("Hi");
+            d.tell(Ev::Key(VK_RETURN.0));
+            d.type_text("there");
+            assert!(matches!(
+                &d.app.float,
+                Some(Float { kind: What::Text(t), .. }) if t.text == "Hi\nthere"
+            ));
+            let blank = all(d).data;
+            let away = at(d, 600.0, 400.0);
+            d.drag(&[away, away]);
+            assert!(d.app.float.is_none());
+            assert_ne!(all(d).data, blank);
+        });
+    }
+}

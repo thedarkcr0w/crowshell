@@ -72,6 +72,7 @@ pub enum Ev {
         across: bool,
     },
     Key(u16),
+    KeyUp(u16),
     Char(char),
     Timer(usize),
     /// An entry of the menu was chosen ([`Cx::menu`]).
@@ -806,6 +807,10 @@ impl<A: App> WindowHandler for Host<A> {
             }
             // Windows would beep: there is no menu with that letter.
             WM_SYSCHAR if self.with_alt => {}
+            WM_KEYUP => {
+                self.tell(win, Ev::KeyUp(m.vkey()));
+                return None;
+            }
             WM_CHAR => {
                 if let Some(c) = self.char(m.wparam as u16) {
                     self.tell(win, Ev::Char(c));
