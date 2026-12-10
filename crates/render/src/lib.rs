@@ -15,6 +15,7 @@
 
 mod image;
 mod layered;
+mod mono;
 mod photo;
 mod surface;
 
@@ -53,6 +54,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 pub use image::{Image, Pixels};
 pub use layered::LayeredSurface;
+pub use mono::MonoFont;
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use surface::Surface;
 pub use windows::Win32::Graphics::DirectWrite::{
@@ -177,6 +179,8 @@ pub struct Renderer {
     dwrite: IDWriteFactory,
     /// `None` when COM is not initialized on this thread; images are then unavailable.
     wic: Option<IWICImagingFactory>,
+    /// What this thread's windows draw with, once one has drawn.
+    device: RefCell<Option<surface::Device>>,
 }
 
 impl Renderer {
@@ -190,7 +194,12 @@ impl Renderer {
         // SAFETY: in-process class creation; fails cleanly (CO_E_NOTINITIALIZED) without COM.
         let wic: Option<IWICImagingFactory> =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
-        Ok(Self { d2d, dwrite, wic })
+        Ok(Self {
+            d2d,
+            dwrite,
+            wic,
+            device: RefCell::new(None),
+        })
     }
 
     fn wic(&self) -> Result<&IWICImagingFactory> {
