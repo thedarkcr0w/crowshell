@@ -38,10 +38,11 @@ pub enum Kind {
     Programs,
     Batteries,
     Pc,
+    Mixer,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 19] = [
+    pub const ALL: [Kind; 20] = [
         Kind::Calendar,
         Kind::Clock,
         Kind::Meter,
@@ -61,6 +62,7 @@ impl Kind {
         Kind::Programs,
         Kind::Batteries,
         Kind::Pc,
+        Kind::Mixer,
     ];
 
     /// Its name in `gadgets.ini` and on the command line.
@@ -85,6 +87,7 @@ impl Kind {
             Kind::Programs => "programs",
             Kind::Batteries => "batteries",
             Kind::Pc => "pc",
+            Kind::Mixer => "mixer",
         }
     }
 
@@ -113,6 +116,7 @@ impl Kind {
             Kind::Programs => "Busiest Programs",
             Kind::Batteries => "Batteries",
             Kind::Pc => "PC Info",
+            Kind::Mixer => "Volume",
         }
     }
 
@@ -120,7 +124,7 @@ impl Kind {
     pub fn group(self) -> &'static str {
         match self {
             Kind::Calendar | Kind::Clock => "Time",
-            Kind::Playing | Kind::Slides => "Music and pictures",
+            Kind::Playing | Kind::Slides | Kind::Mixer => "Music and pictures",
             Kind::Meter | Kind::Drives | Kind::Bin => "This PC",
             Kind::Note | Kind::Puzzle => "Notes and play",
             _ => "This PC",
@@ -150,6 +154,7 @@ impl Kind {
             Kind::Programs => "By processor, memory, graphics card or what they read and write.",
             Kind::Batteries => "Of the mouse, keyboard, headset and controllers.",
             Kind::Pc => "What is in this PC, and how long it has been on.",
+            Kind::Mixer => "How loud the PC is, and each program that makes sound.",
         }
     }
 
@@ -176,6 +181,7 @@ impl Kind {
             Kind::Programs => watch(What::Programs),
             Kind::Batteries => watch(What::Batteries),
             Kind::Pc => watch(What::Pc),
+            Kind::Mixer => Box::new(crate::mixer::Mixer::new()),
         }
     }
 

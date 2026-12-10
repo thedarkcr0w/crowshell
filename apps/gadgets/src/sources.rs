@@ -127,7 +127,7 @@ pub struct Sources {
 }
 
 /// The fixed drives there are.
-fn letters() -> Vec<char> {
+pub fn letters() -> Vec<char> {
     ('A'..='Z')
         .filter(|l| files::is_on_fixed_drive(&format!("{l}:\\")))
         .collect()
@@ -460,6 +460,9 @@ const JOBS: [(u32, Duration); 10] = [
     (bits::BATTERIES, Duration::from_secs(600)),
 ];
 
+/// A drive, what it is called, and (free, all) of its space.
+type Space = (char, String, Option<(u64, u64)>);
+
 #[derive(Default)]
 struct Read {
     heat: Vec<Heat>,
@@ -468,8 +471,7 @@ struct Read {
     ping: Option<Option<f64>>,
     batteries: Option<Vec<Info>>,
     pc: Pc,
-    /// Of each drive: what it is called, and (free, all) of its space.
-    spaces: Vec<(char, String, Option<(u64, u64)>)>,
+    spaces: Vec<Space>,
     drives: Vec<(char, f32)>,
     addresses: Vec<(String, String)>,
     card_power: Vec<(String, f32)>,
@@ -826,7 +828,7 @@ mod tests {
     #[ignore = "shows what this PC says"]
     fn shows_this_pc() {
         let mut s = Sources::default();
-        let all = u32::MAX & !bits::BATTERIES & !bits::PC;
+        let all = !(bits::BATTERIES | bits::PC);
         s.read(all);
         for _ in 0..4 {
             std::thread::sleep(Duration::from_secs(8));

@@ -258,8 +258,8 @@ impl Ink<'_, '_> {
         let (from, to) = ((r.x, y), (r.right(), y));
         self.c
             .fill_round_rects_linear(&[full], 1.25, from, to, deep, light);
-        let x = x.clamp(r.x + 3.0, r.right() - 3.0);
-        self.c.fill_ellipse(x, y, 6.5, 6.5, light.with_alpha(0.16));
+        let x = x.clamp(r.x + 4.0, r.right() - 4.0);
+        self.c.fill_ellipse(x, y, 5.8, 5.8, light.with_alpha(0.16));
         self.c.fill_ellipse(x, y, 4.5, 4.5, light.with_alpha(0.28));
         let dot = if self.back.black() { deep } else { white(1.0) };
         self.c.fill_ellipse(x, y, 2.6, 2.6, dot);

@@ -7,7 +7,7 @@
 //! - `--gallery`: the window to add gadgets from.
 //! - `--add <gadget> [x y]`: adds one (`clock`, `meter`, `calendar`, `note`, `playing`,
 //!   `slides`, `drives`, `puzzle`, `bin`, `cpu`, `gpu`, `memory`, `disk`, `network`,
-//!   `system`, `sensors`, `programs`, `batteries`, `pc`), or with `sidebar`, the meters of
+//!   `system`, `sensors`, `programs`, `batteries`, `pc`, `mixer`), or with `sidebar`, the meters of
 //!   the PC one below the other.
 //! - `--front`: brings them in front of the windows, until another one comes to the front;
 //!   once more puts them back (Windows 7's Win+G).
@@ -33,6 +33,7 @@ mod host;
 mod ink;
 mod live;
 mod meter;
+mod mixer;
 mod note;
 mod pictures;
 mod place;

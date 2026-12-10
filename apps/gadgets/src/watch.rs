@@ -319,7 +319,7 @@ fn rate(bytes: f64, in_bits: bool) -> (String, &'static str) {
         v => (v / step / step, units[2]),
     };
     let digits = match v {
-        v if unit == units[0] && v < 10.0 && v >= 0.05 => format!("{v:.1}"),
+        v if unit == units[0] && (0.05..10.0).contains(&v) => format!("{v:.1}"),
         v if unit == units[0] || v >= 99.5 => format!("{v:.0}"),
         v if v >= 9.95 => format!("{v:.1}"),
         v => format!("{v:.2}"),
@@ -393,6 +393,14 @@ impl Watch {
             offered: RefCell::default(),
             last: Now::default(),
         };
+        if what == What::Disk {
+            // As large from the start as it will be.
+            let disk = |letter| Disk {
+                letter,
+                ..Default::default()
+            };
+            w.last.disks = crate::sources::letters().into_iter().map(disk).collect();
+        }
         w.read(opts);
         w
     }
@@ -1013,8 +1021,16 @@ impl Watch {
         self.what == What::Disk
     }
 
+    /// How many things there are, or will be.
+    fn many(&self) -> usize {
+        match self.what {
+            What::Programs => self.count,
+            _ => self.page.gauges.len().max(1),
+        }
+    }
+
     fn grid(&self) -> (usize, usize) {
-        let n = self.page.gauges.len().max(1);
+        let n = self.many();
         let across = match (self.style, n) {
             (Style::Numbers, _) | (Style::Dials, 2 | 4) => 2,
             (Style::Dials, n) => n.min(3),
@@ -1046,7 +1062,7 @@ impl Watch {
         if self.what == What::Pc {
             return 42.0 + self.page.slots as f32 * 19.0 + 9.0;
         }
-        let n = self.page.gauges.len().max(1) as f32;
+        let n = self.many() as f32;
         if self.what.several() {
             let rows = self.grid().1 as f32;
             let body = match self.style {
@@ -2214,6 +2230,72 @@ mod tests {
                 w.page = w.page_of(&sample());
                 assert!(w.size().1 > 50.0, "{what:?} {s:?}");
                 assert_eq!(w.size().0, W);
+            }
+        }
+    }
+
+    /// A frame of which only a part is drawn again looks like one that is drawn whole.
+    #[test]
+    fn parts_of_frames_match_whole_ones() {
+        let _com = crow_win32::com::init_sta().unwrap();
+        let kit = Kit::new().unwrap();
+        let mut later = sample();
+        later.cpu = Some(97.0);
+        later.mhz = Some(5400.0);
+        later.heat[0].celsius = 81.0;
+        let g = later.gpu.as_mut().unwrap();
+        (g.load, g.used, g.celsius) = (Some(3.0), Some(20 << 30), Some(88.0));
+        later.memory.as_mut().unwrap().used = 60 << 30;
+        later.nets[0].down = 300.0e6;
+        later.nets[0].up = 250.0e6;
+        for d in &mut later.disks {
+            d.space = d.space.map(|(_, all)| (all / 50, all));
+        }
+        later.batteries.as_mut().unwrap()[0].battery = None;
+        for what in [
+            What::Cpu,
+            What::Gpu,
+            What::Memory,
+            What::Disk,
+            What::Network,
+            What::System,
+            What::Sensors,
+            What::Programs,
+            What::Pc,
+        ] {
+            for style in what.styles() {
+                for back in Back::ALL {
+                    let mut o = Opts::default();
+                    let key = STYLES.iter().find(|s| s.0 == *style).unwrap().1;
+                    o.set("style", key);
+                    o.set("back", back.1);
+                    let mut w = Watch::new(what, &o);
+                    w.show_sample(&kit);
+                    let (wide, tall) = w.size();
+                    let mut b = Watch::new(what, &o);
+                    b.show_sample(&kit);
+                    b.page = b.page_of(&later);
+                    assert_eq!(b.size(), w.size());
+                    let part = b.part().unwrap();
+                    let part_look = Look {
+                        part: true,
+                        ..Default::default()
+                    };
+                    let picture = |f: &dyn Fn(&mut Canvas<'_>)| {
+                        let (w, h) = (wide as u32, tall as u32);
+                        kit.r.pixels(w, h, 96, f).unwrap().data
+                    };
+                    let whole = picture(&|c| b.draw(c, &kit, Look::default()));
+                    let parts = picture(&|c| {
+                        w.draw(c, &kit, Look::default());
+                        c.clip(part, |c| {
+                            c.clear(Color::TRANSPARENT);
+                            b.draw(c, &kit, part_look);
+                        });
+                    });
+                    let most = whole.iter().zip(&parts).map(|(a, b)| a.abs_diff(*b)).max();
+                    assert!(most.unwrap() <= 2, "{what:?} {style:?} {back:?}: {most:?}");
+                }
             }
         }
     }

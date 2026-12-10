@@ -397,6 +397,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn activity_is_what_changed() {
+        let a = Activity {
+            read: 1000,
+            written: 0,
+            idle: 0,
+            at: 0,
+        };
+        let b = Activity {
+            read: 3000,
+            written: 500,
+            idle: 15_000_000,
+            at: 20_000_000, // two seconds
+        };
+        assert_eq!(b.since(&a), Some((1000.0, 250.0, 0.25)));
+        assert_eq!(a.since(&a), None);
+    }
+
+    /// Reads only. Every PC's first drive can be asked.
+    #[test]
+    fn drives_say_what_they_did() {
+        if let Some(a) = activity('C') {
+            assert!(a.at > 0 && a.read > 0);
+        }
+    }
+
+    #[test]
     fn reads_an_nvme_health_log() {
         let mut b = vec![0u8; 512];
         b[0] = 0x04;
