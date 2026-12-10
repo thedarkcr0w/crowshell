@@ -105,6 +105,7 @@ mod props;
 mod query;
 mod rename;
 mod rows;
+mod scroll;
 mod select;
 mod sendto;
 mod shutdown;
@@ -392,6 +393,8 @@ enum Hit {
     PathField,
     /// The filter field.
     Search,
+    /// The bar along the list.
+    Scroll,
 }
 
 /// A tab that is not shown: where it was, so switching back restores it.
@@ -501,6 +504,8 @@ struct Model {
     /// Disk usage mode (the sidebar switch, off at start): the current folder is shown as an
     /// analysis instead of a file list, and each folder opened is analyzed.
     disk_mode: bool,
+    /// The bar along the list is being dragged: how far below its top it was taken.
+    bar_held: Option<f32>,
     /// The filter field has the keyboard, whatever typing does otherwise.
     searching: bool,
     /// Folders of tabs that were closed, the last at the end.
@@ -701,6 +706,7 @@ impl Model {
             thumb_px: 0,
             analysis: None,
             disk_mode: false,
+            bar_held: None,
             searching: false,
             closed: Vec::new(),
             tabs: vec![TabState::new(PathBuf::new(), options.view)],
@@ -1742,6 +1748,18 @@ impl Model {
         self.anchor = last;
     }
 
+    /// Another order or other things of the same folder: what is selected stays so.
+    fn view_again(&mut self) {
+        let keep = self.selected_entry().map(|e| e.path.clone());
+        let anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
+        self.refresh_view();
+        let mut at = [keep, anchor].map(|p| {
+            let p = p?;
+            (0..self.view.len()).find(|&k| self.path_at(k) == Some(&p))
+        });
+        (self.selected, self.anchor) = (at[0].take(), at[1].take());
+    }
+
     fn refresh_view(&mut self) {
         // Type names come from the shell once per extension. The desktop shows none, and is
         // in a hurry.
@@ -2509,6 +2527,9 @@ impl Model {
         if self.search_field(size).contains(x, y) {
             return Some(Hit::Search);
         }
+        if self.on_scrollbar(size, x, y) {
+            return Some(Hit::Scroll);
+        }
         if let Some(a) = &self.analysis {
             return a.hit(self.analysis_area(size), x, y).map(Hit::Analyze);
         }
@@ -2693,6 +2714,7 @@ impl Model {
         } else {
             self.draw_list(c, size);
         }
+        self.draw_scrollbar(c, size, self.bar_held.is_some());
         if self.options.strip {
             self.draw_strip(c, size);
         }
@@ -3415,6 +3437,8 @@ struct App {
     activated: std::time::Instant,
     /// What the mouse is held over with something dragged, and since when.
     held_over: Option<(drag::Held, std::time::Instant)>,
+    /// The tab whose menu is open.
+    tab_asked: usize,
     /// What was dropped with the right button, while the user is asked what to do.
     asked: Option<crow_win32::dragdrop::Dropped>,
     /// Where the right button went down on an entry (client pixels, entry).
@@ -3505,6 +3529,7 @@ impl App {
             remembers: false,
             landing: None,
             held_over: None,
+            tab_asked: 0,
             asked: None,
             right_press: None,
             watch: None,
@@ -4062,7 +4087,7 @@ impl App {
             _ if (MI_MODE..MI_MODE + 7).contains(&id) => m.set_view(ViewMode::ALL[id - MI_MODE]),
             _ if id == MI_SORT + 20 => {
                 m.descending = !m.descending;
-                m.refresh_view();
+                m.view_again();
             }
             MI_SORT => m.sort_by(Sort::Name),
             _ if (MI_SORT..MI_SORT + 10).contains(&id) => {
@@ -4636,6 +4661,12 @@ impl App {
                     v.insert(at.map_or(0, |i| i + 1), more);
                 } else if preview::is_image(p) {
                     v.insert(1, item(MI_VIEW, '\u{E91B}', "View in Photos", false));
+                }
+                if self.model.deep.is_some() {
+                    v.insert(
+                        1,
+                        item(MI_LOCATION, '\u{E838}', "Open file location", false),
+                    );
                 }
                 if preview::prints(p) {
                     let at = v.len() - 5;
@@ -5490,7 +5521,7 @@ impl App {
         if self.on_view_pick(win, id) || self.on_send_pick(win, id) {
             return;
         }
-        if self.on_past_pick(win, id) || self.on_drop_pick(win, id) {
+        if self.on_past_pick(win, id) || self.on_drop_pick(win, id) || self.on_tab_pick(win, id) {
             return;
         }
         if id >= MI_FILTER {
@@ -6119,6 +6150,10 @@ impl WindowHandler for App {
                     _ => None,
                 };
                 self.down = hit;
+                if hit == Some(Hit::Scroll) {
+                    self.press_bar(win, dy);
+                    return None;
+                }
                 // Beside the files: a box to select them with.
                 let quiet = self.model.rename.is_none() && self.model.path_edit.is_none();
                 if quiet && hit.is_none() && self.model.lists(Self::size(win), dx, dy) {
@@ -6256,6 +6291,7 @@ impl WindowHandler for App {
                 }
                 match self.model.hit(size, x, y) {
                     Some(Hit::Nav(nav @ (Nav::Back | Nav::Forward))) => self.show_past(win, nav),
+                    Some(Hit::Tab(i) | Hit::TabClose(i)) => self.tab_menu(win, m.point(), i),
                     Some(Hit::PathField | Hit::Crumb(_)) => {
                         // Right-click on the path: edit it with everything selected, ready
                         // to copy.
@@ -6372,6 +6408,13 @@ impl WindowHandler for App {
                     }
                     self.model.select_in_band();
                     win.invalidate();
+                    return Some(0);
+                }
+                if self.model.bar_held.is_some() {
+                    if m.wparam & 0x1 == 0 {
+                        self.release_bar(win);
+                    }
+                    self.drag_bar(win, Self::point(win, &m).1);
                     return Some(0);
                 }
                 if self.model.band.is_some() {
@@ -6504,6 +6547,7 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            WM_LBUTTONUP if self.release_bar(win) => Some(0),
             WM_LBUTTONUP if self.model.band.is_some() => {
                 self.end_band(win);
                 Some(0)
@@ -6548,7 +6592,7 @@ impl WindowHandler for App {
                 }
                 match hit {
                     Some(Hit::Pick(id)) => self.click_pick(win, id),
-                    Some(Hit::Search) => {}
+                    Some(Hit::Search | Hit::Scroll) => {}
                     Some(Hit::PathField) => {
                         if self.model.path_edit.is_some() {
                             let at = self.model.path_caret_at(size, x);
@@ -6688,6 +6732,10 @@ impl WindowHandler for App {
                 let (x, y) = Self::point(win, &m);
                 let hit = self.model.hit(Self::size(win), x, y);
                 self.down = hit.filter(|h| !matches!(h, Hit::Row(_)));
+                if hit == Some(Hit::Scroll) {
+                    self.press_bar(win, y);
+                    return Some(0);
+                }
                 if let Some(frame) = self.model.rename_frame() {
                     if frame.contains(x, y) {
                         self.model.rename_caret((x, y), false);
@@ -7016,9 +7064,18 @@ impl WindowHandler for App {
                     self.model.selected = None;
                     self.model.reload();
                     win.invalidate();
+                } else if k == VK_ESCAPE.0 && self.model.query.is_empty() {
+                    // What was cut stays after all.
+                    if !self.model.cut.is_empty() {
+                        self.model.cut.clear();
+                        let _ = crow_win32::clipboard::set_text(win, "");
+                        self.model.note = None;
+                        win.invalidate();
+                    }
                 } else if k == VK_ESCAPE.0 {
                     self.model.query.clear();
-                    self.model.refresh_view();
+                    self.model.view_again();
+                    self.model.into_view = self.model.selected.is_some();
                     win.invalidate();
                 } else {
                     return None;

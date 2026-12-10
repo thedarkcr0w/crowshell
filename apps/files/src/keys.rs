@@ -27,6 +27,13 @@ const VIEWS: [ViewMode; 8] = [
     ViewMode::Content,
 ];
 
+// The menu of a tab.
+const MI_TAB_AGAIN: usize = 48;
+const MI_TAB_WINDOW: usize = 49;
+const MI_TAB_CLOSE: usize = 50;
+const MI_TAB_OTHERS: usize = 51;
+const MI_TAB_BACK: usize = 52;
+
 /// Folders before and after, in a menu.
 pub const MI_PAST: usize = 520;
 const PAST_MOST: usize = 20;
@@ -206,6 +213,68 @@ impl App {
             }
             _ => {}
         }
+        true
+    }
+
+    /// The menu of a tab, at a point of the window (pixels).
+    pub(crate) fn tab_menu(&mut self, win: Win, (x, y): (i32, i32), i: usize) {
+        let item = |id, glyph, label: &str| menu::Entry::Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger: false,
+        };
+        let mut entries = vec![
+            item(MI_TAB_AGAIN, '\u{E8C8}', "Duplicate tab"),
+            item(MI_TAB_WINDOW, '\u{E8A7}', "Move to a new window"),
+            menu::Entry::Separator,
+            item(MI_TAB_CLOSE, '\u{E711}', "Close tab"),
+        ];
+        if self.model.tabs.len() > 1 {
+            entries.push(item(MI_TAB_OTHERS, '\u{E711}', "Close the other tabs"));
+        } else {
+            entries.remove(1);
+        }
+        if !self.model.closed.is_empty() {
+            entries.push(menu::Entry::Separator);
+            entries.push(item(MI_TAB_BACK, '\u{E7A7}', "Open the closed tab again"));
+        }
+        self.tab_asked = i;
+        let at = win.client_to_screen(x, y);
+        self.show_menu(win, entries, at, menu::Placement::AtCursor);
+    }
+
+    /// A pick from that menu: whether it was one.
+    pub(crate) fn on_tab_pick(&mut self, win: Win, id: usize) -> bool {
+        let i = self.tab_asked;
+        let m = &self.model;
+        let Some(dir) = m.tabs.get(i).map(|t| match i == m.active {
+            true => m.cwd.clone(),
+            false => t.cwd.clone(),
+        }) else {
+            return false;
+        };
+        match id {
+            MI_TAB_AGAIN => self.navigate(win, |m| m.new_tab(dir, true)),
+            MI_TAB_WINDOW => {
+                self.open_windows(Some(&dir));
+                self.close_tab(win, i);
+            }
+            MI_TAB_CLOSE => self.close_tab(win, i),
+            MI_TAB_OTHERS => {
+                for k in (0..self.model.tabs.len()).rev().filter(|k| *k != i) {
+                    self.model.close_tab(k);
+                }
+                self.navigate(win, |_| {});
+            }
+            MI_TAB_BACK => {
+                if let Some(dir) = self.model.closed.pop() {
+                    self.navigate(win, |m| m.new_tab(dir, true));
+                }
+            }
+            _ => return false,
+        }
+        win.invalidate();
         true
     }
 

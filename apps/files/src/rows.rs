@@ -604,7 +604,7 @@ impl Model {
                 self.facts.want(&p, sort);
             }
         }
-        self.refresh_view();
+        self.view_again();
     }
 
     /// Something was found out about files.
