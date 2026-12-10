@@ -245,8 +245,7 @@ impl TaskView {
                             r.width() as f32 / dw,
                             r.height() as f32 / dh,
                         );
-                        let icon = crow_win32::icon::window_icon(h, 32)
-                            .and_then(|i| self.renderer.image_from_icon(&i).ok());
+                        let icon = crate::snap_assist::icon_of(&self.renderer, h);
                         let thumb = win
                             .filter(|_| c.current)
                             .and_then(|w| Thumbnail::register(w.hwnd(), h).ok());

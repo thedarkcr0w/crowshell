@@ -57,6 +57,18 @@ pub struct Assist {
     visible: bool,
 }
 
+/// A window's icon, or its program's.
+pub fn icon_of(r: &Renderer, h: Hwnd) -> Option<Image> {
+    use crow_win32::icon;
+    let program = || {
+        let exe = crow_win32::process::image_path(h.process_id()?).ok()?;
+        icon::file_icon_sized(&exe, 32)
+    };
+    let image = |i| r.image_from_icon(&i).ok();
+    let own = icon::window_icon(h, 30).and_then(image);
+    own.or_else(|| program().and_then(image))
+}
+
 /// Columns, and how wide the tiles are, for `n` of them in so much room.
 fn grid(n: usize, (w, h): (f32, f32)) -> (usize, f32) {
     let mut best = (1, 0.0f32);
@@ -131,8 +143,7 @@ impl Assist {
             .map(|h| Tile {
                 hwnd: h,
                 title: h.title().encode_utf16().collect(),
-                icon: crow_win32::icon::window_icon(h, 30)
-                    .and_then(|i| self.renderer.image_from_icon(&i).ok()),
+                icon: icon_of(&self.renderer, h),
                 thumb: Thumbnail::register(win.hwnd(), h).ok(),
             })
             .collect();
@@ -302,8 +313,7 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
         .map(|h| Tile {
             hwnd: h,
             title: h.title().encode_utf16().collect(),
-            icon: crow_win32::icon::window_icon(h, 30)
-                .and_then(|i| a.renderer.image_from_icon(&i).ok()),
+            icon: icon_of(&a.renderer, h),
             thumb: None,
         })
         .collect();

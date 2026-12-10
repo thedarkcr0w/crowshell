@@ -178,10 +178,7 @@ impl App {
                     return true;
                 }
                 let at = self.snapping.free.remove(0);
-                let (work, free) = (
-                    self.snapping.work,
-                    core::mem::take(&mut self.snapping.free),
-                );
+                let (work, free) = (self.snapping.work, core::mem::take(&mut self.snapping.free));
                 self.put_window(h, at, work);
                 h.activate();
                 self.offer(win, h, work, free);
@@ -212,12 +209,7 @@ impl App {
         } else {
             if h.is_maximized() {
                 h.restore();
-            } else if !self
-                .snapping
-                .groups
-                .place(h)
-                .is_some_and(|at| there(h, at))
-            {
+            } else if !self.snapping.groups.place(h).is_some_and(|at| there(h, at)) {
                 self.snap_restore.insert(h, window);
             }
             h.move_to(snap::outer(at, window, frame));
@@ -267,7 +259,11 @@ impl App {
             .filter(|f| !taken.iter().any(|(_, t)| arrange::overlap(*t, *f)))
             .collect();
         let used = |o: &Hwnd| core::cmp::Reverse(self.dock.apps.last_used(*o));
-        let on_it = |o: &Hwnd| taken.iter().any(|(t, at)| t == o && arrange::overlap(*at, work));
+        let on_it = |o: &Hwnd| {
+            taken
+                .iter()
+                .any(|(t, at)| t == o && arrange::overlap(*at, work))
+        };
         let mut windows: Vec<Hwnd> = shown.iter().copied().filter(|o| !on_it(o)).collect();
         windows.sort_by_key(used);
         let Some(area) = free.first().copied().filter(|_| !windows.is_empty()) else {

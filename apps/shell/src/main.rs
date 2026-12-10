@@ -4704,7 +4704,8 @@ fn parse_args() -> Result<Mode, String> {
                     Mode::SnapshotLayouts(it.next().ok_or("--snapshot-layouts needs a file path")?);
             }
             "--snapshot-assist" => {
-                mode = Mode::SnapshotAssist(it.next().ok_or("--snapshot-assist needs a file path")?);
+                mode =
+                    Mode::SnapshotAssist(it.next().ok_or("--snapshot-assist needs a file path")?);
             }
             "--snapshot-run" => {
                 mode = Mode::SnapshotRun(it.next().ok_or("--snapshot-run needs a file path")?);
