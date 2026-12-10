@@ -98,6 +98,7 @@ mod pick;
 mod pins;
 mod preview;
 mod props;
+mod query;
 mod rename;
 mod rows;
 mod select;
@@ -1055,7 +1056,7 @@ impl Model {
         };
         let Some(a) = &self.archive else { return };
         let query = self.query.trim().to_string();
-        let found = a.find(&inner, &deep::words(&query), deep::MAX_RESULTS);
+        let found = a.find(&inner, &query::Query::new(&query), deep::MAX_RESULTS);
         let mut d = deep::Search::finished(self.cwd.clone(), query, std::sync::mpsc::channel().1);
         d.capped = found.len() >= deep::MAX_RESULTS;
         self.entries = found;

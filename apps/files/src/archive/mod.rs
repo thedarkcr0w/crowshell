@@ -389,8 +389,8 @@ impl Index {
         there.then_some(out)
     }
 
-    /// Everything below a folder whose name has all these words in it.
-    pub fn find(&self, inner: &str, words: &[String], most: usize) -> Vec<Entry> {
+    /// Everything below a folder that is looked for.
+    pub fn find(&self, inner: &str, what: &crate::query::Query, most: usize) -> Vec<Entry> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut out = Vec::new();
         for i in &self.items {
@@ -404,9 +404,10 @@ impl Index {
                 let path = &i.path[..end];
                 let own = end == i.path.len();
                 end += 1;
-                if crate::deep::matches(part, words) && seen.insert(path.to_lowercase()) {
-                    let item = own.then_some(i);
-                    out.push(self.entry(path, part, !own || i.is_dir, item));
+                let item = own.then_some(i);
+                let e = self.entry(path, part, !own || i.is_dir, item);
+                if what.finds(&e) && seen.insert(path.to_lowercase()) {
+                    out.push(e);
                     if out.len() >= most {
                         return out;
                     }
@@ -937,7 +938,7 @@ mod tests {
         assert_eq!(names(r"src\sub"), ["b [1].txt", "deep"]);
         assert!(i.list("nothing").is_none());
         assert!(i.list(r"src\sub").unwrap().iter().any(|e| e.is_dir));
-        let found = i.find("", &["c.txt".into()], 10);
+        let found = i.find("", &crate::query::Query::new("c.txt"), 10);
         assert_eq!(found.len(), 1);
         assert!(found[0].path.ends_with(r"src\sub\deep\c.txt"));
         assert_eq!(i.amount(&[r"src\sub".into()]), (2, 100_004));

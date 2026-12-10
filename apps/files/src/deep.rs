@@ -16,6 +16,7 @@ use crow_win32::Win;
 use crow_win32::files::{ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_REPARSE_POINT, DirReader};
 
 use crate::listing::Entry;
+use crate::query::Query;
 
 /// At most this many matches are listed.
 pub const MAX_RESULTS: usize = 5000;
@@ -62,19 +63,6 @@ impl Drop for Search {
     }
 }
 
-/// The lowercase words of a query.
-pub fn words(q: &str) -> Vec<String> {
-    q.split_whitespace().map(str::to_lowercase).collect()
-}
-
-/// Whether `name` contains every word (case-insensitive; pure, unit tested).
-pub fn matches(name: &str, words: &[String]) -> bool {
-    if words.is_empty() {
-        return false;
-    }
-    let lower = name.to_lowercase();
-    words.iter().all(|w| lower.contains(w.as_str()))
-}
 
 fn skip(name: &str) -> bool {
     name.eq_ignore_ascii_case("$Recycle.Bin")
@@ -128,7 +116,7 @@ fn walk(
     stop: &AtomicBool,
     tx: &Sender<Msg>,
 ) {
-    let w = words(query);
+    let q = Query::new(query);
     let mut reader = DirReader::new();
     let mut queue: std::collections::VecDeque<PathBuf> = [root.to_path_buf()].into();
     let mut batch: Vec<Entry> = Vec::new();
@@ -157,18 +145,19 @@ fn walk(
             if is_dir && e.attributes & ATTR_REPARSE_POINT == 0 && !skip(&name) {
                 queue.push_back(path.clone());
             }
-            if found < MAX_RESULTS && matches(&name, &w) {
+            let e = Entry {
+                name,
+                path,
+                is_dir,
+                size: (!is_dir).then_some(e.size),
+                modified: u64::try_from(e.modified).ok(),
+                attrs: e.attributes,
+                hidden,
+                ..Default::default()
+            };
+            if found < MAX_RESULTS && q.finds(&e) {
                 found += 1;
-                batch.push(Entry {
-                    name,
-                    path,
-                    is_dir,
-                    size: (!is_dir).then_some(e.size),
-                    modified: u64::try_from(e.modified).ok(),
-                    attrs: e.attributes,
-                    hidden,
-                    ..Default::default()
-                });
+                batch.push(e);
             }
         });
         if sent_at.elapsed() >= BATCH_EVERY {
@@ -188,7 +177,6 @@ fn walk(
 
 #[cfg(test)]
 mod tests {
-    use super::{matches, words};
 
     /// Also by way of the network (this PC's own share, where there is one).
     #[test]
@@ -209,12 +197,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    #[test]
-    fn every_word_must_appear() {
-        let w = words("Tax 2024");
-        assert!(matches("2024 tax return.pdf", &w));
-        assert!(!matches("tax return.pdf", &w));
-        assert!(!matches("anything", &words("   ")));
-        assert!(matches("Résumé.docx", &words("RÉS")));
-    }
 }
