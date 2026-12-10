@@ -1,57 +1,43 @@
-//! Settings > Windows Update: the updates waiting to install and the update history, read
-//! through the Windows Update Agent (`crow_win32::updates`) on a worker thread. Installing
-//! needs administrator rights and Windows Update's own UI, which the buttons open.
+//! Settings > Windows Update: the updates waiting, installing them with their progress, and
+//! the update history, through the Windows Update Agent (`crow_win32::updates`).
 //!
-//! The history comes first (it is local and quick); the search for pending updates asks
-//! Windows Update and can take a minute, and fills in when it is done.
+//! The history comes first (it is local and quick); the search for updates asks Windows Update
+//! and can take a minute. Installing needs an administrator: this program runs itself elevated
+//! for it (`--install-updates`) and tells how far it is in a file that this page reads.
 
-use std::sync::mpsc::{Receiver, channel};
+use std::path::PathBuf;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::Duration;
 
-use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
-use crow_theme::window::{CARD, CARD_HOVER};
-use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_ICONS, GREEN, MUTED, RED, TEXT};
-use crow_win32::Win;
-use crow_win32::updates::{self, Outcome, Past, Pending};
+use crow_win32::updates::{self, Done, Outcome, Past, Pending, Step};
+use crow_win32::{Win, elevated, session};
 
-/// Posted by the worker with each part it read.
-pub const READY: u32 = crow_win32::msg::WM_APP + 43;
+use crate::page::{Armed, Group, Note, Row, Source, Tone, Worker, button, primary};
 
-const ROW_H: f32 = 52.0;
-const GAP: f32 = 6.0;
-const HEAD: f32 = 36.0;
-const TOP_H: f32 = 72.0;
 const HISTORY_MAX: i32 = 300;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Hit {
-    Check,
-    Open,
-}
+const CHECK: usize = 1;
+const INSTALL_ALL: usize = 2;
+const RESTART: usize = 3;
+/// Update `i`'s button.
+const INSTALL: usize = 100;
 
 enum Msg {
     History(Result<Vec<Past>, String>),
     Pending(Result<Vec<Pending>, String>),
-}
-
-struct Styles {
-    head: TextStyle,
-    title: TextStyle,
-    sub: TextStyle,
-    value: TextStyle,
-    glyph: TextStyle,
-    button: TextStyle,
+    Progress(String),
+    Installed(Option<Done>, Note),
 }
 
 pub struct UpdatePage {
     history: Option<Result<Vec<Past>, String>>,
     pending: Option<Result<Vec<Pending>, String>>,
-    rx: Option<Receiver<Msg>>,
-    win: Option<Win>,
-    st: Styles,
-}
-
-fn utf16(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+    /// What is being installed, as it goes.
+    progress: Option<String>,
+    /// Windows has to restart for what was installed.
+    restart: bool,
+    armed: Armed,
+    worker: Worker<Msg>,
 }
 
 /// The same update shows up many times (Defender's definitions several times a day, Store
@@ -86,352 +72,291 @@ fn size_text(b: u64) -> String {
 }
 
 impl UpdatePage {
-    pub fn new(r: &Renderer, win: Option<Win>) -> crow_render::Result<Self> {
-        use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
+    pub fn new(win: Option<Win>) -> Self {
         let mut p = Self {
             history: None,
             pending: None,
-            rx: None,
-            win,
-            st: Styles {
-                head: r.text_style(FONT, 13.0, S, Align::Leading)?,
-                title: r.text_style(FONT, 12.5, S, Align::Leading)?,
-                sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
-                value: r.text_style(FONT, 11.5, N, Align::Trailing)?,
-                glyph: r.text_style(FONT_ICONS, 20.0, N, Align::Center)?,
-                button: r.text_style(FONT, 12.0, S, Align::Center)?,
-            },
+            progress: None,
+            restart: false,
+            armed: Armed::default(),
+            worker: Worker::new(win),
         };
-        p.check();
-        Ok(p)
+        // A snapshot does not wait for Windows Update.
+        p.check(win.is_some());
+        p
     }
 
-    /// Reads the history, then searches for pending updates (on the worker when there is a
-    /// window; for snapshots only the history, right away).
-    pub fn check(&mut self) {
+    /// Reads the history, then searches for updates.
+    fn check(&mut self, search: bool) {
         self.pending = None;
-        match self.win {
-            Some(win) => {
-                let (tx, rx) = channel();
-                self.rx = Some(rx);
-                let _ = std::thread::Builder::new()
-                    .name("settings-updates".into())
-                    .spawn(move || {
-                        let _com = crow_win32::com::init_sta();
-                        let h = updates::history(HISTORY_MAX).map_err(|e| e.message());
-                        if tx.send(Msg::History(h)).is_err() {
-                            return;
-                        }
-                        win.post(READY, 0, 0);
-                        let p = updates::pending().map_err(|e| e.message());
-                        let _ = tx.send(Msg::Pending(p));
-                        win.post(READY, 0, 0);
-                    });
+        self.worker.then(move |r| {
+            let h = updates::history(HISTORY_MAX);
+            r.send(Msg::History(h.map(collapse).map_err(|e| e.message())));
+            if search {
+                let p = updates::pending().map_err(|e| e.message());
+                r.send(Msg::Pending(p));
             }
-            None => {
-                let _com = crow_win32::com::init_sta();
-                self.history = Some(
-                    updates::history(HISTORY_MAX)
-                        .map(collapse)
-                        .map_err(|e| e.message()),
-                );
-            }
-        }
+        });
     }
 
-    pub fn poll(&mut self) {
-        let msgs: Vec<Msg> = self
-            .rx
-            .as_ref()
-            .map(|r| r.try_iter().collect())
-            .unwrap_or_default();
-        for m in msgs {
-            match m {
-                Msg::History(h) => self.history = Some(h.map(collapse)),
-                Msg::Pending(p) => self.pending = Some(p),
-            }
-        }
-    }
-
-    pub fn apply(&mut self, hit: Hit) -> Option<(String, bool)> {
-        match hit {
-            Hit::Check => {
-                if self.pending.is_some() || self.win.is_none() {
-                    self.check();
-                }
-                None
-            }
-            Hit::Open => crow_win32::shell::open("ms-settings:windowsupdate")
-                .err()
-                .map(|e| (format!("Can't open Windows Update: {}", e.message()), true)),
-        }
-    }
-
-    fn top(area: Rect) -> Rect {
-        Rect::new(area.x, area.y, area.w, TOP_H)
-    }
-
-    fn buttons(area: Rect) -> (Rect, Rect) {
-        let t = Self::top(area);
-        let open = Rect::new(
-            t.right() - 14.0 - 170.0,
-            t.y + (TOP_H - 34.0) / 2.0,
-            170.0,
-            34.0,
-        );
-        let check = Rect::new(open.x - 8.0 - 130.0, open.y, 130.0, 34.0);
-        (check, open)
-    }
-
-    fn pending_list(&self) -> &[Pending] {
+    fn list(&self) -> &[Pending] {
         match &self.pending {
             Some(Ok(v)) => v,
             _ => &[],
         }
     }
 
-    fn history_list(&self) -> &[Past] {
-        match &self.history {
-            Some(Ok(v)) => v,
-            _ => &[],
+    fn install(&mut self, ids: Vec<String>) {
+        if ids.is_empty() || self.progress.is_some() {
+            return;
         }
+        self.progress = Some("Waiting for Windows\u{2026}".into());
+        self.worker.then(move |r| {
+            if let Some(p) = progress_file() {
+                let _ = std::fs::remove_file(p);
+            }
+            let (tx, rx) = channel();
+            let args = format!("--install-updates {}", ids.join(","));
+            let _ = std::thread::Builder::new()
+                .name("settings-install".into())
+                .spawn(move || {
+                    let _com = crow_win32::com::init_sta();
+                    let done = elevated::this().and_then(|p| elevated::run(&p, &args));
+                    let _ = tx.send(done);
+                });
+            let mut last = String::new();
+            let read = || progress_file().and_then(|p| std::fs::read_to_string(p).ok());
+            let end = loop {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(end) => break end,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break Ok(31),
+                }
+                if let Some(now) = read().filter(|t| *t != last) {
+                    last = now;
+                    if let Some(text) = last.strip_prefix(STEP) {
+                        r.send(Msg::Progress(text.to_string()));
+                    }
+                }
+            };
+            let done = read().as_deref().and_then(parse_done);
+            r.send(match (end.and_then(elevated::error_of), done) {
+                (Ok(()), Some(d)) => Msg::Installed(Some(d), Some(said(&d))),
+                (Ok(()), None) => Msg::Installed(None, None),
+                (Err(e), _) if elevated::cancelled(&e) => {
+                    Msg::Installed(None, Some(("Nothing was installed".into(), false)))
+                }
+                (Err(e), d) => {
+                    let text = format!("The updates were not installed: {}", e.message());
+                    Msg::Installed(d, Some((text, true)))
+                }
+            });
+            r.send(Msg::Pending(updates::pending().map_err(|e| e.message())));
+            let h = updates::history(HISTORY_MAX);
+            r.send(Msg::History(h.map(collapse).map_err(|e| e.message())));
+        });
     }
 
-    fn history_y(&self, area: Rect) -> f32 {
-        let n = self.pending_list().len().max(1) as f32;
-        area.y + TOP_H + GAP + HEAD + n * (ROW_H + GAP) + GAP
-    }
-
-    pub fn content_height(&self, area: Rect) -> f32 {
-        let n = self.history_list().len().max(1) as f32;
-        self.history_y(area) + HEAD + n * (ROW_H + GAP) + 16.0 - area.y
-    }
-
-    pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
-        let (check, open) = Self::buttons(area);
-        if check.contains(x, y) {
-            Some(Hit::Check)
-        } else if open.contains(x, y) {
-            Some(Hit::Open)
-        } else {
-            None
+    fn take(&mut self) -> Note {
+        let mut note = None;
+        for m in self.worker.take() {
+            match m {
+                Msg::History(h) => self.history = Some(h),
+                Msg::Pending(p) => self.pending = Some(p),
+                Msg::Progress(t) => self.progress = Some(t),
+                Msg::Installed(d, n) => {
+                    self.progress = None;
+                    self.restart |= d.is_some_and(|d| d.restart);
+                    note = n;
+                }
+            }
         }
+        note
     }
 
-    fn row(&self, c: &mut Canvas<'_>, r: Rect, title: &str, sub: &str, right: &str, color: Color) {
-        c.fill_round_rect(r, 10.0, CARD);
-        c.text(
-            &utf16(title),
-            &self.st.title,
-            Rect::new(r.x + 16.0, r.y + 7.0, r.w - 200.0, 20.0),
-            TEXT,
-        );
-        c.text(
-            &utf16(sub),
-            &self.st.sub,
-            Rect::new(r.x + 16.0, r.y + 27.0, r.w - 200.0, 18.0),
-            MUTED,
-        );
-        c.text(
-            &utf16(right),
-            &self.st.value,
-            Rect::new(r.right() - 190.0, r.y, 176.0, r.h),
-            color,
-        );
-    }
-
-    pub fn draw(&self, c: &mut Canvas<'_>, area: Rect, hover: Option<Hit>) {
-        // State and buttons.
-        let t = Self::top(area);
-        c.fill_round_rect(t, 14.0, CARD);
-        let g = Rect::new(t.x + 16.0, t.y + 16.0, 40.0, 40.0);
-        let (glyph, color, title, sub) = match (&self.pending, self.win.is_some()) {
-            (None, true) => (
+    fn top(&self) -> Row {
+        let checking = self.pending.is_none() && self.worker.busy();
+        if let Some(p) = &self.progress {
+            let (title, sub) = p.split_once('\n').unwrap_or(("Installing updates", p));
+            return Row::new('\u{E896}', title, sub)
+                .tone(Tone::Warning)
+                .detail("It goes on when Settings is closed. Leave the PC on");
+        }
+        if self.restart {
+            let sub = "Windows finishes installing when it restarts";
+            return Row::new('\u{E777}', "Restart to finish", sub)
+                .tone(Tone::Warning)
+                .with(vec![self.armed.button("Restart now", RESTART)]);
+        }
+        let again = button("Check again", CHECK);
+        match &self.pending {
+            None if checking => Row::new(
                 '\u{E895}',
-                ACCENT,
-                "Checking for updates…".to_string(),
-                "Asking Windows Update; this can take a minute".to_string(),
+                "Checking for updates\u{2026}",
+                "Asking Windows Update; this can take a minute",
             ),
-            (None, false) => (
+            None => Row::new(
                 '\u{E895}',
-                ACCENT,
-                "Windows Update".to_string(),
-                "Updates are checked when the page opens".to_string(),
-            ),
-            (Some(Ok(v)), _) if v.is_empty() => (
-                '\u{E930}',
-                GREEN,
-                "You're up to date".to_string(),
-                "No updates are waiting".to_string(),
-            ),
-            (Some(Ok(v)), _) => (
-                '\u{E7BA}',
-                AMBER,
-                format!(
-                    "{} update{} available",
-                    v.len(),
-                    if v.len() == 1 { "" } else { "s" }
-                ),
-                "Install them in Windows Update (needs administrator rights)".to_string(),
-            ),
-            (Some(Err(e)), _) => (
-                '\u{E783}',
-                RED,
-                "Couldn't check for updates".to_string(),
-                e.clone(),
-            ),
-        };
-        c.fill_round_rect(g, 12.0, color.with_alpha(0.18));
-        c.text(&utf16(&glyph.to_string()), &self.st.glyph, g, color);
-        let (check, open) = Self::buttons(area);
-        c.text(
-            &utf16(&title),
-            &self.st.head,
-            Rect::new(
-                g.right() + 14.0,
-                t.y + 14.0,
-                check.x - g.right() - 24.0,
-                24.0,
-            ),
-            TEXT,
-        );
-        c.text(
-            &utf16(&sub),
-            &self.st.sub,
-            Rect::new(
-                g.right() + 14.0,
-                t.y + 38.0,
-                check.x - g.right() - 24.0,
-                18.0,
-            ),
-            MUTED,
-        );
-        let busy = self.pending.is_none() && self.win.is_some();
-        c.fill_round_rect(
-            check,
-            8.0,
-            if hover == Some(Hit::Check) && !busy {
-                CARD_HOVER
-            } else {
-                Color::rgba(255, 255, 255, 0.08)
-            },
-        );
-        c.text(
-            &utf16(if busy { "Checking…" } else { "Check again" }),
-            &self.st.button,
-            check,
-            if busy { FAINT } else { TEXT },
-        );
-        c.fill_round_rect(
-            open,
-            8.0,
-            if hover == Some(Hit::Open) {
-                ACCENT
-            } else {
-                Color::rgba(10, 132, 255, 0.8)
-            },
-        );
-        c.text(&utf16("Open Windows Update"), &self.st.button, open, TEXT);
-
-        // Pending.
-        let mut y = t.bottom() + GAP;
-        c.text(
-            &utf16("Waiting to install"),
-            &self.st.head,
-            Rect::new(area.x + 4.0, y, area.w, HEAD),
-            TEXT,
-        );
-        y += HEAD;
-        if self.pending_list().is_empty() {
-            let msg = match &self.pending {
-                None if self.win.is_none() => "Checked when the page opens",
-                None => "Checking…",
-                Some(Err(_)) => "Unavailable",
-                _ => "Nothing waiting",
-            };
-            c.fill_round_rect(Rect::new(area.x, y, area.w, ROW_H), 10.0, CARD);
-            c.text(
-                &utf16(msg),
-                &self.st.sub,
-                Rect::new(area.x + 16.0, y, area.w - 32.0, ROW_H),
-                FAINT,
-            );
-        }
-        for p in self.pending_list() {
-            let sub = match (&p.kb, p.size) {
-                (Some(kb), Some(s)) => format!("{kb} · {}", size_text(s)),
-                (Some(kb), None) => kb.clone(),
-                (None, Some(s)) => size_text(s),
-                (None, None) => String::new(),
-            };
-            let state = if p.downloaded {
-                "Downloaded"
-            } else {
-                "Not downloaded"
-            };
-            self.row(
-                c,
-                Rect::new(area.x, y, area.w, ROW_H),
-                &p.title,
-                &sub,
-                state,
-                MUTED,
-            );
-            y += ROW_H + GAP;
-        }
-
-        // History.
-        let y0 = self.history_y(area);
-        c.text(
-            &utf16("Update history"),
-            &self.st.head,
-            Rect::new(area.x + 4.0, y0, area.w, HEAD),
-            TEXT,
-        );
-        let mut y = y0 + HEAD;
-        if self.history_list().is_empty() {
-            let msg = match &self.history {
-                None => "Reading…".to_string(),
-                Some(Err(e)) => format!("Unavailable: {e}"),
-                _ => "No updates installed yet".to_string(),
-            };
-            c.fill_round_rect(Rect::new(area.x, y, area.w, ROW_H), 10.0, CARD);
-            c.text(
-                &utf16(&msg),
-                &self.st.sub,
-                Rect::new(area.x + 16.0, y, area.w - 32.0, ROW_H),
-                FAINT,
-            );
-        }
-        for p in self.history_list() {
-            let date = p
-                .date
-                .and_then(crow_win32::clock::from_file_time)
-                .map(|t| String::from_utf16_lossy(&t.date_short()))
-                .unwrap_or_default();
-            let (result, color) = match p.outcome {
-                Outcome::Succeeded => ("Installed", GREEN),
-                Outcome::Failed => ("Failed", RED),
-                Outcome::Cancelled => ("Cancelled", MUTED),
-                Outcome::Other => ("Finished with notes", AMBER),
-            };
-            self.row(
-                c,
-                Rect::new(area.x, y, area.w, ROW_H),
-                &p.title,
-                &date,
-                result,
-                color,
-            );
-            y += ROW_H + GAP;
+                "Windows Update",
+                "Updates are looked for when the page opens",
+            )
+            .with(vec![button("Check", CHECK)]),
+            Some(Err(e)) => Row::new('\u{E783}', "Couldn't check for updates", e.clone())
+                .tone(Tone::Danger)
+                .with(vec![again]),
+            Some(Ok(v)) if v.is_empty() => {
+                Row::new('\u{E930}', "You're up to date", "No updates are waiting")
+                    .tone(Tone::Good)
+                    .with(vec![again])
+            }
+            Some(Ok(v)) => {
+                let s = if v.len() == 1 { "" } else { "s" };
+                Row::new(
+                    '\u{E7BA}',
+                    format!("{} update{s} waiting", v.len()),
+                    "Installing accepts Microsoft's terms for them",
+                )
+                .with(vec![again, primary("Install all", INSTALL_ALL)])
+            }
         }
     }
 }
 
+fn said(d: &Done) -> (String, bool) {
+    let n = |n: u32| match n {
+        1 => "1 update".to_string(),
+        n => format!("{n} updates"),
+    };
+    match (d.installed, d.failed) {
+        (0, 0) => ("There was nothing left to install".into(), false),
+        (i, 0) => (format!("{} installed", n(i)), false),
+        (0, f) => (format!("{} could not be installed", n(f)), true),
+        (i, f) => (
+            format!("{} installed, {f} could not be installed", n(i)),
+            true,
+        ),
+    }
+}
+
+impl Source for UpdatePage {
+    fn woke(&mut self) -> Note {
+        self.take()
+    }
+
+    fn groups(&mut self) -> Vec<Group> {
+        self.take();
+        let mut top = vec![self.top()];
+        for (i, p) in self.list().iter().enumerate() {
+            let mut sub: Vec<String> = p.kb.iter().cloned().collect();
+            sub.extend(p.size.map(size_text));
+            if p.downloaded {
+                sub.push("downloaded".into());
+            }
+            let mut row = Row::new('\u{E896}', &p.title, sub.join(" \u{B7} "));
+            if self.progress.is_none() {
+                row = row.with(vec![button("Install", INSTALL + i)]);
+            }
+            top.push(row);
+        }
+        let history = match &self.history {
+            None => vec![Row::new('\u{E81C}', "Reading\u{2026}", "")],
+            Some(Err(e)) => vec![Row::new('\u{E783}', "It can't be read", e.clone())],
+            Some(Ok(v)) if v.is_empty() => vec![Row::new('\u{E81C}', "Nothing yet", "")],
+            Some(Ok(v)) => v.iter().map(history_row).collect(),
+        };
+        vec![Group::new("", top), Group::new("History", history)]
+    }
+
+    fn click(&mut self, id: usize, win: Win) -> Note {
+        match id {
+            CHECK => self.check(true),
+            INSTALL_ALL => self.install(self.list().iter().map(|p| p.id.clone()).collect()),
+            RESTART => {
+                if self.armed.click(id, win) {
+                    let e = session::restart().err()?;
+                    return Some((format!("Can't restart: {}", e.message()), true));
+                }
+            }
+            id => {
+                let one = self.list().get(id.checked_sub(INSTALL)?)?.id.clone();
+                self.install(vec![one]);
+            }
+        }
+        None
+    }
+}
+
+fn history_row(p: &Past) -> Row {
+    let date = p
+        .date
+        .and_then(crow_win32::clock::from_file_time)
+        .map(|t| String::from_utf16_lossy(&t.date_short()))
+        .unwrap_or_default();
+    let (glyph, result, tone) = match p.outcome {
+        Outcome::Succeeded => ('\u{E73E}', "Installed", Tone::Plain),
+        Outcome::Failed => ('\u{E711}', "Failed", Tone::Danger),
+        Outcome::Cancelled => ('\u{E711}', "Cancelled", Tone::Plain),
+        Outcome::Other => ('\u{E7BA}', "Finished with notes", Tone::Warning),
+    };
+    Row::new(glyph, &p.title, format!("{result} \u{B7} {date}")).tone(tone)
+}
+
+// --- Installing, elevated ---------------------------------------------------------------------
+
+/// Before a step, and before how it ended, in the progress file.
+const STEP: &str = "step ";
+const DONE: &str = "done ";
+
+fn progress_file() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("CrowShell");
+    Some(dir.join("update-progress"))
+}
+
+fn parse_done(text: &str) -> Option<Done> {
+    let mut it = text.strip_prefix(DONE)?.split_whitespace();
+    let mut next = || it.next()?.parse::<u32>().ok();
+    Some(Done {
+        installed: next()?,
+        failed: next()?,
+        restart: next()? != 0,
+    })
+}
+
+fn done_text(d: &Done) -> String {
+    format!("{DONE}{} {} {}", d.installed, d.failed, d.restart as u32)
+}
+
+fn step_text(s: &Step<'_>) -> String {
+    match s {
+        Step::Searching => format!("{STEP}Getting ready\nAsking Windows Update"),
+        Step::Downloading(i, n, title) => format!("{STEP}Downloading {i} of {n}\n{title}"),
+        Step::Installing(i, n, title) => format!("{STEP}Installing {i} of {n}\n{title}"),
+    }
+}
+
+/// `--install-updates ID,ID`, run elevated: the exit code.
+pub fn command(ids: &str) -> u32 {
+    let ids: Vec<&str> = ids.split(',').collect();
+    let hex = |c: char| c.is_ascii_hexdigit() || c == '-';
+    if ids.iter().any(|i| i.len() != 36 || !i.chars().all(hex)) {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    let tell = |text: String| {
+        if let Some(p) = progress_file() {
+            let _ = std::fs::write(p, text);
+        }
+    };
+    let _com = crow_win32::com::init_mta();
+    let r = updates::install(&ids, |s| tell(step_text(&s)));
+    if let Ok(d) = &r {
+        tell(done_text(d));
+    }
+    elevated::code_of(&r.map(|_| ()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::collapse;
-    use crow_win32::updates::{Outcome, Past};
+    use super::*;
 
     fn p(t: &str) -> Past {
         Past {
@@ -457,5 +382,20 @@ mod tests {
         let c = collapse(h);
         assert_eq!(c.len(), 3);
         assert!(c[0].title.ends_with("1.2)"));
+    }
+
+    #[test]
+    fn tells_how_far_it_is() {
+        let d = Done {
+            installed: 2,
+            failed: 1,
+            restart: true,
+        };
+        assert_eq!(parse_done(&done_text(&d)), Some(d));
+        assert_eq!(parse_done("step x"), None);
+        let s = step_text(&Step::Downloading(1, 3, "KB1"));
+        assert_eq!(s.strip_prefix(STEP), Some("Downloading 1 of 3\nKB1"));
+        // Only update ids are taken, before anything is searched.
+        assert_eq!(command("not-an-id"), 87);
     }
 }

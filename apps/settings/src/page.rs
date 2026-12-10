@@ -7,7 +7,9 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER, SELECTED};
-use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_ICONS, GREEN, MUTED, RED, TEXT};
+use crow_theme::{
+    ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, GREEN, MUTED, RED, TEXT,
+};
 use crow_win32::Win;
 
 /// Posted to the window when a page's [`Worker`] has something.
@@ -380,6 +382,8 @@ pub struct Row {
     pub field: Option<Field>,
     /// A line of an open list of choices: chosen or not, and what a click on it is.
     pub pick: Option<(bool, usize)>,
+    /// The title is what the page is about.
+    pub large: bool,
 }
 
 impl Row {
@@ -426,9 +430,15 @@ impl Row {
         self
     }
 
+    pub fn large(mut self) -> Self {
+        self.large = true;
+        self
+    }
+
     fn height(&self) -> f32 {
         match (&self.pick, self.detail.is_empty()) {
             (Some(_), _) => PICK_H,
+            _ if self.large => LARGE_H,
             (None, true) => ROW_H,
             (None, false) => ROW_H + 18.0,
         }
@@ -479,6 +489,7 @@ pub trait Source {
 const HEAD_H: f32 = 34.0;
 const ROW_H: f32 = 64.0;
 const PICK_H: f32 = 36.0;
+const LARGE_H: f32 = 104.0;
 const GAP: f32 = 6.0;
 const BUTTON_H: f32 = 32.0;
 const FIELD_H: f32 = 34.0;
@@ -492,6 +503,7 @@ pub struct ListPage<S> {
     head: TextStyle,
     about: TextStyle,
     title: TextStyle,
+    large: TextStyle,
     sub: TextStyle,
     glyph: TextStyle,
     button: TextStyle,
@@ -512,6 +524,7 @@ impl<S: Source> ListPage<S> {
             head: r.text_style(FONT, 12.5, B, Align::Leading)?,
             about: r.text_style(FONT, 11.5, N, Align::Leading)?.wrapped()?,
             title: r.text_style(FONT, 13.0, B, Align::Leading)?,
+            large: r.text_style(FONT_DISPLAY, 36.0, B, Align::Leading)?,
             sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
             glyph: r.text_style(FONT_ICONS, 18.0, N, Align::Center)?,
             button: r.text_style(FONT, 12.0, B, Align::Center)?,
@@ -655,6 +668,11 @@ impl<S: Source> ListPage<S> {
             Tone::Danger => RED,
         };
         let line = |dy: f32, h: f32| Rect::new(x, r.y + dy, w, h);
+        if row.large {
+            c.text(&utf16(&row.title), &self.large, line(14.0, 48.0), TEXT);
+            c.text(&utf16(&row.sub), &self.sub, line(66.0, 20.0), color);
+            return;
+        }
         c.text(&utf16(&row.title), &self.title, line(12.0, 21.0), TEXT);
         c.text(&utf16(&row.sub), &self.sub, line(33.0, 18.0), color);
         c.text(&utf16(&row.detail), &self.sub, line(51.0, 18.0), MUTED);

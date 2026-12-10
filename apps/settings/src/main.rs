@@ -197,9 +197,7 @@ enum Hit {
     Storage(storage_page::Hit),
 
     Defaults(defaults_page::Hit),
-    Update(update_page::Hit),
-    Time(time_page::Hit),
-    Access(access_page::Hit),
+
     Personal(personal_page::Hit),
     /// Something on a [`page::Page`].
     Page(usize),
@@ -247,13 +245,12 @@ struct Model {
     storage: Option<storage_page::StoragePage>,
 
     defaults: Option<defaults_page::DefaultsPage>,
-    update: Option<update_page::UpdatePage>,
-    time: Option<time_page::TimePage>,
+
     /// The open section, when it is one of the simpler pages.
     page: Option<(usize, Box<dyn page::Page>)>,
     /// How far the list of sections is scrolled.
     nav_scroll: f32,
-    access: Option<access_page::AccessPage>,
+
     /// The window, once it exists (pages with workers post to it).
     win: Option<Win>,
     /// Vertical scroll of the System, Sound and Network pages.
@@ -298,11 +295,10 @@ impl Model {
             storage: None,
 
             defaults: None,
-            update: None,
-            time: None,
+
             page: None,
             nav_scroll: 0.0,
-            access: None,
+
             win: None,
             scroll: 0.0,
         })
@@ -332,26 +328,13 @@ impl Model {
                 None => self.personal = personal_page::PersonalPage::new(&self.renderer).ok(),
             }
         }
-        if i == SEC_ACCESS {
-            match &mut self.access {
-                Some(p) => p.refresh(),
-                None => self.access = access_page::AccessPage::new(&self.renderer).ok(),
-            }
-        }
+
         if self.page.as_ref().is_none_or(|(of, _)| *of != i) {
             self.page = self.make_page(i).map(|p| (i, p));
         } else if let Some((_, p)) = &mut self.page {
             p.refresh();
         }
-        if i == SEC_TIME {
-            match &mut self.time {
-                Some(p) => p.refresh(),
-                None => self.time = time_page::TimePage::new(&self.renderer).ok(),
-            }
-        }
-        if i == SEC_UPDATE && self.update.is_none() {
-            self.update = update_page::UpdatePage::new(&self.renderer, self.win).ok();
-        }
+
         if i == SEC_DEFAULTS {
             match &mut self.defaults {
                 Some(p) => p.refresh(),
@@ -410,6 +393,15 @@ impl Model {
                 Box::new(page::ListPage::new(r, printers_page::Printers::default()).ok()?)
             }
             SEC_ACCOUNT => Box::new(page::ListPage::new(r, account_page::AccountPage::new()).ok()?),
+            SEC_ACCESS => Box::new(page::ListPage::new(r, access_page::AccessPage::new()).ok()?),
+            SEC_TIME => {
+                let source = time_page::TimePage::new(self.win);
+                Box::new(page::ListPage::new(r, source).ok()?)
+            }
+            SEC_UPDATE => {
+                let source = update_page::UpdatePage::new(self.win);
+                Box::new(page::ListPage::new(r, source).ok()?)
+            }
             SEC_STARTUP => {
                 let source = startup_page::StartupPage::new(self.win);
                 Box::new(page::ListPage::new(r, source).ok()?)
@@ -482,9 +474,7 @@ impl Model {
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
 
-            SEC_UPDATE => self.update.as_ref().map_or(0.0, |p| p.content_height(area)),
-            SEC_TIME => self.time.as_ref().map_or(0.0, |p| p.content_height(area)),
-            SEC_ACCESS => self.access.as_ref().map_or(0.0, |p| p.content_height(area)),
+
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -698,9 +688,7 @@ impl Model {
                         | SEC_INPUT
                         | SEC_STORAGE
                         | SEC_DEFAULTS
-                        | SEC_UPDATE
-                        | SEC_TIME
-                        | SEC_ACCESS
+
                         | SEC_NETWORK
                         | SEC_PERSONAL
                 ) =>
@@ -733,21 +721,7 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Defaults),
-            SEC_UPDATE => self
-                .update
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Update),
-            SEC_TIME => self
-                .time
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Time),
-            SEC_ACCESS => self
-                .access
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Access),
+
 
             SEC_STORAGE => self
                 .storage
@@ -826,24 +800,7 @@ impl Model {
                 return true;
             }
 
-            Hit::Access(h) => {
-                if let Some(p) = &mut self.access {
-                    self.note = p.apply(h);
-                }
-                return true;
-            }
-            Hit::Time(h) => {
-                if let Some(p) = &mut self.time {
-                    self.note = p.apply(h);
-                }
-                return true;
-            }
-            Hit::Update(h) => {
-                if let Some(p) = &mut self.update {
-                    self.note = p.apply(h);
-                }
-                return true;
-            }
+
             Hit::Defaults(h) => {
                 if let Some(p) = &mut self.defaults {
                     self.note = p.apply(h);
@@ -1119,36 +1076,7 @@ impl Model {
                     c.clip(self.page_area(size), |c| p.draw(c, area, hover));
                 }
             }
-            SEC_ACCESS => {
-                if let Some(p) = &self.access {
-                    let hover = match self.hover {
-                        Some(Hit::Access(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_TIME => {
-                if let Some(p) = &self.time {
-                    let hover = match self.hover {
-                        Some(Hit::Time(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_UPDATE => {
-                if let Some(p) = &self.update {
-                    let hover = match self.hover {
-                        Some(Hit::Update(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
+
             SEC_DEFAULTS => {
                 if let Some(p) = &self.defaults {
                     let hover = match self.hover {
@@ -1439,13 +1367,7 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
-            update_page::READY => {
-                if let Some(p) = &mut self.model.update {
-                    p.poll();
-                }
-                win.invalidate();
-                Some(0)
-            }
+
             defaults_page::READY => {
                 if let Some(p) = &mut self.model.defaults {
                     p.refresh();
@@ -1761,7 +1683,14 @@ fn main() -> ExitCode {
         [flag, name, to] if flag == "--service" => {
             std::process::exit(background_page::command(name, to) as i32);
         }
-        // As well, by the Startup apps page.
+        // As well, by other pages.
+        [flag, date, time] if flag == "--set-clock" => {
+            std::process::exit(time_page::set_command(date, time) as i32);
+        }
+        [flag] if flag == "--sync-clock" => std::process::exit(time_page::sync_command() as i32),
+        [flag, ids] if flag == "--install-updates" => {
+            std::process::exit(update_page::command(ids) as i32);
+        }
         [flag, location, name, to] if flag == "--startup" => {
             std::process::exit(startup_page::command(location, name, to) as i32);
         }
