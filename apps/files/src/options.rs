@@ -121,6 +121,16 @@ pub struct Options {
     pub folder_sizes: bool,
     /// One click opens.
     pub single_click: bool,
+    /// More rows in the same room.
+    pub compact: bool,
+    /// The icon of its kind instead of what is in a file.
+    pub icons_only: bool,
+    /// The window's title is the folder's path.
+    pub full_path: bool,
+    /// Drives with nothing in them are not shown.
+    pub hide_empty: bool,
+    /// Names of compressed and encrypted files are in color.
+    pub colored: bool,
 }
 
 impl Default for Options {
@@ -136,12 +146,17 @@ impl Default for Options {
             strip: false,
             folder_sizes: false,
             single_click: false,
+            compact: false,
+            icons_only: false,
+            full_path: false,
+            hide_empty: false,
+            colored: false,
         }
     }
 }
 
 /// The switches: what each says, and more about it.
-pub const SWITCHES: [(&str, &str); 7] = [
+pub const SWITCHES: [(&str, &str); 12] = [
     (
         "Folders first",
         "Folders come before files, however they are sorted.",
@@ -170,6 +185,23 @@ pub const SWITCHES: [(&str, &str); 7] = [
         "Typing finds a file",
         "It selects the one whose name begins so. Otherwise it filters the folder.",
     ),
+    ("Compact list", "Less space between the rows of Details."),
+    (
+        "Icons, never pictures",
+        "The icon of its kind, instead of a small picture of what is in a file.",
+    ),
+    (
+        "Full path in the title",
+        "The window is called \u{201C}D:\\Music\\Live\u{201D} instead of \u{201C}Live\u{201D}.",
+    ),
+    (
+        "Hide empty drives",
+        "Card readers without a card, and the like.",
+    ),
+    (
+        "Compressed and encrypted files in color",
+        "By Windows: the names of compressed ones in blue, of encrypted ones in green.",
+    ),
 ];
 
 impl Options {
@@ -182,6 +214,11 @@ impl Options {
             4 => &mut self.checkboxes,
             5 => &mut self.single_click,
             6 => &mut self.jump,
+            7 => &mut self.compact,
+            8 => &mut self.icons_only,
+            9 => &mut self.full_path,
+            10 => &mut self.hide_empty,
+            11 => &mut self.colored,
             _ => return None,
         })
     }

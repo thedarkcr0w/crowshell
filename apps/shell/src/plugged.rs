@@ -6,6 +6,7 @@
 //! its own (a drive may have to start up for it).
 
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use crow_config::PlugIn;
 use crow_ui::menu::Entry;
@@ -20,6 +21,8 @@ pub const READY: u32 = WM_APP + 145;
 pub const TIMER: usize = 24;
 /// Windows says it several times for one drive, which takes a moment to be ready.
 const SETTLE_MS: u32 = 1200;
+/// How long a new device may take until it works.
+const DOUBT: Duration = Duration::from_secs(20);
 /// Of the first look, after what is more urgent at the start.
 const FIRST_MS: u32 = 6000;
 
@@ -32,11 +35,29 @@ const OURS: u64 = 1 << 60;
 pub struct There {
     drives: Vec<Drive>,
     phones: Vec<Phone>,
+    /// Devices that don't work: id, name, and Windows' code for why.
+    troubled: Vec<(String, String, u32)>,
+}
+
+/// Devices that are there and don't work.
+fn troubled() -> Vec<(String, String, u32)> {
+    use crow_win32::devices::{State, list};
+    let all = list(false).unwrap_or_default();
+    all.into_iter()
+        .filter_map(|d| match d.state {
+            State::Problem(code) => Some((d.id, d.name, code)),
+            _ => None,
+        })
+        .collect()
 }
 
 enum News {
     There(There),
     Ejected(char, Result<(), String>),
+    /// Drives that are almost full.
+    Full(Vec<crate::space::Full>),
+    /// Shortcuts that have a key.
+    Keys(crate::shortcut_keys::Found),
 }
 
 pub struct Plugged {
@@ -46,6 +67,9 @@ pub struct Plugged {
     /// What a click on the banner opens: one of CrowShell's programs and its arguments.
     offer: Option<String>,
     banners: u64,
+    /// Devices that didn't work when they came, and since when: Windows may still be setting
+    /// them up.
+    doubtful: Vec<(String, Instant)>,
 }
 
 impl Default for Plugged {
@@ -55,6 +79,7 @@ impl Default for Plugged {
             channel: channel(),
             offer: None,
             banners: 0,
+            doubtful: Vec::new(),
         }
     }
 }
@@ -76,6 +101,12 @@ fn news(before: &There, now: &There) -> There {
             .phones
             .iter()
             .filter(|p| !before.phones.iter().any(|b| b.id == p.id))
+            .cloned()
+            .collect(),
+        troubled: now
+            .troubled
+            .iter()
+            .filter(|t| !before.troubled.iter().any(|b| b.0 == t.0))
             .cloned()
             .collect(),
     }
@@ -115,6 +146,7 @@ impl App {
             News::There(There {
                 drives: eject::drives(),
                 phones: eject::phones(),
+                troubled: troubled(),
             })
         });
     }
@@ -133,6 +165,41 @@ impl App {
         }
     }
 
+    pub(crate) fn look_at_space(&self, win: Win) {
+        self.plug_work(win, || News::Full(crate::space::look()));
+    }
+
+    /// Looks for the keys of shortcuts.
+    pub(crate) fn look_for_shortcut_keys(&self, win: Win) {
+        self.plug_work(win, || News::Keys(crate::shortcut_keys::find()));
+    }
+
+    /// Devices that came and still don't work after a while.
+    fn say_trouble(&mut self, win: Win, now: &There) {
+        let p = &mut self.plugged;
+        p.doubtful
+            .retain(|d| now.troubled.iter().any(|t| t.0 == d.0));
+        let (sure, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut p.doubtful)
+            .into_iter()
+            .partition(|d| d.1.elapsed() >= DOUBT);
+        p.doubtful = waiting;
+        if !p.doubtful.is_empty() {
+            win.set_timer(TIMER, DOUBT.as_millis() as u32 + 1000);
+        }
+        let first = sure
+            .iter()
+            .find_map(|d| now.troubled.iter().find(|t| t.0 == d.0));
+        if let Some((_, name, code)) = first
+            && !self.settings.quiet
+        {
+            let (what, _) = crow_win32::devices::problem_text(*code);
+            let text = format!("{what}. Click to see what helps.");
+            let offer = Some("crowshell-manage.exe devices".into());
+            let title = format!("{name} doesn't work");
+            self.device_banner(win, "Devices", title, text, offer);
+        }
+    }
+
     pub(crate) fn plug_news(&mut self, win: Win) {
         let all: Vec<News> = self.plugged.channel.1.try_iter().collect();
         for n in all {
@@ -140,14 +207,24 @@ impl App {
                 News::There(now) => {
                     let before = self.plugged.there.replace(now.clone());
                     // Explorer does it while it runs.
-                    if let Some(before) = before
+                    if let Some(before) = &before
                         && !self.explorer
                         && self.settings.autoplay
                     {
-                        let new = news(&before, &now);
+                        let new = news(before, &now);
                         self.plug_in(win, &new);
                     }
+                    if let Some(before) = before
+                        && !self.explorer
+                    {
+                        let new = news(&before, &now).troubled;
+                        let since = new.into_iter().map(|t| (t.0, Instant::now()));
+                        self.plugged.doubtful.extend(since);
+                        self.say_trouble(win, &now);
+                    }
                 }
+                News::Keys(found) => self.shortcut_keys_found(win, found),
+                News::Full(full) => self.space_found(win, full),
                 News::Ejected(letter, done) => {
                     let (title, text) = match done {
                         Ok(()) => (
@@ -180,10 +257,16 @@ impl App {
             }
         }
         for p in &new.phones {
-            if self.settings.autoplay_phone != PlugIn::Nothing && !self.settings.quiet {
-                let start = "crowshell-settings.exe devices".to_string();
-                let text = "It is connected".into();
-                self.device_banner(win, "AutoPlay", p.name.clone(), text, Some(start));
+            let show = "crowshell-files.exe crow:phone".to_string();
+            match self.settings.autoplay_phone {
+                PlugIn::Nothing => {}
+                PlugIn::Open => open(&show),
+                PlugIn::Import => open("crowshell-files.exe --import-phone"),
+                PlugIn::Ask if self.settings.quiet => {}
+                PlugIn::Ask => {
+                    let text = "Click to see what is on it. (Unlock it first.)".into();
+                    self.device_banner(win, "AutoPlay", p.name.clone(), text, Some(show));
+                }
             }
         }
     }
@@ -279,9 +362,12 @@ mod tests {
         now.phones.push(Phone {
             id: "x".into(),
             name: "Phone".into(),
+            path: String::new(),
         });
+        now.troubled.push(("usb".into(), "Camera".into(), 43));
         let new = news(&t, &now);
         assert_eq!((new.drives.len(), new.phones.len()), (2, 1));
+        assert_eq!(new.troubled.len(), 1);
         // Taken out: nothing to say.
         assert_eq!(news(&now, &t).drives, [drive('E', "Old")]);
         assert_eq!(news(&now, &There::default()), There::default());

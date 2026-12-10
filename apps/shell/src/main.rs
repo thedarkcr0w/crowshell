@@ -52,6 +52,7 @@ mod emoji_panel;
 mod emoji_pictures;
 mod file_search;
 mod flip;
+mod foreign;
 mod glass;
 mod gpu;
 mod jump;
@@ -76,11 +77,13 @@ mod quick_panel;
 mod rotate;
 mod run_box;
 mod search;
+mod shortcut_keys;
 mod snap;
 mod snap_assist;
 mod snap_layouts;
 mod snapping;
 mod snip;
+mod space;
 mod stock_taskbar;
 mod switcher;
 mod taskview;
@@ -296,6 +299,7 @@ const EXPLORER_MS: u32 = 250;
 /// Explorer is closed, when the dock runs without it (`dock.without_explorer`): soon after
 /// the dock starts, but not before Explorer had time to start the sign-in's startup apps.
 const TIMER_CLOSE: usize = 13;
+const SC_CLOSE: usize = 0xF060;
 /// The next wallpaper, while the user lets it change by itself.
 const TIMER_WALLPAPER: usize = 14;
 /// One-shot: windows were minimized, and have arrived where Windows puts them.
@@ -335,6 +339,13 @@ const PREVIEW_GRACE_MS: u32 = 250;
 
 /// Margin around the tooltip box for its shadow, in DIPs.
 const TIP_MARGIN: f32 = 12.0;
+
+/// How long until Explorer may be closed, milliseconds.
+fn close_wait() -> u32 {
+    let since = crow_win32::session::signed_in_for().unwrap_or(CLOSE_AFTER_SIGN_IN);
+    let wait = CLOSE_AFTER_SIGN_IN.saturating_sub(since).as_millis() as u32;
+    wait.max(CLOSE_MS)
+}
 
 fn debug() -> bool {
     std::env::var_os("CROWSHELL_DEBUG").is_some()
@@ -496,6 +507,12 @@ struct App {
     explorer_tray: Option<Hwnd>,
     /// The user asked for Explorer, which is starting.
     calling_explorer: bool,
+    /// They did once: it is not closed again.
+    explorer_wanted: bool,
+    /// How often an Explorer nobody asked for was closed again.
+    closed_again: u32,
+    /// Folder windows of Explorer's that are being taken over.
+    taken: Vec<Hwnd>,
     /// The hour the desktop's icons were last remembered in, and whether the dock has run
     /// for a minute.
     remembered: Option<u16>,
@@ -506,6 +523,10 @@ struct App {
     banner: Option<(Window, WindowClass, banner::Mailbox)>,
     /// Drives and phones that are in, and what is done about new ones.
     plugged: plugged::Plugged,
+    /// The keys of shortcuts.
+    shortcut_keys: shortcut_keys::Keys,
+    /// The hour the drives' space was looked at last.
+    space_hour: Option<u16>,
     batteries: batteries::Watch,
     numbers: numbers::Numbers,
     /// Night light's strength now, 0 to 1.
@@ -627,11 +648,16 @@ impl App {
             explorer: true,
             explorer_tray: None,
             calling_explorer: false,
+            explorer_wanted: false,
+            closed_again: 0,
+            taken: Vec::new(),
             remembered: None,
             settled: false,
             own_work: Vec::new(),
             banner: None,
             plugged: Default::default(),
+            shortcut_keys: Default::default(),
+            space_hour: None,
             batteries: Default::default(),
             numbers: Default::default(),
             night: 0.0,
@@ -942,9 +968,7 @@ impl App {
         self.correct_colors();
         self.check_night(win);
         if self.explorer && self.settings.without_explorer {
-            let since = crow_win32::session::signed_in_for().unwrap_or(CLOSE_AFTER_SIGN_IN);
-            let wait = CLOSE_AFTER_SIGN_IN.saturating_sub(since).as_millis() as u32;
-            win.set_timer(TIMER_CLOSE, wait.max(CLOSE_MS));
+            win.set_timer(TIMER_CLOSE, close_wait());
         }
         win.post(RELAYOUT, 0, 0);
     }
@@ -2628,7 +2652,12 @@ impl App {
     /// visible, or there is no taskbar and no desktop.
     fn on_shell_changed(&mut self, win: Win) {
         win.kill_timer(TIMER_SHELL);
+        let was = self.explorer;
         self.look_for_explorer();
+        if self.explorer && !was {
+            self.explorer_came(win);
+        }
+        self.look_for_shortcut_keys(win);
         if debug() {
             eprintln!("shell: Explorer is running: {}", self.explorer);
         }
@@ -3356,6 +3385,7 @@ impl App {
         self.check_night(win);
         self.minute_passed(win);
         self.remember_desktop();
+        self.check_space(win);
         // One-shot, re-armed each minute: the only periodic wake-up in the dock.
         win.kill_timer(TIMER_CLOCK);
         win.set_timer(TIMER_CLOCK, ms + 20);
@@ -3787,8 +3817,15 @@ impl WindowHandler for App {
                 self.clip.borrow_mut().clear();
                 Some(0)
             }
+            // Alt+F4 on the dock is no way to quit it: the PC is meant, as on the desktop.
+            WM_SYSCOMMAND if m.wparam & 0xFFF0 == SC_CLOSE => {
+                if let Err(e) = open_companion_args("crowshell-files.exe --shut-down", "") {
+                    eprintln!("what to do isn't asked: {e}");
+                }
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_CLOSE => {
-                // Once: an Explorer that is started again later was wanted.
+                // Once; `explorer_came` says when it is closed again.
                 win.kill_timer(TIMER_CLOSE);
                 if self.settings.without_explorer
                     && crow_win32::taskbar::primary().is_some()
@@ -3985,6 +4022,7 @@ impl WindowHandler for App {
                 self.settle_desktops(win);
                 Some(0)
             }
+            WM_HOTKEY if self.shortcut_key(m.wparam) => Some(0),
             WM_HOTKEY if m.wparam == HOTKEY_RESTORE as usize => {
                 // WM_DESTROY restores the stock taskbar. Without Explorer there is none: the
                 // dock would go and leave nothing.
@@ -4083,6 +4121,7 @@ impl WindowHandler for App {
                     win.set_timer(TIMER_PARK, PARK_MS);
                 }
                 self.follow_tray_menu(&events);
+                self.look_for_folders(&events);
                 if let Some(s) = &self.stock
                     && events.iter().any(|e| {
                         e.event == winevent::EVENT_OBJECT_SHOW
@@ -4653,6 +4692,7 @@ impl WindowHandler for App {
                 {
                     h.post(WM_CLOSE, 0, 0);
                 }
+                self.shortcut_keys = Default::default();
                 crow_win32::clipboard::stop_listening(win);
                 win.kill_timer(TIMER_PASTE);
                 self.clip_panel = None;
@@ -4900,7 +4940,8 @@ const STARTUP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5 * 6
 ///
 /// Entries turned off in Task Manager or Windows' Startup apps page stay off. Not long after
 /// the sign-in only: a dock started later (Explorer was closed) must not start apps the user
-/// has closed since. PARTIAL: RunOnce keys are not run.
+/// has closed since. On a thread of their own: what is to run once, for all users, is waited
+/// for first (`crow_win32::runonce`), as installers want it.
 fn start_startup_apps() {
     let recent = crow_win32::session::signed_in_for().is_some_and(|d| d < STARTUP_WITHIN);
     if !recent || std::env::var_os("CROWSHELL_NO_STARTUP").is_some() {
@@ -4925,19 +4966,54 @@ fn start_startup_apps() {
         }
         let _ = std::fs::write(m, id.to_string());
     }
-    // Settings > Startup apps: they may wait a little, on a thread of their own.
+    let _ = std::thread::Builder::new()
+        .name("network-drives".into())
+        .spawn(|| {
+            for (d, r) in crow_win32::netdrives::all_again() {
+                match r {
+                    Ok(()) => eprintln!("supervisor: {} is connected", d.letter),
+                    Err(e) => eprintln!("supervisor: {} is not connected: {e}", d.letter),
+                }
+            }
+        });
+    // Settings > Startup apps: they may wait a little.
     let wait = crow_config::Settings::load().startup_delay;
-    if wait == 0 {
-        start_them();
-        return;
-    }
     let _ = std::thread::Builder::new()
         .name("startup-apps".into())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(wait.into()));
             let _com = crow_win32::com::init_sta();
+            run_once_for_all();
+            std::thread::sleep(std::time::Duration::from_secs(wait.into()));
             start_them();
+            run_once(false);
         });
+}
+
+/// What is to be run once for all users, which takes an administrator: Windows asks, and only
+/// when there is something. One who can't is not asked; it waits for one who can.
+fn run_once_for_all() {
+    let all = crow_win32::runonce::list();
+    if !all.iter().any(|o| o.place.all_users()) {
+        return;
+    }
+    if crow_win32::elevation::elevated() {
+        run_once(true);
+    } else if crow_win32::elevation::could() {
+        use crow_win32::elevated;
+        if let Err(e) = elevated::this().and_then(|exe| elevated::run(&exe, RUN_ONCE)) {
+            eprintln!("supervisor: what is to run once waits: {e}");
+        }
+    }
+}
+
+/// `crowshell --run-once`: this program as an administrator, for that.
+const RUN_ONCE: &str = "--run-once";
+
+fn run_once(all_users: bool) {
+    crow_win32::runonce::run(all_users, &mut |o, r| match r {
+        Ok(()) => eprintln!("supervisor: ran {} once", o.name),
+        Err(e) => eprintln!("supervisor: could not run {}: {e}", o.name),
+    });
 }
 
 fn start_them() {
@@ -5073,6 +5149,13 @@ fn main() -> ExitCode {
     }
     if helper == [batteries::HELPER] {
         return ExitCode::from(batteries::helper() as u8);
+    }
+    if helper == [RUN_ONCE] {
+        let _com = crow_win32::com::init_sta();
+        if crow_win32::elevation::elevated() {
+            run_once(true);
+        }
+        return ExitCode::SUCCESS;
     }
     if helper == [gpu::HELPER] {
         return ExitCode::from(gpu::helper() as u8);

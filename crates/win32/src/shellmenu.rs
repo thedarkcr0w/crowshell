@@ -153,9 +153,45 @@ fn build(paths: &[std::path::PathBuf]) -> crate::Result<Built> {
     }
 }
 
+/// Commands for folders (and archives) that are Explorer's to run.
+const EXPLORERS: [&str; 8] = [
+    "open",
+    "explore",
+    "opennewwindow",
+    "opennewprocess",
+    "opennewtab",
+    "pintohome",
+    "pintohomefile",
+    "find",
+];
+
+/// What a command is called for programs ("open"); empty when it has no such name.
+fn verb_of(menu: &IContextMenu, id: u32) -> String {
+    use windows::Win32::UI::Shell::GCS_VERBW;
+    let mut verb = [0u16; 128];
+    // SAFETY: the buffer holds the length passed; the handler writes a wide string for
+    // GCS_VERBW (documented).
+    let got = unsafe {
+        menu.GetCommandString(
+            (id - FIRST) as usize,
+            GCS_VERBW,
+            None,
+            windows::core::PSTR(verb.as_mut_ptr().cast()),
+            verb.len() as u32,
+        )
+    };
+    if got.is_err() {
+        return String::new();
+    }
+    let end = verb.iter().position(|&c| c == 0).unwrap_or(0);
+    String::from_utf16_lossy(&verb[..end])
+}
+
 /// Reads one menu level into `out`, submenus as "Parent: Item". Only one level of
 /// submenus is flattened: deeper ones (7-Zip's checksum list) would bury the useful commands.
 fn read_menu(
+    menu: &IContextMenu,
+    folders: bool,
     menu2: Option<&IContextMenu2>,
     hmenu: HMENU,
     prefix: &str,
@@ -212,8 +248,12 @@ fn read_menu(
                     )
                 };
             }
-            read_menu(menu2, mii.hSubMenu, &full, out, depth + 1);
+            read_menu(menu, folders, menu2, mii.hSubMenu, &full, out, depth + 1);
         } else if (FIRST..=LAST).contains(&mii.wID) {
+            // Those would start Explorer.
+            if folders && EXPLORERS.contains(&verb_of(menu, mii.wID).as_str()) {
+                continue;
+            }
             out.push(Item {
                 id: mii.wID,
                 label: full,
@@ -227,7 +267,18 @@ pub fn items(paths: &[std::path::PathBuf]) -> crate::Result<Vec<Item>> {
     let built = build(paths)?;
     let menu2: Option<IContextMenu2> = built.menu.cast().ok();
     let mut out = Vec::new();
-    read_menu(menu2.as_ref(), built.hmenu, "", &mut out, 0);
+    let folders = paths
+        .iter()
+        .any(|p| p.is_dir() || crate::shell::opens_in_files(&p.to_string_lossy()));
+    read_menu(
+        &built.menu,
+        folders,
+        menu2.as_ref(),
+        built.hmenu,
+        "",
+        &mut out,
+        0,
+    );
     Ok(out)
 }
 
@@ -282,7 +333,6 @@ fn read_nodes(
     hmenu: HMENU,
     depth: u32,
 ) -> Vec<Node> {
-    use windows::Win32::UI::Shell::GCS_VERBW;
     use windows::Win32::UI::WindowsAndMessaging::{MFS_CHECKED, MIIM_BITMAP};
     let mut out: Vec<Node> = Vec::new();
     // SAFETY: `hmenu` is a live menu filled by the handler.
@@ -345,22 +395,7 @@ fn read_nodes(
             }
         } else if (FIRST..=LAST).contains(&mii.wID) {
             node.id = mii.wID;
-            let mut verb = [0u16; 128];
-            // SAFETY: the buffer holds the length passed; the handler writes a wide string
-            // for GCS_VERBW (documented).
-            let got = unsafe {
-                menu.GetCommandString(
-                    (mii.wID - FIRST) as usize,
-                    GCS_VERBW,
-                    None,
-                    windows::core::PSTR(verb.as_mut_ptr().cast()),
-                    verb.len() as u32,
-                )
-            };
-            if got.is_ok() {
-                let end = verb.iter().position(|&c| c == 0).unwrap_or(0);
-                node.verb = String::from_utf16_lossy(&verb[..end]);
-            }
+            node.verb = verb_of(menu, mii.wID);
         } else {
             continue;
         }
@@ -525,7 +560,15 @@ pub fn invoke(
     if let Some(m2) = built.menu.cast::<IContextMenu2>().ok().as_ref() {
         // Let handlers that fill submenus lazily do so, so the ids exist again.
         let mut ignored = Vec::new();
-        read_menu(Some(m2), built.hmenu, "", &mut ignored, 0);
+        read_menu(
+            &built.menu,
+            false,
+            Some(m2),
+            built.hmenu,
+            "",
+            &mut ignored,
+            0,
+        );
     }
     run(&built, owner, id)
 }

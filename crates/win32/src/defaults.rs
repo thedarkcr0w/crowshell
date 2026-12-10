@@ -43,6 +43,11 @@ fn query(kind: ASSOCSTR, assoc: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// The program Windows opens `assoc` with, as it is registered.
+pub(crate) fn program(assoc: &str) -> Option<String> {
+    query(ASSOCSTR_EXECUTABLE, assoc)
+}
+
 /// The app that opens `assoc` (an extension such as ".pdf", or a protocol such as "http"):
 /// its name, and its program when it has one on disk. `None` when nothing is set.
 pub fn default_app(assoc: &str) -> Option<(String, Option<String>)> {

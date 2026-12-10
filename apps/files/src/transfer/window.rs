@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use crow_render::{Color, Image, Rect};
 use crow_theme::window::{BORDER, CARD};
 use crow_theme::{ACCENT, AMBER, FAINT, GREEN, MUTED, TEXT};
+use crow_ui::field::{Field, Typed};
 use crow_ui::kit::{self, Button, Cx, Kind as Look, Ui, button};
 use crow_ui::view::{self, Host, View};
 use crow_win32::msg::{VK_ESCAPE, VK_RETURN};
@@ -42,6 +43,9 @@ enum Part {
     Skip,
     SkipAll,
     Admin,
+    /// Where a password is typed, and where that is done.
+    Field,
+    Unlock,
 }
 
 /// What is shown of an operation.
@@ -84,6 +88,8 @@ struct Answering {
     all: bool,
     /// The programs that have the file open, once they are known.
     users: Option<Vec<String>>,
+    /// The password.
+    field: Field,
 }
 
 enum News {
@@ -176,6 +182,7 @@ impl Transfers {
             if !same {
                 *a = Answering {
                     about: Some(q.clone()),
+                    field: Field::password(),
                     ..Default::default()
                 };
                 if let Question::Trouble(t) = &**q
@@ -196,6 +203,7 @@ impl Transfers {
                 Question::Nuke(_, items) => items.iter().take(1).cloned().collect(),
                 Question::Trouble(t) => vec![t.path.clone()],
                 Question::Space(..) => Vec::new(),
+                Question::Password(p, _) => vec![p.clone()],
             };
             for p in about {
                 if self.pictures.contains_key(&p) {
@@ -242,6 +250,13 @@ impl Transfers {
             Part::Skip => HUB.answer(id, Answer::Skip),
             Part::SkipAll => HUB.answer(id, Answer::SkipAll),
             Part::Admin => HUB.answer(id, Answer::Admin),
+            Part::Field => {}
+            Part::Unlock => {
+                let typed = self.answering.get(&id).map(|a| a.field.text.clone());
+                if let Some(p) = typed.filter(|p| !p.is_empty()) {
+                    HUB.answer(id, Answer::Password(p));
+                }
+            }
             Part::All => {
                 if let Some(a) = self.answering.get_mut(&id) {
                     a.all = !a.all;
@@ -281,9 +296,55 @@ impl Transfers {
             Some(Question::Trouble(_)) => 162.0,
             Some(Question::Nuke(..)) => 126.0,
             Some(Question::Space(..)) => 122.0,
+            Some(Question::Password(..)) => 170.0,
             None if has_graph(c) => 226.0,
             None => 90.0,
         }
+    }
+
+    /// The operation whose password is being typed.
+    fn locked(&self) -> Option<u64> {
+        let mut cards = self.cards.iter();
+        let locked = |c: &&Card| matches!(c.question.as_deref(), Some(Question::Password(..)));
+        cards.find(locked).map(|c| c.id)
+    }
+
+    fn draw_password(
+        &mut self,
+        ui: &mut Ui<'_, '_, Id>,
+        r: Rect,
+        id: u64,
+        file: &Path,
+        wrong: bool,
+    ) {
+        let pic = Rect::new(r.x, r.y + 2.0, 44.0, 44.0);
+        self.draw_picture(ui, pic, file);
+        let (x, w) = (r.x + 58.0, r.w - 58.0);
+        let name = crate::fileops::file_name(file);
+        let head = format!("\u{201C}{name}\u{201D} has a password");
+        ui.text(&head, &ui.st.heading, Rect::new(x, r.y, w, 24.0), TEXT);
+        let (sub, color) = match wrong {
+            true => ("That wasn't it. Try another one.", AMBER),
+            false => ("It is needed to open what is in it.", MUTED),
+        };
+        ui.text(sub, &ui.st.body, Rect::new(x, r.y + 26.0, w, 20.0), color);
+        let Some(a) = self.answering.get_mut(&id) else {
+            return;
+        };
+        let at = Rect::new(x, r.y + 56.0, w, 34.0);
+        let hint = "Password";
+        a.field
+            .draw(ui, at, Id(id, Part::Field), true, Some('\u{E72E}'), hint);
+        let look = match a.field.text.is_empty() {
+            true => Look::Off,
+            false => Look::Primary,
+        };
+        let mut all = [
+            button(None, "Open", Id(0, Part::Unlock), look),
+            button(None, "Cancel", Id(0, Part::Stop), Look::Normal),
+        ];
+        own(&mut all, id);
+        ui.buttons_right(r.right(), r.bottom() - 32.0, 32.0, &all);
     }
 
     fn draw_card(&self, ui: &mut Ui<'_, '_, Id>, r: Rect, c: &Card) {
@@ -294,6 +355,8 @@ impl Transfers {
             Some(Question::Trouble(t)) => self.draw_trouble(ui, inner, c, t),
             Some(Question::Nuke(why, items)) => self.draw_nuke(ui, inner, c, *why, items),
             Some(Question::Space(need, dir)) => draw_space(ui, inner, c, *need, dir),
+            // Drawn by `draw_password`.
+            Some(Question::Password(..)) => {}
             None => draw_progress(ui, inner, c),
         }
     }
@@ -336,7 +399,9 @@ impl Transfers {
         let y = y + 134.0;
         let can = |yes, look| if yes { look } else { Look::Off };
         let replace = match c.what {
-            What::Move | What::Copy => can(clash.can_replace(), Look::Primary),
+            What::Move | What::Copy | What::Unpack | What::Add | What::Restore => {
+                can(clash.can_replace(), Look::Primary)
+            }
             _ => Look::Off,
         };
         let id = |c| Id(0, Part::Choose(c));
@@ -396,6 +461,10 @@ impl Transfers {
         let verb = match t.verb {
             "copy" => "copied",
             "move" => "moved",
+            "extract" => "extracted",
+            "compress" => "compressed",
+            "change" => "changed",
+            "restore" => "restored",
             _ => "deleted",
         };
         let head = format!("\u{201C}{name}\u{201D} can't be {verb}");
@@ -551,6 +620,11 @@ fn heading(c: &Card) -> String {
         What::Recycle => "Moving to the Recycle Bin:",
         What::Delete | What::Purge => "Deleting",
         What::Empty => return "Emptying the Recycle Bin".into(),
+        What::Unpack => "Extracting",
+        What::Pack | What::Add => "Compressing",
+        What::TakeOut => "Deleting",
+        What::RenameIn => "Renaming",
+        What::Restore => "Restoring",
     };
     format!("{verb} {}", c.label)
 }
@@ -569,8 +643,10 @@ fn percent(p: &Progress) -> Option<u32> {
 }
 
 fn has_graph(c: &Card) -> bool {
-    matches!(c.what, What::Copy | What::Move)
-        && c.progress.phase == Phase::Working
+    matches!(
+        c.what,
+        What::Copy | What::Move | What::Unpack | What::Pack | What::Add
+    ) && c.progress.phase == Phase::Working
         && c.progress.bytes > 0
 }
 
@@ -796,10 +872,18 @@ impl View for Transfers {
         let mut y = page.y - self.scroll;
         let top = y;
         ui.clip(page, |ui| {
+            let mut asks = None;
             for c in &self.cards {
                 let r = Rect::new(M - 8.0, y, w - 2.0 * M + 16.0, self.card_height(c));
                 self.draw_card(ui, r, c);
                 y += r.h + GAP;
+                if let (None, Some(Question::Password(p, wrong))) = (&asks, c.question.as_deref()) {
+                    let inner = Rect::new(r.x + 16.0, r.y + 14.0, r.w - 32.0, r.h - 28.0);
+                    asks = Some((inner, c.id, p.clone(), *wrong));
+                }
+            }
+            if let Some((r, id, p, wrong)) = asks {
+                self.draw_password(ui, r, id, &p, wrong);
             }
         });
         self.content = y - top;
@@ -814,7 +898,28 @@ impl View for Transfers {
         self.scroll -= notches * 60.0;
     }
 
-    fn key(&mut self, vk: u16, _ctrl: bool, _shift: bool, cx: &Cx<'_>) -> bool {
+    fn press(&mut self, id: Option<Id>, double: bool, cx: &Cx<'_>) {
+        if let Some(Id(id, Part::Field)) = id
+            && let Some(a) = self.answering.get_mut(&id)
+        {
+            a.field.press(cx, double);
+        }
+    }
+
+    fn char(&mut self, c: char, cx: &Cx<'_>) {
+        if let Some(a) = self.locked().and_then(|id| self.answering.get_mut(&id)) {
+            a.field.char(c, cx.win);
+        }
+    }
+
+    fn key(&mut self, vk: u16, ctrl: bool, shift: bool, cx: &Cx<'_>) -> bool {
+        if let Some(id) = self.locked()
+            && let Some(a) = self.answering.get_mut(&id)
+            && vk != VK_RETURN.0
+            && vk != VK_ESCAPE.0
+        {
+            return a.field.key(vk, ctrl, shift) != Typed::No;
+        }
         // For the first operation that asks something.
         let Some(c) = self.cards.iter().find(|c| c.question.is_some()) else {
             return false;
@@ -823,6 +928,9 @@ impl View for Transfers {
         let is_clash = matches!(c.question.as_deref(), Some(Question::Clashes(_)));
         match vk {
             k if k == VK_ESCAPE.0 => self.act(Id(id, Part::Stop), cx),
+            k if k == VK_RETURN.0 && self.locked() == Some(id) => {
+                self.act(Id(id, Part::Unlock), cx);
+            }
             k if k == VK_RETURN.0 && !is_clash => self.act(Id(id, Part::Yes), cx),
             // R, S and K.
             0x52 if is_clash => self.act(Id(id, Part::Choose(Choice::Replace)), cx),
@@ -972,6 +1080,10 @@ pub fn snapshot(path: &str, what: &str, files: &[PathBuf]) -> crow_win32::Result
                 admin: true,
             });
             vec![card(1, What::Move, "3 items", Some(q))]
+        }
+        "password" => {
+            let q = Question::Password(file(0), false);
+            vec![card(1, What::Unpack, "Holiday.zip", Some(q))]
         }
         "delete" => {
             let name = crate::fileops::file_name(&file(0));

@@ -29,7 +29,7 @@ impl Model {
         if !self.mode.rows() {
             return;
         }
-        let h = self.mode.row_h();
+        let h = self.row_h();
         let now = listing::now();
         let mut y = 0.0;
         let mut last = None;
@@ -50,13 +50,22 @@ impl Model {
         self.height = y;
     }
 
+    fn row_h(&self) -> f32 {
+        match self.mode {
+            ViewMode::Details if self.options.compact => 24.0,
+            mode => mode.row_h(),
+        }
+    }
+
     /// A view with columns of its own: the Recycle Bin, Recent, search results.
     pub(crate) fn is_special(&self) -> bool {
         self.desktop || self.deep.is_some() || crate::is_virtual(&self.cwd)
     }
 
     pub(crate) fn max_scroll(&self, size: (f32, f32)) -> f32 {
-        let content = if self.mode.rows() {
+        let content = if crate::is_options(&self.cwd) {
+            self.options_height()
+        } else if self.mode.rows() {
             self.height
         } else {
             let rows = self.view.len().div_ceil(self.grid_cols(size));
@@ -81,7 +90,7 @@ impl Model {
             let Some(top) = self.tops.get(k) else {
                 return none;
             };
-            return Rect::new(t.x, t.y + top - self.scroll, t.w, self.mode.row_h());
+            return Rect::new(t.x, t.y + top - self.scroll, t.w, self.row_h());
         }
         let (w, h) = self.mode.tile();
         let cols = self.grid_cols(size);
@@ -105,7 +114,7 @@ impl Model {
         }
         let h = self.table(size).h;
         if self.mode.rows() {
-            let row = self.mode.row_h();
+            let row = self.row_h();
             let first = self.tops.partition_point(|y| y + row <= self.scroll);
             let end = self.tops.partition_point(|y| *y < self.scroll + h);
             return first..end.max(first);
@@ -273,6 +282,13 @@ impl Model {
             c.text(&utf16(err), &self.st.empty, t, RED);
         } else if self.view.is_empty() {
             let t2 = match (self.query.is_empty(), self.view.len(), self.entries.len()) {
+                (true, ..) if self.reading.is_some() || self.phone.is_some() => "One moment…",
+                (true, _, 0) if self.cwd.as_os_str() == crate::phone::ROOT => {
+                    "No phone or camera is plugged in."
+                }
+                (true, _, 0) if self.cwd.components().count() == 2 && self.on_phone() => {
+                    "Nothing is here. Is it unlocked, and set to transfer files?"
+                }
                 (true, 0, 1..) => "There is nothing of that kind here.",
                 (true, ..) => "This folder is empty.",
                 (false, ..) => "No items match.",
@@ -393,7 +409,14 @@ impl Model {
         } else {
             &self.st.cell
         };
-        let color = if dim { MUTED } else { TEXT };
+        const COMPRESSED: u32 = 0x800;
+        const ENCRYPTED: u32 = 0x4000;
+        let color = match e.attrs {
+            _ if dim => MUTED,
+            a if self.options.colored && a & ENCRYPTED != 0 => crow_theme::GREEN,
+            a if self.options.colored && a & COMPRESSED != 0 => ACCENT,
+            _ => TEXT,
+        };
         c.text(&utf16(self.shown_name(e)), style, r, color);
     }
 

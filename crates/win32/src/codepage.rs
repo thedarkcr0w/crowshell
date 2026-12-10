@@ -17,6 +17,14 @@ pub fn ansi() -> u32 {
     if cp == CP_UTF8 { 1252 } else { cp }
 }
 
+/// The code page of old DOS programs, which names in old ZIP files are in.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getoemcp>
+pub fn oem() -> u32 {
+    // SAFETY: a plain query.
+    let cp = unsafe { windows::Win32::Globalization::GetOEMCP() };
+    if cp == CP_UTF8 { 437 } else { cp }
+}
+
 /// Reads bytes in code page `cp`. Every byte becomes something; nothing is refused.
 pub fn decode(cp: u32, bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());

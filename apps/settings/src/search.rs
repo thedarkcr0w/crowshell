@@ -103,6 +103,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Do not disturb", "focus quiet silence banners", SEC_NOTES),
     ("Quiet hours", "do not disturb schedule evening games fullscreen", SEC_NOTES),
     ("Notification duration", "how long banners stay", SEC_NOTES),
+    ("Low disk space", "drive almost full room warning banner", SEC_NOTES),
     ("Notifications of an app", "banners mute allow", SEC_NOTES),
     ("Mice and keyboards", "devices logitech mchose ajazz configure dpi polling report rate buttons battery actuation rapid trigger haptics superstrike profiles firmware", SEC_INPUT),
     ("Reverse the wheel", "mouse scroll direction inverted natural", SEC_INPUT),

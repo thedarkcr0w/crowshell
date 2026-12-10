@@ -103,6 +103,19 @@ pub(crate) fn to_file_time(local: &SYSTEMTIME) -> Option<u64> {
     Some(((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64)
 }
 
+/// A local date and time (hour, minute, second) as a file time.
+pub fn file_time_at(date: (u16, u16, u16), time: (u16, u16, u16)) -> Option<u64> {
+    to_file_time(&SYSTEMTIME {
+        wYear: date.0,
+        wMonth: date.1,
+        wDay: date.2,
+        wHour: time.0,
+        wMinute: time.1,
+        wSecond: time.2,
+        ..Default::default()
+    })
+}
+
 /// Day of the week, 0 = Sunday (Sakamoto's method).
 pub fn weekday(year: u16, month: u16, day: u16) -> u32 {
     const T: [u32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];

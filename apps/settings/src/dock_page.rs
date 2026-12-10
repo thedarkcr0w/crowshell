@@ -57,8 +57,9 @@ const TASKBAR: usize = 13;
 const NO_EXPLORER: usize = 14;
 const CLASSIC: usize = 15;
 const END_TASK: usize = 16;
+const FOLDERS: usize = 17;
 
-const SWITCHES: [Switch; 17] = [
+const SWITCHES: [Switch; 18] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -161,6 +162,13 @@ const SWITCHES: [Switch; 17] = [
         title: "End task",
         sub: "In the menu of an app on the dock, for one that doesn't answer",
         flag: |s| &mut s.end_task,
+    },
+    Switch {
+        glyph: '\u{E8B7}',
+        title: "Folders of other programs open in Files",
+        sub: "While Explorer is off: its window for \u{201C}Show in folder\u{201D} is closed, \
+              and Files shows the folder",
+        flag: |s| &mut s.folder_windows,
     },
 ];
 
@@ -405,7 +413,12 @@ impl Source for DockPage {
             ),
             Group::new(
                 "CrowShell",
-                vec![sign_in, switch(&s, TASKBAR), switch(&s, NO_EXPLORER)],
+                vec![
+                    sign_in,
+                    switch(&s, TASKBAR),
+                    switch(&s, NO_EXPLORER),
+                    switch(&s, FOLDERS),
+                ],
             ),
         ]);
         groups
