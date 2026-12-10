@@ -3467,6 +3467,11 @@ impl WindowHandler for App {
                     Some(Action::About) => {
                         companion("crowshell-settings.exe system", "ms-settings:about");
                     }
+                    Some(Action::Lock) => {
+                        if let Err(e) = crow_win32::session::lock() {
+                            eprintln!("could not lock: {e}");
+                        }
+                    }
                     Some(Action::SwitchOpenNext) => self.open_switcher(true),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false),
                     Some(Action::SwitchNext | Action::SwitchPrev) => {
