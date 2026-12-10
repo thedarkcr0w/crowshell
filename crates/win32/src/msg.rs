@@ -198,8 +198,11 @@ pub fn register(name: &str) -> u32 {
     }
 }
 
+/// When, and what is to be done then.
+type Quiet = (Instant, fn());
+
 thread_local! {
-    static QUIET: Cell<Option<(Instant, fn())>> = const { Cell::new(None) };
+    static QUIET: Cell<Option<Quiet>> = const { Cell::new(None) };
 }
 
 /// Has this thread's message loop call `f` in `ms` milliseconds, once, unless it is asked

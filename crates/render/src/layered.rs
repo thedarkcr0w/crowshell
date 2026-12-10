@@ -724,7 +724,8 @@ mod tests {
     }
 
     fn pixels(s: &LayeredSurface) -> Vec<u32> {
-        let t = s.target.as_ref().expect("drawn");
+        let t = s.target.it.borrow();
+        let t = t.as_ref().expect("drawn");
         let (w, h) = (t.size.0 as i32, t.size.1 as i32);
         let dib = Dib::new(w, h).unwrap();
         // SAFETY: two live DCs of at least that size; afterwards the section's `w` x `h`
@@ -801,6 +802,93 @@ mod tests {
                 );
             }
             all.put_away();
+        }
+    }
+
+    /// What gives memory back changes nothing that is seen.
+    #[test]
+    fn resting_changes_no_pixel() {
+        use crow_win32::{Window, WindowClass, WindowKind, WindowOptions};
+        let r = Renderer::new().unwrap();
+        let class = WindowClass::register("CrowShell.LayeredRestTest").unwrap();
+        let options = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredPopup, // created hidden, and stays so
+            width_dips: 1.0,
+            height_dips: 1.0,
+            no_redirection_bitmap: false,
+        };
+        let window = Window::create(&class, &options, Box::new(Nothing)).unwrap();
+        let font = r
+            .text_style("Segoe UI", 13.0, crate::WEIGHT_NORMAL, crate::Align::Center)
+            .unwrap();
+        let (at, card) = (px(0, 0, 400, 64), Rect::new(144.0, 12.0, 110.0, 40.0));
+        let mut s = LayeredSurface::seldom(window.win());
+        s.draw(&r, at, 96, |c| {
+            scene(c, &font, "a name that does not fit in it")
+        })
+        .unwrap();
+        let before = pixels(&s);
+        target::rest();
+        assert_eq!(pixels(&s), before);
+        s.draw_part(at, 96, card, |c| {
+            scene(c, &font, "a name that does not fit in it")
+        })
+        .unwrap();
+        assert_eq!(pixels(&s).len(), before.len());
+        // After a while there is nothing to draw a part of.
+        s.target
+            .at
+            .set(Instant::now().checked_sub(Duration::from_secs(9)));
+        target::rest();
+        assert!(s.target.kept().is_none() && !s.present().unwrap());
+        let part = s.draw_part(at, 96, card, |_| ()).unwrap();
+        assert_eq!(part, Frame::DeviceLost);
+        s.draw(&r, at, 96, |c| {
+            scene(c, &font, "a name that does not fit in it")
+        })
+        .unwrap();
+        assert_eq!(pixels(&s), before);
+    }
+
+    /// Under something opaque, it doesn't matter whether there is a shadow.
+    #[test]
+    fn a_shadow_around_is_the_shadow() {
+        use crow_win32::{Window, WindowClass, WindowKind, WindowOptions};
+        let r = Renderer::new().unwrap();
+        let class = WindowClass::register("CrowShell.LayeredShadowTest").unwrap();
+        let options = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredPopup, // created hidden, and stays so
+            width_dips: 1.0,
+            height_dips: 1.0,
+            no_redirection_bitmap: false,
+        };
+        let window = Window::create(&class, &options, Box::new(Nothing)).unwrap();
+        for (dpi, rect) in [
+            (96u32, Rect::new(28.0, 28.0, 200.0, 120.0)),
+            (120, Rect::new(28.0, 28.0, 201.0, 121.0)),
+            (144, Rect::new(28.5, 27.0, 200.0, 60.0)),
+            (168, Rect::new(28.0, 28.0, 200.0, 30.0)), // all of it corners
+        ] {
+            let at = px(0, 0, 260 * dpi as i32 / 96, 190 * dpi as i32 / 96);
+            let black = Color::rgba(0, 0, 0, 0.45);
+            let solid = Color::rgba(30, 60, 90, 1.0);
+            let mut plain = LayeredSurface::new(window.win());
+            plain
+                .draw(&r, at, dpi, |c| {
+                    c.shadow(rect, 20.0, 8.0, 28.0, black);
+                    c.fill_round_rect(rect, 20.0, solid);
+                })
+                .unwrap();
+            let mut around = LayeredSurface::new(window.win());
+            around
+                .draw(&r, at, dpi, |c| {
+                    c.shadow_around(rect, 20.0, 8.0, 28.0, black);
+                    c.fill_round_rect(rect, 20.0, solid);
+                })
+                .unwrap();
+            assert_eq!(pixels(&plain), pixels(&around), "at {dpi} DPI");
         }
     }
 }

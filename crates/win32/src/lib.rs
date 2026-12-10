@@ -162,7 +162,6 @@ pub mod sound;
 pub mod soundscheme;
 pub mod speech;
 pub mod spell;
-pub mod spill;
 pub mod startup;
 pub mod sysinfo;
 mod sysparam;

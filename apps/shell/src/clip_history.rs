@@ -4,8 +4,9 @@
 //! rest lives in memory and is gone when the dock exits. The clipboard reader skips what apps
 //! mark private (see `crow_win32::clipboard::read`).
 //!
-//! Pictures are kept compressed, in temporary files only the dock can read (`crow_win32::spill`):
-//! the clipboard has them as plain pixels, 15 MB for a screenshot at 2560 x 1440.
+//! Pictures are kept compressed, in memory only (they can be private): the clipboard has them as
+//! plain pixels, 15 MB for a screenshot at 2560 x 1440, and thirty of those would be most of
+//! what the dock uses. Those that take more than [`MAX_BYTES`] together make the oldest go.
 
 use std::hash::{DefaultHasher, Hasher};
 use std::rc::Rc;
@@ -15,10 +16,11 @@ use std::time::Instant;
 use crow_render::Pixels;
 use crow_win32::clipboard::Clip;
 use crow_win32::compress;
-use crow_win32::spill::Spilled;
 
 /// Unpinned items kept, unless the user says how many.
 const MAX: usize = 30;
+/// How much memory the unpinned pictures may take, compressed.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 const THUMB_W: u32 = 340;
 const THUMB_H: u32 = 180;
 
@@ -67,9 +69,7 @@ pub struct Picture {
 
 enum Stored {
     Plain(Arc<Vec<u8>>),
-    /// Compressed, in memory or in a file.
     Packed(Vec<u8>),
-    Away(Spilled),
 }
 
 /// Smaller pictures are not worth a thread.
@@ -98,13 +98,7 @@ impl Picture {
                     if let Some(packed) = compress::pack(&plain)
                         && let Ok(mut stored) = keep.stored.lock()
                     {
-                        *stored = match Spilled::put(&packed) {
-                            Ok(away) => Stored::Away(away),
-                            Err(e) => {
-                                eprintln!("clipboard picture stays in memory: {e}");
-                                Stored::Packed(packed)
-                            }
-                        };
+                        *stored = Stored::Packed(packed);
                     }
                 });
             if let Err(e) = spawned {
@@ -119,10 +113,16 @@ impl Picture {
         match &*self.stored.lock().ok()? {
             Stored::Plain(p) => Some(p.clone()),
             Stored::Packed(p) => compress::unpack(p, self.len).map(Arc::new),
-            Stored::Away(f) => {
-                let packed = f.get().inspect_err(|e| eprintln!("clipboard picture: {e}"));
-                compress::unpack(&packed.ok()?, self.len).map(Arc::new)
-            }
+        }
+    }
+
+    /// How much memory it takes. Nothing yet, while it is being compressed.
+    fn takes(&self) -> usize {
+        match self.stored.lock().as_deref() {
+            Ok(Stored::Plain(p)) if Arc::strong_count(p) > 1 => 0,
+            Ok(Stored::Plain(p)) => p.len(),
+            Ok(Stored::Packed(p)) => p.len(),
+            Err(_) => 0,
         }
     }
 
@@ -204,15 +204,28 @@ impl History {
         true
     }
 
-    /// Keeps so many unpinned items at most, and drops the oldest beyond that.
+    /// Keeps so many unpinned items at most, and drops the oldest beyond that; and the oldest
+    /// pictures beyond [`MAX_BYTES`].
     pub fn keep(&mut self, most: usize) {
         self.most = most;
-        let mut unpinned = 0;
+        self.keep_within(MAX_BYTES);
+    }
+
+    fn keep_within(&mut self, bytes: usize) {
+        let (most, mut unpinned, mut pictures, mut taken) = (self.most, 0, 0, 0);
         self.items.retain(|i| {
             if i.pinned {
                 return true;
             }
             unpinned += 1;
+            if let Content::Image { dib, .. } = &i.content {
+                pictures += 1;
+                taken += dib.takes();
+                // The newest stays, however large it is.
+                if pictures > 1 && taken > bytes {
+                    return false;
+                }
+            }
             unpinned <= most
         });
     }
@@ -455,6 +468,28 @@ mod tests {
     }
 
     #[test]
+    fn the_oldest_pictures_make_room() {
+        let mut h = History::new();
+        for n in 0..4 {
+            // Too small to be compressed: 40 + 4 * 1000 bytes.
+            h.add(Clip::Dib(dib(100, 10, [n, 0, 0])));
+            h.add(Clip::Text(format!("text {n}")));
+        }
+        let pictures = |h: &History| h.view("image").len();
+        h.keep_within(4 * 4040);
+        assert_eq!(pictures(&h), 4);
+        h.keep_within(2 * 4040);
+        assert_eq!(pictures(&h), 2);
+        h.keep_within(1);
+        assert_eq!(pictures(&h), 1, "the newest stays");
+        let Content::Image { dib: last, .. } = &h.view("image")[0].content else {
+            panic!("picture expected");
+        };
+        assert_eq!(last.bytes().unwrap().as_slice(), dib(100, 10, [3, 0, 0]));
+        assert_eq!(h.view("text").len(), 4, "texts are not pictures");
+    }
+
+    #[test]
     fn pictures_are_kept_small_and_come_back_whole() {
         let d = dib(640, 360, [200, 10, 20]);
         let mut h = History::new();
@@ -466,7 +501,6 @@ mod tests {
         let packed = |p: &Picture| match &*p.stored.lock().unwrap() {
             Stored::Plain(_) => None,
             Stored::Packed(p) => Some(p.len()),
-            Stored::Away(f) => Some(f.len()),
         };
         let start = Instant::now();
         while packed(&kept).is_none() && start.elapsed().as_secs() < 10 {
