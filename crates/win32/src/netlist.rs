@@ -210,11 +210,16 @@ fn used(p: &ConnectionProfile, from: DateTime, to: DateTime) -> crate::Result<Us
 
 /// What went through each network in the last `days`, most first.
 pub fn usage(days: u32) -> crate::Result<Vec<Usage>> {
+    usage_since(i64::from(days) * 86_400)
+}
+
+/// [`usage`], in the last so many seconds.
+pub fn usage_since(seconds: i64) -> crate::Result<Vec<Usage>> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let to = DateTime::from_unix_secs(now);
-    let from = DateTime::from_unix_secs(now - i64::from(days) * 86_400);
+    let from = DateTime::from_unix_secs(now - seconds);
     let mut out: Vec<Usage> = Vec::new();
     for p in NetworkInformation::GetConnectionProfiles()? {
         let Ok(u) = used(&p, from, to) else { continue };

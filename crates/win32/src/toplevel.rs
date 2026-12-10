@@ -149,6 +149,42 @@ pub fn covered(win: Hwnd, area: PxRect, see_through: impl Fn(Hwnd) -> bool) -> b
     false
 }
 
+/// [`covered`] for several windows of this program at once, which takes no longer than for one.
+pub fn covered_each(wins: &[(Hwnd, PxRect)], see_through: impl Fn(Hwnd) -> bool) -> Vec<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    let mut left: Vec<Vec<PxRect>> = wins.iter().map(|w| vec![w.1]).collect();
+    let mut met = vec![false; wins.len()];
+    for h in enumerate() {
+        if met.iter().all(|m| *m) {
+            break;
+        }
+        if let Some(i) = wins.iter().position(|w| w.0 == h) {
+            met[i] = true;
+            continue;
+        }
+        if !h.is_visible() || h.is_minimized() {
+            continue;
+        }
+        // SAFETY: stale handles return 0.
+        let ex = unsafe { GetWindowLongPtrW(h.raw(), GWL_EXSTYLE) } as u32;
+        if ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0
+            || h.process_id() == Some(process::current_pid())
+            || dwm::is_cloaked(h)
+            || see_through(h)
+        {
+            continue;
+        }
+        if let Some(r) = dwm::frame_bounds(h).or_else(|| h.rect()) {
+            for (l, met) in left.iter_mut().zip(&met) {
+                if !met {
+                    *l = without(core::mem::take(l), r);
+                }
+            }
+        }
+    }
+    left.iter().map(Vec::is_empty).collect()
+}
+
 /// Posts a message to every window of CrowShell's, in this process and the others.
 pub fn tell_crowshell(id: u32) {
     for h in enumerate() {

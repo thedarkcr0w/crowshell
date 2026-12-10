@@ -141,6 +141,60 @@ fn property(d: &Device, id: u32, extra: &[u8], out: &mut [u8]) -> Option<usize> 
     d.ask(IOCTL_STORAGE_QUERY_PROPERTY, &q, out).ok()
 }
 
+/// What a drive has done since Windows started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    /// Bytes.
+    pub read: u64,
+    pub written: u64,
+    /// How long it had nothing to do, and when that was read, in 100 ns units.
+    pub idle: u64,
+    pub at: u64,
+}
+
+impl Activity {
+    /// Since an earlier reading: bytes read and written per second, and the share of the time
+    /// it was busy (0 to 1).
+    pub fn since(&self, before: &Activity) -> Option<(f64, f64, f64)> {
+        let time = self.at.checked_sub(before.at).filter(|t| *t > 0)? as f64;
+        let rate = |now: u64, then: u64| now.saturating_sub(then) as f64 * 1e7 / time;
+        let idle = self.idle.saturating_sub(before.idle) as f64 / time;
+        Some((
+            rate(self.read, before.read),
+            rate(self.written, before.written),
+            (1.0 - idle).clamp(0.0, 1.0),
+        ))
+    }
+}
+
+/// What the drive with this letter has done. Asking does not wake it.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_disk_performance>
+pub fn activity(letter: char) -> Option<Activity> {
+    use windows::Win32::System::Ioctl::IOCTL_DISK_PERFORMANCE;
+    let d = Device::open(&format!(r"\\.\{letter}:"), 0).ok()?;
+    let mut b = [0u8; 96];
+    let n = d.ask(IOCTL_DISK_PERFORMANCE, &[], &mut b).ok()?;
+    // `DISK_PERFORMANCE`: bytes read and written, time spent reading, writing and idle, four
+    // counts, when that was.
+    let at = |i: usize| le_u64(b.get(..n)?, i);
+    Some(Activity {
+        read: at(0)?,
+        written: at(8)?,
+        idle: at(32)?,
+        at: at(56)?,
+    })
+}
+
+/// The number of the drive that a letter is on.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_storage_get_device_number>
+pub fn number_of(letter: char) -> Option<u32> {
+    use windows::Win32::System::Ioctl::IOCTL_STORAGE_GET_DEVICE_NUMBER;
+    let d = Device::open(&format!(r"\\.\{letter}:"), 0).ok()?;
+    let mut b = [0u8; 12];
+    let n = d.ask(IOCTL_STORAGE_GET_DEVICE_NUMBER, &[], &mut b).ok()?;
+    le_u32(b.get(..n)?, 4)
+}
+
 /// Every drive Windows sees.
 pub fn list() -> Vec<Drive> {
     let mut out = Vec::new();
