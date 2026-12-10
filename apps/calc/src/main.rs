@@ -1,14 +1,14 @@
-//! CrowShell Calculator: standard, scientific, programmer's, dates and units.
+//! CrowShell Calculator: standard, scientific, programmer's, dates, units and graphs.
 //!
 //! What is typed is a whole sum, shown as it is typed and worked out along the way; Enter
 //! keeps it in the history. The keys on the screen type the same things.
 //!
-//! Keys: Enter or = the answer, Esc clear, Ctrl+C copies the answer, Ctrl+1 to 5 what kind of
+//! Keys: Enter or = the answer, Esc clear, Ctrl+C copies the answer, Ctrl+1 to 6 what kind of
 //! calculator, Ctrl+H the history, Ctrl+M/R/P/Q/L memory (store, recall, add, subtract,
 //! clear), F9 the sign. Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
 //!
 //! ```text
-//! crowshell-calc [standard|scientific|programmer|dates|units]
+//! crowshell-calc [standard|scientific|programmer|dates|units|graphs]
 //! crowshell-calc --snapshot out.png [kind] [what to type]
 //! ```
 
@@ -17,6 +17,7 @@
 
 mod dates;
 mod eval;
+mod graph;
 mod number;
 mod units;
 
@@ -37,6 +38,7 @@ use crow_win32::{console, dpi};
 
 use dates::Date;
 use eval::{Angle, Wrong};
+use graph::Graph;
 use number::{Num, grouped};
 use units::KINDS;
 
@@ -79,15 +81,17 @@ enum Mode {
     Programmer,
     Dates,
     Units,
+    Graphs,
 }
 
 impl Mode {
-    const ALL: [(Self, &'static str, char); 5] = [
+    const ALL: [(Self, &'static str, char); 6] = [
         (Self::Standard, "Standard", '\u{E8EF}'),
         (Self::Scientific, "Scientific", '\u{E9D9}'),
         (Self::Programmer, "Programmer", '\u{E943}'),
         (Self::Dates, "Dates", '\u{E787}'),
         (Self::Units, "Units", '\u{ECC6}'),
+        (Self::Graphs, "Graphs", '\u{E9D2}'),
     ];
 
     fn name(self) -> &'static str {
@@ -193,6 +197,7 @@ struct Calc {
     kind: usize,
     unit: usize,
     amount: Field,
+    graph: Graph,
     rows_scroll: f32,
     /// Two dates, and years, months, days: each a number.
     seg: [i32; 9],
@@ -244,6 +249,7 @@ impl Calc {
             kind: 0,
             unit: 0,
             amount: Field::with("1"),
+            graph: Graph::default(),
             rows_scroll: 0.0,
             seg: [y, m, day, y, 12, 31, 0, 1, 0],
             seg_on: 5,
@@ -276,6 +282,7 @@ impl Calc {
                 "kind" => {
                     self.kind = v.parse().ok().filter(|k| *k < KINDS.len()).unwrap_or(0);
                 }
+                "function" => self.graph.load(v),
                 "past" => {
                     if let Some((a, b)) = v.split_once('\t') {
                         self.history.push((a.into(), b.into()));
@@ -297,6 +304,9 @@ impl Calc {
             self.word,
             self.kind
         );
+        for f in self.graph.kept() {
+            s.push_str(&format!("function={f}\n"));
+        }
         for (a, b) in &self.history {
             s.push_str(&format!("past={a}\t{b}\n"));
         }
@@ -721,7 +731,7 @@ impl Calc {
                     d("."),
                 ],
             ),
-            Mode::Dates => (1, Vec::new()),
+            Mode::Dates | Mode::Graphs => (1, Vec::new()),
         }
     }
 
@@ -1223,6 +1233,7 @@ impl Calc {
         match self.mode {
             Mode::Dates => None,
             Mode::Units => Some(&mut self.amount),
+            Mode::Graphs => self.graph.field(),
             _ => Some(&mut self.field),
         }
     }
@@ -1258,7 +1269,7 @@ impl Calc {
         }
         let programmer = self.mode == Mode::Programmer;
         let s: &str = match c {
-            '=' => return self.equals(),
+            '=' if self.mode != Mode::Graphs => return self.equals(),
             '*' => "×",
             '/' => "÷",
             '-' => "−",
@@ -1287,7 +1298,9 @@ impl Calc {
         } else {
             s
         };
-        if self.mode == Mode::Units {
+        if self.mode == Mode::Graphs {
+            self.graph.insert(s);
+        } else if self.mode == Mode::Units {
             if c.is_ascii_digit() || "+-*/.,()^%".contains(c) {
                 self.amount.insert(s);
             }
@@ -1300,17 +1313,18 @@ impl Calc {
     fn key(&mut self, vk: u16, cx: &mut Cx<'_>) -> bool {
         let (ctrl, shift) = (cx.mods.ctrl, cx.mods.shift);
         match vk {
-            0x31..=0x35 if ctrl => self.set_mode(Mode::ALL[(vk - 0x31) as usize].0),
+            0x31..=0x36 if ctrl => self.set_mode(Mode::ALL[(vk - 0x31) as usize].0),
             0x48 if ctrl => self.show_history = !self.show_history,
             0x43 if ctrl => {
                 // Ctrl+C: part of the sum if that is selected, else the answer.
                 let part = self.current().is_some_and(|f| f.has_selection());
-                if !part && cx.copy(&self.answer()) {
+                if !part && self.mode != Mode::Graphs && cx.copy(&self.answer()) {
                     self.say(cx, "Copied");
                     return true;
                 }
                 return false; // the character that follows does it
             }
+            k if self.mode == Mode::Graphs => return self.graph.key(k, cx),
             0x4D if ctrl => self.memory('S'),
             0x52 if ctrl => self.memory('R'),
             0x50 if ctrl => self.memory('+'),
@@ -1491,6 +1505,7 @@ impl App for Calc {
         match self.mode {
             Mode::Dates => self.draw_dates(ui, area),
             Mode::Units => self.draw_units(ui, area),
+            Mode::Graphs => self.graph.draw(ui, area),
             _ => self.draw_sums(ui, area),
         }
         if wide {
@@ -1503,6 +1518,9 @@ impl App for Calc {
     }
 
     fn cursor(&self, _x: f32, _y: f32, over: Option<Id>) -> Cursor {
+        if self.mode == Mode::Graphs {
+            return self.graph.cursor(over);
+        }
         match over {
             Some(INPUT) => Cursor::Text,
             _ => Cursor::Arrow,
@@ -1510,6 +1528,9 @@ impl App for Calc {
     }
 
     fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool {
+        if self.mode == Mode::Graphs && self.graph.on(&ev, cx) {
+            return true;
+        }
         match ev {
             Ev::Start => {
                 if cx.win.is_some() {
@@ -1585,7 +1606,7 @@ impl App for Calc {
                 _ => return false,
             },
             Ev::Down { .. } => return false,
-            Ev::Move { x, .. } => {
+            Ev::Move { x, .. } if self.mode != Mode::Graphs => {
                 let Calc {
                     mode,
                     field,
@@ -1620,7 +1641,7 @@ impl App for Calc {
                     self.unit = 0;
                     self.rows_scroll = 0.0;
                 }
-                _ => self.set_mode(Mode::ALL[(i - PICK_MODE).min(4)].0),
+                _ => self.set_mode(Mode::ALL[(i - PICK_MODE).min(5)].0),
             },
             Ev::Key(vk) => return self.key(vk, cx),
             Ev::Char(c) => self.char(c, cx),
@@ -1658,16 +1679,26 @@ fn options() -> app::Options {
 fn snapshot(out: &str, c: &mut Calc, r: &Renderer, args: &[String]) -> crow_win32::Result<()> {
     let wide = std::env::var_os("CROWSHELL_SNAPSHOT_WIDE").is_some();
     let size = if wide { (760.0, SIZE.1) } else { SIZE };
+    let at = std::env::var("CROWSHELL_SNAPSHOT_AT").ok();
     app::snapshot(out, size, r, c, |d| {
         for a in args {
             if let Some(m) = Mode::by_name(a) {
                 d.app.set_mode(m);
                 let _ = d.draw();
+            } else if a == "+" && d.app.mode == Mode::Graphs {
+                d.tell(Ev::Key(VK_RETURN.0));
             } else if a == "hex" {
                 d.app.set_base(16);
             } else {
                 d.type_text(a);
             }
+        }
+        // The mouse in the graph.
+        if let Some((x, y)) = at.as_deref().and_then(|a| a.split_once(',')) {
+            let _ = d.draw();
+            d.hover = Some(graph::PLOT);
+            let at = |s: &str| s.parse().unwrap_or(0.0);
+            d.tell(Ev::Move { x: at(x), y: at(y) });
         }
     })
 }
