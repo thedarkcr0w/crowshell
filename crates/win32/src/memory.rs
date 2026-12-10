@@ -152,8 +152,9 @@ mod tests {
         assert!(before.0.committed >= before.0.used);
         let m = before.1;
         assert!(m.images > 3 && m.image_data > 0 && m.stacks > 0 && m.private > 0);
-        let big = std::hint::black_box(vec![1u8; 4 << 20]);
-        assert!(heaps().used >= before.0.used + (4 << 20));
+        // So much that what other tests do meanwhile doesn't matter.
+        let big = std::hint::black_box(vec![1u8; 64 << 20]);
+        assert!(heaps().used >= 64 << 20);
         drop(big);
     }
 }
