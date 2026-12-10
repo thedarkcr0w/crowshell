@@ -8,9 +8,11 @@ use crow_config::Settings;
 use crow_config::magnifier::{Filter as Colors, Magnifier};
 use crow_win32::access::{self, CONTRAST, Filter, Flash, Keys, MouseSpeed, Prefs, bit};
 use crow_win32::magnify::{self, Command};
+use crow_win32::ownpage::{self, Own};
 use crow_win32::{Win, elevated};
 
-use crate::page::{Button, Group, Note, Row, Source, Worker, button, choice};
+use crate::owned::{self, Switch as OwnSwitch, switch};
+use crate::page::{Button, Group, Note, Row, Source, Worker, button, choice, spot};
 
 /// Percent.
 const SIZES: [(u32, &str); 7] = [
@@ -99,9 +101,10 @@ enum Switch {
     Descriptions,
     PrintScreen,
     Hover,
+    Indicator,
 }
 
-const ALL: [Switch; 9] = [
+const ALL: [Switch; 10] = [
     Switch::Colors,
     Switch::Animations,
     Switch::Backgrounds,
@@ -111,10 +114,121 @@ const ALL: [Switch; 9] = [
     Switch::Descriptions,
     Switch::PrintScreen,
     Switch::Hover,
+    Switch::Indicator,
 ];
 
 /// Narrator's name in Ease of Access.
 const NARRATOR: &str = "Narrator";
+/// The text cursor indicator's.
+const INDICATOR: &str = "cursorindicator";
+
+const NARRATOR_SWITCHES: [OwnSwitch; 7] = [
+    switch(
+        ownpage::NARRATOR_KEYS,
+        '\u{E765}',
+        "Ctrl+Windows+Enter starts Narrator",
+        "And stops it",
+    ),
+    switch(
+        ownpage::NARRATOR_LETTERS,
+        '\u{E8D2}',
+        "Say letters as you type",
+        "Also numbers and signs",
+    ),
+    switch(ownpage::NARRATOR_WORDS, '\u{E8D2}', "Say words as you type", ""),
+    switch(
+        ownpage::NARRATOR_HINTS,
+        '\u{E82F}',
+        "Say how things are used",
+        "Buttons, lists and so on",
+    ),
+    switch(
+        ownpage::NARRATOR_QUIETER,
+        '\u{E767}',
+        "Other apps are quieter while it speaks",
+        "",
+    ),
+    switch(
+        ownpage::NARRATOR_FRAME,
+        '\u{E739}',
+        "A frame around what it reads",
+        "Narrator's cursor",
+    ),
+    switch(
+        ownpage::NARRATOR_MOUSE,
+        '\u{E962}',
+        "It follows the mouse",
+        "And reads what is under the pointer",
+    ),
+];
+/// How fast it speaks, and how much it says.
+const NARRATOR_SPEEDS: [(u32, &str); 4] = [(5, "Slowly"), (10, "Normal"), (14, "Fast"), (18, "Faster")];
+const NARRATOR_MUCH: [(u32, &str); 5] = [
+    (1, "Text only"),
+    (2, "Less"),
+    (3, "Normal"),
+    (4, "More"),
+    (5, "All"),
+];
+
+/// The colors of captions: the numbers of `ClosedCaptionColor`.
+/// <https://learn.microsoft.com/en-us/uwp/api/windows.media.closedcaptioning.closedcaptioncolor>
+const CAPTION_COLORS: [(u32, (u8, u8, u8)); 8] = [
+    (1, (255, 255, 255)),
+    (2, (0, 0, 0)),
+    (3, (255, 0, 0)),
+    (4, (0, 255, 0)),
+    (5, (0, 0, 255)),
+    (6, (255, 255, 0)),
+    (7, (255, 0, 255)),
+    (8, (0, 255, 255)),
+];
+/// The other looks of captions, with the numbers of the enumerations there.
+const CAPTION_LOOKS: [(Own, char, &str, &[(u32, &str)]); 5] = [
+    (
+        ownpage::CAPTION_SIZE,
+        '\u{E8E9}',
+        "Size",
+        &[(0, "The film's"), (1, "50%"), (2, "100%"), (3, "150%"), (4, "200%")],
+    ),
+    (
+        ownpage::CAPTION_STYLE,
+        '\u{E8D2}',
+        "Letters",
+        &[
+            (0, "The film's"),
+            (2, "Serifs"),
+            (4, "Plain"),
+            (3, "Typewriter"),
+            (5, "Casual"),
+            (6, "Script"),
+        ],
+    ),
+    (
+        ownpage::CAPTION_EDGE,
+        '\u{E739}',
+        "Edges",
+        &[
+            (0, "The film's"),
+            (1, "None"),
+            (2, "Raised"),
+            (4, "Outline"),
+            (5, "Shadow"),
+        ],
+    ),
+    (
+        ownpage::CAPTION_CLEAR,
+        '\u{E793}',
+        "How solid the letters are",
+        &[(0, "The film's"), (1, "Solid"), (2, "75%"), (3, "25%")],
+    ),
+    (
+        ownpage::CAPTION_BACK_CLEAR,
+        '\u{E793}',
+        "How solid what is behind them is",
+        &[(0, "The film's"), (1, "Solid"), (2, "75%"), (3, "25%"), (4, "Not at all")],
+    ),
+];
 
 const HELPERS: [Keys; 4] = [Keys::Sticky, Keys::Filter, Keys::Toggle, Keys::Mouse];
 
@@ -223,6 +337,8 @@ const NARRATE: usize = 3;
 const MAGNIFIER: usize = 4;
 const KEYBOARD: usize = 5;
 const CHARACTERS: usize = 6;
+const LIVE_CAPTIONS: usize = 7;
+const VOICE_ACCESS: usize = 8;
 
 const SIZE: usize = 10;
 const THEME: usize = 20;
@@ -244,6 +360,13 @@ const SWITCH: usize = 200;
 /// Twenty for each helper: its own switch, then its options.
 const FLAG: usize = 300;
 const EACH: usize = 20;
+/// Narrator's switches, then its choices.
+const READER: usize = 1000;
+const READER_SPEED: usize = 1020;
+const READER_MUCH: usize = 1030;
+/// Captions' colors, ten for each, then twenty for each other look.
+const COLOR: usize = 1100;
+const LOOK: usize = 1200;
 
 pub struct AccessPage {
     prefs: Prefs,
@@ -293,6 +416,7 @@ impl AccessPage {
             Switch::Descriptions => self.prefs.audio_description,
             Switch::PrintScreen => Some(Settings::load().print_screen),
             Switch::Hover => self.prefs.hover_activates,
+            Switch::Indicator => Some(access::starts_at_sign_in(INDICATOR)),
         }
     }
 
@@ -316,6 +440,7 @@ impl AccessPage {
             Switch::ShowSounds => access::set_show_sounds(on),
             Switch::Descriptions => access::set_audio_description(on),
             Switch::Hover => access::set_hover_activates(on),
+            Switch::Indicator => access::set_starts_at_sign_in(INDICATOR, on),
         };
         Some(said(r))
     }
@@ -410,6 +535,12 @@ impl AccessPage {
                 BLINKS,
             )),
         );
+        rows.push(self.switch(
+            Switch::Indicator,
+            '\u{E8AC}',
+            "A mark at the text cursor",
+            "Windows' colored one, from the next sign-in on",
+        ));
         rows.push(
             Row::new(
                 '\u{E739}',
@@ -490,6 +621,20 @@ impl AccessPage {
                     "When you sign in, and on the sign-in screen",
                 ),
                 tool(
+                    '\u{E7F0}',
+                    "Live captions",
+                    "Writes what is spoken, in any app. Windows' own; it may fetch a language",
+                    "Start",
+                    LIVE_CAPTIONS,
+                ),
+                tool(
+                    '\u{E720}',
+                    "Voice access",
+                    "Use the PC by speaking. Windows' own; it may fetch a language",
+                    "Start",
+                    VOICE_ACCESS,
+                ),
+                tool(
                     '\u{E720}',
                     "Voices",
                     "Who reads, and how fast",
@@ -523,9 +668,45 @@ impl AccessPage {
             ),
         ];
         Group::new("Hearing", rows).about(
-            "Mono sound and how captions look are set in Windows' own Settings only: Windows \
-             has no way for other programs.",
+            "Mono sound is set in Windows' own Settings only: Windows has no way for other \
+             programs.",
         )
+    }
+
+    fn captions(&self) -> Group {
+        let colors = |own: Own, id: usize| {
+            let now = own.get();
+            let mut v = vec![choice("The film's", now == 0, id)];
+            v.extend(CAPTION_COLORS.iter().enumerate().map(|(i, (n, (r, g, b)))| {
+                spot(crow_render::Color::rgba(*r, *g, *b, 1.0), now == *n, id + 1 + i)
+            }));
+            v
+        };
+        let mut rows = vec![
+            Row::new('\u{E790}', "Color", "Of the letters")
+                .with(colors(ownpage::CAPTION_COLOR, COLOR)),
+            Row::new('\u{E790}', "Behind them", "The color of the box")
+                .with(colors(ownpage::CAPTION_BACK, COLOR + 10)),
+        ];
+        for (i, (own, glyph, title, all)) in CAPTION_LOOKS.iter().enumerate() {
+            let buttons = choices(all, Some(&own.get()), LOOK + i * EACH);
+            rows.push(Row::new(*glyph, *title, "").with(buttons));
+        }
+        Group::new("Captions in films", rows)
+            .about("In Windows' apps and those that go by it, from the next film on.")
+    }
+
+    fn reader(&self) -> Group {
+        let speed = nearest(&NARRATOR_SPEEDS, Some(ownpage::NARRATOR_SPEED.get()));
+        let much = ownpage::NARRATOR_SAYS.get();
+        let mut rows = vec![
+            Row::new('\u{E7F3}', "It speaks", "")
+                .with(choices(&NARRATOR_SPEEDS, speed.as_ref(), READER_SPEED)),
+            Row::new('\u{E7F3}', "It says", "Of what is on the screen")
+                .with(choices(&NARRATOR_MUCH, Some(&much), READER_MUCH)),
+        ];
+        rows.extend(owned::rows(&NARRATOR_SWITCHES, READER));
+        Group::new("Narrator", rows).about("It looks at these when it starts.")
     }
 
     /// A helper, and its options when they are open.
@@ -739,6 +920,30 @@ impl AccessPage {
                 Some(None)
             }
             SWITCH..FLAG => self.flip(*ALL.get(id - SWITCH)?),
+            READER..READER_SPEED => owned::click(&NARRATOR_SWITCHES, id - READER),
+            READER_SPEED..READER_MUCH => {
+                let v = at(&NARRATOR_SPEEDS, id, READER_SPEED)?;
+                Some(said(ownpage::NARRATOR_SPEED.set(v)))
+            }
+            READER_MUCH..COLOR => {
+                let v = at(&NARRATOR_MUCH, id, READER_MUCH)?;
+                Some(said(ownpage::NARRATOR_SAYS.set(v)))
+            }
+            COLOR..LOOK => {
+                let own = match id {
+                    _ if id < COLOR + 10 => ownpage::CAPTION_COLOR,
+                    _ => ownpage::CAPTION_BACK,
+                };
+                let v = match (id - COLOR) % 10 {
+                    0 => 0,
+                    i => CAPTION_COLORS.get(i - 1)?.0,
+                };
+                Some(said(own.set(v)))
+            }
+            LOOK.. => {
+                let (own, _, _, all) = CAPTION_LOOKS.get((id - LOOK) / EACH)?;
+                Some(said(own.set(all.get((id - LOOK) % EACH)?.0)))
+            }
             FLAG.. => {
                 let (n, i) = ((id - FLAG) / EACH, (id - FLAG) % EACH);
                 let k = *HELPERS.get(n)?;
@@ -794,6 +999,8 @@ impl Source for AccessPage {
             self.seeing(),
             self.helpers(),
             self.hearing(),
+            self.captions(),
+            self.reader(),
             self.keyboard(),
             self.mouse(),
         ]
@@ -816,6 +1023,14 @@ impl Source for AccessPage {
             MAGNIFIER => crate::open_ours("crowshell-magnifier.exe"),
             KEYBOARD => crate::open_ours("crowshell-osk.exe"),
             CHARACTERS => crate::open_ours("crowshell-charmap.exe"),
+            LIVE_CAPTIONS => {
+                let exe = elevated::system32("LiveCaptions.exe");
+                said(crow_win32::shell::run(&exe, ""))
+            }
+            VOICE_ACCESS => {
+                let exe = elevated::system32("VoiceAccess.exe");
+                said(crow_win32::shell::run(&exe, ""))
+            }
             id => self.pick(id).flatten(),
         };
         self.refresh();
@@ -833,6 +1048,9 @@ mod tests {
         assert!(THEME + 1 + CONTRAST.len() <= KIND);
         assert!(KIND + Colors::ALL.len() <= STRENGTH);
         assert!(SWITCH + ALL.len() <= FLAG);
+        assert!(FLAG + HELPERS.len() * EACH <= READER);
+        assert!(READER + NARRATOR_SWITCHES.len() <= READER_SPEED);
+        assert!(CAPTION_COLORS.len() < 10);
         for k in HELPERS {
             assert!(options(k).len() < EACH);
             // Each option is listed once.
@@ -859,7 +1077,7 @@ mod tests {
         for open in [None, Some(Keys::Filter), Some(Keys::Mouse)] {
             p.open = open;
             let groups = p.groups();
-            assert_eq!(groups.len(), 5);
+            assert_eq!(groups.len(), 7);
             assert!(groups.iter().all(|g| !g.rows.is_empty()));
         }
     }

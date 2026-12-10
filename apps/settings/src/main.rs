@@ -124,6 +124,7 @@ mod nav;
 mod net_admin;
 mod network_page;
 mod notes_page;
+mod owned;
 mod page;
 mod passwords_page;
 mod peripherals_page;

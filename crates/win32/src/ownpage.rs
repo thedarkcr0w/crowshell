@@ -20,6 +20,8 @@ pub struct Own {
     or: u32,
     /// Windows keeps it as text.
     text: bool,
+    /// Only 1 is on.
+    strict: bool,
 }
 
 impl Own {
@@ -29,6 +31,14 @@ impl Own {
             name,
             or,
             text: false,
+            strict: false,
+        }
+    }
+
+    const fn strict(self) -> Self {
+        Self {
+            strict: true,
+            ..self
         }
     }
 
@@ -46,7 +56,10 @@ impl Own {
     }
 
     pub fn on(self) -> bool {
-        self.get() != 0
+        match self.strict {
+            true => self.get() == 1,
+            false => self.get() != 0,
+        }
     }
 
     pub fn set(self, v: u32) -> crate::Result<()> {
@@ -133,7 +146,8 @@ pub const TAILORED: Own = Own::new(
     r"Software\Microsoft\Windows\CurrentVersion\Privacy",
     "TailoredExperiencesWithDiagnosticDataEnabled",
     1,
-);
+)
+.strict();
 pub const TYPING_HELP: Own = Own::new(r"Software\Microsoft\Input\TIPC", "Enabled", 0);
 pub const TIPS: Own = Own::new(DELIVERY, "SubscribedContent-338389Enabled", 1);
 pub const WELCOME: Own = Own::new(DELIVERY, "SubscribedContent-310093Enabled", 1);

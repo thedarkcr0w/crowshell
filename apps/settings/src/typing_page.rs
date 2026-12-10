@@ -5,9 +5,10 @@ use std::path::PathBuf;
 
 use crow_config::Settings;
 use crow_win32::inputprefs;
-use crow_win32::ownpage::{self, ChangeKeys, Own};
+use crow_win32::ownpage::{self, ChangeKeys};
 use crow_win32::{Hwnd, Win, msg};
 
+use crate::owned::{self, Switch, switch};
 use crate::page::{Armed, Group, Note, Row, Source, button, choice};
 
 const WORDS: usize = 1;
@@ -24,23 +25,6 @@ const SWITCH: usize = 100;
 
 /// How many copies are remembered.
 const MANY: [u32; 4] = [15, 30, 60, 120];
-
-/// What Windows keeps as a switch, and how it reads.
-struct Switch {
-    own: Own,
-    glyph: char,
-    title: &'static str,
-    sub: &'static str,
-}
-
-const fn switch(own: Own, glyph: char, title: &'static str, sub: &'static str) -> Switch {
-    Switch {
-        own,
-        glyph,
-        title,
-        sub,
-    }
-}
 
 const TYPING: [Switch; 5] = [
     switch(
@@ -110,10 +94,20 @@ const TOUCH: [Switch; 7] = [
     switch(ownpage::TOUCH_SOUND, '\u{E767}', "Sounds of the keys", ""),
 ];
 
-/// What Windows really does with one, where it looks at an older one too.
-fn set(own: Own) -> crow_win32::Result<()> {
-    own.flip()
-}
+const COPIES: [Switch; 2] = [
+    switch(
+        ownpage::CLIPBOARD_HISTORY,
+        '\u{E77F}',
+        "Windows' own history",
+        "Nothing here shows it: CrowShell has its own",
+    ),
+    switch(
+        ownpage::CLIPBOARD_SENT,
+        '\u{E753}',
+        "To your other devices",
+        "Microsoft sends what is copied to them, with a Microsoft account",
+    ),
+];
 
 /// The lists of words the user taught Windows' spelling, one for each language.
 /// <https://learn.microsoft.com/en-us/windows/win32/intl/about-the-spell-checker-api>
@@ -140,17 +134,8 @@ impl TypingPage {
         Self::default()
     }
 
-    fn switches(all: &[Switch], from: usize) -> Vec<Row> {
-        all.iter()
-            .enumerate()
-            .map(|(i, s)| {
-                Row::new(s.glyph, s.title, s.sub).switched(s.own.on(), SWITCH + from + i)
-            })
-            .collect()
-    }
-
     fn typing(&self) -> Group {
-        let mut rows = Self::switches(&TYPING, 0);
+        let mut rows = owned::rows(&TYPING, SWITCH);
         let words = taught();
         rows.push(match words.is_empty() {
             true => Row::new('\u{E82D}', "Words you taught it", "None yet"),
@@ -254,22 +239,7 @@ impl TypingPage {
             .with(vec![self.armed.button("Forget", FORGET)]),
         );
         let at = SWITCH + TYPING.len() + TOUCH.len();
-        rows.push(
-            Row::new(
-                '\u{E77F}',
-                "Windows' own history",
-                "Nothing here shows it: CrowShell has its own",
-            )
-            .switched(ownpage::CLIPBOARD_HISTORY.on(), at),
-        );
-        rows.push(
-            Row::new(
-                '\u{E753}',
-                "To your other devices",
-                "Microsoft sends what is copied to them, with a Microsoft account",
-            )
-            .switched(ownpage::CLIPBOARD_SENT.on(), at + 1),
-        );
+        rows.extend(owned::rows(&COPIES, at));
         Group::new("Clipboard", rows)
     }
 }
@@ -277,7 +247,7 @@ impl TypingPage {
 impl Source for TypingPage {
     fn groups(&mut self) -> Vec<Group> {
         let touch = match inputprefs::others().touch {
-            true => Group::new("Touch keyboard", Self::switches(&TOUCH, TYPING.len())),
+            true => Group::new("Touch keyboard", owned::rows(&TOUCH, SWITCH + TYPING.len())),
             false => Group::new(
                 "Touch keyboard",
                 vec![Row::new(
@@ -348,10 +318,10 @@ impl Source for TypingPage {
             }
             _ => {
                 let i = id.checked_sub(SWITCH)?;
-                let own = TYPING.iter().chain(&TOUCH).map(|s| s.own).nth(i);
-                let more = [ownpage::CLIPBOARD_HISTORY, ownpage::CLIPBOARD_SENT];
-                let at = TYPING.len() + TOUCH.len();
-                note(set(own.or_else(|| more.get(i - at).copied())?))
+                let at = TYPING.len();
+                owned::click(&TYPING, i)
+                    .or_else(|| owned::click(&TOUCH, i - at))
+                    .or_else(|| owned::click(&COPIES, i - at - TOUCH.len()))?
             }
         }
     }
