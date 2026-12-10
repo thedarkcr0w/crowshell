@@ -94,7 +94,7 @@ impl<S: Source> ListPage<S> {
             sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
             glyph: r.text_style(FONT_ICONS, 18.0, N, Align::Center)?,
             button: r.text_style(FONT, 12.0, B, Align::Center)?,
-            measure: Renderer::new()?,
+            measure: r.clone(),
         };
         p.reload();
         Ok(p)

@@ -280,7 +280,8 @@ struct Model {
 }
 
 impl Model {
-    fn new() -> crow_render::Result<Self> {
+    /// Opens on `section` (only that page is read).
+    fn new(section: usize) -> crow_render::Result<Self> {
         let r = Renderer::new()?;
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         let st = Styles {
@@ -328,7 +329,7 @@ impl Model {
             scroll: 0.0,
         })
         .map(|mut m| {
-            m.open_section(SEC_SYSTEM);
+            m.open_section(section);
             m
         })
     }
@@ -1787,7 +1788,11 @@ impl WindowHandler for App {
                         a.table.wheel(notches, area);
                     }
                 } else {
+                    let before = self.model.scroll;
                     self.model.scroll_by(notches, size);
+                    if self.model.scroll == before {
+                        return Some(0);
+                    }
                 }
                 win.invalidate();
                 Some(0)
@@ -1976,10 +1981,7 @@ fn run(section: usize) -> crow_win32::Result<()> {
         height_dips: 760.0,
         no_redirection_bitmap: false,
     };
-    let mut model = Model::new()?;
-    if section != SEC_SYSTEM {
-        model.open_section(section);
-    }
+    let model = Model::new(section)?;
     let app = App {
         model,
         surface: None,
@@ -2009,14 +2011,13 @@ fn run(section: usize) -> crow_win32::Result<()> {
 /// CROWSHELL_SNAPSHOT_DISPLAY_DEMO shows the Display page's countdown and rate list (nothing
 /// is changed).
 fn snapshot(path: &str) -> crow_win32::Result<()> {
-    let mut m = Model::new()?;
-    m.opaque = true;
     let section = std::env::var("CROWSHELL_SNAPSHOT_SECTION")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
         .min(SECTIONS.len() - 1);
-    m.open_section(section);
+    let mut m = Model::new(section)?;
+    m.opaque = true;
     // CROWSHELL_SNAPSHOT_WIFI_DEMO: the Wi-Fi page with made-up networks (nothing is read or
     // changed), a password being typed for the second one.
     if std::env::var_os("CROWSHELL_SNAPSHOT_WIFI_DEMO").is_some()

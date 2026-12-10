@@ -1772,6 +1772,7 @@ impl WindowHandler for App {
                 let Some(t) = self.model.tabs.get_mut(active) else {
                     return Some(0);
                 };
+                let before = t.offset;
                 if t.term.alt_screen() {
                     // Full-screen programs scroll with the arrow keys.
                     let seq: &[u8] = match (up, t.term.app_cursor) {
@@ -1781,13 +1782,18 @@ impl WindowHandler for App {
                         (false, false) => b"\x1b[B",
                     };
                     let bytes = seq.repeat(lines);
-                    self.model.send(&bytes);
+                    if self.model.send(&bytes) {
+                        win.invalidate();
+                    }
+                    return Some(0);
                 } else if up {
                     t.offset = (t.offset + lines).min(t.term.scrollback.len());
                 } else {
                     t.offset = t.offset.saturating_sub(lines);
                 }
-                win.invalidate();
+                if self.model.tabs.get(active).map(|t| t.offset) != Some(before) {
+                    win.invalidate();
+                }
                 Some(0)
             }
             menu::PICKED => {

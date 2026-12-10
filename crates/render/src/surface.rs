@@ -457,3 +457,80 @@ fn paint(
     }
     t.present(win, px)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crow_win32::{Msg, Window, WindowClass, WindowHandler, WindowOptions};
+    use windows::Win32::Graphics::Gdi::GetPixel;
+
+    struct Nothing;
+
+    impl WindowHandler for Nothing {
+        fn on_message(&mut self, _: Win, _: Msg) -> Option<isize> {
+            None
+        }
+    }
+
+    /// A pixel of the last frame, as (red, green, blue).
+    fn pixel(s: &Surface, x: i32, y: i32) -> (u8, u8, u8) {
+        let Some(Output::Copy(t, _)) = s.target.as_ref().map(|t| &t.output) else {
+            panic!("not drawn in software");
+        };
+        // SAFETY: nothing is being drawn; the DC is released below.
+        unsafe {
+            let dc = t.GetDC(false).unwrap();
+            let c = GetPixel(dc, x, y).0;
+            t.ReleaseDC(None).unwrap();
+            (c as u8, (c >> 8) as u8, (c >> 16) as u8)
+        }
+    }
+
+    /// The window is never shown.
+    #[test]
+    fn a_part_is_drawn_and_the_rest_kept() {
+        let class = WindowClass::register("CrowShell.SurfaceTest").unwrap();
+        let opts = WindowOptions {
+            title: String::new(),
+            kind: Default::default(),
+            width_dips: 300.0,
+            height_dips: 200.0,
+            no_redirection_bitmap: false,
+        };
+        let window = Window::create(&class, &opts, Box::new(Nothing)).unwrap();
+        let r = Renderer::new().unwrap();
+        let mut s = Surface::new(window.win(), Backend::Software);
+        let red = Color::rgba(255, 0, 0, 1.0);
+        let blue = Color::rgba(0, 0, 255, 1.0);
+        let part = Rect::new(10.0, 10.0, 50.0, 50.0);
+        // Nothing to keep yet: the whole window is asked for.
+        let mut asked = Rect::default();
+        let f = s.draw_part(&r, Some(part), |c, a| {
+            asked = a;
+            c.clear(red);
+        });
+        assert_eq!(f.unwrap(), Frame::Presented);
+        assert!(asked.w >= 299.0 && asked.h >= 199.0, "{asked:?}");
+        let f = s.draw_part(&r, Some(part), |c, a| {
+            asked = a;
+            c.clear(blue);
+        });
+        assert_eq!(f.unwrap(), Frame::Presented);
+        assert!(asked.x <= 10.0 && asked.w < 60.0, "{asked:?}");
+        let k = window.win().dpi() as f32 / 96.0;
+        let at = |x: f32| (x * k) as i32;
+        assert_eq!(pixel(&s, at(30.0), at(30.0)), (0, 0, 255));
+        assert_eq!(pixel(&s, at(5.0), at(30.0)), (255, 0, 0));
+        assert_eq!(pixel(&s, at(30.0), at(65.0)), (255, 0, 0));
+        // Another size: drawn whole again.
+        window.win().set_rect_px(0, 0, 900, 700);
+        s.draw_part(&r, Some(part), |c, a| {
+            asked = a;
+            c.clear(blue);
+        })
+        .unwrap();
+        assert!(asked.w > 300.0, "{asked:?}");
+        assert_eq!(pixel(&s, at(300.0), at(190.0)), (0, 0, 255));
+        assert_eq!(s.frames(), 3);
+    }
+}

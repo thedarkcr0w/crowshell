@@ -173,7 +173,9 @@ pub enum Frame {
     Empty,
 }
 
-/// Process-wide factories. Create one per UI thread and share it between surfaces.
+/// Process-wide factories. Create one per UI thread and share it between surfaces (clones use
+/// the same factories).
+#[derive(Clone)]
 pub struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
