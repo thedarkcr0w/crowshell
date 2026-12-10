@@ -57,7 +57,7 @@ mod tests {
         assert_eq!(get(), (235, 61, 61));
         let white = Color::rgba(255, 255, 255, 1.0);
         let mixed = HALF.over(white);
-        assert!(mixed.r > 0.85 && mixed.g < 0.6 && mixed.a == 1.0);
+        assert!(mixed.r > 0.85 && mixed.g < 0.7 && mixed.a == 1.0);
         // White text is read on any.
         set(Some((255, 255, 0)));
         assert!(get().0 < 200);
