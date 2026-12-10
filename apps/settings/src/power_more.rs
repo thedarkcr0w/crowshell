@@ -414,6 +414,7 @@ impl More {
                     };
                     let sub = match *most {
                         u32::MAX => String::new(),
+                        most if unit == "%" => format!("{least} to {most}%"),
                         most => format!("{least} to {most} {unit}"),
                     };
                     let title = if when.is_empty() { "Value" } else { when };

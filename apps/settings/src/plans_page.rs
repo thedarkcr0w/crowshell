@@ -916,6 +916,7 @@ impl PlansPage {
                 let text = match (*most, unit.as_str()) {
                     (u32::MAX, "Seconds") => "Such as 90 s, 10 min, 2 h, or never".to_string(),
                     (u32::MAX, u) => u.to_string(),
+                    (most, "%") => format!("{least} to {most}%"),
                     (most, u) => format!("{least} to {most} {u}"),
                 };
                 s.text(Rect::new(r.x, y, r.w, 16.0), text, Face::Small, FAINT);

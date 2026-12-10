@@ -1171,11 +1171,17 @@ impl<S: Source> ListPage<S> {
             false => 0.0,
         };
         c.clip(at, |c| {
-            let line = Rect::new(at.x - over, at.y, at.w.max(w + 4.0), at.h);
+            // What to type is not under the caret.
+            let hint = if f.focus && f.text.is_empty() {
+                5.0
+            } else {
+                0.0
+            };
+            let line = Rect::new(at.x - over + hint, at.y, at.w.max(w + 4.0), at.h);
             let color = if f.text.is_empty() { FAINT } else { TEXT };
             c.text(&t, &self.sub, line, color);
             if f.focus {
-                let caret = Rect::new(line.x + w + 1.0, at.y + 8.0, 1.5, at.h - 16.0);
+                let caret = Rect::new(line.x - hint + w + 1.0, at.y + 8.0, 1.5, at.h - 16.0);
                 c.fill_rect(caret, ACCENT);
             }
         });

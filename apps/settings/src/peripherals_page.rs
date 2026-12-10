@@ -945,7 +945,7 @@ fn demo() -> Opened {
                 ],
             ),
             section(
-                "Report rate",
+                "Polling rate",
                 vec![setting(
                     "p.rate",
                     "Wireless",

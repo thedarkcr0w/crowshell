@@ -511,7 +511,7 @@ fn sheet(t: &mut Talk, kind: Kind, hub: bool) -> Answer<Sheet> {
     let rate = lenient(rates(t, profile.as_ref()))?;
     if !rate.is_empty() {
         s.sections.push(section(
-            "Report rate",
+            "Polling rate",
             "How often a second the mouse tells where it is. More is smoother, and takes more \
              battery.",
             rate,
@@ -877,7 +877,7 @@ fn rates(t: &mut Talk, profile: Option<&Profile>) -> Answer<Vec<Setting>> {
         let now = all.iter().position(|i| *i == now);
         return Ok(vec![setting(
             "rate",
-            "Report rate",
+            "Polling rate",
             "",
             choice(&names, now),
         )]);
@@ -889,7 +889,7 @@ fn rates(t: &mut Talk, profile: Option<&Profile>) -> Answer<Vec<Setting>> {
         options: names.collect(),
         now: all.iter().position(|ms| *ms == now),
     };
-    Ok(vec![setting("rate", "Report rate", "", control)])
+    Ok(vec![setting("rate", "Polling rate", "", control)])
 }
 
 const BUTTONS: [&str; onboard::BUTTON_COUNT] = [

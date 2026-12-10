@@ -1181,7 +1181,14 @@ impl Model {
         c.text(&[0xE721], &self.st.glyph, glyph, MUTED);
         let room = Rect::new(r.x + 34.0, r.y, r.w - 68.0, r.h);
         if self.find.is_empty() {
-            c.text(&utf16("Find a setting"), &self.st.nav, room, MUTED);
+            // Not under the caret.
+            let x = if self.finding { 5.0 } else { 0.0 };
+            c.text(
+                &utf16("Find a setting"),
+                &self.st.nav,
+                room.offset(x, 0.0),
+                MUTED,
+            );
         } else {
             c.text(&utf16(&self.find), &self.st.nav, room, TEXT);
             let x = Self::find_clear_rect();
