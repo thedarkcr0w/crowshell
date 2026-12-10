@@ -80,6 +80,7 @@ mod deep;
 mod desk;
 mod desk_menu;
 mod desktop;
+mod drag;
 mod facts;
 mod fileops;
 #[cfg(test)]
@@ -3343,6 +3344,12 @@ struct App {
     again: Option<PathBuf>,
     /// When the window was last turned to.
     activated: std::time::Instant,
+    /// What the mouse is held over with something dragged, and since when.
+    held_over: Option<(drag::Held, std::time::Instant)>,
+    /// What was dropped with the right button, while the user is asked what to do.
+    asked: Option<crow_win32::dragdrop::Dropped>,
+    /// Where the right button went down on an entry (client pixels, entry).
+    right_press: Option<(i32, i32, usize)>,
     /// It covers the whole display: how it was before.
     full: Option<crow_win32::Placement>,
     /// Where the mouse is that draws a box.
@@ -3422,6 +3429,9 @@ impl App {
             again: None,
             activated: std::time::Instant::now(),
             full: None,
+            held_over: None,
+            asked: None,
+            right_press: None,
             watch: None,
             watching: PathBuf::new(),
             menu: None,
@@ -3433,6 +3443,9 @@ impl App {
             drop_state: std::rc::Rc::new(std::cell::RefCell::new(
                 crow_win32::dragdrop::DropState {
                     hold: Some(held::hold),
+                    links: true,
+                    asks: true,
+                    unpack: Some(|| archive::place_to_look().ok()),
                     ..Default::default()
                 },
             )),
@@ -5080,8 +5093,7 @@ impl App {
             return;
         }
         let Some((items, cut)) = crow_win32::clipboard::get_files(win) else {
-            self.model.note = Some(("There are no files on the clipboard".into(), false));
-            win.invalidate();
+            self.paste_other(win);
             return;
         };
         let dest = self.model.cwd.clone();
@@ -5375,7 +5387,7 @@ impl App {
         if self.on_view_pick(win, id) || self.on_send_pick(win, id) {
             return;
         }
-        if self.on_past_pick(win, id) {
+        if self.on_past_pick(win, id) || self.on_drop_pick(win, id) {
             return;
         }
         if id >= MI_FILTER {
@@ -5833,6 +5845,12 @@ impl WindowHandler for App {
             SEND => {
                 let sent: Vec<Sent> = self.sent.1.try_iter().collect();
                 for (op, items, dir) in sent {
+                    if items.is_empty() {
+                        // It was to be pasted.
+                        self.model.note = Some(("There is nothing to paste".into(), false));
+                        win.invalidate();
+                        continue;
+                    }
                     self.submit(win, op, items, Some(dir), true);
                 }
                 Some(0)
@@ -5882,35 +5900,10 @@ impl WindowHandler for App {
                 if let Some(at) = here {
                     self.drop_icons(win, at);
                 }
+                self.watch_drag(win);
                 let dropped = std::mem::take(&mut self.drop_state.borrow_mut().dropped);
                 for d in dropped {
-                    let moved = held::moves(&d.folder, d.effect);
-                    self.held.extend(held::Held::of(&d.paths, d.held, moved));
-                    if phone::is_phone(&d.folder) || archive::inside(&d.folder) {
-                        // What is dropped stays where it was.
-                        let dest = Some(d.folder);
-                        self.submit(win, fileops::Op::AddTo, d.paths, dest, false);
-                        continue;
-                    }
-                    if acts::takes_files(&d.folder) {
-                        let op = match d.effect {
-                            crow_win32::dragdrop::Effect::Copy => files::FileOp::Copy,
-                            crow_win32::dragdrop::Effect::Move => files::FileOp::Move,
-                        };
-                        let paths = d.paths;
-                        let all = acts::Dropped { paths, op };
-                        self.dropped_on(win, &d.folder, &all);
-                        continue;
-                    }
-                    if is_recycle_bin(&d.folder) {
-                        self.submit(win, files::FileOp::Recycle, d.paths, None, true);
-                        continue;
-                    }
-                    let op = match d.effect {
-                        crow_win32::dragdrop::Effect::Copy => files::FileOp::Copy,
-                        crow_win32::dragdrop::Effect::Move => files::FileOp::Move,
-                    };
-                    self.submit(win, op, d.paths, Some(d.folder), true);
+                    self.dropped(win, d);
                 }
                 win.invalidate();
                 Some(0)
@@ -5959,6 +5952,20 @@ impl WindowHandler for App {
                 self.model.reload();
                 win.invalidate();
                 Some(0)
+            }
+            WM_TIMER if m.wparam == drag::TIMER => {
+                self.drag_goes_on(win);
+                Some(0)
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = m.point();
+                let (dx, dy) = Self::point(win, &m);
+                let hit = self.model.hit(Self::size(win), dx, dy);
+                self.right_press = match hit {
+                    Some(Hit::Row(k)) if self.model.rename.is_none() => Some((x, y, k)),
+                    _ => None,
+                };
+                None
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = m.point();
@@ -6118,7 +6125,10 @@ impl WindowHandler for App {
                 self.on_menu_pick(win, m.wparam);
                 Some(0)
             }
+            // What was dragged with it was dropped.
+            WM_RBUTTONUP if self.dragging => Some(0),
             WM_RBUTTONUP => {
+                self.right_press = None;
                 let (x, y) = Self::point(win, &m);
                 let size = Self::size(win);
                 if let Some(frame) = self.model.rename_frame() {
@@ -6253,6 +6263,19 @@ impl WindowHandler for App {
                     match m.wparam & 0x1 {
                         0 => self.end_band(win),
                         _ => self.drag_band(win, Self::point(win, &m)),
+                    }
+                    return Some(0);
+                }
+                if m.wparam & 0x2 == 0 {
+                    self.right_press = None;
+                } else if let Some((px, py, k)) = self.right_press.filter(|_| !self.dragging) {
+                    let (x, y) = m.point();
+                    let far = dpi::to_px(DRAG_START_DIPS, win.dpi());
+                    let file = self.model.path_at(k).is_some_and(|p| !desk::is_special(p));
+                    if file && ((x - px).abs() > far || (y - py).abs() > far) {
+                        self.right_press = None;
+                        self.drag_from = (px, py);
+                        self.start_drag(win, k);
                     }
                     return Some(0);
                 }

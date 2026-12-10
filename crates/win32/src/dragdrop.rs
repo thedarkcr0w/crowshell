@@ -11,6 +11,10 @@
 //! (`files::perform` on its worker). A move done that way is an "optimized move": `Drop`
 //! reports `DROPEFFECT_NONE`, so the source never deletes the originals itself.
 //!
+//! Windows that ask for it ([`DropState`]) also get shortcuts (Alt, or Ctrl and Shift), drags
+//! with the right button, after which they ask what to do, and files that are on no disk yet:
+//! attachments of mail programs, pictures of a web page ([`unpack`], also for pasting).
+//!
 //! **Dragging out** ([`drag_files`]): a shell data object for the paths (the same one Explorer
 //! makes, with `CF_HDROP` and shell ID lists) handed to `SHDoDragDrop`, which supplies the
 //! drag image and the drop source. `SHDoDragDrop` runs a modal loop until the drop, so call
@@ -37,8 +41,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
-    IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
 };
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -61,6 +65,8 @@ pub struct Zone {
 pub enum Effect {
     Copy,
     Move,
+    /// Shortcuts to the files; only with [`DropState::links`].
+    Link,
 }
 
 /// A finished drop, for the window to carry out.
@@ -71,6 +77,9 @@ pub struct Dropped {
     pub effect: Effect,
     /// Where the files were, when they are held elsewhere ([`DropState::hold`]).
     pub held: Vec<PathBuf>,
+    /// They were dragged with the right button: what is to be done is asked here (client
+    /// pixels).
+    pub ask: Option<(i32, i32)>,
 }
 
 /// Gives files that were dropped on a folder other paths, under which they stay when the
@@ -94,6 +103,16 @@ pub struct DropState {
     /// from may have deleted what it offered. Asked before the drop ends, about files that
     /// are not the shell's own.
     pub hold: Option<Hold>,
+    /// The window makes shortcuts.
+    pub links: bool,
+    /// The window asks what to do with files that are dragged with the right button.
+    pub asks: bool,
+    /// Gives a new folder, into which files go that are on no disk yet. They are moved from
+    /// there.
+    pub unpack: Option<fn() -> Option<PathBuf>>,
+    /// Where the mouse is while something that can be dropped is dragged over the window
+    /// (client pixels).
+    pub over: Option<(i32, i32)>,
 }
 
 /// Whether two paths are on the same volume (same drive letter or UNC share).
@@ -185,6 +204,233 @@ fn of_the_shell(data: &IDataObject) -> bool {
     }
 }
 
+/// Stands for files that are on no disk yet: none of the folders there are has them.
+const NOWHERE: &str = "nowhere:file";
+/// Alt is held (`MK_ALT`).
+const ALT: u32 = 0x20;
+const RIGHT: u32 = 0x2;
+
+fn global_format(name: windows::core::PCWSTR, lindex: i32, tymed: i32) -> FORMATETC {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    FORMATETC {
+        // SAFETY: a NUL-terminated name that lives as long as the program.
+        cfFormat: unsafe { RegisterClipboardFormatW(name) } as u16,
+        ptd: core::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex,
+        tymed: tymed as u32,
+    }
+}
+
+fn descriptor() -> FORMATETC {
+    let name = windows::Win32::UI::Shell::CFSTR_FILEDESCRIPTORW;
+    global_format(name, -1, TYMED_HGLOBAL.0)
+}
+
+/// Whether a data object offers files that are on no disk yet.
+fn offers_contents(data: &IDataObject) -> bool {
+    // SAFETY: a valid FORMATETC that outlives its call.
+    unsafe { data.QueryGetData(&descriptor()) }.0 == 0
+}
+
+/// A name that a program gives a file, as a path below a folder; `None` when it leads out of
+/// it. (Pure; unit tested.)
+fn safe_name(name: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in name.split(['\\', '/']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        let no = |c: char| "<>:\"|?*".contains(c) || (c as u32) < 32;
+        let part: String = part.chars().map(|c| if no(c) { '_' } else { c }).collect();
+        let part = part.trim_end_matches([' ', '.']).trim_start();
+        if part.is_empty() {
+            return None;
+        }
+        let stem = part.split('.').next().unwrap_or("").trim_end();
+        let stem = stem.to_ascii_uppercase();
+        let device = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+            || stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.ends_with(|c: char| c.is_ascii_digit());
+        out.push(if device {
+            format!("_{part}")
+        } else {
+            part.into()
+        });
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+/// What a data object's `CFSTR_FILEDESCRIPTORW` says: each file's name, whether it is a
+/// folder, and how big it is, when that is known.
+fn descriptors(data: &IDataObject) -> Vec<(String, bool, Option<u64>)> {
+    use windows::Win32::UI::Shell::{FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW};
+    const DIRECTORY: u32 = 0x10;
+    let mut out = Vec::new();
+    // SAFETY: a valid FORMATETC; the medium is released once; the block is read only while it
+    // is locked, and only as far as the system says it goes.
+    unsafe {
+        let Ok(mut medium) = data.GetData(&descriptor()) else {
+            return out;
+        };
+        let mem = medium.u.hGlobal;
+        let size = GlobalSize(mem);
+        let p = GlobalLock(mem) as *const u8;
+        if !p.is_null() && size >= 4 {
+            let one = size_of::<FILEDESCRIPTORW>();
+            let n = (p as *const u32).read_unaligned() as usize;
+            for i in 0..n.min((size - 4) / one) {
+                let d = (p.add(4 + i * one) as *const FILEDESCRIPTORW).read_unaligned();
+                let (flags, attrs) = (d.dwFlags, d.dwFileAttributes);
+                let chars = d.cFileName;
+                let end = chars.iter().position(|c| *c == 0).unwrap_or(chars.len());
+                let has = |f: i32| flags & f as u32 != 0;
+                let size = u64::from(d.nFileSizeHigh) << 32 | u64::from(d.nFileSizeLow);
+                out.push((
+                    String::from_utf16_lossy(&chars[..end]),
+                    has(FD_ATTRIBUTES.0) && attrs & DIRECTORY != 0,
+                    has(FD_FILESIZE.0).then_some(size),
+                ));
+            }
+            let _ = GlobalUnlock(mem);
+        }
+        ReleaseStgMedium(&mut medium);
+    }
+    out
+}
+
+/// Writes file `i` of a data object (`CFSTR_FILECONTENTS`).
+fn write_contents(data: &IDataObject, i: usize, size: Option<u64>, to: &Path) -> crate::Result<()> {
+    use std::io::Write;
+    use windows::Win32::System::Com::StructuredStorage::StgCreateDocfile;
+    use windows::Win32::System::Com::{
+        STGC_DEFAULT, STGM_CREATE, STGM_READWRITE, STGM_SHARE_EXCLUSIVE, STREAM_SEEK_SET,
+        TYMED_ISTORAGE, TYMED_ISTREAM,
+    };
+    let any = TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_ISTORAGE.0;
+    let name = windows::Win32::UI::Shell::CFSTR_FILECONTENTS;
+    let failed = |_: std::io::Error| crate::Error::empty();
+    // SAFETY: a valid FORMATETC; the medium says which of its members is there, and is
+    // released once; blocks are read only while locked and as far as they go; a buffer is as
+    // long as is said.
+    unsafe {
+        let mut medium = data.GetData(&global_format(name, i as i32, any))?;
+        let r = (|| -> crate::Result<()> {
+            match medium.tymed {
+                t if t == TYMED_ISTREAM.0 as u32 => {
+                    let stream = (*medium.u.pstm).clone().ok_or_else(crate::Error::empty)?;
+                    let _ = stream.Seek(0, STREAM_SEEK_SET, None);
+                    let mut f = std::fs::File::create_new(to).map_err(failed)?;
+                    let mut buf = vec![0u8; 256 << 10];
+                    loop {
+                        let mut got = 0u32;
+                        stream
+                            .Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got))
+                            .ok()?;
+                        if got == 0 {
+                            return Ok(());
+                        }
+                        f.write_all(&buf[..got as usize]).map_err(failed)?;
+                    }
+                }
+                t if t == TYMED_HGLOBAL.0 as u32 => {
+                    let mem = medium.u.hGlobal;
+                    let there = GlobalSize(mem);
+                    let p = GlobalLock(mem) as *const u8;
+                    let n = size.map_or(there, |s| (s as usize).min(there));
+                    let bytes = match p.is_null() {
+                        true if n > 0 => return Err(crate::Error::from_thread()),
+                        true => &[],
+                        false => core::slice::from_raw_parts(p, n),
+                    };
+                    let r = std::fs::File::create_new(to).and_then(|mut f| f.write_all(bytes));
+                    let _ = GlobalUnlock(mem);
+                    r.map_err(failed)
+                }
+                // Mails of Outlook.
+                t if t == TYMED_ISTORAGE.0 as u32 => {
+                    let from = (*medium.u.pstg).clone().ok_or_else(crate::Error::empty)?;
+                    let w = crate::wide(&to.to_string_lossy());
+                    let mode = STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+                    let w = windows::core::PCWSTR(w.as_ptr());
+                    let file = StgCreateDocfile(w, mode, None)?;
+                    from.CopyTo(None, None, &file)?;
+                    file.Commit(STGC_DEFAULT.0 as u32)
+                }
+                _ => Err(crate::Error::empty()),
+            }
+        })();
+        ReleaseStgMedium(&mut medium);
+        r
+    }
+}
+
+/// Puts the files that a data object offers, and that are on no disk yet, into a folder.
+/// Returns what is in it then.
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/clipboard#cfstr_filedescriptor>
+fn contents(data: &IDataObject, dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (i, (name, is_dir, size)) in descriptors(data).into_iter().enumerate() {
+        let Some(below) = safe_name(&name) else {
+            continue;
+        };
+        let mut to = dir.join(&below);
+        if let Some(up) = to.parent() {
+            let _ = std::fs::create_dir_all(up);
+        }
+        let done = if is_dir {
+            std::fs::create_dir_all(&to).is_ok()
+        } else {
+            // Two of one name: both.
+            let stem = to.file_stem().map(|s| s.to_string_lossy().into_owned());
+            let ext = to.extension().map(|s| s.to_string_lossy().into_owned());
+            for n in 2.. {
+                if !to.exists() {
+                    break;
+                }
+                let ext = ext.as_ref().map_or(String::new(), |e| format!(".{e}"));
+                let stem = stem.as_deref().unwrap_or_default();
+                to.set_file_name(format!("{stem} ({n}){ext}"));
+            }
+            let r = write_contents(data, i, size, &to);
+            if let Err(e) = &r {
+                eprintln!("{name} isn't given: {e}");
+                let _ = std::fs::remove_file(&to);
+            }
+            r.is_ok()
+        };
+        let top = to.strip_prefix(dir).ok();
+        let top = top.and_then(|t| t.components().next());
+        if let Some(top) = top.map(|t| dir.join(t)).filter(|_| done)
+            && !out.contains(&top)
+        {
+            out.push(top);
+        }
+    }
+    out
+}
+
+/// Whether there are files on the clipboard that are on no disk yet: attachments of a mail,
+/// files of another PC by Remote Desktop.
+pub fn can_unpack() -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    // SAFETY: a plain query.
+    unsafe { IsClipboardFormatAvailable(u32::from(descriptor().cfFormat)) }.is_ok()
+}
+
+/// Puts them into a folder. Waits for the program that has them: worker threads with
+/// [`crate::com::init_ole`] only.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-olegetclipboard>
+pub fn unpack(dir: &Path) -> crate::Result<Vec<PathBuf>> {
+    // SAFETY: OLE is initialized on this thread; the interface is released on drop.
+    let data = unsafe { windows::Win32::System::Ole::OleGetClipboard() }?;
+    Ok(contents(&data, dir))
+}
+
 /// The drop target's state. OLE calls a registered drop target only on the thread that
 /// registered it (its single-threaded apartment), so this never crosses threads.
 struct Inner {
@@ -193,6 +439,10 @@ struct Inner {
     msg: u32,
     state: Rc<RefCell<DropState>>,
     paths: RefCell<Vec<PathBuf>>,
+    /// They are on no disk yet.
+    nowhere: core::cell::Cell<bool>,
+    /// They are dragged with the right button.
+    right: core::cell::Cell<bool>,
     /// Draws the dragged items' picture; made when something is first dragged here, as it
     /// takes 2 MB (the drop still works without it).
     helper: core::cell::OnceCell<Option<IDropTargetHelper>>,
@@ -247,17 +497,29 @@ impl Inner {
         // SAFETY: OLE passes a valid in/out pointer holding the source's allowed effects.
         let allowed = unsafe { effect.as_ref() }.map_or(DROPEFFECT_NONE, |e| *e);
         let folder = self.folder_at(pt);
+        // (When they are dropped, no button is held any more.)
+        self.right
+            .set(keys.0 & RIGHT != 0 || self.right.get() && keys.0 & 1 == 0);
+        let (links, right) = {
+            let st = self.state.borrow();
+            (st.links, st.asks && self.right.get())
+        };
+        let may = |e: DROPEFFECT| allowed.0 & e.0 != 0;
+        let (ctrl, shift) = (keys.0 & MK_CONTROL.0 != 0, keys.0 & MK_SHIFT.0 != 0);
         let chosen = folder.as_ref().and_then(|f| {
-            choose(
-                &self.paths.borrow(),
-                f,
-                keys.0 & MK_CONTROL.0 != 0,
-                keys.0 & MK_SHIFT.0 != 0,
-                allowed.0 & DROPEFFECT_COPY.0 != 0,
-                allowed.0 & DROPEFFECT_MOVE.0 != 0,
-            )
+            let paths = self.paths.borrow();
+            let some = !paths.is_empty() && !self.nowhere.get();
+            let link = keys.0 & ALT != 0 && !ctrl && !shift || ctrl && shift;
+            if links && link && some && may(DROPEFFECT_LINK) {
+                return Some(Effect::Link);
+            }
+            let copy = may(DROPEFFECT_COPY);
+            let e = choose(&paths, f, ctrl, shift, copy, may(DROPEFFECT_MOVE));
+            // To where they are already: what is done is only asked.
+            let asked = right && some && copy && !paths.iter().any(|p| f.starts_with(p));
+            e.or_else(|| asked.then_some(Effect::Copy))
         });
-        let own = folder.is_some() && self.state.borrow().rearranging == folder;
+        let own = folder.is_some() && self.state.borrow().rearranging == folder && !right;
         let chosen = if own && keys.0 & MK_CONTROL.0 == 0 {
             (allowed.0 & DROPEFFECT_MOVE.0 != 0).then_some(Effect::Move)
         } else {
@@ -266,6 +528,7 @@ impl Inner {
         let out = match chosen {
             Some(Effect::Copy) => DROPEFFECT_COPY,
             Some(Effect::Move) => DROPEFFECT_MOVE,
+            Some(Effect::Link) => DROPEFFECT_LINK,
             None => DROPEFFECT_NONE,
         };
         // SAFETY: as above.
@@ -275,7 +538,11 @@ impl Inner {
         let hover = chosen.and(folder.clone());
         let changed = {
             let mut st = self.state.borrow_mut();
-            let changed = st.hover != hover;
+            let first = st.over.is_none() && !self.paths.borrow().is_empty();
+            if !self.paths.borrow().is_empty() {
+                st.over = Some(self.win.screen_to_client(pt.x, pt.y));
+            }
+            let changed = st.hover != hover || first;
             st.hover = hover;
             changed
         };
@@ -294,7 +561,16 @@ impl IDropTarget_Impl for Target_Impl {
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows_core::Result<()> {
-        *self.paths.borrow_mut() = data.as_ref().map(hdrop_paths).unwrap_or_default();
+        let mut paths = data.as_ref().map(hdrop_paths).unwrap_or_default();
+        let nowhere = paths.is_empty()
+            && self.state.borrow().unpack.is_some()
+            && data.as_ref().is_some_and(offers_contents);
+        if nowhere {
+            paths = vec![NOWHERE.into()];
+        }
+        self.nowhere.set(nowhere);
+        self.right.set(false);
+        *self.paths.borrow_mut() = paths;
         self.update(keys, pt, effect);
         if let (Some(h), Some(d)) = (self.helper(), data.as_ref()) {
             // SAFETY: OLE's data object and effect pointer are valid for this call.
@@ -323,6 +599,7 @@ impl IDropTarget_Impl for Target_Impl {
 
     fn DragLeave(&self) -> windows_core::Result<()> {
         self.paths.borrow_mut().clear();
+        self.state.borrow_mut().over = None;
         if self.state.borrow_mut().hover.take().is_some() {
             self.win.post(self.msg, 0, 0);
         }
@@ -342,10 +619,24 @@ impl IDropTarget_Impl for Target_Impl {
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows_core::Result<()> {
-        if let Some(d) = data.as_ref() {
+        if let Some(d) = data.as_ref().filter(|_| !self.nowhere.get()) {
             *self.paths.borrow_mut() = hdrop_paths(d);
         }
-        let done = self.update(keys, pt, effect);
+        let mut done = self.update(keys, pt, effect);
+        self.state.borrow_mut().over = None;
+        if self.nowhere.get()
+            && let (Some((_, eff)), Some(d)) = (&mut done, data.as_ref())
+        {
+            // They are put somewhere, and moved from there.
+            let dir = self.state.borrow().unpack.and_then(|f| f());
+            let got = dir.map(|dir| contents(d, &dir)).unwrap_or_default();
+            if got.is_empty() {
+                done = None;
+            } else {
+                *eff = Effect::Move;
+                *self.paths.borrow_mut() = got;
+            }
+        }
         if let (Some(h), Some(d)) = (self.helper(), data.as_ref()) {
             // SAFETY: as in DragEnter.
             unsafe {
@@ -355,11 +646,14 @@ impl IDropTarget_Impl for Target_Impl {
         if let Some((folder, eff)) = done {
             let mut paths = std::mem::take(&mut *self.paths.borrow_mut());
             let mut held = Vec::new();
-            let (hold, own) = {
+            let (hold, own, ask) = {
                 let st = self.state.borrow();
-                (st.hold, st.rearranging.as_ref() == Some(&folder))
+                let ask = st.asks && self.right.get();
+                let own = st.rearranging.as_ref() == Some(&folder) && !ask;
+                (st.hold, own, ask)
             };
-            if let Some(hold) = hold.filter(|_| !own)
+            let hold = hold.filter(|_| !own && !self.nowhere.get());
+            if let Some(hold) = hold
                 && data.as_ref().is_some_and(|d| !of_the_shell(d))
                 && let Some(new) = hold(&paths, &folder, eff)
             {
@@ -367,19 +661,21 @@ impl IDropTarget_Impl for Target_Impl {
             }
             let mut st = self.state.borrow_mut();
             st.hover = None;
-            if eff == Effect::Move && st.rearranging.as_ref() == Some(&folder) {
-                st.rearranged = Some(self.win.screen_to_client(pt.x, pt.y));
+            let at = self.win.screen_to_client(pt.x, pt.y);
+            if eff == Effect::Move && own {
+                st.rearranged = Some(at);
             } else {
                 st.dropped.push(Dropped {
                     paths,
                     folder,
                     effect: eff,
                     held,
+                    ask: ask.then_some(at),
                 });
             }
             // We do the move ourselves (an optimized move): tell the source nothing is left
             // for it to delete.
-            if eff == Effect::Move {
+            if eff == Effect::Move && !self.nowhere.get() || ask {
                 // SAFETY: as in `update`.
                 if let Some(e) = unsafe { effect.as_mut() } {
                     *e = DROPEFFECT_NONE;
@@ -416,6 +712,8 @@ pub fn register(win: Win, msg: u32, state: Rc<RefCell<DropState>>) -> crate::Res
         msg,
         state,
         paths: RefCell::new(Vec::new()),
+        nowhere: Default::default(),
+        right: Default::default(),
         helper: Default::default(),
     }))
     .into();
@@ -458,7 +756,7 @@ pub fn drag_files(owner: crate::Hwnd, paths: &[PathBuf]) -> crate::Result<Option
                 None,
                 &data,
                 None::<&windows::Win32::System::Ole::IDropSource>,
-                DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0),
+                DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0),
             );
             if attached {
                 let _ = AttachThreadInput(me, ui, false);
@@ -506,6 +804,137 @@ mod tests {
     }
 
     use std::path::{Path, PathBuf};
+
+    /// Files of a program that has none on a disk, as they come out of it.
+    #[test]
+    fn files_that_are_nowhere_are_written() {
+        use super::*;
+        use windows::Win32::System::Com::{STGMEDIUM, TYMED_ISTREAM};
+        use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc};
+        use windows::Win32::UI::Shell::{FD_FILESIZE, FILEDESCRIPTORW, SHCreateMemStream};
+
+        #[implement(IDataObject)]
+        struct Offer;
+        impl windows::Win32::System::Com::IDataObject_Impl for Offer_Impl {
+            fn GetData(&self, f: *const FORMATETC) -> windows_core::Result<STGMEDIUM> {
+                // SAFETY: the test's own FORMATETC; memory that is written as far as it goes.
+                unsafe {
+                    let f = &*f;
+                    let mut m = STGMEDIUM::default();
+                    if f.cfFormat == descriptor().cfFormat {
+                        let one = size_of::<FILEDESCRIPTORW>();
+                        let mem = GlobalAlloc(GMEM_MOVEABLE, 4 + 3 * one)?;
+                        let p = GlobalLock(mem) as *mut u8;
+                        (p as *mut u32).write_unaligned(3);
+                        for (i, name) in ["a\\b.txt", "c:d?.txt", "..\\evil"].iter().enumerate() {
+                            let mut d = FILEDESCRIPTORW {
+                                dwFlags: FD_FILESIZE.0 as u32,
+                                nFileSizeLow: 5,
+                                ..Default::default()
+                            };
+                            let mut chars = [0u16; 260];
+                            for (c, to) in name.encode_utf16().zip(&mut chars) {
+                                *to = c;
+                            }
+                            d.cFileName = chars;
+                            (p.add(4 + i * one) as *mut FILEDESCRIPTORW).write_unaligned(d);
+                        }
+                        let _ = GlobalUnlock(mem);
+                        m.tymed = TYMED_HGLOBAL.0 as u32;
+                        m.u.hGlobal = mem;
+                    } else if f.lindex == 0 {
+                        m.tymed = TYMED_ISTREAM.0 as u32;
+                        m.u.pstm = core::mem::ManuallyDrop::new(SHCreateMemStream(Some(b"hello")));
+                    } else {
+                        // More than it says there is.
+                        let mem = GlobalAlloc(GMEM_MOVEABLE, 64)?;
+                        let p = GlobalLock(mem) as *mut u8;
+                        core::ptr::copy_nonoverlapping(b"world!".as_ptr(), p, 6);
+                        let _ = GlobalUnlock(mem);
+                        m.tymed = TYMED_HGLOBAL.0 as u32;
+                        m.u.hGlobal = mem;
+                    }
+                    Ok(m)
+                }
+            }
+            fn GetDataHere(
+                &self,
+                _: *const FORMATETC,
+                _: *mut STGMEDIUM,
+            ) -> windows_core::Result<()> {
+                Err(crate::Error::empty())
+            }
+            fn QueryGetData(&self, f: *const FORMATETC) -> windows_core::HRESULT {
+                // SAFETY: as above.
+                let known = unsafe { (*f).cfFormat } == descriptor().cfFormat;
+                windows_core::HRESULT(i32::from(!known))
+            }
+            fn GetCanonicalFormatEtc(
+                &self,
+                _: *const FORMATETC,
+                _: *mut FORMATETC,
+            ) -> windows_core::HRESULT {
+                windows_core::HRESULT(1)
+            }
+            fn SetData(
+                &self,
+                _: *const FORMATETC,
+                _: *const STGMEDIUM,
+                _: windows_core::BOOL,
+            ) -> windows_core::Result<()> {
+                Err(crate::Error::empty())
+            }
+            fn EnumFormatEtc(
+                &self,
+                _: u32,
+            ) -> windows_core::Result<windows::Win32::System::Com::IEnumFORMATETC> {
+                Err(crate::Error::empty())
+            }
+            fn DAdvise(
+                &self,
+                _: *const FORMATETC,
+                _: u32,
+                _: Ref<windows::Win32::System::Com::IAdviseSink>,
+            ) -> windows_core::Result<u32> {
+                Err(crate::Error::empty())
+            }
+            fn DUnadvise(&self, _: u32) -> windows_core::Result<()> {
+                Ok(())
+            }
+            fn EnumDAdvise(
+                &self,
+            ) -> windows_core::Result<windows::Win32::System::Com::IEnumSTATDATA> {
+                Err(crate::Error::empty())
+            }
+        }
+
+        let _com = crate::com::init_ole().unwrap();
+        let data: IDataObject = Offer.into();
+        assert!(offers_contents(&data));
+        assert!(hdrop_paths(&data).is_empty());
+        let d = std::env::temp_dir().join(format!("crow-nowhere-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let got = contents(&data, &d);
+        assert_eq!(got, [d.join("a"), d.join("c_d_.txt")]);
+        let text = |p: &str| std::fs::read_to_string(d.join(p)).unwrap();
+        assert_eq!(
+            (text("a\\b.txt").as_str(), text("c_d_.txt").as_str()),
+            ("hello", "world")
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn names_stay_in_the_folder() {
+        use super::safe_name;
+        assert_eq!(safe_name("a/b.txt"), Some(p("a\\b.txt")));
+        assert_eq!(safe_name("\\\\x\\y"), Some(p("x\\y")));
+        assert_eq!(safe_name("C:\\x"), Some(p("C_\\x")));
+        assert_eq!(safe_name("..\\x"), None);
+        assert_eq!(safe_name("a\\.. \\x"), None);
+        assert_eq!(safe_name("nul.txt"), Some(p("_nul.txt")));
+        assert_eq!(safe_name(""), None);
+    }
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
