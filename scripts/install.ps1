@@ -146,7 +146,8 @@ if ($Uninstall) {
     if ($g -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($g, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
     $n = [CrowInstall]::FindWindowW('CrowShell.Notes', [NullString]::Value)
     if ($n -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($n, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
-    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+    # By its taskbar: an Explorer that only shows a folder is no desktop.
+    if ([CrowInstall]::FindWindowW('Shell_TrayWnd', [NullString]::Value) -eq [IntPtr]::Zero) { Start-Process explorer.exe }
     Write-Host 'CrowShell is uninstalled. The stock taskbar is back.'
     return
 }
