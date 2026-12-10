@@ -398,7 +398,7 @@ struct App {
     /// Monitors whose work area the dock sets itself (only when nothing manages appbars).
     own_work: Vec<PxRect>,
     /// Notification banners, where Windows does not show them.
-    banner: Option<(Window, WindowClass)>,
+    banner: Option<(Window, WindowClass, banner::Mailbox)>,
     /// Night light's strength now, 0 to 1.
     night: f32,
     /// Whether Night light's hours were on at the last look; `None` before the first.
@@ -849,6 +849,43 @@ impl App {
             self.tray_host = None; // hands the icons back to Explorer
             self.tray_hosted.clear();
         }
+    }
+
+    /// A message an app shows at its tray icon, as a banner. Windows' own cannot show it, with
+    /// or without Explorer: the icon is here.
+    fn show_balloon(&mut self, win: Win) {
+        let Some(b) = self.tray_host.as_ref().and_then(|h| h.take_balloon()) else {
+            return;
+        };
+        if !self.fullscreen.is_empty() {
+            return; // as Windows does
+        }
+        if self.banner.is_none() {
+            self.banner = create_banner()
+                .inspect_err(|e| eprintln!("notification banners unavailable: {e}"))
+                .ok();
+        }
+        let Some((w, _, mailbox)) = &self.banner else {
+            return;
+        };
+        let app = crow_win32::process::image_path(b.pid)
+            .ok()
+            .and_then(|exe| crow_win32::process::file_description(&exe))
+            .unwrap_or_else(|| "App".into());
+        let image = self
+            .tray_host
+            .as_ref()
+            .and_then(|h| h.with_icon(b.id, |i| self.dock.renderer.image_from_icon(i).ok()))
+            .flatten();
+        *mailbox.borrow_mut() = Some(banner::Balloon {
+            icon: b.id,
+            app,
+            image,
+            title: b.title,
+            text: b.text,
+            reply_to: win,
+        });
+        w.win().post(banner::BALLOON, 0, 0);
     }
 
     /// Tells the tray host where the dock and its background-apps button are.
@@ -3416,7 +3453,19 @@ impl WindowHandler for App {
                 self.update_fullscreen(win);
                 Some(0)
             }
-            NOTIFY_TRAY => Some(0), // read when the panel opens
+            NOTIFY_TRAY => {
+                // The icons are read when the panel opens.
+                if m.wparam == crow_win32::trayhost::BALLOON {
+                    self.show_balloon(win);
+                }
+                Some(0)
+            }
+            banner::BALLOON_GONE => {
+                if let Some(h) = &self.tray_host {
+                    h.balloon_gone(m.wparam as u64, m.lparam != 0);
+                }
+                Some(0)
+            }
             NOTIFY_WINKEY => {
                 use crow_win32::winkey::Action;
                 let companion = |exe: &str, fallback: &str| {
@@ -3521,7 +3570,7 @@ impl WindowHandler for App {
                 if self.dock.unread != m.wparam {
                     if m.wparam > self.dock.unread
                         && self.fullscreen.is_empty()
-                        && let Some((w, _)) = &self.banner
+                        && let Some((w, _, _)) = &self.banner
                     {
                         w.win().post(banner::CHECK, 0, 0);
                     }
@@ -4501,7 +4550,7 @@ fn create_panel<H: WindowHandler + 'static, M: Default + Clone>(
 }
 
 /// Notification banners: shown without taking the focus.
-fn create_banner() -> crow_win32::Result<(Window, WindowClass)> {
+fn create_banner() -> crow_win32::Result<(Window, WindowClass, banner::Mailbox)> {
     let class = WindowClass::register(BANNER_CLASS)?;
     let opts = WindowOptions {
         title: "CrowShell notification".into(),
@@ -4510,8 +4559,10 @@ fn create_banner() -> crow_win32::Result<(Window, WindowClass)> {
         height_dips: 1.0,
         no_redirection_bitmap: false,
     };
-    let window = Window::create(&class, &opts, Box::new(banner::Banner::new()?))?;
-    Ok((window, class))
+    let mailbox = banner::Mailbox::default();
+    let handler = banner::Banner::new(mailbox.clone())?;
+    let window = Window::create(&class, &opts, Box::new(handler))?;
+    Ok((window, class, mailbox))
 }
 
 /// The volume and media pop-up: shown without taking the focus.
