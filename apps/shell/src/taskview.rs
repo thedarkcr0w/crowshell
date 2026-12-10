@@ -15,7 +15,7 @@ use std::rc::Rc;
 use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Rect, Renderer, TextStyle};
 use crow_win32::dwm::Thumbnail;
 use crow_win32::msg::*;
-use crow_win32::{Hwnd, Msg, PxRect, Win, WindowHandler, dpi};
+use crow_win32::{Hwnd, Msg, PxRect, Win, WindowHandler, dpi, monitor};
 
 use crate::multitask;
 use crate::theme::*;
@@ -118,6 +118,8 @@ pub struct TaskView {
     query: String,
     selected: usize,
     hover: Option<Hit>,
+    /// Where the pointer was when it opened: it selects nothing before it is moved.
+    pointer: Option<(i32, i32)>,
     rect: Option<PxRect>,
     size: (f32, f32),
     reply_to: Option<Win>,
@@ -158,6 +160,7 @@ impl TaskView {
             query: String::new(),
             selected: 0,
             hover: None,
+            pointer: None,
             rect: None,
             size: (1280.0, 720.0),
             reply_to: None,
@@ -382,6 +385,7 @@ impl TaskView {
         self.query.clear();
         self.selected = 0;
         self.hover = None;
+        self.pointer = monitor::cursor();
         self.refilter();
         let w = req.work.width();
         let h = req.work.height();
@@ -827,7 +831,9 @@ impl WindowHandler for TaskView {
                 }
                 Some(0)
             }
+            WM_MOUSEMOVE if self.pointer.is_some() && self.pointer == monitor::cursor() => Some(0),
             WM_MOUSEMOVE => {
+                self.pointer = None;
                 let (x, y) = self.point(win, &m);
                 if let Some(p) = &mut self.pull {
                     if m.wparam & 1 == 0 {

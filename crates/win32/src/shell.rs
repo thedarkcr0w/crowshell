@@ -267,6 +267,11 @@ pub fn run(program: &str, args: &str) -> crate::Result<()> {
                 None => execute(w!("open"), program, args, QUIET),
             }
         }
+        // A program that was updated since it was pinned.
+        None if crate::versions::is_gone(program) => {
+            let now = crate::versions::now(program);
+            execute(w!("open"), now.as_deref().unwrap_or(program), args, QUIET)
+        }
         None => execute(w!("open"), program, args, QUIET),
     }
 }

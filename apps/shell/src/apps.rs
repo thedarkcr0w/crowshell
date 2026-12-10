@@ -3,10 +3,34 @@
 use std::collections::HashMap;
 
 use crow_tasklist::WindowList;
-use crow_win32::{Hwnd, process};
+use crow_win32::{Hwnd, process, versions};
 
 /// Apps hosted by a shared process; each of their windows gets its own tile.
 const SHARED_HOSTS: &[&str] = &["applicationframehost.exe"];
+
+/// Programs that run others, which are what people know: each process gets a tile, with its
+/// window's icon and title.
+const RUNNERS: &[&str] = &[
+    "java.exe",
+    "javaw.exe",
+    "mmc.exe",
+    "msiexec.exe",
+    "mshta.exe",
+    "pythonw.exe",
+    "pyw.exe",
+    "rundll32.exe",
+    "wscript.exe",
+];
+
+/// Programs whose windows are shown by a helper of theirs: the helper, and the program, which
+/// is in its folder or in one above.
+const HELPERS: &[(&str, &str)] = &[
+    ("steamwebhelper.exe", "steam.exe"),
+    ("galaxyclient helper.exe", "galaxyclient.exe"),
+    ("leagueclientux.exe", "leagueclient.exe"),
+    ("riotclientux.exe", "riotclientservices.exe"),
+    ("riot client.exe", "riotclientservices.exe"),
+];
 
 pub struct App {
     pub key: String,
@@ -44,6 +68,8 @@ pub struct Apps {
     /// Keys in first-seen order, so tiles do not jump around.
     order: Vec<String>,
     paths: HashMap<Hwnd, Option<String>>,
+    /// The web apps that windows of browsers are.
+    web: HashMap<Hwnd, Option<String>>,
     names: HashMap<String, Vec<u16>>,
     recency: HashMap<Hwnd, u64>,
     tick: u64,
@@ -55,6 +81,27 @@ fn utf16(s: &str) -> Vec<u16> {
 
 fn file_name(path: &str) -> &str {
     path.rsplit('\\').next().unwrap_or(path)
+}
+
+/// The program whose window a helper shows ([`HELPERS`]); or itself.
+fn program_of(path: String) -> String {
+    let name = file_name(&path).to_ascii_lowercase();
+    let Some((_, main)) = HELPERS.iter().find(|h| h.0 == name) else {
+        return path;
+    };
+    let dirs = std::path::Path::new(&path).ancestors().skip(1).take(4);
+    let mut found = dirs.map(|d| d.join(main)).filter(|p| p.is_file());
+    match found.next() {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => path,
+    }
+}
+
+/// Which web app ("YouTube Music") a browser's window is, by the id such a window has, which
+/// is the browser's with the app's own after it.
+fn web_app(id: &str) -> Option<String> {
+    let id = id.to_ascii_lowercase();
+    id.contains("._crx_").then_some(id)
 }
 
 /// A program that was replaced while it runs has an odd name now (installers rename it
@@ -85,6 +132,7 @@ impl Apps {
         };
         let live: std::collections::HashSet<Hwnd> = all().map(|(e, _)| e.hwnd).collect();
         self.paths.retain(|h, _| live.contains(h));
+        self.web.retain(|h, _| live.contains(h));
         self.recency.retain(|h, _| live.contains(h));
 
         let mut groups: HashMap<String, App> = HashMap::new();
@@ -96,20 +144,33 @@ impl Apps {
                     e.hwnd
                         .process_id()
                         .and_then(|pid| process::image_path(pid).ok())
-                        .map(current)
+                        .map(|p| program_of(current(p)))
                 })
                 .clone();
-            let shared = path.as_deref().is_some_and(|p| {
-                SHARED_HOSTS.contains(&file_name(p).to_ascii_lowercase().as_str())
+            let exe = path.as_deref().map(|p| file_name(p).to_ascii_lowercase());
+            let is = |list: &[&str]| exe.as_deref().is_some_and(|e| list.contains(&e));
+            let web = self.web.entry(e.hwnd).or_insert_with(|| {
+                if !crow_win32::winkey::is_browser(e.hwnd) {
+                    return None;
+                }
+                web_app(&crow_win32::appid::of_window(e.hwnd)?)
             });
-            let key = match (&path, shared) {
-                (_, true) => format!("hwnd:{:?}", e.hwnd),
-                (Some(p), false) => p.to_ascii_lowercase(),
-                (None, false) => format!("pid:{:?}", e.hwnd.process_id()),
+            // What isn't told by its program has a key that says so.
+            let key = match (&path, &*web) {
+                (_, Some(id)) => format!("hwnd:{id}"),
+                _ if is(SHARED_HOSTS) => format!("hwnd:{:?}", e.hwnd),
+                _ if is(RUNNERS) => format!("hwnd:pid{:?}", e.hwnd.process_id()),
+                (Some(p), _) => versions::key(p),
+                (None, _) => format!("pid:{:?}", e.hwnd.process_id()),
             };
+            let shared = key.starts_with("hwnd:");
+            let path = path.filter(|_| !shared);
             let name =
                 if shared {
-                    e.title.clone()
+                    let own = web
+                        .as_ref()
+                        .and_then(|_| crow_win32::appid::name_of_window(e.hwnd));
+                    own.map_or_else(|| e.title.clone(), |n| utf16(&n))
                 } else {
                     self.names
                         .entry(key.clone())
@@ -313,6 +374,31 @@ mod tests {
         let mut w = [1, 2, 3, 4];
         most_recent_first(&mut w, Some(4), used);
         assert_eq!(w, [4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn web_apps_are_no_windows_of_the_browser() {
+        assert_eq!(web_app("Chrome"), None);
+        assert_eq!(web_app("Brave.UserData.Profile1"), None);
+        assert!(web_app("Chrome._crx_agimnkijcaahngcdmfeangaknmldooml").is_some());
+        assert!(web_app("MSEdge.UserData.Profile1._crx_abc").is_some());
+    }
+
+    #[test]
+    fn a_helpers_window_is_its_programs() {
+        let dir = std::env::temp_dir().join(format!("crowshell-helper-{}", std::process::id()));
+        let cef = dir.join(r"bin\cef\cef.win7x64");
+        std::fs::create_dir_all(&cef).unwrap();
+        let helper = cef
+            .join("steamwebhelper.exe")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(program_of(helper.clone()), helper);
+        std::fs::write(dir.join("steam.exe"), b"").unwrap();
+        assert_eq!(program_of(helper), dir.join("steam.exe").to_string_lossy());
+        let other = cef.join("other.exe").to_string_lossy().into_owned();
+        assert_eq!(program_of(other.clone()), other);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

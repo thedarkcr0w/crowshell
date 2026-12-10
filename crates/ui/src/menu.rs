@@ -98,6 +98,9 @@ pub enum Entry {
         entries: Vec<Entry>,
     },
     Separator,
+    /// Nothing that is seen: letters that pick an entry when they are typed one after the
+    /// other ("uu"), for a menu whose letters people know by heart.
+    Letters(&'static [(&'static str, usize)]),
 }
 
 /// Where the menu goes relative to `Request::at` (virtual-screen pixels).
@@ -133,6 +136,20 @@ impl Entry {
             | Entry::Folder { .. }
             | Entry::Sub { .. } => ITEM_H,
             Entry::Separator => SEP_H,
+            Entry::Letters(_) => 0.0,
+        }
+    }
+
+    /// What is written on it, where it can be chosen.
+    fn name(&self) -> Option<&str> {
+        match self {
+            _ if !self.live() => None,
+            Entry::Item { label, .. }
+            | Entry::Rich { label, .. }
+            | Entry::Pinnable { label, .. }
+            | Entry::Folder { label, .. }
+            | Entry::Sub { label, .. } => Some(label),
+            _ => None,
         }
     }
 
@@ -144,7 +161,7 @@ impl Entry {
             | Entry::Pinnable { .. }
             | Entry::Folder { .. } => true,
             Entry::Rich { enabled, .. } => *enabled,
-            Entry::Header(_) | Entry::Separator => false,
+            Entry::Header(_) | Entry::Separator | Entry::Letters(_) => false,
         }
     }
 }
@@ -157,6 +174,55 @@ struct Level {
     hover: Option<usize>,
     /// The entry whose submenu is the next level.
     open: Option<usize>,
+}
+
+/// What typing a letter does.
+#[derive(Debug, PartialEq, Eq)]
+enum Typed {
+    Nothing,
+    Hover(usize),
+    Pick(usize),
+}
+
+/// What a letter does in a menu where `typed` was typed before (which is what counts next
+/// time): the letters known by heart, or else the entries that begin with it, as in Windows'
+/// menus. What can't be undone is only shown, for Enter.
+fn type_letter(entries: &[Entry], hover: Option<usize>, typed: &mut String, c: char) -> Typed {
+    let c = c.to_lowercase().next().unwrap_or(c);
+    let letters = entries.iter().find_map(|e| match e {
+        Entry::Letters(l) => Some(*l),
+        _ => None,
+    });
+    let with = |id: usize| {
+        entries
+            .iter()
+            .position(|e| matches!(e, Entry::Item { id: i, .. } if *i == id))
+    };
+    typed.push(c);
+    let all = letters.unwrap_or_default();
+    if let Some(i) = all.iter().find(|l| l.0 == typed).and_then(|l| with(l.1)) {
+        return Typed::Pick(i);
+    }
+    let begun = all.iter().find(|l| l.0.starts_with(typed.as_str()));
+    if let Some(i) = begun.and_then(|l| with(l.1)) {
+        return Typed::Hover(i);
+    }
+    typed.clear();
+    let begins = |e: &Entry| {
+        let name = e.name().and_then(|n| n.chars().next());
+        name.is_some_and(|n| n.to_lowercase().eq(std::iter::once(c)))
+    };
+    let found: Vec<usize> = (0..entries.len())
+        .filter(|i| begins(&entries[*i]))
+        .collect();
+    match found[..] {
+        [] => Typed::Nothing,
+        [one] if !matches!(entries[one], Entry::Item { danger: true, .. }) => Typed::Pick(one),
+        [first, ..] => {
+            let next = found.iter().find(|i| hover.is_some_and(|h| **i > h));
+            Typed::Hover(next.copied().unwrap_or(first))
+        }
+    }
 }
 
 impl Level {
@@ -201,6 +267,8 @@ pub struct Menu {
     reply_to: Option<Win>,
     /// The pointer is on the pin of the entry it is on.
     on_pin: bool,
+    /// The letters typed so far ([`Entry::Letters`]).
+    typed: String,
     rect: Option<PxRect>,
     /// The first level's top left, and the part of the display menus stay in, in pixels.
     origin: (i32, i32),
@@ -229,6 +297,7 @@ impl Menu {
             levels: Vec::new(),
             reply_to: None,
             on_pin: false,
+            typed: String::new(),
             rect: None,
             origin: (0, 0),
             work: None,
@@ -362,6 +431,7 @@ impl Menu {
         };
         self.levels = vec![self.level(req.entries, (0.0, 0.0))];
         self.reply_to = Some(req.reply_to);
+        self.typed.clear();
         win.go_to_display(req.at);
         let d = win.dpi();
         let w = dpi::to_px(self.levels[0].w, d);
@@ -474,6 +544,7 @@ impl Menu {
                 Entry::Header(t) => {
                     c.text(&utf16(t), &self.header, r.inset(10.0, 0.0), MUTED);
                 }
+                Entry::Letters(_) => {}
                 Entry::Separator => {
                     c.fill_rect(
                         Rect::new(r.x + 8.0, r.y + r.h / 2.0, r.w - 16.0, 1.0),
@@ -616,6 +687,29 @@ impl WindowHandler for Menu {
                     self.hide(win);
                 }
                 None
+            }
+            WM_CHAR => {
+                let l = self.levels.len().checked_sub(1)?;
+                let c = char::from_u32(m.wparam as u32).filter(|c| c.is_alphanumeric())?;
+                let last = &self.levels[l];
+                match type_letter(&last.entries, last.hover, &mut self.typed, c) {
+                    Typed::Nothing => {}
+                    Typed::Hover(i) => {
+                        self.levels[l].hover = Some(i);
+                        self.on_pin = false;
+                        self.request_frame(win);
+                    }
+                    Typed::Pick(i) => {
+                        self.levels[l].hover = Some(i);
+                        self.on_pin = false;
+                        self.pick(win, l, i);
+                        if let Some(sub) = self.levels.get_mut(l + 1) {
+                            sub.hover = sub.entries.iter().position(Entry::live);
+                            self.request_frame(win);
+                        }
+                    }
+                }
+                Some(0)
             }
             WM_KEYDOWN => {
                 let k = m.vkey();
@@ -800,4 +894,61 @@ pub fn snapshot_of(path: &str, entries: Vec<Entry>, open: Option<usize>) -> crow
     })?;
     println!("menu snapshot {path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: usize, label: &str) -> Entry {
+        Entry::Item {
+            id,
+            glyph: ' ',
+            label: label.into(),
+            danger: label == "Delete",
+        }
+    }
+
+    #[test]
+    fn letters_choose() {
+        let all = [
+            Entry::Header("Colors".into()),
+            item(1, "Open"),
+            item(2, "Copy"),
+            Entry::Separator,
+            item(3, "Close"),
+            item(4, "Delete"),
+        ];
+        let t = &mut String::new();
+        assert_eq!(type_letter(&all, None, t, 'O'), Typed::Pick(1));
+        // Several: one after the other, and around.
+        assert_eq!(type_letter(&all, None, t, 'c'), Typed::Hover(2));
+        assert_eq!(type_letter(&all, Some(2), t, 'c'), Typed::Hover(4));
+        assert_eq!(type_letter(&all, Some(4), t, 'c'), Typed::Hover(2));
+        // Not at once what can't be undone.
+        assert_eq!(type_letter(&all, None, t, 'd'), Typed::Hover(5));
+        assert_eq!(type_letter(&all, None, t, 'x'), Typed::Nothing);
+    }
+
+    #[test]
+    fn letters_known_by_heart_come_first() {
+        let all = [
+            item(1, "Use"),
+            item(7, "Shut down"),
+            item(8, "Restart"),
+            Entry::Letters(&[("uu", 7), ("ur", 8), ("r", 1)]),
+        ];
+        let t = &mut String::new();
+        assert_eq!(type_letter(&all, None, t, 'u'), Typed::Hover(1));
+        assert_eq!(type_letter(&all, Some(1), t, 'U'), Typed::Pick(1));
+        t.clear();
+        assert_eq!(type_letter(&all, None, t, 'u'), Typed::Hover(1));
+        assert_eq!(type_letter(&all, Some(1), t, 'r'), Typed::Pick(2));
+        t.clear();
+        assert_eq!(type_letter(&all, None, t, 'r'), Typed::Pick(0));
+        t.clear();
+        // "ux" is nothing, and begins anew.
+        type_letter(&all, None, t, 'u');
+        assert_eq!(type_letter(&all, Some(1), t, 's'), Typed::Pick(1));
+    }
 }

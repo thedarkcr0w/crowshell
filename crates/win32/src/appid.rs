@@ -7,7 +7,10 @@
 
 use std::path::PathBuf;
 
-use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchDisplayNameResource,
+};
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::IObjectArray;
@@ -23,10 +26,21 @@ use crate::{Hwnd, wide};
 
 /// The id an app gave this window itself, if it did. Needs COM on this thread.
 pub fn of_window(h: Hwnd) -> Option<String> {
+    property(h, &PKEY_AppUserModel_ID)
+}
+
+/// What the app calls itself on this window's button, if it said so. Needs COM on this
+/// thread.
+pub fn name_of_window(h: Hwnd) -> Option<String> {
+    // "@file.dll,-1" would have to be looked up there.
+    property(h, &PKEY_AppUserModel_RelaunchDisplayNameResource).filter(|n| !n.starts_with('@'))
+}
+
+fn property(h: Hwnd, key: &PROPERTYKEY) -> Option<String> {
     // SAFETY: the window handle is validated; the value is cleared and the string freed once.
     unsafe {
         let store: IPropertyStore = SHGetPropertyStoreForWindow(h.raw()).ok()?;
-        let mut v = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+        let mut v = store.GetValue(key).ok()?;
         let s = PropVariantToStringAlloc(&v).ok().and_then(|p| {
             let s = p.to_string().ok();
             CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));

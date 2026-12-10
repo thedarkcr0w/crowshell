@@ -233,6 +233,31 @@ const WINX: [(char, &str, &str, bool); 18] = [
     ('\u{E7E8}', "Shut down", "session:shutdown", false),
 ];
 
+/// The letters of Windows' own Win+X menu, as far as there is the like: after U what to do
+/// with the PC.
+const WINX_LETTERS: &[(&str, usize)] = &[
+    ("i", MI_WINX),
+    ("c", MI_WINX),
+    ("a", MI_WINX + 1),
+    ("t", MI_WINX + 2),
+    ("n", MI_WINX + 3),
+    ("p", MI_WINX + 3),
+    ("e", MI_WINX + 4),
+    ("s", MI_WINX + 5),
+    ("r", MI_WINX + 5),
+    ("m", MI_WINX + 6),
+    ("k", MI_WINX + 7),
+    ("g", MI_WINX + 8),
+    ("v", MI_WINX + 9),
+    ("w", MI_WINX + 10),
+    ("o", MI_WINX + 11),
+    ("f", MI_WINX + 12),
+    ("uu", MI_WINX + 17),
+    ("ui", MI_WINX + 14),
+    ("us", MI_WINX + 15),
+    ("ur", MI_WINX + 16),
+];
+
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
 const NOTIFY_APPBAR: u32 = WM_APP + 2;
 const RELAYOUT: u32 = WM_APP + 3;
@@ -1048,6 +1073,24 @@ impl App {
         }
         self.arm_wallpaper(win);
         win.set_timer(TIMER_GADGETS, GADGETS_MS);
+        self.follow_pins(win);
+    }
+
+    /// Finds the pinned programs that an update moved to another folder.
+    fn follow_pins(&self, win: Win) {
+        let mut pins = self.dock.apps.pins.clone();
+        let look = move || {
+            let _com = crow_win32::com::init_sta();
+            let before = pins.clone();
+            // Not over what was pinned meanwhile.
+            if pins::follow(&mut pins) && pins::load() == before {
+                pins::save(&pins);
+                win.post(PINS_CHANGED, 0, 0);
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("pins".into()).spawn(look) {
+            eprintln!("pins: {e}");
+        }
     }
 
     /// The volume, what plays, the network.
@@ -1766,7 +1809,7 @@ impl App {
     /// The Win+X power menu above the Start tile.
     fn winx_menu(&mut self, win: Win) {
         use menu::Entry::*;
-        let mut entries = vec![Header("Power menu".into())];
+        let mut entries = vec![Header("Power menu".into()), Letters(WINX_LETTERS)];
         for (i, (glyph, label, target, sep)) in WINX.iter().enumerate() {
             if *sep {
                 entries.push(Separator);
@@ -3787,7 +3830,7 @@ impl App {
                 };
                 let before = match h.is_maximized() {
                     true => h.restored_rect().map(|r| r.0),
-                    false => Some(window).filter(|_| current.is_none()),
+                    false => current.is_none().then_some(window),
                 };
                 if let Some(r) = before {
                     self.snap_restore.insert(h, r);
@@ -4365,6 +4408,7 @@ impl WindowHandler for App {
             }
             PINS_CHANGED => {
                 self.dock.apps.pins = pins::load();
+                self.dock.look_for_icons();
                 self.refresh_apps(win);
                 self.place(win);
                 Some(0)
