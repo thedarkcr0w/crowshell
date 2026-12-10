@@ -341,7 +341,7 @@ mod tests {
         assert!(at.all(|w| w[0].at < w[1].at));
     }
 
-    /// Two operations through the hub, without a window.
+    /// Two operations through the hub, and one that asks (its window stays hidden).
     #[test]
     fn operations_report() {
         let d = std::env::temp_dir().join(format!("crow-hub-{}", std::process::id()));
@@ -365,7 +365,31 @@ mod tests {
             let _ = std::fs::rename(d.join("to"), d.join("done"));
         }
         finish();
-        assert!(HUB.lock().ops.is_empty());
+        assert!(HUB.lock().ops.is_empty() && HUB.lock().window.is_none());
+
+        let until = |f: &dyn Fn(&State) -> bool| {
+            let t = Instant::now();
+            while !f(&HUB.lock()) {
+                assert!(t.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for (answer, gone) in [(Answer::Stop, false), (Answer::Yes, true)] {
+            let task = Task {
+                what: What::Delete,
+                items: vec![d.join("a.txt")],
+                dest: None,
+            };
+            let tx = tx.clone();
+            submit(task, "a.txt".into(), move |o| tx.send(o).unwrap());
+            until(&|s| s.window.is_some() && s.ops.iter().any(|o| o.question.is_some()));
+            let id = HUB.lock().ops[0].id;
+            HUB.answer(id, answer);
+            let out = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!((out.stopped, d.join("a.txt").exists()), (!gone, !gone));
+            // The window goes when there is nothing more to show.
+            until(&|s| s.window.is_none() && !s.opening);
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

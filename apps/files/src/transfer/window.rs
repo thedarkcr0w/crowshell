@@ -840,6 +840,7 @@ impl View for Transfers {
                 self.update(cx);
                 if let Some(w) = cx.win
                     && !self.cards.is_empty()
+                    && !cfg!(test)
                     && crow_win32::monitor::test_area().is_ok_and(|a| a.is_none())
                 {
                     w.show_and_activate();
@@ -897,10 +898,12 @@ pub(super) fn run() -> crow_win32::Result<()> {
         .and_then(|(x, y)| crow_win32::monitor::containing(x, y))
         .map(|m| m.work);
     match test_area.or(here) {
+        // Tests don't show it.
+        _ if cfg!(test) => {}
         Some(area) => window.show_inactive_in(area),
         None => window.show(),
     }
-    if asks && test_area.is_none() {
+    if asks && test_area.is_none() && !cfg!(test) {
         window.win().show_and_activate();
     }
     crow_win32::msg::run_message_loop();
