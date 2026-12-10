@@ -87,7 +87,22 @@ fn url(folder: &str) -> String {
     format!("file:///{}\\", folder.trim_end_matches('\\'))
 }
 
+/// Asking a service that is off would start it.
+fn runs() -> bool {
+    crate::services::list().is_ok_and(|all| {
+        all.iter().any(|s| {
+            s.name.eq_ignore_ascii_case("WSearch") && s.state != crate::services::State::Stopped
+        })
+    })
+}
+
 pub fn read() -> crate::Result<Index> {
+    if !runs() {
+        return Err(crate::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "Its service doesn't run",
+        ));
+    }
     let c = catalog()?;
     let mut places = Vec::new();
     // SAFETY: plain calls; every out-pointer is a local's and every string is freed by `take`.

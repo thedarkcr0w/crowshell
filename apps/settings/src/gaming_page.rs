@@ -6,10 +6,12 @@
 use std::path::Path;
 
 use crow_win32::filesapp::{self, Pick, Picker};
+use crow_win32::ownpage;
 use crow_win32::gaming::{self, AppChoice, Gpu, Scheduling, Switch};
 use crow_win32::{Win, session};
 
 use crate::elevate;
+use crate::owned;
 use crate::page::{Armed, Group, Note, Row, Source, Tone, Worker, button, choice};
 
 const ADD: usize = 1;
@@ -22,6 +24,8 @@ const RESTART: usize = 6;
 const SWITCH: usize = 10;
 /// App `i`: `APP + 10 * i` and what is chosen.
 const APP: usize = 1000;
+/// [`MORE_RECORDING`], then [`FILMS`].
+const OWN: usize = 500;
 const FULLSCREEN: usize = 5;
 const FORGET: usize = 6;
 
@@ -86,6 +90,43 @@ const RECORDING: [Line; 3] = [
         '\u{E7FC}',
         "The controller's button opens the Game Bar",
         "The big one in the middle",
+    ),
+];
+
+/// How Windows' Game Bar records, and how Windows' apps play films.
+const MORE_RECORDING: [owned::Switch; 4] = [
+    owned::switch(
+        ownpage::RECORD_FAST,
+        '\u{E916}',
+        "60 pictures a second",
+        "Off: 30, and the files are smaller",
+    ),
+    owned::switch(ownpage::RECORD_POINTER, '\u{E962}', "Record the mouse pointer", ""),
+    owned::switch(
+        ownpage::RECORD_SOUND,
+        '\u{E767}',
+        "Record the sound",
+        "Of the game",
+    ),
+    owned::switch(
+        ownpage::RECORD_VOICE,
+        '\u{E720}',
+        "Record your voice",
+        "From the default microphone",
+    ),
+];
+const FILMS: [owned::Switch; 2] = [
+    owned::switch(
+        ownpage::VIDEO_BETTER,
+        '\u{E8B2}',
+        "Better pictures in films",
+        "The graphics card sharpens them, where an app lets Windows",
+    ),
+    owned::switch(
+        ownpage::VIDEO_SMALL,
+        '\u{E945}',
+        "Smaller pictures from the internet",
+        "Uses less data and battery",
     ),
 ];
 
@@ -284,7 +325,16 @@ impl Source for GamingPage {
             ),
             Group::new("Graphics card", self.scheduling_rows()),
             Group::new("Apps", self.app_rows()).about(about),
-            Group::new("Recording", self.switch_rows(&RECORDING, GAMES.len())),
+            Group::new("Recording", {
+                let mut rows = self.switch_rows(&RECORDING, GAMES.len());
+                rows.extend(owned::rows(&MORE_RECORDING, OWN));
+                rows
+            })
+            .about("The Game Bar is an app from the Store, which may need Explorer to open."),
+            Group::new(
+                "Films in Windows' apps",
+                owned::rows(&FILMS, OWN + MORE_RECORDING.len()),
+            ),
             Group::new("More", vec![more]),
         ]
     }
@@ -323,6 +373,11 @@ impl Source for GamingPage {
                     let e = session::restart().err()?;
                     return Some((format!("Can't restart: {}", e.message()), true));
                 }
+            }
+            OWN..APP => {
+                let i = id - OWN;
+                return owned::click(&MORE_RECORDING, i)
+                    .or_else(|| owned::click(&FILMS, i - MORE_RECORDING.len()))?;
             }
             id if id >= APP => {
                 let a = self.apps.get((id - APP) / 10)?.clone();

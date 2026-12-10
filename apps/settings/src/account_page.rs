@@ -2,11 +2,15 @@
 //! signing out, and the other people on this PC. What is typed goes straight to Windows and is
 //! forgotten.
 
+use std::path::PathBuf;
+
 use crow_win32::account::{self, Account};
 use crow_win32::power::{self, Setting};
-use crow_win32::{Win, people, session};
+use crow_win32::filesapp::{self, Pick, Picker};
+use crow_win32::{Win, lockscreen, ownpage, people, session};
 
 use crate::errands;
+use crate::owned::{self, Switch, switch};
 use crate::page::{Armed, Form, Group, Note, Row, Source, Tone, Typed, Worker, button, primary};
 
 const LOCK: usize = 1;
@@ -21,6 +25,30 @@ const CREDENTIALS: usize = 9;
 const SWITCH: usize = 10;
 const SIGN_OUT: usize = 11;
 const WAKE: usize = 12;
+const PICTURE: usize = 13;
+/// [`SIGNING`].
+const OWN: usize = 40;
+
+const SIGNING: [Switch; 2] = [
+    switch(
+        ownpage::RESTART_APPS,
+        '\u{E777}',
+        "Open apps again after signing in",
+        "Those that were open and can; a setting of Windows'",
+    ),
+    switch(
+        ownpage::DYNAMIC_LOCK,
+        '\u{E8EA}',
+        "Lock when you walk away",
+        "Dynamic lock: when a phone paired by Bluetooth is no longer near",
+    ),
+];
+
+enum Msg {
+    Note(Note),
+    /// The account's picture, and whether it can be changed.
+    Picture(Option<PathBuf>, bool),
+}
 /// The text boxes' ids.
 const BOX: usize = 20;
 
@@ -41,19 +69,30 @@ pub struct AccountPage {
     all: Vec<Account>,
     editing: Editing,
     form: Form<4>,
-    worker: Worker<Note>,
+    worker: Worker<Msg>,
     armed: Armed,
+    picture: Option<(Option<PathBuf>, bool)>,
+}
+
+fn picture() -> Msg {
+    Msg::Picture(
+        lockscreen::account_picture(),
+        lockscreen::account_picture_changes(),
+    )
 }
 
 impl AccountPage {
     pub fn new(win: Option<Win>) -> Self {
-        Self {
+        let mut p = Self {
             all: account::list(),
             editing: Editing::Nothing,
             form: Form::default(),
             worker: Worker::new(win),
             armed: Armed::default(),
-        }
+            picture: None,
+        };
+        p.worker.run(|r| r.send(picture()));
+        p
     }
 
     /// Whether the password is asked for after sleep.
@@ -64,10 +103,10 @@ impl AccountPage {
                 false => "The password is not asked for when the PC wakes up",
             };
             // Where everybody may change it there is no need for an administrator.
-            r.send(match errands::ask_on_wake(yes) {
+            r.send(Msg::Note(match errands::ask_on_wake(yes) {
                 Ok(()) => Some((good.into(), false)),
                 Err(_) => errands::have_done(&["wake", if yes { "1" } else { "0" }], good),
-            });
+            }));
         });
     }
 
@@ -134,10 +173,18 @@ fn name(a: &Account) -> &str {
 
 impl Source for AccountPage {
     fn woke(&mut self) -> Note {
-        self.worker.take().pop()?
+        let mut note = None;
+        for m in self.worker.take() {
+            match m {
+                Msg::Note(n) => note = n,
+                Msg::Picture(p, changes) => self.picture = Some((p, changes)),
+            }
+        }
+        note
     }
 
     fn groups(&mut self) -> Vec<Group> {
+        self.woke();
         let mut groups = Vec::new();
         if let Some((me, others)) = self.all.split_first() {
             let mut rows = vec![Row::new('\u{E77B}', name(me), kind(me)).with(vec![
@@ -173,6 +220,18 @@ impl Source for AccountPage {
             } else {
                 rows.push(pw.with(vec![button("Change", PASSWORD)]));
             }
+            if let Some((picture, changes)) = &self.picture {
+                let sub = match changes {
+                    true => "Beside your name, where Windows shows it",
+                    false => "Windows lets only its own Settings change it",
+                };
+                let file = picture.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let mut row = Row::new('\u{E77B}', "Picture", sub).icon(file);
+                if *changes {
+                    row = row.with(vec![button("Choose\u{2026}", PICTURE)]);
+                }
+                rows.push(row);
+            }
             let title = "Name shown";
             rows.push(if self.editing == Editing::Name {
                 Row::new('\u{E8AC}', title, "")
@@ -201,7 +260,12 @@ impl Source for AccountPage {
                 let sub = "Whoever turns it on can use this account; administrators can read its \
                            password";
                 rows.push(Row::new('\u{E7BA}', title, sub).tone(Tone::Warning));
+            } else {
+                let sub = "Not offered: Windows would keep your password where any \
+                           administrator can read it";
+                rows.push(Row::new('\u{E785}', "Signing in without a password", sub));
             }
+            rows.extend(owned::rows(&SIGNING, OWN));
             groups.push(Group::new("Signed in", rows));
             if !others.is_empty() {
                 let rows = others
@@ -266,6 +330,26 @@ impl Source for AccountPage {
                 Ok(())
             }
             SAVE_PASSWORD | SAVE_NAME => return self.save(),
+            PICTURE => {
+                let picker = Picker {
+                    what: Pick::File,
+                    title: "Your picture".into(),
+                    filters: vec![("Pictures".into(), "*.jpg;*.jpeg;*.png;*.bmp".into())],
+                    ..Default::default()
+                };
+                self.worker.then(move |r| {
+                    let chosen = filesapp::pick(&picker).unwrap_or_default();
+                    let Some(p) = chosen.first() else { return };
+                    let set = lockscreen::set_account_picture(&p.to_string_lossy());
+                    r.send(Msg::Note(Some(match set {
+                        Ok(()) => ("The picture was changed".into(), false),
+                        Err(e) => (format!("The picture was not changed: {e}"), true),
+                    })));
+                    r.send(picture());
+                });
+                Ok(())
+            }
+            id if id >= OWN => return owned::click(&SIGNING, id - OWN)?,
             CANCEL => {
                 self.done();
                 Ok(())

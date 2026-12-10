@@ -42,6 +42,7 @@ const TOOLS_ON: usize = 13;
 const BACKUP: usize = 14;
 const TROUBLE: usize = 15;
 const MORE: usize = 16;
+const QUICK: usize = 17;
 /// Drive `d`'s protection: on, off, and so many percent; `PROTECT + 10 * d + what`.
 const PROTECT: usize = 100;
 /// Restore point `i`.
@@ -82,6 +83,8 @@ struct Known {
     safe: bool,
     /// Windows' recovery tools are there.
     tools: Option<bool>,
+    /// When the PC doesn't start, Windows looks for help at Microsoft.
+    quick: Option<bool>,
 }
 
 impl Known {
@@ -113,6 +116,7 @@ impl Known {
             }
             "safe" => self.safe = true,
             "tools" => self.tools = Some(rest == "on"),
+            "quick" => self.quick = Some(rest == "on"),
             _ => {}
         }
     }
@@ -463,6 +467,17 @@ impl RecoveryPage {
                 "Windows tells only an administrator whether they are there",
             ),
         };
+        let quick = match self.known.as_ref().map(|k| k.quick) {
+            Some(Some(on)) => Some(
+                Row::new(
+                    '\u{E896}',
+                    "Help from the internet",
+                    "When the PC doesn't start, Windows looks for what helps at Microsoft",
+                )
+                .switched(on, QUICK),
+            ),
+            _ => None, // another line says that only an administrator may know
+        };
         let reset = if Path::new(&elevated::system32(RESET_EXE)).exists() {
             Row::new(
                 '\u{E72C}',
@@ -477,8 +492,9 @@ impl RecoveryPage {
                 "This Windows can't from here. Recovery options has it, under Troubleshoot",
             )
         };
-        let rows = vec![
-            tools,
+        let mut rows = vec![tools];
+        rows.extend(quick);
+        rows.extend([
             Row::new(
                 '\u{E88E}',
                 "Recovery drive",
@@ -494,7 +510,7 @@ impl RecoveryPage {
             .with(vec![button("Open", TROUBLE)]),
             Row::new('\u{EDA2}', "Backup", "Copies of your own files")
                 .with(vec![button("Open", BACKUP)]),
-        ];
+        ]);
         Group::new("When Windows is broken", rows)
     }
 }
@@ -552,6 +568,11 @@ impl Source for RecoveryPage {
             TROUBLE => crate::go(win, SEC_TROUBLE),
             DRIVE => return open("RecoveryDrive.exe"),
             RESET => return open(RESET_EXE),
+            QUICK => {
+                let on = self.known.as_ref()?.quick?;
+                let to = if on { "off" } else { "on" };
+                self.admin("", "quick", vec![to.into()], "It was changed");
+            }
             TOOLS_ON => self.admin("", "tools-on", Vec::new(), "They are on"),
             NORMAL => {
                 let made = kept(ENTRY).and_then(|f| std::fs::read_to_string(f).ok());
@@ -725,6 +746,64 @@ fn tell_all(t: &mut Teller) {
             .any(|l| l.to_lowercase().contains("globalroot"));
         t.tell(if on { "tools on" } else { "tools off" });
     }
+    if let Some(on) = quick_recovery().and_then(|x| cloud_state(&x)) {
+        t.tell(if on { "quick on" } else { "quick off" });
+    }
+}
+
+/// Windows' quick machine recovery, as it is set: its XML. An administrator's only.
+/// <https://learn.microsoft.com/en-us/windows/configuration/quick-machine-recovery/>
+fn quick_recovery() -> Option<String> {
+    let (lines, code) = job::output("reagentc.exe", "/getrecoverysettings").ok()?;
+    let all = lines.join("\n");
+    let from = all.find("<WindowsRE")?;
+    let end = "</WindowsRE>";
+    let to = all.find(end)? + end.len();
+    (code == 0 && from < to).then(|| all[from..to].to_string())
+}
+
+/// Whether help is looked for: the state of `CloudRemediation`. (Pure; unit tested.)
+fn cloud_state(xml: &str) -> Option<bool> {
+    let rest = &xml[xml.find("<CloudRemediation")?..];
+    let tag = &rest[..rest.find('>')?];
+    let value = tag.split("state=\"").nth(1)?.split('"').next()?;
+    Some(value == "1")
+}
+
+/// The same with that changed. (Pure; unit tested.)
+fn with_cloud_state(xml: &str, on: bool) -> Option<String> {
+    let from = xml.find("<CloudRemediation")?;
+    let to = from + xml[from..].find('>')? + 1;
+    let state = u8::from(on);
+    Some(format!(
+        "<?xml version='1.0' encoding='utf-8'?>\n{}<CloudRemediation state=\"{state}\" />{}",
+        &xml[..from],
+        &xml[to..]
+    ))
+}
+
+fn set_quick_recovery(on: bool) -> u32 {
+    use std::io::Write;
+    let Some(new) = quick_recovery().and_then(|x| with_cloud_state(&x, on)) else {
+        return job::WRONG;
+    };
+    // A file of our own, which nobody made before; it may hold the password of a Wi-Fi.
+    let name = format!("crowshell-recovery-{}.xml", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(new.as_bytes()));
+    let code = match written {
+        Ok(()) => job::done(
+            "reagentc.exe",
+            &format!("/setrecoverysettings /path \"{}\"", file.to_string_lossy()),
+        ),
+        Err(_) => job::WRONG,
+    };
+    let _ = std::fs::remove_file(&file);
+    code
 }
 
 /// This page's part of [`job::command`].
@@ -771,6 +850,7 @@ pub fn job(what: &str, args: &[&str], t: &mut Teller) -> Option<u32> {
         },
         ("normal", made) => Some(bcd::normal(made.first().copied())),
         ("memory", []) => Some(bcd::set("/bootsequence {memdiag}")),
+        ("quick", [to @ ("on" | "off")]) => Some(set_quick_recovery(*to == "on")),
         ("tools-on", []) => Some(job::done("reagentc.exe", "/enable")),
         _ => None,
     }
@@ -799,6 +879,17 @@ mod tests {
         assert_eq!(k.drives[0].room, Some((100, 50)));
         assert_eq!((k.drives[1].letter, k.drives[1].room), ('D', None));
         assert!(k.safe && k.tools == Some(false));
+    }
+
+    #[test]
+    fn reads_and_changes_quick_recovery() {
+        let xml = "<WindowsRE>\n<CloudRemediation state=\"1\" />\n\
+                   <AutoRemediation state=\"0\" totalwaittime=\"2400\"/>\n</WindowsRE>";
+        assert_eq!(cloud_state(xml), Some(true));
+        let off = with_cloud_state(xml, false).unwrap();
+        assert_eq!(cloud_state(&off), Some(false));
+        assert!(off.contains("totalwaittime") && off.ends_with("</WindowsRE>"));
+        assert_eq!(cloud_state("<WindowsRE/>"), None);
     }
 
     #[test]

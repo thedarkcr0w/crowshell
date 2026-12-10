@@ -4,6 +4,7 @@
 use crow_win32::Win;
 use crow_win32::certificates::{self, Certificate, Store};
 use crow_win32::credentials::{self, Kind, Saved};
+use crow_win32::passkeys::{self, Passkey};
 
 use crate::page::{
     Armed, Form, Group, Note, Row, Source, Tone, Typed, Worker, button, choice, primary,
@@ -22,6 +23,8 @@ const BOX: usize = 10;
 /// Saved password `i`: forget it, or give it a new password.
 const FORGET: usize = 1000;
 const NEW: usize = 10_000;
+/// Remove passkey `i`.
+const PASSKEY: usize = 100_000;
 
 /// The form's boxes.
 const TARGET: usize = 0;
@@ -32,6 +35,7 @@ struct Read {
     saved: Result<Vec<Saved>, String>,
     mine: Vec<Certificate>,
     roots: Vec<Certificate>,
+    passkeys: Result<Vec<Passkey>, String>,
 }
 
 enum Msg {
@@ -54,6 +58,7 @@ fn read() -> Msg {
         saved: credentials::list().map_err(|e| e.message()),
         mine: certificates::list(Store::Personal).unwrap_or_default(),
         roots: certificates::list(Store::Roots).unwrap_or_default(),
+        passkeys: passkeys::list().map_err(|e| e.message()),
     })
 }
 
@@ -168,6 +173,31 @@ impl PasswordsPage {
             .collect()
     }
 
+    fn passkey_rows(&self) -> Vec<Row> {
+        let keys = match self.read.as_ref().map(|r| &r.passkeys) {
+            None => return vec![Row::new('\u{E8D7}', "Reading\u{2026}", "")],
+            Some(Err(e)) => {
+                let row = Row::new('\u{E8D7}', "They can't be read", e);
+                return vec![row.tone(Tone::Danger)];
+            }
+            Some(Ok(keys)) => keys,
+        };
+        if keys.is_empty() {
+            let sub = "A website that offers one asks Windows to keep it";
+            return vec![Row::new('\u{E8D7}', "None are saved on this PC", sub)];
+        }
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let row = Row::new('\u{E8D7}', &k.place, &k.user);
+                match k.removable {
+                    true => row.with(vec![self.armed.button("Remove", PASSKEY + i)]),
+                    false => row,
+                }
+            })
+            .collect()
+    }
+
     fn add_rows(&self) -> Vec<Row> {
         if !self.adding {
             let row = Row::new(
@@ -272,6 +302,7 @@ impl Source for PasswordsPage {
             }
         }
         groups.push(Group::new("One more", self.add_rows()));
+        groups.push(Group::new("Passkeys", self.passkey_rows()));
         groups.push(Group::new("Certificates", self.certificates()));
         let wifi = Row::new(
             '\u{E701}',
@@ -300,6 +331,20 @@ impl Source for PasswordsPage {
             WIFI => crate::go(win, crate::SEC_WIFI),
             ROOTS => self.roots_open = !self.roots_open,
             id if (BOX..BOX + 3).contains(&id) => self.form.focus = Some(id - BOX),
+            id if id >= PASSKEY => {
+                let keys = self.read.as_ref()?.passkeys.as_ref().ok()?;
+                let key = keys.get(id - PASSKEY)?.clone();
+                if !self.armed.click(id, win) {
+                    let text = "Without it you may not get in there any more. Click again.";
+                    return Some((text.into(), true));
+                }
+                self.after(move || {
+                    Some(match passkeys::remove(&key) {
+                        Ok(()) => ("It was removed".into(), false),
+                        Err(e) => (format!("It was not removed: {}", e.message()), true),
+                    })
+                });
+            }
             id if id >= NEW => {
                 let s = self.saved().get(id - NEW)?.clone();
                 self.kind = Kind::Windows;

@@ -54,12 +54,13 @@ const fn about(
 }
 
 #[rustfmt::skip]
-const THINGS: [About; 22] = [
+const THINGS: [About; 28] = [
     about(0, "webcam", '\u{E722}', "Camera", "see you"),
     about(0, "microphone", '\u{E720}', "Microphone", "hear you"),
     about(0, "location", '\u{E81D}', "Location", "know where you are"),
     about(0, "graphicsCaptureProgrammatic", '\u{E7F4}', "Pictures of the screen", "see everything on the screen"),
     about(0, "graphicsCaptureWithoutBorder", '\u{E7F4}', "Recording without a border", "record windows without the yellow border that shows it"),
+    about(0, "humanPresence", '\u{E77B}', "Whether you are there", "know when you sit at the PC"),
     about(0, "gazeInput", '\u{E7B3}', "Eye tracker", "know what you look at"),
     about(0, "activity", '\u{E805}', "Motion", "know how you move"),
     about(1, "userAccountInformation", '\u{E77B}', "Your name and picture", "know who you are"),
@@ -71,9 +72,14 @@ const THINGS: [About; 22] = [
     about(1, "phoneCall", '\u{E717}', "Phone calls", "make calls for you"),
     about(1, "phoneCallHistory", '\u{E81C}', "Call history", "read whom you called"),
     about(1, "userDataTasks", '\u{E9D5}', "Tasks", "read and change your tasks"),
+    about(1, "passkeys", '\u{E8D7}', "Passkeys", "make and use passkeys"),
+    about(1, "passkeysEnumeration", '\u{E8D7}', "Which passkeys you have", "know which websites you have passkeys for"),
+    about(1, "systemAIModels", '\u{E99A}', "Windows' AI models", "make text and pictures with them"),
     about(1, "appDiagnostics", '\u{E9D9}', "Other apps", "know which other apps run"),
     about(2, "documentsLibrary", '\u{E8A5}', "Documents", "open all your documents"),
     about(2, "picturesLibrary", '\u{E8B9}', "Pictures", "open all your pictures"),
+    about(2, "downloadsFolder", '\u{E896}', "Downloads", "open all you downloaded"),
+    about(2, "musicLibrary", '\u{E8D6}', "Music", "open all your music"),
     about(2, "videosLibrary", '\u{E8B2}', "Videos", "open all your videos"),
     about(2, "broadFileSystemAccess", '\u{EDA2}', "All files", "open every file you can open"),
     about(2, "radios", '\u{E701}', "Bluetooth and Wi-Fi", "turn them on and off"),

@@ -6,11 +6,13 @@ use std::path::PathBuf;
 use crow_win32::bitlocker::{self, Protection};
 use crow_win32::defender::{self, Scan, Scanned};
 use crow_win32::hw::firmware::{self, Firmware};
+use crow_win32::ownpage;
 use crow_win32::privacy::{self, Guard, Health, May};
 use crow_win32::safety::{self, Asks, Isolation, Reports};
 use crow_win32::updates::{self, Outcome};
 use crow_win32::{Win, account, elevated, people};
 
+use crate::owned::{self, Switch, switch};
 use crate::page::{Button, Group, Note, Row, Source, Tone, Worker, button};
 use crate::when;
 
@@ -26,6 +28,76 @@ const ENCRYPTION: usize = 10;
 const PERMISSIONS: usize = 11;
 const DEVICES: usize = 12;
 const MAY: usize = 100;
+/// [`SUGGEST`], then [`BETWEEN`].
+const OWN: usize = 200;
+
+/// What Windows may suggest and ask.
+const SUGGEST: [Switch; 7] = [
+    switch(
+        ownpage::TAILORED,
+        '\u{E789}',
+        "Advertising by what you do",
+        "Tips and offers that go by the reports Windows sends",
+    ),
+    switch(
+        ownpage::TYPING_HELP,
+        '\u{E765}',
+        "Help Microsoft with typing",
+        "Some of what you type and write is sent, without your name",
+    ),
+    switch(
+        ownpage::TIPS,
+        '\u{E82F}',
+        "Tips as you use Windows",
+        "As notifications",
+    ),
+    switch(
+        ownpage::WELCOME,
+        '\u{E734}',
+        "What is new after an update",
+        "Windows' welcome, when you sign in",
+    ),
+    switch(
+        ownpage::FINISH_SETUP,
+        '\u{E90F}',
+        "Finish setting up this PC",
+        "A full screen of Microsoft's services, now and then",
+    ),
+    switch(
+        ownpage::SILENT_APPS,
+        '\u{E71D}',
+        "Apps installed unasked",
+        "Windows may add apps of others from the Store",
+    ),
+    switch(
+        ownpage::ACCOUNT_NOTES,
+        '\u{E77B}',
+        "Notes about your account",
+        "In Windows' own Start menu and Settings",
+    ),
+];
+
+/// What goes on between the user's devices.
+const BETWEEN: [Switch; 3] = [
+    switch(
+        ownpage::SHARE_APPS,
+        '\u{E8EA}',
+        "Apps on your other devices",
+        "They may open apps here and send them messages",
+    ),
+    switch(
+        ownpage::RESUME,
+        '\u{E81C}',
+        "Go on where you were on the phone",
+        "Windows offers what was open there",
+    ),
+    switch(
+        ownpage::NEARBY,
+        '\u{E72D}',
+        "Nearby sharing",
+        "Your other devices may send files here; Windows' share window needs Explorer",
+    ),
+];
 
 /// What takes its time to find out.
 #[derive(Clone, Default)]
@@ -482,6 +554,11 @@ impl Source for PrivacyPage {
             Group::new("When Windows asks before something changes it", steps)
                 .about("A click opens Windows' window to change it (User Account Control)."),
             Group::new("What Windows may learn", may),
+            Group::new("What Windows may suggest", owned::rows(&SUGGEST, OWN)),
+            Group::new(
+                "Between your devices",
+                owned::rows(&BETWEEN, OWN + SUGGEST.len()),
+            ),
             Group::new("What Windows sends", self.reports()),
             Group::new(
                 "More",
@@ -534,6 +611,11 @@ impl Source for PrivacyPage {
                 if self.armed.click(id, win) {
                     return forget_recent();
                 }
+            }
+            OWN.. => {
+                let i = id - OWN;
+                return owned::click(&SUGGEST, i)
+                    .or_else(|| owned::click(&BETWEEN, i - SUGGEST.len()))?;
             }
             _ => {
                 let m = ABOUT.get(id.checked_sub(MAY)?)?.0;
