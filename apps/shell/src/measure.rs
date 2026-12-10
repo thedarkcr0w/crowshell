@@ -1,11 +1,12 @@
-//! `crowshell --measure [seconds]`: what the dock costs, without getting in anyone's way.
+//! `crowshell --measure [seconds [rounds]]`: what the dock costs, without getting in anyone's way.
 //!
 //! Runs the real dock (its windows, panels, WinEvent hooks, workers and drawing) beside the one
 //! the user has running, with every window kept hidden and everything that acts on the rest of
 //! the system left out: the appbar, the tray host, the stock taskbar, the Windows key and
 //! hotkeys, the clipboard listener, Night light, the desktop and Explorer. Prints a JSON line
 //! when started and after `seconds` of idling, then opens and closes every panel (hidden too,
-//! so nothing takes the focus), and prints two more: right after, and after idling again.
+//! so nothing takes the focus), as many times as `rounds` (2), and prints after each round and
+//! after idling again.
 //! The numbers go into `docs/measurements/`.
 
 use std::time::Instant;
@@ -27,6 +28,8 @@ const STEP_MS: u32 = 900;
 
 pub struct Run {
     idle_ms: u32,
+    /// How often each panel is opened and closed.
+    rounds: usize,
     step: usize,
     launched: Instant,
     first_frame: bool,
@@ -39,8 +42,9 @@ pub struct Run {
 }
 
 impl Run {
-    pub fn new(seconds: u32) -> Self {
+    pub fn new(seconds: u32, rounds: usize) -> Self {
         Self {
+            rounds,
             idle_ms: seconds * 1000,
             step: 0,
             launched: Instant::now(),
@@ -100,7 +104,7 @@ pub fn step(app: &mut App, win: Win) {
     let Some(m) = &mut app.measure else { return };
     let step = m.step;
     m.step += 1;
-    let idle = m.idle_ms;
+    let (idle, rounds) = (m.idle_ms, m.rounds);
     let next = match step {
         0 => {
             report(app, "started");
@@ -112,15 +116,17 @@ pub fn step(app: &mut App, win: Win) {
             mark(app);
             STEP_MS
         }
-        // Each panel opens, then closes.
-        s if s - 2 < PANELS.len() * 2 => {
-            if crate::debug() {
+        // Each panel opens, then closes; more than once, to notice what is never given back.
+        s if s - 2 < PANELS.len() * 2 * rounds => {
+            if s > 2 && (s - 2) % (PANELS.len() * 2) == 0 {
+                report(app, &format!("round {}", (s - 2) / (PANELS.len() * 2)));
+            } else if crate::debug() {
                 report(app, &format!("before panel step {}", s - 2));
             }
-            PANELS[(s - 2) / 2](app, win);
+            PANELS[(s - 2) / 2 % PANELS.len()](app, win);
             STEP_MS
         }
-        s if s - 2 == PANELS.len() * 2 => {
+        s if s - 2 == PANELS.len() * 2 * rounds => {
             report(app, "panels");
             mark(app);
             idle

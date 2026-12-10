@@ -188,15 +188,44 @@ struct Factories {
 
 thread_local! {
     static SHARED: RefCell<Weak<Factories>> = const { RefCell::new(Weak::new()) };
+    /// What pop-ups are drawn with ([`LayeredSurface::popup`]).
+    static POPUPS: RefCell<Option<Rc<ID2D1Factory>>> = const { RefCell::new(None) };
+}
+
+fn d2d_factory() -> Result<ID2D1Factory> {
+    // SAFETY: plain factory creation with default options; the returned interface is reference
+    // counted and released on drop.
+    unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+}
+
+/// The factory of this thread's pop-ups, made if there is none.
+fn popup_factory() -> Result<Rc<ID2D1Factory>> {
+    POPUPS.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some(f) = &*p {
+            return Ok(f.clone());
+        }
+        let f = Rc::new(d2d_factory()?);
+        *p = Some(f.clone());
+        Ok(f)
+    })
+}
+
+/// Frees what drawing pop-ups left behind (some 20 MB), if none is showing. To be called now
+/// and then by a thread that shows them: the next one takes 10 ms longer to appear.
+pub fn forget_popups() {
+    POPUPS.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.as_ref().is_some_and(|f| Rc::strong_count(f) == 1) {
+            *p = None;
+        }
+    });
 }
 
 impl Factories {
     fn new() -> Result<Self> {
-        // SAFETY: plain factory creation with default options; the returned interfaces are
-        // reference counted and released on drop.
-        let d2d: ID2D1Factory =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
-        // SAFETY: as above. The shared factory reuses the system font cache.
+        let d2d = d2d_factory()?;
+        // SAFETY: plain factory creation, as above. The shared factory reuses the system font cache.
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         // SAFETY: in-process class creation; fails cleanly (CO_E_NOTINITIALIZED) without COM.
         let wic: Option<IWICImagingFactory> =

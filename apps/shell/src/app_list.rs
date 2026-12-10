@@ -58,7 +58,8 @@ pub fn icon(px: u32, id: &str) -> Option<Bgra> {
     crow_win32::files::thumbnail(&format!("shell:AppsFolder\\{id}"), px)
 }
 
-fn from_helper(args: &[String], mut each: impl FnMut(AppEntry)) -> io::Result<()> {
+/// Runs this program with `args` and calls `each` for everything it writes.
+pub fn from_helper(args: &[String], mut each: impl FnMut(AppEntry)) -> io::Result<()> {
     let mut helper = Command::new(std::env::current_exe()?)
         .args(args)
         .stdin(Stdio::null())
@@ -127,7 +128,8 @@ fn finish(r: io::Result<()>) -> i32 {
     }
 }
 
-fn write(out: &mut impl Write, a: &AppEntry) -> io::Result<()> {
+/// Writes one app (or any picture) the way [`from_helper`] reads it.
+pub fn write(out: &mut impl Write, a: &AppEntry) -> io::Result<()> {
     for text in [&a.name, &a.parsing] {
         out.write_all(&(text.len() as u32).to_le_bytes())?;
         out.write_all(text.as_bytes())?;

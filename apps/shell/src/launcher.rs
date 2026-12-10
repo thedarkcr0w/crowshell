@@ -1068,7 +1068,9 @@ impl Launcher {
         let (Some(rect), true) = (self.rect, self.visible) else {
             return;
         };
-        let surface = self.surface.get_or_insert_with(|| LayeredSurface::new(win));
+        let surface = self
+            .surface
+            .get_or_insert_with(|| LayeredSurface::popup(win));
         let (alpha, dy) = self.appear.state(win.dpi());
         surface.set_presentation(alpha, dy);
         let model = &self.model;

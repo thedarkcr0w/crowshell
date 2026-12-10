@@ -342,7 +342,7 @@ impl Panel {
         let mut surface = self
             .surface
             .take()
-            .unwrap_or_else(|| LayeredSurface::new(win));
+            .unwrap_or_else(|| LayeredSurface::popup(win));
         let (alpha, dy) = self.appear.state(win.dpi());
         surface.set_presentation(alpha, dy);
         let r = surface.draw(&self.renderer, rect, win.dpi(), |c| self.draw(c));

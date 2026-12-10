@@ -158,17 +158,14 @@ impl Renderer {
         })
     }
 
-    /// Renders `f` offscreen into a `width` x `height` pixel canvas at `dpi` and writes a PNG.
-    /// Uses the same [`Canvas`] as windows, so a snapshot shows exactly what a window would
-    /// draw (minus anything the compositor adds).
-    pub fn snapshot(
+    /// Renders `f` offscreen into a `width` x `height` pixel canvas at `dpi`.
+    fn render(
         &self,
         width: u32,
         height: u32,
         dpi: u32,
-        path: &str,
         f: impl FnOnce(&mut Canvas<'_>),
-    ) -> Result<()> {
+    ) -> Result<IWICBitmap> {
         let wic = self.wic()?;
         // SAFETY: all objects are released on drop; property structs outlive their calls;
         // BeginDraw/EndDraw are paired because `f` cannot unwind.
@@ -200,8 +197,44 @@ impl Renderer {
             canvas.clear(Color::TRANSPARENT);
             f(&mut canvas);
             rt.EndDraw(None, None)?;
-            drop(rt);
+            Ok(bitmap)
+        }
+    }
 
+    /// What `f` draws on a transparent `width` x `height` pixel canvas at `dpi`.
+    pub fn pixels(
+        &self,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        f: impl FnOnce(&mut Canvas<'_>),
+    ) -> Result<Pixels> {
+        let bitmap = self.render(width, height, dpi, f)?;
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        // SAFETY: a live bitmap; `data` has room for all of its rows of `width * 4` bytes.
+        unsafe { bitmap.CopyPixels(core::ptr::null(), width * 4, &mut data)? };
+        Ok(Pixels {
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// Renders `f` offscreen into a `width` x `height` pixel canvas at `dpi` and writes a PNG.
+    /// Uses the same [`Canvas`] as windows, so a snapshot shows exactly what a window would
+    /// draw (minus anything the compositor adds).
+    pub fn snapshot(
+        &self,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        path: &str,
+        f: impl FnOnce(&mut Canvas<'_>),
+    ) -> Result<()> {
+        let wic = self.wic()?;
+        let bitmap = self.render(width, height, dpi, f)?;
+        // SAFETY: all objects are released on drop; the bitmap has the size given.
+        unsafe {
             let path = crow_win32::wide(path);
             let stream = wic.CreateStream()?;
             stream.InitializeFromFilename(PCWSTR(path.as_ptr()), GENERIC_WRITE.0)?;

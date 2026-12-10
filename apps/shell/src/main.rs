@@ -41,6 +41,7 @@ mod dock;
 mod drag_snap;
 mod emoji_data;
 mod emoji_panel;
+mod emoji_pictures;
 mod file_search;
 mod glass;
 mod gpu;
@@ -2717,6 +2718,7 @@ impl App {
         }
         self.check_night(win);
         self.remember_desktop();
+        crow_render::forget_popups();
         // One-shot, re-armed each minute: the only periodic wake-up in the dock.
         win.kill_timer(TIMER_CLOCK);
         win.set_timer(TIMER_CLOCK, ms + 20);
@@ -3707,8 +3709,8 @@ enum Mode {
     SnapshotEmoji(String),
     SnapshotOsd(String),
     Supervise,
-    /// Seconds to idle.
-    Measure(u32),
+    /// Seconds to idle, and how often to open and close every panel.
+    Measure(u32, usize),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -3725,7 +3727,8 @@ fn parse_args() -> Result<Mode, String> {
             "--supervise" => mode = Mode::Supervise,
             "--measure" => {
                 let seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(30);
-                mode = Mode::Measure(seconds);
+                let rounds = it.next().and_then(|v| v.parse().ok()).unwrap_or(2);
+                mode = Mode::Measure(seconds, rounds);
             }
             "--snapshot" => {
                 mode = Mode::Snapshot(it.next().ok_or("--snapshot needs a file path")?);
@@ -3982,6 +3985,14 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let [what, d, first @ ..] = helper.as_slice()
+        && what == emoji_pictures::HELPER
+    {
+        let _com = crow_win32::com::init_sta();
+        let first: Vec<usize> = first.iter().filter_map(|i| i.parse().ok()).collect();
+        let code = emoji_pictures::write(d.parse().unwrap_or(dpi::BASE_DPI), &first);
+        return ExitCode::from(code.unwrap_or(1) as u8);
+    }
     if helper == [gpu::HELPER] {
         return ExitCode::from(gpu::helper() as u8);
     }
@@ -4014,7 +4025,7 @@ fn main() -> ExitCode {
             }
             run(hide_taskbar, None)
         }
-        Mode::Measure(seconds) => run(false, Some(measure::Run::new(seconds))),
+        Mode::Measure(seconds, rounds) => run(false, Some(measure::Run::new(seconds, rounds))),
         Mode::RestoreTaskbar => {
             if Hwnd::find_by_class(CLASS).is_some() {
                 eprintln!("the dock is running: quit it to restore the taskbar");

@@ -9,12 +9,14 @@
 //!
 //! Microsoft Learn: "Layered Windows", `UpdateLayeredWindow`, `ID2D1DCRenderTarget::BindDC`.
 
+use std::rc::Rc;
+
 use crow_win32::{PxRect, Win};
 use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1DCRenderTarget,
-    ID2D1SolidColorBrush,
+    ID2D1Factory, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -24,7 +26,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
 use crate::{
-    Bitmaps, Canvas, Color, Frame, Renderer, Result, clear, device_of, premultiplied_bgra,
+    Bitmaps, Canvas, Color, Frame, Renderer, Result, clear, device_of, popup_factory,
+    premultiplied_bgra,
 };
 
 /// A memory DC with a selected top-down 32-bit DIB section.
@@ -97,6 +100,8 @@ struct Target {
 /// Drawing state for one layered window.
 pub struct LayeredSurface {
     win: Win,
+    /// A pop-up's factory, instead of the renderer's.
+    popup: Option<Rc<ID2D1Factory>>,
     dib: Option<Dib>,
     target: Option<Target>,
     frames: u64,
@@ -112,12 +117,24 @@ impl LayeredSurface {
     pub fn new(win: Win) -> Self {
         Self {
             win,
+            popup: None,
             dib: None,
             target: None,
             frames: 0,
             alpha: 255,
             dy: 0,
             last: None,
+        }
+    }
+
+    /// For a window that comes and goes (a panel): drawn with resources that only pop-ups
+    /// share, so that they can all go when none is showing (`forget_popups`).
+    pub fn popup(win: Win) -> Self {
+        Self {
+            popup: popup_factory()
+                .inspect_err(|e| eprintln!("pop-up drawn with the lasting resources: {e}"))
+                .ok(),
+            ..Self::new(win)
         }
     }
 
@@ -222,8 +239,9 @@ impl LayeredSurface {
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
+            let factory = self.popup.as_deref().unwrap_or(&r.0.d2d);
             // SAFETY: `props` outlives the call.
-            let rt = unsafe { r.0.d2d.CreateDCRenderTarget(&props)? };
+            let rt = unsafe { factory.CreateDCRenderTarget(&props)? };
             // SAFETY: live target; grayscale text is required with per-pixel alpha.
             let brush = unsafe {
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);

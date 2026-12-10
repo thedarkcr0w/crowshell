@@ -268,7 +268,7 @@ impl TaskView {
         let mut surface = self
             .surface
             .take()
-            .unwrap_or_else(|| LayeredSurface::new(win));
+            .unwrap_or_else(|| LayeredSurface::popup(win));
         let r = surface.draw(&self.renderer, rect, win.dpi(), |c| self.draw(c));
         self.surface = Some(surface);
         if let Err(e) = r {
