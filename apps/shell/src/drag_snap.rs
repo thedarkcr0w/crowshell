@@ -85,6 +85,7 @@ pub struct Drag {
     zone: Option<(Zone, PxRect)>,
     preview: Option<Preview>,
     shake: (Shake, Shake),
+    snaps: bool,
     since: Instant,
 }
 
@@ -131,8 +132,10 @@ impl Shake {
 }
 
 impl Drag {
-    pub fn begin(hwnd: Hwnd) -> Self {
+    /// `snaps`: it may go to an edge; otherwise only shaking it means something.
+    pub fn begin(hwnd: Hwnd, snaps: bool) -> Self {
         Self {
+            snaps,
             size: (!hwnd.is_maximized())
                 .then(|| hwnd.rect().map(|r| (r.width(), r.height())))
                 .flatten(),
@@ -158,7 +161,7 @@ impl Drag {
             let (a, b) = &mut self.shake;
             a.feed(x, now) | b.feed(y, now)
         });
-        let zone = at.and_then(|at| {
+        let zone = at.filter(|_| self.snaps).and_then(|at| {
             let m = monitor::containing(at.0, at.1)?;
             Some((Zone::at(at, m.monitor)?, m.work))
         });

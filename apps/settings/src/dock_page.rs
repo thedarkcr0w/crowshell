@@ -57,8 +57,10 @@ const EXTRAS: usize = 14;
 const TASKBAR: usize = 15;
 const NO_EXPLORER: usize = 16;
 const CLASSIC: usize = 17;
+const SNAP: usize = 18;
+const END_TASK: usize = 19;
 
-const SWITCHES: [Switch; 18] = [
+const SWITCHES: [Switch; 20] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -167,6 +169,18 @@ const SWITCHES: [Switch; 18] = [
         title: "Classic start menu",
         sub: "Start opens Windows 7's two columns in place of the launcher",
         flag: |s| &mut s.classic_start,
+    },
+    Switch {
+        glyph: '\u{E740}',
+        title: "Snap windows",
+        sub: "A window dragged to an edge of the screen fills half of it, or all",
+        flag: |s| &mut s.snap,
+    },
+    Switch {
+        glyph: '\u{EA39}',
+        title: "End task",
+        sub: "In the menu of an app on the dock, for one that doesn't answer",
+        flag: |s| &mut s.end_task,
     },
 ];
 
@@ -389,7 +403,13 @@ impl Source for DockPage {
             ),
             Group::new(
                 "Windows",
-                vec![switch(&s, SHAKE), switch(&s, FLIP), switch(&s, EXTRAS)],
+                vec![
+                    switch(&s, SNAP),
+                    switch(&s, SHAKE),
+                    switch(&s, FLIP),
+                    switch(&s, EXTRAS),
+                    switch(&s, END_TASK),
+                ],
             ),
             Group::new(
                 "CrowShell",

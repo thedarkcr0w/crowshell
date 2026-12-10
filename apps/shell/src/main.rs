@@ -1005,7 +1005,7 @@ impl App {
                     if !self.explorer
                         && self.dock.list.entries.iter().any(|w| w.hwnd == e.hwnd) =>
                 {
-                    self.window_drag = Some(drag_snap::Drag::begin(e.hwnd));
+                    self.window_drag = Some(drag_snap::Drag::begin(e.hwnd, self.settings.snap));
                     win.set_timer(TIMER_DRAG, DRAG_STEP_MS);
                 }
                 winevent::EVENT_SYSTEM_MOVESIZEEND => {

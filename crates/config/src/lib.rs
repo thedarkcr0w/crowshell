@@ -365,6 +365,8 @@ pub struct Settings {
     /// pinned ones.
     pub clip_history: bool,
     pub clip_most: u32,
+    /// A window dragged to an edge of the screen fills it or half of it.
+    pub snap: bool,
     /// The menu of an app on the dock can end it, too.
     pub end_task: bool,
     /// Startup apps that the dock starts (without Explorer) wait so many seconds.
@@ -449,6 +451,7 @@ impl Default for Settings {
             print_screen: true,
             clip_history: true,
             clip_most: 30,
+            snap: true,
             end_task: false,
             startup_delay: 0,
             accent: None,
@@ -664,6 +667,7 @@ impl Settings {
                     .filter(|n| (1..=200).contains(n))
                     .map(|n| s.clip_most = n)
                     .is_some(),
+                "windows.snap" => parse_bool(v).map(|b| s.snap = b).is_some(),
                 "dock.end_task" => parse_bool(v).map(|b| s.end_task = b).is_some(),
                 "accent" if v == "default" => {
                     s.accent = None;
@@ -834,6 +838,7 @@ impl Settings {
         out.push_str(&format!("keys.print_screen = {}\n", self.print_screen));
         out.push_str(&format!("clip.history = {}\n", self.clip_history));
         out.push_str(&format!("clip.most = {}\n", self.clip_most));
+        out.push_str(&format!("windows.snap = {}\n", self.snap));
         out.push_str(&format!("dock.end_task = {}\n", self.end_task));
         out.push_str(&format!("startup.delay = {}\n", self.startup_delay));
         let accent = self.accent.map_or("default".to_string(), |(r, g, b)| {
