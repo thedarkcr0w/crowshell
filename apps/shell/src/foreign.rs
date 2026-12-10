@@ -1,5 +1,5 @@
 //! Folders that other programs show in Explorer's own windows ("Show in folder" in a browser,
-//! `explorer.exe /select,...`), where the user runs without Explorer: Files opens on the same
+//! `explorer.exe /select,...`), where Explorer is not the shell: Files opens on the same
 //! folder, Explorer's window is closed, and the Explorer that was started for it is ended when
 //! it has nothing left to show. `dock.folder_windows = false` leaves them alone.
 //!
@@ -37,9 +37,10 @@ fn what(s: &folderwin::Shown, is_there: &dyn Fn(&str) -> bool) -> Open {
 }
 
 impl App {
-    /// Whether Explorer's folder windows are CrowShell's to take over.
+    /// Whether Explorer's folder windows are CrowShell's to take over: Explorer is off, by
+    /// the setting, or because it is not the shell now.
     fn takes_folders(&self) -> bool {
-        self.settings.without_explorer
+        (self.settings.without_explorer || !self.explorer)
             && self.settings.folder_windows
             && !self.explorer_wanted
             && !self.calling_explorer
@@ -72,7 +73,10 @@ impl App {
     pub(crate) fn explorer_came(&mut self, win: Win) {
         if self.calling_explorer {
             self.explorer_wanted = true; // and stays, also when it crashes
-        } else if self.takes_folders() && self.closed_again < CLOSES {
+        } else if self.settings.without_explorer
+            && self.takes_folders()
+            && self.closed_again < CLOSES
+        {
             self.closed_again += 1;
             if debug() {
                 eprintln!("folder window: Explorer became the shell; it is closed again");
