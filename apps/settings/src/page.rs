@@ -583,6 +583,11 @@ pub struct ListPage<S> {
 }
 
 fn icon(r: &Renderer, file: &str) -> Option<Image> {
+    let kind = file.to_lowercase();
+    if kind.ends_with(".cur") || kind.ends_with(".ani") {
+        let pointer = crow_win32::pointers::load(file, 32)?;
+        return r.image_from_icon(&pointer).ok();
+    }
     let b = crow_win32::files::icon(file, 48)?;
     let p = Pixels {
         width: b.width,
