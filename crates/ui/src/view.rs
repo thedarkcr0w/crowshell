@@ -187,6 +187,11 @@ impl<V: View> WindowHandler for Host<V> {
             }
             WM_ERASEBKGND => return Some(1),
             WM_PAINT => self.paint(win),
+            WM_SIZE if m.wparam == msg::SIZE_MINIMIZED => {
+                if let Some(s) = &mut self.surface {
+                    s.release();
+                }
+            }
             WM_SIZE => win.invalidate(),
             WM_DPICHANGED => {
                 if let Some((l, t, r, b)) = m.dpi_changed_rect() {

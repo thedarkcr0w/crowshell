@@ -34,10 +34,9 @@ use windows::Win32::UI::Shell::{
     COPYENGINE_E_RECYCLE_PATH_TOO_LONG, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG,
     COPYENGINE_E_REQUIRES_ELEVATION, COPYENGINE_E_SHARING_VIOLATION_DEST,
     COPYENGINE_E_SHARING_VIOLATION_SRC, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
-    FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
-    FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation, IFileOperationProgressSink,
-    IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName,
-    SIGDN_DESKTOPABSOLUTEPARSING, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation,
+    IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+    SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::core::{HRESULT, PCWSTR, PWSTR, Ref, implement};
 
@@ -88,6 +87,20 @@ pub fn denied(e: &crate::Error) -> bool {
 /// A rename to another drive.
 pub fn other_drive(e: &crate::Error) -> bool {
     is(e, &[ERROR_NOT_SAME_DEVICE])
+}
+
+/// What went wrong, in words.
+pub fn words(e: &crate::Error) -> String {
+    let t = e.message().trim().to_string();
+    if !t.is_empty() {
+        t
+    } else if in_use(e) {
+        "Another program has it open.".into()
+    } else if denied(e) {
+        "You don't have the rights to do that here.".into()
+    } else {
+        format!("Windows says no more than: error {:08X}.", e.code().0)
+    }
 }
 
 /// It isn't there any more.
@@ -403,6 +416,8 @@ pub fn recycle(paths: &[PathBuf], admin: bool) -> crate::Result<Recycling> {
             // The thing itself, or something in it.
             v.iter()
                 .any(|q| q.to_string_lossy().eq_ignore_ascii_case(&s) || q.starts_with(p))
+                // Windows may spell it another way (without short names).
+                || v.iter().any(|q| same_file(q, p))
         };
         let failed: Vec<PathBuf> = heard.failed.iter().map(|(p, _)| p.clone()).collect();
         out.kept
@@ -430,8 +445,7 @@ fn recycle_once(paths: &[PathBuf], admin: bool, heard: Arc<Mutex<Heard>>) -> cra
         | FOF_NOERRORUI
         // Should the sink miss one, Windows asks before it deletes it for good.
         | FOF_WANTNUKEWARNING
-        | FOFX_RECYCLEONDELETE
-        | FOFX_EARLYFAILURE;
+        | FOFX_RECYCLEONDELETE;
     if admin {
         flags |= FOFX_SHOWELEVATIONPROMPT;
     }
@@ -830,6 +844,61 @@ mod tests {
             "{users:?}"
         );
         drop(open);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// With `CROWSHELL_TEST_RECYCLE` set: a file and a folder of the test's own go to the
+    /// Recycle Bin, without a window, and are taken out of it again.
+    #[test]
+    fn recycles() {
+        if std::env::var_os("CROWSHELL_TEST_RECYCLE").is_none() {
+            return;
+        }
+        let _com = crate::com::init_sta().unwrap();
+        let d = temp("recycle");
+        let (file, dir) = (d.join("crow test.txt"), d.join("crow test folder"));
+        std::fs::write(&file, "x").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("in.txt"), "x").unwrap();
+        // One that is open, and one that isn't there.
+        use std::os::windows::fs::OpenOptionsExt;
+        let busy = d.join("crow busy.txt");
+        std::fs::write(&busy, "x").unwrap();
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&busy)
+            .unwrap();
+        let all = [file.clone(), busy.clone(), dir.clone(), d.join("no.txt")];
+        let t = std::time::Instant::now();
+        let r = recycle(&all, false).unwrap();
+        println!("in {:?}: {r:?}", t.elapsed());
+        drop(open);
+        assert!(busy.exists());
+        let bin = crate::recycle::list().unwrap();
+        let from = "crow-copying-recycle-";
+        let ours: Vec<_> = bin
+            .iter()
+            .filter(|r| r.from.as_ref().is_some_and(|f| f.contains(from)))
+            .collect();
+        let found = ours.len();
+        for r in ours {
+            let p = PathBuf::from(&r.parsing);
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with("$R") && p.to_string_lossy().contains("$Recycle.Bin"));
+            let info = p.with_file_name(name.replacen("$R", "$I", 1));
+            if p.is_dir() {
+                std::fs::remove_dir_all(&p).unwrap();
+            } else {
+                std::fs::remove_file(&p).unwrap();
+            }
+            std::fs::remove_file(info).unwrap();
+        }
+        assert!(found >= 2 && !file.exists() && !dir.exists());
+        assert!(r.kept.is_empty());
+        let busy_one = |(p, e): &(PathBuf, crate::Error)| same_file(p, &busy) && in_use(e);
+        assert_eq!(r.failed.iter().filter(|f| busy_one(f)).count(), 1);
+        assert_eq!(r.failed.len(), 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 

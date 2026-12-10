@@ -333,7 +333,7 @@ impl Engine<'_> {
         let t = Trouble {
             verb: self.verb(),
             path: plain(path),
-            reason: e.message().trim().to_string(),
+            reason: copying::words(e),
             in_use: copying::in_use(e),
             admin: copying::denied(e)
                 && !crow_win32::elevation::elevated()
@@ -939,16 +939,13 @@ impl Engine<'_> {
             nuke.extend(r.kept);
             todo.clear();
             for (p, e) in r.failed {
-                let mut t = Trouble {
+                let t = Trouble {
                     verb: self.verb(),
                     path: p.clone(),
-                    reason: e.message().trim().to_string(),
+                    reason: copying::words(&e),
                     in_use: copying::in_use(&e),
                     admin: copying::denied(&e) && !crow_win32::elevation::elevated(),
                 };
-                if t.reason.is_empty() {
-                    t.reason = "Windows doesn't say why.".into();
-                }
                 if self.skip_all {
                     self.out.skipped += 1;
                     continue;
