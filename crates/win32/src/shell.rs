@@ -73,6 +73,9 @@ pub fn installed_apps(icon_px: u32, mut each: impl FnMut(AppEntry)) -> crate::Re
             ) else {
                 continue;
             };
+            if target_of(&item).is_some_and(|t| is_gone(&t)) {
+                continue;
+            }
             let icon = icon(&item, icon_px);
             each(AppEntry {
                 name,
@@ -82,6 +85,31 @@ pub fn installed_apps(icon_px: u32, mut each: impl FnMut(AppEntry)) -> crate::Re
         }
     }
     Ok(())
+}
+
+/// The program an app of the Applications folder is a shortcut to.
+/// <https://learn.microsoft.com/en-us/windows/win32/properties/props-system-link-targetparsingpath>
+fn target_of(item: &IShellItem) -> Option<String> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
+    use windows::Win32::UI::Shell::IShellItem2;
+    use windows::core::Interface;
+    // SAFETY: live item; the returned string is CoTaskMemAlloc'd, read once and freed once.
+    unsafe {
+        let item: IShellItem2 = item.cast().ok()?;
+        let p = item.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
+        s
+    }
+}
+
+/// Whether a program isn't there any more: Explorer keeps Windows' list of apps, and one that
+/// was removed while it is off stays in it. Of drives here only, whose answer comes at once.
+/// (Pure but for that question; unit tested.)
+fn is_gone(target: &str) -> bool {
+    let p = std::path::Path::new(target);
+    let drive = target.get(1..3) == Some(":\\");
+    drive && p.extension().is_some() && matches!(p.try_exists(), Ok(false))
 }
 
 fn icon(item: &IShellItem, px: u32) -> Option<Bgra> {
@@ -437,6 +465,18 @@ mod tests {
             println!("  {} <- {}", a.name, a.parsing);
         }
         assert!(!apps.is_empty());
+    }
+
+    #[test]
+    fn removed_programs_are_gone() {
+        let gone = |t: &str| super::is_gone(t);
+        assert!(gone(r"C:\No such folder\app.exe"));
+        let here = std::env::current_exe().unwrap();
+        assert!(!gone(&here.to_string_lossy()));
+        // What isn't known stays: a Store app, a part of the shell, another PC's, a folder.
+        for t in ["", "Some.App_x!App", "::{26EE}", r"\\pc\a\b.exe", r"C:\x"] {
+            assert!(!gone(t), "{t}");
+        }
     }
 
     #[test]
