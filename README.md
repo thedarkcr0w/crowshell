@@ -4,13 +4,13 @@ Windows UI sucks. It has always sucked, and it has gotten worse with each new ve
 
 I make this for my own machines. I also plan to make a custom Windows ISO that strips out the original Windows UI and puts this shell in its place. **Coming soon.**
 
-![My desktop with CrowShell](docs/images/desktop.webp)
+![My desktop with CrowShell](assets/screenshots/desktop.webp)
 
 CrowShell replaces the taskbar, Start menu, desktop, File Explorer, Settings, Control Panel, Task Manager and pretty much every other program that comes with Windows 11. Explorer doesn't even have to be running. Everything is written from scratch in Rust and looks like it belongs together.
 
 **Jump to:** [How fast it is](#how-fast-it-is) · [What it brings back](#what-it-brings-back) · [What's new](#whats-new) · [Everything that gets replaced](#everything-that-gets-replaced) · [Shortcuts](#shortcuts) · [Install](#install) · [What doesn't work yet](#what-doesnt-work-yet)
 
-![Files and Photos open on my desktop](docs/images/windows.webp)
+![Files and Photos open on my desktop](assets/screenshots/windows.webp)
 
 ## How fast it is
 
@@ -35,7 +35,7 @@ Half of Windows 11 is web pages pretending to be programs. There is none of that
 - It draws saved pictures of your wallpaper and icons first and loads everything else after, so there is something on the screen right away instead of a blank desktop.
 - Nothing phones home. No ads, no account, no telemetry, no "recommended" anything.
 
-Measured on a Ryzen 7 9800X3D with Windows 11 25H2. How it was measured is in [docs/measurements](docs/measurements).
+Measured on a Ryzen 7 9800X3D with Windows 11 25H2.
 
 ## What it brings back
 
@@ -51,18 +51,18 @@ Some of the themes on my own wallpapers:
 
 | | |
 |---|---|
-| ![Neon theme](docs/images/gadgets-neon.webp) | ![Studio theme](docs/images/gadgets-studio.webp) |
+| ![Neon theme](assets/screenshots/gadgets-neon.webp) | ![Studio theme](assets/screenshots/gadgets-studio.webp) |
 | **Neon** | **Studio** |
-| ![Aurora theme](docs/images/gadgets-aurora.webp) | ![Mono theme](docs/images/gadgets-mono.webp) |
+| ![Aurora theme](assets/screenshots/gadgets-aurora.webp) | ![Mono theme](assets/screenshots/gadgets-mono.webp) |
 | **Aurora** | **Mono** |
-| ![Retro 7 theme](docs/images/gadgets-retro.webp) | ![Choosing a theme](docs/images/gadgets-themes.webp) |
+| ![Retro 7 theme](assets/screenshots/gadgets-retro.webp) | ![Choosing a theme](assets/screenshots/gadgets-themes.webp) |
 | **Retro 7**, like it was in 2009 | Pick one, click once |
 
 ### Sticky Notes
 
 The Windows 7 ones: paper on your desktop, no account and no sign in. Bold, lists, checkboxes, colors, reminders and a search through all of them. Deleted notes can be brought back for 30 days.
 
-![Sticky Notes](docs/images/notes.webp)
+![Sticky Notes](assets/screenshots/notes.webp)
 
 ### Aero glass
 
@@ -74,13 +74,13 @@ Also back:
 - **Aero Shake**: grab a window and shake it to minimize all the others.
 - **Flip 3D**: windows in a stack you scroll through.
 
-![Aero glass settings](docs/images/settings-glass.webp)
+![Aero glass settings](assets/screenshots/settings-glass.webp)
 
 ### The classic Start menu
 
 Pinned and recent programs on the left, your folders on the right, All Programs and a search box at the bottom. It's a switch in Settings, off by default.
 
-<img src="docs/images/classic-start.webp" alt="The classic Start menu" width="420">
+<img src="assets/screenshots/classic-start.webp" alt="The classic Start menu" width="420">
 
 ### Themes and screen savers
 
@@ -88,9 +88,9 @@ Luna, Royale Noir, Aero and more. One click changes the wallpaper, colors, sound
 
 | | |
 |---|---|
-| ![Themes](docs/images/settings-themes.webp) | ![Screen savers](docs/images/settings-saver.webp) |
-| ![Pipes](docs/images/saver-pipes.webp) | ![Ribbons](docs/images/saver-ribbons.webp) |
-| ![Mystify](docs/images/saver-mystify.webp) | ![Aurora](docs/images/saver-aurora.webp) |
+| ![Themes](assets/screenshots/settings-themes.webp) | ![Screen savers](assets/screenshots/settings-saver.webp) |
+| ![Pipes](assets/screenshots/saver-pipes.webp) | ![Ribbons](assets/screenshots/saver-ribbons.webp) |
+| ![Mystify](assets/screenshots/saver-mystify.webp) | ![Aurora](assets/screenshots/saver-aurora.webp) |
 
 ### The games
 
@@ -98,14 +98,14 @@ Solitaire, FreeCell, Spider, Minesweeper and Hearts. No ads and no subscription 
 
 | | |
 |---|---|
-| ![Solitaire](docs/images/game-solitaire.webp) | ![FreeCell](docs/images/game-freecell.webp) |
-| ![Hearts](docs/images/game-hearts.webp) | ![Minesweeper](docs/images/game-minesweeper.webp) |
+| ![Solitaire](assets/screenshots/game-solitaire.webp) | ![FreeCell](assets/screenshots/game-freecell.webp) |
+| ![Hearts](assets/screenshots/game-hearts.webp) | ![Minesweeper](assets/screenshots/game-minesweeper.webp) |
 
 ### A proper media player
 
 Albums, playlists, films with subtitles, a ten-band equalizer, no gaps between songs, a mini player and visualizations that go fullscreen.
 
-![Player with a visualization](docs/images/player-now.webp)
+![Player with a visualization](assets/screenshots/player-now.webp)
 
 ### Everything else that came back
 
@@ -139,9 +139,9 @@ Starts as a small floating bar. Everything on it can be switched on, off or move
 
 It can float or fill the whole edge, sit on any side of the screen and show up on every monitor.
 
-![The dock with app names](docs/images/dock-names.webp)
+![The dock with app names](assets/screenshots/dock-names.webp)
 
-![Launcher, quick settings, emoji, Run, notifications and calendar](docs/images/panels.webp)
+![Launcher, quick settings, emoji, Run, notifications and calendar](assets/screenshots/panels.webp)
 
 The launcher finds apps, files and settings as you type, and does math in the search box.
 
@@ -151,7 +151,7 @@ Set your fans from Settings. Make groups, name them ("Front Intake"), then pick 
 
 Graphics card fans work on NVIDIA. Motherboard fans work on Gigabyte boards without installing anything, and on others if you have PawnIO or LibreHardwareMonitor.
 
-![My fans](docs/images/settings-fans.webp)
+![My fans](assets/screenshots/settings-fans.webp)
 
 ### RGB, mouse and keyboard
 
@@ -159,25 +159,25 @@ All your lights in one place instead of five programs that fight each other. Mic
 
 | | |
 |---|---|
-| ![Keyboard settings](docs/images/settings-keyboard.webp) | ![Lighting](docs/images/settings-lighting.webp) |
+| ![Keyboard settings](assets/screenshots/settings-keyboard.webp) | ![Lighting](assets/screenshots/settings-lighting.webp) |
 
 ### Power plan maker
 
 Every power setting Windows has, including the ones it hides, with an explanation of what each does. Make your own plans, compare two of them and have them switch by themselves when something goes fullscreen, when an app runs or at certain hours.
 
-![Power plan maker](docs/images/settings-plans.webp)
+![Power plan maker](assets/screenshots/settings-plans.webp)
 
 ### PC helper
 
 A local AI that helps with problems on your PC. It looks at your hardware and tells you which model to get, or it connects to one that runs on another PC in your house. Nothing leaves your network. It can only look; anything it wants to change is a button you have to press. Off by default.
 
-![The model it picked for my PC](docs/images/settings-agents.webp)
+![The model it picked for my PC](assets/screenshots/settings-agents.webp)
 
 ### Color picker
 
 Win+Shift+C, click anywhere and the color is copied. The editor shows it in every format you could want.
 
-![The color editor](docs/images/colors.webp)
+![The color editor](assets/screenshots/colors.webp)
 
 ### And more
 
@@ -210,20 +210,20 @@ Win+Shift+C, click anywhere and the color is copied. The editor shows it in ever
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/files.webp" alt="Files with the preview pane"><br><b>Files.</b> Tabs, preview, search in subfolders, ZIPs and phones as folders, undo for almost everything. Copying shows the speed and time left, and lets you pause.</td>
-<td width="50%"><img src="docs/images/tasks.webp" alt="Tasks on its Performance page"><br><b>Tasks.</b> What Task Manager has, plus sensors, network connections, loaded libraries and a process tree.</td>
+<td width="50%"><img src="assets/screenshots/files.webp" alt="Files with the preview pane"><br><b>Files.</b> Tabs, preview, search in subfolders, ZIPs and phones as folders, undo for almost everything. Copying shows the speed and time left, and lets you pause.</td>
+<td width="50%"><img src="assets/screenshots/tasks.webp" alt="Tasks on its Performance page"><br><b>Tasks.</b> What Task Manager has, plus sensors, network connections, loaded libraries and a process tree.</td>
 </tr>
 <tr>
-<td><img src="docs/images/terminal.webp" alt="Terminal running crowfetch"><br><b>Terminal.</b> PowerShell, Command Prompt, Git Bash and WSL.</td>
-<td><img src="docs/images/photos.webp" alt="Editing a picture in Photos"><br><b>Photos.</b> Opens fast, zooms smoothly, crops and fixes colors.</td>
+<td><img src="assets/screenshots/terminal.webp" alt="Terminal running crowfetch"><br><b>Terminal.</b> PowerShell, Command Prompt, Git Bash and WSL.</td>
+<td><img src="assets/screenshots/photos.webp" alt="Editing a picture in Photos"><br><b>Photos.</b> Opens fast, zooms smoothly, crops and fixes colors.</td>
 </tr>
 <tr>
-<td><img src="docs/images/paint.webp" alt="A picture open in Paint"><br><b>Paint.</b> Brushes, shapes, text, crop, undo. No AI buttons.</td>
-<td><img src="docs/images/tasks-sensors.webp" alt="Sensors"><br><b>Sensors.</b> Now, lowest, highest, average, and a log to CSV.</td>
+<td><img src="assets/screenshots/paint.webp" alt="A picture open in Paint"><br><b>Paint.</b> Brushes, shapes, text, crop, undo. No AI buttons.</td>
+<td><img src="assets/screenshots/tasks-sensors.webp" alt="Sensors"><br><b>Sensors.</b> Now, lowest, highest, average, and a log to CSV.</td>
 </tr>
 <tr>
-<td><img src="docs/images/manage.webp" alt="Registry in Manage"><br><b>Manage.</b> The old admin consoles in one window. It backs up a registry key before you delete it.</td>
-<td><img src="docs/images/charmap.webp" alt="Character map"><br><b>Character map.</b> Search any symbol by its name.</td>
+<td><img src="assets/screenshots/manage.webp" alt="Registry in Manage"><br><b>Manage.</b> The old admin consoles in one window. It backs up a registry key before you delete it.</td>
+<td><img src="assets/screenshots/charmap.webp" alt="Character map"><br><b>Character map.</b> Search any symbol by its name.</td>
 </tr>
 </table>
 
@@ -275,7 +275,7 @@ I'm still working on this every day, and a lot of it is fresh and barely tested.
 - Printing and scanning have never met a real printer or scanner.
 - The custom ISO.
 
-Want to know how it's built? [AGENTS.md](AGENTS.md) explains the code, [docs/spec](docs/spec) has the plan and [docs/adr](docs/adr) the decisions. The pictures are from my own PC, drawn by the programs themselves. I have no music on it, so the songs are made up, and so are the sticky notes.
+Want to know how it's built? [AGENTS.md](AGENTS.md) explains the code. The pictures are from my own PC, drawn by the programs themselves. I have no music on it, so the songs are made up, and so are the sticky notes.
 
 ## License
 

@@ -1,9 +1,10 @@
 # AGENTS.md: CrowShell
 
 Native Rust replacement desktop environment for Windows 11 x64. The source of truth is
-[docs/spec/CrowShell-Specification-v0.1.md](docs/spec/CrowShell-Specification-v0.1.md); open questions
-and corrections are in [docs/spec/spec-review-v0.1.md](docs/spec/spec-review-v0.1.md). Decisions
-are recorded in [docs/adr/](docs/adr/).
+`docs/spec/CrowShell-Specification-v0.1.md`; open questions and corrections are in
+`docs/spec/spec-review-v0.1.md`. Decisions are recorded in `docs/adr/`. **`docs/` is on the
+development PC only**: it is ignored by git and never goes into the repository, and neither
+does any other `.md` than this one and the README.
 
 ## Build and test
 
@@ -108,7 +109,8 @@ workspace `Cargo.toml`; bump it deliberately and in its own change.
 | `apps/recorder` (`crowshell-recorder`) | Recorder: the default microphone into WAV files in Documents\Sound recordings, and the list of them. `--snapshot`. `#![forbid(unsafe_code)]`. |
 | `apps/fetch` (`crowfetch`) | Console tool: this PC at a glance (OS, host, uptime, programs, shell, terminal, theme, displays, CPU, GPU, memory and disk bars, local IP) beside a half-block crow in the accent gradient. `--no-logo`, `--plain`, `NO_COLOR`. `#![forbid(unsafe_code)]`. |
 | `apps/spike` (`crowshell-spike`) | M0 spike: glass window with an event-driven list of open windows; `--measure` mode. `#![forbid(unsafe_code)]`. |
-| `docs/` | Spec, review, ADRs, measurements. |
+| `docs/` | Spec, review, ADRs, measurements (not in the repository). |
+| `assets/screenshots` | The README's pictures. |
 
 Add crates only when a second consumer needs a boundary (review R2). Planned next: `sysmon` (not `telemetry`; spec §12 forbids telemetry by
 default), `ipc`.
