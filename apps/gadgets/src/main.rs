@@ -233,7 +233,9 @@ fn snapshot_meters(kit: &Kit, out: &str, d: u32) -> crow_win32::Result<()> {
         Kind::Batteries,
         Kind::Pc,
     ];
-    let styles = ["graph", "rings", "dials", "bars", "numbers"];
+    let styles = [
+        "graph", "rings", "dials", "bars", "blocks", "numbers", "minimal",
+    ];
     let mut rows: Vec<Vec<Box<dyn Gadget>>> = Vec::new();
     for k in kinds {
         let mut opts = snapshot_opts();
@@ -246,7 +248,7 @@ fn snapshot_meters(kit: &Kit, out: &str, d: u32) -> crow_win32::Result<()> {
     let (gap, edge) = (20.0, 28.0);
     let tall = |r: &[Box<dyn Gadget>]| r.iter().map(|g| g.size().1).fold(0.0, f32::max);
     let h = rows.iter().map(|r| tall(r) + gap).sum::<f32>() + 2.0 * edge - gap;
-    let w = 2.0 * edge + 5.0 * (watch::W + gap) - gap;
+    let w = 2.0 * edge + 7.0 * (watch::W + gap) - gap;
     kit.r.snapshot(px(w), px(h), d, out, |c| {
         scene(c, Rect::new(0.0, 0.0, w, h));
         let mut y = edge;

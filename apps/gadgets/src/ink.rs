@@ -69,19 +69,6 @@ impl Hue {
         (rgb(light), rgb(deep))
     }
 
-    pub fn light(self) -> Color {
-        self.colors().0
-    }
-
-    /// By how much of something there is.
-    pub fn by_load(part: f32) -> Self {
-        match part {
-            p if p >= 0.88 => Hue::Red,
-            p if p >= 0.65 => Hue::Orange,
-            _ => Hue::Green,
-        }
-    }
-
     /// By how warm it is.
     pub fn by_heat(celsius: f32) -> Self {
         match celsius {
@@ -93,44 +80,109 @@ impl Hue {
     }
 }
 
-/// A frame being drawn. Without a pane behind it (`bare`), what is drawn has a shadow, so that
-/// it can be read on any wallpaper.
+/// What a gadget is drawn on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Back {
+    /// A dark pane, or Aero-glass.
+    #[default]
+    Dark,
+    /// A light pane.
+    Light,
+    /// The wallpaper: in white, with a shadow.
+    None,
+    /// The wallpaper: in black.
+    NoneBlack,
+}
+
+impl Back {
+    pub const ALL: [(Back, &'static str, &'static str); 4] = [
+        (Back::Dark, "glass", "Dark"),
+        (Back::Light, "light", "Light"),
+        (Back::None, "none", "None"),
+        (Back::NoneBlack, "none-black", "None, for light wallpapers"),
+    ];
+
+    /// What is written is black.
+    fn black(self) -> bool {
+        matches!(self, Back::Light | Back::NoneBlack)
+    }
+
+    /// There is no pane.
+    pub fn bare(self) -> bool {
+        matches!(self, Back::None | Back::NoneBlack)
+    }
+}
+
+/// A frame being drawn.
 pub struct Ink<'a, 'c> {
     pub c: &'a mut Canvas<'c>,
     pub kit: &'a Kit,
-    pub bare: bool,
-}
-
-pub fn strong() -> Color {
-    white(0.96)
-}
-
-pub fn soft() -> Color {
-    white(0.64)
+    pub back: Back,
 }
 
 impl Ink<'_, '_> {
+    /// What is to be read.
+    pub fn strong(&self) -> Color {
+        match self.back {
+            Back::Dark => white(0.96),
+            Back::None => white(1.0),
+            Back::Light | Back::NoneBlack => black(0.88),
+        }
+    }
+
+    /// And what belongs to it.
+    pub fn soft(&self) -> Color {
+        match self.back {
+            Back::Dark => white(0.64),
+            Back::None => white(0.92),
+            Back::Light => black(0.56),
+            Back::NoneBlack => black(0.72),
+        }
+    }
+
+    /// A color that can be read on this.
+    pub fn tone(&self, hue: Hue) -> Color {
+        let (light, deep) = hue.colors();
+        if self.back.black() { deep } else { light }
+    }
+
     /// Nothing yet, on a bar or ring.
     fn track(&self) -> Color {
-        if self.bare { black(0.38) } else { white(0.10) }
+        match self.back {
+            Back::Dark => white(0.10),
+            Back::Light => black(0.09),
+            Back::None => black(0.38),
+            Back::NoneBlack => black(0.20),
+        }
     }
 
     pub fn text(&mut self, s: &str, t: Type, r: Rect, color: Color) {
         if s.is_empty() {
             return;
         }
-        let mut color = color;
-        if self.bare {
-            color = color.with_alpha((color.a * 1.5).min(1.0));
-            for (dx, dy, a) in [(0.0, 1.0, 0.55), (0.0, 0.0, 0.30), (0.6, 1.4, 0.25)] {
-                self.kit.text(self.c, s, t, r.offset(dx, dy), black(a));
+        // A halo, so that it can be read on any wallpaper.
+        const HALO: [(f32, f32, f32); 5] = [
+            (-0.8, 0.0, 0.24),
+            (0.8, 0.0, 0.24),
+            (0.0, -0.8, 0.20),
+            (0.0, 0.8, 0.30),
+            (0.0, 1.6, 0.34),
+        ];
+        if self.back.bare() {
+            for (dx, dy, a) in HALO {
+                let halo = match self.back.black() {
+                    true => white(a),
+                    false => black(a),
+                };
+                self.kit.text(self.c, s, t, r.offset(dx, dy), halo);
             }
         }
         self.kit.text(self.c, s, t, r, color);
     }
 
-    /// A figure with its unit small behind it, so that it ends (or is centered) at `x`.
-    pub fn figure(&mut self, text: (&str, &str), size: f32, x: f32, y: f32, centered: bool) {
+    /// A figure with its unit small behind it: `x` is where so much of its width (0 to 1)
+    /// is on the left.
+    pub fn figure(&mut self, text: (&str, &str), size: f32, x: f32, y: f32, left: f32) {
         let (digits, unit) = text;
         let big = Type::display(size).semibold();
         let small = Type::text((size * 0.52).max(8.5)).semibold();
@@ -140,16 +192,20 @@ impl Ink<'_, '_> {
             "" => 0.0,
             u => self.kit.measure(u, small) + gap,
         };
-        let x = match centered {
-            true => x - (dw + uw) / 2.0,
-            false => x - dw - uw,
-        };
+        let x = x - (dw + uw) * left;
         let h = size * 1.4;
-        self.text(digits, big, Rect::new(x, y, dw + 4.0, h), strong());
+        self.text(digits, big, Rect::new(x, y, dw + 4.0, h), self.strong());
         // On the same line: lower by what is above its letters.
         let drop = size * 0.145;
         let at = Rect::new(x + dw + gap, y + drop, uw + 6.0, h);
-        self.text(unit, small, at, soft());
+        self.text(unit, small, at, self.soft());
+    }
+
+    /// [`Ink::figure`], centered on a dial, which is dark on anything.
+    pub fn dial_figure(&mut self, text: (&str, &str), size: f32, x: f32, y: f32) {
+        let back = core::mem::take(&mut self.back);
+        self.figure(text, size, x, y, 0.5);
+        self.back = back;
     }
 
     pub fn bar(&mut self, r: Rect, part: f32, hue: Hue) {
@@ -169,6 +225,44 @@ impl Ink<'_, '_> {
             deep,
             light,
         );
+    }
+
+    /// A row of blocks, of which some are lit.
+    pub fn blocks(&mut self, r: Rect, part: f32, hue: Hue) {
+        let n = (r.w / 7.0).round().max(4.0);
+        let gap = 2.0;
+        let w = (r.w - gap * (n - 1.0)) / n;
+        let lit = (part.clamp(0.0, 1.0) * n).round() as usize;
+        let lit = if part > 0.0 { lit.max(1) } else { 0 };
+        let track = self.track();
+        let block = |i: usize| Rect::new(r.x + i as f32 * (w + gap), r.y, w, r.h);
+        for i in lit..n as usize {
+            self.c.fill_round_rect(block(i), 1.5, track);
+        }
+        let full: Vec<Rect> = (0..lit.min(n as usize)).map(block).collect();
+        let (light, deep) = hue.colors();
+        let (from, to) = ((r.x, r.y), (r.right(), r.y));
+        self.c
+            .fill_round_rects_linear(&full, 1.5, from, to, deep, light);
+    }
+
+    /// A thin line with a point on it.
+    pub fn thread(&mut self, r: Rect, part: f32, hue: Hue) {
+        let y = r.y + r.h / 2.0;
+        let track = self.track();
+        self.c
+            .fill_round_rect(Rect::new(r.x, y - 0.75, r.w, 1.5), 0.75, track);
+        let x = r.x + r.w * part.clamp(0.0, 1.0);
+        let (light, deep) = hue.colors();
+        let full = Rect::new(r.x, y - 1.25, (x - r.x).max(2.5), 2.5);
+        let (from, to) = ((r.x, y), (r.right(), y));
+        self.c
+            .fill_round_rects_linear(&[full], 1.25, from, to, deep, light);
+        let x = x.clamp(r.x + 3.0, r.right() - 3.0);
+        self.c.fill_ellipse(x, y, 6.5, 6.5, light.with_alpha(0.16));
+        self.c.fill_ellipse(x, y, 4.5, 4.5, light.with_alpha(0.28));
+        let dot = if self.back.black() { deep } else { white(1.0) };
+        self.c.fill_ellipse(x, y, 2.6, 2.6, dot);
     }
 
     pub fn ring(&mut self, center: (f32, f32), radius: f32, width: f32, part: f32, hue: Hue) {
@@ -192,7 +286,7 @@ impl Ink<'_, '_> {
         let (x, y) = center;
         let part = part.clamp(0.0, 1.0);
         let whole = Rect::new(x - r, y - r, 2.0 * r, 2.0 * r);
-        if self.bare {
+        if self.back != Back::Dark {
             self.c.shadow(whole, r, 2.0, 8.0, black(0.4));
         }
         let grey = |v: u8, a| Color::rgba(v, v + 3, v + 10, a);
@@ -265,6 +359,7 @@ impl Ink<'_, '_> {
             return;
         };
         let (light, deep) = hue.colors();
+        let dot = if self.back.black() { deep } else { white(1.0) };
         let (base, peak) = match down {
             true => (r.y, r.bottom()),
             false => (r.bottom(), r.y),
@@ -278,22 +373,26 @@ impl Ink<'_, '_> {
                 ((r.x, peak), deep.with_alpha(0.60)),
                 ((r.x, base), deep.with_alpha(0.06)),
             );
-            self.c.polyline(&line, light, 1.5);
+            let color = if self.back.black() { deep } else { light };
+            self.c.polyline(&line, color, 1.5);
         }
         self.c
             .fill_ellipse(last.0 - 1.5, last.1, 4.5, 4.5, light.with_alpha(0.25));
-        self.c
-            .fill_ellipse(last.0 - 1.5, last.1, 2.0, 2.0, white(1.0));
+        self.c.fill_ellipse(last.0 - 1.5, last.1, 2.0, 2.0, dot);
     }
 
     /// What a graph is drawn on.
     pub fn plot(&mut self, r: Rect, lines: u32) {
-        let back = if self.bare { black(0.28) } else { white(0.045) };
+        let (back, line) = match self.back {
+            Back::Dark => (white(0.045), white(0.06)),
+            Back::Light => (black(0.05), black(0.05)),
+            Back::None => (black(0.28), white(0.06)),
+            Back::NoneBlack => (white(0.35), black(0.08)),
+        };
         self.c.fill_round_rect(r, 7.0, back);
         for i in 1..=lines {
             let y = (r.y + r.h * i as f32 / (lines + 1) as f32).round();
-            let line = Rect::new(r.x, y, r.w, 1.0);
-            self.c.fill_rect(line, white(0.06));
+            self.c.fill_rect(Rect::new(r.x, y, r.w, 1.0), line);
         }
     }
 
@@ -325,10 +424,15 @@ impl Ink<'_, '_> {
     /// The symbol in front of a title.
     pub fn badge(&mut self, r: Rect, glyph: char, hue: Hue) {
         let (light, deep) = hue.colors();
-        let back = deep.with_alpha(if self.bare { 0.55 } else { 0.28 });
+        // On a wallpaper of any color.
+        let (back, color) = match self.back {
+            Back::Dark => (deep.with_alpha(0.28), light),
+            Back::Light => (deep.with_alpha(0.16), deep),
+            Back::None | Back::NoneBlack => (deep, white(1.0)),
+        };
         self.c.fill_round_rect(r, r.w * 0.3, back);
         let t = Type::glyph((r.w * 0.58).round());
         let s = glyph.encode_utf8(&mut [0; 4]).to_string();
-        self.kit.text(self.c, &s, t, r, light);
+        self.kit.text(self.c, &s, t, r, color);
     }
 }

@@ -16,7 +16,7 @@ use crow_win32::adapters;
 use crate::gadget::{
     Cx, FIRST_ID, Gadget, Grab, Kit, Look, Type, black, bytes_text, card, choice, submenu,
 };
-use crate::ink::{Hue, Ink, soft, strong};
+use crate::ink::{Back, Hue, Ink};
 use crate::live::{self, Card, Disk, Memory, Net, Now, Pc, Program, Turn, Want, bits};
 use crate::sources::short;
 use crate::store::Opts;
@@ -67,15 +67,21 @@ enum Style {
     Rings,
     Dials,
     Bars,
+    /// Bars of blocks.
+    Blocks,
     Numbers,
+    /// Large figures over a thin line.
+    Minimal,
 }
 
-const STYLES: [(Style, &str, &str); 5] = [
+const STYLES: [(Style, &str, &str); 7] = [
     (Style::Graph, "graph", "Graph"),
     (Style::Rings, "rings", "Rings"),
     (Style::Dials, "dials", "Dials"),
     (Style::Bars, "bars", "Bars"),
+    (Style::Blocks, "blocks", "Blocks"),
     (Style::Numbers, "numbers", "Numbers"),
+    (Style::Minimal, "minimal", "Minimal"),
 ];
 
 /// Something that can be shown or not: its name in the settings file and in the menu, and
@@ -129,9 +135,9 @@ impl What {
         use Style::*;
         match self {
             What::Pc => &[Numbers],
-            What::Programs => &[Bars, Rings, Numbers],
-            What::Batteries => &[Bars, Rings, Dials, Numbers],
-            _ => &[Graph, Rings, Dials, Bars, Numbers],
+            What::Programs => &[Bars, Blocks, Rings, Numbers, Minimal],
+            What::Batteries => &[Bars, Blocks, Rings, Dials, Numbers, Minimal],
+            _ => &[Graph, Rings, Dials, Bars, Blocks, Numbers, Minimal],
         }
     }
 
@@ -266,7 +272,7 @@ pub struct Watch {
     what: What,
     style: Style,
     hue: Option<Hue>,
-    bare: bool,
+    back: Back,
     every: u32,
     parts: Vec<&'static str>,
     /// The drives, sensors or adapter chosen; none: those that are there at first.
@@ -326,16 +332,17 @@ fn rate_text(bytes: f64, in_bits: bool) -> String {
     format!("{d} {u}")
 }
 
-/// The next round figure: what a graph's height is.
+/// The next round figure, in bytes: what a graph's height is.
 fn round_up(v: f64) -> f64 {
-    let mut step = 64.0 * 1024.0;
+    let mut unit = 1024.0;
     loop {
-        for m in [1.0, 2.0, 5.0] {
-            if v <= step * m {
-                return step * m;
+        for m in [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0] {
+            // Less than 100 KB a second is next to nothing.
+            if v <= unit * m && unit * m >= 102_400.0 {
+                return unit * m;
             }
         }
-        step *= 10.0;
+        unit *= 1024.0;
     }
 }
 
@@ -374,7 +381,7 @@ impl Watch {
             what,
             style: what.style(),
             hue: None,
-            bare: false,
+            back: Back::Dark,
             every: what.every(),
             parts: Vec::new(),
             chosen: Vec::new(),
@@ -399,7 +406,9 @@ impl Watch {
             .unwrap_or(what.style());
         let hue = opts.get("color").unwrap_or_default();
         self.hue = Hue::ALL.iter().find(|h| h.1 == hue).map(|h| h.0);
-        self.bare = opts.get("back") == Some("none");
+        let back = opts.get("back").unwrap_or_default();
+        let back = Back::ALL.iter().find(|b| b.1 == back);
+        self.back = back.map_or(Back::Dark, |b| b.0);
         let every = opts.number("every").map(|n| (n * 1000.0) as u32);
         self.every = every
             .filter(|n| EVERY.iter().any(|e| e.0 == *n))
@@ -439,7 +448,7 @@ impl Watch {
         match self.what {
             What::Cpu => {
                 add(true, bits::CPU | bits::PC);
-                let cores = matches!(self.style, Style::Graph | Style::Bars);
+                let cores = matches!(self.style, Style::Graph | Style::Bars | Style::Blocks);
                 add(self.shows("cores") && cores, bits::CORES);
                 add(self.shows("clock"), bits::CLOCK);
                 add(self.shows("heat"), bits::HEAT);
@@ -1007,8 +1016,12 @@ impl Watch {
     fn grid(&self) -> (usize, usize) {
         let n = self.page.gauges.len().max(1);
         let across = match (self.style, n) {
-            (Style::Numbers, _) => 2,
+            (Style::Numbers, _) | (Style::Dials, 2 | 4) => 2,
             (Style::Dials, n) => n.min(3),
+            // Their names are long.
+            (_, n) if matches!(self.what, What::Sensors | What::Programs | What::Batteries) => {
+                n.min(3)
+            }
             (_, 1..=4) => n.min(4),
             (_, 5 | 6) => 3,
             _ => 4,
@@ -1019,6 +1032,7 @@ impl Watch {
     fn head(&self) -> f32 {
         match (self.page.title.is_empty(), self.page.sub.is_empty()) {
             (true, _) => 12.0,
+            _ if self.style == Style::Minimal => 32.0,
             _ => 42.0,
         }
     }
@@ -1036,11 +1050,12 @@ impl Watch {
         if self.what.several() {
             let rows = self.grid().1 as f32;
             let body = match self.style {
-                Style::Bars if self.two_lines() => n * 33.0,
-                Style::Bars => n * 23.0,
+                Style::Bars | Style::Blocks if self.two_lines() => n * 33.0,
+                Style::Bars | Style::Blocks => n * 23.0,
+                Style::Minimal => n * 30.0,
                 Style::Graph => n * 30.0,
                 Style::Rings => rows * 78.0,
-                Style::Dials => rows * 90.0,
+                Style::Dials => rows * self.dial_height(),
                 Style::Numbers => rows * 38.0,
             };
             return self.head() + body + flow + 8.0;
@@ -1052,9 +1067,10 @@ impl Watch {
         };
         match self.style {
             Style::Graph => 42.0 + 52.0 + 8.0 + extra + facts + 6.0,
-            Style::Bars => {
+            Style::Minimal => 94.0,
+            Style::Bars | Style::Blocks => {
                 let bars = match self.what {
-                    What::Network => 46.0,
+                    What::Network => 50.0,
                     _ => 18.0,
                 };
                 42.0 + bars + extra + facts + 6.0
@@ -1072,6 +1088,11 @@ impl Watch {
             return;
         }
         let hue = self.tint(self.what.hue());
+        if self.style == Style::Minimal {
+            let t = Type::text(9.5).semibold();
+            let at = Rect::new(PAD, 11.0, INNER, 13.0);
+            return ink.text(&Self::caps(&p.title), t, at, ink.tone(hue));
+        }
         ink.badge(Rect::new(PAD, 11.0, 22.0, 22.0), self.what.glyph(), hue);
         let x = PAD + 30.0;
         let room = W
@@ -1084,16 +1105,16 @@ impl Watch {
             };
         let y = if p.sub.is_empty() { 14.0 } else { 8.0 };
         let t = Type::text(12.5).semibold();
-        ink.text(&p.title, t, Rect::new(x, y, room, 16.0), strong());
+        ink.text(&p.title, t, Rect::new(x, y, room, 16.0), ink.strong());
         let at = Rect::new(x, 23.0, room, 13.0);
-        ink.text(&p.sub, Type::text(9.5), at, soft());
+        ink.text(&p.sub, Type::text(9.5), at, ink.soft());
         if self.what == What::Network {
             self.rates(ink);
         } else if !self.what.several()
             && let Some(g) = p.gauges.first()
         {
             let text = (g.text.0.as_str(), g.text.1);
-            ink.figure(text, 22.0, W - PAD, 7.0, false);
+            ink.figure(text, 22.0, W - PAD, 7.0, 1.0);
         }
     }
 
@@ -1108,10 +1129,10 @@ impl Watch {
             let y = 8.0 + 15.0 * i as f32;
             let hue = g.get(i).map_or(Hue::Cyan, |g| g.hue);
             let at = Rect::new(W - PAD - 82.0, y, 82.0, 15.0);
-            ink.text(text, t, at, strong());
+            ink.text(text, t, at, ink.strong());
             let w = ink.kit.measure(text, t);
             let at = Rect::new(W - PAD - w - 14.0, y, 10.0, 15.0);
-            ink.text(arrow, t, at, hue.light());
+            ink.text(arrow, t, at, ink.tone(hue));
         }
     }
 
@@ -1139,8 +1160,13 @@ impl Watch {
                     false => (PAD + third * i as f32, third),
                 };
                 x += w + gap;
-                ink.text(label, small, Rect::new(at, y, w + 2.0, 12.0), soft());
-                ink.text(value, big, Rect::new(at, y + 11.5, w + 2.0, 15.0), strong());
+                ink.text(label, small, Rect::new(at, y, w + 2.0, 12.0), ink.soft());
+                ink.text(
+                    value,
+                    big,
+                    Rect::new(at, y + 11.5, w + 2.0, 15.0),
+                    ink.strong(),
+                );
             }
         }
     }
@@ -1156,10 +1182,10 @@ impl Watch {
             && let Some(g) = p.gauges.get(1)
         {
             let t = Type::text(9.0);
-            ink.text(&g.name, t, Rect::new(PAD, y, 100.0, 12.0), soft());
+            ink.text(&g.name, t, Rect::new(PAD, y, 100.0, 12.0), ink.soft());
             let text = format!("{}{}", g.text.0, g.text.1);
             let at = Rect::new(W - PAD - 110.0, y, 110.0, 12.0);
-            ink.text(&text, t.semibold().right(), at, strong());
+            ink.text(&text, t.semibold().right(), at, ink.strong());
             ink.bar(Rect::new(PAD, y + 13.0, INNER, 4.5), g.part, g.hue);
         }
     }
@@ -1192,7 +1218,7 @@ impl Watch {
                 ink.graph(below, &self.points("up", whole), ROOM, up.hue, true);
             }
             let at = Rect::new(r.x + 6.0, r.y + 2.0, 100.0, 11.0);
-            ink.text(&p.scale, Type::text(8.0), at, soft());
+            ink.text(&p.scale, Type::text(8.0), at, ink.soft());
         } else if let Some(g) = p.gauges.first() {
             ink.plot(r, 3);
             ink.graph(r, &self.points(&g.key, 1.0), ROOM, g.hue, false);
@@ -1208,13 +1234,13 @@ impl Watch {
         if self.what == What::Network {
             for g in &p.gauges {
                 let t = Type::text(9.0);
-                ink.text(&g.name, t, Rect::new(PAD, y, 100.0, 12.0), soft());
-                ink.bar(Rect::new(PAD, y + 13.0, INNER, 6.0), g.part, g.hue);
-                y += 23.0;
+                ink.text(&g.name, t, Rect::new(PAD, y, 100.0, 12.0), ink.soft());
+                self.bar(ink, Rect::new(PAD, y + 14.0, INNER, 6.0), g);
+                y += 24.0;
             }
         } else {
             if let Some(g) = p.gauges.first() {
-                ink.bar(Rect::new(PAD, y, INNER, 8.0), g.part, g.hue);
+                self.bar(ink, Rect::new(PAD, y, INNER, 8.0), g);
             }
             y += 18.0;
             self.extra(ink, y);
@@ -1236,7 +1262,7 @@ impl Watch {
         };
         if dial {
             ink.dial(center, 44.0, g.part, g.hue);
-            ink.figure(text, 14.0, center.0, center.1 + 19.0, true);
+            ink.dial_figure(text, 14.0, center.0, center.1 + 19.0);
             if let Some(s) = second {
                 let arc = |sweep: f32| crow_render::Arc {
                     center,
@@ -1259,24 +1285,29 @@ impl Watch {
             } else {
                 (20.0, -18.0)
             };
-            ink.figure(text, size, center.0, center.1 + y, true);
+            ink.figure(text, size, center.0, center.1 + y, 0.5);
             let t = Type::text(8.5).center();
             let under = match self.what {
                 What::Network => g.text.1,
                 _ => title,
             };
             let y = center.1 + if second.is_some() { 5.0 } else { 8.0 };
-            ink.text(under, t, Rect::new(center.0 - 24.0, y, 48.0, 11.0), soft());
+            ink.text(
+                under,
+                t,
+                Rect::new(center.0 - 24.0, y, 48.0, 11.0),
+                ink.soft(),
+            );
         }
         let x = 112.0;
         let room = W - PAD - x;
         let t = Type::text(12.5).semibold();
-        ink.text(&p.title, t, Rect::new(x, 12.0, room, 16.0), strong());
+        ink.text(&p.title, t, Rect::new(x, 12.0, room, 16.0), ink.strong());
         ink.text(
             &p.sub,
             Type::text(9.5),
             Rect::new(x, 27.0, room, 13.0),
-            soft(),
+            ink.soft(),
         );
         let mut rows: Vec<(String, String, Option<Hue>)> = Vec::new();
         if self.what == What::Network {
@@ -1297,13 +1328,13 @@ impl Watch {
             let y = 44.0 + i as f32 * 15.0;
             let mut lx = x;
             if let Some(h) = hue {
-                ink.c.fill_ellipse(x + 3.0, y + 7.5, 2.5, 2.5, h.light());
+                ink.c.fill_ellipse(x + 3.0, y + 7.5, 2.5, 2.5, ink.tone(*h));
                 lx += 9.0;
             }
             let at = Rect::new(lx, y, room, 15.0);
-            ink.text(label, Type::text(10.0), at, soft());
+            ink.text(label, Type::text(10.0), at, ink.soft());
             let t = Type::text(10.5).semibold().right();
-            ink.text(value, t, Rect::new(x, y, room, 15.0), strong());
+            ink.text(value, t, Rect::new(x, y, room, 15.0), ink.strong());
         }
     }
 
@@ -1315,24 +1346,22 @@ impl Watch {
         ink.ring(center, 15.0, 3.0, g.part, g.hue);
         let s = self.what.glyph().to_string();
         let at = Rect::new(center.0 - 12.0, center.1 - 12.0, 24.0, 24.0);
-        ink.text(&s, Type::glyph(13.0), at, g.hue.light());
+        ink.text(&s, Type::glyph(13.0), at, ink.tone(g.hue));
         let x = PAD + 42.0;
         if self.what == What::Network {
             let half = (W - x - PAD) / 2.0;
             for (i, g) in p.gauges.iter().enumerate() {
                 let x = x + half * i as f32;
                 let at = Rect::new(x, 10.0, half, 13.0);
-                ink.text(&g.name, Type::text(10.0), at, g.hue.light());
-                let w = ink.kit.measure(&g.text.0, Type::display(16.0).semibold());
-                let u = ink.kit.measure(g.text.1, Type::text(8.5).semibold());
+                ink.text(&g.name, Type::text(10.0), at, ink.tone(g.hue));
                 let text = (g.text.0.as_str(), g.text.1);
-                ink.figure(text, 16.0, x + w + u + 1.5, 22.0, false);
+                ink.figure(text, 16.0, x, 22.0, 0.0);
             }
             return;
         }
         let room = W - x - PAD - 64.0;
         let t = Type::text(12.5).semibold();
-        ink.text(&p.title, t, Rect::new(x, 12.0, room, 16.0), strong());
+        ink.text(&p.title, t, Rect::new(x, 12.0, room, 16.0), ink.strong());
         let facts: Vec<&str> = p.facts.iter().map(|(_, v)| v.as_str()).collect();
         let line = match (facts.is_empty(), self.what) {
             (false, What::Cpu | What::Gpu) => facts.join("  ·  "),
@@ -1341,9 +1370,9 @@ impl Watch {
         // As far as the figure lets it.
         let w = ink.kit.measure(&g.text.0, Type::display(24.0).semibold()) + 20.0;
         let at = Rect::new(x, 28.0, W - x - PAD - w, 14.0);
-        ink.text(&line, Type::text(10.0), at, soft());
+        ink.text(&line, Type::text(10.0), at, ink.soft());
         let text = (g.text.0.as_str(), g.text.1);
-        ink.figure(text, 24.0, W - PAD, 11.0, false);
+        ink.figure(text, 24.0, W - PAD, 11.0, 1.0);
     }
 
     fn draw_several(&self, ink: &mut Ink<'_, '_>) {
@@ -1351,11 +1380,12 @@ impl Watch {
         let top = self.head();
         if p.gauges.is_empty() {
             let at = Rect::new(PAD, top, INNER, 22.0);
-            ink.text(p.empty, Type::text(11.0), at, soft());
+            ink.text(p.empty, Type::text(11.0), at, ink.soft());
         }
         match self.style {
-            Style::Bars if self.two_lines() => self.draw_rows(ink, top),
-            Style::Bars => self.draw_lines(ink, top),
+            Style::Bars | Style::Blocks if self.two_lines() => self.draw_rows(ink, top),
+            Style::Bars | Style::Blocks => self.draw_lines(ink, top),
+            Style::Minimal => self.draw_threads(ink, top),
             Style::Graph => self.draw_sparks(ink, top),
             s => self.draw_grid(ink, top, s),
         }
@@ -1375,8 +1405,8 @@ impl Watch {
                 let w = ink.kit.measure(text, t);
                 let x = PAD + half * i as f32 + (half - w - 14.0) / 2.0;
                 let hue = self.tint(hue);
-                ink.text(arrow, t, Rect::new(x, y, 12.0, 16.0), hue.light());
-                ink.text(text, t, Rect::new(x + 14.0, y, w + 4.0, 16.0), strong());
+                ink.text(arrow, t, Rect::new(x, y, 12.0, 16.0), ink.tone(hue));
+                ink.text(text, t, Rect::new(x + 14.0, y, w + 4.0, 16.0), ink.strong());
             }
         }
     }
@@ -1391,12 +1421,12 @@ impl Watch {
             if !matches!(self.what, What::Programs | What::Sensors) {
                 let s = g.glyph.to_string();
                 let at = Rect::new(x, y + 1.0, 16.0, 18.0);
-                ink.text(&s, Type::glyph(12.0), at, g.hue.light());
+                ink.text(&s, Type::glyph(12.0), at, ink.tone(g.hue));
                 x += 22.0;
             }
             let t = Type::text(11.0);
             let name_w = name_w - (x - PAD) * if wide { 1.0 } else { 0.0 };
-            ink.text(&g.name, t, Rect::new(x, y, name_w, 20.0), strong());
+            ink.text(&g.name, t, Rect::new(x, y, name_w, 20.0), ink.strong());
             x += name_w + 6.0;
             let note_w = match self.what {
                 What::System => 34.0,
@@ -1405,15 +1435,15 @@ impl Watch {
             let text = format!("{}{}", g.text.0, g.text.1);
             let right = W - PAD;
             let at = Rect::new(right - text_w - note_w, y, text_w, 20.0);
-            ink.text(&text, t.semibold().right(), at, strong());
+            ink.text(&text, t.semibold().right(), at, ink.strong());
             let note = Type::text(9.5).right();
             let at = Rect::new(right - note_w - 14.0, y + 0.5, note_w + 14.0, 20.0);
             if self.what == What::System {
-                ink.text(&g.note, note, at, soft());
+                ink.text(&g.note, note, at, ink.soft());
             }
             let end = right - text_w - note_w - 2.0;
             let bar = Rect::new(x, y + 7.5, (end - x).max(10.0), 6.0);
-            ink.bar(bar, g.part, g.hue);
+            self.bar(ink, bar, g);
         }
     }
 
@@ -1426,14 +1456,14 @@ impl Watch {
                 &g.name,
                 t.semibold(),
                 Rect::new(PAD, y, 30.0, 16.0),
-                strong(),
+                ink.strong(),
             );
             let at = Rect::new(PAD + 24.0, y, INNER - 60.0, 16.0);
-            ink.text(&g.note, Type::text(10.0), at, soft());
+            ink.text(&g.note, Type::text(10.0), at, ink.soft());
             let text = format!("{}{}", g.text.0, g.text.1);
             let at = Rect::new(W - PAD - 50.0, y, 50.0, 16.0);
-            ink.text(&text, t.semibold().right(), at, strong());
-            ink.bar(Rect::new(PAD, y + 18.0, INNER, 6.0), g.part, g.hue);
+            ink.text(&text, t.semibold().right(), at, ink.strong());
+            self.bar(ink, Rect::new(PAD, y + 18.0, INNER, 6.0), g);
         }
     }
 
@@ -1444,14 +1474,15 @@ impl Watch {
         for (i, g) in self.page.gauges.iter().enumerate() {
             let y = top + i as f32 * 30.0;
             let t = Type::text(11.0);
-            ink.text(&g.name, t, Rect::new(PAD, y, name_w, 24.0), strong());
+            ink.text(&g.name, t, Rect::new(PAD, y, name_w, 24.0), ink.strong());
             let (text, text_w) = match self.what {
                 What::Disk => (g.note.split("  ·").next().unwrap_or("").to_string(), 72.0),
+                What::Sensors => (format!("{}{}", g.text.0, g.text.1), 58.0),
                 _ => (format!("{}{}", g.text.0, g.text.1), 46.0),
             };
             let at = Rect::new(W - PAD - text_w, y, text_w, 24.0);
             let t = Type::text(if self.what == What::Disk { 10.0 } else { 11.5 });
-            ink.text(&text, t.semibold().right(), at, strong());
+            ink.text(&text, t.semibold().right(), at, ink.strong());
             let x = PAD + name_w + 4.0;
             let plot = Rect::new(x, y + 1.0, W - PAD - text_w - 8.0 - x, 23.0);
             ink.plot(plot, 0);
@@ -1463,59 +1494,180 @@ impl Watch {
     fn draw_grid(&self, ink: &mut Ink<'_, '_>, top: f32, style: Style) {
         let (across, _) = self.grid();
         let w = INNER / across as f32;
+        let n = self.page.gauges.len();
         for (i, g) in self.page.gauges.iter().enumerate() {
-            let x = PAD + (i % across) as f32 * w;
-            let row = (i / across) as f32;
+            let row = i / across;
+            // The last row may have fewer: in its middle.
+            let here = (n - row * across).min(across);
+            let start = match style {
+                Style::Numbers => PAD,
+                _ => PAD + (across - here) as f32 * w / 2.0,
+            };
+            let x = start + (i % across) as f32 * w;
+            let row = row as f32;
             let mid = x + w / 2.0;
-            let text = (g.text.0.as_str(), g.text.1.trim_start());
+            let mut text = (g.text.0.as_str(), g.text.1.trim_start());
             let name = Type::text(10.0).center();
-            let note = match self.what {
+            let mut note = match self.what {
                 What::Disk => g.note.split("  ·").next().unwrap_or("").to_string(),
                 _ => g.note.clone(),
             };
+            if style != Style::Numbers && text.1 == "rpm" {
+                (text.1, note) = ("", "rpm".into());
+            }
             match style {
                 Style::Rings => {
                     let y = top + row * 78.0;
                     let r = if across >= 4 { 20.5 } else { 22.0 };
                     ink.ring((mid, y + 24.0), r, 5.0, g.part, g.hue);
                     let size = if text.0.len() > 3 { 10.0 } else { 12.5 };
-                    ink.figure(text, size, mid, y + 24.0 - size * 0.71, true);
+                    ink.figure(text, size, mid, y + 24.0 - size * 0.71, 0.5);
                     let at = Rect::new(x, y + 49.0, w, 13.0);
-                    ink.text(&g.name, name.semibold(), at, strong());
+                    ink.text(&g.name, name.semibold(), at, ink.strong());
                     let at = Rect::new(x, y + 61.0, w, 12.0);
-                    ink.text(&note, Type::text(9.0).center(), at, soft());
+                    ink.text(&note, Type::text(9.0).center(), at, ink.soft());
                 }
                 Style::Dials => {
-                    let y = top + row * 90.0;
-                    ink.dial((mid, y + 32.0), 32.0, g.part, g.hue);
-                    ink.figure(text, 10.0, mid, y + 45.0, true);
-                    let at = Rect::new(x, y + 66.0, w, 14.0);
+                    let y = top + row * self.dial_height();
+                    let r = self.dial_radius();
+                    ink.dial((mid, y + r), r, g.part, g.hue);
+                    let size = (r * 0.31).max(10.0);
+                    ink.dial_figure(text, size, mid, y + r * 1.42);
+                    let at = Rect::new(x, y + 2.0 * r + 3.0, w, 14.0);
                     let label = match note.as_str() {
-                        "" => g.name.clone(),
+                        "" | "rpm" => g.name.clone(),
                         n => format!("{}  {n}", g.name),
                     };
-                    ink.text(&label, name, at, strong());
+                    ink.text(&label, name, at, ink.strong());
                 }
                 _ => {
                     let y = top + row * 38.0;
                     ink.c
-                        .fill_round_rect(Rect::new(x, y + 3.0, 3.0, 28.0), 1.5, g.hue.light());
+                        .fill_round_rect(Rect::new(x, y + 3.0, 3.0, 28.0), 1.5, ink.tone(g.hue));
                     let at = Rect::new(x + 9.0, y, w - 12.0, 13.0);
                     let label = match (note.as_str(), self.what) {
-                        (n, What::System | What::Batteries) if !n.is_empty() => {
+                        (n, What::System | What::Batteries | What::Disk) if !n.is_empty() => {
                             format!("{}  {n}", g.name)
                         }
                         _ => g.name.clone(),
                     };
-                    ink.text(&label, Type::text(9.5), at, soft());
-                    let w = ink.kit.measure(text.0, Type::display(17.0).semibold());
-                    let unit = match text.1 {
-                        "" => 0.0,
-                        u => ink.kit.measure(u, Type::text(17.0 * 0.52).semibold()) + 17.0 * 0.08,
-                    };
-                    ink.figure(text, 17.0, x + 9.0 + w + unit, y + 11.0, false);
+                    ink.text(&label, Type::text(9.5), at, ink.soft());
+                    ink.figure(text, 17.0, x + 9.0, y + 11.0, 0.0);
                 }
             }
+        }
+    }
+
+    /// A bar, as it is in this style.
+    fn bar(&self, ink: &mut Ink<'_, '_>, r: Rect, g: &Gauge) {
+        match self.style {
+            Style::Blocks => ink.blocks(r.inset(0.0, -1.0), g.part, g.hue),
+            _ => ink.bar(r, g.part, g.hue),
+        }
+    }
+
+    fn dial_radius(&self) -> f32 {
+        match self.grid().0 {
+            1 | 2 => 40.0,
+            _ => 32.0,
+        }
+    }
+
+    fn dial_height(&self) -> f32 {
+        2.0 * self.dial_radius() + 24.0
+    }
+
+    /// "P R O C E S S O R", nearly.
+    fn caps(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() * 4);
+        for c in s.to_uppercase().chars() {
+            if !out.is_empty() {
+                out.push('\u{200A}');
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    /// A large figure over a thin line.
+    fn draw_minimal(&self, ink: &mut Ink<'_, '_>) {
+        let p = &self.page;
+        let Some(g) = p.gauges.first() else { return };
+        let label = Type::text(9.5).semibold();
+        let at = Rect::new(PAD, 11.0, INNER, 13.0);
+        ink.text(&Self::caps(&p.title), label, at, ink.tone(g.hue));
+        let t = Type::text(9.5).right();
+        ink.text(
+            &p.sub,
+            t,
+            Rect::new(PAD + 80.0, 11.0, INNER - 80.0, 13.0),
+            ink.soft(),
+        );
+        let line = Rect::new(PAD, 74.0, INNER, 8.0);
+        if self.what == What::Network {
+            let half = INNER / 2.0 + 6.0;
+            for (i, (arrow, g)) in ["\u{2193}", "\u{2191}"].iter().zip(&p.gauges).enumerate() {
+                let x = PAD + half * i as f32;
+                let t = Type::text(16.0).semibold();
+                ink.text(
+                    arrow,
+                    t,
+                    Rect::new(x - 1.0, 35.0, 16.0, 24.0),
+                    ink.tone(g.hue),
+                );
+                let text = (g.text.0.as_str(), g.text.1);
+                ink.figure(text, 22.0, x + 15.0, 30.0, 0.0);
+                let w = half - 12.0;
+                ink.thread(Rect::new(x, line.y, w, line.h), g.part, g.hue);
+            }
+            return;
+        }
+        let text = (g.text.0.as_str(), g.text.1);
+        ink.figure(text, 38.0, PAD - 2.0, 19.0, 0.0);
+        ink.thread(line, g.part, g.hue);
+        let mut facts: Vec<(String, String)> = p
+            .facts
+            .iter()
+            .map(|(l, v)| (l.to_string(), v.clone()))
+            .collect();
+        if let Some(m) = p.gauges.get(1) {
+            facts.insert(0, ("Memory".into(), format!("{}{}", m.text.0, m.text.1)));
+        }
+        let n = facts.len().min(3) as f32;
+        for (i, (label, value)) in facts.iter().take(3).enumerate() {
+            let y = 71.0 - (n - i as f32) * 14.0;
+            let t = Type::text(10.5).semibold().right();
+            let right = W - PAD;
+            ink.text(
+                value,
+                t,
+                Rect::new(right - 90.0, y, 90.0, 14.0),
+                ink.strong(),
+            );
+            let w = ink.kit.measure(value, t) + 5.0;
+            let at = Rect::new(right - w - 80.0, y + 0.5, 80.0, 14.0);
+            ink.text(label, Type::text(9.0).right(), at, ink.soft());
+        }
+    }
+
+    /// A name, a figure and a thin line for each.
+    fn draw_threads(&self, ink: &mut Ink<'_, '_>, top: f32) {
+        for (i, g) in self.page.gauges.iter().enumerate() {
+            let y = top + i as f32 * 30.0;
+            let t = Type::text(9.5).semibold();
+            let name = match self.what {
+                What::System | What::Disk => Self::caps(&g.name),
+                _ => g.name.clone(),
+            };
+            let at = Rect::new(PAD, y + 1.0, INNER - 60.0, 15.0);
+            ink.text(&name, t, at, ink.strong());
+            let w = ink.kit.measure(&name, t) + 8.0;
+            let at = Rect::new(PAD + w, y + 1.0, (INNER - w - 60.0).max(0.0), 15.0);
+            ink.text(&g.note, Type::text(9.5), at, ink.soft());
+            let text = (g.text.0.as_str(), g.text.1);
+            ink.figure(text, 14.0, W - PAD, y - 2.0, 1.0);
+            let line = Rect::new(PAD, y + 17.0, INNER, 6.0);
+            ink.thread(line, g.part, g.hue);
         }
     }
 
@@ -1523,15 +1675,27 @@ impl Watch {
         for (i, (label, value)) in self.page.facts.iter().enumerate() {
             let y = 42.0 + i as f32 * 19.0;
             let at = Rect::new(PAD, y, 70.0, 16.0);
-            ink.text(label, Type::text(10.5), at, soft());
+            ink.text(label, Type::text(10.5), at, ink.soft());
             let t = Type::text(11.0).semibold().right();
             let at = Rect::new(PAD + 66.0, y, INNER - 66.0, 16.0);
-            ink.text(value, t, at, strong());
+            ink.text(value, t, at, ink.strong());
         }
     }
 
     /// The card behind it. In a part of a frame the pane only, which is the same inside.
     fn pane(&self, c: &mut Canvas<'_>, r: Rect, part: bool) {
+        const LIGHT: Color = Color::rgba(247, 249, 252, 0.90);
+        if self.back == Back::Light {
+            if part {
+                let inside = r.inset(EDGE, EDGE);
+                c.fill_rect(inside, black(0.30));
+                return c.fill_rect(inside, LIGHT);
+            }
+            c.shadow(r, RADIUS, 3.0, 12.0, black(0.30));
+            c.fill_round_rect(r, RADIUS, LIGHT);
+            let edge = Color::rgba(255, 255, 255, 0.5);
+            return c.stroke_round_rect(r.inset(0.5, 0.5), RADIUS - 0.5, edge, 1.0);
+        }
         if !part || c.glass().is_some() {
             return card(c, r, RADIUS);
         }
@@ -1566,13 +1730,13 @@ impl Gadget for Watch {
 
     fn draw(&self, c: &mut Canvas<'_>, kit: &Kit, look: Look) {
         let (w, h) = self.size();
-        if !self.bare {
+        if !self.back.bare() {
             self.pane(c, Rect::new(0.0, 0.0, w, h), look.part);
         }
         let ink = &mut Ink {
             c,
             kit,
-            bare: self.bare,
+            back: self.back,
         };
         if self.what == What::Pc {
             self.header(ink);
@@ -1587,10 +1751,11 @@ impl Gadget for Watch {
                 self.header(ink);
                 self.draw_graph(ink);
             }
-            Style::Bars => {
+            Style::Bars | Style::Blocks => {
                 self.header(ink);
                 self.draw_bars(ink);
             }
+            Style::Minimal => self.draw_minimal(ink),
             Style::Rings => self.draw_round(ink, false),
             Style::Dials => self.draw_round(ink, true),
             Style::Numbers => self.draw_numbers(ink),
@@ -1689,16 +1854,14 @@ impl Gadget for Watch {
             let often = often.map(|(i, e)| choice(M_EVERY + i, e.1, self.every == e.0));
             v.push(submenu('\u{E823}', "How often", often.collect()));
         }
-        v.push(choice(M_BACK, "Without a background", self.bare));
+        let backs = Back::ALL.iter().enumerate();
+        let backs = backs.map(|(i, b)| choice(M_BACK + i, b.2, self.back == b.0));
+        v.push(submenu('\u{E91B}', "Background", backs.collect()));
         v
     }
 
     fn pick(&mut self, cx: &mut Cx<'_>, id: usize) {
         match id {
-            M_BACK => {
-                let back = if self.bare { "glass" } else { "none" };
-                cx.opts.set("back", back);
-            }
             M_HUE => cx.opts.remove("color"),
             id if id >= M_PICK => {
                 let Some(one) = self.offered.borrow().get(id - M_PICK).cloned() else {
@@ -1717,6 +1880,12 @@ impl Gadget for Watch {
                     return;
                 };
                 cx.opts.set("by", s.0);
+            }
+            id if id >= M_BACK => {
+                let Some(b) = Back::ALL.get(id - M_BACK) else {
+                    return;
+                };
+                cx.opts.set("back", b.1);
             }
             id if id >= M_SHOW => {
                 let Some(part) = self.what.parts().get(id - M_SHOW) else {
@@ -1757,8 +1926,14 @@ impl Gadget for Watch {
         for i in 0..ROOM {
             let wave = |at: f32, by: f32, seed: f32| {
                 let t = i as f32;
-                let w = (t * 0.21 + seed).sin() * 0.5 + (t * 0.53 + seed * 2.0).sin() * 0.3;
-                let rough = ((t * 12.9898 + seed * 78.2).sin() * 43_758.55).fract() * 0.35;
+                let w = (t * 0.17 + seed).sin() * 0.45 + (t * 0.43 + seed * 2.0).sin() * 0.3;
+                // As uneven as life.
+                let mut n = i as u32 * 7919 + (seed * 977.0) as u32 + 1;
+                n ^= n << 13;
+                n ^= n >> 17;
+                n ^= n << 5;
+                let n = n & 0xFF;
+                let rough = (n as f32 / 255.0 - 0.5) * 0.7;
                 (at + by * (w + rough)).clamp(0.01, 1.0)
             };
             let mut put = |key: &str, v: f32| {
@@ -1768,7 +1943,7 @@ impl Gadget for Watch {
             put("gpu", wave(0.62, 0.26, 2.2));
             put("memory", wave(0.42, 0.03, 0.4));
             put("disk", 0.68);
-            put("down", (wave(0.45, 0.45, 3.0) * 20.0e6).powi(1));
+            put("down", wave(0.45, 0.45, 3.0) * 20.0e6);
             put("up", wave(0.2, 0.2, 5.0) * 12.0e6);
             for (n, d) in now.disks.iter().enumerate() {
                 put(&d.letter.to_string(), wave(0.25, 0.25, n as f32 * 1.7));
@@ -1995,8 +2170,9 @@ mod tests {
 
     #[test]
     fn graphs_have_round_tops() {
-        assert_eq!(round_up(0.0), 65_536.0);
-        assert_eq!(round_up(70_000.0), 131_072.0);
+        assert_eq!(round_up(0.0), 102_400.0);
+        assert_eq!(round_up(110_000.0), 204_800.0);
+        assert_eq!(round_up(600.0 * 1024.0), 1024.0 * 1024.0);
         assert!(round_up(13.0e6) >= 13.0e6);
     }
 
