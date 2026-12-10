@@ -27,7 +27,8 @@ pub use windows::Win32::UI::WindowsAndMessaging::{
 };
 pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_DEVICECHANGE, WM_DROPFILES, WM_ENDSESSION,
-    WM_GETMINMAXINFO, WM_KEYUP, WM_MBUTTONDOWN, WM_SETCURSOR,
+    WM_GETMINMAXINFO, WM_KEYUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOVING, WM_POINTERDOWN,
+    WM_POINTERUP, WM_SETCURSOR, WM_SIZING,
 };
 pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_KILLFOCUS, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
@@ -141,6 +142,19 @@ impl Msg {
             return None;
         }
         // SAFETY: for WM_DPICHANGED, lparam is a pointer to a RECT owned by the system and
+        // valid while the message is being handled; we copy it out immediately.
+        let r = unsafe { *(self.lparam as *const windows::Win32::Foundation::RECT) };
+        Some((r.left, r.top, r.right, r.bottom))
+    }
+
+    /// Where the user is dragging the window (or its edge) to, for `WM_MOVING` and
+    /// `WM_SIZING`, whose `lparam` points to it as `WM_DPICHANGED`'s does.
+    /// <https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-moving>
+    pub fn dragged_to(&self) -> Option<(i32, i32, i32, i32)> {
+        if !matches!(self.id, WM_MOVING | WM_SIZING) || self.lparam == 0 {
+            return None;
+        }
+        // SAFETY: for both messages, lparam is a pointer to a RECT owned by the system and
         // valid while the message is being handled; we copy it out immediately.
         let r = unsafe { *(self.lparam as *const windows::Win32::Foundation::RECT) };
         Some((r.left, r.top, r.right, r.bottom))

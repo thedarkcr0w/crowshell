@@ -2440,6 +2440,7 @@ impl App {
         self.refresh_apps(win);
         self.apply_pc_info(win);
         self.apply_tray_host(win);
+        crow_win32::winkey::set_print_screen(self.settings.print_screen);
         self.apply_tricks(win);
         if old.dock_display != self.settings.dock_display
             || old.all_displays != self.settings.all_displays

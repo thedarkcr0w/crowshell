@@ -201,6 +201,17 @@ pub fn reset() {
     }
 }
 
+/// [`reset`] for a process that does not magnify: after another one crashed.
+pub fn restore() {
+    // SAFETY: plain calls, paired.
+    unsafe {
+        if MagInitialize().as_bool() {
+            reset();
+            let _ = MagUninitialize();
+        }
+    }
+}
+
 /// The running magnifier. Dropping it puts everything back.
 pub struct Magnifier {
     tx: Sender<Look>,
