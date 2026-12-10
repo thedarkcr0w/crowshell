@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER,
     DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIDevice1, IDXGIFactory2, IDXGISurface, IDXGISurface1, IDXGISwapChain1,
+    IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISurface1, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::core::Interface;
@@ -218,6 +218,32 @@ fn device(r: &Renderer, backend: Backend) -> Result<Rc<Device>> {
     let d = Rc::new(Device::new(&r.d2d.cast()?, backend)?);
     DEVICES.with(|all| all.borrow_mut()[slot(backend)] = Rc::downgrade(&d));
     Ok(d)
+}
+
+/// After this long without a frame, the thread's software device gives back what it only
+/// keeps to draw the next one sooner.
+const REST_MS: u32 = 1500;
+
+/// Has the software device of this thread give back the memory it keeps for later, as it does
+/// by itself when nothing was drawn for a moment: 2 MB after a small frame, 5 or more after a
+/// window full of things. The next frame takes a fraction of a millisecond longer.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgidevice3-trim>
+pub fn rest() {
+    let Some(d) = DEVICES.with(|d| d.borrow()[slot(Backend::Software)].upgrade()) else {
+        return;
+    };
+    // SAFETY: a live device, used only on this thread, between frames.
+    unsafe {
+        // What was let go of is only freed by this.
+        if let Ok(c) = d.d3d.GetImmediateContext() {
+            c.Flush();
+        }
+        if let Ok(d) = d.d3d.cast::<IDXGIDevice3>() {
+            d.Trim();
+        }
+    }
+    crow_win32::msg::not_when_quiet();
+    crow_win32::trace::mark("at rest");
 }
 
 /// Whether drawing failed because the device is gone (the driver was updated or reset). The
@@ -422,6 +448,9 @@ impl Target {
             self.rt.EndDraw(None, None)?;
         }
         self.kept = matches!(self.output, Output::Copy(..));
+        if self.device.backend == Backend::Software {
+            crow_win32::msg::when_quiet(REST_MS, rest);
+        }
         Ok(())
     }
 

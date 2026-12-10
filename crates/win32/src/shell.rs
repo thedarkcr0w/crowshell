@@ -25,14 +25,14 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
 /// Premultiplied BGRA pixels, top-down rows `width * 4` bytes apart.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bgra {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppEntry {
     pub name: String,
     /// Pass to [`open_app`].

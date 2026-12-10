@@ -105,6 +105,19 @@ fn load_later() {
     println!("cargo:rustc-link-arg-bins=delayimp.lib");
 }
 
+/// How Windows is to run the programs: with the segment heap, which keeps less memory that
+/// nothing uses (docs/measurements/2026-12-10-ram.md).
+/// <https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype>
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+
 /// `icon`: one of `assets/icons`; `name`: what people call the program.
 fn describe(icon: &str, name: &str) {
     load_later();
@@ -113,6 +126,7 @@ fn describe(icon: &str, name: &str) {
     println!("cargo:rerun-if-changed=../../build/resources.rs");
     let mut out = Vec::new();
     resource(&mut out, 0, 0, 0, &[]); // how a resource file of 32-bit Windows begins
+    resource(&mut out, 24, 1, 0, MANIFEST.as_bytes());
     out[16..32].fill(0);
     icons(&mut out, &std::fs::read(&ico).expect("the app's icon"));
     resource(&mut out, 16, 1, 0x0409, &version(name));

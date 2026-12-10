@@ -89,6 +89,7 @@ pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use raster::{Pen, Raster, TextLook};
 pub use rich::{RichAlign, RichText, Run};
 pub use surface::Surface;
+pub use target::rest;
 pub use text::TextBlock;
 pub use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD as WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL as WEIGHT_NORMAL,
@@ -956,6 +957,21 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn copied(&self, p: &Pixels, props: &D2D1_BITMAP_PROPERTIES) -> Option<ID2D1Bitmap> {
+        let size = D2D_SIZE_U {
+            width: p.width,
+            height: p.height,
+        };
+        let pitch = p.width * 4;
+        if p.data.len() != pitch as usize * p.height as usize {
+            return None;
+        }
+        let data = Some(p.data.as_ptr().cast());
+        // SAFETY: live target; `data` is `height` rows of `pitch` bytes (checked above) and,
+        // like the properties, outlives the call, which copies it.
+        unsafe { self.rt.CreateBitmap(size, data, pitch, props) }.ok()
+    }
+
     fn bitmap(&mut self, img: &Image) -> Option<ID2D1Bitmap> {
         self.queue(16);
         let mut cache = img.cache.borrow_mut();
@@ -969,8 +985,15 @@ impl<'a> Canvas<'a> {
             dpiX: img.dpi,
             dpiY: img.dpi,
         };
-        // SAFETY: live target and WIC bitmap (premultiplied BGRA); `props` outlives the call.
-        let b = unsafe { self.rt.CreateBitmapFromWicBitmap(&img.wic, Some(&props)) }.ok()?;
+        let b = match &img.source {
+            // SAFETY: live target and WIC bitmap (premultiplied BGRA); `props` outlives the
+            // call.
+            image::Source::Wic(wic) => unsafe {
+                self.rt.CreateBitmapFromWicBitmap(wic, Some(&props)).ok()?
+            },
+            image::Source::Kept(sheet, i) => self.copied(&sheet.pixels(*i)?, &props)?,
+            image::Source::Once(p) => self.copied(&p.take()?, &props)?,
+        };
         *cache = Some((self.target_id, b.clone()));
         Some(b)
     }

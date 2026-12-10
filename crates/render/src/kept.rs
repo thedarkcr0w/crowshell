@@ -9,8 +9,10 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setdibitstodevice>
 
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crow_win32::Win;
 use windows::Win32::Graphics::Gdi::{
@@ -117,11 +119,16 @@ pub fn key(name: &str) -> Option<String> {
 
 /// Keeps a picture, which was made from what `key` says.
 pub fn keep(name: &str, key: &str, p: &Pixels) {
+    keep_pixels(name, key, (p.width, p.height), &p.data);
+}
+
+/// [`keep`], of pixels (premultiplied BGRA) by themselves.
+pub fn keep_pixels(name: &str, key: &str, (width, height): (u32, u32), data: &[u8]) {
     replace(name, |f| {
         put_text(f, key)?;
-        f.write_all(&p.width.to_le_bytes())?;
-        f.write_all(&p.height.to_le_bytes())?;
-        f.write_all(&p.data)
+        f.write_all(&width.to_le_bytes())?;
+        f.write_all(&height.to_le_bytes())?;
+        f.write_all(data)
     });
 }
 
@@ -135,6 +142,29 @@ fn picture(name: &str, key: &str) -> Option<(File, (u32, u32))> {
     let start = MAGIC.len() as u64 + 4 + key.len() as u64 + 8;
     let all = start + u64::from(size.0) * u64::from(size.1) * 4;
     (f.metadata().ok()?.len() == all).then_some((f, size))
+}
+
+/// How large the picture kept as `name` is, if it was made from what `key` says.
+pub fn dimensions(name: &str, key: &str) -> Option<(u32, u32)> {
+    picture(name, key).map(|(_, size)| size)
+}
+
+/// Some rows of the picture kept as `name`, if it was made from what `key` says and has them.
+pub fn rows(name: &str, key: &str, rows: core::ops::Range<u32>) -> Option<Pixels> {
+    let (mut f, (width, height)) = picture(name, key)?;
+    if rows.start > rows.end || rows.end > height {
+        return None;
+    }
+    let row = width as usize * 4;
+    let skip = i64::from(rows.start) * row as i64;
+    f.seek(SeekFrom::Current(skip)).ok()?;
+    let mut data = vec![0u8; row * rows.len()];
+    f.read_exact(&mut data).ok()?;
+    Some(Pixels {
+        width,
+        height: rows.len() as u32,
+        data,
+    })
 }
 
 /// The picture kept as `name`, if it was made from what `key` says.
@@ -263,6 +293,17 @@ pub fn items(name: &str, key: &str) -> Vec<Item> {
 }
 
 fn read_items(from: &mut &[u8]) -> io::Result<Vec<Item>> {
+    read_each(from, |mut i, data, _| {
+        i.data = data.to_vec();
+        i
+    })
+}
+
+/// `f` gets each picture without its pixels, its pixels, and how many bytes are after them.
+fn read_each<T>(
+    from: &mut &[u8],
+    mut f: impl FnMut(Item, &[u8], usize) -> T,
+) -> io::Result<Vec<T>> {
     let n = number(from)?;
     let mut v = Vec::new();
     for _ in 0..n {
@@ -270,17 +311,100 @@ fn read_items(from: &mut &[u8]) -> io::Result<Vec<Item>> {
         let (width, height) = size(from)?;
         let len = width as usize * height as usize * 4;
         let (data, rest) = from.split_at_checked(len).ok_or_else(bad)?;
-        let data = data.to_vec();
         *from = rest;
-        v.push(Item {
+        let item = Item {
             name,
             note,
             width,
             height,
-            data,
-        });
+            data: Vec::new(),
+        };
+        v.push(f(item, data, rest.len()));
     }
     Ok(v)
+}
+
+/// Small pictures that stay in their file until they are drawn ([`crate::Image::from_kept`]).
+/// The file can be replaced meanwhile: these are the old one's, as long as anything has them.
+#[derive(Debug)]
+pub struct Sheet {
+    file: File,
+    items: Vec<Held>,
+}
+
+/// One of a [`Sheet`].
+#[derive(Clone, Debug)]
+pub struct Held {
+    pub name: String,
+    pub note: String,
+    pub width: u32,
+    pub height: u32,
+    at: u64,
+}
+
+impl Sheet {
+    /// What was kept together as `name`, if it was made for what `key` says.
+    pub fn open(name: &str, key: &str) -> Option<Arc<Self>> {
+        let file = open(name)?;
+        let mut b = Vec::new();
+        (&file).read_to_end(&mut b).ok()?;
+        let mut from = b.as_slice();
+        if text(&mut from).ok()? != key {
+            return None;
+        }
+        let whole = (MAGIC.len() + b.len()) as u64;
+        let items = read_each(&mut from, |i, data, rest| Held {
+            name: i.name,
+            note: i.note,
+            width: i.width,
+            height: i.height,
+            at: whole - (rest + data.len()) as u64,
+        });
+        let items = items.ok()?;
+        Some(Arc::new(Self { file, items }))
+    }
+
+    /// The picture kept as `name`, if it was made from what `key` says, as many that are
+    /// `width` by `height` pixels: one after the other, whatever the width of the whole is.
+    pub fn of_picture(name: &str, key: &str, (width, height): (u32, u32)) -> Option<Arc<Self>> {
+        let (mut file, (w, h)) = picture(name, key)?;
+        let all = u64::from(w) * u64::from(h) * 4;
+        let one = u64::from(width) * u64::from(height) * 4;
+        let start = file.stream_position().ok()?;
+        let held = |n| Held {
+            name: String::new(),
+            note: String::new(),
+            width,
+            height,
+            at: start + n * one,
+        };
+        let items = (0..all.checked_div(one)?).map(held).collect();
+        Some(Arc::new(Self { file, items }))
+    }
+
+    pub fn items(&self) -> &[Held] {
+        &self.items
+    }
+
+    /// The pixels of one.
+    pub fn pixels(&self, i: usize) -> Option<Pixels> {
+        let Held {
+            width, height, at, ..
+        } = *self.items.get(i)?;
+        let mut data = vec![0u8; width as usize * height as usize * 4];
+        let mut got = 0;
+        while got < data.len() {
+            match self.file.seek_read(&mut data[got..], at + got as u64) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => got += n,
+            }
+        }
+        Some(Pixels {
+            width,
+            height,
+            data,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -303,6 +427,13 @@ mod tests {
         assert_eq!(key("a").as_deref(), Some("k"));
         assert_eq!(pixels("a", "k").unwrap().data, p.data);
         assert!(pixels("a", "other").is_none());
+        assert_eq!(dimensions("a", "k"), Some((3, 2)));
+        assert_eq!(rows("a", "k", 1..2).unwrap().data, p.data[12..]);
+        assert_eq!(rows("a", "k", 0..2).unwrap().data, p.data);
+        assert!(rows("a", "k", 1..3).is_none() && rows("a", "other", 0..1).is_none());
+        let sheet = Sheet::of_picture("a", "k", (1, 2)).unwrap();
+        assert_eq!(sheet.items().len(), 3);
+        assert_eq!(sheet.pixels(2).unwrap().data, p.data[16..]);
         // Cut short: not there.
         let f = dir.join("a");
         let b = std::fs::read(&f).unwrap();
@@ -323,6 +454,19 @@ mod tests {
         ];
         keep_items("b", "48", &icons);
         assert_eq!(items("b", "48"), icons);
+        let sheet = Sheet::open("b", "48").unwrap();
+        assert!(Sheet::open("b", "96").is_none());
+        for (i, icon) in icons.iter().enumerate() {
+            let held = &sheet.items()[i];
+            assert_eq!((&held.name, &held.note), (&icon.name, &icon.note));
+            assert_eq!(sheet.pixels(i).unwrap().data, icon.data);
+        }
+        assert!(sheet.pixels(icons.len()).is_none());
+        // Replaced and gone, but whoever has it still reads the old one.
+        keep_items("b", "new", &[]);
+        assert!(Sheet::open("b", "new").unwrap().items().is_empty());
+        assert_eq!(sheet.pixels(0).unwrap().data, icons[0].data);
+        keep_items("b", "48", &icons);
         assert!(items("b", "96").is_empty());
         let f = dir.join("b");
         let b = std::fs::read(&f).unwrap();
