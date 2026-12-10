@@ -424,14 +424,37 @@ impl Win {
         let _ = unsafe { InvalidateRect(Some(self.0.raw()), None, false) };
     }
 
+    /// Schedules a repaint of one part of the client area (physical pixels).
+    pub fn invalidate_rect(self, r: PxRect) {
+        let r = RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        // SAFETY: `r` outlives the call.
+        let _ = unsafe { InvalidateRect(Some(self.0.raw()), Some(&r), false) };
+    }
+
     /// Validates the update region around `f`. Every `WM_PAINT` handler must call this,
     /// or Windows keeps sending `WM_PAINT` and the window renders continuously.
     pub fn paint<R>(self, f: impl FnOnce() -> R) -> R {
+        self.paint_part(|_| f())
+    }
+
+    /// [`Win::paint`], telling `f` which part of the client area (physical pixels) needs
+    /// painting.
+    pub fn paint_part<R>(self, f: impl FnOnce(PxRect) -> R) -> R {
         let mut ps = PAINTSTRUCT::default();
         // SAFETY: `ps` outlives both calls; BeginPaint/EndPaint are paired on all paths
         // because `f` cannot unwind (panic = "abort").
         unsafe { BeginPaint(self.0.raw(), &mut ps) };
-        let r = f();
+        let r = f(PxRect {
+            left: ps.rcPaint.left,
+            top: ps.rcPaint.top,
+            right: ps.rcPaint.right,
+            bottom: ps.rcPaint.bottom,
+        });
         // SAFETY: as above.
         let _ = unsafe { EndPaint(self.0.raw(), &ps) };
         r

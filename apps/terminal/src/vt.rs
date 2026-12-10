@@ -7,6 +7,7 @@
 //! [`Term::take_responses`]). Lines scrolled off the main screen go to the scrollback.
 //! Sequences it does not know are consumed and ignored.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use crate::widths::columns;
@@ -61,6 +62,61 @@ impl Default for Cell {
             wide: 0,
             soft: false,
         }
+    }
+}
+
+/// A line of the scrollback. Ten thousand lines of [`Cell`]s would take tens of megabytes, so
+/// it holds one character per cell and how many cells in a row look alike; blank cells at the
+/// end are left out.
+pub struct Line {
+    text: Box<str>,
+    runs: Box<[(u16, Look)]>,
+}
+
+/// What a cell has besides its character.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Look {
+    attr: Attr,
+    wide: u8,
+    soft: bool,
+}
+
+impl Line {
+    fn pack(cells: &[Cell]) -> Self {
+        let blank = Cell::default();
+        let end = cells.iter().rposition(|c| *c != blank).map_or(0, |e| e + 1);
+        let mut text = String::with_capacity(end);
+        let mut runs: Vec<(u16, Look)> = Vec::new();
+        for c in &cells[..end] {
+            text.push(c.ch);
+            let look = Look {
+                attr: c.attr,
+                wide: c.wide,
+                soft: c.soft,
+            };
+            match runs.last_mut() {
+                Some((n, l)) if *l == look && *n < u16::MAX => *n += 1,
+                _ => runs.push((1, look)),
+            }
+        }
+        Self {
+            text: text.into(),
+            runs: runs.into(),
+        }
+    }
+
+    fn cells(&self) -> Vec<Cell> {
+        let looks = self
+            .runs
+            .iter()
+            .flat_map(|(n, l)| std::iter::repeat_n(l, *n as usize));
+        let cell = |(ch, l): (char, &Look)| Cell {
+            ch,
+            attr: l.attr,
+            wide: l.wide,
+            soft: l.soft,
+        };
+        self.text.chars().zip(looks).map(cell).collect()
     }
 }
 
@@ -141,7 +197,7 @@ pub struct Term {
     screen: Vec<Vec<Cell>>,
     /// The main screen, kept while the alternate screen is shown.
     saved_main: Option<Vec<Vec<Cell>>>,
-    pub scrollback: VecDeque<Vec<Cell>>,
+    pub scrollback: VecDeque<Line>,
     /// (row, col)
     pub cursor: (usize, usize),
     saved_cursor: Option<((usize, usize), Attr)>,
@@ -165,6 +221,8 @@ pub struct Term {
     /// Lines pushed to the scrollback since the last [`Term::take_scrolled`] (for keeping a
     /// scrolled-back view and a selection in place).
     scrolled: usize,
+    /// The first and last line of the screen that changed since [`Term::take_changed`].
+    changed: Option<(usize, usize)>,
 }
 
 impl Term {
@@ -196,7 +254,25 @@ impl Term {
             osc: Vec::new(),
             utf8: Vec::new(),
             scrolled: 0,
+            changed: Some((0, rows - 1)),
         }
+    }
+
+    /// The lines of the screen (first, last) that changed since this was last asked.
+    pub fn take_changed(&mut self) -> Option<(usize, usize)> {
+        self.changed.take()
+    }
+
+    fn touch(&mut self, from: usize, to: usize) {
+        let (a, b) = self.changed.unwrap_or((from, to));
+        self.changed = Some((a.min(from), b.max(to)));
+    }
+
+    /// A line of the screen, to be changed. (Everything that writes to the screen goes through
+    /// this or calls [`Term::touch`].)
+    fn line_mut(&mut self, r: usize) -> &mut Vec<Cell> {
+        self.touch(r, r);
+        &mut self.screen[r]
     }
 
     pub fn alt_screen(&self) -> bool {
@@ -212,24 +288,21 @@ impl Term {
         std::mem::take(&mut self.scrolled)
     }
 
-    /// Line `y` of the view scrolled back by `offset` lines (0: the live screen).
-    pub fn view_line(&self, y: usize, offset: usize) -> &[Cell] {
+    /// Line `y` of the view scrolled back by `offset` lines (0: the live screen). Blank cells
+    /// at its end may be missing.
+    pub fn view_line(&self, y: usize, offset: usize) -> Cow<'_, [Cell]> {
         let sb = self.scrollback.len();
-        let idx = sb.saturating_sub(offset.min(sb)) + y;
-        if idx < sb {
-            &self.scrollback[idx]
-        } else {
-            self.screen.get(idx - sb).map(Vec::as_slice).unwrap_or(&[])
-        }
+        self.abs_line(sb.saturating_sub(offset) + y)
     }
 
     /// Line `abs` counted from the oldest scrollback line.
-    pub fn abs_line(&self, abs: usize) -> &[Cell] {
-        let sb = self.scrollback.len();
-        if abs < sb {
-            &self.scrollback[abs]
-        } else {
-            self.screen.get(abs - sb).map(Vec::as_slice).unwrap_or(&[])
+    pub fn abs_line(&self, abs: usize) -> Cow<'_, [Cell]> {
+        match self.scrollback.get(abs) {
+            Some(l) => Cow::Owned(l.cells()),
+            None => {
+                let line = self.screen.get(abs - self.scrollback.len());
+                Cow::Borrowed(line.map_or(&[], Vec::as_slice))
+            }
         }
     }
 
@@ -277,6 +350,7 @@ impl Term {
             return;
         }
         let blank = vec![Cell::default(); cols];
+        self.touch(0, rows - 1);
         if let Some(main) = self.saved_main.take() {
             // The alternate screen belongs to a program that draws it again; only the main
             // one behind it is worth wrapping.
@@ -299,11 +373,25 @@ impl Term {
             (self.screen, self.cursor) = (screen, cursor);
         }
         if cols != self.cols {
-            let old: Vec<Vec<Cell>> = std::mem::take(&mut self.scrollback).into();
-            let mut lines = reflow(&old, cols, None).0;
-            let extra = lines.len().saturating_sub(SCROLLBACK);
-            lines.drain(..extra);
-            self.scrollback = lines.into();
+            // One whole line at a time, so it is never all unpacked at once.
+            let old = std::mem::take(&mut self.scrollback);
+            let mut whole: Vec<Vec<Cell>> = Vec::new();
+            let mut left = old.len();
+            for line in old {
+                left -= 1;
+                whole.push(line.cells());
+                let goes_on = whole.last().and_then(|l| l.last()).is_some_and(|c| c.soft);
+                if goes_on && left > 0 {
+                    continue;
+                }
+                for l in reflow(&whole, cols, None).0 {
+                    if self.scrollback.len() == SCROLLBACK {
+                        self.scrollback.pop_front();
+                    }
+                    self.scrollback.push_back(Line::pack(&l));
+                }
+                whole.clear();
+            }
         }
         self.cols = cols;
         self.rows = rows;
@@ -333,20 +421,20 @@ impl Term {
         let mut at = at.unwrap_or((0, 0));
         let over = lines.len().saturating_sub(rows);
         for line in lines.drain(..over) {
-            self.push_scrollback(line);
+            self.push_scrollback(&line);
         }
         at.0 = at.0.saturating_sub(over);
         lines.resize(rows, vec![Cell::default(); cols]);
         (lines, at)
     }
 
-    fn push_scrollback(&mut self, line: Vec<Cell>) {
-        self.scrollback.push_back(line);
-        if self.scrollback.len() > SCROLLBACK {
+    fn push_scrollback(&mut self, line: &[Cell]) {
+        if self.scrollback.len() == SCROLLBACK {
             self.scrollback.pop_front();
         } else {
             self.scrolled += 1;
         }
+        self.scrollback.push_back(Line::pack(line));
     }
 
     fn blank(&self) -> Cell {
@@ -362,28 +450,33 @@ impl Term {
         }
     }
 
-    fn blank_line(&self) -> Vec<Cell> {
-        vec![self.blank(); self.cols]
-    }
-
     /// Scrolls the region up by `n` lines.
     fn scroll_up(&mut self, n: usize) {
+        self.roll_up(n, self.top == 0 && self.saved_main.is_none());
+    }
+
+    /// Moves the lines of the region up by `n`; the ones that go are kept in the scrollback.
+    fn roll_up(&mut self, n: usize, keep: bool) {
+        let blank = self.blank();
         for _ in 0..n.min(self.bottom + 1 - self.top) {
-            let line = self.screen.remove(self.top);
-            if self.top == 0 && self.saved_main.is_none() {
-                self.push_scrollback(line);
+            let mut line = self.screen.remove(self.top);
+            if keep {
+                self.push_scrollback(&line);
             }
-            let blank = self.blank_line();
-            self.screen.insert(self.bottom, blank);
+            line.fill(blank);
+            self.screen.insert(self.bottom, line);
         }
+        self.touch(self.top, self.bottom);
     }
 
     fn scroll_down(&mut self, n: usize) {
+        let blank = self.blank();
         for _ in 0..n.min(self.bottom + 1 - self.top) {
-            self.screen.remove(self.bottom);
-            let blank = self.blank_line();
-            self.screen.insert(self.top, blank);
+            let mut line = self.screen.remove(self.bottom);
+            line.fill(blank);
+            self.screen.insert(self.top, line);
         }
+        self.touch(self.top, self.bottom);
     }
 
     fn linefeed(&mut self) {
@@ -406,7 +499,7 @@ impl Term {
     fn print(&mut self, c: char) {
         let w = columns(c);
         if self.wrap_pending {
-            if let Some(last) = self.screen[self.cursor.0].last_mut() {
+            if let Some(last) = self.line_mut(self.cursor.0).last_mut() {
                 last.soft = true;
             }
             self.cursor.1 = 0;
@@ -415,9 +508,10 @@ impl Term {
         if w == 2 && self.cursor.1 + 1 >= self.cols {
             // A wide character does not fit in the last column: wrap first.
             let (r, col) = self.cursor;
-            self.screen[r][col] = Cell {
+            let blank = self.blank();
+            self.line_mut(r)[col] = Cell {
                 soft: true,
-                ..self.blank()
+                ..blank
             };
             self.cursor.1 = 0;
             self.linefeed();
@@ -433,9 +527,11 @@ impl Term {
             soft: false,
         };
         if w == 2 && col + 1 < self.cols {
-            (self.screen[r][col], self.screen[r][col + 1]) = (cell(c, 1), cell(' ', 2));
+            let halves = [cell(c, 1), cell(' ', 2)];
+            self.line_mut(r)[col..col + 2].copy_from_slice(&halves);
         } else {
-            self.screen[r][col] = cell(c, 0);
+            let cell = cell(c, 0);
+            self.line_mut(r)[col] = cell;
         }
         self.last_char = c;
         if col + w >= self.cols {
@@ -450,15 +546,54 @@ impl Term {
     fn unjoin(&mut self, r: usize, col: usize) {
         let blank = self.blank();
         match self.screen[r][col].wide {
-            1 if col + 1 < self.cols => self.screen[r][col + 1] = blank,
-            2 if col > 0 => self.screen[r][col - 1] = blank,
+            1 if col + 1 < self.cols => self.line_mut(r)[col + 1] = blank,
+            2 if col > 0 => self.line_mut(r)[col - 1] = blank,
             _ => {}
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.byte(b);
+        let plain = |b: &u8| matches!(b, 0x20..=0x7E);
+        let mut rest = bytes;
+        while let Some(b) = rest.first() {
+            // Plain text, most of what there is: straight into the line.
+            if plain(b) && self.state == State::Ground && self.utf8.is_empty() {
+                let n = rest.iter().take_while(|b| plain(b)).count();
+                let (text, after) = rest.split_at(n);
+                self.print_ascii(text);
+                rest = after;
+                continue;
+            }
+            self.byte(*b);
+            rest = &rest[1..];
+        }
+    }
+
+    /// [`Term::print`] for a run of printable ASCII.
+    fn print_ascii(&mut self, mut text: &[u8]) {
+        while let Some(&first) = text.first() {
+            let (r, col) = self.cursor;
+            if self.wrap_pending || col + 1 >= self.cols {
+                self.print(first as char);
+                text = &text[1..];
+                continue;
+            }
+            // All but the last column, where a line wraps.
+            let n = text.len().min(self.cols - 1 - col);
+            self.unjoin(r, col);
+            self.unjoin(r, col + n - 1);
+            let attr = self.attr;
+            for (cell, &b) in self.line_mut(r)[col..col + n].iter_mut().zip(text) {
+                *cell = Cell {
+                    ch: b as char,
+                    attr,
+                    wide: 0,
+                    soft: false,
+                };
+            }
+            self.last_char = text[n - 1] as char;
+            self.cursor.1 = col + n;
+            text = &text[n..];
         }
     }
 
@@ -651,9 +786,11 @@ impl Term {
             b'@' => {
                 let (r, c) = self.cursor;
                 let blank = self.blank();
-                for _ in 0..n.min(self.cols - c) {
-                    self.screen[r].insert(c, blank);
-                    self.screen[r].pop();
+                let n = n.min(self.cols - c);
+                let line = self.line_mut(r);
+                for _ in 0..n {
+                    line.insert(c, blank);
+                    line.pop();
                 }
             }
             b'A' => self.cursor.0 = self.cursor.0.saturating_sub(n).max(self.top_for_move()),
@@ -685,11 +822,7 @@ impl Term {
                         self.scroll_down(n);
                     } else {
                         // Deleted lines never go to the scrollback.
-                        for _ in 0..n.min(self.bottom + 1 - self.top) {
-                            self.screen.remove(self.top);
-                            let blank = self.blank_line();
-                            self.screen.insert(self.bottom, blank);
-                        }
+                        self.roll_up(n, false);
                     }
                     self.top = top;
                     self.cursor.1 = 0;
@@ -698,15 +831,17 @@ impl Term {
             b'P' => {
                 let (r, c) = self.cursor;
                 let blank = self.blank();
-                for _ in 0..n.min(self.cols - c) {
-                    self.screen[r].remove(c);
-                    self.screen[r].push(blank);
+                let n = n.min(self.cols - c);
+                let line = self.line_mut(r);
+                for _ in 0..n {
+                    line.remove(c);
+                    line.push(blank);
                 }
             }
             b'X' => {
                 let (r, c) = self.cursor;
                 let blank = self.blank();
-                for cell in self.screen[r].iter_mut().skip(c).take(n) {
+                for cell in self.line_mut(r).iter_mut().skip(c).take(n) {
                     *cell = blank;
                 }
             }
@@ -768,6 +903,7 @@ impl Term {
     fn erase_display(&mut self, mode: u16) {
         let blank = self.blank();
         let (r, c) = self.cursor;
+        self.touch(0, self.rows - 1);
         match mode {
             0 => {
                 for cell in self.screen[r].iter_mut().skip(c) {
@@ -798,7 +934,7 @@ impl Term {
     fn erase_line(&mut self, mode: u16) {
         let blank = self.blank();
         let (r, c) = self.cursor;
-        let line = &mut self.screen[r];
+        let line = self.line_mut(r);
         match mode {
             0 => line.iter_mut().skip(c).for_each(|x| *x = blank),
             1 => line.iter_mut().take(c + 1).for_each(|x| *x = blank),
@@ -832,10 +968,12 @@ impl Term {
                         }
                         let alt = vec![vec![Cell::default(); self.cols]; self.rows];
                         self.saved_main = Some(std::mem::replace(&mut self.screen, alt));
+                        self.touch(0, self.rows - 1);
                         self.top = 0;
                         self.bottom = self.rows - 1;
                     } else if !on && let Some(main) = self.saved_main.take() {
                         self.screen = main;
+                        self.touch(0, self.rows - 1);
                         self.top = 0;
                         self.bottom = self.rows - 1;
                         if self.params[i] == 1049 {
@@ -965,7 +1103,7 @@ mod tests {
     fn colors_and_reports() {
         let mut t = Term::new(10, 2);
         t.feed(b"\x1b[1;31mR\x1b[38;2;1;2;3mG\x1b[48;5;200mB\x1b[0mn");
-        let l = t.view_line(0, 0);
+        let l = t.view_line(0, 0).into_owned();
         assert_eq!(l[0].attr.fg, Color::Indexed(1));
         assert!(l[0].attr.flags & BOLD != 0);
         assert_eq!(l[1].attr.fg, Color::Rgb(1, 2, 3));
@@ -1002,6 +1140,53 @@ mod tests {
         let mut t = Term::new(6, 2);
         t.feed(b"ab  \r\ncd");
         assert_eq!(t.text((0, 0), (1, 5)), "ab\r\ncd");
+    }
+
+    #[test]
+    fn the_scrollback_keeps_lines_as_they_were() {
+        let mut t = Term::new(12, 2);
+        t.feed("\x1b[31mred\x1b[0m 界x\x1b[44m  \x1b[0m\r\n".as_bytes());
+        t.feed(b"long line that wraps\r\n\r\n");
+        let l = t.abs_line(0).into_owned();
+        let s: String = l.iter().map(|c| c.ch).collect();
+        assert_eq!(s, "red 界 x  "); // the blue blanks stay, the plain ones do not
+        assert_eq!(l[1].attr.fg, Color::Indexed(1));
+        assert_eq!((l[4].wide, l[5].wide), (1, 2));
+        assert_eq!(l[8].attr.bg, Color::Indexed(4));
+        assert!(t.abs_line(1).last().is_some_and(|c| c.soft));
+        // Wrapped lines of the scrollback are put together again when there is room.
+        t.resize(30, 2);
+        let l: String = t.abs_line(1).iter().map(|c| c.ch).collect();
+        assert_eq!(l.trim_end(), "long line that wraps");
+    }
+
+    #[test]
+    fn says_which_lines_changed() {
+        let mut t = Term::new(10, 6);
+        assert_eq!(t.take_changed(), Some((0, 5)));
+        assert_eq!(t.take_changed(), None);
+        t.feed(b"\x1b[3;2Hab");
+        assert_eq!(t.take_changed(), Some((2, 2)));
+        t.feed(b"\x1b[2;1H\x1b[K\x1b[5;1Hx");
+        assert_eq!(t.take_changed(), Some((1, 4)));
+        t.feed(b"\x1b[6;1H\n");
+        assert_eq!(t.take_changed(), Some((0, 5)));
+    }
+
+    #[test]
+    fn plain_text_prints_like_single_characters() {
+        let text = b"abc\x1b[31mdefghijklmnop\x1b[2;2Hxy qrstuvwxyz0123456789 and more text";
+        let (mut a, mut b) = (Term::new(7, 4), Term::new(7, 4));
+        a.feed(text);
+        for &c in text {
+            b.byte(c);
+        }
+        assert_eq!((&a.screen, a.cursor), (&b.screen, b.cursor));
+        assert_eq!(a.scrollback.len(), b.scrollback.len());
+        for i in 0..a.scrollback.len() {
+            assert_eq!(a.abs_line(i), b.abs_line(i));
+        }
+        assert_eq!(a.wrap_pending, b.wrap_pending);
     }
 
     #[test]
