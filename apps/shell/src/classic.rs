@@ -110,11 +110,12 @@ enum Place {
     Sep,
 }
 
-const PLACES: [Place; 12] = [
+const PLACES: [Place; 13] = [
     Place::Folder(Known::Documents, "Documents"),
     Place::Folder(Known::Pictures, "Pictures"),
     Place::Folder(Known::Music, "Music"),
     Place::Folder(Known::Downloads, "Downloads"),
+    Place::Companion("crowshell-games.exe", "Games"),
     Place::Sep,
     Place::Companion("crowshell-files.exe", "This PC"),
     Place::Companion("crowshell-settings.exe", "Control Panel"),

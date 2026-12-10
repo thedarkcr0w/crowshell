@@ -130,6 +130,8 @@ pub fn pins() -> Vec<Pin> {
     [
         ("crowshell-files.exe", "Files"),
         ("crowshell-terminal.exe", "Terminal"),
+        ("crowshell-notepad.exe", "Notepad"),
+        ("crowshell-calc.exe", "Calculator"),
         ("crowshell-photos.exe", "Photos"),
         ("crowshell-tasks.exe", "Tasks"),
     ]
