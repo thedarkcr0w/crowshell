@@ -364,7 +364,9 @@ impl Rules {
         if !self.can_lift(s, pile, index) {
             return None;
         }
+        // Of equal ones, the first.
         (0..s.piles.len())
+            .rev()
             .filter(|&to| self.role(to) != Role::Home)
             .map(|to| Move {
                 from: pile,
