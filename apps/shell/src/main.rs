@@ -2648,6 +2648,7 @@ impl App {
                 dock.draw(c, (SHADOW_X, EDGE), &l, glass, Some(card.inset(-1.0, -1.0)));
             }),
         };
+        let mut mirror_lost = false;
         for (i, m) in self.mirrors.iter_mut().enumerate() {
             let Some(mrect) = m.rect else { continue };
             if Some(m.mon.monitor) == *fullscreen_on {
@@ -2682,8 +2683,10 @@ impl App {
                     })
                 }
             };
-            if let Err(e) = drawn {
-                eprintln!("mirror draw failed: {e}");
+            match drawn {
+                Ok(Frame::DeviceLost) => mirror_lost = true,
+                Ok(_) => {}
+                Err(e) => eprintln!("mirror draw failed: {e}"),
             }
         }
         dock.hover = hover;
@@ -2696,6 +2699,7 @@ impl App {
         }
         match result {
             Ok(Frame::DeviceLost) => self.request_frame(win),
+            Ok(_) if mirror_lost => self.request_frame(win),
             Ok(_) => {}
             Err(e) => eprintln!("draw failed: {e}"),
         }

@@ -276,8 +276,9 @@ impl LayeredSurface {
     }
 
     /// Draws only `part` of the frame again (pixels, from the window's corner): `f` draws as
-    /// for [`LayeredSurface::draw`], and nothing outside of `part` changes. Draws it all when
-    /// the frame there is differs in size or place.
+    /// for [`LayeredSurface::draw`] (but may leave out what is elsewhere), and nothing outside
+    /// of `part` changes. [`Frame::DeviceLost`], without drawing, when there is no whole frame
+    /// at `rect` yet.
     pub fn draw_part(
         &mut self,
         r: &Renderer,
@@ -289,7 +290,10 @@ impl LayeredSurface {
         let there = self.last == Some(rect)
             && self.target.is_some()
             && self.dib.as_ref().map(|d| d.size) == Some((rect.width(), rect.height()));
-        self.frame(r, rect, dpi, there.then_some(part), f)
+        if !there {
+            return Ok(Frame::DeviceLost);
+        }
+        self.frame(r, rect, dpi, Some(part), f)
     }
 
     fn frame(

@@ -20,6 +20,7 @@ mod photo;
 mod surface;
 
 use core::cell::RefCell;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -174,7 +175,8 @@ pub enum Align {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Frame {
     Presented,
-    /// The device was lost; resources were dropped. Draw again.
+    /// The device was lost and resources were dropped, or there is no frame to draw a part
+    /// of. Draw again, all of it.
     DeviceLost,
     /// The surface has no area (minimized); nothing was drawn.
     Empty,
@@ -193,8 +195,10 @@ struct Factories {
 
 thread_local! {
     static SHARED: RefCell<Weak<Factories>> = const { RefCell::new(Weak::new()) };
-    /// What pop-ups are drawn with ([`LayeredSurface::popup`]).
-    static POPUPS: RefCell<Option<Rc<ID2D1Factory>>> = const { RefCell::new(None) };
+    /// What pop-ups are drawn with ([`LayeredSurface::popup`]). Not released when the thread
+    /// ends: that may be when Direct2D is gone already.
+    static POPUPS: ManuallyDrop<RefCell<Option<Rc<ID2D1Factory>>>> =
+        const { ManuallyDrop::new(RefCell::new(None)) };
 }
 
 fn d2d_factory() -> Result<ID2D1Factory> {
