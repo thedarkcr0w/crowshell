@@ -162,7 +162,7 @@ impl More {
             }
         });
         // A monitor takes a while to say what it can do: once is enough.
-        if !asked {
+        if !asked && !self.asker.busy() {
             let device = self.device.clone();
             self.asker.then(move |r| {
                 let all = display::about();
@@ -192,6 +192,11 @@ impl More {
                 }
                 Found::Done(n) => note = n.or(note),
             }
+        }
+        // Another display was chosen while one was asked.
+        let asked = self.device.is_empty() || self.screens.contains_key(&self.device);
+        if !asked && !self.asker.busy() {
+            self.read();
         }
         note
     }

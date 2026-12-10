@@ -268,7 +268,11 @@ impl More {
                 }
                 _ => "Programs can't change it; Windows' Sound window can".into(),
             };
-            let row = Row::new('\u{E9D9}', "Format and exclusive use", sub).detail(takes);
+            let title = match e.output {
+                true => "Format and exclusive use",
+                false => "Format, exclusive use, and hearing it on the speakers",
+            };
+            let row = Row::new('\u{E9D9}', title, sub).detail(takes);
             rows.push(row.with(vec![button("Windows' window", WINDOW)]));
         }
         rows.push(match e.state {
