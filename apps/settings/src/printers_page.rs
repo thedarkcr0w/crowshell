@@ -940,8 +940,13 @@ fn turn_on() -> Note {
 /// Does something with printers; again as an administrator when Windows wants one.
 pub fn admin(what: &str, args: &[&str]) -> crow_win32::Result<()> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    match perform(what, &args) {
-        Err(e) if printers::denied(&e) && !elevated::already() => {
+    // Adding one always needs an administrator.
+    let first = match what {
+        "network" | "port" => Err(None),
+        _ => perform(what, &args).map_err(Some),
+    };
+    match first {
+        Err(e) if e.as_ref().is_none_or(printers::denied) => {
             let mut line = format!("--printer {what}");
             for a in &args {
                 line.push(' ');
@@ -949,7 +954,7 @@ pub fn admin(what: &str, args: &[&str]) -> crow_win32::Result<()> {
             }
             elevated::error_of(elevated::run(&elevated::this()?, &line)?)
         }
-        r => r,
+        r => r.map_err(|e| e.unwrap_or_else(crow_win32::Error::empty)),
     }
 }
 

@@ -139,7 +139,7 @@ impl Views {
     pub fn refresh(&mut self, w: &mut Work) {
         if let View::Queue(name) = &self.view {
             let name = name.clone();
-            w.run(move |r| r.send(read_jobs(&name)));
+            w.then(move |r| r.send(read_jobs(&name)));
         }
     }
 
