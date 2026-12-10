@@ -3,5 +3,8 @@
 *.etl
 /measurements/*.local.*
 
+# Our own notes: on the development PC, not in the repository
+/docs/
+
 # Agents' working copies
 /.claude/worktrees/

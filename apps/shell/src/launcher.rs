@@ -1875,7 +1875,27 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
         .unwrap_or_else(dpi::system_dpi);
     let mut model = Model::new()?;
     let px = dpi::to_px(APP_ICON, d).max(16) as u32;
-    shell::installed_apps(px, |a| model.add(a))?;
+    // CROWSHELL_SNAPSHOT_ALONE=Files=C:\...exe;...: these apps only, for pictures to show around.
+    match std::env::var("CROWSHELL_SNAPSHOT_ALONE") {
+        Ok(list) => {
+            for (name, exe) in list.split(';').filter_map(|a| a.split_once('=')) {
+                model.add(AppEntry {
+                    name: name.into(),
+                    parsing: exe.into(),
+                    icon: crow_win32::files::icon(exe, px),
+                });
+            }
+        }
+        // CROWSHELL_SNAPSHOT_WITHOUT=word: not the apps with it in their name.
+        Err(_) => {
+            let without = std::env::var("CROWSHELL_SNAPSHOT_WITHOUT").unwrap_or_default();
+            shell::installed_apps(px, |a| {
+                if without.is_empty() || !a.name.contains(&without) {
+                    model.add(a);
+                }
+            })?;
+        }
+    }
     model.loading = false;
     model.set_query(query);
     if query.trim().chars().count() >= MIN_FILE_QUERY {

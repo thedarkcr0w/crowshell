@@ -35,6 +35,16 @@ struct Of {
     saturation: f32,
 }
 
+/// CROWSHELL_SNAPSHOT_WALLPAPER=file: another wallpaper, for pictures to show around.
+fn in_snapshots() -> Option<wallpaper::Wallpaper> {
+    let path = std::env::var("CROWSHELL_SNAPSHOT_WALLPAPER").ok()?;
+    Some(wallpaper::Wallpaper {
+        path: Some(path),
+        fit: Fit::Fill,
+        background: (0, 0, 0),
+    })
+}
+
 impl Glass {
     /// The glass for `band` on monitor `mon`, from its file or made now. `sigma` is the blur in
     /// physical pixels; 0 gives the plain wallpaper. `whose` names the file.
@@ -67,7 +77,8 @@ impl Glass {
             ..
         } = of;
         // What was known last: the dock asks again when it has been seen.
-        let wall = wallpaper::known(mon.monitor)
+        let wall = in_snapshots()
+            .or_else(|| wallpaper::known(mon.monitor))
             .map_or_else(|| wallpaper::for_monitor(mon.monitor), Ok)
             .inspect_err(|e| eprintln!("wallpaper unavailable: {e}"))
             .ok()?;
