@@ -191,6 +191,10 @@ impl App {
         for h in now.difference(&self.marks.told) {
             taskbarlist::button_created(*h);
         }
+        let gone = self.marks.told.iter().any(|h| !now.contains(h));
+        if gone && let Some(m) = self.tray_host.as_ref().and_then(|h| h.marks()) {
+            m.forget_dead();
+        }
         self.marks.told = now;
     }
 

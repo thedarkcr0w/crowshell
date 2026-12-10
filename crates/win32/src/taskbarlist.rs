@@ -23,10 +23,14 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
-use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared};
+use windows::Win32::UI::Shell::{
+    ITaskbarList3, SHLockShared, SHUnlockShared, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS,
+    TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, HICON, HWND_MESSAGE, RegisterClassExW,
     RemovePropW, SetPropW, WM_COMMAND, WM_USER, WNDCLASSEXW,
@@ -260,6 +264,13 @@ impl Marks {
         }
     }
 
+    /// Forgets windows that are gone.
+    pub fn forget_dead(&self) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.windows.retain(|h, _| Hwnd::from_isize(*h).is_window());
+        }
+    }
+
     /// What a window has on its button.
     pub fn of(&self, h: Hwnd) -> Mark {
         let Ok(st) = self.shared.lock() else {
@@ -309,6 +320,51 @@ impl Marks {
                 },
             })
             .collect()
+    }
+}
+
+/// Shows on a window's own taskbar button how far something is: Explorer's, or the dock's.
+pub struct Reporter {
+    list: ITaskbarList3,
+    win: Win,
+    last: Progress,
+}
+
+impl Reporter {
+    /// On the window's thread, which has a COM apartment.
+    pub fn new(win: Win) -> crate::Result<Self> {
+        // SAFETY: COM is initialized on this thread; the object stays on it.
+        let list: ITaskbarList3 = unsafe {
+            let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
+            list.HrInit()?;
+            list
+        };
+        Ok(Self {
+            list,
+            win,
+            last: Progress::None,
+        })
+    }
+
+    pub fn show(&mut self, p: Progress) {
+        if core::mem::replace(&mut self.last, p) == p {
+            return;
+        }
+        let (state, at) = match p {
+            Progress::None => (TBPF_NOPROGRESS, None),
+            Progress::Unknown => (TBPF_INDETERMINATE, None),
+            Progress::Normal(v) => (TBPF_NORMAL, Some(v)),
+            Progress::Paused(v) => (TBPF_PAUSED, Some(v)),
+            Progress::Error(v) => (TBPF_ERROR, Some(v)),
+        };
+        let h = self.win.hwnd().raw();
+        // SAFETY: our own window; plain values. No taskbar, no matter.
+        unsafe {
+            if let Some(v) = at {
+                let _ = self.list.SetProgressValue(h, (v * 1000.0) as u64, 1000);
+            }
+            let _ = self.list.SetProgressState(h, state);
+        }
     }
 }
 
@@ -676,13 +732,10 @@ mod tests {
     #[ignore = "makes a desktop of its own (never seen)"]
     fn what_an_app_says_arrives() {
         use windows::Win32::Foundation::GENERIC_ALL;
-        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
         use windows::Win32::System::StationsAndDesktops::{
             CloseDesktop, CreateDesktopW, SetThreadDesktop,
         };
-        use windows::Win32::UI::Shell::{
-            ITaskbarList3, TBPF_PAUSED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON, TaskbarList,
-        };
+        use windows::Win32::UI::Shell::{THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON};
         use windows::Win32::UI::WindowsAndMessaging::{IDI_WARNING, LoadIconW, WS_POPUP};
         let there = std::thread::spawn(|| {
             // SAFETY: a desktop of our own, used by this thread only; windows of static

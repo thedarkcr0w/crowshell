@@ -56,6 +56,11 @@ impl App {
         self.request_frame(win);
     }
 
+    /// Whether the keyboard is on the dock.
+    pub(crate) fn keys_here(&self) -> bool {
+        self.keynav.on
+    }
+
     /// Win+T.
     pub(crate) fn keys_to_apps(&mut self, win: Win, forward: bool) {
         let apps: Vec<Hit> = (0..self.layout(win).apps.len()).map(Hit::App).collect();

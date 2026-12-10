@@ -13,6 +13,7 @@ use crow_ui::kit::{self, Button, Cx, Kind as Look, Ui, button};
 use crow_ui::view::{self, Host, View};
 use crow_win32::msg::{VK_ESCAPE, VK_RETURN};
 use crow_win32::shell::Bgra;
+use crow_win32::taskbarlist::{Progress as Done, Reporter};
 use crow_win32::{Msg, Win, Window, WindowClass, WindowOptions, copying, files};
 
 use super::engine::{Answer, Choice, Clash, Item, Phase, Progress, Question, Trouble, Why};
@@ -104,6 +105,10 @@ struct Transfers {
     height: f32,
     /// It closes because there is nothing more to show.
     leaving: bool,
+    /// How far it is, on the window's taskbar button.
+    button: Option<Reporter>,
+    /// The button was asked for, and perhaps not had.
+    asked: bool,
 }
 
 impl Transfers {
@@ -119,6 +124,19 @@ impl Transfers {
             content: 0.0,
             height: 0.0,
             leaving: false,
+            button: None,
+            asked: false,
+        }
+    }
+
+    /// Shows on the taskbar button how far the operations are.
+    fn show_progress(&mut self, win: Win) {
+        if !self.asked {
+            self.asked = true;
+            self.button = Reporter::new(win).ok();
+        }
+        if let Some(b) = &mut self.button {
+            b.show(overall(&self.cards));
         }
     }
 
@@ -157,6 +175,7 @@ impl Transfers {
             all => format!("{} operations", all.len()),
         };
         win.set_title(&title);
+        self.show_progress(win);
         self.resize(win, cx);
         win.invalidate();
     }
@@ -566,6 +585,30 @@ fn percent(p: &Progress) -> Option<u32> {
         (p.items_done, p.items)
     };
     (all > 0).then(|| ((done as f64 / all as f64) * 100.0).min(100.0) as u32)
+}
+
+/// How far all of them are together: what waits for the user before what goes on.
+fn overall(cards: &[Card]) -> Done {
+    let known: Vec<f32> = cards
+        .iter()
+        .filter_map(|c| Some(percent(&c.progress)? as f32 / 100.0))
+        .collect();
+    if cards.is_empty() {
+        return Done::None;
+    }
+    let asks = cards.iter().any(|c| c.question.is_some());
+    let at = match known.len() {
+        0 if asks => 1.0,
+        0 => return Done::Unknown,
+        n => known.iter().sum::<f32>() / n as f32,
+    };
+    if asks {
+        Done::Error(at)
+    } else if cards.iter().all(|c| c.paused) {
+        Done::Paused(at)
+    } else {
+        Done::Normal(at)
+    }
 }
 
 fn has_graph(c: &Card) -> bool {
