@@ -220,6 +220,8 @@ impl App {
             || seen(self.emoji.as_ref().map(|p| &p.0))
             || seen(self.monitor.as_ref().map(|p| &p.0))
             || seen(self.tray_panel.as_ref().map(|p| &p.0))
+            || seen(self.classic.as_ref().map(|p| &p.0))
+            || seen(self.run_box.as_ref().map(|p| &p.0))
     }
 
     fn slide(&mut self, win: Win, come: bool) {

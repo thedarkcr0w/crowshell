@@ -77,8 +77,9 @@ fn mb(v: u64) -> f64 {
 /// Opens or closes one panel.
 type Toggle = fn(&mut App, Win);
 
-const PANELS: [Toggle; 8] = [
-    |a, w| a.toggle_launcher(w),
+const PANELS: [Toggle; 9] = [
+    App::toggle_start,
+    App::toggle_run,
     App::toggle_quick,
     App::toggle_calendar,
     App::toggle_monitor,

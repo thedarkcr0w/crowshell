@@ -54,6 +54,15 @@ pub fn load() -> Vec<Pin> {
         .unwrap_or_default()
 }
 
+/// Pins one more, where the dock reads them from.
+pub fn add(pin: Pin) {
+    let mut pins = load();
+    if !pins.iter().any(|p| p.key() == pin.key()) {
+        pins.push(pin);
+        save(&pins);
+    }
+}
+
 pub fn save(pins: &[Pin]) {
     let Some(f) = file() else { return };
     if let Some(dir) = f.parent()

@@ -50,7 +50,7 @@ pub fn spot_params(s: Spot) -> (usize, isize) {
     (s.at.1 as u32 as usize | edge << 32, s.at.0 as isize)
 }
 
-fn spot_of(wparam: usize, lparam: isize) -> Spot {
+pub fn spot_of(wparam: usize, lparam: isize) -> Spot {
     Spot {
         at: (lparam as i32, wparam as u32 as i32),
         edge: Edge::ALL.get(wparam >> 32).copied().unwrap_or_default(),
@@ -184,7 +184,7 @@ struct Styles {
 }
 
 /// Settings pages (and CrowShell's apps) the launcher finds: name, extra words, glyph, target.
-const PAGES: &[(&str, &str, char, &str)] = &[
+pub const PAGES: &[(&str, &str, char, &str)] = &[
     (
         "Display",
         "screen resolution scale monitor hdr",

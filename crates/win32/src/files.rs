@@ -36,6 +36,9 @@ pub enum Known {
     CommonStartup,
     /// Shortcuts to the files and folders this user opened lately.
     Recent,
+    /// The Start menu's programs: this user's, and everyone's.
+    Programs,
+    CommonPrograms,
 }
 
 /// The path of a known folder (it may have been moved, for example into OneDrive).
@@ -51,6 +54,8 @@ pub fn known_folder(k: Known) -> Option<String> {
         Known::Startup => &FOLDERID_Startup,
         Known::CommonStartup => &FOLDERID_CommonStartup,
         Known::Recent => &windows::Win32::UI::Shell::FOLDERID_Recent,
+        Known::Programs => &windows::Win32::UI::Shell::FOLDERID_Programs,
+        Known::CommonPrograms => &windows::Win32::UI::Shell::FOLDERID_CommonPrograms,
     };
     // SAFETY: the returned string is CoTaskMemAlloc'd, read once and freed once.
     unsafe {

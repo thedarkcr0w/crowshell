@@ -37,6 +37,7 @@ mod autohide;
 mod banner;
 mod calc;
 mod calendar_panel;
+mod classic;
 mod clip_history;
 mod clip_panel;
 mod dock;
@@ -60,9 +61,11 @@ mod peek;
 mod pins;
 mod place;
 mod preview;
+mod programs;
 mod quick;
 mod quick_panel;
 mod rotate;
+mod run_box;
 mod search;
 mod snap;
 mod snip;
@@ -110,6 +113,8 @@ const EMOJI_CLASS: &str = "CrowShell.Emoji";
 const MIRROR_CLASS: &str = "CrowShell.DockMirror";
 const SWITCHER_CLASS: &str = "CrowShell.Switcher";
 const OSD_CLASS: &str = "CrowShell.Osd";
+const CLASSIC_CLASS: &str = "CrowShell.ClassicStart";
+const RUN_CLASS: &str = "CrowShell.Run";
 const FLIP_CLASS: &str = "CrowShell.Flip";
 const BANNER_CLASS: &str = "CrowShell.Banner";
 /// Samples of PC history kept for the system monitor (2 s each: a minute).
@@ -209,6 +214,8 @@ const COVERED: u32 = WM_APP + 12;
 
 /// The GPU's sensors were read (`gpu::Watch`).
 const NOTIFY_SENSORS: u32 = WM_APP + 13;
+/// Something else than the dock pinned an app to it.
+const PINS_CHANGED: u32 = WM_APP + 14;
 
 const HOTKEY_RESTORE: i32 = 1;
 
@@ -430,6 +437,11 @@ struct App {
     media: Option<crow_win32::media::Media>,
     audio: Option<crow_win32::audio::Volume>,
     launcher: Option<(Window, WindowClass)>,
+    /// The classic start menu and the Run window, once they were wanted.
+    classic: Option<(Window, WindowClass)>,
+    run_box: Option<(Window, WindowClass, run_box::Mailbox)>,
+    /// The apps (their keys) that were running at the last look.
+    running: Option<std::collections::HashSet<String>>,
     hide_taskbar: bool,
     stock: Option<StockTaskbar>,
     hotkey: Option<HotKey>,
@@ -551,6 +563,9 @@ impl App {
             media: None,
             audio: None,
             launcher: None,
+            classic: None,
+            run_box: None,
+            running: None,
             stock: None,
             hotkey: None,
             taskbar_created: crow_win32::taskbar::taskbar_created_message(),
@@ -619,6 +634,29 @@ impl App {
             .band
             .map(|b| (self.shape.room(b, self.d(win)), self.hdr_on(self.mon)));
         self.dock.refresh_apps(self.d(win), room);
+        self.count_starts();
+    }
+
+    /// Counts the programs that were started since the last look, for the list of the classic
+    /// start menu.
+    fn count_starts(&mut self) {
+        if !self.settings.classic_start || self.measure.is_some() {
+            self.running = None;
+            return;
+        }
+        let apps = self.dock.apps.items.iter();
+        let now: Vec<(&str, Option<&str>)> = apps
+            .filter(|a| !a.windows.is_empty())
+            .map(|a| (a.key.as_str(), a.path.as_deref()))
+            .collect();
+        if let Some(before) = &self.running {
+            for (_, path) in now.iter().filter(|(k, _)| !before.contains(*k)) {
+                if let Some(p) = path {
+                    programs::Usage::count(p);
+                }
+            }
+        }
+        self.running = Some(now.into_iter().map(|(k, _)| k.to_string()).collect());
     }
 
     /// Schedules one frame; many changes in one batch draw once.
@@ -922,6 +960,51 @@ impl App {
         match AppBar::register(win, NOTIFY_APPBAR) {
             Ok(ab) => self.appbar = Some(ab),
             Err(e) => eprintln!("appbar registration failed, not reserving screen space: {e}"),
+        }
+    }
+
+    /// Opens or closes what the Start tile and the Windows key open: the launcher, or the
+    /// classic start menu.
+    fn toggle_start(&mut self, win: Win) {
+        if !self.settings.classic_start {
+            return self.toggle_launcher(win);
+        }
+        self.reveal(win, 0);
+        if self.classic.is_none() {
+            match create_classic(win) {
+                Ok(c) => self.classic = Some(c),
+                Err(e) => eprintln!("the classic start menu is unavailable: {e}"),
+            }
+        }
+        match (&self.classic, self.spot_of(win, Hit::Start)) {
+            (Some((w, _)), Some(spot)) => {
+                let (wparam, lparam) = launcher::spot_params(spot);
+                w.win().post(classic::TOGGLE, wparam, lparam);
+            }
+            _ => self.toggle_launcher(win),
+        }
+        if let Some(t) = self.tooltip.as_mut() {
+            t.hide();
+        }
+    }
+
+    /// Opens the Run window, or closes it.
+    fn toggle_run(&mut self, win: Win) {
+        if !self.settings.run_box {
+            return self.toggle_launcher(win);
+        }
+        if self.run_box.is_none() {
+            match create_panel(RUN_CLASS, "Run", run_box::RunBox::new) {
+                Ok(r) => self.run_box = Some(r),
+                Err(e) => eprintln!("the Run window is unavailable: {e}"),
+            }
+        }
+        match (&self.run_box, self.spot_of(win, Hit::Start)) {
+            (Some((w, _, mailbox)), Some(spot)) => {
+                *mailbox.borrow_mut() = Some(spot);
+                w.win().post(run_box::SHOW, 0, 0);
+            }
+            _ => self.toggle_launcher(win),
         }
     }
 
@@ -3490,6 +3573,27 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            PINS_CHANGED => {
+                self.dock.apps.pins = pins::load();
+                self.refresh_apps(win);
+                self.place(win);
+                Some(0)
+            }
+            classic::RUN => {
+                self.toggle_run(win);
+                Some(0)
+            }
+            // The launcher, then what it is to look for, a character at a time.
+            classic::SEARCH_FILES if m.lparam == 0 => {
+                self.toggle_launcher(win);
+                Some(0)
+            }
+            classic::SEARCH_FILES => {
+                if let Some((w, _)) = &self.launcher {
+                    w.win().post(WM_CHAR, m.wparam, 0);
+                }
+                Some(0)
+            }
             quick::DROP => {
                 self.on_drop(win);
                 Some(0)
@@ -3797,7 +3901,7 @@ impl WindowHandler for App {
                         Some(Hit::App(i)) if msg::key_down(VK_SHIFT) => self.new_window(i),
                         Some(Hit::App(i)) if self.open_folder(win, i) => {}
                         Some(Hit::App(i)) => self.dock.click_app(i),
-                        Some(Hit::Start) => self.toggle_launcher(win),
+                        Some(Hit::Start) => self.toggle_start(win),
                         Some(Hit::Tray) => self.open_tray_panel(win),
                         Some(Hit::Pc) => self.toggle_monitor(win),
                         Some(Hit::Network | Hit::Volume) => self.toggle_quick(win),
@@ -3870,7 +3974,8 @@ impl WindowHandler for App {
                     );
                 }
                 match Action::from_wparam(m.wparam) {
-                    Some(Action::Launcher) => self.toggle_launcher(win),
+                    Some(Action::Launcher) => self.toggle_start(win),
+                    Some(Action::Search) => self.toggle_launcher(win),
                     Some(Action::Files) => companion("crowshell-files.exe", "explorer.exe"),
                     Some(Action::Settings) => companion("crowshell-settings.exe", "ms-settings:"),
                     Some(Action::Tasks) => companion("crowshell-tasks.exe", "taskmgr.exe"),
@@ -3881,7 +3986,7 @@ impl WindowHandler for App {
                     Some(Action::TaskView) if self.settings.flip3d => self.flip(win),
                     Some(Action::TaskView) => self.toggle_taskview(win),
                     Some(Action::Flip) => self.flip(win),
-                    Some(Action::Run) => self.toggle_launcher(win),
+                    Some(Action::Run) => self.toggle_run(win),
                     Some(Action::Screenshot) => self.screenshot(win),
                     Some(Action::Emoji) => self.toggle_emoji(win),
                     Some(Action::ShowDesktop) => self.show_desktop(),
@@ -4177,6 +4282,8 @@ impl WindowHandler for App {
                 self.tooltip = None;
                 self.menu = None;
                 self.launcher = None;
+                self.classic = None;
+                self.run_box = None;
                 self.audio = None;
                 self.network = None;
                 self.hotkey = None;
@@ -4213,6 +4320,8 @@ enum Mode {
     SnapshotPeek(String),
     SnapshotJump(String),
     SnapshotFolder(String, String),
+    SnapshotClassic(String, String),
+    SnapshotRun(String),
     SnapshotFlip(String),
     Supervise,
     /// Seconds to idle, and how often to open and close every panel.
@@ -4259,6 +4368,13 @@ fn parse_args() -> Result<Mode, String> {
                 let path = it.next().ok_or("--snapshot-folder needs a file path")?;
                 let dir = it.next().unwrap_or_else(|| "C:\\".into());
                 mode = Mode::SnapshotFolder(path, dir);
+            }
+            "--snapshot-classic" => {
+                let path = it.next().ok_or("--snapshot-classic needs a file path")?;
+                mode = Mode::SnapshotClassic(path, it.next().unwrap_or_default());
+            }
+            "--snapshot-run" => {
+                mode = Mode::SnapshotRun(it.next().ok_or("--snapshot-run needs a file path")?);
             }
             "--snapshot-flip" => {
                 mode = Mode::SnapshotFlip(it.next().ok_or("--snapshot-flip needs a file path")?);
@@ -4586,6 +4702,8 @@ fn main() -> ExitCode {
         Mode::SnapshotPeek(path) => peek::snapshot(&path).map(|()| 0),
         Mode::SnapshotJump(path) => jump::snapshot(&path).map(|()| 0),
         Mode::SnapshotFolder(path, dir) => quick::snapshot(&path, &dir).map(|()| 0),
+        Mode::SnapshotClassic(path, q) => classic::snapshot(&path, &q).map(|()| 0),
+        Mode::SnapshotRun(path) => run_box::snapshot(&path).map(|()| 0),
         Mode::SnapshotFlip(path) => flip::snapshot(&path).map(|()| 0),
         Mode::SnapshotOsd(path) => {
             osd::snapshot(&path, osd::Content::Volume(crow_win32::audio::peek())).map(|()| 0)
@@ -4699,6 +4817,20 @@ fn create_launcher(dpi_now: u32) -> crow_win32::Result<(Window, WindowClass)> {
     };
     let window = Window::create(&class, &opts, Box::new(handler))?;
     load.start(window.win(), dpi_now);
+    Ok((window, class))
+}
+
+/// The classic start menu, hidden.
+fn create_classic(dock: Win) -> crow_win32::Result<(Window, WindowClass)> {
+    let class = WindowClass::register(CLASSIC_CLASS)?;
+    let opts = WindowOptions {
+        title: "CrowShell start menu".into(),
+        kind: WindowKind::LayeredPopup,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(classic::Classic::new(dock)?))?;
     Ok((window, class))
 }
 

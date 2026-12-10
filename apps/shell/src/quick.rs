@@ -381,9 +381,7 @@ impl App {
         };
         let room = self.mon.map_or(800, |m| m.work.height());
         let room = crow_win32::dpi::to_dips(room, win.dpi());
-        let Ok(renderer) = Renderer::new() else {
-            return false;
-        };
+        let renderer = self.dock.renderer.clone();
         let listing = Rc::new(Listing {
             paths: RefCell::new(vec![PathBuf::from(&path)]),
             icons: Default::default(),
