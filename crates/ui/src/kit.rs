@@ -35,6 +35,7 @@ pub struct Styles {
     pub small_c: TextStyle,
     pub wrap: TextStyle,
     pub wrap_small: TextStyle,
+    pub wrap_heading: TextStyle,
     pub wrap_c: TextStyle,
     pub mono: TextStyle,
     pub button: TextStyle,
@@ -59,6 +60,10 @@ impl Styles {
             small_c: r.text_style(FONT, 11.5, N, Align::Center)?,
             wrap: wrap(12.5, Align::Leading)?,
             wrap_small: wrap(11.5, Align::Leading)?,
+            wrap_heading: r
+                .text_style(FONT, 14.5, S, Align::Leading)?
+                .untrimmed()?
+                .wrapped()?,
             wrap_c: wrap(12.5, Align::Center)?,
             mono: r.text_style("Cascadia Mono", 11.5, N, Align::Leading)?,
             button: r.text_style(FONT, 12.0, S, Align::Center)?,

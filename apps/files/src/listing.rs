@@ -57,6 +57,10 @@ pub fn read(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             continue;
         }
         let name = e.file_name().to_string_lossy().into_owned();
+        // A file that is still being copied.
+        if name.ends_with(crate::transfer::PART) && !show_hidden {
+            continue;
+        }
         let is_dir = meta.is_dir();
         out.push(Entry {
             name_lower: name.to_lowercase(),

@@ -102,7 +102,7 @@ fn count(items: &[PathBuf], tell: &dyn Fn(Count) -> bool) -> Count {
     let mut told = Instant::now();
     for p in items {
         match std::fs::symlink_metadata(p) {
-            Ok(m) if m.is_dir() => {
+            Ok(_) if p.is_dir() => {
                 c.folders += 1;
                 todo.push(fileinfo::long(p));
             }

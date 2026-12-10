@@ -18,10 +18,10 @@
 //! Selection and file operations work as in Explorer: Ctrl+click and Shift+click select
 //! several, Ctrl+A selects all; Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files (the same
 //! clipboard format as Explorer, so files move between the two and into other apps); F2
-//! renames in place; Delete recycles and Shift+Delete deletes for good after Windows asks;
+//! renames in place; Delete recycles and Shift+Delete deletes for good after asking;
 //! Ctrl+Shift+N makes a new folder; Ctrl+Z undoes a rename, new folder, copy or move. Copies,
-//! moves and deletes run on a worker thread with Windows' own progress and "Replace or Skip"
-//! windows (`fileops`).
+//! moves and deletes run on threads of their own and show in one window with their progress
+//! and questions (`transfer`).
 //!
 //! Drag and drop: files dragged in from Explorer, a browser or anywhere else drop into the
 //! folder shown or onto a folder row or sidebar place (highlighted while over it; move on the
@@ -82,6 +82,7 @@ mod preview;
 mod props;
 mod rename;
 mod thumbs;
+mod transfer;
 mod worker;
 
 use std::collections::{HashMap, HashSet};
@@ -94,6 +95,7 @@ use crow_render::{
 };
 use crow_ui::caption::Caption;
 use crow_ui::menu;
+use crow_win32::copying;
 use crow_win32::dwm;
 use crow_win32::files::{self, Known};
 use crow_win32::msg::{self, *};
@@ -3297,12 +3299,13 @@ impl App {
             fileops::Op::Extract => "Extracting",
             fileops::Op::Compress => "Compressing",
         };
-        ops.submit(fileops::Job {
+        let job = fileops::Job {
             op,
             items,
             dest,
             record,
-        });
+        };
+        ops.submit(job, what.clone());
         self.model.note = Some((format!("{verb} {what}…"), false));
         win.invalidate();
     }
@@ -3806,6 +3809,12 @@ impl App {
                 (Ok(true), Op::Extract) => (format!("Extracted {what}"), false),
                 (Ok(true), Op::Compress) => (format!("Compressed {what}"), false),
             });
+            if let (Some((note, _)), 1..) = (&mut self.model.note, d.skipped) {
+                note.push_str(&match d.skipped {
+                    1 => "; 1 was left as it was".to_string(),
+                    n => format!("; {n} were left as they were"),
+                });
+            }
             // Select what a copy or move made here.
             if d.job.dest.as_deref() == Some(self.model.cwd.as_path()) && !d.created.is_empty() {
                 self.model.reload();
@@ -5072,6 +5081,29 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        Some(copying::HELPER) => {
+            let name = args.get(1).map(String::as_str).unwrap_or_default();
+            return match copying::help(name) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        Some("--recycle") => {
+            return match recycle(&args[1..]) {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::FAILURE,
+            };
+        }
+        Some("--snapshot-transfer") => match args.get(1..3) {
+            Some([path, what]) => {
+                let files: Vec<PathBuf> = args[3..].iter().map(PathBuf::from).collect();
+                transfer::snapshot(path, what, &files)
+            }
+            _ => {
+                eprintln!("usage: crowshell-files --snapshot-transfer out.png <what> [file]...");
+                return ExitCode::from(2);
+            }
+        },
         Some("--properties") => props::run(&args[1..]),
         Some("--snapshot-properties") => props::snapshot(&args[1..]),
         // A folder with something in it selected.
@@ -5284,6 +5316,7 @@ fn run_desktop() -> crow_win32::Result<()> {
     msg::run_message_loop();
     drop(window); // and the wallpapers
     drop(host);
+    transfer::finish();
     Ok(())
 }
 
@@ -5347,7 +5380,28 @@ fn run(start: PathBuf, select: Option<PathBuf>) -> crow_win32::Result<()> {
     }
     msg::run_message_loop();
     drop(window);
+    transfer::finish();
     Ok(())
+}
+
+/// Moves files to the Recycle Bin, for another app: whether all of them went.
+fn recycle(args: &[String]) -> bool {
+    let items = crow_win32::filesapp::paths_of(args);
+    let label = match items.as_slice() {
+        [one] => fileops::file_name(one),
+        all => format!("{} items", all.len()),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task = transfer::Task {
+        what: transfer::What::Recycle,
+        items,
+        dest: None,
+    };
+    transfer::submit(task, label, move |o| {
+        let _ = tx.send(!o.stopped && o.skipped == 0);
+    });
+    transfer::finish();
+    rx.recv().unwrap_or(false)
 }
 
 /// Renders the window offscreen for design review.

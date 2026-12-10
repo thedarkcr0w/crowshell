@@ -17,6 +17,7 @@ pub mod clipboard;
 pub mod clock;
 pub mod com;
 pub mod console;
+pub mod copying;
 pub mod defaults;
 pub mod desktop_host;
 pub mod desktop_icons;

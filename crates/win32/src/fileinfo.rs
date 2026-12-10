@@ -85,13 +85,17 @@ pub fn error(e: std::io::Error) -> crate::Error {
 pub fn long(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
-        p.to_path_buf()
-    } else if let Some(unc) = s.strip_prefix(r"\\") {
+        return p.to_path_buf();
+    }
+    // That form is taken as it is: without "." and "..".
+    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = p.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\") {
         PathBuf::from(format!(r"\\?\UNC\{unc}"))
     } else if s.get(1..3) == Some(":\\") {
-        PathBuf::from(format!(r"\\?\{}", s.replace('/', "\\")))
+        PathBuf::from(format!(r"\\?\{s}"))
     } else {
-        p.to_path_buf()
+        p
     }
 }
 
@@ -391,6 +395,7 @@ mod tests {
     fn long_paths() {
         let l = |s: &str| long(Path::new(s)).to_string_lossy().into_owned();
         assert_eq!(l(r"C:\a\b"), r"\\?\C:\a\b");
+        assert_eq!(l(r"C:\a/.\x\..\b"), r"\\?\C:\a\b");
         assert_eq!(l(r"\\srv\x"), r"\\?\UNC\srv\x");
         assert_eq!(l(r"\\?\C:\a"), r"\\?\C:\a");
         for p in [r"C:\a\b", r"\\srv\x"] {
