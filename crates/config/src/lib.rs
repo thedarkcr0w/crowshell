@@ -1335,7 +1335,10 @@ mod damaged {
     ) {
         for seed in 0..rounds(150) {
             let mut g = Rng::new(seed);
-            let text = { let s = *g.pick(samples); g.damage_text(s) };
+            let text = {
+                let s = *g.pick(samples);
+                g.damage_text(s)
+            };
             let a = read(&write(&read(&text)));
             let b = read(&write(&a));
             let (one, two) = (write(&a), write(&b));
@@ -1353,11 +1356,7 @@ mod damaged {
                     wallpaper.folders = C:\\a | D:\\b\ndesktops.everywhere = C:\\x.exe\n\
                     quick.tiles = wifi; vpn\npower.battery = x\npower.games = a.exe\n\
                     bar.numbers = cpu\nbar.cards = clock, date\nbar.clock_time = HH:mm:ss\n";
-        all(
-            &[&usual, more],
-            |t| Settings::parse(t).0,
-            Settings::to_text,
-        );
+        all(&[&usual, more], |t| Settings::parse(t).0, Settings::to_text);
         let mut t = terminal::Terminal::default();
         t.schemes = terminal::Scheme::built_in();
         let text = t.to_text() + "[profile cmd]\ncommand = cmd\n[else]\na = b\nc\n";
