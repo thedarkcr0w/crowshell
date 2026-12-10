@@ -13,8 +13,8 @@
 pub mod backend;
 pub mod config;
 pub mod effect;
-mod http;
-mod json;
+pub mod http;
+pub mod json;
 mod others;
 pub mod worker;
 

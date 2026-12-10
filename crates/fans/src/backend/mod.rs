@@ -1,0 +1,150 @@
+//! What reads fans and sets them.
+//!
+//! - [`nvidia`]: the graphics card's own fans, through NVIDIA's driver.
+//! - [`ite`]: case and processor fans on Gigabyte's boards, through PawnIO, when the user has
+//!   installed that driver.
+//! - [`monitor`]: the same and more through LibreHardwareMonitor, when it runs with its web
+//!   server on.
+//! - [`shared`]: what HWiNFO and others publish; only read.
+
+pub mod ite;
+pub mod monitor;
+pub mod nvidia;
+pub mod shared;
+
+use crate::{Fan, Need, Reading};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// One way to fans. Everything may take a while: worker threads only.
+pub trait Backend {
+    /// The fans it has; always the same ones.
+    fn fans(&self) -> &[Fan];
+    fn read(&mut self) -> Result<Reading>;
+    /// Has fan `i` run at `percent`; the caller keeps to its floor.
+    fn set(&mut self, i: usize, percent: u8) -> Result<()>;
+    /// Gives fan `i` back to the BIOS or driver.
+    fn give_back(&mut self, i: usize) -> Result<()>;
+    /// What fan `i` does now, to be put back later: a line of text.
+    fn before(&mut self, _i: usize) -> Result<String> {
+        Ok(String::new())
+    }
+    /// Another process set fan `i`, and noted this before.
+    fn adopt(&mut self, _i: usize, _before: &str) {}
+}
+
+/// Everything that was found.
+#[derive(Default)]
+pub struct Found {
+    pub backends: Vec<Box<dyn Backend>>,
+    pub needs: Vec<Need>,
+}
+
+/// Looks for fans: reads only, sets nothing. Takes up to a few seconds.
+pub fn find() -> Found {
+    let mut f = Found::default();
+    let nvidia = nvidia::Nvidia::open();
+    let has_nvidia = nvidia.is_some();
+    f.backends
+        .extend(nvidia.map(|n| Box::new(n) as Box<dyn Backend>));
+    let mut board = false;
+    match monitor::Monitor::open(has_nvidia) {
+        Ok(Some(m)) => {
+            board = m.fans().iter().any(|f| f.id.starts_with("lhm-lpc"));
+            f.backends.push(Box::new(m));
+        }
+        Ok(None) => {}
+        Err(need) => f.needs.push(need),
+    }
+    if !board {
+        match ite::open() {
+            Ok(chips) => {
+                board = !chips.is_empty();
+                let chips = chips.into_iter().map(|c| Box::new(c) as Box<dyn Backend>);
+                f.backends.extend(chips);
+            }
+            Err(need) => f.needs.push(need),
+        }
+    }
+    // Temperatures in any case; fans only where nothing better reads them.
+    if let Some(s) = shared::Shared::open(!board, !has_nvidia) {
+        f.backends.push(Box::new(s));
+    }
+    f
+}
+
+/// Only what is on the board, which is what other programs' sensors don't already show.
+pub fn board() -> Vec<Box<dyn Backend>> {
+    let mut out: Vec<Box<dyn Backend>> = Vec::new();
+    if let Ok(Some(m)) = monitor::Monitor::open(true)
+        && !m.fans().is_empty()
+    {
+        out.push(Box::new(m));
+    } else if let Ok(chips) = ite::open() {
+        out.extend(chips.into_iter().map(|c| Box::new(c) as Box<dyn Backend>));
+    }
+    out
+}
+
+/// The limit of a temperature that is called this; only of those whose meaning is sure.
+pub(crate) fn limit_of(name: &str) -> Option<f32> {
+    let n = name.to_lowercase();
+    if ["limit", "distance", "warning", "critical", "max"]
+        .iter()
+        .any(|w| n.contains(w))
+    {
+        return None;
+    }
+    let gpu = n.contains("gpu");
+    if n.contains("hot spot") || n.contains("hotspot") {
+        Some(105.0)
+    } else if gpu && (n.contains("memory") || n.contains("junction")) {
+        Some(106.0)
+    } else if gpu {
+        Some(90.0)
+    } else if n.starts_with("cpu") && !n.contains("socket") || n.contains("tctl") {
+        Some(94.0)
+    } else if n.contains("vrm") {
+        Some(110.0)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits() {
+        assert_eq!(limit_of("CPU (Tctl/Tdie)"), Some(94.0));
+        assert_eq!(limit_of("GPU Temperature"), Some(90.0));
+        assert_eq!(limit_of("GPU Hot Spot Temperature"), Some(105.0));
+        assert_eq!(limit_of("GPU Memory Junction Temperature"), Some(106.0));
+        assert_eq!(limit_of("VRM MOS"), Some(110.0));
+        for none in ["GPU Thermal Limit", "System 1", "Distance to TjMAX", "PCH"] {
+            assert_eq!(limit_of(none), None, "{none}");
+        }
+    }
+
+    /// Looks at this PC's fans; sets nothing.
+    #[test]
+    #[ignore = "reads this PC's hardware"]
+    fn reads_this_pc() {
+        let f = find();
+        for n in &f.needs {
+            eprintln!("{n:?}");
+        }
+        for mut b in f.backends {
+            let r = b.read();
+            for (i, fan) in b.fans().iter().enumerate() {
+                let now = r.as_ref().ok().and_then(|r| r.fans.get(i));
+                eprintln!("{fan:?}\n    {now:?}");
+            }
+            match r {
+                Ok(r) => r.temps.iter().for_each(|t| eprintln!("{t:?}")),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+    }
+}
