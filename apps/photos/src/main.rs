@@ -47,11 +47,14 @@ const T_FRAME: usize = 2;
 const T_CHROME: usize = 3;
 const T_NOTE: usize = 4;
 const T_SLIDES: usize = 5;
+/// Nothing was drawn for a while.
+const T_REST: usize = 6;
 
 const SLIDE_MS: u32 = 4000;
 /// How long the bars stay over a fullscreen picture after the mouse moved.
 const CHROME_MS: u32 = 2200;
 const NOTE_MS: u32 = 2600;
+const REST_MS: u32 = 700;
 /// One wheel notch, or one press of + or -.
 const ZOOM_STEP: f32 = 1.25;
 const SNAPSHOT_SIZE: (f32, f32) = (1180.0, 760.0);
@@ -485,7 +488,7 @@ impl App {
         };
         match win.paint(|| surface.draw(&model.renderer, |c| model.draw(c, size))) {
             Ok(Frame::DeviceLost) => win.invalidate(),
-            Ok(_) => {}
+            Ok(_) => win.set_timer(T_REST, REST_MS),
             Err(e) => eprintln!("draw failed: {e}"),
         }
     }
@@ -545,6 +548,13 @@ impl App {
                 win.kill_timer(T_NOTE);
                 self.model.note = None;
                 win.invalidate();
+            }
+            T_REST => {
+                win.kill_timer(T_REST);
+                self.model.rest();
+                if let Some(s) = &mut self.surface {
+                    s.trim();
+                }
             }
             T_SLIDES => {
                 let last = self.model.index + 1 >= self.model.pics.len();

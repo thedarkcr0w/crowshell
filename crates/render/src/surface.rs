@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER,
     DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1,
-    IDXGIFactory2, IDXGISurface, IDXGISurface1, IDXGISwapChain1,
+    IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISurface1, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{BitBlt, GetDC, ReleaseDC, SRCCOPY};
 use windows::core::Interface;
@@ -352,7 +352,22 @@ impl Surface {
     /// minimized: most of what such a process keeps in memory is this. Images drawn in the
     /// window hold on to it too, until their own [`crate::Image::release`].
     pub fn release(&mut self) {
+        self.trim();
         self.target = None;
+    }
+
+    /// Has the graphics driver give back memory it keeps for later (old buffers of a window
+    /// that was resized, uploads): hundreds of megabytes after a while. For when a window
+    /// drawn by the GPU comes to rest; the next frame takes a little longer.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgidevice3-trim>
+    pub fn trim(&mut self) {
+        if let Some(t) = &self.target
+            && t.device.backend == Backend::Hardware
+            && let Ok(d) = t.device.d3d.cast::<IDXGIDevice3>()
+        {
+            // SAFETY: live device, between frames.
+            unsafe { d.Trim() };
+        }
     }
 
     /// Draws one frame, and with `CROWSHELL_TRACE_FRAMES` set reports on stderr when it was

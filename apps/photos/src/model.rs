@@ -424,6 +424,16 @@ impl Model {
         open
     }
 
+    /// Lets go of what is only needed while zoomed in, once the picture is whole again.
+    pub fn rest(&mut self) {
+        let Some(path) = self.current().filter(|_| self.fitted).cloned() else {
+            return;
+        };
+        if let Some(s) = self.slots.get_mut(&path) {
+            s.sharp = None;
+        }
+    }
+
     /// Lets go of the copies of pictures the GPU has (the window is minimized).
     pub fn release(&mut self) {
         self.leaving = None;
