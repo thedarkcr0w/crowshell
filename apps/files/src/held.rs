@@ -184,7 +184,7 @@ mod tests {
             None
         );
         assert_eq!(hold(&[d.join("none")], &dest, Effect::Copy), None);
-        assert_eq!(Held::of(&all, Vec::new(), true).is_none(), true);
+        assert!(Held::of(&all, Vec::new(), true).is_none());
         std::fs::remove_dir_all(&d).unwrap();
         std::fs::remove_dir_all(&dest).unwrap();
     }

@@ -415,6 +415,34 @@ fn join(folder: &str, name: &str) -> String {
     }
 }
 
+/// The attributes a copy of a folder gets.
+fn kept_attributes(from: &Path, a: u32) -> u32 {
+    // A drive says of itself that it is hidden: a folder made of one is not.
+    match from.file_name() {
+        Some(_) => a & (fileinfo::HIDDEN | fileinfo::SYSTEM | fileinfo::READ_ONLY),
+        None => 0,
+    }
+}
+
+/// Has something put where something is already: that keeps its name, the new one gets
+/// another. `None`: the one there can't be moved out of the way.
+fn put_beside<T>(to: &Path, is_dir: bool, put: impl FnOnce() -> T) -> Option<T> {
+    let dir = to.parent().unwrap_or(to);
+    // (Under a name one would find it by, should this end in the middle.)
+    let name = name_of(to);
+    let free = || free_name(dir, &name, is_dir, false);
+    let aside = free();
+    copying::rename(to, &aside, false).ok()?;
+    let did = put();
+    let new = free();
+    let moved = copying::rename(to, &new, false).is_ok();
+    // Back, whatever happened.
+    if copying::rename(&aside, to, false).is_ok() && moved {
+        let _ = copying::rename(&new, &aside, false);
+    }
+    Some(did)
+}
+
 /// Gives a folder the dates of the one it was moved from.
 fn keep_dates(m: &std::fs::Metadata, to: &Path) {
     use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
@@ -1125,10 +1153,8 @@ impl Engine<'_> {
                 && !copying::same_file(&n.from, to)
             {
                 use std::os::windows::fs::MetadataExt;
-                let keep = fileinfo::HIDDEN | fileinfo::SYSTEM | fileinfo::READ_ONLY;
-                let a = m.file_attributes() & keep;
-                // (A drive says of itself that it is hidden: a folder made of one is not.)
-                if a != 0 && n.from.file_name().is_some() {
+                let a = kept_attributes(&n.from, m.file_attributes());
+                if a != 0 {
                     let _ = fileinfo::set_attributes(to, a, 0);
                 }
                 let empty = || std::fs::read_dir(&n.from).is_ok_and(|mut d| d.next().is_none());
@@ -1746,23 +1772,10 @@ impl Engine<'_> {
                 }
                 Some(Choice::Both) => {
                     // The one there makes way for a moment.
-                    let dir = b.to.parent().unwrap_or(&b.to).to_path_buf();
-                    // (Under a name one would find it by, should this end in the middle.)
-                    let name = name_of(&b.to);
-                    let free = || free_name(&dir, &name, b.is_dir, false);
-                    let aside = free();
-                    if copying::rename(&b.to, &aside, false).is_err() {
-                        self.out.skipped += 1;
-                        continue;
+                    match put_beside(&b.to, b.is_dir, || self.put_back(&names)) {
+                        Some(went) => went?,
+                        None => self.out.skipped += 1,
                     }
-                    let went = self.put_back(&names);
-                    let new = free();
-                    let moved = copying::rename(&b.to, &new, false).is_ok();
-                    // Back, whatever happened.
-                    if copying::rename(&aside, &b.to, false).is_ok() && moved {
-                        let _ = copying::rename(&new, &aside, false);
-                    }
-                    went?;
                 }
             }
         }
@@ -2636,6 +2649,62 @@ mod tests {
                 std::fs::remove_dir_all(&plain).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn what_comes_back_stands_beside() {
+        let t = Temp::new("beside");
+        let to = t.file("a.txt", "mine");
+        let did = put_beside(&to, false, || {
+            assert!(!to.exists() && t.read("a (2).txt") == "mine");
+            std::fs::write(&to, "old").unwrap();
+        });
+        assert!(did.is_some());
+        assert_eq!(
+            (t.read("a.txt"), t.read("a (2).txt")),
+            ("mine".into(), "old".into())
+        );
+        // It did not come back after all.
+        put_beside(&to, false, || ()).unwrap();
+        assert_eq!(t.list(""), ["a (2).txt", "a.txt"]);
+        assert_eq!(t.read("a.txt"), "mine");
+    }
+
+    #[test]
+    fn a_folder_made_of_a_drive_is_seen() {
+        let a = fileinfo::HIDDEN | fileinfo::SYSTEM | fileinfo::ARCHIVE;
+        let seen = fileinfo::HIDDEN | fileinfo::SYSTEM;
+        assert_eq!(kept_attributes(Path::new(r"\\?\E:\x"), a), seen);
+        assert_eq!(kept_attributes(Path::new(r"\\?\E:\"), a), 0);
+        assert_eq!(name_of(Path::new(r"\\?\E:\")), "E");
+        assert_eq!(name_of(Path::new(r"\\?\UNC\PC\Music")), "Music");
+    }
+
+    /// An archive another program writes to while we write it again: theirs stays.
+    #[test]
+    fn an_archive_that_changes_meanwhile() {
+        struct Meddler(PathBuf, bool);
+        impl Judge for Meddler {
+            fn ask(&mut self, q: Question) -> Answer {
+                assert!(matches!(q, Question::Trouble(t) if t.reason.contains("changed")));
+                Answer::Skip
+            }
+            fn heard(&mut self, p: &Progress) -> bool {
+                if p.phase == Phase::Working && !std::mem::replace(&mut self.1, true) {
+                    std::fs::write(&self.0, "theirs").unwrap();
+                }
+                true
+            }
+        }
+        let t = Temp::new("meddled");
+        let (a, zip) = (t.file("a.txt", "a"), t.0.join("x.zip"));
+        run(&task(What::Pack, &[&a], Some(&zip)), &mut script(&[]));
+        let b = t.file("b.txt", "b");
+        let mut j = Meddler(zip.clone(), false);
+        run(&task(What::Add, &[&b], Some(&zip)), &mut j);
+        assert!(j.1);
+        assert_eq!(std::fs::read(&zip).unwrap(), b"theirs");
+        assert!(!t.list("").iter().any(|n| n.ends_with(PART)));
     }
 
     #[test]

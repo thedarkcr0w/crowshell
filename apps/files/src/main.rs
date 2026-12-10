@@ -5327,8 +5327,7 @@ impl App {
         self.shell_menu = None;
         let target = self.menu_target.take();
         let path = target.clone().unwrap_or_else(|| self.model.cwd.clone());
-        // Picked twice, perhaps: never of the folder that is shown.
-        if target.is_none() && [MI_DELETE, MI_PURGE, MI_RESTORE, MI_FORGET].contains(&id) {
+        if target.is_none() && needs_a_file(id) {
             return;
         }
         if self.model.desktop && [MI_NEW_FOLDER, MI_NEW_TEXT, MI_RENAME].contains(&id) {
@@ -6746,6 +6745,12 @@ impl WindowHandler for App {
     }
 }
 
+/// What is never done to the folder that is shown: picked without a file (twice, perhaps),
+/// such a command does nothing.
+fn needs_a_file(id: usize) -> bool {
+    [MI_DELETE, MI_PURGE, MI_RESTORE, MI_FORGET].contains(&id)
+}
+
 /// A menu's entry with a mark or without.
 fn tick(id: usize, label: &str, checked: bool) -> menu::Entry {
     menu::Entry::Rich {
@@ -7390,6 +7395,12 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folder_shown_is_never_deleted_by_its_own_menu() {
+        assert!(needs_a_file(MI_DELETE) && needs_a_file(MI_PURGE));
+        assert!(!needs_a_file(MI_PASTE) && !needs_a_file(MI_PROPERTIES));
+    }
 
     /// A window that is never shown: made, told a few things, and closed.
     #[test]

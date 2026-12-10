@@ -273,8 +273,7 @@ impl Transfers {
 
     /// Answers the question the user sees.
     fn answer(&mut self, id: u64, a: Answer) {
-        let again = |(of, when): (u64, Instant)| of == id && when.elapsed() < TWICE;
-        if self.answered.is_some_and(again) {
+        if is_again(self.answered, id, Instant::now()) {
             return;
         }
         if let Some(q) = self.seen.get(&id) {
@@ -554,14 +553,7 @@ impl Transfers {
         }
         let x = r.x + 62.0;
         let w = r.w - 62.0;
-        let what = match items {
-            // It may be one of several.
-            [one] if why == Why::NoBin => {
-                format!("\u{201C}{}\u{201D}", crate::fileops::file_name(one))
-            }
-            [] | [_] => format!("\u{201C}{}\u{201D}", c.label),
-            all => format!("{} items", all.len()),
-        };
+        let what = nuked(why, items, &c.label);
         let (head, sub) = match why {
             Why::All => (
                 "Empty the Recycle Bin?".to_string(),
@@ -603,6 +595,23 @@ fn work(win: Option<Win>, f: impl FnOnce() + Send + 'static) {
         });
     if let Err(e) = spawned {
         eprintln!("transfer: {e}");
+    }
+}
+
+/// Whether an answer comes so soon after the last one that it is not meant ([`TWICE`]).
+fn is_again(last: Option<(u64, Instant)>, id: u64, now: Instant) -> bool {
+    last.is_some_and(|(of, when)| of == id && now.saturating_duration_since(when) < TWICE)
+}
+
+/// What is to be deleted for good, in words.
+fn nuked(why: Why, items: &[PathBuf], label: &str) -> String {
+    match items {
+        // It may be one of several.
+        [one] if why == Why::NoBin => {
+            format!("\u{201C}{}\u{201D}", crate::fileops::file_name(one))
+        }
+        [] | [_] => format!("\u{201C}{label}\u{201D}"),
+        all => format!("{} items", all.len()),
     }
 }
 
@@ -1221,6 +1230,27 @@ mod tests {
         assert_eq!(size(245e6), "234 MB");
         assert_eq!(size(512.0), "512 bytes");
         assert_eq!(size(2.5e9), "2.3 GB");
+    }
+
+    #[test]
+    fn the_second_of_two_clicks_is_no_answer() {
+        let t = Instant::now();
+        assert!(!is_again(None, 1, t));
+        assert!(is_again(Some((1, t)), 1, t + TWICE / 2));
+        assert!(!is_again(Some((1, t)), 2, t + TWICE / 2));
+        assert!(!is_again(Some((1, t)), 1, t + TWICE));
+        assert_eq!(
+            nuked(Why::NoBin, &[r"C:\a\b.iso".into()], "3 items"),
+            "\u{201C}b.iso\u{201D}"
+        );
+        assert_eq!(
+            nuked(Why::Asked, &["$R1".into()], "b.iso"),
+            "\u{201C}b.iso\u{201D}"
+        );
+        assert_eq!(
+            nuked(Why::Asked, &["a".into(), "b".into()], "2 items"),
+            "2 items"
+        );
     }
 
     #[test]
