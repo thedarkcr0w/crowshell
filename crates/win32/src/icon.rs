@@ -140,6 +140,11 @@ pub fn shortcut_arrow(px: u32) -> Option<Icon> {
 /// The first icon of a file rendered at `px` x `px` pixels (`SHDefExtractIconW`), picking the
 /// best embedded size. Use this for crisp icons at high DPI.
 pub fn file_icon_sized(path: &str, px: u32) -> Option<Icon> {
+    resource(path, 0, px)
+}
+
+/// Icon `at` of a file: counted from 0, or the number of a resource below 0.
+pub fn resource(path: &str, at: i32, px: u32) -> Option<Icon> {
     let path = wide(path);
     let mut large = HICON::default();
     // SAFETY: the path is NUL-terminated and outlives the call; only the large icon is
@@ -147,7 +152,7 @@ pub fn file_icon_sized(path: &str, px: u32) -> Option<Icon> {
     let hr = unsafe {
         SHDefExtractIconW(
             PCWSTR(path.as_ptr()),
-            0,
+            at,
             0,
             Some(&mut large),
             None,

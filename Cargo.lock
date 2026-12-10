@@ -52,6 +52,7 @@ name = "crow-win32"
 version = "0.0.1"
 dependencies = [
  "windows",
+ "windows-collections",
  "windows-core",
  "windows-numerics",
 ]

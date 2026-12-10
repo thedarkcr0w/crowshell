@@ -1,11 +1,11 @@
 //! Settings' search: what can be found, and where it is.
 
 use crate::{
-    SEC_ABOUT, SEC_ACCESS, SEC_ACCOUNT, SEC_APPS, SEC_BACKGROUND, SEC_BLUETOOTH, SEC_DEFAULTS,
-    SEC_DISPLAY, SEC_DOCK, SEC_FONTS, SEC_GLASS, SEC_INPUT, SEC_LIGHTING, SEC_NETWORK, SEC_NIGHT,
-    SEC_NOTES, SEC_PERSONAL, SEC_POINTERS, SEC_POWER, SEC_PRINTERS, SEC_PRIVACY, SEC_REGION,
-    SEC_SAVER, SEC_SOUND, SEC_SOUNDS, SEC_STARTUP, SEC_STORAGE, SEC_SYSTEM, SEC_THEMES, SEC_TIME,
-    SEC_UPDATE, SEC_VPN, SEC_WIFI, SECTIONS,
+    SEC_ABOUT, SEC_ACCESS, SEC_ACCOUNT, SEC_APPS, SEC_AUTOPLAY, SEC_BACKGROUND, SEC_BLUETOOTH,
+    SEC_DEFAULTS, SEC_DISPLAY, SEC_DOCK, SEC_FONTS, SEC_GAMEPADS, SEC_GLASS, SEC_INPUT,
+    SEC_LIGHTING, SEC_NETWORK, SEC_NIGHT, SEC_NOTES, SEC_PERSONAL, SEC_POINTERS, SEC_POWER,
+    SEC_PRINTERS, SEC_PRIVACY, SEC_REGION, SEC_SAVER, SEC_SOUND, SEC_SOUNDS, SEC_STARTUP,
+    SEC_STORAGE, SEC_SYSTEM, SEC_THEMES, SEC_TIME, SEC_UPDATE, SEC_VPN, SEC_WIFI, SECTIONS,
 };
 
 /// Title, other words people may type for it, section.
@@ -56,12 +56,25 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Wheel lines", "mouse scroll", SEC_INPUT),
     ("Double-click speed", "mouse", SEC_INPUT),
     ("Key repeat", "keyboard delay rate", SEC_INPUT),
+    ("Cursor blinking", "caret text line width thickness", SEC_INPUT),
+    ("ClickLock", "mouse drag select without holding", SEC_INPUT),
+    ("Snap to the default button", "mouse pointer dialog", SEC_INPUT),
+    ("Sideways scrolling", "horizontal wheel tilt", SEC_INPUT),
+    ("Hover time", "mouse rest pointer", SEC_INPUT),
     ("Mouse pointer", "cursor size scheme inverted black color arrow hand", SEC_POINTERS),
     ("Pointer trail", "mouse tail shadow find ctrl hide typing", SEC_POINTERS),
     ("Bluetooth", "radio on off", SEC_BLUETOOTH),
     ("Add a device", "pair pairing pin connect headset controller", SEC_BLUETOOTH),
     ("Remove a device", "unpair forget", SEC_BLUETOOTH),
     ("Printers", "print scanner queue default", SEC_PRINTERS),
+    ("Add a printer", "network address shared driver install", SEC_PRINTERS),
+    ("What is printing", "print queue document cancel pause spooler", SEC_PRINTERS),
+    ("Turn on printing", "print spooler service", SEC_PRINTERS),
+    ("Scan", "scanner page picture pdf copy feeder", SEC_PRINTERS),
+    ("Devices", "connected hardware not working monitor keyboard usb", SEC_PRINTERS),
+    ("Test a game controller", "gamepad joystick xbox vibration buttons joy.cpl", SEC_GAMEPADS),
+    ("AutoPlay", "usb drive card disc plugged in insert banner", SEC_AUTOPLAY),
+    ("Eject a drive", "safely remove hardware usb take out unplug", SEC_AUTOPLAY),
     ("Wi-Fi networks", "wireless internet connect wlan", SEC_WIFI),
     ("Forget a network", "wifi password saved known", SEC_WIFI),
     ("Hidden network", "wifi wireless name ssid join", SEC_WIFI),
