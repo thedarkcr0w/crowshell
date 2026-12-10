@@ -421,6 +421,7 @@ fn apply_notify_icon(state: &mut State, b: &[u8]) -> Applied {
     let pos = state.icons.iter().position(|e| e.matches(hwnd, uid, guid));
     match nim {
         NIM_ADD | NIM_MODIFY => {
+            let mut changed = pos.is_none();
             let i = match pos {
                 Some(i) => i,
                 None if nim == NIM_ADD && hwnd != 0 => {
@@ -446,6 +447,7 @@ fn apply_notify_icon(state: &mut State, b: &[u8]) -> Applied {
             // Also of an icon known by its GUID, whose app was started again.
             if nim == NIM_ADD && (e.pid == 0 || e.hwnd != hwnd) && hwnd != 0 {
                 (e.hwnd, e.uid) = (hwnd, uid);
+                changed = true;
                 e.pid = crate::Hwnd::from_raw(HWND(hwnd as *mut _))
                     .process_id()
                     .unwrap_or(0);
@@ -462,9 +464,13 @@ fn apply_notify_icon(state: &mut State, b: &[u8]) -> Applied {
                     unsafe { CopyIcon(HICON(h as *mut _)) }.map_or(0, |c| c.0 as isize)
                 };
                 e.set_icon(copy);
+                changed = true;
             }
             if flags & NIF_TIP != 0 {
-                e.tip = rd_wstr(n, N_TIP, 128);
+                // Some set the same one every second.
+                let tip = rd_wstr(n, N_TIP, 128);
+                changed |= e.tip != tip;
+                e.tip = tip;
             }
             if flags & NIF_STATE != 0 {
                 let (st, mask) = (
@@ -472,7 +478,9 @@ fn apply_notify_icon(state: &mut State, b: &[u8]) -> Applied {
                     rd_u32(n, N_STATE_MASK).unwrap_or(0),
                 );
                 if mask & NIS_HIDDEN != 0 {
-                    e.hidden = st & NIS_HIDDEN != 0;
+                    let hidden = st & NIS_HIDDEN != 0;
+                    changed |= e.hidden != hidden;
+                    e.hidden = hidden;
                 }
             }
             if guid.is_some() {
@@ -494,7 +502,7 @@ fn apply_notify_icon(state: &mut State, b: &[u8]) -> Applied {
             }
             Applied {
                 ok: true,
-                changed: true,
+                changed,
                 balloon,
             }
         }
@@ -595,7 +603,7 @@ unsafe extern "system" fn host_wndproc(
                         };
                         (apply_notify_icon(&mut st, data), st.notify)
                     };
-                    if let Some((win, m)) = notify.filter(|_| done.changed) {
+                    if let Some((win, m)) = notify.filter(|_| done.changed || done.balloon) {
                         win.post(m, if done.balloon { BALLOON } else { 0 }, 0);
                     }
                     // Handled here, not forwarded: Explorer would send it straight back.
@@ -976,6 +984,12 @@ mod tests {
             .ok
         );
         assert_eq!(st.icons[0].tip, "Steam - online");
+        // Once more: there is nothing new to show.
+        let again = payload(NIM_MODIFY, 0x1234, 7, NIF_TIP, "Steam - online");
+        let again = apply(&again, &mut st);
+        assert!(again.ok && !again.changed);
+        let other = payload(NIM_MODIFY, 0x1234, 7, NIF_TIP, "Steam - away");
+        assert!(apply(&other, &mut st).changed);
         let mut hide = payload(NIM_MODIFY, 0x1234, 7, NIF_STATE, "");
         hide[HEADER + N_STATE..HEADER + N_STATE + 4].copy_from_slice(&1u32.to_le_bytes());
         hide[HEADER + N_STATE_MASK..HEADER + N_STATE_MASK + 4].copy_from_slice(&1u32.to_le_bytes());

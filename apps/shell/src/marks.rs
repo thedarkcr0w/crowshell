@@ -37,6 +37,17 @@ pub struct TileMark {
     pub badge: Option<Rc<Image>>,
 }
 
+impl TileMark {
+    fn looks_like(&self, other: &Self) -> bool {
+        self.attention == other.attention
+            && self.progress == other.progress
+            && match (&self.badge, &other.badge) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    }
+}
+
 /// What shows on the tiles, by their app's id, and how it moves.
 #[derive(Default)]
 pub struct Shown {
@@ -238,9 +249,15 @@ impl App {
         if !self.marks.listening {
             return;
         }
+        let before = core::mem::take(&mut self.dock.marks.tiles);
         self.collect_marks();
         self.move_marks(win);
-        self.request_tiles_frame(win);
+        // Some set their preview's buttons every second: that shows on no tile.
+        let tiles = &self.dock.marks.tiles;
+        let same = |(id, t): (&String, &TileMark)| tiles.get(id).is_some_and(|n| n.looks_like(t));
+        if before.len() != tiles.len() || !before.iter().all(same) {
+            self.request_tiles_frame(win);
+        }
         // Its preview is open: its buttons may be others now.
         let shown = h.zip(self.preview_for.as_ref()).and_then(|(h, id)| {
             let apps = &self.dock.apps.items;
