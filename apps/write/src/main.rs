@@ -211,6 +211,8 @@ struct Write {
     doc: Doc,
     page: Page,
     path: Option<PathBuf>,
+    /// When the file was written last, as far as is known.
+    stamp: Option<std::time::SystemTime>,
     format: Format,
     /// What the file has that is not kept.
     lost: Vec<&'static str>,
@@ -245,6 +247,11 @@ struct Write {
     title: String,
     /// It was closed as the user wished.
     closed: bool,
+}
+
+/// When a file was written last.
+fn written(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).ok()?.modified().ok()
 }
 
 fn item(id: usize, glyph: char, label: &str) -> Entry {
@@ -282,6 +289,7 @@ impl Write {
             doc: Doc::default(),
             page,
             path: None,
+            stamp: None,
             format: Format::Rtf,
             lost: Vec::new(),
             told: false,
@@ -410,6 +418,7 @@ impl Write {
         lost: Vec<&'static str>,
     ) {
         self.doc = doc;
+        self.stamp = path.as_deref().and_then(written);
         self.path = path;
         self.format = format;
         self.lost = lost;
@@ -463,7 +472,18 @@ impl Write {
 
     fn save(&mut self, cx: &mut Cx<'_>) {
         match self.path.clone() {
-            Some(p) => self.save_to(cx, p, false),
+            Some(p) => {
+                // Another program's changes are not written over before that was said.
+                let now = written(&p);
+                if now.is_some() && self.stamp.is_some() && now != self.stamp {
+                    self.stamp = now;
+                    self.then = None;
+                    let text =
+                        "Not saved: another program changed this file. Save again to keep yours.";
+                    return self.say(cx, text, true);
+                }
+                self.save_to(cx, p, false);
+            }
             None => self.ask_where(cx),
         }
     }
@@ -542,6 +562,7 @@ impl Write {
                     self.doc.saved(version);
                     // What was not kept is gone now, or another file has it.
                     self.lost.clear();
+                    self.stamp = written(&path);
                     self.path = Some(path.clone());
                     self.remember(&path);
                     self.say(cx, "Saved", false);
@@ -2033,6 +2054,17 @@ mod tests {
             ctrl(d, b'S'.into());
             d.tell(Ev::Ready);
             assert_eq!(std::fs::read_to_string(&t).unwrap(), "acaf\u{e9}\nb\n");
+            // Another program writes it too.
+            let other = std::fs::File::options().write(true).open(&t).unwrap();
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+            other.set_modified(later).unwrap();
+            d.type_text("z");
+            ctrl(d, b'S'.into());
+            d.tell(Ev::Ready);
+            assert!(d.app.doc.dirty() && d.app.note.as_ref().is_some_and(|n| n.1));
+            ctrl(d, b'S'.into());
+            d.tell(Ev::Ready);
+            assert!(!d.app.doc.dirty());
             ctrl(d, b'A'.into());
             ctrl(d, b'B'.into());
             ctrl(d, b'S'.into());

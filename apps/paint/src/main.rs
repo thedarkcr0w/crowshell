@@ -110,6 +110,9 @@ const C_REPLACE: usize = 25;
 const C_NOTHING: usize = 26;
 const C_TURN: usize = 30;
 const C_FONT: usize = 50;
+const C_RECENT: usize = 100;
+/// So many pictures of late are listed.
+const RECENT: usize = 10;
 
 const T_SPRAY: usize = 1;
 const T_NOTE: usize = 2;
@@ -535,6 +538,8 @@ struct Paint {
     /// Where what is not saved is kept, how often it was, what of it ([`Raster::changes`]),
     /// and whether it will be soon.
     dir: Option<PathBuf>,
+    /// The pictures of late, as the menu lists them.
+    recent: Vec<PathBuf>,
     draft: Option<Draft>,
     drafts: u64,
     drafted: Option<u64>,
@@ -667,6 +672,7 @@ impl Paint {
             recovered: false,
             written: None,
             dir: None,
+            recent: Vec::new(),
             draft: None,
             drafts: 0,
             drafted: None,
@@ -1535,6 +1541,29 @@ impl Paint {
         }
     }
 
+    /// The pictures opened and saved of late, the last one first; every window of Paint adds
+    /// to them.
+    fn of_late(&self) -> Vec<PathBuf> {
+        let file = self.dir.as_ref().map(|d| d.join("recent"));
+        let text = file.and_then(|f| std::fs::read_to_string(f).ok());
+        let all = text.unwrap_or_default();
+        all.lines().take(RECENT).map(PathBuf::from).collect()
+    }
+
+    fn remember(&self, p: &Path) {
+        let Some(dir) = &self.dir else { return };
+        let mut all = self.of_late();
+        all.retain(|o| !o.as_os_str().eq_ignore_ascii_case(p));
+        all.insert(0, p.to_path_buf());
+        all.truncate(RECENT);
+        let text: String = all.iter().map(|p| format!("{}\n", p.display())).collect();
+        let kept = std::fs::create_dir_all(dir)
+            .and_then(|()| crow_win32::saving::whole_with(&dir.join("recent"), text.as_bytes()));
+        if let Err(e) = kept {
+            eprintln!("recent pictures: {e}");
+        }
+    }
+
     fn ask_open(&self, cx: &Cx<'_>) {
         let owner = cx.win.map(|w| w.hwnd());
         let folder = self.folder();
@@ -1616,6 +1645,7 @@ impl Paint {
                     self.busy = None;
                     match r.and_then(|p| cx.r.raster_from(&p).map_err(|e| e.message())) {
                         Ok(i) => {
+                            self.remember(&path);
                             self.fresh(i, Some(path));
                             self.shrunk = shrunk;
                             if shrunk {
@@ -1645,6 +1675,7 @@ impl Paint {
                     self.busy = None;
                     match r {
                         Ok(()) => {
+                            self.remember(&path);
                             self.written = Some(path.clone());
                             self.path = Some(path);
                             self.saved = Some(step);
@@ -1760,6 +1791,11 @@ impl Paint {
                 self.turn(cx.r, t);
                 if self.fit {
                     self.zoom_fit();
+                }
+            }
+            c if (C_RECENT..C_RECENT + RECENT).contains(&c) => {
+                if let Some(p) = self.recent.get(c - C_RECENT).cloned() {
+                    self.first_save(cx, Then::Open(p));
                 }
             }
             c if (C_FONT..C_FONT + FONTS.len()).contains(&c) => {
@@ -3759,9 +3795,27 @@ impl App for Paint {
                         self.set_color(cx.r, to, Color::rgba(r, g, b, 1.0));
                     }
                     Some(FILE) => {
-                        let v = vec![
+                        let mut v = vec![
                             item(C_NEW, '\u{E710}', "New\tCtrl+N"),
                             item(C_OPEN, '\u{E8E5}', "Open…\tCtrl+O"),
+                        ];
+                        self.recent = self.of_late();
+                        if !self.recent.is_empty() {
+                            let name = |p: &PathBuf| {
+                                let n = p.file_name().unwrap_or(p.as_os_str());
+                                n.to_string_lossy().into_owned()
+                            };
+                            let all = self.recent.iter().enumerate();
+                            v.push(Entry::Sub {
+                                glyph: '\u{E823}',
+                                picture: None,
+                                label: "Recent".into(),
+                                entries: all
+                                    .map(|(i, p)| item(C_RECENT + i, '\u{EB9F}', &name(p)))
+                                    .collect(),
+                            });
+                        }
+                        v.extend([
                             Entry::Separator,
                             item(C_SAVE, '\u{E74E}', "Save\tCtrl+S"),
                             item(C_SAVE_AS, '\u{E792}', "Save as…\tCtrl+Shift+S"),
@@ -3772,7 +3826,7 @@ impl App for Paint {
                             item(C_WALLPAPER, '\u{E771}', "Set as wallpaper"),
                             Entry::Separator,
                             item(C_EXIT, '\u{E711}', "Exit"),
-                        ];
+                        ]);
                         cx.menu(v, (8.0, TITLE_H - 2.0));
                     }
                     Some(SCRIM | CARD) => {}
@@ -3994,6 +4048,25 @@ mod tests {
     }
 
     /// Windows goes while something is not saved.
+    #[test]
+    fn pictures_of_late() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut p = Paint::new(&r, None).unwrap();
+        assert!(p.of_late().is_empty());
+        p.remember(Path::new("nowhere.png")); // there is no place for it
+        let dir = std::env::temp_dir().join(format!("crow-paint-late-{}", std::process::id()));
+        p.dir = Some(dir.clone());
+        for i in 0..12 {
+            p.remember(Path::new(&format!(r"C:\{i}.png")));
+        }
+        p.remember(Path::new(r"c:\5.PNG"));
+        let all = p.of_late();
+        assert_eq!(all.len(), RECENT);
+        assert_eq!(all[..2], [r"c:\5.PNG", r"C:\11.png"].map(PathBuf::from));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn what_is_not_saved_comes_back() {
         let _com = crow_win32::com::init_sta();

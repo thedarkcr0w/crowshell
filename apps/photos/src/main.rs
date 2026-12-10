@@ -20,7 +20,7 @@
 //! E edits the picture (`editor.rs`): crop, turn, straighten, colors, size; it is saved as a
 //! copy beside it, or over it after a question.
 //!
-//! Known gaps: rotating is for viewing (editing rewrites files); moving pictures can't be
+//! Known gaps: rotating is for viewing, until Ctrl+S saves it; moving pictures can't be
 //! edited. What WIC has no encoder for (HEIC, WebP, AVIF) is saved as a JPEG or PNG copy.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -546,7 +546,39 @@ impl App {
         for _ in 0..if left { 3 } else { 1 } {
             self.model.rotate();
         }
+        self.turned(win);
         self.refresh(win);
+    }
+
+    /// Says how a picture that was turned stays so.
+    fn turned(&mut self, win: Win) {
+        let turned = |p: &PathBuf| self.model.turns_of(p) != 0;
+        if self.model.current().is_some_and(turned) && self.model.frame_ms().is_none() {
+            self.note(win, "Ctrl+S saves it turned", false);
+        }
+    }
+
+    /// Saves the picture as it was turned: over the file, or as a copy where its kind can't
+    /// be written.
+    fn save_turned(&mut self, win: Win) {
+        let Some(p) = self.model.current().cloned() else {
+            return;
+        };
+        let turns = self.model.turns_of(&p);
+        if turns == 0 {
+            return self.note(win, "There is nothing to save", false);
+        }
+        if self.model.frame_ms().is_some() {
+            return self.note(win, "Moving pictures can't be edited", true);
+        }
+        self.work(win, move || {
+            let edit = edit::Edit {
+                turns,
+                ..Default::default()
+            };
+            let r = editor::save(&p, &edit, crow_render::can_write(&p));
+            Some(Event::Saved(p, r))
+        });
     }
 
     fn copy(&mut self, win: Win) {
@@ -668,7 +700,10 @@ impl App {
             Hit::ZoomReset if self.model.fitted => self.model.zoom_actual(None, size),
             Hit::ZoomReset => self.model.zoom_fit(size),
             Hit::Edit => return self.edit(win),
-            Hit::Rotate => self.model.rotate(),
+            Hit::Rotate => {
+                self.model.rotate();
+                self.turned(win);
+            }
             Hit::Delete => self.delete(win),
             Hit::Info => self.model.info = !self.model.info,
             Hit::Full => self.set_fullscreen(win, !self.model.fullscreen),
@@ -719,6 +754,7 @@ impl App {
             0x45 => self.edit(win),                 // E, Ctrl+E
             0x52 => self.rotate(win, shift),        // R, Ctrl+R
             0x4C if ctrl => self.rotate(win, true), // Ctrl+L
+            0x53 if ctrl => self.save_turned(win),  // Ctrl+S
             0x4F if ctrl => self.ask_open(win),     // Ctrl+O
             0x5D => {
                 // The menu key.
