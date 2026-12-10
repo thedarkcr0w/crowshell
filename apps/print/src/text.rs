@@ -152,7 +152,10 @@ mod tests {
         assert_eq!(decode("ä".as_bytes()), "ä");
         let t = Text::new("x".into(), b"one\r\ntwo\tthree\n\n\n");
         assert_eq!(t.lines, ["one", "two    three"]);
-        let t = Text::new("x".into(), ("a".to_string() + &"é".repeat(MOST / 2)).as_bytes());
+        let t = Text::new(
+            "x".into(),
+            ("a".to_string() + &"é".repeat(MOST / 2)).as_bytes(),
+        );
         assert!(t.lines[0].ends_with('é'));
 
         let r = Renderer::new().unwrap();
