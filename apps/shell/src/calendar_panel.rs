@@ -373,7 +373,7 @@ impl Panel {
             notes::Hit::Open(id) if id & notes::OWN != 0 => {
                 // The app of a tray icon shows its window when it is started again.
                 let program = self.programs.iter().find(|p| p.0 == id);
-                if let Some(Err(e)) = program.map(|(_, p)| crow_win32::shell::open(p)) {
+                if let Some(Err(e)) = program.map(|(_, p)| crate::opening::open(p)) {
                     eprintln!("message's app: {e}");
                 }
                 self.forget(win, vec![id]);
@@ -390,7 +390,7 @@ impl Panel {
             notes::Hit::Button(..) => {}
             notes::Hit::Open(id) => {
                 if let Some(app) = self.notes.app_id(id)
-                    && let Err(e) = crow_win32::shell::open_app(app)
+                    && let Err(e) = crate::opening::open_app(app)
                 {
                     eprintln!("notification's app: {e}");
                 }

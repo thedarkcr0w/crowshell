@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use crow_render::{Color, Image, Rect};
 use crow_theme::window::{BORDER, CARD};
@@ -28,6 +29,9 @@ const BAR: f32 = 40.0;
 const GAP: f32 = 12.0;
 const MAX_H: f32 = 760.0;
 const GRAPH_H: f32 = 76.0;
+/// How long after an answer nothing is one: of two clicks (or a key that is held) the second
+/// is not meant for the question that comes next.
+const TWICE: Duration = Duration::from_millis(350);
 
 /// What a place is: the operation's number, and what of it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,6 +119,10 @@ struct Transfers {
     button: Option<Reporter>,
     /// The button was asked for, and perhaps not had.
     asked: bool,
+    /// The questions that were drawn, by operation.
+    seen: HashMap<u64, Arc<Question>>,
+    /// What was answered last, and when.
+    answered: Option<(u64, Instant)>,
 }
 
 impl Transfers {
@@ -132,6 +140,8 @@ impl Transfers {
             leaving: false,
             button: None,
             asked: false,
+            seen: HashMap::new(),
+            answered: None,
         }
     }
 
@@ -261,19 +271,31 @@ impl Transfers {
         cards.find(|c| c.id == id)?.question.as_deref()
     }
 
+    /// Answers the question the user sees.
+    fn answer(&mut self, id: u64, a: Answer) {
+        let again = |(of, when): (u64, Instant)| of == id && when.elapsed() < TWICE;
+        if self.answered.is_some_and(again) {
+            return;
+        }
+        if let Some(q) = self.seen.get(&id) {
+            self.answered = Some((id, Instant::now()));
+            HUB.answer(id, q, a);
+        }
+    }
+
     fn act(&mut self, Id(id, part): Id, cx: &Cx<'_>) {
         match part {
             Part::Pause => HUB.pause(id),
             Part::Stop => HUB.stop(Some(id)),
-            Part::Yes => HUB.answer(id, Answer::Yes),
-            Part::Skip => HUB.answer(id, Answer::Skip),
-            Part::SkipAll => HUB.answer(id, Answer::SkipAll),
-            Part::Admin => HUB.answer(id, Answer::Admin),
+            Part::Yes => self.answer(id, Answer::Yes),
+            Part::Skip => self.answer(id, Answer::Skip),
+            Part::SkipAll => self.answer(id, Answer::SkipAll),
+            Part::Admin => self.answer(id, Answer::Admin),
             Part::Field => {}
             Part::Unlock => {
                 let typed = self.answering.get(&id).map(|a| a.field.text.clone());
                 if let Some(p) = typed.filter(|p| !p.is_empty()) {
-                    HUB.answer(id, Answer::Password(p));
+                    self.answer(id, Answer::Password(p));
                 }
             }
             Part::All => {
@@ -296,7 +318,7 @@ impl Transfers {
         choose(&mut a.choices, &list, c, a.all);
         if a.choices.len() == list.len() {
             let choices = std::mem::take(&mut a.choices);
-            HUB.answer(id, Answer::Choices(choices));
+            self.answer(id, Answer::Choices(choices));
         } else {
             self.prepare(cx);
             if let Some(w) = cx.win {
@@ -532,9 +554,13 @@ impl Transfers {
         }
         let x = r.x + 62.0;
         let w = r.w - 62.0;
-        let what = match items.len() {
-            0 | 1 => format!("\u{201C}{}\u{201D}", c.label),
-            n => format!("{n} items"),
+        let what = match items {
+            // It may be one of several.
+            [one] if why == Why::NoBin => {
+                format!("\u{201C}{}\u{201D}", crate::fileops::file_name(one))
+            }
+            [] | [_] => format!("\u{201C}{}\u{201D}", c.label),
+            all => format!("{} items", all.len()),
         };
         let (head, sub) = match why {
             Why::All => (
@@ -901,6 +927,9 @@ impl View for Transfers {
 
     fn draw(&mut self, ui: &mut Ui<'_, '_, Id>) {
         let (w, h) = ui.size();
+        let asking = self.cards.iter();
+        let asking = asking.filter_map(|c| Some((c.id, c.question.clone()?)));
+        self.seen = asking.collect();
         let t = match self.cards.as_slice() {
             [one] => match percent(&one.progress).filter(|_| one.question.is_none()) {
                 Some(p) => format!("{p} % done"),

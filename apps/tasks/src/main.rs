@@ -688,6 +688,9 @@ impl App {
         let Some(item) = self.model.selected_item().cloned() else {
             return;
         };
+        if !item.ends() {
+            return;
+        }
         if self.model.end_armed.as_ref() != Some(&item.key) || self.model.end_tree != tree {
             self.model.end_armed = Some(item.key);
             self.model.end_tree = tree;
@@ -1527,8 +1530,10 @@ impl WindowHandler for App {
                         win.invalidate();
                     }
                 } else if k == 0x2E {
-                    // Delete
-                    self.end_task(win, false);
+                    // Delete: pressed twice, not held down.
+                    if !m.repeated() {
+                        self.end_task(win, false);
+                    }
                 } else if k == VK_F5.0 {
                     if !self.model.ask_meter() {
                         self.sample(win);

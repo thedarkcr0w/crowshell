@@ -74,14 +74,16 @@ impl Hwnd {
     }
 
     /// Window text. For windows of other processes this reads the text the window manager
-    /// stores and does not send `WM_GETTEXT`, so a hung target cannot block the caller.
+    /// stores and does not send `WM_GETTEXT`, so a hung target cannot block the caller. No more
+    /// than anyone reads: laying out 30,000 characters in every frame would hold the dock up.
     pub fn title(self) -> String {
+        const MOST: i32 = 1024;
         // SAFETY: as above; a stale handle returns 0.
         let len = unsafe { GetWindowTextLengthW(self.raw()) };
         if len <= 0 {
             return String::new();
         }
-        let mut buf = vec![0u16; len as usize + 1];
+        let mut buf = vec![0u16; len.min(MOST) as usize + 1];
         // SAFETY: the buffer length is passed by the binding from the slice.
         let n = unsafe { GetWindowTextW(self.raw(), &mut buf) };
         String::from_utf16_lossy(&buf[..n.max(0) as usize])

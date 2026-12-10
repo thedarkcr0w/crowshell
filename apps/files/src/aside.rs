@@ -5,14 +5,14 @@
 //! work at the start of the day. So the desktop starts itself as `crowshell-files --ask-shell`,
 //! which answers what it reads from its standard input on its standard output, and ends when
 //! there is nothing more to answer. An app's part of the shell that crashes ends that process,
-//! and not the desktop.
+//! and not the desktop; one that hangs is not waited for longer than [`PATIENCE`].
 //!
 //! All numbers are `u32`, little endian; a text is its length and UTF-8.
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use crow_win32::files;
@@ -23,6 +23,10 @@ pub const HELPER: &str = "--ask-shell";
 /// `CREATE_NO_WINDOW`: no console of its own (debug builds are console programs).
 /// <https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags>
 const NO_WINDOW: u32 = 0x0800_0000;
+
+/// How long an answer may take. (A film's picture on a drive that has to wake up takes a
+/// while.)
+const PATIENCE: Duration = Duration::from_secs(30);
 
 // What is asked.
 const PICTURE: u32 = 1;
@@ -38,57 +42,54 @@ const MAX_DEPTH: u32 = 16;
 /// What is known of a file: its picture, and its name as Windows shows it.
 pub type Look = (Option<Bgra>, Option<String>);
 
-/// How long one answer may take. An app's part of the shell can wait for something that never
-/// comes, a file on a PC that is off, and all the other icons with it.
-const PATIENCE: Duration = Duration::from_secs(20);
-
-/// Ends the process `pid` after that time, unless what this returns is dropped before.
-fn wait_no_longer(pid: u32, time: Duration) -> Sender<()> {
-    let (waits, over) = channel::<()>();
-    let watch = move || {
-        if over.recv_timeout(time) == Err(RecvTimeoutError::Timeout) {
-            eprintln!("the shell's process doesn't answer");
-            let _ = crow_win32::procs::terminate(pid);
-        }
-    };
-    // Without a thread it is waited for as long as it takes.
-    let _ = std::thread::Builder::new().spawn(watch);
-    waits
-}
-
 /// The process, while it is wanted.
 #[derive(Default)]
 pub struct Aside(Option<Process>);
 
 struct Process {
-    child: Child,
     to: BufWriter<ChildStdin>,
     from: BufReader<ChildStdout>,
+    /// Told when something is asked (true), and when it is answered.
+    asked: Sender<bool>,
 }
 
 impl Process {
     fn start() -> io::Result<Self> {
-        let mut child = Command::new(std::env::current_exe()?)
-            .arg(HELPER)
+        Self::run(Command::new(std::env::current_exe()?).arg(HELPER), PATIENCE)
+    }
+
+    fn run(program: &mut Command, patience: Duration) -> io::Result<Self> {
+        let mut child = program
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .creation_flags(NO_WINDOW)
             .spawn()?;
         match (child.stdin.take(), child.stdout.take()) {
-            (Some(to), Some(from)) => Ok(Self {
-                child,
-                to: BufWriter::new(to),
-                from: BufReader::new(from),
-            }),
+            (Some(to), Some(from)) => {
+                let (asked, hear) = channel();
+                std::thread::Builder::new()
+                    .name("shell-watch".into())
+                    .spawn(move || watch(child, &hear, patience))?;
+                Ok(Self {
+                    to: BufWriter::new(to),
+                    from: BufReader::new(from),
+                    asked,
+                })
+            }
             _ => Err(io::ErrorKind::BrokenPipe.into()),
         }
     }
 }
 
-impl Drop for Process {
-    fn drop(&mut self) {
-        // Its input is closed in a moment, when it ends by itself; here nothing waits for it.
-        let _ = self.child.try_wait();
+/// Ends the process when an answer takes too long, which ends the waiting for it. (It ends by
+/// itself when nobody has more to ask: then its input is closed.)
+fn watch(mut child: Child, asked: &Receiver<bool>, patience: Duration) {
+    while let Ok(waits) = asked.recv() {
+        if waits && let Err(RecvTimeoutError::Timeout) = asked.recv_timeout(patience) {
+            eprintln!("the shell's process doesn't answer");
+            let _ = child.kill();
+            return;
+        }
     }
 }
 
@@ -103,11 +104,11 @@ impl Aside {
             Some(p) => p,
             none => none.insert(Process::start()?),
         };
-        let waits = wait_no_longer(p.child.id(), PATIENCE);
+        let _ = p.asked.send(true);
         let answered = ask(&mut p.to)
             .and_then(|()| p.to.flush())
             .and_then(|()| answer(&mut p.from));
-        drop(waits);
+        let _ = p.asked.send(false);
         match answered {
             Ok(a) => Ok(Some(a)),
             Err(e) => {
@@ -288,28 +289,16 @@ fn put_nodes(to: &mut impl Write, all: &[Node]) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// A process that never answers: one that waits for what is typed into it.
     #[test]
-    fn one_that_does_not_answer_is_ended() {
-        let start = || {
-            Command::new(crow_win32::elevated::system32("cmd.exe"))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .creation_flags(NO_WINDOW)
-                .spawn()
-                .unwrap()
-        };
-        let mut silent = start();
-        let waits = wait_no_longer(silent.id(), Duration::from_millis(50));
-        let _open = silent.stdin.take(); // waiting for it would close this
-        assert!(!silent.wait().unwrap().success());
-        drop(waits);
-        let mut quick = start();
-        drop(wait_no_longer(quick.id(), Duration::from_millis(300)));
-        std::thread::sleep(Duration::from_millis(600));
-        assert!(quick.try_wait().unwrap().is_none());
-        quick.kill().unwrap();
-        quick.wait().unwrap();
+    fn what_hangs_is_not_waited_for() {
+        // Says nothing until its input is closed.
+        let mut silent = Command::new(crow_win32::elevated::system32("findstr.exe"));
+        let p = Process::run(silent.arg("x"), Duration::from_millis(50)).unwrap();
+        let mut a = Aside(Some(p));
+        let t = std::time::Instant::now();
+        let got = a.ask(|to| put(to, MENU), number);
+        assert!(matches!(got, Ok(None)) && a.0.is_none());
+        assert!(t.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

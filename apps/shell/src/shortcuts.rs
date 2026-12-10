@@ -141,7 +141,7 @@ impl App {
             SOUND => self.toggle_quick(win),
             DOCK => open("crowshell-settings.exe dock"),
             MAIL => {
-                if let Err(e) = crow_win32::shell::open("mailto:") {
+                if let Err(e) = crate::opening::open("mailto:") {
                     crate::failed("mailto:", &e);
                 }
             }
@@ -171,7 +171,7 @@ impl App {
     pub(crate) fn as_admin(&self, i: usize) {
         let app = self.dock.apps.items.get(i);
         if let Some(p) = app.and_then(|a| a.path.clone())
-            && let Err(e) = crow_win32::shell::run_as(&p, "")
+            && let Err(e) = crate::opening::run_as(&p, "")
         {
             crate::failed(&p, &e);
         }

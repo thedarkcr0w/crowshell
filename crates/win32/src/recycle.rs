@@ -45,6 +45,21 @@ pub struct Recycled {
     pub is_dir: bool,
 }
 
+impl Recycled {
+    /// The name of its file. [`name`](Self::name) is how Windows shows it, which may be
+    /// without its extension (a shortcut's never has it); what it is called in the Recycle
+    /// Bin has the same one.
+    pub fn file(&self) -> String {
+        let ext = std::path::Path::new(&self.parsing).extension();
+        match ext.map(|e| format!(".{}", e.to_string_lossy())) {
+            Some(e) if !self.name.to_lowercase().ends_with(&e.to_lowercase()) => {
+                format!("{}{e}", self.name)
+            }
+            _ => self.name.clone(),
+        }
+    }
+}
+
 fn string_prop(item: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
     // SAFETY: live item; the string is CoTaskMemAlloc'd, read once and freed once.
     unsafe {

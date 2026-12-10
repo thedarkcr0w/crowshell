@@ -100,7 +100,7 @@ impl App {
             return false;
         };
         let lnk = lnk.to_string_lossy();
-        if let Err(e) = crow_win32::shell::open(&lnk) {
+        if let Err(e) = crate::opening::open(&lnk) {
             crate::failed(&lnk, &e);
         }
         true

@@ -144,10 +144,8 @@ fn walk(
             break;
         }
         folders += 1;
-        // "\\?\" turns off Windows' path clean-up, so forward slashes must go first.
-        let clean = dir.to_string_lossy().replace('/', "\\");
-        let mut wide: Vec<u16> = format!("\\\\?\\{clean}").encode_utf16().collect();
-        wide.push(0);
+        // Also of a network place.
+        let wide = crow_win32::wide(&crow_win32::fileinfo::long(&dir).to_string_lossy());
         let _ = reader.read(&wide, |e| {
             let name = String::from_utf16_lossy(e.name);
             let is_dir = e.attributes & ATTR_DIRECTORY != 0;
@@ -191,6 +189,25 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::{matches, words};
+
+    /// Also by way of the network (this PC's own share, where there is one).
+    #[test]
+    fn folders_are_searched() {
+        let d = std::env::temp_dir().join(format!("crow-search-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("a").join("b")).unwrap();
+        std::fs::write(d.join("a").join("b").join("needle.txt"), "x").unwrap();
+        let found = |root: &std::path::Path| super::search_now(root, "needle").len();
+        assert_eq!(found(&d), 1);
+        let text = d.canonicalize().unwrap().to_string_lossy().into_owned();
+        let share = text
+            .replacen(r"\\?\", r"\\localhost\", 1)
+            .replacen(':', "$", 1);
+        let share = std::path::Path::new(&share);
+        if share.is_dir() {
+            assert_eq!(found(share), 1);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn every_word_must_appear() {

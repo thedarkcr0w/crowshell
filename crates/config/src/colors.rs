@@ -136,19 +136,14 @@ impl Colors {
 
     pub fn load() -> Self {
         Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|p| crate::file::load(&p))
             .map(|t| Self::parse(&t))
             .unwrap_or_default()
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         let p = Self::path().ok_or_else(|| std::io::Error::other("LOCALAPPDATA is not set"))?;
-        if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = p.with_extension("ini.tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, &p)
+        crate::file::save(&p, &self.to_text())
     }
 
     /// All formats: names and patterns.

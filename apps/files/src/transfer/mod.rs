@@ -28,6 +28,9 @@ const PATIENCE: Duration = Duration::from_millis(500);
 /// How often the speed is taken.
 const SPEED_EVERY: Duration = Duration::from_millis(250);
 const MAX_SAMPLES: usize = 240;
+/// The room an operation's thread has to go down into folders, which may be 16,000 deep.
+/// (Memory is only taken as it is used.)
+const STACK: usize = 128 << 20;
 
 /// How fast it went at a point of the way.
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +152,7 @@ impl Hub {
                 loop {
                     if let Err(e) = window::run() {
                         eprintln!("no transfer window: {e}");
+                        std::thread::sleep(Duration::from_secs(1)); // it is tried again
                     }
                     let mut s = self.lock();
                     s.window = None;
@@ -165,9 +169,13 @@ impl Hub {
         }
     }
 
-    fn answer(&self, id: u64, a: Answer) {
+    /// The answer to question `q`. The next question may be there before the window knows of
+    /// it: what is clicked or pressed once more then is no answer to that one.
+    fn answer(&self, id: u64, q: &Arc<Question>, a: Answer) {
         let mut s = self.lock();
-        if let Some(o) = s.op(id) {
+        if let Some(o) = s.op(id)
+            && o.question.as_ref().is_some_and(|now| Arc::ptr_eq(now, q))
+        {
             o.question = None;
             o.answer = Some(a);
         }
@@ -294,8 +302,7 @@ pub fn submit(task: Task, label: String, done: impl FnOnce(Outcome) + Send + 'st
     };
     let spawned = std::thread::Builder::new()
         .name("transfer".into())
-        // Deep folders.
-        .stack_size(8 << 20)
+        .stack_size(STACK)
         .spawn(work);
     if let Err(e) = spawned {
         eprintln!("nothing was done: {e}");
@@ -384,8 +391,16 @@ mod tests {
             let tx = tx.clone();
             submit(task, "a.txt".into(), move |o| tx.send(o).unwrap());
             until(&|s| s.window.is_some() && s.ops.iter().any(|o| o.question.is_some()));
-            let id = HUB.lock().ops[0].id;
-            HUB.answer(id, answer);
+            let (id, q) = {
+                let s = HUB.lock();
+                (s.ops[0].id, s.ops[0].question.clone().unwrap())
+            };
+            // To a question before this one.
+            let old = Arc::new(Question::Nuke(engine::Why::Asked, Vec::new()));
+            HUB.answer(id, &old, Answer::Yes);
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(d.join("a.txt").exists());
+            HUB.answer(id, &q, answer);
             let out = rx.recv_timeout(Duration::from_secs(10)).unwrap();
             assert_eq!((out.stopped, d.join("a.txt").exists()), (!gone, !gone));
             // The window goes when there is nothing more to show.

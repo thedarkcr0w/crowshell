@@ -10,6 +10,10 @@
 //!   Handlers must therefore not depend on seeing messages they cause themselves; for
 //!   example, re-read the client size at paint time instead of trusting `WM_SIZE` alone,
 //!   and close windows with [`Win::close`], never a synchronous `DestroyWindow`.
+//!   Messages that were *posted* are another matter: some of Windows' calls run messages until
+//!   they are done (`ShellExecuteEx` does where it can't find the program), and what was
+//!   posted once ("draw a frame", "there is news") would be lost for good. Those come again
+//!   when the handler is done ([`Missed`]).
 //! - **Destruction during a call.** `WM_NCDESTROY` can arrive while an outer frame is still
 //!   inside the handler. The state is only freed when the last frame using it returns.
 
@@ -25,12 +29,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
     DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, RegisterClassExW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE,
-    WM_NCDESTROY, WNDCLASSEXW, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    HWND_TOPMOST, IDC_ARROW, ISMEX_NOSEND, InSendMessageEx, KillTimer, LoadCursorW, LoadIconW,
+    PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WNDCLASSEXW, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
@@ -231,8 +235,48 @@ pub struct WindowOptions {
     pub no_redirection_bitmap: bool,
 }
 
+/// What came while the handler was busy, and is to come again.
+#[derive(Default)]
+struct Missed {
+    posted: RefCell<Vec<(u32, usize, isize)>>,
+    /// Windows takes a window that did nothing about `WM_PAINT` for painted.
+    paint: Cell<bool>,
+}
+
+impl Missed {
+    /// Of the programs' own messages, no more than this.
+    const MOST: usize = 256;
+
+    fn note(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+        if msg == WM_PAINT {
+            self.paint.set(true);
+        }
+        // A program's own, or registered ones; those that were sent had their answer.
+        // <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-insendmessageex>
+        // SAFETY: a plain query.
+        if !(WM_APP..=0xFFFF).contains(&msg) || unsafe { InSendMessageEx(None) } != ISMEX_NOSEND {
+            return;
+        }
+        let m = (msg, wparam.0, lparam.0);
+        let mut all = self.posted.borrow_mut();
+        if all.len() < Self::MOST && !all.contains(&m) {
+            all.push(m);
+        }
+    }
+
+    fn come_again(&self, win: Win) {
+        for (msg, w, l) in self.posted.take() {
+            win.post(msg, w, l);
+        }
+        if self.paint.take() {
+            win.invalidate();
+        }
+    }
+}
+
 struct State {
     handler: RefCell<Box<dyn WindowHandler>>,
+    missed: Missed,
     /// Number of `wndproc` frames currently using this state.
     depth: Cell<u32>,
     /// Set by `WM_NCDESTROY`; the state is freed when `depth` returns to zero.
@@ -278,6 +322,7 @@ impl Window {
         let alive = Rc::new(Cell::new(true));
         let state = Box::into_raw(Box::new(State {
             handler: RefCell::new(handler),
+            missed: Missed::default(),
             depth: Cell::new(0),
             dead: Cell::new(false),
             alive: alive.clone(),
@@ -1145,16 +1190,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
     }
 
+    let win = Win(Hwnd::from_raw(hwnd));
     let handled = match st.handler.try_borrow_mut() {
-        Ok(mut h) => h.on_message(
-            Win(Hwnd::from_raw(hwnd)),
-            Msg {
-                id: msg,
-                wparam: wparam.0,
-                lparam: lparam.0,
-            },
-        ),
-        Err(_) => None, // re-entrant message while the handler is running
+        Ok(mut h) => {
+            let handled = h.on_message(
+                win,
+                Msg {
+                    id: msg,
+                    wparam: wparam.0,
+                    lparam: lparam.0,
+                },
+            );
+            drop(h);
+            st.missed.come_again(win);
+            handled
+        }
+        Err(_) => {
+            // Re-entrant: a message while the handler is running.
+            st.missed.note(msg, wparam, lparam);
+            None
+        }
     };
 
     if msg == WM_NCDESTROY {
@@ -1176,4 +1231,56 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         drop(unsafe { Box::from_raw(state as *mut State) });
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::msg;
+    use std::rc::Rc;
+
+    const GO: u32 = WM_APP + 1;
+    const NEWS: u32 = WM_APP + 2;
+    const DONE: u32 = WM_APP + 3;
+
+    /// Handles messages while it handles one, as some of Windows' calls do.
+    struct Busy(Rc<RefCell<Vec<usize>>>);
+
+    impl WindowHandler for Busy {
+        fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+            match m.id {
+                GO => {
+                    for n in [1, 2, 2, 3] {
+                        win.post(NEWS, n, 0);
+                    }
+                    assert_eq!(msg::handle_waiting(), None);
+                    assert!(self.0.borrow().is_empty(), "not while it is busy");
+                    win.post(DONE, 0, 0);
+                }
+                NEWS => self.0.borrow_mut().push(m.wparam),
+                DONE => msg::post_quit(0),
+                _ => return None,
+            }
+            Some(0)
+        }
+    }
+
+    #[test]
+    fn what_was_posted_to_a_busy_handler_comes_again() {
+        let class = WindowClass::register("CrowShell.BusyTest").unwrap();
+        let options = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredPopup, // created hidden, and stays so
+            width_dips: 1.0,
+            height_dips: 1.0,
+            no_redirection_bitmap: false,
+        };
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let window = Window::create(&class, &options, Box::new(Busy(got.clone()))).unwrap();
+        window.win().post(GO, 0, 0);
+        msg::run_message_loop();
+        // Posted again after DONE was: they come before the loop ends or not at all.
+        msg::handle_waiting();
+        assert_eq!(*got.borrow(), [1, 2, 3]);
+    }
 }

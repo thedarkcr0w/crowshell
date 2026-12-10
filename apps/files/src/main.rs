@@ -723,7 +723,7 @@ impl Model {
             }
         }
         s.insert(
-            2,
+            s.len().min(2),
             SideLine::Place(Place {
                 glyph: '\u{E81C}',
                 label: "Recent".into(),
@@ -5022,6 +5022,8 @@ impl App {
             self.model.note = Some((why.into(), true));
             return;
         }
+        // As Windows does.
+        name.truncate(name.trim_end_matches([' ', '.']).len());
         let to = from.with_file_name(&name);
         if self.model.archive_shown().is_some() {
             let taken = |e: &Entry| e.path != from && e.name.eq_ignore_ascii_case(&name);
@@ -5033,12 +5035,7 @@ impl App {
             }
             return;
         }
-        // A different name that only differs in case is the same file to Windows.
-        if to.exists() && !name.eq_ignore_ascii_case(&fileops::file_name(&from)) {
-            self.model.note = Some((format!("\u{201C}{name}\u{201D} already exists here"), true));
-            return;
-        }
-        match std::fs::rename(&from, &to) {
+        match fileops::rename(&from, &to) {
             Ok(()) => {
                 self.model.undo.push(fileops::Undo::Rename {
                     from: from.clone(),
@@ -5054,10 +5051,15 @@ impl App {
                     .position(|&i| self.model.entries[i].path == to);
             }
             Err(e) => {
-                self.model.note = Some((
-                    format!("Can't rename {}: {e}", fileops::file_name(&from)),
-                    true,
-                ));
+                let t = match copying::exists(&e) {
+                    true => format!("\u{201C}{name}\u{201D} already exists here"),
+                    false => format!(
+                        "Can't rename {}: {}",
+                        fileops::file_name(&from),
+                        copying::words(&e)
+                    ),
+                };
+                self.model.note = Some((t, true));
             }
         }
     }
@@ -5112,9 +5114,12 @@ impl App {
         let text = u.describe();
         match u {
             fileops::Undo::Rename { from, to } => {
-                self.model.note = Some(match std::fs::rename(&to, &from) {
+                self.model.note = Some(match fileops::rename(&to, &from) {
                     Ok(()) => (text, false),
-                    Err(e) => (format!("Can't undo the rename: {e}"), true),
+                    Err(e) => (
+                        format!("Can't undo the rename: {}", copying::words(&e)),
+                        true,
+                    ),
                 });
                 self.model.reload();
             }
@@ -5303,6 +5308,10 @@ impl App {
         self.shell_menu = None;
         let target = self.menu_target.take();
         let path = target.clone().unwrap_or_else(|| self.model.cwd.clone());
+        // Picked twice, perhaps: never of the folder that is shown.
+        if target.is_none() && [MI_DELETE, MI_PURGE, MI_RESTORE, MI_FORGET].contains(&id) {
+            return;
+        }
         if self.model.desktop && [MI_NEW_FOLDER, MI_NEW_TEXT, MI_RENAME].contains(&id) {
             // The name is typed here, not in the window Windows turned to when the menu closed.
             win.hwnd().activate();

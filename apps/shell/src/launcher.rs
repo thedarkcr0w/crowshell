@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Mutex, PoisonError};
 
+use crate::opening;
 use crow_config::Edge;
 use crow_render::kept::Sheet;
 use crow_render::{
@@ -1624,13 +1625,13 @@ impl Launcher {
                 return;
             }
             let r = if let Some(path) = p.strip_prefix("file:") {
-                shell::open(path)
+                opening::open(path)
             } else if let Some(uri) = p.strip_prefix("uri:") {
-                shell::open(uri)
+                opening::open(uri)
             } else if let Some(exe) = p.strip_prefix("crowshell:") {
                 crate::open_companion_args(exe, "ms-settings:")
             } else {
-                shell::open_app(&p)
+                opening::open_app(&p)
             };
             if let Err(e) = r {
                 crate::failed(&p, &e);
@@ -1656,7 +1657,7 @@ impl Launcher {
             None => return,
         };
         self.hide(win);
-        if let Err(e) = shell::run_as(&what, "") {
+        if let Err(e) = opening::run_as(&what, "") {
             crate::failed(&what, &e);
         }
     }
@@ -1678,9 +1679,9 @@ impl Launcher {
             .unwrap_or(path);
         let r = match crate::companion_path("crowshell-files.exe") {
             // A trailing backslash ("C:\") would escape the closing quote: double it.
-            Some(files) if dir.ends_with('\\') => shell::run(&files, &format!("\"{dir}\\\"")),
-            Some(files) => shell::run(&files, &format!("\"{dir}\"")),
-            None => shell::open(&dir),
+            Some(files) if dir.ends_with('\\') => opening::run(&files, &format!("\"{dir}\\\"")),
+            Some(files) => opening::run(&files, &format!("\"{dir}\"")),
+            None => opening::open(&dir),
         };
         if let Err(e) = r {
             eprintln!("could not show {dir}: {e}");
@@ -1710,12 +1711,14 @@ impl Launcher {
         }
         self.hide(win);
         let expanded = crow_win32::startup::expand_env(&q);
-        let r = if expanded.contains("://") || std::path::Path::new(&expanded).exists() {
-            shell::open(&expanded)
-        } else {
-            let (program, args) = crow_win32::installed::split_command(&expanded);
-            shell::run(&program, &args)
-        };
+        let r = opening::later(&q, move || {
+            if expanded.contains("://") || std::path::Path::new(&expanded).exists() {
+                shell::open(&expanded)
+            } else {
+                let (program, args) = crow_win32::installed::split_command(&expanded);
+                shell::run(&program, &args)
+            }
+        });
         if let Err(e) = r {
             crate::failed(&q, &e);
         }

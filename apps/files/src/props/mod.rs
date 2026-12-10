@@ -27,7 +27,7 @@ use crow_ui::view::{self, View};
 use crow_win32::fileinfo;
 use crow_win32::msg::{VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB, WM_APP};
 use crow_win32::shell::Bgra;
-use crow_win32::{Msg, Win, files};
+use crow_win32::{Msg, Win, copying, files};
 
 const CLASS: &str = "CrowShell.Properties";
 /// Posted to the window when a worker has something.
@@ -344,13 +344,12 @@ impl Props {
         if let Some(why) = crate::fileops::bad_name(&name) {
             return Err(why.into());
         }
+        let name = name.trim_end_matches([' ', '.']).to_string();
         let to = from.with_file_name(&name);
-        if to.exists() && !name.eq_ignore_ascii_case(&self.named) {
-            return Err(format!(
-                "\u{201C}{name}\u{201D} already exists in this folder"
-            ));
-        }
-        std::fs::rename(&from, &to).map_err(|e| failed("Can't rename it", &fileinfo::error(e)))?;
+        crate::fileops::rename(&from, &to).map_err(|e| match copying::exists(&e) {
+            true => format!("\u{201C}{name}\u{201D} already exists in this folder"),
+            false => failed("Can't rename it", &e),
+        })?;
         self.named = name;
         self.items[0] = to.clone();
         if let Some(l) = &mut self.link {

@@ -29,6 +29,13 @@ struct Styles {
     button: TextStyle,
 }
 
+/// What takes a moment to read.
+enum News {
+    Scores(Option<Scores>),
+    /// With those of other PCs.
+    Drives(Vec<crow_win32::files::Drive>),
+}
+
 pub struct SystemPage {
     os: Os,
     device: String,
@@ -38,7 +45,7 @@ pub struct SystemPage {
     board: Board,
     displays: Vec<Display>,
     drives: Vec<crow_win32::files::Drive>,
-    worker: Worker<Option<Scores>>,
+    worker: Worker<News>,
     scores: Option<Scores>,
     st: Styles,
 }
@@ -85,23 +92,28 @@ impl SystemPage {
             gpus: sysinfo::gpus(),
             board: sysinfo::board(),
             displays: sysinfo::displays(),
-            drives: crow_win32::files::drives(),
+            drives: crow_win32::files::drives_here(),
             worker: Worker::new(win),
             scores: None,
             st,
         };
-        p.worker
-            .run(|r| r.send(rating_page::rated().map(|r| r.scores)));
+        p.worker.run(|r| {
+            r.send(News::Scores(rating_page::rated().map(|r| r.scores)));
+            r.send(News::Drives(crow_win32::files::drives()));
+        });
         if win.is_none() {
             p.woke();
         }
         Ok(p)
     }
 
-    /// The scores have come.
+    /// The scores have come, or the drives.
     pub fn woke(&mut self) {
-        if let Some(s) = self.worker.take().pop() {
-            self.scores = s;
+        for n in self.worker.take() {
+            match n {
+                News::Scores(s) => self.scores = s,
+                News::Drives(d) => self.drives = d,
+            }
         }
     }
 

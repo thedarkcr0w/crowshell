@@ -573,6 +573,8 @@ unsafe extern "system" fn host_wndproc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
     match msg {
+        // One that says nothing, from a program that made a mistake.
+        WM_COPYDATA if lparam.0 == 0 => LRESULT(0),
         WM_COPYDATA => {
             // SAFETY: for WM_COPYDATA the system passes a valid COPYDATASTRUCT and data for the
             // duration of the call.

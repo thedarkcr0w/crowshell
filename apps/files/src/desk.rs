@@ -265,8 +265,8 @@ impl Desk {
         &self.special
     }
 
-    /// Keeps the places the icons are in now.
-    pub fn save(&self, items: &[&PathBuf]) {
+    /// Keeps the places of the icons.
+    fn save(&self, items: &[&PathBuf]) {
         let kept = Kept {
             icon: self.icon as i32,
             items: items
@@ -274,7 +274,8 @@ impl Desk {
                 .zip(&self.cells)
                 .map(|(p, r)| {
                     let at = |v: f32| (v / self.scale).round() as i32;
-                    (p.to_string_lossy().into_owned(), (at(r.x), at(r.y)))
+                    let (x, y) = self.places.get(&key(p)).copied().unwrap_or((r.x, r.y));
+                    (p.to_string_lossy().into_owned(), (at(x), at(y)))
                 })
                 .collect(),
         };
@@ -286,23 +287,20 @@ impl Desk {
         let mut at: Vec<Option<(f32, f32)>> = items
             .iter()
             .map(|p| {
-                let &(x, y) = self.places.get(&key(p))?;
-                let middle = (x + self.cell.0 / 2.0, y + self.cell.1 / 2.0);
+                let place = *self.places.get(&key(p))?;
                 // A place on a display that is gone is kept for when it comes back.
-                self.screens
-                    .iter()
-                    .any(|s| s.contains(middle.0, middle.1))
-                    .then_some((x, y))
+                self.on_screen(place).then_some(place)
             })
             .collect();
-        let free = self.grid();
+        // What is taken stays taken: there may be very many of them.
+        let mut grid = self.grid().into_iter();
         for i in 0..at.len() {
             if at[i].is_none() {
-                let place = free
-                    .iter()
-                    .copied()
-                    .find(|c| !at.iter().flatten().any(|o| self.same_cell(*c, *o)));
+                let place = grid.find(|c| !at.iter().flatten().any(|o| self.same_cell(*c, *o)));
                 at[i] = Some(place.unwrap_or((0.0, 0.0)));
+                if let Some(place) = place {
+                    self.settle(items, i, place);
+                }
             }
         }
         self.cells = at
@@ -310,6 +308,25 @@ impl Desk {
             .flatten()
             .map(|(x, y)| Rect::new(x, y, self.cell.0, self.cell.1))
             .collect();
+    }
+
+    /// Whether a place is on a display that is there.
+    fn on_screen(&self, (x, y): (f32, f32)) -> bool {
+        let (x, y) = (x + self.cell.0 / 2.0, y + self.cell.1 / 2.0);
+        self.screens.iter().any(|s| s.contains(x, y))
+    }
+
+    /// A new item stays at the place it found, whatever comes and goes before it. An item
+    /// that had this place once, and isn't there any more, has it no longer.
+    fn settle(&mut self, items: &[&PathBuf], i: usize, place: (f32, f32)) {
+        let own = key(items[i]);
+        if self.places.contains_key(&own) {
+            return; // on a display that is gone
+        }
+        let mut places = core::mem::take(&mut self.places);
+        places.retain(|p, at| !self.same_cell(*at, place) || items.iter().any(|i| key(i) == *p));
+        places.insert(own, place);
+        self.places = places;
     }
 
     /// Every place of the grid: down the columns, the main display first.
@@ -339,36 +356,31 @@ impl Desk {
     /// Moves the items at positions `moved` of `items` by a distance, onto the grid, each to
     /// the nearest place no other item has.
     pub fn move_by(&mut self, moved: &[usize], by: (f32, f32), items: &[&PathBuf]) {
-        let mut taken: Vec<(f32, f32)> = self
-            .cells
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !moved.contains(i))
-            .map(|(_, r)| (r.x, r.y))
-            .collect();
-        let grid = self.grid();
+        let chosen: HashSet<usize> = moved.iter().copied().collect();
+        let mut free = self.grid();
+        let others = self.cells.iter().enumerate();
+        for (_, r) in others.filter(|(i, _)| !chosen.contains(i)) {
+            free.retain(|c| !self.same_cell(*c, (r.x, r.y)));
+        }
         for &i in moved {
             let Some(r) = self.cells.get(i).copied() else {
                 continue;
             };
             let want = (r.x + by.0, r.y + by.1);
             let away = |c: &(f32, f32)| (c.0 - want.0).powi(2) + (c.1 - want.1).powi(2);
-            let place = grid
-                .iter()
-                .filter(|c| !taken.iter().any(|t| self.same_cell(**c, *t)))
-                .min_by(|a, b| away(a).total_cmp(&away(b)));
+            let place = free.iter().min_by(|a, b| away(a).total_cmp(&away(b)));
             let (x, y) = place.copied().unwrap_or((r.x, r.y));
-            taken.push((x, y));
+            free.retain(|c| !self.same_cell(*c, (x, y)));
             self.cells[i] = Rect::new(x, y, self.cell.0, self.cell.1);
         }
-        self.keep(items);
+        self.keep(items, &chosen);
     }
 
     /// Lines the icons up from the top left of the main display, in the order given.
     pub fn line_up(&mut self, items: &[&PathBuf]) {
         self.places.clear();
         self.arrange(items);
-        self.keep(items);
+        self.keep(items, &HashSet::new());
     }
 
     /// Another icon size; the icons keep their order and line up again.
@@ -395,13 +407,19 @@ impl Desk {
             })
             .collect();
         self.arrange(items);
-        self.keep(items);
+        self.keep(items, &HashSet::new());
     }
 
-    /// Takes the places the icons have now as theirs, and saves them.
-    fn keep(&mut self, items: &[&PathBuf]) {
-        for (p, r) in items.iter().zip(&self.cells) {
-            self.places.insert(key(p), (r.x, r.y));
+    /// Takes the places the icons have now as theirs, and saves them. Those that are only
+    /// here while their display is gone keep the ones they have there, unless they were
+    /// `moved`.
+    fn keep(&mut self, items: &[&PathBuf], moved: &HashSet<usize>) {
+        for (i, (p, r)) in items.iter().zip(&self.cells).enumerate() {
+            let k = key(p);
+            let there = self.places.get(&k).is_some_and(|at| !self.on_screen(*at));
+            if !there || moved.contains(&i) {
+                self.places.insert(k, (r.x, r.y));
+            }
         }
         self.save(items);
     }
@@ -480,7 +498,10 @@ impl Kept {
     }
 
     fn save(&self) {
-        let Some(f) = file() else { return };
+        // Tests leave the user's alone.
+        let Some(f) = file().filter(|_| !cfg!(test)) else {
+            return;
+        };
         if let Some(dir) = f.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -580,6 +601,59 @@ mod tests {
         d.arrange(&p.iter().collect::<Vec<_>>());
         assert_eq!((d.cells[0].x, d.cells[0].y), (235.0, 98.0));
         assert_eq!((d.cells[1].x, d.cells[1].y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn new_items_stay_where_they_are() {
+        let mut d = desk();
+        let p = paths(3);
+        d.arrange(&p.iter().collect::<Vec<_>>());
+        let second = d.cells[1];
+        // The first one is deleted...
+        d.arrange(&[&p[1], &p[2]]);
+        assert_eq!(d.cells[0], second);
+        // ...another takes its place, and it comes back.
+        let new = PathBuf::from("new");
+        d.arrange(&[&p[1], &p[2], &new]);
+        assert_eq!((d.cells[2].x, d.cells[2].y), (0.0, 0.0));
+        d.arrange(&[&p[0], &p[1], &p[2], &new]);
+        assert_eq!((d.cells[3].x, d.cells[3].y), (0.0, 0.0));
+        assert_eq!((d.cells[0].x, d.cells[0].y), (75.0, 0.0));
+    }
+
+    /// While a display is off, its icons are on another: moving one doesn't move the rest
+    /// for good.
+    #[test]
+    fn moving_one_leaves_those_of_a_display_that_is_gone() {
+        let mut d = desk();
+        let p = paths(3);
+        let items: Vec<&PathBuf> = p.iter().collect();
+        d.places.insert(key(&p[0]), (235.0, 98.0));
+        d.places.insert(key(&p[1]), (160.0, 0.0));
+        d.arrange(&items);
+        let before = d.cells.clone();
+        let gone = d.screens.pop();
+        d.arrange(&items);
+        d.move_by(&[0, 2], (75.0, 98.0), &items);
+        d.screens.extend(gone);
+        d.arrange(&items);
+        assert_eq!(d.cells[1], before[1]);
+        assert_ne!(d.cells[0], before[0]);
+    }
+
+    #[test]
+    fn very_many_items_take_no_time() {
+        let mut d = desk();
+        d.screens = vec![Rect::new(0.0, 0.0, 2560.0, 1392.0); 2];
+        d.screens[1].x = 2560.0;
+        let p = paths(20_000);
+        let items: Vec<&PathBuf> = p.iter().collect();
+        let t = std::time::Instant::now();
+        d.arrange(&items);
+        d.arrange(&items);
+        assert!(t.elapsed().as_secs() < 8, "{:?}", t.elapsed());
+        let last = d.cells.len() - 1;
+        assert_eq!((last, d.cells[last].x), (19_999, 0.0));
     }
 
     #[test]

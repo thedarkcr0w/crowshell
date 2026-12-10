@@ -98,14 +98,32 @@ pub struct Drive {
 }
 
 /// Mounted drive letters with their labels and space (`None` when not ready, for example an
-/// empty card reader).
+/// empty card reader). One of another PC that doesn't answer keeps whoever asks waiting:
+/// worker threads only; elsewhere [`drives_here`].
 pub fn drives() -> Vec<Drive> {
+    drives_that(|_| true)
+}
+
+/// As [`drives`], without those of other PCs.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew>
+pub fn drives_here() -> Vec<Drive> {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+    drives_that(|root| {
+        let w = crate::wide(root);
+        // SAFETY: NUL-terminated root that outlives the call.
+        unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) != DRIVE_REMOTE }
+    })
+}
+
+fn drives_that(wanted: impl Fn(&str) -> bool) -> Vec<Drive> {
     // SAFETY: no arguments.
     let mask = unsafe { GetLogicalDrives() };
     (0..26u32)
         .filter(|i| mask & (1 << i) != 0)
-        .map(|i| {
-            let root = format!("{}:\\", (b'A' + i as u8) as char);
+        .map(|i| format!("{}:\\", (b'A' + i as u8) as char))
+        .filter(|root| wanted(root))
+        .map(|root| {
             let w = crate::wide(&root);
             let mut label = [0u16; 261];
             // SAFETY: NUL-terminated root; the binding passes the label buffer length; the

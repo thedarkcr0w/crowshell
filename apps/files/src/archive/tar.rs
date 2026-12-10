@@ -269,12 +269,10 @@ pub fn walk<'a>(
         }
         Some(Own::Gz) => {
             let mut f = File::open(long(file))?;
-            super::gz_head(&mut f);
             let (tx, from) = std::sync::mpsc::sync_channel(8);
             std::thread::spawn(move || {
                 let gone = |_| std::io::Error::other("nobody reads it");
-                let r =
-                    super::inflate::inflate(&mut f, &mut |p| tx.send(Ok(p.to_vec())).map_err(gone));
+                let r = super::gunzip(&mut f, &mut |p| tx.send(Ok(p.to_vec())).map_err(gone));
                 if let Err(e) = r {
                     let _ = tx.send(Err(e));
                 }
@@ -284,10 +282,12 @@ pub fn walk<'a>(
                 now: Vec::new(),
                 at: 0,
             };
-            return match read(&mut p, each, on)? {
-                true => Ok(()),
-                false => Err(in_the_middle()),
-            };
+            if !read(&mut p, each, on)? {
+                return Err(in_the_middle());
+            }
+            // Whether all of it was right, is said at the end.
+            std::io::copy(&mut p, &mut std::io::sink())?;
+            return Ok(());
         }
         None => {}
     }
@@ -395,11 +395,14 @@ fn read<'a>(
         if let Some(n) = of("size").and_then(|s| s.parse().ok()) {
             size = n;
         }
+        if size > 1 << 60 {
+            return Err(Fail::Other("The archive is damaged".into()));
+        }
         let secs = of("mtime").and_then(|s| s.split('.').next()?.parse::<i64>().ok());
         let secs = secs.unwrap_or_else(|| octal(&h[136..148]) as i64);
-        let modified = u64::try_from(secs + UNIX as i64)
+        let modified = u64::try_from(secs.saturating_add(UNIX as i64))
             .ok()
-            .map(|s| s * 10_000_000);
+            .map(|s| s.saturating_mul(10_000_000));
         let what = match h[156] {
             _ if more.iter().any(|r| r.0.starts_with("GNU.sparse")) => What::Other,
             b'0' | 0 | b'7' if name.ends_with('/') => What::Folder,

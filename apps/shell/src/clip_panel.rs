@@ -25,6 +25,8 @@ pub const PASTE: u32 = WM_APP + 101;
 pub const CLOSED: u32 = WM_APP + 102;
 pub const HIDE: u32 = WM_APP + 103;
 const FRAME: u32 = WM_APP + 104;
+/// To the dock: something that was copied is read.
+pub const COPIED: u32 = WM_APP + 105;
 
 const W: f32 = 380.0;
 const H: f32 = 520.0;
