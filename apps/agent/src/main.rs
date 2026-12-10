@@ -381,11 +381,13 @@ impl Helper {
         let Some(win) = cx.win else { return };
         *state = State::Runs;
         let (action, number, tx) = (action.clone(), self.number, self.words.0.clone());
+        let doing = crow_ui::doing::Doing::begin();
         let spawned = std::thread::Builder::new()
             .name("agent-card".into())
             .spawn(move || {
                 let _com = crow_win32::com::init_sta();
                 let r = action.run();
+                drop(doing);
                 if tx.send(Word::Ran(number, i, r)).is_ok() {
                     win.post(READY, 0, 0);
                 }
@@ -1133,7 +1135,12 @@ fn main() -> ExitCode {
             false => app::run(o, r, h),
         }
     };
-    match go() {
+    let end = go();
+    // A service that is being restarted starts again.
+    while crow_ui::doing::any() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    match end {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("fatal: {e}");

@@ -97,16 +97,7 @@ fn change(name: &str, what: &str) -> crow_win32::Result<()> {
     match what {
         "start" => services::start(name),
         "stop" => services::stop(name),
-        "restart" => {
-            // Those that stopped with it come back with it.
-            let others = services::needed_by(name);
-            let done = services::stop(name).and_then(|()| services::start(name));
-            // Also those that had stopped already when another would not.
-            for o in others.iter().rev() {
-                let _ = services::start(o);
-            }
-            done
-        }
+        "restart" => services::restart(name),
         "automatic" => services::set_start(name, StartType::Automatic),
         "delayed" => services::set_start(name, StartType::AutomaticDelayed),
         "manual" => services::set_start(name, StartType::Manual),

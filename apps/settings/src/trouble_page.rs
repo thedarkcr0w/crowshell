@@ -1244,6 +1244,9 @@ fn restart_services(list: &[(&str, StartType)]) -> u32 {
             r = Err(e);
         }
     }
+    // Those that need them stop too.
+    let needed = list.iter().rev().flat_map(|(n, _)| services::needed_by(n));
+    let others: Vec<String> = needed.collect();
     for (name, _) in list.iter().rev() {
         let _ = services::stop(name); // some may not be stopped, and need not
     }
@@ -1251,6 +1254,9 @@ fn restart_services(list: &[(&str, StartType)]) -> u32 {
         if let Err(e) = services::start(name) {
             r = Err(e);
         }
+    }
+    for o in others.iter().rev() {
+        let _ = services::start(o);
     }
     elevated::code_of(&r)
 }
@@ -1292,21 +1298,26 @@ pub fn job(what: &str, args: &[&str], t: &mut Teller) -> Option<u32> {
             list => restart_services(list),
         },
         ("clear-printing", []) => {
-            if let Err(e) = services::stop("Spooler") {
-                return Some(elevated::code_of(&Err(e)));
+            let others = services::needed_by("Spooler");
+            let stopped = services::stop("Spooler");
+            if stopped.is_ok() {
+                empty(&root().join(r"System32\spool\PRINTERS"));
             }
-            empty(&root().join(r"System32\spool\PRINTERS"));
-            elevated::code_of(&services::start("Spooler"))
+            // Also when it would not stop in time.
+            let started = services::start("Spooler");
+            for o in others.iter().rev() {
+                let _ = services::start(o);
+            }
+            elevated::code_of(&stopped.and(started))
         }
         ("clear-updates", []) => {
-            for s in ["wuauserv", "BITS"] {
-                if let Err(e) = services::stop(s) {
-                    return Some(elevated::code_of(&Err(e)));
-                }
+            let stopped = services::stop("wuauserv").and_then(|()| services::stop("BITS"));
+            if stopped.is_ok() {
+                empty(&downloads());
             }
-            empty(&downloads());
             // The others start by themselves when they are needed.
-            elevated::code_of(&services::start("wuauserv"))
+            let started = services::start("wuauserv");
+            elevated::code_of(&stopped.and(started))
         }
         // `sfc` says in words how it went; its exit code is not documented.
         ("files-look", []) => tool("sfc.exe", "/verifyonly", t).map_or_else(|e| e, |_| 0),

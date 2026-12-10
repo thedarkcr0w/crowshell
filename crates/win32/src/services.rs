@@ -326,6 +326,18 @@ pub fn stop(name: &str) -> crate::Result<()> {
     stop_one(&svc)
 }
 
+/// Stops a service and starts it again, with those that had to stop for it (worker threads
+/// only). It is started also when it would not stop in time: it may have done so since.
+pub fn restart(name: &str) -> crate::Result<()> {
+    let others = needed_by(name);
+    let stopped = stop(name);
+    let started = start(name);
+    for o in others.iter().rev() {
+        let _ = start(o);
+    }
+    stopped.and(started)
+}
+
 fn stop_one(svc: &Handle) -> crate::Result<()> {
     let mut st = SERVICE_STATUS::default();
     // SAFETY: a live handle with the right to stop; `st` outlives the calls.
