@@ -14,12 +14,13 @@ use windows::Win32::System::TaskScheduler::{
     IMonthlyDOWTrigger, IMonthlyTrigger, IRegisteredTask, ISessionStateChangeTrigger, ITaskFolder,
     ITaskService, ITrigger, IWeeklyTrigger, TASK_ACTION_COM_HANDLER, TASK_ACTION_EXEC,
     TASK_ACTION_SEND_EMAIL, TASK_ACTION_SHOW_MESSAGE, TASK_CONSOLE_CONNECT,
-    TASK_CONSOLE_DISCONNECT, TASK_ENUM_HIDDEN, TASK_REMOTE_CONNECT, TASK_REMOTE_DISCONNECT,
-    TASK_RUNLEVEL_HIGHEST, TASK_SESSION_LOCK, TASK_SESSION_UNLOCK, TASK_STATE_DISABLED,
-    TASK_STATE_QUEUED, TASK_STATE_READY, TASK_STATE_RUNNING, TASK_TRIGGER_BOOT, TASK_TRIGGER_DAILY,
-    TASK_TRIGGER_EVENT, TASK_TRIGGER_IDLE, TASK_TRIGGER_LOGON, TASK_TRIGGER_MONTHLY,
-    TASK_TRIGGER_MONTHLYDOW, TASK_TRIGGER_REGISTRATION, TASK_TRIGGER_SESSION_STATE_CHANGE,
-    TASK_TRIGGER_TIME, TASK_TRIGGER_WEEKLY, TaskScheduler,
+    TASK_CONSOLE_DISCONNECT, TASK_CREATE_OR_UPDATE, TASK_ENUM_HIDDEN, TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_REMOTE_CONNECT, TASK_REMOTE_DISCONNECT, TASK_RUNLEVEL_HIGHEST, TASK_SESSION_LOCK,
+    TASK_SESSION_UNLOCK, TASK_STATE_DISABLED, TASK_STATE_QUEUED, TASK_STATE_READY,
+    TASK_STATE_RUNNING, TASK_TRIGGER_BOOT, TASK_TRIGGER_DAILY, TASK_TRIGGER_EVENT,
+    TASK_TRIGGER_IDLE, TASK_TRIGGER_LOGON, TASK_TRIGGER_MONTHLY, TASK_TRIGGER_MONTHLYDOW,
+    TASK_TRIGGER_REGISTRATION, TASK_TRIGGER_SESSION_STATE_CHANGE, TASK_TRIGGER_TIME,
+    TASK_TRIGGER_WEEKLY, TaskScheduler,
 };
 use windows::Win32::System::Variant::{VARIANT, VariantTimeToSystemTime};
 use windows::Win32::UI::Shell::SHLoadIndirectString;
@@ -636,6 +637,75 @@ pub fn end(path: &str) -> crate::Result<()> {
     unsafe { find(path)?.Stop(0) }
 }
 
+/// How a task is, if there is one of that path: whether it is on, and when it last ran.
+pub fn look(path: &str) -> Option<(bool, Option<u64>)> {
+    let t = read(&find(path).ok()?, "")?;
+    Some((t.state != State::Off, t.last))
+}
+
+/// How often a task of ours runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Often {
+    Daily,
+    Weekly,
+}
+
+/// A task that runs `program` with `args` as this user, at noon or as soon as the PC is on
+/// after that; not while it runs on battery. (Pure; unit tested.)
+/// <https://learn.microsoft.com/en-us/windows/win32/taskschd/task-scheduler-schema>
+fn task_xml(about: &str, program: &str, args: &str, often: Often) -> String {
+    let x = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let when = match often {
+        Often::Daily => "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>",
+        Often::Weekly => {
+            "<ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek><Sunday/></DaysOfWeek></ScheduleByWeek>"
+        }
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<RegistrationInfo><Author>CrowShell</Author><Description>{}</Description></RegistrationInfo>
+<Triggers><CalendarTrigger><StartBoundary>2026-01-04T12:00:00</StartBoundary><Enabled>true</Enabled>{when}</CalendarTrigger></Triggers>
+<Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT1H</ExecutionTimeLimit><Priority>7</Priority></Settings>
+<Actions Context="Author"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions>
+</Task>"#,
+        x(about),
+        x(program),
+        x(args)
+    )
+}
+
+/// Makes such a task at `path`, in place of one that is there.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-itaskfolder-registertask>
+pub fn register(
+    path: &str,
+    about: &str,
+    program: &str,
+    args: &str,
+    often: Often,
+) -> crate::Result<()> {
+    let xml = task_xml(about, program, args, often);
+    let no = VARIANT::default();
+    // SAFETY: live interfaces; empty variants: this user, no password, the usual rights.
+    unsafe {
+        service()?.GetFolder(&BSTR::from("\\"))?.RegisterTask(
+            &BSTR::from(path),
+            &BSTR::from(xml.as_str()),
+            TASK_CREATE_OR_UPDATE.0,
+            &no,
+            &no,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &no,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn set_enabled(path: &str, on: bool) -> crate::Result<()> {
     // SAFETY: live interface.
     unsafe { find(path)?.SetEnabled(VARIANT_BOOL::from(on)) }
@@ -655,6 +725,14 @@ pub fn delete(path: &str) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tasks_are_told_in_xml() {
+        let x = task_xml("a", r"C:\A & B\c.exe", "--clean <x>", Often::Weekly);
+        assert!(x.contains(r"<Command>C:\A &amp; B\c.exe</Command>"));
+        assert!(x.contains("<Arguments>--clean &lt;x&gt;</Arguments>"));
+        assert!(x.contains("<Sunday/>") && !x.contains("ScheduleByDay"));
+    }
 
     #[test]
     fn durations_in_words() {

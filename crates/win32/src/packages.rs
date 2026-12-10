@@ -1,18 +1,28 @@
-//! Packaged ("Store") apps of this user: listing them and removing one. Blocks: worker threads
+//! Packaged ("Store") apps of this user: listing them, removing, closing, repairing and
+//! resetting one. Blocks: worker threads
 //! in a multithreaded apartment only.
 //!
 //! - <https://learn.microsoft.com/en-us/uwp/api/windows.management.deployment.packagemanager.findpackagesforuser>
 //! - <https://learn.microsoft.com/en-us/uwp/api/windows.management.deployment.packagemanager.removepackageasync>
 //! - <https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.package>
+//! - <https://learn.microsoft.com/en-us/uwp/api/windows.management.deployment.packagemanager.registerpackagebyfullnameasync>
+//! - <https://learn.microsoft.com/en-us/uwp/api/windows.management.core.applicationdatamanager.createforpackagefamily>
+//! - <https://learn.microsoft.com/en-us/uwp/api/windows.storage.applicationdata.clearasync>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ipackagedebugsettings-terminateallprocesses>
 
 use windows::ApplicationModel::{Package, PackageSignatureKind};
-use windows::Management::Deployment::PackageManager;
+use windows::Management::Core::ApplicationDataManager;
+use windows::Management::Deployment::{DeploymentOptions, DeploymentResult, PackageManager};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::{IPackageDebugSettings, PackageDebugSettings};
 use windows::core::HSTRING;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct App {
     /// For [`remove`].
     pub full_name: String,
+    /// Its name in any version, for [`reset`] and [`commands`].
+    pub family: String,
     pub name: String,
     pub publisher: String,
     pub version: String,
@@ -56,6 +66,7 @@ fn read(p: &Package) -> Option<App> {
         .and_then(|u| file_of(&u.to_string_lossy()));
     Some(App {
         full_name: text(id.FullName()),
+        family: text(id.FamilyName()),
         name,
         publisher: text(p.PublisherDisplayName()),
         version: format!("{}.{}.{}.{}", v.Major, v.Minor, v.Build, v.Revision),
@@ -95,6 +106,66 @@ pub fn remove(full_name: &str) -> Result<(), String> {
         .and_then(|m| m.RemovePackageAsync(&HSTRING::from(full_name)))
         .and_then(|op| op.join())
         .map_err(|e| e.message())?;
+    ended(r)
+}
+
+/// Ends everything of an app that runs.
+pub fn close(full_name: &str) -> crate::Result<()> {
+    // SAFETY: COM is initialized on this thread (the module's contract).
+    unsafe {
+        let s: IPackageDebugSettings =
+            CoCreateInstance(&PackageDebugSettings, None, CLSCTX_INPROC_SERVER)?;
+        s.TerminateAllProcesses(&HSTRING::from(full_name))
+    }
+}
+
+/// Sets an app up again from what is installed of it; what it saved stays.
+pub fn repair(full_name: &str) -> Result<(), String> {
+    let r = PackageManager::new()
+        .and_then(|m| {
+            m.RegisterPackageByFullNameAsync(
+                &HSTRING::from(full_name),
+                None,
+                DeploymentOptions::ForceApplicationShutdown,
+            )
+        })
+        .and_then(|op| op.join())
+        .map_err(|e| e.message())?;
+    ended(r)
+}
+
+/// Deletes everything an app saved for this user: it starts as if it were new.
+pub fn reset(family: &str) -> crate::Result<()> {
+    ApplicationDataManager::CreateForPackageFamily(&HSTRING::from(family))?
+        .ClearAllAsync()?
+        .join()
+}
+
+/// The words an app can be started by in a terminal: "wt.exe".
+/// <https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/desktop-to-uwp-extensions#alias>
+pub fn commands(family: &str) -> Vec<String> {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let dir = std::path::PathBuf::from(local)
+        .join(r"Microsoft\WindowsApps")
+        .join(family);
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let names = read.flatten().map(|e| e.file_name());
+    let mut v: Vec<String> = names.map(|n| n.to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+/// Where an app keeps what it saves.
+pub fn data_folder(family: &str) -> Option<std::path::PathBuf> {
+    let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(local.join("Packages").join(family))
+}
+
+fn ended(r: DeploymentResult) -> Result<(), String> {
     match r.ExtendedErrorCode() {
         Ok(e) if e.is_err() => Err(r
             .ErrorText()
