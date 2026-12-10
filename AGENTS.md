@@ -161,6 +161,9 @@ default), `ipc`.
   doesn't answer for dead. `files::drives()` is for worker threads only (`drives_here()` else).
 - **Files are written whole**: the user's with `crow_win32::saving`, settings by `crow_config`;
   unsaved work of a window with `crow_ui::draft`. Never overwrite what could not be read.
+- Settings' and Manage's workers: `then` (`act` in Manage) is for what the user asked for and runs
+  to its end, also after the window is closed (`crow_ui::doing`); `run` is for reading. A page's
+  `groups()` never takes a worker's results.
 - A click confirms (`Armed`) only right after the first one, on the same thing: rows are told
   by what they are, not by their number.
 - `println!` and `eprintln!` are `crow_win32`'s (`say.rs`), which never end the program.
