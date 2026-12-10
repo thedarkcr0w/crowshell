@@ -72,6 +72,13 @@ fn place() -> Option<PathBuf> {
     Some(PathBuf::from(dir).join("CrowShell").join(TASKS))
 }
 
+/// This program is that copy, which Windows may start with an administrator's rights without
+/// asking: what any program can write (the environment) must not make it write anywhere.
+pub(crate) fn standing_in() -> bool {
+    let me = std::env::current_exe().ok();
+    me.is_some() && me == place()
+}
+
 /// The copy is another version than the Tasks at `from`.
 pub fn outdated(from: &Path) -> bool {
     let read = |p: &Path| std::fs::read(p).ok();
