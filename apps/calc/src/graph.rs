@@ -302,8 +302,8 @@ impl Graph {
                 ui.c.line((a.x, y), (a.right(), y), shade(k), 1.0);
             }
             // The numbers, along the axes or the edge nearest to them.
-            let ax = (self.at_x(0.0) as f32).clamp(a.x + 40.0, a.right() - 4.0);
-            let ay = (self.at_y(0.0) as f32).clamp(a.y, a.bottom() - 18.0);
+            let ax = (self.at_x(0.0) as f32).min(a.right() - 4.0).max(a.x + 40.0);
+            let ay = (self.at_y(0.0) as f32).min(a.bottom() - 18.0).max(a.y);
             for (k, v) in lines(left, right) {
                 if k % 5 == 0 && k != 0 {
                     let x = self.at_x(v) as f32;

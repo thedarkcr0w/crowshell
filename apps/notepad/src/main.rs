@@ -1434,7 +1434,7 @@ impl Notepad {
         self.tab_scroll = self.tab_scroll.clamp(0.0, most);
         if !matches!(self.drag, Drag::Tab(_)) {
             let (a, b) = (before, before + widths[self.active]);
-            self.tab_scroll = self.tab_scroll.clamp((b - room).max(0.0), a.max(0.0));
+            self.tab_scroll = self.tab_scroll.max(b - room).min(a).max(0.0);
         }
         let scroll = self.tab_scroll;
         self.tabs.clear();

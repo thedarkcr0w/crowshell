@@ -314,11 +314,13 @@ impl Field {
         };
         let caret = l.caret(to_unit(&self.text, self.caret));
         let (w, h) = l.size();
+        // (Not `clamp`: there may be no room at all.)
         self.scroll = self
             .scroll
             .min(w + 2.0 - area.w)
-            .max(0.0)
-            .clamp((caret.x + 2.0 - area.w).max(0.0), caret.x.max(0.0));
+            .max(caret.x + 2.0 - area.w)
+            .min(caret.x)
+            .max(0.0);
         let free = if right {
             (area.w - w - 2.0).max(0.0)
         } else {
