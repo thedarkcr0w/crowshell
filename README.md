@@ -1,55 +1,295 @@
 # CrowShell
 
-CrowShell is a desktop environment for Windows 11 (x64), written in native Rust. It gives
-you one look and one place for the things Windows spreads over four generations of windows:
-a floating dock, a launcher, a file manager, Settings, Task Manager and the MMC consoles,
-plus the small programs and desktop touches that Windows XP and 7 had and 11 lost. It runs
-fine beside Explorer, and it can also run without it.
+Windows UI sucks. It has always sucked, and it has gotten worse with each new version of Windows. It finally got me to look at it and say "Fine, I will do it myself", so here we are.
 
-There is no web runtime anywhere: no WebView2, Electron, HTML or JavaScript. Windows are drawn
-with Direct2D and DirectWrite, and nothing is sent over the network unless you ask for it
-(the optional PC helper downloads a language model only when you click to).
+I make this for my own machines. I also plan to make a custom Windows ISO that strips out the original Windows UI and puts this shell in its place. **Coming soon.**
 
-## What it replaces
+![The CrowShell desktop with the Aurora theme](docs/images/desktop.webp)
 
-- The taskbar, Start menu, notification area, Alt+Tab, Task View, quick settings, the calendar
-  and notification panel, the emoji picker and clipboard history (the dock and launcher).
-- File Explorer, its copy dialogs, Properties and Open with (Files); the desktop's icons.
-- Settings and Control Panel (Settings), Task Manager (Tasks), Device Manager, Disk Management,
-  Event Viewer, Task Scheduler, environment variables and Registry Editor (Manage).
-- Terminal and console windows (Terminal), Photos, Windows Media Player and Films & TV (Player).
-- Notepad, Paint, Calculator, WordPad, Character Map, Sound Recorder, Clock, Magnifier, the
-  On-Screen Keyboard, Sticky Notes, Snipping Tool and screen recording, the color picker,
-  printing and scanning.
-- What Windows 7 and XP had: Aero glass, desktop gadgets, Aero Peek, Shake and Flip 3D, jump
-  lists, screen savers, sound schemes, mouse pointer schemes, Solitaire, FreeCell, Spider,
-  Minesweeper, Hearts and Pinball.
-- Optional: fan control, RGB lighting, settings for some mice and keyboards, and a local
-  language model that helps with questions about the PC.
+CrowShell replaces the taskbar, Start menu, desktop, File Explorer, Settings, Control Panel, Task Manager and pretty much every other program that comes with Windows 11. Explorer doesn't even have to be running. Everything is written from scratch in Rust and looks like it belongs together.
 
-`docs/roadmap-legacy.md` says what is done and what is left; `docs/settings-coverage.md` says
-where each of Windows' settings is.
+**Jump to:** [How fast it is](#how-fast-it-is) · [What it brings back](#what-it-brings-back) · [What's new](#whats-new) · [Everything that gets replaced](#everything-that-gets-replaced) · [Shortcuts](#shortcuts) · [Install](#install) · [What doesn't work yet](#what-doesnt-work-yet)
 
-## Build and install
+![Files and Player open on the desktop](docs/images/windows.webp)
 
-CrowShell needs Windows 11 x64 and the Rust toolchain pinned in `rust-toolchain.toml`
-(`stable-x86_64-pc-windows-msvc`) with the Visual Studio 2022 Build Tools for the linker.
+## How fast it is
+
+Half of Windows 11 is web pages pretending to be programs. There is none of that here. No Electron, no WebView, no HTML, no JavaScript. Every window is drawn straight with Direct2D.
+
+| | RAM | Opens in |
+|---|---|---|
+| Dock (taskbar, Start menu, every panel) | 17 MB | 31 ms |
+| Desktop with wallpaper and icons | 15 MB | 59 ms |
+| Files | | 29 ms |
+| Settings | 8 MB | 29 ms |
+| Tasks | 15 MB | 57 ms |
+| Terminal | 6 MB | 38 ms |
+| Notepad | 8 MB | 26 ms |
+| Calculator | 11 MB | 26 ms |
+| Player, playing a song | 13 MB | |
+| Sticky Notes | 8 MB | |
+
+- The dock and the desktop together take a bit over 30 MB of RAM. The first version of the dock alone took 54 MB, and I keep cutting it down.
+- When you aren't touching it, the dock uses about 0.05 seconds of CPU time per minute.
+- The full install is 27 programs in 45 MB.
+- It draws saved pictures of your wallpaper and icons first and loads everything else after, so there is something on the screen right away instead of a blank desktop.
+- Nothing phones home. No ads, no account, no telemetry, no "recommended" anything.
+
+Measured on a Ryzen 7 9800X3D with Windows 11 25H2. How it was measured is in [docs/measurements](docs/measurements).
+
+## What it brings back
+
+All the good stuff from XP and 7 that Microsoft threw away.
+
+### Desktop gadgets
+
+Clocks, calendars, notes, CPU/GPU/RAM/disk/network meters, a music player, visualizers, slide show, volume mixer and the picture puzzle. Put one on the desktop, fill the whole screen or line them up in a sidebar like in Windows 7.
+
+There are 14 clocks, 7 visualizers and 11 PC meters that come in 7 styles. If you ever used Rainmeter, the 8 themes give you a finished desktop in one click, and you can save and share your own.
+
+| | |
+|---|---|
+| ![Neon theme](docs/images/theme-neon.webp) | ![Paper theme](docs/images/theme-paper.webp) |
+| **Neon** | **Paper** |
+| ![Studio theme](docs/images/theme-studio.webp) | ![Choosing a theme](docs/images/gadgets-themes.webp) |
+| **Studio** | Pick a theme, click once |
+
+<table>
+<tr>
+<td width="68%"><img src="docs/images/gadgets-clocks.webp" alt="Some of the clocks"></td>
+<td width="32%"><img src="docs/images/gadgets-sidebar.webp" alt="The sidebar with PC meters"></td>
+</tr>
+<tr>
+<td>Some of the clocks</td>
+<td>The sidebar</td>
+</tr>
+</table>
+
+### Sticky Notes
+
+The Windows 7 ones: paper on your desktop, no account and no sign in. Bold, lists, checkboxes, colors, reminders and a search through all of them. Deleted notes can be brought back for 30 days.
+
+![Sticky Notes](docs/images/notes.webp)
+
+### Aero glass
+
+Real see-through glass on the dock, the panels and every window. Choose clear, blurry or frosted, then set the color and strength. It's off by default.
+
+Also back:
+
+- **Aero Peek**: hold the pointer over a window in the dock to see only that one.
+- **Aero Shake**: grab a window and shake it to minimize all the others.
+- **Flip 3D**: windows in a stack you scroll through.
+
+![Aero glass settings](docs/images/settings-glass.webp)
+
+### The classic Start menu
+
+Pinned and recent programs on the left, your folders on the right, All Programs and a search box at the bottom. It's a switch in Settings, off by default.
+
+<img src="docs/images/classic-start.webp" alt="The classic Start menu" width="420">
+
+### Themes and screen savers
+
+Luna, Royale Noir, Aero and more. One click changes the wallpaper, colors, sounds and mouse pointers together. Screen savers are back too: Aurora, Bubbles, Ribbons, Pipes, Starfield, 3D Text, Mystify and Photos. They run on the graphics card and go to sleep with the display.
+
+| | |
+|---|---|
+| ![Themes](docs/images/settings-themes.webp) | ![Screen savers](docs/images/settings-saver.webp) |
+| ![Pipes](docs/images/saver-pipes.webp) | ![Ribbons](docs/images/saver-ribbons.webp) |
+| ![Mystify](docs/images/saver-mystify.webp) | ![Aurora](docs/images/saver-aurora.webp) |
+
+### The games
+
+Solitaire, FreeCell, Spider, Minesweeper, Hearts and Pinball. No ads and no subscription for solitaire.
+
+| | |
+|---|---|
+| ![Solitaire](docs/images/game-solitaire.webp) | ![Pinball](docs/images/game-pinball.webp) |
+| ![Hearts](docs/images/game-hearts.webp) | ![Minesweeper](docs/images/game-minesweeper.webp) |
+
+### A proper media player
+
+Albums, playlists, films with subtitles, a ten-band equalizer, no gaps between songs, a mini player and visualizations that go fullscreen.
+
+![Player with a visualization](docs/images/player-now.webp)
+
+### Everything else that came back
+
+- Window names next to the icons, one button per window
+- Taskbar on any edge of the screen, in three sizes, and it can hide itself
+- Quick Launch and folders as menus on the bar
+- Jump lists
+- Seconds on the clock, clocks for other cities, week numbers
+- Sound schemes and a startup sound
+- Mouse pointer schemes
+- A color mixer for your windows
+- Devices and Printers
+- Experience Index
+- WordPad, as Write
+- All the old Folder Options: Send to, New, columns, group by, seven views
+
+## What's new
+
+Things Windows never had, or makes you install ten programs for.
+
+### The dock
+
+Starts as a small floating bar. Everything on it can be switched on, off or moved:
+
+- Download and upload speed
+- CPU, RAM, GPU, VRAM and temperatures
+- Battery of your mouse, keyboard and headset
+- What song is playing, with buttons
+- A focus timer, Caps Lock and Num Lock, uptime
+- App names next to the icons
+
+It can float or fill the whole edge, sit on any side of the screen and show up on every monitor.
+
+![The dock with app names, speeds, meters and batteries](docs/images/dock-names.webp)
+
+![Launcher, quick settings, emoji, Run, notifications and calendar](docs/images/panels.webp)
+
+The launcher finds apps, files and settings as you type, and does math in the search box.
+
+### Fans
+
+Set your fans from Settings. Make groups, name them ("Front Intake"), then pick a fixed speed or draw a curve. If something gets too hot they go to full speed, and if a temperature can't be read your PC takes them back.
+
+Graphics card fans work on NVIDIA. Motherboard fans work on Gigabyte boards without installing anything, and on others if you have PawnIO or LibreHardwareMonitor.
+
+![Fan curve](docs/images/settings-fans.webp)
+
+### RGB, mouse and keyboard
+
+All your lights in one place instead of five programs that fight each other. Mice and keyboards from Logitech, MCHOSE and AJAZZ get their own pages, with things like actuation, rapid trigger, DPI and what each key does.
+
+| | |
+|---|---|
+| ![Keyboard settings](docs/images/settings-keyboard.webp) | ![Lighting](docs/images/settings-lighting.webp) |
+
+### Power plan maker
+
+Every power setting Windows has, including the ones it hides, with an explanation of what each does. Make your own plans, compare two of them and have them switch by themselves when something goes fullscreen, when an app runs or at certain hours.
+
+![Power plan maker](docs/images/settings-plans.webp)
+
+### PC helper
+
+A local AI that helps with problems on your PC. It looks at your hardware and tells you which model to get, or it connects to one that runs on another PC in your house. Nothing leaves your network. It can only look; anything it wants to change is a button you have to press. Off by default.
+
+| | |
+|---|---|
+| ![Asking about the sound](docs/images/pc-helper.webp) | ![Choosing a model](docs/images/settings-agents.webp) |
+
+### Color picker
+
+Win+Shift+C, click anywhere and the color is copied. The editor shows it in every format you could want.
+
+![The color editor](docs/images/colors.webp)
+
+### And more
+
+- **Sensors**: more than 300 of them in Tasks, with a minute of history
+- **Disk usage** in Files: see what's eating your drive
+- **Terminal** with tabs, panes, a command palette and one that slides down from the top
+- **Snap layouts**, window groups, and virtual desktops
+- **Screenshots** with an editor, copying text out of pictures, and screen recording
+- **Storage cleanup** with separate buttons for the Temp folder and the graphics driver cache
+- **Crowfetch**, because of course
+
+## Everything that gets replaced
+
+| Windows | CrowShell |
+|---|---|
+| Taskbar, Start, tray, Alt+Tab, Task View, quick settings, notifications, emoji, clipboard history | **Dock** |
+| File Explorer, the desktop, copy windows, Properties, ZIP, phones | **Files** |
+| Settings and Control Panel | **Settings** (65 pages) |
+| Task Manager, Resource Monitor, Services | **Tasks** |
+| Device Manager, Disk Management, Event Viewer, Task Scheduler, Registry Editor | **Manage** |
+| Windows Terminal, the console | **Terminal** |
+| Photos | **Photos** |
+| Windows Media Player, Films & TV | **Player** |
+| Snipping Tool, Game Bar recording | **Snip** |
+| Notepad, WordPad, Paint, Calculator, Clock, Sound Recorder | **Notepad, Write, Paint, Calculator, Clock, Recorder** |
+| Sticky Notes | **Sticky Notes** |
+| Magnifier, On-Screen Keyboard, Character Map | **Magnifier, Keyboard, Character map** |
+| Print and scan windows | **Print, Scan** |
+| PowerToys Color Picker | **Colors** |
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/files.webp" alt="Files with the preview pane"><br><b>Files.</b> Tabs, preview, search in subfolders, ZIPs and phones as folders, undo for almost everything.</td>
+<td width="50%"><img src="docs/images/tasks.webp" alt="Tasks on its Performance page"><br><b>Tasks.</b> What Task Manager has, plus sensors, network connections, loaded libraries and a process tree.</td>
+</tr>
+<tr>
+<td><img src="docs/images/terminal.webp" alt="Terminal running crowfetch"><br><b>Terminal.</b> PowerShell, Command Prompt, Git Bash and WSL.</td>
+<td><img src="docs/images/photos.webp" alt="Editing a picture in Photos"><br><b>Photos.</b> Opens fast, zooms smoothly, crops and fixes colors.</td>
+</tr>
+<tr>
+<td><img src="docs/images/paint.webp" alt="Paint"><br><b>Paint.</b> Brushes, shapes, text, crop, undo. No AI buttons.</td>
+<td><img src="docs/images/tasks-sensors.webp" alt="Sensors"><br><b>Sensors.</b> Now, lowest, highest, average, and a log to CSV.</td>
+</tr>
+<tr>
+<td><img src="docs/images/manage.webp" alt="Registry in Manage"><br><b>Manage.</b> The old admin consoles in one window. It backs up a registry key before you delete it.</td>
+<td><img src="docs/images/charmap.webp" alt="Character map"><br><b>Character map.</b> Search any symbol by its name.</td>
+</tr>
+</table>
+
+Copying files shows the speed, the time left and one question for everything that clashes:
+
+<img src="docs/images/files-copy.webp" alt="Copying files" width="420">
+
+## Shortcuts
+
+Windows' shortcuts keep working. These are the useful ones:
+
+| Keys | What it does |
+|---|---|
+| Win | Launcher |
+| Win+E / I / R | Files / Settings / Run |
+| Win+A / N | Quick settings / notifications and calendar |
+| Win+V / Win+. | Clipboard history / emoji |
+| Win+Z | Snap layouts |
+| Win+Tab | Task View |
+| Win+Shift+Tab | Flip 3D |
+| Win+Ctrl+D, Left, Right, F4 | Virtual desktops |
+| Win+Shift+S | Screenshot |
+| Win+Alt+R | Record the screen |
+| Win+Shift+C | Color picker |
+| Win+1 to 0 | Open the apps in the dock |
+| Ctrl+Shift+Esc | Tasks |
+
+## Install
+
+You need Windows 11 x64, [Rust](https://rustup.rs) and the Visual Studio 2022 Build Tools.
 
 ```powershell
-cargo build --release          # programs land in target\release
-.\scripts\install.ps1          # build, install for this user, start at sign-in
-.\scripts\install.ps1 -NoBuild # install what is already built
+cargo build --release
+.\scripts\install.ps1 -NoBuild
+```
+
+It installs for your user only and starts when you sign in. To leave the dock, right-click its clock and pick Quit. To remove it all:
+
+```powershell
 .\scripts\install.ps1 -Uninstall
 ```
 
-The installer copies the programs to `%LOCALAPPDATA%\Programs\CrowShell`, adds a sign-in
-entry and Start menu shortcuts for the current user, and touches no other user's settings.
-To try the dock without installing, run `.\target\release\crowshell.exe`; right-click the
-clock and choose Quit to leave it.
+Just want a look? `.\target\release\crowshell.exe` runs the dock without installing anything.
 
-For developers: `AGENTS.md` describes the code and the rules it follows, and `docs/` holds the
-specification and the decisions behind it.
+## What doesn't work yet
+
+I'm still working on this every day, and a lot of it is fresh and barely tested. What's missing right now:
+
+- The sign-in screen, lock screen and UAC prompts are still Windows' own.
+- Other programs still show Windows' own Open and Save windows.
+- Without Explorer some Store apps won't start.
+- Display scale can only be changed in Windows.
+- Printing and scanning have never met a real printer or scanner.
+- The custom ISO.
+
+Want to know how it's built? [AGENTS.md](AGENTS.md) explains the code, [docs/spec](docs/spec) has the plan and [docs/adr](docs/adr) the decisions. The pictures here are drawn by the programs themselves, with made-up files and songs.
 
 ## License
 
-CrowShell is licensed under [CC BY-NC-SA 4.0](LICENSE) (Creative Commons Attribution-NonCommercial-ShareAlike 4.0).
+CrowShell is licensed under [CC BY-NC-SA 4.0](LICENSE) (Creative Commons Attribution-NonCommercial-ShareAlike 4.0). Use it, change it and share it, just don't sell it.
