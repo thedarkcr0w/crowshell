@@ -6,8 +6,11 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/shell/context>
 //! - <https://learn.microsoft.com/en-us/windows/win32/sysinfo/hkey-classes-root-key>
 //!
-//! Programs that name Explorer itself (`explorer.exe /select,...`) go on starting it: nothing
-//! that is documented changes that.
+//! What this does not cover: programs that name Explorer itself (`explorer.exe /select,...`)
+//! or have the shell select a file in a folder (`SHOpenFolderAndSelectItems`) go on starting
+//! it, and nothing that is documented changes that; nor does it cover what is no folder of
+//! the file system (the Recycle Bin, libraries), which is of the class `Folder`. The dock
+//! takes care of those when Explorer is off (`apps/shell`, `foreign.rs`).
 
 use std::path::PathBuf;
 
@@ -49,6 +52,10 @@ fn wanted(files: &str) -> Vec<(String, &'static str, Option<String>)> {
         v.push((format!(r"{k}\shell"), "", Some("open".to_string())));
         v.push((verb.clone(), "", Some(command(k, files))));
         // It would come before the command.
+        v.push((verb, "DelegateExecute", None));
+        // Some programs ask for this one.
+        let verb = format!(r"{k}\shell\explore\command");
+        v.push((verb.clone(), "", Some(command(k, files))));
         v.push((verb, "DelegateExecute", None));
     }
     v
@@ -207,6 +214,9 @@ pub fn turn_off() -> crate::Result<()> {
                     format!("made\t{k}\\shell\\open\n"),
                     format!("made\t{k}\\shell\\open\\command\n"),
                     format!("value\t{k}\\shell\\open\\command\t\tnone\n"),
+                    format!("made\t{k}\\shell\\explore\n"),
+                    format!("made\t{k}\\shell\\explore\\command\n"),
+                    format!("value\t{k}\\shell\\explore\\command\t\tnone\n"),
                 ]
             })
             .collect(),
@@ -234,7 +244,7 @@ mod tests {
         assert_eq!(command("Directory", r"C:\f.exe"), r#""C:\f.exe" "%1""#);
         assert_eq!(command("Drive", r"C:\f.exe"), r#""C:\f.exe" "%1\""#);
         let v = wanted("f");
-        assert_eq!(v.len(), 6);
+        assert_eq!(v.len(), 10);
         assert!(v.iter().all(|w| !w.0.contains(['\t', '\n'])));
     }
 }

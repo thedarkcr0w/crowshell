@@ -48,6 +48,7 @@ mod emoji_panel;
 mod emoji_pictures;
 mod file_search;
 mod flip;
+mod foreign;
 mod glass;
 mod gpu;
 mod jump;
@@ -326,6 +327,13 @@ const PREVIEW_GRACE_MS: u32 = 250;
 /// Margin around the tooltip box for its shadow, in DIPs.
 const TIP_MARGIN: f32 = 12.0;
 
+/// How long until Explorer may be closed, milliseconds.
+fn close_wait() -> u32 {
+    let since = crow_win32::session::signed_in_for().unwrap_or(CLOSE_AFTER_SIGN_IN);
+    let wait = CLOSE_AFTER_SIGN_IN.saturating_sub(since).as_millis() as u32;
+    wait.max(CLOSE_MS)
+}
+
 fn debug() -> bool {
     std::env::var_os("CROWSHELL_DEBUG").is_some()
 }
@@ -482,6 +490,12 @@ struct App {
     explorer_tray: Option<Hwnd>,
     /// The user asked for Explorer, which is starting.
     calling_explorer: bool,
+    /// They did once: it is not closed again.
+    explorer_wanted: bool,
+    /// How often an Explorer nobody asked for was closed again.
+    closed_again: u32,
+    /// Folder windows of Explorer's that are being taken over.
+    taken: Vec<Hwnd>,
     /// The hour the desktop's icons were last remembered in, and whether the dock has run
     /// for a minute.
     remembered: Option<u16>,
@@ -611,6 +625,9 @@ impl App {
             explorer: true,
             explorer_tray: None,
             calling_explorer: false,
+            explorer_wanted: false,
+            closed_again: 0,
+            taken: Vec::new(),
             remembered: None,
             settled: false,
             own_work: Vec::new(),
@@ -916,9 +933,7 @@ impl App {
         self.correct_colors();
         self.check_night(win);
         if self.explorer && self.settings.without_explorer {
-            let since = crow_win32::session::signed_in_for().unwrap_or(CLOSE_AFTER_SIGN_IN);
-            let wait = CLOSE_AFTER_SIGN_IN.saturating_sub(since).as_millis() as u32;
-            win.set_timer(TIMER_CLOSE, wait.max(CLOSE_MS));
+            win.set_timer(TIMER_CLOSE, close_wait());
         }
         win.post(RELAYOUT, 0, 0);
     }
@@ -2554,7 +2569,11 @@ impl App {
     /// visible, or there is no taskbar and no desktop.
     fn on_shell_changed(&mut self, win: Win) {
         win.kill_timer(TIMER_SHELL);
+        let was = self.explorer;
         self.look_for_explorer();
+        if self.explorer && !was {
+            self.explorer_came(win);
+        }
         if debug() {
             eprintln!("shell: Explorer is running: {}", self.explorer);
         }
@@ -3690,7 +3709,7 @@ impl WindowHandler for App {
             }
             id if id == self.ping && id != 0 => Some(ALIVE),
             WM_TIMER if m.wparam == TIMER_CLOSE => {
-                // Once: an Explorer that is started again later was wanted.
+                // Once; `explorer_came` says when it is closed again.
                 win.kill_timer(TIMER_CLOSE);
                 if self.settings.without_explorer
                     && crow_win32::taskbar::primary().is_some()
@@ -3974,6 +3993,7 @@ impl WindowHandler for App {
                     win.set_timer(TIMER_PARK, PARK_MS);
                 }
                 self.follow_tray_menu(&events);
+                self.look_for_folders(&events);
                 if let Some(s) = &self.stock
                     && events.iter().any(|e| {
                         e.event == winevent::EVENT_OBJECT_SHOW

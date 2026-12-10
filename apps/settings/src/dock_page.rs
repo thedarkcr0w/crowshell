@@ -57,8 +57,9 @@ const EXTRAS: usize = 14;
 const TASKBAR: usize = 15;
 const NO_EXPLORER: usize = 16;
 const CLASSIC: usize = 17;
+const FOLDERS: usize = 18;
 
-const SWITCHES: [Switch; 18] = [
+const SWITCHES: [Switch; 19] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -167,6 +168,13 @@ const SWITCHES: [Switch; 18] = [
         title: "Classic start menu",
         sub: "Start opens Windows 7's two columns in place of the launcher",
         flag: |s| &mut s.classic_start,
+    },
+    Switch {
+        glyph: '\u{E8B7}',
+        title: "Folders of other programs open in Files",
+        sub: "While Explorer is off: its window for \u{201C}Show in folder\u{201D} is closed, \
+              and Files shows the folder",
+        flag: |s| &mut s.folder_windows,
     },
 ];
 
@@ -393,7 +401,12 @@ impl Source for DockPage {
             ),
             Group::new(
                 "CrowShell",
-                vec![sign_in, switch(&s, TASKBAR), switch(&s, NO_EXPLORER)],
+                vec![
+                    sign_in,
+                    switch(&s, TASKBAR),
+                    switch(&s, NO_EXPLORER),
+                    switch(&s, FOLDERS),
+                ],
             ),
         ]
     }

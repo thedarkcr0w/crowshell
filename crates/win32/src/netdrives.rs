@@ -237,7 +237,9 @@ fn kept_user(letter: &str) -> String {
     use crate::registry::{Key, Root, value};
     let key = Key::new(Root::CurrentUser, &format!(r"Network\{}", &letter[..1]));
     let user = value(&key, "UserName").ok().flatten();
-    user.map(|v| v.text()).filter(|u| u != "0").unwrap_or_default()
+    user.map(|v| v.text())
+        .filter(|u| u != "0")
+        .unwrap_or_default()
 }
 
 /// Connects a kept drive again, with the password Windows remembers. It stays kept.

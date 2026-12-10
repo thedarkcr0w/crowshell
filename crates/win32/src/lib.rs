@@ -64,6 +64,7 @@ pub mod files;
 pub mod filesapp;
 pub mod firewall;
 pub mod folderverb;
+pub mod folderwin;
 pub mod fonts;
 pub mod gamepad;
 pub mod gaming;
