@@ -6,9 +6,9 @@
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WIN32_ERROR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WIN32_ERROR};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    CREATE_NO_WINDOW, GetExitCodeProcess, GetProcessId, INFINITE, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -18,6 +18,17 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, w};
 
 pub use crate::elevation::elevated as already;
+
+/// What a console program run without a window says, and its exit code.
+pub fn says(program: &str, args: &[&str]) -> std::io::Result<(u32, String)> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let code = out.status.code().unwrap_or(1) as u32;
+    Ok((code, String::from_utf8_lossy(&out.stdout).into_owned()))
+}
 
 /// Runs a console program without a window and waits for it: its exit code.
 pub fn quietly(program: &str, args: &str) -> crate::Result<u32> {
@@ -42,6 +53,39 @@ pub fn run(program: &str, args: &str) -> crate::Result<u32> {
     if already() {
         return quietly(program, args);
     }
+    start(program, args)?.wait()
+}
+
+/// A process that was started elevated.
+pub(crate) struct Started(HANDLE);
+
+impl Started {
+    pub(crate) fn id(&self) -> u32 {
+        // SAFETY: the process handle is ours until dropped.
+        unsafe { GetProcessId(self.0) }
+    }
+
+    /// Waits until it ends: its exit code.
+    pub(crate) fn wait(&self) -> crate::Result<u32> {
+        let mut code = 0u32;
+        // SAFETY: the process handle is ours until dropped; an out-pointer to a local.
+        unsafe {
+            WaitForSingleObject(self.0, INFINITE);
+            GetExitCodeProcess(self.0, &mut code)?;
+        }
+        Ok(code)
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        // SAFETY: ours, closed once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Starts a program as [`run`] does, after Windows' prompt.
+pub(crate) fn start(program: &str, args: &str) -> crate::Result<Started> {
     let program = crate::wide(program);
     let args = crate::wide(args);
     let mut info = SHELLEXECUTEINFOW {
@@ -53,19 +97,11 @@ pub fn run(program: &str, args: &str) -> crate::Result<u32> {
         nShow: SW_HIDE.0,
         ..Default::default()
     };
-    // SAFETY: `info` and its strings outlive the call; the process handle it returns is ours,
-    // waited for and closed once.
-    unsafe {
-        ShellExecuteExW(&mut info)?;
-        if info.hProcess.is_invalid() {
-            return Err(crate::Error::empty());
-        }
-        WaitForSingleObject(info.hProcess, INFINITE);
-        let mut code = 0u32;
-        let r = GetExitCodeProcess(info.hProcess, &mut code);
-        let _ = CloseHandle(info.hProcess);
-        r?;
-        Ok(code)
+    // SAFETY: `info` and its strings outlive the call; the process handle it returns is ours.
+    unsafe { ShellExecuteExW(&mut info)? };
+    match info.hProcess.is_invalid() {
+        true => Err(crate::Error::empty()),
+        false => Ok(Started(info.hProcess)),
     }
 }
 

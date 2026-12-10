@@ -33,6 +33,7 @@ const DISK: u128 = 0x0012ee47_9041_4b5d_9b77_535fba8b1442;
 const USB: u128 = 0x2a737441_1930_4402_8d77_b2bebba308a3;
 const PCIE: u128 = 0x501a4d13_42af_4429_9fd1_a8218c268e20;
 const PROCESSOR: u128 = 0x54533251_82be_4824_96c1_47b60b740d00;
+const NONE: u128 = 0xfea3413e_7e05_4911_9a71_700331f1c294;
 
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -62,6 +63,9 @@ pub enum Setting {
     CpuMost,
     /// 0 the processor slows down first, 1 the fans turn faster first.
     Cooling,
+    /// The password is asked for after sleep: 0 no, 1 yes.
+    /// <https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/no-subgroup-settings-prompt-for-password-on-resume>
+    Password,
 }
 
 impl Setting {
@@ -80,6 +84,7 @@ impl Setting {
             Setting::PcieSaving => (PCIE, 0xee12f906_d277_404b_b6da_e5fa1a576df5),
             Setting::CpuMost => (PROCESSOR, 0xbc5038f7_23e0_4960_96da_33abaf5935ec),
             Setting::Cooling => (PROCESSOR, 0x94d3a615_a899_4ac5_ae2b_e4d8f634367f),
+            Setting::Password => (NONE, 0x0e796bdb_100d_47d6_a2d5_f7d2daa51f51),
         };
         (GUID::from_u128(group), GUID::from_u128(id))
     }
@@ -324,6 +329,7 @@ mod tests {
         assert!(read(Setting::Screen).is_some());
         assert!(read(Setting::CpuMost).is_some_and(|v| (1..=100).contains(&v.0)));
         assert!(read(Setting::PowerButton).is_some_and(|v| v.0 <= 4));
+        assert!(read(Setting::Password).is_none_or(|v| v.0 <= 1));
         let _ = (status(), can());
     }
 }

@@ -25,7 +25,7 @@ pub struct Account {
 }
 
 /// Memory the Net functions returned.
-struct NetBuffer(*mut u8);
+pub(crate) struct NetBuffer(pub(crate) *mut u8);
 
 impl Drop for NetBuffer {
     fn drop(&mut self) {
@@ -34,7 +34,7 @@ impl Drop for NetBuffer {
     }
 }
 
-fn text(p: PWSTR) -> String {
+pub(crate) fn text(p: PWSTR) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -159,12 +159,18 @@ fn online(name: &str) -> Option<String> {
 }
 
 /// What the Net functions' errors mean here.
-fn said(code: u32) -> Result<(), String> {
+pub(crate) fn said(code: u32) -> Result<(), String> {
     Err(match code {
         0 => return Ok(()),
         5 => "Windows doesn't allow it (it needs an administrator)".into(),
         86 => "the password now is not right".into(),
         1327 => "this account may not change it".into(),
+        // NERR_BadUsername, NERR_UserNotFound, NERR_GroupExists, NERR_UserExists,
+        // NERR_LastAdmin.
+        2202 => "the name can't be used".into(),
+        2221 => "there is no such account any more".into(),
+        2223 | 2224 => "somebody or something has that name already".into(),
+        2452 => "it is the only administrator of this PC".into(),
         // NERR_PasswordTooShort: also when it is not complex, or new, enough.
         2245 => "the new one is too short, too simple or was used before".into(),
         n => windows::Win32::Foundation::WIN32_ERROR(n)
