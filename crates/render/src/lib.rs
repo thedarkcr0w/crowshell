@@ -741,22 +741,10 @@ impl<'a> Canvas<'a> {
     /// was cleared: nearly all of it can be given its color without blending, for a fraction
     /// of the work in software.
     pub fn fill_round_rect_on_base(&mut self, r: Rect, radius: f32, c: Color) {
-        let mut dpi = (96.0, 96.0);
-        // SAFETY: live target; out-pointers outlive the call.
-        unsafe { self.rt.GetDpi(&mut dpi.0, &mut dpi.1) };
-        let k = dpi.0 / 96.0;
-        let (ox, oy) = self.origin;
-        // The middle, from pixel to pixel, clear of the corners and the edges.
-        let left = ((r.x + ox) * k).ceil() + 1.0;
-        let right = ((r.right() + ox) * k).floor() - 1.0;
-        let top = ((r.y + oy + radius) * k).ceil();
-        let bottom = ((r.bottom() + oy - radius) * k).floor();
-        let base = match self.base {
-            Some(b) if right > left && bottom > top => b,
+        let (base, (x, y)) = match (self.base, self.whole_pixels(r, radius)) {
+            (Some(base), Some(middle)) => (base, middle),
             _ => return self.fill_round_rect(r, radius, c),
         };
-        let x = (left / k - ox, right / k - ox);
-        let y = (top / k - oy, bottom / k - oy);
         let edges = [
             (r.x - 1.0, r.y - 1.0, r.right() + 1.0, y.0),
             (r.x - 1.0, y.1, r.right() + 1.0, r.bottom() + 1.0),
@@ -937,6 +925,51 @@ impl<'a> Canvas<'a> {
                 self.rt.FillRoundedRectangle(&rounded(*r, radius), &brush);
             }
         }
+    }
+
+    /// The [`Canvas::shadow`] of something that is drawn over it next, and hides it: a rounded
+    /// rectangle without any see-through in it (but for its corners). Only what is left of the
+    /// shadow then is drawn, which for a large panel is a fraction of the work.
+    pub fn shadow_around(&mut self, r: Rect, radius: f32, dy: f32, blur: f32, c: Color) {
+        let Some((x, y)) = self.whole_pixels(r, radius) else {
+            return self.shadow(r, radius, dy, blur, c);
+        };
+        // As far as the shadow reaches.
+        let out = Rect::new(
+            r.x - blur,
+            r.y - blur - dy.abs(),
+            r.w + 2.0 * blur,
+            r.h + 2.0 * (blur + dy.abs()),
+        );
+        let parts = [
+            (out.x, out.y, out.right(), y.0),
+            (out.x, y.1, out.right(), out.bottom()),
+            (out.x, y.0, x.0, y.1),
+            (x.1, y.0, out.right(), y.1),
+        ];
+        for (x0, y0, x1, y1) in parts {
+            self.clip(Rect::new(x0, y0, x1 - x0, y1 - y0), |t| {
+                t.shadow(r, radius, dy, blur, c)
+            });
+        }
+    }
+
+    /// The middle of a rounded rectangle, from pixel to pixel, clear of its corners and edges:
+    /// from left to right, and from top to bottom.
+    fn whole_pixels(&self, r: Rect, radius: f32) -> Option<((f32, f32), (f32, f32))> {
+        let mut dpi = (96.0, 96.0);
+        // SAFETY: live target; out-pointers outlive the call.
+        unsafe { self.rt.GetDpi(&mut dpi.0, &mut dpi.1) };
+        let k = dpi.0 / 96.0;
+        let (ox, oy) = self.origin;
+        let left = ((r.x + ox) * k).ceil() + 1.0;
+        let right = ((r.right() + ox) * k).floor() - 1.0;
+        let top = ((r.y + oy + radius) * k).ceil();
+        let bottom = ((r.bottom() + oy - radius) * k).floor();
+        (right > left && bottom > top).then_some((
+            (left / k - ox, right / k - ox),
+            (top / k - oy, bottom / k - oy),
+        ))
     }
 
     /// A soft drop shadow for a rounded rectangle, approximated by stacked translucent layers

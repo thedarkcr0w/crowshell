@@ -591,10 +591,21 @@ impl Dock {
         let (w, h) = l.size();
         let bar = Rect::new(origin.0, origin.1, w, h);
         let radius = if shape.bar { 0.0 } else { RADIUS };
-        if !shape.bar {
-            c.shadow(bar, radius, 4.0, 16.0, SHADOW);
+        // A part in the middle of the bar, whose glass hides the shadow under it.
+        let inside = only.is_some_and(|o| {
+            let (x, y) = (radius.max(2.0), 2.0);
+            glass.is_some()
+                && c.glass().is_none()
+                && (o.x >= x && o.right() <= w - x)
+                && (o.y >= y && o.bottom() <= h - y)
+        });
+        let glass = glass.filter(|_| c.glass().is_none());
+        match glass {
+            _ if shape.bar || inside => {}
+            Some(_) => c.shadow_around(bar, radius, 4.0, 16.0, SHADOW),
+            None => c.shadow(bar, radius, 4.0, 16.0, SHADOW),
         }
-        match glass.filter(|_| c.glass().is_none()) {
+        match glass {
             Some(img) => {
                 c.fill_round_rect_image(img, bar, radius);
                 c.fill_round_rect(bar, radius, SURFACE);
@@ -616,7 +627,7 @@ impl Dock {
                 Edge::Right => Rect::new(bar.x, bar.y, 1.0, bar.h),
             };
             c.fill_rect(line, BORDER);
-        } else {
+        } else if !inside {
             c.stroke_round_rect(bar.inset(0.5, 0.5), radius - 0.5, BORDER, 1.0);
         }
 
