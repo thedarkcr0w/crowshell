@@ -280,4 +280,16 @@ Want to know how it's built? [AGENTS.md](AGENTS.md) explains the code. The pictu
 
 ## License
 
-CrowShell is licensed under [CC BY-NC-SA 4.0](LICENSE) (Creative Commons Attribution-NonCommercial-ShareAlike 4.0). Use it, change it and share it, just don't sell it.
+CrowShell is licensed under [CC BY-NC-SA 4.0](LICENSE) (Creative Commons Attribution-NonCommercial-ShareAlike 4.0). Use it, change it and share it, with credit.
+
+## Copyright & Attribution
+
+Copyright © 2026 thedarkcr0w. All rights reserved subject to the CC BY-NC-SA 4.0 license.
+
+Any publicly distributed fork, modification, or derivative of CrowShell must provide appropriate credit to the original author.
+
+- Original project: CrowShell
+- Original author: thedarkcr0w (Vladimir Čotrić)
+- Original repository: https://github.com/thedarkcr0w/crowshell
+
+Attribution must be retained in a reasonable and accessible manner. Commercial use requires prior written permission from the copyright holder.
