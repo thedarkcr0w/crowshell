@@ -66,7 +66,7 @@ pub fn read(user: &Path, special: &[PathBuf]) -> std::io::Result<Vec<Entry>> {
 }
 
 /// The wallpaper of the monitor `mon` (virtual-screen pixels), placed as Windows places it
-/// (fill, fit, stretch, center, span as fill, tile as center), on the background color.
+/// (fill, fit, stretch, center, tile, span), on the background color.
 pub fn wallpaper_image(r: &Renderer, mon: PxRect, dpi: u32) -> Option<Image> {
     let wall = wallpaper::for_monitor(mon)
         .inspect_err(|e| eprintln!("wallpaper unavailable: {e}"))
@@ -79,7 +79,16 @@ pub fn wallpaper_image(r: &Renderer, mon: PxRect, dpi: u32) -> Option<Image> {
         && iw > 0
         && ih > 0
     {
-        let (mw, mh, iw, ih) = (w as f64, h as f64, iw as f64, ih as f64);
+        // One picture across all displays.
+        let (over, at) = match wall.fit {
+            Fit::Span => {
+                let all = across(mon);
+                (all, (all.left - mon.left, all.top - mon.top))
+            }
+            _ => (mon, (0, 0)),
+        };
+        let (mw, mh) = (over.width() as f64, over.height() as f64);
+        let (iw, ih) = (iw as f64, ih as f64);
         let (dw, dh) = match wall.fit {
             Fit::Stretch => (mw, mh),
             Fit::Fit => {
@@ -93,7 +102,13 @@ pub fn wallpaper_image(r: &Renderer, mon: PxRect, dpi: u32) -> Option<Image> {
             }
         };
         let (dw, dh) = (dw.round() as i32, dh.round() as i32);
-        let (dx, dy) = ((w as i32 - dw) / 2, (h as i32 - dh) / 2);
+        let (dx, dy) = match wall.fit {
+            Fit::Tile => (0, 0),
+            _ => (
+                at.0 + (over.width() - dw) / 2,
+                at.1 + (over.height() - dh) / 2,
+            ),
+        };
         let (x0, y0) = (dx.max(0), dy.max(0));
         let (x1, y1) = ((dx + dw).min(w as i32), (dy + dh).min(h as i32));
         if x1 > x0 && y1 > y0 {
@@ -102,6 +117,7 @@ pub fn wallpaper_image(r: &Renderer, mon: PxRect, dpi: u32) -> Option<Image> {
                 (dw as u32, dh as u32),
                 (x0 - dx, y0 - dy, x1 - x0, y1 - y0),
             ) {
+                Ok(img) if wall.fit == Fit::Tile => px = Some((tiled(&img, w, h), 0, 0)),
                 Ok(img) => px = Some((img, x0 as u32, y0 as u32)),
                 Err(e) => eprintln!("wallpaper decode failed: {e}"),
             }
@@ -123,6 +139,34 @@ pub fn wallpaper_image(r: &Renderer, mon: PxRect, dpi: u32) -> Option<Image> {
         }
     };
     r.image_from_pixels(&px, dpi as f32).ok()
+}
+
+/// All displays together, of which `mon` is one.
+fn across(mon: PxRect) -> PxRect {
+    let all = crow_win32::monitor::all();
+    all.iter().map(|(m, _)| m.monitor).fold(mon, |a, b| PxRect {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    })
+}
+
+/// `one` again and again, from the top left.
+fn tiled(one: &Pixels, w: u32, h: u32) -> Pixels {
+    let mut all = Pixels {
+        width: w,
+        height: h,
+        data: Vec::with_capacity((w * h * 4) as usize),
+    };
+    let line = (one.width * 4) as usize;
+    for y in 0..h {
+        let from = (y % one.height.max(1)) as usize * line;
+        let row = &one.data[from..from + line];
+        all.data
+            .extend(row.iter().cycle().take((w * 4) as usize));
+    }
+    all
 }
 
 fn paste(dst: &mut Pixels, src: &Pixels, x: u32, y: u32) {
