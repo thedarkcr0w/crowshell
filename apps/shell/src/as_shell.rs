@@ -14,15 +14,17 @@ use std::time::{Duration, Instant};
 
 use crow_win32::msg::{VK_SHIFT, WM_CLOSE};
 use crow_win32::signal::{self, Signal};
-use crow_win32::{Hwnd, computer, msg, shell, signin, taskbar};
+use crow_win32::{Hwnd, computer, msg, session, shell, signin, taskbar};
 
 /// How long the dock may take until it answers.
 const DOCK_TIME: Duration = Duration::from_secs(20);
 /// How long Windows' welcome may stay on until the dock and the desktop are there.
 const SEEN_TIME: Duration = Duration::from_secs(3);
-/// How long after the start Shift is looked for, and how long it must be held.
+/// How long after Windows' welcome Shift is looked for, and how long it must be held.
 const SHIFT_TIME: Duration = Duration::from_secs(5);
 const SHIFT_HELD: Duration = Duration::from_millis(500);
+/// How long Windows' welcome may take until then.
+const WELCOME_TIME: Duration = Duration::from_secs(90);
 const LOOK: Duration = Duration::from_millis(50);
 
 /// The event raised when CrowShell's desktop is seen.
@@ -69,8 +71,17 @@ pub fn wait_for_the_end() -> ! {
 
 /// A dock of CrowShell's is there already (Windows started its shell again): waits for it.
 pub fn wait_for_dock() {
-    while Hwnd::find_by_class(crate::CLASS).is_some() {
+    let mut dock = None;
+    while let Some(h) = Hwnd::find_by_class(crate::CLASS) {
+        dock = h.process_id();
         std::thread::sleep(Duration::from_secs(2));
+    }
+    // One that the user quit starts Explorer before it ends, when its window is gone already.
+    let since = Instant::now();
+    while dock.is_some_and(|pid| crow_win32::process::image_path(pid).is_ok())
+        && since.elapsed() < DOCK_TIME
+    {
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -122,9 +133,14 @@ pub fn welcome_is_over() {
 pub fn watch() {
     let shift = || {
         let start = Instant::now();
-        let mut held = Duration::ZERO;
-        while start.elapsed() < SHIFT_TIME {
+        let (mut seen, mut held) = (Duration::ZERO, Duration::ZERO);
+        // Nobody hears a key while Windows' welcome is still on, which may take its time.
+        while seen < SHIFT_TIME && start.elapsed() < WELCOME_TIME {
             std::thread::sleep(LOOK);
+            if !session::on_screen() {
+                continue;
+            }
+            seen += LOOK;
             held = if msg::key_held(VK_SHIFT) {
                 held + LOOK
             } else {
@@ -157,6 +173,10 @@ pub fn watch() {
 
 /// Explorer in CrowShell's place, now and from now on; tells the user, and why.
 pub fn give_up(why: &str) {
+    // Windows ends the dock then, and starts no other: there is nothing wrong with it.
+    if session::ending() {
+        return eprintln!("supervisor: {why} But the user signs out");
+    }
     if GIVEN_UP.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -193,6 +213,7 @@ pub fn give_up(why: &str) {
     while taskbar::primary().is_none() && since.elapsed() < DOCK_TIME {
         std::thread::sleep(Duration::from_millis(200));
     }
+    crate::stock_taskbar::repair();
     shell::message(
         "CrowShell",
         &format!(

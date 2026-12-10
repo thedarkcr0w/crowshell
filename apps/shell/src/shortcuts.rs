@@ -23,7 +23,12 @@ const ACCESS: i32 = 3035;
 const MAGNIFIER: i32 = 3036;
 const SOUND: i32 = 3037;
 const DOCK: i32 = 3038;
-const ALL: i32 = 3040;
+/// The keys some keyboards have for a program.
+const MAIL: i32 = 3039;
+const PLAYER: i32 = 3040;
+const FILES: i32 = 3041;
+const CALCULATOR: i32 = 3042;
+const ALL: i32 = 3050;
 
 /// Menu items: how to use the displays.
 const PROJECT: usize = 8000;
@@ -83,6 +88,11 @@ impl App {
             (MAGNIFIER, c, b'M'),
             (SOUND, c, b'V'),
             (DOCK, a, 0x0D), // Enter
+            // VK_LAUNCH_MAIL, _MEDIA_SELECT, _APP1 ("My computer") and _APP2
+            (MAIL, Mods::default(), 0xB4),
+            (PLAYER, Mods::default(), 0xB5),
+            (FILES, Mods::default(), 0xB6),
+            (CALCULATOR, Mods::default(), 0xB7),
         ];
         for n in 0..10u8 {
             let key = b'0' + (n + 1) % 10;
@@ -130,6 +140,14 @@ impl App {
             MAGNIFIER => open("crowshell-magnifier.exe"),
             SOUND => self.toggle_quick(win),
             DOCK => open("crowshell-settings.exe dock"),
+            MAIL => {
+                if let Err(e) = crate::opening::open("mailto:") {
+                    crate::failed("mailto:", &e);
+                }
+            }
+            PLAYER => open("crowshell-player.exe"),
+            FILES => open("crowshell-files.exe"),
+            CALCULATOR => open("crowshell-calc.exe"),
             id if id >= AS_ADMIN => self.as_admin((id - AS_ADMIN) as usize),
             id if id >= JUMP => {
                 let i = (id - JUMP) as usize;

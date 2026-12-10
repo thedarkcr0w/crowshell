@@ -131,6 +131,31 @@ fn file_of(uri: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The family of the app a program is of, by the folder its version is installed in: that of
+/// "C:\Program Files\WindowsApps\Name_1.2.3.4_x64__id\app.exe" is "Name_id". (Pure; unit
+/// tested.)
+fn family_of(program: &str) -> Option<String> {
+    const DIR: &str = r"\windowsapps\";
+    let at = program.to_ascii_lowercase().find(DIR)? + DIR.len();
+    let full = program[at..].split('\\').next()?;
+    match full.split('_').collect::<Vec<_>>()[..] {
+        [name, _, _, _, id] if !name.is_empty() && !id.is_empty() => Some(format!("{name}_{id}")),
+        _ => None,
+    }
+}
+
+/// What starts the app a program is of, in the version that is installed now: its id in the
+/// applications' folder ([`crate::shell::open_app`]).
+/// <https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.package.getapplistentries>
+pub fn app_of(program: &str) -> Option<String> {
+    let family = HSTRING::from(family_of(program)?);
+    let m = PackageManager::new().ok()?;
+    let found = m.FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::new(), &family);
+    let app = found.ok()?.into_iter().next()?.GetAppListEntries().ok()?;
+    let id = app.into_iter().next()?.AppUserModelId().ok()?;
+    Some(id.to_string_lossy())
+}
+
 /// Removes an app for this user.
 pub fn remove(full_name: &str) -> Result<(), String> {
     let r = PackageManager::new()
@@ -211,6 +236,22 @@ fn ended(r: DeploymentResult) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_of_an_app_in_any_version() {
+        let program = r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_0.1.0.0_x64__8wekyb3d8bbwe\wt.exe";
+        assert_eq!(
+            family_of(program).as_deref(),
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+        );
+        assert_eq!(family_of(r"C:\Program Files\App\app.exe"), None);
+        assert_eq!(family_of(r"C:\x\WindowsApps\app.exe"), None);
+        // Reads only: it may not be installed.
+        let _com = crate::com::init_sta();
+        let id = app_of(program);
+        println!("{id:?}");
+        assert!(id.is_none_or(|i| i.starts_with("Microsoft.WindowsTerminal_8wekyb3d8bbwe!")));
+    }
 
     #[test]
     fn files_of_uris() {

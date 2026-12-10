@@ -5,6 +5,8 @@
 //! is kept in `%LOCALAPPDATA%\CrowShell\wallpapers` for then; without that either, the copy
 //! of the wallpaper Windows keeps in the user's Themes folder is used.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
     DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE, DesktopWallpaper,
@@ -54,8 +56,63 @@ pub fn for_monitor(monitor: PxRect) -> crate::Result<Wallpaper> {
             remember(monitor, &w);
             Ok(w)
         }
-        Err(e) => remembered(monitor).or_else(copy).ok_or(e),
+        Err(e) => {
+            hear();
+            remembered(monitor).or_else(copy).ok_or(e)
+        }
     }
+}
+
+/// Before the line of what Windows was told the wallpaper is, when the others were written.
+const TOLD: &str = "told|";
+
+/// What any program told Windows last that the wallpaper is, as Windows keeps it. (What
+/// `SPI_GETDESKWALLPAPER` says is another thing while Explorer runs: its own copy.)
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow>
+/// (`SPI_SETDESKWALLPAPER`)
+fn told() -> Option<String> {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    crate::sysinfo::reg_string(HKEY_CURRENT_USER, r"Control Panel\Desktop", "WallPaper")
+}
+
+/// The same, when the others were written.
+fn told_before(text: &str) -> Option<String> {
+    let line = text.lines().find_map(|l| l.strip_prefix(TOLD));
+    line.map(str::to_string)
+}
+
+/// Without Explorer: another program ("Set as desktop background" in a browser) may have told
+/// Windows of another wallpaper since. It is for every display.
+fn hear() {
+    let (Some(now), Ok(text)) = (told(), kept()) else {
+        return;
+    };
+    match told_before(&text) {
+        Some(b) if b == now => {}
+        Some(_) if std::path::Path::new(&now).is_file() => show_everywhere(now),
+        // Not known yet, or nothing that can be shown: from now on.
+        _ => write(&lines(&text)),
+    }
+}
+
+/// Remembers a picture for every display, those nothing was remembered of yet as well.
+fn show_everywhere(path: String) {
+    let path = Some(path);
+    let mut all = lines(&kept().unwrap_or_default());
+    for (_, w) in &mut all {
+        w.path.clone_from(&path);
+    }
+    for (m, _) in crate::monitor::all() {
+        if !all.iter().any(|(r, _)| *r == m.monitor) {
+            let w = Wallpaper {
+                path: path.clone(),
+                fit: Fit::Fill,
+                background: (0, 0, 0),
+            };
+            all.push((m.monitor, w));
+        }
+    }
+    write(&all);
 }
 
 /// What was known last about the wallpaper of that monitor, without asking Explorer, which
@@ -114,29 +171,46 @@ fn memory() -> Option<std::path::PathBuf> {
     Some(dir.join("wallpapers"))
 }
 
-fn lines() -> Vec<(PxRect, Wallpaper)> {
-    memory()
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .map(|t| t.lines().filter_map(Wallpaper::from_line).collect())
-        .unwrap_or_default()
+/// What is in there; nothing yet is no error.
+fn kept() -> std::io::Result<String> {
+    let file = memory().ok_or(std::io::ErrorKind::NotFound)?;
+    match std::fs::read_to_string(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r,
+    }
+}
+
+fn lines(text: &str) -> Vec<(PxRect, Wallpaper)> {
+    text.lines().filter_map(Wallpaper::from_line).collect()
 }
 
 fn write(all: &[(PxRect, Wallpaper)]) {
-    let text: String = all.iter().map(|(m, w)| w.to_line(*m) + "\n").collect();
+    let mut text: String = all.iter().map(|(m, w)| w.to_line(*m) + "\n").collect();
+    if let Some(now) = told() {
+        text += &format!("{TOLD}{now}\n");
+    }
     if let Some(f) = memory() {
         if let Some(dir) = f.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Err(e) = std::fs::write(&f, text) {
+        // Never half written: the dock and the desktop read it at the same time.
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let new = f.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        let done = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &f));
+        if let Err(e) = done {
+            let _ = std::fs::remove_file(&new);
             eprintln!("wallpaper not remembered: {e}");
         }
     }
 }
 
 fn remember(m: PxRect, w: &Wallpaper) {
-    let mut all = lines();
+    // What can't be read isn't to be written over.
+    let Ok(text) = kept() else { return };
+    let mut all = lines(&text);
     match all.iter_mut().find(|(r, _)| *r == m) {
-        Some((_, old)) if old == w => return,
+        Some((_, old)) if old == w && told_before(&text) == told() => return,
         Some((_, old)) => *old = w.clone(),
         None => all.push((m, w.clone())),
     }
@@ -149,7 +223,7 @@ fn remembered(m: PxRect) -> Option<Wallpaper> {
             .as_ref()
             .is_none_or(|p| std::path::Path::new(p).is_file())
     };
-    lines()
+    lines(&kept().unwrap_or_default())
         .into_iter()
         .find(|(r, w)| *r == m && exists(w))
         .map(|(_, w)| w)
@@ -213,22 +287,7 @@ pub fn set_all(path: &str) -> crate::Result<()> {
     if done.is_ok() {
         return Ok(());
     }
-    let mut all = lines();
-    for (_, w) in &mut all {
-        w.path = Some(path.to_string());
-    }
-    // Displays nothing was remembered of yet.
-    for (m, _) in crate::monitor::all() {
-        if !all.iter().any(|(r, _)| *r == m.monitor) {
-            let w = Wallpaper {
-                path: Some(path.to_string()),
-                fit: Fit::Fill,
-                background: (0, 0, 0),
-            };
-            all.push((m.monitor, w));
-        }
-    }
-    write(&all);
+    show_everywhere(path.to_string());
     // SAFETY: SPI_SETDESKWALLPAPER takes a NUL-terminated path that outlives the call.
     unsafe {
         crate::sysparam::save(
@@ -389,5 +448,13 @@ mod tests {
         };
         assert_eq!(Wallpaper::from_line(&none.to_line(m)), Some((m, none)));
         assert_eq!(Wallpaper::from_line("nonsense"), None);
+        assert_eq!(Wallpaper::from_line(r"told|C:\a.jpg"), None);
+    }
+
+    #[test]
+    fn what_windows_was_told_is_kept_beside_them() {
+        let text = "0,0,1,1|Fill|0,0,0|C:\\b.jpg\ntold|C:\\a.jpg\n";
+        assert_eq!(told_before(text).as_deref(), Some(r"C:\a.jpg"));
+        assert_eq!((told_before(""), lines(text).len()), (None, 1));
     }
 }

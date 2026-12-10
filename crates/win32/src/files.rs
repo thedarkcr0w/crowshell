@@ -253,7 +253,9 @@ pub fn link_target(lnk: &std::path::Path) -> Option<std::path::PathBuf> {
             .ok()?;
     }
     let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    (n > 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+    // It may be written with variables in there: "%windir%\regedit.exe".
+    let path = crate::startup::expand_env(&String::from_utf16_lossy(&buf[..n]));
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
 }
 
 /// Lets the user choose a folder, in a window of CrowShell's Files ([`crate::filesapp::pick`]

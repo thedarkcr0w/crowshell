@@ -240,6 +240,46 @@ pub fn process_session(pid: u32) -> Option<u32> {
     Some(s)
 }
 
+/// The user is signing out, or the PC shuts down: programs are ended one after the other, and
+/// new ones fail to start.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getsystemmetrics>
+/// (`SM_SHUTTINGDOWN`)
+pub fn ending() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    // SAFETY: a plain query.
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+/// Whether it is the user's desktop that gets the keys: not Windows' welcome, the lock screen
+/// or a question of UAC's, which have one of their own ("Winlogon").
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-openinputdesktop>
+/// <https://learn.microsoft.com/en-us/windows/win32/winstation/desktops>
+pub fn on_screen() -> bool {
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW,
+        OpenInputDesktop, UOI_NAME,
+    };
+    let mut name = [0u16; 64];
+    // SAFETY: plain values; the buffer holds the size passed and outlives the call; the
+    // handle is closed once.
+    let read = unsafe {
+        let Ok(d) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else {
+            return false; // Windows' own
+        };
+        let read = GetUserObjectInformationW(
+            HANDLE(d.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            size_of_val(&name) as u32,
+            None,
+        );
+        let _ = CloseDesktop(d);
+        read
+    };
+    let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+    read.is_ok() && !String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("Winlogon")
+}
+
 /// Whether Explorer (`explorer.exe`) runs in this session: when it does, it is the shell and
 /// starts the startup apps itself.
 pub fn explorer_running() -> bool {
@@ -252,6 +292,13 @@ pub fn explorer_running() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Reads only. (The screen may be locked while tests run.)
+    #[test]
+    fn nobody_signs_out_meanwhile() {
+        assert!(!super::ending());
+        println!("on screen: {}", super::on_screen());
+    }
+
     /// Reads this session's logon id and whether Explorer runs (changes nothing).
     #[test]
     #[ignore]

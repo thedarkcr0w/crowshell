@@ -979,6 +979,8 @@ impl App {
                 trace::mark("launcher");
                 self.accept_drops(win);
                 if self.measure.is_none() {
+                    // Not before there is a launcher for it to open.
+                    self.apply_win_key(win);
                     self.start_workers(win);
                     self.check_wallpaper(win, false);
                     use crow_win32::procs::{Priority, set_priority};
@@ -998,7 +1000,6 @@ impl App {
         self.apply_tray_host(win);
         self.apply_marks(win);
         self.apply_shortcuts(win);
-        self.apply_win_key(win);
         tricks::clean_up();
         multitask::rescue();
         self.apply_tricks(win);
@@ -1350,7 +1351,9 @@ impl App {
         match (&self.win_key, want) {
             (None, true) => match crow_win32::winkey::WinKey::start(win, NOTIFY_WINKEY) {
                 Ok(k) => {
-                    k.set_fullscreen(!self.topmost);
+                    let front = crow_win32::hwnd::foreground();
+                    let full = front.and_then(monitor::fullscreen_monitor).is_some();
+                    k.set_fullscreen(full);
                     self.win_key = Some(k);
                 }
                 Err(e) => eprintln!("Windows key hook not installed: {e}"),
@@ -2035,9 +2038,17 @@ impl App {
         use crow_win32::winkey::Action;
         let content = match a {
             Action::VolumeUp | Action::VolumeDown | Action::VolumeMute => {
-                let Some(audio) = &self.audio else {
+                // There was none yet when the dock started.
+                if self.audio.is_none() {
+                    self.audio = crow_win32::audio::Volume::open(win, NOTIFY_AUDIO).ok();
+                }
+                let Some(audio) = &mut self.audio else {
                     return;
                 };
+                // Windows' sound service was started again since.
+                if audio.get().is_none() {
+                    audio.rebind();
+                }
                 let now = audio.get();
                 if let Some((level, muted)) = now {
                     match a {
@@ -2822,9 +2833,7 @@ impl App {
         self.apply_shortcuts(win);
         self.refresh_tray_icons(win);
         self.refresh_language(win, false);
-        crow_win32::winkey::set_print_screen(self.settings.print_screen);
-        crow_win32::winkey::set_color_picker(self.settings.color_picker);
-        crow_win32::winkey::set_terminal(crow_config::terminal::Terminal::load().quake);
+        self.apply_win_key(win);
         self.apply_tricks(win);
         self.apply_multitask(win);
         self.apply_snapping(win);
@@ -2872,6 +2881,10 @@ impl App {
         // Explorer is the shell when it has a taskbar; its process alone may be a window of
         // files.
         self.explorer_tray = crow_win32::taskbar::primary();
+        if self.explorer_tray.is_some() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(startup_apps_ran);
+        }
         self.awaiting &= self.explorer_tray.is_none();
         self.explorer = self.explorer_tray.is_some() || self.awaiting;
         if !self.explorer
@@ -4283,6 +4296,8 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_DRAG => {
                 match &mut self.window_drag {
+                    // It went while it was dragged: nobody tells of the drag's end.
+                    Some(d) if !d.hwnd.is_window() => self.window_drag = None,
                     Some(d) => {
                         let h = d.hwnd;
                         if d.follow() {
@@ -5106,11 +5121,21 @@ impl WindowHandler for App {
                         crow_win32::nightlight::set(self.night);
                     }
                     self.update_clock(win);
+                    // Windows takes a hook away, and doesn't say so, that was too slow for
+                    // it, as anything may be just now; nothing else answers these keys.
+                    if self.win_key.take().is_some() {
+                        self.apply_win_key(win);
+                    }
                 }
                 if m.wparam == PBT_APMPOWERSTATUSCHANGE as usize {
                     self.check_plan();
                 }
                 None
+            }
+            // The user signs out: Windows ends the dock now, and the supervisor is not to take
+            // it for a crash. (`WM_QUERYENDSESSION` asks nothing: the default says yes.)
+            WM_ENDSESSION if m.wparam != 0 && self.measure.is_none() => {
+                std::process::exit(SIGNED_OUT.into())
             }
             WM_DESTROY => {
                 self.end_plans();
@@ -5354,29 +5379,46 @@ const CRASH_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 /// taskbar back instead of looping.
 const MAX_CRASHES: usize = 3;
 
-/// Exit code of a dock that could not run. Not 1, which says that another dock is there.
+/// Exit code of a dock that could not run.
 const FAILED: u8 = 3;
+/// Exit code of a dock that found another one there. Not 1, which is what a program ends with
+/// that Tasks or Task Manager ends: the dock is to come back then.
+const THERE_ALREADY: u8 = 5;
+/// Exit code of a dock that Windows told that the user signs out.
+const SIGNED_OUT: u8 = 4;
 /// Between attempts to start a dock that keeps crashing, when there is nothing to fall back on.
 const LAST_RESORT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What the supervisor does after the dock exits.
 #[derive(Debug, PartialEq, Eq)]
 enum AfterExit {
-    /// The user quit (0), or another dock is already running (1): stop.
+    /// The user quit (0), or another dock is already running ([`THERE_ALREADY`]): stop.
     Stop,
     Restart,
+    /// Windows ended it, as the user signs out, and will end the supervisor, too; should that
+    /// be called off, it is started again.
+    SignedOut,
     /// Too many crashes in a row: restore the stock taskbar and stop.
     GiveUp,
 }
 
-/// Decides from the dock's exit code and the recent crash times (pure; unit tested).
+/// Decides from the dock's exit code, whether the user signs out, and the recent crash times
+/// (pure; unit tested).
 fn after_exit(
     code: Option<i32>,
+    signs_out: bool,
     crashes: &mut std::collections::VecDeque<std::time::Instant>,
     now: std::time::Instant,
 ) -> AfterExit {
-    if matches!(code, Some(0 | 1)) {
+    /// What programs end with that Windows ends then (`DBG_TERMINATE_PROCESS`), or that can't
+    /// begin any more (`STATUS_DLL_INIT_FAILED_LOGOFF`).
+    const BY_WINDOWS: [u32; 2] = [0x4001_0004, 0xC000_026B];
+    if code.is_some_and(|c| c == 0 || c == i32::from(THERE_ALREADY)) {
         return AfterExit::Stop;
+    }
+    let ended = |c: i32| c == i32::from(SIGNED_OUT) || BY_WINDOWS.contains(&(c as u32));
+    if signs_out || code.is_some_and(ended) {
+        return AfterExit::SignedOut;
     }
     crashes.push_back(now);
     while crashes
@@ -5432,26 +5474,40 @@ fn start_startup_apps() {
 /// `crowshell --start-apps`: does that, and ends.
 const START_APPS: &str = "--start-apps";
 
+/// Where the sign-in is kept that startup apps were started at last.
+fn startup_marker() -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(dir.join("CrowShell").join("startup-ran"))
+}
+
+/// They have been started at this sign-in: by CrowShell, or by Explorer, which is the shell.
+/// (It is closed soon after, perhaps; a supervisor that is started then isn't to do it again.)
+fn startup_apps_ran() {
+    let Some((m, id)) = startup_marker().zip(crow_win32::session::logon_id()) else {
+        return;
+    };
+    if let Some(dir) = m.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&m, id.to_string()) {
+        eprintln!("{}: {e}", m.display());
+    }
+}
+
 fn start_apps() {
-    let marker = std::env::var_os("LOCALAPPDATA").map(|l| {
-        std::path::PathBuf::from(l)
-            .join("CrowShell")
-            .join("startup-ran")
-    });
-    let last = marker
-        .as_ref()
+    let last = startup_marker()
         .and_then(|m| std::fs::read_to_string(m).ok())
         .and_then(|t| t.trim().parse::<u64>().ok());
     let now = crow_win32::session::logon_id();
-    if !should_start_apps(crow_win32::session::explorer_running(), last, now) {
+    // Where CrowShell is the shell, an Explorer some program started only shows a folder.
+    let explorer = match signin::is_shell() {
+        true => crow_win32::taskbar::primary().is_some(),
+        false => crow_win32::session::explorer_running(),
+    };
+    if !should_start_apps(explorer, last, now) {
         return;
     }
-    if let (Some(m), Some(id)) = (&marker, now) {
-        if let Some(dir) = m.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(m, id.to_string());
-    }
+    startup_apps_ran();
     let drives = std::thread::Builder::new()
         .name("network-drives".into())
         .spawn(|| {
@@ -5521,7 +5577,8 @@ fn start_them() {
         let r = match e.location {
             Location::UserFolder | Location::CommonFolder => crow_win32::shell::open(&e.command),
             _ => {
-                let (program, args) = crow_win32::installed::split_command(&e.command);
+                let command = crow_win32::startup::expand_env(&e.command);
+                let (program, args) = crow_win32::installed::split_command(&command);
                 crow_win32::shell::run(&program, &args)
             }
         };
@@ -5596,7 +5653,15 @@ fn supervise(way: Way) -> crow_win32::Result<i32> {
             as_shell::wait_for_the_end();
         }
         as_shell::wait_for_dock();
+        // The user quit that dock, and has Windows' desktop now.
+        if crow_win32::taskbar::primary().is_some() {
+            as_shell::wait_for_the_end();
+        }
         as_shell::watch();
+    }
+    // The task is left over from before CrowShell was the shell: it would get in the way.
+    if way == Way::Early && signin::is_shell() {
+        return Ok(0);
     }
     let desktop = match way {
         Way::Beside => crow_win32::taskbar::primary().is_none(),
@@ -5616,6 +5681,10 @@ fn supervise(way: Way) -> crow_win32::Result<i32> {
     };
     let mut crashes = std::collections::VecDeque::new();
     loop {
+        // Given up while it waited to start the dock again.
+        if as_shell::given_up() {
+            as_shell::wait_for_the_end();
+        }
         let mut dock = std::process::Command::new(&exe);
         if way == Way::Early && seen.is_some() {
             dock.arg(AWAIT_EXPLORER);
@@ -5639,7 +5708,15 @@ fn supervise(way: Way) -> crow_win32::Result<i32> {
                 return Ok(1);
             }
         };
-        match after_exit(code, &mut crashes, std::time::Instant::now()) {
+        let signs_out = crow_win32::session::ending();
+        match after_exit(code, signs_out, &mut crashes, std::time::Instant::now()) {
+            // Counted as a crash, it would cost CrowShell its place as the shell.
+            AfterExit::SignedOut => loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if !crow_win32::session::ending() {
+                    break;
+                }
+            },
             // To Windows, a shell that ends with 1 means to.
             AfterExit::Stop => return Ok((way == Way::Shell).into()),
             AfterExit::GiveUp if way == Way::Shell => {
@@ -5747,7 +5824,7 @@ fn main() -> ExitCode {
         } => {
             if Hwnd::find_by_class(CLASS).is_some() {
                 eprintln!("CrowShell dock is already running");
-                return ExitCode::from(1);
+                return ExitCode::from(THERE_ALREADY);
             }
             if stock_taskbar::repair() {
                 eprintln!("restored the stock taskbar left hidden by a previous run");
@@ -6031,6 +6108,7 @@ fn leave_a_desktop() {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+    stock_taskbar::repair();
 }
 
 /// The user's settings, with lines of `CROWSHELL_SNAPSHOT_SETTINGS` ("dock.edge = left&...")
@@ -6588,12 +6666,28 @@ mod tests {
 
     #[test]
     fn supervisor_restarts_crashes_but_not_quits() {
-        use super::{AfterExit, MAX_CRASHES, after_exit};
+        use super::{AfterExit, MAX_CRASHES};
         use std::time::{Duration, Instant};
+        let after_exit = |code, crashes: &mut _, t| super::after_exit(code, false, crashes, t);
         let mut crashes = std::collections::VecDeque::new();
         let t0 = Instant::now();
+        // The user signs out: no crash, however often.
+        for code in [4, 0x4001_0004, 0xC000_026B_u32 as i32] {
+            let after = after_exit(Some(code), &mut crashes, t0);
+            assert_eq!(after, AfterExit::SignedOut);
+        }
+        for code in [Some(0xC000_0142_u32 as i32), Some(3), None] {
+            let after = super::after_exit(code, true, &mut crashes, t0);
+            assert_eq!(after, AfterExit::SignedOut);
+        }
+        let quit = super::after_exit(Some(0), true, &mut crashes, t0);
+        assert_eq!(quit, AfterExit::Stop);
+        assert!(crashes.is_empty());
         assert_eq!(after_exit(Some(0), &mut crashes, t0), AfterExit::Stop);
-        assert_eq!(after_exit(Some(1), &mut crashes, t0), AfterExit::Stop);
+        assert_eq!(after_exit(Some(5), &mut crashes, t0), AfterExit::Stop);
+        // Ended in Tasks.
+        let mut ended = std::collections::VecDeque::new();
+        assert_eq!(after_exit(Some(1), &mut ended, t0), AfterExit::Restart);
         // 0xC0000409 (abort) reads as a negative code.
         assert_eq!(
             after_exit(Some(-1073740791), &mut crashes, t0),
@@ -6606,7 +6700,7 @@ mod tests {
         let mut crashes = std::collections::VecDeque::new();
         for i in 0..10u64 {
             let t = t0 + Duration::from_secs(i * 200);
-            assert_eq!(after_exit(Some(5), &mut crashes, t), AfterExit::Restart);
+            assert_eq!(after_exit(Some(3), &mut crashes, t), AfterExit::Restart);
         }
     }
 

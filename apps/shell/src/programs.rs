@@ -152,9 +152,23 @@ pub fn startable() -> Vec<(String, String)> {
         });
         program.then(|| p.to_string_lossy().into_owned())
     };
+    // What starts at sign-in isn't listed, as Windows doesn't.
+    let startup: Vec<PathBuf> = [Known::Startup, Known::CommonStartup]
+        .into_iter()
+        .filter_map(|k| files::known_folder(k).map(PathBuf::from))
+        .collect();
     flat(&tree())
         .into_iter()
-        .filter_map(|(name, p)| Some((name, starts(&p)?)))
+        .filter(|(_, p)| !startup.iter().any(|s| p.starts_with(s)))
+        .filter_map(|(name, p)| {
+            let target = starts(&p)?;
+            // By the name Windows shows, which may be another than the file's: the same
+            // program would be there twice.
+            Some((
+                files::display_name(&p.to_string_lossy()).unwrap_or(name),
+                target,
+            ))
+        })
         .collect()
 }
 

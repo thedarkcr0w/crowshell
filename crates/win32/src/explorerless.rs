@@ -67,6 +67,49 @@ fn ours(exe: &str) -> Option<PathBuf> {
 /// The program and command line to run in place of `program` with `args`: `None` is "as it
 /// is"; an error, that only Explorer could, which does not run.
 pub(crate) fn instead(program: &str, args: &str) -> crate::Result<Option<(String, String)>> {
+    /// A shortcut may lead to a shortcut, and that to the first one.
+    const FAR: usize = 4;
+    let (mut program, mut args) = (program.to_string(), args.to_string());
+    let mut led = false;
+    for _ in 0..FAR {
+        let Some(t) = leads_to(&program, &args) else {
+            break;
+        };
+        (program, args) = t;
+        led = true;
+    }
+    let there = || (program.clone(), args.clone());
+    Ok(instead_of(&program, &args)?.or_else(|| led.then(there)))
+}
+
+/// What a program that is Explorer, or a shortcut to it, is told to open: as many shortcuts
+/// to Store apps are made ("explorer.exe shell:AppsFolder\..."), and to folders.
+fn leads_to(program: &str, args: &str) -> Option<(String, String)> {
+    let name = program.trim().trim_matches('"');
+    if is_explorer(name) {
+        let is_file = |p: &str| Path::new(p).is_absolute() && Path::new(p).is_file();
+        return handed_on(args, &is_file).map(|t| (t, String::new()));
+    }
+    if !args.is_empty() || !name.to_ascii_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    let s = crate::shortcut::read(Path::new(name)).ok()?;
+    is_explorer(&s.target).then_some((s.target, s.args))
+}
+
+/// What Explorer passes on to others of what it is told: an app, an address, a file that is
+/// no folder of its. (Pure but for the question; unit tested.)
+fn handed_on(args: &str, is_file: &dyn Fn(&str) -> bool) -> Option<String> {
+    let p = args.trim();
+    // "/select,..." and "/e,..." are about folders.
+    let p = p.strip_prefix('"').map_or(p, |q| q.trim_end_matches('"'));
+    let app = p
+        .get(..17)
+        .filter(|a| a.eq_ignore_ascii_case(r"shell:appsfolder\") && !is_explorer(&p[17..]));
+    (app.is_some() || p.contains("://") && !p.starts_with('/') || is_file(p)).then(|| p.to_string())
+}
+
+fn instead_of(program: &str, args: &str) -> crate::Result<Option<(String, String)>> {
     let resolve = |p: &str| {
         let lower = p.to_ascii_lowercase();
         if lower.ends_with(".library-ms") {
@@ -246,10 +289,23 @@ fn explorers(program: &str, args: &str, ask: &Ask<'_>) -> Option<String> {
         return Some(explorer_folder(args, ask));
     }
     if lower.starts_with("shell:") || t.starts_with("::{") {
-        return match lower.as_str() {
-            "shell:mycomputerfolder" => Some(String::new()),
-            "shell:recyclebinfolder" => Some("shell:RecycleBinFolder".into()),
-            "shell:recent" => Some("shell:Recent".into()),
+        let name = match lower.strip_prefix("shell:") {
+            Some(id) if id.starts_with("::{") => id,
+            _ => lower.as_str(),
+        };
+        return match name {
+            // This PC, Home, Quick access, the libraries: what Explorer shows by itself.
+            "shell:mycomputerfolder"
+            | "::{20d04fe0-3aea-1069-a2d8-08002b30309d}"
+            | "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"
+            | "::{679f85cb-0220-4080-b29b-5540cc05aab6}"
+            | "::{031e4825-7b94-4dc3-b131-e946b44c8dd5}" => Some(String::new()),
+            "shell:recyclebinfolder" | "::{645ff040-5081-101b-9f08-00aa002f954e}" => {
+                Some("shell:RecycleBinFolder".into())
+            }
+            "shell:recent" | "::{22877a6d-37a1-461a-91b0-dbda5aaebc99}" => {
+                Some("shell:Recent".into())
+            }
             _ => resolve(t).filter(|p| is_dir(p)),
         };
     }
@@ -340,6 +396,39 @@ mod tests {
     }
 
     #[test]
+    fn explorer_hands_on_what_is_no_folder() {
+        let is_file = |p: &str| p == r"C:\a b.txt";
+        let on = |args: &str| handed_on(args, &is_file);
+        for (args, to) in [
+            (
+                r"shell:AppsFolder\Some.App_x!App",
+                r"shell:AppsFolder\Some.App_x!App",
+            ),
+            (
+                r#""shell:appsfolder\Some.App_x!App""#,
+                r"shell:appsfolder\Some.App_x!App",
+            ),
+            ("https://example.com/a?b=c", "https://example.com/a?b=c"),
+            ("steam://rungameid/10", "steam://rungameid/10"),
+            (r#""C:\a b.txt""#, r"C:\a b.txt"),
+        ] {
+            assert_eq!(on(args).as_deref(), Some(to), "{args}");
+        }
+        for args in [
+            "",
+            r"C:\Users",
+            r#"/select,"C:\a b.txt""#,
+            r"/e,C:\",
+            "shell:Downloads",
+            r"shell:AppsFolder\Microsoft.Windows.Explorer",
+            "::{645FF040-5081-101B-9F08-00AA002F954E}",
+        ] {
+            let app = args.ends_with("Explorer");
+            assert_eq!(on(args).is_some(), app, "{args}");
+        }
+    }
+
+    #[test]
     fn what_would_start_explorer_opens_files() {
         for (program, args, folder) in [
             // Folders, however they are named.
@@ -348,6 +437,15 @@ mod tests {
             ("file:///D:/My%20Games", "", r"D:\My Games"),
             ("shell:Downloads", "", r"C:\Downloads"),
             ("shell:RecycleBinFolder", "", "shell:RecycleBinFolder"),
+            (
+                "::{645FF040-5081-101B-9F08-00AA002F954E}",
+                "",
+                "shell:RecycleBinFolder",
+            ),
+            // This PC, and Home, which Explorer starts with.
+            ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "", ""),
+            ("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "", ""),
+            ("::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}", "", ""),
             (r"C:\games.lnk", "", r"D:\My Games"),
             // Explorer itself.
             ("explorer", "", ""),

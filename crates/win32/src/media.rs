@@ -41,6 +41,10 @@ enum Cmd {
     Quit,
 }
 
+/// How often, and how long after each other, Windows is asked for its media sessions.
+const TRIES: u32 = 20;
+const RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Handle to the media worker, which ends when this is dropped.
 pub struct Media {
     tx: Sender<Cmd>,
@@ -114,10 +118,21 @@ fn worker(
     state: Arc<Mutex<Option<NowPlaying>>>,
 ) {
     let _com = crate::com::init_mta();
-    let manager = match Manager::RequestAsync().and_then(|op| op.join()) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("media sessions unavailable: {e}");
+    let mut tries = 0;
+    let manager = loop {
+        let e = match Manager::RequestAsync().and_then(|op| op.join()) {
+            Ok(m) => break m,
+            Err(e) => e,
+        };
+        eprintln!("media sessions unavailable: {e}");
+        // Right after the sign-in the service that keeps them may not be there yet.
+        tries += 1;
+        let more = rx.recv_timeout(RETRY);
+        let ends = matches!(
+            more,
+            Ok(Cmd::Quit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        if ends || tries >= TRIES {
             return;
         }
     };
