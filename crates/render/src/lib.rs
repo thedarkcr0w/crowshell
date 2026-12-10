@@ -14,6 +14,7 @@
 //! This is still the spike-level API. The retained-mode UI layer (review R3) will sit above it.
 
 pub mod accent;
+mod edited;
 mod fonts;
 pub mod glass;
 mod image;
@@ -64,6 +65,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
+pub use edited::can_write;
 pub use image::{Image, Pixels};
 pub use layered::{LayeredParts, LayeredSurface};
 pub use layout::TextLayout;

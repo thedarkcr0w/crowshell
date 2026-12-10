@@ -9,13 +9,20 @@
 //!
 //! `crowshell-photos [--quick] [picture or folder]` (`--quick`, from Files: Space closes it
 //! again) and `crowshell-photos --snapshot out.png [picture]` (`CROWSHELL_SNAPSHOT_INFO=1`
-//! with the info card, `CROWSHELL_SNAPSHOT_ZOOM=1` zoomed).
+//! with the info card, `CROWSHELL_SNAPSHOT_ZOOM=1` zoomed, `CROWSHELL_SNAPSHOT_EDIT=1|some|ask`
+//! edited).
 //!
-//! Known gaps: rotating is for viewing (files are not rewritten), no editing, no printing.
+//! E edits the picture (`editor.rs`): crop, turn, straighten, colors, size; it is saved as a
+//! copy beside it, or over it after a question.
+//!
+//! Known gaps: rotating is for viewing (editing rewrites files); moving pictures can't be
+//! edited. What WIC has no encoder for (HEIC, WebP, AVIF) is saved as a JPEG or PNG copy.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
+mod edit;
+mod editor;
 mod loader;
 mod model;
 mod view;
@@ -24,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use crow_render::{Backend, Frame, Surface};
+use crow_render::{Backend, Frame, Photo, Surface};
 use crow_ui::menu;
 use crow_win32::dwm;
 use crow_win32::files::{self, FileOp};
@@ -32,6 +39,7 @@ use crow_win32::msg::{self, *};
 use crow_win32::{Msg, Placement, Win, Window, WindowClass, WindowHandler, WindowKind};
 use crow_win32::{WindowOptions, console, dpi};
 
+use editor::{Did, Editor};
 use loader::Loader;
 use model::{BAR_H, Hit, Model, name_of};
 
@@ -67,12 +75,17 @@ const MI_WALLPAPER: usize = 5;
 const MI_SLIDES: usize = 6;
 const MI_PROPERTIES: usize = 7;
 const MI_DELETE: usize = 8;
+const MI_EDIT: usize = 9;
 
 /// What a one-off worker sends back.
 enum Event {
     Details(PathBuf, Vec<(&'static str, String)>),
     Deleted(PathBuf, Result<bool, String>),
     Note(String, bool),
+    /// A picture to edit, small.
+    Editing(PathBuf, Result<Box<Photo>, String>),
+    /// It was saved: from which file, into which.
+    Saved(PathBuf, Result<PathBuf, String>),
 }
 
 struct App {
@@ -92,6 +105,7 @@ struct App {
     quick: bool,
     /// The picture whose details were asked for.
     detailed: Option<PathBuf>,
+    editor: Option<Editor>,
 }
 
 impl App {
@@ -226,6 +240,15 @@ impl App {
                     self.note(win, format!("Can't delete {}: {e}", name_of(&p)), true);
                 }
                 Event::Note(t, bad) => self.note(win, t, bad),
+                Event::Editing(p, Ok(small)) => self.start_editing(win, &p, *small),
+                Event::Editing(_, Err(e)) => self.note(win, e, true),
+                Event::Saved(from, Ok(to)) => self.saved(win, &from, to),
+                Event::Saved(_, Err(e)) => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.busy = false;
+                    }
+                    self.note(win, format!("Not saved: {e}"), true);
+                }
             }
         }
         if open {
@@ -285,6 +308,140 @@ impl App {
         });
     }
 
+    // --- Editing ----------------------------------------------------------------------------
+
+    fn edit(&mut self, win: Win) {
+        let Some(p) = self.model.current().cloned() else {
+            return;
+        };
+        if self.editor.is_some() {
+            return;
+        }
+        if self.model.frame_ms().is_some() {
+            return self.note(win, "Moving pictures can't be edited", true);
+        }
+        self.set_fullscreen(win, false);
+        self.work(win, move || {
+            let small = crow_render::Renderer::new().and_then(|r| {
+                let path = p.to_string_lossy();
+                r.decode_photo(&path, editor::SMALL, 0)
+            });
+            let small = small.map_err(|e| e.message().trim().to_string());
+            Some(Event::Editing(p, small.map(Box::new)))
+        });
+    }
+
+    fn start_editing(&mut self, win: Win, p: &Path, small: Photo) {
+        // Not if another picture was opened since.
+        if self.model.current().map(PathBuf::as_path) != Some(p) || self.editor.is_some() {
+            return;
+        }
+        let turns = self.model.turns_of(p);
+        let made = Editor::new(&self.model.renderer, p, small.full, small.pixels, turns);
+        match made {
+            Ok(e) => {
+                self.editor = Some(e);
+                self.model.editing = true;
+                self.model.hover = None;
+                self.set_slides(win, false);
+            }
+            Err(e) => eprintln!("editor: {e}"),
+        }
+        win.invalidate();
+    }
+
+    fn stop_editing(&mut self, win: Win) {
+        self.editor = None;
+        self.model.editing = false;
+        win.invalidate();
+    }
+
+    fn saved(&mut self, win: Win, from: &Path, to: PathBuf) {
+        self.stop_editing(win);
+        let name = name_of(&to);
+        if to == from {
+            self.model.changed(from);
+        } else {
+            let size = self.size(win);
+            self.model.added(to, size);
+        }
+        self.note(win, format!("Saved as {name}"), false);
+        self.opened(win);
+    }
+
+    fn did(&mut self, win: Win, did: Did) {
+        match did {
+            Did::Nothing => {}
+            Did::Redraw => win.invalidate(),
+            Did::Leave => self.stop_editing(win),
+            Did::Save { over } => {
+                let Some(e) = &mut self.editor else { return };
+                e.busy = true;
+                let (path, edit) = (e.path.clone(), e.edit.clone());
+                win.invalidate();
+                self.work(win, move || {
+                    let r = editor::save(&path, &edit, over);
+                    Some(Event::Saved(path, r))
+                });
+            }
+        }
+    }
+
+    /// What happens while a picture is edited: the editor's, when it wants it.
+    fn editing(&mut self, win: Win, m: &Msg) -> Option<isize> {
+        let size = self.size(win);
+        let e = self.editor.as_mut()?;
+        let client = || Self::point(win, m);
+        let did = match m.id {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let twice = m.id == WM_LBUTTONDBLCLK;
+                let did = e.down(&self.model.renderer, client(), size, twice);
+                if e.dragging() {
+                    win.set_capture();
+                }
+                did
+            }
+            WM_LBUTTONUP => {
+                if e.dragging() {
+                    win.release_capture();
+                }
+                e.up()
+            }
+            WM_MOUSEMOVE => {
+                let at = client();
+                let did = e.moved(at, size);
+                // A caption button it came from.
+                if self.model.hover.take().is_some() {
+                    win.invalidate();
+                }
+                self.pointer = at;
+                did
+            }
+            WM_SETCURSOR if m.over_client() => {
+                crow_win32::cursor::set(e.cursor(self.pointer, size));
+                return Some(1);
+            }
+            WM_MOUSEWHEEL => {
+                let (sx, sy) = m.point();
+                let (cx, cy) = win.screen_to_client(sx, sy);
+                let d = win.dpi();
+                let at = (dpi::to_dips(cx, d), dpi::to_dips(cy, d));
+                e.wheel(m.wheel_delta() as f32 / 120.0, at, size)
+            }
+            WM_KEYDOWN => e.key(m.vkey(), msg::key_down(VK_CONTROL), msg::key_down(VK_SHIFT)),
+            WM_CHAR => match char::from_u32(m.wparam as u32) {
+                Some(c) => e.char(c, Some(win)),
+                None => Did::Nothing,
+            },
+            WM_RBUTTONUP | WM_XBUTTONUP => Did::Nothing,
+            // What was changed is not lost without a word.
+            WM_CLOSE if e.leave() == Did::Redraw => Did::Redraw,
+            _ => return None,
+        };
+        self.did(win, did);
+        Some(0)
+    }
+
     fn rotate(&mut self, win: Win) {
         self.model.rotate();
         self.refresh(win);
@@ -325,6 +482,7 @@ impl App {
                 item(MI_SHOW, '\u{E838}', "Show in Files", false),
                 item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false),
                 Separator,
+                item(MI_EDIT, '\u{E70F}', "Edit\tE", false),
                 item(MI_SLIDES, '\u{E786}', "Slideshow", false),
                 item(MI_WALLPAPER, '\u{E771}', "Set as wallpaper", false),
                 item(MI_PROPERTIES, '\u{E946}', "Properties", false),
@@ -363,6 +521,7 @@ impl App {
                     Err(e) => Event::Note(format!("Can't set it: {}", e.message()), true),
                 })
             }),
+            MI_EDIT => self.edit(win),
             MI_SLIDES => self.start_slides(win),
             MI_PROPERTIES => {
                 files::properties(win, &p.to_string_lossy());
@@ -379,6 +538,7 @@ impl App {
             Hit::ZoomIn => self.model.zoom_by(ZOOM_STEP, None, size),
             Hit::ZoomReset if self.model.fitted => self.model.zoom_actual(None, size),
             Hit::ZoomReset => self.model.zoom_fit(size),
+            Hit::Edit => return self.edit(win),
             Hit::Rotate => self.model.rotate(),
             Hit::Delete => self.delete(win),
             Hit::Info => self.model.info = !self.model.info,
@@ -426,6 +586,7 @@ impl App {
             0xBB | 0x6B => self.click(win, Hit::ZoomIn),
             0xBD | 0x6D => self.click(win, Hit::ZoomOut),
             0x57 if ctrl => win.close(),                 // Ctrl+W
+            0x45 => self.edit(win),                      // E, Ctrl+E
             0x52 => self.rotate(win),                    // R, Ctrl+R
             0x49 if !ctrl => self.click(win, Hit::Info), // I
             0x46 if !ctrl => self.click(win, Hit::Full), // F
@@ -481,12 +642,17 @@ impl App {
         {
             l.want(self.model.jobs());
         }
-        let App { model, surface, .. } = self;
+        let App {
+            model,
+            surface,
+            editor,
+            ..
+        } = self;
         let Some(surface) = surface.as_mut() else {
             win.paint(|| ());
             return;
         };
-        match win.paint(|| surface.draw(&model.renderer, |c| model.draw(c, size))) {
+        match win.paint(|| surface.draw(&model.renderer, |c| draw(c, model, editor, size))) {
             Ok(Frame::DeviceLost) => win.invalidate(),
             Ok(_) => win.set_timer(T_REST, REST_MS),
             Err(e) => eprintln!("draw failed: {e}"),
@@ -588,6 +754,11 @@ impl App {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        if self.editor.is_some()
+            && let Some(r) = self.editing(win, &m)
+        {
+            return Some(r);
+        }
         match m.id {
             id if id == crow_ui::glass::changed() && id != 0 => {
                 self.model.opaque = !crow_ui::glass::dress(win);
@@ -724,6 +895,20 @@ impl WindowHandler for App {
     }
 }
 
+/// The window, and the editor in it.
+fn draw(
+    c: &mut crow_render::Canvas<'_>,
+    model: &Model,
+    editor: &mut Option<Editor>,
+    size: (f32, f32),
+) {
+    model.draw(c, size);
+    if let Some(e) = editor {
+        e.draw(c, &model.renderer, size);
+        model.draw_note(c, &model.layout(size));
+    }
+}
+
 /// The caption button a non-client hit code stands for.
 fn caption_hit(code: isize) -> Option<Hit> {
     match code {
@@ -836,6 +1021,7 @@ fn run(path: &Path, quick: bool) -> crow_win32::Result<()> {
         slides: false,
         quick,
         detailed: None,
+        editor: None,
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
     match test_area {
@@ -883,7 +1069,26 @@ fn snapshot(out: &str, path: &Path) -> crow_win32::Result<()> {
     }
     m.hover = Some(Hit::Stage);
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
-    m.renderer.snapshot(w, h, d, out, |c| m.draw(c, size))?;
+    let mut editor = None;
+    if let (Some(wish), Some(p)) = (var("CROWSHELL_SNAPSHOT_EDIT"), m.current()) {
+        let path = p.to_string_lossy();
+        let small = m.renderer.decode_photo(&path, editor::SMALL, 0)?;
+        let mut e = Editor::new(&m.renderer, p, small.full, small.pixels, 0)?;
+        if wish != "1" {
+            e.edit.angle = 6.5;
+            e.edit.crop.l = 0.2;
+            e.edit.crop.b = 0.9;
+            e.edit.saturation = 0.4;
+            e.edit.contrast = 0.2;
+        }
+        if wish == "ask" {
+            e.leave();
+        }
+        editor = Some(e);
+        m.editing = true;
+    }
+    m.renderer
+        .snapshot(w, h, d, out, |c| draw(c, &m, &mut editor, size))?;
     println!("photos snapshot {out}: {} pictures", m.pics.len());
     Ok(())
 }

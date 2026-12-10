@@ -52,6 +52,7 @@ pub enum Hit {
     ZoomOut,
     ZoomReset,
     ZoomIn,
+    Edit,
     Rotate,
     Delete,
     Info,
@@ -146,6 +147,8 @@ pub struct Model {
     /// quarter of it ([`Model::quarters`]): a small window does not keep large pictures.
     pub screen: (u32, u32),
     quarters: u32,
+    /// The picture is being edited: the editor draws it, and what there is beside it.
+    pub editing: bool,
     /// Motion is on (Windows' "Animation effects").
     pub smooth: bool,
 }
@@ -196,6 +199,7 @@ impl Model {
             dpr: 1.0,
             screen: (2560, 1440),
             quarters: 4,
+            editing: false,
             smooth: true,
         })
     }
@@ -245,7 +249,7 @@ impl Model {
         self.slot().map(|s| s.full)
     }
 
-    fn turns_of(&self, p: &Path) -> u8 {
+    pub fn turns_of(&self, p: &Path) -> u8 {
         self.turns.get(p).copied().unwrap_or(0)
     }
 
@@ -481,6 +485,33 @@ impl Model {
         }
     }
 
+    /// A picture's file became another: it is read again.
+    pub fn changed(&mut self, path: &Path) {
+        self.slots.remove(path);
+        self.failed.remove(path);
+        self.thumbs.remove(path);
+        self.turns.remove(path);
+        self.details.clear();
+        self.leaving = None;
+        self.fitted = true;
+        self.frame = 0;
+    }
+
+    /// A new picture of this folder: it is opened.
+    pub fn added(&mut self, path: PathBuf, size: (f32, f32)) {
+        let key = |p: &Path| name_of(p).to_lowercase();
+        let name = key(&path);
+        let at = self
+            .pics
+            .iter()
+            .position(|p| files::natural(&key(p), &name).is_gt())
+            .unwrap_or(self.pics.len());
+        self.leave(size);
+        self.pics.insert(at, path);
+        self.index = at;
+        self.arrive();
+    }
+
     /// Turns the open picture a quarter clockwise.
     pub fn rotate(&mut self) {
         if let Some(p) = self.current().cloned() {
@@ -632,6 +663,16 @@ impl Model {
     pub fn layout(&self, size: (f32, f32)) -> Layout {
         let (w, h) = size;
         let bar = Rect::new(0.0, 0.0, w, BAR_H);
+        if self.editing {
+            let side = crate::editor::PANEL_W + 3.0 * M;
+            let (w, h) = ((w - side).max(1.0), (h - BAR_H - M).max(1.0));
+            return Layout {
+                stage: Rect::new(M, BAR_H, w, h),
+                bar,
+                strip: None,
+                info: None,
+            };
+        }
         let strip = (self.pics.len() > 1 && h > 320.0)
             .then(|| Rect::new(M, h - STRIP_H, w - 2.0 * M, STRIP_H));
         let bottom = strip.map_or(h - M, |s| s.y);
@@ -669,16 +710,20 @@ impl Model {
     /// The buttons of the top bar, right-aligned before the caption buttons.
     fn tools(&self, size: (f32, f32)) -> Vec<(Rect, Hit)> {
         // Each button and the gap before it.
-        const ORDER: [(Hit, f32); 8] = [
+        const ORDER: [(Hit, f32); 9] = [
             (Hit::ZoomOut, 0.0),
             (Hit::ZoomReset, 0.0),
             (Hit::ZoomIn, 0.0),
-            (Hit::Rotate, 12.0),
+            (Hit::Edit, 12.0),
+            (Hit::Rotate, 0.0),
             (Hit::Delete, 0.0),
             (Hit::Info, 12.0),
             (Hit::Full, 0.0),
             (Hit::Menu, 0.0),
         ];
+        if self.editing {
+            return Vec::new();
+        }
         let width = |h: Hit| if h == Hit::ZoomReset { ZOOM_W } else { BTN };
         let total: f32 = ORDER.iter().map(|(h, gap)| width(*h) + gap + 2.0).sum();
         let after = if self.fullscreen {
@@ -699,6 +744,9 @@ impl Model {
     }
 
     fn arrows(&self, size: (f32, f32)) -> Vec<(Rect, Hit)> {
+        if self.editing {
+            return Vec::new();
+        }
         let s = self.layout(size).stage;
         let y = s.y + (s.h - ARROW) / 2.0;
         let at = |x: f32| Rect::new(x, y, ARROW, ARROW);
@@ -766,7 +814,9 @@ impl Model {
             crow_ui::glass::sheen(c);
             c.fill_round_rect(l.stage, 10.0, Color::rgba(0, 0, 0, 0.28));
         }
-        self.draw_picture(c, &l);
+        if !self.editing {
+            self.draw_picture(c, &l);
+        }
         if !self.fullscreen || self.chrome {
             if self.fullscreen {
                 // The bars stay readable over a bright picture.
@@ -787,7 +837,9 @@ impl Model {
         if let Some(r) = l.info {
             self.draw_info(c, r);
         }
-        self.draw_note(c, &l);
+        if !self.editing {
+            self.draw_note(c, &l);
+        }
     }
 
     fn draw_picture(&self, c: &mut Canvas<'_>, l: &Layout) {
@@ -833,7 +885,9 @@ impl Model {
 
     fn draw_bar(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         let tools = self.tools(size);
-        let left = tools.first().map_or(size.0, |(r, _)| r.x);
+        let caption = self.caption_rects(size);
+        let left = tools.first().or(caption.first());
+        let left = left.map_or(size.0, |(r, _)| r.x);
         if let Some(p) = self.current() {
             let name = utf16(&name_of(p));
             let count = utf16(&format!("{} of {}", self.index + 1, self.pics.len()));
@@ -878,6 +932,7 @@ impl Model {
             let glyph = match h {
                 Hit::ZoomOut => "\u{E71F}",
                 Hit::ZoomIn => "\u{E8A3}",
+                Hit::Edit => "\u{E70F}",
                 Hit::Rotate => "\u{E7AD}",
                 Hit::Delete => "\u{E74D}",
                 Hit::Info => "\u{E946}",
@@ -983,7 +1038,7 @@ impl Model {
         });
     }
 
-    fn draw_note(&self, c: &mut Canvas<'_>, l: &Layout) {
+    pub fn draw_note(&self, c: &mut Canvas<'_>, l: &Layout) {
         let Some((text, bad)) = &self.note else {
             return;
         };
