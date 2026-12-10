@@ -295,15 +295,17 @@ pub fn now() -> u64 {
     since.map_or(0, |d| d.as_nanos() as u64 / 100 + UNIX_TO_FILETIME)
 }
 
-/// Explorer-style size: whole kilobytes, rounded up ("1 KB" for 1 byte), then MB and GB.
+/// Explorer-style size: whole kilobytes, rounded up ("1 KB" for 1 byte), then MB, GB and TB.
 pub fn size_text(bytes: u64) -> String {
     let kb = bytes.div_ceil(1024);
     if kb < 1024 * 10 {
         format!("{} KB", group(kb))
     } else if kb < 1024 * 1024 {
         format!("{:.1} MB", kb as f64 / 1024.0)
-    } else {
+    } else if kb < 1024 * 1024 * 1024 {
         format!("{:.2} GB", kb as f64 / 1_048_576.0)
+    } else {
+        format!("{:.2} TB", kb as f64 / 1_073_741_824.0)
     }
 }
 
@@ -407,6 +409,7 @@ mod tests {
         assert_eq!(size_text(5 * 1024 * 1024), "5,120 KB");
         assert_eq!(size_text(50 * 1024 * 1024), "50.0 MB");
         assert_eq!(size_text(3 * 1024 * 1024 * 1024), "3.00 GB");
+        assert_eq!(size_text(2_000_170_250_240), "1.82 TB");
     }
 
     #[test]

@@ -394,13 +394,7 @@ impl Page {
             y += 42.0;
         };
         let turn = usize::from(self.landscape);
-        choose(
-            ui,
-            "Paper stands or lies",
-            TURN,
-            &["Upright", "Lying"],
-            turn,
-        );
+        choose(ui, "Orientation", TURN, &["Portrait", "Landscape"], turn);
         if let Some(on) = self.color {
             let names = ["Color", "Black and white"];
             choose(ui, "Colors", COLOR, &names, usize::from(!on));
@@ -564,6 +558,10 @@ fn stepper(ui: &mut Ui<'_, '_>, r: Rect, text: &str, less: Id, more: Id) {
 }
 
 impl App for Page {
+    fn tabs(&self) -> bool {
+        true
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let name = self.doc.name();

@@ -262,8 +262,7 @@ impl Preview {
             return;
         };
         self.cards.clear(); // unregisters old thumbnails
-        win.go_to_display(req.spot.at);
-        let d = win.dpi();
+        let d = crow_win32::monitor::dpi_at(req.spot.at.0, req.spot.at.1);
         let work = crow_win32::monitor::containing(req.spot.at.0, req.spot.at.1).map(|m| m.work);
         let (columns, rows) = work.map_or((COLUMNS, 1), |w| {
             room((dpi::to_dips(w.width(), d), dpi::to_dips(w.height(), d)))
@@ -287,6 +286,7 @@ impl Preview {
         self.over = None;
         win.kill_timer(T_PEEK);
         let p = self.panel();
+        let d = req.spot.fit(win, p.w, p.h);
         let w = dpi::to_px(p.w + 2.0 * MARGIN, d);
         let h = dpi::to_px(p.h + 2.0 * MARGIN, d);
         self.rect = Some(req.spot.window(w, h, dpi::to_px(MARGIN, d)));
@@ -587,7 +587,7 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
         });
     }
     p.over = Some(Over::Button(0, 1));
-    let d = dpi::system_dpi();
+    let d = crate::snapshot_dpi();
     let r = p.panel();
     let (w, h) = (
         dpi::to_px(r.w + 2.0 * MARGIN, d) as u32,

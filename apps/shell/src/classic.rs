@@ -1066,8 +1066,7 @@ impl Classic {
     }
 
     fn show(&mut self, win: Win, spot: Spot) {
-        win.go_to_display(spot.at);
-        let d = win.dpi();
+        let d = spot.fit(win, W, H);
         let w = dpi::to_px(W + 2.0 * M, d);
         let h = dpi::to_px(H + 2.0 * M, d);
         let rect = spot.window(w, h, dpi::to_px(M, d));
@@ -1551,7 +1550,7 @@ impl WindowHandler for Classic {
 /// something typed.
 pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<()> {
     let mon = monitor::primary().ok_or_else(crow_win32::Error::empty)?;
-    let d = dpi::system_dpi();
+    let d = crate::snapshot_dpi();
     let mut m = Model::new()?;
     m.tree = programs::tree();
     m.refresh();

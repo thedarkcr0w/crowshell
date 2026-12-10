@@ -202,9 +202,9 @@ impl Alarm {
             0 => "Once".into(),
             0b111_1111 => "Every day".into(),
             0b011_1110 => "On weekdays".into(),
-            0b100_0001 => "At weekends".into(),
+            0b100_0001 => "On weekends".into(),
             d => {
-                // From Monday on.
+                // From Monday on: the weekend is at its end.
                 let v: Vec<&str> = (1..8)
                     .map(|i| i % 7)
                     .filter(|i| d >> i & 1 == 1)
@@ -1018,7 +1018,7 @@ impl Clock {
             let s = Rect::new(r.right() - 62.0, r.y + 24.0, 44.0, 24.0);
             switch(ui, s, a.on, (SWITCH, i));
             if open {
-                for (k, label) in ["hour", "minute"].into_iter().enumerate() {
+                for (k, label) in ["h", "min"].into_iter().enumerate() {
                     let gx = r.x + 18.0 + k as f32 * 126.0;
                     let b = Rect::new(gx, r.y + 74.0, 118.0, 32.0);
                     ui.c.fill_round_rect(b, 8.0, Color::rgba(0, 0, 0, 0.22));
@@ -1034,8 +1034,9 @@ impl Clock {
                 }
                 let t = Rect::new(r.x + 284.0, r.y + 74.0, w - 300.0, 32.0);
                 ui.text("or type it: 745", &st.small, t, FAINT);
+                let first = clock::first_day_of_week() as usize;
                 for k in 0..7 {
-                    let d = (k + 1) % 7; // from Monday on
+                    let d = (k + first) % 7;
                     let b = Rect::new(r.x + 18.0 + k as f32 * 40.0, r.y + 116.0, 36.0, 30.0);
                     let on = a.days >> d & 1 == 1;
                     let c = ui.plate(b, 15.0, (DAY, d), Kind::Toggle(on));
@@ -1131,6 +1132,10 @@ fn switch(ui: &mut Ui<'_, '_>, r: Rect, on: bool, id: Id) {
 }
 
 impl App for Clock {
+    fn tabs(&self) -> bool {
+        true
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let (w, h) = ui.size();

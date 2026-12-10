@@ -343,7 +343,9 @@ impl Field {
         ui.hit(r, id);
         let (area, st) = (r.inset(PAD, 0.0), ui.st);
         if self.text.is_empty() {
-            ui.text(hint, &st.body, area, FAINT);
+            // Beside the caret, not under it.
+            let at = Rect::new(area.x + 3.0, area.y, area.w - 3.0, area.h);
+            ui.text(hint, &st.body, at, FAINT);
         }
         self.paint(ui, area, &st.body, focused, false);
     }

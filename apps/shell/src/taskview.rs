@@ -38,6 +38,7 @@ const SIDE: f32 = 48.0;
 const GAP: f32 = 22.0;
 const HEAD: f32 = 40.0;
 const MAX_TILE: f32 = 420.0;
+const LEAST_TILE: f32 = 120.0;
 const ASPECT: f32 = 0.6;
 
 /// A desktop in the strip.
@@ -276,6 +277,11 @@ impl TaskView {
 
     /// Columns and tile width that fit the filtered windows in the area, largest first.
     fn grid(&self) -> (usize, f32) {
+        let (cols, w) = self.best_grid();
+        (cols, w.max(LEAST_TILE))
+    }
+
+    fn best_grid(&self) -> (usize, f32) {
         let n = self.view.len().max(1);
         let (aw, ah) = (self.size.0 - 2.0 * SIDE, self.size.1 - self.top() - SIDE);
         let mut best = (1, 0.0f32);
@@ -288,7 +294,20 @@ impl TaskView {
                 best = (cols, w);
             }
         }
-        (best.0, best.1.max(120.0))
+        best
+    }
+
+    /// Covers so many pixels of a display of `dpi`: the dpi it is drawn at, smaller where many
+    /// windows have to go on a small one.
+    fn cover(&mut self, (w, h): (i32, i32), dpi: u32) -> u32 {
+        let mut d = dpi;
+        loop {
+            self.size = (dpi::to_dips(w, d), dpi::to_dips(h, d));
+            if self.best_grid().1 >= LEAST_TILE || d <= dpi / 2 {
+                return d;
+            }
+            d -= 1;
+        }
     }
 
     /// The rectangle of the `k`-th filtered tile, centered row by row.
@@ -347,9 +366,13 @@ impl TaskView {
         self.reply_to = Some(req.reply_to);
         self.tiles.clear();
         (self.pull, self.naming) = (None, None);
-        win.go_to_display((req.work.left, req.work.top));
         self.take_desks(req.desktops, req.display, Some(win));
-        let d = win.dpi();
+        let middle = (
+            (req.work.left + req.work.right) / 2,
+            (req.work.top + req.work.bottom) / 2,
+        );
+        let d = crow_win32::monitor::dpi_at(middle.0, middle.1);
+        win.draw_at(d);
         let px = dpi::to_px(22.0, d).max(16) as u32;
         self.tiles = req
             .windows
@@ -387,9 +410,7 @@ impl TaskView {
         self.hover = None;
         self.pointer = monitor::cursor();
         self.refilter();
-        let w = req.work.width();
-        let h = req.work.height();
-        self.size = (dpi::to_dips(w, d), dpi::to_dips(h, d));
+        win.draw_at(self.cover((req.work.width(), req.work.height()), d));
         self.rect = Some(req.work);
         self.visible = true;
         self.render(win);
@@ -953,7 +974,8 @@ impl WindowHandler for TaskView {
 }
 
 /// Renders Task View over the real open windows (titles and icons; live thumbnails exist only
-/// on screen, so their places are drawn empty), for design review.
+/// on screen, so their places are drawn empty), for design review. `CROWSHELL_SNAPSHOT_WINDOWS`:
+/// over so many made-up ones, on a screen of `CROWSHELL_SNAPSHOT_SCREEN`.
 pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut t = TaskView::new(Default::default())?;
     let me = std::process::id();
@@ -984,6 +1006,19 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
             }
         })
         .collect();
+    let made_up = std::env::var("CROWSHELL_SNAPSHOT_WINDOWS").ok();
+    if let Some(n) = made_up.and_then(|n| n.parse::<usize>().ok()) {
+        t.tiles = (0..n)
+            .map(|i| Tile {
+                hwnd: Hwnd::default(),
+                title: ["Music", &"A title that goes on and on. ".repeat(9)][i % 2].into(),
+                app: String::new(),
+                icon: None,
+                thumb: None,
+                everywhere: i == 2,
+            })
+            .collect();
+    }
     // Made-up desktops: these windows, and others.
     let display = crow_win32::monitor::primary().map_or(PxRect::default(), |m| m.monitor);
     let place = |h: &Hwnd| Some((*h, h.rect().filter(|_| !h.is_minimized())?));
@@ -1017,12 +1052,12 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     t.refilter();
     t.selected = 1.min(t.view.len().saturating_sub(1));
     t.hover = Some(Hit::Tile(t.selected));
-    t.size = (1600.0, 900.0);
-    let (w, h) = (
-        dpi::to_px(t.size.0, d) as u32,
-        dpi::to_px(t.size.1, d) as u32,
-    );
-    t.renderer.snapshot(w, h, d, path, |c| {
+    let (w, h) = match crate::snapshot_screen() {
+        Some(size) => size,
+        None => (dpi::to_px(1600.0, d), dpi::to_px(900.0, d)),
+    };
+    let d = t.cover((w, h), d);
+    t.renderer.snapshot(w as u32, h as u32, d, path, |c| {
         let (cw, ch) = c.size();
         c.fill_rect(Rect::new(0.0, 0.0, cw, ch), Color::rgba(70, 90, 120, 1.0));
         t.draw(c);

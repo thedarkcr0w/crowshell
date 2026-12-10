@@ -320,7 +320,7 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     b.notes.demo(&b.renderer, W);
     b.shown = Some(2);
     let card = b.card().ok_or_else(crow_win32::Error::empty)?;
-    let d = dpi::system_dpi();
+    let d = crate::snapshot_dpi();
     let (w, h) = (
         dpi::to_px(card.w + 2.0 * MARGIN, d) as u32,
         dpi::to_px(card.h + 2.0 * MARGIN, d) as u32,

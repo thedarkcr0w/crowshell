@@ -12,7 +12,7 @@
 //! or in its middle.
 //!
 //! When the apps do not fit, labels get shorter and then go, then the extra cards and the place
-//! to search, and then the trailing apps are not shown (no overflow menu yet).
+//! to search, and then the trailing apps are behind a tile with three dots (`overflow.rs`).
 
 use std::borrow::Cow;
 
@@ -187,6 +187,8 @@ pub struct Layout {
     pub start: Rect,
     /// Visible app tiles, in app order.
     pub apps: Vec<Rect>,
+    /// The tile of the apps there is no room for; zero width when there is.
+    pub more: Rect,
     pub sep: Rect,
     pub media: Rect,
     /// The chevron that opens the background (tray) apps panel.
@@ -223,6 +225,8 @@ pub struct Layout {
 pub enum Hit {
     Start,
     App(usize),
+    /// The apps there is no room for.
+    More,
     Media,
     Tray,
     TrayIcon(usize),
@@ -311,8 +315,24 @@ impl Layout {
             tiles.push((at, len));
             at += len + gap;
         }
+        // The others go behind a tile after the last one.
+        let mut more = None;
+        while tiles.len() < p.apps.len() && more.is_none() {
+            let at = tiles.last().map_or(first, |t| t.0 + t.1 + gap);
+            if at + TILE <= first + avail + 0.5 {
+                more = Some(at);
+            } else if tiles.pop().is_none() {
+                break;
+            }
+        }
+        if p.split.is_some_and(|s| s >= tiles.len()) {
+            split = None;
+        }
         let none = first - if p.search > 0.0 { GAP } else { gap };
-        let end = tiles.last().map_or(none.max(PAD_X), |t| t.0 + t.1);
+        let end = match more {
+            Some(at) => at + TILE,
+            None => tiles.last().map_or(none.max(PAD_X), |t| t.0 + t.1),
+        };
         let len = if room.bar {
             room.len.max(end + tail)
         } else {
@@ -417,6 +437,7 @@ impl Layout {
                 .into_iter()
                 .map(|(at, len)| cell(at + shift, len))
                 .collect(),
+            more: more.map_or(nowhere, |at| cell(at + shift, TILE)),
             sep,
             media,
             tray_icons,
@@ -464,6 +485,7 @@ impl Layout {
         let cards = [
             (&self.start, Hit::Start),
             (&self.search, Hit::Search),
+            (&self.more, Hit::More),
             (&self.media, Hit::Media),
             (&self.tray, Hit::Tray),
             (&self.pc, Hit::Pc),
@@ -489,6 +511,7 @@ impl Layout {
         let cards = [
             Hit::Start,
             Hit::Search,
+            Hit::More,
             Hit::Media,
             Hit::MediaBack,
             Hit::MediaNext,
@@ -547,6 +570,7 @@ impl Layout {
             Hit::MediaNext => self.media_buttons?[1],
             Hit::Extra(c) => self.extra.iter().find(|e| e.0 == c)?.1,
             Hit::App(i) => *self.apps.get(i)?,
+            Hit::More => self.more,
             Hit::Media => self.media,
             Hit::Tray => self.tray,
             Hit::TrayIcon(i) => *self.tray_icons.get(i)?,
@@ -594,6 +618,36 @@ mod tests {
         assert!(l.apps.is_empty());
         assert_eq!(l.sep.x, l.start.right() + GAP);
         assert_eq!(l.len, l.clock.right() + PAD_X);
+    }
+
+    #[test]
+    fn apps_without_room_are_behind_a_tile() {
+        for bar in [false, true] {
+            for upright in [false, true] {
+                let room = Room {
+                    len: 1300.0,
+                    upright,
+                    bar,
+                    ..Default::default()
+                };
+                let l = Layout::new(&parts(5, None), room);
+                assert_eq!((l.apps.len(), l.more.w), (5, 0.0));
+                let l = Layout::new(&parts(60, None), room);
+                let last = *l.apps.last().unwrap();
+                let (from, to, sep) = match upright {
+                    true => (last.bottom(), l.more.y, l.sep.y - l.more.bottom()),
+                    false => (last.right(), l.more.x, l.sep.x - l.more.right()),
+                };
+                assert_eq!((to - from, sep), (APP_GAP, GAP), "{bar} {upright}");
+                assert!(l.apps.len() < 60 && l.len <= room.len);
+                let (x, y) = (l.more.x + 1.0, l.more.y + 1.0);
+                assert_eq!(l.hit(x, y), Some(Hit::More));
+                assert!(l.stops().contains(&Hit::More));
+            }
+        }
+        // No room for even that.
+        let l = Layout::new(&parts(60, None), room(100.0));
+        assert!(l.apps.is_empty() && l.more.w == 0.0);
     }
 
     #[test]

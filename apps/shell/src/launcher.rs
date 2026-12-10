@@ -1242,7 +1242,7 @@ impl Model {
             c.text(
                 &utf16("Search apps and files"),
                 &self.styles.search,
-                text_rect,
+                text_rect.offset(3.0, 0.0), // beside the caret
                 FAINT,
             );
             c.fill_rect(Rect::new(text_rect.x, field.y + 13.0, 1.5, 18.0), ACCENT);
@@ -1296,6 +1296,8 @@ impl Model {
             format!("{apps} · {note}")
         } else if !self.files.is_empty() {
             format!("{apps} · {}", plural(self.files.len(), "file", "files"))
+        } else if self.results.is_empty() && self.count() > 0 {
+            String::new() // only the answer to a sum
         } else {
             apps
         };
@@ -1538,8 +1540,7 @@ impl Launcher {
     }
 
     fn show(&mut self, win: Win, spot: Spot) {
-        win.go_to_display(spot.at);
-        let d = win.dpi();
+        let d = spot.fit(win, PANEL_W, PANEL_H + ABOVE_BAR);
         let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);
         let h = dpi::to_px(PANEL_H + 2.0 * M_SIDE, d);
         let mut rect = spot.window(w, h, dpi::to_px(M_SIDE, d));

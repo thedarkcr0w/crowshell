@@ -700,6 +700,10 @@ impl Window {
 }
 
 impl App for Window {
+    fn tabs(&self) -> bool {
+        true
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let (w, h) = ui.size();

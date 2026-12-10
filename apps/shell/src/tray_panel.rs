@@ -157,9 +157,8 @@ impl Panel {
         self.clicked = None;
         self.reply_to = Some(req.reply_to);
         self.hover = None;
-        win.go_to_display(req.spot.at);
-        let d = win.dpi();
         let (pw, ph) = self.panel_size();
+        let d = req.spot.fit(win, pw, ph);
         let w = dpi::to_px(pw + 2.0 * MARGIN, d);
         let h = dpi::to_px(ph + 2.0 * MARGIN, d);
         self.rect = Some(req.spot.window(w, h, dpi::to_px(MARGIN, d)));

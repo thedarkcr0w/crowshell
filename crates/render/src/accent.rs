@@ -16,12 +16,17 @@ const fn pack((r, g, b): (u8, u8, u8)) -> u32 {
     (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
-/// Dark enough for white text on it.
+/// Dark enough for white text on it, and light enough to be seen on what is dark.
 fn readable((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
     const MOST: f32 = 168.0;
+    const LEAST: f32 = 64.0;
     let light = 0.30 * f32::from(r) + 0.59 * f32::from(g) + 0.11 * f32::from(b);
-    let k = (MOST / light.max(1.0)).min(1.0);
-    let part = |v: u8| (f32::from(v) * k) as u8;
+    let dim = (MOST / light.max(1.0)).min(1.0);
+    let lift = ((LEAST - light) / (255.0 - light)).max(0.0);
+    let part = |v: u8| {
+        let v = f32::from(v) * dim;
+        (v + (255.0 - v) * lift) as u8
+    };
     (part(r), part(g), part(b))
 }
 
@@ -54,6 +59,12 @@ mod tests {
         // White text is read on any.
         set(Some((255, 255, 0)));
         assert!(get().0 < 200);
+        // And what is drawn in one is seen on CrowShell's dark windows.
+        for dark in [(0, 0, 0), (0, 0, 90), (40, 10, 10)] {
+            set(Some(dark));
+            let (r, g, b) = get();
+            assert!(u32::from(r) + u32::from(g) + u32::from(b) > 150, "{dark:?}");
+        }
         set(None);
         assert_eq!(get(), DEFAULT);
         assert_eq!(white.resolved(), white);

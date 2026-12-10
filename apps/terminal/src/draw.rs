@@ -549,7 +549,10 @@ impl Model {
         c.fill_round_rect(chip, 14.0, MENU);
         c.stroke_round_rect(chip.inset(0.5, 0.5), 13.5, wt::BORDER, 1.0);
         c.text(
-            &utf16(&format!("{} lines back  ·  Shift+End", p.offset)),
+            &utf16(&format!(
+                "{} back  ·  Shift+End",
+                crow_ui::counted(p.offset, "line")
+            )),
             &self.ui,
             chip.inset(14.0, 0.0),
             MUTED,

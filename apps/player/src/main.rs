@@ -2073,17 +2073,22 @@ impl Player {
         let rest = w - num - time;
         let parts = match album {
             true => [0.62, 0.38, 0.0],
-            false if rest < 520.0 => [0.58, 0.42, 0.0],
+            // Films are of no album.
+            false if rest < 520.0 || self.view == View::Films => [0.58, 0.42, 0.0],
             false => [0.42, 0.28, 0.30],
         };
         let x1 = area.x + num;
         let x2 = x1 + rest * parts[0];
         let x3 = x2 + rest * parts[1];
         let x4 = area.x + num + rest;
+        let by = match self.view {
+            View::Films => "Folder",
+            _ => "Artist",
+        };
         let heads = [
             (Column::Number, "#", area.x + 14.0, num - 14.0),
             (Column::Title, "Title", x1, rest * parts[0]),
-            (Column::Artist, "Artist", x2, rest * parts[1]),
+            (Column::Artist, by, x2, rest * parts[1]),
             (Column::Album, "Album", x3, rest * parts[2]),
             (Column::Time, "Time", x4, time),
         ];
@@ -2241,10 +2246,15 @@ impl Player {
     fn draw_head(&mut self, ui: &mut Ui<'_, '_>, area: Rect, y: f32) -> f32 {
         let st = ui.st;
         let long: f64 = self.rows.iter().map(|s| s.seconds).sum();
-        let songs = count(self.rows.len(), "song");
+        let films = !self.rows.is_empty() && self.rows.iter().all(|s| s.film());
+        let what = if films { "film" } else { "song" };
+        let songs = count(self.rows.len(), what);
         let sub = match long {
             0.0 => songs,
-            s => format!("{songs}, {} min", (s / 60.0).round().max(1.0)),
+            s => match (s / 60.0).round().max(1.0) as u64 {
+                m if m < 60 => format!("{songs}, {m} min"),
+                m => format!("{songs}, {} h {} min", m / 60, m % 60),
+            },
         };
         let (title, by, picture) = match &self.view {
             View::Album(i) => match self.albums.get(*i) {
@@ -2624,13 +2634,20 @@ impl Player {
             Repeat::One => '\u{E8ED}',
             _ => '\u{E8EE}',
         };
-        for (dx, k, glyph, id, on) in [
+        // In a narrow window only what is needed most.
+        let narrow = bar.w < 460.0;
+        let buttons = [
             (-144.0, 17.0, '\u{E8B1}', SHUFFLE, s.shuffle),
             (-102.0, 17.0, '\u{E71A}', STOP, false),
             (-56.0, 19.0, '\u{F8AC}', PREV, false),
             (56.0, 19.0, '\u{F8AD}', NEXT, false),
             (102.0, 17.0, repeat, REPEAT, s.repeat != Repeat::Off),
-        ] {
+        ];
+        let end = cx + if narrow { 79.0 } else { 123.0 };
+        for (dx, k, glyph, id, on) in buttons {
+            if narrow && !matches!(id, PREV | NEXT) {
+                continue;
+            }
             let r = round(dx, k);
             let color = ui.plate(r, k, id, Kind::Flat(false));
             ui.glyph(glyph, &st.glyph, r, if on { ACCENT } else { color });
@@ -2640,6 +2657,9 @@ impl Player {
         // From the right: the volume, then what else there is.
         let v = Rect::new(bar.right() - 112.0, mid - 8.0, 94.0, 16.0);
         self.volume_r = v;
+        if v.x - 8.0 < end {
+            return;
+        }
         let vol = self.store.volume;
         ui.c.fill_round_rect(Rect::new(v.x, mid - 2.0, v.w, 4.0), 2.0, white(0.14));
         let part = (v.w * vol).max(4.0);
@@ -2654,12 +2674,14 @@ impl Player {
             _ => '\u{E767}',
         };
         let mut x = v.x - 44.0;
-        ui.icon(
-            Rect::new(x, mid - 16.0, 34.0, 32.0),
-            glyph,
-            MUTE,
-            Kind::Flat(false),
-        );
+        if x >= end {
+            ui.icon(
+                Rect::new(x, mid - 16.0, 34.0, 32.0),
+                glyph,
+                MUTE,
+                Kind::Flat(false),
+            );
+        }
         let full = self.full.is_some();
         for (glyph, id, on, wanted) in [
             ('\u{E740}', FULL, full, true),
@@ -2746,7 +2768,7 @@ impl App for Player {
             }
             return;
         }
-        if h < 220.0 {
+        if h < 220.0 || (w < 480.0 && self.view != View::Now) {
             return self.draw_small(ui, size);
         }
         // The title bar.

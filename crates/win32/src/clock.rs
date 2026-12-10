@@ -342,16 +342,13 @@ impl LocalTime {
     /// Month and day in the user's locale order, for example "December 7" or "7 December",
     /// using the locale's month/day pattern (`LOCALE_SMONTHDAY`).
     pub fn month_day(&self) -> Vec<u16> {
-        let pattern = format(|buf| {
-            // SAFETY: null locale = user default; the binding passes the buffer length.
-            unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_SMONTHDAY, buf) }
-        });
-        let pattern = String::from_utf16_lossy(&pattern);
-        self.date_picture(if pattern.is_empty() {
-            "MMMM d"
-        } else {
-            &pattern
-        })
+        self.date_picture(&month_day_pattern())
+    }
+
+    /// A date in words, as [`LocalTime::date_picture`], but with day and month in the user's
+    /// order: "dddd, MMMM d, yyyy" is "Thursday, 10 December 2026" where the day comes first.
+    pub fn date_words(&self, picture: &str) -> Vec<u16> {
+        self.date_picture(&in_order(picture, &month_day_pattern()))
     }
 
     /// A custom date picture in the user's language: "dddd" weekday, "ddd" abbreviated
@@ -392,6 +389,44 @@ impl LocalTime {
     }
 }
 
+/// The user's order of month and day, "MMMM d" or "d MMMM" or the like.
+fn month_day_pattern() -> String {
+    let pattern = format(|buf| {
+        // SAFETY: null locale = user default; the binding passes the buffer length.
+        unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_SMONTHDAY, buf) }
+    });
+    match pattern.is_empty() {
+        true => "MMMM d".into(),
+        false => String::from_utf16_lossy(&pattern),
+    }
+}
+
+/// A picture of a date in words with its month and day as in `month_day`, and the year after
+/// them, if it has one, as it goes with that.
+fn in_order(picture: &str, month_day: &str) -> String {
+    for (ours, short) in [
+        ("MMMM d", false),
+        ("d MMMM", false),
+        ("MMM d", true),
+        ("d MMM", true),
+    ] {
+        let Some((before, after)) = picture.split_once(ours) else {
+            continue;
+        };
+        let theirs = match short {
+            true => month_day.replace("MMMM", "MMM"),
+            false => month_day.to_string(),
+        };
+        let after = match after.trim_start_matches([',', ' ']) {
+            "yyyy" if theirs.starts_with('M') => ", yyyy",
+            "yyyy" => " yyyy",
+            _ => after,
+        };
+        return format!("{before}{theirs}{after}");
+    }
+    picture.to_string()
+}
+
 /// Runs a "size query, then fill" formatting call. Returns empty on failure.
 fn format(mut f: impl FnMut(Option<&mut [u16]>) -> i32) -> Vec<u16> {
     let n = f(None);
@@ -407,6 +442,22 @@ fn format(mut f: impl FnMut(Option<&mut [u16]>) -> i32) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_in_words_are_in_the_users_order() {
+        for p in ["dddd, MMMM d, yyyy", "dddd, d MMMM yyyy"] {
+            assert_eq!(in_order(p, "MMMM d"), "dddd, MMMM d, yyyy");
+            assert_eq!(in_order(p, "d MMMM"), "dddd, d MMMM yyyy");
+            assert_eq!(in_order(p, "d. MMMM"), "dddd, d. MMMM yyyy");
+        }
+        assert_eq!(in_order("ddd d MMM", "MMMM d"), "ddd MMM d");
+        assert_eq!(in_order("dddd, d MMMM", "MMMM d"), "dddd, MMMM d");
+        assert_eq!(in_order("d MMM", "d. MMMM"), "d. MMM");
+        // What has no day or no month stays as it is.
+        for p in ["MMMM yyyy", "dddd", "yyyy-MM-dd", ""] {
+            assert_eq!(in_order(p, "MMMM d"), p);
+        }
+    }
 
     #[test]
     fn day_numbers_go_both_ways() {

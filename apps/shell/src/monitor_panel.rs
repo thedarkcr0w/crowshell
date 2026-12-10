@@ -102,6 +102,15 @@ fn gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / 1_073_741_824.0)
 }
 
+/// Of drives, which are larger: "506 GB", "1.8 TB".
+fn large(b: u64) -> String {
+    match b as f64 / 1_073_741_824.0 {
+        g if g < 100.0 => gb(b),
+        g if g < 1000.0 => format!("{g:.0} GB"),
+        g => format!("{:.1} TB", g / 1024.0),
+    }
+}
+
 fn rate(bps: f32) -> String {
     if bps >= 1_048_576.0 {
         format!("{:.1} MB/s", bps / 1_048_576.0)
@@ -204,9 +213,8 @@ impl Panel {
     }
 
     fn place(&mut self, win: Win, at: Spot) {
-        win.go_to_display(at.at);
-        let d = win.dpi();
         let (pw, ph) = self.size();
+        let d = at.fit(win, pw, ph);
         let w = dpi::to_px(pw + 2.0 * MARGIN, d);
         let h = dpi::to_px(ph + 2.0 * MARGIN, d);
         self.rect = Some(at.window(w, h, dpi::to_px(MARGIN, d)));
@@ -278,8 +286,10 @@ impl Panel {
         for (i, v) in values.iter().enumerate() {
             let x = x0 + i as f32 * step;
             let top = y(*v);
+            // The first and the last one, half of it.
+            let (from, to) = ((x - step / 2.0).max(x0), (x + step / 2.0).min(r.right()));
             c.fill_rect(
-                Rect::new(x - step / 2.0, top, step, r.bottom() - top),
+                Rect::new(from, top, to - from, r.bottom() - top),
                 color.with_alpha(0.12),
             );
         }
@@ -578,7 +588,7 @@ impl Panel {
                 if used > 0.9 { RED } else { ACCENT },
             );
             c.text(
-                &utf16(&format!("{} free of {}", gb(*free), gb(*total))),
+                &utf16(&format!("{} free of {}", large(*free), large(*total))),
                 &self.st.small_r,
                 Rect::new(r.x, y, r.w - 10.0, ROW),
                 MUTED,
@@ -633,6 +643,14 @@ impl WindowHandler for Panel {
             }
             WM_KEYDOWN if m.vkey() == VK_ESCAPE.0 => {
                 self.hide(win);
+                Some(0)
+            }
+            // Enter and Space: its button.
+            WM_KEYDOWN if [0x0D, 0x20].contains(&m.vkey()) => {
+                self.hide(win);
+                if let Some(to) = self.reply_to {
+                    to.post(PICKED, PICK_TASKS, 0);
+                }
                 Some(0)
             }
             WM_MOUSEMOVE => {

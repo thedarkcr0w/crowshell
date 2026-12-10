@@ -219,7 +219,7 @@ impl Source for TimePage {
     fn groups(&mut self) -> Vec<Group> {
         let now = clock::now();
         let time = String::from_utf16_lossy(&now.time_short());
-        let date = String::from_utf16_lossy(&now.date_picture("dddd, MMMM d, yyyy"));
+        let date = String::from_utf16_lossy(&now.date_words("dddd, MMMM d, yyyy"));
         let mut rows = vec![Row::new('\u{E823}', time, date).large().with(vec![
             button("Get it from the internet", SYNC),
             button("Set", SET),

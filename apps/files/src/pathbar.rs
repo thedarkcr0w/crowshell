@@ -3,6 +3,7 @@
 //! like Explorer's, so the text can be copied at once or replaced by typing or pasting.
 
 use std::ops::Range;
+use std::path::Path;
 
 pub struct PathEdit {
     pub text: String,
@@ -179,6 +180,36 @@ impl PathEdit {
     }
 }
 
+/// A path as it was typed, or given on the command line, as Windows' shell wants it: "D:",
+/// "C:/Users" and what is relative to `cwd`, where that is there, become whole ones. What is
+/// no path stays as it is.
+pub fn whole(typed: &str, cwd: &Path) -> String {
+    if typed.contains("://") || typed.starts_with("::") {
+        return typed.to_string();
+    }
+    let mut t = typed.replace('/', "\\");
+    if let [drive, b':'] = t.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        t.push('\\');
+    }
+    let p = Path::new(&t);
+    let p = match p.is_absolute() {
+        true => p.to_path_buf(),
+        false => {
+            let there = cwd.join(p);
+            if t.is_empty() || !there.exists() {
+                return typed.to_string();
+            }
+            there
+        }
+    };
+    match std::path::absolute(&p) {
+        Ok(full) => full.to_string_lossy().into_owned(),
+        Err(_) => t,
+    }
+}
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -192,6 +223,32 @@ pub fn clean_paste(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_typed_becomes_a_whole_path() {
+        let here = std::env::temp_dir();
+        let dir = here.join(format!("crow-typed-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let sub = dir.join("sub").to_string_lossy().into_owned();
+        assert_eq!(whole("sub", &dir), sub);
+        assert_eq!(whole(".\\sub", &dir), sub);
+        assert_eq!(whole("..", &dir.join("sub")), dir.to_string_lossy());
+        assert_eq!(whole(&sub.replace('\\', "/"), &here), sub);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(whole("D:", &here), "D:\\");
+        assert_eq!(whole("c:/Windows/System32", &here), r"c:\Windows\System32");
+        assert_eq!(whole(r"\\server\share\a", &here), r"\\server\share\a");
+        // What is no path, or is not there.
+        for t in [
+            "",
+            "https://a.b/c",
+            "shell:startup",
+            "::{645FF040}",
+            "nothing here",
+        ] {
+            assert_eq!(whole(t, &dir), t);
+        }
+    }
 
     #[test]
     fn typing_replaces_the_selection_then_edits() {

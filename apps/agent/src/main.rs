@@ -558,6 +558,9 @@ impl Helper {
         }
         for (i, (glyph, text)) in STARTERS.iter().enumerate() {
             let r = Rect::new(x, y, w, 48.0);
+            if r.bottom() > view.bottom() {
+                break; // no room for it in a low window
+            }
             ui.plate(r, 12.0, (STARTER, i), Kind::Normal);
             let g = Rect::new(r.x + 14.0, r.y, 28.0, r.h);
             ui.glyph(*glyph, &st.glyph, g, MUTED);
@@ -787,6 +790,10 @@ fn ask_here(question: &str) -> Result<(), String> {
 }
 
 impl App for Helper {
+    fn tabs(&self) -> bool {
+        true
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let (w, h) = ui.size();

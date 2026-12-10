@@ -22,3 +22,20 @@ pub mod print;
 pub mod screens;
 pub mod table;
 pub mod view;
+
+/// "1 file", "2 files".
+pub fn counted(n: usize, one: &str) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {one}s"),
+    }
+}
+
+/// `CROWSHELL_SNAPSHOT_SIZE=700x500`: a snapshot of a window of so many DIPs, not of its
+/// usual size.
+pub fn snapshot_size(usual: (f32, f32)) -> (f32, f32) {
+    let v = std::env::var("CROWSHELL_SNAPSHOT_SIZE").unwrap_or_default();
+    let size = v.split_once('x');
+    let size = size.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    size.unwrap_or(usual)
+}

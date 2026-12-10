@@ -1,6 +1,6 @@
 //! The window switcher (replaces Windows' Alt+Tab): open windows, most recent first, as tiles
 //! with a live DWM thumbnail, the app's icon and the title, centered on the monitor under the
-//! cursor. It never takes the focus: the keyboard hook drives it (`crow_win32::winkey`), and
+//! cursor; smaller ones where there are many, or the monitor is small. It never takes the focus: the keyboard hook drives it (`crow_win32::winkey`), and
 //! the dock forwards [`SHOW`], [`STEP`], [`COMMIT`] and [`HIDE`]. Hovering a tile selects it; a
 //! click switches to it.
 
@@ -30,8 +30,11 @@ const GAP: f32 = 10.0;
 const PAD: f32 = 16.0;
 const RADIUS: f32 = 20.0;
 const MARGIN: f32 = 24.0;
+/// In a row, where they have their full size.
 const COLS: usize = 6;
-const MAX: usize = 18;
+const MAX: usize = 48;
+/// Off the edges of the work area, in DIPs.
+const AWAY: f32 = 8.0;
 
 pub struct Request {
     pub windows: Vec<Hwnd>,
@@ -59,6 +62,7 @@ pub struct Switcher {
     empty: TextStyle,
     surface: Option<LayeredSurface>,
     tiles: Vec<Tile>,
+    cols: usize,
     selected: usize,
     rect: Option<PxRect>,
     /// What it is in the middle of.
@@ -74,6 +78,25 @@ fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// How `n` tiles fit into `room` (in DIPs): so many in a row, and how large they are drawn, 1
+/// being their full size.
+fn fit(n: usize, room: (f32, f32)) -> (usize, f32) {
+    const LEAST: f32 = 0.3;
+    let mut k = 1.0f32;
+    loop {
+        let (w, h) = (room.0 / k - 2.0 * AWAY, room.1 / k - 2.0 * AWAY);
+        let tiles = |len: f32, tile: f32| ((len - 2.0 * PAD + GAP) / (tile + GAP)).floor();
+        let most = tiles(w, TILE_W).clamp(1.0, (COLS as f32 / k).floor()) as usize;
+        let cols = n.clamp(1, most);
+        let rows = n.max(1).div_ceil(cols);
+        let wide = 2.0 * PAD + TILE_W <= w;
+        if wide && rows as f32 <= tiles(h, TILE_H) || k <= LEAST {
+            return (most, k);
+        }
+        k = (k - 0.05).max(LEAST);
+    }
+}
+
 impl Switcher {
     pub fn new(mailbox: Mailbox) -> crow_render::Result<Self> {
         let r = Renderer::new()?;
@@ -85,6 +108,7 @@ impl Switcher {
             mailbox,
             surface: None,
             tiles: Vec::new(),
+            cols: COLS,
             selected: 0,
             rect: None,
             work: PxRect::default(),
@@ -97,7 +121,7 @@ impl Switcher {
 
     fn grid(&self) -> (usize, usize) {
         let n = self.tiles.len().max(1);
-        let cols = n.min(COLS);
+        let cols = n.min(self.cols);
         (cols, n.div_ceil(cols))
     }
 
@@ -112,7 +136,7 @@ impl Switcher {
     }
 
     fn tile(&self, i: usize) -> Rect {
-        let (row, col) = (i / COLS, i % COLS);
+        let (row, col) = (i / self.cols, i % self.cols);
         Rect::new(
             MARGIN + PAD + col as f32 * (TILE_W + GAP),
             MARGIN + PAD + row as f32 * (TILE_H + GAP),
@@ -139,8 +163,17 @@ impl Switcher {
         };
         self.tiles.clear(); // unregisters old thumbnails
         self.work = req.work;
-        win.go_to_display((req.work.left, req.work.top));
-        let d = win.dpi();
+        let cx = (req.work.left + req.work.right) / 2;
+        let cy = (req.work.top + req.work.bottom) / 2;
+        let own = crow_win32::monitor::dpi_at(cx, cy);
+        let room = (
+            dpi::to_dips(req.work.width(), own),
+            dpi::to_dips(req.work.height(), own),
+        );
+        let (cols, k) = fit(req.windows.len().min(MAX), room);
+        let d = (own as f32 * k).floor() as u32;
+        win.draw_at(d);
+        self.cols = cols;
         let px = dpi::to_px(20.0, d).max(16) as u32;
         self.tiles = req
             .windows
@@ -193,8 +226,8 @@ impl Switcher {
     /// To the row above or below.
     fn step_row(&mut self, win: Win, down: bool) {
         let to = match down {
-            true => Some(self.selected + COLS),
-            false => self.selected.checked_sub(COLS),
+            true => Some(self.selected + self.cols),
+            false => self.selected.checked_sub(self.cols),
         };
         if let Some(to) = to.filter(|t| *t < self.tiles.len()) {
             self.selected = to;
@@ -412,5 +445,83 @@ impl WindowHandler for Switcher {
             }
             _ => None,
         }
+    }
+}
+
+/// Renders `n` made-up windows on a screen of so many pixels, for design review.
+pub fn snapshot(path: &str, n: usize, screen: (i32, i32)) -> crow_win32::Result<()> {
+    let mut s = Switcher::new(Default::default())?;
+    let d = crate::snapshot_dpi();
+    let room = (dpi::to_dips(screen.0, d), dpi::to_dips(screen.1, d));
+    let (cols, k) = fit(n.min(MAX), room);
+    s.cols = cols;
+    s.selected = 1.min(n.saturating_sub(1));
+    let icon = crow_win32::icon::file_icon_sized("C:\\Windows\\notepad.exe", 20);
+    s.tiles = (0..n.min(MAX))
+        .map(|i| Tile {
+            hwnd: Hwnd::default(),
+            title: utf16(match i % 3 {
+                0 => "Untitled - Notepad",
+                1 => "A very long title that goes on and on, and then some more of it - App",
+                _ => "Music",
+            }),
+            icon: (icon.as_ref()).and_then(|i| s.renderer.image_from_icon(i).ok()),
+            thumb: None,
+        })
+        .collect();
+    let d = (d as f32 * k).floor() as u32;
+    let p = s.panel();
+    let at = (
+        (dpi::to_dips(screen.0, d) - p.w) / 2.0 - p.x,
+        (dpi::to_dips(screen.1, d) - p.h) / 2.0 - p.y,
+    );
+    s.renderer
+        .snapshot(screen.0 as u32, screen.1 as u32, d, path, |c| {
+            let (cw, ch) = c.size();
+            c.fill_rect(Rect::new(0.0, 0.0, cw, ch), Color::rgba(70, 90, 120, 1.0));
+            c.set_origin(at.0, at.1);
+            s.draw(c);
+        })?;
+    println!("switcher snapshot {path}: {cols} in a row, at {d} dpi");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How large the panel is, in the DIPs of the display.
+    fn size(n: usize, cols: usize, k: f32) -> (f32, f32) {
+        let cols = n.clamp(1, cols);
+        let rows = n.max(1).div_ceil(cols);
+        let len = |n: usize, tile: f32| 2.0 * PAD + n as f32 * (tile + GAP) - GAP;
+        (len(cols, TILE_W) * k, len(rows, TILE_H) * k)
+    }
+
+    #[test]
+    fn every_window_is_on_the_display() {
+        // As it always was: six in a row, at their full size.
+        assert_eq!(fit(1, (2560.0, 1360.0)), (6, 1.0));
+        assert_eq!(fit(18, (2560.0, 1360.0)), (6, 1.0));
+        for room in [
+            (2560.0, 1360.0),
+            (1920.0, 1000.0),
+            (1536.0, 790.0), // 1920x1080 at 125 %
+            (1280.0, 640.0),
+            (1024.0, 500.0), // 1280x720 at 125 %
+            (1080.0, 1840.0),
+            (3440.0, 1360.0),
+        ] {
+            for n in 0..=MAX {
+                let (cols, k) = fit(n, room);
+                let (w, h) = size(n, cols, k);
+                assert!(
+                    w <= room.0 && h <= room.1,
+                    "{n} in {room:?}: {cols} a row at {k}: {w} x {h}"
+                );
+            }
+        }
+        // It ends, whatever it is asked.
+        assert_eq!(fit(MAX, (10.0, 10.0)), (1, 0.3));
     }
 }

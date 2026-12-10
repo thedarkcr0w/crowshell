@@ -869,7 +869,7 @@ impl Hearts {
         let line = if now > 0 && self.phase == Phase::Play {
             format!("{}  + {now}", self.scores[seat])
         } else {
-            format!("{} points", self.scores[seat])
+            crow_ui::counted(self.scores[seat] as usize, "point")
         };
         let t = Rect::new(r.x + 12.0, r.y + 22.0, r.w - 20.0, 18.0);
         let color = if now >= 13 { AMBER } else { MUTED };
