@@ -405,7 +405,7 @@ impl App {
             .as_ref()
             .and_then(|l| l.paths.borrow().get(id - ITEM).cloned());
         if let Some(p) = path
-            && let Err(e) = crow_win32::shell::open(&p.to_string_lossy())
+            && let Err(e) = crate::opening::open(&p.to_string_lossy())
         {
             crate::failed(&p.to_string_lossy(), &e);
         }

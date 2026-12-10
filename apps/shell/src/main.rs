@@ -76,6 +76,7 @@ mod monitor_panel;
 mod multitask;
 mod notes;
 mod numbers;
+mod opening;
 mod osd;
 mod peek;
 mod pins;
@@ -1538,7 +1539,7 @@ impl App {
                 h.activate();
             }
             (None, None) => {
-                if let Err(e) = crow_win32::shell::open(&app.exe) {
+                if let Err(e) = crate::opening::open(&app.exe) {
                     failed(&app.exe, &e);
                 }
             }
@@ -1813,7 +1814,7 @@ impl App {
         let r = if let Some(exe) = target.strip_prefix("crowshell:") {
             open_companion_args(exe, "ms-settings:")
         } else if let Some(exe) = target.strip_prefix("admin:") {
-            crow_win32::shell::run_as(exe, "")
+            crate::opening::run_as(exe, "")
         } else if *target == "launcher" {
             self.toggle_launcher(win);
             Ok(())
@@ -1831,9 +1832,9 @@ impl App {
             open_companion("crowshell-terminal.exe", "powershell.exe")
         } else if *target == "terminal-admin" {
             let ours = companion_path("crowshell-terminal.exe");
-            crow_win32::shell::run_as(ours.as_deref().unwrap_or("powershell.exe"), "")
+            crate::opening::run_as(ours.as_deref().unwrap_or("powershell.exe"), "")
         } else {
-            crow_win32::shell::open(target)
+            crate::opening::open(target)
         };
         if let Err(e) = r {
             failed(target, &e);
@@ -1955,7 +1956,7 @@ impl App {
                 match id {
                     MI_NEW_WINDOW => {
                         if let Some(p) = &app.path
-                            && let Err(e) = crow_win32::shell::open(p)
+                            && let Err(e) = crate::opening::open(p)
                         {
                             failed(p, &e);
                         }
@@ -2342,7 +2343,7 @@ impl App {
                 if let Some((_, _, target)) = quick_panel::TILES.get(l as usize) {
                     let r = match target.strip_prefix("crowshell:") {
                         Some(exe) => open_companion_args(exe, "ms-settings:"),
-                        None => crow_win32::shell::open(target),
+                        None => crate::opening::open(target),
                     };
                     if let Err(e) = r {
                         failed(target, &e);
@@ -2855,7 +2856,7 @@ impl App {
         let open = crow_win32::Hwnd::find_by_class("CrowShell.Desktop");
         match (self.settings.desktop || !self.explorer, open) {
             (true, None) => {
-                if let Err(e) = open_companion_args("crowshell-files.exe --desktop", "") {
+                if let Err(e) = open_companion_now("crowshell-files.exe --desktop", "") {
                     eprintln!("could not start the desktop: {e}");
                 }
             }
@@ -3856,7 +3857,7 @@ impl App {
     /// Starts another instance of app `i` (its executable), if it has one.
     fn new_window(&self, i: usize) {
         if let Some(p) = self.dock.apps.items.get(i).and_then(|a| a.path.as_ref())
-            && let Err(e) = crow_win32::shell::open(p)
+            && let Err(e) = crate::opening::open(p)
         {
             failed(p, &e);
         }
@@ -4722,7 +4723,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             NOT_OPENED => {
-                if let Some(text) = FAILURE.with(|f| f.borrow_mut().take()) {
+                if let Some(text) = FAILURE.lock().ok().and_then(|mut f| f.take()) {
                     self.show_banner(banner::Balloon {
                         icon: 0,
                         app: "CrowShell".into(),
@@ -6199,10 +6200,8 @@ fn load_clip_history() -> clip_history::History {
     h
 }
 
-thread_local! {
-    /// What the dock is to say about something that did not open.
-    static FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
+/// What the dock is to say about something that did not open.
+static FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Says in a banner that `what` (a program, file or address) could not be opened.
 pub(crate) fn failed(what: &str, e: &crow_win32::Error) {
@@ -6215,7 +6214,9 @@ pub(crate) fn failed(what: &str, e: &crow_win32::Error) {
     if app.contains('!') && crow_win32::taskbar::primary().is_none() {
         text.push_str(". Some Store apps only open while Windows' Explorer runs.");
     }
-    FAILURE.with(|f| *f.borrow_mut() = Some(text));
+    if let Ok(mut f) = FAILURE.lock() {
+        *f = Some(text);
+    }
     if let Some(dock) = Hwnd::find_by_class(CLASS) {
         dock.post(NOT_OPENED, 0, 0);
     }
@@ -6224,15 +6225,18 @@ pub(crate) fn failed(what: &str, e: &crow_win32::Error) {
 /// Starts a CrowShell app that ships next to `crowshell.exe` (Files, Tasks), or `fallback` (the
 /// stock app) when it is missing.
 pub(crate) fn open_companion(exe: &str, fallback: &str) -> crow_win32::Result<()> {
-    match companion_path(exe) {
-        Some(p) => crow_win32::shell::open(&p),
-        None => crow_win32::shell::open(fallback),
-    }
+    open_companion_args(exe, fallback)
 }
 
 /// Like [`open_companion`], for "app.exe args" (a CrowShell app and its command line, such
 /// as "crowshell-settings.exe bluetooth").
 pub(crate) fn open_companion_args(target: &str, fallback: &str) -> crow_win32::Result<()> {
+    let (t, f) = (target.to_string(), fallback.to_string());
+    opening::later(target, move || open_companion_now(&t, &f))
+}
+
+/// The same, and waits for it.
+fn open_companion_now(target: &str, fallback: &str) -> crow_win32::Result<()> {
     let (exe, args) = target.split_once(' ').unwrap_or((target, ""));
     match companion_path(exe) {
         Some(p) if args.is_empty() => crow_win32::shell::open(&p),

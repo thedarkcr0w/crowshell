@@ -459,7 +459,7 @@ impl Dock {
         if app.windows.is_empty() {
             // A pinned app that is not running: start it.
             if let Some(p) = &app.path
-                && let Err(e) = crow_win32::shell::open(p)
+                && let Err(e) = crate::opening::open(p)
             {
                 crate::failed(p, &e);
             }
