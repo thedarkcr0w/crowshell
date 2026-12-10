@@ -344,6 +344,7 @@ impl TaskView {
         self.reply_to = Some(req.reply_to);
         self.tiles.clear();
         (self.pull, self.naming) = (None, None);
+        win.go_to_display((req.work.left, req.work.top));
         self.take_desks(req.desktops, req.display, Some(win));
         let d = win.dpi();
         let px = dpi::to_px(22.0, d).max(16) as u32;

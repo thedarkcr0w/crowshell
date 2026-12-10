@@ -1486,6 +1486,7 @@ impl Launcher {
     }
 
     fn show(&mut self, win: Win, spot: Spot) {
+        win.go_to_display(spot.at);
         let d = win.dpi();
         let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);
         let h = dpi::to_px(PANEL_H + 2.0 * M_SIDE, d);

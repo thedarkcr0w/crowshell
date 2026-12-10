@@ -133,6 +133,7 @@ impl Assist {
         self.tiles.clear(); // unregisters the old pictures
         self.reply_to = Some(req.reply_to);
         self.hot = Some(0);
+        win.go_to_display((req.area.left, req.area.top));
         let d = win.dpi();
         self.size = (
             dpi::to_dips(req.area.width(), d),

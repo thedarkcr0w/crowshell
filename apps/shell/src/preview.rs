@@ -260,6 +260,7 @@ impl Preview {
         self.media = req.media.filter(|_| !own);
         self.over = None;
         win.kill_timer(T_PEEK);
+        win.go_to_display(req.spot.at);
         let d = win.dpi();
         let p = self.panel();
         let w = dpi::to_px(p.w + 2.0 * MARGIN, d);

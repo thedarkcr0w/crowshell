@@ -1230,7 +1230,9 @@ impl App for Clock {
             Ev::Click((ASK, b)) => {
                 self.asking = false;
                 match (b, cx.win) {
-                    (0, Some(w)) => w.hwnd().minimize(),
+                    (0, Some(w)) => {
+                        w.hwnd().minimize();
+                    }
                     (1, _) => {
                         if !dock_runs() {
                             self.timers.iter_mut().for_each(|t| t.ends = None);

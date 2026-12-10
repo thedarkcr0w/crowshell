@@ -313,6 +313,7 @@ impl Panel {
 
     /// Sizes the panel to its notifications, as far as the display has room.
     fn place(&mut self, win: Win) {
+        win.go_to_display(self.spot.at);
         let d = win.dpi();
         let (x, y) = self.spot.at;
         let work = crow_win32::monitor::containing(x, y).map(|m| m.work);

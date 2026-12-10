@@ -362,6 +362,7 @@ impl Menu {
         };
         self.levels = vec![self.level(req.entries, (0.0, 0.0))];
         self.reply_to = Some(req.reply_to);
+        win.go_to_display(req.at);
         let d = win.dpi();
         let w = dpi::to_px(self.levels[0].w, d);
         let h = dpi::to_px(self.levels[0].h(), d);

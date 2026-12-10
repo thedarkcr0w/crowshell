@@ -225,6 +225,7 @@ impl Flyout {
         (self.chosen, self.hot) = (None, None);
         self.layouts = req.layouts;
         self.reply_to = Some(req.reply_to);
+        win.go_to_display((req.work.left, req.work.top));
         let d = win.dpi();
         let (w, h) = self.grid().size();
         let (w, h) = (dpi::to_px(w, d), dpi::to_px(h, d));

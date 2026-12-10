@@ -158,6 +158,7 @@ impl Banner {
         let (Some(card), Some(mon)) = (self.card(), monitor::primary()) else {
             return;
         };
+        win.go_to_display((mon.work.left, mon.work.top));
         let d = win.dpi();
         let (w, h) = (
             dpi::to_px(card.w + 2.0 * MARGIN, d),

@@ -1066,6 +1066,7 @@ impl Classic {
     }
 
     fn show(&mut self, win: Win, spot: Spot) {
+        win.go_to_display(spot.at);
         let d = win.dpi();
         let w = dpi::to_px(W + 2.0 * M, d);
         let h = dpi::to_px(H + 2.0 * M, d);

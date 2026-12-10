@@ -33,6 +33,32 @@ const ALL: i32 = 3050;
 /// Menu items: how to use the displays.
 const PROJECT: usize = 8000;
 
+/// Whether a window that fills the screen may be a game, which has the Windows key for itself;
+/// in a film or a page it is as always.
+pub(crate) fn may_be_game(h: Hwnd) -> bool {
+    !crow_win32::winkey::is_browser(h) && !h.class_name().starts_with("CrowShell.")
+}
+
+/// A keyboard's key for the browser: the one that links open in.
+pub(crate) fn open_browser() {
+    use crow_win32::{Error, defaults, handlers, shell};
+    let r = crate::opening::later("the browser", || {
+        let theirs = || {
+            ["https", "http"]
+                .into_iter()
+                .find_map(defaults::default_app)?
+                .1
+        };
+        let browser = handlers::chosen("http")
+            .filter(|p| std::path::Path::new(p).is_file())
+            .or_else(theirs);
+        shell::open(&browser.ok_or_else(Error::empty)?)
+    });
+    if let Err(e) = r {
+        crate::failed("the browser", &e);
+    }
+}
+
 #[derive(Default)]
 pub struct Shortcuts {
     keys: Vec<HotKey>,
@@ -295,7 +321,8 @@ impl App {
             return;
         };
         let listed = self.dock.list.entries.iter().any(|e| e.hwnd == h);
-        if !listed || h.is_minimized() || h.is_maximized() || h.is_hung() {
+        let can = listed && h.can_resize();
+        if !can || h.is_minimized() || h.is_maximized() || h.is_hung() {
             return;
         }
         let (Some(mon), Some(window)) = (monitor::of_window(h), h.rect()) else {

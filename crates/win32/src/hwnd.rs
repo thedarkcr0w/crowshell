@@ -116,15 +116,51 @@ impl Hwnd {
             let _ = unsafe { ShowWindowAsync(self.raw(), SW_RESTORE) };
         }
         // SAFETY: validated handle; failure is reported through the BOOL.
-        unsafe { SetForegroundWindow(self.raw()).as_bool() }
+        unsafe { SetForegroundWindow(self.for_keys().raw()).as_bool() }
     }
 
     /// Whether the window has a title bar (`WS_CAPTION`): a main window rather than a helper.
     pub fn has_caption(self) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WS_CAPTION};
+        use windows::Win32::UI::WindowsAndMessaging::WS_CAPTION;
+        self.style().contains(WS_CAPTION)
+    }
+
+    fn style(self) -> windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WINDOW_STYLE};
         // SAFETY: reads a window field; a stale handle returns 0.
-        let style = unsafe { GetWindowLongPtrW(self.raw(), GWL_STYLE) } as u32;
-        style & WS_CAPTION.0 == WS_CAPTION.0
+        WINDOW_STYLE(unsafe { GetWindowLongPtrW(self.raw(), GWL_STYLE) } as u32)
+    }
+
+    /// Whether the window may have another size (`WS_THICKFRAME`): not a dialog or an
+    /// installer, which would look broken as half of the screen.
+    pub fn can_resize(self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::WS_THICKFRAME;
+        self.style().contains(WS_THICKFRAME)
+    }
+
+    /// Whether the window may fill the screen (`WS_MAXIMIZEBOX`).
+    pub fn can_maximize(self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZEBOX;
+        self.style().contains(WS_MAXIMIZEBOX)
+    }
+
+    /// What of the window has the keyboard when the window has it: the question it asks
+    /// (a modal dialog), as it takes no keys itself meanwhile.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getlastactivepopup>
+    fn for_keys(self) -> Self {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows::Win32::UI::WindowsAndMessaging::GetLastActivePopup;
+        // SAFETY: plain queries; a stale handle is no enabled window.
+        unsafe {
+            if IsWindowEnabled(self.raw()).as_bool() {
+                return self;
+            }
+            let last = GetLastActivePopup(self.raw());
+            match !last.is_invalid() && IsWindowEnabled(last).as_bool() {
+                true => Self::from_raw(last),
+                false => self,
+            }
+        }
     }
 
     /// Shows a hidden window (for example a tray app's main window) and restores it, without
@@ -215,10 +251,11 @@ impl Hwnd {
         };
     }
 
-    /// Minimizes the window without waiting for it (`ShowWindowAsync`).
-    pub fn minimize(self) {
+    /// Minimizes the window without waiting for it (`ShowWindowAsync`). False where it can't
+    /// be (the window of a program that runs as an administrator).
+    pub fn minimize(self) -> bool {
         // SAFETY: validated handle; the return value only says whether it was posted.
-        let _ = unsafe { ShowWindowAsync(self.raw(), SW_MINIMIZE) };
+        unsafe { ShowWindowAsync(self.raw(), SW_MINIMIZE) }.as_bool()
     }
 
     /// Asks the window to close, as its title-bar Close command would (`WM_SYSCOMMAND` /

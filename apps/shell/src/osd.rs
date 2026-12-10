@@ -79,6 +79,7 @@ impl Osd {
             return;
         };
         self.content = Some(req.content);
+        win.go_to_display(req.spot.at);
         let d = win.dpi();
         let w = dpi::to_px(W + 2.0 * MARGIN, d);
         let h = dpi::to_px(H + 2.0 * MARGIN, d);

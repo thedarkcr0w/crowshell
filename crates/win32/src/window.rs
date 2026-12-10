@@ -708,6 +708,40 @@ impl Win {
         };
     }
 
+    /// Takes a window that isn't seen to the display that `at` is on, so that [`Win::dpi`] is
+    /// that display's before the window is laid out and drawn for it.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/shellscalingapi/nf-shellscalingapi-getdpiformonitor>
+    pub fn go_to_display(self, at: (i32, i32)) {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        };
+        let h = self.0.raw();
+        let (mut d, mut same) = (0, 0);
+        // SAFETY: plain queries; the two numbers outlive the call.
+        let known = unsafe {
+            let to = MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST);
+            GetDpiForMonitor(to, MDT_EFFECTIVE_DPI, &mut d, &mut same).is_ok()
+        };
+        if !known || d == self.dpi() {
+            return;
+        }
+        let quiet = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        // SAFETY: our own window; where it is, and whether it is seen. Should it only learn of
+        // another display's dots while it is shown, it is, for a moment and at the size of the
+        // transparent pixel that a layered window is while it's put away.
+        unsafe {
+            let _ = SetWindowPos(h, None, at.0, at.1, 0, 0, quiet | SWP_HIDEWINDOW);
+            if self.dpi() != d {
+                let stay = quiet | SWP_NOMOVE;
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, stay | SWP_SHOWWINDOW);
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, stay | SWP_HIDEWINDOW);
+            }
+        }
+    }
+
     /// Converts a client-area point (physical pixels) to virtual-screen pixels.
     pub fn client_to_screen(self, x: i32, y: i32) -> (i32, i32) {
         let mut p = windows::Win32::Foundation::POINT { x, y };

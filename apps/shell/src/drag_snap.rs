@@ -146,6 +146,10 @@ pub struct Drag {
     bar: Option<Bar>,
     /// Its visible frame when the drag began.
     frame: Option<PxRect>,
+    /// Where it was before, not maximized.
+    before: Option<PxRect>,
+    /// It can be put into a part of the screen, and all over it.
+    fits: (bool, bool),
 }
 
 /// Notices the pointer going back and forth quickly, along one axis.
@@ -207,7 +211,22 @@ impl Drag {
             frame: (!hwnd.is_maximized())
                 .then(|| crow_win32::dwm::frame_bounds(hwnd))
                 .flatten(),
+            before: match hwnd.is_maximized() {
+                true => hwnd.restored_rect().map(|r| r.0),
+                false => hwnd.rect(),
+            },
+            fits: (hwnd.can_resize(), hwnd.can_maximize()),
         }
+    }
+
+    /// Where the window was before the drag.
+    pub fn before(&self) -> Option<PxRect> {
+        self.before
+    }
+
+    /// The visible frame it had before it was moved; `None` when it was resized, or maximized.
+    pub fn moved_from(&self) -> Option<PxRect> {
+        self.frame.filter(|_| !self.resized())
     }
 
     /// The visible frame it had before it was resized; `None` when it was moved.
@@ -217,14 +236,16 @@ impl Drag {
 
     /// Where the window would go from here.
     fn zone_at(&mut self, at: (i32, i32)) -> Option<(Zone, PxRect)> {
+        let (part, whole) = self.fits;
         let m = monitor::containing(at.0, at.1)?;
         if key_held(VK_SHIFT)
+            && part
             && let Some(d) = self.drawn.iter().find(|d| d.display == m.monitor)
         {
             self.bar = None;
             return Some((Zone::Exact(place_at(&d.places, at)?), d.work));
         }
-        if self.ways.bar {
+        if self.ways.bar && part {
             let near = Bar::near(at, m);
             match &mut self.bar {
                 Some(b) if !near || b.display() != m.monitor => self.bar = None,
@@ -236,7 +257,8 @@ impl Drag {
             }
         }
         let zone = self.ways.edges.then(|| Zone::at(at, m.monitor)).flatten()?;
-        Some((zone, m.work))
+        let fits = if zone == Zone::Full { whole } else { part };
+        fits.then_some((zone, m.work))
     }
 
     /// The places to show while Shift is held.
