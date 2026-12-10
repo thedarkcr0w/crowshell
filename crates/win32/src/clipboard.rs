@@ -140,6 +140,21 @@ pub fn get_rich(win: Win) -> Option<Vec<u8>> {
     }
 }
 
+/// The text a browser copied, with its tags: the whole block, its header included.
+/// <https://learn.microsoft.com/en-us/windows/win32/dataxchg/html-clipboard-format>
+pub fn get_html(win: Win) -> Option<String> {
+    let format = format_id("HTML Format");
+    open(Some(win.hwnd().raw())).ok()?;
+    // SAFETY: the clipboard is open while it is read, and closed after.
+    let data = unsafe {
+        let data = data_bytes(format, 64 << 20);
+        let _ = CloseClipboard();
+        data?
+    };
+    let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+    Some(String::from_utf8_lossy(&data[..end]).into_owned())
+}
+
 /// Posted to a window registered with [`listen`] when the clipboard's contents change.
 pub const WM_CLIPBOARDUPDATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE;
 

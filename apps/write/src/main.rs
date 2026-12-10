@@ -5,8 +5,9 @@
 //! over.
 //!
 //! Keys: Ctrl+B/I/U bold, italic, underline; Ctrl+L/E/R/J alignment; Ctrl+Shift+L a list;
-//! Ctrl+Shift+, and . the size; Ctrl+F find, F3 next; Ctrl+N/O/S, Shift+S; Ctrl+Z/Y;
-//! Ctrl+Shift+V pastes only the text; Ctrl+wheel zooms.
+//! Ctrl+Shift+, and . the size; Ctrl+F find, F3 next, Ctrl+H replace; Ctrl+N/O/S, Shift+S (or
+//! F12); Ctrl+Z/Y; Ctrl+Shift+V pastes only the text; Ctrl+Up and Down go by paragraphs; F5 the
+//! time and date; Ctrl+wheel zooms.
 //!
 //! ```text
 //! crowshell-write [file.rtf]
@@ -23,6 +24,7 @@
 extern crate crow_win32;
 
 mod file;
+mod html;
 mod model;
 mod page;
 mod rtf;
@@ -66,6 +68,7 @@ const ASK: u16 = 10;
 const FIND: Id = (11, 0);
 const FIND_BTN: u16 = 12;
 const ZOOM: Id = (13, 0);
+const WITH: Id = (14, 0);
 
 const C_NEW: usize = 1;
 const C_OPEN: usize = 2;
@@ -82,6 +85,7 @@ const C_PASTE_TEXT: usize = 15;
 const C_ALL: usize = 16;
 const C_DELETE: usize = 17;
 const C_FIND: usize = 18;
+const C_REPLACE: usize = 19;
 const C_BOLD: usize = 20;
 const C_ITALIC: usize = 21;
 const C_UNDERLINE: usize = 22;
@@ -94,6 +98,7 @@ const C_COLOR: usize = 28;
 const C_BACK: usize = 29;
 const C_LARGER: usize = 30;
 const C_SMALLER: usize = 31;
+const C_DATE: usize = 32;
 const C_SPACING: usize = 40;
 const C_FONT: usize = 100;
 const C_POINTS: usize = 200;
@@ -226,6 +231,9 @@ struct Write {
     ask: Option<Ask>,
     then: Option<Then>,
     find: Option<Field>,
+    /// What it is replaced with, and whether the keyboard is there.
+    with: Option<Field>,
+    in_with: bool,
     missing: bool,
     focused: bool,
     caret_on: bool,
@@ -291,6 +299,8 @@ impl Write {
             ask: None,
             then: None,
             find: None,
+            with: None,
+            in_with: false,
             missing: false,
             focused: true,
             caret_on: true,
@@ -595,6 +605,11 @@ impl Write {
             if !r.lost.is_empty() {
                 self.say(cx, format!("Not pasted: {}", r.lost.join(", ")), false);
             }
+        } else if !plain
+            && let Some(h) = crow_win32::clipboard::get_html(win)
+            && let Some(paras) = html::read(&h, &self.doc.style())
+        {
+            self.doc.insert_paras(&paras);
         } else if let Some(t) = crow_win32::clipboard::get_text(win) {
             let t = t.replace("\r\n", "\n").replace('\r', "\n");
             self.doc.insert(&t, How::Other);
@@ -624,6 +639,8 @@ impl Write {
             k if k == VK_RIGHT.0 && ctrl => d.word(at, true),
             k if k == VK_LEFT.0 => d.left(at),
             k if k == VK_RIGHT.0 => d.right(at),
+            k if k == VK_UP.0 && ctrl => d.paragraph(at, false),
+            k if k == VK_DOWN.0 && ctrl => d.paragraph(at, true),
             k if k == VK_UP.0 => row(false, 0.0),
             k if k == VK_DOWN.0 => row(true, 0.0),
             k if k == VK_PRIOR.0 => row(false, page),
@@ -682,7 +699,13 @@ impl Write {
                 self.doc.select_all();
                 return;
             }
-            C_FIND => {
+            C_DATE => {
+                let t = crow_win32::clock::now();
+                let [time, date] =
+                    [t.time_short(), t.date_short()].map(|v| String::from_utf16_lossy(&v));
+                self.doc.insert(&format!("{time} {date}"), How::Other);
+            }
+            C_FIND | C_REPLACE => {
                 let sel = self.doc.selection();
                 let word = self.doc.text(sel);
                 let mut f = Field::default();
@@ -691,6 +714,12 @@ impl Write {
                 }
                 self.find = Some(f);
                 self.missing = false;
+                self.in_with = false;
+                if c == C_FIND {
+                    self.with = None;
+                } else if self.with.is_none() {
+                    self.with = Some(Field::default());
+                }
                 return;
             }
             C_BOLD => {
@@ -779,6 +808,39 @@ impl Write {
                 self.moved(cx);
             }
             None => self.missing = !f.text.is_empty(),
+        }
+    }
+
+    /// Replaces what was found, if that is what is selected, and goes on to the next one.
+    fn replace(&mut self, cx: &mut Cx<'_>) {
+        let (Some(f), Some(w)) = (&self.find, &self.with) else {
+            return;
+        };
+        if self.doc.is_at(&f.text) {
+            self.doc.insert(&w.text, How::Other);
+            self.moved(cx);
+        }
+        self.seek(cx, false);
+    }
+
+    fn replace_all(&mut self, cx: &mut Cx<'_>) {
+        let (Some(f), Some(w)) = (&self.find, &self.with) else {
+            return;
+        };
+        let n = self.doc.replace_all(&f.text, &w.text);
+        self.missing = n == 0 && !f.text.is_empty();
+        if n > 0 {
+            let s = if n == 1 { "" } else { "es" };
+            self.say(cx, format!("Replaced {n} match{s}"), false);
+            self.moved(cx);
+        }
+    }
+
+    /// The field that has the keyboard.
+    fn field(&mut self) -> Option<&mut Field> {
+        match self.in_with {
+            true => self.with.as_mut(),
+            false => self.find.as_mut(),
         }
     }
 
@@ -982,13 +1044,14 @@ impl Write {
         let Some(f) = &mut self.find else { return };
         let st = ui.st;
         let w = ui.size().0;
-        let r = Rect::new(w - 402.0, TITLE_H + TOOLS_H + 10.0, 372.0, 46.0);
+        let rh = if self.with.is_some() { 84.0 } else { 46.0 };
+        let r = Rect::new(w - 402.0, TITLE_H + TOOLS_H + 10.0, 372.0, rh);
         ui.c.shadow(r, 10.0, 4.0, 18.0, Color::rgba(0, 0, 0, 0.45));
         ui.c.fill_round_rect(r, 10.0, Color::rgba(38, 38, 44, 0.99));
         ui.c.stroke_round_rect(r.inset(0.5, 0.5), 9.5, BORDER, 1.0);
         ui.hit(r, CARD);
         let at = Rect::new(r.x + 8.0, r.y + 7.0, 248.0, 32.0);
-        f.draw(ui, at, FIND, true, "Find");
+        f.draw(ui, at, FIND, !self.in_with, "Find");
         if self.missing {
             let t = Rect::new(at.right() - 78.0, at.y, 72.0, at.h);
             ui.text("Not found", &st.small_r, t, AMBER);
@@ -996,6 +1059,19 @@ impl Write {
         for (i, g) in ['\u{E70E}', '\u{E70D}', '\u{E711}'].into_iter().enumerate() {
             let b = Rect::new(r.x + 262.0 + i as f32 * 35.0, r.y + 7.0, 32.0, 32.0);
             ui.icon(b, g, (FIND_BTN, i), Kind::Flat(false));
+        }
+        if let Some(w) = &mut self.with {
+            let y = r.y + 45.0;
+            let mut x = r.right() - 8.0;
+            for (i, label) in [(4, "All"), (3, "Replace")] {
+                let bw = ui.button_w(label);
+                x -= bw;
+                let b = Rect::new(x, y, bw, 32.0);
+                ui.button(b, label, (FIND_BTN, i), Kind::Normal);
+                x -= 6.0;
+            }
+            let at = Rect::new(r.x + 8.0, y, x - r.x - 8.0, 32.0);
+            w.draw(ui, at, WITH, self.in_with, "Replace with");
         }
     }
 
@@ -1053,6 +1129,8 @@ impl Write {
             }
             (FIND_BTN, 0) => self.seek(cx, true),
             (FIND_BTN, 1) => self.seek(cx, false),
+            (FIND_BTN, 3) => self.replace(cx),
+            (FIND_BTN, 4) => self.replace_all(cx),
             (FIND_BTN, _) => self.find = None,
             ZOOM => self.zoom(cx, 1.0),
             (ASK, b) => match (self.ask.take(), b) {
@@ -1099,6 +1177,8 @@ impl Write {
             item(C_PRINT, '\u{E749}', "Print…\tCtrl+P"),
             Entry::Separator,
             item(C_FIND, '\u{E721}', "Find\tCtrl+F"),
+            item(C_REPLACE, '\u{E8AB}', "Replace\tCtrl+H"),
+            item(C_DATE, '\u{E787}', "Time and date\tF5"),
             Entry::Sub {
                 glyph: '\u{E8FD}',
                 picture: None,
@@ -1116,6 +1196,33 @@ impl Write {
             item(C_EXIT, '\u{E7E8}', "Exit"),
         ]);
         cx.menu(v, (8.0, TITLE_H - 2.0));
+    }
+
+    /// The menu of the text.
+    fn edit_menu(&self, cx: &mut Cx<'_>, at: (f32, f32)) {
+        let sel = self.doc.selected();
+        let maybe = |id, glyph, label: &str| Entry::Rich {
+            id,
+            glyph,
+            picture: None,
+            label: label.into(),
+            checked: false,
+            enabled: sel,
+        };
+        let v = vec![
+            maybe(C_CUT, '\u{E8C6}', "Cut\tCtrl+X"),
+            maybe(C_COPY, '\u{E8C8}', "Copy\tCtrl+C"),
+            item(C_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
+            item(
+                C_PASTE_TEXT,
+                '\u{E8D2}',
+                "Paste only the text\tCtrl+Shift+V",
+            ),
+            maybe(C_DELETE, '\u{E74D}', "Delete\tDel"),
+            Entry::Separator,
+            item(C_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
+        ];
+        cx.menu(v, at);
     }
 
     fn down(
@@ -1157,29 +1264,7 @@ impl Write {
                 if !(a <= at && at < b) {
                     self.doc.go(at, false);
                 }
-                let sel = self.doc.selected();
-                let maybe = |id, glyph, label: &str| Entry::Rich {
-                    id,
-                    glyph,
-                    picture: None,
-                    label: label.into(),
-                    checked: false,
-                    enabled: sel,
-                };
-                let v = vec![
-                    maybe(C_CUT, '\u{E8C6}', "Cut\tCtrl+X"),
-                    maybe(C_COPY, '\u{E8C8}', "Copy\tCtrl+C"),
-                    item(C_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
-                    item(
-                        C_PASTE_TEXT,
-                        '\u{E8D2}',
-                        "Paste only the text\tCtrl+Shift+V",
-                    ),
-                    maybe(C_DELETE, '\u{E74D}', "Delete\tDel"),
-                    Entry::Separator,
-                    item(C_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
-                ];
-                cx.menu(v, (x, y));
+                self.edit_menu(cx, (x, y));
             }
             (PAPER, Button::Left) => {
                 self.find = self.find.take().filter(|f| !f.text.is_empty());
@@ -1211,9 +1296,10 @@ impl Write {
                 self.drag = Drag::Scroll(grip);
                 self.scroll_bar(y);
             }
-            (FIND, _) => {
+            (FIND | WITH, _) => {
                 self.drag = Drag::Field;
-                if let Some(f) = &mut self.find {
+                self.in_with = id == WITH;
+                if let Some(f) = self.field() {
                     f.press(x, clicks, cx);
                 }
             }
@@ -1272,6 +1358,7 @@ impl Write {
                 ('S', false) => C_SAVE,
                 ('S', true) => C_SAVE_AS,
                 ('F', _) => C_FIND,
+                ('H', _) => C_REPLACE,
                 ('P', _) => C_PRINT,
                 ('Z', false) if self.find.is_none() => C_UNDO,
                 ('Z', true) | ('Y', _) if self.find.is_none() => C_REDO,
@@ -1310,6 +1397,28 @@ impl Write {
                 _ => {}
             }
         }
+        // Cut, copy and paste, as they were before Ctrl+X, C and V, and still are.
+        let old = match vk {
+            0x7B => Some(C_SAVE_AS), // F12
+            _ if self.find.is_some() => None,
+            k if k == VK_INSERT.0 && ctrl && !shift => Some(C_COPY),
+            k if k == VK_INSERT.0 && shift && !ctrl => Some(C_PASTE),
+            k if k == VK_DELETE.0 && shift && !ctrl => Some(C_CUT),
+            k if k == VK_F5.0 => Some(C_DATE),
+            _ => None,
+        };
+        if let Some(c) = old {
+            self.command(cx, c);
+            return true;
+        }
+        if vk == 0x5D || vk == 0x79 && shift {
+            // The menu key, or Shift+F10.
+            let a = self.page.area;
+            let c = self.page.caret(&self.doc, self.doc.caret);
+            let at = c.map_or((a.x + 40.0, a.y + 40.0), |c| (c.x, c.bottom()));
+            self.edit_menu(cx, at);
+            return true;
+        }
         if vk == 0x72 {
             // F3
             if self.find.is_none() {
@@ -1318,11 +1427,18 @@ impl Write {
             self.seek(cx, shift);
             return true;
         }
-        if let Some(f) = &mut self.find {
+        if self.find.is_some() {
             match vk {
                 k if k == VK_ESCAPE.0 => self.find = None,
+                k if k == VK_RETURN.0 && self.in_with => self.replace(cx),
                 k if k == VK_RETURN.0 => self.seek(cx, shift),
-                k => return f.key(k, cx),
+                k if k == VK_TAB.0 => {
+                    self.in_with = !self.in_with && self.with.is_some();
+                    if let Some(f) = self.field() {
+                        f.select_all();
+                    }
+                }
+                k => return self.field().is_some_and(|f| f.key(k, cx)),
             }
             return true;
         }
@@ -1382,8 +1498,10 @@ impl Write {
         if self.ask.is_some() {
             return;
         }
-        if let Some(f) = &mut self.find {
-            f.char(c, cx.win);
+        if self.find.is_some() {
+            if let Some(f) = self.field() {
+                f.char(c, cx.win);
+            }
             return;
         }
         if c.is_control() {
@@ -1465,7 +1583,7 @@ impl App for Write {
     fn cursor(&self, _x: f32, _y: f32, over: Option<Id>) -> Cursor {
         match over {
             _ if matches!(self.drag, Drag::Select(..)) => Cursor::Text,
-            Some(PAPER | FIND) => Cursor::Text,
+            Some(PAPER | FIND | WITH) => Cursor::Text,
             _ => Cursor::Arrow,
         }
     }
@@ -1550,11 +1668,11 @@ impl App for Write {
                     }
                 }
                 Drag::Scroll(_) => self.scroll_bar(y),
-                Drag::Field => return self.find.as_mut().is_some_and(|f| f.moved(x, cx)),
+                Drag::Field => return self.field().is_some_and(|f| f.moved(x, cx)),
             },
             Ev::Up { .. } | Ev::Leave => {
                 cx.stop(T_DRAG);
-                if let Some(f) = &mut self.find {
+                if let Some(f) = self.field() {
                     f.release();
                 }
                 if std::mem::replace(&mut self.drag, Drag::None) == Drag::None {
@@ -1671,11 +1789,15 @@ fn snapshot(out: &str, path: Option<&String>) -> crow_win32::Result<()> {
                 demo(d);
                 d.tell(Ev::Picked(C_COLOR));
             }
-            Ok("find") => {
+            Ok(what @ ("find" | "replace")) => {
                 demo(d);
-                d.tell(Ev::Picked(C_FIND));
+                d.tell(Ev::Picked(if what == "find" { C_FIND } else { C_REPLACE }));
                 d.type_text("second");
                 d.tell(Ev::Key(VK_RETURN.0));
+            }
+            Ok("ask") => {
+                demo(d);
+                d.tell(Ev::Close);
             }
             Ok(_) => demo(d),
             Err(_) => {}
@@ -1849,6 +1971,36 @@ mod tests {
             let _ = d.draw();
             d.click((ASK, 2));
             assert!(d.app.ask.is_none());
+        });
+    }
+
+    #[test]
+    fn one_text_in_place_of_another() {
+        with(|d| {
+            d.type_text("a cat, the Cat");
+            d.tell(Ev::Key(VK_RETURN.0));
+            d.type_text("cats");
+            ctrl(d, b'H'.into());
+            d.type_text("cat");
+            d.tell(Ev::Key(VK_TAB.0));
+            d.type_text("dog");
+            // The first Enter finds it, the next one replaces it and finds the second.
+            d.tell(Ev::Key(VK_RETURN.0));
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert_eq!(all(d), "a dog, the Cat|cats");
+            let _ = d.draw();
+            d.click((FIND_BTN, 4));
+            assert_eq!(all(d), "a dog, the dog|dogs");
+            d.tell(Ev::Key(VK_ESCAPE.0));
+            // All of them were one change.
+            ctrl(d, b'Z'.into());
+            assert_eq!(all(d), "a dog, the Cat|cats");
+            // Paragraph by paragraph.
+            ctrl(d, VK_END.0);
+            ctrl(d, VK_UP.0);
+            assert_eq!(d.app.doc.caret, Pos::new(1, 0));
+            ctrl(d, VK_UP.0);
+            assert_eq!(d.app.doc.caret, Pos::new(0, 0));
         });
     }
 
