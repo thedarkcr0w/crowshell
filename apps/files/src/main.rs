@@ -91,8 +91,9 @@ use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, LayeredParts, Pixels, Rect, Renderer, Surface,
     TextStyle,
 };
+use crow_ui::caption::Caption;
 use crow_ui::menu;
-use crow_win32::dwm::{self, Backdrop};
+use crow_win32::dwm;
 use crow_win32::files::{self, Known};
 use crow_win32::msg::{self, *};
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
@@ -200,9 +201,7 @@ fn folder_label(p: &Path) -> String {
         .unwrap_or_else(|| p.to_string_lossy().into_owned())
 }
 
-use crow_theme::window::{
-    BASE_MICA, BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED, SIDEBAR_TINT,
-};
+use crow_theme::window::{BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED, SIDEBAR_TINT};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, MUTED, RED, TEXT};
 
 // Layout, DIPs.
@@ -1335,7 +1334,8 @@ impl Model {
     /// Tab rectangles and the "+" button.
     fn tab_rects(&self, size: (f32, f32)) -> (Vec<Rect>, Rect) {
         let x0 = self.main_x();
-        let avail = size.0 - M - x0 - 40.0;
+        // Left of the "+" button, room to drag the window by, and the caption buttons.
+        let avail = size.0 - x0 - 40.0 - 48.0 - crow_ui::caption::WIDTH;
         let n = self.tabs.len().max(1) as f32;
         let w = (avail / n).clamp(96.0, TAB_W);
         let rects: Vec<Rect> = (0..self.tabs.len())
@@ -1836,9 +1836,14 @@ impl Model {
         }
         c.fill_rect(
             Rect::new(0.0, 0.0, w, h),
-            if self.opaque { BASE_OPAQUE } else { BASE_MICA },
+            if self.opaque {
+                BASE_OPAQUE
+            } else {
+                crow_theme::window::base()
+            },
         );
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
+        crow_ui::glass::sheen(c);
         let side = self.side_area(size);
         c.clip(side, |c| self.draw_sidebar(c));
         self.draw_disk_toggle(c, size);
@@ -2664,6 +2669,8 @@ struct DeskItem {
 struct App {
     model: Model,
     surface: Option<Surface>,
+    /// The title bar; none on the desktop.
+    caption: Option<Caption>,
     /// The desktop's icons without Explorer ([`Model::over_wallpaper`]).
     layered: Option<LayeredParts>,
     /// What it shows.
@@ -2781,12 +2788,24 @@ impl App {
             }
             return;
         }
-        let App { model, surface, .. } = self;
+        let App {
+            model,
+            surface,
+            caption,
+            ..
+        } = self;
         let Some(surface) = surface.as_mut() else {
             win.paint(|| ());
             return;
         };
-        let r = win.paint(|| surface.draw(&model.renderer, |c| model.draw(c)));
+        let r = win.paint(|| {
+            surface.draw(&model.renderer, |c| {
+                model.draw(c);
+                if let Some(t) = caption {
+                    t.draw(c, win);
+                }
+            })
+        });
         match r {
             Ok(Frame::DeviceLost) => win.invalidate(),
             Ok(_) => {}
@@ -3966,12 +3985,31 @@ impl App {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let App { caption, model, .. } = self;
+        let control = |x, y| model.hit(Self::size(win), x, y).is_some();
+        if let Some(t) = caption
+            && let Some(r) = t.on_message(win, &m, control)
+        {
+            return Some(r);
+        }
         match m.id {
+            id if id == crow_ui::glass::changed() && id != 0 => {
+                if self.model.desktop {
+                    crow_ui::glass::load();
+                } else {
+                    self.model.opaque = !crow_ui::glass::dress(win);
+                }
+                win.invalidate();
+                Some(0)
+            }
             WM_CREATE => {
                 if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
                     eprintln!("dark mode: {e}");
                 }
-                if !self.model.desktop && dwm::set_backdrop(win.hwnd(), Backdrop::Mica).is_err() {
+                if self.model.desktop {
+                    crow_ui::glass::load();
+                }
+                if !self.model.desktop && !crow_ui::glass::dress(win) {
                     self.model.opaque = true;
                 }
                 if !self.model.over_wallpaper {
@@ -5033,6 +5071,7 @@ fn run_desktop() -> crow_win32::Result<()> {
     let app = App {
         model,
         surface: None,
+        caption: None,
         layered: None,
         shown: Default::default(),
         tracking: false,
@@ -5089,8 +5128,10 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         height_dips: 700.0,
         no_redirection_bitmap: false,
     };
+    let model = Model::new(start)?;
     let app = App {
-        model: Model::new(start)?,
+        caption: Some(Caption::new(&model.renderer, BAR_Y)?),
+        model,
         surface: None,
         layered: None,
         shown: Default::default(),

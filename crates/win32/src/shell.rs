@@ -9,7 +9,7 @@
 //! Microsoft Learn: `SHGetKnownFolderItem`, `IShellItem::BindToHandler` (`BHID_EnumItems`),
 //! `IShellItemImageFactory::GetImage`, `ShellExecuteExW`. Needs a COM apartment.
 
-use windows::Win32::Foundation::SIZE;
+use windows::Win32::Foundation::{E_FAIL, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP,
@@ -194,60 +194,254 @@ pub fn open_app(parsing: &str) -> crate::Result<()> {
 }
 
 /// Opens a file, folder, program or URI (such as `ms-settings:network-status`) the way the
-/// shell would on a double-click.
+/// shell would on a double-click. Without Explorer, folders open in CrowShell's Files.
 pub fn open(target: &str) -> crate::Result<()> {
-    let target = crate::wide(target);
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: w!("open"),
-        lpFile: PCWSTR(target.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    // SAFETY: `info` and the target string outlive the call; no process handle is requested.
-    unsafe { ShellExecuteExW(&mut info) }
+    run(target, "")
 }
 
 /// Runs `program` with `args` (a command line split by the caller), as the shell would; the
-/// program may ask for elevation itself.
+/// program may ask for elevation itself. Explorer is not started when it is not the shell
+/// (see [`open`]).
 pub fn run(program: &str, args: &str) -> crate::Result<()> {
-    let program = crate::wide(program);
-    let args = crate::wide(args);
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: w!("open"),
-        lpFile: PCWSTR(program.as_ptr()),
-        lpParameters: PCWSTR(args.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    // SAFETY: `info` and both strings outlive the call; no process handle is requested.
-    unsafe { ShellExecuteExW(&mut info) }
+    match instead_of_explorer(program, args) {
+        Some(folder) => files(&folder),
+        None => execute(w!("open"), program, args, QUIET),
+    }
 }
 
 /// Runs `program` elevated: Windows shows its UAC prompt (`runas` verb), nothing is bypassed.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw>
 pub fn run_as(program: &str, args: &str) -> crate::Result<()> {
+    match instead_of_explorer(program, args) {
+        Some(folder) => files(&folder),
+        None => execute(w!("runas"), program, args, SEE_MASK_NOASYNC),
+    }
+}
+
+/// Starts Explorer, which becomes the shell when there is no other desktop. Only for a user who
+/// asked for Windows' desktop: [`open`] and [`run`] never start it as the shell.
+pub fn start_explorer() -> crate::Result<()> {
+    execute(w!("open"), "explorer.exe", "", QUIET)
+}
+
+const QUIET: u32 = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+
+fn execute(verb: PCWSTR, program: &str, args: &str, mask: u32) -> crate::Result<()> {
     let program = crate::wide(program);
-    let args = crate::wide(args);
+    let params = crate::wide(args);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC,
-        lpVerb: w!("runas"),
+        fMask: mask,
+        lpVerb: verb,
         lpFile: PCWSTR(program.as_ptr()),
-        lpParameters: PCWSTR(args.as_ptr()),
+        lpParameters: if args.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(params.as_ptr())
+        },
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    // SAFETY: `info` and both strings outlive the call; no process handle is requested.
+    // SAFETY: `info` and the strings outlive the call; no process handle is requested.
     unsafe { ShellExecuteExW(&mut info) }
+}
+
+/// Opens a folder (empty: the start page) in Files, which is next to every CrowShell app.
+fn files(folder: &str) -> crate::Result<()> {
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name("crowshell-files.exe"))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| crate::Error::new(E_FAIL, "Explorer is not running and Files is missing"))?;
+    execute(w!("open"), &exe.to_string_lossy(), &quoted(folder), QUIET)
+}
+
+/// `path` as one argument: a trailing backslash ("C:\") would escape the closing quote.
+fn quoted(path: &str) -> String {
+    match path {
+        "" => String::new(),
+        p if p.ends_with('\\') => format!("\"{p}\\\""),
+        p => format!("\"{p}\""),
+    }
+}
+
+/// The folder Files opens, when Windows would start Explorer for this and Explorer is not the
+/// shell. Started then, it would bring back the desktop the user closed, or stay beside
+/// CrowShell's.
+fn instead_of_explorer(program: &str, args: &str) -> Option<String> {
+    let resolve = |p: &str| {
+        if p.to_ascii_lowercase().ends_with(".lnk") {
+            let to = crate::files::link_target(std::path::Path::new(p))?;
+            Some(to.to_string_lossy().into_owned())
+        } else {
+            folder_path(p)
+        }
+    };
+    // Full paths only: a word is a program's name, whatever folders are around.
+    let is_dir =
+        |p: &str| std::path::Path::new(p).is_absolute() && std::path::Path::new(p).is_dir();
+    let folder = explorers(program, args, &is_dir, &resolve)?;
+    crate::taskbar::primary().is_none().then_some(folder)
+}
+
+/// Where a shell folder named like `shell:Downloads` or `::{...}` is, when it is on disk.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateitemfromparsingname>
+fn folder_path(name: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
+    let name = crate::wide(name);
+    // SAFETY: COM is initialized on this thread, as ShellExecute asks too; the string is
+    // NUL-terminated and outlives the call.
+    let item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }.ok()?;
+    display_name(&item, SIGDN_FILESYSPATH)
+}
+
+/// Whether Windows would start Explorer for `program` and `args`, and the folder it would
+/// show (empty: none in particular). `is_dir` asks the disk; `resolve` tells where a shortcut
+/// points or a shell folder is. Pure otherwise; unit tested.
+fn explorers(
+    program: &str,
+    args: &str,
+    is_dir: &dyn Fn(&str) -> bool,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let t = program.trim().trim_matches('"');
+    let lower = t.to_ascii_lowercase();
+    let is_explorer = |p: &str| {
+        let p = p.to_ascii_lowercase();
+        let name = p.rsplit(['\\', '/']).next().unwrap_or("");
+        name == "explorer.exe" || name == "explorer"
+    };
+    if let Some(app) = lower.strip_prefix(r"shell:appsfolder\") {
+        return match app {
+            "microsoft.windows.explorer" => Some(String::new()),
+            // Windows Tools: a folder of shortcuts.
+            "microsoft.windows.administrativetools" => {
+                Some(resolve("shell:Common Administrative Tools").unwrap_or_default())
+            }
+            _ => is_explorer(app).then(String::new),
+        };
+    }
+    if is_explorer(t) {
+        return Some(explorer_folder(args, is_dir, resolve));
+    }
+    if lower.starts_with("shell:") || t.starts_with("::{") {
+        return match lower.as_str() {
+            "shell:mycomputerfolder" => Some(String::new()),
+            "shell:recyclebinfolder" => Some("shell:RecycleBinFolder".into()),
+            _ => resolve(t).filter(|p| is_dir(p)),
+        };
+    }
+    if lower.starts_with("file:///") {
+        let p = t[8..].replace('/', "\\").replace("%20", " ");
+        return is_dir(&p).then_some(p);
+    }
+    if lower.ends_with(".lnk") {
+        let to = resolve(t)?;
+        return if is_dir(&to) {
+            Some(to)
+        } else {
+            is_explorer(&to).then(String::new)
+        };
+    }
+    is_dir(t).then(|| t.to_string())
+}
+
+/// The folder in Explorer's command line (`/select,"C:\a\b.txt"`, `/e,C:\`, `shell:Downloads`).
+fn explorer_folder(
+    args: &str,
+    is_dir: &dyn Fn(&str) -> bool,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let mut rest = args.trim();
+    let mut select = false;
+    while let Some(after) = rest.strip_prefix('/') {
+        let end = after.find([',', ' ']).unwrap_or(after.len());
+        select |= after[..end].eq_ignore_ascii_case("select");
+        rest = after[end..].trim_start_matches([',', ' ']);
+    }
+    let p = rest.trim_matches('"');
+    let dir = if select {
+        std::path::Path::new(p).parent().and_then(|d| d.to_str())
+    } else {
+        Some(p)
+    };
+    match dir {
+        Some(d) if is_dir(d) => d.to_string(),
+        Some(d) if d.to_ascii_lowercase().starts_with("shell:") => {
+            explorers(d, "", is_dir, resolve).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fix_alpha;
+    use super::{explorers, fix_alpha, quoted};
+
+    /// What would start Explorer, on a made-up disk.
+    fn instead(program: &str, args: &str) -> Option<String> {
+        let dir = |p: &str| matches!(p, r"C:\" | r"C:\Users" | r"D:\My Games" | r"C:\Downloads");
+        explorers(program, args, &dir, &|p| match p {
+            r"C:\games.lnk" => Some(r"D:\My Games".into()),
+            r"C:\explore.lnk" => Some(r"C:\Windows\explorer.exe".into()),
+            r"C:\app.lnk" => Some(r"C:\app.exe".into()),
+            "shell:Downloads" => Some(r"C:\Downloads".into()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn what_would_start_explorer_opens_files() {
+        for (program, args, folder) in [
+            // Folders, however they are named.
+            (r"C:\Users", "", r"C:\Users"),
+            (r#""C:\Users""#, "", r"C:\Users"),
+            ("file:///D:/My%20Games", "", r"D:\My Games"),
+            ("shell:Downloads", "", r"C:\Downloads"),
+            ("shell:RecycleBinFolder", "", "shell:RecycleBinFolder"),
+            (r"C:\games.lnk", "", r"D:\My Games"),
+            // Explorer itself.
+            ("explorer", "", ""),
+            (r"C:\Windows\EXPLORER.EXE", "", ""),
+            (r"C:\explore.lnk", "", ""),
+            (r"shell:AppsFolder\Microsoft.Windows.Explorer", "", ""),
+            ("explorer.exe", r"C:\Users", r"C:\Users"),
+            ("explorer.exe", r#"/e,"D:\My Games""#, r"D:\My Games"),
+            ("explorer.exe", r#"/select,"C:\Users\a.txt""#, r"C:\Users"),
+            ("explorer.exe", "shell:Downloads", r"C:\Downloads"),
+            ("explorer.exe", r"C:\gone", ""),
+        ] {
+            assert_eq!(
+                instead(program, args).as_deref(),
+                Some(folder),
+                "{program} {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn everything_else_goes_to_windows() {
+        for (program, args) in [
+            (r"C:\app.exe", ""),
+            (r"C:\app.lnk", ""),
+            (r"C:\gone.lnk", ""),
+            (r"C:\Users\a.txt", ""),
+            ("notepad", r"C:\Users"),
+            ("ms-settings:display", ""),
+            ("https://example.com", ""),
+            (r"shell:AppsFolder\Some.App_x!App", ""),
+        ] {
+            assert_eq!(instead(program, args), None, "{program} {args}");
+        }
+    }
+
+    #[test]
+    fn folders_are_one_argument() {
+        assert_eq!(quoted(r"C:\a b"), r#""C:\a b""#);
+        assert_eq!(quoted(r"C:\"), r#""C:\\""#);
+        assert_eq!(quoted(""), "");
+    }
 
     /// Reads the real app list (machine dependent): `cargo test -p crow-win32 -- --ignored`.
     #[test]

@@ -32,7 +32,7 @@ use crow_render::{
 };
 use crow_theme::{window as wt, *};
 use crow_ui::menu;
-use crow_win32::dwm::{self, Backdrop};
+use crow_win32::dwm;
 use crow_win32::msg::{self, *};
 use crow_win32::pty::{Command, Pty};
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
@@ -708,8 +708,9 @@ impl Model {
         c.clear(if self.opaque {
             wt::BASE_OPAQUE
         } else {
-            wt::BASE_MICA
+            wt::base()
         });
+        crow_ui::glass::sheen(c);
         self.draw_tabs(c, size);
         let p = self.panel(size);
         c.fill_round_rect(p, 12.0, Color::rgba(8, 8, 12, 0.55));
@@ -1315,13 +1316,16 @@ impl App {
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            id if id == crow_ui::glass::changed() && id != 0 => {
+                self.model.opaque = !crow_ui::glass::dress(win);
+                win.invalidate();
+                Some(0)
+            }
             WM_CREATE => {
                 if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
                     eprintln!("dark mode: {e}");
                 }
-                if self.model.snapshot.is_none()
-                    && dwm::set_backdrop(win.hwnd(), Backdrop::Mica).is_err()
-                {
+                if self.model.snapshot.is_none() && !crow_ui::glass::dress(win) {
                     self.model.opaque = true;
                 }
                 self.surface = Some(Surface::new(win, Backend::Hardware));

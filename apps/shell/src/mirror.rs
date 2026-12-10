@@ -83,6 +83,11 @@ impl WindowHandler for Handler {
                 self.main.post(INPUT, encode(self.idx, &m), m.lparam);
                 None
             }
+            WM_DPICHANGED => {
+                // This display's scale changed; the dock may be on another one.
+                self.main.post(crate::RELAYOUT, 0, 0);
+                Some(0)
+            }
             WM_PAINT => {
                 win.paint(|| ()); // layered: contents come from UpdateLayeredWindow
                 Some(0)

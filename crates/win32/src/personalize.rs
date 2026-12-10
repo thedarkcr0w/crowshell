@@ -144,9 +144,61 @@ pub fn wallpaper_choices(current: Option<&str>, max: usize) -> Vec<String> {
     out
 }
 
+/// The pictures in `folders` and the folders in them, by path; at most `max`.
+pub fn pictures(folders: &[String], max: usize) -> Vec<String> {
+    const EXTS: [&str; 5] = ["jpg", "jpeg", "png", "bmp", "webp"];
+    let mut out = Vec::new();
+    let mut dirs: Vec<(std::path::PathBuf, u32)> =
+        folders.iter().rev().map(|f| (f.into(), 0)).collect();
+    while let Some((dir, depth)) = dirs.pop() {
+        let mut entries: Vec<_> = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+            Err(_) => continue, // gone, or a drive that is not there now
+        };
+        entries.sort();
+        let mut inside = Vec::new();
+        for p in entries {
+            if p.is_dir() {
+                if depth < 3 {
+                    inside.push((p, depth + 1));
+                }
+            } else if p
+                .extension()
+                .is_some_and(|x| EXTS.contains(&x.to_string_lossy().to_lowercase().as_str()))
+            {
+                out.push(p.to_string_lossy().into_owned());
+                if out.len() >= max {
+                    return out;
+                }
+            }
+        }
+        dirs.extend(inside.into_iter().rev());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_pictures_folder_by_folder() {
+        let dir = std::env::temp_dir().join(format!("crow-pictures-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        for f in ["b.JPG", "a.png", "notes.txt", "in/c.webp"] {
+            std::fs::write(dir.join(f), []).unwrap();
+        }
+        let folders = [dir.to_string_lossy().into_owned(), r"Q:\nowhere".into()];
+        let names = |max| -> Vec<String> {
+            pictures(&folders, max)
+                .iter()
+                .map(|p| p.rsplit('\\').next().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(names(9), ["a.png", "b.JPG", "c.webp"]);
+        assert_eq!(names(1), ["a.png"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn reads_theme_and_choices() {

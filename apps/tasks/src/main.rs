@@ -52,9 +52,9 @@ use std::process::ExitCode;
 use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, Rect, Renderer, Surface, TextStyle,
 };
-use crow_theme::window::{BASE_MICA, BASE_OPAQUE};
+use crow_theme::window::BASE_OPAQUE;
 use crow_theme::{FONT, FONT_DISPLAY, FONT_ICONS};
-use crow_win32::dwm::{self, Backdrop};
+use crow_win32::dwm;
 use crow_win32::msg::{self, *};
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
 
@@ -467,8 +467,13 @@ impl Model {
         c.clear(Color::TRANSPARENT);
         c.fill_rect(
             Rect::new(0.0, 0.0, w, h),
-            if self.opaque { BASE_OPAQUE } else { BASE_MICA },
+            if self.opaque {
+                BASE_OPAQUE
+            } else {
+                crow_theme::window::base()
+            },
         );
+        crow_ui::glass::sheen(c);
         self.draw_chrome(c, size);
         let body = self.body(size);
         match self.page {
@@ -1070,11 +1075,16 @@ fn caption_hit(code: isize) -> Option<Hit> {
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            id if id == crow_ui::glass::changed() && id != 0 => {
+                self.model.opaque = !crow_ui::glass::dress(win);
+                win.invalidate();
+                Some(0)
+            }
             WM_CREATE => {
                 if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
                     eprintln!("dark mode: {e}");
                 }
-                if dwm::set_backdrop(win.hwnd(), Backdrop::Mica).is_err() {
+                if !crow_ui::glass::dress(win) {
                     self.model.opaque = true;
                 }
                 self.surface = Some(Surface::new(win, Backend::Software));

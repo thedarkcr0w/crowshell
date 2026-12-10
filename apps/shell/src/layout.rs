@@ -1,7 +1,7 @@
 //! Dock geometry in DIPs, relative to the bar's top-left corner. Pure, so it is unit tested.
 //!
 //! ```text
-//! | PAD | start | GAP | apps ... | GAP | sep | GAP | media | GAP | tray | GAP | status | GAP | hdr | GAP | date | GAP | clock | PAD |
+//! | PAD | start | apps ... | GAP | sep | GAP | media | GAP | tray | GAP | status | GAP | hdr | GAP | date | GAP | clock | PAD |
 //! ```
 //!
 //! When the apps do not fit, the trailing ones are not shown (no overflow menu yet).
@@ -72,7 +72,7 @@ impl Layout {
         max_w: f32,
     ) -> Self {
         let start = Rect::new(PAD_X, PAD_Y, TILE, TILE);
-        let first = start.right() + GAP;
+        let first = start.right() + APP_GAP;
         let right = GAP
             + 1.0
             + GAP
@@ -180,7 +180,8 @@ mod tests {
     fn apps_sit_between_start_and_separator() {
         let l = Layout::new(5, 0.0, 190.0, 70.0, None, 120.0, 70.0, 2000.0);
         assert_eq!(l.apps.len(), 5);
-        assert!(l.apps[0].x > l.start.right());
+        // Start and the apps are one evenly spaced row.
+        assert_eq!(l.apps[0].x - l.start.x, l.apps[1].x - l.apps[0].x);
         assert!(l.apps[4].right() < l.sep.x);
         assert_eq!(l.hit(l.apps[2].x + 1.0, 20.0), Some(Hit::App(2)));
         assert_eq!(l.hit(l.clock.x + 1.0, 20.0), Some(Hit::Clock));

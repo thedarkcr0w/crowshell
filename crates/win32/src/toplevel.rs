@@ -79,3 +79,12 @@ pub fn enumerate() -> Vec<Hwnd> {
     let _ = unsafe { EnumWindows(Some(push), LPARAM(&mut v as *mut Vec<Hwnd> as isize)) };
     v
 }
+
+/// Posts a message to every window of CrowShell's, in this process and the others.
+pub fn tell_crowshell(id: u32) {
+    for h in enumerate() {
+        if h.class_name().starts_with("CrowShell.") {
+            h.post(id, 0, 0);
+        }
+    }
+}
