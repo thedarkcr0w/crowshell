@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
+use crow_fans::backend::Backend;
 use crow_win32::hw::drive::{self, Bus, Smart};
 use crow_win32::hw::{cpu, firmware, monitor, net, smbios, usb, wmi};
 use crow_win32::{adapters, power, sound};
@@ -29,6 +30,8 @@ pub struct Slow {
     gateways: Vec<(String, Ipv4Addr)>,
     monitor: Option<(wmi::Wmi, &'static str)>,
     monitor_try: Option<Instant>,
+    board: Vec<Box<dyn Backend>>,
+    board_try: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -59,6 +62,8 @@ impl Slow {
             gateways: Vec::new(),
             monitor: None,
             monitor_try: None,
+            board: Vec::new(),
+            board_try: None,
         }
     }
 
@@ -89,7 +94,11 @@ impl Slow {
             out.extend(self.round_trips());
         }
         if on(scope::OTHERS) {
-            out.extend(self.hardware_monitor());
+            let others = self.hardware_monitor();
+            if others.is_empty() {
+                out.extend(self.board());
+            }
+            out.extend(others);
         }
         merge(out)
     }
@@ -110,6 +119,51 @@ impl Slow {
                 g
             })
             .collect()
+    }
+
+    /// The board's fans and temperatures, as Settings > Fans reads them: through PawnIO, when
+    /// the user has installed it, or LibreHardwareMonitor's web server.
+    fn board(&mut self) -> Vec<Group> {
+        let retry = self.board_try.is_none_or(|t| t.elapsed() >= RETRY_WMI);
+        if self.board.is_empty() && retry {
+            self.board_try = Some(Instant::now());
+            self.board = crow_fans::backend::board();
+        }
+        let mut out = Vec::new();
+        let mut lost = false;
+        for (i, b) in self.board.iter_mut().enumerate() {
+            let Ok(r) = b.read() else {
+                lost = true;
+                continue;
+            };
+            let via = b.fans().first().map_or("the board", |f| f.via);
+            let title = format!("Fans and temperatures (from {via})");
+            let mut g = Group::new(format!("fans:{i}"), title, '\u{E9CA}', 80);
+            for (f, now) in b.fans().iter().zip(&r.fans) {
+                if let Some(rpm) = now.rpm {
+                    g.push(num(f.name.clone(), f64::from(rpm), Unit::Rpm));
+                }
+                if let Some(p) = now.percent {
+                    g.push(num(
+                        format!("{} speed", f.name),
+                        f64::from(p),
+                        Unit::Percent,
+                    ));
+                }
+            }
+            for t in &r.temps {
+                if let Some(v) = t.value {
+                    let mut reading = num(t.name.clone(), f64::from(v), Unit::Celsius);
+                    reading.heat = Some(heat_of(&t.name, ""));
+                    g.push(reading);
+                }
+            }
+            out.push(g);
+        }
+        if lost {
+            self.board.clear(); // it closed
+        }
+        out
     }
 
     /// LibreHardwareMonitor or OpenHardwareMonitor, when one runs (they publish through WMI).
