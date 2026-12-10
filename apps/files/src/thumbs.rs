@@ -8,6 +8,9 @@ use crow_win32::{Win, files};
 
 use crate::worker::Worker;
 
+/// Before the key of an icon.
+pub const ICON: &str = "icon:";
+
 pub struct Thumbs {
     /// (key, path, size in pixels, whether only its icon is wanted)
     requests: Worker<(String, String, u32, bool)>,
@@ -20,8 +23,8 @@ impl Thumbs {
     pub fn start(win: Win, msg: u32) -> Self {
         let (res_tx, results) = channel();
         let requests = Worker::new("thumbnails", move |(key, path, px, icon)| {
-            let path: String = path;
-            let t = match icon {
+            let (key, path): (String, String) = (key, path);
+            let t = match icon || key.starts_with(ICON) {
                 true => files::icon(&path, px),
                 false => files::thumbnail(&path, px),
             };
@@ -35,6 +38,11 @@ impl Thumbs {
     /// A grid thumbnail; the result comes back under the path.
     pub fn request(&self, path: String, px: u32, icon: bool) {
         self.requests.push((path.clone(), path, px, icon));
+    }
+
+    /// The icon of a file in the list; the result's key begins with [`ICON`].
+    pub fn request_icon(&self, key: String, path: String, px: u32) {
+        self.requests.push((format!("{ICON}{key}"), path, px, true));
     }
 
     /// A thumbnail returned under `key` (the preview pane's, at another size).

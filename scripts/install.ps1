@@ -7,7 +7,8 @@ Builds the release, copies the programs to %LOCALAPPDATA%\Programs\CrowShell, ad
 user's sign-in entry (HKCU Run "CrowShell" = crowshell.exe --supervise, the same entry as
 the switch in CrowShell Settings), adds Start menu shortcuts, and switches the running dock
 to the installed copy. Only the current user's settings are touched: no shell, Winlogon,
-policy or default-app changes (AGENTS.md).
+policy or default-app changes (AGENTS.md). How CrowShell starts (CrowShell Settings, Dock)
+stays as the user chose it; -Uninstall gives Windows' desktop its place back.
 
 A program that is running from the install folder is renamed aside (Windows allows that)
 and replaced; the old copy is deleted at the next install.
@@ -28,6 +29,10 @@ $repo = Split-Path -Parent $PSScriptRoot
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\CrowShell'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = 'CrowShell'
+# Where the user may have chosen CrowShell in place of Explorer, and the task that starts it
+# (crates/win32/src/signin.rs, ADR-0006).
+$winlogon = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
+$taskName = 'CrowShell'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrowShell'
 $apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notes', 'crowshell-notepad', 'crowshell-write', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-snip', 'crowshell-print', 'crowshell-agent', 'crowshell-scan', 'crowshell-magnifier', 'crowshell-osk', 'crowshell-charmap', 'crowshell-colors', 'crowshell-player', 'crowshell-saver', 'crowfetch'
 $shortcuts = @(
@@ -90,7 +95,28 @@ function Remove-OrSetAside([string]$path) {
     }
 }
 
+function Test-IsShell {
+    $v = (Get-ItemProperty -Path $winlogon -Name Shell -ErrorAction SilentlyContinue).Shell
+    return "$v" -match 'crowshell\.exe'
+}
+
 if ($Uninstall) {
+    # Before anything else: without its files, CrowShell as the shell would be an empty screen.
+    if (Test-IsShell) {
+        $exe = Join-Path $dest 'crowshell.exe'
+        if (Test-Path $exe) { & $exe --unshell | Out-Null }
+        if (Test-IsShell) { Remove-ItemProperty -Path $winlogon -Name Shell }
+        if (Test-IsShell) { throw 'CrowShell is still what Windows starts for you: nothing was removed.' }
+        Write-Host 'Windows starts its own desktop again.'
+    }
+    if (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue) {
+        try {
+            Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false
+            Write-Host 'Removed the sign-in task.'
+        } catch {
+            Write-Warning 'The sign-in task "CrowShell" needs an administrator to be removed.'
+        }
+    }
     Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $runKey -Name 'CrowShell PC helper' -ErrorAction SilentlyContinue
     Write-Host 'Removed the sign-in entry.'
@@ -160,9 +186,12 @@ Get-ChildItem $dest -Filter '*.old-*' -File -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
 Write-Host "Installing to $dest"
 foreach ($a in $apps) {
+    # All of it is there before it takes the old one's place: what Windows starts at sign-in
+    # is never missing for longer than a rename takes.
     $target = Join-Path $dest "$a.exe"
+    Copy-Item (Join-Path $release "$a.exe") "$target.new" -Force
     Remove-OrSetAside $target
-    Copy-Item (Join-Path $release "$a.exe") $target
+    Move-Item "$target.new" $target
 }
 # Windows calls a screen saver a .scr: another name of the same file.
 $scr = Join-Path $dest 'crowshell-saver.scr'
@@ -175,9 +204,15 @@ try {
 
 $command = "`"$(Join-Path $dest 'crowshell.exe')`" --supervise"
 # Never New-Item -Force on an existing key: that empties it (everyone's startup entries).
-if (-not (Test-Path $runKey)) { New-Item -Path $runKey | Out-Null }
-Set-ItemProperty -Path $runKey -Name $runName -Value $command
-Write-Host "Sign-in entry: $command"
+if (Test-IsShell) {
+    Write-Host 'CrowShell starts at sign-in in place of Explorer, as you chose.'
+} elseif (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue) {
+    Write-Host 'CrowShell starts at sign-in by its task, as you chose.'
+} else {
+    if (-not (Test-Path $runKey)) { New-Item -Path $runKey | Out-Null }
+    Set-ItemProperty -Path $runKey -Name $runName -Value $command
+    Write-Host "Sign-in entry: $command"
+}
 
 New-Item -ItemType Directory -Force -Path $menu | Out-Null
 $shell = New-Object -ComObject WScript.Shell

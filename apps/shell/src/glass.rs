@@ -5,7 +5,7 @@
 //! look without capturing the screen and without a system backdrop (which does not apply to
 //! layered windows). A window dragged under the bar is not reflected in the glass.
 
-use crow_render::{Pixels, Renderer};
+use crow_render::{Pixels, Renderer, kept};
 use crow_win32::PxRect;
 use crow_win32::monitor::MonitorRects;
 use crow_win32::wallpaper::{self, Fit};
@@ -27,7 +27,9 @@ impl Glass {
         sigma: f32,
         saturation: f32,
     ) -> Option<Glass> {
-        let wall = wallpaper::for_monitor(mon.monitor)
+        // What was known last: the dock asks again when it has been seen.
+        let wall = wallpaper::known(mon.monitor)
+            .map_or_else(|| wallpaper::for_monitor(mon.monitor), Ok)
             .inspect_err(|e| eprintln!("wallpaper unavailable: {e}"))
             .ok()?;
         let m = mon.monitor;
@@ -38,6 +40,23 @@ impl Glass {
             right: (band.right + margin).min(m.right),
             bottom: (band.bottom + margin).min(m.bottom),
         };
+        // The margin is only there to be blurred in.
+        let keep = PxRect {
+            left: band.left.max(region.left),
+            top: band.top.max(region.top),
+            right: band.right.min(region.right),
+            bottom: band.bottom.min(region.bottom),
+        };
+        let name = format!("glass-{},{}", m.left, m.top);
+        let file = kept::stamp(wall.path.as_deref().unwrap_or_default());
+        let key = format!("{wall:?} {file} {m:?} {band:?} {sigma} {saturation}");
+        if let Some(strip) = kept::pixels(&name, &key) {
+            return Some(Glass {
+                strip,
+                left: keep.left,
+                top: keep.top,
+            });
+        }
         let (w, h) = (region.width().max(1) as u32, region.height().max(1) as u32);
         let (br, bg, bb) = wall.background;
         let mut strip = Pixels {
@@ -92,13 +111,6 @@ impl Glass {
             blur(&mut strip, sigma);
             saturate(&mut strip, saturation);
         }
-        // The margin was only there to be blurred in.
-        let keep = PxRect {
-            left: band.left.max(region.left),
-            top: band.top.max(region.top),
-            right: band.right.min(region.right),
-            bottom: band.bottom.min(region.bottom),
-        };
         let all = Glass {
             strip,
             left: region.left,
@@ -107,8 +119,11 @@ impl Glass {
         if keep.width() <= 0 || keep.height() <= 0 {
             return Some(all);
         }
+        let strip = all.crop(keep);
+        let copy = strip.clone();
+        let _ = std::thread::Builder::new().spawn(move || kept::keep(&name, &key, &copy));
         Some(Glass {
-            strip: all.crop(keep),
+            strip,
             left: keep.left,
             top: keep.top,
         })

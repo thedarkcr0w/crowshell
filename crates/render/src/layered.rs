@@ -290,6 +290,7 @@ impl LayeredSurface {
         self.last = Some(rect);
         self.update(rect, None)?;
         self.place_glass();
+        crate::FIRST_FRAME.mark("first layered frame");
         self.frames += 1;
         Ok(Frame::Presented)
     }

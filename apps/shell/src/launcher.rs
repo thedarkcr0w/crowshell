@@ -38,6 +38,19 @@ use crate::place::Spot;
 use crate::search;
 use crate::theme::*;
 
+/// What the thread that reads the installed apps found.
+enum Load {
+    App(AppEntry),
+    /// All that were there the last time: the list can be used.
+    Known,
+    /// All there are now.
+    All(Vec<AppEntry>),
+}
+
+/// How long after the start the apps are read again, where those of the last time are known:
+/// it takes a second of a whole processor, when others want it.
+const AGAIN: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Posted by the dock: where the launcher opens ([`spot_params`]).
 pub const TOGGLE: u32 = WM_APP + 20;
 const APPS_READY: u32 = WM_APP + 21;
@@ -741,6 +754,26 @@ impl Model {
             .map(|(f, _)| f)
     }
 
+    /// These are all the apps there are: others are gone, and some may look different.
+    fn replace(&mut self, all: Vec<AppEntry>) {
+        let there: std::collections::HashSet<&str> =
+            all.iter().map(|a| a.parsing.as_str()).collect();
+        self.apps
+            .retain(|x| x.glyph.is_some() || there.contains(x.parsing.as_str()));
+        for a in all {
+            let name = a.name.to_lowercase();
+            let known = |x: &LApp| x.glyph.is_none() && x.parsing == a.parsing;
+            if let Some(i) = self.apps.iter().position(known) {
+                if self.apps[i].search_name != name || a.icon.is_some() {
+                    self.apps.remove(i);
+                } else {
+                    continue;
+                }
+            }
+            self.add(a);
+        }
+    }
+
     pub fn add(&mut self, a: AppEntry) {
         if is_clutter(&a) || self.apps.iter().any(|x| x.parsing == a.parsing) {
             return;
@@ -1171,7 +1204,7 @@ impl Model {
 /// The panel's window handler.
 pub struct Launcher {
     model: Model,
-    rx: Receiver<AppEntry>,
+    rx: Receiver<Load>,
     files_tx: std::sync::mpsc::Sender<file_search::Request>,
     files_rx: Receiver<file_search::Results>,
     surface: Option<LayeredSurface>,
@@ -1253,8 +1286,12 @@ impl Launcher {
         let mut changed = false;
         loop {
             match self.rx.try_recv() {
-                Ok(a) => {
-                    self.model.add(a);
+                Ok(l) => {
+                    match l {
+                        Load::App(a) => self.model.add(a),
+                        Load::Known => self.model.loading = false,
+                        Load::All(all) => self.model.replace(all),
+                    }
                     changed = true;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -1515,7 +1552,7 @@ impl Launcher {
 
 /// Starts the app worker once the launcher window exists (it needs the window to notify).
 pub struct StartLoad {
-    tx: std::sync::mpsc::Sender<AppEntry>,
+    tx: std::sync::mpsc::Sender<Load>,
     files_requests: Receiver<file_search::Request>,
     files_results: std::sync::mpsc::Sender<file_search::Results>,
 }
@@ -1535,17 +1572,29 @@ impl StartLoad {
             .name("launcher-apps".into())
             .spawn(move || {
                 let _com = crow_win32::com::init_sta();
-                let mut n = 0u32;
+                let before = app_list::kept(px);
+                if !before.is_empty() {
+                    for a in &before {
+                        let _ = tx.send(Load::App(a.clone()));
+                    }
+                    let _ = tx.send(Load::Known);
+                    win.post(APPS_READY, 0, 0);
+                    std::thread::sleep(AGAIN);
+                }
+                let mut all = Vec::new();
                 let r = app_list::installed(px, |a| {
-                    if tx.send(a).is_ok() {
-                        n += 1;
-                        if n % 24 == 1 {
-                            win.post(APPS_READY, 0, 0);
-                        }
+                    all.push(a.clone());
+                    if before.is_empty() && tx.send(Load::App(a)).is_ok() && all.len() % 24 == 1 {
+                        win.post(APPS_READY, 0, 0);
                     }
                 });
-                if let Err(e) = r {
-                    eprintln!("app list unavailable: {e}");
+                match r {
+                    Ok(()) if app_list::same(&before, &all) => {}
+                    Ok(()) => {
+                        app_list::keep(px, &all);
+                        let _ = tx.send(Load::All(all));
+                    }
+                    Err(e) => eprintln!("app list unavailable: {e}"),
                 }
                 drop(tx); // closes the channel: the launcher sees loading finished
                 win.post(APPS_READY, 0, 0);

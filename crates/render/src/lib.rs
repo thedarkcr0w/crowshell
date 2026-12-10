@@ -22,6 +22,7 @@ mod fonts;
 mod gauge;
 pub mod glass;
 mod image;
+pub mod kept;
 mod layered;
 mod layout;
 mod looks;
@@ -237,6 +238,9 @@ pub enum Align {
 }
 
 /// What happened to a frame.
+/// For measuring how long starting takes (`crow_win32::trace`).
+pub(crate) static FIRST_FRAME: crow_win32::trace::Once = crow_win32::trace::Once::new();
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Frame {
     Presented,

@@ -26,6 +26,7 @@ pub fn command(args: &[String]) -> u32 {
         "leftovers" | "clean" | "label" | "optimize" | "compact" => {
             crate::storage_more::command(what, args, &mut t)
         }
+        crate::sign_in::COMMAND => crate::sign_in::command(args),
         "other-products" => crate::update_page::other_products(args),
         _ => Err("Settings doesn't know how to do that".into()),
     };

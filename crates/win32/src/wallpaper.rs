@@ -58,6 +58,12 @@ pub fn for_monitor(monitor: PxRect) -> crate::Result<Wallpaper> {
     }
 }
 
+/// What was known last about the wallpaper of that monitor, without asking Explorer, which
+/// takes its time; it can be another one by now.
+pub fn known(monitor: PxRect) -> Option<Wallpaper> {
+    remembered(monitor).or_else(copy)
+}
+
 impl Wallpaper {
     /// "left,top,right,bottom|fit|r,g,b|path", as kept for when Explorer is not there.
     fn to_line(&self, m: PxRect) -> String {

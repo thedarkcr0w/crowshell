@@ -104,7 +104,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, LayeredParts, Pixels, Rect, Renderer, Surface,
-    TextStyle,
+    TextStyle, kept,
 };
 use crow_ui::caption::Caption;
 use crow_ui::menu;
@@ -113,7 +113,9 @@ use crow_win32::dwm;
 use crow_win32::files::{self, Known};
 use crow_win32::msg::{self, *};
 use crow_win32::netdrives;
-use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
+use crow_win32::{
+    Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi, trace,
+};
 
 use listing::{Entry, Sort};
 use options::{Options, ViewMode};
@@ -153,6 +155,9 @@ const EJECTED: u32 = WM_APP + 14;
 const ARCHIVE_READY: u32 = WM_APP + 15;
 /// A phone said what is on it.
 const PHONE_READY: u32 = WM_APP + 16;
+/// Posted when the first frame was drawn: what can wait is started.
+const SETTLE: u32 = WM_APP + 17;
+const NAMES_READY: u32 = WM_APP + 18;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 /// Sent to every window when devices come and go.
 /// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
@@ -166,6 +171,7 @@ const MI_SHELL: usize = 1000;
 const DRAG_START_DIPS: f32 = 5.0;
 /// Coalesces bursts of change notifications into one reload.
 const TIMER_RELOAD: usize = 1;
+const TIMER_SETTLE: usize = 4;
 const RELOAD_DELAY_MS: u32 = 150;
 const TIMER_DEVICES: usize = 3;
 /// A device sends several messages, and its drive takes a moment to be ready.
@@ -495,6 +501,12 @@ struct Model {
     over_wallpaper: bool,
     /// Desktop mode: where the icons are.
     desk: desk::Desk,
+    /// Desktop mode: the icons or names are others than those kept for the next start.
+    unkept: bool,
+    /// Icons of the last time, those of them to look at again, and whether there are others.
+    kept_icons: HashMap<String, kept::Item>,
+    recheck: Vec<(String, String)>,
+    icons_new: bool,
     /// Where the desktop's icons go (the work area, client DIPs).
     desk_area: Rect,
     /// Hidden and system items are listed (saved setting `files.show_hidden`).
@@ -531,6 +543,22 @@ struct Model {
 /// Files whose icon depends on the file itself, not just its extension.
 const OWN_ICON: &[&str] = &["exe", "lnk", "ico", "url", "msi", "appref-ms", "scr", "cpl"];
 
+/// The desktop's icons and their names, kept for the next start; the arrow of shortcuts.
+const KEPT_ICONS: &str = "desktop";
+const KEPT_ARROW: &str = ":arrow";
+/// The icons of files and folders, and the names of their types, as well.
+const KEPT_FILE_ICONS: &str = "files";
+const KEPT_TYPES: &str = "types";
+const KEPT_MOST: usize = 400;
+
+/// Tells the pictures of icons apart.
+fn look_of(data: Option<&[u8]>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    data.hash(&mut h);
+    h.finish()
+}
+
 fn icon_key(e: &Entry) -> String {
     let ext = e.ext();
     if e.is_dir || ext.is_empty() || OWN_ICON.contains(&ext.as_str()) {
@@ -542,6 +570,25 @@ fn icon_key(e: &Entry) -> String {
 
 impl Model {
     fn new(start: PathBuf) -> crow_render::Result<Self> {
+        let mut m = Self::empty()?;
+        m.drives = files::drives();
+        m.build_sidebar();
+        m.open_dir(start, false);
+        Ok(m)
+    }
+
+    /// The desktop, whose folder is read when its place is known ([`Model::lay_desk`]). What
+    /// nothing is seen of (the drives, for "Send to") comes later.
+    fn of_desktop(start: PathBuf, over_wallpaper: bool) -> crow_render::Result<Self> {
+        let mut m = Self::empty()?;
+        m.cwd = start;
+        m.desktop = true;
+        m.over_wallpaper = over_wallpaper;
+        m.mode = ViewMode::Medium;
+        Ok(m)
+    }
+
+    fn empty() -> crow_render::Result<Self> {
         let r = Renderer::new()?;
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         let st = Styles {
@@ -567,11 +614,11 @@ impl Model {
         };
         let pst = preview::Styles::new(&r)?;
         let options = Options::load();
-        let mut m = Self {
+        Ok(Self {
             renderer: r,
             st,
             sidebar: Vec::new(),
-            drives: files::drives(),
+            drives: Vec::new(),
             offline: Vec::new(),
             cwd: PathBuf::new(),
             back: Vec::new(),
@@ -629,6 +676,10 @@ impl Model {
             height: 0.0,
             into_view: false,
             jump: None,
+            unkept: false,
+            kept_icons: HashMap::new(),
+            recheck: Vec::new(),
+            icons_new: false,
             archive: None,
             reading: None,
             unreadable: None,
@@ -636,10 +687,7 @@ impl Model {
             phones: Vec::new(),
             phone_wanted: None,
             phone: None,
-        };
-        m.build_sidebar();
-        m.open_dir(start, false);
-        Ok(m)
+        })
     }
 
     fn build_sidebar(&mut self) {
@@ -1478,12 +1526,74 @@ impl Model {
         self.desk_area = rect(area);
         self.desk.screens = displays.iter().map(|(m, _)| rect(m.work)).collect();
         self.desk.load(dips(1000) / 1000.0);
+        self.load_icons(d);
         if self.desk.arrow.is_none() {
             let px = dpi::to_px(self.desk.icon, d) as u32;
             self.desk.arrow = crow_win32::icon::shortcut_arrow(px)
                 .and_then(|i| self.renderer.image_from_icon(&i).ok());
         }
         self.reload();
+    }
+
+    /// Desktop mode: the icons and their names, as they were the last time, to be there at
+    /// once. All of them are read again after that.
+    fn load_icons(&mut self, d: u32) {
+        let px = dpi::to_px(self.desk.icon, d).max(32) as u32;
+        if self.thumb_px == px {
+            return;
+        }
+        self.thumbs.clear();
+        self.pending.clear();
+        self.thumb_px = px;
+        for i in kept::items(KEPT_ICONS, &px.to_string()) {
+            let look = look_of(Some(&i.data));
+            let pixels = Pixels {
+                width: i.width,
+                height: i.height,
+                data: i.data,
+            };
+            let img = self
+                .renderer
+                .image_from_pixels(&pixels, dpi::BASE_DPI as f32);
+            let Ok(img) = img else { continue };
+            if i.name == KEPT_ARROW {
+                self.desk.arrow = Some(img);
+                continue;
+            }
+            let path = PathBuf::from(&i.name);
+            self.desk.names.entry(path).or_insert(i.note);
+            self.thumb_looks.insert(i.name.clone(), look);
+            self.thumbs.insert(i.name, Some(img));
+        }
+    }
+
+    /// Desktop mode: keeps the icons for the next start.
+    fn keep_icons(&mut self) {
+        self.unkept = false;
+        let item = |name: String, note: &str, img: &Image| {
+            let p = img.pixels()?;
+            Some(kept::Item {
+                name,
+                note: note.to_string(),
+                width: p.width,
+                height: p.height,
+                data: p.data,
+            })
+        };
+        let mut all: Vec<kept::Item> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let path = e.path.to_string_lossy().into_owned();
+                let img = self.thumbs.get(&path)?.as_ref()?;
+                item(path, self.desk.names.get(&e.path)?, img)
+            })
+            .collect();
+        let arrow = self.desk.arrow.as_ref();
+        all.extend(arrow.and_then(|a| item(KEPT_ARROW.into(), "", a)));
+        let key = self.thumb_px.to_string();
+        let keep = move || kept::keep_items(KEPT_ICONS, &key, &all);
+        let _ = std::thread::Builder::new().spawn(keep);
     }
 
     /// Desktop mode: works out where the icons are, and their names.
@@ -1526,8 +1636,14 @@ impl Model {
     }
 
     fn refresh_view(&mut self) {
-        // Type names come from the shell once per extension.
-        for e in &self.entries {
+        // Type names come from the shell once per extension. The desktop shows none, and is
+        // in a hurry.
+        let typed = !self.desktop || self.sort == Sort::Type;
+        if typed && self.types.is_empty() {
+            let kept = kept::items(KEPT_TYPES, "");
+            self.types = kept.into_iter().map(|i| (i.name, i.note)).collect();
+        }
+        for e in self.entries.iter().filter(|_| typed) {
             let ext = e.ext();
             if !e.is_dir && !self.types.contains_key(&ext) {
                 let name = files::type_name(&format!("x.{ext}"), false).unwrap_or_else(|| {
@@ -2020,10 +2136,12 @@ impl Model {
             return; // from a folder we left
         }
         if self.desktop {
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            px.as_ref().map(|b| &b.data).hash(&mut h);
-            self.thumb_looks.insert(path.clone(), h.finish());
+            let look = look_of(px.as_ref().map(|b| b.data.as_slice()));
+            let before = self.thumb_looks.insert(path.clone(), look);
+            if before == Some(look) && self.thumbs.contains_key(&path) {
+                return; // as it was
+            }
+            self.unkept = true;
         }
         let img = px.and_then(|b| {
             self.renderer
@@ -2246,6 +2364,8 @@ impl Model {
         if px != self.icon_px {
             self.icons.clear();
             self.icon_px = px;
+            let kept = kept::items(KEPT_FILE_ICONS, &px.to_string());
+            self.kept_icons = kept.into_iter().map(|i| (i.name.clone(), i)).collect();
         }
         let wanted: Vec<(String, String)> = self
             .visible(size)
@@ -2254,7 +2374,10 @@ impl Model {
             .collect();
         let inside = self.elsewhere();
         for (key, path) in wanted {
-            if !self.icons.contains_key(&key) && inside {
+            if self.icons.contains_key(&key) {
+                continue;
+            }
+            if inside {
                 // It is not on the disk: the icon of its kind.
                 let is_dir = !key.starts_with('.')
                     && self
@@ -2264,22 +2387,81 @@ impl Model {
                 let icon = crow_win32::icon::of_kind(&path, is_dir);
                 let img = icon.and_then(|i| self.renderer.image_from_icon(&i).ok());
                 self.icons.insert(key, img);
-            } else if !self.icons.contains_key(&key) {
-                let img = files::icon(&path, px).and_then(|b| {
-                    self.renderer
-                        .image_from_pixels(
-                            &Pixels {
-                                width: b.width,
-                                height: b.height,
-                                data: b.data,
-                            },
-                            dpi::BASE_DPI as f32 * b.width as f32 / ICON,
-                        )
-                        .ok()
-                });
-                self.icons.insert(key, img);
+                continue;
             }
+            let img = match self.kept_icons.get(&key) {
+                // As it was; it is looked at again in a moment.
+                Some(i) => {
+                    self.recheck.push((key.clone(), path));
+                    self.icon_image(i.width, i.height, i.data.clone())
+                }
+                None => {
+                    self.icons_new = true;
+                    files::icon(&path, px).and_then(|b| self.icon_image(b.width, b.height, b.data))
+                }
+            };
+            self.icons.insert(key, img);
         }
+    }
+
+    fn icon_image(&self, width: u32, height: u32, data: Vec<u8>) -> Option<Image> {
+        let dpi = dpi::BASE_DPI as f32 * width as f32 / ICON;
+        let pixels = Pixels {
+            width,
+            height,
+            data,
+        };
+        self.renderer.image_from_pixels(&pixels, dpi).ok()
+    }
+
+    /// An icon that was kept, read again: whether it is another one by now.
+    fn rechecked(&mut self, key: &str, px: Option<crow_win32::shell::Bgra>) -> bool {
+        let Some(b) = px.filter(|b| self.kept_icons.get(key).is_none_or(|i| i.data != b.data))
+        else {
+            return false;
+        };
+        self.kept_icons.remove(key);
+        let img = self.icon_image(b.width, b.height, b.data);
+        self.icons.insert(key.to_string(), img);
+        self.icons_new = true;
+        true
+    }
+
+    /// The icons and type names to be there at once the next time: those of this window, and
+    /// of the ones before it as far as there is room.
+    fn icons_to_keep(&mut self) -> Vec<kept::Item> {
+        self.icons_new = false;
+        let mut all: Vec<kept::Item> = self
+            .icons
+            .iter()
+            .filter_map(|(key, img)| {
+                let p = img.as_ref()?.pixels()?;
+                Some(kept::Item {
+                    name: key.clone(),
+                    width: p.width,
+                    height: p.height,
+                    data: p.data,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let before = self.kept_icons.iter();
+        all.extend(
+            before
+                .filter(|(k, _)| !self.icons.contains_key(*k))
+                .map(|(_, i)| i.clone()),
+        );
+        all.truncate(KEPT_MOST);
+        all
+    }
+
+    fn types_to_keep(&self) -> Vec<kept::Item> {
+        let item = |(ext, name): (&String, &String)| kept::Item {
+            name: ext.clone(),
+            note: name.clone(),
+            ..Default::default()
+        };
+        self.types.iter().take(KEPT_MOST).map(item).collect()
     }
 
     // --- drawing --------------------------------------------------------------------------
@@ -2997,6 +3179,10 @@ struct App {
     thumbs: Option<thumbs::Thumbs>,
     /// The drives, being read again on a thread.
     drives_rx: Option<std::sync::mpsc::Receiver<Drives>>,
+    /// Desktop mode: the names of the icons, being read again.
+    names_rx: Option<std::sync::mpsc::Receiver<Vec<(String, PathBuf)>>>,
+    /// What can wait until the window is seen has been started.
+    settled: bool,
     ops: Option<fileops::Ops>,
     /// Drop target registration and what it shares with this window.
     drop_state: std::rc::Rc<std::cell::RefCell<crow_win32::dragdrop::DropState>>,
@@ -3078,6 +3264,8 @@ impl App {
             menu_target: None,
             thumbs: None,
             drives_rx: None,
+            names_rx: None,
+            settled: false,
             ops: None,
             drop_state: Default::default(),
             drop_reg: None,
@@ -3658,6 +3846,9 @@ impl App {
     }
 
     fn paint(&mut self, win: Win) {
+        if !self.settled {
+            win.post(SETTLE, 0, 0);
+        }
         self.read_archive(win);
         self.read_phone(win);
         if let Some(p) = &self.model.pick
@@ -3678,6 +3869,12 @@ impl App {
         self.model.scroll = self.model.scroll.clamp(0.0, self.model.max_scroll(size));
         self.model.want_facts(size);
         self.model.ensure_icons(size, win.dpi());
+        let recheck = std::mem::take(&mut self.model.recheck);
+        if let Some(t) = &self.thumbs {
+            for (key, path) in recheck {
+                t.request_icon(key, path, self.model.icon_px);
+            }
+        }
         {
             let mut st = self.drop_state.borrow_mut();
             st.zones = self.model.drop_zones(size, win.dpi());
@@ -3731,7 +3928,15 @@ impl App {
             }
             match drawn {
                 Ok(Frame::DeviceLost) => win.invalidate(),
-                Ok(_) => self.shown = now,
+                Ok(_) => {
+                    self.shown = now;
+                    static ICONS: trace::Once = trace::Once::new();
+                    ICONS.mark("icons drawn");
+                    static ALL: trace::Once = trace::Once::new();
+                    if !self.model.thumbs.is_empty() && self.model.pending.is_empty() {
+                        ALL.mark("every icon there");
+                    }
+                }
                 Err(e) => eprintln!("draw failed: {e}"),
             }
             if let Some(m) = &mut self.measure {
@@ -3899,6 +4104,52 @@ impl App {
             return;
         }
         self.read_drives(win, None);
+    }
+
+    /// Keeps icons and type names for the next window, if there are new ones. `now` when the
+    /// process is about to end.
+    fn keep_files(&mut self, now: bool) {
+        if !self.model.icons_new {
+            return;
+        }
+        let px = self.model.icon_px.to_string();
+        let (icons, types) = (self.model.icons_to_keep(), self.model.types_to_keep());
+        let keep = move || {
+            kept::keep_items(KEPT_FILE_ICONS, &px, &icons);
+            kept::keep_items(KEPT_TYPES, "", &types);
+        };
+        if now {
+            keep();
+        } else {
+            let _ = std::thread::Builder::new().spawn(keep);
+        }
+    }
+
+    /// Desktop mode: the icons and names that were kept may be others by now.
+    fn look_again(&mut self, win: Win) {
+        let Some(t) = &self.thumbs else { return };
+        let px = dpi::to_px(self.model.desk.icon, win.dpi()).max(32) as u32;
+        let mut paths = Vec::new();
+        for e in &self.model.entries {
+            let path = e.path.to_string_lossy().into_owned();
+            if self.model.thumbs.contains_key(&path) && self.model.pending.insert(path.clone()) {
+                t.request(path, px, false);
+                paths.push(e.path.clone());
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.names_rx = Some(rx);
+        let read = move || {
+            let _com = crow_win32::com::init_sta();
+            let named = |p: PathBuf| Some((files::display_name(&p.to_string_lossy())?, p));
+            if tx
+                .send(paths.into_iter().filter_map(named).collect())
+                .is_ok()
+            {
+                win.post(NAMES_READY, 0, 0);
+            }
+        };
+        let _ = std::thread::Builder::new().name("names".into()).spawn(read);
     }
 
     /// Reads the drives on a thread, after connecting one again.
@@ -5348,6 +5599,24 @@ impl WindowHandler for App {
                 win.set_title(&self.window_title());
                 self.rewatch(win);
                 self.thumbs = Some(thumbs::Thumbs::start(win, THUMB_READY));
+                if self.model.desktop {
+                    self.place_desktop(win);
+                }
+                // The rest once there is something to see.
+                win.set_timer(TIMER_SETTLE, 1000);
+                Some(0)
+            }
+            SETTLE | WM_TIMER if m.id == SETTLE || m.wparam == TIMER_SETTLE => {
+                win.kill_timer(TIMER_SETTLE);
+                if std::mem::replace(&mut self.settled, true) {
+                    return Some(0);
+                }
+                if self.model.desktop {
+                    self.look_again(win);
+                    self.read_drives(win, None);
+                } else {
+                    self.keep_files(false);
+                }
                 self.model.facts.start(win, FACTS_READY);
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.templates_rx = Some(rx);
@@ -5364,7 +5633,6 @@ impl WindowHandler for App {
                     self.read_drives(win, None);
                 }
                 if self.model.desktop {
-                    self.place_desktop(win);
                     self.desk_menu.start(win, DESK_MENU);
                 }
                 match crow_win32::dragdrop::register(win, DROP_EVENT, self.drop_state.clone()) {
@@ -5405,12 +5673,34 @@ impl WindowHandler for App {
             THUMB_READY => {
                 if let Some(t) = &self.thumbs {
                     for (key, px) in t.take() {
-                        if key.starts_with(preview::KEY) {
+                        if let Some(key) = key.strip_prefix(thumbs::ICON) {
+                            self.model.rechecked(key, px);
+                        } else if key.starts_with(preview::KEY) {
                             self.model.set_preview_thumb(&key, px);
                         } else {
                             self.model.add_thumb(key, px);
                         }
                     }
+                }
+                if self.model.desktop && self.model.unkept && self.model.pending.is_empty() {
+                    self.model.keep_icons();
+                }
+                win.invalidate();
+                Some(0)
+            }
+            NAMES_READY => {
+                let names = self.names_rx.take().and_then(|r| r.try_recv().ok());
+                for (name, path) in names.unwrap_or_default() {
+                    match self.model.desk.names.get_mut(&path) {
+                        Some(n) if *n != name => {
+                            *n = name;
+                            self.model.unkept = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if self.model.unkept && self.model.pending.is_empty() {
+                    self.model.keep_icons();
                 }
                 win.invalidate();
                 Some(0)
@@ -5545,7 +5835,7 @@ impl WindowHandler for App {
                 win.set_timer(TIMER_RELOAD, RELOAD_DELAY_MS);
                 Some(0)
             }
-            measure::PAINT if self.measure.is_some() => {
+            measure::PAINT if self.model.desktop => {
                 self.paint(win);
                 Some(0)
             }
@@ -6364,6 +6654,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_DESTROY => {
+                if !self.model.desktop {
+                    self.keep_files(true);
+                }
                 self.drop_reg = None; // revokes the drop target while the window exists
                 win.kill_timer(TIMER_RELOAD);
                 win.kill_timer(TIMER_DEVICES);
@@ -6466,6 +6759,7 @@ fn start_folder(arg: Option<&String>) -> PathBuf {
 }
 
 fn main() -> ExitCode {
+    trace::mark("main");
     console::attach_parent();
     if let Err(e) = dpi::enable_per_monitor_v2() {
         eprintln!("per-monitor DPI awareness not set: {e}");
@@ -6684,6 +6978,7 @@ fn run_desktop() -> crow_win32::Result<()> {
     } else {
         None
     };
+    trace::mark("place for wallpaper apps");
     let walls = match alone {
         true => Some(desktop::Walls::new(measure.is_some())?),
         false => None,
@@ -6699,11 +6994,9 @@ fn run_desktop() -> crow_win32::Result<()> {
         height_dips: 600.0,
         no_redirection_bitmap: false,
     };
-    let mut model = Model::new(start.clone())?;
-    model.desktop = true;
-    model.over_wallpaper = alone;
-    model.mode = ViewMode::Medium;
-    model.open_dir(start, false);
+    trace::mark("wallpaper windows");
+    let model = Model::of_desktop(start, alone)?;
+    trace::mark("model");
     let measured = measure.is_some();
     let mut app = App::new(model, None);
     app.walls = walls;
@@ -6712,9 +7005,10 @@ fn run_desktop() -> crow_win32::Result<()> {
     if let Some(h) = &host {
         window.win().keep_above(h.window());
     }
+    // Drawn before it is seen.
+    window.win().hwnd().ask(measure::PAINT, 5000);
     window.show();
     if measured {
-        window.win().post(measure::PAINT, 0, 0);
         window.win().set_timer(measure::TIMER, measure::SETTLE_MS);
     }
     if let (Some(_), Some(r)) = (&host, window.win().hwnd().rect()) {
@@ -6722,6 +7016,13 @@ fn run_desktop() -> crow_win32::Result<()> {
     }
     if alone && !measured {
         crow_win32::desktop_host::announce();
+    }
+    trace::mark("windows made");
+    if !measured {
+        // The supervisor waits for it.
+        crow_win32::signal::Signal::raise_named("Local\\CrowShell.Desktop.Shown");
+        use crow_win32::procs::{Priority, set_priority};
+        let _ = set_priority(std::process::id(), Priority::Normal);
     }
     msg::run_message_loop();
     drop(window); // and the wallpapers

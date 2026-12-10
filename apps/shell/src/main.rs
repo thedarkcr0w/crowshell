@@ -21,6 +21,9 @@
 //! crowshell --restore-taskbar  # put the stock taskbar back (after a crash) and exit
 //! crowshell --show-windows     # shows windows that a dock that crashed left hidden
 //! crowshell --supervise        # run the dock and start it again if it crashes (sign-in)
+//! crowshell --early            # the same from a task at sign-in, before Explorer is there
+//! crowshell --shell            # the same in place of Explorer (see `as_shell`)
+//! crowshell --unshell          # Explorer is what Windows starts again
 //! crowshell --measure 30       # what the dock costs: hidden, beside the running one
 //! crowshell --list-apps 40     # (for the dock itself: see `app_list`)
 //! crowshell --snapshot out.png # render the dock over the wallpaper to a PNG and exit
@@ -36,6 +39,7 @@ mod app_list;
 mod appear;
 mod apps;
 mod arrange;
+mod as_shell;
 mod autohide;
 mod autoplan;
 mod banner;
@@ -100,16 +104,18 @@ mod tricks;
 
 use std::process::ExitCode;
 
+use as_shell::Way;
 use crow_render::{Frame, Image, LayeredSurface, Rect};
 use crow_win32::appbar::{self, AppBar, Notification};
 use crow_win32::hotkey::{HotKey, Mods};
 use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::{self, *};
+use crow_win32::signin;
 use crow_win32::trayhost::Click;
 use crow_win32::winevent::{self, WinEventHook};
 use crow_win32::{
     Hwnd, Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions, console,
-    dpi,
+    dpi, trace,
 };
 
 use crow_config::{DockDisplay, Edge, Settings};
@@ -244,6 +250,18 @@ const NOTIFY_SENSORS: u32 = WM_APP + 13;
 /// Something else than the dock pinned an app to it.
 const PINS_CHANGED: u32 = WM_APP + 14;
 
+/// What can wait until the dock was drawn ([`App::start_later`]).
+const LATER: u32 = WM_APP + 200;
+/// A thread has found out that the wallpaper is another one ([`App::check_wallpaper`]).
+const WALLPAPER_FOUND: u32 = WM_APP + 201;
+/// The event raised when the dock is seen.
+const SHOWN: &str = "Local\\CrowShell.Dock.Shown";
+const TIMER_LATER: usize = 26;
+/// Explorer did not come.
+const TIMER_AWAIT: usize = 27;
+const AWAIT_MS: u32 = 20_000;
+const LATER_MS: u32 = 1000;
+
 const HOTKEY_RESTORE: i32 = 1;
 
 const TIMER_CLOCK: usize = 1;
@@ -358,6 +376,23 @@ const PREVIEW_GRACE_MS: u32 = 250;
 
 /// Margin around the tooltip box for its shadow, in DIPs.
 const TIP_MARGIN: f32 = 12.0;
+
+/// Does something on a thread while the dock is made.
+fn aside<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<std::sync::mpsc::Receiver<T>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let f = move || {
+        let _ = tx.send(f());
+    };
+    let spawned = std::thread::Builder::new().name("early".into()).spawn(f);
+    spawned.ok().map(|_| rx)
+}
+
+fn read_cards() -> Cards {
+    use crow_win32::sysinfo;
+    (sysinfo::gpus(), sysinfo::cpu().name)
+}
 
 /// How long until Explorer may be closed, milliseconds.
 fn close_wait() -> u32 {
@@ -532,6 +567,8 @@ struct App {
     explorer_tray: Option<Hwnd>,
     /// The user asked for Explorer, which is starting.
     calling_explorer: bool,
+    /// Windows is about to start Explorer (the dock was started before it).
+    awaiting: bool,
     /// They did once: it is not closed again.
     explorer_wanted: bool,
     /// How often an Explorer nobody asked for was closed again.
@@ -590,11 +627,25 @@ struct App {
     tracking_leave: bool,
     /// `--measure`: hidden, and nothing outside this process is touched.
     measure: Option<measure::Run>,
+    /// What can wait until the dock is seen has been started.
+    later: bool,
+    /// The volume and the network, read by a thread while the dock is made.
+    early: Option<std::sync::mpsc::Receiver<Early>>,
+    /// The graphics cards and the processor's name, as well.
+    cards: Option<std::sync::mpsc::Receiver<Cards>>,
 }
+
+type Cards = (Vec<crow_win32::sysinfo::Gpu>, String);
+type Early = (Option<(f32, bool)>, Option<crow_win32::network::Status>);
 
 impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
+        let early = aside(|| {
+            let _com = crow_win32::com::init_sta();
+            (crow_win32::audio::peek(), crow_win32::network::current())
+        });
         let settings = Settings::load();
+        let cards = settings.pc_info.then(|| aside(read_cards)).flatten();
         let shape = Shape::of(&settings);
         crow_ui::glass::load();
         Ok(Self {
@@ -680,6 +731,7 @@ impl App {
             explorer: true,
             explorer_tray: None,
             calling_explorer: false,
+            awaiting: false,
             explorer_wanted: false,
             closed_again: 0,
             taken: Vec::new(),
@@ -718,7 +770,20 @@ impl App {
             stale: false,
             tracking_leave: false,
             measure: None,
+            later: false,
+            early,
+            cards,
         })
+    }
+
+    /// Takes the volume and the network, if they have been read (it nearly always is): so that the first
+    /// frame shows it.
+    fn hear_early(&mut self) {
+        let Some(rx) = self.early.take() else { return };
+        if let Ok((volume, network)) = rx.recv_timeout(std::time::Duration::from_millis(15)) {
+            self.dock.volume = volume;
+            self.dock.network = network;
+        }
     }
 
     /// The dots per inch the dock is drawn at: the display's, more for a larger dock.
@@ -797,32 +862,6 @@ impl App {
     }
 
     fn on_create(&mut self, win: Win) {
-        // The PC's RGB lights, as the user set them in Settings: a process of its own.
-        if self.measure.is_none()
-            && crow_lighting::worker::wanted()
-            && let Some(exe) = companion_path("crowshell-settings.exe")
-            && let Err(e) = crow_lighting::worker::start(&exe)
-        {
-            eprintln!("lighting not started: {e}");
-        }
-        // The fans, as well: when one is to be kept at a speed or a curve, or one was left at
-        // a speed by a process that died.
-        if self.measure.is_none() {
-            start_fans(crow_fans::worker::needed);
-        }
-        // The color filter, when it was left on.
-        if self.measure.is_none()
-            && crow_config::magnifier::Magnifier::load().filter_on
-            && !crow_win32::magnify::tell(crow_win32::magnify::Command::Reload)
-            && let Some(exe) = companion_path("crowshell-magnifier.exe")
-            && let Err(e) = crow_win32::shell::run(&exe, "--colors")
-        {
-            eprintln!("color filter not started: {e}");
-        }
-        if self.measure.is_none() {
-            self.arm_wallpaper(win);
-            win.set_timer(TIMER_GADGETS, GADGETS_MS);
-        }
         self.surface = Some(LayeredSurface::new(win));
         if self.hide_taskbar {
             // Before the appbar registers, so its first position already sees the space the
@@ -845,6 +884,150 @@ impl App {
             }
             self.register_appbar(win);
         }
+        if self.measure.is_some() {
+            self.explorer = false; // Explorer's and CrowShell's desktops are left alone
+        } else {
+            self.look_for_explorer();
+        }
+        winevent::set_notify(win, NOTIFY_WINEVENTS);
+        // Narrow ranges; LOCATIONCHANGE (0x800B) stays outside all of them.
+        let ranges = [
+            (
+                winevent::EVENT_SYSTEM_FOREGROUND,
+                winevent::EVENT_SYSTEM_FOREGROUND,
+            ),
+            (
+                winevent::EVENT_SYSTEM_MENUPOPUPEND,
+                winevent::EVENT_SYSTEM_MENUPOPUPEND,
+            ),
+            (
+                winevent::EVENT_SYSTEM_MINIMIZESTART,
+                winevent::EVENT_SYSTEM_MINIMIZEEND,
+            ),
+            (
+                winevent::EVENT_SYSTEM_MOVESIZESTART,
+                winevent::EVENT_SYSTEM_MOVESIZEEND,
+            ),
+            (winevent::EVENT_OBJECT_CREATE, winevent::EVENT_OBJECT_HIDE),
+            (
+                winevent::EVENT_OBJECT_NAMECHANGE,
+                winevent::EVENT_OBJECT_NAMECHANGE,
+            ),
+            (
+                winevent::EVENT_OBJECT_CLOAKED,
+                winevent::EVENT_OBJECT_UNCLOAKED,
+            ),
+        ];
+        for (min, max) in ranges {
+            match WinEventHook::install(min, max) {
+                Ok(h) => self.hooks.push(h),
+                Err(e) => eprintln!("WinEvent hook {min:#x}-{max:#x} failed: {e}"),
+            }
+        }
+        self.apply_look();
+        self.dock.apps.pins = pins::load();
+        self.dock.list.resync();
+        self.dock.list.foreground = crow_win32::hwnd::foreground();
+        if let Some(fg) = self.dock.list.foreground {
+            self.dock.apps.touch(fg);
+        }
+        self.refresh_apps(win);
+        self.update_clock(win);
+        self.apply_seconds(win);
+        self.apply_pc_info(win);
+        self.apply_bar(win);
+        self.refresh_language(win, false);
+        if let Some(m) = &mut self.measure {
+            m.begin(win);
+        }
+        trace::mark("made");
+        win.post(RELAYOUT, 0, 0);
+        // Should it not be drawn (a fullscreen app hides it).
+        win.set_timer(TIMER_LATER, LATER_MS);
+    }
+
+    /// What can wait until the dock is seen, a part at a time: `step` is the next one.
+    fn start_later(&mut self, win: Win, step: usize) {
+        match step {
+            0 => {
+                if std::mem::replace(&mut self.later, true) {
+                    return;
+                }
+                win.kill_timer(TIMER_LATER);
+                crow_win32::signal::Signal::raise_named(SHOWN);
+                if self.measure.is_none() {
+                    self.start_acting(win);
+                }
+            }
+            1 => self.start_sounds(win),
+            2 => self.create_panels(win),
+            3 => {
+                self.create_launcher(win);
+                self.accept_drops(win);
+                if self.measure.is_none() {
+                    self.start_workers(win);
+                    self.check_wallpaper(win, false);
+                    use crow_win32::procs::{Priority, set_priority};
+                    let _ = set_priority(std::process::id(), Priority::Normal);
+                }
+                self.dock.keep_icons();
+                trace::mark("settled");
+                return;
+            }
+            _ => return,
+        }
+        win.post(LATER, step + 1, 0);
+    }
+
+    /// Everything that changes something outside of this process.
+    fn start_acting(&mut self, win: Win) {
+        self.apply_tray_host(win);
+        self.apply_marks(win);
+        self.apply_shortcuts(win);
+        self.apply_win_key(win);
+        tricks::clean_up();
+        multitask::rescue();
+        self.apply_tricks(win);
+        self.apply_multitask(win);
+        self.apply_snapping(win);
+        self.apply_desktop();
+        self.correct_colors();
+        self.check_night(win);
+        self.start_plans();
+        if self.awaiting {
+            win.set_timer(TIMER_AWAIT, AWAIT_MS);
+        }
+        if self.explorer && self.settings.without_explorer {
+            win.set_timer(TIMER_CLOSE, close_wait());
+        }
+    }
+
+    /// The programs that run beside the dock.
+    fn start_workers(&mut self, win: Win) {
+        // The PC's RGB lights, as the user set them in Settings: a process of its own.
+        if crow_lighting::worker::wanted()
+            && let Some(exe) = companion_path("crowshell-settings.exe")
+            && let Err(e) = crow_lighting::worker::start(&exe)
+        {
+            eprintln!("lighting not started: {e}");
+        }
+        // The fans, as well: when one is to be kept at a speed or a curve, or one was left at
+        // a speed by a process that died.
+        start_fans(crow_fans::worker::needed);
+        // The color filter, when it was left on.
+        if crow_config::magnifier::Magnifier::load().filter_on
+            && !crow_win32::magnify::tell(crow_win32::magnify::Command::Reload)
+            && let Some(exe) = companion_path("crowshell-magnifier.exe")
+            && let Err(e) = crow_win32::shell::run(&exe, "--colors")
+        {
+            eprintln!("color filter not started: {e}");
+        }
+        self.arm_wallpaper(win);
+        win.set_timer(TIMER_GADGETS, GADGETS_MS);
+    }
+
+    /// The volume, what plays, the network.
+    fn start_sounds(&mut self, win: Win) {
         match crow_win32::audio::Volume::open(win, NOTIFY_AUDIO) {
             Ok(v) => {
                 self.dock.volume = v.get();
@@ -858,6 +1041,10 @@ impl App {
             Ok(w) => self.network = Some(w),
             Err(e) => eprintln!("network status changes unavailable: {e}"),
         }
+        self.request_frame(win);
+    }
+
+    fn create_panels(&mut self, win: Win) {
         match create_panel(QUICK_CLASS, "CrowShell quick settings", |mb| {
             quick_panel::Panel::new(mb)
         }) {
@@ -869,11 +1056,6 @@ impl App {
         }) {
             Ok(p) => self.calendar = Some(p),
             Err(e) => eprintln!("calendar unavailable: {e}"),
-        }
-        if self.measure.is_some() {
-            self.explorer = false; // Explorer's and CrowShell's desktops are left alone
-        } else {
-            self.look_for_explorer();
         }
         self.clip
             .borrow_mut()
@@ -933,6 +1115,9 @@ impl App {
             Ok(m) => self.menu = Some(m),
             Err(e) => eprintln!("context menus unavailable: {e}"),
         }
+    }
+
+    fn create_launcher(&mut self, win: Win) {
         match create_launcher(win.dpi()) {
             Ok(l) => self.launcher = Some(l),
             Err(e) => eprintln!("launcher unavailable: {e}"),
@@ -941,77 +1126,6 @@ impl App {
             Ok(t) => self.tooltip = Some(t),
             Err(e) => eprintln!("tooltips unavailable: {e}"),
         }
-        self.accept_drops(win);
-        winevent::set_notify(win, NOTIFY_WINEVENTS);
-        // Narrow ranges; LOCATIONCHANGE (0x800B) stays outside all of them.
-        let ranges = [
-            (
-                winevent::EVENT_SYSTEM_FOREGROUND,
-                winevent::EVENT_SYSTEM_FOREGROUND,
-            ),
-            (
-                winevent::EVENT_SYSTEM_MENUPOPUPEND,
-                winevent::EVENT_SYSTEM_MENUPOPUPEND,
-            ),
-            (
-                winevent::EVENT_SYSTEM_MINIMIZESTART,
-                winevent::EVENT_SYSTEM_MINIMIZEEND,
-            ),
-            (
-                winevent::EVENT_SYSTEM_MOVESIZESTART,
-                winevent::EVENT_SYSTEM_MOVESIZEEND,
-            ),
-            (winevent::EVENT_OBJECT_CREATE, winevent::EVENT_OBJECT_HIDE),
-            (
-                winevent::EVENT_OBJECT_NAMECHANGE,
-                winevent::EVENT_OBJECT_NAMECHANGE,
-            ),
-            (
-                winevent::EVENT_OBJECT_CLOAKED,
-                winevent::EVENT_OBJECT_UNCLOAKED,
-            ),
-        ];
-        for (min, max) in ranges {
-            match WinEventHook::install(min, max) {
-                Ok(h) => self.hooks.push(h),
-                Err(e) => eprintln!("WinEvent hook {min:#x}-{max:#x} failed: {e}"),
-            }
-        }
-        self.apply_look();
-        self.dock.apps.pins = pins::load();
-        self.dock.list.resync();
-        self.dock.list.foreground = crow_win32::hwnd::foreground();
-        if let Some(fg) = self.dock.list.foreground {
-            self.dock.apps.touch(fg);
-        }
-        self.refresh_apps(win);
-        self.update_clock(win);
-        self.apply_seconds(win);
-        self.apply_pc_info(win);
-        self.apply_bar(win);
-        if let Some(m) = &mut self.measure {
-            m.begin(win);
-            win.post(RELAYOUT, 0, 0);
-            return;
-        }
-        self.apply_tray_host(win);
-        self.apply_marks(win);
-        self.apply_shortcuts(win);
-        self.apply_win_key(win);
-        self.refresh_language(win, false);
-        tricks::clean_up();
-        multitask::rescue();
-        self.apply_tricks(win);
-        self.apply_multitask(win);
-        self.apply_snapping(win);
-        self.apply_desktop();
-        self.correct_colors();
-        self.check_night(win);
-        self.start_plans();
-        if self.explorer && self.settings.without_explorer {
-            win.set_timer(TIMER_CLOSE, close_wait());
-        }
-        win.post(RELAYOUT, 0, 0);
     }
 
     /// Gives the displays the colors the user calibrated (Settings > Display).
@@ -1231,6 +1345,9 @@ impl App {
 
     /// Starts or stops the tray host to match the setting.
     fn apply_tray_host(&mut self, win: Win) {
+        if self.awaiting {
+            return; // Explorer makes its own first
+        }
         if self.settings.tray_host && self.tray_host.is_none() {
             match crow_win32::trayhost::TrayHost::start(Some((win, NOTIFY_TRAY))) {
                 Ok(h) => self.tray_host = Some(h),
@@ -2552,8 +2669,10 @@ impl App {
             self.pc_counters = crow_win32::perflib::PcLoad::open().ok();
         }
         let gpu_card = self.gpu.get_or_insert_with(|| {
-            let card = gpu::Gpu::open();
-            self.pc_hist.cpu_name = crow_win32::sysinfo::cpu().name;
+            let read = self.cards.take().and_then(|rx| rx.recv().ok());
+            let (cards, cpu) = read.unwrap_or_else(read_cards);
+            let card = gpu::Gpu::open(cards);
+            self.pc_hist.cpu_name = cpu;
             self.pc_hist.gpu_name = card.name.clone();
             card
         });
@@ -2733,7 +2852,8 @@ impl App {
         // Explorer is the shell when it has a taskbar; its process alone may be a window of
         // files.
         self.explorer_tray = crow_win32::taskbar::primary();
-        self.explorer = self.explorer_tray.is_some();
+        self.awaiting &= self.explorer_tray.is_none();
+        self.explorer = self.explorer_tray.is_some() || self.awaiting;
         if !self.explorer
             && let Err(e) = crow_win32::taskbar::hide_minimized_windows()
         {
@@ -2757,15 +2877,21 @@ impl App {
     /// visible, or there is no taskbar and no desktop.
     fn on_shell_changed(&mut self, win: Win) {
         win.kill_timer(TIMER_SHELL);
-        let was = self.explorer;
+        let before = (self.explorer, self.explorer_tray);
         self.look_for_explorer();
-        if self.explorer && !was {
+        if self.explorer && !before.0 {
             self.explorer_came(win);
         }
         self.look_for_shortcut_keys(win);
+        if !self.explorer && before == (false, None) && self.later {
+            // Only the desktop or the tray said they are new: as it was.
+            self.apply_desktop();
+            return;
+        }
         if debug() {
             eprintln!("shell: Explorer is running: {}", self.explorer);
         }
+        self.apply_tray_host(win); // a dock that waited for Explorer has none yet
         self.apply_multitask(win);
         self.apply_snapping(win);
         if self.explorer {
@@ -3204,6 +3330,28 @@ impl App {
             std::mem::swap(&mut self.rect, &mut self.mirrors[i].rect);
             std::mem::swap(&mut self.band, &mut self.mirrors[i].band);
         }
+    }
+
+    /// Finds out, on a thread, whether the wallpaper is another one than what was known last
+    /// ([`Glass::build`] goes by that), or has it taken anew because it is.
+    fn check_wallpaper(&self, win: Win, changed: bool) {
+        use crow_win32::wallpaper;
+        let displays: Vec<PxRect> = monitor::all().iter().map(|(m, _)| m.monitor).collect();
+        let look = move || {
+            let _com = crow_win32::com::init_sta();
+            let mut other = changed;
+            for m in displays {
+                let before = wallpaper::known(m);
+                let now = wallpaper::for_monitor(m);
+                other |= now.is_ok_and(|w| before != Some(w));
+            }
+            if other {
+                win.post(WALLPAPER_FOUND, 0, 0);
+            }
+        };
+        let _ = std::thread::Builder::new()
+            .name("wallpaper".into())
+            .spawn(look);
     }
 
     fn rebuild_glass(&mut self, mon: MonitorRects, band: PxRect, d: u32) {
@@ -3935,7 +4083,35 @@ impl WindowHandler for App {
             }
             FRAME => {
                 self.frame_pending = false;
+                let first = !self.later && self.rect.is_some();
+                if first {
+                    self.hear_early();
+                }
                 self.render(win, Part::All);
+                if first {
+                    win.post(LATER, 0, 0);
+                }
+                Some(0)
+            }
+            LATER => {
+                self.start_later(win, m.wparam);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_LATER => {
+                self.start_later(win, 0);
+                Some(0)
+            }
+            WALLPAPER_FOUND => {
+                if let (Some(mon), Some(band)) = (self.mon, self.band) {
+                    self.rebuild_glass(mon, band, self.d(win));
+                    for m in &mut self.mirrors {
+                        m.glass = None;
+                    }
+                    for i in 0..self.mirrors.len() {
+                        self.reserve_mirror(i);
+                    }
+                    self.request_frame(win);
+                }
                 Some(0)
             }
             WM_PAINT => {
@@ -4060,6 +4236,13 @@ impl WindowHandler for App {
             WM_TIMER if m.wparam == TIMER_WALLPAPER => {
                 if self.topmost {
                     rotate::step(&self.settings); // not under a fullscreen app
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_AWAIT => {
+                win.kill_timer(TIMER_AWAIT);
+                if std::mem::take(&mut self.awaiting) {
+                    self.on_shell_changed(win);
                 }
                 Some(0)
             }
@@ -4861,17 +5044,8 @@ impl WindowHandler for App {
                 if m.wparam == 0 && m.lparam != 0 {
                     crow_win32::environment::reload();
                 }
-                if m.wparam == msg::SPI_SETDESKWALLPAPER
-                    && let (Some(mon), Some(band)) = (self.mon, self.band)
-                {
-                    self.rebuild_glass(mon, band, self.d(win));
-                    for m in &mut self.mirrors {
-                        m.glass = None;
-                    }
-                    for i in 0..self.mirrors.len() {
-                        self.reserve_mirror(i);
-                    }
-                    self.request_frame(win);
+                if m.wparam == msg::SPI_SETDESKWALLPAPER {
+                    self.check_wallpaper(win, true);
                 }
                 self.update_clock(win);
                 None
@@ -4968,6 +5142,8 @@ impl WindowHandler for App {
 enum Mode {
     Run {
         hide_taskbar: bool,
+        /// Explorer is about to come ([`as_shell::Way::Early`]).
+        await_explorer: bool,
     },
     RestoreTaskbar,
     ShowWindows,
@@ -4993,23 +5169,37 @@ enum Mode {
     SnapshotLayouts(String),
     SnapshotAssist(String),
     SnapshotFlip(String),
-    Supervise,
+    Supervise(Way),
+    Unshell,
     /// Seconds to idle, and how often to open and close every panel.
     Measure(u32, usize),
 }
 
 fn parse_args() -> Result<Mode, String> {
-    let mut mode = Mode::Run { hide_taskbar: true };
+    let mut mode = Mode::Run {
+        hide_taskbar: true,
+        await_explorer: false,
+    };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--keep-taskbar" => {
                 mode = Mode::Run {
                     hide_taskbar: false,
+                    await_explorer: false,
+                }
+            }
+            AWAIT_EXPLORER => {
+                mode = Mode::Run {
+                    hide_taskbar: true,
+                    await_explorer: true,
                 }
             }
             "--restore-taskbar" => mode = Mode::RestoreTaskbar,
-            "--supervise" => mode = Mode::Supervise,
+            "--supervise" => mode = Mode::Supervise(Way::Beside),
+            signin::TASK => mode = Mode::Supervise(Way::Early),
+            signin::AS_SHELL => mode = Mode::Supervise(Way::Shell),
+            "--unshell" => mode = Mode::Unshell,
             "--show-windows" => mode = Mode::ShowWindows,
             "--measure" => {
                 let seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(30);
@@ -5105,6 +5295,12 @@ fn parse_args() -> Result<Mode, String> {
     }
     Ok(mode)
 }
+
+/// The dock's argument when Explorer is about to come.
+const AWAIT_EXPLORER: &str = "--await-explorer";
+/// `ABOVE_NORMAL_PRIORITY_CLASS`: until it is seen.
+/// <https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags>
+const ABOVE_NORMAL: u32 = 0x8000;
 
 /// Crashes within this window count toward giving up.
 const CRASH_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
@@ -5219,6 +5415,8 @@ fn start_startup_apps() {
         });
 }
 
+/// Between two startup apps.
+const BETWEEN_APPS: std::time::Duration = std::time::Duration::from_millis(250);
 /// What is to be run once for all users, which takes an administrator: Windows asks, and only
 /// when there is something. One who can't is not asked; it waits for one who can.
 fn run_once_for_all() {
@@ -5264,6 +5462,8 @@ fn start_them() {
                 crow_win32::shell::run(&program, &args)
             }
         };
+        // One after the other, so that they don't all read the disk at once.
+        std::thread::sleep(BETWEEN_APPS);
         match r {
             Ok(()) => eprintln!("supervisor: started {}", e.name),
             Err(err) => eprintln!("supervisor: could not start {}: {err}", e.name),
@@ -5304,8 +5504,47 @@ fn watch_over(dock: &mut std::process::Child) -> std::io::Result<Option<i32>> {
     Ok(if stuck { None } else { status?.code() })
 }
 
-fn supervise() -> crow_win32::Result<i32> {
-    start_startup_apps();
+/// The rest of the sign-in, on a thread, once the dock and the desktop are seen: Windows'
+/// welcome goes, and the startup apps, which would only be in the way before, are started.
+fn when_seen(way: Way, seen: as_shell::Seen) {
+    let rest = move || {
+        let _com = crow_win32::com::init_sta();
+        seen.wait();
+        trace::mark("seen");
+        if way == Way::Shell {
+            as_shell::welcome_is_over();
+        }
+        if way != Way::Early {
+            start_startup_apps();
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().spawn(rest) {
+        eprintln!("supervisor: {e}");
+    }
+}
+
+fn supervise(way: Way) -> crow_win32::Result<i32> {
+    use std::os::windows::process::CommandExt;
+    if way == Way::Shell {
+        if crow_win32::taskbar::primary().is_some() {
+            as_shell::wait_for_the_end();
+        }
+        if let Some(why) = as_shell::refusal() {
+            as_shell::give_up(why);
+            as_shell::wait_for_the_end();
+        }
+        as_shell::wait_for_dock();
+        as_shell::watch();
+    }
+    let desktop = match way {
+        Way::Beside => crow_win32::taskbar::primary().is_none(),
+        Way::Early => false,
+        Way::Shell => true,
+    };
+    let mut seen = Some(as_shell::Seen::new(desktop));
+    if desktop {
+        as_shell::start_desktop();
+    }
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -5315,18 +5554,36 @@ fn supervise() -> crow_win32::Result<i32> {
     };
     let mut crashes = std::collections::VecDeque::new();
     loop {
-        let status = std::process::Command::new(&exe)
-            .spawn()
-            .and_then(|mut dock| watch_over(&mut dock));
+        let mut dock = std::process::Command::new(&exe);
+        if way == Way::Early && seen.is_some() {
+            dock.arg(AWAIT_EXPLORER);
+        }
+        let dock = dock.creation_flags(ABOVE_NORMAL).spawn();
+        if let Some(seen) = seen.take() {
+            when_seen(way, seen);
+        }
+        let status = dock.and_then(|mut dock| watch_over(&mut dock));
+        if as_shell::given_up() {
+            as_shell::wait_for_the_end();
+        }
         let code = match status {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("supervisor: could not start the dock: {e}");
+                if way == Way::Shell {
+                    as_shell::give_up("CrowShell's dock can't be started.");
+                    as_shell::wait_for_the_end();
+                }
                 return Ok(1);
             }
         };
         match after_exit(code, &mut crashes, std::time::Instant::now()) {
-            AfterExit::Stop => return Ok(0),
+            // To Windows, a shell that ends with 1 means to.
+            AfterExit::Stop => return Ok((way == Way::Shell).into()),
+            AfterExit::GiveUp if way == Way::Shell => {
+                as_shell::give_up("CrowShell's dock keeps crashing.");
+                as_shell::wait_for_the_end();
+            }
             AfterExit::Restart => {
                 eprintln!("supervisor: the dock ended with {code:?}; starting it again");
                 std::thread::sleep(std::time::Duration::from_secs(2));
@@ -5349,6 +5606,7 @@ fn supervise() -> crow_win32::Result<i32> {
 }
 
 fn main() -> ExitCode {
+    trace::mark("main");
     // Before anything touches the standard output these write to.
     let helper: Vec<String> = std::env::args().skip(1).collect();
     if let [what, px, ids @ ..] = helper.as_slice()
@@ -5413,7 +5671,10 @@ fn main() -> ExitCode {
         .then(crow_win32::com::init_ole)
         .and_then(|r| r.inspect_err(|e| eprintln!("OLE unavailable: {e}")).ok());
     let result = match mode {
-        Mode::Run { hide_taskbar } => {
+        Mode::Run {
+            hide_taskbar,
+            await_explorer,
+        } => {
             if Hwnd::find_by_class(CLASS).is_some() {
                 eprintln!("CrowShell dock is already running");
                 return ExitCode::from(1);
@@ -5421,9 +5682,11 @@ fn main() -> ExitCode {
             if stock_taskbar::repair() {
                 eprintln!("restored the stock taskbar left hidden by a previous run");
             }
-            run(hide_taskbar, None)
+            run(hide_taskbar, await_explorer, None)
         }
-        Mode::Measure(seconds, rounds) => run(false, Some(measure::Run::new(seconds, rounds))),
+        Mode::Measure(seconds, rounds) => {
+            run(false, false, Some(measure::Run::new(seconds, rounds)))
+        }
         Mode::RestoreTaskbar => {
             if Hwnd::find_by_class(CLASS).is_some() {
                 eprintln!("the dock is running: quit it to restore the taskbar");
@@ -5439,7 +5702,11 @@ fn main() -> ExitCode {
             crow_win32::trayhost::broadcast_taskbar_created();
             Ok(0)
         }
-        Mode::Supervise => supervise(),
+        Mode::Supervise(way) => supervise(way),
+        Mode::Unshell => signin::give_back().map(|()| {
+            println!("Windows starts Explorer again, the next time you sign in");
+            0
+        }),
         Mode::ShowWindows => {
             println!("{} windows shown", multitask::rescue());
             Ok(0)
@@ -5603,7 +5870,11 @@ fn create_classic(dock: Win) -> crow_win32::Result<(Window, WindowClass)> {
     Ok((window, class))
 }
 
-fn run(hide_taskbar: bool, measure: Option<measure::Run>) -> crow_win32::Result<i32> {
+fn run(
+    hide_taskbar: bool,
+    await_explorer: bool,
+    measure: Option<measure::Run>,
+) -> crow_win32::Result<i32> {
     if measure.is_some() {
         crow_win32::window::keep_hidden();
     }
@@ -5618,18 +5889,22 @@ fn run(hide_taskbar: bool, measure: Option<measure::Run>) -> crow_win32::Result<
         height_dips: 64.0,
         no_redirection_bitmap: false,
     };
+    trace::mark("apartment");
     let mut app = App::new(hide_taskbar)?;
+    trace::mark("settings, factories, fonts");
     if measure.is_some() {
         // With other settings, to see what they cost.
         app.settings = snapshot_settings();
         app.shape = Shape::of(&app.settings);
     }
     app.measure = measure;
+    app.awaiting = await_explorer;
     let window = Window::create(&class, &opts, Box::new(app))?;
     if let Err(e) = console::close_on_ctrl(window.win()) {
         eprintln!("Ctrl+C handler not installed: {e}");
     }
     window.show();
+    trace::mark("window made");
     let code = msg::run_message_loop();
     drop(window);
     leave_a_desktop();
@@ -5659,6 +5934,14 @@ fn leave_a_desktop() {
     }
     if let Err(e) = crow_win32::shell::start_explorer() {
         eprintln!("could not start Explorer: {e}");
+    }
+    // Until it is there, CrowShell's place is Explorer's (`signin::with_explorer`).
+    for _ in 0..80 {
+        if signin::is_shell() || crow_win32::taskbar::primary().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 

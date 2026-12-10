@@ -442,6 +442,9 @@ impl Window {
     /// in an empty area it stays hidden.
     pub fn show_inactive_in(&self, area: PxRect) {
         if area.width() <= 0 || kept_hidden() {
+            if crate::trace::on() {
+                self.win().post(crate::msg::WM_PAINT, 0, 0); // Windows doesn't ask
+            }
             return;
         }
         let mut r = RECT::default();
@@ -555,6 +558,14 @@ impl Win {
     pub fn invalidate(self) {
         // SAFETY: null rect means the whole client area.
         let _ = unsafe { InvalidateRect(Some(self.0.raw()), None, false) };
+    }
+
+    /// Has what needs painting painted now. Not from a window's own handler (which is not
+    /// re-entrant): for a window that was just made.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatewindow>
+    pub fn paint_now(self) {
+        // SAFETY: our own window.
+        let _ = unsafe { windows::Win32::Graphics::Gdi::UpdateWindow(self.0.raw()) };
     }
 
     /// Schedules a repaint of one part of the client area (physical pixels).

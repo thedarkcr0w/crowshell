@@ -42,6 +42,24 @@ impl Image {
         *self.cache.borrow_mut() = None;
     }
 
+    /// A copy of its pixels.
+    pub fn pixels(&self) -> Option<Pixels> {
+        let (width, height) = self.size();
+        let mut data = vec![0u8; width as usize * height as usize * 4];
+        // SAFETY: a live bitmap of premultiplied BGRA (all images are); `data` has room for
+        // all of its rows of `width * 4` bytes.
+        unsafe {
+            self.wic
+                .CopyPixels(core::ptr::null(), width * 4, &mut data)
+                .ok()?
+        };
+        Some(Pixels {
+            width,
+            height,
+            data,
+        })
+    }
+
     /// Size in pixels.
     pub fn size(&self) -> (u32, u32) {
         let (mut w, mut h) = (0, 0);

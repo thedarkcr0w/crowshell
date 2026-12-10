@@ -148,6 +148,28 @@ impl Device {
     }
 }
 
+/// Makes a device of the GPU's, which loads its driver into the process, and is all it is for.
+pub(crate) fn load_driver() -> Option<ID3D11Device> {
+    let mut d3d = None;
+    // SAFETY: no adapter and no software module; the out-pointer outlives the call; the
+    // interface is released on drop.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut d3d),
+            None,
+            None,
+        )
+    }
+    .ok()?;
+    d3d
+}
+
 impl Device {
     /// Frames for the window manager to compose, see-through where they are.
     fn composed(&self, (w, h): (u32, u32)) -> Result<IDXGISwapChain1> {

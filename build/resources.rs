@@ -87,8 +87,27 @@ fn version(name: &str) -> Vec<u8> {
     block("VS_VERSION_INFO", false, &fixed, &[strings, language])
 }
 
+/// What a program uses of Windows only now and then, if at all: loaded when it is first used,
+/// not before the program starts.
+/// <https://learn.microsoft.com/en-us/cpp/build/reference/delayload-delay-load-import>
+const LATER: [&str; 32] = [
+    "bcrypt", "cabinet", "cfgmgr32", "coremessaging", "crypt32", "dxva2", "hid", "imm32",
+    "iphlpapi", "mpr", "mscms", "netapi32", "pdh", "powrprof", "propsys", "psapi", "rasapi32",
+    "rstrtmgr", "secur32", "setupapi", "shlwapi", "tbs", "userenv", "version", "virtdisk",
+    "wcmapi", "wevtapi", "winhttp", "wininet", "winmm", "wlanapi", "wscapi",
+];
+
+fn load_later() {
+    for dll in LATER.iter().chain(&["wtsapi32", "xinput1_4"]) {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
+    }
+    println!("cargo:rustc-link-arg-bins=/IGNORE:4199"); // not every program uses all of them
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
+}
+
 /// `icon`: one of `assets/icons`; `name`: what people call the program.
 fn describe(icon: &str, name: &str) {
+    load_later();
     let ico = format!("../../assets/icons/{icon}.ico");
     println!("cargo:rerun-if-changed={ico}");
     println!("cargo:rerun-if-changed=../../build/resources.rs");

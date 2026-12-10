@@ -13,6 +13,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 
+use crow_render::kept;
 use crow_win32::shell::{self, AppEntry, Bgra};
 
 /// `CREATE_NO_WINDOW`: no console of its own (debug builds are console programs).
@@ -21,6 +22,8 @@ const NO_WINDOW: u32 = 0x0800_0000;
 /// More than any name or icon is; a length above this means the output is not ours.
 const MAX_TEXT: u32 = 64 * 1024;
 const MAX_SIDE: u32 = 1024;
+
+const KEPT: &str = "apps";
 
 pub const LIST: &str = "--list-apps";
 pub const ICONS: &str = "--app-icons";
@@ -41,6 +44,46 @@ pub fn installed(px: u32, mut each: impl FnMut(AppEntry)) -> crow_win32::Result<
             shell::installed_apps(px, each)
         }
     }
+}
+
+/// The apps that were installed the last time, with icons of `px` pixels.
+pub fn kept(px: u32) -> Vec<AppEntry> {
+    let entry = |i: kept::Item| AppEntry {
+        name: i.note,
+        parsing: i.name,
+        icon: (i.width > 0).then_some(Bgra {
+            width: i.width,
+            height: i.height,
+            data: i.data,
+        }),
+    };
+    let all = kept::items(KEPT, &px.to_string());
+    all.into_iter().map(entry).collect()
+}
+
+/// Keeps the installed apps for the next time.
+pub fn keep(px: u32, all: &[AppEntry]) {
+    let item = |a: &AppEntry| {
+        let icon = a.icon.clone().unwrap_or_default();
+        kept::Item {
+            name: a.parsing.clone(),
+            note: a.name.clone(),
+            width: icon.width,
+            height: icon.height,
+            data: icon.data,
+        }
+    };
+    let all: Vec<kept::Item> = all.iter().map(item).collect();
+    kept::keep_items(KEPT, &px.to_string(), &all);
+}
+
+/// Whether nothing was installed, removed or changed in between.
+pub fn same(a: &[AppEntry], b: &[AppEntry]) -> bool {
+    let icon = |x: &AppEntry| x.icon.as_ref().map(|i| i.data.clone());
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| (&a.name, &a.parsing) == (&b.name, &b.parsing) && icon(a) == icon(b))
 }
 
 /// The icons of apps by their app user model id, `px` pixels, in no particular order; apps

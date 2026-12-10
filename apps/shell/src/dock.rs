@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crow_config::bar::{Bar, ClockLook};
 use crow_config::{Combine, Edge};
-use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextStyle};
+use crow_render::{Align, Canvas, Color, Image, Pixels, Rect, Renderer, TextStyle, kept};
 use crow_tasklist::WindowList;
 use crow_win32::{Hwnd, clock, icon};
 
@@ -167,6 +167,8 @@ pub struct Dock {
     pub apps: Apps,
     /// Icon per app key; `None` when no icon could be read (an initial is drawn).
     icons: HashMap<String, Option<Image>>,
+    /// Those of the last time, until they are wanted.
+    kept: HashMap<String, kept::Item>,
     icon_px: u32,
     pub cal: Calendar,
     pub hover: Option<Hit>,
@@ -217,6 +219,7 @@ impl Dock {
             list: WindowList::default(),
             apps: Apps::default(),
             icons: HashMap::new(),
+            kept: HashMap::new(),
             icon_px: 0,
             cal: Calendar::default(),
             hover: None,
@@ -258,13 +261,27 @@ impl Dock {
         if px != self.icon_px {
             self.icons.clear();
             self.icon_px = px;
+            let before = kept::items(KEPT_ICONS, &px.to_string());
+            self.kept = before.into_iter().map(|i| (i.name.clone(), i)).collect();
         }
         let keys: std::collections::HashSet<&str> =
             self.apps.items.iter().map(|a| a.key.as_str()).collect();
         self.icons.retain(|k, _| keys.contains(k.as_str()));
         for app in &self.apps.items {
             if !self.icons.contains_key(&app.key) {
-                let img = load_icon(&self.renderer, app, px);
+                let img = self
+                    .kept
+                    .remove(&app.key)
+                    .filter(|i| kept_stamp(app).as_ref() == Some(&i.note))
+                    .and_then(|i| {
+                        let pixels = Pixels {
+                            width: i.width,
+                            height: i.height,
+                            data: i.data,
+                        };
+                        self.renderer.image_from_pixels(&pixels, 96.0).ok()
+                    })
+                    .or_else(|| load_icon(&self.renderer, app, px));
                 if std::env::var_os("CROWSHELL_DEBUG").is_some() {
                     eprintln!(
                         "icon {}: {}",
@@ -279,6 +296,27 @@ impl Dock {
                 self.icons.insert(app.key.clone(), img);
             }
         }
+    }
+
+    /// Keeps the icons on the dock, to be there at once the next time.
+    pub fn keep_icons(&mut self) {
+        self.kept = HashMap::new();
+        let icons = self.apps.items.iter().filter_map(|app| {
+            let p = self.icons.get(&app.key)?.as_ref()?.pixels()?;
+            Some(kept::Item {
+                name: app.key.clone(),
+                note: kept_stamp(app)?,
+                width: p.width,
+                height: p.height,
+                data: p.data,
+            })
+        });
+        let (icons, key) = (icons.collect::<Vec<_>>(), self.icon_px.to_string());
+        let _ = std::thread::Builder::new().spawn(move || {
+            if kept::items(KEPT_ICONS, &key) != icons {
+                kept::keep_items(KEPT_ICONS, &key, &icons);
+            }
+        });
     }
 
     /// How long everything on the dock is.
@@ -1064,6 +1102,20 @@ impl Dock {
 
 /// Reads an app's icon at `px` pixels: the executable's own icon rendered at that size (crisp
 /// at any DPI), else the window's icon. Shared hosts use the window's icon.
+/// The dock's icons, kept for the next start.
+const KEPT_ICONS: &str = "dock";
+
+/// What an app's icon was made from, as it is now; `None` for one that is not kept.
+fn kept_stamp(app: &App) -> Option<String> {
+    let path = app
+        .path
+        .as_deref()
+        .filter(|_| !app.key.starts_with("hwnd:"))?;
+    path.to_ascii_lowercase()
+        .ends_with(".exe")
+        .then(|| kept::stamp(path))
+}
+
 fn load_icon(r: &Renderer, app: &App, px: u32) -> Option<Image> {
     let window_icon = || app.windows.first().and_then(|h| icon::window_icon(*h, 50));
     // A pinned file or folder: what it is shown with everywhere.

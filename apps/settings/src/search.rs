@@ -366,6 +366,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Color picker", "eyedropper colour hex rgb pick from screen win shift c powertoys", SEC_DOCK),
     ("Dock display", "which monitor all displays", SEC_DOCK),
     ("Dock position", "taskbar edge top left right bottom side move", SEC_DOCK),
+    ("Start CrowShell when I sign in", "startup boot power on faster instantly shell explorer logon", SEC_DOCK),
     ("Dock size", "small large icons bigger taskbar", SEC_DOCK),
     ("Battery levels on the dock", "mouse keyboard headset controller taskbar percent", SEC_DOCK),
     ("Network speed on the dock", "download upload taskbar internet meter bandwidth", SEC_DOCK),

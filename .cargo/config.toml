@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# The C runtime inside the programs: nothing to load for it at start, and nothing that could
+# be missing on a PC (CrowShell can be what Windows starts in place of Explorer).
+rustflags = ["-C", "target-feature=+crt-static"]

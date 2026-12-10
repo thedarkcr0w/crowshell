@@ -10,11 +10,8 @@ use crow_win32::{Hwnd, Win};
 
 use crate::dock_items::Items;
 use crate::page::{Group, Note, Row, Source, TextBox, button, choice};
+use crate::sign_in::{self, SignIn};
 
-/// The name of this user's sign-in (Run) entry for CrowShell.
-const RUN_NAME: &str = "CrowShell";
-
-const SIGN_IN: usize = 1;
 const DISPLAY: usize = 10;
 const EDGE: usize = 30;
 const STYLE: usize = 40;
@@ -217,7 +214,7 @@ const SWITCHES: [Switch; 22] = [
 
 pub struct DockPage {
     monitors: Vec<(MonitorRects, bool)>,
-    at_sign_in: bool,
+    sign_in: SignIn,
     /// Windows' time zones, once a clock is to be added.
     zones: Vec<Zone>,
     adding: bool,
@@ -266,7 +263,7 @@ impl DockPage {
     pub fn new() -> Self {
         Self {
             monitors: monitor::all(),
-            at_sign_in: crow_win32::startup::user_run(RUN_NAME).is_some(),
+            sign_in: SignIn::new(),
             zones: Vec::new(),
             adding: false,
             search: TextBox::default(),
@@ -356,33 +353,6 @@ impl DockPage {
         rows
     }
 
-    /// Adds or removes this user's sign-in entry, which runs the dock's supervisor
-    /// (`crowshell.exe --supervise`, next to this app).
-    fn toggle_sign_in(&mut self) -> Note {
-        let want = !self.at_sign_in;
-        let dock = std::env::current_exe()
-            .ok()
-            .and_then(|p| Some(p.parent()?.join("crowshell.exe")))
-            .filter(|p| p.is_file());
-        let r = match (want, dock) {
-            (true, Some(d)) => crow_win32::startup::set_user_run(
-                RUN_NAME,
-                Some(&format!("\"{}\" --supervise", d.display())),
-            ),
-            (true, None) => return Some(("crowshell.exe is not next to Settings.".into(), true)),
-            (false, _) => crow_win32::startup::set_user_run(RUN_NAME, None),
-        };
-        self.at_sign_in = crow_win32::startup::user_run(RUN_NAME).is_some();
-        Some(match r {
-            Ok(()) if self.at_sign_in => ("CrowShell will start when you sign in.".into(), false),
-            Ok(()) => ("CrowShell will no longer start at sign-in.".into(), false),
-            Err(e) => (
-                format!("Couldn't change the sign-in entry: {}", e.message()),
-                true,
-            ),
-        })
-    }
-
     fn displays(&self) -> Vec<(DockDisplay, String)> {
         let mut v = vec![
             (DockDisplay::Primary, "Primary".to_string()),
@@ -438,17 +408,18 @@ impl DockPage {
 impl Source for DockPage {
     fn window(&mut self, win: Win) {
         self.items.window(win);
+        self.sign_in.window(win);
     }
 
     fn woke(&mut self) -> Note {
         self.items.woke();
-        None
+        self.sign_in.woke()
     }
 
     fn refresh(&mut self) {
         self.items.refresh();
         self.monitors = monitor::all();
-        self.at_sign_in = crow_win32::startup::user_run(RUN_NAME).is_some();
+        self.sign_in.refresh();
         self.tray = tray_apps(&Settings::load());
     }
 
@@ -500,12 +471,12 @@ impl Source for DockPage {
             };
             choice(label, s.combine == *v, COMBINE + i)
         });
-        let sign_in = Row::new(
-            '\u{E7B5}',
-            "Start CrowShell when I sign in",
-            "And again if it crashes. Only your account",
-        )
-        .switched(self.at_sign_in, SIGN_IN);
+        let mut crowshell = self.sign_in.rows();
+        crowshell.extend([
+            switch(&s, TASKBAR),
+            switch(&s, NO_EXPLORER),
+            switch(&s, FOLDERS),
+        ]);
 
         let mut apps = self.items.apps(&s);
         apps.extend([
@@ -562,29 +533,21 @@ impl Source for DockPage {
                 ],
             ),
             Group::new("Colors", self.color_rows(&s)),
-            Group::new(
-                "CrowShell",
-                vec![
-                    sign_in,
-                    switch(&s, TASKBAR),
-                    switch(&s, NO_EXPLORER),
-                    switch(&s, FOLDERS),
-                ],
-            ),
+            Group::new("CrowShell", crowshell),
         ]);
         groups
     }
 
-    fn click(&mut self, id: usize, _: Win) -> Note {
+    fn click(&mut self, id: usize, win: Win) -> Note {
         // The dock and other pages save settings too.
         let mut s = Settings::load();
         match id {
+            id if id <= sign_in::LAST => return self.sign_in.click(id, win),
             id if Items::mine(id) => {
                 if !self.items.click(id, &mut s) {
                     return None;
                 }
             }
-            SIGN_IN => return self.toggle_sign_in(),
             ADD_CLOCK => {
                 self.adding = !self.adding;
                 self.search = TextBox::default();
@@ -663,6 +626,10 @@ impl Source for DockPage {
             id => s.dock_display = self.displays().get(id.checked_sub(DISPLAY)?)?.0,
         }
         save(&s)
+    }
+
+    fn busy(&self) -> bool {
+        self.sign_in.busy()
     }
 
     fn typed(&mut self, c: char) -> Option<Note> {

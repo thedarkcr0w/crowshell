@@ -32,8 +32,8 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    pub fn open() -> Self {
-        let cards = crow_win32::sysinfo::gpus();
+    /// `cards` are the PC's ([`crow_win32::sysinfo::gpus`]).
+    pub fn open(cards: Vec<crow_win32::sysinfo::Gpu>) -> Self {
         let nvidia = cards.iter().find(|g| g.vendor == NVIDIA);
         let thermometer = nvidia.and_then(|g| Thermometer::open(g.luid));
         let nvml = match thermometer {

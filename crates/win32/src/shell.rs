@@ -306,7 +306,25 @@ pub fn console(file: &str) -> crate::Result<()> {
 /// Starts Explorer, which becomes the shell when there is no other desktop. Only for a user who
 /// asked for Windows' desktop: [`open`] and [`run`] never start it.
 pub fn start_explorer() -> crate::Result<()> {
-    execute(w!("open"), "explorer.exe", "", QUIET)
+    crate::signin::with_explorer(|| execute(w!("open"), "explorer.exe", "", QUIET))
+}
+
+/// Tells the user something, and waits until it was read. Not for threads with windows.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-messageboxw>
+pub fn message(title: &str, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MB_ICONINFORMATION, MB_SETFOREGROUND, MessageBoxW,
+    };
+    let (title, text) = (crate::wide(title), crate::wide(text));
+    // SAFETY: NUL-terminated strings that outlive the call; no owner.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_ICONINFORMATION | MB_SETFOREGROUND,
+        )
+    };
 }
 
 const QUIET: u32 = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;

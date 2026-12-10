@@ -1,6 +1,11 @@
 //! A normal window, drawn on a [`Target`]. In software the target keeps its pixels, so
 //! [`Surface::draw_part`] can draw and copy only what changed.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::time::Duration;
+
 use crow_win32::Win;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, IDXGIDevice3};
@@ -16,6 +21,7 @@ pub struct Surface {
     backend: Backend,
     target: Option<Target>,
     frames: u64,
+    gpu: Gpu,
     /// `CROWSHELL_TRACE_FRAMES` is set: each frame is reported on stderr.
     trace: bool,
 }
@@ -27,6 +33,7 @@ impl Surface {
             backend,
             target: None,
             frames: 0,
+            gpu: Gpu::Wanted,
             trace: std::env::var_os("CROWSHELL_TRACE_FRAMES").is_some(),
         }
     }
@@ -84,11 +91,23 @@ impl Surface {
         }
         let started = self.trace.then(std::time::Instant::now);
         let dpi = self.win.dpi();
+        // What the driver's thread holds on to is let go of when there is a device here.
+        let mut loaded = None;
+        if matches!(&self.gpu, Gpu::Loading(l) if l.done()) {
+            loaded = Some(core::mem::replace(&mut self.gpu, Gpu::There));
+            self.target = None;
+        }
+        let backend = match self.gpu {
+            Gpu::There => self.backend,
+            _ => Backend::Software,
+        };
         let drawn = match &mut self.target {
             Some(t) => t.fit((w, h), dpi),
-            None => Target::of_window(r, self.win, self.backend, (w, h), dpi)
-                .map(|t| self.target = Some(t)),
+            None => {
+                Target::of_window(r, self.win, backend, (w, h), dpi).map(|t| self.target = Some(t))
+            }
         };
+        drop(loaded);
         let drawn = drawn.and_then(|()| match &mut self.target {
             Some(t) => paint(t, self.win, part, f),
             None => Ok(()),
@@ -96,6 +115,10 @@ impl Surface {
         match drawn {
             Ok(()) => {
                 self.frames += 1;
+                crate::FIRST_FRAME.mark("first frame");
+                if self.backend == Backend::Hardware && matches!(self.gpu, Gpu::Wanted) {
+                    self.gpu = Loading::start(self.win).map_or(Gpu::There, Gpu::Loading);
+                }
                 if let Some(s) = started {
                     eprintln!(
                         "frame {} at {:.1} ms, drawn in {:.2} ms",
@@ -115,6 +138,42 @@ impl Surface {
                 Err(e)
             }
         }
+    }
+}
+
+/// Loading the graphics driver takes longer than the rest of an app's start: until it is there,
+/// a window that is to be drawn by the GPU is drawn in software, which looks the same.
+enum Gpu {
+    Wanted,
+    Loading(Loading),
+    There,
+}
+
+/// A thread that loads the graphics driver, and then has the window drawn again.
+struct Loading {
+    ready: Arc<AtomicBool>,
+    /// Dropped when the window has its own device: until then the thread keeps the driver.
+    _keep: Sender<()>,
+}
+
+impl Loading {
+    fn start(win: Win) -> Option<Self> {
+        let ready = Arc::new(AtomicBool::new(false));
+        let (keep, kept) = channel::<()>();
+        let there = ready.clone();
+        let load = move || {
+            let device = target::load_driver();
+            there.store(true, Ordering::Release);
+            win.invalidate();
+            let _ = kept.recv_timeout(Duration::from_secs(5));
+            drop(device);
+        };
+        let spawned = std::thread::Builder::new().name("gpu".into()).spawn(load);
+        spawned.ok().map(|_| Self { ready, _keep: keep })
+    }
+
+    fn done(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 }
 

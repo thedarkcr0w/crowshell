@@ -177,6 +177,15 @@ pub fn set_round_corners(win: Hwnd) -> crate::Result<()> {
     set_attr(win.raw(), DWMWA_WINDOW_CORNER_PREFERENCE, &pref)
 }
 
+/// Keeps a window of ours off the screen although it is shown, so that it can be painted
+/// before it is seen.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute>
+/// (`DWMWA_CLOAK`)
+pub fn cloak(win: Hwnd, on: bool) -> crate::Result<()> {
+    use windows::Win32::Graphics::Dwm::DWMWA_CLOAK;
+    set_attr(win.raw(), DWMWA_CLOAK, &BOOL::from(on))
+}
+
 /// Whether DWM is hiding the window (suspended UWP apps, windows on other virtual desktops).
 /// Cloaked windows are visible to `IsWindowVisible` but not on screen.
 pub fn is_cloaked(win: Hwnd) -> bool {

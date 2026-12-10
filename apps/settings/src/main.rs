@@ -151,6 +151,7 @@ mod report;
 mod saver_page;
 mod search;
 mod sharing_page;
+mod sign_in;
 mod sound_more;
 mod sound_page;
 mod sounds_page;
