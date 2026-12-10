@@ -75,18 +75,20 @@ mod desk_menu;
 mod desktop;
 mod fileops;
 mod listing;
+mod measure;
 mod pathbar;
 mod pins;
 mod preview;
 mod rename;
 mod thumbs;
+mod worker;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crow_render::{
-    Align, Backend, Canvas, Color, Frame, Image, LayeredSurface, Pixels, Rect, Renderer, Surface,
+    Align, Backend, Canvas, Color, Frame, Image, LayeredParts, Pixels, Rect, Renderer, Surface,
     TextStyle,
 };
 use crow_ui::menu;
@@ -779,8 +781,8 @@ impl Model {
 
     /// Desktop mode: the box a name is being changed in.
     fn rename_box(&self) -> Option<rename::EditBox> {
-        let r = self.rename.as_ref().filter(|_| self.desktop)?;
-        let k = (0..self.view.len()).find(|&k| self.path_at(k).is_some_and(|p| r.is(p)))?;
+        let r = self.rename.as_ref()?;
+        let k = self.renamed_at()?;
         let cell = *self.desk.cells.get(k)?;
         let (icon, label) = self.desk.parts(cell);
         let (x, y) = (icon.x + icon.w / 2.0, icon.y + icon.h / 2.0);
@@ -1786,6 +1788,9 @@ impl Model {
     }
 
     fn ensure_icons(&mut self, size: (f32, f32), d: u32) {
+        if self.desktop {
+            return; // it has thumbnails of everything
+        }
         let px = dpi::to_px(ICON, d).max(16) as u32;
         if px != self.icon_px {
             self.icons.clear();
@@ -1823,12 +1828,10 @@ impl Model {
         c.clear(Color::TRANSPARENT);
         if self.desktop {
             match &self.wall {
-                // Almost nothing, but not quite: a click on it is the desktop's.
-                _ if self.over_wallpaper => c.clear(Color::rgba(0, 0, 0, 1.0 / 255.0)),
                 Some(img) => c.image(img, Rect::new(0.0, 0.0, w, h), 1.0),
                 None => c.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 1.0)),
             }
-            self.draw_desktop(c, size);
+            self.draw_desktop(c, None);
             return;
         }
         c.fill_rect(
@@ -2306,41 +2309,105 @@ impl Model {
         }
     }
 
+    /// The item on the desktop whose name is being changed.
+    fn renamed_at(&self) -> Option<usize> {
+        let r = self.rename.as_ref().filter(|_| self.desktop)?;
+        (0..self.view.len()).find(|&k| self.path_at(k).is_some_and(|p| r.is(p)))
+    }
+
+    /// Where the parts of a desktop item are; `edit` is the box its name is changed in.
+    fn desk_item(&self, k: usize, edit: Option<&rename::EditBox>) -> DeskItem {
+        let e = &self.entries[self.view[k]];
+        let cell = self.tile(k, (0.0, 0.0));
+        let (icon, label) = self.desk.parts(cell);
+        let name = self.desk.names.get(&e.path).unwrap_or(&e.name);
+        let selected = self.is_sel(k);
+        // The whole name of the one selected item; two lines of the others.
+        let full = selected && self.marked.len() <= 1;
+        let text_h = self.desk.name_height(name, || {
+            self.renderer
+                .measure_height(&utf16(name), &self.st.desk, label.w)
+                .ceil()
+        });
+        let label = Rect {
+            h: if full { text_h } else { text_h.min(label.h) },
+            ..label
+        };
+        let bottom = edit.map_or(label.bottom(), |b| b.frame.bottom());
+        let around = Rect::new(cell.x + 1.0, cell.y, cell.w - 2.0, bottom + 2.0 - cell.y);
+        // Everything that is drawn of it, shadows included.
+        let mut area = desk::union(cell, around);
+        if let Some(b) = edit {
+            area = desk::union(area, b.frame);
+        }
+        DeskItem {
+            icon,
+            label,
+            around,
+            area: Rect::new(area.x - 1.0, area.y - 1.0, area.w + 2.0, area.h + 2.0),
+            selected,
+        }
+    }
+
+    /// What the desktop shows now, for finding out what changed since it was last drawn.
+    fn desk_shown(&self) -> desk::Shown {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let renamed = self.renamed_at();
+        let edit = self.rename_box();
+        let mut shown = desk::Shown {
+            band: self.desk.band.as_ref().map(desk::Band::rect),
+            ..Default::default()
+        };
+        for k in 0..self.view.len() {
+            let e = &self.entries[self.view[k]];
+            let edit = edit.as_ref().filter(|_| renamed == Some(k));
+            let item = self.desk_item(k, edit);
+            let mut h = DefaultHasher::new();
+            e.path.hash(&mut h);
+            let key = h.finish();
+            self.desk.names.get(&e.path).hash(&mut h);
+            let thumb = self.thumbs.get(e.path.to_string_lossy().as_ref());
+            let dropping = self.drop_hover.as_ref() == Some(&e.path);
+            let hover = self.hover == Some(Hit::Row(k));
+            (item.selected, hover, dropping).hash(&mut h);
+            (self.cut.contains(&e.path), thumb.map(Option::is_some)).hash(&mut h);
+            if let (Some(_), Some(r)) = (edit, &self.rename) {
+                (&r.edit.text, r.edit.caret, r.edit.selection()).hash(&mut h);
+            }
+            shown.items.insert(key, (h.finish(), item.area));
+        }
+        shown
+    }
+
     /// The desktop's icons: big icons (thumbnails for pictures) over the wallpaper, white
-    /// names with a shadow, selection in translucent white.
-    fn draw_desktop(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+    /// names with a shadow, selection in translucent white. `only` those that reach into a
+    /// part of the window, which is all that shows.
+    fn draw_desktop(&self, c: &mut Canvas<'_>, only: Option<Rect>) {
         let white = Color::rgba(255, 255, 255, 1.0);
         // Windows' colors for items of the desktop.
         let light = |a: f32| Color::rgba(160, 208, 255, a);
         // The one selected item last, or the one being renamed: its whole name may reach over
         // its neighbors.
+        let renamed = self.renamed_at();
         let edit = self.rename.as_ref().zip(self.rename_box());
-        let renamed = edit.as_ref().and_then(|(r, _)| {
-            let mut all = 0..self.view.len();
-            all.find(|&k| self.path_at(k).is_some_and(|p| r.is(p)))
-        });
         let alone = self.selected.filter(|_| self.marked.len() <= 1);
         let last = renamed.or(alone);
-        let others = self.visible(size).filter(|k| Some(*k) != last);
+        let others = (0..self.view.len()).filter(|k| Some(*k) != last);
         for k in others.chain(last.filter(|k| *k < self.view.len())) {
             let e = &self.entries[self.view[k]];
             let edit = edit.as_ref().filter(|_| renamed == Some(k));
-            let cell = self.tile(k, size);
-            let (ir, label) = self.desk.parts(cell);
+            let item = self.desk_item(k, edit.map(|(_, b)| b));
+            if only.is_some_and(|o| !desk::overlap(o, item.area)) {
+                continue;
+            }
+            let DeskItem {
+                icon: ir,
+                label,
+                around,
+                selected,
+                ..
+            } = item;
             let name = utf16(self.desk.names.get(&e.path).unwrap_or(&e.name));
-            let selected = self.is_sel(k);
-            // The whole name of the one selected item; two lines of the others.
-            let full = selected && self.marked.len() <= 1;
-            let text_h = self
-                .renderer
-                .measure_height(&name, &self.st.desk, label.w)
-                .ceil();
-            let label = Rect {
-                h: if full { text_h } else { text_h.min(label.h) },
-                ..label
-            };
-            let bottom = edit.map_or(label.bottom(), |(_, b)| b.frame.bottom());
-            let around = Rect::new(cell.x + 1.0, cell.y, cell.w - 2.0, bottom + 2.0 - cell.y);
             let hover = self.hover == Some(Hit::Row(k));
             let (fill, edge) = match (selected, hover) {
                 _ if self.drop_hover.as_ref() == Some(&e.path) => (0.40, 0.70),
@@ -2583,11 +2650,24 @@ impl Model {
     }
 }
 
+/// Where the parts of an item on the desktop are.
+struct DeskItem {
+    icon: Rect,
+    label: Rect,
+    /// What is highlighted when it is selected.
+    around: Rect,
+    /// Everything that is drawn of it.
+    area: Rect,
+    selected: bool,
+}
+
 struct App {
     model: Model,
     surface: Option<Surface>,
     /// The desktop's icons without Explorer ([`Model::over_wallpaper`]).
-    layered: Option<LayeredSurface>,
+    layered: Option<LayeredParts>,
+    /// What it shows.
+    shown: desk::Shown,
     tracking: bool,
     status_note: Option<String>,
     watch: Option<files::Watch>,
@@ -2611,6 +2691,8 @@ struct App {
     /// The desktop's own menu, and whether it is to be shown when it has been read.
     desk_menu: desk_menu::DeskMenu,
     desk_menu_wanted: bool,
+    /// Desktop mode, being measured.
+    measure: Option<measure::Measure>,
     /// Text of the name being changed on the desktop is being selected with the mouse.
     selecting_text: bool,
     /// They can only be moved around (the Recycle Bin): the mouse is captured.
@@ -2673,16 +2755,29 @@ impl App {
                 return;
             };
             let App { model, layered, .. } = self;
-            let layered = layered.get_or_insert_with(|| LayeredSurface::new(win));
+            let layered = layered.get_or_insert_with(|| LayeredParts::new(win));
             let started = std::time::Instant::now();
-            let drawn = layered.draw(&model.renderer, rect, win.dpi(), |c| model.draw(c));
+            let now = model.desk_shown();
+            let parts = if layered.shows(rect, win.dpi()) {
+                now.changed_from(&self.shown)
+            } else {
+                now.everything()
+            };
+            // Almost nothing where there is no icon, but not quite: a click on it is the
+            // desktop's.
+            let drawn = layered.draw(&model.renderer, rect, win.dpi(), 1, &parts, |c, part| {
+                model.draw_desktop(c, Some(part))
+            });
             if std::env::var_os("CROWSHELL_DEBUG").is_some() {
-                eprintln!("desktop drawn in {:?}", started.elapsed());
+                eprintln!("desktop drawn in {:?}: {parts:?}", started.elapsed());
             }
             match drawn {
                 Ok(Frame::DeviceLost) => win.invalidate(),
-                Ok(_) => {}
+                Ok(_) => self.shown = now,
                 Err(e) => eprintln!("draw failed: {e}"),
+            }
+            if let Some(m) = &mut self.measure {
+                m.drawn(win, started.elapsed());
             }
             return;
         }
@@ -2696,6 +2791,14 @@ impl App {
             Ok(Frame::DeviceLost) => win.invalidate(),
             Ok(_) => {}
             Err(e) => eprintln!("draw failed: {e}"),
+        }
+    }
+
+    /// The mouse is over something else.
+    fn hover_over(&mut self, win: Win, hit: Option<Hit>) {
+        if hit != self.model.hover {
+            self.model.set_hover(hit);
+            win.invalidate();
         }
     }
 
@@ -3782,6 +3885,7 @@ impl App {
                 self.model.reload();
                 if self.model.desktop {
                     self.desk_menu.start(win, DESK_MENU);
+                    self.draw_afresh();
                 }
             }
             desk_menu::LARGE => self.resize_icons(win, 96),
@@ -3813,7 +3917,10 @@ impl App {
     /// Desktop mode: covers the main display with its wallpaper and icons, or, without
     /// Explorer, every display with icons only.
     fn place_desktop(&mut self, win: Win) {
-        let mut all = crow_win32::monitor::all();
+        let mut all = match self.measure {
+            Some(_) => measure::displays(),
+            None => crow_win32::monitor::all(),
+        };
         all.sort_by_key(|(_, main)| !main);
         if !self.model.over_wallpaper {
             all.truncate(1);
@@ -3830,13 +3937,23 @@ impl App {
         else {
             return;
         };
-        win.set_rect_px(m.left, m.top, m.right, m.bottom);
+        // Being measured: out of sight.
+        let off = self.measure.as_ref().map_or(0, |t| t.left - m.left);
+        win.set_rect_px(m.left + off, m.top, m.right + off, m.bottom);
         let d = win.dpi();
         self.model.lay_desk(m, &all, d);
         if !self.model.over_wallpaper {
             self.model.wall = desktop::wallpaper_image(&self.model.renderer, m, d);
         }
+        self.draw_afresh();
         win.invalidate();
+    }
+
+    /// The desktop is drawn whole the next time, whatever it shows already.
+    fn draw_afresh(&mut self) {
+        if let Some(l) = &mut self.layered {
+            l.forget();
+        }
     }
 
     fn window_title(&self) -> String {
@@ -3857,7 +3974,9 @@ impl WindowHandler for App {
                 if !self.model.desktop && dwm::set_backdrop(win.hwnd(), Backdrop::Mica).is_err() {
                     self.model.opaque = true;
                 }
-                self.surface = Some(Surface::new(win, Backend::Software));
+                if !self.model.over_wallpaper {
+                    self.surface = Some(Surface::new(win, Backend::Software));
+                }
                 win.set_title(&self.window_title());
                 self.rewatch(win);
                 self.thumbs = Some(thumbs::Thumbs::start(win, THUMB_READY));
@@ -4005,6 +4124,26 @@ impl WindowHandler for App {
                 win.set_timer(TIMER_RELOAD, RELOAD_DELAY_MS);
                 Some(0)
             }
+            measure::PAINT if self.measure.is_some() => {
+                self.paint(win);
+                Some(0)
+            }
+            measure::STEP | WM_TIMER
+                if self.measure.is_some()
+                    && (m.id == measure::STEP || m.wparam == measure::TIMER) =>
+            {
+                let timer = m.id == WM_TIMER;
+                if timer {
+                    self.paint(win);
+                }
+                let n = self.model.view.len();
+                let next = self.measure.as_mut().and_then(|t| t.step(win, n, timer));
+                if let Some(k) = next {
+                    self.hover_over(win, Some(Hit::Row(k)));
+                    self.paint(win);
+                }
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_RELOAD => {
                 win.kill_timer(TIMER_RELOAD);
                 self.model.reload();
@@ -4132,18 +4271,12 @@ impl WindowHandler for App {
                 }
                 let (x, y) = Self::point(win, &m);
                 let hit = self.model.hit(Self::size(win), x, y);
-                if hit != self.model.hover {
-                    self.model.set_hover(hit);
-                    win.invalidate();
-                }
+                self.hover_over(win, hit);
                 Some(0)
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                if self.model.hover.is_some() {
-                    self.model.set_hover(None);
-                    win.invalidate();
-                }
+                self.hover_over(win, None);
                 Some(0)
             }
             WM_MOUSEWHEEL if self.model.desktop => {
@@ -4589,6 +4722,7 @@ impl WindowHandler for App {
                 } else if k == VK_BACK.0 && self.model.query.is_empty() {
                     self.navigate(win, Model::go_up);
                 } else if k == VK_F5.0 {
+                    self.draw_afresh();
                     self.navigate(win, Model::reload);
                 } else if k == 0x2E {
                     // Delete: to the Recycle Bin, as in Explorer; Shift+Delete: for good,
@@ -4840,28 +4974,41 @@ fn snapshot_desktop(path: &str) -> crow_win32::Result<()> {
 
 /// The desktop: one per session, on the main display, below every window.
 fn run_desktop() -> crow_win32::Result<()> {
-    if crow_win32::Hwnd::find_by_class(desktop::CLASS).is_some() {
-        return Ok(());
-    }
-    // One at a time: the dock can ask twice in a row, or while the last one is closing.
-    let Some(_only) = crow_win32::process::Only::one("Local\\CrowShell.Desktop", 3000) else {
-        return Ok(());
+    let measure = measure::Measure::wanted();
+    let _only = if measure.is_none() {
+        if crow_win32::Hwnd::find_by_class(desktop::CLASS).is_some() {
+            return Ok(());
+        }
+        // One at a time: the dock can ask twice in a row, or while the last one is closing.
+        let only = crow_win32::process::Only::one("Local\\CrowShell.Desktop", 3000);
+        if only.is_none() {
+            return Ok(());
+        }
+        only
+    } else {
+        None
     };
     let start = files::known_folder(Known::Desktop)
         .map(PathBuf::from)
         .ok_or_else(crow_win32::Error::empty)?;
-    let alone = crow_win32::taskbar::primary().is_none();
-    let class = WindowClass::register_with(desktop::CLASS, true)?;
-    let wall_class = WindowClass::register(desktop::WALL_CLASS)?;
+    let alone = measure.is_some() || crow_win32::taskbar::primary().is_none();
+    let (name, wall_name) = match measure {
+        Some(_) => (measure::CLASS, measure::WALL_CLASS),
+        None => (desktop::CLASS, desktop::WALL_CLASS),
+    };
+    let class = WindowClass::register_with(name, true)?;
+    let wall_class = WindowClass::register(wall_name)?;
     // From the bottom up: the wallpapers, the windows wallpaper apps look for, the icons.
-    let host = if alone {
+    let host = if alone && measure.is_none() {
         crow_win32::desktop_host::Host::start()
             .inspect_err(|e| eprintln!("no place for wallpaper apps: {e}"))
             .ok()
     } else {
         None
     };
-    let walls = if alone {
+    let walls = if measure.is_some() {
+        desktop::test_walls(&wall_class)?
+    } else if alone {
         desktop::walls(&wall_class)?
     } else {
         Vec::new()
@@ -4882,10 +5029,12 @@ fn run_desktop() -> crow_win32::Result<()> {
     model.over_wallpaper = alone;
     model.mode = ViewMode::Grid;
     model.open_dir(start, false);
+    let measured = measure.is_some();
     let app = App {
         model,
         surface: None,
         layered: None,
+        shown: Default::default(),
         tracking: false,
         status_note: None,
         watch: None,
@@ -4900,6 +5049,7 @@ fn run_desktop() -> crow_win32::Result<()> {
         dragging: false,
         drag_from: (0, 0),
         dragged: Vec::new(),
+        measure,
         selecting_text: false,
         moving: false,
         desk_menu: Default::default(),
@@ -4913,10 +5063,14 @@ fn run_desktop() -> crow_win32::Result<()> {
         window.win().keep_above(h.window());
     }
     window.show();
+    if measured {
+        window.win().post(measure::PAINT, 0, 0);
+        window.win().set_timer(measure::TIMER, measure::SETTLE_MS);
+    }
     if let (Some(_), Some(r)) = (&host, window.win().hwnd().rect()) {
         window.win().place(r, false);
     }
-    if alone {
+    if alone && !measured {
         crow_win32::desktop_host::announce();
     }
     msg::run_message_loop();
@@ -4939,6 +5093,7 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         model: Model::new(start)?,
         surface: None,
         layered: None,
+        shown: Default::default(),
         tracking: false,
         status_note: None,
         watch: None,
@@ -4953,6 +5108,7 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         dragging: false,
         drag_from: (0, 0),
         dragged: Vec::new(),
+        measure: None,
         selecting_text: false,
         moving: false,
         desk_menu: Default::default(),

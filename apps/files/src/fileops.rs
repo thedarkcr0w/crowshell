@@ -10,11 +10,13 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 
 use crow_win32::Win;
 use crow_win32::files::{self, FileOp};
 use crow_win32::recycle;
+
+use crate::worker::Worker;
 
 /// What a job does: a file operation, or one on Recycle Bin items (their `items` are the
 /// shell parsing names from `recycle::list`).
@@ -58,7 +60,7 @@ pub struct Done {
 }
 
 pub struct Ops {
-    tx: Sender<Job>,
+    jobs: Worker<Job>,
     rx: Receiver<Done>,
     /// Jobs submitted and not yet reported.
     pub busy: usize,
@@ -71,71 +73,57 @@ fn names(dir: &Path) -> HashSet<OsString> {
 }
 
 impl Ops {
-    /// Starts the worker; `msg` is posted to `win` after each job.
+    /// `msg` is posted to `win` after each job.
     pub fn start(win: Win, msg: u32) -> Self {
-        let (tx, jobs) = channel::<Job>();
         let (done, rx) = channel();
         let owner = win.hwnd();
-        let spawned = std::thread::Builder::new()
-            .name("files-ops".into())
-            .spawn(move || {
-                let _com = crow_win32::com::init_sta();
-                for job in jobs {
-                    let before = job.dest.as_deref().map(names);
-                    let parsing = || -> Vec<String> {
-                        job.items
-                            .iter()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .collect()
-                    };
-                    let result = match job.op {
-                        Op::File(f) => {
-                            files::perform(Some(owner), f, &job.items, job.dest.as_deref())
-                                .map_err(|e| e.message())
-                        }
-                        Op::Restore => recycle::restore(Some(owner), &parsing())
-                            .map(|()| true)
-                            .map_err(|e| e.message()),
-                        Op::Purge => recycle::delete(Some(owner), &parsing())
-                            .map(|()| true)
-                            .map_err(|e| e.message()),
-                        Op::Empty => recycle::empty(Some(owner))
-                            .map(|()| true)
-                            .map_err(|e| e.message()),
-                        Op::Extract | Op::Compress => {
-                            return_zip(job.op, &job.items, job.dest.as_deref()).map(|()| true)
-                        }
-                    };
-                    let created = match (&job.dest, before) {
-                        (Some(d), Some(before)) => {
-                            let mut v: Vec<PathBuf> =
-                                names(d).difference(&before).map(|n| d.join(n)).collect();
-                            v.sort();
-                            v
-                        }
-                        _ => Vec::new(),
-                    };
-                    if done
-                        .send(Done {
-                            job,
-                            result,
-                            created,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    win.post(msg, 0, 0);
+        let jobs = Worker::new("files-ops", move |job: Job| {
+            let before = job.dest.as_deref().map(names);
+            let parsing = || -> Vec<String> {
+                job.items
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect()
+            };
+            let result = match job.op {
+                Op::File(f) => files::perform(Some(owner), f, &job.items, job.dest.as_deref())
+                    .map_err(|e| e.message()),
+                Op::Restore => recycle::restore(Some(owner), &parsing())
+                    .map(|()| true)
+                    .map_err(|e| e.message()),
+                Op::Purge => recycle::delete(Some(owner), &parsing())
+                    .map(|()| true)
+                    .map_err(|e| e.message()),
+                Op::Empty => recycle::empty(Some(owner))
+                    .map(|()| true)
+                    .map_err(|e| e.message()),
+                Op::Extract | Op::Compress => {
+                    return_zip(job.op, &job.items, job.dest.as_deref()).map(|()| true)
                 }
+            };
+            let created = match (&job.dest, before) {
+                (Some(d), Some(before)) => {
+                    let mut v: Vec<PathBuf> =
+                        names(d).difference(&before).map(|n| d.join(n)).collect();
+                    v.sort();
+                    v
+                }
+                _ => Vec::new(),
+            };
+            let reported = done.send(Done {
+                job,
+                result,
+                created,
             });
-        if let Err(e) = spawned {
-            eprintln!("could not start the file operation worker: {e}");
-        }
-        Self { tx, rx, busy: 0 }
+            if reported.is_ok() {
+                win.post(msg, 0, 0);
+            }
+        });
+        Self { jobs, rx, busy: 0 }
     }
 
     pub fn submit(&mut self, job: Job) {
-        if (!job.items.is_empty() || job.op == Op::Empty) && self.tx.send(job).is_ok() {
+        if (!job.items.is_empty() || job.op == Op::Empty) && self.jobs.push(job) {
             self.busy += 1;
         }
     }

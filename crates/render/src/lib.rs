@@ -52,7 +52,7 @@ use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub use image::{Image, Pixels};
-pub use layered::LayeredSurface;
+pub use layered::{LayeredParts, LayeredSurface};
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use surface::Surface;
 pub use windows::Win32::Graphics::DirectWrite::{
