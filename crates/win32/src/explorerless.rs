@@ -253,7 +253,7 @@ fn quoted(path: &str) -> String {
 
 /// Where a shell folder named like `shell:Downloads` or `::{...}` is, when it is on disk.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateitemfromparsingname>
-fn folder_path(name: &str) -> Option<String> {
+pub(crate) fn folder_path(name: &str) -> Option<String> {
     use windows::Win32::UI::Shell::{SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
     let name = crate::wide(name);
     // SAFETY: COM is initialized on this thread, as ShellExecute asks too; the string is

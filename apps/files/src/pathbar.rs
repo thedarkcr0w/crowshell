@@ -172,10 +172,26 @@ impl PathEdit {
         self.go(at, false);
     }
 
-    /// What was typed, as a path: quotes dropped and environment variables expanded.
-    pub fn target(&self) -> String {
-        let raw = self.text.trim().trim_matches('"').trim();
-        crow_win32::startup::expand_env(raw)
+    /// Whether the caret is at the end, with nothing selected.
+    pub fn at_end(&self) -> bool {
+        self.selection().is_empty() && self.caret == self.text.len()
+    }
+
+    /// The end of what is being typed, selected: typing on replaces it.
+    pub fn offer(&mut self, rest: &str) {
+        let at = self.text.len();
+        self.text.push_str(rest);
+        self.select(self.text.len(), at);
+    }
+
+    /// A character is typed. A backslash takes the end that was [`PathEdit::offer`]ed.
+    pub fn type_in(&mut self, c: char) {
+        let s = self.selection();
+        let offered = self.caret < self.anchor && s.end == self.text.len();
+        if matches!(c, '\\' | '/') && offered && s.start > 0 {
+            self.go(s.end, false);
+        }
+        self.insert(c.encode_utf8(&mut [0; 4]));
     }
 }
 
@@ -211,6 +227,28 @@ mod tests {
         assert_eq!(e.caret, e.text.len());
         e.set_caret(4); // inside 'ä': rounds down
         assert_eq!(e.caret, 3);
+    }
+
+    #[test]
+    fn the_rest_of_a_name_is_offered() {
+        let mut e = PathEdit::new(String::new());
+        for c in r"C:\Wi".chars() {
+            e.type_in(c);
+        }
+        assert!(e.at_end());
+        e.offer("ndows");
+        assert_eq!((e.text.as_str(), e.copied()), (r"C:\Windows", "ndows"));
+        // Typed on, and taken with a backslash.
+        e.type_in('n');
+        assert_eq!(e.text, r"C:\Win");
+        e.offer("dows");
+        e.type_in('\\');
+        assert_eq!(e.text, r"C:\Windows\");
+        assert!(e.at_end());
+        // Typed over.
+        e.select_all();
+        e.type_in('\\');
+        assert_eq!(e.text, "\\");
     }
 
     #[test]

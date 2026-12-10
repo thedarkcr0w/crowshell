@@ -63,7 +63,6 @@ impl Drop for Search {
     }
 }
 
-
 fn skip(name: &str) -> bool {
     name.eq_ignore_ascii_case("$Recycle.Bin")
         || name.eq_ignore_ascii_case("System Volume Information")
@@ -196,5 +195,4 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
-
 }

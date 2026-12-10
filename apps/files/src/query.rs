@@ -55,7 +55,10 @@ const KINDS: &[(&[&str], &str)] = &[
         "doc docx docm odt rtf txt md pdf xls xlsx xlsm ods csv ppt pptx odp epub tex wpd pages \
          xps",
     ),
-    (&["program", "programs", "app", "apps"], "exe msi bat cmd com ps1 msix appx"),
+    (
+        &["program", "programs", "app", "apps"],
+        "exe msi bat cmd com ps1 msix appx",
+    ),
     (
         &["archive", "archives", "compressed"],
         "zip 7z rar tar gz tgz bz2 tbz xz txz zst cab iso",
@@ -375,7 +378,6 @@ mod tests {
         assert!(f("a b c", "\"b c\"") && !f("c b", "\"b c\""));
         assert!(f("beach.jpg", "-copy") && !f("beach - copy.jpg", "beach -copy"));
         assert!(!f("anything", "   ") && !f("a.txt", "nonsense:x"));
-
     }
 
     #[test]
@@ -401,7 +403,18 @@ mod tests {
 
     #[test]
     fn odd_things_typed() {
-        for q in ["\"", "-", "--", ":", "size:", "*", "a:\"", "-\"", "date:>", "size:999999999tb"] {
+        for q in [
+            "\"",
+            "-",
+            "--",
+            ":",
+            "size:",
+            "*",
+            "a:\"",
+            "-\"",
+            "date:>",
+            "size:999999999tb",
+        ] {
             let q = Query::new(q);
             q.finds(&file("a", 1, (2026, 1, 1)));
         }
