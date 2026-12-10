@@ -309,6 +309,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Optional updates", "drivers preview", SEC_UPDATE),
     ("Microsoft's other products", "office update", SEC_UPDATE),
     ("Pause updates", "active hours restart policy", SEC_UPDATE),
+    ("Point-in-time restore", "go back earlier copy three days 72 hours snapshot", SEC_RECOVERY),
     ("Quick machine recovery", "cloud remediation startup repair doesn't start boot", SEC_RECOVERY),
     ("Background services", "turn off disable memory bloat", SEC_BACKGROUND),
     ("Folders that are indexed", "indexing options exclude include rebuild search windows", SEC_INDEX),

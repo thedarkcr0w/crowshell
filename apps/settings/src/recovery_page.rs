@@ -416,6 +416,12 @@ impl RecoveryPage {
             )
             .with(vec![a.button("Restart there", OPTIONS)]),
             Row::new(
+                '\u{E81C}',
+                "Point-in-time restore",
+                "All as it was in the last three days, files too: in Recovery options, under \
+                 Troubleshoot",
+            ),
+            Row::new(
                 '\u{E950}',
                 "Firmware settings",
                 "The UEFI setup, or BIOS, where it can be asked for",
