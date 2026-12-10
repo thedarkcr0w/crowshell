@@ -6,9 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use crow_win32::Win;
 use crow_win32::files::FileOp;
-use crow_win32::recycle;
+use crow_win32::{Win, copying, recycle};
 
 use crate::transfer::{self, Task, What};
 
@@ -297,6 +296,12 @@ pub fn file_name(p: &Path) -> String {
         .unwrap_or_else(|| p.display().to_string())
 }
 
+/// Gives a file or folder another name in its folder. What has that name already stays: then
+/// it fails ([`copying::exists`]). (`std::fs::rename` would put it in the other one's place.)
+pub fn rename(from: &Path, to: &Path) -> crow_win32::Result<()> {
+    copying::rename(from, to, false)
+}
+
 /// Why a name cannot be used for a file, if it cannot (Windows' rules).
 pub fn bad_name(name: &str) -> Option<&'static str> {
     let t = name.trim_end_matches([' ', '.']);
@@ -416,6 +421,25 @@ mod tests {
         let bin = [r("Brave", r"C:\x", 1, r"C:\$R\$R0XEERD.lnk")];
         let got = super::pick_recycled(&bin, &[PathBuf::from(r"C:\x\Brave.lnk")]);
         assert_eq!(got, [PathBuf::from(r"C:\$R\$R0XEERD.lnk")]);
+    }
+
+    /// Undoing a rename, too, when there is a new file of the old name by now.
+    #[test]
+    fn renaming_never_replaces() {
+        let d = std::env::temp_dir().join(format!("crow-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("ä.txt"), d.join("b.txt"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let e = super::rename(&a, &b).unwrap_err();
+        assert!(crow_win32::copying::exists(&e));
+        assert_eq!(std::fs::read(&a).unwrap(), b"a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+        // The same name in another case is not taken.
+        super::rename(&a, &d.join("Ä.TXT")).unwrap();
+        let all = std::fs::read_dir(&d).unwrap().flatten();
+        assert!(all.map(|e| e.file_name()).any(|n| n == "Ä.TXT"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

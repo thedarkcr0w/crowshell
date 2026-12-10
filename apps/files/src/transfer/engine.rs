@@ -364,6 +364,19 @@ fn free_name(dir: &Path, name: &OsString, is_dir: bool, copy_of_itself: bool) ->
         .unwrap_or_else(|| dir.join(&*name))
 }
 
+/// Things of one name, from several folders, get names of their own for one archive.
+fn distinct(names: &mut [(PathBuf, String)], taken: &dyn Fn(&str) -> bool) {
+    let mut had = std::collections::HashSet::new();
+    for (_, name) in names {
+        let first = name.clone();
+        let mut n = 1;
+        while !had.insert(name.to_lowercase()) || n > 1 && taken(name) {
+            n += 1;
+            *name = archive::numbered(&first, n);
+        }
+    }
+}
+
 /// A name in a folder of an archive.
 fn join(folder: &str, name: &str) -> String {
     match folder {
@@ -1473,10 +1486,11 @@ impl Engine<'_> {
 
     fn pack(&mut self, items: &[PathBuf], zip: &Path) -> Option<()> {
         self.tell(true)?;
-        let add: Vec<(PathBuf, String)> = items
+        let mut add: Vec<(PathBuf, String)> = items
             .iter()
             .map(|p| (p.clone(), name_of(p).to_string_lossy().into_owned()))
             .collect();
+        distinct(&mut add, &|_| false);
         self.count(&add);
         // Taken since it was chosen.
         let zip = match there(zip) {
@@ -1557,6 +1571,7 @@ impl Engine<'_> {
         if names.is_empty() {
             return Some(());
         }
+        distinct(&mut names, &|n| taken(n).is_some());
         for (_, n) in &mut names {
             *n = join(&inner, n);
         }
@@ -1577,10 +1592,14 @@ impl Engine<'_> {
         self.p.bytes += there(file).map_or(0, |m| m.len());
         let gone = |p: &str| out.iter().any(|o| archive::is_in(p, o));
         self.make(file, true, &|f, on| {
-            if !index.current() {
-                return Err(Fail::Other("The archive was changed meanwhile".into()));
-            }
-            index.rewrite(f, &gone, renamed, add, on)
+            let still = || match index.current() {
+                true => Ok(()),
+                false => Err(Fail::Other("The archive was changed meanwhile".into())),
+            };
+            still()?;
+            index.rewrite(f, &gone, renamed, add, on)?;
+            // It may have taken long.
+            still()
         })
     }
 
@@ -1879,6 +1898,18 @@ mod tests {
             names,
             ["src", r"src\other", r"src\other\b.txt", r"src\other\c.txt"]
         );
+        // Two of one name, and a folder the archive itself is in.
+        let (x, y) = (t.file("p\\same.txt", "one"), t.file("q\\same.txt", "two"));
+        let (out, _) = go(What::Pack, &[x, y], Some(&t.0.join("two.zip")), &[]);
+        assert_eq!(out.created.len(), 1);
+        let i = Index::read(&t.0.join("two.zip")).unwrap();
+        let names: Vec<&str> = i.items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(names, ["same.txt", "same (2).txt"]);
+        let inner = t.dir("p").join("in.zip");
+        std::fs::rename(t.0.join("two.zip"), &inner).unwrap();
+        let (out, _) = go(What::Add, &[t.0.join("p")], Some(&inner), &[]);
+        assert!(!out.stopped && out.skipped == 0);
+        assert_eq!(Index::read(&inner).unwrap().items.len(), 5);
         // What is no archive.
         std::fs::write(t.0.join("bad.7z"), "nothing").unwrap();
         let (out, s) = go(
