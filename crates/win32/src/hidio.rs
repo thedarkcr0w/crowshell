@@ -247,6 +247,8 @@ impl Channel {
         let mut r = Request::new(self, b)?;
         r.feature(IOCTL_HID_GET_FEATURE)?;
         let n = r.finish(PATIENCE)?;
+        // The id of a device without ids isn't counted among what came.
+        let n = n + usize::from(id == 0 && n + 1 == self.sizes.2);
         let mut b = std::mem::take(&mut r.buffer);
         b.truncate(n.min(len));
         Ok(b)
