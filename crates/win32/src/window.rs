@@ -14,6 +14,7 @@
 //!   inside the handler. The state is only freed when the last frame using it returns.
 
 use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -121,6 +122,20 @@ impl WindowClass {
         }
         Ok(Self { name, hinstance })
     }
+}
+
+/// Set by [`keep_hidden`].
+static KEEP_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// From now on none of this process's windows is ever shown or activated; everything else
+/// works as usual. For measuring a shell process beside the one the user has running
+/// (`crowshell --measure`).
+pub fn keep_hidden() {
+    KEEP_HIDDEN.store(true, Ordering::Relaxed);
+}
+
+fn kept_hidden() -> bool {
+    KEEP_HIDDEN.load(Ordering::Relaxed)
 }
 
 /// What kind of top-level window to create.
@@ -324,6 +339,9 @@ impl Window {
     /// Centers the window in `area` (virtual-screen pixels) and shows it without taking focus.
     /// Used to run test windows on another display without disturbing what the user is doing.
     pub fn show_inactive_in(&self, area: PxRect) {
+        if kept_hidden() {
+            return;
+        }
         let mut r = RECT::default();
         // SAFETY: valid owned window; `r` outlives the call.
         let _ = unsafe {
@@ -350,6 +368,9 @@ impl Window {
 
     /// Shows the window. Dock windows are shown without taking activation.
     pub fn show(&self) {
+        if kept_hidden() {
+            return;
+        }
         let cmd = match self.kind {
             WindowKind::Normal => SW_SHOWNORMAL,
             _ => SW_SHOWNOACTIVATE,
@@ -618,6 +639,9 @@ impl Win {
 
     /// Shows the window without activating it, or hides it.
     pub fn set_visible(self, visible: bool) {
+        if visible && kept_hidden() {
+            return;
+        }
         let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
         // SAFETY: valid owned window; the return value is the previous visibility state.
         let _ = unsafe { ShowWindow(self.0.raw(), cmd) };
@@ -627,6 +651,9 @@ impl Win {
     /// user's last input, for example right after a click on the dock). Returns whether
     /// activation was granted.
     pub fn show_and_activate(self) -> bool {
+        if kept_hidden() {
+            return true;
+        }
         // SAFETY: valid owned window; the return value is the previous visibility state.
         let _ = unsafe { ShowWindow(self.0.raw(), SW_SHOWNORMAL) };
         self.0.activate()

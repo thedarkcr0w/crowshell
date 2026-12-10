@@ -20,6 +20,7 @@
 //! crowshell --keep-taskbar     # run the dock above the stock taskbar
 //! crowshell --restore-taskbar  # put the stock taskbar back (after a crash) and exit
 //! crowshell --supervise        # run the dock and start it again if it crashes (sign-in)
+//! crowshell --measure 30       # what the dock costs: hidden, beside the running one
 //! crowshell --snapshot out.png # render the dock over the wallpaper to a PNG and exit
 //! crowshell --snapshot-launcher out.png [query]  # the same for the launcher
 //! ```
@@ -42,6 +43,7 @@ mod file_search;
 mod glass;
 mod launcher;
 mod layout;
+mod measure;
 mod mirror;
 mod monitor_panel;
 mod notes;
@@ -416,6 +418,8 @@ struct App {
     topmost: bool,
     frame_pending: bool,
     tracking_leave: bool,
+    /// `--measure`: hidden, and nothing outside this process is touched.
+    measure: Option<measure::Run>,
 }
 
 impl App {
@@ -509,6 +513,7 @@ impl App {
             topmost: true,
             frame_pending: false,
             tracking_leave: false,
+            measure: None,
         })
     }
 
@@ -535,11 +540,13 @@ impl App {
             alt: true,
             shift: true,
         };
-        match HotKey::register(win, HOTKEY_RESTORE, restore, b'R' as u32) {
-            Ok(h) => self.hotkey = Some(h),
-            Err(e) => eprintln!("Ctrl+Alt+Shift+R unavailable: {e}"),
+        if self.measure.is_none() {
+            match HotKey::register(win, HOTKEY_RESTORE, restore, b'R' as u32) {
+                Ok(h) => self.hotkey = Some(h),
+                Err(e) => eprintln!("Ctrl+Alt+Shift+R unavailable: {e}"),
+            }
+            self.register_appbar(win);
         }
-        self.register_appbar(win);
         match crow_win32::audio::Volume::open(win, NOTIFY_AUDIO) {
             Ok(v) => {
                 self.dock.volume = v.get();
@@ -565,7 +572,11 @@ impl App {
             Ok(p) => self.calendar = Some(p),
             Err(e) => eprintln!("calendar unavailable: {e}"),
         }
-        self.look_for_explorer();
+        if self.measure.is_some() {
+            self.explorer = false; // Explorer's and CrowShell's desktops are left alone
+        } else {
+            self.look_for_explorer();
+        }
         let shared = self.clip.clone();
         match create_panel(CLIP_CLASS, "CrowShell clipboard", |mb| {
             clip_panel::Panel::new(mb, shared)
@@ -589,7 +600,9 @@ impl App {
             Ok(p) => self.emoji = Some(p),
             Err(e) => eprintln!("emoji picker unavailable: {e}"),
         }
-        if let Err(e) = crow_win32::clipboard::listen(win) {
+        if self.measure.is_none()
+            && let Err(e) = crow_win32::clipboard::listen(win)
+        {
             eprintln!("clipboard history not listening: {e}");
         }
         match create_osd() {
@@ -668,6 +681,11 @@ impl App {
         self.dock.refresh_apps(win.dpi());
         self.update_clock(win);
         self.apply_pc_info(win);
+        if let Some(m) = &mut self.measure {
+            m.begin(win);
+            win.post(RELAYOUT, 0, 0);
+            return;
+        }
         self.apply_tray_host(win);
         self.apply_win_key(win);
         self.apply_desktop();
@@ -683,6 +701,9 @@ impl App {
     /// Turns Night light on or off at the hours set for it, and fades to the strength it
     /// should have now.
     fn check_night(&mut self, win: Win) {
+        if self.measure.is_some() {
+            return;
+        }
         if let Some(crow_config::NightSchedule(span)) = self.settings.night_schedule {
             let t = crow_win32::clock::now();
             let inside = crow_win32::nightlight::in_span(t.hour() * 60 + t.minute(), span);
@@ -2147,6 +2168,10 @@ impl App {
         let d = win.dpi();
         let thickness = dpi::to_px(band_h(), d);
         let band = match &self.appbar {
+            None if self.measure.is_some() => PxRect {
+                top: mon.monitor.bottom - thickness,
+                ..mon.monitor
+            },
             Some(ab) => {
                 // A notification can follow our own SETPOS; set again only if the answer
                 // changed, so two appbars cannot ping-pong.
@@ -2581,6 +2606,9 @@ impl App {
         dock.pressed = pressed;
         if debug() {
             eprintln!("frame: {result:?} {rect:?} dpi {d}");
+        }
+        if let Some(m) = &mut self.measure {
+            m.frame();
         }
         match result {
             Ok(Frame::DeviceLost) => self.request_frame(win),
@@ -3045,7 +3073,7 @@ impl WindowHandler for App {
                 }
                 None
             }
-            id if id == self.settings_msg && id != 0 => {
+            id if id == self.settings_msg && id != 0 && self.measure.is_none() => {
                 self.on_settings_changed(win);
                 Some(0)
             }
@@ -3059,6 +3087,10 @@ impl WindowHandler for App {
                 {
                     eprintln!("Explorer stays: {e}");
                 }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == measure::TIMER => {
+                measure::step(self, win);
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_EXPLORER => {
@@ -3091,7 +3123,7 @@ impl WindowHandler for App {
                 self.check_band(win);
                 Some(0)
             }
-            id if id == self.taskbar_created && id != 0 => {
+            id if id == self.taskbar_created && id != 0 && self.measure.is_none() => {
                 self.on_shell_changed(win);
                 Some(0)
             }
@@ -3626,7 +3658,9 @@ impl WindowHandler for App {
 }
 
 enum Mode {
-    Run { hide_taskbar: bool },
+    Run {
+        hide_taskbar: bool,
+    },
     RestoreTaskbar,
     Snapshot(String),
     SnapshotLauncher(String, String),
@@ -3642,6 +3676,8 @@ enum Mode {
     SnapshotEmoji(String),
     SnapshotOsd(String),
     Supervise,
+    /// Seconds to idle.
+    Measure(u32),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -3656,6 +3692,10 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--restore-taskbar" => mode = Mode::RestoreTaskbar,
             "--supervise" => mode = Mode::Supervise,
+            "--measure" => {
+                let seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(30);
+                mode = Mode::Measure(seconds);
+            }
             "--snapshot" => {
                 mode = Mode::Snapshot(it.next().ok_or("--snapshot needs a file path")?);
             }
@@ -3918,8 +3958,9 @@ fn main() -> ExitCode {
             if stock_taskbar::repair() {
                 eprintln!("restored the stock taskbar left hidden by a previous run");
             }
-            run(hide_taskbar)
+            run(hide_taskbar, None)
         }
+        Mode::Measure(seconds) => run(false, Some(measure::Run::new(seconds))),
         Mode::RestoreTaskbar => {
             if Hwnd::find_by_class(CLASS).is_some() {
                 eprintln!("the dock is running: quit it to restore the taskbar");
@@ -4041,8 +4082,14 @@ fn create_launcher(dpi_now: u32) -> crow_win32::Result<(Window, WindowClass)> {
     Ok((window, class))
 }
 
-fn run(hide_taskbar: bool) -> crow_win32::Result<i32> {
-    let class = WindowClass::register(CLASS)?;
+fn run(hide_taskbar: bool, measure: Option<measure::Run>) -> crow_win32::Result<i32> {
+    if measure.is_some() {
+        crow_win32::window::keep_hidden();
+    }
+    let class = WindowClass::register(match measure {
+        Some(_) => measure::CLASS,
+        None => CLASS,
+    })?;
     let opts = WindowOptions {
         title: "CrowShell dock".into(),
         kind: WindowKind::LayeredDock,
@@ -4050,7 +4097,9 @@ fn run(hide_taskbar: bool) -> crow_win32::Result<i32> {
         height_dips: band_h(),
         no_redirection_bitmap: false,
     };
-    let window = Window::create(&class, &opts, Box::new(App::new(hide_taskbar)?))?;
+    let mut app = App::new(hide_taskbar)?;
+    app.measure = measure;
+    let window = Window::create(&class, &opts, Box::new(app))?;
     if let Err(e) = console::close_on_ctrl(window.win()) {
         eprintln!("Ctrl+C handler not installed: {e}");
     }
