@@ -15,6 +15,8 @@ pub struct Rename {
     pub edit: PathEdit,
     /// The end of the file's name that is not shown (".lnk"), kept when it is renamed.
     hidden: String,
+    /// Files that get the same name, with numbers.
+    pub others: Vec<PathBuf>,
 }
 
 impl Rename {
@@ -24,11 +26,12 @@ impl Rename {
             path,
             edit: PathEdit::new(name),
             hidden: String::new(),
+            others: Vec::new(),
         }
     }
 
-    /// As on Windows' desktop: the name as it is `shown` there, selected without its extension.
-    pub fn on_desktop(path: PathBuf, name: String, shown: &str, is_dir: bool) -> Self {
+    /// As in Explorer: the name as it is `shown` there, selected without its extension.
+    pub fn shown_as(path: PathBuf, name: String, shown: &str, is_dir: bool) -> Self {
         let hidden = match name.strip_prefix(shown) {
             Some(rest) if rest.starts_with('.') => rest.to_string(),
             _ => String::new(),
@@ -336,14 +339,14 @@ mod tests {
     #[test]
     fn extensions_stay_out_of_the_way() {
         let p = || PathBuf::from("x");
-        let r = Rename::on_desktop(p(), "notes.old.txt".into(), "notes.old.txt", false);
+        let r = Rename::shown_as(p(), "notes.old.txt".into(), "notes.old.txt", false);
         assert_eq!(r.edit.copied(), "notes.old");
-        let r = Rename::on_desktop(p(), "v1.2".into(), "v1.2", true);
+        let r = Rename::shown_as(p(), "v1.2".into(), "v1.2", true);
         assert_eq!(r.edit.copied(), "v1.2");
-        let r = Rename::on_desktop(p(), ".gitignore".into(), ".gitignore", false);
+        let r = Rename::shown_as(p(), ".gitignore".into(), ".gitignore", false);
         assert_eq!(r.edit.copied(), ".gitignore");
         // Not shown: not edited, and kept.
-        let mut r = Rename::on_desktop(p(), "Brave.lnk".into(), "Brave", false);
+        let mut r = Rename::shown_as(p(), "Brave.lnk".into(), "Brave", false);
         assert_eq!(r.edit.copied(), "Brave");
         r.edit.insert("Web 2.0");
         assert_eq!(r.name(), "Web 2.0.lnk");
@@ -351,7 +354,7 @@ mod tests {
         r.edit.backspace();
         assert_eq!(r.name(), "");
         // A folder Windows shows under another name altogether.
-        let r = Rename::on_desktop(p(), "Desktop".into(), "Escritorio", true);
+        let r = Rename::shown_as(p(), "Desktop".into(), "Escritorio", true);
         assert_eq!(r.edit.text, "Desktop");
     }
 }

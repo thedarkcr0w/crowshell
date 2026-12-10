@@ -309,6 +309,7 @@ impl Model {
 
     pub(crate) fn draw_list(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         let t = self.table(size);
+        self.rename_at.set(Rect::default());
         if self.mode.rows() {
             self.draw_columns(c, size);
         }
@@ -441,6 +442,7 @@ impl Model {
         if let Some(n) = self.rename.as_ref().filter(|n| n.is(&e.path)) {
             let h = r.h.min(26.0);
             let f = Rect::new(r.x - 4.0, r.y + (r.h - h) / 2.0, r.w.max(120.0), h);
+            self.rename_at.set(f);
             return self.draw_rename(c, f, &n.edit);
         }
         let dim = e.hidden || self.faded(e) < 1.0;
