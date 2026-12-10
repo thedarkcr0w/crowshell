@@ -298,7 +298,9 @@ impl Panel {
                 self.hide(win);
             }
             notes::Hit::Allow => {
-                if let Err(e) = crow_win32::shell::open("ms-settings:privacy-notifications") {
+                if let Err(e) =
+                    crate::open_companion_args("crowshell-settings.exe notifications", "")
+                {
                     eprintln!("notification settings: {e}");
                 }
                 self.hide(win);

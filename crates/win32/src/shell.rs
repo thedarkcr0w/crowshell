@@ -200,6 +200,10 @@ pub fn open_app(parsing: &str) -> crate::Result<()> {
 /// Opens a file, folder, program or URI the way the shell would on a double-click. Folders
 /// and the pages of Windows' Settings open in CrowShell's apps ([`crate::explorerless`]).
 pub fn open(target: &str) -> crate::Result<()> {
+    let name = target.trim().to_ascii_lowercase();
+    if name == "explorer.exe" || name == "explorer" {
+        return open_app("Microsoft.Windows.Explorer"); // a window of files, not the shell
+    }
     run(target, "")
 }
 

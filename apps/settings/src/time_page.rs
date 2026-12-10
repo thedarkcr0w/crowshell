@@ -105,7 +105,9 @@ impl TimePage {
     fn zone_rows(&self) -> Vec<Row> {
         let key = self.current.as_ref().map(|c| c.0.as_str());
         let now = self.zones.iter().find(|z| Some(z.key.as_str()) == key);
-        let mut sub = now.map_or("Windows doesn't say", |z| &z.display).to_string();
+        let mut sub = now
+            .map_or("Windows doesn't say", |z| &z.display)
+            .to_string();
         if self.open {
             sub = match self.search.0.as_str() {
                 "" => "Type to search".into(),
@@ -122,9 +124,7 @@ impl TimePage {
                     .iter()
                     .enumerate()
                     .filter(|(_, z)| z.display.to_lowercase().contains(&q))
-                    .map(|(i, z)| {
-                        Row::pick(&z.display, Some(z.key.as_str()) == key, ZONE + i)
-                    }),
+                    .map(|(i, z)| Row::pick(&z.display, Some(z.key.as_str()) == key, ZONE + i)),
             );
         }
         if let Some((_, auto)) = &self.current {
@@ -193,8 +193,7 @@ impl Source for TimePage {
                 let n = clock::now();
                 self.setting = true;
                 self.form.text[TIME].0 = format!("{:02}:{:02}", n.hour(), n.minute());
-                self.form.text[DATE].0 =
-                    format!("{}-{:02}-{:02}", n.year(), n.month(), n.day());
+                self.form.text[DATE].0 = format!("{}-{:02}-{:02}", n.year(), n.month(), n.day());
                 self.form.focus = Some(TIME);
             }
             SYNC => self.run("--sync-clock".into(), "The clock was set"),

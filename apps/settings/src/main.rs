@@ -474,7 +474,6 @@ impl Model {
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
 
-
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -688,7 +687,6 @@ impl Model {
                         | SEC_INPUT
                         | SEC_STORAGE
                         | SEC_DEFAULTS
-
                         | SEC_NETWORK
                         | SEC_PERSONAL
                 ) =>
@@ -721,7 +719,6 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Defaults),
-
 
             SEC_STORAGE => self
                 .storage
@@ -799,7 +796,6 @@ impl Model {
                 }
                 return true;
             }
-
 
             Hit::Defaults(h) => {
                 if let Some(p) = &mut self.defaults {

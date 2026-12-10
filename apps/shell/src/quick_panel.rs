@@ -97,7 +97,11 @@ pub const TILES: [(char, &str, &str); 9] = [
         "Night light",
         "crowshell:crowshell-settings.exe nightlight",
     ),
-    ('\u{E708}', "Focus", "ms-settings:quiethours"),
+    (
+        '\u{E708}',
+        "Focus",
+        "crowshell:crowshell-settings.exe notifications",
+    ),
     (
         '\u{E776}',
         "Accessibility",
@@ -106,7 +110,7 @@ pub const TILES: [(char, &str, &str); 9] = [
     (
         '\u{E7F4}',
         "Project",
-        "ms-settings-displays-topology:projection",
+        "crowshell:crowshell-settings.exe display",
     ),
     ('\u{F406}', "Snip", SNIP),
     ('\u{E713}', "Settings", "crowshell:crowshell-settings.exe"),

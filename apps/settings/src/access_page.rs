@@ -130,7 +130,13 @@ impl AccessPage {
     fn flip(&self, s: Switch) -> Option<crow_win32::Result<()>> {
         let on = !self.state(s)?;
         Some(match s {
-            Switch::On(k) => access::set_helper(k, Helper { on, ..self.helper(k)? }),
+            Switch::On(k) => access::set_helper(
+                k,
+                Helper {
+                    on,
+                    ..self.helper(k)?
+                },
+            ),
             Switch::Shortcut(k) => access::set_helper(
                 k,
                 Helper {
@@ -168,7 +174,12 @@ impl Source for AccessPage {
             .map(|(i, p)| choice(format!("{p}%"), *p == now, SIZE + i))
             .collect();
         let mut seeing = vec![
-            Row::new('\u{E8E9}', "Text size", "Apps follow it when they start again").with(sizes),
+            Row::new(
+                '\u{E8E9}',
+                "Text size",
+                "Apps follow it when they start again",
+            )
+            .with(sizes),
         ];
         seeing.extend(switches.drain(VISUAL..));
         let pointer = Row::new(
