@@ -28,6 +28,8 @@ pub struct Session {
     pub wrap: bool,
     pub numbers: bool,
     pub size: f32,
+    /// The language words are looked up in (empty: the user's own), if they are at all.
+    pub spell: Option<String>,
     pub active: usize,
     pub recent: Vec<PathBuf>,
     pub tabs: Vec<Tab>,
@@ -39,6 +41,7 @@ impl Default for Session {
             wrap: true,
             numbers: false,
             size: crate::view::DEFAULT_SIZE,
+            spell: None,
             active: 0,
             recent: Vec::new(),
             tabs: Vec::new(),
@@ -81,6 +84,7 @@ impl Session {
                         .filter(|s| crate::view::SIZES.contains(s))
                         .unwrap_or(out.size)
                 }
+                ("spell", None) => out.spell = Some(v.into()),
                 ("active", None) => out.active = v.parse().unwrap_or(0),
                 ("recent", None) => out.recent.push(PathBuf::from(v)),
                 ("id", Some(t)) => t.id = v.parse().unwrap_or(0),
@@ -106,6 +110,9 @@ impl Session {
             self.size,
             self.active
         );
+        if let Some(l) = &self.spell {
+            s.push_str(&format!("spell={l}\n"));
+        }
         for p in &self.recent {
             s.push_str(&format!("recent={}\n", p.display()));
         }
@@ -234,6 +241,7 @@ mod tests {
     fn comes_back() {
         let s = Session {
             wrap: false,
+            spell: Some("en-US".into()),
             numbers: true,
             size: 18.0,
             active: 1,

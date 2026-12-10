@@ -190,6 +190,10 @@ pub enum WindowKind {
     /// A part of another window, which may be another program's (a screen saver's preview):
     /// it moves, shows and goes with it. Created hidden, at its top left.
     Child { parent: Hwnd },
+    /// A layered, click-through pane that is always right above one of our windows and goes
+    /// with it when it is minimized or closed (a film's subtitles). Created hidden.
+    /// <https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#owned-windows>
+    Above { owner: Hwnd },
 }
 
 /// Where a gadget's window is among the others.
@@ -292,6 +296,10 @@ impl Window {
             WindowKind::Desktop => (WS_POPUP, WS_EX_TOOLWINDOW),
             WindowKind::DesktopIcons => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
             WindowKind::Child { .. } => (WS_CHILD, WINDOW_EX_STYLE(0)),
+            WindowKind::Above { .. } => (
+                WS_POPUP,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            ),
             WindowKind::Gadget { focus: true } => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
             WindowKind::Gadget { focus: false } => (
                 WS_POPUP,
@@ -337,6 +345,7 @@ impl Window {
                 h,
                 match opts.kind {
                     WindowKind::Child { parent } => Some(parent.raw()),
+                    WindowKind::Above { owner } => Some(owner.raw()),
                     _ => None,
                 },
                 None,
@@ -793,6 +802,18 @@ impl Win {
         };
         // SAFETY: `tme` is fully initialized and outlives the call.
         let _ = unsafe { TrackMouseEvent(&mut tme) };
+    }
+
+    /// Keeps it out of pictures and films of the screen (the pill of a recording).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity>
+    pub fn leave_out_of_captures(self) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
+        // SAFETY: our own window; a plain value.
+        if let Err(e) = unsafe { SetWindowDisplayAffinity(self.0.raw(), WDA_EXCLUDEFROMCAPTURE) } {
+            eprintln!("window stays in captures: {e}");
+        }
     }
 
     /// Sets the window's title (shown in its title bar and in Alt+Tab).

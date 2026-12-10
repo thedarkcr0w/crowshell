@@ -203,7 +203,7 @@ pub fn denied(e: &crate::Error) -> bool {
 }
 
 /// An open printer.
-struct Open(PRINTER_HANDLE);
+pub(crate) struct Open(PRINTER_HANDLE);
 
 // SAFETY: a printer handle is the print service's, usable from any thread.
 unsafe impl Send for Open {}
@@ -213,6 +213,11 @@ impl Drop for Open {
         // SAFETY: ours, closed once.
         let _ = unsafe { ClosePrinter(self.0) };
     }
+}
+
+/// Opens a printer to print on it.
+pub(crate) fn open_to_print(name: &str) -> crate::Result<Open> {
+    open_for(name, PRINTER_ACCESS_USE)
 }
 
 fn open_for(name: &str, access: PRINTER_ACCESS_RIGHTS) -> crate::Result<Open> {
@@ -439,7 +444,7 @@ pub enum Change {
 }
 
 /// The user's settings of a printer (a `DEVMODEW` and what its driver keeps behind it).
-fn devmode(p: &Open, name: &[u16], input: Option<&[u64]>) -> crate::Result<Vec<u64>> {
+pub(crate) fn devmode(p: &Open, name: &[u16], input: Option<&[u64]>) -> crate::Result<Vec<u64>> {
     let device = PCWSTR(name.as_ptr());
     // SAFETY: an open printer and its NUL-terminated name: asks for the size.
     let n = unsafe { DocumentPropertiesW(None, p.0, device, None, None, 0) };

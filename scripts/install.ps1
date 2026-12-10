@@ -29,7 +29,7 @@ $dest = Join-Path $env:LOCALAPPDATA 'Programs\CrowShell'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = 'CrowShell'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrowShell'
-$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notepad', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-agent', 'crowshell-scan', 'crowshell-magnifier', 'crowshell-osk', 'crowshell-charmap', 'crowshell-player', 'crowshell-saver', 'crowfetch'
+$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notepad', 'crowshell-write', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-snip', 'crowshell-print', 'crowshell-agent', 'crowshell-scan', 'crowshell-magnifier', 'crowshell-osk', 'crowshell-charmap', 'crowshell-player', 'crowshell-saver', 'crowfetch'
 $shortcuts = @(
     @{ Name = 'Files'; Exe = 'crowshell-files.exe'; Info = 'CrowShell Files' },
     @{ Name = 'Player'; Exe = 'crowshell-player.exe'; Info = 'CrowShell Player: music and films' },
@@ -37,6 +37,7 @@ $shortcuts = @(
     @{ Name = 'Terminal'; Exe = 'crowshell-terminal.exe'; Info = 'CrowShell Terminal' },
     @{ Name = 'Gadgets'; Exe = 'crowshell-gadgets.exe'; Args = '--gallery'; Info = 'CrowShell Gadgets' },
     @{ Name = 'Notepad'; Exe = 'crowshell-notepad.exe'; Info = 'CrowShell Notepad' },
+    @{ Name = 'Write'; Exe = 'crowshell-write.exe'; Info = 'CrowShell Write: letters and other formatted text (.rtf)' },
     @{ Name = 'Calculator'; Exe = 'crowshell-calc.exe'; Info = 'CrowShell Calculator: standard, scientific, programmer, dates, units' },
     @{ Name = 'Paint'; Exe = 'crowshell-paint.exe'; Info = 'CrowShell Paint' },
     @{ Name = 'Games'; Exe = 'crowshell-games.exe'; Info = 'CrowShell Games: Solitaire, FreeCell, Spider, Minesweeper' },

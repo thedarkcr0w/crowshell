@@ -1,5 +1,7 @@
 //! What the Player remembers: `%LOCALAPPDATA%\CrowShell\player\player.ini`.
 
+use std::path::{Path, PathBuf};
+
 use crate::equalizer::Gains;
 use crate::library;
 
@@ -21,6 +23,8 @@ pub struct Store {
     pub gains: Gains,
     /// Which visualization.
     pub visual: usize,
+    /// Subtitles are shown when a film has some.
+    pub subtitles: bool,
 }
 
 impl Default for Store {
@@ -32,6 +36,7 @@ impl Default for Store {
             equalizer: false,
             gains: [0.0; 10],
             visual: 0,
+            subtitles: true,
         }
     }
 }
@@ -61,6 +66,7 @@ impl Store {
                     }
                 }
                 "visual" => s.visual = v.parse().unwrap_or(0),
+                "subtitles" => s.subtitles = v != "false",
                 _ => {}
             }
         }
@@ -70,7 +76,7 @@ impl Store {
     pub fn to_text(&self) -> String {
         let gains: Vec<String> = self.gains.iter().map(|g| format!("{g:.1}")).collect();
         format!(
-            "volume = {:.3}\nshuffle = {}\nrepeat = {}\nequalizer = {}\ngains = {}\nvisual = {}\n",
+            "volume = {:.3}\nshuffle = {}\nrepeat = {}\nequalizer = {}\ngains = {}\nvisual = {}\nsubtitles = {}\n",
             self.volume,
             self.shuffle,
             match self.repeat {
@@ -80,7 +86,8 @@ impl Store {
             },
             self.equalizer,
             gains.join(","),
-            self.visual
+            self.visual,
+            self.subtitles
         )
     }
 
@@ -100,9 +107,86 @@ impl Store {
     }
 }
 
+/// Where films (and long recordings) were left: `positions`, the last one first.
+#[derive(Default)]
+pub struct Positions {
+    all: Vec<(PathBuf, f64)>,
+}
+
+impl Positions {
+    /// So many are remembered.
+    const MOST: usize = 200;
+
+    pub fn parse(text: &str) -> Self {
+        let line = |l: &str| {
+            let (at, path) = l.split_once('\t')?;
+            Some((PathBuf::from(path), at.parse().ok()?))
+        };
+        Self {
+            all: text.lines().filter_map(line).collect(),
+        }
+    }
+
+    fn to_text(&self) -> String {
+        let line = |(p, at): &(PathBuf, f64)| format!("{at:.1}\t{}\n", p.display());
+        self.all.iter().map(line).collect()
+    }
+
+    pub fn load() -> Self {
+        library::home()
+            .and_then(|h| std::fs::read_to_string(h.join("positions")).ok())
+            .map(|t| Self::parse(&t))
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let Some(h) = library::home() else { return };
+        let _ = std::fs::create_dir_all(&h);
+        if let Err(e) = std::fs::write(h.join("positions"), self.to_text()) {
+            eprintln!("positions not kept: {e}");
+        }
+    }
+
+    pub fn of(&self, path: &Path) -> Option<f64> {
+        self.all.iter().find(|p| p.0 == path).map(|p| p.1)
+    }
+
+    /// It was left at a time. Near its beginning or end there is nothing to remember.
+    pub fn keep(&mut self, path: &Path, at: f64, long: f64) {
+        if self.note(path, at, long) {
+            self.save();
+        }
+    }
+
+    fn note(&mut self, path: &Path, at: f64, long: f64) -> bool {
+        let n = self.all.len();
+        self.all.retain(|p| p.0 != path);
+        let matters = at > 30.0 && at < long * 0.95;
+        if matters {
+            self.all.insert(0, (path.to_path_buf(), at));
+            self.all.truncate(Self::MOST);
+        }
+        matters || self.all.len() != n
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_where_a_film_was_left() {
+        let mut p = Positions::default();
+        let (a, b) = (Path::new(r"C:\a b.mp4"), Path::new(r"C:\b.mkv"));
+        assert!(!p.note(a, 10.0, 6000.0)); // just begun
+        assert!(p.note(a, 1200.5, 6000.0));
+        assert!(p.note(b, 60.0, 6000.0));
+        let q = Positions::parse(&p.to_text());
+        assert_eq!((q.of(a), q.of(b)), (Some(1200.5), Some(60.0)));
+        assert!(p.note(a, 5990.0, 6000.0)); // seen to its end
+        assert_eq!(p.of(a), None);
+        assert_eq!(p.all.len(), 1);
+    }
 
     #[test]
     fn round_trip() {
@@ -112,6 +196,7 @@ mod tests {
             repeat: Repeat::One,
             equalizer: true,
             visual: 2,
+            subtitles: false,
             ..Default::default()
         };
         s.gains[3] = -4.5;

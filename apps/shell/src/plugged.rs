@@ -190,7 +190,7 @@ impl App {
             .iter()
             .find_map(|d| now.troubled.iter().find(|t| t.0 == d.0));
         if let Some((_, name, code)) = first
-            && !self.settings.quiet
+            && !self.settings.quiet_now()
         {
             let (what, _) = crow_win32::devices::problem_text(*code);
             let text = format!("{what}. Click to see what helps.");
@@ -251,7 +251,7 @@ impl App {
             };
             if what != PlugIn::Ask {
                 open(&start);
-            } else if !self.settings.quiet {
+            } else if !self.settings.quiet_now() {
                 let text = "Click to open it. Win+X takes it out again safely.";
                 self.device_banner(win, "AutoPlay", d.title(), text.into(), Some(start));
             }
@@ -262,7 +262,7 @@ impl App {
                 PlugIn::Nothing => {}
                 PlugIn::Open => open(&show),
                 PlugIn::Import => open("crowshell-files.exe --import-phone"),
-                PlugIn::Ask if self.settings.quiet => {}
+                PlugIn::Ask if self.settings.quiet_now() => {}
                 PlugIn::Ask => {
                     let text = "Click to see what is on it. (Unlock it first.)".into();
                     self.device_banner(win, "AutoPlay", p.name.clone(), text, Some(show));

@@ -208,6 +208,7 @@ const MI_EJECT: usize = 32;
 const MI_EXTRACT_HERE: usize = 33;
 const MI_EXTRACT_TO: usize = 34;
 const MI_INSIDE: usize = 35;
+const MI_PRINT: usize = 36;
 
 // "Send to", "New" and the folders of the path, by number.
 const MI_COPY_TO: usize = 598;
@@ -4115,6 +4116,10 @@ impl App {
                 } else if preview::is_image(p) {
                     v.insert(1, item(MI_VIEW, '\u{E91B}', "View in Photos", false));
                 }
+                if preview::prints(p) {
+                    let at = v.len() - 5;
+                    v.insert(at, item(MI_PRINT, '\u{E749}', "Print", false));
+                }
                 v
             }
             None => vec![
@@ -5118,6 +5123,16 @@ impl App {
                 }
             }
             MI_VIEW => self.view_picture(&path, false),
+            MI_PRINT => {
+                let mut items = self.model.selection();
+                items.retain(|p| preview::prints(p));
+                if !items.contains(&path) {
+                    items = vec![path];
+                }
+                if let Err(e) = preview::print(&items) {
+                    self.model.note = Some((format!("Can't print: {}", e.message()), true));
+                }
+            }
             MI_NEW_TEXT => self.model.new_text_document(),
             MI_MORE => {
                 let items = self.model.selection();

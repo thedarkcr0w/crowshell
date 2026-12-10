@@ -158,6 +158,11 @@ pub enum Action {
     LockKey,
     /// Win+L: lock. Not left to Windows: pressing it for the user (the replay) may not count.
     Lock,
+    /// The words in a part of the screen, a film of it.
+    ReadText,
+    Film,
+    /// A film of the display, right away; or the end of the one that is being made.
+    FilmNow,
 }
 
 impl Action {
@@ -220,7 +225,10 @@ impl Action {
             71 => Action::Gadgets,
             72 => Action::SwitchStay,
             73 => Action::Language,
-            43 => Action::LockKey,
+            46 => Action::LockKey,
+            43 => Action::ReadText,
+            44 => Action::Film,
+            45 => Action::FilmNow,
             100..=109 => Action::DockApp((w - 100) as u8),
             120..=129 => Action::NewWindow((w - 120) as u8),
             _ => return None,
@@ -287,7 +295,10 @@ impl Action {
             Action::Gadgets => 71,
             Action::SwitchStay => 72,
             Action::Language => 73,
-            Action::LockKey => 43,
+            Action::LockKey => 46,
+            Action::ReadText => 43,
+            Action::Film => 44,
+            Action::FilmNow => 45,
             Action::DockApp(i) => 100 + (i as usize).min(9),
             Action::NewWindow(i) => 120 + (i as usize).min(9),
         }
@@ -310,15 +321,16 @@ impl Action {
     fn for_shift_key(vk: u32) -> Option<Self> {
         match vk {
             0x53 => Some(Action::Screenshot), // S
+            0x54 => Some(Action::ReadText),   // T
+            0x52 => Some(Action::Film),       // R
             0x09 => Some(Action::Flip),       // Tab
             0x25 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveLeft),
             0x27 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveRight),
             _ if !SNAP.load(Ordering::SeqCst) => None, // Explorer's
             0x26 => Some(Action::Taller),
             0x28 => Some(Action::LessTall),
-            0x54 => Some(Action::PreviousTile), // T
-            0x4D => Some(Action::RestoreAll),   // M
-            0x56 => Some(Action::Calendar),     // V: the notifications
+            0x4D => Some(Action::RestoreAll), // M
+            0x56 => Some(Action::Calendar),   // V: the notifications
             0x31..=0x39 => Some(Action::NewWindow((vk - 0x31) as u8)),
             0x30 => Some(Action::NewWindow(9)),
             _ => None,
@@ -512,6 +524,13 @@ impl LoneWin {
     pub fn take_chord(&mut self, vk: u32) -> Verdict {
         self.swallow_up = Some(vk);
         Verdict::Do(Action::Tasks)
+    }
+
+    /// Win+Alt+R (checked by the caller): taken, and no launcher when Win is let go.
+    pub fn take_film(&mut self, vk: u32) -> Verdict {
+        self.swallow_up = Some(vk);
+        self.consumed = true;
+        Verdict::Do(Action::FilmNow)
     }
 }
 
@@ -1025,10 +1044,22 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 && key_held(VK_SHIFT)
                 && !key_held(VK_MENU)
                 && dock_responding();
+            // Win+Alt+R films the screen, or stops; in a game too.
+            let film_chord = pressed
+                && info.vkCode == 0x52
+                && enabled
+                && (state.down.is_some()
+                    || key_held(VIRTUAL_KEY(VK_LWIN as u16))
+                    || key_held(VIRTUAL_KEY(VK_RWIN as u16)))
+                && key_held(VK_MENU)
+                && !key_held(VK_CONTROL)
+                && dock_responding();
             let was_down = state.down;
             state.shift_before = key_held(VK_SHIFT);
             let verdict = if tasks_chord {
                 state.take_chord(info.vkCode)
+            } else if film_chord {
+                state.take_film(info.vkCode)
             } else {
                 state.key(info.vkCode, pressed, take_over)
             };
@@ -1303,11 +1334,11 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=43).chain(60..=73).chain(100..=109).chain(120..=129) {
+        for w in (0..=46).chain(60..=73).chain(100..=109).chain(120..=129) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(44), None);
+        assert_eq!(Action::from_wparam(47), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));
@@ -1362,6 +1393,12 @@ mod tests {
         assert_eq!(s.key(VK_LWIN, false, true), Verdict::Pass);
         // Ctrl+Shift+Esc.
         assert_eq!(s.take_chord(0x1B), Verdict::Do(Action::Tasks));
+        // Alt, Win, R: a film, and neither Run nor the launcher.
+        let mut f = LoneWin::new();
+        assert_eq!(f.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(f.take_film(0x52), Verdict::Do(Action::FilmNow));
+        assert_eq!(f.key(0x52, false, true), Verdict::Swallow);
+        assert_eq!(f.key(VK_LWIN, false, true), Verdict::Swallow);
         assert_eq!(s.key(0x1B, false, false), Verdict::Swallow);
     }
 

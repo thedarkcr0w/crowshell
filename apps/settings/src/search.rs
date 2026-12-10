@@ -251,6 +251,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Focus border", "frame keyboard visible", SEC_ACCESS),
     ("Flash instead of a sound", "visual bell sound sentry deaf hearing captions", SEC_ACCESS),
     ("Print Screen", "screenshot key snipping", SEC_ACCESS),
+    ("Show the screenshot afterwards", "snip card editor crop draw thumbnail", SEC_ACCESS),
     ("Character map", "special characters symbols charmap", SEC_ACCESS),
     ("Voices", "text to speech read aloud narrator david zira", SEC_SPEECH),
     ("Speech recognition", "dictation voice typing languages", SEC_SPEECH),

@@ -1,15 +1,21 @@
-//! CrowShell Clock: stopwatch, timer and alarms.
+//! CrowShell Clock: stopwatch, timers, alarms, the time elsewhere, and focus sessions.
 //!
 //! Space starts and pauses, L takes a lap, R starts over; digits set the timer, Enter starts
-//! it. Alarms and the timer ring while Clock is open, also minimized; closing it says so.
+//! it. Alarms and timers ring though Clock is closed: the dock starts it again in time (what
+//! is to come is in `clock-next`, see `due.rs`). Without the dock, closing it asks.
 //!
 //! ```text
-//! crowshell-clock [stopwatch|timer|alarm]
+//! crowshell-clock [stopwatch|timer|alarm|world|focus]
+//! crowshell-clock --ring          what the dock starts: rings what is due, or ends at once
 //! crowshell-clock --snapshot out.png [page]
 //! ```
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
+
+mod due;
+mod focus;
+mod world;
 
 use std::f32::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
@@ -24,10 +30,14 @@ use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, GREEN, MUTED, TEXT};
 use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, Ui};
 use crow_win32::clock::{self, LocalTime};
 use crow_win32::msg::*;
-use crow_win32::{console, dpi, record};
+use crow_win32::{Hwnd, console, dpi, record};
+
+use due::{What, unix};
+use focus::{Focus, Turn};
+use world::World;
 
 const CLASS: &str = "CrowShell.Clock";
-const SIZE: (f32, f32) = (420.0, 600.0);
+const SIZE: (f32, f32) = (520.0, 620.0);
 const TITLE_H: f32 = 46.0;
 
 const TAB: u16 = 1;
@@ -39,6 +49,7 @@ const GONE: u16 = 6;
 const DAY: u16 = 7;
 const PART: u16 = 8;
 const ASK: u16 = 9;
+const CHIP: u16 = 10;
 
 const D_GO: usize = 1;
 const D_LAP: usize = 2;
@@ -47,14 +58,21 @@ const D_ADD: usize = 4;
 const D_STOP: usize = 5;
 const D_SNOOZE: usize = 6;
 const D_MORE: usize = 7;
+const D_NEW: usize = 8;
 
 /// Drawing what runs, while it is seen.
 const T_TICK: usize = 1;
 /// The next thing that rings.
 const T_DUE: usize = 2;
+/// Something is due right at the start.
+const T_START: usize = 3;
 
 const SNOOZE: Duration = Duration::from_secs(5 * 60);
 const PRESETS: [u32; 7] = [1, 3, 5, 10, 15, 30, 60];
+/// So many timers at once.
+const TIMERS: usize = 10;
+/// What came while nobody could ring still rings this many seconds later.
+const LATE: u64 = 30 * 60;
 const DAYS: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,13 +80,17 @@ enum Page {
     Stopwatch,
     Timer,
     Alarm,
+    World,
+    Focus,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str); 3] = [
+    const ALL: [(Self, &'static str); 5] = [
         (Self::Stopwatch, "Stopwatch"),
         (Self::Timer, "Timer"),
         (Self::Alarm, "Alarm"),
+        (Self::World, "World"),
+        (Self::Focus, "Focus"),
     ];
 
     fn by_name(s: &str) -> Option<Self> {
@@ -94,6 +116,58 @@ impl Run {
             Some(t) => self.before += t.elapsed(),
             None => self.since = Some(Instant::now()),
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Timer {
+    /// How long it is set to, in seconds.
+    set: u32,
+    /// When it rings, or (paused) how long it still has.
+    ends: Option<Instant>,
+    left: Option<Duration>,
+}
+
+impl Timer {
+    fn new(set: u32) -> Self {
+        Self {
+            set,
+            ends: None,
+            left: None,
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.ends.is_none() && self.left.is_none()
+    }
+
+    fn time(&self) -> Duration {
+        match (self.ends, self.left) {
+            (Some(t), _) => t.saturating_duration_since(Instant::now()),
+            (_, Some(d)) => d,
+            _ => Duration::from_secs(self.set.into()),
+        }
+    }
+
+    fn toggle(&mut self) {
+        if let Some(t) = self.ends.take() {
+            self.left = Some(t.saturating_duration_since(Instant::now()));
+        } else {
+            let d = self.left.take();
+            let d = d.unwrap_or(Duration::from_secs(self.set.into()));
+            if !d.is_zero() {
+                self.ends = Some(Instant::now() + d);
+            }
+        }
+    }
+}
+
+/// Seconds, as a clock shows them.
+fn digits(s: u32) -> String {
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
     }
 }
 
@@ -157,12 +231,15 @@ struct Clock {
     watch: Run,
     laps: Vec<Duration>,
     lap_scroll: f32,
-    /// How long the timer is set to, in seconds, and what was typed for it.
-    set: u32,
+    /// One at least; which is shown, and what was typed for it.
+    timers: Vec<Timer>,
+    cur: usize,
     typed: String,
-    /// When the timer rings, or (paused) how long it still has.
-    ends: Option<Instant>,
-    left: Option<Duration>,
+    world: World,
+    focus: Focus,
+    /// What was due when Clock was started, and what rang while nobody heard.
+    start: Option<String>,
+    missed: Option<String>,
     alarms: Vec<Alarm>,
     open: Option<usize>,
     snooze: Option<Instant>,
@@ -186,10 +263,13 @@ impl Clock {
             watch: Run::default(),
             laps: Vec::new(),
             lap_scroll: 0.0,
-            set: 300,
+            timers: vec![Timer::new(300)],
+            cur: 0,
             typed: String::new(),
-            ends: None,
-            left: None,
+            world: World::default(),
+            focus: Focus::default(),
+            start: None,
+            missed: None,
             alarms: Vec::new(),
             open: None,
             snooze: None,
@@ -201,10 +281,47 @@ impl Clock {
         })
     }
 
+    fn timer(&mut self) -> &mut Timer {
+        self.cur = self.cur.min(self.timers.len() - 1);
+        &mut self.timers[self.cur]
+    }
+
+    /// A timer goes, unless it is the only one.
+    fn drop_timer(&mut self, i: usize) {
+        let t = &mut self.timers[i];
+        (t.ends, t.left) = (None, None);
+        if self.timers.len() > 1 {
+            self.timers.remove(i);
+            if self.cur > i {
+                self.cur -= 1;
+            }
+            self.cur = self.cur.min(self.timers.len() - 1);
+        }
+    }
+
     fn load(&mut self, s: &str) {
         for line in s.lines() {
             match line.split_once('=') {
-                Some(("timer", v)) => self.set = v.parse().unwrap_or(300).clamp(1, 359_999),
+                Some(("timer", v)) => {
+                    let set = v.parse().unwrap_or(300).clamp(1, 359_999);
+                    self.timers[0] = Timer::new(set);
+                }
+                Some((k @ ("run" | "hold"), v)) => {
+                    let n: Vec<u64> = v.split(' ').filter_map(|n| n.parse().ok()).collect();
+                    let [set, n] = n[..] else { continue };
+                    let mut t = Timer::new(set.clamp(1, 359_999) as u32);
+                    match (k, n.checked_sub(unix())) {
+                        ("hold", _) => t.left = Some(Duration::from_secs(n.clamp(1, 359_999))),
+                        (_, Some(s)) => t.ends = Some(Instant::now() + Duration::from_secs(s)),
+                        // It is over: `due.rs` knows.
+                        _ => continue,
+                    }
+                    if self.timers.len() < TIMERS {
+                        self.timers.push(t);
+                    }
+                }
+                Some(("place", v)) => self.world.load(v),
+                Some(("focus", v)) => self.focus.load(v),
                 Some(("alarm", v)) => {
                     let n: Vec<u32> = v.split(' ').filter_map(|n| n.parse().ok()).collect();
                     if let [at, days, on] = n[..]
@@ -221,10 +338,24 @@ impl Clock {
                 _ => {}
             }
         }
+        if self.timers.len() > 1 {
+            self.timers.remove(0); // the one that only says what was set
+        }
     }
 
     fn to_text(&self) -> String {
-        let mut s = format!("timer={}\n", self.set);
+        let set = self.timers.get(self.cur).map_or(300, |t| t.set.max(1));
+        let mut s = format!("timer={set}\n");
+        for t in &self.timers {
+            let left = t.time().as_secs_f32().ceil() as u64;
+            if t.ends.is_some() {
+                s.push_str(&format!("run={} {}\n", t.set, unix() + left));
+            } else if t.left.is_some() {
+                s.push_str(&format!("hold={} {left}\n", t.set));
+            }
+        }
+        s.push_str(&self.focus.to_text());
+        s.push_str(&self.world.to_text());
         for a in &self.alarms {
             s.push_str(&format!("alarm={} {} {}\n", a.at, a.days, u8::from(a.on)));
         }
@@ -239,6 +370,98 @@ impl Clock {
         if let Err(e) = std::fs::write(p, self.to_text()) {
             eprintln!("{}: {e}", p.display());
         }
+    }
+
+    /// All that is still to ring.
+    fn to_come(&self) -> Vec<(u64, What)> {
+        let (now, at) = (Instant::now(), unix());
+        let of = |t: Instant| at + t.saturating_duration_since(now).as_secs_f32().ceil() as u64;
+        let mut v: Vec<(u64, What)> = self
+            .timers
+            .iter()
+            .filter_map(|t| Some((of(t.ends?), What::Timer(t.set))))
+            .collect();
+        v.extend(self.snooze.map(|t| (of(t), What::Snooze)));
+        let t = clock::now();
+        let day = clock::weekday(t.year(), t.month(), t.day());
+        let s = seconds(&t);
+        v.extend(self.alarms.iter().filter_map(|a| {
+            let until = a.until(day, s)?;
+            Some((at + u64::from(until), What::Alarm(a.at, a.days)))
+        }));
+        v
+    }
+
+    /// What came while Clock was closed. Whether anything did.
+    fn came(&mut self, all: &[(u64, What)]) -> bool {
+        for (at, what) in all {
+            let text = match *what {
+                What::Alarm(m, days) => {
+                    for a in &mut self.alarms {
+                        if days == 0 && (a.at, a.days) == (m, 0) {
+                            a.on = false;
+                        }
+                    }
+                    self.page = Page::Alarm;
+                    hhmm(m)
+                }
+                What::Timer(_) => {
+                    self.page = Page::Timer;
+                    "Time is up".into()
+                }
+                What::Snooze => "Time to get up".into(),
+            };
+            if unix().saturating_sub(*at) <= LATE {
+                self.start = Some(text);
+            } else if let Some(t) = clock::from_file_time((at + 11_644_473_600) * 10_000_000) {
+                let day = String::from_utf16_lossy(&t.month_day());
+                let time = String::from_utf16_lossy(&t.time_short());
+                self.missed = Some(format!("It would have rung on {day} at {time}"));
+            }
+        }
+        if !all.is_empty() {
+            self.save();
+        }
+        !all.is_empty()
+    }
+
+    /// "Do not disturb" goes with the focus session; it ends by itself, whatever becomes of
+    /// Clock.
+    fn hush(&self, cx: &Cx<'_>) {
+        if cx.win.is_none() {
+            return;
+        }
+        let left = |t: Instant| t.saturating_duration_since(Instant::now()).as_secs();
+        let until = self.focus.quiet_until().map_or(0, |t| unix() + left(t) + 1);
+        let mut s = crow_config::Settings::load();
+        if s.quiet_until != until {
+            s.quiet_until = until;
+            if let Err(e) = s.save() {
+                eprintln!("settings: {e}");
+            }
+            crow_ui::glass::tell();
+        }
+    }
+
+    /// Work or rest is over.
+    fn focus_turns(&mut self, cx: &Cx<'_>, turn: Option<Turn>) {
+        if turn.is_some() && !self.hidden_test(cx) {
+            let media = Path::new(r"C:\Windows\Media");
+            record::play(&media.join("chimes.wav"), false);
+        }
+        if turn.is_some() {
+            self.page = Page::Focus;
+            if let Some(w) = cx.win {
+                w.set_visible(true);
+            }
+        }
+        self.hush(cx);
+        self.save();
+    }
+
+    /// Nothing is heard of a check.
+    fn hidden_test(&self, cx: &Cx<'_>) -> bool {
+        cx.win.is_none() || std::env::var_os("CROWSHELL_TEST_MONITOR").is_some()
     }
 
     /// Seconds until the next alarm, and which it is.
@@ -257,23 +480,28 @@ impl Clock {
     fn arm(&mut self, cx: &Cx<'_>) {
         let running = match self.page {
             Page::Stopwatch => self.watch.since.is_some(),
-            Page::Timer => self.ends.is_some(),
+            Page::Timer => self.timers.iter().any(|t| t.ends.is_some()),
+            Page::Focus => self.focus.session.is_some(),
+            Page::World => true,
             Page::Alarm => false,
         };
         if running && !self.hidden {
-            let ms = if self.page == Page::Stopwatch {
-                31
-            } else {
-                200
+            let ms = match self.page {
+                Page::Stopwatch => 31,
+                Page::World => clock::now().ms_until_next_minute() + 50,
+                _ => 200,
             };
             cx.timer(T_TICK, ms);
         } else {
             cx.stop(T_TICK);
         }
         let now = Instant::now();
-        let due = [self.ends, self.snooze]
-            .into_iter()
-            .flatten()
+        let due = self
+            .timers
+            .iter()
+            .filter_map(|t| t.ends)
+            .chain(self.snooze)
+            .chain(self.focus.session.map(|s| s.ends))
             .map(|t| t.saturating_duration_since(now))
             .chain(
                 self.next_alarm()
@@ -291,9 +519,21 @@ impl Clock {
     /// Rings what is due.
     fn due(&mut self, cx: &Cx<'_>) {
         let now = Instant::now();
-        if self.ends.is_some_and(|t| t <= now) {
-            self.ends = None;
-            self.ring(cx, "Time is up".into());
+        for i in (0..self.timers.len()).rev() {
+            let t = self.timers[i];
+            if t.ends.is_some_and(|t| t <= now) {
+                let text = match self.timers.len() {
+                    1 => "Time is up".into(),
+                    _ => format!("{} are over", digits(t.set)),
+                };
+                self.drop_timer(i);
+                self.ring(cx, text);
+                self.save();
+            }
+        }
+        if self.focus.session.is_some_and(|s| s.ends <= now) {
+            let turn = self.focus.turn(now);
+            self.focus_turns(cx, turn);
         }
         if self.snooze.is_some_and(|t| t <= now) {
             self.snooze = None;
@@ -323,49 +563,45 @@ impl Clock {
     fn ring(&mut self, cx: &Cx<'_>, text: String) {
         self.ringing = Some(text);
         if let Some(w) = cx.win {
-            let media = Path::new(r"C:\Windows\Media");
-            record::play(&media.join("Alarm01.wav"), true);
-            // Seen again, but the keyboard stays where it is.
+            if !self.hidden_test(cx) {
+                let media = Path::new(r"C:\Windows\Media");
+                record::play(&media.join("Alarm01.wav"), true);
+            }
+            // Seen again, above the others, but the keyboard stays where it is.
             w.set_visible(true);
+            w.raise_topmost();
         }
     }
 
-    fn stop_ringing(&mut self) {
+    fn stop_ringing(&mut self, cx: &Cx<'_>) {
         if self.ringing.take().is_some() {
             record::quiet();
+            if let Some(w) = cx.win
+                && !w.hwnd().is_minimized()
+                && let Some(r) = w.hwnd().rect()
+            {
+                w.place(r, false);
+            }
         }
     }
 
-    /// Something rings if Clock stays open.
+    /// Something is to ring.
     fn waiting(&self) -> bool {
-        self.ends.is_some() || self.snooze.is_some() || self.alarms.iter().any(|a| a.on)
-    }
-
-    fn timer_left(&self) -> Duration {
-        match (self.ends, self.left) {
-            (Some(t), _) => t.saturating_duration_since(Instant::now()),
-            (_, Some(d)) => d,
-            _ => Duration::from_secs(self.set.into()),
-        }
+        self.timers.iter().any(|t| t.ends.is_some())
+            || self.snooze.is_some()
+            || self.alarms.iter().any(|a| a.on)
     }
 
     fn go(&mut self) {
         match self.page {
             Page::Stopwatch => self.watch.toggle(),
             Page::Timer => {
-                if let Some(t) = self.ends.take() {
-                    self.left = Some(t.saturating_duration_since(Instant::now()));
-                } else {
-                    let d = self.left.take();
-                    let d = d.unwrap_or(Duration::from_secs(self.set.into()));
-                    if !d.is_zero() {
-                        self.ends = Some(Instant::now() + d);
-                    }
-                    self.typed.clear();
-                    self.save();
-                }
+                self.timer().toggle();
+                self.typed.clear();
+                self.save();
             }
-            Page::Alarm => {}
+            Page::Focus if self.focus.session.is_none() => self.focus.start(Instant::now()),
+            _ => {}
         }
     }
 
@@ -375,8 +611,11 @@ impl Clock {
                 self.watch = Run::default();
                 self.laps.clear();
             }
-            Page::Timer => (self.ends, self.left) = (None, None),
-            Page::Alarm => {}
+            Page::Timer => {
+                self.drop_timer(self.cur);
+                self.save();
+            }
+            _ => {}
         }
     }
 
@@ -387,7 +626,7 @@ impl Clock {
         }
     }
 
-    fn act(&mut self, c: usize) {
+    fn act(&mut self, c: usize, cx: &Cx<'_>) {
         match c {
             D_GO => self.go(),
             D_LAP => self.lap(),
@@ -404,20 +643,27 @@ impl Clock {
                 self.save();
             }
             D_STOP => {
-                self.stop_ringing();
-                self.left = None;
+                self.stop_ringing(cx);
             }
             D_SNOOZE => {
-                self.stop_ringing();
+                self.stop_ringing(cx);
                 self.snooze = Some(Instant::now() + SNOOZE);
             }
             D_MORE => {
                 let more = Duration::from_secs(60);
-                if let Some(t) = &mut self.ends {
+                let t = self.timer();
+                if let Some(t) = &mut t.ends {
                     *t += more;
-                } else if let Some(d) = &mut self.left {
+                } else if let Some(d) = &mut t.left {
                     *d += more;
                 }
+                self.save();
+            }
+            D_NEW if self.timers.len() < TIMERS => {
+                let set = self.timer().set;
+                self.timers.push(Timer::new(set));
+                self.cur = self.timers.len() - 1;
+                self.typed.clear();
             }
             _ => {}
         }
@@ -425,10 +671,10 @@ impl Clock {
 
     /// The timer's time as it is typed: 130 is a minute and a half.
     fn type_time(&mut self, c: char) {
-        if self.ends.is_some() {
+        if self.timer().ends.is_some() {
             return;
         }
-        self.left = None;
+        self.timer().left = None;
         if c == '\u{8}' {
             self.typed.pop();
         } else {
@@ -438,16 +684,20 @@ impl Clock {
             self.typed.push(c);
         }
         let n: u32 = self.typed.parse().unwrap_or(0);
-        self.set = (n / 10_000 * 3600 + n / 100 % 100 * 60 + n % 100).min(359_999);
+        self.timer().set = (n / 10_000 * 3600 + n / 100 % 100 * 60 + n % 100).min(359_999);
     }
 
     /// The wheel over hours, minutes or seconds.
     fn turn(&mut self, part: usize, by: i32) {
-        if self.page == Page::Timer && self.ends.is_none() {
-            self.left = None;
+        if self.page == Page::Timer {
+            if self.timer().ends.is_some() {
+                return;
+            }
             self.typed.clear();
+            let t = self.timer();
+            t.left = None;
             let step = [3600, 60, 1][part % 3] * by;
-            self.set = (self.set as i32 + step).clamp(0, 359_999) as u32;
+            t.set = (t.set as i32 + step).clamp(0, 359_999) as u32;
         } else if let Some(a) = self.open.and_then(|i| self.alarms.get_mut(i)) {
             let step = [60, 1][part % 2] * by;
             a.at = (i32::from(a.at) + step).rem_euclid(1440) as u16;
@@ -541,16 +791,102 @@ impl Clock {
     }
 
     fn draw_timer(&mut self, ui: &mut Ui<'_, '_>, area: Rect) {
-        let left = self.timer_left();
+        let t = *self.timer();
+        let left = t.time();
         // A second is over when it is over.
         let s = left.as_secs_f32().ceil() as u32;
+        let running = t.ends.is_some();
+        let part = (!t.idle()).then(|| left.as_secs_f32() / t.set.max(1) as f32);
+        let hint = match (running, t.left) {
+            (true, _) => {
+                let t = clock::now();
+                let end = (seconds(&t) + s) / 60 % 1440;
+                format!("Rings at {}", hhmm(end as u16))
+            }
+            (_, Some(_)) => "Paused".into(),
+            _ => "Type a time, or turn the wheel".into(),
+        };
+        self.dial(ui, area, s, part, running, &hint);
+        let cx = area.x + area.w / 2.0;
+        // Hours, minutes, seconds: the wheel turns them.
+        for i in 0..3 {
+            let y = area.y + 126.0;
+            let p = Rect::new(cx - 90.0 + i as f32 * 60.0, y, 60.0, 80.0);
+            ui.hit(p, (PART, i));
+        }
+        let st = ui.st;
+        let y = area.y + 340.0;
+        if t.idle() {
+            self.buttons(ui, area, y, &[("Start", (DO, D_GO), Kind::Primary)]);
+            let w = 48.0;
+            let all = PRESETS.len() as f32 * (w + 6.0) - 6.0;
+            let mut x = cx - all / 2.0;
+            for (i, m) in PRESETS.into_iter().enumerate() {
+                let r = Rect::new(x, y + 58.0, w, 34.0);
+                let on = t.set == m * 60;
+                let c = ui.plate(r, 17.0, (PRESET, i), Kind::Toggle(on));
+                let label = if m == 60 {
+                    "1 h".to_string()
+                } else {
+                    format!("{m} m")
+                };
+                ui.text(&label, &st.small_c, r, c);
+                x += w + 6.0;
+            }
+        } else {
+            let go = if running { "Pause" } else { "Go on" };
+            self.buttons(
+                ui,
+                area,
+                y,
+                &[
+                    (go, (DO, D_GO), Kind::Primary),
+                    ("Stop", (DO, D_RESET), Kind::Normal),
+                ],
+            );
+            let r = Rect::new(cx - 50.0, y + 54.0, 100.0, 30.0);
+            let c = ui.plate(r, 8.0, (DO, D_MORE), Kind::Flat(false));
+            ui.text("+ 1 minute", &st.small_c, r, c);
+        }
+        // The others, and a new one.
+        if self.timers.len() == 1 && t.idle() {
+            return;
+        }
+        let room = self.timers.len() < TIMERS;
+        let n = self.timers.len() + usize::from(room);
+        for i in 0..n {
+            let row = (n - i / 5 * 5).min(5) as f32;
+            let x = cx - (row * 92.0 - 6.0) / 2.0 + (i % 5) as f32 * 92.0;
+            let r = Rect::new(x, y + 112.0 + (i / 5) as f32 * 42.0, 86.0, 36.0);
+            let Some(t) = self.timers.get(i) else {
+                let c = ui.plate(r, 18.0, (DO, D_NEW), Kind::Flat(false));
+                ui.text("+ Timer", &st.small_c, r, c);
+                continue;
+            };
+            let kind = Kind::Toggle(i == self.cur);
+            let c = ui.plate(r, 18.0, (CHIP, i), kind);
+            let c = if t.ends.is_some() { c } else { MUTED };
+            let text = digits(t.time().as_secs_f32().ceil() as u32);
+            ui.text(&text, &st.small_c, r, c);
+        }
+    }
+
+    /// A ring with time in it; which part of it is left, and whether it runs.
+    fn dial(
+        &self,
+        ui: &mut Ui<'_, '_>,
+        area: Rect,
+        s: u32,
+        part: Option<f32>,
+        running: bool,
+        hint: &str,
+    ) {
         let (cx, cy) = (area.x + area.w / 2.0, area.y + 168.0);
         let radius = 142.0;
         let white = |a| Color::rgba(255, 255, 255, a);
         ui.c.stroke_ellipse(cx, cy, radius, radius, white(0.08), 9.0);
-        let running = self.ends.is_some();
-        if running || self.left.is_some() {
-            let part = (left.as_secs_f32() / (self.set.max(1) as f32)).clamp(0.0, 1.0);
+        if let Some(part) = part {
+            let part = part.clamp(0.0, 1.0);
             let n = (part * 120.0).ceil().max(1.0) as usize;
             let v: Vec<(f32, f32)> = (0..=n)
                 .map(|i| {
@@ -566,64 +902,26 @@ impl Clock {
             let color = if running { ACCENT } else { MUTED };
             ui.c.stroke(&v, color, pen);
         }
-        let text = if s >= 3600 {
-            format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-        } else {
-            format!("{:02}:{:02}", s / 60, s % 60)
-        };
+        let text = digits(s);
         let r = Rect::new(cx - 140.0, cy - 42.0, 280.0, 80.0);
         let style = if s >= 3600 { &self.medium } else { &self.huge };
         ui.text(&text, style, r, TEXT);
-        // Hours, minutes, seconds: the wheel turns them.
-        for i in 0..3 {
-            let p = Rect::new(cx - 90.0 + i as f32 * 60.0, cy - 42.0, 60.0, 80.0);
-            ui.hit(p, (PART, i));
-        }
-        let hint = match (running, self.left) {
-            (true, _) => {
-                let t = clock::now();
-                let end = (seconds(&t) + s) / 60 % 1440;
-                format!("Rings at {}", hhmm(end as u16))
-            }
-            (_, Some(_)) => "Paused".into(),
-            _ => "Type a time, or turn the wheel".into(),
-        };
         let st = ui.st;
         let r = Rect::new(cx - 130.0, cy + 36.0, 260.0, 24.0);
-        ui.text(&hint, &st.small_c, r, MUTED);
-        let y = area.y + 340.0;
-        if running || self.left.is_some() {
-            let go = if running { "Pause" } else { "Go on" };
-            self.buttons(
-                ui,
-                area,
-                y,
-                &[
-                    (go, (DO, D_GO), Kind::Primary),
-                    ("Stop", (DO, D_RESET), Kind::Normal),
-                ],
-            );
-            let r = Rect::new(cx - 50.0, y + 54.0, 100.0, 30.0);
-            let c = ui.plate(r, 8.0, (DO, D_MORE), Kind::Flat(false));
-            ui.text("+ 1 minute", &st.small_c, r, c);
+        ui.text(hint, &st.small_c, r, MUTED);
+    }
+
+    fn draw_focus(&mut self, ui: &mut Ui<'_, '_>, area: Rect) {
+        if let Some(s) = self.focus.session {
+            let (left, part) = self.focus.left(Instant::now());
+            let what = if s.resting { "Rest" } else { "Work" };
+            let hint = format!("{what}, {} of {}", s.round, self.focus.rounds);
+            let secs = left.as_secs_f32().ceil() as u32;
+            self.dial(ui, area, secs, Some(part), !s.resting, &hint);
         } else {
-            self.buttons(ui, area, y, &[("Start", (DO, D_GO), Kind::Primary)]);
-            let w = 48.0;
-            let all = PRESETS.len() as f32 * (w + 6.0) - 6.0;
-            let mut x = cx - all / 2.0;
-            for (i, m) in PRESETS.into_iter().enumerate() {
-                let r = Rect::new(x, y + 58.0, w, 34.0);
-                let on = self.set == m * 60;
-                let c = ui.plate(r, 17.0, (PRESET, i), Kind::Toggle(on));
-                let label = if m == 60 {
-                    "1 h".to_string()
-                } else {
-                    format!("{m} m")
-                };
-                ui.text(&label, &st.small_c, r, c);
-                x += w + 6.0;
-            }
+            self.focus.draw_choices(ui, area);
         }
+        self.focus.draw(ui, area, area.y + 340.0);
     }
 
     fn draw_alarms(&mut self, ui: &mut Ui<'_, '_>, area: Rect) {
@@ -679,19 +977,26 @@ impl Clock {
         let b = Rect::new(area.x + area.w / 2.0 - 70.0, y + 6.0, 140.0, 38.0);
         ui.button(b, "New alarm", (DO, D_ADD), Kind::Normal);
         let r = Rect::new(x, area.bottom() - 30.0, w, 24.0);
+        let open = if dock_runs() {
+            ""
+        } else {
+            ". Clock has to stay open"
+        };
         let note = match (self.snooze, self.next_alarm()) {
             (Some(_), _) => "Snoozing".to_string(),
             (_, Some((s, _))) => format!(
-                "Rings in {}. Clock has to stay open.",
+                "Rings in {}{open}",
                 match s {
                     0..60 => "less than a minute".into(),
                     60..3600 => format!("{} min", s / 60),
                     3600..86_400 => format!("{} h {} min", s / 3600, s / 60 % 60),
+                    86_400..172_800 => "a day".into(),
                     _ => format!("{} days", s / 86_400),
                 }
             ),
             _ => String::new(),
         };
+        let note = self.missed.clone().unwrap_or(note);
         ui.text(&note, &st.small_c, r, FAINT);
     }
 
@@ -717,6 +1022,11 @@ impl Clock {
         let b = Rect::new(r.x + 166.0, y, 130.0, 42.0);
         ui.button(b, "In 5 minutes", (DO, D_SNOOZE), Kind::Normal);
     }
+}
+
+/// The dock is there, to start Clock again when something rings.
+fn dock_runs() -> bool {
+    Hwnd::find_by_class("CrowShell.Dock").is_some()
 }
 
 /// With hundredths.
@@ -762,12 +1072,19 @@ impl App for Clock {
             Page::Stopwatch => self.draw_stopwatch(ui, area),
             Page::Timer => self.draw_timer(ui, area),
             Page::Alarm => self.draw_alarms(ui, area),
+            Page::World => self.world.draw(ui, area, &self.large),
+            Page::Focus => self.draw_focus(ui, area),
         }
         self.draw_ringing(ui);
         if self.asking {
+            let why = if self.focus.session.is_some() {
+                "The focus session ends when Clock is closed."
+            } else {
+                "Alarms and timers do not ring when Clock is closed."
+            };
             ui.ask(
                 "Close Clock?",
-                "Alarms and the timer do not ring when Clock is closed.",
+                why,
                 &[
                     ("Cancel", (ASK, 2), Kind::Normal),
                     ("Close", (ASK, 1), Kind::Normal),
@@ -779,18 +1096,64 @@ impl App for Clock {
 
     fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool {
         match ev {
-            Ev::Start => {}
-            Ev::Timer(T_TICK) => return true,
+            Ev::Start => {
+                if self.start.is_some() {
+                    cx.timer(T_START, 200);
+                }
+            }
+            Ev::Timer(T_START) => {
+                cx.stop(T_START);
+                if let Some(text) = self.start.take() {
+                    self.ring(cx, text);
+                }
+            }
+            Ev::Timer(T_TICK) if self.page != Page::World => return true,
+            Ev::Timer(T_TICK) => {}
             Ev::Timer(T_DUE) => {
                 self.due(cx);
                 return true;
             }
             Ev::Click((TAB, i)) => self.page = Page::ALL[i].0,
-            Ev::Click((DO, c)) => self.act(c),
+            Ev::Click((DO, c)) => self.act(c, cx),
             Ev::Click((PRESET, i)) => {
-                self.set = PRESETS[i] * 60;
                 self.typed.clear();
-                self.left = None;
+                *self.timer() = Timer::new(PRESETS[i] * 60);
+            }
+            Ev::Click((CHIP, i)) => {
+                // One that was not started goes.
+                self.cur = i.min(self.timers.len() - 1);
+                let chosen = self.timers[self.cur];
+                self.timers.retain(|t| !t.idle() || *t == chosen);
+                self.cur = self.timers.iter().position(|t| *t == chosen).unwrap_or(0);
+                self.typed.clear();
+            }
+            Ev::Click(focus::GO) => {
+                self.focus.start(Instant::now());
+                self.hush(cx);
+            }
+            Ev::Click(focus::STOP) => {
+                self.focus.stop(Instant::now());
+                self.hush(cx);
+                self.save();
+            }
+            Ev::Click(focus::SKIP) => {
+                self.focus.turn(Instant::now());
+                self.hush(cx);
+                self.save();
+            }
+            Ev::Click(focus::QUIET) => {
+                self.focus.quiet = !self.focus.quiet;
+                self.save();
+            }
+            Ev::Click(id) if self.page == Page::World => {
+                if self.world.click(id) {
+                    self.save();
+                }
+            }
+            Ev::Click(id) if self.page == Page::Focus => {
+                if self.focus.click(id) {
+                    self.save();
+                }
             }
             Ev::Click((ALARM, i)) => self.open = (self.open != Some(i)).then_some(i),
             Ev::Click((SWITCH, i)) => {
@@ -821,7 +1184,10 @@ impl App for Clock {
                 match (b, cx.win) {
                     (0, Some(w)) => w.hwnd().minimize(),
                     (1, _) => {
-                        (self.ends, self.snooze) = (None, None);
+                        if !dock_runs() {
+                            self.timers.iter_mut().for_each(|t| t.ends = None);
+                            self.snooze = None;
+                        }
                         self.asking = true; // asked already
                         cx.close();
                     }
@@ -833,28 +1199,64 @@ impl App for Clock {
                     self.turn(p % 10, notches.signum() as i32);
                     self.save();
                 }
-                _ => self.lap_scroll -= notches * 60.0,
+                Some(id) if self.page == Page::Focus => {
+                    if self.focus.wheel(id, notches.signum() as i32) {
+                        self.save();
+                    }
+                }
+                _ => {
+                    self.lap_scroll -= notches * 60.0;
+                    self.world.scroll -= notches * 60.0;
+                }
             },
+            Ev::Down {
+                x,
+                id: Some(world::BOX),
+                clicks,
+                ..
+            } => {
+                if let Some(f) = &mut self.world.find {
+                    f.press(x, clicks, cx);
+                }
+            }
+            Ev::Move { x, .. } => {
+                let f = self.world.find.as_mut();
+                return f.is_some_and(|f| f.moved(x, cx));
+            }
+            Ev::Up { .. } => {
+                if let Some(f) = &mut self.world.find {
+                    f.release();
+                }
+                return false;
+            }
             Ev::Down {
                 button: Button::Left,
                 ..
             } => return false,
             Ev::Key(vk) => {
                 let letter = vk as u8 as char;
+                if self.page == Page::World && self.world.find.is_some() && !self.asking {
+                    let (wanted, changed) = self.world.key(vk, cx);
+                    if changed {
+                        self.save();
+                    }
+                    return wanted;
+                }
                 match vk {
                     _ if cx.mods.alt || cx.mods.ctrl => return false,
                     k if k == VK_ESCAPE.0 => {
                         if self.asking {
                             self.asking = false;
                         } else {
-                            self.stop_ringing();
+                            self.stop_ringing(cx);
                         }
                     }
                     0x20 | 0x0D => {
                         if self.ringing.is_some() {
-                            self.act(D_STOP);
+                            self.act(D_STOP, cx);
                         } else {
                             self.go();
+                            self.hush(cx);
                         }
                     }
                     k if k == VK_BACK.0 && self.page == Page::Timer => self.type_time('\u{8}'),
@@ -863,16 +1265,30 @@ impl App for Clock {
                     _ => return false,
                 }
             }
+            Ev::Char(c) if self.page == Page::World => return self.world.char(c, cx),
             Ev::Char(c) if c.is_ascii_digit() && self.page == Page::Timer => self.type_time(c),
             Ev::Hidden => self.hidden = true,
             Ev::Focus(on) => self.hidden &= !on,
             Ev::Close => {
                 self.save();
-                if self.waiting() && !self.asking {
+                let lost = self.waiting() && !dock_runs() || self.focus.session.is_some();
+                if lost && !self.asking {
                     self.asking = true;
                     return true;
                 }
                 record::quiet();
+                return false;
+            }
+            Ev::End => {
+                if self.focus.session.is_some() {
+                    self.focus.stop(Instant::now());
+                    self.hush(cx);
+                }
+                self.save();
+                if let Some(p) = &self.file {
+                    due::write(p, &self.to_come());
+                    crow_ui::glass::tell(); // the dock looks at it
+                }
                 return false;
             }
             _ => return false,
@@ -890,6 +1306,17 @@ fn main() -> ExitCode {
     let _com = crow_win32::com::init_sta().ok();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let shot = app::snapshot_arg(&mut args);
+    let ring = args.first().is_some_and(|a| a == "--ring");
+    // There is one Clock: two would ring twice.
+    if shot.is_none()
+        && std::env::var_os("CROWSHELL_TEST_MONITOR").is_none()
+        && let Some(open) = Hwnd::find_by_class(CLASS)
+    {
+        if !ring {
+            open.activate();
+        }
+        return ExitCode::SUCCESS;
+    }
     let page = args
         .first()
         .and_then(|a| Page::by_name(a))
@@ -901,14 +1328,33 @@ fn main() -> ExitCode {
             c.watch.before = Duration::from_millis(83_470);
             c.laps = [21_120, 40_900, 65_300].map(Duration::from_millis).to_vec();
             if args.get(1).is_some() {
-                c.set = 300;
-                c.ends = Some(Instant::now() + Duration::from_secs(201));
+                let soon = |s| Some(Instant::now() + Duration::from_secs(s));
+                for (set, left) in [(300, 201), (1500, 1204), (36_000, 9_000)] {
+                    let mut t = Timer::new(set);
+                    t.ends = soon(left);
+                    c.timers.push(t);
+                }
+                c.timers[0].left = Some(Duration::from_secs(95));
+                c.cur = 1;
+                c.focus.start(Instant::now() - Duration::from_secs(380));
+            }
+            for (name, key) in [
+                ("New York", "Eastern Standard Time"),
+                ("Tokyo", "Tokyo Standard Time"),
+                ("Nowhere", "x"),
+            ] {
+                c.world.add(name, key);
             }
             for (at, days, on) in [(390, 0b011_1110, true), (570, 0b100_0001, false)] {
                 c.alarms.push(Alarm { at, days, on });
             }
             c.open = Some(0);
-            return app::snapshot(&out, SIZE, &r, &mut c, |_| ());
+            return app::snapshot(&out, SIZE, &r, &mut c, |d| {
+                if page == Page::World && args.len() > 1 {
+                    d.click((23, 0));
+                    d.type_text(&args[1]);
+                }
+            });
         }
         let file = std::env::var_os("LOCALAPPDATA")
             .map(|d| PathBuf::from(d).join("CrowShell").join("clock"));
@@ -918,15 +1364,24 @@ fn main() -> ExitCode {
         {
             c.load(&s);
         }
+        let due = c.file.as_deref().map(due::take).unwrap_or_default();
+        if !c.came(&due) && ring {
+            return Ok(());
+        }
         let o = app::Options {
             class: CLASS,
             title: "Clock".into(),
             size: SIZE,
-            min: (380.0, 520.0),
+            min: (500.0, 520.0),
             caption: TITLE_H,
             backend: Backend::Software,
         };
-        app::run(o, r, c)
+        // The dock's: seen, but the keyboard stays where it is.
+        if ring {
+            app::run_quietly(o, r, c)
+        } else {
+            app::run(o, r, c)
+        }
     };
     match go() {
         Ok(()) => ExitCode::SUCCESS,
@@ -970,23 +1425,62 @@ mod tests {
         for d in "13005".chars() {
             c.type_time(d);
         }
-        assert_eq!(c.set, 3600 + 30 * 60 + 5);
+        assert_eq!(c.timer().set, 3600 + 30 * 60 + 5);
         c.type_time('\u{8}');
-        assert_eq!(c.set, 13 * 60);
+        assert_eq!(c.timer().set, 13 * 60);
         c.turn(1, 1);
-        assert_eq!(c.set, 14 * 60);
+        assert_eq!(c.timer().set, 14 * 60);
         c.go();
-        assert!(c.ends.is_some());
+        assert!(c.timer().ends.is_some());
         c.go();
-        assert!(c.left.is_some_and(|d| d > Duration::from_secs(839)));
+        assert!(c.timer().left.is_some_and(|d| d > Duration::from_secs(839)));
         c.reset();
-        assert_eq!(c.timer_left(), Duration::from_secs(840));
+        assert_eq!(c.timer().time(), Duration::from_secs(840));
+    }
+
+    #[test]
+    fn several_timers() {
+        let mut c = new();
+        c.timer().toggle();
+        let mut t = Timer::new(60);
+        t.left = Some(Duration::from_secs(20));
+        c.timers.push(t);
+        let mut d = new();
+        d.load(&c.to_text());
+        assert_eq!(d.timers.len(), 2);
+        assert!(d.timers[0].ends.is_some() && d.timers[0].time() > Duration::from_secs(298));
+        assert_eq!(d.timers[1], t);
+        assert_eq!(d.to_come().len(), 1);
+        // The shown one goes: the other is shown.
+        d.cur = 1;
+        d.drop_timer(1);
+        assert_eq!((d.timers.len(), d.cur), (1, 0));
+        d.drop_timer(0);
+        assert!(d.timers.len() == 1 && d.timers[0].idle());
+        // One that ended while Clock was closed does not come back.
+        let mut e = new();
+        e.load("timer=30\nrun=60 1000\n");
+        assert_eq!(e.timers, [Timer::new(30)]);
+    }
+
+    #[test]
+    fn what_came_while_closed() {
+        let mut c = new();
+        let a = |at, days| Alarm { at, days, on: true };
+        c.alarms = vec![a(420, 0), a(421, 1)];
+        assert!(!c.came(&[]));
+        assert!(c.came(&[(unix() - 5, What::Alarm(420, 0))]));
+        assert!(c.start.is_some() && c.missed.is_none());
+        assert_eq!((c.alarms[0].on, c.alarms[1].on), (false, true));
+        c.start = None;
+        assert!(c.came(&[(unix() - 5 * 3600, What::Timer(60))]));
+        assert!(c.start.is_none() && c.missed.is_some());
     }
 
     #[test]
     fn comes_back() {
         let mut c = new();
-        c.set = 42;
+        c.timer().set = 42;
         c.alarms.push(Alarm {
             at: 431,
             days: 3,
@@ -994,7 +1488,7 @@ mod tests {
         });
         let mut d = new();
         d.load(&c.to_text());
-        assert_eq!((d.set, d.alarms), (42, c.alarms));
+        assert_eq!((d.timer().set, d.alarms), (42, c.alarms));
         d = new();
         d.load("alarm=9999 1 1\nalarm=x\n");
         assert!(d.alarms.is_empty());

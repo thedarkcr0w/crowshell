@@ -31,6 +31,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod aero;
+mod alarms;
 mod app_list;
 mod appear;
 mod apps;
@@ -2189,7 +2190,7 @@ impl App {
                     .is_some_and(|t| t.2 == quick_panel::SNIP) =>
             {
                 refresh = false;
-                self.screenshot(win);
+                self.screenshot(win, snip::Mode::Region);
             }
             Pick::Tile => {
                 refresh = false;
@@ -2255,10 +2256,13 @@ impl App {
     }
 
     /// The screenshot tool over the monitor under the cursor.
-    fn screenshot(&mut self, win: Win) {
+    fn screenshot(&mut self, win: Win, mode: snip::Mode) {
         let Some((w, _, mailbox)) = &self.snip else {
             return;
         };
+        if mode == snip::Mode::Film && snip::stop_film() {
+            return;
+        }
         let Some(m) = monitor::cursor()
             .and_then(|(x, y)| monitor::containing(x, y))
             .or_else(monitor::primary)
@@ -2267,6 +2271,7 @@ impl App {
         };
         *mailbox.borrow_mut() = Some(snip::Request {
             monitor: m.monitor,
+            mode,
             reply_to: win,
         });
         w.win().post(snip::SHOW, 0, 0);
@@ -2610,6 +2615,7 @@ impl App {
         }
         self.correct_colors();
         self.check_night(win);
+        self.look_at_alarms(win);
         let rotation = |s: &Settings| (s.wallpaper_rotate, s.wallpaper_seconds);
         if rotation(&old) != rotation(&self.settings) {
             self.arm_wallpaper(win);
@@ -3471,6 +3477,7 @@ impl App {
         }
         self.check_night(win);
         self.minute_passed(win);
+        self.look_at_alarms(win);
         self.remember_desktop();
         self.check_space(win);
         // One-shot, re-armed each minute: the only periodic wake-up in the dock.
@@ -4492,6 +4499,10 @@ impl WindowHandler for App {
                 self.devices_changed(win, m.wparam);
                 None
             }
+            WM_TIMER if m.wparam == alarms::TIMER => {
+                self.look_at_alarms(win);
+                Some(0)
+            }
             WM_TIMER if m.wparam == plugged::TIMER => {
                 self.look_what_is_plugged(win);
                 Some(0)
@@ -4556,7 +4567,10 @@ impl WindowHandler for App {
                         }
                     }
                     Some(Action::Run) => self.toggle_run(win),
-                    Some(Action::Screenshot) => self.screenshot(win),
+                    Some(Action::Screenshot) => self.screenshot(win, snip::Mode::Region),
+                    Some(Action::ReadText) => self.screenshot(win, snip::Mode::Text),
+                    Some(Action::Film) => self.screenshot(win, snip::Mode::Film),
+                    Some(Action::FilmNow) => snip::film_now(),
                     Some(Action::Emoji) => self.toggle_emoji(win),
                     Some(Action::ShowDesktop) => self.show_desktop(),
                     Some(Action::MinimizeAll) => {
@@ -4688,15 +4702,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             snip::SAVED => {
-                let detail = if m.wparam == 1 {
-                    "Copied, and saved to Pictures\\Screenshots"
-                } else {
-                    "Copied to the clipboard"
-                };
-                self.show_osd(
-                    win,
-                    osd::Content::Notice('\u{E722}', "Screenshot taken".into(), detail.into()),
-                );
+                if let Some(said) = snip::said(&m) {
+                    self.show_osd(win, said);
+                }
                 Some(0)
             }
             snip::CLOSED => Some(0),

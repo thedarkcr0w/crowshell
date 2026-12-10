@@ -10,7 +10,8 @@ use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantClear, PropVariantToStringAlloc, PropVariantToUInt64,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{
-    GPS_BESTEFFORT, IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName,
+    GPS_BESTEFFORT, GPS_READWRITE, IPropertyStore, PSCoerceToCanonicalValue,
+    PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName,
 };
 use windows::core::PCWSTR;
 
@@ -63,6 +64,62 @@ pub fn read(path: &Path) -> Option<Tags> {
     })
 }
 
+/// Writes what is different in `new` from `old` into the file. What is empty is taken out.
+/// Worker threads with COM only; an error when the file is in use or of a kind Windows can't
+/// write to.
+/// <https://learn.microsoft.com/en-us/windows/win32/properties/building-property-handlers-property-stores>
+pub fn write(path: &Path, old: &Tags, new: &Tags) -> crate::Result<()> {
+    let w = crate::wide(&path.to_string_lossy());
+    // SAFETY: a NUL-terminated path; the store is released on drop.
+    let store: IPropertyStore =
+        unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_READWRITE) }?;
+    let set = |name: &str, mut v: PROPVARIANT| {
+        let name = crate::wide(name);
+        let mut key = PROPERTYKEY::default();
+        // SAFETY: a NUL-terminated name; the key and the value outlive their calls.
+        unsafe {
+            PSGetPropertyKeyFromName(PCWSTR(name.as_ptr()), &mut key)?;
+            if !v.is_empty() {
+                PSCoerceToCanonicalValue(&key, &mut v)?;
+            }
+            store.SetValue(&key, &v)
+        }
+    };
+    let text = |s: &str| match s.trim() {
+        "" => PROPVARIANT::default(),
+        s => PROPVARIANT::from(s),
+    };
+    let number = |n: u32| match n {
+        0 => PROPVARIANT::default(),
+        n => PROPVARIANT::from(n),
+    };
+    for (name, was, is) in [
+        ("System.Title", &old.title, &new.title),
+        ("System.Music.Artist", &old.artist, &new.artist),
+        (
+            "System.Music.AlbumArtist",
+            &old.album_artist,
+            &new.album_artist,
+        ),
+        ("System.Music.AlbumTitle", &old.album, &new.album),
+        ("System.Music.Genre", &old.genre, &new.genre),
+    ] {
+        if was != is {
+            set(name, text(is))?;
+        }
+    }
+    for (name, was, is) in [
+        ("System.Music.TrackNumber", old.track, new.track),
+        ("System.Media.Year", old.year, new.year),
+    ] {
+        if was != is {
+            set(name, number(is))?;
+        }
+    }
+    // SAFETY: a live store.
+    unsafe { store.Commit() }
+}
+
 fn value<T>(
     store: &IPropertyStore,
     name: &str,
@@ -109,5 +166,37 @@ mod tests {
             assert!((0.2..10.0).contains(&t.seconds), "{t:?}");
         }
         assert!(read(Path::new(r"C:\none.mp3")).is_none());
+    }
+
+    #[test]
+    fn writes_what_changed() {
+        let _com = crate::com::init_sta();
+        let f = std::env::temp_dir().join(format!("crow-tags-{}.mp3", std::process::id()));
+        // Silence: MPEG 1 layer 3, 128 kbit/s, 44.1 kHz.
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        std::fs::write(&f, frame.repeat(80)).unwrap();
+        let old = read(&f).unwrap();
+        let mut new = Tags {
+            title: "Salt".into(),
+            artist: "Ida Nørgaard".into(),
+            album: "Slow Light".into(),
+            genre: "Folk".into(),
+            track: 4,
+            year: 2023,
+            ..old.clone()
+        };
+        write(&f, &old, &new).unwrap();
+        let t = read(&f).unwrap();
+        assert_eq!((&t.title, &t.artist), (&new.title, &new.artist));
+        assert_eq!((&t.album, &t.genre), (&new.album, &new.genre));
+        assert_eq!((t.track, t.year), (4, 2023));
+        new.genre.clear();
+        new.track = 0;
+        write(&f, &t, &new).unwrap();
+        let t = read(&f).unwrap();
+        assert_eq!((t.genre.as_str(), t.track), ("", 0));
+        assert_eq!(t.title, "Salt");
+        let _ = std::fs::remove_file(&f);
     }
 }
