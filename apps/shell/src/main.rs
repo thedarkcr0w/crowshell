@@ -29,11 +29,13 @@
 
 mod appear;
 mod apps;
+mod banner;
 mod calc;
 mod calendar_panel;
 mod clip_history;
 mod clip_panel;
 mod dock;
+mod drag_snap;
 mod emoji_data;
 mod emoji_panel;
 mod file_search;
@@ -93,6 +95,7 @@ const EMOJI_CLASS: &str = "CrowShell.Emoji";
 const MIRROR_CLASS: &str = "CrowShell.DockMirror";
 const SWITCHER_CLASS: &str = "CrowShell.Switcher";
 const OSD_CLASS: &str = "CrowShell.Osd";
+const BANNER_CLASS: &str = "CrowShell.Banner";
 /// Samples of PC history kept for the system monitor (2 s each: a minute).
 const PC_HISTORY: usize = 30;
 
@@ -181,6 +184,12 @@ const TIMER_PASTE: usize = 7;
 /// Whether the band reserved through Explorer took effect.
 const TIMER_BAND: usize = 8;
 const BAND_CHECK_MS: u32 = 1500;
+/// While Night light fades in or out.
+const TIMER_NIGHT: usize = 9;
+const NIGHT_STEP_MS: u32 = 40;
+/// While a window is dragged (without Explorer).
+const TIMER_DRAG: usize = 10;
+const DRAG_STEP_MS: u32 = 25;
 /// The supervisor asks whether the dock still works (a registered message): a dock whose
 /// handler is running normally answers [`ALIVE`]; one that is stuck inside a handler does not.
 const PING: &str = "CrowShell.Ping";
@@ -354,6 +363,14 @@ struct App {
     hotkey: Option<HotKey>,
     taskbar_created: u32,
     ping: u32,
+    /// Notification banners, where Windows does not show them.
+    banner: Option<(Window, WindowClass)>,
+    /// Night light's strength now, 0 to 1.
+    night: f32,
+    /// Whether Night light's hours were on at the last look; `None` before the first.
+    night_hours: Option<bool>,
+    /// A window being dragged (without Explorer).
+    window_drag: Option<drag_snap::Drag>,
     /// Times the dock's band was asked for again.
     band_tries: u32,
     dock: Dock,
@@ -443,6 +460,10 @@ impl App {
             hotkey: None,
             taskbar_created: crow_win32::taskbar::taskbar_created_message(),
             ping: msg::register(PING),
+            banner: None,
+            night: 0.0,
+            night_hours: None,
+            window_drag: None,
             band_tries: 0,
             dock: Dock::new()?,
             surface: None,
@@ -515,6 +536,13 @@ impl App {
         }) {
             Ok(p) => self.calendar = Some(p),
             Err(e) => eprintln!("calendar unavailable: {e}"),
+        }
+        let explorer = crow_win32::session::explorer_running();
+        if !explorer || self.settings.banners {
+            match create_banner() {
+                Ok(b) => self.banner = Some(b),
+                Err(e) => eprintln!("notification banners unavailable: {e}"),
+            }
         }
         let shared = self.clip.clone();
         match create_panel(CLIP_CLASS, "CrowShell clipboard", |mb| {
@@ -599,7 +627,13 @@ impl App {
                 winevent::EVENT_OBJECT_UNCLOAKED,
             ),
         ];
-        for (min, max) in ranges {
+        // Dragging windows to the screen's edges is Explorer's while it runs.
+        let drags = (
+            winevent::EVENT_SYSTEM_MOVESIZESTART,
+            winevent::EVENT_SYSTEM_MOVESIZEEND,
+        );
+        let drags = (!explorer).then_some(drags);
+        for (min, max) in ranges.into_iter().chain(drags) {
             match WinEventHook::install(min, max) {
                 Ok(h) => self.hooks.push(h),
                 Err(e) => eprintln!("WinEvent hook {min:#x}-{max:#x} failed: {e}"),
@@ -617,7 +651,93 @@ impl App {
         self.apply_tray_host(win);
         self.apply_win_key(win);
         self.apply_desktop();
+        self.check_night(win);
         win.post(RELAYOUT, 0, 0);
+    }
+
+    /// Turns Night light on or off at the hours set for it, and fades to the strength it
+    /// should have now.
+    fn check_night(&mut self, win: Win) {
+        if let Some(crow_config::NightSchedule(span)) = self.settings.night_schedule {
+            let t = crow_win32::clock::now();
+            let inside = crow_win32::nightlight::in_span(t.hour() * 60 + t.minute(), span);
+            // Only when the hours begin or end: in between, the user's own switch counts.
+            if self.night_hours != Some(inside) {
+                self.night_hours = Some(inside);
+                if self.settings.night_on != inside {
+                    self.set_night(inside);
+                }
+            }
+        } else {
+            self.night_hours = None;
+        }
+        if (self.night - self.night_target()).abs() > f32::EPSILON {
+            win.set_timer(TIMER_NIGHT, NIGHT_STEP_MS);
+        }
+    }
+
+    fn night_target(&self) -> f32 {
+        if self.settings.night_on {
+            f32::from(self.settings.night_warmth) / 100.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Switches Night light and keeps it in the settings file.
+    fn set_night(&mut self, on: bool) {
+        self.settings = Settings::load();
+        self.settings.night_on = on;
+        if let Err(e) = self.settings.save() {
+            eprintln!("settings not saved: {e}");
+        }
+    }
+
+    /// One step of the fade.
+    fn fade_night(&mut self, win: Win) {
+        let to = self.night_target();
+        let step = (to - self.night).clamp(-0.05, 0.05);
+        self.night = if (to - self.night).abs() <= 0.05 {
+            to
+        } else {
+            self.night + step
+        };
+        let (done, of) = crow_win32::nightlight::set(self.night);
+        if self.night == to {
+            win.kill_timer(TIMER_NIGHT);
+            if done < of {
+                eprintln!("night light: {done} of {of} displays took it");
+            }
+        }
+    }
+
+    /// A window's drag began or ended (hooked only without Explorer).
+    fn follow_window_drag(&mut self, win: Win, events: &[winevent::WinEvent]) {
+        for e in events {
+            match e.event {
+                winevent::EVENT_SYSTEM_MOVESIZESTART
+                    if self.dock.list.entries.iter().any(|w| w.hwnd == e.hwnd) =>
+                {
+                    self.window_drag = Some(drag_snap::Drag::begin(e.hwnd));
+                    win.set_timer(TIMER_DRAG, DRAG_STEP_MS);
+                }
+                winevent::EVENT_SYSTEM_MOVESIZEEND => {
+                    win.kill_timer(TIMER_DRAG);
+                    let Some((h, zone, work)) = self.window_drag.take().and_then(|d| d.end())
+                    else {
+                        continue;
+                    };
+                    if zone == drag_snap::Zone::Full {
+                        h.maximize();
+                    } else if let Some(now) = h.rect() {
+                        let frame = crow_win32::dwm::frame_bounds(h).unwrap_or(now);
+                        self.snap_restore.entry(h).or_insert(now);
+                        h.move_to(snap::outer(zone.rect(work), now, frame));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn register_appbar(&mut self, win: Win) {
@@ -1318,6 +1438,7 @@ impl App {
         let mic = devices.iter().find(|d| !d.output && d.default);
         let battery = crow_win32::power::status();
         quick_panel::State {
+            night: self.settings.night_on,
             volume: self.audio.as_ref().and_then(|a| a.get()),
             output: out
                 .map(|d| d.name.clone())
@@ -1420,6 +1541,19 @@ impl App {
                 if let Some(m) = &self.media {
                     m.previous();
                 }
+            }
+            Pick::NightLight => {
+                refresh = false;
+                self.set_night(l != 0);
+                self.check_night(win);
+            }
+            Pick::Tile
+                if quick_panel::TILES
+                    .get(l as usize)
+                    .is_some_and(|t| t.2 == quick_panel::SNIP) =>
+            {
+                refresh = false;
+                self.screenshot(win);
             }
             Pick::Tile => {
                 refresh = false;
@@ -1817,6 +1951,10 @@ impl App {
     fn on_settings_changed(&mut self, win: Win) {
         let new = Settings::load();
         let old = core::mem::replace(&mut self.settings, new);
+        if old.night_schedule != self.settings.night_schedule {
+            self.night_hours = None;
+        }
+        self.check_night(win);
         let want_hidden = self.settings.replace_taskbar && !self.keep_taskbar;
         if want_hidden && self.stock.is_none() {
             match StockTaskbar::hide() {
@@ -2394,6 +2532,7 @@ impl App {
                 self.request_frame(win);
             }
         }
+        self.check_night(win);
         // One-shot, re-armed each minute: the only periodic wake-up in the dock.
         win.kill_timer(TIMER_CLOCK);
         win.set_timer(TIMER_CLOCK, ms + 20);
@@ -2718,6 +2857,10 @@ impl WindowHandler for App {
                     self.dock.refresh_apps(win.dpi());
                     self.glass = None;
                 }
+                // A display that changed mode forgot its tint.
+                if m.id == WM_DISPLAYCHANGE && self.night > 0.0 {
+                    crow_win32::nightlight::set(self.night);
+                }
                 self.reserve(win);
                 // Debug builds only: open the previews of app N at startup, to check them
                 // without moving the user's cursor.
@@ -2772,6 +2915,17 @@ impl WindowHandler for App {
                 Some(0)
             }
             id if id == self.ping && id != 0 => Some(ALIVE),
+            WM_TIMER if m.wparam == TIMER_NIGHT => {
+                self.fade_night(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_DRAG => {
+                match &mut self.window_drag {
+                    Some(d) => d.follow(),
+                    None => win.kill_timer(TIMER_DRAG),
+                }
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_BAND => {
                 win.kill_timer(TIMER_BAND);
                 self.check_band(win);
@@ -2875,6 +3029,7 @@ impl WindowHandler for App {
                 };
                 let preview_before = previewed(&self.dock, &self.preview_for);
                 let fg_before = self.dock.list.foreground;
+                self.follow_window_drag(win, &events);
                 let changed = self.dock.list.apply(&events, overflowed);
                 if debug() && changed {
                     eprintln!("winevents: {} events changed the list", events.len());
@@ -3103,6 +3258,12 @@ impl WindowHandler for App {
             }
             calendar_panel::UNREAD => {
                 if self.dock.unread != m.wparam {
+                    if m.wparam > self.dock.unread
+                        && self.fullscreen_on.is_none()
+                        && let Some((w, _)) = &self.banner
+                    {
+                        w.win().post(banner::CHECK, 0, 0);
+                    }
                     self.dock.unread = m.wparam;
                     self.request_frame(win);
                 }
@@ -3237,11 +3398,18 @@ impl WindowHandler for App {
             }
             WM_POWERBROADCAST => {
                 if m.wparam == PBT_APMRESUMEAUTOMATIC as usize {
+                    if self.night > 0.0 {
+                        crow_win32::nightlight::set(self.night);
+                    }
                     self.update_clock(win);
                 }
                 None
             }
             WM_DESTROY => {
+                if self.night > 0.0 {
+                    crow_win32::nightlight::set(0.0);
+                }
+                self.banner = None;
                 // A work area we set ourselves (no appbar manager) goes back as it was.
                 if let Some(work) = self.own_work_area.take() {
                     let _ = crow_win32::workarea::set(work);
@@ -3298,6 +3466,7 @@ enum Mode {
     SnapshotMonitor(String),
     SnapshotQuick(String),
     SnapshotCalendar(String),
+    SnapshotBanner(String),
     SnapshotClipboard(String),
     SnapshotTaskView(String),
     SnapshotScreenshot(String),
@@ -3348,6 +3517,10 @@ fn parse_args() -> Result<Mode, String> {
                 mode = Mode::SnapshotClipboard(
                     it.next().ok_or("--snapshot-clipboard needs a file path")?,
                 );
+            }
+            "--snapshot-banner" => {
+                mode =
+                    Mode::SnapshotBanner(it.next().ok_or("--snapshot-banner needs a file path")?);
             }
             "--snapshot-calendar" => {
                 mode = Mode::SnapshotCalendar(
@@ -3586,6 +3759,7 @@ fn main() -> ExitCode {
         Mode::SnapshotMenu(path) => menu::snapshot(&path),
         Mode::SnapshotTray(path) => snapshot_tray(&path),
         Mode::SnapshotMonitor(path) => snapshot_monitor(&path).map(|()| 0),
+        Mode::SnapshotBanner(path) => banner::snapshot(&path).map(|()| 0),
         Mode::SnapshotCalendar(path) => calendar_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotClipboard(path) => clip_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotTaskView(path) => taskview::snapshot(&path).map(|()| 0),
@@ -3598,6 +3772,7 @@ fn main() -> ExitCode {
             let devices = crow_win32::sound::devices().unwrap_or_default();
             let out = devices.iter().find(|d| d.output && d.default);
             let state = quick_panel::State {
+                night: true,
                 volume: out.and_then(|d| d.volume),
                 output: out.map(|d| d.name.clone()).unwrap_or_default(),
                 outputs: devices
@@ -4003,6 +4178,20 @@ fn create_panel<H: WindowHandler + 'static, M: Default + Clone>(
     };
     let window = Window::create(&class, &opts, Box::new(make(mailbox.clone())?))?;
     Ok((window, class, mailbox))
+}
+
+/// Notification banners: shown without taking the focus.
+fn create_banner() -> crow_win32::Result<(Window, WindowClass)> {
+    let class = WindowClass::register(BANNER_CLASS)?;
+    let opts = WindowOptions {
+        title: "CrowShell notification".into(),
+        kind: WindowKind::LayeredDock,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let window = Window::create(&class, &opts, Box::new(banner::Banner::new()?))?;
+    Ok((window, class))
 }
 
 /// The volume and media pop-up: shown without taking the focus.

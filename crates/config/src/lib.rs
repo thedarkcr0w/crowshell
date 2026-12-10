@@ -26,6 +26,28 @@ pub enum DockDisplay {
     Index(usize),
 }
 
+/// When Night light turns on and off by itself, in minutes after midnight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NightSchedule(pub (u16, u16));
+
+impl NightSchedule {
+    /// "21:00-07:00".
+    fn parse(v: &str) -> Option<Self> {
+        let time = |t: &str| {
+            let (h, m) = t.trim().split_once(':')?;
+            let (h, m) = (h.parse::<u16>().ok()?, m.parse::<u16>().ok()?);
+            (h < 24 && m < 60).then_some(h * 60 + m)
+        };
+        let (from, to) = v.split_once('-')?;
+        Some(Self((time(from)?, time(to)?)))
+    }
+
+    fn to_text(self) -> String {
+        let (f, t) = self.0;
+        format!("{:02}:{:02}-{:02}:{:02}", f / 60, f % 60, t / 60, t % 60)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub dock_display: DockDisplay,
@@ -45,6 +67,14 @@ pub struct Settings {
     /// CrowShell draws the desktop (wallpaper and icons, `crowshell-files --desktop`) on the
     /// main display. Off by default: Explorer's desktop is shown.
     pub desktop: bool,
+    /// Show CrowShell's notification banners also while Explorer runs (which shows Windows').
+    pub banners: bool,
+    /// Night light (warmer colors) is on now.
+    pub night_on: bool,
+    /// How warm, 1 to 100.
+    pub night_warmth: u8,
+    /// The hours Night light turns itself on for.
+    pub night_schedule: Option<NightSchedule>,
     /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
     pub files_show_hidden: bool,
     /// The page Tasks opens on: one of [`TASKS_PAGES`].
@@ -67,6 +97,10 @@ impl Default for Settings {
             win_key: true,
             all_displays: true,
             desktop: false,
+            banners: false,
+            night_on: false,
+            night_warmth: 50,
+            night_schedule: None,
             files_show_hidden: false,
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
@@ -126,6 +160,21 @@ impl Settings {
                 "dock.win_key" => parse_bool(v).map(|b| s.win_key = b).is_some(),
                 "dock.all_displays" => parse_bool(v).map(|b| s.all_displays = b).is_some(),
                 "dock.desktop" => parse_bool(v).map(|b| s.desktop = b).is_some(),
+                "dock.banners" => parse_bool(v).map(|b| s.banners = b).is_some(),
+                "night.on" => parse_bool(v).map(|b| s.night_on = b).is_some(),
+                "night.warmth" => v
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| (1..=100).contains(n))
+                    .map(|n| s.night_warmth = n)
+                    .is_some(),
+                "night.schedule" if v == "never" => {
+                    s.night_schedule = None;
+                    true
+                }
+                "night.schedule" => NightSchedule::parse(v)
+                    .map(|n| s.night_schedule = Some(n))
+                    .is_some(),
                 "files.show_hidden" => parse_bool(v).map(|b| s.files_show_hidden = b).is_some(),
                 "tasks.start_page" => TASKS_PAGES
                     .contains(&v)
@@ -166,6 +215,10 @@ impl Settings {
              dock.win_key = {}\n\
              dock.all_displays = {}\n\
              dock.desktop = {}\n\
+             dock.banners = {}\n\
+             night.on = {}\n\
+             night.warmth = {}\n\
+             night.schedule = {}\n\
              files.show_hidden = {}\n\
              tasks.start_page = {}\n\
              tasks.update_ms = {}\n",
@@ -177,6 +230,11 @@ impl Settings {
             self.win_key,
             self.all_displays,
             self.desktop,
+            self.banners,
+            self.night_on,
+            self.night_warmth,
+            self.night_schedule
+                .map_or("never".to_string(), NightSchedule::to_text),
             self.files_show_hidden,
             self.tasks_start_page,
             self.tasks_update_ms

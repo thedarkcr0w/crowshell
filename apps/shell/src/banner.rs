@@ -1,0 +1,230 @@
+//! Notification banners: a card in the bottom right corner for a notification that just
+//! arrived. Windows shows its own while Explorer runs, so the dock makes this window only
+//! without Explorer, or when `dock.banners` asks for it. It never takes the focus and goes
+//! after the time set in Accessibility (one-shot timer), unless the pointer is on it.
+//!
+//! The dock posts [`CHECK`] when there may be something new.
+
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use crow_render::{Canvas, Color, LayeredSurface, Rect, Renderer};
+use crow_theme::*;
+use crow_win32::msg::*;
+use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi, monitor};
+
+use crate::appear::Appear;
+use crate::notes::{self, Ask, Hit, Notes};
+
+pub const CHECK: u32 = WM_APP + 140;
+const NOTES: u32 = WM_APP + 141;
+const T_HIDE: usize = 1;
+
+const W: f32 = 350.0;
+const MARGIN: f32 = 18.0;
+/// From the edges of the work area.
+const EDGE: f32 = 12.0;
+const RADIUS: f32 = 14.0;
+
+pub struct Banner {
+    renderer: Renderer,
+    notes: Notes,
+    surface: Option<LayeredSurface>,
+    appear: Appear,
+    /// The notification shown.
+    shown: Option<u32>,
+    rect: Option<PxRect>,
+    tracking: bool,
+    channel: (Sender<notes::Found>, Receiver<notes::Found>),
+}
+
+impl Banner {
+    pub fn new() -> crow_render::Result<Self> {
+        let renderer = Renderer::new()?;
+        Ok(Self {
+            notes: Notes::new(&renderer)?,
+            renderer,
+            surface: None,
+            appear: Appear::default(),
+            shown: None,
+            rect: None,
+            tracking: false,
+            channel: channel(),
+        })
+    }
+
+    fn read(&self, win: Win, ask: Ask) {
+        let (tx, known) = (self.channel.0.clone(), self.notes.known_icons());
+        if !notes::start(ask, known, tx, win, NOTES) {
+            eprintln!("banner: worker not started");
+        }
+    }
+
+    fn found(&mut self, win: Win) {
+        for f in self.channel.1.try_iter() {
+            self.notes.take(f, &self.renderer, W);
+        }
+        let news = self.notes.newest_unread();
+        self.notes.mark_seen();
+        if let Some(id) = news {
+            self.show(win, id);
+        } else if self.shown.is_some_and(|id| !self.notes.has(id)) {
+            self.hide(win); // dismissed elsewhere
+        }
+    }
+
+    fn card(&self) -> Option<Rect> {
+        let h = self.notes.card_height(self.shown?)?;
+        Some(Rect::new(MARGIN, MARGIN, W, h))
+    }
+
+    fn show(&mut self, win: Win, id: u32) {
+        self.shown = Some(id);
+        self.notes.hover = None;
+        let (Some(card), Some(mon)) = (self.card(), monitor::primary()) else {
+            return;
+        };
+        let d = win.dpi();
+        let (w, h) = (
+            dpi::to_px(card.w + 2.0 * MARGIN, d),
+            dpi::to_px(card.h + 2.0 * MARGIN, d),
+        );
+        let out = dpi::to_px(MARGIN - EDGE, d);
+        let (right, bottom) = (mon.work.right + out, mon.work.bottom + out);
+        self.rect = Some(PxRect {
+            left: right - w,
+            top: bottom - h,
+            right,
+            bottom,
+        });
+        self.appear.begin(win);
+        self.render(win);
+        win.set_visible(true);
+        self.start_clock(win);
+    }
+
+    fn start_clock(&self, win: Win) {
+        let seconds = crow_win32::access::read().message_seconds.unwrap_or(5);
+        win.kill_timer(T_HIDE);
+        win.set_timer(T_HIDE, seconds.clamp(3, 300) * 1000);
+    }
+
+    fn hide(&mut self, win: Win) {
+        self.appear.stop(win);
+        win.kill_timer(T_HIDE);
+        self.shown = None;
+        self.tracking = false;
+        win.set_visible(false);
+    }
+
+    fn render(&mut self, win: Win) {
+        let Some(rect) = self.rect else { return };
+        let mut surface = self
+            .surface
+            .take()
+            .unwrap_or_else(|| LayeredSurface::new(win));
+        let (alpha, dy) = self.appear.state(win.dpi());
+        surface.set_presentation(alpha, dy);
+        let r = surface.draw(&self.renderer, rect, win.dpi(), |c| self.draw(c));
+        self.surface = Some(surface);
+        if let Err(e) = r {
+            eprintln!("banner draw failed: {e}");
+        }
+    }
+
+    fn draw(&self, c: &mut Canvas<'_>) {
+        let (Some(card), Some(id)) = (self.card(), self.shown) else {
+            return;
+        };
+        c.shadow(card, RADIUS, 6.0, 18.0, Color::rgba(0, 0, 0, 0.45));
+        c.fill_round_rect(card, RADIUS, SURFACE_SOLID);
+        self.notes.draw_one(c, id, card);
+        c.stroke_round_rect(card.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
+    }
+
+    fn hit(&self, win: Win, m: &Msg) -> Option<Hit> {
+        let (x, y) = m.point();
+        let d = win.dpi();
+        let (x, y) = (dpi::to_dips(x, d), dpi::to_dips(y, d));
+        self.notes.hit_one(self.shown?, self.card()?, x, y)
+    }
+
+    fn hover(&mut self, win: Win, hit: Option<Hit>) {
+        if hit != self.notes.hover {
+            self.notes.hover = hit;
+            self.render(win);
+        }
+    }
+}
+
+impl WindowHandler for Banner {
+    fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        match m.id {
+            // What is there already is not news.
+            WM_CREATE => {
+                self.read(win, Ask::Read);
+                return None;
+            }
+            CHECK => self.read(win, Ask::Read),
+            NOTES => self.found(win),
+            WM_TIMER if m.wparam == T_HIDE => self.hide(win),
+            WM_TIMER if m.wparam == crate::appear::TIMER => {
+                self.appear.tick(win, self.surface.as_mut());
+            }
+            WM_PAINT => win.paint(|| ()),
+            WM_MOUSEMOVE => {
+                if !self.tracking {
+                    win.track_mouse_leave();
+                    self.tracking = true;
+                }
+                win.kill_timer(T_HIDE); // being read
+                let hit = self.hit(win, &m);
+                self.hover(win, hit);
+            }
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                self.hover(win, None);
+                if self.shown.is_some() {
+                    self.start_clock(win);
+                }
+            }
+            WM_LBUTTONUP => match self.hit(win, &m) {
+                Some(Hit::Open(id)) => {
+                    if let Some(app) = self.notes.app_id(id)
+                        && let Err(e) = crow_win32::shell::open_app(app)
+                    {
+                        eprintln!("notification's app: {e}");
+                    }
+                    self.read(win, Ask::Remove(id));
+                    self.hide(win);
+                }
+                Some(Hit::Dismiss(id)) => {
+                    self.read(win, Ask::Remove(id));
+                    self.hide(win);
+                }
+                _ => {}
+            },
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+
+/// Renders a banner with a made-up notification, for design review.
+pub fn snapshot(path: &str) -> crow_win32::Result<()> {
+    let mut b = Banner::new()?;
+    b.notes.demo(&b.renderer, W);
+    b.shown = Some(2);
+    let card = b.card().ok_or_else(crow_win32::Error::empty)?;
+    let d = dpi::system_dpi();
+    let (w, h) = (
+        dpi::to_px(card.w + 2.0 * MARGIN, d) as u32,
+        dpi::to_px(card.h + 2.0 * MARGIN, d) as u32,
+    );
+    b.renderer.snapshot(w, h, d, path, |c| {
+        let (cw, ch) = c.size();
+        c.fill_rect(Rect::new(0.0, 0.0, cw, ch), Color::rgba(70, 90, 120, 1.0));
+        b.draw(c);
+    })?;
+    println!("banner snapshot {path}");
+    Ok(())
+}

@@ -242,6 +242,25 @@ fn active_paths() -> Vec<PathInfo> {
         .collect()
 }
 
+/// Device names ("\\\\.\\DISPLAY1") of the displays attached to the desktop.
+pub fn device_names() -> Vec<String> {
+    let mut v = Vec::new();
+    for i in 0.. {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `dd` has its size set; adapters are enumerated by index until it fails.
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), i, &mut dd, 0) }.as_bool() {
+            break;
+        }
+        if dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0 != 0 {
+            v.push(utf16_until_nul(&dd.DeviceName));
+        }
+    }
+    v
+}
+
 /// Displays attached to the desktop, the main one first.
 pub fn outputs() -> Vec<Output> {
     let paths = active_paths();

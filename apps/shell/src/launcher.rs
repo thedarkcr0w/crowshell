@@ -194,6 +194,30 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "crowshell:crowshell-settings.exe wifi",
     ),
     (
+        "Night light",
+        "night light blue light warm colors evening",
+        '\u{E706}',
+        "crowshell:crowshell-settings.exe nightlight",
+    ),
+    (
+        "Printers",
+        "printers print queue scanner",
+        '\u{E749}',
+        "crowshell:crowshell-settings.exe printers",
+    ),
+    (
+        "Fonts",
+        "fonts typeface",
+        '\u{E8D2}',
+        "crowshell:crowshell-settings.exe fonts",
+    ),
+    (
+        "Account",
+        "account user sign-in lock",
+        '\u{E77B}',
+        "crowshell:crowshell-settings.exe account",
+    ),
+    (
         "Network & internet",
         "network ethernet internet vpn proxy",
         '\u{E839}',

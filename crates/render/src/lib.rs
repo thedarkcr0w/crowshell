@@ -241,6 +241,35 @@ impl Renderer {
         Ok(TextStyle { format })
     }
 
+    /// The installed font families (name in the user's language) and how many styles each has.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nn-dwrite-idwritefontcollection>
+    pub fn font_families(&self) -> Result<Vec<(String, u32)>> {
+        let mut v = Vec::new();
+        // SAFETY: live factory; every out-pointer outlives its call; name buffers hold the
+        // length asked for plus the terminator.
+        unsafe {
+            let mut fonts = None;
+            self.dwrite.GetSystemFontCollection(&mut fonts, false)?;
+            let fonts = fonts.ok_or_else(crow_win32::Error::empty)?;
+            for i in 0..fonts.GetFontFamilyCount() {
+                let family = fonts.GetFontFamily(i)?;
+                let names = family.GetFamilyNames()?;
+                let (mut at, mut found) = (0u32, windows::core::BOOL(0));
+                let en = crow_win32::wide("en-us");
+                let _ =
+                    names.FindLocaleName(windows::core::PCWSTR(en.as_ptr()), &mut at, &mut found);
+                if !found.as_bool() {
+                    at = 0;
+                }
+                let mut buf = vec![0u16; names.GetStringLength(at)? as usize + 1];
+                names.GetString(at, &mut buf)?;
+                buf.pop();
+                v.push((String::from_utf16_lossy(&buf), family.GetFontCount()));
+            }
+        }
+        Ok(v)
+    }
+
     /// Height of `text` laid out in `style` within `width` DIPs (wrapping if the style wraps).
     pub fn measure_height(&self, text: &[u16], style: &TextStyle, width: f32) -> f32 {
         // SAFETY: `text` and the format are valid for the call; the layout is released on drop.

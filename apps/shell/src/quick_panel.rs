@@ -29,8 +29,9 @@ const FRAME: u32 = WM_APP + 75;
 const RADIOS: u32 = WM_APP + 76;
 /// Width of the "more" strip on the right of a switch tile.
 const MORE_W: f32 = 30.0;
-/// Tiles that are switches: 0 Wi-Fi, 1 Bluetooth.
-const SWITCHES: usize = 2;
+/// Tiles that are switches: 0 Wi-Fi, 1 Bluetooth, 2 Night light.
+const SWITCHES: usize = 3;
+const NIGHT: usize = 2;
 
 const W: f32 = 380.0;
 const PAD: f32 = 14.0;
@@ -57,6 +58,8 @@ pub enum Pick {
     ShutDown = 11,
     /// Make output `lparam` (index in [`State::outputs`]) the default.
     Output = 12,
+    /// Night light on (`lparam` 1) or off.
+    NightLight = 13,
 }
 
 impl Pick {
@@ -75,6 +78,7 @@ impl Pick {
             10 => Restart,
             11 => ShutDown,
             12 => Output,
+            13 => NightLight,
             _ => return None,
         })
     }
@@ -88,21 +92,34 @@ pub const TILES: [(char, &str, &str); 9] = [
         "Bluetooth",
         "crowshell:crowshell-settings.exe bluetooth",
     ),
-    ('\u{E706}', "Night light", "ms-settings:nightlight"),
+    (
+        '\u{E706}',
+        "Night light",
+        "crowshell:crowshell-settings.exe nightlight",
+    ),
     ('\u{E708}', "Focus", "ms-settings:quiethours"),
-    ('\u{E776}', "Accessibility", "ms-settings:easeofaccess"),
+    (
+        '\u{E776}',
+        "Accessibility",
+        "crowshell:crowshell-settings.exe accessibility",
+    ),
     (
         '\u{E7F4}',
         "Project",
         "ms-settings-displays-topology:projection",
     ),
-    ('\u{F406}', "Snip", "ms-screenclip:"),
+    ('\u{F406}', "Snip", SNIP),
     ('\u{E713}', "Settings", "crowshell:crowshell-settings.exe"),
     ('\u{E8B7}', "Files", "crowshell:crowshell-files.exe"),
 ];
 
+/// The Snip tile's target: the dock's own screenshot tool.
+pub const SNIP: &str = "crowshell:snip";
+
 #[derive(Clone, Default)]
 pub struct State {
+    /// Night light is on.
+    pub night: bool,
     /// Output level 0..=1 and mute; `None` without an output device.
     pub volume: Option<(f32, bool)>,
     pub output: String,
@@ -174,7 +191,7 @@ pub struct Panel {
     picking: bool,
     frame_pending: bool,
     /// Wi-Fi and Bluetooth: `None` while unknown or when there is no such radio.
-    radios: [Option<bool>; SWITCHES],
+    radios: [Option<bool>; NIGHT],
     /// Whether each radio exists, once read (a missing one shows its tile dimmed).
     radio_known: bool,
     radio_busy: bool,
@@ -197,16 +214,16 @@ fn unpack_one(v: usize) -> Option<bool> {
 }
 
 /// Wi-Fi and Bluetooth states in one `wparam`.
-fn pack(r: [Option<bool>; SWITCHES]) -> usize {
+fn pack(r: [Option<bool>; NIGHT]) -> usize {
     pack_one(r[0]) | pack_one(r[1]) << 2
 }
 
-fn unpack(w: usize) -> [Option<bool>; SWITCHES] {
+fn unpack(w: usize) -> [Option<bool>; NIGHT] {
     [unpack_one(w), unpack_one(w >> 2)]
 }
 
 /// Reads both radios (blocking WinRT; worker threads only).
-fn read_radios() -> [Option<bool>; SWITCHES] {
+fn read_radios() -> [Option<bool>; NIGHT] {
     [
         crow_win32::wifi::radio_on().ok().flatten(),
         crow_win32::bluetooth::radio_on().ok().flatten(),
@@ -252,7 +269,7 @@ impl Panel {
             dragging: false,
             picking: false,
             frame_pending: false,
-            radios: [None; SWITCHES],
+            radios: [None; NIGHT],
             radio_known: false,
             radio_busy: false,
         })
@@ -712,7 +729,10 @@ impl Panel {
     /// A Wi-Fi or Bluetooth tile: accent when on, dimmed when the radio is missing, with the
     /// "more" strip on the right.
     fn draw_switch(&self, c: &mut Canvas<'_>, i: usize, t: Rect, glyph: char, label: &str) {
-        let on = self.radios[i];
+        let on = match i {
+            NIGHT => Some(self.state.night),
+            _ => self.radios[i],
+        };
         let hover_main = self.hover == Some(Hit::Toggle(i));
         let hover_more = self.hover == Some(Hit::Tile(i));
         let missing = self.radio_known && on.is_none();
@@ -868,6 +888,11 @@ impl WindowHandler for Panel {
                     Some(Hit::Tile(i)) => {
                         self.hide(win);
                         self.pick(Pick::Tile, i as isize);
+                    }
+                    Some(Hit::Toggle(NIGHT)) => {
+                        self.state.night = !self.state.night;
+                        self.pick(Pick::NightLight, isize::from(self.state.night));
+                        self.request_frame(win);
                     }
                     Some(Hit::Toggle(i)) => {
                         // Shown switched at once; the worker's read confirms or undoes it.

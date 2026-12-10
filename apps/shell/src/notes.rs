@@ -280,6 +280,43 @@ impl Notes {
         self.items.iter().filter(|i| i.note.time > seen).count()
     }
 
+    /// The newest one that arrived since the user last looked.
+    pub fn newest_unread(&self) -> Option<u32> {
+        let seen = self.seen?;
+        let i = self.items.first()?;
+        (i.note.time > seen).then_some(i.note.id)
+    }
+
+    fn get(&self, id: u32) -> Option<&Item> {
+        self.items.iter().find(|i| i.note.id == id)
+    }
+
+    pub fn has(&self, id: u32) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub fn card_height(&self, id: u32) -> Option<f32> {
+        Some(self.get(id)?.h)
+    }
+
+    /// What is at a point of notification `id`'s card, drawn at `card`.
+    pub fn hit_one(&self, id: u32, card: Rect, x: f32, y: f32) -> Option<Hit> {
+        if !card.contains(x, y) {
+            return None;
+        }
+        Some(if Self::dismiss_button(card).contains(x, y) {
+            Hit::Dismiss(id)
+        } else {
+            Hit::Open(id)
+        })
+    }
+
+    pub fn draw_one(&self, c: &mut Canvas<'_>, id: u32, card: Rect) {
+        if let Some(i) = self.get(id) {
+            self.draw_card(c, i, card, now());
+        }
+    }
+
     /// The user is looking at them now.
     pub fn mark_seen(&mut self) {
         if let Some(i) = self.items.first() {

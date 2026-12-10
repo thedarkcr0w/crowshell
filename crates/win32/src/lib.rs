@@ -7,6 +7,7 @@
 //! - Objects that belong to a UI thread are `!Send`; that is deliberate.
 
 pub mod access;
+pub mod account;
 pub mod adapters;
 pub mod appbar;
 pub mod audio;
@@ -33,12 +34,14 @@ pub mod media;
 pub mod monitor;
 pub mod msg;
 pub mod network;
+pub mod nightlight;
 pub mod notify;
 pub mod nvidia;
 pub mod perf;
 pub mod personalize;
 pub mod photo;
 pub mod power;
+pub mod printers;
 pub mod process;
 pub mod procs;
 pub mod pty;

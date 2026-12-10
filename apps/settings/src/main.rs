@@ -56,8 +56,11 @@ mod apps_page;
 mod bluetooth_page;
 mod defaults_page;
 mod display_page;
+mod fonts_page;
 mod input_page;
+mod lists;
 mod network_page;
+mod page;
 mod personal_page;
 mod power_page;
 mod sound_page;
@@ -91,23 +94,29 @@ const SIDEBAR_W: f32 = 220.0;
 const PAD: f32 = 28.0;
 const ROW_H: f32 = 68.0;
 const ROW_GAP: f32 = 8.0;
-const NAV_ROW: f32 = 36.0;
+const NAV_ROW: f32 = 34.0;
+/// Where the list of sections starts.
+const NAV_Y: f32 = 52.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 18] = [
+const SECTIONS: [(char, &str); 22] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
+    ('\u{E706}', "Night light"),
     ('\u{E71D}', "Apps"),
     ('\u{E7AC}', "Default apps"),
     ('\u{E767}', "Sound"),
     ('\u{E962}', "Mouse & keyboard"),
     ('\u{E702}', "Bluetooth & devices"),
+    ('\u{E749}', "Printers"),
     ('\u{E701}', "Wi-Fi"),
     ('\u{E839}', "Network"),
     ('\u{E945}', "Power"),
     ('\u{EDA2}', "Storage"),
     ('\u{E771}', "Personalization"),
+    ('\u{E8D2}', "Fonts"),
     ('\u{E776}', "Accessibility"),
+    ('\u{E77B}', "Account"),
     ('\u{E787}', "Date & time"),
     ('\u{E895}', "Windows Update"),
     ('\u{E75B}', "Dock"),
@@ -117,18 +126,12 @@ const SECTIONS: [(char, &str); 18] = [
 
 /// Windows settings shortcuts for what CrowShell Settings doesn't cover itself: glyph, title,
 /// description, `ms-settings:` page.
-const LINKS: [(char, &str, &str, &str); 8] = [
+const LINKS: [(char, &str, &str, &str); 5] = [
     (
         '\u{E701}',
         "VPN & proxy",
         "VPN connections, proxy, mobile hotspot",
         "ms-settings:network-vpn",
-    ),
-    (
-        '\u{E77B}',
-        "Accounts",
-        "Your info, sign-in options, other users",
-        "ms-settings:yourinfo",
     ),
     (
         '\u{E72E}',
@@ -149,22 +152,10 @@ const LINKS: [(char, &str, &str, &str); 8] = [
         "ms-settings:gaming-gamebar",
     ),
     (
-        '\u{E749}',
-        "Printers & scanners",
-        "Add a printer, print queues",
-        "ms-settings:printers",
-    ),
-    (
         '\u{E775}',
         "Language & region",
         "Display language, keyboards, formats",
         "ms-settings:regionlanguage",
-    ),
-    (
-        '\u{E706}',
-        "Night light",
-        "Warmer colors in the evening",
-        "ms-settings:nightlight",
     ),
 ];
 
@@ -182,21 +173,25 @@ enum Toggle {
 
 const SEC_SYSTEM: usize = 0;
 const SEC_DISPLAY: usize = 1;
-const SEC_APPS: usize = 2;
-const SEC_DEFAULTS: usize = 3;
-const SEC_SOUND: usize = 4;
-const SEC_INPUT: usize = 5;
-const SEC_BLUETOOTH: usize = 6;
-const SEC_WIFI: usize = 7;
-const SEC_NETWORK: usize = 8;
-const SEC_POWER: usize = 9;
-const SEC_STORAGE: usize = 10;
-const SEC_PERSONAL: usize = 11;
-const SEC_ACCESS: usize = 12;
-const SEC_TIME: usize = 13;
-const SEC_UPDATE: usize = 14;
-const SEC_DOCK: usize = 15;
-const SEC_LINKS: usize = 16;
+const SEC_NIGHT: usize = 2;
+const SEC_APPS: usize = 3;
+const SEC_DEFAULTS: usize = 4;
+const SEC_SOUND: usize = 5;
+const SEC_INPUT: usize = 6;
+const SEC_BLUETOOTH: usize = 7;
+const SEC_PRINTERS: usize = 8;
+const SEC_WIFI: usize = 9;
+const SEC_NETWORK: usize = 10;
+const SEC_POWER: usize = 11;
+const SEC_STORAGE: usize = 12;
+const SEC_PERSONAL: usize = 13;
+const SEC_FONTS: usize = 14;
+const SEC_ACCESS: usize = 15;
+const SEC_ACCOUNT: usize = 16;
+const SEC_TIME: usize = 17;
+const SEC_UPDATE: usize = 18;
+const SEC_DOCK: usize = 19;
+const SEC_LINKS: usize = 20;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -222,6 +217,8 @@ enum Hit {
     Time(time_page::Hit),
     Access(access_page::Hit),
     Personal(personal_page::Hit),
+    /// Something on a [`page::Page`].
+    Page(usize),
     Display(DockDisplay),
     Toggle(Toggle),
     Link(usize),
@@ -271,6 +268,10 @@ struct Model {
     defaults: Option<defaults_page::DefaultsPage>,
     update: Option<update_page::UpdatePage>,
     time: Option<time_page::TimePage>,
+    /// The open section, when it is one of the simpler pages.
+    page: Option<(usize, Box<dyn page::Page>)>,
+    /// How far the list of sections is scrolled.
+    nav_scroll: f32,
     access: Option<access_page::AccessPage>,
     /// The window, once it exists (pages with workers post to it).
     win: Option<Win>,
@@ -320,6 +321,8 @@ impl Model {
             defaults: None,
             update: None,
             time: None,
+            page: None,
+            nav_scroll: 0.0,
             access: None,
             win: None,
             scroll: 0.0,
@@ -360,6 +363,11 @@ impl Model {
                 Some(p) => p.refresh(),
                 None => self.access = access_page::AccessPage::new(&self.renderer).ok(),
             }
+        }
+        if self.page.as_ref().is_none_or(|(of, _)| *of != i) {
+            self.page = self.make_page(i).map(|p| (i, p));
+        } else if let Some((_, p)) = &mut self.page {
+            p.refresh();
         }
         if i == SEC_TIME {
             match &mut self.time {
@@ -433,6 +441,17 @@ impl Model {
         }
     }
 
+    fn make_page(&self, section: usize) -> Option<Box<dyn page::Page>> {
+        let r = &self.renderer;
+        Some(match section {
+            SEC_NIGHT => Box::new(page::ListPage::new(r, lists::Night).ok()?),
+            SEC_PRINTERS => Box::new(page::ListPage::new(r, lists::Printers::default()).ok()?),
+            SEC_ACCOUNT => Box::new(page::ListPage::new(r, lists::Account).ok()?),
+            SEC_FONTS => Box::new(fonts_page::FontsPage::new(r).ok()?),
+            _ => return None,
+        })
+    }
+
     /// The area under the page title.
     fn page_area(&self, size: (f32, f32)) -> Rect {
         let x = self.content_x();
@@ -447,6 +466,9 @@ impl Model {
     /// Height of the current page's content, for scrolling (0: the page does not scroll).
     fn content_height(&self, size: (f32, f32)) -> f32 {
         let area = self.page_area(size);
+        if let Some((_, p)) = &self.page {
+            return p.height(area);
+        }
         match self.section {
             SEC_SYSTEM => self.system.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_SOUND => self.sound.as_ref().map_or(0.0, |p| p.content_height()),
@@ -479,6 +501,12 @@ impl Model {
                 .map_or(0.0, |p| p.content_height(area)),
             _ => 0.0,
         }
+    }
+
+    /// Scrolls the list of sections, where it is longer than the window.
+    fn scroll_nav(&mut self, notches: f32, size: (f32, f32)) {
+        let max = (NAV_Y + SECTIONS.len() as f32 * NAV_ROW + 8.0 - size.1).max(0.0);
+        self.nav_scroll = (self.nav_scroll - notches * 64.0).clamp(0.0, max);
     }
 
     fn scroll_by(&mut self, notches: f32, size: (f32, f32)) {
@@ -648,7 +676,7 @@ impl Model {
             .map(|i| {
                 Rect::new(
                     10.0,
-                    52.0 + i as f32 * NAV_ROW,
+                    NAV_Y + i as f32 * NAV_ROW - self.nav_scroll,
                     SIDEBAR_W - 20.0,
                     NAV_ROW - 4.0,
                 )
@@ -657,8 +685,18 @@ impl Model {
     }
 
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
-        if let Some(i) = self.nav_rows().iter().position(|r| r.contains(x, y)) {
-            return Some(Hit::Nav(i));
+        if x < SIDEBAR_W && y >= NAV_Y {
+            return self
+                .nav_rows()
+                .iter()
+                .position(|r| r.contains(x, y))
+                .map(Hit::Nav);
+        }
+        if let Some((_, p)) = &self.page {
+            if !self.page_area(size).contains(x, y) {
+                return None;
+            }
+            return p.hit(self.scrolled_area(size), x, y).map(Hit::Page);
         }
         match self.section {
             _ if !self.page_area(size).contains(x, y)
@@ -793,7 +831,17 @@ impl Model {
 
     /// Applies a click: changes and saves the settings, then tells the dock.
     fn apply(&mut self, win: Win, hit: Hit) -> bool {
+        // The dock and other pages save settings too.
+        self.settings = Settings::load();
         match hit {
+            Hit::Page(h) => {
+                if let Some((_, p)) = &mut self.page {
+                    self.note = p.click(h, win);
+                }
+                let size = App::size(win);
+                self.scroll_by(0.0, size);
+                return true;
+            }
             Hit::Nav(i) => {
                 self.open_section(i);
                 return true;
@@ -1060,28 +1108,31 @@ impl Model {
             Rect::new(22.0, 12.0, 180.0, 32.0),
             TEXT,
         );
-        for (i, r) in self.nav_rows().into_iter().enumerate() {
-            let active = i == self.section;
-            if active {
-                c.fill_round_rect(r, 8.0, CARD_HOVER);
-                c.fill_round_rect(Rect::new(r.x, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
-            } else if self.hover == Some(Hit::Nav(i)) {
-                c.fill_round_rect(r, 8.0, CARD);
+        let list = Rect::new(0.0, NAV_Y - 4.0, SIDEBAR_W, h - NAV_Y + 4.0);
+        c.clip(list, |c| {
+            for (i, r) in self.nav_rows().into_iter().enumerate() {
+                let active = i == self.section;
+                if active {
+                    c.fill_round_rect(r, 8.0, CARD_HOVER);
+                    c.fill_round_rect(Rect::new(r.x, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
+                } else if self.hover == Some(Hit::Nav(i)) {
+                    c.fill_round_rect(r, 8.0, CARD);
+                }
+                let (glyph, label) = SECTIONS[i];
+                c.text(
+                    &utf16(&glyph.to_string()),
+                    &self.st.glyph,
+                    Rect::new(r.x + 8.0, r.y, 24.0, r.h),
+                    TEXT,
+                );
+                c.text(
+                    &utf16(label),
+                    &self.st.nav,
+                    Rect::new(r.x + 40.0, r.y, r.w - 44.0, r.h),
+                    TEXT,
+                );
             }
-            let (glyph, label) = SECTIONS[i];
-            c.text(
-                &utf16(&glyph.to_string()),
-                &self.st.glyph,
-                Rect::new(r.x + 8.0, r.y, 24.0, r.h),
-                TEXT,
-            );
-            c.text(
-                &utf16(label),
-                &self.st.nav,
-                Rect::new(r.x + 40.0, r.y, r.w - 44.0, r.h),
-                TEXT,
-            );
-        }
+        });
 
         // Title.
         let x = self.content_x();
@@ -1093,6 +1144,16 @@ impl Model {
         );
 
         match self.section {
+            _ if self.page.is_some() => {
+                if let Some((_, p)) = &self.page {
+                    let hover = match self.hover {
+                        Some(Hit::Page(h)) => Some(h),
+                        _ => None,
+                    };
+                    let (area, view) = (self.scrolled_area(size), self.page_area(size));
+                    c.clip(view, |c| p.draw(c, &self.renderer, area, view, hover));
+                }
+            }
             SEC_SYSTEM => {
                 if let Some(p) = &self.system {
                     let hover = match self.hover {
@@ -1666,6 +1727,9 @@ impl WindowHandler for App {
             WM_ACTIVATE => {
                 // Back from an uninstaller (or anything else): show what changed.
                 if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE {
+                    if let Some((_, p)) = &mut self.model.page {
+                        p.refresh();
+                    }
                     match self.model.section {
                         SEC_APPS => {
                             if let Some(a) = &mut self.model.apps {
@@ -1712,7 +1776,11 @@ impl WindowHandler for App {
                 let size = Self::size(win);
                 let area = self.model.page_area(size);
                 let notches = m.wheel_delta() as f32 / 120.0;
-                if self.model.section == SEC_APPS {
+                let (sx, sy) = m.point();
+                let (cx, _) = win.screen_to_client(sx, sy);
+                if dpi::to_dips(cx, win.dpi()) < SIDEBAR_W {
+                    self.model.scroll_nav(notches, size);
+                } else if self.model.section == SEC_APPS {
                     if let Some(a) = &mut self.model.apps {
                         a.table.wheel(notches, area);
                     }
@@ -1779,6 +1847,16 @@ impl WindowHandler for App {
                     return None;
                 }
                 win.invalidate();
+                Some(0)
+            }
+            WM_CHAR if self.model.page.is_some() => {
+                let c = char::from_u32(m.wparam as u32);
+                if let (Some(c), Some((_, p))) = (c, &mut self.model.page)
+                    && p.typed(c)
+                {
+                    self.model.scroll = 0.0;
+                    win.invalidate();
+                }
                 Some(0)
             }
             WM_CHAR if self.model.section == SEC_APPS => {
@@ -1869,6 +1947,13 @@ fn section_by_name(name: &str) -> Option<usize> {
                 .iter()
                 .position(|(_, label)| norm(label).starts_with(&want))
         })
+}
+
+/// Tells the dock the settings file changed.
+fn tell_dock() {
+    if let Some(dock) = Hwnd::find_by_class(DOCK_CLASS) {
+        dock.post(msg::register(crow_config::CHANGED_MESSAGE), 0, 0);
+    }
 }
 
 fn run(section: usize) -> crow_win32::Result<()> {
