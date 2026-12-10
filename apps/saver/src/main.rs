@@ -205,7 +205,7 @@ fn run(saver: &Saver) -> crow_win32::Result<()> {
 /// that is above all others. From where the mouse was and is, whether a window of ours is in
 /// front, how long ago the last input was, and how long the saver runs.
 fn is_back(
-    (was, now): (Option<(i32, i32)>, Option<(i32, i32)>),
+    [was, now]: [Option<(i32, i32)>; 2],
     in_front: bool,
     idle: Option<Duration>,
     runs: Duration,
@@ -274,7 +274,7 @@ fn animate(
         if covers {
             let owner = crow_win32::hwnd::foreground().and_then(Hwnd::process_id);
             in_front = owner == Some(std::process::id());
-            let mouse = (shared.mouse.get(), monitor::cursor());
+            let mouse = [shared.mouse.get(), monitor::cursor()];
             if is_back(mouse, in_front, input::idle(), started.elapsed()) {
                 return Ok(());
             }
@@ -413,13 +413,13 @@ mod tests {
     fn it_ends_when_somebody_is_back() {
         let s = Duration::from_secs;
         let at = |x| Some((x, 500));
-        let still = (at(100), at(104));
+        let still = [at(100), at(104)];
         // Nothing happens, or a table shakes.
         assert!(!is_back(still, true, Some(s(60)), s(50)));
         assert!(!is_back(still, true, Some(s(0)), s(50)));
-        assert!(!is_back((None, at(1)), true, None, s(50)));
+        assert!(!is_back([None, at(1)], true, None, s(50)));
         // The mouse, also over another's window.
-        assert!(is_back((at(100), at(130)), true, Some(s(0)), s(1)));
+        assert!(is_back([at(100), at(130)], true, Some(s(0)), s(1)));
         // A key, when another window hears it; not the one that started it.
         assert!(is_back(still, false, Some(s(2)), s(50)));
         assert!(!is_back(still, false, Some(s(50)), s(50)));
