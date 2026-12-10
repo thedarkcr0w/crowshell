@@ -88,11 +88,6 @@ fn of_all(mut all: impl Iterator<Item = bool>) -> Option<bool> {
     all.all(|b| b == first).then_some(first)
 }
 
-/// The program that opens files with an extension.
-fn app_for(ext: &str) -> Option<String> {
-    crow_win32::defaults::default_app(ext).map(|(name, _)| name)
-}
-
 /// Counts files and what is in folders; `tell` hears how it goes now and then, and may stop
 /// it. Links to folders are not followed.
 fn count(items: &[PathBuf], tell: &dyn Fn(Count) -> bool) -> Count {
@@ -269,7 +264,7 @@ impl General {
             ext.filter(|e| !matches!(e.to_lowercase().as_str(), "exe" | "lnk" | "url"))
         {
             jobs.run(move |tell| {
-                let app = app_for(&format!(".{}", ext.to_lowercase()));
+                let app = crate::openwith::app_for(&format!(".{}", ext.to_lowercase()));
                 tell(News::App(app));
             });
         }
@@ -582,7 +577,7 @@ impl Props {
                 }
             }
             Id::Change => {
-                if let Err(e) = crow_win32::filesapp::open_with(&first) {
+                if let Err(e) = crow_win32::filesapp::choose_app(&first) {
                     self.note = Some((e.to_string(), true));
                 }
             }

@@ -78,6 +78,13 @@ pub fn open_with(file: &Path) -> std::io::Result<()> {
     files()?.arg("--open-with").arg(file).spawn().map(drop)
 }
 
+/// Asks what all files of a file's kind are to be opened with.
+pub fn choose_app(file: &Path) -> std::io::Result<()> {
+    let mut c = files()?;
+    c.args(["--open-with", "--always"]).arg(file);
+    c.spawn().map(drop)
+}
+
 /// Moves files to the Recycle Bin, with Files' own windows. Blocks until it is done: worker
 /// threads only. False when some stayed.
 pub fn recycle(paths: &[PathBuf]) -> std::io::Result<bool> {

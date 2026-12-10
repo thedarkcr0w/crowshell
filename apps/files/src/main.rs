@@ -76,6 +76,7 @@ mod desktop;
 mod fileops;
 mod listing;
 mod measure;
+mod openwith;
 mod pathbar;
 mod pins;
 mod preview;
@@ -1243,6 +1244,10 @@ impl Model {
         if e.is_dir {
             self.open_dir(e.path, true);
             None
+        } else if nothing_opens(&e.path) {
+            crow_win32::filesapp::open_with(&e.path)
+                .err()
+                .map(|err| format!("Can't open {}: {err}", e.name))
         } else {
             crow_win32::shell::open(&e.path.to_string_lossy())
                 .err()
@@ -3956,15 +3961,9 @@ impl App {
                 }
             }
             MI_OPEN_WITH => {
-                let owner = win.hwnd();
-                let _ = std::thread::Builder::new()
-                    .name("files-open-with".into())
-                    .spawn(move || {
-                        let _com = crow_win32::com::init_sta();
-                        if let Err(e) = crow_win32::defaults::open_with(Some(owner), &path) {
-                            eprintln!("open with: {e}");
-                        }
-                    });
+                if let Err(e) = crow_win32::filesapp::open_with(&path) {
+                    self.model.note = Some((e.to_string(), true));
+                }
             }
             MI_VIEW => self.view_picture(&path, false),
             MI_NEW_TEXT => self.model.new_text_document(),
@@ -5011,6 +5010,19 @@ fn open_terminal(dir: &Path) -> crow_win32::Result<()> {
     }
 }
 
+/// No program is known for a file: Windows would ask which, in a window of Explorer's.
+fn nothing_opens(p: &Path) -> bool {
+    let assoc = openwith::assoc_of(p);
+    let program = matches!(
+        assoc.as_str(),
+        ".exe" | ".lnk" | ".url" | ".com" | ".bat" | ".cmd"
+    );
+    !program
+        && (assoc.is_empty()
+            || crow_win32::handlers::chosen(&assoc).is_none()
+                && crow_win32::defaults::default_app(&assoc).is_none())
+}
+
 /// Opens a Files window on `dir` with an item in it selected.
 pub fn reveal_in_files(dir: &Path, item: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -5104,6 +5116,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        Some("--open-with") => openwith::run(&args[1..]),
+        Some("--snapshot-open-with") => openwith::snapshot(&args[1..]),
         Some("--properties") => props::run(&args[1..]),
         Some("--snapshot-properties") => props::snapshot(&args[1..]),
         // A folder with something in it selected.
