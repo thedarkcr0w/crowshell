@@ -326,10 +326,10 @@ impl Analysis {
             );
         }
         let mut s = format!(
-            "{} in {} files and {} folders · scanned in {:.2} s · double-click a folder to zoom",
+            "{} in {} and {} · scanned in {:.2} s · double-click a folder to zoom",
             size_text(t.nodes[0].size),
-            t.nodes[0].files,
-            t.dirs,
+            crow_ui::counted(t.nodes[0].files as usize, "file"),
+            crow_ui::counted(t.dirs as usize, "folder"),
             t.elapsed.as_secs_f32()
         );
         if t.denied > 0 {

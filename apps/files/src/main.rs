@@ -323,7 +323,27 @@ const SIDE_ROW: f32 = 34.0;
 const ICON: f32 = 20.0;
 const SEARCH_W: f32 = 230.0;
 const TILE_GAP: f32 = 6.0;
-const NAV_BUTTONS: f32 = 7.0;
+const NAV_BUTTONS: usize = 7;
+/// The window gets no smaller than this.
+const MIN_SIZE: (f32, f32) = (560.0, 320.0);
+
+/// The toolbar in so much room: how many of its buttons there are, and how wide the path and
+/// the filter beside it are. (Pure; unit tested.)
+fn toolbar(room: f32) -> (usize, f32, f32) {
+    const BETWEEN: f32 = 10.0;
+    const PATH: f32 = 160.0;
+    const FILTER: f32 = 110.0;
+    let rest = |n: usize| room - n as f32 * 40.0 - 4.0 - BETWEEN;
+    // The way back, forward and up stays.
+    let n = (3..=NAV_BUTTONS).rev().find(|n| rest(*n) >= PATH + FILTER);
+    let n = n.unwrap_or(3);
+    let rest = rest(n).max(0.0);
+    let filter = match rest < PATH + FILTER {
+        true => rest * 0.45,
+        false => (rest - PATH).clamp(FILTER, SEARCH_W),
+    };
+    (n, rest - filter, filter)
+}
 /// The box names are changed in on the desktop, as Windows draws it (dark).
 const DESK_EDIT: Color = Color::rgba(32, 32, 32, 1.0);
 const DESK_EDIT_EDGE: Color = Color::rgba(155, 155, 155, 1.0);
@@ -2187,27 +2207,38 @@ impl Model {
         self.thumbs.insert(path, img);
     }
 
-    fn nav_buttons(&self) -> [(Nav, Rect); 7] {
+    /// The toolbar of a window this wide: its buttons, fewer in a narrow one, and how wide
+    /// the path and the filter are.
+    fn toolbar(&self, size: (f32, f32)) -> (usize, f32, f32) {
+        toolbar(size.0 - M - self.main_x())
+    }
+
+    fn nav_buttons(&self, size: (f32, f32)) -> Vec<(Nav, Rect)> {
         let x = self.main_x();
-        let b = |i: f32| Rect::new(x + i * 40.0, BAR_Y, BAR_H, BAR_H);
-        [
-            (Nav::Back, b(0.0)),
-            (Nav::Forward, b(1.0)),
-            (Nav::Up, b(2.0)),
-            (Nav::Refresh, b(3.0)),
-            (Nav::NewFolder, b(4.0)),
-            (Nav::ViewMode, b(5.0)),
-            (Nav::Preview, b(6.0)),
-        ]
+        let all = [
+            Nav::Back,
+            Nav::Forward,
+            Nav::Up,
+            Nav::Refresh,
+            Nav::NewFolder,
+            Nav::ViewMode,
+            Nav::Preview,
+        ];
+        (all.into_iter().enumerate())
+            .take(self.toolbar(size).0)
+            .map(|(i, n)| (n, Rect::new(x + i as f32 * 40.0, BAR_Y, BAR_H, BAR_H)))
+            .collect()
     }
 
     fn path_field(&self, size: (f32, f32)) -> Rect {
-        let x = self.main_x() + NAV_BUTTONS * 40.0 + 4.0;
-        Rect::new(x, BAR_Y, size.0 - M - SEARCH_W - 10.0 - x, BAR_H)
+        let (buttons, w, _) = self.toolbar(size);
+        let x = self.main_x() + buttons as f32 * 40.0 + 4.0;
+        Rect::new(x, BAR_Y, w, BAR_H)
     }
 
     fn search_field(&self, size: (f32, f32)) -> Rect {
-        Rect::new(size.0 - M - SEARCH_W, BAR_Y, SEARCH_W, BAR_H)
+        let w = self.toolbar(size).2;
+        Rect::new(size.0 - M - w, BAR_Y, w, BAR_H)
     }
 
     /// Breadcrumb segments (label, path, rect), dropping leading segments that do not fit.
@@ -2347,7 +2378,11 @@ impl Model {
                 .position(|(r, l)| matches!(l, SideLine::Place(_)) && r.contains(x, y))
                 .map(Hit::Side);
         }
-        if let Some((n, _)) = self.nav_buttons().iter().find(|(_, r)| r.contains(x, y)) {
+        if let Some((n, _)) = self
+            .nav_buttons(size)
+            .iter()
+            .find(|(_, r)| r.contains(x, y))
+        {
             return Some(Hit::Nav(*n));
         }
         if self.path_edit.is_none()
@@ -2660,7 +2695,7 @@ impl Model {
     }
 
     fn draw_toolbar(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
-        for (nav, r) in self.nav_buttons() {
+        for (nav, r) in self.nav_buttons(size) {
             let enabled = match nav {
                 Nav::Back => !self.back.is_empty(),
                 Nav::Forward => !self.forward.is_empty(),
@@ -6053,6 +6088,15 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_ERASEBKGND => Some(1),
+            WM_GETMINMAXINFO if !self.model.desktop => {
+                let d = win.dpi();
+                let (w, h) = (dpi::to_px(MIN_SIZE.0, d), dpi::to_px(MIN_SIZE.1, d));
+                // On a small display, what there is of it.
+                let work = crow_win32::monitor::of_window(win.hwnd()).map(|m| m.work);
+                let (mw, mh) = work.map_or((w, h), |a| (a.width() / 2, a.height()));
+                m.set_min_size(w.min(mw), h.min(mh));
+                None
+            }
             WM_PAINT => {
                 self.paint(win);
                 Some(0)
@@ -6292,7 +6336,7 @@ impl WindowHandler for App {
                         win.invalidate();
                     }
                     Some(Hit::Nav(Nav::ViewMode)) => {
-                        let at = self.model.nav_buttons().into_iter();
+                        let at = self.model.nav_buttons(size).into_iter();
                         let r = at.filter(|b| b.0 == Nav::ViewMode).map(|b| b.1).next();
                         let r = r.unwrap_or_default();
                         let d = win.dpi();
@@ -7270,7 +7314,7 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let size = (1120.0, 700.0);
+    let size = crow_ui::snapshot_size((1120.0, 700.0));
     // CROWSHELL_SNAPSHOT_OPTIONS="view = Tiles; group = Type": how the folder is shown.
     let options = std::env::var("CROWSHELL_SNAPSHOT_OPTIONS").unwrap_or_default();
     m.options = Options::parse(&options.replace(';', "\n"));
@@ -7395,6 +7439,21 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_toolbar_fits_the_window() {
+        // As it always was, with room enough.
+        let wide = 1120.0 - M - SIDEBAR_W - M;
+        assert_eq!(toolbar(wide), (7, wide - 284.0 - 10.0 - 230.0, 230.0));
+        for room in (250..1600).map(|w| w as f32) {
+            let (n, path, filter) = toolbar(room);
+            assert!((3..=7).contains(&n));
+            assert!(path >= 60.0 && (45.0..=230.0).contains(&filter), "{room}");
+            let all = n as f32 * 40.0 + 4.0 + path + 10.0 + filter;
+            assert!((all - room).abs() < 0.1, "{room}: {all}");
+        }
+        assert!(toolbar(0.0).1 >= 0.0);
+    }
 
     #[test]
     fn the_folder_shown_is_never_deleted_by_its_own_menu() {

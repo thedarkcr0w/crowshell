@@ -4,7 +4,7 @@
 use crow_render::{Canvas, Color, Rect};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER};
 use crow_theme::{ACCENT, FAINT, MUTED, TEXT};
-use crow_ui::kit;
+use crow_ui::{counted, kit};
 
 use crate::listing::{self, Sort};
 use crate::options::SWITCHES;
@@ -51,7 +51,7 @@ impl Model {
             c.text(&name, &self.st.cell, at, TEXT);
             let folders = self.entries.iter().filter(|e| e.is_dir).count();
             let files = self.entries.len() - folders;
-            let t = format!("{folders} folders, {files} files");
+            let t = format!("{}, {}", counted(folders, "folder"), counted(files, "file"));
             return line(c, &t, r.y + 44.0);
         };
         match (&i.thumb, &i.icon) {
@@ -71,11 +71,12 @@ impl Model {
         }
         if let Some((d, f, more)) = i.contents {
             let more = if more { " or more" } else { "" };
-            facts.push(("Contains", format!("{d} folders, {f} files{more}")));
+            let (d, f) = (counted(d, "folder"), counted(f, "file"));
+            facts.push(("Contains", format!("{d}, {f}{more}")));
         }
         if let Some(e) = e {
             for (label, column) in [
-                ("Changed", Sort::Modified),
+                ("Modified", Sort::Modified),
                 ("Created", Sort::Created),
                 ("Attributes", Sort::Attributes),
             ] {

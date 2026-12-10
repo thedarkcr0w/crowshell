@@ -899,8 +899,11 @@ impl Model {
             let room = left - 30.0 - if many { count_w + 12.0 } else { 0.0 };
             let w = self.renderer.measure(&name, &self.ui_bold);
             let w = w.min(room).max(0.0);
-            let at = Rect::new(16.0, 0.0, w + 1.0, BAR_H);
-            c.text(&name, &self.ui_bold, at, TEXT);
+            // In a narrow window the buttons have all the room.
+            if room >= 40.0 {
+                let at = Rect::new(16.0, 0.0, w + 1.0, BAR_H);
+                c.text(&name, &self.ui_bold, at, TEXT);
+            }
             if many && room > 60.0 {
                 let at = Rect::new(16.0 + w + 12.0, 0.0, count_w + 2.0, BAR_H);
                 c.text(&count, &self.ui, at, MUTED);

@@ -334,7 +334,7 @@ fn ring(
 
 fn date_text(t: u64) -> Option<String> {
     let t = crow_win32::clock::from_file_time(t)?;
-    let day = String::from_utf16_lossy(&t.date_picture("dddd, d MMMM yyyy"));
+    let day = String::from_utf16_lossy(&t.date_words("dddd, d MMMM yyyy"));
     Some(format!(
         "{day}, {}",
         String::from_utf16_lossy(&t.time_short())
@@ -401,7 +401,7 @@ impl Props {
         rule(ui, y);
         y += 13.0;
         if let Some(dates) = g.dates {
-            for (label, t) in ["Created", "Changed", "Last opened"].iter().zip(dates) {
+            for (label, t) in ["Created", "Modified", "Last opened"].iter().zip(dates) {
                 if let Some(t) = t.and_then(date_text) {
                     y += fact(ui, y, label, &t, right);
                 }
@@ -463,7 +463,7 @@ impl Props {
         if let Some(v) = &g.volume {
             y += fact(ui, y, "File system", &v.system, right);
             let serial = format!("{:04X}-{:04X}", v.serial >> 16, v.serial & 0xFFFF);
-            y += fact(ui, y, "Number", &serial, right);
+            y += fact(ui, y, "Serial number", &serial, right);
         }
         let Some((free, total)) = g.space else {
             return y + fact(ui, y, "Space", "There is nothing in this drive.", right);

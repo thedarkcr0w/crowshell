@@ -1057,7 +1057,7 @@ fn snapshot(out: &str, path: &Path) -> crow_win32::Result<()> {
     let d = var("CROWSHELL_SNAPSHOT_DPI")
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let size = SNAPSHOT_SIZE;
+    let size = crow_ui::snapshot_size(SNAPSHOT_SIZE);
     let mut m = Model::new()?;
     (m.smooth, m.opaque) = (false, true);
     m.dpr = d as f32 / 96.0;
