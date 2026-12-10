@@ -1,7 +1,7 @@
 """Where a process's memory is: python scripts/memory-map.py <pid> [--modules] [--regions N] [--heaps]
 
 Only reads: VirtualQueryEx, QueryWorkingSetEx, Toolhelp and process counters, all documented on
-Microsoft Learn. Private bytes are what counts (docs/measurements/2026-12-10-ram.md): what no
+Microsoft Learn. Private bytes are what counts: what no
 other process shares and Windows has to keep room for.
 """
 import ctypes as c

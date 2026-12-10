@@ -106,7 +106,7 @@ fn load_later() {
 }
 
 /// How Windows is to run the programs: with the segment heap, which keeps less memory that
-/// nothing uses (docs/measurements/2026-12-10-ram.md).
+/// nothing uses.
 /// <https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype>
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
