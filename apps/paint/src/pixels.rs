@@ -158,6 +158,78 @@ pub fn sheet(p: &Pixels, width: u32, height: u32, color: Px) -> Pixels {
     }
 }
 
+/// Every pixel that is (nearly) of a color becomes another, or nothing at all.
+pub fn replace(data: &mut [u8], from: Px, to: Option<Px>) {
+    for p in data.as_chunks_mut::<4>().0 {
+        if !near(*p, from) {
+            continue;
+        }
+        *p = match to {
+            // What differs a little goes on differing as much: the soft edges of lines.
+            Some(to) => std::array::from_fn(|i| {
+                let v = i16::from(p[i]) + i16::from(to[i]) - i16::from(from[i]);
+                v.clamp(0, i16::from(to[3])) as u8
+            }),
+            None => [0; 4],
+        };
+    }
+}
+
+fn mirrored_along(p: &Pixels) -> Pixels {
+    let (w, h) = (p.width as usize, p.height as usize);
+    let src = p.data.as_chunks::<4>().0;
+    let mut data = vec![0u8; w * h * 4];
+    for (i, out) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *out = src[(i % h) * w + i / h];
+    }
+    Pixels {
+        width: p.height,
+        height: p.width,
+        data,
+    }
+}
+
+/// How wide a picture is once it was slanted by degrees.
+pub fn slanted_width(w: u32, h: u32, degrees: f32) -> u32 {
+    w + (h.saturating_sub(1) as f32 * degrees.to_radians().tan().abs()).ceil() as u32
+}
+
+/// Slants a picture: its top goes to the right (or to the left, below zero). `with` is what
+/// the corners are filled with.
+pub fn slanted(p: &Pixels, degrees: f32, with: Px) -> Pixels {
+    let t = degrees.to_radians().tan();
+    let (w, h) = (p.width as usize, p.height as usize);
+    let width = slanted_width(p.width, p.height, degrees);
+    let src = p.data.as_chunks::<4>().0;
+    let mut data = Vec::with_capacity(width as usize * h * 4);
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let at = |i: i64| {
+            let i = usize::try_from(i).ok();
+            i.and_then(|i| row.get(i)).copied().unwrap_or(with)
+        };
+        let down = if t >= 0.0 { h - 1 - y } else { y };
+        let off = down as f32 * t.abs();
+        for x in 0..width {
+            let x = x as f32 - off;
+            let (i, f) = (x.floor(), x - x.floor());
+            let (a, b) = (at(i as i64), at(i as i64 + 1));
+            let mix = |k: usize| (f32::from(a[k]) * (1.0 - f) + f32::from(b[k]) * f).round() as u8;
+            data.extend_from_slice(&[mix(0), mix(1), mix(2), mix(3)]);
+        }
+    }
+    Pixels {
+        width,
+        height: p.height,
+        data,
+    }
+}
+
+/// The same the other way: its left side goes down (or up).
+pub fn slanted_down(p: &Pixels, degrees: f32, with: Px) -> Pixels {
+    mirrored_along(&slanted(&mirrored_along(p), degrees, with))
+}
+
 /// Hue 0..360, saturation and value 0..1.
 pub fn to_hsv(c: Color) -> (f32, f32, f32) {
     let (max, min) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
@@ -268,6 +340,31 @@ mod tests {
         assert_eq!(text(&turned(&p, Turn::Flip)), ["r..", "#.."]);
         assert_eq!(text(&sheet(&p, 4, 1, K)), ["#..#"]);
         assert_eq!(text(&sheet(&p, 1, 3, W)), ["#", "r", "."]);
+    }
+
+    #[test]
+    fn slants() {
+        let p = picture(&["##", "rr"]);
+        // 45 degrees: each row a pixel further.
+        let s = slanted(&p, 45.0, W);
+        assert_eq!(text(&s), [".##", "rr."]);
+        assert_eq!(text(&slanted(&p, -45.0, W)), ["##.", ".rr"]);
+        assert_eq!(text(&slanted_down(&p, -45.0, W)), ["#.", "r#", ".r"]);
+        assert_eq!(slanted_width(100, 1, 80.0), 100);
+        assert_eq!(text(&slanted(&p, 0.0, K)), ["##", "rr"]);
+    }
+
+    #[test]
+    fn replaces() {
+        let mut p = picture(&["#r."]);
+        replace(&mut p.data, R, Some(W));
+        assert_eq!(text(&p), ["#.."]);
+        replace(&mut p.data, W, None);
+        assert_eq!(p.data, [0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // Nearly white becomes nearly red.
+        let mut d = [250, 250, 250, 255];
+        replace(&mut d, W, Some(R));
+        assert_eq!(d, [0, 0, 250, 255]);
     }
 
     #[test]
