@@ -29,7 +29,7 @@ cargo test -p crow-win32 -- --ignored                      # machine-dependent c
 The dock runs in place of the stock taskbar (compatibility mode, ADR-0003): it sets the
 taskbar to auto-hide and hides it, saving the original state to
 `%LOCALAPPDATA%\CrowShell\stock-taskbar-state` first, and restores it on exit, on Ctrl+C in
-the launching terminal, on Ctrl+Alt+Shift+R, or at the next start after a crash. It reserves
+the launching terminal, on Ctrl+Alt+Shift+R (while Explorer runs), or at the next start after a crash. It reserves
 its own band through the appbar API. To quit it, right-click the clock, then
 click "Quit". Set `CROWSHELL_DEBUG=1` to trace frames and icon loading to stderr, and
 `CROWSHELL_SNAPSHOT_DPI=144` to render a snapshot at 150 %. **Never take focus from the user during checks**: run app windows with
@@ -84,6 +84,9 @@ default), `ipc`, `config`.
   after it starts). Never start it as the shell; only the dock's "Bring Windows' desktop back" and
   Quit do. Without it `ms-settings:` links and UWP activation do not work: do not add any.
 - **No attribution lines** (Co-Authored-By, "Generated with") in commits or pull requests.
+- **Never start Explorer** unless the user asked for Windows' desktop (`shell::start_explorer`).
+  Open everything with `crow_win32::shell` (`open`, `run`, `open_app`): when Explorer is not the
+  shell it sends folders, and whatever else would start Explorer, to Files.
 
 ## Code rules
 

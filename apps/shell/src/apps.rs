@@ -178,9 +178,25 @@ impl Apps {
     /// The app's windows, most recently active first.
     pub fn by_recency(&self, app: &App) -> Vec<Hwnd> {
         let mut w = app.windows.clone();
-        w.sort_by_key(|h| core::cmp::Reverse(self.recency.get(h).copied().unwrap_or(0)));
+        w.sort_by_key(|h| core::cmp::Reverse(self.last_used(*h)));
         w
     }
+
+    /// When `h` was last in front (later is larger; 0: not since the dock started).
+    pub fn last_used(&self, h: Hwnd) -> u64 {
+        self.recency.get(&h).copied().unwrap_or(0)
+    }
+}
+
+/// Sorts windows for the switcher: the one in front, then the last used ones; those not used
+/// yet stay in z-order at the end. Z-order alone puts every always-on-top window first,
+/// whatever the user switched from.
+pub fn most_recent_first<W: Copy + PartialEq>(
+    windows: &mut [W],
+    front: Option<W>,
+    used: impl Fn(W) -> u64,
+) {
+    windows.sort_by_key(|w| (Some(*w) != front, core::cmp::Reverse(used(*w))));
 }
 
 #[cfg(test)]
@@ -195,6 +211,25 @@ mod tests {
             windows: Vec::new(),
             pinned,
         }
+    }
+
+    #[test]
+    fn switching_starts_from_the_window_in_front() {
+        // Z-order: an always-on-top player (1), the editor in front (2), the browser used
+        // before it (3), and a window nobody touched (4).
+        let used = |w: i32| match w {
+            1 => 5,
+            2 => 9,
+            3 => 8,
+            _ => 0,
+        };
+        let mut w = [1, 2, 3, 4];
+        most_recent_first(&mut w, Some(2), used);
+        assert_eq!(w, [2, 3, 1, 4]);
+        // The one in front is first even when it was never heard of.
+        let mut w = [1, 2, 3, 4];
+        most_recent_first(&mut w, Some(4), used);
+        assert_eq!(w, [4, 2, 3, 1]);
     }
 
     #[test]
