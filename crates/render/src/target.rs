@@ -222,7 +222,7 @@ fn device(r: &Renderer, backend: Backend) -> Result<Rc<Device>> {
 
 /// After this long without a frame, the thread's software device gives back what it only
 /// keeps to draw the next one sooner.
-const REST_MS: u32 = 1500;
+const REST_MS: u32 = 300;
 
 /// Has the software device of this thread give back the memory it keeps for later, as it does
 /// by itself when nothing was drawn for a moment: 2 MB after a small frame, 5 or more after a
