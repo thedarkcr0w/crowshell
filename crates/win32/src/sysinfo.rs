@@ -47,6 +47,9 @@ pub struct Gpu {
     pub vendor: u32,
     /// Identifies the adapter until the next restart (its `LUID`).
     pub luid: i64,
+    /// PCI device and subsystem, the vendor in the lower half of each.
+    pub device: u32,
+    pub subsystem: u32,
     /// PCI vendor of the card's maker (ASUS 0x1043, MSI 0x1462 ...).
     pub maker: u32,
 }
@@ -252,6 +255,8 @@ pub fn gpus() -> Vec<Gpu> {
             shared: d.SharedSystemMemory as u64,
             vendor: d.VendorId,
             luid: (d.AdapterLuid.HighPart as i64) << 32 | d.AdapterLuid.LowPart as i64,
+            device: d.DeviceId << 16 | d.VendorId & 0xFFFF,
+            subsystem: d.SubSysId,
             maker: d.SubSysId & 0xFFFF,
         });
     }
