@@ -66,20 +66,28 @@ pub struct StartupInfo {
     show: u16,
 }
 
-#[interface("6F23DA90-15C5-4203-9DB0-64E73F1B1B00")]
-unsafe trait ITerminalHandoff3: IUnknown {
-    /// `EstablishPtyHandoff`.
-    unsafe fn establish_pty_handoff(
-        &self,
-        input: *mut HANDLE,
-        output: *mut HANDLE,
-        signal: HANDLE,
-        reference: HANDLE,
-        server: HANDLE,
-        client: HANDLE,
-        start: *const StartupInfo,
-    ) -> HRESULT;
+// The interface has as many arguments as it has.
+#[allow(clippy::too_many_arguments)]
+mod interfaces {
+    use super::*;
+
+    #[interface("6F23DA90-15C5-4203-9DB0-64E73F1B1B00")]
+    pub unsafe trait ITerminalHandoff3: IUnknown {
+        /// `EstablishPtyHandoff`.
+        pub unsafe fn establish_pty_handoff(
+            &self,
+            input: *mut HANDLE,
+            output: *mut HANDLE,
+            signal: HANDLE,
+            reference: HANDLE,
+            server: HANDLE,
+            client: HANDLE,
+            start: *const StartupInfo,
+        ) -> HRESULT;
+    }
 }
+
+use interfaces::{ITerminalHandoff3, ITerminalHandoff3_Impl};
 
 type Receive = dyn Fn(Handed) + Send + Sync;
 

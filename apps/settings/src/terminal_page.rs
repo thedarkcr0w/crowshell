@@ -228,7 +228,7 @@ fn rgb(c: Rgb) -> Color {
 
 impl TerminalPage {
     pub fn new(r: &Renderer, win: Option<Win>) -> Self {
-        Self {
+        let mut p = Self {
             cfg: Terminal::load(),
             fonts: r.mono_families().unwrap_or_default(),
             shells: installed::shells(),
@@ -237,7 +237,16 @@ impl TerminalPage {
             form: Form::default(),
             edited: Profile::default(),
             armed: Armed::default(),
+        };
+        // What a snapshot shows.
+        match std::env::var("CROWSHELL_SNAPSHOT_TERMINAL").as_deref() {
+            Ok("program") => p.edit(Some(0)),
+            Ok("schemes") => p.open = Open::Schemes,
+            Ok("fonts") => p.open = Open::Fonts,
+            Ok("colors") => p.open = Open::Colors(1),
+            _ => {}
         }
+        p
     }
 
     fn save(&self) -> Note {
@@ -354,7 +363,7 @@ impl TerminalPage {
             rows.extend(self.colors(&s, at));
         } else {
             let eight = |from: usize| (from..from + 8).map(|i| spot(rgb(s.ansi[i]), false, SCHEME));
-            rows.push(Row::new('\u{E91F}', "", "").with(eight(0).chain(eight(8)).collect()));
+            rows.push(Row::new(' ', "", "").with(eight(0).chain(eight(8)).collect()));
         }
         let solid = f32::from(c.solid) / 100.0;
         rows.push(
@@ -551,9 +560,8 @@ impl TerminalPage {
             300.0,
         )));
         rows.push(
-            Row::new('\u{E8D2}', "Font and size", "Empty: as the others")
-                .field(field(OWN_FONT, "Font", 180.0))
-                .with(Vec::new()),
+            Row::new('\u{E8D2}', "Font", "Empty: as the others")
+                .field(field(OWN_FONT, "Font", 180.0)),
         );
         rows.push(Row::new('\u{E8E9}', "Text size", "").field(field(
             OWN_SIZE,
@@ -753,7 +761,7 @@ impl Source for TerminalPage {
                     Row::new(
                         '\u{E737}',
                         "Each of them opens",
-                        "A tab: of the Terminal that is open, once it was started anew",
+                        "A tab of a Terminal that was started after this was chosen",
                     )
                     .with(handed.collect()),
                 ],
