@@ -81,6 +81,8 @@ impl Slider {
 enum Hit {
     On(bool),
     Effect(usize),
+    /// One of [`TINTS`].
+    Tint(usize),
     /// A slider's track, its number, and its reset button.
     Track(Slider),
     Number(Slider),
@@ -103,6 +105,15 @@ const EFFECTS: [(&str, GlassEffect, &str); 3] = [
         GlassEffect::Frosted,
         "Blurred behind milky, grainy glass",
     ),
+];
+
+/// The quick choices of tint, for the dock and the windows at once.
+const TINTS: [(&str, u8); 5] = [
+    ("Lightest", 20),
+    ("Light", 35),
+    ("Medium", 50),
+    ("Dark", 65),
+    ("Darkest", 80),
 ];
 
 pub struct GlassPage {
@@ -270,7 +281,7 @@ impl GlassPage {
     }
 
     fn strengths_y() -> f32 {
-        2.0 * (ROW_H + GAP) + HEAD_H
+        3.0 * (ROW_H + GAP) + HEAD_H
     }
 
     fn slider_card(&self, area: Rect, s: Slider) -> Rect {
@@ -360,6 +371,13 @@ impl GlassPage {
         v.push((Hit::On(false), on[1]));
         let fx = Self::buttons(Self::card(area, ROW_H + GAP, ROW_H), EFFECTS.len());
         v.extend(fx.into_iter().enumerate().map(|(i, r)| (Hit::Effect(i), r)));
+        let tints = Self::buttons(Self::card(area, 2.0 * (ROW_H + GAP), ROW_H), TINTS.len());
+        v.extend(
+            tints
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| (Hit::Tint(i), r)),
+        );
         for s in self.sliders().chain(Slider::COLORS) {
             let card = self.slider_card(area, s);
             v.push((Hit::Track(s), Self::track(card).inset(-10.0, -14.0)));
@@ -536,6 +554,10 @@ impl Page for GlassPage {
                 self.s.aero_glass = true;
                 self.hsv = hsv(self.tint());
             }
+            Hit::Tint(i) => {
+                self.set_value(Slider::Dock, TINTS[i].1 as f32);
+                self.set_value(Slider::Windows, TINTS[i].1 as f32);
+            }
             Hit::Track(_) => return None,
             Hit::Number(_) | Hit::Hex => {
                 self.typing = Some((hit, String::new()));
@@ -594,6 +616,8 @@ impl Page for GlassPage {
         self.row(c, first, 0xE81E, "Aero-glass", about);
         let second = Self::card(area, ROW_H + GAP, ROW_H);
         self.row(c, second, 0xE790, "Effect", effect.map_or("", |e| e.2));
+        let third = Self::card(area, 2.0 * (ROW_H + GAP), ROW_H);
+        self.row(c, third, 0xE7B3, "Tint", "Darker is easier to read");
         for (h, r) in &places {
             let lit = hover == Some(*h);
             match *h {
@@ -604,6 +628,11 @@ impl Page for GlassPage {
                 Hit::Effect(i) => {
                     let on = self.s.aero_glass && EFFECTS[i].1 == self.s.glass_effect;
                     self.pill(c, *r, EFFECTS[i].0, on, lit);
+                }
+                Hit::Tint(i) => {
+                    let (label, n) = TINTS[i];
+                    let both = self.s.glass_tint == n && self.s.glass_window_tint == n;
+                    self.pill(c, *r, label, self.s.aero_glass && both, lit);
                 }
                 _ => {}
             }
