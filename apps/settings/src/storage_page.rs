@@ -139,7 +139,7 @@ fn folders(k: Kind) -> Vec<PathBuf> {
     let mut all = match k {
         Kind::Temp => {
             let mut v = under("windir", &["Temp"]);
-            v.insert(0, std::env::temp_dir());
+            v.extend(temp_folder());
             v
         }
         // Where NVIDIA's, AMD's and Intel's drivers and DirectX keep compiled shaders.
@@ -177,6 +177,44 @@ fn folders(k: Kind) -> Vec<PathBuf> {
     };
     all.retain(|f| f.is_dir());
     all
+}
+
+/// The user's Temp folder, which may be emptied. Where it isn't set (somebody deleted the
+/// variables), Windows calls the profile or its own folder that: `None` then, and wherever else
+/// something lies in it that is to stay.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppath2w>
+pub fn temp_folder() -> Option<PathBuf> {
+    use Known::*;
+    let known = [
+        Profile,
+        Desktop,
+        Documents,
+        Downloads,
+        Pictures,
+        Music,
+        Videos,
+        ProgramFiles,
+    ];
+    let known = known
+        .into_iter()
+        .filter_map(files::known_folder)
+        .map(PathBuf::from);
+    let vars = ["windir", "LOCALAPPDATA", "APPDATA", "ProgramData"];
+    let vars = vars
+        .into_iter()
+        .filter_map(|v| std::env::var_os(v).map(PathBuf::from));
+    // By one name: "C:\Users\SOMEBO~1" and "C:\Users\Somebody" are the same.
+    let whole = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let keep: Vec<PathBuf> = known.chain(vars).map(whole).collect();
+    let temp = std::env::temp_dir();
+    only_temporary(&whole(temp.clone()), &keep).then_some(temp)
+}
+
+/// Whether nothing of `keep` is `dir`, or lies in it. (Pure; unit tested.)
+fn only_temporary(dir: &Path, keep: &[PathBuf]) -> bool {
+    let text = |p: &Path| p.to_string_lossy().to_lowercase();
+    let dir = PathBuf::from(text(dir));
+    !keep.iter().any(|k| Path::new(&text(k)).starts_with(&dir))
 }
 
 /// Empties a kind's folders.
@@ -695,6 +733,39 @@ pub fn size_text(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Hit, KINDS, Kind, clean, folder_size, size_text};
+
+    #[test]
+    fn only_what_is_temporary_is_emptied() {
+        use super::{Path, PathBuf, only_temporary, temp_folder};
+        let keep = [
+            r"C:\Users\Me",
+            r"C:\Users\Me\AppData\Local",
+            r"C:\Windows",
+            r"D:\Papers",
+        ];
+        let keep = keep.map(PathBuf::from);
+        let ok = |p: &str| only_temporary(Path::new(p), &keep);
+        for p in [
+            r"C:\Users\Me\AppData\Local\Temp",
+            r"C:\Windows\Temp",
+            r"R:\",
+            r"C:\Users\Me2",
+        ] {
+            assert!(ok(p), "{p}");
+        }
+        // What Windows says where TMP and TEMP are gone, and other odd places.
+        for p in [
+            r"c:\users\me\",
+            r"C:\windows",
+            r"C:\",
+            r"D:\",
+            r"C:\Users\Me\AppData",
+        ] {
+            assert!(!ok(p), "{p}");
+        }
+        // This PC's is one.
+        assert!(temp_folder().is_some());
+    }
     use std::time::{Duration, SystemTime};
 
     #[test]

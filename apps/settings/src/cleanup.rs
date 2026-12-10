@@ -146,7 +146,8 @@ pub fn run() {
         return;
     }
     let cutoff = SystemTime::now() - TEMP_AGE;
-    let mut freed = crate::storage_page::clean(&std::env::temp_dir(), Some(cutoff)).bytes;
+    let mut freed = crate::storage_page::temp_folder()
+        .map_or(0, |t| crate::storage_page::clean(&t, Some(cutoff)).bytes);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
