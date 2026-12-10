@@ -132,7 +132,12 @@ const WINX: [(char, &str, &str, bool); 18] = [
     ('\u{EDA2}', "Disk Management", "diskmgmt.msc", false),
     ('\u{E7F8}', "Computer Management", "compmgmt.msc", false),
     ('\u{E7BA}', "Event Viewer", "eventvwr.msc", false),
-    ('\u{E839}', "Network Connections", "ncpa.cpl", false),
+    (
+        '\u{E839}',
+        "Network Connections",
+        "crowshell:crowshell-settings.exe network",
+        false,
+    ),
     ('\u{E945}', "Power Options", "ms-settings:powersleep", false),
     (
         '\u{E7EE}',
@@ -1158,7 +1163,7 @@ impl App {
             return;
         };
         let r = if let Some(exe) = target.strip_prefix("crowshell:") {
-            open_companion(exe, "ms-settings:")
+            open_companion_args(exe, "ms-settings:")
         } else if let Some(exe) = target.strip_prefix("admin:") {
             crow_win32::shell::run_as(exe, "")
         } else if *target == "launcher" {
@@ -3066,7 +3071,7 @@ impl WindowHandler for App {
                     return Some(0); // not yet
                 }
                 win.kill_timer(TIMER_EXPLORER);
-                if let Err(e) = crow_win32::shell::run("explorer.exe", "") {
+                if let Err(e) = crow_win32::shell::start_explorer() {
                     eprintln!("could not start Explorer: {e}");
                 }
                 Some(0)
@@ -4082,7 +4087,7 @@ fn leave_a_desktop() {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    if let Err(e) = crow_win32::shell::run("explorer.exe", "") {
+    if let Err(e) = crow_win32::shell::start_explorer() {
         eprintln!("could not start Explorer: {e}");
     }
 }
