@@ -60,6 +60,7 @@ mod peek;
 mod pins;
 mod place;
 mod preview;
+mod quick;
 mod quick_panel;
 mod rotate;
 mod search;
@@ -270,6 +271,8 @@ const TIMER_HIDE: usize = 19;
 const TIMER_SLIDE: usize = 20;
 /// The menu of an app waits for the files that go on it.
 const TIMER_JUMP: usize = 21;
+/// Something is held over an app on the dock.
+const TIMER_HOLD: usize = 22;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -361,6 +364,7 @@ struct App {
     aero: aero::Aero,
     hide: autohide::AutoHide,
     jump: jump::Jump,
+    quick_launch: quick::Quick,
     /// Win+D: the windows it minimized and the one that was in front, to bring them back on
     /// the next Win+D.
     desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
@@ -501,6 +505,7 @@ impl App {
             aero: Default::default(),
             hide: Default::default(),
             jump: Default::default(),
+            quick_launch: Default::default(),
             desktop_shown: None,
             drag: None,
             snap_restore: std::collections::HashMap::new(),
@@ -756,6 +761,7 @@ impl App {
             Ok(t) => self.tooltip = Some(t),
             Err(e) => eprintln!("tooltips unavailable: {e}"),
         }
+        self.accept_drops(win);
         winevent::set_notify(win, NOTIFY_WINEVENTS);
         // Narrow ranges; LOCATIONCHANGE (0x800B) stays outside all of them.
         let ranges = [
@@ -1413,7 +1419,7 @@ impl App {
     }
 
     fn on_menu_pick(&mut self, win: Win, id: usize) {
-        if self.jump_pick(id) {
+        if self.jump_pick(id) || self.folder_pick(id) {
             return;
         }
         if id == MI_EXPLORER {
@@ -2543,6 +2549,7 @@ impl App {
                 let surface = LayeredSurface::new(w);
                 window.show();
                 self.mirrors.push(mirror::Mirror {
+                    drops: quick::Drops::on(w),
                     window,
                     surface,
                     appbar,
@@ -2636,6 +2643,7 @@ impl App {
             m.window.win().place(rect, self.topmost);
             self.mirrors[i].rect = Some(rect);
         }
+        self.place_mirror_drops(i, rect, &l, d);
     }
 
     /// Hides the dock on the monitor a fullscreen app (game, video) covers, and shows it again
@@ -2821,6 +2829,7 @@ impl App {
         let rect = self.shape.window(band, self.layout(win).len, d);
         win.place(rect, self.topmost);
         self.rect = Some(rect);
+        self.place_drops(win);
         for i in 0..self.mirrors.len() {
             self.place_mirror(i);
         }
@@ -3481,6 +3490,14 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            quick::DROP => {
+                self.on_drop(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_HOLD => {
+                self.held(win);
+                Some(0)
+            }
             jump::READY => {
                 self.open_jump_list(win);
                 Some(0)
@@ -3778,6 +3795,7 @@ impl WindowHandler for App {
                     match hit {
                         // Shift+click: another window of the app, as on the Windows taskbar.
                         Some(Hit::App(i)) if msg::key_down(VK_SHIFT) => self.new_window(i),
+                        Some(Hit::App(i)) if self.open_folder(win, i) => {}
                         Some(Hit::App(i)) => self.dock.click_app(i),
                         Some(Hit::Start) => self.toggle_launcher(win),
                         Some(Hit::Tray) => self.open_tray_panel(win),
@@ -4138,6 +4156,7 @@ impl WindowHandler for App {
                 self.taskview = None;
                 self.drop_aero();
                 self.drop_strips();
+                self.refuse_drops();
                 self.snip = None;
                 self.emoji = None;
                 win.kill_timer(TIMER_CLOCK);
@@ -4193,6 +4212,7 @@ enum Mode {
     SnapshotOsd(String),
     SnapshotPeek(String),
     SnapshotJump(String),
+    SnapshotFolder(String, String),
     SnapshotFlip(String),
     Supervise,
     /// Seconds to idle, and how often to open and close every panel.
@@ -4234,6 +4254,11 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--snapshot-jump" => {
                 mode = Mode::SnapshotJump(it.next().ok_or("--snapshot-jump needs a file path")?);
+            }
+            "--snapshot-folder" => {
+                let path = it.next().ok_or("--snapshot-folder needs a file path")?;
+                let dir = it.next().unwrap_or_else(|| "C:\\".into());
+                mode = Mode::SnapshotFolder(path, dir);
             }
             "--snapshot-flip" => {
                 mode = Mode::SnapshotFlip(it.next().ok_or("--snapshot-flip needs a file path")?);
@@ -4516,6 +4541,10 @@ fn main() -> ExitCode {
     let _com = crow_win32::com::init_sta()
         .inspect_err(|e| eprintln!("COM unavailable, icons and glass disabled: {e}"))
         .ok();
+    // Things can be dropped on the dock.
+    let _ole = matches!(mode, Mode::Run { .. } | Mode::Measure(..))
+        .then(crow_win32::com::init_ole)
+        .and_then(|r| r.inspect_err(|e| eprintln!("OLE unavailable: {e}")).ok());
     let result = match mode {
         Mode::Run { hide_taskbar } => {
             if Hwnd::find_by_class(CLASS).is_some() {
@@ -4556,6 +4585,7 @@ fn main() -> ExitCode {
         Mode::SnapshotEmoji(path) => emoji_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotPeek(path) => peek::snapshot(&path).map(|()| 0),
         Mode::SnapshotJump(path) => jump::snapshot(&path).map(|()| 0),
+        Mode::SnapshotFolder(path, dir) => quick::snapshot(&path, &dir).map(|()| 0),
         Mode::SnapshotFlip(path) => flip::snapshot(&path).map(|()| 0),
         Mode::SnapshotOsd(path) => {
             osd::snapshot(&path, osd::Content::Volume(crow_win32::audio::peek())).map(|()| 0)

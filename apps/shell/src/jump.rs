@@ -35,7 +35,9 @@ const LOOK: usize = 60;
 const ICON: u32 = 16;
 
 /// What there is to start at in CrowShell's apps: label, icon, command line.
-const TASKS: [(&str, &[(&str, char, &str)]); 5] = [
+type Tasks = &'static [(&'static str, char, &'static str)];
+
+const TASKS: [(&str, Tasks); 5] = [
     (
         "crowshell-files.exe",
         &[
@@ -226,7 +228,7 @@ fn read(program: Option<&str>, window: Option<Hwnd>) -> Vec<Doc> {
     pinned.chain(recent).collect()
 }
 
-fn tasks_of(program: Option<&str>) -> &'static [(&'static str, char, &'static str)] {
+fn tasks_of(program: Option<&str>) -> Tasks {
     let name = program
         .and_then(|p| p.rsplit('\\').next())
         .unwrap_or_default();

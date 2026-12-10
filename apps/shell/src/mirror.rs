@@ -78,6 +78,10 @@ impl WindowHandler for Handler {
                 self.main.post(INPUT, encode(self.idx, &m), m.lparam);
                 Some(0)
             }
+            crate::quick::DROP => {
+                self.main.post(INPUT, encode(self.idx, &m), m.lparam);
+                Some(0)
+            }
             APPBAR | WM_ACTIVATE | WM_WINDOWPOSCHANGED => {
                 // The appbar wants to hear about these; the main dock owns it.
                 self.main.post(INPUT, encode(self.idx, &m), m.lparam);
@@ -100,6 +104,8 @@ impl WindowHandler for Handler {
 
 /// One mirror dock and where it is.
 pub struct Mirror {
+    /// Declared first: revoked while the window is still there.
+    pub drops: crate::quick::Drops,
     pub window: Window,
     pub surface: LayeredSurface,
     pub appbar: Option<AppBar>,

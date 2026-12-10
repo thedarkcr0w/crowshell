@@ -970,6 +970,18 @@ impl Dock {
 /// at any DPI), else the window's icon. Shared hosts use the window's icon.
 fn load_icon(r: &Renderer, app: &App, px: u32) -> Option<Image> {
     let window_icon = || app.windows.first().and_then(|h| icon::window_icon(*h, 50));
+    // A pinned file or folder: what it is shown with everywhere.
+    let path = app.path.as_deref().filter(|_| app.windows.is_empty());
+    if let Some(p) = path.filter(|p| !p.to_ascii_lowercase().ends_with(".exe")) {
+        let b = crow_win32::files::icon(p, px)?;
+        let dpi = 96.0 * b.width as f32 / px.max(1) as f32;
+        let pixels = crow_render::Pixels {
+            width: b.width,
+            height: b.height,
+            data: b.data,
+        };
+        return r.image_from_pixels(&pixels, dpi).ok();
+    }
     let icon = if app.key.starts_with("hwnd:") {
         window_icon()
     } else {

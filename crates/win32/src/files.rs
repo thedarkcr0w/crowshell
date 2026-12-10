@@ -111,6 +111,23 @@ pub fn drive_letters() -> usize {
     unsafe { GetLogicalDrives() }.count_ones() as usize
 }
 
+/// Whether a path is on a drive of this PC's own (not a network or removable one, which may
+/// keep whoever asks waiting).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew>
+pub fn is_on_fixed_drive(path: &str) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_RAMDISK: u32 = 6;
+    let b = path.as_bytes();
+    if b.len() < 3 || b[1] != b':' || !b[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let root = crate::wide(&format!("{}:\\", b[0] as char));
+    // SAFETY: NUL-terminated root that outlives the call.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    matches!(kind, DRIVE_FIXED | DRIVE_RAMDISK)
+}
+
 /// (free bytes available to the user, total bytes) of the volume holding `path`.
 pub fn free_space(path: &str) -> Option<(u64, u64)> {
     let w = crate::wide(path);
