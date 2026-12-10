@@ -79,6 +79,9 @@ pub struct Own {
 pub struct Config {
     /// Off: everything is automatic, whatever else is set.
     pub on: bool,
+    /// The case's and the processor's fans too, through a driver the user installed. Off:
+    /// nothing looks for it.
+    pub board: bool,
     pub all: Plan,
     pub groups: Vec<Group>,
     fans: BTreeMap<String, Own>,
@@ -88,7 +91,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            on: true,
+            on: false,
+            board: false,
             all: Plan::Automatic,
             groups: Vec::new(),
             fans: BTreeMap::new(),
@@ -148,6 +152,7 @@ impl Config {
     fn take(&mut self, key: &str, v: &str) -> bool {
         match key {
             "on" => self.on = yes(v),
+            "board" => self.board = yes(v),
             "all" => self.all = Plan::parse(v).unwrap_or_default(),
             _ => {
                 let mut parts = key.splitn(3, '.');
@@ -207,7 +212,12 @@ impl Config {
     }
 
     pub fn to_text(&self) -> String {
-        let mut out = format!("on = {}\nall = {}\n", self.on, self.all.to_text());
+        let mut out = format!(
+            "on = {}\nboard = {}\nall = {}\n",
+            self.on,
+            self.board,
+            self.all.to_text()
+        );
         for g in &self.groups {
             let id = g.id;
             out.push_str(&format!("group.{id}.name = {}\n", g.name));
@@ -353,7 +363,8 @@ mod tests {
     #[test]
     fn round_trips_and_keeps_unknown_lines() {
         let mut c = Config::default();
-        assert!(!c.wants());
+        assert!(!c.on && !c.board && !c.wants());
+        c.on = true;
         let g = c.add_group("  Front Intake\r\n").unwrap();
         assert_eq!(c.groups[g].name, "Front Intake");
         assert_eq!(c.add_group(" \t"), None);
@@ -379,7 +390,7 @@ mod tests {
     #[test]
     fn nonsense_is_automatic() {
         let c = Config::parse(
-            "\u{FEFF}all = fixed 300\nfan.a.do = curve gpu0 normal 80:10 20:90\n\
+            "\u{FEFF}on = true\nall = fixed 300\nfan.a.do = curve gpu0 normal 80:10 20:90\n\
              group.1.do = warp\ngroup.1.fans = a, b\ngroup.2.fans = b, c\nfan.a.odd = 1\n\
              group.x.name = y\n",
         );
@@ -397,6 +408,7 @@ mod tests {
     #[test]
     fn who_does_what() {
         let mut c = Config {
+            on: true,
             all: Plan::Fixed(40),
             ..Config::default()
         };

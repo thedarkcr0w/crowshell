@@ -361,7 +361,10 @@ mod tests {
             };
             Self {
                 keeper: Keeper::default(),
-                config: Config::default(),
+                config: Config {
+                    on: true,
+                    ..Config::default()
+                },
                 backends: vec![Box::new(fake)],
                 ledger: Ledger::in_memory(),
                 world,

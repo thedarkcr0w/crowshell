@@ -57,6 +57,10 @@ const LOOK: usize = SWITCH + 1;
 const NEW: usize = SWITCH + 2;
 const ADD: usize = SWITCH + 3;
 const ALLOW: usize = SWITCH + 4;
+/// The fans on the board too.
+const BOARD: usize = SWITCH + 5;
+/// Choose PawnIO's module.
+const MODULE: usize = SWITCH + 6;
 
 const FAN: char = '\u{E9F3}';
 const GROUP: char = '\u{E80A}';
@@ -91,7 +95,7 @@ struct Found {
 }
 
 fn find() -> Found {
-    let f = backend::find();
+    let f = backend::find(Config::load().board);
     let running = procs::snapshot().unwrap_or_default();
     let runs = |exe: &str| running.iter().any(|p| p.exe.eq_ignore_ascii_case(exe));
     Found {
@@ -158,7 +162,7 @@ impl Reader {
     }
 
     fn ask(&mut self, what: Ask) {
-        if !self.busy {
+        if !self.busy || matches!(what, Ask::Find) {
             self.busy = self.ask.send(what).is_ok();
         }
     }
@@ -694,9 +698,7 @@ impl Fans {
             .filter(|f| f.0.can == Can::Yes && self.config.plan(&f.0.id) != Plan::Automatic)
             .count();
         let sub = match (on, ours) {
-            (false, _) => {
-                "Off: the BIOS and the graphics driver decide, whatever is set below".into()
-            }
+            (false, _) => "Off: the BIOS and the graphics driver decide".into(),
             (_, 0) => {
                 "On, and every fan is automatic: the BIOS and the graphics driver decide".into()
             }
@@ -735,8 +737,10 @@ impl Fans {
                 .with(vec![primary("Allow", ALLOW)]),
             );
         }
-        rows.push(self.all_row());
-        self.plan_rows(&Scope::All, 0, &mut rows);
+        if on {
+            rows.push(self.all_row());
+            self.plan_rows(&Scope::All, 0, &mut rows);
+        }
         rows
     }
 
@@ -754,23 +758,63 @@ impl Fans {
         let Some(seen) = &self.seen else {
             return Vec::new();
         };
-        let mut rows = Vec::new();
+        let board = self.config.board;
+        let sub = match (board, seen.needs.is_empty()) {
+            (false, _) => "Windows can't; a driver that you install yourself can",
+            (true, true) => "On: the ones that were found are in the list",
+            (true, false) => "One more thing is needed for them",
+        };
+        let mut rows = vec![Row::new(FAN, "Case and CPU fans", sub).switched(board, BOARD)];
+        if !board {
+            return rows;
+        }
         for (i, n) in seen.needs.iter().enumerate() {
             let mut row = Row::new('\u{E946}', n.title.clone(), n.text.clone());
+            let mut buttons = Vec::new();
             if let Some((label, _)) = n.help {
-                row = row.with(vec![button(label, HELP + i)]);
+                buttons.push(button(label, HELP + i));
+            }
+            if n.title.contains("LpcIO") {
+                buttons.push(button("Choose the file", MODULE));
+            }
+            if !buttons.is_empty() {
+                row = row.with(buttons);
             }
             rows.push(row);
         }
         if !seen.needs.is_empty() {
             rows.push(Row::new(
                 '\u{E946}',
-                "Or with LibreHardwareMonitor",
+                "Or use LibreHardwareMonitor",
                 "While it runs with Options > Remote web server > Run, its fans show up here too",
             ));
         }
         rows
     }
+}
+
+/// Has the user choose PawnIO's module and puts it where it belongs. Worker threads only.
+fn add_module() -> Note {
+    let kinds = [("PawnIO modules", "LpcIO.bin")];
+    let file = crow_win32::pick::open(None, &kinds, None, false).pop()?;
+    if !file
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("LpcIO.bin"))
+    {
+        return Some(("That isn't LpcIO.bin".into(), true));
+    }
+    let folder = crow_win32::pawnio::module_folder()?;
+    Some(match std::fs::copy(&file, folder.join("LpcIO.bin")) {
+        Ok(_) => ("LpcIO is added: click Look again".into(), false),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
+            format!(
+                "Only an administrator may: copy it into {} yourself",
+                folder.display()
+            ),
+            true,
+        ),
+        Err(e) => (format!("Can't copy it: {e}"), true),
+    })
 }
 
 /// "1,240 rpm · 45 %"
@@ -852,6 +896,18 @@ impl Source for Fans {
         let Some(seen) = &self.seen else {
             return out;
         };
+        if !self.config.on {
+            let rows: Vec<Row> = seen
+                .fans
+                .iter()
+                .filter(|(f, _)| !self.config.own(&f.id).hidden)
+                .map(|(f, now)| Row::new(FAN, self.config.name(f), speed_text(now)))
+                .collect();
+            if !rows.is_empty() {
+                out.push(Group::new("Fans", rows));
+            }
+            return out;
+        }
         let groups = self.config.groups.len();
         let mut rows = Vec::new();
         for g in 0..groups {
@@ -885,14 +941,16 @@ impl Source for Fans {
         out.push(Group::new("Fans", rows));
 
         let mut rows = self.needs();
-        rows.push(
-            Row::new(
-                '\u{E72C}',
-                "Look again",
-                "After something was connected, installed or started",
-            )
-            .with(vec![button("Look again", LOOK)]),
-        );
+        if self.config.board {
+            rows.push(
+                Row::new(
+                    '\u{E72C}',
+                    "Look again",
+                    "After something was connected, installed or started",
+                )
+                .with(vec![button("Look again", LOOK)]),
+            );
+        }
         out.push(Group::new("More fans", rows).about(
             "Fan hubs with a USB cable of their own (Corsair, NZXT, Lian Li, Aquacomputer) are \
              set by their makers' programs. Fans are given back to the BIOS and the graphics \
@@ -932,6 +990,22 @@ impl Source for Fans {
             SWITCH => {
                 self.config.on = !self.config.on;
                 return self.apply();
+            }
+            BOARD => {
+                self.config.board = !self.config.board;
+                let note = self.apply();
+                if let Some(r) = &mut self.reader {
+                    r.ask(Ask::Find);
+                }
+                return note;
+            }
+            MODULE => {
+                self.admin.then(|r| {
+                    if let Some(note) = add_module() {
+                        r.send(Some(note));
+                    }
+                });
+                return None;
             }
             LOOK => {
                 if let Some(r) = &mut self.reader {
@@ -1267,6 +1341,7 @@ impl FansPage {
         let s = &mut self.list.source;
         s.demo = true;
         s.config = Config::default();
+        (s.config.on, s.config.board) = (true, true);
         s.seen = Some(demo_fans());
         let front = s.config.add_group("Front Intake").unwrap_or(0);
         for f in ["ite0-fan1", "ite0-fan2"] {

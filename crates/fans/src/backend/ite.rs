@@ -433,22 +433,21 @@ pub fn open() -> std::result::Result<Vec<Chip<Driver>>, Need> {
     }
     if !pawnio::installed() {
         return Err(Need {
-            title: "Case and CPU fans need PawnIO".into(),
-            text: "A small signed driver that isn't installed; CrowShell has none of its own"
-                .into(),
-            help: Some(("Its website", "https://pawnio.eu")),
+            title: "1. Install PawnIO".into(),
+            text: "A small, free, signed driver. It isn't part of CrowShell".into(),
+            help: Some(("Get it", "https://pawnio.eu")),
         });
     }
     let Some(code) = pawnio::module("LpcIO").and_then(|p| std::fs::read(p).ok()) else {
         let folder = pawnio::module_folder().unwrap_or_default();
         return Err(Need {
-            title: "PawnIO needs its LpcIO module".into(),
+            title: "2. Add LpcIO".into(),
             text: format!(
-                "Put LpcIO.bin, from the module releases, into {}",
+                "Get the modules, unpack them and choose LpcIO.bin; it goes into {}",
                 folder.display()
             ),
             help: Some((
-                "Its website",
+                "Get it",
                 "https://github.com/namazso/PawnIO.Modules/releases",
             )),
         });

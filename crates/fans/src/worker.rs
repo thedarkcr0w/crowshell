@@ -129,7 +129,7 @@ fn give_back_all() -> bool {
         return true;
     }
     let _com = crow_win32::com::init_mta();
-    let mut found = backend::find();
+    let mut found = backend::find(Config::load().board);
     keeper::adopt(&mut found.backends, &ledger);
     keeper::give_back(&mut found.backends, &mut ledger)
 }
@@ -177,7 +177,7 @@ pub fn run() -> crow_win32::Result<()> {
     }
     // Every fan on its own, rather than nothing said at all.
     let text = "The fans' keeper keeps failing: automatic until the next sign-in";
-    let all = backend::find().backends;
+    let all = backend::find(Config::load().board).backends;
     let fans = all.iter().flat_map(|b| b.fans());
     say(&fans
         .filter(|f| Config::load().plan(&f.id) != crate::Plan::Automatic)
@@ -228,7 +228,7 @@ pub fn keep() -> crow_win32::Result<()> {
     let mut ledger = Ledger::open();
     let mut said: Option<Vec<(String, String)>> = None;
     loop {
-        let mut backends = backend::find().backends;
+        let mut backends = backend::find(Config::load().board).backends;
         keeper::adopt(&mut backends, &ledger);
         let looked = Instant::now();
         loop {

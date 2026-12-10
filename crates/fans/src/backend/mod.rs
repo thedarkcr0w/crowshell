@@ -40,15 +40,20 @@ pub struct Found {
     pub needs: Vec<Need>,
 }
 
-/// Looks for fans: reads only, sets nothing. Takes up to a few seconds.
-pub fn find() -> Found {
+/// Looks for fans: reads only, sets nothing. Takes up to a few seconds. `with_board`: also for
+/// those on the board, with what the user installed for them ([`crate::Config::board`]).
+pub fn find(with_board: bool) -> Found {
     let mut f = Found::default();
     let nvidia = nvidia::Nvidia::open();
     let has_nvidia = nvidia.is_some();
     f.backends
         .extend(nvidia.map(|n| Box::new(n) as Box<dyn Backend>));
     let mut board = false;
-    match monitor::Monitor::open(has_nvidia) {
+    let monitor = match with_board {
+        true => monitor::Monitor::open(has_nvidia),
+        false => Ok(None),
+    };
+    match monitor {
         Ok(Some(m)) => {
             board = m.fans().iter().any(|f| f.id.starts_with("lhm-lpc"));
             f.backends.push(Box::new(m));
@@ -56,7 +61,7 @@ pub fn find() -> Found {
         Ok(None) => {}
         Err(need) => f.needs.push(need),
     }
-    if !board {
+    if with_board && !board {
         match ite::open() {
             Ok(chips) => {
                 board = !chips.is_empty();
@@ -76,6 +81,9 @@ pub fn find() -> Found {
 /// Only what is on the board, which is what other programs' sensors don't already show.
 pub fn board() -> Vec<Box<dyn Backend>> {
     let mut out: Vec<Box<dyn Backend>> = Vec::new();
+    if !crate::Config::load().board {
+        return out;
+    }
     if let Ok(Some(m)) = monitor::Monitor::open(true)
         && !m.fans().is_empty()
     {
@@ -131,7 +139,7 @@ mod tests {
     #[test]
     #[ignore = "reads this PC's hardware"]
     fn reads_this_pc() {
-        let f = find();
+        let f = find(true);
         for n in &f.needs {
             eprintln!("{n:?}");
         }
