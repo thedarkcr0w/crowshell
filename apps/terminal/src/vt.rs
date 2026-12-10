@@ -194,6 +194,11 @@ const CLUSTER: u32 = 0x10_F000;
 const CLUSTERS: usize = 0xFF0;
 /// Kinds of links and underline colors kept, beyond which there are none.
 const EXTRAS: usize = 4096;
+/// The place of one that no cell has any more.
+const NO_EXTRA: Extra = Extra {
+    link: None,
+    under: Color::Default,
+};
 
 pub struct Term {
     cols: usize,
@@ -228,6 +233,8 @@ pub struct Term {
     changed_colors: HashMap<ColorSlot, Rgb>,
     extras: Vec<Extra>,
     clusters: Vec<String>,
+    /// How often there was no room for another of either.
+    missed: usize,
     /// Marks join the character before them, as in the newer console hosts; otherwise they
     /// have cells of their own, as ConPTY has them.
     pub joining: bool,
@@ -295,6 +302,7 @@ impl Term {
             changed_colors: HashMap::new(),
             extras: Vec::new(),
             clusters: Vec::new(),
+            missed: 0,
             joining: false,
             follow_size: false,
             resized: false,
@@ -530,11 +538,67 @@ impl Term {
                 self.extras.len() - 1
             }
             None => {
-                self.attr.extra = 0;
-                return;
+                if !self.extras.contains(&NO_EXTRA) {
+                    self.sweep();
+                }
+                let Some(i) = self.extras.iter().position(|x| *x == NO_EXTRA) else {
+                    self.attr.extra = 0;
+                    return;
+                };
+                self.extras[i] = e;
+                i
             }
         };
         self.attr.extra = i as u16 + 1;
+    }
+
+    /// Makes room for new extras and clusters: those that no cell has any more go. (Every time
+    /// when that helps, else only now and then.)
+    fn sweep(&mut self) {
+        self.missed += 1;
+        if self.missed % 256 != 1 {
+            return;
+        }
+        let mut extras = vec![false; EXTRAS];
+        let mut clusters = vec![false; CLUSTERS];
+        let mut attr = |a: Attr| {
+            if let Some(i) = (a.extra as usize).checked_sub(1) {
+                extras[i] = true;
+            }
+        };
+        let mut char = |c: char| {
+            let i = (c as u32).checked_sub(CLUSTER).map(|i| i as usize);
+            if let Some(used) = i.and_then(|i| clusters.get_mut(i)) {
+                *used = true;
+            }
+        };
+        attr(self.attr);
+        self.saved.iter().flatten().for_each(|s| attr(s.attr));
+        for l in &self.scrollback {
+            l.attrs().for_each(&mut attr);
+            l.text().chars().for_each(&mut char);
+        }
+        for c in self.main.iter().chain([&self.screen]).flatten().flatten() {
+            attr(c.attr);
+            char(c.ch);
+        }
+        let mut free = 0;
+        for (e, _) in self.extras.iter_mut().zip(extras).filter(|(_, used)| !used) {
+            *e = NO_EXTRA;
+            free += 1;
+        }
+        for (c, _) in self
+            .clusters
+            .iter_mut()
+            .zip(clusters)
+            .filter(|(_, used)| !used)
+        {
+            c.clear();
+            free += 1;
+        }
+        if free > 64 {
+            self.missed = 0;
+        }
     }
 
     fn extra_now(&self) -> Extra {
@@ -918,7 +982,14 @@ impl Term {
                 self.clusters.push(text);
                 self.clusters.len() - 1
             }
-            None => return None,
+            None => {
+                if !self.clusters.iter().any(String::is_empty) {
+                    self.sweep();
+                }
+                let i = self.clusters.iter().position(String::is_empty)?;
+                self.clusters[i] = text;
+                i
+            }
         };
         char::from_u32(CLUSTER + i as u32)
     }

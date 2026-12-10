@@ -757,3 +757,35 @@ fn it_matters_not_how_it_arrives() {
         assert_eq!(a.responses, b.responses, "{seed}");
     }
 }
+
+/// Links go on being links however many there were, and so do joined characters.
+#[test]
+fn there_is_always_room_for_another_link() {
+    let mut t = Term::new(20, 4);
+    t.joining = true;
+    t.set_limit(1000);
+    for i in 0..12_000u32 {
+        t.feed(format!("\x1b]8;;https://x.y/{i}\x07here\x1b]8;;\x07 ").as_bytes());
+        let mark = char::from_u32(0x300 + i % 100).unwrap();
+        let letter = char::from_u32(0x4E00 + i / 100).unwrap();
+        t.feed(format!("{letter}{mark}\r\n").as_bytes());
+    }
+    let n = t.end_line() - 2;
+    for k in 0..900 {
+        let line = t.line(n - k);
+        let i = 11_999 - k as u32;
+        assert_eq!(t.link(line[0].attr), Some(&*format!("https://x.y/{i}")));
+        let text = t.text((n - k, 0), (n - k, 19));
+        let mark = char::from_u32(0x300 + i % 100).unwrap();
+        assert!(text.ends_with(mark), "{k}: {text}");
+    }
+    // When all are in use, the next ones are only text.
+    let mut t = Term::new(20, 4);
+    for i in 0..10_000 {
+        t.feed(format!("\x1b]8;;https://x.y/{i}\x07h\x1b]8;;\x07\r\n").as_bytes());
+    }
+    let first = t.first_line();
+    let goes = |t: &Term, n: usize| t.link(t.line(n)[0].attr).map(str::to_string);
+    assert_eq!(goes(&t, first + 7).as_deref(), Some("https://x.y/7"));
+    assert_eq!(goes(&t, first + 9000), None);
+}
