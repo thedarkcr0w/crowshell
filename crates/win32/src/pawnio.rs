@@ -38,7 +38,9 @@ type FnClose = unsafe extern "system" fn(HANDLE) -> HRESULT;
 
 /// Where PawnIO's installer puts it: under Program Files, where only an administrator writes.
 fn folder() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("ProgramFiles")?).join("PawnIO"))
+    // (As Windows says it: the environment says what any program wrote there.)
+    let dir = crate::files::known_folder(crate::files::Known::ProgramFiles)?;
+    Some(PathBuf::from(dir).join("PawnIO"))
 }
 
 fn library() -> Option<PathBuf> {

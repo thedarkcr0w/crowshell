@@ -17,9 +17,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, SECURITY_IDENTIFICATION,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetExitCodeProcess, GetProcessId, INFINITE, WaitForSingleObject,
 };
@@ -45,8 +46,14 @@ pub fn says(program: &str, args: &[&str]) -> std::io::Result<(u32, String)> {
 
 /// Runs a console program without a window and waits for it: its exit code.
 pub fn quietly(program: &str, args: &str) -> crate::Result<u32> {
+    quietly_with(program, args, &[])
+}
+
+/// [`quietly`], with more in its environment: what no command line should show.
+pub(crate) fn quietly_with(program: &str, args: &str, env: &[(&str, &str)]) -> crate::Result<u32> {
     let status = std::process::Command::new(program)
         .raw_arg(args)
+        .envs(env.iter().copied())
         .creation_flags(CREATE_NO_WINDOW.0)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -310,6 +317,17 @@ impl Teller {
     }
 }
 
+/// Whether the pipe that was opened was made by the process `pid`: what an elevated process
+/// is told to do comes only from the one that started it, not from another that made a pipe
+/// of the same name when that one's was gone.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeserverprocessid>
+pub(crate) fn made_by(pipe: &File, pid: u32) -> bool {
+    let mut who = 0u32;
+    // SAFETY: an open pipe and an out-pointer to a local.
+    let r = unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut who) };
+    r.is_ok() && who == pid
+}
+
 /// Any text as a word for a command line.
 pub fn word(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
@@ -325,14 +343,18 @@ pub fn unword(s: &str) -> Option<String> {
 }
 
 /// A program in System32, by its full path: nothing else of that name runs as an
-/// administrator.
+/// administrator. (Not by the environment, which any program can change for those that
+/// Windows starts as an administrator.)
+/// <https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw>
 pub fn system32(name: &str) -> String {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    PathBuf::from(root)
-        .join("System32")
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
+    let mut buf = [0u16; 260];
+    // SAFETY: the binding passes the buffer's length.
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    let dir = match n {
+        1..260 => String::from_utf16_lossy(&buf[..n]),
+        _ => r"C:\Windows\System32".into(),
+    };
+    PathBuf::from(dir).join(name).to_string_lossy().into_owned()
 }
 
 /// The user said no to Windows' prompt.

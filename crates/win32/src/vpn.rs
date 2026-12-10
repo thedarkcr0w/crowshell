@@ -209,6 +209,10 @@ pub fn dialog(name: &str, edit: bool) -> crate::Result<()> {
 /// The kinds of tunnel a connection can have, as `Add-VpnConnection` names them.
 pub const TUNNELS: [&str; 5] = ["Automatic", "Ikev2", "Sstp", "L2tp", "Pptp"];
 
+/// Where the command finds the shared key: the command itself is written down by Windows (event
+/// logs), and shown by every list of programs.
+const KEY: &str = "CROWSHELL_VPN_KEY";
+
 /// The command that adds a connection (pure; unit tested).
 fn add_command(name: &str, server: &str, tunnel: &str, key: &str) -> String {
     // PowerShell takes typographic quotes for quotes too: each is doubled to mean itself.
@@ -230,7 +234,7 @@ fn add_command(name: &str, server: &str, tunnel: &str, key: &str) -> String {
         q(server)
     );
     if tunnel == "L2tp" && !key.is_empty() {
-        c.push_str(&format!(" -L2tpPsk {}", q(key)));
+        c.push_str(&format!(" -L2tpPsk $env:{KEY}"));
     }
     c
 }
@@ -252,7 +256,7 @@ pub fn add(
     let command = add_command(name, server, tunnel, key);
     let args = format!("-NoProfile -NonInteractive -Command \"{command}\"");
     let shell = crate::elevated::system32(r"WindowsPowerShell\v1.0\powershell.exe");
-    match crate::elevated::quietly(&shell, &args) {
+    match crate::elevated::quietly_with(&shell, &args, &[(KEY, key)]) {
         Ok(0) => {}
         Ok(_) => {
             let m = "Windows didn't take it: is there one of that name already?";
@@ -496,7 +500,8 @@ mod tests {
     fn what_is_typed_stays_text() {
         let c = add_command("Crow's", "x'; calc", "L2tp", "k'k");
         assert!(c.contains("-Name 'Crow''s' -ServerAddress 'x''; calc'"));
-        assert!(c.ends_with("-L2tpPsk 'k''k'"));
+        // The key itself is on no command line.
+        assert!(c.ends_with("-L2tpPsk $env:CROWSHELL_VPN_KEY"));
         assert!(add_command("a\u{2019}; b", "c", "Sstp", "").contains("'a\u{2019}\u{2019}; b'"));
         assert!(!add_command("a", "b", "Sstp", "k").contains("Psk"));
         let refused = add("a\"b", "c", 0, "", "", "");

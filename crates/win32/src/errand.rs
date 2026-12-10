@@ -102,10 +102,17 @@ fn plausible(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A name nobody can guess, which says whose pipe it is.
 fn new_name() -> crate::Result<String> {
     // SAFETY: a plain call.
     let id = unsafe { windows::Win32::System::Com::CoCreateGuid() }?;
-    Ok(format!("{:032x}", id.to_u128()))
+    let random = format!("{:032x}", id.to_u128());
+    Ok(format!("{:08x}{}", std::process::id(), &random[8..]))
+}
+
+/// The process whose pipe has such a name.
+fn maker(name: &str) -> Option<u32> {
+    u32::from_str_radix(name.get(..8)?, 16).ok()
 }
 
 fn make(name: &str) -> crate::Result<File> {
@@ -215,6 +222,10 @@ pub fn serve(name: &str, errand: Errand) -> u32 {
     let Ok(mut pipe) = pipe else {
         return 2; // ERROR_FILE_NOT_FOUND
     };
+    // Another program's, of the same name, made when ours was gone.
+    if !maker(name).is_some_and(|pid| elevated::made_by(&pipe, pid)) {
+        return 5; // ERROR_ACCESS_DENIED
+    }
     let Some(words) = receive(&mut pipe) else {
         return 13; // ERROR_INVALID_DATA
     };
@@ -269,6 +280,12 @@ mod tests {
         assert_eq!((answer.unwrap().join(","), code), ("ok,A,B".into(), 0));
         let (answer, _) = meet(&[], me);
         assert_eq!(answer.unwrap(), ["no", "nothing to do"]);
+        // Nor does it do what a pipe says that another made.
+        let name = format!("{:08x}{}", me + 4, &new_name().unwrap()[8..]);
+        let pipe = make(&name).unwrap();
+        let t = std::thread::spawn(move || serve(&name, upper));
+        assert_eq!(talk(pipe, me, &pack(&["a"])), None);
+        assert_eq!(t.join().unwrap(), 5);
         // Nobody else is told anything.
         let (answer, code) = meet(&["secret"], me + 4);
         assert_eq!((answer, code), (None, 13));

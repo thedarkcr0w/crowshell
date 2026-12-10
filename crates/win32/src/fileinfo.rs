@@ -164,13 +164,27 @@ fn zone_stream(path: &Path) -> PathBuf {
     s.into()
 }
 
-/// Whether the file is marked as one from the internet (or another zone that is not trusted).
-pub fn from_internet(path: &Path) -> bool {
+/// The zone the file is marked as being from, when it isn't trusted: 3 is the internet.
+pub fn zone(path: &Path) -> Option<u32> {
     let mark = std::fs::read(zone_stream(path)).unwrap_or_default();
     let mark = String::from_utf8_lossy(&mark);
     mark.lines()
         .filter_map(|l| l.trim().strip_prefix("ZoneId="))
-        .any(|z| z.trim().parse().is_ok_and(|z: u32| z >= 3))
+        .filter_map(|z| z.trim().parse().ok())
+        .find(|z| *z >= 3)
+}
+
+/// Whether the file is marked as one from the internet (or another zone that is not trusted).
+pub fn from_internet(path: &Path) -> bool {
+    zone(path).is_some()
+}
+
+/// Marks a file that is there as being from a [`zone`]: Windows then asks before it runs it.
+pub fn mark(path: &Path, zone: u32) -> std::io::Result<()> {
+    std::fs::write(
+        zone_stream(path),
+        format!("[ZoneTransfer]\r\nZoneId={zone}\r\n"),
+    )
 }
 
 /// Takes the mark off.
