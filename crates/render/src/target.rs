@@ -33,13 +33,14 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11DeviceContext,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER,
     DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1, IDXGIFactory2,
-    IDXGISurface, IDXGISurface1, IDXGISwapChain1,
+    DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice1, IDXGIFactory2, IDXGISurface, IDXGISurface1, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::core::Interface;
@@ -147,6 +148,33 @@ impl Device {
     }
 }
 
+impl Device {
+    /// Frames for the window manager to compose, see-through where they are.
+    fn composed(&self, (w, h): (u32, u32)) -> Result<IDXGISwapChain1> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ..Default::default()
+        };
+        // SAFETY: live device; `desc` outlives the call.
+        unsafe {
+            let dxgi: IDXGIDevice1 = self.d3d.cast()?;
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            factory.CreateSwapChainForComposition(&self.d3d, &desc, None)
+        }
+    }
+}
+
 thread_local! {
     /// This thread's devices while anything draws with them, hardware and software: all its
     /// windows share one.
@@ -231,6 +259,14 @@ impl Target {
             return Self::new(d, chain, size, dpi);
         }
         Self::texture(r, size, dpi)
+    }
+
+    /// A target for a window that is composed ([`crate::Composed`]): drawn by the GPU, or in
+    /// software where there is none.
+    pub fn composed(r: &Renderer, size: (u32, u32), dpi: u32) -> Result<Self> {
+        let d = device(r, Backend::Hardware).or_else(|_| device(r, Backend::Software))?;
+        let chain = Output::Chain(d.composed(size)?);
+        Self::new(d, chain, size, dpi)
     }
 
     /// A texture, drawn in software.

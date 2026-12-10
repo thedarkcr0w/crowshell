@@ -187,6 +187,10 @@ pub enum WindowKind {
     /// above the desktop's icons and below every other window ([`Win::set_layer`]).
     /// Never takes focus unless `focus`. Created hidden.
     Gadget { focus: bool },
+    /// A picture that lies right over another window of this thread, which owns it, and goes
+    /// where it goes ([`Win::set_picture`]). Clicks pass through it. It has no pixels of its
+    /// own: what it shows is composed (`crow_render::Composed`). Created hidden.
+    Picture { over: Hwnd },
     /// The one entry in taskbars and Alt+Tab of several windows ([`WindowKind::Grouped`]),
     /// which are minimized, restored and brought to the front with it. Layered; where it
     /// goes, and that it is not seen there, is up to its program. Created hidden.
@@ -245,6 +249,8 @@ struct State {
     on_desktop: Cell<bool>,
     /// The glass below it ([`crate::glass::Pane`]), which goes where it goes.
     glass: Cell<Option<Hwnd>>,
+    /// The picture over it, which goes where it goes.
+    picture: Cell<Option<Hwnd>>,
     /// Its frame is drawn as if the window were active, so an acrylic backdrop stays.
     look_active: Cell<bool>,
 }
@@ -280,6 +286,7 @@ impl Window {
             keep_above: Cell::new(None),
             on_desktop: Cell::new(matches!(opts.kind, WindowKind::Gadget { .. })),
             glass: Cell::new(None),
+            picture: Cell::new(None),
             look_active: Cell::new(false),
         }));
 
@@ -303,6 +310,14 @@ impl Window {
             WindowKind::Popup => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST),
             WindowKind::Desktop => (WS_POPUP, WS_EX_TOOLWINDOW),
             WindowKind::DesktopIcons => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
+            WindowKind::Picture { .. } => (
+                WS_POPUP,
+                WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOREDIRECTIONBITMAP,
+            ),
             WindowKind::Child { .. } => (WS_CHILD, WINDOW_EX_STYLE(0)),
             WindowKind::Above { .. } => (
                 WS_POPUP,
@@ -361,6 +376,8 @@ impl Window {
                     WindowKind::Child { parent } | WindowKind::Grouped { by: parent } => {
                         Some(parent.raw())
                     }
+                    // Its owner: it stays above that.
+                    WindowKind::Picture { over } => Some(over.raw()),
                     _ => None,
                 },
                 None,
@@ -380,6 +397,13 @@ impl Window {
                 return Err(e);
             }
         };
+
+        if matches!(opts.kind, WindowKind::Picture { .. }) {
+            use windows::Win32::Foundation::COLORREF;
+            use windows::Win32::UI::WindowsAndMessaging::{LWA_ALPHA, SetLayeredWindowAttributes};
+            // SAFETY: our own layered window. Without this it would never show.
+            let _ = unsafe { SetLayeredWindowAttributes(hwnd.raw(), COLORREF(0), 255, LWA_ALPHA) };
+        }
 
         // The window was created at the system DPI. If it landed on a monitor with a
         // different DPI, resize it so the client area matches the requested DIP size.
@@ -696,6 +720,31 @@ impl Win {
         }
     }
 
+    /// The [`WindowKind::Picture`] that lies over this window from now on.
+    pub fn set_picture(self, picture: Option<Hwnd>) {
+        // SAFETY: as in `set_custom_caption`: only a `Cell` of the window's live state.
+        unsafe {
+            let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
+            if let Some(st) = st.as_ref() {
+                st.picture.set(picture);
+            }
+        }
+        self.place_picture();
+    }
+
+    /// Puts the window's picture where the window is. Windows tells of most moves, not of
+    /// those together with new pixels (`UpdateLayeredWindow`).
+    pub fn place_picture(self) {
+        // SAFETY: as above.
+        let picture = unsafe {
+            let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
+            st.as_ref().and_then(|st| st.picture.get())
+        };
+        if let Some(p) = picture {
+            lay_over(p, self.0);
+        }
+    }
+
     /// The window draws its own title bar from now on: the client area takes the caption
     /// (see [`client_takes_caption`]) and the frame is recalculated. Safe to call from a
     /// handler (`WM_CREATE`): the frame message is answered without the handler.
@@ -970,6 +1019,29 @@ impl Win {
     }
 }
 
+/// Puts a picture where its window is, or hides it with it.
+fn lay_over(picture: Hwnd, window: Hwnd) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible, SWP_SHOWWINDOW};
+    let mut r = RECT::default();
+    // SAFETY: two windows of this thread; `r` outlives the call. Nothing is activated.
+    unsafe {
+        if !IsWindowVisible(window.raw()).as_bool() || GetWindowRect(window.raw(), &mut r).is_err()
+        {
+            let _ = ShowWindow(picture.raw(), SW_HIDE);
+            return;
+        }
+        let _ = SetWindowPos(
+            picture.raw(),
+            None,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
 /// The window of the desktop's icons: CrowShell's, or Explorer's.
 fn desktop() -> Option<Hwnd> {
     Hwnd::find_by_class("CrowShell.Desktop").or_else(|| Hwnd::find_by_class("Progman"))
@@ -1053,10 +1125,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         wparam = WPARAM(1);
     }
 
-    if msg == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED
-        && let Some(pane) = st.glass.get()
-    {
-        crate::glass::follow(pane, Hwnd::from_raw(hwnd));
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED {
+        if let Some(pane) = st.glass.get() {
+            crate::glass::follow(pane, Hwnd::from_raw(hwnd));
+        }
+        if let Some(picture) = st.picture.get() {
+            lay_over(picture, Hwnd::from_raw(hwnd));
+        }
     }
 
     let handled = match st.handler.try_borrow_mut() {

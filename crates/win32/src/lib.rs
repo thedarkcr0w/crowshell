@@ -97,6 +97,7 @@ pub mod keyboards;
 pub mod keys;
 pub mod lamparray;
 pub mod lockscreen;
+pub mod loopback;
 pub mod magnify;
 pub mod media;
 pub mod monitor;

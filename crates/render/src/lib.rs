@@ -14,6 +14,8 @@
 //! This is still the spike-level API. The retained-mode UI layer (review R3) will sit above it.
 
 pub mod accent;
+mod composed;
+mod display;
 mod edited;
 mod fontfile;
 mod fonts;
@@ -70,6 +72,8 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
+pub use composed::Composed;
+pub use display::{Face, Line, Paint, Paragraph};
 pub use edited::can_write;
 pub use fontfile::{FontFace, FontFile};
 pub use gauge::Arc;

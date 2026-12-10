@@ -33,14 +33,59 @@ pub fn screens() -> Vec<Screen> {
         .collect()
 }
 
+/// What a distance is measured from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edge {
+    /// The left or top edge.
+    Near,
+    Middle,
+    /// The right or bottom edge.
+    Far,
+}
+
+impl Edge {
+    /// The edge something is at, and the distance: `from` to `to` is the display, `a` to `b`
+    /// what is on it.
+    fn of(from: i32, to: i32, a: i32, b: i32) -> (Self, i32) {
+        let off = (a + b) - (from + to);
+        let (near, far) = (a - from, to - b);
+        if off.abs() <= 3 {
+            (Edge::Middle, a - (from + to - (b - a)) / 2)
+        } else if far < near {
+            (Edge::Far, far)
+        } else {
+            (Edge::Near, near)
+        }
+    }
+
+    /// Where something `len` long begins.
+    fn at(self, from: i32, to: i32, len: i32, d: i32) -> i32 {
+        match self {
+            Edge::Near => from + d,
+            Edge::Middle => (from + to - len) / 2 + d,
+            Edge::Far => to - d - len,
+        }
+    }
+
+    fn name(self, names: [&'static str; 3]) -> &'static str {
+        names[self as usize]
+    }
+
+    fn named(s: &str, names: [&str; 3]) -> Option<Self> {
+        let i = names.iter().position(|n| *n == s)?;
+        Some([Edge::Near, Edge::Middle, Edge::Far][i])
+    }
+}
+
+const ACROSS: [&str; 3] = ["left", "center", "right"];
+const DOWN: [&str; 3] = ["top", "middle", "bottom"];
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Place {
     display: String,
-    /// The distance is from the right edge, not the left.
-    right: bool,
+    h: Edge,
     dx: i32,
-    /// From the bottom edge, not the top.
-    bottom: bool,
+    v: Edge,
     dy: i32,
 }
 
@@ -68,15 +113,30 @@ impl Place {
     pub fn of(body: PxRect, screens: &[Screen]) -> Option<Self> {
         let center = ((body.left + body.right) / 2, (body.top + body.bottom) / 2);
         let s = screen_at(screens, center.0, center.1)?;
-        let (l, r) = (body.left - s.work.left, s.work.right - body.right);
-        let (t, b) = (body.top - s.work.top, s.work.bottom - body.bottom);
+        let (h, dx) = Edge::of(s.work.left, s.work.right, body.left, body.right);
+        let (v, dy) = Edge::of(s.work.top, s.work.bottom, body.top, body.bottom);
         Some(Self {
             display: s.name.clone(),
-            right: r < l,
-            dx: l.min(r),
-            bottom: b < t,
-            dy: t.min(b),
+            h,
+            dx,
+            v,
+            dy,
         })
+    }
+
+    /// So far from edges or the middle of a display, in pixels.
+    pub fn at(s: &Screen, (h, dx): (Edge, i32), (v, dy): (Edge, i32)) -> Self {
+        Self {
+            display: s.name.clone(),
+            h,
+            dx,
+            v,
+            dy,
+        }
+    }
+
+    pub fn is_on(&self, s: &Screen) -> bool {
+        self.display == s.name
     }
 
     /// Where the top left corner of a gadget of this size goes.
@@ -85,16 +145,8 @@ impl Place {
             .iter()
             .find(|s| s.name == self.display)
             .or_else(|| screens.first())?;
-        let x = if self.right {
-            s.work.right - self.dx - w
-        } else {
-            s.work.left + self.dx
-        };
-        let y = if self.bottom {
-            s.work.bottom - self.dy - h
-        } else {
-            s.work.top + self.dy
-        };
+        let x = self.h.at(s.work.left, s.work.right, w, self.dx);
+        let y = self.v.at(s.work.top, s.work.bottom, h, self.dy);
         let r = s.whole;
         Some((
             x.min(r.right - w).max(r.left),
@@ -106,9 +158,9 @@ impl Place {
         format!(
             "{}|{}|{}|{}|{}",
             self.display,
-            if self.right { "right" } else { "left" },
+            self.h.name(ACROSS),
             self.dx,
-            if self.bottom { "bottom" } else { "top" },
+            self.v.name(DOWN),
             self.dy
         )
     }
@@ -120,19 +172,75 @@ impl Place {
         };
         Some(Self {
             display: display.into(),
-            right: match h {
-                "right" => true,
-                "left" => false,
-                _ => return None,
-            },
+            h: Edge::named(h, ACROSS)?,
             dx: dx.parse().ok()?,
-            bottom: match v {
-                "bottom" => true,
-                "top" => false,
-                _ => return None,
-            },
+            v: Edge::named(v, DOWN)?,
             dy: dy.parse().ok()?,
         })
+    }
+}
+
+/// Where something that is moved goes, and the lines it keeps to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Aligned {
+    pub at: (i32, i32),
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
+/// Where a gadget that is moved to `b` goes while the layout is edited: to the edges and the
+/// middle of its display and of other gadgets wherever they are, and else to a grid.
+pub fn align(b: PxRect, screens: &[Screen], others: &[PxRect], grid: i32) -> Aligned {
+    let center = ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+    let Some(s) = screen_at(screens, center.0, center.1) else {
+        return Aligned {
+            at: (b.left, b.top),
+            x: None,
+            y: None,
+        };
+    };
+    let w = s.work;
+    // Along one direction: where the moved thing begins and how long it is, the display's
+    // ends, and the others' ends.
+    let one = |a: i32, len: i32, from: i32, to: i32, list: Vec<(i32, i32)>| {
+        let mut lines = vec![
+            (a, from + GAP, from + GAP),
+            (a + len, to - GAP, to - GAP),
+            (a + len / 2, (from + to) / 2, (from + to) / 2),
+        ];
+        for (p, q) in list {
+            lines.extend([
+                (a, p, p),
+                (a + len, q, q),
+                (a + len / 2, (p + q) / 2, (p + q) / 2),
+                (a, q + GAP, q + GAP),
+                (a + len, p - GAP, p - GAP),
+            ]);
+        }
+        let best = lines
+            .into_iter()
+            .map(|(is, wants, line)| (wants - is, line))
+            .filter(|(d, _)| d.abs() <= REACH)
+            .min_by_key(|(d, _)| d.abs());
+        match best {
+            Some((d, line)) => (a + d, Some(line)),
+            None if grid > 1 => (
+                from + ((a - from) as f32 / grid as f32).round() as i32 * grid,
+                None,
+            ),
+            None => (a, None),
+        }
+    };
+    let near = |o: &&PxRect| screen_at(screens, o.left, o.top).is_some_and(|x| x.name == s.name);
+    let o: Vec<&PxRect> = others.iter().filter(near).collect();
+    let across = o.iter().map(|o| (o.left, o.right)).collect();
+    let down = o.iter().map(|o| (o.top, o.bottom)).collect();
+    let (x, lx) = one(b.left, b.width(), w.left, w.right, across);
+    let (y, ly) = one(b.top, b.height(), w.top, w.bottom, down);
+    Aligned {
+        at: (x, y),
+        x: lx,
+        y: ly,
     }
 }
 
@@ -251,6 +359,28 @@ mod tests {
         let gone = [screen("a", 0, 800, 600)];
         assert_eq!(p.resolve((200, 150), &gone), Some((580, 360)));
         assert_eq!(Place::parse(&p.to_text()), Some(p));
+    }
+
+    #[test]
+    fn the_middle_stays_the_middle() {
+        let before = [screen("a", 0, 1000, 860)];
+        let p = Place::of(rect_at((400, 300), (200, 200)), &before).unwrap();
+        assert_eq!(Place::parse(&p.to_text()), Some(p.clone()));
+        // Another resolution, and another size.
+        let after = [screen("a", 0, 2000, 1060)];
+        assert_eq!(p.resolve((300, 100), &after), Some((850, 450)));
+    }
+
+    #[test]
+    fn aligns_while_the_layout_is_edited() {
+        let s = [screen("a", 0, 1000, 860)];
+        let a = align(rect_at((405, 200), (200, 100)), &s, &[], 0);
+        assert_eq!((a.at, a.x, a.y), ((400, 200), Some(500), None));
+        let o = rect_at((50, 500), (120, 80));
+        let a = align(rect_at((300, 506), (70, 60)), &s, &[o], 10);
+        assert_eq!((a.at, a.x, a.y), ((300, 510), None, Some(540)));
+        let a = align(rect_at((303, 307), (70, 60)), &s, &[], 10);
+        assert_eq!(a.at, (300, 310));
     }
 
     #[test]

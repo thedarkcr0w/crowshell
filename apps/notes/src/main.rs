@@ -21,7 +21,8 @@ mod edit;
 mod host;
 mod list;
 mod paper;
-// The gadgets' way of keeping a place on the screens.
+// The gadgets' way of keeping a place on the screens, of which the notes need a part.
+#[allow(dead_code)]
 #[path = "../../gadgets/src/place.rs"]
 mod place;
 mod sheet;

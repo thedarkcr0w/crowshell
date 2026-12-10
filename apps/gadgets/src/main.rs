@@ -9,6 +9,9 @@
 //!   `slides`, `drives`, `puzzle`, `bin`, `cpu`, `gpu`, `memory`, `disk`, `network`,
 //!   `system`, `sensors`, `programs`, `batteries`, `pc`, `mixer`), or with `sidebar`, the meters of
 //!   the PC one below the other.
+//! - `--add time:neon`: a design of one ([`designs`]).
+//! - `--edit`: edits the layout ([`layout`]); `--load`: shows the theme made ready
+//!   ([`themes`]).
 //! - `--notes`: opens Sticky Notes, which has the notes.
 //! - `--front`: brings them in front of the windows, until another one comes to the front;
 //!   once more puts them back (Windows 7's Win+G).
@@ -22,28 +25,46 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod behind;
 mod bin;
 mod calendar;
 mod clock;
+mod designs;
 mod drives;
 mod frame;
 mod gadget;
 mod gallery;
 mod host;
 mod ink;
+mod launcher;
+mod layout;
 mod live;
 mod meter;
 mod mixer;
+mod month;
+mod moving;
 mod note;
+mod options;
+mod picture;
 mod pictures;
 mod place;
 mod playing;
 mod puzzle;
+mod scenes;
+mod shelf;
 mod sidebar;
 mod slides;
+mod song;
 mod sources;
+mod spectrum;
 mod store;
+mod strip;
+mod style;
+mod themes;
+mod time;
+mod visual;
 mod watch;
+mod words;
 
 use std::process::ExitCode;
 
@@ -64,7 +85,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map(String::as_str);
     let result = match arg(0) {
-        None => host::run(None),
+        None => host::run(None, None),
+        // The themes' page begins these, when no gadgets are shown yet.
+        Some("--load") => host::run(None, Some(true)),
+        Some("--load-back") => host::run(None, Some(false)),
         Some("--gallery") => gallery::run(),
         Some("--front") => {
             host::front();
@@ -87,15 +111,27 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("--add") if arg(1) == Some(sidebar::KEY) => sidebar::add(),
-        Some("--add") => match arg(1).and_then(Kind::from_key) {
-            Some(kind) => {
+        Some("--add") => match arg(1).and_then(designs::by_key) {
+            Some(i) => {
                 let n = |i| arg(i).and_then(|s| s.parse().ok());
-                host::run(Some((kind, n(2).zip(n(3)))))
+                host::run(Some((i, n(2).zip(n(3)))), None)
             }
             None => return usage(),
         },
+        Some("--edit") => {
+            host::edit();
+            Ok(())
+        }
         Some("--snapshot") => match arg(1) {
             Some(out) if arg(3) == Some("menu") => snapshot_menu(out, arg(2)),
+            Some(out) if arg(3) == Some("options") => {
+                let d = arg(2).and_then(designs::by_key).map(|i| &designs::all()[i]);
+                match d {
+                    Some(d) => options::snapshot(out, d.kind, snapshot_opts(d.opts())),
+                    None => return usage(),
+                }
+            }
+            Some(out) if arg(2) == Some("designs") => snapshot_designs(out, arg(3)),
             Some(out) => snapshot(out, arg(2)),
             None => return usage(),
         },
@@ -111,18 +147,17 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.key()).collect();
+    let kinds: Vec<String> = designs::all().iter().map(designs::Design::key).collect();
     eprintln!(
-        "usage: crowshell-gadgets [--gallery | --add <gadget> [x y] | --front | --quit | \
-         --snapshot out.png [gadget|gallery]]\ngadgets: {}",
+        "usage: crowshell-gadgets [--gallery | --add <gadget> [x y] | --front | --edit | --quit | \
+         --snapshot out.png [gadget|gallery|designs]]\ngadgets: {}",
         kinds.join(", ")
     );
     ExitCode::from(2)
 }
 
 /// A gadget's settings for a snapshot: `CROWSHELL_SNAPSHOT_OPTS="face=roman;seconds=yes"`.
-fn snapshot_opts() -> Opts {
-    let mut o = Opts::default();
+fn snapshot_opts(mut o: Opts) -> Opts {
     for pair in std::env::var("CROWSHELL_SNAPSHOT_OPTS")
         .unwrap_or_default()
         .split(';')
@@ -142,16 +177,31 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
     let px = |v: f32| dpi::to_px(v, d) as u32;
-    if what == Some("gallery") {
+    if let Some("gallery" | "themes") = what {
         let mut g = gallery::Gallery::new()?;
-        // `CROWSHELL_SNAPSHOT_GROUP="This PC"`, `CROWSHELL_SNAPSHOT_SCROLL=200`.
-        let env = |name| std::env::var(name).unwrap_or_default();
-        let scroll = env("CROWSHELL_SNAPSHOT_SCROLL").parse().unwrap_or(0.0);
-        g.show(&env("CROWSHELL_SNAPSHOT_GROUP"), scroll);
+        let tab = std::env::var("CROWSHELL_SNAPSHOT_TAB").ok();
+        g.show_tab(if what == Some("themes") {
+            "Themes"
+        } else {
+            tab.as_deref().unwrap_or("All")
+        });
         let (w, h) = gallery::SIZE;
         return g_snapshot(&g, out, (px(w), px(h)), d);
     }
     let kit = Kit::new()?;
+    if let Some(name) = what.and_then(|w| w.strip_prefix("theme:")) {
+        return snapshot_theme(&kit, out, name, d);
+    }
+    if what == Some("bar") {
+        let (w, h) = (layout::BAR.0 + 60.0, layout::BAR.1 + 60.0);
+        kit.r.snapshot(px(w), px(h), d, out, |c| {
+            backdrop(c, Rect::new(0.0, 0.0, w, h));
+            c.set_origin(30.0, 30.0);
+            layout::draw_bar(c, &kit, Some(layout::Id::Add), true, false);
+            c.set_origin(0.0, 0.0);
+        })?;
+        return Ok(());
+    }
     let hot: Option<u32> = std::env::var("CROWSHELL_SNAPSHOT_HOT")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -168,18 +218,18 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
         let edge = 28.0;
         let (w, h) = (w + 2.0 * edge, h + 2.0 * edge);
         kit.r.snapshot(px(w), px(h), d, out, |c| {
-            scene(c, Rect::new(0.0, 0.0, w, h));
+            backdrop(c, Rect::new(0.0, 0.0, w, h));
             all.draw_at(c, &kit, (edge, edge));
         })?;
     } else if what == Some("meters") {
         snapshot_meters(&kit, out, d)?;
-    } else if let Some(kind) = what.and_then(Kind::from_key) {
-        let g = kind.sample(&kit, &snapshot_opts());
+    } else if let Some(d1) = what.and_then(designs::by_key).map(|i| &designs::all()[i]) {
+        let g = on_backdrop(d1.kind.sample(&kit, &snapshot_opts(d1.opts())));
         let (w, h) = g.size();
         let edge = 28.0;
         let (w, h) = (w + 2.0 * edge, h + 2.0 * edge);
         kit.r.snapshot(px(w), px(h), d, out, |c| {
-            scene(c, Rect::new(0.0, 0.0, w, h));
+            backdrop(c, Rect::new(0.0, 0.0, w, h));
             draw_at(c, &kit, &*g, (edge, edge), look);
             if over && !g.own_buttons() {
                 c.set_origin(edge, edge);
@@ -214,17 +264,92 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
     Ok(())
 }
 
-/// What is behind the gadgets: `CROWSHELL_SNAPSHOT_SCENE=dusk`, `night` or `paper`.
-fn scene(c: &mut Canvas<'_>, r: Rect) {
-    match std::env::var("CROWSHELL_SNAPSHOT_SCENE").as_deref() {
+/// Draws a theme as it is on a display: `CROWSHELL_SNAPSHOT_SIZE=2560x1440`, its scale being
+/// the snapshot's.
+fn snapshot_theme(kit: &Kit, out: &str, name: &str, d: u32) -> crow_win32::Result<()> {
+    let Some(t) = themes::ALL
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(name))
+    else {
+        eprintln!("no theme called {name}");
+        return Ok(());
+    };
+    let size = std::env::var("CROWSHELL_SNAPSHOT_SIZE").unwrap_or_default();
+    let size = size
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .unwrap_or((1920, 1080));
+    let mut s = themes::usual_screen();
+    s.whole.right = size.0;
+    s.whole.bottom = size.1;
+    s.work = s.whole;
+    s.work.bottom -= 48 * d as i32 / 96;
+    let items = t.items(&s, d);
+    kit.r.snapshot(size.0 as u32, size.1 as u32, 96, out, |c| {
+        let r = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+        t.scene.draw(c, r);
+        themes::draw(c, kit, &items, &s, d, r);
+    })?;
+    println!("gadgets snapshot {out}");
+    Ok(())
+}
+
+/// The gadget as it is over a white wallpaper, if that is what it is drawn over.
+fn on_backdrop(mut g: Box<dyn Gadget>) -> Box<dyn Gadget> {
+    let white = std::env::var("CROWSHELL_SNAPSHOT_BACK").is_ok_and(|b| b == "white");
+    if let Some(i) = g.ink() {
+        i.dark = i.plain && white;
+    }
+    g
+}
+
+/// What gadgets are drawn over: a drawn picture, or `CROWSHELL_SNAPSHOT_BACK`.
+fn backdrop(c: &mut Canvas<'_>, r: Rect) {
+    match std::env::var("CROWSHELL_SNAPSHOT_BACK").as_deref() {
+        Ok("white") => c.fill_rect(r, crow_render::Color::rgba(246, 247, 249, 1.0)),
+        Ok("black") => c.fill_rect(r, crow_render::Color::rgba(14, 15, 18, 1.0)),
         Ok("dusk") => Scene::Dusk.draw(c, r),
         Ok("night") => Scene::Night.draw(c, r),
-        Ok("paper") => {
-            let grey = |v| crow_render::Color::rgba(v, v, v, 1.0);
-            c.fill_round_rect_vgradient(r, 0.0, grey(250), grey(226));
-        }
         _ => Scene::Hills.draw(c, r),
     }
+}
+
+/// Draws many designs on one picture: those of a gadget, or of all of them.
+fn snapshot_designs(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
+    let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(96);
+    let kit = Kit::new()?;
+    let list = designs::all().iter();
+    let all: Vec<Box<dyn Gadget>> = list
+        .filter(|x| what.is_none_or(|w| x.kind.key() == w))
+        .map(|x| x.kind.sample(&kit, &snapshot_opts(x.opts())))
+        .map(on_backdrop)
+        .collect();
+    // Side by side, in rows.
+    const W: f32 = 1500.0;
+    let (mut x, mut y, mut high) = (40.0, 40.0, 0.0f32);
+    let mut places = Vec::new();
+    for g in &all {
+        let (w, h) = g.size();
+        if x + w > W - 40.0 && x > 40.0 {
+            (x, y, high) = (40.0, y + high + 60.0, 0.0);
+        }
+        places.push((x, y));
+        x += w + 60.0;
+        high = high.max(h);
+    }
+    let h = y + high + 50.0;
+    let px = |v: f32| dpi::to_px(v, d) as u32;
+    kit.r.snapshot(px(W), px(h), d, out, |c| {
+        backdrop(c, Rect::new(0.0, 0.0, W, h));
+        for (g, at) in all.iter().zip(&places) {
+            draw_at(c, &kit, &**g, *at, Look::default());
+        }
+    })?;
+    println!("gadgets snapshot {out}");
+    Ok(())
 }
 
 /// Draws every meter in every style.
@@ -247,7 +372,7 @@ fn snapshot_meters(kit: &Kit, out: &str, d: u32) -> crow_win32::Result<()> {
     ];
     let mut rows: Vec<Vec<Box<dyn Gadget>>> = Vec::new();
     for k in kinds {
-        let mut opts = snapshot_opts();
+        let mut opts = snapshot_opts(Opts::default());
         let own = styles.map(|s| {
             opts.set("style", s);
             k.sample(kit, &opts)
@@ -259,7 +384,7 @@ fn snapshot_meters(kit: &Kit, out: &str, d: u32) -> crow_win32::Result<()> {
     let h = rows.iter().map(|r| tall(r) + gap).sum::<f32>() + 2.0 * edge - gap;
     let w = 2.0 * edge + 7.0 * (watch::W + gap) - gap;
     kit.r.snapshot(px(w), px(h), d, out, |c| {
-        scene(c, Rect::new(0.0, 0.0, w, h));
+        backdrop(c, Rect::new(0.0, 0.0, w, h));
         let mut y = edge;
         for r in &rows {
             for (i, g) in r.iter().enumerate() {
@@ -275,7 +400,7 @@ fn snapshot_meters(kit: &Kit, out: &str, d: u32) -> crow_win32::Result<()> {
 /// Draws a gadget's own menu, with its first submenu open.
 fn snapshot_menu(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
     let kit = Kit::new()?;
-    let opts = snapshot_opts();
+    let opts = snapshot_opts(Opts::default());
     let Some(kind) = what.and_then(Kind::from_key) else {
         eprintln!("no such gadget");
         return Ok(());
