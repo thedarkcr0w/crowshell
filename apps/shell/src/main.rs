@@ -2394,7 +2394,7 @@ impl App {
                         .map(|(x, _)| x)
                         .find(|x| x.monitor == full)
                         .map_or(m.mon.work, |x| x.work);
-                    if now.bottom > work.bottom
+                    if now != work
                         && let Err(e) = crow_win32::workarea::set(work)
                     {
                         eprintln!("work area left as it is: {e}");
