@@ -26,6 +26,7 @@ use windows::core::GUID;
 // Power setting GUIDs (Microsoft Learn "Power Setting GUIDs"; the same values as the windows
 // crate's SystemServices module, copied to avoid that large feature).
 const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+const VIDEO: u128 = 0x7516b95f_f776_4464_8c53_06167f40cc99;
 const SLEEP: u128 = 0x238c9fa8_0aad_41ed_83f4_97be242c8f20;
 const BUTTONS: u128 = 0x4f971e89_eebd_4455_a8de_9e59040e7347;
 const DISK: u128 = 0x0012ee47_9041_4b5d_9b77_535fba8b1442;
