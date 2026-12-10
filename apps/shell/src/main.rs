@@ -64,6 +64,7 @@ mod flip;
 mod foreign;
 mod glass;
 mod gpu;
+mod in_use;
 mod jump;
 mod keynav;
 mod languages;
@@ -233,6 +234,31 @@ const WINX: [(char, &str, &str, bool); 18] = [
     ('\u{E7E8}', "Shut down", "session:shutdown", false),
 ];
 
+/// The letters of Windows' own Win+X menu, as far as there is the like: after U what to do
+/// with the PC.
+const WINX_LETTERS: &[(&str, usize)] = &[
+    ("i", MI_WINX),
+    ("c", MI_WINX),
+    ("a", MI_WINX + 1),
+    ("t", MI_WINX + 2),
+    ("n", MI_WINX + 3),
+    ("p", MI_WINX + 3),
+    ("e", MI_WINX + 4),
+    ("s", MI_WINX + 5),
+    ("r", MI_WINX + 5),
+    ("m", MI_WINX + 6),
+    ("k", MI_WINX + 7),
+    ("g", MI_WINX + 8),
+    ("v", MI_WINX + 9),
+    ("w", MI_WINX + 10),
+    ("o", MI_WINX + 11),
+    ("f", MI_WINX + 12),
+    ("uu", MI_WINX + 17),
+    ("ui", MI_WINX + 14),
+    ("us", MI_WINX + 15),
+    ("ur", MI_WINX + 16),
+];
+
 const NOTIFY_WINEVENTS: u32 = WM_APP + 1;
 const NOTIFY_APPBAR: u32 = WM_APP + 2;
 const RELAYOUT: u32 = WM_APP + 3;
@@ -378,6 +404,9 @@ const TRAY_QUIT_MS: u32 = 3000;
 const PREVIEW_DELAY_MS: u32 = 450;
 const PREVIEW_GRACE_MS: u32 = 250;
 
+/// How long Win+Up brings back what Win+Down minimized.
+const SNAP_BACK: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Margin around the tooltip box for its shadow, in DIPs.
 const TIP_MARGIN: f32 = 12.0;
 
@@ -453,6 +482,10 @@ impl Tooltip {
     }
 }
 
+/// The windows Win+D minimized and the one that was in front, to bring them back on the next
+/// Win+D; and those that stayed.
+type DesktopShown = (Vec<Hwnd>, Option<Hwnd>, Vec<Hwnd>);
+
 struct App {
     /// Previous (idle, busy) system CPU times, and the GPU counters, for the PC info card.
     pc_prev: Option<(u64, u64)>,
@@ -487,13 +520,16 @@ struct App {
     language_for: Option<Hwnd>,
     multitask: multitask::Multitask,
     snapping: snapping::Snapping,
-    /// Win+D: the windows it minimized and the one that was in front, to bring them back on
-    /// the next Win+D.
-    desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
+    /// Win+D.
+    desktop_shown: Option<DesktopShown>,
     /// An app tile pressed, and being dragged once the pointer moved far enough.
     drag: Option<Drag>,
     /// Window rectangles from before a Win+arrow snap, for Win+Down to put them back.
     snap_restore: std::collections::HashMap<Hwnd, PxRect>,
+    /// What Win+Down minimized, and when.
+    snap_minimized: Option<(Hwnd, std::time::Instant)>,
+    /// How far the wheel was turned over the volume that has not counted yet.
+    wheel: i32,
     /// Where the hover is shown (`None`: this dock).
     hover_on: Option<usize>,
     /// Fullscreen apps in front on their monitors: the dock there is hidden.
@@ -529,6 +565,8 @@ struct App {
     tray_apps: Vec<crow_win32::tray::TrayApp>,
     /// Windows hidden in the tray, the last ones in the panel.
     tray_windows: Vec<Hwnd>,
+    /// Drives to take out, after those ([`App::ejectable`]).
+    tray_drives: Vec<usize>,
     /// The tray host (setting `dock.tray_host`, off by default; ADR-0004).
     tray_host: Option<crow_win32::trayhost::TrayHost>,
     /// The Windows key hook (setting `dock.win_key`).
@@ -596,6 +634,8 @@ struct App {
     /// The hour the drives' space was looked at last.
     space_hour: Option<u16>,
     batteries: batteries::Watch,
+    /// Who uses the microphone and the camera, while that is shown.
+    in_use: Option<in_use::Watch>,
     auto_plan: autoplan::AutoPlan,
     numbers: numbers::Numbers,
     /// Night light's strength now, 0 to 1.
@@ -684,6 +724,8 @@ impl App {
             desktop_shown: None,
             drag: None,
             snap_restore: std::collections::HashMap::new(),
+            snap_minimized: None,
+            wheel: 0,
             hover_on: None,
             fullscreen: Vec::new(),
             cover_watch: None,
@@ -709,6 +751,7 @@ impl App {
             tray_panel: None,
             tray_apps: Vec::new(),
             tray_windows: Vec::new(),
+            tray_drives: Vec::new(),
             tray_host: None,
             win_key: None,
             tray_hosted: Vec::new(),
@@ -751,6 +794,7 @@ impl App {
             shortcut_keys: Default::default(),
             space_hour: None,
             batteries: Default::default(),
+            in_use: None,
             auto_plan: Default::default(),
             numbers: Default::default(),
             night: 0.0,
@@ -1039,6 +1083,24 @@ impl App {
         }
         self.arm_wallpaper(win);
         win.set_timer(TIMER_GADGETS, GADGETS_MS);
+        self.follow_pins(win);
+    }
+
+    /// Finds the pinned programs that an update moved to another folder.
+    fn follow_pins(&self, win: Win) {
+        let mut pins = self.dock.apps.pins.clone();
+        let look = move || {
+            let _com = crow_win32::com::init_sta();
+            let before = pins.clone();
+            // Not over what was pinned meanwhile.
+            if pins::follow(&mut pins) && pins::load() == before {
+                pins::save(&pins);
+                win.post(PINS_CHANGED, 0, 0);
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("pins".into()).spawn(look) {
+            eprintln!("pins: {e}");
+        }
     }
 
     /// The volume, what plays, the network.
@@ -1231,15 +1293,26 @@ impl App {
                     if let Some(old) = drag.as_ref().and_then(|d| d.resized_from()) {
                         self.resized(e.hwnd, old);
                     }
+                    let moved = drag.as_ref().and_then(|d| d.moved_from());
+                    let before = drag.as_ref().and_then(|d| d.before());
+                    let was_put = moved.is_some_and(|at| self.was_put_at(e.hwnd, at));
+                    let end = drag.and_then(|d| d.end());
+                    if was_put && end.is_none() {
+                        self.let_go(e.hwnd, moved);
+                    }
                     self.note_places();
-                    let Some((h, zone, work, rest)) = drag.and_then(|d| d.end()) else {
+                    let Some((h, zone, work, rest)) = end else {
                         continue;
                     };
                     if zone == drag_snap::Zone::Full {
                         h.maximize();
                     } else if let Some(now) = h.rect() {
                         let frame = crow_win32::dwm::frame_bounds(h).unwrap_or(now);
-                        self.snap_restore.entry(h).or_insert(now);
+                        // Where it was before the drag; or, if it had been put there, what
+                        // is known of before that.
+                        if !was_put || !self.snap_restore.contains_key(&h) {
+                            self.snap_restore.insert(h, before.unwrap_or(now));
+                        }
                         h.move_to(snap::outer(zone.rect(work), now, frame));
                         self.snapped_to(h, zone, work, rest);
                     }
@@ -1352,8 +1425,8 @@ impl App {
             (None, true) => match crow_win32::winkey::WinKey::start(win, NOTIFY_WINKEY) {
                 Ok(k) => {
                     let front = crow_win32::hwnd::foreground();
-                    let full = front.and_then(monitor::fullscreen_monitor).is_some();
-                    k.set_fullscreen(full);
+                    let full = front.filter(|h| monitor::fullscreen_monitor(*h).is_some());
+                    k.set_fullscreen(full.is_some_and(shortcuts::may_be_game));
                     self.win_key = Some(k);
                 }
                 Err(e) => eprintln!("Windows key hook not installed: {e}"),
@@ -1421,9 +1494,18 @@ impl App {
         });
     }
 
+    /// An app fills the screen: it is in front, or on the display that banners are on. A film
+    /// on another one leaves them alone.
+    fn filled(&self) -> bool {
+        let banners_on = monitor::primary().map(|m| m.monitor);
+        let front = self.dock.list.foreground;
+        let mut all = self.fullscreen.iter();
+        all.any(|(h, r)| Some(*h) == front || Some(*r) == banners_on)
+    }
+
     /// Shows a message as a banner, unless something fills the screen; whether it did.
     pub(crate) fn show_banner(&mut self, b: banner::Balloon) -> bool {
-        if !self.fullscreen.is_empty() {
+        if self.settings.quiet_fullscreen && self.filled() {
             return false; // as Windows does
         }
         if self.banner.is_none() {
@@ -1506,6 +1588,15 @@ impl App {
                     .and_then(|i| self.dock.renderer.image_from_icon(&i).ok()),
             }
         }));
+        let drives = self.ejectable();
+        apps.extend(drives.iter().map(|(_, name)| {
+            tray_panel::App {
+                name: dock::utf16(name),
+                icon: crow_win32::icon::file_icon_sized("hotplug.dll", px)
+                    .and_then(|i| self.dock.renderer.image_from_icon(&i).ok()),
+            }
+        }));
+        self.tray_drives = drives.into_iter().map(|d| d.0).collect();
         *mailbox.borrow_mut() = Some(tray_panel::Request {
             apps,
             spot,
@@ -1603,6 +1694,17 @@ impl App {
             .and_then(|w| self.tray_windows.get(w).copied())
         {
             self.bring_back(h);
+            if let Some((w, _, _)) = &self.tray_panel {
+                w.win().post(tray_panel::HIDE, 0, 0);
+            }
+            return;
+        }
+        if let Some(drive) = i
+            .checked_sub(self.tray_apps.len() + self.tray_windows.len())
+            .and_then(|d| self.tray_drives.get(d).copied())
+            .filter(|_| !right)
+        {
+            self.eject_pick(win, drive);
             if let Some((w, _, _)) = &self.tray_panel {
                 w.win().post(tray_panel::HIDE, 0, 0);
             }
@@ -1746,7 +1848,7 @@ impl App {
     /// The Win+X power menu above the Start tile.
     fn winx_menu(&mut self, win: Win) {
         use menu::Entry::*;
-        let mut entries = vec![Header("Power menu".into())];
+        let mut entries = vec![Header("Power menu".into()), Letters(WINX_LETTERS)];
         for (i, (glyph, label, target, sep)) in WINX.iter().enumerate() {
             if *sep {
                 entries.push(Separator);
@@ -2076,6 +2178,10 @@ impl App {
                         m.previous();
                         "Previous track"
                     }
+                    Action::MediaStop => {
+                        m.stop();
+                        "Stopped"
+                    }
                     _ => {
                         m.toggle();
                         if cur.as_ref().is_some_and(|c| c.playing) {
@@ -2134,9 +2240,7 @@ impl App {
         let me = std::process::id();
         let mut windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
             .into_iter()
-            .filter(|h| {
-                crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
-            })
+            .filter(|h| crow_win32::toplevel::in_switcher(*h))
             .filter(|h| h.process_id() != Some(me))
             .collect();
         self.of_desktops(&mut windows);
@@ -2449,9 +2553,7 @@ impl App {
         let me = std::process::id();
         let windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
             .into_iter()
-            .filter(|h| {
-                crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
-            })
+            .filter(|h| crow_win32::toplevel::in_switcher(*h))
             .filter(|h| h.process_id() != Some(me) && !self.multitask.is_away(*h))
             .collect();
         let Some(MonitorRects { monitor, work }) = monitor::cursor()
@@ -2475,32 +2577,34 @@ impl App {
         }
     }
 
-    /// Minimizes every window the dock lists that is not minimized; returns them.
+    /// Minimizes every window the dock lists that is not minimized; returns them, the one on
+    /// top first.
     fn minimize_all(&mut self) -> Vec<Hwnd> {
-        let shown: Vec<Hwnd> = self
-            .dock
-            .list
-            .entries
-            .iter()
-            .map(|e| e.hwnd)
-            .filter(|h| !h.is_minimized())
-            .collect();
-        for h in &shown {
-            h.minimize();
-        }
+        let mut shown = self.open_windows();
+        shown.retain(|h| h.minimize());
         shown
+    }
+
+    /// The windows the dock lists that aren't minimized, the one on top first.
+    fn open_windows(&self) -> Vec<Hwnd> {
+        let listed = |h: &Hwnd| self.dock.list.entries.iter().any(|e| e.hwnd == *h);
+        let mut open = crow_win32::toplevel::enumerate();
+        open.retain(|h| !h.is_minimized() && listed(h));
+        open
     }
 
     /// Win+D, as Windows does it: minimize every window, and on the next press bring back the
     /// ones it minimized (with the one that was in front on top), unless one was brought back
-    /// by hand in between, which starts over.
+    /// by hand or opened in between, which starts over.
     fn show_desktop(&mut self) {
-        if let Some((saved, front)) = self.desktop_shown.take() {
+        let before = self.open_windows();
+        if let Some((saved, front, stayed)) = self.desktop_shown.take() {
             let listed: Vec<Hwnd> = saved
                 .into_iter()
                 .filter(|h| self.dock.list.entries.iter().any(|e| e.hwnd == *h))
                 .collect();
-            if !listed.is_empty() && listed.iter().all(|h| h.is_minimized()) {
+            let as_left = before.iter().all(|h| stayed.contains(h));
+            if !listed.is_empty() && as_left {
                 for h in listed.iter().rev() {
                     if Some(*h) != front {
                         h.restore();
@@ -2515,7 +2619,9 @@ impl App {
         let front = self.dock.list.foreground;
         let shown = self.minimize_all();
         if !shown.is_empty() {
-            self.desktop_shown = Some((shown, front));
+            // Those that couldn't be minimized.
+            let stayed = before.into_iter().filter(|h| !shown.contains(h)).collect();
+            self.desktop_shown = Some((shown, front, stayed));
         }
     }
 
@@ -3255,7 +3361,7 @@ impl App {
             .chain(front)
             .collect();
         if let Some(k) = &self.win_key {
-            k.set_fullscreen(front.is_some());
+            k.set_fullscreen(front.is_some_and(|(h, _)| shortcuts::may_be_game(h)));
         }
         if now == self.fullscreen {
             return;
@@ -3612,7 +3718,11 @@ impl App {
             tip.hide();
             return;
         };
-        let d = win.dpi();
+        let on = match self.input_from {
+            Some(i) => self.mirrors.get(i).map_or(win, |m| m.window.win()),
+            None => win,
+        };
+        let d = on.dpi();
         let (w, h) = self.dock.tooltip_size(&text);
         let trect = spot.window(
             dpi::to_px(w + 2.0 * TIP_MARGIN, d),
@@ -3691,6 +3801,15 @@ impl App {
     fn snap(&mut self, a: crow_win32::winkey::Action) {
         use crow_win32::winkey::Action;
         use snap::Side;
+        // It was minimized with Win+Down just now: the other way brings it back.
+        if let Some((w, at)) = self.snap_minimized.take()
+            && a == Action::SnapUp
+            && w.is_minimized()
+            && at.elapsed() < SNAP_BACK
+        {
+            w.activate();
+            return;
+        }
         let Some(h) = self.dock.list.foreground.filter(|_| self.settings.snap) else {
             return;
         };
@@ -3700,16 +3819,26 @@ impl App {
         let (Some(mon), Some(window)) = (monitor::of_window(h), h.rect()) else {
             return;
         };
-        if self.snap_quarter(h, a, mon.work) {
+        // Nothing that can't have another size, as a dialog.
+        let possible = match a {
+            Action::SnapUp => h.can_maximize(),
+            Action::SnapDown => true,
+            _ => h.can_resize(),
+        };
+        if !possible || self.snap_quarter(h, a, mon.work) {
             return;
         }
-        let frame = crow_win32::dwm::frame_bounds(h).unwrap_or(window);
+        let mut frame = crow_win32::dwm::frame_bounds(h).unwrap_or(window);
+        if h.is_maximized() {
+            frame = snap::unmaximized(window, frame);
+        }
         let current = if h.is_maximized() {
             None
         } else {
             snap::snapped(frame, mon.work)
         };
         self.snap_restore.retain(|w, _| w.is_window());
+        let put = self.was_put_at(h, frame) && self.snap_restore.contains_key(&h);
         match a {
             Action::SnapLeft | Action::SnapRight => {
                 let side = if a == Action::SnapLeft {
@@ -3735,8 +3864,13 @@ impl App {
                 } else {
                     (mon.work, side)
                 };
-                if current.is_none() && !h.is_maximized() {
-                    self.snap_restore.insert(h, window);
+                let before = match h.is_maximized() {
+                    true => h.restored_rect().map(|r| r.0),
+                    // Of one in a corner, it is known already.
+                    false => (current.is_none() && !put).then_some(window),
+                };
+                if let Some(r) = before {
+                    self.snap_restore.insert(h, r);
                 }
                 if h.is_maximized() {
                     h.restore();
@@ -3752,12 +3886,13 @@ impl App {
             Action::SnapDown => {
                 if h.is_maximized() {
                     h.restore();
-                } else if current.is_some()
+                } else if (current.is_some() || put)
                     && let Some(r) = self.snap_restore.remove(&h)
                 {
                     h.move_to(r);
                 } else {
                     h.minimize();
+                    self.snap_minimized = Some((h, std::time::Instant::now()));
                 }
             }
             _ => {}
@@ -3806,15 +3941,11 @@ impl App {
         h.move_to(snap::outer(target, window, frame));
     }
 
-    /// Win+Home: minimizes every window but the one in front.
-    fn only_this(&self) {
-        let Some(front) = self.dock.list.foreground else {
-            return;
-        };
-        for e in &self.dock.list.entries {
-            if e.hwnd != front && !e.hwnd.is_minimized() {
-                e.hwnd.minimize();
-            }
+    /// Win+Home: minimizes every window but the one in front, or brings them back.
+    fn only_this(&mut self) {
+        let front = self.dock.list.foreground;
+        if let Some(h) = front.filter(|h| self.dock.list.entries.iter().any(|e| e.hwnd == *h)) {
+            self.only(h);
         }
     }
 
@@ -4310,6 +4441,7 @@ impl WindowHandler for App {
             }
             PINS_CHANGED => {
                 self.dock.apps.pins = pins::load();
+                self.dock.look_for_icons();
                 self.refresh_apps(win);
                 self.place(win);
                 Some(0)
@@ -4460,6 +4592,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             NOTIFY_MEDIA => {
+                crow_win32::winkey::set_media(self.media.as_ref().is_some_and(|m| m.any()));
                 let now = self.media.as_ref().and_then(|m| m.current());
                 if now != self.dock.media {
                     // The media card can appear, go or change width: size every dock to it.
@@ -4503,10 +4636,17 @@ impl WindowHandler for App {
                     let x = dpi::to_dips(sx - rect.left, d) - ox;
                     let y = dpi::to_dips(sy - rect.top, d) - oy;
                     if self.layout(win).hit(x, y) == Some(Hit::Volume)
-                        && let (Some(a), Some((level, _))) = (&self.audio, self.dock.volume)
+                        && let (Some(a), Some((level, muted))) = (&self.audio, self.dock.volume)
                     {
-                        let step = 0.02 * m.wheel_delta() as f32 / 120.0;
-                        a.set_level(((level + step) * 50.0).round() / 50.0);
+                        // Fine wheels and touchpads tell of a notch in small parts.
+                        self.wheel += m.wheel_delta();
+                        let notches = self.wheel / 60;
+                        self.wheel -= notches * 60;
+                        let step = 0.01 * notches as f32;
+                        a.set_level(((level + step) * 100.0).round() / 100.0);
+                        if muted && notches > 0 {
+                            a.set_mute(false); // as the keys do
+                        }
                     }
                 }
                 Some(0)
@@ -4706,6 +4846,11 @@ impl WindowHandler for App {
                         self.new_window(i);
                     }
                     Some(Hit::TrayIcon(i)) => self.click_tray_icon(i, Click::Middle, None),
+                    Some(Hit::Volume) => {
+                        if let (Some(a), Some((_, muted))) = (&self.audio, self.dock.volume) {
+                            a.set_mute(!muted);
+                        }
+                    }
                     _ => {}
                 }
                 Some(0)
@@ -4774,6 +4919,10 @@ impl WindowHandler for App {
                 self.look_at_locks(win);
                 Some(0)
             }
+            in_use::CHANGED => {
+                self.in_use_changed(win);
+                Some(0)
+            }
             batteries::LOOKED => {
                 self.batteries_looked(win);
                 Some(0)
@@ -4826,6 +4975,8 @@ impl WindowHandler for App {
                     Some(Action::ReadText) => self.screenshot(win, snip::Mode::Text),
                     Some(Action::Film) => self.screenshot(win, snip::Mode::Film),
                     Some(Action::FilmNow) => snip::film_now(),
+                    Some(Action::ScreenNow) => self.screenshot(win, snip::Mode::Everything),
+                    Some(Action::Browser) => shortcuts::open_browser(),
                     Some(Action::Emoji) => self.toggle_emoji(win),
                     Some(Action::ColorPicker) => companion("crowshell-colors.exe --pick", ""),
                     Some(Action::ShowDesktop) => self.show_desktop(),
@@ -4899,10 +5050,25 @@ impl WindowHandler for App {
                     }
                     Some(Action::SwitchOpenNext) => self.open_switcher(true, false),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false, false),
-                    Some(Action::SwitchNext | Action::SwitchPrev) => {
+                    Some(
+                        a @ (Action::SwitchNext
+                        | Action::SwitchPrev
+                        | Action::SwitchUp
+                        | Action::SwitchDown),
+                    ) => {
                         if let Some((w, _, _)) = &self.switcher {
-                            let next = Action::from_wparam(m.wparam) == Some(Action::SwitchNext);
-                            w.win().post(switcher::STEP, next as usize, 0);
+                            let how = match a {
+                                Action::SwitchPrev => 0,
+                                Action::SwitchNext => 1,
+                                Action::SwitchUp => 2,
+                                _ => 3,
+                            };
+                            w.win().post(switcher::STEP, how, 0);
+                        }
+                    }
+                    Some(Action::SwitchClose) => {
+                        if let Some((w, _, _)) = &self.switcher {
+                            w.win().post(switcher::CLOSE, 0, 0);
                         }
                     }
                     Some(Action::SwitchCommit) => {
@@ -4916,7 +5082,8 @@ impl WindowHandler for App {
                         | Action::VolumeMute
                         | Action::MediaPlayPause
                         | Action::MediaNext
-                        | Action::MediaPrevious),
+                        | Action::MediaPrevious
+                        | Action::MediaStop),
                     ) => self.media_key(win, a),
                     Some(Action::SwitchCancel) => {
                         if let Some((w, _, _)) = &self.switcher {
@@ -4944,11 +5111,12 @@ impl WindowHandler for App {
             }
             calendar_panel::UNREAD => {
                 if self.dock.unread != m.wparam {
+                    // Whether one may be shown over what fills the screen is for the banner
+                    // to say: some apps' always are.
                     if m.wparam > self.dock.unread
-                        && self.fullscreen.is_empty()
                         && let Some((w, _, _)) = &self.banner
                     {
-                        w.win().post(banner::CHECK, 0, 0);
+                        w.win().post(banner::CHECK, self.filled().into(), 0);
                     }
                     self.dock.unread = m.wparam;
                     self.request_frame(win);

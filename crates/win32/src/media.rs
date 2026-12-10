@@ -9,6 +9,7 @@
 //! `GetCurrentSession`, `CurrentSessionChanged`), `GlobalSystemMediaTransportControlsSession`
 //! (`TryGetMediaPropertiesAsync`, `GetPlaybackInfo`, `TryTogglePlayPauseAsync`, events).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +39,7 @@ enum Cmd {
     Toggle,
     Next,
     Previous,
+    Stop,
     Quit,
 }
 
@@ -49,6 +51,7 @@ const RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 pub struct Media {
     tx: Sender<Cmd>,
     state: Arc<Mutex<Option<NowPlaying>>>,
+    any: Arc<AtomicBool>,
 }
 
 impl Media {
@@ -65,18 +68,25 @@ impl Media {
     fn run(win: Win, msg: u32, covers: bool) -> Self {
         let (tx, rx) = channel();
         let state = Arc::new(Mutex::new(None));
-        let (wtx, wstate) = (tx.clone(), state.clone());
+        let any = Arc::new(AtomicBool::new(false));
+        let (wtx, wstate, wany) = (tx.clone(), state.clone(), any.clone());
         let spawned = std::thread::Builder::new()
             .name("media".into())
-            .spawn(move || worker(win, msg, covers, rx, wtx, wstate));
+            .spawn(move || worker(win, msg, covers, rx, wtx, (wstate, wany)));
         if let Err(e) = spawned {
             eprintln!("media worker not started: {e}");
         }
-        Self { tx, state }
+        Self { tx, state, any }
     }
 
     pub fn current(&self) -> Option<NowPlaying> {
         self.state.lock().ok()?.clone()
+    }
+
+    /// Whether there is something the media keys can be for, also when it doesn't say what it
+    /// plays. (Older players hear the keys themselves.)
+    pub fn any(&self) -> bool {
+        self.any.load(Ordering::SeqCst)
     }
 
     /// Play or pause the current session.
@@ -92,6 +102,11 @@ impl Media {
     /// Previous track of the current session.
     pub fn previous(&self) {
         let _ = self.tx.send(Cmd::Previous);
+    }
+
+    /// Ends what the current session plays.
+    pub fn stop(&self) {
+        let _ = self.tx.send(Cmd::Stop);
     }
 }
 
@@ -115,7 +130,7 @@ fn worker(
     covers: bool,
     rx: Receiver<Cmd>,
     tx: Sender<Cmd>,
-    state: Arc<Mutex<Option<NowPlaying>>>,
+    (state, any): (Arc<Mutex<Option<NowPlaying>>>, Arc<AtomicBool>),
 ) {
     let _com = crate::com::init_mta();
     let mut tries = 0;
@@ -150,6 +165,7 @@ fn worker(
                 Cmd::Toggle => s.TryTogglePlayPauseAsync().ok(),
                 Cmd::Next => s.TrySkipNextAsync().ok(),
                 Cmd::Previous => s.TrySkipPreviousAsync().ok(),
+                Cmd::Stop => s.TryStopAsync().ok(),
                 Cmd::Refresh | Cmd::Quit => None,
             };
             if let Some(op) = op {
@@ -179,8 +195,9 @@ fn worker(
             }
         }
         let now = session.as_ref().and_then(|(s, ..)| read(s, covers));
+        let news = any.swap(session.is_some(), Ordering::SeqCst) != session.is_some();
         if let Ok(mut st) = state.lock()
-            && *st != now
+            && (news || *st != now)
         {
             *st = now;
             win.post(msg, 0, 0);

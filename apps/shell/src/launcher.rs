@@ -17,9 +17,13 @@
 //! A sum ("12*7+3") shows its answer as the first tile; Enter copies it (`calc`).
 //! From two characters on, matching files and folders follow the apps as tiles, with their
 //! folder's name under them (`file_search`); Enter opens one, Ctrl+Enter opens its folder.
+//! The first row's last tile searches the web (`start.web`, off at first), as does Enter where nothing matches and
+//! nothing of that name can be run. What is used is found first ([`programs::Usage`]).
 //!
 //! Known gaps: no IME composition UI of our own (the default IME window is used), no pinned
 //! apps, no recent items; the app list is read once at startup.
+
+mod context;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +31,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Mutex, PoisonError};
 
 use crate::opening;
-use crow_config::Edge;
+use crow_config::{Edge, Settings};
 use crow_render::kept::Sheet;
 use crow_render::{
     Align, Canvas, Color, Frame, Image, LayeredSurface, Pixels, Rect, Renderer, TextStyle,
@@ -36,13 +40,13 @@ use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::*;
 use crow_win32::session;
 use crow_win32::shell::{self, AppEntry};
-use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
+use crow_win32::{Hwnd, Msg, PxRect, Win, WindowHandler, dpi};
 
 use crate::app_list;
 use crate::file_search;
 use crate::glass::Glass;
 use crate::place::Spot;
-use crate::programs;
+use crate::programs::{self, Usage};
 use crate::search;
 use crate::theme::*;
 
@@ -760,6 +764,12 @@ pub struct Model {
     files_note: Option<String>,
     /// The answer when the query is a sum: the first tile (`parsing` is `calc:<value>`).
     calc: Option<LApp>,
+    /// Searches the web ([`Model::web_at`]; `parsing` is `web:<address>`).
+    web: Option<LApp>,
+    /// The page that does, with `%s` for what was typed; or empty.
+    web_page: String,
+    /// What was started how often.
+    usage: Usage,
     selected: usize,
     hover: Option<usize>,
     scroll: f32,
@@ -799,6 +809,9 @@ impl Model {
             files: Vec::new(),
             files_note: None,
             calc: None,
+            web: None,
+            web_page: String::new(),
+            usage: Usage::default(),
             selected: 0,
             hover: None,
             scroll: 0.0,
@@ -963,12 +976,22 @@ impl Model {
             .collect();
     }
 
-    /// Tiles in the grid: the answer to a sum, matching apps, then files.
+    /// Tiles in the grid: what was found, and the one to search the web with.
     fn count(&self) -> usize {
+        self.found() + self.web.is_some() as usize
+    }
+
+    /// The answer to a sum, matching apps, then files.
+    fn found(&self) -> usize {
         self.calc.is_some() as usize + self.results.len() + self.files.len()
     }
 
     fn item(&self, result: usize) -> Option<&LApp> {
+        let result = match self.web_at() {
+            Some(at) if at == result => return self.web.as_ref(),
+            Some(at) if at < result => result - 1,
+            _ => result,
+        };
         let result = match &self.calc {
             Some(c) if result == 0 => return Some(c),
             Some(_) => result - 1,
@@ -978,6 +1001,12 @@ impl Model {
             Some(&i) => self.apps.get(i),
             None => self.files.get(result - self.results.len()),
         }
+    }
+
+    /// Where the tile to search the web with is: at the end of the first row, where it is
+    /// seen, or after what was found.
+    fn web_at(&self) -> Option<usize> {
+        self.web.as_ref().map(|_| self.found().min(COLS - 1))
     }
 
     /// Settings pages and CrowShell's apps, found by typing (not shown under "All apps").
@@ -1015,12 +1044,30 @@ impl Model {
             }
         });
         let typed = !self.query.is_empty();
+        let words = self.query.trim();
+        let search = words.chars().count() >= MIN_FILE_QUERY && self.calc.is_none();
+        self.web = (search && !self.web_page.is_empty()).then(|| LApp {
+            name: utf16("Search the web"),
+            search_name: String::new(),
+            parsing: format!("web:{}", self.web_page.replace("%s", &encoded(words))),
+            icon: None,
+            glyph: Some('\u{E774}'),
+            folder: Some(utf16(words)),
+            windows: false,
+        });
         let mut scored: Vec<(u32, usize)> = self
             .apps
             .iter()
             .enumerate()
             .filter(|(_, a)| (typed || a.glyph.is_none()) && !(a.windows && hides_windows()))
-            .filter_map(|(i, a)| search::score(&a.search_name, &self.query).map(|s| (s, i)))
+            .filter_map(|(i, a)| {
+                let used = if typed {
+                    self.usage.bonus(&a.parsing)
+                } else {
+                    0
+                };
+                search::score(&a.search_name, &self.query).map(|s| (s + used, i))
+            })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         self.results = scored.into_iter().map(|(_, i)| i).collect();
@@ -1230,7 +1277,10 @@ impl Model {
         ));
         let title = if self.query.is_empty() {
             "All apps".to_string()
-        } else if self.count() == 0 && !self.loading {
+        } else if self.found() == 0 && !self.loading && self.web.is_some() {
+            let q = self.query.trim();
+            format!("Press Enter to run \u{201C}{q}\u{201D}, or else to search the web")
+        } else if self.found() == 0 && !self.loading {
             format!("Press Enter to run \u{201C}{}\u{201D}", self.query.trim())
         } else {
             "Best matches".to_string()
@@ -1333,6 +1383,7 @@ pub struct Launcher {
     frame_pending: bool,
     tracking_leave: bool,
     pressed: Option<usize>,
+    context: context::Context,
 }
 
 impl Launcher {
@@ -1359,6 +1410,7 @@ impl Launcher {
                 frame_pending: false,
                 tracking_leave: false,
                 pressed: None,
+                context: Default::default(),
             },
             StartLoad {
                 tx,
@@ -1486,6 +1538,7 @@ impl Launcher {
     }
 
     fn show(&mut self, win: Win, spot: Spot) {
+        win.go_to_display(spot.at);
         let d = win.dpi();
         let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);
         let h = dpi::to_px(PANEL_H + 2.0 * M_SIDE, d);
@@ -1507,6 +1560,8 @@ impl Launcher {
         self.take_glass(rect, d);
         self.rect = Some(rect);
         self.drain();
+        self.model.web_page = web_page();
+        self.model.usage = Usage::of_launcher();
         let _ = self.files_tx.send(file_search::Request::Refresh);
         let px = dpi::to_px(APP_ICON, d).max(16) as u32;
         read_news(win, px, self.news.clone());
@@ -1624,8 +1679,13 @@ impl Launcher {
                 }
                 return;
             }
+            if !["file:", "web:"].iter().any(|k| p.starts_with(k)) {
+                self.model.usage.count_in_launcher(&p);
+            }
             let r = if let Some(path) = p.strip_prefix("file:") {
                 opening::open(path)
+            } else if let Some(page) = p.strip_prefix("web:") {
+                opening::open(page)
             } else if let Some(uri) = p.strip_prefix("uri:") {
                 opening::open(uri)
             } else if let Some(exe) = p.strip_prefix("crowshell:") {
@@ -1647,7 +1707,7 @@ impl Launcher {
                 p["file:".len()..].to_string()
             }
             Some(p)
-                if ["file:", "uri:", "calc:", "crowshell:"]
+                if ["file:", "uri:", "calc:", "crowshell:", "web:"]
                     .iter()
                     .any(|k| p.starts_with(k)) =>
             {
@@ -1709,18 +1769,32 @@ impl Launcher {
         if q.is_empty() {
             return;
         }
+        let page = self.model.web.as_ref().map(|w| w.parsing.clone());
         self.hide(win);
         let expanded = crow_win32::startup::expand_env(&q);
         let r = opening::later(&q, move || {
-            if expanded.contains("://") || std::path::Path::new(&expanded).exists() {
+            let run = if expanded.contains("://") || std::path::Path::new(&expanded).exists() {
                 shell::open(&expanded)
             } else {
                 let (program, args) = crow_win32::installed::split_command(&expanded);
                 shell::run(&program, &args)
+            };
+            // Nothing of that name: the web may know it.
+            let unknown = run.as_ref().is_err_and(not_found) && !expanded.contains(['\\', ':']);
+            match page.as_deref().and_then(|p| p.strip_prefix("web:")) {
+                Some(page) if unknown => shell::open(page),
+                _ => run,
             }
         });
         if let Err(e) = r {
             crate::failed(&q, &e);
+        }
+    }
+
+    fn context_of_selected(&mut self, win: Win) {
+        let i = self.model.selected;
+        if let Some(at) = self.middle_of(win, i) {
+            self.context(win, i, at);
         }
     }
 
@@ -1790,6 +1864,31 @@ impl WindowHandler for Launcher {
                 self.render(win);
                 Some(0)
             }
+            context::FOUND => {
+                self.context_found(win);
+                Some(0)
+            }
+            crow_ui::menu::PICKED => {
+                self.context_picked(win, m.wparam);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == context::TIMER => {
+                self.watch_context(win);
+                Some(0)
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = self.panel_point(win, &m);
+                if let (Some(i), Some(at)) = (self.model.tile_at(x, y), monitor::cursor()) {
+                    self.model.selected = i;
+                    self.request_frame(win);
+                    self.context(win, i, at);
+                }
+                Some(0)
+            }
+            WM_SYSKEYDOWN if m.vkey() == VK_F10.0 && key_down(VK_SHIFT) => {
+                self.context_of_selected(win);
+                Some(0)
+            }
             WM_TIMER if m.wparam == crate::appear::TIMER => {
                 self.appear.tick(win, self.surface.as_mut());
                 Some(0)
@@ -1799,7 +1898,9 @@ impl WindowHandler for Launcher {
                 Some(0)
             }
             WM_ACTIVATE => {
-                if (m.wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE {
+                    self.context.closed();
+                } else if !self.context.is_menu(Hwnd::from_param(m.lparam as usize)) {
                     self.hide(win);
                 }
                 None
@@ -1887,7 +1988,7 @@ impl WindowHandler for Launcher {
                         self.request_frame(win);
                     }
                 } else if k == VK_RETURN.0 {
-                    if self.model.count() == 0 {
+                    if self.model.found() == 0 {
                         self.run_query(win);
                         return Some(0);
                     }
@@ -1899,6 +2000,8 @@ impl WindowHandler for Launcher {
                     } else {
                         self.launch(win, sel);
                     }
+                } else if k == VK_APPS.0 {
+                    self.context_of_selected(win);
                 } else if k == VK_RIGHT.0 {
                     self.model.move_selection(1);
                 } else if k == VK_LEFT.0 {
@@ -1965,8 +2068,14 @@ impl WindowHandler for Launcher {
                     return Some(0);
                 }
                 let hit = self.model.tile_at(x, y);
-                if hit.is_some() && hit == self.pressed.take() {
-                    self.launch(win, hit.unwrap_or(0));
+                let same = hit.is_some() && hit == self.pressed.take();
+                if let Some(i) = hit.filter(|_| same) {
+                    // As with Enter.
+                    if key_down(VK_CONTROL) && key_down(VK_SHIFT) {
+                        self.launch_as_admin(win, i);
+                    } else {
+                        self.launch(win, i);
+                    }
                 }
                 Some(0)
             }
@@ -2006,6 +2115,7 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
         }
     }
     model.loading = false;
+    model.web_page = web_page();
     model.set_query(query);
     if query.trim().chars().count() >= MIN_FILE_QUERY {
         let (hits, unavailable) = file_search::search_now(query, px);
@@ -2057,6 +2167,33 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
     Ok(0)
 }
 
+/// The page to search the web with; empty where the user doesn't want to.
+fn web_page() -> String {
+    let s = Settings::load();
+    if s.web { s.web_page } else { String::new() }
+}
+
+/// Whether something didn't start because there is nothing of that name.
+fn not_found(e: &crow_win32::Error) -> bool {
+    const FILE_NOT_FOUND: u32 = 0x8007_0002;
+    const PATH_NOT_FOUND: u32 = 0x8007_0003;
+    [FILE_NOT_FOUND, PATH_NOT_FOUND].contains(&(e.code().0 as u32))
+}
+
+/// Words as a part of a web address. (Pure; unit tested.)
+fn encoded(words: &str) -> String {
+    let mut out = String::with_capacity(words.len());
+    for b in words.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 /// Clipboard text as one line for the search field: line breaks and tabs become spaces.
 fn pasted(win: Win) -> String {
     crow_win32::clipboard::get_text(win)
@@ -2079,7 +2216,49 @@ fn one_line(t: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::one_line;
+    use super::{Model, encoded, one_line};
+    use crow_win32::shell::AppEntry;
+
+    #[test]
+    fn words_in_an_address() {
+        assert_eq!(encoded("a&b=c d"), "a%26b%3Dc%20d");
+        assert_eq!(encoded("h\u{E9}"), "h%C3%A9");
+        assert_eq!(encoded("\" & calc.exe"), "%22%20%26%20calc.exe");
+    }
+
+    #[test]
+    fn what_is_used_is_found_first_and_the_web_last() {
+        let mut m = Model::new().unwrap();
+        for name in ["Codec Guide", "Visual Studio Code"] {
+            m.add(AppEntry {
+                name: name.into(),
+                parsing: name.into(),
+                icon: None,
+            });
+        }
+        m.set_query("code");
+        assert_eq!(m.parsing(0), Some("Codec Guide"));
+        assert_eq!(m.parsing(m.count()), None);
+        for _ in 0..10 {
+            m.usage.bump("Visual Studio Code", 1);
+        }
+        m.web_page = "https://example.com/?q=%s".into();
+        m.set_query("code");
+        assert_eq!(m.parsing(0), Some("Visual Studio Code"));
+        let at = m.web_at().unwrap();
+        assert_eq!(m.parsing(at), Some("web:https://example.com/?q=code"));
+        // Every tile is there once.
+        let all: std::collections::HashSet<_> = (0..m.count()).map(|i| m.parsing(i)).collect();
+        assert!(all.len() == m.count() && !all.contains(&None));
+        // A sum, or a single letter, isn't looked for on the web.
+        for q in ["c", "1+1", ""] {
+            m.set_query(q);
+            assert!(m.web.is_none(), "{q}");
+        }
+        m.set_query("zzqqxx");
+        assert_eq!((m.found(), m.count()), (0, 1));
+        assert!(m.parsing(0).is_some_and(|p| p.starts_with("web:")));
+    }
 
     #[test]
     fn pasted_text_becomes_one_line() {

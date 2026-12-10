@@ -10,15 +10,17 @@ use std::rc::Rc;
 use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Rect, Renderer, TextStyle};
 use crow_win32::dwm::Thumbnail;
 use crow_win32::msg::*;
-use crow_win32::{Hwnd, Msg, PxRect, Win, WindowHandler, dpi};
+use crow_win32::{Hwnd, Msg, PxRect, Win, WindowHandler, dpi, monitor};
 
 use crate::theme::*;
 
 pub const SHOW: u32 = WM_APP + 90;
-/// `wparam` 1: next, 0: previous.
+/// `wparam` 1: next, 0: previous, 2: the row above, 3: the one below.
 pub const STEP: u32 = WM_APP + 91;
 pub const COMMIT: u32 = WM_APP + 92;
 pub const HIDE: u32 = WM_APP + 93;
+/// Closes the selected window.
+pub const CLOSE: u32 = WM_APP + 95;
 const FRAME: u32 = WM_APP + 94;
 
 const TILE_W: f32 = 236.0;
@@ -59,6 +61,10 @@ pub struct Switcher {
     tiles: Vec<Tile>,
     selected: usize,
     rect: Option<PxRect>,
+    /// What it is in the middle of.
+    work: PxRect,
+    /// Where the pointer was when it opened: it selects nothing before it is moved.
+    pointer: Option<(i32, i32)>,
     visible: bool,
     stay: bool,
     frame_pending: bool,
@@ -81,6 +87,8 @@ impl Switcher {
             tiles: Vec::new(),
             selected: 0,
             rect: None,
+            work: PxRect::default(),
+            pointer: None,
             visible: false,
             stay: false,
             frame_pending: false,
@@ -130,6 +138,8 @@ impl Switcher {
             return;
         };
         self.tiles.clear(); // unregisters old thumbnails
+        self.work = req.work;
+        win.go_to_display((req.work.left, req.work.top));
         let d = win.dpi();
         let px = dpi::to_px(20.0, d).max(16) as u32;
         self.tiles = req
@@ -152,20 +162,9 @@ impl Switcher {
             })
             .collect();
         self.selected = req.selected.min(self.tiles.len().saturating_sub(1));
-        let p = self.panel();
-        let w = dpi::to_px(p.w + 2.0 * MARGIN, d);
-        let h = dpi::to_px(p.h + 2.0 * MARGIN, d);
-        let cx = (req.work.left + req.work.right) / 2;
-        let cy = (req.work.top + req.work.bottom) / 2;
-        self.rect = Some(PxRect {
-            left: cx - w / 2,
-            top: cy - h / 2,
-            right: cx - w / 2 + w,
-            bottom: cy - h / 2 + h,
-        });
+        self.pointer = monitor::cursor();
         self.visible = true;
-        self.render(win);
-        self.place_thumbnails(d);
+        self.fit(win);
         self.stay = req.stay && win.show_and_activate();
         if !self.stay {
             win.set_visible(true);
@@ -173,22 +172,52 @@ impl Switcher {
     }
 
     /// The keyboard, while it stays.
+    /// As large as the windows need, in the middle of the screen.
+    fn fit(&mut self, win: Win) {
+        let d = win.dpi();
+        let p = self.panel();
+        let w = dpi::to_px(p.w + 2.0 * MARGIN, d);
+        let h = dpi::to_px(p.h + 2.0 * MARGIN, d);
+        let cx = (self.work.left + self.work.right) / 2;
+        let cy = (self.work.top + self.work.bottom) / 2;
+        self.rect = Some(PxRect {
+            left: cx - w / 2,
+            top: cy - h / 2,
+            right: cx - w / 2 + w,
+            bottom: cy - h / 2 + h,
+        });
+        self.render(win);
+        self.place_thumbnails(d);
+    }
+
+    /// To the row above or below.
+    fn step_row(&mut self, win: Win, down: bool) {
+        let to = match down {
+            true => Some(self.selected + COLS),
+            false => self.selected.checked_sub(COLS),
+        };
+        if let Some(to) = to.filter(|t| *t < self.tiles.len()) {
+            self.selected = to;
+            self.request_frame(win);
+        }
+    }
+
+    /// Asks the selected window to close.
+    fn close_selected(&mut self, win: Win) {
+        if self.selected < self.tiles.len() {
+            self.tiles.remove(self.selected).hwnd.request_close();
+            self.selected = self.selected.min(self.tiles.len().saturating_sub(1));
+            self.fit(win);
+        }
+    }
+
     fn key(&mut self, win: Win, k: u16) {
-        let n = self.tiles.len();
         match k {
             k if k == VK_TAB.0 => self.step(win, !key_down(VK_SHIFT)),
             k if k == VK_RIGHT.0 => self.step(win, true),
             k if k == VK_LEFT.0 => self.step(win, false),
-            k if k == VK_DOWN.0 || k == VK_UP.0 => {
-                let to = match k == VK_DOWN.0 {
-                    true => Some(self.selected + COLS),
-                    false => self.selected.checked_sub(COLS),
-                };
-                if let Some(to) = to.filter(|t| *t < n) {
-                    self.selected = to;
-                    self.request_frame(win);
-                }
-            }
+            k if k == VK_DOWN.0 || k == VK_UP.0 => self.step_row(win, k == VK_DOWN.0),
+            k if k == VK_DELETE.0 => self.close_selected(win),
             k if k == VK_RETURN.0 || k == 0x20 => self.commit(win),
             k if k == VK_ESCAPE.0 => self.hide(win),
             _ => {}
@@ -322,7 +351,14 @@ impl WindowHandler for Switcher {
                 Some(0)
             }
             STEP => {
-                self.step(win, m.wparam == 1);
+                match m.wparam {
+                    0 | 1 => self.step(win, m.wparam == 1),
+                    row => self.step_row(win, row == 3),
+                }
+                Some(0)
+            }
+            CLOSE => {
+                self.close_selected(win);
                 Some(0)
             }
             COMMIT => {
@@ -354,7 +390,12 @@ impl WindowHandler for Switcher {
                 None
             }
             WM_MOUSEMOVE => {
-                if let Some(i) = self.tile_at(win, &m)
+                // Windows tells of the pointer too when a window opens under it.
+                let moved = monitor::cursor() != self.pointer;
+                if moved {
+                    self.pointer = None;
+                }
+                if let Some(i) = self.tile_at(win, &m).filter(|_| moved)
                     && i != self.selected
                 {
                     self.selected = i;

@@ -14,7 +14,7 @@ pub struct Pin {
 
 impl Pin {
     pub fn key(&self) -> String {
-        self.path.to_ascii_lowercase()
+        crow_win32::versions::key(&self.path)
     }
 }
 
@@ -52,6 +52,20 @@ pub fn load() -> Vec<Pin> {
         .and_then(|f| std::fs::read_to_string(f).ok())
         .map(|t| parse(&t))
         .unwrap_or_default()
+}
+
+/// Where those are now that an update moved to another folder: whether any was. Asks Windows
+/// for the Store apps: on a thread, and it needs COM.
+pub fn follow(pins: &mut [Pin]) -> bool {
+    use crow_win32::{packages, versions};
+    let mut any = false;
+    for p in pins.iter_mut().filter(|p| versions::is_gone(&p.path)) {
+        if let Some(now) = versions::now(&p.path).or_else(|| packages::program_now(&p.path)) {
+            p.path = now;
+            any = true;
+        }
+    }
+    any
 }
 
 /// Pins one more, where the dock reads them from.

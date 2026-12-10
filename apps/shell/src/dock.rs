@@ -153,6 +153,9 @@ const LABEL_END: f32 = 10.0;
 /// A line of a tooltip with several.
 const TIP_LINE: f32 = 20.0;
 
+/// How long after it came the icon of a window is asked for once more.
+const ICON_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
@@ -167,6 +170,9 @@ pub struct Dock {
     pub apps: Apps,
     /// Icon per app key; `None` when no icon could be read (an initial is drawn).
     icons: HashMap<String, Option<Image>>,
+    /// When those of windows were taken that are told by their windows: once more after a
+    /// while, as some get their icon only then.
+    taken: HashMap<String, Option<std::time::Instant>>,
     /// Those of the last time, until they are wanted.
     kept: HashMap<String, kept::Item>,
     icon_px: u32,
@@ -219,6 +225,7 @@ impl Dock {
             list: WindowList::default(),
             apps: Apps::default(),
             icons: HashMap::new(),
+            taken: HashMap::new(),
             kept: HashMap::new(),
             icon_px: 0,
             cal: Calendar::default(),
@@ -267,6 +274,14 @@ impl Dock {
         let keys: std::collections::HashSet<&str> =
             self.apps.items.iter().map(|a| a.key.as_str()).collect();
         self.icons.retain(|k, _| keys.contains(k.as_str()));
+        self.taken.retain(|k, _| keys.contains(k.as_str()));
+        let mut old = HashMap::new();
+        for (k, at) in &mut self.taken {
+            if at.is_some_and(|t| t.elapsed() >= ICON_AGAIN) {
+                *at = None;
+                old.extend(self.icons.remove_entry(k));
+            }
+        }
         for app in &self.apps.items {
             if !self.icons.contains_key(&app.key) {
                 let img = self
@@ -281,7 +296,12 @@ impl Dock {
                         };
                         self.renderer.image_from_pixels(&pixels, 96.0).ok()
                     })
-                    .or_else(|| load_icon(&self.renderer, app, px));
+                    .or_else(|| load_icon(&self.renderer, app, px))
+                    .or_else(|| old.remove(&app.key).flatten());
+                if app.key.starts_with("hwnd:") {
+                    let now = std::time::Instant::now();
+                    self.taken.entry(app.key.clone()).or_insert(Some(now));
+                }
                 if std::env::var_os("CROWSHELL_DEBUG").is_some() {
                     eprintln!(
                         "icon {}: {}",
@@ -296,6 +316,11 @@ impl Dock {
                 self.icons.insert(app.key.clone(), img);
             }
         }
+    }
+
+    /// Looks again for the icons that weren't found.
+    pub fn look_for_icons(&mut self) {
+        self.icons.retain(|_, i| i.is_some());
     }
 
     /// Keeps the icons on the dock, to be there at once the next time.
@@ -528,15 +553,17 @@ impl Dock {
                 }
                 None => "Not connected  ·  click for settings".to_string(),
             })),
-            Hit::Volume => Some(utf16(match self.volume {
-                Some((_, true)) => "Muted  ·  click to unmute",
-                Some(_) => "Volume  ·  scroll to change, click to mute",
-                None => "No audio output device",
+            Hit::Volume => Some(utf16(&match self.volume {
+                Some((_, true)) => "Muted  ·  middle button to unmute".into(),
+                Some((level, _)) => format!(
+                    "Volume {:.0} %  ·  scroll to change, middle button to mute",
+                    level * 100.0
+                ),
+                None => "No audio output device".to_string(),
             })),
             Hit::Desktop => Some(utf16("Show desktop")),
             Hit::Hdr => None, // depends on the monitor: see `hdr_tooltip`
-            Hit::Clock if !self.zones.is_empty() => Some(utf16(&self.clocks())),
-            Hit::Date | Hit::Clock => None,
+            Hit::Date | Hit::Clock => Some(utf16(&self.clocks())),
             Hit::Search => Some(utf16("Search apps and files")),
             Hit::MediaBack => Some(utf16("Previous")),
             Hit::MediaNext => Some(utf16("Next")),

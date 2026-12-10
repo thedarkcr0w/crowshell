@@ -25,6 +25,9 @@ pub const CHANGED_MESSAGE: &str = "CrowShell.SettingsChanged";
 /// The registered message that has the dock forget what was copied.
 pub const FORGET_COPIES_MESSAGE: &str = "CrowShell.ForgetCopies";
 
+/// What [`Settings::web_page`] is until the user wants another.
+const WEB_PAGE: &str = "https://www.google.com/search?q=%s";
+
 /// Which display the dock lives on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DockDisplay {
@@ -388,6 +391,10 @@ pub struct Settings {
     pub windows_apps: bool,
     /// Win+R opens CrowShell's Run window instead of the launcher.
     pub run_box: bool,
+    /// The launcher offers to search the web (off until it is wanted),
+    pub web: bool,
+    /// with this page, `%s` being what was typed.
+    pub web_page: String,
     /// The clock shows seconds.
     pub seconds: bool,
     /// The calendar shows the numbers of the weeks.
@@ -488,7 +495,7 @@ impl Default for Settings {
             night_schedule: None,
             screen_colors: Vec::new(),
             quiet_schedule: None,
-            quiet_fullscreen: false,
+            quiet_fullscreen: true,
             battery_banners: true,
             space_banners: true,
             folder_windows: true,
@@ -564,6 +571,8 @@ impl Default for Settings {
             startup_delay: 0,
             accent: None,
             theme: String::new(),
+            web: false,
+            web_page: WEB_PAGE.into(),
             theme_sounds: true,
             theme_saver: true,
             theme_pointers: true,
@@ -784,6 +793,14 @@ impl Settings {
                 }
                 "dock.labels" => parse_bool(v).map(|b| s.labels = b).is_some(),
                 "dock.combine" => Combine::parse(v).map(|x| s.combine = x).is_some(),
+                "start.web" => parse_bool(v).map(|b| s.web = b).is_some(),
+                "start.web_page" => {
+                    let page = v.starts_with("https://") && v.contains("%s");
+                    if page {
+                        s.web_page = v.into();
+                    }
+                    page
+                }
                 "start.classic" => parse_bool(v).map(|b| s.classic_start = b).is_some(),
                 "start.windows_apps" => parse_bool(v).map(|b| s.windows_apps = b).is_some(),
                 "run.box" => parse_bool(v).map(|b| s.run_box = b).is_some(),
@@ -967,8 +984,8 @@ impl Settings {
                 out.push_str(&format!("{k} = {}\n", apps.join("; ")));
             }
         }
-        if self.quiet_fullscreen {
-            out.push_str("notify.quiet_fullscreen = true\n");
+        if !self.quiet_fullscreen {
+            out.push_str("notify.quiet_fullscreen = false\n");
         }
         if !self.battery_banners {
             out.push_str("notify.batteries = false\n");
@@ -1051,6 +1068,10 @@ impl Settings {
         out.push_str(&format!("clip.history = {}\n", self.clip_history));
         out.push_str(&format!("clip.most = {}\n", self.clip_most));
         out.push_str(&format!("dock.end_task = {}\n", self.end_task));
+        out.push_str(&format!("start.web = {}\n", self.web));
+        if self.web_page != WEB_PAGE {
+            out.push_str(&format!("start.web_page = {}\n", self.web_page));
+        }
         out.push_str(&format!("startup.delay = {}\n", self.startup_delay));
         let accent = self.accent.map_or("default".to_string(), |(r, g, b)| {
             format!("#{r:02X}{g:02X}{b:02X}")
@@ -1176,6 +1197,14 @@ mod tests {
         assert!(!s.replace_taskbar);
         assert!(problems.is_empty());
         assert!(s.to_text().contains("future.key = x"));
+        let page = "start.web = on\nstart.web_page = https://example.com/?q=%s\n";
+        let (s, problems) = Settings::parse(page);
+        assert!(problems.is_empty() && s.web && s.web_page.contains("example"));
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
+        assert_eq!(
+            Settings::parse("start.web_page = file:///C:/%s\n").1.len(),
+            1
+        );
         let (s, _) = Settings::parse("tasks.details_columns = pid,cpu\n");
         assert_eq!(s.tasks_details_columns, "pid,cpu");
         assert_eq!(Settings::parse(&s.to_text()).0, s);
@@ -1183,7 +1212,7 @@ mod tests {
         assert!(s.aero_glass);
         let (s, problems) = Settings::parse("notify.quiet_apps = A.b!App; C\n");
         assert_eq!(s.quiet_apps, ["A.b!App", "C"]);
-        assert!(!s.banner_from("C", 0, false) && s.banner_from("D", 0, true));
+        assert!(!s.banner_from("C", 0, false) && s.banner_from("D", 0, false));
         assert_eq!(Settings::parse(&s.to_text()), (s, problems));
         let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
         assert_eq!((s.glass_effect, s.glass_tint), (GlassEffect::Frosted, 50));
@@ -1210,12 +1239,12 @@ mod tests {
         assert!(s.quiet_at(23 * 60) && s.quiet_at(0) && !s.quiet_at(7 * 60));
         assert!(!s.banner_from("Chat", 0, false) && s.banner_from("Alarm", 0, true));
         assert!(s.banner_from("Chat", 12 * 60, false));
-        assert!(s.banner_from("Chat", 12 * 60, true));
+        assert!(!s.banner_from("Chat", 12 * 60, true) && s.banner_from("Alarm", 0, true));
         let s = Settings {
-            quiet_fullscreen: true,
+            quiet_fullscreen: false,
             ..s
         };
-        assert!(!s.banner_from("Chat", 12 * 60, true) && s.banner_from("Alarm", 0, true));
+        assert!(s.banner_from("Chat", 12 * 60, true));
         assert_eq!(Settings::parse(&s.to_text()).0, s);
     }
 

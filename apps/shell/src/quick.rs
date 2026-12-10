@@ -68,7 +68,7 @@ fn is_program(path: &str) -> bool {
 }
 
 /// The pin for a file or folder dropped on the dock: of a shortcut to a program, the program.
-fn pin_of(path: &Path) -> Pin {
+pub(crate) fn pin_of(path: &Path) -> Pin {
     let stem = path.file_stem().unwrap_or(path.as_os_str());
     let is_link = path
         .extension()

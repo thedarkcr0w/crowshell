@@ -272,6 +272,7 @@ impl Panel {
         self.scroll = 0.0;
         self.hover = None;
         self.selected = self.cells().first().map(|c| c.0);
+        win.go_to_display(req.spot.at);
         let d = win.dpi();
         let w = dpi::to_px(W + 2.0 * MARGIN, d);
         let h = dpi::to_px(H + 2.0 * MARGIN, d);

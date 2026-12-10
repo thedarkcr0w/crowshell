@@ -8,7 +8,7 @@ use std::rc::Rc;
 use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Rect, Renderer, TextStyle};
 use crow_win32::dwm::Thumbnail;
 use crow_win32::msg::*;
-use crow_win32::{Hwnd, Msg, PxRect, Win, WindowHandler, dpi};
+use crow_win32::{Hwnd, Msg, PxRect, Win, WindowHandler, dpi, monitor};
 
 use crate::theme::*;
 
@@ -51,6 +51,8 @@ pub struct Assist {
     surface: Option<LayeredSurface>,
     tiles: Vec<Tile>,
     hot: Option<usize>,
+    /// Where the pointer was when it opened: it chooses nothing before it is moved.
+    pointer: Option<(i32, i32)>,
     rect: Option<PxRect>,
     size: (f32, f32),
     reply_to: Option<Win>,
@@ -95,6 +97,7 @@ impl Assist {
             surface: None,
             tiles: Vec::new(),
             hot: None,
+            pointer: None,
             rect: None,
             size: (0.0, 0.0),
             reply_to: None,
@@ -133,6 +136,8 @@ impl Assist {
         self.tiles.clear(); // unregisters the old pictures
         self.reply_to = Some(req.reply_to);
         self.hot = Some(0);
+        self.pointer = monitor::cursor();
+        win.go_to_display((req.area.left, req.area.top));
         let d = win.dpi();
         self.size = (
             dpi::to_dips(req.area.width(), d),
@@ -282,7 +287,9 @@ impl WindowHandler for Assist {
                 self.hot = Some(to.min(n.saturating_sub(1)));
                 self.render(win);
             }
+            WM_MOUSEMOVE if self.pointer.is_some() && self.pointer == monitor::cursor() => {}
             WM_MOUSEMOVE => {
+                self.pointer = None;
                 let hit = self.hit(win, &m);
                 if hit.is_some() && hit != self.hot {
                     self.hot = hit;

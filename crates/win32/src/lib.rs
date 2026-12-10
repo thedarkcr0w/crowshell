@@ -185,6 +185,7 @@ pub mod typing;
 pub mod unicode;
 pub mod updates;
 mod userreg;
+pub mod versions;
 pub mod video;
 pub mod vpn;
 pub mod wallpaper;

@@ -80,6 +80,7 @@ pub enum Action {
     MediaPlayPause,
     MediaNext,
     MediaPrevious,
+    MediaStop,
     /// Win+X: the power menu.
     PowerMenu,
     /// Win+V: clipboard history.
@@ -171,6 +172,15 @@ pub enum Action {
     Film,
     /// A film of the display, right away; or the end of the one that is being made.
     FilmNow,
+    /// Win+Print Screen: a picture of all displays, right away.
+    ScreenNow,
+    /// A keyboard's key for the browser (taken without Explorer, unless one is in front).
+    Browser,
+    /// Up or Down while Alt is held: the row above or below.
+    SwitchUp,
+    SwitchDown,
+    /// Delete while Alt is held: close the selected window.
+    SwitchClose,
 }
 
 impl Action {
@@ -240,6 +250,12 @@ impl Action {
             44 => Action::Film,
             45 => Action::FilmNow,
             47 => Action::Terminal,
+            80 => Action::ScreenNow,
+            81 => Action::MediaStop,
+            82 => Action::Browser,
+            83 => Action::SwitchUp,
+            84 => Action::SwitchDown,
+            85 => Action::SwitchClose,
             100..=109 => Action::DockApp((w - 100) as u8),
             120..=129 => Action::NewWindow((w - 120) as u8),
             _ => return None,
@@ -313,6 +329,12 @@ impl Action {
             Action::Film => 44,
             Action::FilmNow => 45,
             Action::Terminal => 47,
+            Action::ScreenNow => 80,
+            Action::MediaStop => 81,
+            Action::Browser => 82,
+            Action::SwitchUp => 83,
+            Action::SwitchDown => 84,
+            Action::SwitchClose => 85,
             Action::DockApp(i) => 100 + (i as usize).min(9),
             Action::NewWindow(i) => 120 + (i as usize).min(9),
         }
@@ -327,7 +349,25 @@ impl Action {
             0xB3 => Some(Action::MediaPlayPause),
             0xB0 => Some(Action::MediaNext),
             0xB1 => Some(Action::MediaPrevious),
+            0xB2 => Some(Action::MediaStop),
             _ => None,
+        }
+    }
+
+    /// The keys some keyboards have for a browser (VK_BROWSER_SEARCH, _FAVORITES, _HOME).
+    pub fn for_browser_key(vk: u32) -> Option<Self> {
+        match vk {
+            0xAA => Some(Action::Search),
+            0xAB | 0xAC => Some(Action::Browser),
+            _ => None,
+        }
+    }
+
+    /// What Win and a key (with Shift) is for, where the hook doesn't hear of it.
+    pub fn for_shortcut(vk: u32, shift: bool) -> Option<Self> {
+        match shift {
+            true => Self::for_shift_key(vk),
+            false => Self::for_key(vk),
         }
     }
 
@@ -550,6 +590,14 @@ impl LoneWin {
         *self = Self::new();
     }
 
+    /// A key the caller took while Win is held (Win+Print Screen): no launcher when Win is let
+    /// go.
+    pub fn used(&mut self) {
+        if self.down.is_some() {
+            self.consumed = true;
+        }
+    }
+
     /// Win+Alt+R (checked by the caller): taken, and no launcher when Win is let go.
     pub fn take_film(&mut self, vk: u32) -> Verdict {
         self.swallow_up = Some(vk);
@@ -561,7 +609,10 @@ impl LoneWin {
 const VK_TAB: u32 = 0x09;
 const VK_ESC: u32 = 0x1B;
 const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
 const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_DEL: u32 = 0x2E;
 const VK_ALT: u32 = 0x12;
 const VK_LALT: u32 = 0xA4;
 const VK_RALT: u32 = 0xA5;
@@ -649,6 +700,14 @@ impl AltTab {
                 self.swallow_up = Some(vk);
                 SwitchVerdict::Do(Action::SwitchPrev)
             }
+            (VK_UP | VK_DOWN | VK_DEL, true) => {
+                self.swallow_up = Some(vk);
+                SwitchVerdict::Do(match vk {
+                    VK_UP => Action::SwitchUp,
+                    VK_DOWN => Action::SwitchDown,
+                    _ => Action::SwitchClose,
+                })
+            }
             (VK_ESC, true) => {
                 // Alt is still held: its release later passes on normally.
                 self.active = false;
@@ -696,6 +755,15 @@ pub fn set_color_picker(on: bool) {
 }
 
 static PRINT_SCREEN: AtomicBool = AtomicBool::new(true);
+
+/// Something plays that the media keys can be for.
+static MEDIA: AtomicBool = AtomicBool::new(false);
+
+/// The keys for play, next and stop are the dock's while something plays that Windows knows
+/// of; else the program's that listens for them itself, as older players do.
+pub fn set_media(on: bool) {
+    MEDIA.store(on, Ordering::SeqCst);
+}
 
 static LOCK_KEYS: AtomicBool = AtomicBool::new(false);
 
@@ -1037,10 +1105,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             // Volume and media keys: the dock applies them and shows its pop-up. Presses (and
             // auto-repeats) are posted; releases are swallowed too.
             if let Some(a) = Action::for_media_key(info.vkCode)
+                && (matches!(code, 0xAD..=0xAF) || MEDIA.load(Ordering::SeqCst))
                 && ENABLED.load(Ordering::SeqCst)
                 && dock_responding()
             {
                 if pressed {
+                    win_used();
                     // SAFETY: a plain message to our hook thread.
                     let _ = unsafe {
                         PostThreadMessageW(tid, MSG_NOTIFY, WPARAM(a.to_wparam()), LPARAM(0))
@@ -1048,25 +1118,44 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 return LRESULT(1);
             }
-            // Print Screen (without Alt or Ctrl, which stay Windows'): the screenshot tool.
-            if info.vkCode == 0x2C
-                && PRINT_SCREEN.load(Ordering::SeqCst)
+            // The browser's key and the one to search with, which Explorer answers.
+            if let Some(a) = Action::for_browser_key(code)
+                && SNAP.load(Ordering::SeqCst)
                 && ENABLED.load(Ordering::SeqCst)
                 && !FULLSCREEN.load(Ordering::SeqCst)
+                && dock_responding()
+                && !browser_in_front()
+            {
+                if pressed {
+                    let w = WPARAM(a.to_wparam());
+                    // SAFETY: a plain message to our hook thread.
+                    let _ = unsafe { PostThreadMessageW(tid, MSG_OPEN, w, LPARAM(0)) };
+                }
+                return LRESULT(1);
+            }
+            // Print Screen (without Alt or Ctrl, which stay Windows'): the screenshot tool. With
+            // Win, a picture of everything at once, in a game too where Explorer isn't there
+            // for it.
+            let whole = info.vkCode == 0x2C
+                && (win_held() || key_held(VIRTUAL_KEY(VK_LWIN as u16)))
+                && (SNAP.load(Ordering::SeqCst) || !FULLSCREEN.load(Ordering::SeqCst));
+            if info.vkCode == 0x2C
+                && (whole
+                    || PRINT_SCREEN.load(Ordering::SeqCst) && !FULLSCREEN.load(Ordering::SeqCst))
+                && ENABLED.load(Ordering::SeqCst)
                 && !key_held(VK_MENU)
                 && !key_held(VK_CONTROL)
                 && dock_responding()
             {
                 if pressed {
-                    // SAFETY: a plain message to our hook thread.
-                    let _ = unsafe {
-                        PostThreadMessageW(
-                            tid,
-                            MSG_OPEN,
-                            WPARAM(Action::Screenshot.to_wparam()),
-                            LPARAM(0),
-                        )
+                    let (a, how) = match whole {
+                        true => (Action::ScreenNow, MSG_NOTIFY),
+                        false => (Action::Screenshot, MSG_OPEN),
                     };
+                    win_used();
+                    let w = WPARAM(a.to_wparam());
+                    // SAFETY: a plain message to our hook thread.
+                    let _ = unsafe { PostThreadMessageW(tid, how, w, LPARAM(0)) };
                 }
                 return LRESULT(1);
             }
@@ -1247,6 +1336,30 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
     }
     // SAFETY: passes the event on unchanged.
     unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+/// A key that was taken is no reason for the launcher when Win is let go.
+fn win_used() {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).used();
+}
+
+/// Win is held, whether or not Windows knows.
+fn win_held() -> bool {
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.down.is_some()
+}
+
+/// The window in front is a browser's, which has the browser's keys for itself.
+fn browser_in_front() -> bool {
+    crate::hwnd::foreground().is_some_and(is_browser)
+}
+
+/// Whether this is the window of a browser, or of an app made of one.
+pub fn is_browser(h: crate::Hwnd) -> bool {
+    matches!(
+        h.class_name().as_str(),
+        "Chrome_WidgetWin_1" | "MozillaWindowClass"
+    )
 }
 
 /// The dock answers messages (a hung dock could not open the launcher).
@@ -1451,7 +1564,8 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=47).chain(60..=73).chain(100..=109).chain(120..=129) {
+        let all = (0..=47).chain(60..=74).chain(80..=85);
+        for w in all.chain(100..=109).chain(120..=129) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
@@ -1463,6 +1577,41 @@ mod tests {
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));
         assert_eq!(Action::for_key(0xBB), Some(Action::MagnifyIn));
+    }
+
+    /// Print Screen is the dock's before it comes to the detector: Win+Print Screen is no Win
+    /// alone.
+    #[test]
+    fn a_key_taken_elsewhere_is_no_lone_win() {
+        let mut w = LoneWin::new();
+        assert_eq!(w.key(VK_LWIN, true, true), Verdict::Swallow);
+        w.used();
+        assert_eq!(w.key(VK_LWIN, false, true), Verdict::Swallow);
+        // And says nothing about the next time.
+        w.used();
+        assert_eq!(w.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(w.key(VK_LWIN, false, true), Verdict::Do(Action::Launcher));
+    }
+
+    #[test]
+    fn rows_and_closing_while_switching() {
+        let mut a = AltTab::new();
+        assert_eq!(
+            a.key(VK_UP, true, true, false, true),
+            SwitchVerdict::NotMine
+        );
+        a.key(VK_TAB, true, true, false, true);
+        for (k, action) in [
+            (VK_UP, Action::SwitchUp),
+            (VK_DOWN, Action::SwitchDown),
+            (VK_DEL, Action::SwitchClose),
+        ] {
+            let down = a.key(k, true, true, false, true);
+            assert_eq!(down, SwitchVerdict::Do(action));
+            let up = a.key(k, false, true, false, true);
+            assert_eq!(up, SwitchVerdict::Swallow);
+        }
+        assert!(a.active());
     }
 
     #[test]

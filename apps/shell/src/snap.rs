@@ -43,6 +43,32 @@ pub fn outer(target: PxRect, window: PxRect, frame: PxRect) -> PxRect {
     }
 }
 
+/// The visible frame a maximized window now at `window` will have, as far as its borders go,
+/// when it isn't maximized: none on top, the others a pixel less than now.
+pub fn unmaximized(window: PxRect, frame: PxRect) -> PxRect {
+    let less = |border: i32| (border - 1).max(0);
+    PxRect {
+        left: window.left + less(frame.left - window.left),
+        top: window.top,
+        right: window.right - less(window.right - frame.right),
+        bottom: window.bottom - less(window.bottom - frame.bottom),
+    }
+}
+
+/// Where a window goes that was put somewhere and is dragged away: as large again as it was
+/// `before`. `now` is where it was dragged to, `x` where the pointer is, which stays as far
+/// along the title bar as it was.
+pub fn let_go(now: PxRect, before: PxRect, x: i32) -> PxRect {
+    let along = f64::from((x - now.left).clamp(0, now.width())) / f64::from(now.width().max(1));
+    let left = x - (along * f64::from(before.width())).round() as i32;
+    PxRect {
+        left,
+        top: now.top,
+        right: left + before.width(),
+        bottom: now.top + before.height(),
+    }
+}
+
 /// Which half of `work` the visible `frame` fills, if it fills one (within a few pixels).
 pub fn snapped(frame: PxRect, work: PxRect) -> Option<Side> {
     const SLACK: i32 = 3;
@@ -110,6 +136,45 @@ pub fn carried(frame: PxRect, from: PxRect, to: PxRect) -> PxRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The numbers of a window on Windows 11, maximized and not.
+    #[test]
+    fn a_maximized_window_is_put_where_its_title_bar_is_seen() {
+        let r = |left, top, right, bottom| PxRect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let (window, frame) = (r(-8, -8, 2568, 1384), r(0, 0, 2560, 1376));
+        let half = r(0, 0, 1280, 1376);
+        let at = outer(half, window, unmaximized(window, frame));
+        assert_eq!(at, r(-7, 0, 1287, 1383));
+        // Without borders of Windows'.
+        let at = outer(half, frame, unmaximized(frame, frame));
+        assert_eq!(at, half);
+    }
+
+    #[test]
+    fn a_window_let_go_stays_under_the_pointer() {
+        let r = |left, right| PxRect {
+            left,
+            top: 50,
+            right,
+            bottom: 900,
+        };
+        let before = PxRect {
+            left: 10,
+            top: 10,
+            right: 410,
+            bottom: 310,
+        };
+        // In the middle of the title bar it stays in the middle.
+        let at = let_go(r(100, 1300), before, 700);
+        assert_eq!((at.left, at.right, at.top, at.bottom), (500, 900, 50, 350));
+        assert_eq!(let_go(r(100, 1300), before, 1300).right, 1300);
+        assert_eq!(let_go(r(100, 1300), before, 0).left, 0);
+    }
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> PxRect {
         PxRect {

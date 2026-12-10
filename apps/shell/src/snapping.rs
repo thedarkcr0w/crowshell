@@ -103,7 +103,7 @@ impl App {
             .dock
             .list
             .foreground
-            .filter(|h| self.can_move(*h) && !h.is_minimized())
+            .filter(|h| self.can_move(*h) && h.can_resize() && !h.is_minimized())
             .filter(|h| !self.fullscreen.iter().any(|(f, _)| f == h))
         else {
             return true;
@@ -201,13 +201,19 @@ impl App {
     /// Moves a window so that what is seen of it is at `at`.
     pub(crate) fn put_window(&mut self, h: Hwnd, at: PxRect, work: PxRect) {
         let Some(window) = h.rect() else { return };
-        let frame = dwm::frame_bounds(h).unwrap_or(window);
+        let mut frame = dwm::frame_bounds(h).unwrap_or(window);
+        if h.is_maximized() {
+            frame = snap::unmaximized(window, frame);
+        }
         if h.is_minimized() {
             // Its borders aren't known: as it comes back, it is put once more.
             h.restore();
             h.move_to(at);
         } else {
             if h.is_maximized() {
+                if let Some((r, _)) = h.restored_rect() {
+                    self.snap_restore.insert(h, r);
+                }
                 h.restore();
             } else if !self.snapping.groups.place(h).is_some_and(|at| there(h, at)) {
                 self.snap_restore.insert(h, window);
@@ -221,6 +227,27 @@ impl App {
     fn was_put(&mut self, h: Hwnd, at: PxRect, work: PxRect) {
         let groups = &mut self.snapping.groups;
         groups.put(h, at, work, there);
+    }
+
+    /// Whether the window, whose visible frame was at `frame`, had been put there.
+    pub(crate) fn was_put_at(&self, h: Hwnd, frame: PxRect) -> bool {
+        let at = self.snapping.groups.place(h);
+        at.is_some_and(|at| arrange::close(at, frame))
+    }
+
+    /// A window that was put somewhere (its frame at `from`) was dragged away from there: it
+    /// is as large again as it was before.
+    pub(crate) fn let_go(&mut self, h: Hwnd, from: Option<PxRect>) {
+        let away = from.is_some_and(|at| !there(h, at));
+        if !away || !self.settings.snap || h.is_maximized() || h.is_hung() {
+            return;
+        }
+        let (Some(now), Some((x, _))) = (h.rect(), monitor::cursor()) else {
+            return;
+        };
+        if let Some(before) = self.snap_restore.remove(&h) {
+            h.move_to(snap::let_go(now, before, x));
+        }
     }
 
     /// Win+arrow or dragging put a window into a half or a quarter, or into a part of a
@@ -246,7 +273,7 @@ impl App {
         let entries = self.dock.list.entries.iter();
         let shown: Vec<Hwnd> = entries
             .map(|e| e.hwnd)
-            .filter(|o| *o != h && !o.is_minimized() && !o.is_hung())
+            .filter(|o| *o != h && !o.is_minimized() && !o.is_hung() && o.can_resize())
             .collect();
         let groups = &self.snapping.groups;
         let taken: Vec<(Hwnd, PxRect)> = shown

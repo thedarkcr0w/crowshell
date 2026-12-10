@@ -73,8 +73,9 @@ const END_TASK: usize = 19;
 const COLOR_PICKER: usize = 20;
 const FOLDERS: usize = 21;
 const WINDOWS_APPS: usize = 22;
+const WEB: usize = 23;
 
-const SWITCHES: [Switch; 23] = [
+const SWITCHES: [Switch; 24] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -217,6 +218,12 @@ const SWITCHES: [Switch; 23] = [
         sub: "Task Manager, Control Panel and others that CrowShell has its own of. Off: they \
               aren't found while Explorer is off",
         flag: |s| &mut s.windows_apps,
+    },
+    Switch {
+        glyph: '\u{E774}',
+        title: "Search the web from Start",
+        sub: "A tile beside what was found opens the browser; nothing is sent before",
+        flag: |s| &mut s.web,
     },
 ];
 
@@ -508,6 +515,7 @@ impl Source for DockPage {
             switch(&s, CLASSIC),
             switch(&s, WIN_KEY),
             switch(&s, RUN_BOX),
+            switch(&s, WEB),
         ];
         start.extend(self.items.start(&s));
 

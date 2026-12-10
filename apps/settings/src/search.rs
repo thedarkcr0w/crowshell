@@ -369,6 +369,8 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Dock position", "taskbar edge top left right bottom side move", SEC_DOCK),
     ("Start CrowShell when I sign in", "startup boot power on faster instantly shell explorer logon", SEC_DOCK),
     ("Dock size", "small large icons bigger taskbar", SEC_DOCK),
+    ("Search the web from Start", "google bing browser internet launcher", SEC_DOCK),
+    ("Microphone and camera in use", "sign dock privacy recording listening", SEC_DOCK),
     ("Battery levels on the dock", "mouse keyboard headset controller taskbar percent", SEC_DOCK),
     ("Network speed on the dock", "download upload taskbar internet meter bandwidth", SEC_DOCK),
     ("App names on the dock", "taskbar labels text beside icons", SEC_DOCK),

@@ -197,11 +197,22 @@ impl Drop for DeviceWatch {
 /// A key under `HKEY_CURRENT_USER` whose values are watched.
 pub struct KeyWatch {
     key: HKEY,
+    /// With the keys below it.
+    deep: bool,
     pub changed: Signal,
 }
 
 impl KeyWatch {
     pub fn new(sub: &str) -> Option<Self> {
+        Self::open(sub, false)
+    }
+
+    /// [`KeyWatch::new`], and the keys below it as well.
+    pub fn deep(sub: &str) -> Option<Self> {
+        Self::open(sub, true)
+    }
+
+    fn open(sub: &str, deep: bool) -> Option<Self> {
         // SAFETY: no name: an event of our own, auto-reset.
         let changed = Signal(unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.ok()?);
         let w = crate::wide(sub);
@@ -219,7 +230,7 @@ impl KeyWatch {
         if r != ERROR_SUCCESS {
             return None;
         }
-        let w = Self { key, changed };
+        let w = Self { key, deep, changed };
         w.arm();
         Some(w)
     }
@@ -230,7 +241,7 @@ impl KeyWatch {
         let _ = unsafe {
             RegNotifyChangeKeyValue(
                 self.key,
-                false,
+                self.deep,
                 REG_NOTIFY_CHANGE_LAST_SET,
                 Some(self.changed.0),
                 true,

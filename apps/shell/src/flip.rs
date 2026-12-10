@@ -177,6 +177,7 @@ impl Flip {
             return;
         }
         self.reply_to = Some(req.reply_to);
+        win.go_to_display((req.area.left, req.area.top));
         let px = dpi::to_px(24.0, win.dpi()).max(16) as u32;
         let area = req.area;
         self.items = req

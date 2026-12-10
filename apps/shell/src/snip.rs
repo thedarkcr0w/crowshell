@@ -50,6 +50,8 @@ pub enum Mode {
     /// How large something is.
     Ruler,
     Film,
+    /// Every display, right away (Win+Print Screen).
+    Everything,
 }
 
 pub struct Request {
@@ -266,7 +268,7 @@ pub struct Snip {
 /// What a sign is for.
 fn about(s: Sign) -> &'static str {
     match s {
-        Sign::Mode(Mode::Region) => "A part, a window or the whole screen (R)",
+        Sign::Mode(Mode::Region | Mode::Everything) => "A part, a window or the whole screen (R)",
         Sign::Mode(Mode::Free) => "A part of any shape (F)",
         Sign::Mode(Mode::Text) => "Copy the words in a part (T, or Win+Shift+T)",
         Sign::Mode(Mode::Ruler) => "Measure (M)",
@@ -331,6 +333,18 @@ fn crop(src: &Bgra, r: PxRect) -> Option<Bgra> {
     })
 }
 
+/// All of what the displays show.
+fn all_displays() -> PxRect {
+    let all = monitor::all().into_iter().map(|(m, _)| m.monitor);
+    all.reduce(|a, b| PxRect {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    })
+    .unwrap_or_default()
+}
+
 /// `Pictures\Screenshots\Screenshot 2026-12-07 172233.png` (a number added if it exists).
 fn screenshot_path() -> Option<std::path::PathBuf> {
     let pictures = crow_win32::files::known_folder(crow_win32::files::Known::Pictures)?;
@@ -386,9 +400,19 @@ impl Snip {
         let Some(req) = self.mailbox.borrow_mut().take() else {
             return;
         };
+        if req.mode == Mode::Everything && self.visible {
+            return;
+        }
         win.kill_timer(T_AGAIN);
         self.reply_to = Some(req.reply_to);
         self.monitor = req.monitor;
+        if req.mode == Mode::Everything {
+            match crow_win32::capture::screen(all_displays()) {
+                Some(px) => self.keep(win, &px, &px),
+                None => eprintln!("screenshot: capture failed"),
+            }
+            return;
+        }
         self.mode = req.mode;
         let s = Settings::load();
         self.film = (s.film_sound, s.film_microphone);
@@ -512,8 +536,8 @@ impl Snip {
             right: dpi::to_px(r.right(), d),
             bottom: dpi::to_px(r.bottom(), d),
         };
-        let m = self.monitor;
         if self.mode == Mode::Film {
+            let m = self.monitor;
             let whole = pr.width() >= m.width() && pr.height() >= m.height();
             let what = if whole { "display" } else { "part" };
             let at = PxRect {
@@ -538,11 +562,12 @@ impl Snip {
             let saved = self.save_png(&part, &path);
             self.close(win, true);
             if saved {
-                helper(&format!("--text \"{}\" {}", path.display(), numbers(m)));
+                let m = numbers(self.monitor);
+                helper(&format!("--text \"{}\" {m}", path.display()));
             }
             return;
         }
-        let mut dib = &part;
+        let mut plain = &part;
         let flat;
         if self.mode == Mode::Free {
             let k = self.dpi_scale;
@@ -554,13 +579,19 @@ impl Snip {
                 .collect();
             cut(&mut part, &shape);
             flat = on_white(&part);
-            dib = &flat;
+            plain = &flat;
         }
-        let dib = crow_win32::capture::to_dib(dib);
+        self.keep(win, &part, plain);
+    }
+
+    /// Saves a picture and copies it (as `plain`, where nothing is see-through).
+    fn keep(&mut self, win: Win, part: &Bgra, plain: &Bgra) {
+        let m = self.monitor;
+        let dib = crow_win32::capture::to_dib(plain);
         if let Err(e) = crow_win32::clipboard::set_dib(win, &dib) {
             eprintln!("screenshot: not copied: {e}");
         }
-        let path = screenshot_path().filter(|p| self.save_png(&part, p));
+        let path = screenshot_path().filter(|p| self.save_png(part, p));
         self.close(win, false);
         let card = path.as_ref().is_some_and(|p| {
             Settings::load().shot_card
@@ -697,7 +728,7 @@ impl Snip {
             let text = match self.over {
                 Some(s) => about(s),
                 None => match self.mode {
-                    Mode::Region => {
+                    Mode::Region | Mode::Everything => {
                         "Drag to select  ·  Click a window  ·  Enter for the whole screen  ·  Esc to cancel"
                     }
                     Mode::Free => "Draw around what you want  ·  Esc to cancel",

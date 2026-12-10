@@ -53,6 +53,8 @@ pub struct More {
     locks: (bool, bool),
     /// The focus timer: when it is over, and after how many minutes that is.
     focus: Option<(Instant, u8)>,
+    /// The programs that use the microphone or the camera.
+    pub in_use: crate::in_use::InUse,
 }
 
 /// Something the menu switches.
@@ -62,7 +64,7 @@ struct Switch {
     set: fn(&mut Settings, bool),
 }
 
-const SWITCHES: [Switch; 14] = [
+const SWITCHES: [Switch; 15] = [
     Switch {
         label: "PC info",
         get: |s| s.pc_info,
@@ -92,6 +94,11 @@ const SWITCHES: [Switch; 14] = [
         label: "Focus timer",
         get: |s| s.bar.cards.shows(Card::Focus),
         set: |s, on| s.bar.cards.show(Card::Focus, on),
+    },
+    Switch {
+        label: "Microphone and camera in use",
+        get: |s| s.bar.cards.shows(Card::InUse),
+        set: |s, on| s.bar.cards.show(Card::InUse, on),
     },
     Switch {
         label: "Search",
@@ -291,6 +298,7 @@ impl Dock {
                 Card::Uptime => of("888 d 22 h", &st.card_title) + 20.0,
                 Card::Locks => TILE + 4.0,
                 Card::Focus if up => TILE,
+                Card::InUse => self.in_use_len(up),
                 Card::Focus => 30.0 + of("120 min", &st.card_value) + 12.0,
                 _ => 0.0,
             };
@@ -379,6 +387,7 @@ impl Dock {
                 Card::Uptime => self.two_lines(c, r, &self.more.uptime, "since start"),
                 Card::Locks => self.draw_locks(c, r),
                 Card::Focus => self.draw_focus(c, r, l.upright),
+                Card::InUse => self.draw_in_use(c, r, l.upright),
                 _ => {}
             }
         }
@@ -493,6 +502,7 @@ impl Dock {
                 s
             }
             Card::Uptime => format!("This PC is on for {}", self.more.uptime),
+            Card::InUse => self.in_use_tooltip(),
             Card::Locks => {
                 let of = |on| if on { "on" } else { "off" };
                 let (caps, num) = self.more.locks;
@@ -524,6 +534,14 @@ impl App {
         self.count_uptime();
         if !self.shows(Card::Focus) && self.dock.more.focus.take().is_some() {
             win.kill_timer(TIMER_FOCUS);
+        }
+        if !self.shows(Card::InUse) || self.measure.is_some() {
+            self.in_use = None;
+            self.dock.more.in_use = Default::default();
+        } else if self.in_use.is_none() {
+            self.in_use = crate::in_use::Watch::start(win)
+                .inspect_err(|e| eprintln!("who uses the microphone isn't known: {e}"))
+                .ok();
         }
         if !self.shows_batteries() {
             self.dock.more.batteries.clear();
@@ -593,6 +611,16 @@ impl App {
         }
         more.batteries = all.to_vec();
         self.card_changed(win, len, Card::Batteries);
+    }
+
+    /// Others use the microphone or the camera now.
+    pub(crate) fn in_use_changed(&mut self, win: Win) {
+        let Some(now) = self.in_use.as_ref().map(|w| w.now()) else {
+            return;
+        };
+        let len = self.layout(win).len;
+        self.dock.more.in_use = now;
+        self.card_changed(win, len, Card::InUse);
     }
 
     // --- The others ------------------------------------------------------------------------
@@ -689,6 +717,7 @@ impl App {
             Hit::Extra(Card::Batteries) => start("crowshell-settings.exe mouse"),
             Hit::Extra(Card::Uptime) => start("crowshell-tasks.exe"),
             Hit::Extra(Card::Focus) => self.toggle_focus(win),
+            Hit::Extra(Card::InUse) => start("crowshell-settings.exe app-permissions"),
             Hit::Extra(_) => {}
             _ => return false,
         }
@@ -801,6 +830,8 @@ pub fn demo(dock: &mut Dock) {
     ];
     more.read_at = clock::now().time_short();
     more.uptime = since(crow_win32::procs::uptime_ms());
+    more.in_use.microphone = vec!["Discord".into()];
+    more.in_use.camera = vec!["OBS Studio".into()];
     more.locks = (true, false);
     let end = Instant::now() + Duration::from_secs(60 * 16 + 30);
     more.focus = Some((end, 25));

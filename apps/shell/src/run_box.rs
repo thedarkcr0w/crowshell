@@ -303,6 +303,7 @@ impl RunBox {
 
     fn place(&mut self, win: Win) {
         let Some(spot) = self.spot else { return };
+        win.go_to_display(spot.at);
         let d = win.dpi();
         let w = dpi::to_px(W + 2.0 * M, d);
         let h = dpi::to_px(self.height() + 2.0 * M, d);

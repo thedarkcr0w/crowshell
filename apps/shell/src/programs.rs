@@ -1,7 +1,8 @@
 //! What the classic start menu lists: the Start menu's folders as a tree, the programs pinned
 //! to it, and those used most. The last two are kept in `%LOCALAPPDATA%\CrowShell`
 //! (`start-pins.txt`, `start-usage.txt`); uses are only counted while the classic menu is
-//! the one the user chose.
+//! the one the user chose. What is started from the launcher is counted as well
+//! (`launcher-usage.txt`), so that what is used is found first.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -265,6 +266,13 @@ pub fn save_pins(pins: &[Pin]) {
     }
 }
 
+/// Seconds since 1970.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// How often programs were started, and when last.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Usage(HashMap<String, (u32, u64)>);
@@ -292,7 +300,33 @@ impl Usage {
     }
 
     pub fn load() -> Self {
-        file("start-usage.txt")
+        Self::read("start-usage.txt")
+    }
+
+    /// What was started from the launcher.
+    pub fn of_launcher() -> Self {
+        Self::read("launcher-usage.txt")
+    }
+
+    /// Something was started from the launcher.
+    pub fn count_in_launcher(&mut self, what: &str) {
+        self.bump(what, now());
+        if let Some(f) = file("launcher-usage.txt")
+            && let Err(e) = std::fs::write(&f, self.format())
+        {
+            eprintln!("launcher's uses not saved: {e}");
+        }
+    }
+
+    /// How much better something fits what is typed for being used.
+    pub fn bonus(&self, what: &str) -> u32 {
+        self.0
+            .get(what)
+            .map_or(0, |(count, _)| (*count).min(10) * 25)
+    }
+
+    fn read(name: &str) -> Self {
+        file(name)
             .and_then(|f| std::fs::read_to_string(f).ok())
             .map(|t| Self::parse(&t))
             .unwrap_or_default()
@@ -300,11 +334,8 @@ impl Usage {
 
     /// A program was started.
     pub fn count(program: &str) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         let mut u = Self::load();
-        u.bump(program, now);
+        u.bump(program, now());
         if let Some(f) = file("start-usage.txt")
             && let Err(e) = std::fs::write(&f, u.format())
         {
@@ -312,7 +343,7 @@ impl Usage {
         }
     }
 
-    fn bump(&mut self, program: &str, now: u64) {
+    pub(crate) fn bump(&mut self, program: &str, now: u64) {
         let key = self
             .0
             .keys()
@@ -400,5 +431,7 @@ mod tests {
         u.bump("C:\\c.exe", 4);
         assert_eq!(u.top(9), ["C:\\a.exe", "C:\\c.exe", "C:\\b.exe"]);
         assert_eq!(Usage::parse(&u.format()), u);
+        assert!(u.bonus("C:\\a.exe") > u.bonus("C:\\b.exe"));
+        assert_eq!(u.bonus("C:\\never.exe"), 0);
     }
 }

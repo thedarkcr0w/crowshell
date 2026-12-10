@@ -60,8 +60,18 @@ const PAD: f32 = 8.0;
 const RADIUS: f32 = 16.0;
 const MARGIN: f32 = 20.0;
 const CLOSE: f32 = 24.0;
-/// At most this many cards; more windows than that are listed by count only.
-pub const MAX_CARDS: usize = 5;
+/// At most so many cards beside each other, and so many rows of them; fewer where the display
+/// has no room for them.
+const COLUMNS: usize = 5;
+const ROWS: usize = 3;
+
+/// How many fit on a display so large, in DIPs: in a row, and how many rows.
+fn room((w, h): (f32, f32)) -> (usize, usize) {
+    let columns = (w - 2.0 * (MARGIN + PAD) + GAP) / (CARD_W + GAP);
+    let rows = (h - 2.0 * (MARGIN + PAD) - MEDIA_H + GAP) / (CARD_H + BUTTONS_H + GAP);
+    let fit = |n: f32, most: usize| (n.max(1.0) as usize).min(most);
+    (fit(columns, COLUMNS), fit(rows, ROWS))
+}
 
 /// A button an app put in the preview of its window.
 pub struct ThumbButton {
@@ -112,6 +122,8 @@ pub struct Preview {
     peeking: Option<Hwnd>,
     surface: Option<LayeredSurface>,
     cards: Vec<Card>,
+    /// How many are in a row.
+    columns: usize,
     reply_to: Option<Win>,
     rect: Option<PxRect>,
     over: Option<Over>,
@@ -134,6 +146,7 @@ impl Preview {
             mailbox,
             surface: None,
             cards: Vec::new(),
+            columns: COLUMNS,
             reply_to: None,
             rect: None,
             over: None,
@@ -144,12 +157,17 @@ impl Preview {
     }
 
     fn panel(&self) -> Rect {
-        let n = self.cards.len().max(1) as f32;
+        let n = self.cards.len().max(1);
+        let rows = n.div_ceil(self.columns) as f32;
+        let n = n.min(self.columns) as f32;
         Rect::new(
             MARGIN,
             MARGIN,
             2.0 * PAD + n * CARD_W + (n - 1.0) * GAP,
-            2.0 * PAD + self.card_h() + if self.media.is_some() { MEDIA_H } else { 0.0 },
+            2.0 * PAD
+                + rows * self.card_h()
+                + (rows - 1.0) * GAP
+                + if self.media.is_some() { MEDIA_H } else { 0.0 },
         )
     }
 
@@ -184,9 +202,10 @@ impl Preview {
     }
 
     fn card(&self, i: usize) -> Rect {
+        let (row, column) = (i / self.columns, i % self.columns);
         Rect::new(
-            MARGIN + PAD + i as f32 * (CARD_W + GAP),
-            MARGIN + PAD,
+            MARGIN + PAD + column as f32 * (CARD_W + GAP),
+            MARGIN + PAD + row as f32 * (self.card_h() + GAP),
             CARD_W,
             self.card_h(),
         )
@@ -243,10 +262,17 @@ impl Preview {
             return;
         };
         self.cards.clear(); // unregisters old thumbnails
+        win.go_to_display(req.spot.at);
+        let d = win.dpi();
+        let work = crow_win32::monitor::containing(req.spot.at.0, req.spot.at.1).map(|m| m.work);
+        let (columns, rows) = work.map_or((COLUMNS, 1), |w| {
+            room((dpi::to_dips(w.width(), d), dpi::to_dips(w.height(), d)))
+        });
+        self.columns = columns;
         self.cards = req
             .windows
             .into_iter()
-            .take(MAX_CARDS)
+            .take(columns * rows)
             .map(|(hwnd, title, buttons)| Card {
                 hwnd,
                 title,
@@ -260,7 +286,6 @@ impl Preview {
         self.media = req.media.filter(|_| !own);
         self.over = None;
         win.kill_timer(T_PEEK);
-        let d = win.dpi();
         let p = self.panel();
         let w = dpi::to_px(p.w + 2.0 * MARGIN, d);
         let h = dpi::to_px(p.h + 2.0 * MARGIN, d);
@@ -575,4 +600,17 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     })?;
     println!("preview snapshot {path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn as_many_windows_as_the_display_has_room_for() {
+        assert_eq!(room((2560.0, 1376.0)), (5, 3));
+        assert_eq!(room((1080.0, 1860.0)), (4, 3), "a display on its side");
+        assert_eq!(room((1280.0, 680.0)), (5, 2));
+        assert_eq!(room((100.0, 100.0)), (1, 1));
+    }
 }

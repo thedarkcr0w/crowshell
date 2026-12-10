@@ -311,14 +311,22 @@ impl App {
 
     /// The entries of the Win+X menu that take drives out.
     pub(crate) fn eject_entries(&self) -> Vec<Entry> {
+        let entry = |(id, label)| Entry::Item {
+            id,
+            glyph: '\u{F847}',
+            label,
+            danger: false,
+        };
+        self.ejectable().into_iter().map(entry).collect()
+    }
+
+    /// The drives that can be taken out: what [`App::eject_pick`] knows one by, and what
+    /// doing it is called. Also among the background apps, where Windows has them.
+    pub(crate) fn ejectable(&self) -> Vec<(usize, String)> {
         let drives = self.plugged.there.iter().flat_map(|t| &t.drives);
+        let id = |d: &Drive| EJECT + (d.letter as u8 - b'A') as usize;
         drives
-            .map(|d| Entry::Item {
-                id: EJECT + (d.letter as u8 - b'A') as usize,
-                glyph: '\u{F847}',
-                label: format!("Eject {}", d.title()),
-                danger: false,
-            })
+            .map(|d| (id(d), format!("Eject {}", d.title())))
             .collect()
     }
 

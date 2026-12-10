@@ -267,13 +267,15 @@ pub fn run(program: &str, args: &str) -> crate::Result<()> {
                 None => execute(w!("open"), program, args, QUIET),
             }
         }
-        None => execute_in(
-            w!("open"),
-            program,
-            args,
-            QUIET,
-            own_folder(program, args).as_deref(),
-        ),
+        // (A program that was updated since it was pinned is somewhere else now.)
+        None => {
+            let now = crate::versions::is_gone(program)
+                .then(|| crate::versions::now(program))
+                .flatten();
+            let program = now.as_deref().unwrap_or(program);
+            let dir = own_folder(program, args);
+            execute_in(w!("open"), program, args, QUIET, dir.as_deref())
+        }
     }
 }
 

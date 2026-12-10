@@ -163,6 +163,11 @@ fn about(card: Card) -> (char, &'static str, &'static str) {
             "Focus timer",
             "A click starts it; a banner says when it is over",
         ),
+        Card::InUse => (
+            '\u{E720}',
+            "Microphone and camera in use",
+            "A sign while a program hears or sees you",
+        ),
         Card::Status => ('\u{E767}', "Network and volume", ""),
         Card::Hdr => ('\u{E7F7}', "HDR switch", "On displays that have HDR"),
         Card::Date => ('\u{E787}', "Date", "With the number of new notifications"),

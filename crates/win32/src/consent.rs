@@ -103,10 +103,15 @@ fn program_path(key: &str, exists: impl Fn(&str) -> bool) -> String {
         .unwrap_or(plain)
 }
 
+/// Where Windows keeps what it knows about a thing, below `HKEY_CURRENT_USER`.
+pub fn key_of(id: &str) -> String {
+    format!(r"{STORE}\{id}")
+}
+
 /// What Windows keeps about the thing it calls `id` ("webcam"); nothing when it does not know
 /// it.
 pub fn read(id: &str) -> Option<Thing> {
-    let path = format!(r"{STORE}\{id}");
+    let path = key_of(id);
     let at = key(&path);
     let here = registry::values(&at).ok()?;
     let all = registry::values(&Key::new(Root::LocalMachine, &path)).unwrap_or_default();

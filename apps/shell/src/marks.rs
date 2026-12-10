@@ -155,6 +155,10 @@ impl App {
             self.marks.told.clear();
             self.marks.badges.clear();
         }
+        if self.look_for_unwanted() {
+            self.refresh_apps(win);
+            self.request_frame(win);
+        }
         let flash = self.settings.flash && !quiet && !self.calling_explorer;
         let taskman = flash && !self.explorer;
         if self.marks.hook.as_ref().map(ShellHook::is_taskman) != flash.then_some(taskman) {
@@ -182,6 +186,18 @@ impl App {
         self.marks = Marks::default();
     }
 
+    /// Whether other windows than before want no button on the dock.
+    fn look_for_unwanted(&mut self) -> bool {
+        let marks = self.tray_host.as_ref().and_then(|h| h.marks());
+        let now = match marks.filter(|_| self.marks.listening) {
+            Some(m) => m.hidden(),
+            None => Default::default(),
+        };
+        let news = now != self.dock.apps.unwanted;
+        self.dock.apps.unwanted = now;
+        news
+    }
+
     /// Tells new windows that they have a button now, which apps wait for.
     fn tell_windows(&mut self) {
         if !self.marks.listening {
@@ -191,8 +207,11 @@ impl App {
         for h in now.difference(&self.marks.told) {
             taskbarlist::button_created(*h);
         }
-        let gone = self.marks.told.iter().any(|h| !now.contains(h));
-        if gone && let Some(m) = self.tray_host.as_ref().and_then(|h| h.marks()) {
+        let mut gone = self.marks.told.difference(&now).peekable();
+        if gone.peek().is_some()
+            && let Some(m) = self.tray_host.as_ref().and_then(|h| h.marks())
+        {
+            gone.for_each(|h| m.forget_hidden(*h));
             m.forget_dead();
         }
         self.marks.told = now;
@@ -201,6 +220,9 @@ impl App {
     /// The windows changed, or another one is in front.
     pub(crate) fn follow_marks(&mut self, win: Win) {
         self.tell_windows();
+        if self.look_for_unwanted() {
+            self.refresh_apps(win);
+        }
         let live = |h: &Hwnd| self.dock.list.entries.iter().any(|e| e.hwnd == *h);
         self.marks.flashing.retain(live);
         self.marks.badges.retain(|h, _| live(h));
@@ -237,6 +259,10 @@ impl App {
     pub(crate) fn mark_changed(&mut self, win: Win, h: Option<Hwnd>) {
         if !self.marks.listening {
             return;
+        }
+        if self.look_for_unwanted() {
+            self.refresh_apps(win);
+            self.place(win);
         }
         self.collect_marks();
         self.move_marks(win);

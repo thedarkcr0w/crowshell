@@ -156,6 +156,20 @@ pub fn app_of(program: &str) -> Option<String> {
     Some(id.to_string_lossy())
 }
 
+/// Where a program of an app is in the version that is installed now.
+/// <https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.package.installedpath>
+pub fn program_now(program: &str) -> Option<String> {
+    const DIR: &str = r"\windowsapps\";
+    let family = HSTRING::from(family_of(program)?);
+    let at = program.to_ascii_lowercase().find(DIR)? + DIR.len();
+    let (_, rest) = program[at..].split_once('\\')?;
+    let m = PackageManager::new().ok()?;
+    let found = m.FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::new(), &family);
+    let dir = found.ok()?.into_iter().next()?.InstalledPath().ok()?;
+    let now = std::path::Path::new(&dir.to_string_lossy()).join(rest);
+    now.is_file().then(|| now.to_string_lossy().into_owned())
+}
+
 /// Removes an app for this user.
 pub fn remove(full_name: &str) -> Result<(), String> {
     let r = PackageManager::new()
