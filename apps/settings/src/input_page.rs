@@ -18,10 +18,11 @@ const GAP: f32 = 8.0;
 const HEAD: f32 = 36.0;
 const SLIDER_W: f32 = 260.0;
 
-pub const LINKS: [(&str, Act); 3] = [
+pub const LINKS: [(&str, Act); 4] = [
     ("Mouse pointers", Act::Go(crate::SEC_POINTERS)),
     ("Game controllers", Act::Go(crate::SEC_GAMEPADS)),
     ("Keyboard layouts", Act::Go(crate::SEC_REGION)),
+    ("Typing & clipboard", Act::Go(crate::SEC_TYPING)),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,6 +67,7 @@ pub enum Switch {
     ScrollInactive,
     ClickLock,
     Snap,
+    Reverse,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,6 +102,7 @@ impl Hit {
             5 => Hit::Switch(Switch::ScrollInactive),
             6 => Hit::Switch(Switch::ClickLock),
             7 => Hit::Switch(Switch::Snap),
+            8 => Hit::Switch(Switch::Reverse),
             10..30 => Hit::Slider(Slider::PointerSpeed, 0),
             _ => Hit::Link(c.checked_sub(30).filter(|i| *i < LINKS.len())?),
         })
@@ -110,9 +113,11 @@ enum Row {
     Pills(&'static str, &'static str, [(&'static str, Hit); 2]),
     Slider(Slider, &'static str),
     Switch(Switch, &'static str, &'static str),
+    /// What of these is connected.
+    Others(&'static str),
 }
 
-const MOUSE: [Row; 12] = [
+const MOUSE: [Row; 14] = [
     Row::Pills(
         "Primary mouse button",
         "The button that clicks; the other one opens menus",
@@ -134,6 +139,11 @@ const MOUSE: [Row; 12] = [
     ),
     Row::Slider(Slider::ScrollLines, "Lines to scroll at a time"),
     Row::Switch(
+        Switch::Reverse,
+        "Reverse the wheel",
+        "Down scrolls up, as on a phone. Counts from the next sign-in",
+    ),
+    Row::Switch(
         Switch::ScrollInactive,
         "Scroll inactive windows when hovering over them",
         "The wheel scrolls the window under the pointer without clicking it first",
@@ -152,6 +162,7 @@ const MOUSE: [Row; 12] = [
         "In dialog boxes it goes to OK or Apply by itself",
     ),
     Row::Slider(Slider::Hover, "Hover time"),
+    Row::Others("Touchpad, touch screen and pen"),
 ];
 
 const KEYBOARD: [Row; 4] = [
@@ -179,6 +190,7 @@ struct Styles {
 
 pub struct InputPage {
     prefs: Prefs,
+    others: inputprefs::Others,
     /// A slider being dragged: shown at this value until the button is let go.
     preview: Option<(Slider, u32)>,
     st: Styles,
@@ -193,6 +205,7 @@ impl InputPage {
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         Ok(Self {
             prefs: inputprefs::read(),
+            others: inputprefs::others(),
             preview: None,
             st: Styles {
                 head: r.text_style(FONT, 13.0, S, Align::Leading)?,
@@ -207,6 +220,7 @@ impl InputPage {
 
     pub fn refresh(&mut self) {
         self.prefs = inputprefs::read();
+        self.others = inputprefs::others();
     }
 
     /// The slider's value now (the dragged value while dragging).
@@ -286,7 +300,10 @@ impl InputPage {
         }
         let w = (area.w - 2.0 * 8.0) / 3.0;
         let links = (0..LINKS.len())
-            .map(|i| Rect::new(area.x + i as f32 * (w + 8.0), y, w, 40.0))
+            .map(|i| {
+                let (line, at) = ((i / 3) as f32, (i % 3) as f32);
+                Rect::new(area.x + at * (w + 8.0), y + line * 48.0, w, 40.0)
+            })
             .collect();
         (heads, rows, links)
     }
@@ -321,7 +338,7 @@ impl InputPage {
 
     pub fn content_height(&self, area: Rect) -> f32 {
         let (_, _, links) = self.rows(area);
-        links.first().map_or(0.0, |l| l.bottom() + 16.0 - area.y)
+        links.last().map_or(0.0, |l| l.bottom() + 16.0 - area.y)
     }
 
     pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
@@ -349,6 +366,7 @@ impl InputPage {
                     return Some(Self::slider_at(r, *s, x));
                 }
                 Row::Switch(s, _, _) => return Some(Hit::Switch(*s)),
+                Row::Others(_) => return None,
             }
         }
         links.iter().position(|r| r.contains(x, y)).map(Hit::Link)
@@ -401,6 +419,7 @@ impl InputPage {
             Hit::Switch(Switch::Snap) => {
                 inputprefs::set_snap_to_button(!self.prefs.snap_to_button.unwrap_or(false))
             }
+            Hit::Switch(Switch::Reverse) => crow_win32::ownpage::WHEEL_REVERSED.flip(),
             Hit::Switch(Switch::Precision) => {
                 inputprefs::set_precision(!self.prefs.precision.unwrap_or(false))
             }
@@ -497,6 +516,10 @@ impl InputPage {
                         c.stroke_ellipse(kx, t.y + 3.0, 8.0, 8.0, ACCENT, 2.0);
                     }
                 }
+                Row::Others(title) => {
+                    c.fill_round_rect(r, 12.0, CARD);
+                    self.row_text(c, r, title, &self.others.text(), r.right());
+                }
                 Row::Switch(s, title, sub) => {
                     let hov = hover == Some(Hit::Switch(*s));
                     c.fill_round_rect(r, 12.0, if hov { CARD_HOVER } else { CARD });
@@ -507,6 +530,7 @@ impl InputPage {
                         Switch::ScrollInactive => p.scroll_inactive,
                         Switch::ClickLock => p.click_lock,
                         Switch::Snap => p.snap_to_button,
+                        Switch::Reverse => Some(crow_win32::ownpage::WHEEL_REVERSED.on()),
                     };
                     let Some(on) = on else {
                         c.text(

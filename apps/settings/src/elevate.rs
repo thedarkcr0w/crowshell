@@ -21,6 +21,7 @@ pub fn command(args: &[String]) -> u32 {
     };
     let r = match *what {
         "features" | "feature" | "capability" => crate::features_page::command(what, args, &mut t),
+        "developer" => crate::developer_page::command(args),
         "scheduling" => crate::gaming_page::command(args),
         "leftovers" | "clean" | "label" | "optimize" | "compact" => {
             crate::storage_more::command(what, args, &mut t)

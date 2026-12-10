@@ -169,12 +169,16 @@ pub const NARRATOR_FRAME: Own = Own::new(NARRATOR, "NarratorCursorHighlight", 1)
 pub const NARRATOR_MOUSE: Own = Own::new(NARRATOR_HERE, "CoupleNarratorCursorMouse", 0);
 
 // Game recordings.
-/// 0.1 microseconds in all: at most so long.
-pub const RECORD_LONGEST: Own = Own::new(RECORDING, "VideoEncodingFrameRateMode", 0);
-pub const RECORD_QUALITY: Own = Own::new(RECORDING, "VideoEncodingQualityMode", 0);
+/// 0: 30 pictures a second, 1: 60.
+pub const RECORD_FAST: Own = Own::new(RECORDING, "VideoEncodingFrameRateMode", 0);
 pub const RECORD_POINTER: Own = Own::new(RECORDING, "CursorCaptureEnabled", 1);
 pub const RECORD_SOUND: Own = Own::new(RECORDING, "AudioCaptureEnabled", 1);
 pub const RECORD_VOICE: Own = Own::new(RECORDING, "MicrophoneCaptureEnabled", 0);
+
+// USB. <https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/>
+const USB: &str = r"Software\Microsoft\Shell\USB";
+pub const USB_ERRORS: Own = Own::new(USB, "NotifyOnUsbErrors", 1);
+pub const USB_CHARGER: Own = Own::new(USB, "NotifyOnWeakCharger", 1);
 
 // Films in Windows' apps.
 const VIDEO: &str = r"Software\Microsoft\Windows\CurrentVersion\VideoSettings";

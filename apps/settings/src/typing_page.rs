@@ -276,7 +276,7 @@ impl TypingPage {
 
 impl Source for TypingPage {
     fn groups(&mut self) -> Vec<Group> {
-        let touch = match inputprefs::touch_screen() {
+        let touch = match inputprefs::others().touch {
             true => Group::new("Touch keyboard", Self::switches(&TOUCH, TYPING.len())),
             false => Group::new(
                 "Touch keyboard",

@@ -34,6 +34,12 @@
 //!   and crash dumps, Recycle Bin and Downloads sizes (measured and cleaned on a worker).
 //! - **Personalization**: light or dark mode for apps and for Windows, transparency, accent
 //!   color, a wallpaper grid (a click applies it to every monitor), themes.
+//! - **Desktop**: how pictures are placed, the color behind them, one for each display, the
+//!   icons of Windows' own, what windows do when a display goes. **Lock screen**.
+//! - **Typing & clipboard**: spelling, suggestions, Num Lock, the keys that change the
+//!   keyboard, what is remembered of what was copied.
+//! - **For developers**, **Cameras & USB**, **Search index**, **Windows tools** (Control
+//!   Panel's that few people need).
 //! - **Lighting**: the PC's RGB lights, all together or one device at a time (`lighting_page`).
 //! - **Fonts**.
 //! - **Accessibility**: text size, Magnifier, Narrator and the on-screen keyboard, Sticky,
@@ -84,11 +90,14 @@ mod backup;
 mod backup_page;
 mod bcd;
 mod bluetooth_page;
+mod cameras_page;
 mod chimes;
 mod cleanup;
 mod computer_page;
 mod defaults_page;
 mod defender_page;
+mod desktop_page;
+mod developer_page;
 mod display_more;
 mod display_page;
 mod dock_page;
@@ -103,12 +112,14 @@ mod gamepads_page;
 mod gaming_page;
 mod glass_page;
 mod identify;
+mod index_page;
 mod input_page;
 mod job;
 mod keyboard_page;
 mod lighting_page;
 mod lighting_pictures;
 mod lists;
+mod lock_page;
 mod nav;
 mod net_admin;
 mod network_page;
@@ -145,7 +156,9 @@ mod themes;
 mod themes_page;
 mod tiles;
 mod time_page;
+mod tools_page;
 mod trouble_page;
+mod typing_page;
 mod update_page;
 mod users_page;
 mod vpn_page;
@@ -181,7 +194,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 54] = [
+const SECTIONS: [(char, &str); 61] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -236,6 +249,13 @@ const SECTIONS: [(char, &str); 54] = [
     ('\u{E9F3}', "Fans"),
     ('\u{E765}', "Your keyboard"), // not in the sidebar: from "Mouse & keyboard"
     ('\u{E99A}', "Agents"),
+    ('\u{EE3F}', "Lock screen"),
+    ('\u{E91B}', "Desktop"),
+    ('\u{E765}', "Typing & clipboard"),
+    ('\u{E943}', "For developers"),
+    ('\u{E722}', "Cameras & USB"),
+    ('\u{E721}', "Search index"),
+    ('\u{EC7A}', "Windows tools"),
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -292,6 +312,13 @@ const SEC_SPEECH: usize = 50;
 const SEC_FANS: usize = 51;
 const SEC_KEYBOARD: usize = 52;
 const SEC_AGENTS: usize = 53;
+const SEC_LOCK: usize = 54;
+const SEC_DESKTOP: usize = 55;
+const SEC_TYPING: usize = 56;
+const SEC_DEVELOPER: usize = 57;
+const SEC_CAMERAS: usize = 58;
+const SEC_INDEX: usize = 59;
+const SEC_TOOLS: usize = 60;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -541,6 +568,13 @@ impl Model {
                 keyboard_page::KeyboardPage::new(r, win, None).ok()?,
             )),
             SEC_AGENTS => list(r, agents_page::AgentsPage::new(win)),
+            SEC_LOCK => list(r, lock_page::LockPage::new(win)),
+            SEC_DESKTOP => list(r, desktop_page::DesktopPage::new(win)),
+            SEC_TYPING => list(r, typing_page::TypingPage::new()),
+            SEC_DEVELOPER => list(r, developer_page::DeveloperPage::new(win)),
+            SEC_CAMERAS => list(r, cameras_page::CamerasPage::new(win)),
+            SEC_INDEX => list(r, index_page::IndexPage::new(win)),
+            SEC_TOOLS => list(r, tools_page::ToolsPage::new(win)),
             _ => None,
         }
     }
@@ -1682,7 +1716,7 @@ fn print_lights() {
 const SHOW_SECTION: &str = "CrowShell.Settings.ShowSection";
 
 /// Other names of sections (letters and digits only).
-const NAMES: [(&str, usize); 8] = [
+const NAMES: [(&str, usize); 10] = [
     ("printers", SEC_PRINTERS),
     ("scanners", SEC_PRINTERS),
     ("controlpanel", SEC_SYSTEM),
@@ -1691,6 +1725,8 @@ const NAMES: [(&str, usize); 8] = [
     ("antivirus", SEC_DEFENDER),
     ("bitlocker", SEC_ENCRYPTION),
     ("restore", SEC_RECOVERY),
+    ("clipboard", SEC_TYPING),
+    ("developers", SEC_DEVELOPER),
 ];
 
 /// A section by a name such as "bluetooth", "windows-update" or "mouse": letters and digits
@@ -1985,6 +2021,14 @@ mod tests {
             "users",
             "virus-protection",
             "windows-features",
+            "lock-screen",
+            "desktop",
+            "typing",
+            "for-developers",
+            "cameras",
+            "search-index",
+            "windows-tools",
+            "clipboard",
         ] {
             assert!(section_by_name(name).is_some(), "{name}");
         }
