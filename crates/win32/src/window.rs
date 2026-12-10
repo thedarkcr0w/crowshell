@@ -187,6 +187,10 @@ pub enum WindowKind {
     /// above the desktop's icons and below every other window ([`Win::set_layer`]).
     /// Never takes focus unless `focus`. Created hidden.
     Gadget { focus: bool },
+    /// A picture that lies right below another window of this thread and goes where it goes
+    /// ([`Win::set_picture`]). Clicks pass through it. It has no pixels of its own: what it
+    /// shows is composed (`crow_render::Composed`). Created hidden.
+    Picture,
     /// A part of another window, which may be another program's (a screen saver's preview):
     /// it moves, shows and goes with it. Created hidden, at its top left.
     Child { parent: Hwnd },
@@ -233,6 +237,8 @@ struct State {
     on_desktop: Cell<bool>,
     /// The glass below it ([`crate::glass::Pane`]), which goes where it goes.
     glass: Cell<Option<Hwnd>>,
+    /// The picture right below it, and above the glass.
+    picture: Cell<Option<Hwnd>>,
     /// Its frame is drawn as if the window were active, so an acrylic backdrop stays.
     look_active: Cell<bool>,
 }
@@ -268,6 +274,7 @@ impl Window {
             keep_above: Cell::new(None),
             on_desktop: Cell::new(matches!(opts.kind, WindowKind::Gadget { .. })),
             glass: Cell::new(None),
+            picture: Cell::new(None),
             look_active: Cell::new(false),
         }));
 
@@ -291,6 +298,14 @@ impl Window {
             WindowKind::Popup => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST),
             WindowKind::Desktop => (WS_POPUP, WS_EX_TOOLWINDOW),
             WindowKind::DesktopIcons => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
+            WindowKind::Picture => (
+                WS_POPUP,
+                WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOREDIRECTIONBITMAP,
+            ),
             WindowKind::Child { .. } => (WS_CHILD, WINDOW_EX_STYLE(0)),
             WindowKind::Gadget { focus: true } => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
             WindowKind::Gadget { focus: false } => (
@@ -356,6 +371,13 @@ impl Window {
                 return Err(e);
             }
         };
+
+        if opts.kind == WindowKind::Picture {
+            use windows::Win32::Foundation::COLORREF;
+            use windows::Win32::UI::WindowsAndMessaging::{LWA_ALPHA, SetLayeredWindowAttributes};
+            // SAFETY: our own layered window. Without this it would never show.
+            let _ = unsafe { SetLayeredWindowAttributes(hwnd.raw(), COLORREF(0), 255, LWA_ALPHA) };
+        }
 
         // The window was created at the system DPI. If it landed on a monitor with a
         // different DPI, resize it so the client area matches the requested DIP size.
@@ -672,6 +694,31 @@ impl Win {
         }
     }
 
+    /// The [`WindowKind::Picture`] that lies below this window from now on.
+    pub fn set_picture(self, picture: Option<Hwnd>) {
+        // SAFETY: as in `set_custom_caption`: only a `Cell` of the window's live state.
+        unsafe {
+            let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
+            if let Some(st) = st.as_ref() {
+                st.picture.set(picture);
+            }
+        }
+        self.place_picture();
+    }
+
+    /// Puts the window's picture where the window is. Windows tells of most moves, not of
+    /// those together with new pixels (`UpdateLayeredWindow`).
+    pub fn place_picture(self) {
+        // SAFETY: as above.
+        let picture = unsafe {
+            let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
+            st.as_ref().and_then(|st| st.picture.get())
+        };
+        if let Some(p) = picture {
+            crate::glass::follow(p, self.0);
+        }
+    }
+
     /// The window draws its own title bar from now on: the client area takes the caption
     /// (see [`client_takes_caption`]) and the frame is recalculated. Safe to call from a
     /// handler (`WM_CREATE`): the frame message is answered without the handler.
@@ -739,6 +786,22 @@ impl Win {
             let _ = SetWindowPlacement(self.0.raw(), &p.at);
         }
         self.frame_changed();
+    }
+
+    /// Whether clicks go through a layered window to what is below.
+    /// <https://learn.microsoft.com/en-us/windows/win32/winmsg/extended-window-styles>
+    pub fn set_click_through(self, on: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE;
+        // SAFETY: our own live window; one style bit is changed.
+        unsafe {
+            let ex = GetWindowLongPtrW(self.0.raw(), GWL_EXSTYLE);
+            let bit = WS_EX_TRANSPARENT.0 as isize;
+            SetWindowLongPtrW(
+                self.0.raw(),
+                GWL_EXSTYLE,
+                if on { ex | bit } else { ex & !bit },
+            );
+        }
     }
 
     /// Keeps the window right above another one (of any process) in the z-order from now on.
@@ -991,10 +1054,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         wparam = WPARAM(1);
     }
 
-    if msg == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED
-        && let Some(pane) = st.glass.get()
-    {
-        crate::glass::follow(pane, Hwnd::from_raw(hwnd));
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED {
+        // The picture last: right below the window.
+        for below in [st.glass.get(), st.picture.get()].into_iter().flatten() {
+            crate::glass::follow(below, Hwnd::from_raw(hwnd));
+        }
     }
 
     let handled = match st.handler.try_borrow_mut() {

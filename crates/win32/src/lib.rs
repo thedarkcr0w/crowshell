@@ -86,6 +86,7 @@ pub mod installed;
 mod instead;
 pub mod keyboards;
 pub mod lamparray;
+pub mod loopback;
 pub mod magnify;
 pub mod media;
 pub mod monitor;

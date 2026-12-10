@@ -11,18 +11,20 @@ use crow_win32::{
     Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions, dpi, monitor,
 };
 
-use crate::gadget::{Gadget, Kind, Kit, Look, Type};
+use crate::designs::{self, Group};
+use crate::gadget::{Gadget, Kit, Look, Type, white};
 use crate::host;
-use crate::store::Opts;
+use crate::shelf::{self, Shelf};
 
 const CLASS: &str = "CrowShell.Gallery";
 const GHOST_CLASS: &str = "CrowShell.GalleryDrag";
 
-pub const SIZE: (f32, f32) = (820.0, 704.0);
+pub const SIZE: (f32, f32) = (860.0, 740.0);
 const BAR: f32 = 48.0;
 const PAD: f32 = 24.0;
 const GAP: f32 = 12.0;
-const GRID_Y: f32 = 100.0;
+const TABS_Y: f32 = 94.0;
+const GRID_Y: f32 = 142.0;
 const FOOT: f32 = 68.0;
 const TILE_W: f32 = 178.0;
 const TILE_H: f32 = 164.0;
@@ -33,7 +35,10 @@ pub struct Gallery {
     caption: Caption,
     surface: Option<Surface>,
     opaque: bool,
-    samples: Vec<(Kind, Box<dyn Gadget>)>,
+    /// Those there are, by their place in [`designs::all`].
+    samples: Vec<Box<dyn Gadget>>,
+    tab: Tab,
+    shelf: Shelf,
     query: String,
     /// Which of those shown.
     selected: usize,
@@ -52,6 +57,34 @@ pub struct Gallery {
 enum Hit {
     Tile(usize),
     Add,
+    Tab(Tab),
+    /// Edit the layout.
+    Edit,
+    Shelf(shelf::Hit),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    All,
+    Of(Group),
+    Themes,
+}
+
+impl Tab {
+    fn all() -> Vec<Tab> {
+        let mut v = vec![Tab::All];
+        v.extend(Group::ALL.map(Tab::Of));
+        v.push(Tab::Themes);
+        v
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Tab::All => "All",
+            Tab::Of(g) => g.name(),
+            Tab::Themes => "Themes",
+        }
+    }
 }
 
 /// The gadget under the mouse while it is dragged.
@@ -112,16 +145,15 @@ impl Ghost {
 impl Gallery {
     pub fn new() -> crow_render::Result<Self> {
         let kit = Kit::new()?;
-        let samples = Kind::ALL
-            .into_iter()
-            .map(|k| (k, k.sample(&kit, &Opts::default())))
-            .collect();
+        let samples = designs::all().iter().map(|d| d.sample(&kit)).collect();
         Ok(Self {
             caption: Caption::new(&kit.r, BAR)?,
             kit,
             surface: None,
             opaque: true,
             samples,
+            tab: Tab::All,
+            shelf: Shelf::new(),
             query: String::new(),
             selected: 0,
             hover: None,
@@ -139,10 +171,15 @@ impl Gallery {
         let q = self.query.trim().to_lowercase();
         (0..self.samples.len())
             .filter(|i| {
-                let k = self.samples[*i].0;
-                q.is_empty()
-                    || k.name().to_lowercase().contains(&q)
-                    || k.about().to_lowercase().contains(&q)
+                let d = &designs::all()[*i];
+                let here = match self.tab {
+                    Tab::Of(g) => d.group == g,
+                    _ => true,
+                };
+                here && (q.is_empty()
+                    || d.name().to_lowercase().contains(&q)
+                    || d.about().to_lowercase().contains(&q)
+                    || d.group.name().to_lowercase().contains(&q))
             })
             .collect()
     }
@@ -179,7 +216,57 @@ impl Gallery {
         Rect::new(size.0 - PAD - 108.0, size.1 - FOOT + 18.0, 108.0, 34.0)
     }
 
+    /// The tabs' places.
+    fn tabs(&self) -> Vec<(Tab, Rect)> {
+        let t = Type::text(12.5).semibold();
+        let mut x = PAD;
+        Tab::all()
+            .into_iter()
+            .map(|tab| {
+                let w = self.kit.measure(tab.name(), t) + 26.0;
+                let r = Rect::new(x, TABS_Y, w, 32.0);
+                x += w + 6.0;
+                (tab, r)
+            })
+            .collect()
+    }
+
+    fn edit_button(size: (f32, f32)) -> Rect {
+        Rect::new(size.0 - PAD - 104.0, TABS_Y, 104.0, 32.0)
+    }
+
+    /// Goes to a tab.
+    fn go(&mut self, win: Option<Win>, tab: Tab) {
+        self.tab = tab;
+        (self.selected, self.scroll, self.said) = (0, 0.0, None);
+        if tab == Tab::Themes {
+            match win {
+                Some(w) => self.shelf.start(w),
+                None => self.shelf.start_now(&self.kit),
+            }
+        }
+        if let Some(w) = win {
+            w.invalidate();
+        }
+    }
+
+    /// Shows a tab by its name, for a snapshot.
+    pub fn show_tab(&mut self, name: &str) {
+        if let Some(t) = Tab::all().into_iter().find(|t| t.name() == name) {
+            self.go(None, t);
+        }
+    }
+
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
+        if let Some((t, _)) = self.tabs().into_iter().find(|(_, r)| r.contains(x, y)) {
+            return Some(Hit::Tab(t));
+        }
+        if Self::edit_button(size).contains(x, y) {
+            return Some(Hit::Edit);
+        }
+        if self.tab == Tab::Themes {
+            return self.shelf.hit(size, GRID_Y, x, y).map(Hit::Shelf);
+        }
         if Self::add_button(size).contains(x, y) {
             return Some(Hit::Add);
         }
@@ -207,8 +294,31 @@ impl Gallery {
         let t = Type::display(22.0).semibold();
         kit.text(c, "Gadgets", t, Rect::new(PAD, 12.0, 300.0, 34.0), TEXT);
         let at = Rect::new(PAD, 52.0, w - 2.0 * PAD - 260.0, 30.0);
-        let help = "Double-click a gadget, or drag it to the desktop.";
+        let help = match self.tab {
+            Tab::Themes => "A whole desktop with one click. What is there now can be put back.",
+            _ => "Double-click a gadget, or drag it to the desktop.",
+        };
         kit.text(c, help, Type::text(13.0), at, MUTED);
+        for (tab, r) in self.tabs() {
+            let hot = self.hover == Some(Hit::Tab(tab));
+            let back = match (tab == self.tab, hot) {
+                (true, _) => ACCENT.with_alpha(0.85),
+                (_, true) => white(0.12),
+                _ => white(0.06),
+            };
+            c.fill_round_rect(r, 16.0, back);
+            let color = if tab == self.tab || hot { TEXT } else { MUTED };
+            let t = Type::text(12.5).semibold().center();
+            kit.text(c, tab.name(), t, r, color);
+        }
+        let r = Self::edit_button(size);
+        let hot = self.hover == Some(Hit::Edit);
+        c.fill_round_rect(r, 16.0, white(if hot { 0.14 } else { 0.07 }));
+        let t = Type::text(12.5).semibold().center();
+        kit.text(c, "Edit layout", t, r, TEXT);
+        if self.tab == Tab::Themes {
+            return self.shelf.draw(c, kit, size, GRID_Y);
+        }
         // Search.
         let f = Rect::new(w - PAD - 240.0, 50.0, 240.0, 34.0);
         c.fill_round_rect(f, 9.0, CARD);
@@ -242,7 +352,7 @@ impl Gallery {
     }
 
     fn draw_tile(&self, c: &mut Canvas<'_>, at: usize, i: usize, r: Rect) {
-        let (kind, g) = &self.samples[i];
+        let g = &self.samples[i];
         let back = if at == self.selected {
             SELECTED
         } else if self.hover == Some(Hit::Tile(at)) {
@@ -263,7 +373,7 @@ impl Gallery {
         c.set_origin(0.0, 0.0);
         let at = Rect::new(r.x + 6.0, r.bottom() - NAME_H, r.w - 12.0, NAME_H - 6.0);
         let t = Type::text(12.5).semibold().center();
-        self.kit.text(c, kind.name(), t, at, TEXT);
+        self.kit.text(c, designs::all()[i].name(), t, at, TEXT);
     }
 
     fn draw_foot(&self, c: &mut Canvas<'_>, size: (f32, f32), i: Option<usize>) {
@@ -272,7 +382,7 @@ impl Gallery {
         c.fill_rect(foot, Color::rgba(0, 0, 0, 0.14));
         c.fill_rect(Rect::new(0.0, foot.y, w, 1.0), BORDER);
         let Some(i) = i else { return };
-        let kind = self.samples[i].0;
+        let kind = &designs::all()[i];
         let t = Type::text(14.0).semibold();
         let room = w - 2.0 * PAD - 130.0;
         let at = Rect::new(PAD, foot.y + 12.0, room, 22.0);
@@ -329,10 +439,10 @@ impl Gallery {
     }
 
     fn add(&mut self, win: Win, at: usize, place: Option<(i32, i32)>) {
-        let Some(kind) = self.shown().get(at).map(|i| self.samples[*i].0) else {
+        let Some(design) = self.shown().get(at).copied() else {
             return;
         };
-        host::add(kind, place);
+        host::add(design, place);
         self.said = Some("It is on the desktop.".into());
         win.invalidate();
     }
@@ -351,7 +461,7 @@ impl Gallery {
                 let Some(class) = &self.ghost_class else {
                     return;
                 };
-                self.ghost = Ghost::new(&self.kit, class, &*self.samples[*i].1, win)
+                self.ghost = Ghost::new(&self.kit, class, &*self.samples[*i], win)
                     .inspect_err(|e| eprintln!("drag picture: {e}"))
                     .ok();
             }
@@ -366,13 +476,20 @@ impl Gallery {
         }
         let (x, y) = Self::point(win, m);
         let hover = self.hit(Self::size(win), x, y);
-        if hover != self.hover {
+        let on_shelf = match hover {
+            Some(Hit::Shelf(h)) => Some(h),
+            _ => None,
+        };
+        if self.shelf.hover(on_shelf) | (hover != self.hover) {
             self.hover = hover;
             win.invalidate();
         }
     }
 
     fn key(&mut self, win: Win, vk: u16) -> bool {
+        if self.tab == Tab::Themes && self.shelf.key(win, vk) {
+            return true;
+        }
         let n = Self::columns(Self::size(win));
         match vk {
             v if v == VK_LEFT.0 => self.select(win, self.selected.saturating_sub(1)),
@@ -436,8 +553,10 @@ impl WindowHandler for Gallery {
             }
             WM_SIZE => {
                 self.keep_scroll(Self::size(win));
+                self.shelf.keep_scroll(Self::size(win), GRID_Y);
                 win.invalidate();
             }
+            id @ (shelf::PICTURES | shelf::DONE) => self.shelf.told(&self.kit, win, id),
             WM_DPICHANGED => {
                 if let Some((l, t, r, b)) = m.dpi_changed_rect() {
                     win.set_rect_px(l, t, r, b);
@@ -462,6 +581,9 @@ impl WindowHandler for Gallery {
                         }
                     }
                     Some(Hit::Add) => self.add(win, self.selected, None),
+                    Some(Hit::Tab(t)) => self.go(Some(win), t),
+                    Some(Hit::Edit) => host::edit(),
+                    Some(Hit::Shelf(h)) => self.shelf.click(win, h),
                     None => {}
                 }
             }
@@ -490,17 +612,31 @@ impl WindowHandler for Gallery {
                 match self.hit(Self::size(win), x, y) {
                     Some(Hit::Tile(at)) => self.add(win, at, None),
                     Some(Hit::Add) => self.add(win, self.selected, None),
-                    None => {}
+                    Some(Hit::Shelf(shelf::Hit::Tile(i))) => self.shelf.use_at(win, i),
+                    Some(Hit::Shelf(h)) => self.shelf.click(win, h),
+                    Some(Hit::Tab(_) | Hit::Edit) | None => {}
                 }
             }
             WM_MOUSEWHEEL => {
-                self.scroll -= m.wheel_delta() as f32 / 120.0 * 60.0;
-                self.keep_scroll(Self::size(win));
+                let notches = m.wheel_delta() as f32 / 120.0;
+                if self.tab == Tab::Themes {
+                    self.shelf.wheel(Self::size(win), GRID_Y, notches);
+                } else {
+                    self.scroll -= notches * 60.0;
+                    self.keep_scroll(Self::size(win));
+                }
                 win.invalidate();
             }
             WM_KEYDOWN => return self.key(win, m.vkey()).then_some(0),
             WM_CHAR => {
                 if let Some(ch) = char::from_u32(m.wparam as u32).filter(|c| !c.is_control()) {
+                    if self.tab == Tab::Themes {
+                        if self.shelf.typed(ch) {
+                            win.invalidate();
+                            return Some(0);
+                        }
+                        self.go(Some(win), Tab::All);
+                    }
                     self.query.push(ch);
                     self.scroll = 0.0;
                     self.select(win, 0);

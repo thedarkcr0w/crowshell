@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crow_render::{
-    Align, Canvas, Color, Rect, Renderer, TextStyle, WEIGHT_BOLD, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+    Align, Canvas, Color, Face, Line, Rect, Renderer, TextStyle, WEIGHT_BOLD, WEIGHT_NORMAL,
+    WEIGHT_SEMIBOLD,
 };
 use crow_theme::{BORDER, FONT, FONT_DISPLAY, FONT_ICONS, HIGHLIGHT};
 use crow_ui::menu::Entry;
@@ -14,6 +15,7 @@ use crow_win32::input::Pointer;
 use crow_win32::{PxRect, Win};
 
 use crate::host::{self, Shared};
+use crate::options::Control;
 use crate::store::Opts;
 
 /// The kinds of gadgets, in the gallery's order.
@@ -28,10 +30,18 @@ pub enum Kind {
     Drives,
     Puzzle,
     Bin,
+    Time,
+    Visual,
+    Month,
+    Song,
+    Words,
+    Launcher,
+    Frame,
+    Strip,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Calendar,
         Kind::Clock,
         Kind::Meter,
@@ -41,6 +51,14 @@ impl Kind {
         Kind::Drives,
         Kind::Puzzle,
         Kind::Bin,
+        Kind::Time,
+        Kind::Visual,
+        Kind::Month,
+        Kind::Song,
+        Kind::Words,
+        Kind::Launcher,
+        Kind::Frame,
+        Kind::Strip,
     ];
 
     /// Its name in `gadgets.ini` and on the command line.
@@ -55,6 +73,14 @@ impl Kind {
             Kind::Drives => "drives",
             Kind::Puzzle => "puzzle",
             Kind::Bin => "bin",
+            Kind::Time => "time",
+            Kind::Visual => "visual",
+            Kind::Month => "month",
+            Kind::Song => "song",
+            Kind::Words => "words",
+            Kind::Launcher => "launcher",
+            Kind::Frame => "picture",
+            Kind::Strip => "strip",
         }
     }
 
@@ -73,6 +99,14 @@ impl Kind {
             Kind::Drives => "Drives",
             Kind::Puzzle => "Picture Puzzle",
             Kind::Bin => "Recycle Bin",
+            Kind::Time => "Time",
+            Kind::Visual => "Visualizer",
+            Kind::Month => "Calendar",
+            Kind::Song => "Now Playing",
+            Kind::Words => "Words",
+            Kind::Launcher => "Launcher",
+            Kind::Frame => "Picture",
+            Kind::Strip => "PC Line",
         }
     }
 
@@ -87,6 +121,14 @@ impl Kind {
             Kind::Drives => "How much space is left on each drive.",
             Kind::Puzzle => "Put the picture back together.",
             Kind::Bin => "Drop files here to delete them.",
+            Kind::Time => "The time, in type.",
+            Kind::Visual => "What the music looks like.",
+            Kind::Month => "The month, in type.",
+            Kind::Song => "The song that is playing.",
+            Kind::Words => "Words on the desktop.",
+            Kind::Launcher => "Programs, folders and files to open. Drop some on it.",
+            Kind::Frame => "A picture, or an animated one, in a frame.",
+            Kind::Strip => "Processor, memory and network in one thin line.",
         }
     }
 
@@ -101,6 +143,14 @@ impl Kind {
             Kind::Drives => Box::new(crate::drives::Drives::new()),
             Kind::Puzzle => Box::new(crate::puzzle::Puzzle::new(opts)),
             Kind::Bin => Box::new(crate::bin::Bin::new()),
+            Kind::Time => Box::new(crate::time::Time::new(kit, opts)),
+            Kind::Visual => Box::new(crate::visual::Visual::new(kit, opts)),
+            Kind::Month => Box::new(crate::month::Month::new(kit, opts)),
+            Kind::Song => Box::new(crate::song::Song::new(kit, opts)),
+            Kind::Words => Box::new(crate::words::Words::new(kit, opts)),
+            Kind::Launcher => Box::new(crate::launcher::Launcher::new(opts)),
+            Kind::Frame => Box::new(crate::picture::Picture::new(kit, opts)),
+            Kind::Strip => Box::new(crate::strip::Strip::new(kit, opts)),
         }
     }
 
@@ -211,6 +261,25 @@ pub trait Gadget {
     /// An entry of [`Gadget::settings`] was picked.
     fn pick(&mut self, _cx: &mut Cx<'_>, _id: usize) {}
 
+    /// All of it takes the mouse, also where nothing is drawn.
+    fn solid(&self) -> bool {
+        false
+    }
+
+    /// What can be set in the options' panel ([`crate::options`]); none: it has no panel.
+    fn controls(&self, _opts: &Opts) -> Vec<Control> {
+        Vec::new()
+    }
+
+    /// Its settings (`cx.opts`) were changed from outside: read them again.
+    fn reload(&mut self, _cx: &mut Cx<'_>) {}
+
+    /// The smallest and largest size it can be made ([`Gadget::resize`]), when that is not
+    /// a matter of scale.
+    fn free_size(&self) -> Option<((f32, f32), (f32, f32))> {
+        None
+    }
+
     /// It has buttons and an edge of its own: no buttons beside it, no size in its menu.
     fn own_buttons(&self) -> bool {
         false
@@ -280,6 +349,11 @@ impl Cx<'_> {
 
     pub fn is_paused(&self) -> bool {
         self.shared.paused.borrow().contains(&self.id)
+    }
+
+    /// Shows the gadget's options.
+    pub fn open_options(&self) {
+        self.win.post(crate::frame::OPTIONS, 0, 0);
     }
 
     /// Takes the gadget off the desktop.
@@ -421,6 +495,8 @@ impl Type {
 pub struct Kit {
     pub r: Renderer,
     styles: RefCell<HashMap<Type, Rc<TextStyle>>>,
+    /// Lines of large type ([`Kit::line`]).
+    lines: RefCell<HashMap<String, Rc<Line>>>,
 }
 
 impl Kit {
@@ -428,7 +504,27 @@ impl Kit {
         Ok(Self {
             r: Renderer::new()?,
             styles: Default::default(),
+            lines: Default::default(),
         })
+    }
+
+    /// A line of text set in a font, kept for the next time.
+    pub fn line(&self, s: &str, f: &Face) -> Option<Rc<Line>> {
+        let key = format!(
+            "{s}\n{}|{}|{}|{}|{}|{}|{}",
+            f.family, f.size, f.weight, f.spacing, f.tabular, f.italic, f.stretch
+        );
+        if let Some(l) = self.lines.borrow().get(&key) {
+            return Some(l.clone());
+        }
+        let l = self.r.line(s, f, None);
+        let l = Rc::new(l.inspect_err(|e| eprintln!("text: {e}")).ok()?);
+        let mut all = self.lines.borrow_mut();
+        if all.len() > 250 {
+            all.clear(); // times of the day add up
+        }
+        all.insert(key, l.clone());
+        Some(l)
     }
 
     pub fn style(&self, t: Type) -> Option<Rc<TextStyle>> {

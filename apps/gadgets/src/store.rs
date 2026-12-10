@@ -24,6 +24,10 @@ impl Opts {
         self.0.remove(key);
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
     pub fn number(&self, key: &str) -> Option<f32> {
         self.get(key)?.parse().ok()
     }
@@ -95,6 +99,8 @@ impl Item {
 pub struct Store {
     /// Each with an id that lasts as long as the process.
     pub items: Vec<(u32, Item)>,
+    /// What goes for all of them ("[desktop]").
+    pub desktop: Opts,
     /// Sections this version does not know, kept as they are.
     unknown: String,
     next: u32,
@@ -162,11 +168,17 @@ impl Store {
         let mut s = Self::default();
         // Whether the section being read is one we know.
         let mut known = None;
+        let mut desktop = false;
         for line in text.trim_start_matches('\u{FEFF}').lines() {
             let line = line.trim();
             if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 let kind = Kind::from_key(name);
                 known = Some(kind.is_some());
+                desktop = name == "desktop";
+                if desktop {
+                    known = Some(true);
+                    continue;
+                }
                 if let Some(kind) = kind {
                     s.add(Item::new(kind));
                     continue;
@@ -176,6 +188,11 @@ impl Store {
                 Some(false) => {
                     s.unknown.push_str(line);
                     s.unknown.push('\n');
+                }
+                Some(true) if desktop => {
+                    if let Some((k, v)) = line.split_once('=') {
+                        s.desktop.set(k.trim(), unescape(v.trim()));
+                    }
                 }
                 Some(true) => {
                     if let (Some((k, v)), Some((_, item))) =
@@ -192,6 +209,12 @@ impl Store {
 
     pub fn to_text(&self) -> String {
         let mut out = String::from("# CrowShell's gadgets.\n");
+        if !self.desktop.0.is_empty() {
+            out.push_str("\n[desktop]\n");
+            for (k, v) in &self.desktop.0 {
+                out.push_str(&format!("{k} = {}\n", escape(v)));
+            }
+        }
         for (_, i) in &self.items {
             out.push_str(&format!("\n[{}]\n", i.kind.key()));
             let mut line = |k: &str, v: &str| out.push_str(&format!("{k} = {}\n", escape(v)));
@@ -285,5 +308,14 @@ mod tests {
         assert_eq!(s.items[0].1.opts.get("face"), Some("night"));
         let again = Store::parse(&s.to_text());
         assert_eq!(again.unknown.trim(), "[radio]\nstation = 3");
+    }
+
+    #[test]
+    fn what_goes_for_all_is_no_gadget() {
+        let s = Store::parse("[desktop]\nlock = yes\n[clock]\nface = night\n");
+        assert_eq!(s.items.len(), 1);
+        let again = Store::parse(&s.to_text());
+        assert!(again.desktop.is_on("lock", false));
+        assert_eq!(again.items.len(), 1);
     }
 }

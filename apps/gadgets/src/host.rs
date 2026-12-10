@@ -14,16 +14,27 @@ use crow_win32::{
     Hwnd, Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions,
 };
 
+use crate::designs;
 use crate::frame::{self, Frame};
 use crate::gadget::{Kind, Kit};
+use crate::layout::{Bar, Guides};
+use crate::place::{self, Edge, Place};
 use crate::store::{Item, Store};
 
-pub const CLASS: &str = "CrowShell.Gadgets";
+/// The host's window class. In a check (with a file of its own) another one: it must not
+/// find the user's gadgets.
+fn class() -> &'static str {
+    match std::env::var_os("CROWSHELL_GADGETS_FILE") {
+        None => "CrowShell.Gadgets",
+        Some(_) => "CrowShell.GadgetsCheck",
+    }
+}
+
 const GADGET_CLASS: &str = "CrowShell.Gadget";
 const MENU_CLASS: &str = "CrowShell.GadgetMenu";
 
 const START: u32 = WM_APP + 1;
-/// Add a gadget: `wparam` is its kind (in [`Kind::ALL`]), `lparam` where ([`pack`]).
+/// Add a gadget: `wparam` is its design (in [`designs::all`]), `lparam` where ([`pack`]).
 pub const ADD: u32 = WM_APP + 2;
 /// Take a gadget (`wparam`, its id) off the desktop.
 pub const CLOSE: u32 = WM_APP + 3;
@@ -35,6 +46,11 @@ pub const PAUSED: u32 = WM_APP + 5;
 /// (Windows 7's Win+G); once more puts them back.
 const FRONT: u32 = WM_APP + 7;
 const EVENTS: u32 = WM_APP + 6;
+/// Edit the layout, and stop it.
+pub const EDIT: u32 = WM_APP + 8;
+pub const EDIT_END: u32 = WM_APP + 9;
+/// Show other gadgets ([`crate::themes::swap`]); `wparam` 1: keep those there are.
+const LOAD: u32 = WM_APP + 10;
 
 /// A point of the screens in a message.
 fn pack(at: Option<(i32, i32)>) -> isize {
@@ -64,6 +80,9 @@ pub struct Shared {
     pub hidden: bool,
     /// `CROWSHELL_DEBUG`: frames are traced to stderr.
     pub trace: bool,
+    /// The layout is being edited.
+    pub editing: Cell<bool>,
+    pub guides: RefCell<Guides>,
     menu: RefCell<Option<(Window, WindowClass, Mailbox)>>,
 }
 
@@ -78,8 +97,28 @@ impl Shared {
             display_on: Cell::new(true),
             hidden: std::env::var("CROWSHELL_TEST_MONITOR").is_ok_and(|v| v == "none"),
             trace: std::env::var_os("CROWSHELL_DEBUG").is_some(),
+            editing: Cell::new(false),
+            guides: Default::default(),
             menu: RefCell::new(None),
         })
+    }
+
+    /// Gadgets stay where they are.
+    pub fn locked(&self) -> bool {
+        self.store.borrow().desktop.is_on("lock", false)
+    }
+
+    /// The grid gadgets keep to while the layout is edited, in pixels; 0: none.
+    pub fn grid(&self) -> i32 {
+        let n = self.store.borrow().desktop.number("grid");
+        n.map_or(crate::layout::GRID, |n| n as i32)
+    }
+
+    /// Changes a setting that goes for all gadgets.
+    pub fn set_desktop(&self, key: &str, value: &str) {
+        let mut s = self.store.borrow_mut();
+        s.desktop.set(key, value);
+        s.save();
     }
 
     /// The menu's window, made when it is first needed.
@@ -120,12 +159,17 @@ struct Arrival {
     asked: bool,
 }
 
+/// A gadget to add: its design, and where its middle goes.
+pub type Added = (usize, Option<(i32, i32)>);
+
 struct Host {
     shared: Rc<Shared>,
     class: WindowClass,
     windows: HashMap<u32, Window>,
     /// What to add first.
-    first: Option<(Kind, Option<(i32, i32)>)>,
+    first: Option<Added>,
+    /// The bar that says that the layout is edited.
+    bar: Option<(Window, WindowClass)>,
     _display: Option<DisplayWatch>,
     /// Windows coming to the front, closing or moving may uncover a paused gadget.
     hooks: Vec<WinEventHook>,
@@ -156,6 +200,38 @@ impl Host {
         }
     }
 
+    /// Adds a gadget of the gallery's.
+    fn add_design(&mut self, design: usize, at: Option<(i32, i32)>) {
+        let Some(d) = designs::all().get(design) else {
+            return;
+        };
+        let mut item = d.item();
+        if let (Kind::Visual, "edge", None) = (d.kind, d.design, at)
+            && let Some(s) = place::screens().first()
+        {
+            item.place = Some(Place::at(s, (Edge::Middle, 0), (Edge::Far, 0)));
+        }
+        self.add(item, at);
+    }
+
+    fn set_editing(&mut self, on: bool) {
+        if self.shared.editing.replace(on) == on {
+            return;
+        }
+        self.front = false;
+        self.bar = if on {
+            Bar::open(self.shared.clone())
+                .inspect_err(|e| eprintln!("edit bar: {e}"))
+                .ok()
+        } else {
+            self.shared.guides.borrow_mut().hide();
+            None
+        };
+        for w in self.windows.values() {
+            w.win().post(frame::EDITING, usize::from(on), 0);
+        }
+    }
+
     fn add(&mut self, item: Item, at: Option<(i32, i32)>) {
         let id = self.shared.store.borrow_mut().add(item);
         self.open(id, Arrival { at, asked: true });
@@ -169,8 +245,8 @@ impl Host {
         for id in ids {
             self.open(id, Arrival::default());
         }
-        if let Some((kind, at)) = self.first.take() {
-            self.add(Item::new(kind), at);
+        if let Some((design, at)) = self.first.take() {
+            self.add_design(design, at);
         }
     }
 
@@ -225,10 +301,25 @@ impl WindowHandler for Host {
             }
             START => self.start(),
             ADD => {
-                if let Some(kind) = Kind::ALL.get(m.wparam) {
-                    self.add(Item::new(*kind), unpack(m.lparam));
+                self.add_design(m.wparam, unpack(m.lparam));
+            }
+            LOAD => {
+                let swapped = {
+                    let mut s = self.shared.store.borrow_mut();
+                    crate::themes::swap(&mut s, m.wparam != 0)
+                };
+                if swapped {
+                    self.set_editing(false);
+                    self.windows.clear();
+                    self.start();
+                    self.set_hooks(win);
+                    if self.windows.is_empty() {
+                        post_quit(0);
+                    }
                 }
             }
+            EDIT => self.set_editing(true),
+            EDIT_END => self.set_editing(false),
             CLOSE => {
                 let id = m.wparam as u32;
                 self.windows.remove(&id);
@@ -278,6 +369,7 @@ impl WindowHandler for Host {
             WM_PAINT => win.paint(|| ()),
             WM_DESTROY => {
                 self.shared.host.set(None);
+                self.bar = None;
                 self.windows.clear();
                 post_quit(0);
             }
@@ -288,15 +380,21 @@ impl WindowHandler for Host {
 }
 
 /// Shows the gadgets, and one more if asked; a process that already does is told instead.
-pub fn run(add: Option<(Kind, Option<(i32, i32)>)>) -> crow_win32::Result<()> {
+pub fn run(add: Option<Added>, load: Option<bool>) -> crow_win32::Result<()> {
     if tell(add) {
+        if let (Some(keep), Some(h)) = (load, Hwnd::find_by_class(class())) {
+            h.post(LOAD, usize::from(keep), 0);
+        }
         return Ok(());
     }
-    let Some(_only) = Only::one("Local\\CrowShell.Gadgets", 3000) else {
+    let Some(_only) = Only::one(&format!("Local\\{}", class()), 3000) else {
         tell(add);
         return Ok(());
     };
-    let store = Store::load();
+    let mut store = Store::load();
+    if let Some(keep) = load {
+        crate::themes::swap(&mut store, keep);
+    }
     if store.items.is_empty() && add.is_none() {
         return Ok(());
     }
@@ -305,12 +403,13 @@ pub fn run(add: Option<(Kind, Option<(i32, i32)>)>) -> crow_win32::Result<()> {
         return Ok(());
     }
     crow_ui::glass::load();
-    let class = WindowClass::register(CLASS)?;
+    let class = WindowClass::register(class())?;
     let host = Host {
         shared: Rc::new(Shared::new(store)?),
         class: WindowClass::register_with(GADGET_CLASS, true)?,
         windows: HashMap::new(),
         first: add,
+        bar: None,
         _display: None,
         hooks: Vec::new(),
         front: false,
@@ -324,46 +423,70 @@ pub fn run(add: Option<(Kind, Option<(i32, i32)>)>) -> crow_win32::Result<()> {
 }
 
 /// Whether another process hosts the gadgets; it adds the one asked for.
-fn tell(add: Option<(Kind, Option<(i32, i32)>)>) -> bool {
-    let Some(h) = Hwnd::find_by_class(CLASS) else {
+fn tell(add: Option<Added>) -> bool {
+    let Some(h) = Hwnd::find_by_class(class()) else {
         return false;
     };
-    if let Some((kind, at)) = add
-        && let Some(i) = Kind::ALL.iter().position(|k| *k == kind)
-    {
+    if let Some((design, at)) = add {
         h.allow_foreground(); // a new note takes the keyboard
-        h.post(ADD, i, pack(at));
+        h.post(ADD, design, pack(at));
     }
     true
 }
 
-/// Adds a gadget to the desktop, starting the process that hosts them if it is not there.
-pub fn add(kind: Kind, at: Option<(i32, i32)>) {
-    if tell(Some((kind, at))) {
+/// Has the arrangement that was made ready take the desktop ([`crate::themes::apply`]).
+pub fn load(keep_before: bool) {
+    if let Some(h) = Hwnd::find_by_class(class()) {
+        h.post(LOAD, usize::from(keep_before), 0);
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut args = format!("--add {}", kind.key());
+    let arg = if keep_before { "--load" } else { "--load-back" };
+    if let Err(e) = crow_win32::shell::run(&exe.to_string_lossy(), arg) {
+        eprintln!("theme not shown: {e}");
+    }
+}
+
+/// Edits the layout.
+pub fn edit() {
+    if let Some(h) = Hwnd::find_by_class(class()) {
+        h.allow_foreground();
+        h.post(EDIT, 0, 0);
+    }
+}
+
+/// Adds a gadget to the desktop, starting the process that hosts them if it is not there.
+pub fn add(design: usize, at: Option<(i32, i32)>) {
+    if tell(Some((design, at))) {
+        return;
+    }
+    let Some(d) = designs::all().get(design) else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut args = format!("--add {}", d.key());
     if let Some((x, y)) = at {
         args.push_str(&format!(" {x} {y}"));
     }
     if let Err(e) = crow_win32::shell::run(&exe.to_string_lossy(), &args) {
-        eprintln!("{} not added: {e}", kind.name());
+        eprintln!("{} not added: {e}", d.name());
     }
 }
 
 /// Brings the gadgets in front of the windows, or puts them back.
 pub fn front() {
-    if let Some(h) = Hwnd::find_by_class(CLASS) {
+    if let Some(h) = Hwnd::find_by_class(class()) {
         h.post(FRONT, 0, 0);
     }
 }
 
 /// Closes the gadgets (they come back at the next start).
 pub fn quit() {
-    if let Some(h) = Hwnd::find_by_class(CLASS) {
+    if let Some(h) = Hwnd::find_by_class(class()) {
         h.post(WM_CLOSE, 0, 0);
     }
 }

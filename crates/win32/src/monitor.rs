@@ -100,6 +100,20 @@ pub struct Named {
     pub primary: bool,
 }
 
+/// The dots per inch of the display at a point, or nearest to it.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shellscalingapi/nf-shellscalingapi-getdpiformonitor>
+pub fn dpi_at(x: i32, y: i32) -> u32 {
+    use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let (mut dx, mut dy) = (0, 0);
+    // SAFETY: plain values and out-pointers that outlive the call.
+    let ok = unsafe {
+        let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok()
+    };
+    if ok && dx > 0 { dx } else { 96 }
+}
+
 /// Every display with its name, the primary one first.
 pub fn named() -> Vec<Named> {
     let mut v: Vec<Named> = handles()
