@@ -42,6 +42,9 @@ const EVENTS: u32 = WM_APP + 6;
 pub const LIVE: u32 = WM_APP + 8;
 /// Add the sidebar: `lparam` is where ([`pack`]), or nowhere in particular.
 const SIDEBAR: u32 = WM_APP + 10;
+/// Gadgets that let clicks through don't (`wparam` 1), or do again: the gallery is open, where
+/// one may want to change that.
+const TOUCH: u32 = WM_APP + 11;
 /// A gadget wants to know of the PC, or may be seen again.
 pub const LIVE_LOOK: u32 = WM_APP + 9;
 
@@ -284,6 +287,11 @@ impl WindowHandler for Host {
                     self.add(Item::new(*kind), unpack(m.lparam));
                 }
             }
+            TOUCH => {
+                for w in self.windows.values() {
+                    w.win().post(frame::TOUCH, m.wparam, 0);
+                }
+            }
             SIDEBAR => self.add_sidebar(unpack(m.lparam)),
             CLOSE => {
                 let id = m.wparam as u32;
@@ -436,6 +444,13 @@ pub fn add_sidebar(at: Option<(i32, i32)>) {
     let args = format!("--add {}", crate::sidebar::KEY);
     if let Err(e) = crow_win32::shell::run(&exe.to_string_lossy(), &args) {
         eprintln!("the sidebar not added: {e}");
+    }
+}
+
+/// Has every gadget take clicks, or only those that otherwise do.
+pub fn touch(on: bool) {
+    if let Some(h) = Hwnd::find_by_class(CLASS) {
+        h.post(TOUCH, usize::from(on), 0);
     }
 }
 

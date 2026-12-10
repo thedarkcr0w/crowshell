@@ -31,6 +31,9 @@ pub const RAISE: u32 = WM_APP + 52;
 /// What the gadget asked of the PC is there ([`Gadget::fresh`]); from the host.
 pub const FRESH: u32 = WM_APP + 53;
 
+/// Take clicks (`wparam` 1) even if they go through otherwise; from the host.
+pub const TOUCH: u32 = WM_APP + 54;
+
 const MARGIN: f32 = 36.0;
 /// How far the mouse moves before a press is a drag, in pixels.
 const SLACK: i32 = 4;
@@ -44,6 +47,9 @@ const STRIP_GAP: f32 = 4.0;
 const M_TOP: usize = 1;
 const M_ADD: usize = 2;
 const M_CLOSE: usize = 3;
+const M_THROUGH: usize = 4;
+/// In a gadget's settings: clicks go through it.
+const THROUGH: &str = "through";
 const M_SIZE: usize = 10;
 const M_OPACITY: usize = 20;
 
@@ -345,6 +351,7 @@ impl Frame {
         self.render(win);
         win.set_visible(!self.shared.hidden);
         win.set_layer(self.layer());
+        self.let_through(win, true);
         if self.take_focus && std::env::var_os("CROWSHELL_TEST_MONITOR").is_none() {
             // The messages of it come while this one is being handled.
             if win.show_and_activate() {
@@ -405,6 +412,12 @@ impl Frame {
     fn raise(&mut self, win: Win, on: bool) {
         self.raised = on;
         win.set_layer(self.layer());
+        self.let_through(win, !on);
+    }
+
+    /// Lets clicks through, if the user wants that of this gadget.
+    fn let_through(&self, win: Win, on: bool) {
+        win.set_click_through(on && self.item.opts.is_on(THROUGH, false));
     }
 
     fn set_focus(&mut self, win: Win, on: bool) {
@@ -697,6 +710,9 @@ impl Frame {
                 .collect(),
         ));
         v.push(choice(M_TOP, "Always on top", self.item.top));
+        let through = self.item.opts.is_on(THROUGH, false);
+        let label = "Clicks go through it, unless Gadgets is open";
+        v.push(choice(M_THROUGH, label, through));
         v.push(Entry::Separator);
         let item = |id, glyph, label: &str| Entry::Item {
             id,
@@ -727,6 +743,12 @@ impl Frame {
                 self.item.top = !self.item.top;
                 self.save();
                 win.set_layer(self.layer());
+            }
+            M_THROUGH => {
+                let on = !self.item.opts.is_on(THROUGH, false);
+                self.item.opts.set_on(THROUGH, on);
+                self.save();
+                self.let_through(win, true);
             }
             M_ADD => crate::gallery::launch(),
             M_CLOSE => self.ask_close(),
@@ -764,6 +786,7 @@ impl WindowHandler for Frame {
                     self.raise(win, m.wparam != 0);
                 }
             }
+            TOUCH => self.let_through(win, m.wparam == 0),
             id if id == crow_ui::glass::changed() && id != 0 => {
                 crow_ui::glass::load();
                 self.render(win);

@@ -4,6 +4,7 @@
 use crow_render::{Canvas, Rect};
 
 use crate::gadget::{Gadget, Kind, Kit, Look};
+use crate::pictures::Scene;
 use crate::store::Opts;
 
 /// Its name on the command line.
@@ -61,18 +62,34 @@ impl Sample {
         }
         c.set_origin(0.0, 0.0);
     }
+}
 
-    /// As small as `r` takes; the origin is where `r` counts from.
-    pub fn draw_small(&self, c: &mut Canvas<'_>, kit: &Kit, r: Rect) {
+/// What the gallery shows of it: a desktop with the sidebar at its edge.
+pub struct Preview(Sample);
+
+impl Preview {
+    pub fn new(kit: &Kit) -> Self {
+        Self(Sample::new(kit))
+    }
+}
+
+impl Gadget for Preview {
+    fn size(&self) -> (f32, f32) {
+        let h = self.0.size().1 + 80.0;
+        (h * 1.4, h)
+    }
+
+    fn draw(&self, c: &mut Canvas<'_>, kit: &Kit, look: Look) {
         let (w, h) = self.size();
-        let s = (r.w / w).min(r.h / h);
-        let x = r.x + (r.w - w * s) / 2.0;
-        let mut y = r.y + (r.h - h * s) / 2.0;
-        for g in &self.0 {
-            c.set_origin(x, y);
-            c.scaled((0.0, 0.0), (s, s), |c| g.draw(c, kit, Look::default()));
-            y += (g.size().1 + GAP) * s;
+        let all = Rect::new(0.0, 0.0, w, h);
+        c.clip(all, |c| Scene::Dusk.draw(c, all));
+        c.stroke_round_rect(all, 8.0, crate::gadget::white(0.5), 6.0);
+        let at = w - self.0.size().0 - 40.0;
+        let mut y = 40.0;
+        for g in &self.0.0 {
+            // Moved without `set_origin`, which would not be where this is drawn.
+            c.moved(at, y, |c| g.draw(c, kit, look));
+            y += g.size().1 + GAP;
         }
-        c.set_origin(0.0, 0.0);
     }
 }

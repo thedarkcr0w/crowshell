@@ -1932,7 +1932,7 @@ impl Gadget for Watch {
                 n ^= n << 13;
                 n ^= n >> 17;
                 n ^= n << 5;
-                let n = n & 0xFF;
+                let n = n >> 8 & 0xFF;
                 let rough = (n as f32 / 255.0 - 0.5) * 0.7;
                 (at + by * (w + rough)).clamp(0.01, 1.0)
             };

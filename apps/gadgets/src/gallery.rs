@@ -13,6 +13,7 @@ use crow_win32::{
 
 use crate::gadget::{Gadget, Kind, Kit, Look, Type};
 use crate::host;
+use crate::sidebar;
 use crate::store::Opts;
 
 const CLASS: &str = "CrowShell.Gallery";
@@ -36,7 +37,7 @@ pub struct Gallery {
     caption: Caption,
     surface: Option<Surface>,
     opaque: bool,
-    samples: Vec<(Kind, Box<dyn Gadget>)>,
+    samples: Vec<(Offer, Box<dyn Gadget>)>,
     query: String,
     /// The kinds there are ([`Kind::group`]), and which is shown; all of them at first.
     groups: Vec<&'static str>,
@@ -52,6 +53,44 @@ pub struct Gallery {
     /// What was added last.
     said: Option<String>,
     tracking: bool,
+}
+
+/// What can be added.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Offer {
+    One(Kind),
+    /// Several at once, at the edge of the display.
+    Sidebar,
+}
+
+impl Offer {
+    fn name(self) -> &'static str {
+        match self {
+            Offer::One(k) => k.name(),
+            Offer::Sidebar => "Sidebar",
+        }
+    }
+
+    fn group(self) -> &'static str {
+        match self {
+            Offer::One(k) => k.group(),
+            Offer::Sidebar => Kind::Cpu.group(),
+        }
+    }
+
+    fn about(self) -> &'static str {
+        match self {
+            Offer::One(k) => k.about(),
+            Offer::Sidebar => "The PC's meters, one below the other at the edge of the display.",
+        }
+    }
+
+    fn add(self, at: Option<(i32, i32)>) {
+        match self {
+            Offer::One(k) => host::add(k, at),
+            Offer::Sidebar => host::add_sidebar(at),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,10 +164,11 @@ fn chip() -> Type {
 impl Gallery {
     pub fn new() -> crow_render::Result<Self> {
         let kit = Kit::new()?;
-        let samples: Vec<(Kind, Box<dyn Gadget>)> = Kind::ALL
+        let mut samples: Vec<(Offer, Box<dyn Gadget>)> = Kind::ALL
             .into_iter()
-            .map(|k| (k, k.sample(&kit, &Opts::default())))
+            .map(|k| (Offer::One(k), k.sample(&kit, &Opts::default())))
             .collect();
+        samples.push((Offer::Sidebar, Box::new(sidebar::Preview::new(&kit))));
         let mut groups = Vec::new();
         for (k, _) in &samples {
             if !groups.contains(&k.group()) {
@@ -153,6 +193,13 @@ impl Gallery {
             said: None,
             tracking: false,
         })
+    }
+
+    /// Shows those of one kind ([`Kind::group`]), `scroll` DIPs down.
+    pub fn show(&mut self, group: &str, scroll: f32) {
+        self.group = self.groups.iter().position(|g| *g == group);
+        self.scroll = scroll;
+        self.keep_scroll(SIZE);
     }
 
     /// The gadgets that match what was typed, as places in `samples`.
@@ -384,7 +431,7 @@ impl Gallery {
         let Some(kind) = self.shown().get(at).map(|i| self.samples[*i].0) else {
             return;
         };
-        host::add(kind, place);
+        kind.add(place);
         self.said = Some("It is on the desktop.".into());
         win.invalidate();
     }
@@ -564,7 +611,10 @@ impl WindowHandler for Gallery {
                     self.select(win, 0);
                 }
             }
-            WM_DESTROY => post_quit(0),
+            WM_DESTROY => {
+                host::touch(false);
+                post_quit(0);
+            }
             _ => return None,
         }
         Some(0)
@@ -603,6 +653,7 @@ pub fn run() -> crow_win32::Result<()> {
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(Gallery::new()?))?;
+    host::touch(true);
     match test_area {
         Some(area) => window.show_inactive_in(area),
         None => window.show(),

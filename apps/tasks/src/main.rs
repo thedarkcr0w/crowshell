@@ -1584,8 +1584,12 @@ fn main() -> ExitCode {
         [flag, name, what] if flag == "--service" => {
             std::process::exit(sysviews::command(name, what) as i32);
         }
-        [] => run(None),
-        [page] if Page::from_key(page).is_some() => run(Page::from_key(page)),
+        [] => run(None, None),
+        [page] if Page::from_key(page).is_some() => run(Page::from_key(page), None),
+        // What it shows of the PC: cpu, memory, disk, network, gpu.
+        [page, device] if page == Page::Performance.key() => {
+            run(Some(Page::Performance), perf_page::Device::from_key(device))
+        }
         _ => {
             eprintln!("usage: crowshell-tasks [page | --snapshot out.png]");
             return ExitCode::from(2);
@@ -1601,7 +1605,7 @@ fn main() -> ExitCode {
 }
 
 /// Opens the window, on `page` or on the one chosen in its Settings.
-fn run(page: Option<Page>) -> crow_win32::Result<()> {
+fn run(page: Option<Page>, device: Option<perf_page::Device>) -> crow_win32::Result<()> {
     let class = WindowClass::register_with(CLASS, true)?;
     let opts = WindowOptions {
         title: "Tasks".into(),
@@ -1613,6 +1617,9 @@ fn run(page: Option<Page>) -> crow_win32::Result<()> {
     let mut model = Model::new()?;
     if let Some(p) = page {
         model.open_page(p);
+    }
+    if let Some(d) = device {
+        model.perf.device = d;
     }
     let app = App {
         model,

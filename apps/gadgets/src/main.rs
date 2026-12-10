@@ -138,7 +138,11 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
         .unwrap_or_else(dpi::system_dpi);
     let px = |v: f32| dpi::to_px(v, d) as u32;
     if what == Some("gallery") {
-        let g = gallery::Gallery::new()?;
+        let mut g = gallery::Gallery::new()?;
+        // `CROWSHELL_SNAPSHOT_GROUP="This PC"`, `CROWSHELL_SNAPSHOT_SCROLL=200`.
+        let env = |name| std::env::var(name).unwrap_or_default();
+        let scroll = env("CROWSHELL_SNAPSHOT_SCROLL").parse().unwrap_or(0.0);
+        g.show(&env("CROWSHELL_SNAPSHOT_GROUP"), scroll);
         let (w, h) = gallery::SIZE;
         return g_snapshot(&g, out, (px(w), px(h)), d);
     }

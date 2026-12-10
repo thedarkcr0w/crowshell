@@ -451,7 +451,8 @@ const JOBS: [(u32, Duration); 10] = [
     (bits::GPU, Duration::from_secs(24 * 3600)),
     (bits::SPACE, Duration::from_secs(60)),
     (bits::DISK_HEAT, Duration::from_secs(60)),
-    (bits::HEAT, Duration::from_secs(10)),
+    // Costs WMI's host 18 ms each time, on Gigabyte's boards.
+    (bits::HEAT, Duration::from_secs(15)),
     (bits::FANS, Duration::from_secs(30)),
     (bits::NETWORK, Duration::from_secs(60)),
     (bits::TODAY, Duration::from_secs(300)),
@@ -818,6 +819,24 @@ mod tests {
             "Core i7-9700K"
         );
         assert_eq!(short("NVIDIA GeForce RTX 4090"), "RTX 4090");
+    }
+
+    /// Reads only, for half a minute: what there is to see on this PC.
+    #[test]
+    #[ignore = "shows what this PC says"]
+    fn shows_this_pc() {
+        let mut s = Sources::default();
+        let all = u32::MAX & !bits::BATTERIES & !bits::PC;
+        s.read(all);
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_secs(8));
+            let t = Instant::now();
+            let (mut now, _) = s.read(all);
+            let took = t.elapsed();
+            now.programs.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+            now.programs.truncate(4);
+            println!("{took:?} {now:#?}");
+        }
     }
 
     /// Reads only.
