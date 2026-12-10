@@ -4780,6 +4780,16 @@ fn start_startup_apps() {
         }
         let _ = std::fs::write(m, id.to_string());
     }
+    let _ = std::thread::Builder::new()
+        .name("network-drives".into())
+        .spawn(|| {
+            for (d, r) in crow_win32::netdrives::all_again() {
+                match r {
+                    Ok(()) => eprintln!("supervisor: {} is connected", d.letter),
+                    Err(e) => eprintln!("supervisor: {} is not connected: {e}", d.letter),
+                }
+            }
+        });
     // Settings > Startup apps: they may wait a little.
     let wait = crow_config::Settings::load().startup_delay;
     let _ = std::thread::Builder::new()

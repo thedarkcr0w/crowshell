@@ -110,6 +110,7 @@ use crow_win32::copying;
 use crow_win32::dwm;
 use crow_win32::files::{self, Known};
 use crow_win32::msg::{self, *};
+use crow_win32::netdrives;
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
 
 use listing::{Entry, Sort};
@@ -409,6 +410,8 @@ struct Model {
     st: Styles,
     sidebar: Vec<SideLine>,
     drives: Vec<files::Drive>,
+    /// Network drives that are kept, but not connected now.
+    offline: Vec<netdrives::Drive>,
     cwd: PathBuf,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
@@ -555,6 +558,7 @@ impl Model {
             st,
             sidebar: Vec::new(),
             drives: files::drives(),
+            offline: Vec::new(),
             cwd: PathBuf::new(),
             back: Vec::new(),
             forward: Vec::new(),
@@ -695,6 +699,15 @@ impl Model {
                 space: d.free.zip(d.total),
             }));
         }
+        for d in &self.offline {
+            let name = d.folder.rsplit('\\').next().unwrap_or(&d.folder);
+            s.push(SideLine::Place(Place {
+                glyph: '\u{E8CE}',
+                label: format!("{name} ({}) not connected", d.letter),
+                path: PathBuf::from(format!("{}\\", d.letter)),
+                space: None,
+            }));
+        }
         self.sidebar = s;
         self.side_scroll = 0.0;
     }
@@ -713,6 +726,24 @@ impl Model {
         before
             .iter()
             .any(|d| gone(&d.root) && self.cwd.starts_with(&d.root))
+    }
+
+    /// Network drives that are not connected.
+    fn set_offline(&mut self, offline: Vec<netdrives::Drive>) {
+        if offline != self.offline {
+            self.offline = offline;
+            let scroll = self.side_scroll;
+            self.build_sidebar();
+            self.side_scroll = scroll;
+            self.hover = None;
+        }
+    }
+
+    /// The one that is this place in the sidebar.
+    fn offline_at(&self, p: &Path) -> Option<&netdrives::Drive> {
+        let letter = drive_letter(p)?;
+        let mut all = self.offline.iter();
+        all.find(|d| d.letter.starts_with(letter))
     }
 
     /// The Recycle Bin as entries: the original name, the deletion time as the date, and where
@@ -2858,7 +2889,7 @@ struct App {
     menu_target: Option<PathBuf>,
     thumbs: Option<thumbs::Thumbs>,
     /// The drives, being read again on a thread.
-    drives_rx: Option<std::sync::mpsc::Receiver<Vec<files::Drive>>>,
+    drives_rx: Option<std::sync::mpsc::Receiver<Drives>>,
     ops: Option<fileops::Ops>,
     /// Drop target registration and what it shares with this window.
     drop_state: std::rc::Rc<std::cell::RefCell<crow_win32::dragdrop::DropState>>,
@@ -2904,6 +2935,14 @@ struct App {
 
 /// A window shows all this (or is about to), which can wait for what takes a moment.
 static WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The drives there are; network drives that are not connected; and one that was to be
+/// connected, with what came of it.
+type Drives = (
+    Vec<files::Drive>,
+    Vec<netdrives::Drive>,
+    Option<(PathBuf, Result<(), String>)>,
+);
 
 /// Files to be copied, moved or extracted, and where to.
 type Sent = (fileops::Op, Vec<PathBuf>, PathBuf);
@@ -3716,11 +3755,21 @@ impl App {
             win.invalidate();
             return;
         }
+        self.read_drives(win, None);
+    }
+
+    /// Reads the drives on a thread, after connecting one again.
+    fn read_drives(&mut self, win: Win, connect: Option<netdrives::Drive>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("drives".into())
             .spawn(move || {
-                if tx.send(files::drives()).is_ok() {
+                let done = connect.map(|d| {
+                    let r = netdrives::again(&d).map_err(|e| e.message().to_string());
+                    (PathBuf::from(format!("{}\\", d.letter)), r)
+                });
+                let found = (files::drives(), netdrives::offline(), done);
+                if tx.send(found).is_ok() {
                     win.post(DRIVES_READY, 0, 0);
                 }
             });
@@ -5110,6 +5159,9 @@ impl WindowHandler for App {
                         }
                     });
                 self.ops = Some(fileops::Ops::start(win, FILEOP_DONE));
+                if !self.model.desktop {
+                    self.read_drives(win, None);
+                }
                 if self.model.desktop {
                     self.place_desktop(win);
                     self.desk_menu.start(win, DESK_MENU);
@@ -5319,14 +5371,25 @@ impl WindowHandler for App {
             }
             DRIVES_READY => {
                 let read = self.drives_rx.as_ref().and_then(|r| r.try_recv().ok());
-                let Some(drives) = read else { return Some(0) };
+                let Some((drives, offline, connected)) = read else {
+                    return Some(0);
+                };
                 self.drives_rx = None;
+                self.model.set_offline(offline);
                 if self.model.set_drives(drives)
                     && let Some(home) = files::known_folder(Known::Profile)
                 {
                     self.model.disk_mode = false;
                     self.navigate(win, |m| m.open_dir(home.into(), false));
                     self.model.note = Some(("The drive was removed".into(), false));
+                }
+                match connected {
+                    Some((p, Ok(()))) => self.navigate(win, |m| m.open_dir(p, true)),
+                    Some((p, Err(e))) => {
+                        let t = format!("{} can't be connected: {}", p.display(), e.trim_end());
+                        self.model.note = Some((t, true));
+                    }
+                    None => {}
                 }
                 win.invalidate();
                 Some(0)
@@ -5610,7 +5673,14 @@ impl WindowHandler for App {
                     Some(Hit::Side(i)) => {
                         if let Some(SideLine::Place(p)) = self.model.sidebar.get(i) {
                             let path = p.path.clone();
-                            self.navigate(win, |m| m.open_dir(path, true));
+                            if let Some(d) = self.model.offline_at(&path).cloned() {
+                                let t = format!("Connecting {} to {}…", d.letter, d.folder);
+                                self.model.note = Some((t, false));
+                                self.read_drives(win, Some(d));
+                                win.invalidate();
+                            } else {
+                                self.navigate(win, |m| m.open_dir(path, true));
+                            }
                         }
                     }
                     Some(Hit::Nav(Nav::Back)) => self.navigate(win, Model::go_back),

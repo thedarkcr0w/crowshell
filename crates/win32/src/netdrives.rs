@@ -225,6 +225,67 @@ pub fn connect(
     })
 }
 
+/// The drives that are kept but not connected now.
+pub fn offline() -> Vec<Drive> {
+    let mut v = list();
+    v.retain(|d| d.kept && !d.connected && !d.letter.is_empty());
+    v
+}
+
+/// Who a kept drive was connected as, when it was not as who is signed in.
+fn kept_user(letter: &str) -> String {
+    use crate::registry::{Key, Root, value};
+    let key = Key::new(Root::CurrentUser, &format!(r"Network\{}", &letter[..1]));
+    let user = value(&key, "UserName").ok().flatten();
+    user.map(|v| v.text()).filter(|u| u != "0").unwrap_or_default()
+}
+
+/// Connects a kept drive again, with the password Windows remembers. It stays kept.
+pub fn again(d: &Drive) -> crate::Result<()> {
+    if !d.letter.is_ascii() || d.letter.is_empty() {
+        return Ok(());
+    }
+    connect(&d.letter, &d.folder, &kept_user(&d.letter), "", false)
+}
+
+/// Connects all kept drives again, as Explorer does at sign-in: quietly, and once more a
+/// little later for the ones whose PC isn't found yet (the network may still be coming).
+/// Says which were connected, and which not.
+pub fn all_again() -> Vec<(Drive, crate::Result<()>)> {
+    const PAUSES: [u64; 4] = [0, 8, 20, 45];
+    let mut done = Vec::new();
+    let mut todo = offline();
+    for (i, s) in PAUSES.iter().enumerate() {
+        if todo.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(*s));
+        for d in std::mem::take(&mut todo) {
+            match again(&d) {
+                Err(e) if i + 1 < PAUSES.len() && not_found(&e) => todo.push(d),
+                r => done.push((d, r)),
+            }
+        }
+    }
+    done
+}
+
+/// The PC, or the network, isn't there (yet).
+fn not_found(e: &crate::Error) -> bool {
+    use windows::Win32::Foundation::{
+        ERROR_NETWORK_UNREACHABLE, ERROR_NO_NETWORK, ERROR_UNEXP_NET_ERR,
+    };
+    [
+        ERROR_BAD_NETPATH,
+        ERROR_NO_NET_OR_BAD_PATH,
+        ERROR_NETWORK_UNREACHABLE,
+        ERROR_NO_NETWORK,
+        ERROR_UNEXP_NET_ERR,
+    ]
+    .iter()
+    .any(|w| e.code() == w.to_hresult())
+}
+
 /// Disconnects a drive (by its letter) or a folder; not connected again at sign-in. `force`:
 /// also when files on it are open.
 pub fn disconnect(name: &str, force: bool) -> crate::Result<()> {
@@ -298,9 +359,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_what_is_not_found_is_tried_again() {
+        assert!(not_found(&check(ERROR_BAD_NETPATH).unwrap_err()));
+        assert!(!not_found(&check(ERROR_LOGON_FAILURE).unwrap_err()));
+    }
+
     /// Reads only.
     #[test]
     fn reads_the_drives() {
+        assert!(offline().iter().all(|d| d.kept && !d.connected));
         let _ = list();
         assert!(!free_letters().contains(&'C'));
     }
