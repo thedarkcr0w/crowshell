@@ -22,6 +22,26 @@ pub trait Page {
     fn typed(&mut self, _c: char) -> bool {
         false
     }
+    /// A used character goes to the top of the page (a search does).
+    fn typing_scrolls_up(&self) -> bool {
+        true
+    }
+    /// The window, once there is one: pages with workers post to it.
+    fn window(&mut self, _win: Win) {}
+    /// A worker posted: take what it found.
+    fn poll(&mut self) {}
+    /// Do now what a worker would do (snapshots, which have no window).
+    fn settle(&mut self) {}
+    /// The left button went down; `true`: a drag begins, and no click comes of it.
+    fn press(&mut self, _area: Rect, _x: f32, _y: f32) -> bool {
+        false
+    }
+    /// The pointer moved during a drag.
+    fn drag(&mut self, _area: Rect, _x: f32, _y: f32) {}
+    /// The drag is over.
+    fn release(&mut self) -> Note {
+        None
+    }
     /// `view` is the part of the window the page shows in.
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>);
 }

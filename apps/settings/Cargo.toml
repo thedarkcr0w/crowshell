@@ -16,6 +16,7 @@ crow-render.workspace = true
 crow-theme.workspace = true
 crow-ui.workspace = true
 crow-config.workspace = true
+crow-lighting.workspace = true
 
 [lints]
 workspace = true
