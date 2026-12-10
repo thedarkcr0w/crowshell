@@ -281,8 +281,8 @@ impl Month {
             let is_white = Tone::Is(crate::gadget::white(1.0));
             let (a, b) = match (now, n < today || self.weekend(d)) {
                 (true, _) => (is_white, is_white),
-                (_, true) => (Tone::Main(0.55), Tone::Main(0.6)),
-                _ => (Tone::Main(0.75), Tone::Main(1.0)),
+                (_, true) => (Tone::Main(0.68), Tone::Main(0.72)),
+                _ => (Tone::Main(0.85), Tone::Main(1.0)),
             };
             let name = name.to_uppercase();
             s.text(kit, &name, &small, (x, 28.0), Align::Center, a);
@@ -472,7 +472,7 @@ impl Month {
         let x = left / 2.0;
         let name = picture(t, "dddd").to_uppercase();
         let up = y - cap(kit, &time) - 24.0;
-        s.text(kit, &name, &day, (x, up), Align::Center, Tone::Mark(1.0));
+        s.text(kit, &name, &day, (x, up), Align::Center, Tone::Main(0.92));
         let now = format!("{}:{}", p.hour, p.minute);
         s.text(kit, &now, &time, (x, y), Align::Center, Tone::Main(1.0));
         let mut says = picture(t, "d MMMM yyyy");
@@ -502,6 +502,10 @@ impl Gadget for Month {
 
     fn solid(&self) -> bool {
         true
+    }
+
+    fn ink(&mut self) -> Option<&mut Ink> {
+        Some(&mut self.ink)
     }
 
     fn draw(&self, c: &mut Canvas<'_>, _kit: &Kit, _look: Look) {

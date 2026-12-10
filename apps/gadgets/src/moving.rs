@@ -1,5 +1,5 @@
-//! A picture that moves: a window right below a gadget's own, drawn by the graphics card from
-//! a thread of its own ([`crow_render::Composed`]). The gadget's window above it takes the
+//! A picture that moves: a window right over a gadget's own, drawn by the graphics card from
+//! a thread of its own ([`crow_render::Composed`]). The gadget's window below it takes the
 //! mouse, and what stands still.
 
 use std::sync::Arc;
@@ -43,7 +43,7 @@ impl Moving {
         let class = WindowClass::register(CLASS)?;
         let opts = WindowOptions {
             title: "Gadget".into(),
-            kind: WindowKind::Picture,
+            kind: WindowKind::Picture { over: owner.hwnd() },
             width_dips: 1.0,
             height_dips: 1.0,
             no_redirection_bitmap: true,

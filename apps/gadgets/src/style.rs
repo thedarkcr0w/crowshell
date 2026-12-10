@@ -38,6 +38,17 @@ pub struct Ink {
     pub mark: Color,
     pub shade: Shade,
     pub back: Back,
+    /// The user picked no color, and the wallpaper there is light.
+    pub dark: bool,
+    /// It has the design's color, and nothing behind it.
+    pub plain: bool,
+}
+
+/// A soft shadow under a rounded rectangle.
+pub fn shadow(c: &mut Canvas<'_>, r: Rect, radius: f32, blur: f32, a: f32) {
+    c.soft(blur, (0.0, blur * 0.2), black(a), |c| {
+        c.fill_round_rect(r, radius, white(1.0))
+    });
 }
 
 /// A color as it is kept: a name or "#rrggbb".
@@ -91,6 +102,16 @@ impl Ink {
             mark: color(opts, "mark", usual.1),
             shade,
             back,
+            dark: false,
+            plain: back == Back::None && usual.0 == "white" && opts.get("color").is_none(),
+        }
+    }
+
+    /// The color.
+    pub fn main(&self) -> Color {
+        match self.dark && self.plain {
+            true => Color::rgba(26, 28, 34, 1.0),
+            false => self.color,
         }
     }
 }
@@ -210,7 +231,6 @@ enum What {
     Ring((f32, f32), f32, (f32, f32), f32),
     Circle((f32, f32), f32),
     Hoop((f32, f32), f32, f32),
-    Poly(Vec<(f32, f32)>),
     Stroke(Vec<(f32, f32)>, f32),
 }
 
@@ -294,10 +314,6 @@ impl Sheet {
         self.marks.push((What::Boxes(vec![r], radius), tone));
     }
 
-    pub fn bars(&mut self, r: Vec<Rect>, radius: f32, tone: Tone) {
-        self.marks.push((What::Boxes(r, radius), tone));
-    }
-
     /// See [`Canvas::ring`].
     pub fn ring(&mut self, mid: (f32, f32), r: f32, span: (f32, f32), width: f32, tone: Tone) {
         self.marks.push((What::Ring(mid, r, span, width), tone));
@@ -309,10 +325,6 @@ impl Sheet {
 
     pub fn hoop(&mut self, mid: (f32, f32), r: f32, width: f32, tone: Tone) {
         self.marks.push((What::Hoop(mid, r, width), tone));
-    }
-
-    pub fn poly(&mut self, points: Vec<(f32, f32)>, tone: Tone) {
-        self.marks.push((What::Poly(points), tone));
     }
 
     pub fn stroke(&mut self, points: Vec<(f32, f32)>, width: f32, tone: Tone) {
@@ -327,7 +339,7 @@ impl Sheet {
                 What::Text(_, x, y) => (*x, *y) = (*x + dx, *y + dy),
                 What::Boxes(r, _) => r.iter_mut().for_each(|r| *r = r.offset(dx, dy)),
                 What::Ring(m, ..) | What::Circle(m, _) | What::Hoop(m, ..) => at(m),
-                What::Poly(p) | What::Stroke(p, _) => p.iter_mut().for_each(at),
+                What::Stroke(p, _) => p.iter_mut().for_each(at),
             }
         }
     }
@@ -369,7 +381,6 @@ impl Sheet {
                     c.fill_round_rects_paint(&[r], r.w / 2.0, &p);
                 }
                 What::Hoop(m, r, w) => c.stroke_ellipse(m.0, m.1, *r, *r, flat, *w),
-                What::Poly(v) => c.fill_polygon_paint(v, &p),
                 What::Stroke(v, w) => c.stroke(
                     v,
                     flat,
@@ -388,8 +399,8 @@ impl Sheet {
             Tone::Is(c) => Paint::Flat(c),
             Tone::Mark(a) => Paint::Flat(ink.mark.with_alpha(ink.mark.a * a)),
             Tone::Main(a) => match ink.fade {
-                None => Paint::Flat(ink.color),
-                Some(to) => Paint::down(Rect::new(0.0, 0.0, self.w, self.h), ink.color, to),
+                None => Paint::Flat(ink.main()),
+                Some(to) => Paint::down(Rect::new(0.0, 0.0, self.w, self.h), ink.main(), to),
             }
             .faded(a),
         }
@@ -402,12 +413,23 @@ impl Sheet {
             Shade::None => {}
             Shade::Soft => {
                 // Wide and light, and close and dark.
-                let solid = |t: Tone| Some(self.inked(ink, t));
-                c.soft(14.0, (0.0, 2.0), black(0.5), |c| self.paint(c, solid));
-                c.soft(3.5, (0.0, 1.0), black(0.55), |c| self.paint(c, solid));
+                // What is faint needs it as much as what is not.
+                let k = |a: f32| if a > 0.4 { a.sqrt() } else { a };
+                let solid = |t: Tone| {
+                    Some(match t {
+                        Tone::Main(a) | Tone::Mark(a) => Paint::Flat(white(k(a))),
+                        Tone::Is(c) => Paint::Flat(c),
+                    })
+                };
+                let (far, near) = match ink.dark && ink.plain {
+                    true => (white(0.45), white(0.4)),
+                    false => (black(0.5), black(0.55)),
+                };
+                c.soft(14.0, (0.0, 2.0), far, |c| self.paint(c, solid));
+                c.soft(3.5, (0.0, 1.0), near, |c| self.paint(c, solid));
             }
             Shade::Line => {
-                let dark = ink.color.resolved();
+                let dark = ink.main().resolved();
                 let lum = 0.3 * dark.r + 0.59 * dark.g + 0.11 * dark.b;
                 let around = if lum > 0.4 { black(0.8) } else { white(0.85) };
                 for i in 0..12 {
@@ -433,7 +455,7 @@ impl Sheet {
                     _ => None,
                 };
                 for (blur, a) in [(30.0, 0.55), (10.0, 0.75)] {
-                    c.soft(blur, (0.0, 0.0), ink.color.with_alpha(a), |c| {
+                    c.soft(blur, (0.0, 0.0), ink.main().with_alpha(a), |c| {
                         self.paint(c, main)
                     });
                     c.soft(blur, (0.0, 0.0), ink.mark.with_alpha(a), |c| {
@@ -453,11 +475,11 @@ pub fn draw_back(c: &mut Canvas<'_>, r: Rect, back: Back) {
         Back::None => {}
         Back::Glass => crate::gadget::card(c, r, RADIUS),
         Back::Dark => {
-            c.shadow(r, RADIUS, 3.0, 14.0, black(0.34));
+            shadow(c, r, RADIUS, 22.0, 0.42);
             c.fill_round_rect(r, RADIUS, Color::rgba(16, 17, 21, 0.94));
         }
         Back::Light => {
-            c.shadow(r, RADIUS, 3.0, 14.0, black(0.28));
+            shadow(c, r, RADIUS, 22.0, 0.34);
             c.fill_round_rect(r, RADIUS, Color::rgba(248, 248, 250, 0.96));
         }
     }

@@ -103,13 +103,6 @@ impl Spectrum {
         }
     }
 
-    /// The last `n` samples, for a wave.
-    pub fn wave(&self, n: usize) -> Vec<f32> {
-        (0..n.min(SIZE))
-            .map(|i| self.ring[(self.at + SIZE - n + i) % SIZE])
-            .collect()
-    }
-
     /// Moves the bars on by `dt` seconds.
     pub fn look(&mut self, m: &Manner, rate: u32, dt: f32) {
         let n = m.count.max(1);

@@ -1,7 +1,7 @@
 //! What the music looks like: bars, a ring around the cover, a wave, dots, and a strip along
 //! the bottom of the display, of everything this PC plays.
 //!
-//! The gadget's own window only takes the mouse. The picture is a second window right below
+//! The gadget's own window only takes the mouse. The picture is a second window right over
 //! it, which the graphics card draws and the window manager composes
 //! ([`crow_render::Composed`]), from a thread of its own. That thread sleeps, without any
 //! timer, while nothing plays (Windows tells it when an app begins to) and while nobody can
@@ -230,6 +230,12 @@ fn made_up(t: f32, n: usize) -> Vec<f32> {
 /// The thread: listens and draws, or sleeps.
 fn run(picture: Win, owner: Win, state: &State, end: &AtomicBool) -> crow_win32::Result<()> {
     let demo = std::env::var_os("CROWSHELL_VISUAL_DEMO").is_some();
+    // Some seconds of music that is made once.
+    let tape = match demo {
+        true => made_up(0.0, 4 * loopback::RATE as usize),
+        false => Vec::new(),
+    };
+    let mut on_tape = 0;
     let mut ear = Ear::new()?;
     let mut s = Spectrum::default();
     let mut samples = Vec::new();
@@ -300,7 +306,8 @@ fn run(picture: Win, owner: Win, state: &State, end: &AtomicBool) -> crow_win32:
         let mut loud = false;
         if demo {
             let n = (dt * loopback::RATE as f32) as usize;
-            samples = made_up((now - began).as_secs_f32(), n);
+            samples.extend(tape.iter().cycle().skip(on_tape).take(n));
+            on_tape = (on_tape + n) % tape.len();
             loud = true;
         } else if ear.open().is_ok() {
             loud = ear.read(&mut samples).unwrap_or(false);
@@ -591,7 +598,7 @@ fn paint(c: &mut Canvas<'_>, kit: &Kit, set: &Setup, now: &Now<'_>) {
 /// The two colors that stand for a cover: its most lively one, lighter and darker.
 fn colors_of(p: &Pixels) -> Option<(Color, Color)> {
     let mut best = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 12];
-    for px in p.data.chunks_exact(4).step_by(7) {
+    for px in p.data.as_chunks::<4>().0.iter().step_by(7) {
         let (b, g, r) = (px[0] as f32, px[1] as f32, px[2] as f32);
         let (max, min) = (r.max(g).max(b), r.min(g).min(b));
         if max < 40.0 {

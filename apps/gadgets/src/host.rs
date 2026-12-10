@@ -51,6 +51,8 @@ pub const EDIT: u32 = WM_APP + 8;
 pub const EDIT_END: u32 = WM_APP + 9;
 /// Show other gadgets ([`crate::themes::swap`]); `wparam` 1: keep those there are.
 const LOAD: u32 = WM_APP + 10;
+/// The wallpapers were looked at.
+const BEHIND: u32 = WM_APP + 11;
 
 /// A point of the screens in a message.
 fn pack(at: Option<(i32, i32)>) -> isize {
@@ -214,6 +216,17 @@ impl Host {
         self.add(item, at);
     }
 
+    /// Looks at the wallpaper, when a gadget wants to know how bright it is.
+    fn look_behind(&self, win: Win) {
+        let wants = self.shared.store.borrow().items.iter().any(|(_, i)| {
+            use Kind::*;
+            matches!(i.kind, Time | Month | Song | Words | Strip)
+        });
+        if wants && !self.shared.hidden {
+            crate::behind::look(win, BEHIND);
+        }
+    }
+
     fn set_editing(&mut self, on: bool) {
         if self.shared.editing.replace(on) == on {
             return;
@@ -299,9 +312,24 @@ impl WindowHandler for Host {
                     .ok();
                 win.post(START, 0, 0);
             }
-            START => self.start(),
+            START => {
+                self.start();
+                self.look_behind(win);
+            }
             ADD => {
                 self.add_design(m.wparam, unpack(m.lparam));
+                self.look_behind(win);
+            }
+            BEHIND => {
+                crate::behind::take();
+                for w in self.windows.values() {
+                    w.win().post(frame::DRAW, 0, 0);
+                }
+            }
+            // `SPI_SETDESKWALLPAPER`.
+            WM_SETTINGCHANGE if m.wparam == 0x14 => {
+                self.look_behind(win);
+                return None;
             }
             LOAD => {
                 let swapped = {
@@ -312,6 +340,7 @@ impl WindowHandler for Host {
                     self.set_editing(false);
                     self.windows.clear();
                     self.start();
+                    self.look_behind(win);
                     self.set_hooks(win);
                     if self.windows.is_empty() {
                         post_quit(0);

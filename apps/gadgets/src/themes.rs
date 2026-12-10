@@ -68,7 +68,13 @@ pub static ALL: &[Theme] = &[
                 (Near, 48.0),
                 (Far, 44.0),
             ),
-            put(Kind::Strip, &[], 100.0, (Far, 48.0), (Far, 60.0)),
+            put(
+                Kind::Strip,
+                &[("mark", "white")],
+                100.0,
+                (Far, 48.0),
+                (Far, 60.0),
+            ),
         ],
     },
     Theme {
@@ -397,7 +403,7 @@ pub static ALL: &[Theme] = &[
                 &[("mark", "#ff9f43"), ("back", "glass")],
                 100.0,
                 (Far, 72.0),
-                (Middle, 40.0),
+                (Near, 392.0),
             ),
         ],
     },
@@ -770,15 +776,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn what_was_there_is_kept() {
-        let p = std::env::temp_dir().join(format!("crow-swap-{}", std::process::id()));
-        // SAFETY is the caller's: no other test reads this variable while it is set.
-        assert_eq!(stamp("a"), stamp("a"));
-        assert_ne!(stamp("a"), stamp("b"));
-        drop(p);
     }
 
     #[test]

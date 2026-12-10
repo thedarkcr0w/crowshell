@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod behind;
 mod bin;
 mod calendar;
 mod clock;
@@ -166,6 +167,16 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
     if let Some(name) = what.and_then(|w| w.strip_prefix("theme:")) {
         return snapshot_theme(&kit, out, name, d);
     }
+    if what == Some("bar") {
+        let (w, h) = (layout::BAR.0 + 60.0, layout::BAR.1 + 60.0);
+        kit.r.snapshot(px(w), px(h), d, out, |c| {
+            backdrop(c, Rect::new(0.0, 0.0, w, h));
+            c.set_origin(30.0, 30.0);
+            layout::draw_bar(c, &kit, Some(layout::Id::Add), true, false);
+            c.set_origin(0.0, 0.0);
+        })?;
+        return Ok(());
+    }
     let hot: Option<u32> = std::env::var("CROWSHELL_SNAPSHOT_HOT")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -176,7 +187,7 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
         focus: over,
     };
     if let Some(d1) = what.and_then(designs::by_key).map(|i| &designs::all()[i]) {
-        let g = d1.kind.sample(&kit, &snapshot_opts(d1.opts()));
+        let g = on_backdrop(d1.kind.sample(&kit, &snapshot_opts(d1.opts())));
         let (w, h) = g.size();
         let edge = 28.0;
         let (w, h) = (w + 2.0 * edge, h + 2.0 * edge);
@@ -246,6 +257,15 @@ fn snapshot_theme(kit: &Kit, out: &str, name: &str, d: u32) -> crow_win32::Resul
     Ok(())
 }
 
+/// The gadget as it is over a white wallpaper, if that is what it is drawn over.
+fn on_backdrop(mut g: Box<dyn Gadget>) -> Box<dyn Gadget> {
+    let white = std::env::var("CROWSHELL_SNAPSHOT_BACK").is_ok_and(|b| b == "white");
+    if let Some(i) = g.ink() {
+        i.dark = i.plain && white;
+    }
+    g
+}
+
 /// What gadgets are drawn over: a drawn picture, or `CROWSHELL_SNAPSHOT_BACK`.
 fn backdrop(c: &mut Canvas<'_>, r: Rect) {
     match std::env::var("CROWSHELL_SNAPSHOT_BACK").as_deref() {
@@ -268,6 +288,7 @@ fn snapshot_designs(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
     let all: Vec<Box<dyn Gadget>> = list
         .filter(|x| what.is_none_or(|w| x.kind.key() == w))
         .map(|x| x.kind.sample(&kit, &snapshot_opts(x.opts())))
+        .map(on_backdrop)
         .collect();
     // Side by side, in rows.
     const W: f32 = 1500.0;

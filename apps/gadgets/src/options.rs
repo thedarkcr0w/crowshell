@@ -300,6 +300,7 @@ fn controls_of(t: &Target, sample: &dyn Gadget) -> Vec<Control> {
         unit: " %",
     });
     v.push(Control::switch(TOP, "Always on top", false));
+    v.push(Control::switch("through", "Clicks go through it", false));
     v
 }
 
@@ -998,6 +999,70 @@ mod tests {
         assert_eq!(number(100.0), "100");
         assert_eq!(number(0.5), "0.5");
         assert_eq!(number(-2.25), "-2.25");
+    }
+
+    /// Clicks in the panel change the gadget, here and on the desktop.
+    #[test]
+    fn clicks_change_settings() {
+        let r = crow_render::Renderer::new().unwrap();
+        let st = crow_ui::kit::Styles::new(&r).unwrap();
+        let mut cx = Cx {
+            win: None,
+            r: &r,
+            st: &st,
+            at: (0.0, 0.0),
+            size: (WIDTH, HEIGHT),
+        };
+        let mut p = Panel::new(Target {
+            win: None,
+            id: 950,
+            kind: Kind::Time,
+            opts: Opts::default(),
+            size: 100,
+            opacity: 100,
+            top: false,
+            body: PxRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+        })
+        .unwrap();
+        let find = |p: &Panel, k: &str| {
+            p.controls.iter().position(|c| match c {
+                Control::Choice { key, .. }
+                | Control::Switch { key, .. }
+                | Control::Slider { key, .. }
+                | Control::Color { key, .. } => *key == k,
+                _ => false,
+            })
+        };
+        let i = find(&p, "seconds").unwrap();
+        p.click(Id::Switch(i), &cx);
+        assert_eq!(p.t.opts.get("seconds"), Some("yes"));
+        let i = find(&p, "color").unwrap();
+        p.click(Id::Swatch(i, 3), &cx);
+        assert_eq!(p.t.opts.get("color"), Some(PALETTE[3]));
+        let i = find(&p, SIZE).unwrap();
+        p.tracks = vec![(i, Rect::new(100.0, 0.0, 100.0, 20.0))];
+        cx.at = (150.0, 5.0);
+        p.press(Some(Id::Slide(i)), false, &cx);
+        assert_eq!(p.t.size, 175);
+        p.release(&cx);
+        // Another design has other settings.
+        let neon = designs::of_kind(Kind::Time)
+            .iter()
+            .position(|d| d.design == "neon")
+            .unwrap();
+        p.click(Id::Choice(0, neon), &cx);
+        assert_eq!(p.t.opts.get("design"), Some("neon"));
+        assert!(find(&p, "seconds").is_none());
+        p.click(Id::Reset, &cx);
+        assert_eq!(p.t.opts.get("color"), None);
+        assert_eq!(p.t.opts.get("design"), Some("neon"));
+        let told: Vec<String> = changes(950).into_iter().map(|c| c.0).collect();
+        assert!(told.contains(&"seconds".to_string()) && told.contains(&SIZE.to_string()));
     }
 
     #[test]

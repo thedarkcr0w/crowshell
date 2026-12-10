@@ -279,16 +279,17 @@ impl Time {
         );
         let small = face(o, FONT_DISPLAY, 14.0, 400).spaced(2.0);
         let date = format!("{} {}", at.t.day(), picture(&at.t, "MMMM yyyy"));
-        let y = h + 26.0;
+        // Between the lines' end and the tail of a "y".
+        let y = base + 34.0;
         s.text(
             kit,
             &date,
             &small,
             (w / 2.0, y),
             Align::Center,
-            Tone::Main(0.9),
+            Tone::Main(0.95),
         );
-        s.h = y + 6.0;
+        s.h = h.max(y + 6.0);
         s
     }
 
@@ -764,8 +765,9 @@ impl Time {
             false => ((hour - 19.0).rem_euclid(24.0)) / 11.0,
         };
         let a = (way - 0.5) * core::f32::consts::PI * 0.92;
+        // On the right, where the time is not.
         let mid = (
-            r.w / 2.0 + a.sin() * (r.w / 2.0 - 42.0),
+            r.w * 0.76 + a.sin() * (r.w * 0.24 - 34.0),
             r.h + 4.0 - a.cos() * (r.h - 38.0),
         );
         c.clip(r, |c| {
@@ -1010,6 +1012,10 @@ impl Gadget for Time {
 
     fn solid(&self) -> bool {
         true
+    }
+
+    fn ink(&mut self) -> Option<&mut Ink> {
+        (!matches!(self.design, Design::Flip | Design::Sky)).then_some(&mut self.ink)
     }
 
     fn start(&mut self, cx: &mut Cx<'_>) {

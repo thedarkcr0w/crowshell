@@ -261,6 +261,11 @@ pub trait Gadget {
     /// An entry of [`Gadget::settings`] was picked.
     fn pick(&mut self, _cx: &mut Cx<'_>, _id: usize) {}
 
+    /// What it is written in, when that may follow the wallpaper ([`crate::behind`]).
+    fn ink(&mut self) -> Option<&mut crate::style::Ink> {
+        None
+    }
+
     /// All of it takes the mouse, also where nothing is drawn.
     fn solid(&self) -> bool {
         false

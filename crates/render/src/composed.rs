@@ -106,3 +106,62 @@ impl Composed {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Rect;
+    use crow_win32::msg::{WM_PAINT, WM_TIMER, post_quit, run_message_loop};
+    use crow_win32::{Msg, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
+
+    struct Still;
+
+    impl WindowHandler for Still {
+        fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+            match m.id {
+                WM_PAINT => win.paint(|| ()),
+                WM_TIMER => post_quit(0),
+                _ => return None,
+            }
+            Some(0)
+        }
+    }
+
+    /// Off every display, and without the focus. Another program can look at it meanwhile.
+    #[test]
+    #[ignore = "makes a window"]
+    fn draws_in_a_window() {
+        let _com = crow_win32::com::init_sta();
+        let class = WindowClass::register("CrowShell.ComposedTest").unwrap();
+        let opts = WindowOptions {
+            title: "test".into(),
+            kind: WindowKind::Picture {
+                over: crow_win32::Hwnd::from_isize(0),
+            },
+            width_dips: 64.0,
+            height_dips: 64.0,
+            no_redirection_bitmap: true,
+        };
+        let w = Window::create(&class, &opts, Box::new(Still)).unwrap();
+        w.win().set_rect_px(-30_000, -30_000, -29_936, -29_936);
+        w.win().set_visible(true);
+        let r = Renderer::new().unwrap();
+        let mut c = Composed::new(w.win());
+        for _ in 0..5 {
+            let f = c.draw(&r, (64, 64), 96, |c| {
+                let half = Rect::new(0.0, 0.0, 32.0, 64.0);
+                c.fill_rect(half, Color::rgba(255, 0, 0, 1.0));
+            });
+            assert_eq!(f.unwrap(), Frame::Presented);
+        }
+        // Another size.
+        assert_eq!(c.draw(&r, (96, 80), 144, |_| ()).unwrap(), Frame::Presented);
+        let f = c.draw(&r, (64, 64), 96, |c| {
+            let half = Rect::new(0.0, 0.0, 32.0, 64.0);
+            c.fill_rect(half, Color::rgba(255, 0, 0, 1.0));
+        });
+        assert_eq!(f.unwrap(), Frame::Presented);
+        w.win().set_timer(1, 4000);
+        run_message_loop();
+    }
+}

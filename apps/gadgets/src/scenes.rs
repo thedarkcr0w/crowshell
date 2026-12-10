@@ -130,7 +130,10 @@ impl Scene {
                         let t = i as f32 / 6.0;
                         let y = sun.y + sun.h * (0.40 + 0.42 * t);
                         let h = sun.h * (0.008 + 0.026 * t);
-                        c.fill_rect(Rect::new(sun.x, y, sun.w, h), rgb(36, 12, 62));
+                        // As wide as the sun is there.
+                        let off = ((y - (sun.y + d)) / d).clamp(-1.0, 1.0);
+                        let half = d * (1.0 - off * off).sqrt() + 1.0;
+                        c.fill_rect(Rect::new(x - half, y, 2.0 * half, h), rgb(62, 16, 80));
                     }
                 });
                 let floor = Rect::new(r.x, ground, r.w, r.bottom() - ground);
@@ -196,8 +199,10 @@ impl Scene {
                     (rgb(52, 222, 180), 0.52, 0.46, 0.6, 0.19),
                     (rgb(84, 255, 158), 0.60, 0.30, 4.0, 0.19),
                 ] {
-                    let n = 150;
+                    let n = (r.w / 3.0).clamp(80.0, 640.0) as usize;
                     let step = r.w / n as f32;
+                    // Edges as whole pixels: no seams between the strips.
+                    c.jagged(true);
                     for i in 0..n {
                         let t = i as f32 / n as f32;
                         let sway = ((t * 1.6 + seed) * TAU).sin() * 0.07
@@ -206,7 +211,7 @@ impl Scene {
                         let h = r.h * high * (0.55 + 0.45 * ((t * 5.1 + seed) * TAU).sin().abs());
                         let foot = r.y + r.h * (at + sway);
                         let k = color.with_alpha(a * strong);
-                        let body = Rect::new(r.x + i as f32 * step, foot - h, step + 0.6, h);
+                        let body = Rect::new(r.x + i as f32 * step, foot - h, step, h);
                         c.fill_round_rects_paint(
                             &[body],
                             0.0,
@@ -219,6 +224,7 @@ impl Scene {
                             &Paint::down(below, k, k.with_alpha(0.0)),
                         );
                     }
+                    c.jagged(false);
                 }
                 let v = range(r, 0.86, 0.12, 0.83);
                 c.fill_polygon(&v, rgb(10, 26, 40));

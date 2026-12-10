@@ -31,6 +31,8 @@ pub const RAISE: u32 = WM_APP + 52;
 pub const EDITING: u32 = WM_APP + 53;
 /// Show the options; from the gadget.
 pub const OPTIONS: u32 = WM_APP + 54;
+/// Draw again: the wallpaper is another one; from the host.
+pub const DRAW: u32 = WM_APP + 55;
 
 const MARGIN: f32 = 36.0;
 /// How far the mouse moves before a press is a drag, in pixels.
@@ -396,6 +398,10 @@ impl Frame {
     }
 
     fn render(&mut self, win: Win) {
+        let body = self.body(win);
+        if let Some(i) = self.gadget.ink() {
+            i.dark = i.plain && crate::behind::is_light(body);
+        }
         let rect = self.window_rect(win);
         let d = self.dpi(win);
         let off = dpi::to_dips(Self::margin(win), d);
@@ -941,6 +947,11 @@ impl WindowHandler for Frame {
                 self.render(win);
             }
             OPTIONS => self.open_options(win),
+            DRAW => {
+                if self.gadget.ink().is_some() {
+                    self.render(win);
+                }
+            }
             crate::options::CHANGED => self.changed(win),
             id if id == crow_ui::glass::changed() && id != 0 => {
                 crow_ui::glass::load();

@@ -1,7 +1,7 @@
 //! What is playing, in four designs: the cover with words and buttons, a record that turns, a
 //! long bar, and the cover alone. Windows' media sessions tell when it changes.
 
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,8 @@ use crate::store::Opts;
 use crate::style::{self, Back, Ink, PAD, Shade, Sheet, Tone, face, look_controls};
 
 const CHANGED: u32 = TOLD;
+/// The record began to turn, or stands still.
+const TURNS: u32 = TOLD + 1;
 const T_LOOK: usize = 1;
 
 const PREVIOUS: u32 = 1;
@@ -86,7 +88,7 @@ pub fn sample_cover(kit: &Kit) -> Option<Image> {
 fn draw_record(c: &mut Canvas<'_>, mid: (f32, f32), r: f32, cover: Option<&Image>, turns: f32) {
     let dark = |v: u8, a: f32| Color::rgba(v, v, v.saturating_add(2), a);
     let disk = Rect::new(mid.0 - r, mid.1 - r, 2.0 * r, 2.0 * r);
-    c.shadow(disk, r, 4.0, 16.0, black(0.5));
+    style::shadow(c, disk, r, 22.0, 0.55);
     c.fill_round_rect_vgradient(disk, r, dark(30, 1.0), dark(12, 1.0));
     c.stroke_ellipse(mid.0, mid.1, r - 0.75, r - 0.75, white(0.12), 1.5);
     let mut k = r * 0.46;
@@ -132,10 +134,14 @@ fn draw_record(c: &mut Canvas<'_>, mid: (f32, f32), r: f32, cover: Option<&Image
 struct Turning {
     plays: AtomicBool,
     changed: AtomicBool,
+    /// The thread draws it; else the gadget's own window does.
+    turns: AtomicBool,
+    /// How far around it is, as the bits of an `f32`.
+    angle: AtomicU32,
     shown: Mutex<(Spot, Option<Arc<Pixels>>)>,
 }
 
-fn turn(picture: Win, t: &Turning, end: &AtomicBool) -> crow_win32::Result<()> {
+fn turn(picture: Win, owner: Win, t: &Turning, end: &AtomicBool) -> crow_win32::Result<()> {
     /// A turn takes as long as a record's at 33 1/3.
     const TURN: f32 = 1.8;
     const FPS: f32 = 30.0;
@@ -147,7 +153,15 @@ fn turn(picture: Win, t: &Turning, end: &AtomicBool) -> crow_win32::Result<()> {
     while !end.load(SeqCst) {
         let plays = t.plays.load(SeqCst);
         let changed = t.changed.swap(false, SeqCst);
-        if !plays && speed <= 0.0 && !changed && brush.is_made() {
+        if !plays && speed <= 0.0 && !(changed && brush.is_made()) {
+            if t.turns.swap(false, SeqCst) {
+                // The gadget's window draws it as it is; then the graphics card can go.
+                t.angle.store(turns.to_bits(), SeqCst);
+                owner.post(TURNS, 0, 0);
+                std::thread::park_timeout(Duration::from_millis(400));
+                continue;
+            }
+            brush.drop();
             std::thread::park();
             last = Instant::now();
             continue;
@@ -177,6 +191,9 @@ fn turn(picture: Win, t: &Turning, end: &AtomicBool) -> crow_win32::Result<()> {
             let i = cover.as_ref().map(|c| &c.1);
             draw_record(c, RECORD.0, RECORD.1, i, turns);
         })?;
+        if !t.turns.swap(true, SeqCst) {
+            owner.post(TURNS, 0, 0);
+        }
         let next = now + Duration::from_secs_f32(1.0 / FPS);
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
@@ -233,7 +250,7 @@ impl Song {
     }
 
     fn draw_cover(&self, c: &mut Canvas<'_>, kit: &Kit, r: Rect, radius: f32) {
-        c.shadow(r, radius, 3.0, 14.0, black(0.42));
+        style::shadow(c, r, radius, 22.0, 0.5);
         match &self.cover {
             Some(i) => c.fill_round_rect_image_cover(i, r, radius),
             None => {
@@ -266,7 +283,7 @@ impl Song {
                 }
                 Back::None => {
                     // On a wallpaper: a dark seat, so that it can be seen on any.
-                    c.fill_round_rect(r, r.h / 2.0, black(if hot { 0.45 } else { 0.26 }));
+                    c.fill_round_rect(r, r.h / 2.0, black(if hot { 0.6 } else { 0.34 }));
                     button(c, kit, r, glyph, size, false);
                 }
                 _ => button(c, kit, r, glyph, size, hot),
@@ -345,11 +362,13 @@ impl Song {
         }
         let t = Arc::new(Turning {
             plays: AtomicBool::new(false),
-            changed: AtomicBool::new(true),
+            changed: AtomicBool::new(false),
+            turns: AtomicBool::new(false),
+            angle: AtomicU32::new(0.03f32.to_bits()),
             shown: Mutex::new((Spot::default(), None)),
         });
-        let its = t.clone();
-        match Moving::start(cx.win, move |w, end| turn(w, &its, end)) {
+        let (its, owner) = (t.clone(), cx.win);
+        match Moving::start(cx.win, move |w, end| turn(w, owner, &its, end)) {
             Ok(m) => self.turning = Some((t, m)),
             Err(e) => eprintln!("record: {e}"),
         }
@@ -365,6 +384,10 @@ impl Gadget for Song {
 
     fn solid(&self) -> bool {
         true
+    }
+
+    fn ink(&mut self) -> Option<&mut Ink> {
+        (self.design != Design::Cover).then_some(&mut self.ink)
     }
 
     fn draw(&self, c: &mut Canvas<'_>, kit: &Kit, look: Look) {
@@ -385,26 +408,22 @@ impl Gadget for Song {
                 self.draw_buttons(c, kit, look);
             }
             Design::Vinyl => {
-                match &self.turning {
-                    Some((t, _)) => {
-                        let (x, y) = c.origin();
-                        if let Ok(mut s) = t.shown.lock() {
-                            let at = Spot {
-                                origin: (x + p, y + p),
-                                dpi: c.dpi(),
-                            };
-                            if std::mem::replace(&mut s.0, at) != at {
-                                t.changed.store(true, SeqCst);
-                            }
-                        }
-                        if t.changed.load(SeqCst) {
-                            // Not from in here: the thread may draw at once.
-                            self.tell_record(None, true);
-                        }
+                let mut own = Some(0.03);
+                if let Some((t, _)) = &self.turning {
+                    let (x, y) = c.origin();
+                    if let Ok(mut s) = t.shown.lock() {
+                        s.0 = Spot {
+                            origin: (x + p, y + p),
+                            dpi: c.dpi(),
+                        };
                     }
-                    None => c.moved((p, p), |c| {
-                        draw_record(c, RECORD.0, RECORD.1, self.cover.as_ref(), 0.03);
-                    }),
+                    let turns = t.turns.load(SeqCst);
+                    own = (!turns).then(|| f32::from_bits(t.angle.load(SeqCst)));
+                }
+                if let Some(a) = own {
+                    c.moved((p, p), |c| {
+                        draw_record(c, RECORD.0, RECORD.1, self.cover.as_ref(), a);
+                    });
                 }
                 let x = p + 214.0;
                 self.words(kit, x, (p + 74.0, p + 104.0), w - p - x, (24.0, 16.0))
@@ -458,7 +477,11 @@ impl Gadget for Song {
         self.media = Some(Media::start_with_covers(cx.win, CHANGED));
     }
 
-    fn told(&mut self, cx: &mut Cx<'_>, _msg: u32) {
+    fn told(&mut self, cx: &mut Cx<'_>, msg: u32) {
+        if msg == TURNS {
+            cx.redraw = true;
+            return;
+        }
         let now = self.media.as_ref().and_then(Media::current);
         let bytes = |n: &Option<NowPlaying>| n.as_ref().and_then(|n| n.cover.clone());
         let (before, after) = (bytes(&self.now), bytes(&now));

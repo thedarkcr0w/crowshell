@@ -165,6 +165,10 @@ impl Gadget for Strip {
         true
     }
 
+    fn ink(&mut self) -> Option<&mut Ink> {
+        Some(&mut self.ink)
+    }
+
     fn draw(&self, c: &mut Canvas<'_>, _kit: &Kit, _look: Look) {
         self.sheet.draw(c, &self.ink);
     }
