@@ -4250,7 +4250,6 @@ impl WindowHandler for App {
                     Some(Action::Run) => self.toggle_run(win),
                     Some(Action::Screenshot) => self.screenshot(win, snip::Mode::Region),
                     Some(Action::ReadText) => self.screenshot(win, snip::Mode::Text),
-                    Some(Action::PickColor) => self.screenshot(win, snip::Mode::Color),
                     Some(Action::Film) => self.screenshot(win, snip::Mode::Film),
                     Some(Action::FilmNow) => snip::film_now(),
                     Some(Action::Emoji) => self.toggle_emoji(win),

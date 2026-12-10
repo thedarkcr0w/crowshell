@@ -4,7 +4,7 @@
 //! the clipboard (so clipboard history keeps it too) and into Pictures\Screenshots as a PNG.
 //!
 //! What else can be done with the frozen screen is a [`Mode`] (the row of signs above the
-//! hint): a part of any shape, the words in a part, a color, measuring, a film. Everything
+//! hint): a part of any shape, the words in a part, measuring, a film. Everything
 //! after that (the card, the editor, reading words, filming) is CrowShell Snip's, a process
 //! of its own.
 //!
@@ -29,11 +29,10 @@ use crate::theme::*;
 
 pub const SHOW: u32 = WM_APP + 120;
 /// Posted to the dock after a capture ([`said`] is what to show): wparam 1 when the PNG was
-/// saved, 0 when only copied, [`COLOR`] when the color in lparam was, [`WAIT`] when it comes
-/// back in lparam seconds, [`SILENT`] when there is nothing to say.
+/// saved, 0 when only copied, [`WAIT`] when it comes back in lparam seconds, [`SILENT`] when
+/// there is nothing to say.
 pub const SAVED: u32 = WM_APP + 121;
 pub const CLOSED: u32 = WM_APP + 122;
-const COLOR: usize = 2;
 const WAIT: usize = 3;
 const SILENT: usize = 4;
 
@@ -48,8 +47,6 @@ pub enum Mode {
     Free,
     /// The words in a part are copied.
     Text,
-    /// The color of a pixel is copied.
-    Color,
     /// How large something is.
     Ruler,
     Film,
@@ -68,7 +65,6 @@ pub fn said(m: &Msg) -> Option<Content> {
         |g, title: &str, detail: &str| Some(Content::Notice(g, title.into(), detail.into()));
     match m.wparam {
         SILENT => None,
-        COLOR => notice('\u{EF3C}', &hex(m.lparam as u32), "The color was copied"),
         WAIT => notice(
             '\u{E916}',
             &format!("In {} seconds", m.lparam),
@@ -138,11 +134,6 @@ fn helper(args: &str) -> bool {
     }
 }
 
-/// `#RRGGBB` of a color as 0xRRGGBB.
-fn hex(c: u32) -> String {
-    format!("#{:06X}", c & 0xFF_FFFF)
-}
-
 /// What can be clicked above the hint.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Sign {
@@ -154,11 +145,10 @@ enum Sign {
 }
 
 /// The signs: what they do, the icon, the key.
-const SIGNS: [(Sign, &str, u16); 9] = [
+const SIGNS: [(Sign, &str, u16); 8] = [
     (Sign::Mode(Mode::Region), "\u{E7A8}", 0x52), // R
     (Sign::Mode(Mode::Free), "\u{EE56}", 0x46),   // F
     (Sign::Mode(Mode::Text), "\u{E8D2}", 0x54),   // T
-    (Sign::Mode(Mode::Color), "\u{EF3C}", 0x43),  // C
     (Sign::Mode(Mode::Ruler), "\u{ECC6}", 0x4D),  // M
     (Sign::Mode(Mode::Film), "\u{E714}", 0x56),   // V
     (Sign::Wait(3), "3 s", 0x33),
@@ -170,11 +160,11 @@ const SIGNS: [(Sign, &str, u16); 9] = [
 fn signs(w: f32, mode: Mode) -> Vec<(Sign, &'static str, Rect)> {
     let mut v: Vec<(Sign, &str)> = SIGNS.iter().map(|s| (s.0, s.1)).collect();
     if mode == Mode::Film {
-        v.truncate(6);
+        v.truncate(5);
         v.push((Sign::Sound, "\u{E767}"));
         v.push((Sign::Microphone, "\u{E720}"));
     }
-    let gap = |i: usize| if i == 6 { 14.0 } else { 4.0 };
+    let gap = |i: usize| if i == 5 { 14.0 } else { 4.0 };
     let all: f32 = (0..v.len()).map(|i| 38.0 + gap(i)).sum();
     let mut x = (w - all) / 2.0;
     let mut out = Vec::new();
@@ -273,17 +263,12 @@ pub struct Snip {
     dpi_scale: f32,
 }
 
-fn rgb(c: u32) -> Color {
-    Color::rgba((c >> 16) as u8, (c >> 8) as u8, c as u8, 1.0)
-}
-
 /// What a sign is for.
 fn about(s: Sign) -> &'static str {
     match s {
         Sign::Mode(Mode::Region) => "A part, a window or the whole screen (R)",
         Sign::Mode(Mode::Free) => "A part of any shape (F)",
         Sign::Mode(Mode::Text) => "Copy the words in a part (T, or Win+Shift+T)",
-        Sign::Mode(Mode::Color) => "Copy a color (C, or Win+Shift+C)",
         Sign::Mode(Mode::Ruler) => "Measure (M)",
         Sign::Mode(Mode::Film) => "Record the screen (V, or Win+Shift+R; Win+Alt+R at once)",
         Sign::Wait(3) => "Again in 3 seconds, after you opened a menu (3)",
@@ -507,7 +492,7 @@ impl Snip {
     fn focus(&self) -> Option<Rect> {
         match self.mode {
             Mode::Free => return None,
-            Mode::Color | Mode::Ruler if self.drag.is_none() => return self.measured,
+            Mode::Ruler if self.drag.is_none() => return self.measured,
             _ => {}
         }
         match self.drag {
@@ -601,25 +586,6 @@ impl Snip {
         (x < px.width as usize && y < px.height as usize).then_some((x, y))
     }
 
-    /// The color of a pixel, 0xRRGGBB.
-    fn color_at(&self, x: usize, y: usize) -> Option<u32> {
-        let (px, _) = self.shot.as_ref()?;
-        let at = (y * px.width as usize + x) * 4;
-        let c = px.data.get(at..at + 3)?;
-        Some(u32::from(c[2]) << 16 | u32::from(c[1]) << 8 | u32::from(c[0]))
-    }
-
-    fn pick_color(&mut self, win: Win) {
-        let Some(c) = self.pixel().and_then(|(x, y)| self.color_at(x, y)) else {
-            return;
-        };
-        let copied = crow_win32::clipboard::set_text(win, &hex(c));
-        self.close(win, false);
-        if let (Ok(()), Some(to)) = (copied, self.reply_to) {
-            to.post(SAVED, COLOR, c as isize);
-        }
-    }
-
     fn do_sign(&mut self, win: Win, s: Sign) {
         match s {
             Sign::Mode(m) => {
@@ -693,7 +659,7 @@ impl Snip {
         let dim = Color::rgba(0, 0, 0, 0.45);
         match self.focus() {
             // Colors as they are.
-            None if self.mode == Mode::Color || self.mode == Mode::Ruler => {}
+            None if self.mode == Mode::Ruler => {}
             None if self.mode == Mode::Free && self.outline.len() > 1 => {
                 c.fill_rect(full, dim.with_alpha(0.25));
                 c.polyline(&self.outline, ACCENT, 2.0);
@@ -721,7 +687,6 @@ impl Snip {
         }
         if self.drag.is_none() && self.over.is_none() {
             match self.mode {
-                Mode::Color => self.draw_loupe(c, size),
                 Mode::Ruler if self.measured.is_none() => self.draw_ruler(c, size),
                 _ => {}
             }
@@ -738,9 +703,6 @@ impl Snip {
                     Mode::Free => "Draw around what you want  ·  Esc to cancel",
                     Mode::Text => {
                         "Drag over words to copy them  ·  Click a window  ·  Esc to cancel"
-                    }
-                    Mode::Color => {
-                        "Click to copy the color  ·  Arrow keys move the pointer  ·  Esc to cancel"
                     }
                     Mode::Ruler => "Point at something, or drag to measure  ·  Esc to cancel",
                     Mode::Film => {
@@ -788,54 +750,6 @@ impl Snip {
                 _ => &self.glyph,
             };
             c.text(&utf16(g), style, r, TEXT);
-        }
-    }
-
-    /// The pixels around the cursor, large, and the color of the middle one.
-    fn draw_loupe(&self, c: &mut Canvas<'_>, (w, h): (f32, f32)) {
-        const N: isize = 11;
-        const ONE: f32 = 11.0;
-        let Some((x, y)) = self.pixel() else { return };
-        let side = N as f32 * ONE;
-        let (cx, cy) = self.cursor;
-        let left = if cx + side + 40.0 < w {
-            cx + 22.0
-        } else {
-            cx - 22.0 - side
-        };
-        let top = if cy + side + 70.0 < h {
-            cy + 22.0
-        } else {
-            cy - 60.0 - side
-        };
-        let plate = Rect::new(left - 6.0, top - 6.0, side + 12.0, side + 46.0);
-        c.shadow(plate, 12.0, 4.0, 16.0, Color::rgba(0, 0, 0, 0.4));
-        c.fill_round_rect(plate, 12.0, MENU);
-        for j in 0..N {
-            for i in 0..N {
-                let px = (x as isize + i - N / 2, y as isize + j - N / 2);
-                let Some(v) = usize::try_from(px.0)
-                    .ok()
-                    .zip(usize::try_from(px.1).ok())
-                    .filter(|p| p.0 < self.monitor.width() as usize)
-                    .and_then(|(x, y)| self.color_at(x, y))
-                else {
-                    continue;
-                };
-                let at = Rect::new(left + i as f32 * ONE, top + j as f32 * ONE, ONE, ONE);
-                c.fill_rect(at, rgb(v));
-            }
-        }
-        let mid = (N / 2) as f32 * ONE;
-        let at = Rect::new(left + mid, top + mid, ONE, ONE);
-        c.stroke_round_rect(at.inset(-1.0, -1.0), 2.0, Color::rgba(0, 0, 0, 0.8), 1.0);
-        c.stroke_round_rect(at, 1.0, Color::rgba(255, 255, 255, 1.0), 1.5);
-        if let Some(v) = self.color_at(x, y) {
-            let dot = Rect::new(left + 4.0, top + side + 10.0, 20.0, 20.0);
-            c.fill_round_rect(dot, 5.0, rgb(v));
-            c.stroke_round_rect(dot, 5.0, BORDER, 1.0);
-            let words = Rect::new(left + 30.0, top + side + 6.0, side - 34.0, 28.0);
-            c.text(&utf16(&hex(v)), &self.size_label, words, TEXT);
         }
     }
 
@@ -887,7 +801,6 @@ impl Snip {
         let r = norm(a, p);
         let large = r.w >= 4.0 && r.h >= 4.0;
         match self.mode {
-            Mode::Color => return self.pick_color(win),
             Mode::Ruler => self.measured = (r.w >= 1.0 || r.h >= 1.0).then_some(r),
             Mode::Free => {
                 let x = |f: fn(f32, f32) -> f32, from| {
@@ -921,13 +834,11 @@ impl Snip {
             if matches!(self.mode, Mode::Region | Mode::Text | Mode::Film) {
                 let (w, h) = self.size(win);
                 self.take(win, Rect::new(0.0, 0.0, w, h));
-            } else if self.mode == Mode::Color {
-                self.pick_color(win);
             }
             return;
         }
         let step = match k {
-            _ if self.mode != Mode::Color && self.mode != Mode::Ruler => None,
+            _ if self.mode != Mode::Ruler => None,
             k if k == VK_LEFT.0 => Some((-1.0, 0.0)),
             k if k == VK_RIGHT.0 => Some((1.0, 0.0)),
             k if k == VK_UP.0 => Some((0.0, -1.0)),
@@ -1009,7 +920,7 @@ impl WindowHandler for Snip {
                     self.outline.push(p);
                 }
                 let follows = match self.mode {
-                    Mode::Color | Mode::Ruler => true,
+                    Mode::Ruler => true,
                     Mode::Free => self.drag.is_some(),
                     _ => false,
                 };
@@ -1057,7 +968,6 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
         dpi::to_dips(m.monitor.height(), d),
     );
     match std::env::var("CROWSHELL_SNAPSHOT_MODE").as_deref() {
-        Ok("color") => s.mode = Mode::Color,
         Ok("ruler") => s.mode = Mode::Ruler,
         Ok("film") => s.mode = Mode::Film,
         Ok("free") => s.mode = Mode::Free,
@@ -1128,7 +1038,6 @@ mod tests {
             if inside { 200 } else { 10 }
         });
         assert_eq!(reach(&p, 8, 5), (4, 3, 15, 7));
-        assert_eq!(hex(0x0A84FF), "#0A84FF");
     }
 
     #[test]

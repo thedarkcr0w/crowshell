@@ -128,9 +128,8 @@ pub enum Action {
     MagnifyOff,
     /// Win+L: lock. Not left to Windows: pressing it for the user (the replay) may not count.
     Lock,
-    /// The words in a part of the screen, a color of it, a film of it.
+    /// The words in a part of the screen, a film of it.
     ReadText,
-    PickColor,
     Film,
     /// A film of the display, right away; or the end of the one that is being made.
     FilmNow,
@@ -183,7 +182,6 @@ impl Action {
             41 => Action::MagnifyOut,
             42 => Action::MagnifyOff,
             43 => Action::ReadText,
-            44 => Action::PickColor,
             45 => Action::Film,
             46 => Action::FilmNow,
             100..=109 => Action::DockApp((w - 100) as u8),
@@ -238,7 +236,6 @@ impl Action {
             Action::MagnifyOut => 41,
             Action::MagnifyOff => 42,
             Action::ReadText => 43,
-            Action::PickColor => 44,
             Action::Film => 45,
             Action::FilmNow => 46,
             Action::DockApp(i) => 100 + (i as usize).min(9),
@@ -263,7 +260,6 @@ impl Action {
         match vk {
             0x53 => Some(Action::Screenshot), // S
             0x54 => Some(Action::ReadText),   // T
-            0x43 => Some(Action::PickColor),  // C
             0x52 => Some(Action::Film),       // R
             0x09 => Some(Action::Flip),       // Tab
             0x25 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveLeft),
