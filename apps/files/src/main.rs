@@ -723,7 +723,7 @@ impl Model {
             }
         }
         s.insert(
-            2,
+            s.len().min(2),
             SideLine::Place(Place {
                 glyph: '\u{E81C}',
                 label: "Recent".into(),

@@ -280,7 +280,12 @@ impl Load {
             std::fs::create_dir_all(long(&to.join(f)))?;
         }
         for (id, path, o) in &self.files {
-            let place = long(&to.join(path));
+            // Two may be called the same: on a phone, or only here.
+            let mut place = long(&to.join(path));
+            if let Some(name) = place.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                let dir = place.parent().unwrap_or(to).to_path_buf();
+                place = dir.join(free_name(&name, &|n| dir.join(n).exists()));
+            }
             let mut f = File::create(&place)?;
             let whole = self
                 .phone
