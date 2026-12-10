@@ -175,6 +175,8 @@ const NAMES: &[(&str, Place)] = &[
     ("calc", ("crowshell-calc.exe", "")),
     ("notepad", ("crowshell-notepad.exe", "")),
     ("mspaint", ("crowshell-paint.exe", "")),
+    ("wordpad", ("crowshell-write.exe", "")),
+    ("write", ("crowshell-write.exe", "")),
     ("regedit", (M, "registry")),
     ("magnify", ("crowshell-magnifier.exe", "")),
     ("osk", ("crowshell-osk.exe", "")),
@@ -408,6 +410,7 @@ fn by_name(name: &str, told: &str) -> Option<(&'static str, String)> {
         "crowshell-notepad.exe",
         "crowshell-paint.exe",
         "crowshell-charmap.exe",
+        "crowshell-write.exe",
     ];
     let opens = opens.contains(&exe);
     match told {

@@ -13,7 +13,8 @@
 //! crowshell-notepad --snapshot out.png [file]      # a picture of it, without a window
 //! ```
 //! `CROWSHELL_SNAPSHOT_FIND=text` opens the find bar, `CROWSHELL_SNAPSHOT_NUMBERS=1` shows
-//! line numbers, `CROWSHELL_SNAPSHOT_LINE=n` goes to a line.
+//! line numbers, `CROWSHELL_SNAPSHOT_LINE=n` goes to a line, `CROWSHELL_SNAPSHOT_SPELL=1` checks
+//! the spelling.
 //!
 //! Known gaps: no printing, no dragging of selected text; a line longer than 4 KB is shown in
 //! stretches of that length.
@@ -25,6 +26,7 @@ mod doc;
 mod file;
 mod find;
 mod session;
+mod spell;
 mod text;
 mod view;
 
@@ -49,6 +51,7 @@ use crow_win32::{Hwnd, console, dpi};
 use doc::{Doc, How, State};
 use file::{Encoding, Eol, Failed, Loaded};
 use find::{Finder, Found, Query};
+use spell::{Answer, Speller};
 use view::View;
 
 const CLASS: &str = "CrowShell.Notepad";
@@ -103,6 +106,11 @@ const M_NUMBERS: usize = 31;
 const M_BIGGER: usize = 32;
 const M_SMALLER: usize = 33;
 const M_NORMAL: usize = 34;
+const M_SPELL: usize = 35;
+const M_ADD: usize = 36;
+const M_IGNORE: usize = 37;
+const M_LANGUAGE: usize = 40;
+const M_INSTEAD: usize = 60;
 const M_RECENT: usize = 100;
 const M_ENCODING: usize = 200;
 const M_EOL: usize = 220;
@@ -180,6 +188,9 @@ struct FindBar {
     finder: Option<Finder>,
 }
 
+/// A wrong word: its place, where its menu goes, what it could be.
+type Wrong = (Range<usize>, (f32, f32), Vec<String>);
+
 struct Notepad {
     view: View,
     docs: Vec<Doc>,
@@ -205,6 +216,14 @@ struct Notepad {
     ask: Option<u64>,
     /// Close the tab once it is saved.
     closing: Option<u64>,
+    /// Words are looked up.
+    speller: Option<Speller>,
+    /// They were the last time, in this language.
+    spell_at_start: Option<String>,
+    /// The last thing that happened to the text was typing.
+    typing: bool,
+    /// The word that was right-clicked.
+    wrong: Option<Wrong>,
     /// Something to say in the status bar.
     note: Option<(String, bool)>,
     search: Arc<AtomicU64>,
@@ -298,6 +317,10 @@ impl Notepad {
             line: None,
             ask: None,
             closing: None,
+            speller: None,
+            spell_at_start: s.spell,
+            typing: false,
+            wrong: None,
             note: None,
             search: Arc::new(AtomicU64::new(1)),
             vbar: Rect::default(),
@@ -573,6 +596,7 @@ impl Notepad {
                 wrap: self.view.wrap,
                 numbers: self.view.numbers,
                 size: self.view.size,
+                spell: self.speller.as_ref().map(|s| s.language.clone()),
                 active,
                 recent: self.recent.clone(),
                 tabs,
@@ -602,6 +626,16 @@ impl Notepad {
 
     /// What workers are done with.
     fn ready(&mut self, cx: &mut Cx<'_>) {
+        while let Some(a) = self.speller.as_mut().and_then(Speller::answer) {
+            match a {
+                Answer::Instead(word, v) => self.wrong_menu(cx, &word, v),
+                Answer::Failed(e) => {
+                    self.speller = None;
+                    self.say(cx, format!("Spelling can't be checked: {e}"), true);
+                }
+                Answer::Ready(..) | Answer::Wrong(..) | Answer::Learned => {}
+            }
+        }
         while let Ok(done) = self.done.1.try_recv() {
             match done {
                 Done::Loaded(id, r, stored) => {
@@ -697,6 +731,7 @@ impl Notepad {
         } = self;
         view.reveal(cx.r, &mut docs[*active]);
         self.wake_caret(cx);
+        self.typing = edited;
         if edited {
             self.find.found = None;
             if self.find.open {
@@ -1001,6 +1036,46 @@ impl Notepad {
                 self.view.numbers = !self.view.numbers;
                 self.keep_soon(cx);
             }
+            M_SPELL => {
+                self.speller = match self.speller.take() {
+                    Some(_) => None,
+                    None => Some(Speller::start("", cx.win)),
+                };
+                self.keep_soon(cx);
+            }
+            M_ADD | M_IGNORE => {
+                let Some((r, ..)) = self.wrong.take() else {
+                    return;
+                };
+                let word = self.doc().text.slice(r);
+                if let Some(s) = &self.speller {
+                    if c == M_ADD {
+                        s.add(&word);
+                    } else {
+                        s.ignore(&word);
+                    }
+                }
+            }
+            c if (M_LANGUAGE..M_LANGUAGE + 20).contains(&c) => {
+                let all = self.speller.as_ref().map(|s| &s.languages);
+                if let Some((l, _)) = all.and_then(|l| l.get(c - M_LANGUAGE)) {
+                    self.speller = Some(Speller::start(l, cx.win));
+                    self.keep_soon(cx);
+                }
+            }
+            c if (M_INSTEAD..M_INSTEAD + 10).contains(&c) => {
+                let Some((r, _, v)) = self.wrong.take() else {
+                    return;
+                };
+                if let Some(w) = v.get(c - M_INSTEAD)
+                    && self.can_edit()
+                    && r.end <= self.doc().text.len()
+                {
+                    self.doc().edit(r, w, How::Other);
+                    self.moved(cx, true);
+                    self.typing = false;
+                }
+            }
             M_BIGGER => self.zoom(cx, self.view.size + 1.0),
             M_SMALLER => self.zoom(cx, self.view.size - 1.0),
             M_NORMAL => self.zoom(cx, view::DEFAULT_SIZE),
@@ -1170,6 +1245,7 @@ impl Notepad {
 
     fn press(&mut self, cx: &mut Cx<'_>, x: f32, y: f32, clicks: u32) {
         self.focus = Focus::Text;
+        self.typing = false;
         self.wake_caret(cx);
         let at = self.place(cx, x, y);
         let g = match clicks {
@@ -1613,17 +1689,31 @@ impl Notepad {
                 ],
                 58.0,
             ),
-            (MENU, _) => (
-                vec![
+            (MENU, _) => {
+                let mut v = vec![
                     choice(M_WRAP, "Word wrap\tAlt+Z", self.view.wrap),
                     choice(M_NUMBERS, "Line numbers", self.view.numbers),
+                    choice(M_SPELL, "Check spelling", self.speller.is_some()),
+                ];
+                if let Some(s) = self.speller.as_ref().filter(|s| s.languages.len() > 1) {
+                    let all = s.languages.iter().take(20).enumerate();
+                    v.push(Entry::Sub {
+                        glyph: '\u{F2B7}',
+                        picture: None,
+                        label: "Language".into(),
+                        entries: all
+                            .map(|(i, (l, name))| choice(M_LANGUAGE + i, name, *l == s.language))
+                            .collect(),
+                    });
+                }
+                v.extend([
                     Entry::Separator,
                     item(M_BIGGER, '\u{E8A3}', "Larger\tCtrl+Plus"),
                     item(M_SMALLER, '\u{E71F}', "Smaller\tCtrl+Minus"),
                     item(M_NORMAL, '\u{E7A7}', "Normal size\tCtrl+0"),
-                ],
-                106.0,
-            ),
+                ]);
+                (v, 106.0)
+            }
             (STATUS, 0) => (
                 Encoding::ALL
                     .iter()
@@ -1674,6 +1764,8 @@ impl App for Notepad {
             docs,
             active,
             find,
+            speller,
+            typing,
             ..
         } = self;
         let d = &mut docs[*active];
@@ -1685,7 +1777,8 @@ impl App for Notepad {
             }
             State::Ready => {
                 let marks = find.finder.as_ref().filter(|_| find.open);
-                view.draw(ui, d, frame, caret, marks);
+                let spell = speller.as_mut().map(|s| (s, *typing));
+                view.draw(ui, d, frame, caret, marks, spell);
                 self.vbar = ui.scrollbar(
                     Rect::new(frame.x, frame.y, frame.w - 2.0, frame.h),
                     view.position,
@@ -1747,6 +1840,8 @@ impl App for Notepad {
                 self.wake(cx);
                 self.retitle(cx);
                 self.wake_caret(cx);
+                let spell = self.spell_at_start.take();
+                self.speller = spell.map(|l| Speller::start(&l, cx.win));
             }
             Ev::Posted(m) if m.id == self.open_msg && m.id != 0 => {
                 let files = self.dir.as_deref().map(session::asked).unwrap_or_default();
@@ -1887,6 +1982,67 @@ impl App for Notepad {
 }
 
 impl Notepad {
+    /// The menu of the text.
+    fn edit_menu(&self) -> Vec<Entry> {
+        let sel = !self.docs[self.active].selection().is_empty();
+        vec![
+            maybe(M_CUT, '\u{E8C6}', "Cut\tCtrl+X", sel),
+            maybe(M_COPY, '\u{E8C8}', "Copy\tCtrl+C", sel),
+            item(M_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
+            maybe(M_DELETE, '\u{E74D}', "Delete\tDel", sel),
+            Entry::Separator,
+            item(M_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
+        ]
+    }
+
+    /// The word at a place, when it is wrong.
+    fn wrong_at(&mut self, at: usize) -> Option<Range<usize>> {
+        let Self {
+            speller,
+            docs,
+            active,
+            ..
+        } = self;
+        let t = &docs[*active].text;
+        let line = t.line_of(at);
+        let (a, b) = (t.line_start(line), t.line_end(line));
+        if b - a > 4096 {
+            return None;
+        }
+        let s = speller.as_mut()?;
+        let r = s.wrong(&t.slice(a..b)).iter();
+        r.map(|r| a + r.start..a + r.end)
+            .find(|r| (r.start..=r.end).contains(&at))
+    }
+
+    /// The menu of a word that is wrong, now that it is known what it could have been.
+    fn wrong_menu(&mut self, cx: &mut Cx<'_>, word: &str, instead: Vec<String>) {
+        let Some((r, at, v)) = &mut self.wrong else {
+            return;
+        };
+        let t = &self.docs[self.active].text;
+        if r.end > t.len() || t.slice(r.clone()) != word {
+            return;
+        }
+        let mut m: Vec<Entry> = instead
+            .iter()
+            .enumerate()
+            .map(|(i, w)| item(M_INSTEAD + i, ' ', w))
+            .collect();
+        if !m.is_empty() {
+            m.push(Entry::Separator);
+        }
+        *v = instead;
+        let at = *at;
+        m.extend([
+            item(M_ADD, '\u{E82D}', "Add to dictionary"),
+            item(M_IGNORE, '\u{E711}', "Ignore this word"),
+            Entry::Separator,
+        ]);
+        m.extend(self.edit_menu());
+        cx.menu(m, at);
+    }
+
     fn down(
         &mut self,
         cx: &mut Cx<'_>,
@@ -1914,16 +2070,16 @@ impl Notepad {
                     d.select(at..at);
                 }
                 self.focus = Focus::Text;
-                let sel = !self.doc().selection().is_empty();
-                let v = vec![
-                    maybe(M_CUT, '\u{E8C6}', "Cut\tCtrl+X", sel),
-                    maybe(M_COPY, '\u{E8C8}', "Copy\tCtrl+C", sel),
-                    item(M_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
-                    maybe(M_DELETE, '\u{E74D}', "Delete\tDel", sel),
-                    Entry::Separator,
-                    item(M_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
-                ];
-                cx.menu(v, (x, y));
+                self.typing = false;
+                // The menu of a word that is wrong opens when the dictionary said what it
+                // could have been.
+                if let (Some(r), Some(s)) = (self.wrong_at(at), &self.speller) {
+                    let word = self.docs[self.active].text.slice(r.clone());
+                    s.instead(&word);
+                    self.wrong = Some((r, (x, y), Vec::new()));
+                } else {
+                    cx.menu(self.edit_menu(), (x, y));
+                }
             }
             (_, Button::Right | Button::Middle) => return false,
             (EDITOR, _) => {
@@ -2142,8 +2298,17 @@ fn snapshot(out: &str, files: &[String]) -> crow_win32::Result<()> {
         d.tell(Ev::Start);
         println!("opened in {:?}", started.elapsed());
         let _ = d.draw();
+        if var("CROWSHELL_SNAPSHOT_SPELL").is_some() {
+            d.app.speller = Some(Speller::start("", None));
+        }
         if let Some(t) = var("CROWSHELL_SNAPSHOT_TYPE") {
             d.type_text(&t);
+        }
+        if d.app.speller.is_some() {
+            d.app.typing = false;
+            let _ = d.draw();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            d.tell(Ev::Ready);
         }
         if let Some(line) = var("CROWSHELL_SNAPSHOT_LINE") {
             d.mods.ctrl = true;

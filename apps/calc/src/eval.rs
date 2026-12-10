@@ -89,6 +89,8 @@ struct Parser<'a> {
     i: usize,
     angle: Angle,
     ans: Num,
+    /// What x is, in a function.
+    x: Option<Num>,
     depth: usize,
 }
 
@@ -104,6 +106,7 @@ pub fn eval(s: &str, angle: Angle, ans: Num) -> Result<(Num, bool), Wrong> {
         i: 0,
         angle,
         ans,
+        x: None,
         depth: 0,
     };
     let v = p.sum()?;
@@ -117,7 +120,56 @@ pub fn eval(s: &str, angle: Angle, ans: Num) -> Result<(Num, bool), Wrong> {
     }
 }
 
+/// A function of x, such as "2 sin x"; angles are in radians.
+pub struct Function {
+    text: String,
+}
+
+/// The function that was typed, if it is one.
+pub fn function(s: &str) -> Option<Function> {
+    let text = s.replace(',', ".").replace(['\u{202F}', '\u{A0}', '_'], "");
+    let f = Function { text };
+    // Where one thing is not defined, another may be missing: so more than one place.
+    let tries = [0.7, 1.0, 2.0, 0.0, -0.7, 45.0];
+    let mut p = f.parser()?;
+    let fine = |x| !matches!(p.at(x), Err(Wrong::Unfinished));
+    tries.into_iter().all(fine).then_some(f)
+}
+
+impl Function {
+    fn parser(&self) -> Option<Parser<'_>> {
+        Some(Parser {
+            t: tokens(&self.text).filter(|t| !t.is_empty())?,
+            i: 0,
+            angle: Angle::Radians,
+            ans: Num::ZERO,
+            x: None,
+            depth: 0,
+        })
+    }
+
+    /// What it is at a place; not a number where it is not defined.
+    pub fn sampler(&self) -> impl FnMut(f64) -> f64 + '_ {
+        let mut p = self.parser();
+        move |x| {
+            let v = p.as_mut().and_then(|p| p.at(x).ok());
+            v.map_or(f64::NAN, Num::f64)
+        }
+    }
+}
+
 impl<'a> Parser<'a> {
+    /// All of it, with x being this.
+    fn at(&mut self, x: f64) -> Res {
+        (self.i, self.depth) = (0, 0);
+        self.x = Some(Num::Real(x));
+        let v = self.sum()?;
+        if self.i < self.t.len() {
+            return Err(Wrong::Unfinished);
+        }
+        Ok(v)
+    }
+
     fn peek(&self) -> Option<Tok<'a>> {
         self.t.get(self.i).copied()
     }
@@ -256,6 +308,7 @@ impl<'a> Parser<'a> {
             "π" | "pi" => return Ok(Num::Real(consts::PI)),
             "e" => return Ok(Num::Real(consts::E)),
             "ans" | "Ans" => return Ok(self.ans),
+            "x" | "X" => return self.x.ok_or(Wrong::Unfinished),
             _ => {}
         }
         let known = [
@@ -549,6 +602,22 @@ mod tests {
             let s = s.replace("1 234", "1\u{202F}234");
             assert_eq!(e(&s), want, "{s}");
         }
+    }
+
+    #[test]
+    fn functions_of_x() {
+        let at = |s: &str, x: f64| function(s).map(|f| f.sampler()(x));
+        assert_eq!(at("2x² − 1", 3.0), Some(17.0));
+        assert_eq!(at("-x^2", 2.0), Some(-4.0));
+        assert!((at("sin x", std::f64::consts::FRAC_PI_2).unwrap() - 1.0).abs() < 1e-12);
+        assert!(at("1/x", 0.0).unwrap().is_nan());
+        assert!(at("ln(x)", -1.0).unwrap().is_nan());
+        assert_eq!(at("5", 1.0), Some(5.0));
+        for bad in ["", "2 +", "foo(x)", "x y", "("] {
+            assert!(at(bad, 1.0).is_none(), "{bad}");
+        }
+        // There is no x in a sum.
+        assert!(eval("x", Angle::Degrees, Num::ZERO).is_err());
     }
 
     #[test]

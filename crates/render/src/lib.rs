@@ -25,6 +25,7 @@ mod mono;
 mod outline;
 mod photo;
 mod raster;
+mod rich;
 pub mod stage;
 mod surface;
 mod target;
@@ -75,6 +76,7 @@ pub use mono::MonoFont;
 pub use outline::Shape;
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use raster::{Pen, Raster, TextLook};
+pub use rich::{RichAlign, RichText, Run};
 pub use surface::Surface;
 pub use text::TextBlock;
 pub use windows::Win32::Graphics::DirectWrite::{

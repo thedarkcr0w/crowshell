@@ -1,0 +1,392 @@
+//! The document as it is seen: a white sheet, paragraphs on it, what is at a point.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+
+use crow_render::{Align as TextAlign, Color, Rect, Renderer, RichAlign, RichText, Run, TextStyle};
+use crow_theme::ACCENT;
+use crow_ui::app::field::{to_byte, to_unit};
+use crow_ui::app::{Ui, utf16};
+
+use crate::model::{Align, Doc, List, Para, Pos, Rgb, Style};
+
+/// A sheet as wide as A4, and its margins.
+const SHEET: f32 = 794.0;
+const MARGIN: f32 = 76.0;
+const TOP: f32 = 56.0;
+const BLACK: Color = Color::rgba(20, 20, 24, 1.0);
+
+struct Laid {
+    /// Keeps it, so that nothing else gets its address.
+    _para: Rc<Para>,
+    text: RichText,
+    h: f32,
+}
+
+pub struct Page {
+    pub zoom: f32,
+    pub scroll: f32,
+    /// Where the document is in the window, and the sheet in it.
+    pub area: Rect,
+    sheet: Rect,
+    laid: HashMap<*const Para, Laid>,
+    /// Of which width and zoom they are.
+    key: (u32, u32),
+    /// Where each paragraph's text begins, from the top of the sheet, and the end.
+    tops: Vec<f32>,
+    height: f32,
+    marks: HashMap<u32, TextStyle>,
+}
+
+pub fn rgb(c: Rgb) -> Color {
+    Color::rgba(c[0], c[1], c[2], 1.0)
+}
+
+/// Twentieths of a point in DIPs.
+fn dips(v: i32) -> f32 {
+    v as f32 / 15.0
+}
+
+impl Page {
+    pub fn new() -> Self {
+        Self {
+            zoom: 1.0,
+            scroll: 0.0,
+            area: Rect::new(0.0, 0.0, 800.0, 600.0),
+            sheet: Rect::new(0.0, 0.0, SHEET, 600.0),
+            laid: HashMap::new(),
+            key: (0, 0),
+            tops: Vec::new(),
+            height: 0.0,
+            marks: HashMap::new(),
+        }
+    }
+
+    fn margin(&self) -> f32 {
+        (MARGIN * self.zoom).min(self.sheet.w * 0.12)
+    }
+
+    /// Where a paragraph's text is across: its left edge, and how wide it is.
+    fn across(&self, p: &Para) -> (f32, f32) {
+        let m = self.margin();
+        let w = self.sheet.w - 2.0 * m;
+        let indent = (dips(p.look.indent) * self.zoom).min(w * 0.7);
+        (self.sheet.x + m + indent, w - indent)
+    }
+
+    /// Lays out what is new.
+    pub fn settle(&mut self, r: &Renderer, d: &Doc) {
+        let w = (SHEET * self.zoom).min(self.area.w - 40.0).max(200.0);
+        let x = self.area.x + ((self.area.w - w) / 2.0).max(12.0);
+        self.sheet = Rect::new(x, 0.0, w, 0.0);
+        let key = (w.to_bits(), self.zoom.to_bits());
+        if key != self.key {
+            self.key = key;
+            self.laid.clear();
+        }
+        if self.laid.len() > 2 * d.paras.len() + 64 {
+            let there: std::collections::HashSet<_> = d.paras.iter().map(Rc::as_ptr).collect();
+            self.laid.retain(|k, _| there.contains(k));
+        }
+        self.tops.clear();
+        let mut y = TOP * self.zoom;
+        for p in &d.paras {
+            y += dips(p.look.before) * self.zoom;
+            self.tops.push(y);
+            let key = Rc::as_ptr(p);
+            if !self.laid.contains_key(&key) {
+                let (_, w) = self.across(p);
+                match lay(r, p, w, self.zoom) {
+                    Ok(l) => {
+                        self.laid.insert(key, l);
+                    }
+                    Err(e) => eprintln!("layout: {e}"),
+                }
+            }
+            y += self.laid.get(&key).map_or(20.0, |l| l.h);
+            y += dips(p.look.after) * self.zoom;
+        }
+        self.height = (y + TOP * self.zoom).max(self.area.h - 24.0);
+        self.scroll = self.scroll.clamp(0.0, self.most());
+    }
+
+    /// The whole with room above and below.
+    fn whole(&self) -> f32 {
+        self.height + 24.0
+    }
+
+    fn most(&self) -> f32 {
+        (self.whole() - self.area.h).max(0.0)
+    }
+
+    /// How much is seen, and where: parts of 1.
+    pub fn bar(&self) -> (f32, f32) {
+        let most = self.most();
+        let at = if most > 0.0 { self.scroll / most } else { 0.0 };
+        (at, (self.area.h / self.whole()).min(1.0))
+    }
+
+    pub fn scroll_to(&mut self, part: f32) {
+        self.scroll = part.clamp(0.0, 1.0) * self.most();
+    }
+
+    fn top(&self) -> f32 {
+        self.area.y + 12.0 - self.scroll
+    }
+
+    fn get(&self, d: &Doc, p: usize) -> Option<&Laid> {
+        self.laid.get(&Rc::as_ptr(&d.paras[p]))
+    }
+
+    /// The place at a point of the window.
+    pub fn at(&self, d: &Doc, x: f32, y: f32) -> Pos {
+        let y = y - self.top();
+        let after = self.tops.partition_point(|t| *t <= y);
+        let p = after.saturating_sub(1).min(d.paras.len() - 1);
+        let (Some(l), Some(top)) = (self.get(d, p), self.tops.get(p)) else {
+            return Pos::new(p, 0);
+        };
+        let para = &d.paras[p];
+        let (left, _) = self.across(para);
+        let u = l.text.layout.at(x - left, (y - top).clamp(0.0, l.h - 1.0));
+        Pos::new(p, to_byte(&para.text, u))
+    }
+
+    /// Where the caret before a place is, in the window.
+    pub fn caret(&self, d: &Doc, at: Pos) -> Option<Rect> {
+        let l = self.get(d, at.p)?;
+        let para = &d.paras[at.p];
+        let (left, _) = self.across(para);
+        let c = l.text.layout.caret(to_unit(&para.text, at.o));
+        let y = self.top() + self.tops.get(at.p)? + c.y;
+        Some(Rect::new(left + c.x, y, 1.5, c.h))
+    }
+
+    /// The place a row further down (or up) and `by` beyond it, `x` from the left of the
+    /// window.
+    pub fn row(&self, d: &Doc, at: Pos, x: f32, down: bool, by: f32) -> Pos {
+        let Some(c) = self.caret(d, at) else {
+            return at;
+        };
+        if !down {
+            return self.at(d, x, c.y - 2.0 - by);
+        }
+        let to = self.at(d, x, c.bottom() + 2.0 + by);
+        // The gap between two paragraphs is the upper one's.
+        let same = self.caret(d, to).is_some_and(|k| k.y <= c.y + 0.5);
+        match self.tops.get(at.p + 1) {
+            Some(t) if same => self.at(d, x, self.top() + t + 2.0),
+            _ => to,
+        }
+    }
+
+    /// Where the row of a place begins and ends.
+    pub fn row_ends(&self, d: &Doc, at: Pos) -> (Pos, Pos) {
+        let Some(c) = self.caret(d, at) else {
+            return (at, at);
+        };
+        let y = c.y + c.h / 2.0;
+        (self.at(d, -1.0e4, y), self.at(d, 1.0e6, y))
+    }
+
+    /// Scrolls no further than it takes to show the caret.
+    pub fn reveal(&mut self, d: &Doc) {
+        let Some(c) = self.caret(d, d.caret) else {
+            return;
+        };
+        let (top, bottom) = (self.area.y + 12.0, self.area.bottom() - 24.0);
+        if c.y < top {
+            self.scroll -= top - c.y;
+        } else if c.bottom() > bottom {
+            self.scroll += c.bottom() - bottom;
+        }
+        self.scroll = self.scroll.clamp(0.0, self.most());
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui<'_, '_>, d: &Doc, caret: bool) {
+        self.settle(ui.r, d);
+        let (a, b) = d.selection();
+        let area = self.area;
+        let top = self.top();
+        let sheet = Rect::new(self.sheet.x, top, self.sheet.w, self.height);
+        let mut marks = std::mem::take(&mut self.marks);
+        ui.clip(area, |ui| {
+            let shade = Color::rgba(0, 0, 0, 0.4);
+            ui.c.shadow(sheet, 2.0, 2.0, 14.0, shade);
+            ui.c.fill_rect(sheet, Color::rgba(255, 255, 255, 1.0));
+            let first = self.tops.partition_point(|t| *t + top < area.y - 3000.0);
+            let mut number = 0;
+            for (p, para) in d.paras.iter().enumerate() {
+                number = match para.look.list {
+                    List::Number => number + 1,
+                    _ => 0,
+                };
+                if p + 1 < first {
+                    continue;
+                }
+                let (Some(l), y) = (self.get(d, p), top + self.tops[p]) else {
+                    continue;
+                };
+                if y > area.bottom() {
+                    break;
+                }
+                if y + l.h < area.y {
+                    continue;
+                }
+                let (x, _) = self.across(para);
+                ui.c.rich_back(&l.text, x, y);
+                if a < b && a.p <= p && p <= b.p {
+                    let from = if a.p == p { a.o } else { 0 };
+                    let to = if b.p == p { b.o } else { para.text.len() };
+                    let u = |o| to_unit(&para.text, o);
+                    let color = ACCENT.with_alpha(0.35);
+                    for k in l.text.layout.range(u(from), u(to)) {
+                        ui.c.fill_rect(Rect::new(x + k.x, y + k.y, k.w, k.h), color);
+                    }
+                    if b.p > p {
+                        // The end of the paragraph too.
+                        let k = l.text.layout.caret(u(para.text.len()));
+                        ui.c.fill_rect(Rect::new(x + k.x, y + k.y, 5.0, k.h), color);
+                    }
+                }
+                ui.c.rich_text(&l.text, x, y);
+                if para.look.list != List::None {
+                    let st = para.style_at(0);
+                    let size = points(st.size) * self.zoom;
+                    let row = l.text.layout.caret(0);
+                    let mark = match para.look.list {
+                        List::Number => format!("{number}."),
+                        _ => "•".into(),
+                    };
+                    let key = size.to_bits();
+                    if !marks.contains_key(&key)
+                        && let Ok(s) = ui.r.text_style(
+                            "Segoe UI",
+                            size,
+                            crow_render::WEIGHT_NORMAL,
+                            TextAlign::Trailing,
+                        )
+                    {
+                        marks.insert(key, s);
+                    }
+                    if let Some(style) = marks.get(&key) {
+                        let w = 60.0 * self.zoom;
+                        let r = Rect::new(x - w - 8.0 * self.zoom, y + row.y, w, row.h);
+                        ui.text(&mark, style, r, st.color.map_or(BLACK, rgb));
+                    }
+                }
+            }
+            if caret && let Some(c) = self.caret(d, d.caret) {
+                ui.c.fill_rect(Rect::new(c.x.round(), c.y, 1.5, c.h), BLACK);
+            }
+        });
+        self.marks = marks;
+    }
+}
+
+/// Half points in DIPs.
+fn points(size: u16) -> f32 {
+    f32::from(size) / 2.0 * 96.0 / 72.0
+}
+
+fn run<'a>(s: &'a Style, range: Range<usize>, zoom: f32) -> Run<'a> {
+    Run {
+        range,
+        family: &s.font,
+        size: points(s.size) * zoom,
+        bold: s.bold,
+        italic: s.italic,
+        underline: s.underline,
+        strike: s.strike,
+        color: s.color.map_or(BLACK, rgb),
+        back: s.back.map(rgb),
+    }
+}
+
+fn lay(r: &Renderer, p: &Rc<Para>, w: f32, zoom: f32) -> crow_render::Result<Laid> {
+    let mut at = 0;
+    let mut unit = 0;
+    let runs: Vec<Run<'_>> = p
+        .spans
+        .iter()
+        .map(|s| {
+            let n = p.text[at..at + s.len].encode_utf16().count();
+            at += s.len;
+            unit += n;
+            run(&s.style, unit - n..unit, zoom)
+        })
+        .collect();
+    let align = match p.look.align {
+        Align::Left => RichAlign::Left,
+        Align::Center => RichAlign::Center,
+        Align::Right => RichAlign::Right,
+        Align::Justify => RichAlign::Justify,
+    };
+    let spacing = f32::from(p.look.spacing) / 100.0;
+    let text = r.rich_text(&utf16(&p.text), &runs, w, align, spacing)?;
+    let (_, h) = text.layout.size();
+    Ok(Laid {
+        _para: p.clone(),
+        text,
+        h,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::How;
+
+    fn page(text: &str) -> (Renderer, Page, Doc) {
+        let r = Renderer::new().unwrap();
+        let mut d = Doc::default();
+        d.insert(text, How::Other);
+        let mut p = Page::new();
+        p.settle(&r, &d);
+        (r, p, d)
+    }
+
+    #[test]
+    fn places_are_found_again() {
+        let (_r, p, d) = page(
+            "First line\nsecond, which is very long and goes on and on so that it has to wrap at the end of the sheet, at least once\n\nlast",
+        );
+        for at in [
+            Pos::new(0, 0),
+            Pos::new(0, 5),
+            Pos::new(1, 3),
+            Pos::new(1, 100),
+            Pos::new(2, 0),
+            Pos::new(3, 4),
+        ] {
+            let c = p.caret(&d, at).unwrap();
+            assert_eq!(p.at(&d, c.x + 0.1, c.y + c.h / 2.0), at);
+        }
+        let wide = p.laid.values().map(|l| l.text.layout.size().0);
+        assert!(wide.fold(0.0, f32::max) <= SHEET - 2.0 * MARGIN + 1.0);
+    }
+
+    #[test]
+    fn rows() {
+        let (_r, p, d) = page("one\n\nthree");
+        let x = p.caret(&d, Pos::new(0, 2)).unwrap().x;
+        let a = p.row(&d, Pos::new(0, 2), x, true, 0.0);
+        assert_eq!(a, Pos::new(1, 0));
+        let b = p.row(&d, a, x, true, 0.0);
+        assert!(b.p == 2 && (1..4).contains(&b.o));
+        assert_eq!(p.row(&d, b, x, false, 0.0), Pos::new(1, 0));
+        let ends = p.row_ends(&d, Pos::new(2, 2));
+        assert_eq!(ends, (Pos::new(2, 0), Pos::new(2, 5)));
+    }
+
+    #[test]
+    fn only_what_changed_is_laid_out_again() {
+        let (r, mut p, mut d) = page("one\ntwo");
+        let before: Vec<_> = d.paras.iter().map(Rc::as_ptr).collect();
+        d.insert("!", How::Type);
+        p.settle(&r, &d);
+        assert_eq!(Rc::as_ptr(&d.paras[0]), before[0]);
+        assert_ne!(Rc::as_ptr(&d.paras[1]), before[1]);
+    }
+}

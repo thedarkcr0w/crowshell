@@ -138,6 +138,7 @@ pub mod signal;
 pub mod sound;
 pub mod soundscheme;
 pub mod speech;
+pub mod spell;
 pub mod startup;
 pub mod sysinfo;
 mod sysparam;

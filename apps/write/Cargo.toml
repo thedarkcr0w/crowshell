@@ -1,0 +1,20 @@
+[package]
+name = "crowshell-write"
+description = "CrowShell Write: letters and other formatted text (.rtf)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crowshell-write"
+path = "src/main.rs"
+
+[dependencies]
+crow-win32.workspace = true
+crow-render.workspace = true
+crow-theme.workspace = true
+crow-ui.workspace = true
+
+[lints]
+workspace = true
