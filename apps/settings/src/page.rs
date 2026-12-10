@@ -593,7 +593,10 @@ fn icon(r: &Renderer, file: &str) -> Option<Image> {
         let pointer = crow_win32::pointers::load(file, 32)?;
         return r.image_from_icon(&pointer).ok();
     }
-    let b = crow_win32::files::icon(file, 48)?;
+    let b = match kind.ends_with(".png") {
+        true => crow_win32::files::thumbnail(file, 48)?, // of a Store app
+        false => crow_win32::files::icon(file, 48)?,
+    };
     let p = Pixels {
         width: b.width,
         height: b.height,

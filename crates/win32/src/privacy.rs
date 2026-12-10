@@ -32,6 +32,8 @@ pub enum May {
     Typing,
     /// Ask for the user's opinion.
     Feedback,
+    /// Show tips and suggestions in Windows' own Settings.
+    Suggestions,
 }
 
 struct Value {
@@ -43,13 +45,14 @@ struct Value {
 }
 
 impl May {
-    pub const ALL: [May; 6] = [
+    pub const ALL: [May; 7] = [
         May::AdvertisingId,
         May::Languages,
         May::AppLaunches,
         May::OnlineSpeech,
         May::Typing,
         May::Feedback,
+        May::Suggestions,
     ];
 
     fn values(self) -> &'static [Value] {
@@ -57,6 +60,7 @@ impl May {
             Value { key, name, yes, no }
         }
         const TYPING: &str = r"Software\Microsoft\InputPersonalization";
+        const DELIVERY: &str = r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
         match self {
             May::AdvertisingId => {
                 const V: [Value; 1] = [v(
@@ -108,6 +112,14 @@ impl May {
                     None,
                     0,
                 )];
+                &V
+            }
+            May::Suggestions => {
+                const V: [Value; 3] = [
+                    v(DELIVERY, "SubscribedContent-338393Enabled", Some(1), 0),
+                    v(DELIVERY, "SubscribedContent-353694Enabled", Some(1), 0),
+                    v(DELIVERY, "SubscribedContent-353696Enabled", Some(1), 0),
+                ];
                 &V
             }
         }

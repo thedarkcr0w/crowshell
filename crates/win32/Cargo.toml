@@ -15,6 +15,7 @@ windows-numerics.workspace = true
 workspace = true
 features = [
     "ApplicationModel",
+    "ApplicationModel_DataTransfer",
     "Devices_Bluetooth",
     "Devices_Enumeration",
     "Devices_Radios",
@@ -25,6 +26,7 @@ features = [
     "Networking_Connectivity",
     "Storage_Streams",
     "System",
+    "System_Profile",
     "UI_Composition",
     "UI_Composition_Desktop",
     "UI_Notifications",
@@ -57,6 +59,7 @@ features = [
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_Storage_Compression",
     "Win32_Storage_EnhancedStorage",

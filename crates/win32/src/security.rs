@@ -106,7 +106,7 @@ pub fn words(mask: u32) -> &'static str {
 }
 
 /// A SID's account.
-fn account(sid: PSID) -> Account {
+pub(crate) fn account(sid: PSID) -> Account {
     let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
     let (mut n, mut d) = (name.len() as u32, domain.len() as u32);
     let mut kind = SID_NAME_USE::default();
@@ -145,6 +145,18 @@ fn account(sid: PSID) -> Account {
         domain: text(&domain),
         sid,
     }
+}
+
+/// The account with a SID such as "S-1-5-32-544", when somebody knows its name.
+pub fn by_sid(sid: &str) -> Option<Account> {
+    let w = crate::wide(sid);
+    let mut p = PSID::default();
+    // SAFETY: NUL-terminated; the out-pointer is a local.
+    unsafe { ConvertStringSidToSidW(PCWSTR(w.as_ptr()), &mut p) }.ok()?;
+    let a = account(p);
+    // SAFETY: allocated for us by ConvertStringSidToSidW, freed once.
+    unsafe { LocalFree(Some(HLOCAL(p.0))) };
+    (a.name != a.sid).then_some(a)
 }
 
 /// The account with a name such as "Guests" or "PC\Anna".

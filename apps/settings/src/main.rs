@@ -82,6 +82,7 @@ mod defender_page;
 mod display_page;
 mod dock_page;
 mod encryption_page;
+mod errands;
 mod features_page;
 mod firewall_page;
 mod fonts_page;
@@ -125,6 +126,7 @@ mod trouble_page;
 mod update_page;
 mod users_page;
 mod vpn_page;
+mod when;
 mod wifi_page;
 
 use nav::NAV;
@@ -499,7 +501,7 @@ impl Model {
             SEC_LIGHTING => Some(Box::new(lighting_page::LightingPage::new(r).ok()?)),
             SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r, win).ok()?)),
             SEC_ACCESS => list(r, access_page::AccessPage::new()),
-            SEC_ACCOUNT => list(r, account_page::AccountPage::new()),
+            SEC_ACCOUNT => list(r, account_page::AccountPage::new(win)),
             SEC_TIME => list(r, time_page::TimePage::new(win)),
             SEC_REGION => list(r, region_page::RegionPage::new()),
             SEC_PRIVACY => list(r, privacy_page::PrivacyPage::new(win)),
@@ -1723,6 +1725,10 @@ fn main() -> ExitCode {
             std::process::exit(network_page::dns_command(index, to) as i32);
         }
         [flag] if flag == "--sync-clock" => std::process::exit(time_page::sync_command() as i32),
+        // By the pages about people and security.
+        [flag, pipe] if flag == crow_win32::errand::ARGUMENT => {
+            std::process::exit(errands::serve(pipe) as i32);
+        }
         [flag, ids] if flag == "--install-updates" => {
             std::process::exit(update_page::command(ids) as i32);
         }
@@ -1948,6 +1954,36 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             SEC_BLUETOOTH,
             Box::new(page::ListPage::new(&m.renderer, source)?),
         ));
+    }
+    // CROWSHELL_SNAPSHOT_PEOPLE_DEMO: the pages about people and security, with made-up things.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_PEOPLE_DEMO").is_some() {
+        let r = &m.renderer;
+        let made: Option<Box<dyn page::Page>> = match section {
+            SEC_USERS => {
+                let mut p = users_page::UsersPage::new(None);
+                p.demo();
+                Some(Box::new(page::ListPage::new(r, p)?))
+            }
+            SEC_PASSWORDS => {
+                let mut p = passwords_page::PasswordsPage::new(None);
+                p.demo();
+                Some(Box::new(page::ListPage::new(r, p)?))
+            }
+            SEC_PERMISSIONS => {
+                let mut p = permissions_page::PermissionsPage::new(None);
+                p.demo();
+                Some(Box::new(page::ListPage::new(r, p)?))
+            }
+            SEC_ENCRYPTION => {
+                let mut p = encryption_page::EncryptionPage::new(None);
+                p.demo();
+                Some(Box::new(page::ListPage::new(r, p)?))
+            }
+            _ => None,
+        };
+        if let Some(p) = made {
+            m.page = Some((section, p));
+        }
     }
     if std::env::var_os("CROWSHELL_SNAPSHOT_DISPLAY_DEMO").is_some()
         && let Some(p) = &mut m.display
