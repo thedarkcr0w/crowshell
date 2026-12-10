@@ -62,6 +62,7 @@ pub mod glass;
 pub mod gputemp;
 pub mod handlers;
 pub mod hid;
+pub mod hidio;
 pub mod hotkey;
 pub mod hotspot;
 pub mod hw;

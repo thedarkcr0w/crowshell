@@ -1,0 +1,13 @@
+[package]
+name = "crow-peripherals"
+description = "Connected mice, keyboards and headsets: what they are, how full their batteries are, and what can be set on each, maker by maker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crow-win32.workspace = true
+
+[lints]
+workspace = true

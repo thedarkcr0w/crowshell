@@ -19,6 +19,7 @@ crow-win32 = { path = "crates/win32" }
 crow-render = { path = "crates/render" }
 crow-config = { path = "crates/config" }
 crow-lighting = { path = "crates/lighting" }
+crow-peripherals = { path = "crates/peripherals" }
 crow-tasklist = { path = "crates/tasklist" }
 crow-theme = { path = "crates/theme" }
 crow-ui = { path = "crates/ui" }
