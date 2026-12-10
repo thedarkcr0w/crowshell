@@ -55,8 +55,9 @@ impl Crop {
 
     /// Moved, staying in the picture.
     pub fn moved(self, dx: f32, dy: f32) -> Self {
-        let dx = dx.clamp(-self.l, 1.0 - self.r);
-        let dy = dy.clamp(-self.t, 1.0 - self.b);
+        // (Not `clamp`: rounding can make the room less than none.)
+        let dx = dx.min(1.0 - self.r).max(-self.l);
+        let dy = dy.min(1.0 - self.b).max(-self.t);
         Self {
             l: self.l + dx,
             t: self.t + dy,
@@ -70,14 +71,15 @@ impl Crop {
     pub fn dragged(self, (gx, gy): (i8, i8), x: f32, y: f32, k: Option<f32>) -> Self {
         const LEAST: f32 = 0.02;
         let mut c = self;
+        // A part can be narrower than that already: of a panorama, a square.
         match gx {
-            -1 => c.l = x.clamp(0.0, c.r - LEAST),
-            1 => c.r = x.clamp(c.l + LEAST, 1.0),
+            -1 => c.l = x.min(c.r - LEAST).max(0.0),
+            1 => c.r = x.max(c.l + LEAST).min(1.0),
             _ => {}
         }
         match gy {
-            -1 => c.t = y.clamp(0.0, c.b - LEAST),
-            1 => c.b = y.clamp(c.t + LEAST, 1.0),
+            -1 => c.t = y.min(c.b - LEAST).max(0.0),
+            1 => c.b = y.max(c.t + LEAST).min(1.0),
             _ => {}
         }
         let Some(k) = k else { return c };
@@ -385,6 +387,47 @@ fn rows(data: &mut [u8], w: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cropping this way and that stays in the picture, whatever its shape.
+    #[test]
+    fn cropping_holds_out() {
+        let mut x = 0x9E37_79B9u32;
+        let mut next = move |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x % n
+        };
+        for _ in 0..4000 {
+            let size = (1 + next(9000), 1 + next(9000));
+            let size = match next(4) {
+                0 => (size.0, 1 + size.1 % 40),
+                1 => (1 + size.0 % 40, size.1),
+                _ => size,
+            };
+            let mut e = Edit::default();
+            for _ in 0..12 {
+                let ratio = [1.0, 1.5, 16.0 / 9.0, 0.8][next(4) as usize];
+                let k = ratio * size.1 as f32 / size.0 as f32;
+                let at = |n: u32| n as f32 / 100.0 - 0.5;
+                let (px, py) = (at(next(200)), at(next(200)));
+                let grip = (next(3) as i8 - 1, next(3) as i8 - 1);
+                match next(6) {
+                    0 => e.crop = e.crop.shaped(ratio, size),
+                    1 => e.crop = e.crop.moved(px, py),
+                    2 => e.crop = e.crop.dragged(grip, px, py, None),
+                    3 => e.crop = e.crop.dragged(grip, px, py, Some(k)),
+                    4 => e.turn(next(2) == 0),
+                    _ => e.mirror(),
+                }
+                let c = e.crop;
+                let (w, h) = e.turned_size(size);
+                let (l, t, r, b) = c.pixels((w, h));
+                assert!(l < r && t < b && r <= w && b <= h, "{c:?} of {size:?}");
+                assert!(c.l > -0.01 && c.r < 1.01 && c.l <= c.r, "{c:?}");
+            }
+        }
+    }
 
     /// Pixels numbered from 1 in their blue byte.
     fn numbered(w: u32, h: u32) -> Pixels {

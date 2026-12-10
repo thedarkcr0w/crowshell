@@ -11,7 +11,8 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFAudioFormat_Float,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_Float,
     MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFStartup,
 };
 use windows::Win32::System::Com::StructuredStorage::{
@@ -106,6 +107,16 @@ impl Decoder {
                     Some(&mut at),
                     Some(&mut sample),
                 )?;
+                // After an error it is not to be asked again, says the documentation.
+                if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                    return Err(E_FAIL.into());
+                }
+                // Some AAC files are found out to be of another rate only while they play.
+                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                    let now = self.reader.GetCurrentMediaType(AUDIO)?;
+                    self.rate = now.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?.max(1);
+                    self.channels = now.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?.max(1) as usize;
+                }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     return Ok(None);
                 }
@@ -141,6 +152,8 @@ fn stereo(bytes: &[u8], channels: usize) -> Vec<f32> {
         .0
         .iter()
         .map(|b| f32::from_le_bytes(*b))
+        // A broken file's: one that is no number would go round in the equalizer for ever.
+        .map(|v| if v.is_finite() { v } else { 0.0 })
         .collect();
     let mut out = Vec::with_capacity(all.len() / channels.max(1) * 2);
     for f in all.chunks_exact(channels.max(1)) {
@@ -214,6 +227,30 @@ mod tests {
         drop(d);
         let _ = std::fs::remove_file(&f);
         assert!(Decoder::open(Path::new(r"C:\none.mp3")).is_err());
+        // Names that would mean something in an address.
+        let odd = tone(8000).with_file_name(format!("crow #1 %20 é-{}.wav", std::process::id()));
+        let _ = std::fs::rename(tone(8000), &odd);
+        assert!(Decoder::open(&odd).is_ok());
+        let _ = std::fs::remove_file(&odd);
+        // Files that are broken anywhere.
+        let whole = std::fs::read(tone(8000)).unwrap();
+        for at in (0..60).chain([100, 4000]) {
+            let mut b = whole.clone();
+            b[at] ^= 0xFF;
+            for b in [&b[..], &b[..at]] {
+                std::fs::write(&odd, b).unwrap();
+                if let Ok(mut d) = Decoder::open(&odd) {
+                    let _ = d.seek(0.5);
+                    for _ in 0..100 {
+                        if !matches!(d.read(), Ok(Some(_))) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&odd);
+        let _ = std::fs::remove_file(tone(8000));
     }
 
     #[test]
@@ -228,5 +265,6 @@ mod tests {
             "{s:?}"
         );
         assert_eq!(stereo(&0.5f32.to_le_bytes(), 1), [0.5, 0.5]);
+        assert_eq!(stereo(&f32::NAN.to_le_bytes(), 1), [0.0, 0.0]);
     }
 }
