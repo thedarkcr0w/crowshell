@@ -7,6 +7,14 @@ name = "crow-config"
 version = "0.0.1"
 
 [[package]]
+name = "crow-fans"
+version = "0.0.1"
+dependencies = [
+ "crow-lighting",
+ "crow-win32",
+]
+
+[[package]]
 name = "crow-lighting"
 version = "0.0.1"
 dependencies = [
@@ -231,6 +239,7 @@ name = "crowshell-settings"
 version = "0.0.1"
 dependencies = [
  "crow-config",
+ "crow-fans",
  "crow-lighting",
  "crow-render",
  "crow-theme",
@@ -243,6 +252,7 @@ name = "crowshell-shell"
 version = "0.0.1"
 dependencies = [
  "crow-config",
+ "crow-fans",
  "crow-lighting",
  "crow-render",
  "crow-tasklist",
@@ -265,6 +275,7 @@ name = "crowshell-tasks"
 version = "0.0.1"
 dependencies = [
  "crow-config",
+ "crow-fans",
  "crow-render",
  "crow-theme",
  "crow-ui",

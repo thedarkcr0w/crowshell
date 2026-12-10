@@ -228,8 +228,11 @@ impl Only {
 
 impl Drop for Only {
     fn drop(&mut self) {
-        // SAFETY: closes the handle opened in `one`, once. Closing lets go of the mutex when
-        // the process ends, which is when this is dropped.
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        // SAFETY: lets go of the mutex, which the thread that took it does here (not taken,
+        // this fails and does nothing), and closes the handle opened in `one`, once.
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
     }
 }

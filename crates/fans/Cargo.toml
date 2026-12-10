@@ -1,0 +1,15 @@
+[package]
+name = "crow-fans"
+description = "The PC's fans: what drives each, groups and curves, the saved settings and the worker that keeps them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crow-win32.workspace = true
+# How programs on this PC are asked over HTTP, and their JSON.
+crow-lighting.workspace = true
+
+[lints]
+workspace = true

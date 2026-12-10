@@ -719,6 +719,11 @@ impl App {
         {
             eprintln!("lighting not started: {e}");
         }
+        // The fans, as well: when one is to be kept at a speed or a curve, or one was left at
+        // a speed by a process that died.
+        if self.measure.is_none() {
+            start_fans(crow_fans::worker::needed);
+        }
         // The color filter, when it was left on.
         if self.measure.is_none()
             && crow_config::magnifier::Magnifier::load().filter_on
@@ -4491,6 +4496,10 @@ impl WindowHandler for App {
                 // Quitting CrowShell gives Explorer's desktop back. A dock that only starts
                 // again (an update) leaves CrowShell's where it is.
                 let quit = QUIT.load(std::sync::atomic::Ordering::SeqCst);
+                // And the fans go back to the BIOS and the graphics driver.
+                if quit && self.measure.is_none() {
+                    crow_fans::worker::quit();
+                }
                 if (quit || self.explorer)
                     && let Some(h) = crow_win32::Hwnd::find_by_class("CrowShell.Desktop")
                 {
@@ -4808,6 +4817,8 @@ fn watch_over(dock: &mut std::process::Child) -> std::io::Result<Option<i32>> {
             // No window yet: it is starting.
             let alive = Hwnd::find_by_class(CLASS).is_none_or(|h| h.ask(ping, 2000) == Some(ALIVE));
             failures = if alive { 0 } else { failures + 1 };
+            // Fans whose keepers were both killed would stay at the speed they had.
+            start_fans(crow_fans::worker::stranded);
             if failures >= PING_FAILURES {
                 eprintln!("supervisor: the dock stopped answering; starting it again");
                 return crow_win32::procs::terminate(pid).is_ok();
@@ -5348,6 +5359,16 @@ pub(crate) fn open_companion_args(target: &str, fallback: &str) -> crow_win32::R
         Some(p) if args.is_empty() => crow_win32::shell::open(&p),
         Some(p) => crow_win32::shell::run(&p, args),
         None => crow_win32::shell::open(fallback),
+    }
+}
+
+/// Starts the process that keeps the fans as set (or gives them back), when it is `needed`.
+fn start_fans(needed: fn() -> bool) {
+    if needed()
+        && let Some(exe) = companion_path("crowshell-settings.exe")
+        && let Err(e) = crow_fans::worker::start(&exe)
+    {
+        eprintln!("fans not started: {e}");
     }
 }
 

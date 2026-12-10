@@ -18,6 +18,7 @@ windows-collections = { version = "=0.101.0", default-features = false }
 crow-win32 = { path = "crates/win32" }
 crow-render = { path = "crates/render" }
 crow-config = { path = "crates/config" }
+crow-fans = { path = "crates/fans" }
 crow-lighting = { path = "crates/lighting" }
 crow-tasklist = { path = "crates/tasklist" }
 crow-theme = { path = "crates/theme" }

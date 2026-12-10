@@ -189,6 +189,9 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Transparency effects", "see-through acrylic mica", SEC_PERSONAL),
     ("RGB lighting", "lights led color keyboard motherboard fans strip argb graphics card gpu", SEC_LIGHTING),
     ("Lighting effect", "rgb breathing rainbow wave solid brightness", SEC_LIGHTING),
+    ("Fan speed", "fans cooling rpm noise loud quiet control cooler pump case", SEC_FANS),
+    ("Fan curve", "temperature fans heat hysteresis points graph", SEC_FANS),
+    ("Fan groups", "front intake exhaust name rename fans", SEC_FANS),
     ("Aero-glass", "transparent glass blur clear frosted see-through windows 7", SEC_GLASS),
     ("Glass tint", "dark light transparency opacity color strength", SEC_GLASS),
     ("Fonts", "typeface installed", SEC_FONTS),
@@ -421,6 +424,8 @@ mod tests {
             ("defrag", SEC_STORAGE),
             ("game mode", SEC_GAMING),
             ("uninstall an update", SEC_UPDATE),
+            ("fan speed", SEC_FANS),
+            ("intake", SEC_FANS),
         ] {
             assert!(find(q).iter().any(|f| f.section == section), "{q}");
             assert_eq!(first(q).map(|f| f.1), Some(section), "{q}: {:?}", first(q));
