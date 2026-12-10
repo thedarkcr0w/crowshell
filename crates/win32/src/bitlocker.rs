@@ -449,9 +449,12 @@ pub fn suspend(letter: char) -> Result<(), String> {
     v.call("DisableKeyProtectors", args).map(drop)
 }
 
-/// Ends [`suspend`].
+/// Ends [`suspend`], or protects a drive Windows encrypted by itself for the first time.
 pub fn resume(letter: char) -> Result<(), String> {
     let v = Volume::find(letter)?;
+    if v.protectors(NUMBERS)?.is_empty() {
+        return Err("Save its recovery key first: without one it could lock you out".into());
+    }
     v.call("EnableKeyProtectors", &[]).map(drop)
 }
 

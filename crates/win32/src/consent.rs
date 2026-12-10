@@ -115,18 +115,23 @@ pub fn read(id: &str) -> Option<Thing> {
         off_for_all: value(&all, "Value") == Some(false),
         ..Default::default()
     };
-    // Only what uses it now needs looking for.
+    // Only what seems to use it now needs looking for.
     let running = std::cell::OnceCell::new();
-    let runs = |file: &str| {
+    let runs = |path: &str| {
         let all = running.get_or_init(|| crate::procs::snapshot().unwrap_or_default());
-        all.iter().any(|p| p.exe.eq_ignore_ascii_case(file))
+        let file = path.rsplit('\\').next().unwrap_or_default();
+        all.iter()
+            .filter(|p| p.exe.eq_ignore_ascii_case(file))
+            .filter_map(|p| crate::process::image_path(p.pid).ok())
+            .any(|p| p.eq_ignore_ascii_case(path))
     };
-    let used = |values: &[Value], file: Option<&str>| {
+    let used = |values: &[Value], program: Option<&str>| {
         let (start, stop) = (
             number(values, "LastUsedTimeStart"),
             number(values, "LastUsedTimeStop"),
         );
-        last(start, stop, file.is_none_or(runs))
+        let unfinished = start != 0 && stop == 0;
+        last(start, stop, !unfinished || program.is_none_or(runs))
     };
     for child in registry::keys(&at).ok()? {
         let values = registry::values(&at.child(&child.name)).unwrap_or_default();
@@ -136,9 +141,8 @@ pub fn read(id: &str) -> Option<Thing> {
             for p in registry::keys(&others).unwrap_or_default() {
                 let values = registry::values(&others.child(&p.name)).unwrap_or_default();
                 let path = program_path(&p.name, |p| std::path::Path::new(p).is_file());
-                let file = path.rsplit('\\').next().unwrap_or_default();
                 t.apps.push(App {
-                    last: used(&values, Some(file)),
+                    last: used(&values, Some(&path)),
                     name: path.clone(),
                     store: false,
                     may: None,

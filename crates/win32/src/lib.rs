@@ -90,6 +90,7 @@ pub mod record;
 pub mod recycle;
 pub mod region;
 pub mod registry;
+pub mod safety;
 pub mod screensaver;
 pub mod security;
 pub mod services;

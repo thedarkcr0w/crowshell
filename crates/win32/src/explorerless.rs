@@ -16,7 +16,7 @@ const FILES: &str = "crowshell-files.exe";
 
 /// Windows' Settings pages (after `ms-settings:`, the start is enough; the first that fits)
 /// and the CrowShell Settings page for each.
-const PAGES: [(&str, &str); 47] = [
+const PAGES: [(&str, &str); 52] = [
     ("about", "system"),
     ("appsfeatures", "apps"),
     ("optionalfeatures", "apps"),
@@ -31,6 +31,7 @@ const PAGES: [(&str, &str); 47] = [
     ("dateandtime", "date"),
     ("defaultapps", "default-apps"),
     ("delivery-optimization", "windows-update"),
+    ("deviceencryption", "drive-encryption"),
     ("devices-touch", "mouse"),
     ("display", "display"),
     ("easeofaccess-mousepointer", "mouse-pointers"),
@@ -47,11 +48,14 @@ const PAGES: [(&str, &str); 47] = [
     ("network", "network"),
     ("nightlight", "night-light"),
     ("notifications", "notifications"),
-    ("otherusers", "account"),
+    ("otherusers", "users"),
     ("personalization", "personalization"),
     ("powersleep", "power"),
     ("printers", "printers"),
+    ("privacy-location", "app-permissions"),
+    ("privacy-microphone", "app-permissions"),
     ("privacy-notifications", "notifications"),
+    ("privacy-webcam", "app-permissions"),
     ("privacy", "privacy"),
     ("quiethours", "notifications"),
     ("region", "language"),
@@ -62,6 +66,7 @@ const PAGES: [(&str, &str); 47] = [
     ("taskbar", "dock"),
     ("themes", "themes"),
     ("typing", "language"),
+    ("windowsdefender", "virus-protection"),
     ("windowsupdate", "windows-update"),
     ("yourinfo", "account"),
 ];
@@ -75,7 +80,7 @@ const OTHERS: [(&str, &str); 16] = [
         "bluetooth",
     ),
     ("ms-contact-support:", "about"),
-    ("windowsdefender:", "privacy"),
+    ("windowsdefender:", "virus-protection"),
     ("control", "system"),
     ("control.exe", "system"),
     ("appwiz.cpl", "apps"),
@@ -99,7 +104,13 @@ const CONTROLS: [&str; 5] = [
 ];
 
 /// The other things it can be told.
-const CONTROL_PAGES: [(&str, &str); 8] = [
+const CONTROL_PAGES: [(&str, &str); 11] = [
+    (
+        "/name microsoft.bitlockerdriveencryption",
+        "drive-encryption",
+    ),
+    ("/name microsoft.credentialmanager", "saved-passwords"),
+    ("/name microsoft.useraccounts", "users"),
     ("printers", "printers"),
     ("fonts", "fonts"),
     ("desktop", "personalization"),
@@ -386,6 +397,14 @@ mod tests {
             ("ms-settings:network-status", "", "network"),
             ("ms-settings:privacy-notifications", "", "notifications"),
             ("ms-settings:themes", "", "themes"),
+            ("ms-settings:privacy-webcam", "", "app-permissions"),
+            ("ms-settings:privacy-feedback", "", "privacy"),
+            ("windowsdefender:", "", "virus-protection"),
+            (
+                "control",
+                "/name Microsoft.CredentialManager",
+                "saved-passwords",
+            ),
             ("ms-settings:anything", "", "system"),
             ("MS-AvailableNetworks:", "", "wifi"),
             ("control", "", "system"),
