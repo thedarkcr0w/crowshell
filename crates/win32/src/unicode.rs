@@ -44,18 +44,22 @@ pub fn seen(c: u32) -> bool {
     !UNSEEN.contains(&unsafe { u_charType(c) })
 }
 
-/// The block a character is in: a number, and what it is called.
-pub fn block(c: u32) -> (i32, String) {
-    // SAFETY: plain queries; the name is a constant of ICU's.
+/// The block a character is in, as a number.
+pub fn block(c: u32) -> i32 {
+    // SAFETY: a plain query.
+    unsafe { ublock_getCode(c as i32) }.0
+}
+
+/// What a block is called.
+pub fn block_name(block: i32) -> String {
+    // SAFETY: a plain query; the name is a constant of ICU's.
     unsafe {
-        let code = ublock_getCode(c as i32);
-        let p = u_getPropertyValueName(UCHAR_BLOCK, code.0, U_LONG_PROPERTY_NAME);
-        let name = if p.is_null() {
+        let p = u_getPropertyValueName(UCHAR_BLOCK, block, U_LONG_PROPERTY_NAME);
+        if p.is_null() {
             String::new()
         } else {
             p.to_string().unwrap_or_default().replace('_', " ")
-        };
-        (code.0, name)
+        }
     }
 }
 
@@ -70,7 +74,7 @@ mod tests {
         assert_eq!(name(0xE000), None);
         assert!(seen(0x61) && seen(0xE000));
         assert!(!seen(0x07) && !seen(0xD800) && !seen(0xFFFF));
-        assert_eq!(block(0x41).1, "Basic Latin");
-        assert_eq!(block(0x3B1).0, block(0x3B2).0);
+        assert_eq!(block_name(block(0x41)), "Basic Latin");
+        assert_eq!(block(0x3B1), block(0x3B2));
     }
 }
