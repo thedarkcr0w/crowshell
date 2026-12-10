@@ -12,6 +12,7 @@ pub mod adapters;
 pub mod appbar;
 pub mod appid;
 pub mod audio;
+pub mod battery;
 pub mod bitlocker;
 pub mod bluetooth;
 pub mod capture;

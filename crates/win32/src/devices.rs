@@ -204,6 +204,11 @@ fn ids(flags: u32) -> crate::Result<Vec<String>> {
     Err(crate::Error::empty())
 }
 
+/// The ids of the devices that are there now.
+pub(crate) fn present_ids() -> crate::Result<Vec<String>> {
+    ids(CM_GETIDLIST_FILTER_PRESENT)
+}
+
 /// Every device; also those that are not connected now when `absent`.
 pub fn list(absent: bool) -> crate::Result<Vec<Device>> {
     let all = ids(if absent {

@@ -10,9 +10,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod batteries;
 pub mod hidpp;
 mod logitech;
 mod onboard;
+mod plain;
 
 pub use crow_win32::hid::Device;
 pub use crow_win32::hidio::{Channel, refused};
@@ -166,8 +168,17 @@ pub type Find = fn(&[Device]) -> Vec<Box<dyn Peripheral>>;
 /// One for each maker.
 const MAKERS: &[Find] = &[logitech::find];
 
-/// All devices we can say something about.
+/// The devices whose makers we know.
+fn known(devices: &[Device]) -> Vec<Box<dyn Peripheral>> {
+    MAKERS.iter().flat_map(|find| find(devices)).collect()
+}
+
+/// All mice, keyboards and headsets that are connected: those that can be set up here, and the
+/// others.
 pub fn connected() -> Vec<Box<dyn Peripheral>> {
     let devices = crow_win32::hid::devices();
-    MAKERS.iter().flat_map(|find| find(&devices)).collect()
+    let mut all = known(&devices);
+    let usb: Vec<(u16, u16)> = all.iter().map(|p| p.info().usb).collect();
+    all.extend(plain::find(&devices, &usb));
+    all
 }
