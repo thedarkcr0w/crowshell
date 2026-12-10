@@ -143,6 +143,13 @@ impl Num {
                 r
             }));
         }
+        // 0.3 mod 0.1 is nothing.
+        if let Some(Num::Exact(n, d)) = self.div(o) {
+            let r = self.sub(o.mul(Num::int(n.div_euclid(d))));
+            if matches!(r, Num::Exact(..)) {
+                return Some(r);
+            }
+        }
         let (a, b) = (self.f64(), o.f64());
         Some(Num::real(a - b * (a / b).floor()))
     }
@@ -168,6 +175,19 @@ impl Num {
         }
         let v = self.f64().powf(o.f64());
         v.is_finite().then_some(Num::real(v))
+    }
+
+    /// The whole number below (`half`: the nearest one, away from zero in the middle).
+    pub fn floor(self, half: bool) -> Self {
+        match self {
+            Num::Exact(n, d) if half => {
+                let away = |n: i128| n.checked_mul(2)?.checked_add(d)?.checked_div(2 * d);
+                let r = away(n.abs()).filter(|_| d < i128::MAX / 2);
+                r.map_or(Num::real(self.f64().round()), |r| Num::int(r * n.signum()))
+            }
+            Num::Exact(n, d) => Num::int(n.div_euclid(d)),
+            Num::Real(v) => Num::real(if half { v.round() } else { v.floor() }),
+        }
     }
 
     /// The square root, exact when it is.
@@ -305,6 +325,23 @@ mod tests {
         assert_eq!(n("2").pow(n("-2")).unwrap().show(16), "0.25");
         assert_eq!(n("1e-9").show(16), "1e-9");
         assert_eq!(n("7").modulo(n("-3")).unwrap().show(16), "-2");
+        assert_eq!(n("0.3").modulo(n("0.1")).unwrap().show(16), "0");
+        assert_eq!(n("-5.5").modulo(n("2")).unwrap().show(16), "0.5");
+        assert_eq!(n("5.5").modulo(n("-2")).unwrap().show(16), "-0.5");
+        for (a, down, near) in [
+            ("2.5", "2", "3"),
+            ("-2.5", "-3", "-3"),
+            ("-0.4", "-1", "0"),
+            ("7", "7", "7"),
+            (
+                "12345678901234567890.5",
+                "12345678901234567890",
+                "12345678901234567891",
+            ),
+        ] {
+            assert_eq!(n(a).floor(false).show(30), down, "{a}");
+            assert_eq!(n(a).floor(true).show(30), near, "{a}");
+        }
         assert!(n("1").div(n("0")).is_none());
         assert!(n("0").pow(n("-1")).is_none());
         assert!(n("-1").sqrt().is_none());

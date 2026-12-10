@@ -180,11 +180,17 @@ impl<'a> Parser<'a> {
         yes
     }
 
-    fn sum(&mut self) -> Res {
+    /// Nobody means it when it goes that deep (and it takes stack).
+    fn deeper(&mut self) -> Result<(), Wrong> {
         self.depth += 1;
         if self.depth > 100 {
             return Err(Wrong::Unfinished);
         }
+        Ok(())
+    }
+
+    fn sum(&mut self) -> Res {
+        self.deeper()?;
         let (mut v, _) = self.product()?;
         loop {
             let minus = match self.peek() {
@@ -230,20 +236,24 @@ impl<'a> Parser<'a> {
     }
 
     fn sign(&mut self) -> Result<(Num, bool), Wrong> {
-        if self.op('-') {
-            let (v, p) = self.sign()?;
-            return Ok((v.neg(), p));
+        let mut minus = false;
+        loop {
+            if self.op('-') {
+                minus = !minus;
+            } else if !self.op('+') {
+                break;
+            }
         }
-        if self.op('+') {
-            return self.sign();
-        }
-        self.power()
+        let (v, p) = self.power()?;
+        Ok((if minus { v.neg() } else { v }, p))
     }
 
     fn power(&mut self) -> Result<(Num, bool), Wrong> {
         let (v, percent) = self.postfix()?;
         if self.op('^') {
+            self.deeper()?;
             let (e, _) = self.sign()?;
+            self.depth -= 1;
             let x = v.pow(e).ok_or(if v.is_zero() {
                 Wrong::Zero
             } else if v.f64() < 0.0 && e.whole().is_none() {
@@ -292,12 +302,21 @@ impl<'a> Parser<'a> {
                 }
                 Ok(v)
             }
-            Tok::Op('√') => {
+            Tok::Op('√' | '∛') => {
+                self.deeper()?;
                 let v = self.postfix()?.0;
-                v.sqrt().ok_or(Wrong::Undefined)
+                self.depth -= 1;
+                match t {
+                    Tok::Op('√') => v.sqrt().ok_or(Wrong::Undefined),
+                    _ => Ok(clean(v.f64().cbrt())),
+                }
             }
-            Tok::Op('∛') => Ok(clean(self.postfix()?.0.f64().cbrt())),
-            Tok::Name(n) => self.name(n),
+            Tok::Name(n) => {
+                self.deeper()?;
+                let v = self.name(n)?;
+                self.depth -= 1;
+                Ok(v)
+            }
             Tok::Op(_) => Err(Wrong::Unfinished),
         }
     }
@@ -329,11 +348,13 @@ impl<'a> Parser<'a> {
                 if deg && let Some(y) = known_angle(n, v) {
                     return y;
                 }
-                match n {
+                let y = match n {
                     "sin" => turn(x).sin(),
                     "cos" => turn(x).cos(),
                     _ => turn(x).tan(),
-                }
+                };
+                // Half a turn in radians is not quite one.
+                if y.abs() < 1e-15 { 0.0 } else { y }
             }
             "asin" => back(x.asin()),
             "acos" => back(x.acos()),
@@ -350,9 +371,9 @@ impl<'a> Parser<'a> {
             "cbrt" => x.cbrt(),
             "abs" => return Ok(if x < 0.0 { v.neg() } else { v }),
             "exp" => x.exp(),
-            "floor" => x.floor(),
-            "ceil" => x.ceil(),
-            _ => x.round(),
+            "floor" => return Ok(v.floor(false)),
+            "ceil" => return Ok(v.neg().floor(false).neg()),
+            _ => return Ok(v.floor(true)),
         };
         if y.is_nan() || y.is_infinite() && n != "exp" {
             return Err(Wrong::Undefined);
@@ -364,7 +385,7 @@ impl<'a> Parser<'a> {
 /// What differs from a whole number by a hair is that number.
 fn clean(v: f64) -> Num {
     let r = v.round();
-    if r != 0.0 && ((v - r) / r).abs() < 1e-14 || v.abs() < 1e-15 {
+    if r != 0.0 && ((v - r) / r).abs() < 1e-14 {
         Num::real(r)
     } else {
         Num::real(v)
@@ -439,6 +460,7 @@ struct Bits<'a> {
     base: u32,
     bits: u32,
     ans: i64,
+    depth: usize,
 }
 
 /// The answer to something typed in base `base`.
@@ -473,6 +495,7 @@ pub fn bits(s: &str, base: u32, bits: u32, ans: i64) -> Result<(i64, bool), Wron
         base,
         bits,
         ans,
+        depth: 0,
     };
     let v = p.level(0)?;
     if p.i < p.s.len() {
@@ -515,6 +538,16 @@ impl Bits<'_> {
     fn atom(&mut self) -> Result<i64, Wrong> {
         let c = *self.s.get(self.i).ok_or(Wrong::Unfinished)?;
         self.i += 1;
+        self.depth += 1;
+        if self.depth > 100 {
+            return Err(Wrong::Unfinished);
+        }
+        let v = self.one(c);
+        self.depth -= 1;
+        v
+    }
+
+    fn one(&mut self, c: u8) -> Result<i64, Wrong> {
         match c {
             b'-' => Ok(wrap(-i128::from(self.atom()?), self.bits)),
             b'+' => self.atom(),
@@ -556,6 +589,168 @@ impl Bits<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_answers() {
+        for (s, want) in [
+            ("2+3*4", "14"),
+            ("(2+3)*4", "20"),
+            ("-2^2", "-4"),
+            ("(-2)^2", "4"),
+            ("2^-2", "0.25"),
+            ("2^3^2", "512"),
+            ("--5", "5"),
+            ("-+-5", "5"),
+            ("5--3", "8"),
+            ("2*-3", "-6"),
+            ("6/2(1+2)", "9"),
+            ("1/3+1/3+1/3", "1"),
+            ("0.1*3", "0.3"),
+            ("1/3", "0.3333333333333333"),
+            ("10/4", "2.5"),
+            ("100+10%", "110"),
+            ("100-10%", "90"),
+            ("200*15%", "30"),
+            ("50/20%", "250"),
+            ("5!", "120"),
+            ("0!", "1"),
+            ("20!", "2432902008176640000"),
+            ("3!!", "720"),
+            ("2^10", "1024"),
+            ("2^64", "18446744073709551616"),
+            ("2^0.5", "1.4142135623731"),
+            ("√16", "4"),
+            ("√√16", "2"),
+            ("3√4", "6"),
+            ("∛27", "3"),
+            ("∛(1e-48)", "1e-16"),
+            ("7 mod 3", "1"),
+            ("-7 mod 3", "2"),
+            ("0.3 mod 0.1", "0"),
+            ("sin 30", "0.5"),
+            ("cos 60", "0.5"),
+            ("tan 45", "1"),
+            ("sin 180", "0"),
+            ("cos 90", "0"),
+            ("asin 1", "90"),
+            ("atan 1", "45"),
+            ("ln e", "1"),
+            ("log 1000", "3"),
+            ("log 2", "0.301029995663981"),
+            ("exp 0", "1"),
+            ("exp(-40)", "4.2483542552916e-18"),
+            ("abs(-3.5)", "3.5"),
+            ("floor(-1.5)", "-2"),
+            ("ceil(-1.5)", "-1"),
+            ("ceil(1.2)", "2"),
+            ("round(2.5)", "3"),
+            ("1e3+1", "1001"),
+            ("1.5e-3", "0.0015"),
+            ("2e", "5.43656365691809"),
+            ("2π", "6.28318530717959"),
+            ("12345678901234567890+1", "12345678901234567891"),
+            ("99999999*99999999", "9999999800000001"),
+            ("1000000.01-1000000", "0.01"),
+            ("4.35*100", "435"),
+            ("1.1*1.1", "1.21"),
+            ("(1+2", "3"),
+        ] {
+            assert_eq!(e(s), want, "{s}");
+        }
+        for (s, want) in [
+            ("1/0", Wrong::Zero),
+            ("5 mod 0", Wrong::Zero),
+            ("√(-1)", Wrong::Undefined),
+            ("(-8)^0.5", Wrong::Undefined),
+            ("ln 0", Wrong::Undefined),
+            ("tan 90", Wrong::Undefined),
+            ("171!", Wrong::TooLarge),
+            ("10^400", Wrong::TooLarge),
+            ("2+", Wrong::Unfinished),
+            ("", Wrong::Unfinished),
+            ("foo 3", Wrong::Unfinished),
+        ] {
+            assert_eq!(eval(s, Angle::Degrees, Num::ZERO).unwrap_err(), want, "{s}");
+        }
+    }
+
+    /// Whatever is pasted: no more than an error.
+    #[test]
+    fn nonsense_does_no_harm() {
+        let many = 200_000;
+        for one in [
+            "-", "+", "(", "√", "sin ", "2^", "~", "not ", "!", "((", "1+(", "-(",
+        ] {
+            let s = format!("{}1", one.repeat(many));
+            let _ = eval(&s, Angle::Degrees, Num::ZERO);
+            let _ = bits(&s, 16, 64, 0);
+            let _ = function(&s);
+        }
+        let mut x = 0x9E37_79B9u32;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        let words = [
+            "1",
+            "0",
+            "9",
+            ".",
+            "e",
+            "E",
+            "+",
+            "-",
+            "−",
+            "×",
+            "/",
+            "^",
+            "(",
+            ")",
+            "%",
+            "!",
+            "√",
+            "∛",
+            "²",
+            "³",
+            "°",
+            "π",
+            "sin",
+            "ln ",
+            "abs",
+            "mod",
+            "ans",
+            "x",
+            "and",
+            "or",
+            "<<",
+            ">>",
+            "not",
+            "a",
+            "f",
+            " ",
+            "999999999999",
+            "1e308",
+            "1e-300",
+            "é",
+            "😀",
+            ",",
+            "_",
+        ];
+        for _ in 0..40_000 {
+            let s: String = (0..next(14)).map(|_| words[next(words.len())]).collect();
+            if let Ok((v, _)) = eval(&s, Angle::Radians, Num::Real(2.5)) {
+                let _ = crate::number::grouped(&v.show(16));
+            }
+            let base = [2, 8, 10, 16][next(4)];
+            let _ = bits(&s, base, [8, 16, 32, 64][next(4)], i64::MIN);
+            if let Some(f) = function(&s) {
+                let mut f = f.sampler();
+                let _ = (f(0.0), f(-1e300), f(f64::NAN));
+            }
+        }
+    }
 
     fn e(s: &str) -> String {
         match eval(s, Angle::Degrees, Num::int(42)) {
