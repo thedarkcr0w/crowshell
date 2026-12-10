@@ -804,6 +804,18 @@ impl Win {
         let _ = unsafe { TrackMouseEvent(&mut tme) };
     }
 
+    /// Keeps it out of pictures and films of the screen (the pill of a recording).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity>
+    pub fn leave_out_of_captures(self) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
+        // SAFETY: our own window; a plain value.
+        if let Err(e) = unsafe { SetWindowDisplayAffinity(self.0.raw(), WDA_EXCLUDEFROMCAPTURE) } {
+            eprintln!("window stays in captures: {e}");
+        }
+    }
+
     /// Sets the window's title (shown in its title bar and in Alt+Tab).
     pub fn set_title(self, title: &str) {
         let t = wide(title);
