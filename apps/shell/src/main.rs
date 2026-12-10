@@ -1224,7 +1224,9 @@ impl App {
             Item {
                 id: MI_QUIT,
                 glyph: '\u{E711}',
-                label: if self.stock.is_some() {
+                label: if !self.explorer {
+                    "Quit and bring Windows' desktop back"
+                } else if self.stock.is_some() {
                     "Quit and restore the taskbar"
                 } else {
                     "Quit CrowShell"
@@ -3101,7 +3103,11 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_HOTKEY if m.wparam == HOTKEY_RESTORE as usize => {
-                win.close(); // WM_DESTROY restores the stock taskbar
+                // WM_DESTROY restores the stock taskbar. Without Explorer there is none: the
+                // dock would go and leave nothing.
+                if crow_win32::taskbar::primary().is_some() {
+                    win.close();
+                }
                 Some(0)
             }
             NOTIFY_NETWORK => {
@@ -3724,6 +3730,11 @@ const CRASH_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 /// taskbar back instead of looping.
 const MAX_CRASHES: usize = 3;
 
+/// Exit code of a dock that could not run. Not 1, which says that another dock is there.
+const FAILED: u8 = 3;
+/// Between attempts to start a dock that keeps crashing, when there is nothing to fall back on.
+const LAST_RESORT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// What the supervisor does after the dock exits.
 #[derive(Debug, PartialEq, Eq)]
 enum AfterExit {
@@ -3880,15 +3891,17 @@ fn supervise() -> crow_win32::Result<i32> {
                 eprintln!("supervisor: the dock ended with {code:?}; starting it again");
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
+            AfterExit::GiveUp if crow_win32::taskbar::primary().is_none() => {
+                // Without Explorer there is no taskbar to go back to, and starting Explorer is
+                // the user's choice only.
+                eprintln!("supervisor: the dock keeps crashing; trying again in a while");
+                std::thread::sleep(LAST_RESORT);
+            }
             AfterExit::GiveUp => {
                 eprintln!("supervisor: the dock keeps crashing; restoring the stock taskbar");
                 let _ = std::process::Command::new(&exe)
                     .arg("--restore-taskbar")
                     .status();
-                // Nothing would be left without Explorer.
-                if crow_win32::taskbar::primary().is_none() {
-                    let _ = crow_win32::shell::run("explorer.exe", "");
-                }
                 return Ok(1);
             }
         }
@@ -3991,7 +4004,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             eprintln!("fatal: {e}");
-            ExitCode::FAILURE
+            ExitCode::from(FAILED)
         }
     }
 }
