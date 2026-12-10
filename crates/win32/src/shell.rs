@@ -9,6 +9,8 @@
 //! Microsoft Learn: `SHGetKnownFolderItem`, `IShellItem::BindToHandler` (`BHID_EnumItems`),
 //! `IShellItemImageFactory::GetImage`, `ShellExecuteExW`. Needs a COM apartment.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -216,10 +218,59 @@ pub fn opens_in_files(path: &str) -> bool {
     crate::explorerless::in_files(path)
 }
 
+/// How long opening something may keep the thread that does it, milliseconds; 0: as long as it
+/// takes ([`wait_at_most`]).
+static PATIENCE: AtomicU32 = AtomicU32::new(0);
+
+/// From now on nothing that this program opens or runs keeps the thread that does it for
+/// longer than `ms`. Windows may ask the user first (whether something from the internet may
+/// run, or as an administrator), and starts nothing until it is answered: a dock that waits
+/// for that answers nobody, and the supervisor would take it for stuck and end it. What goes
+/// wrong after that time is not told.
+pub fn wait_at_most(ms: u32) {
+    PATIENCE.store(ms, Ordering::Relaxed);
+}
+
+/// Does `f` here, or, with `ms`, on a thread of its own, which is waited for that long.
+fn aside(ms: u32, f: impl FnOnce() -> crate::Result<()> + Send + 'static) -> crate::Result<()> {
+    if ms == 0 {
+        return f();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let work = move || {
+        let _com = crate::com::init_sta();
+        if let Err(gone) = tx.send(f())
+            && let Err(e) = gone.0
+        {
+            eprintln!("it didn't open: {e}");
+        }
+        // Some of what was started goes on in this apartment for a moment.
+        for _ in 0..40 {
+            if crate::msg::handle_waiting().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let spawned = std::thread::Builder::new().name("open".into()).spawn(work);
+    if spawned.is_err() {
+        return Err(crate::Error::from_thread());
+    }
+    let wait = std::time::Duration::from_millis(ms.into());
+    rx.recv_timeout(wait).unwrap_or(Ok(()))
+}
+
 /// Runs `program` with `args` (a command line split by the caller), as the shell would; the
 /// program may ask for elevation itself. Nothing that is run or opened starts Explorer:
 /// `explorerless` says what opens instead.
 pub fn run(program: &str, args: &str) -> crate::Result<()> {
+    let (program, args) = (program.to_string(), args.to_string());
+    aside(PATIENCE.load(Ordering::Relaxed), move || {
+        run_here(&program, &args)
+    })
+}
+
+fn run_here(program: &str, args: &str) -> crate::Result<()> {
     if args.is_empty() && is_document(program, &std::env::temp_dir()) {
         remember(program);
     }
@@ -292,10 +343,14 @@ pub fn run_and_wait(program: &str, args: &str, limit: std::time::Duration) -> cr
 /// Runs `program` elevated: Windows shows its UAC prompt (`runas` verb), nothing is bypassed.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw>
 pub fn run_as(program: &str, args: &str) -> crate::Result<()> {
-    match crate::explorerless::instead(program, args)? {
-        Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
-        None => execute(w!("runas"), program, args, SEE_MASK_NOASYNC),
-    }
+    let (program, args) = (program.to_string(), args.to_string());
+    aside(
+        PATIENCE.load(Ordering::Relaxed),
+        move || match crate::explorerless::instead(&program, &args)? {
+            Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
+            None => execute(w!("runas"), &program, &args, SEE_MASK_NOASYNC),
+        },
+    )
 }
 
 /// Opens one of Control Panel's pages that is a window of its own, such as "mmsys.cpl" (or
@@ -382,6 +437,24 @@ mod tests {
             println!("  {} <- {}", a.name, a.parsing);
         }
         assert!(!apps.is_empty());
+    }
+
+    #[test]
+    fn what_takes_long_to_open_is_not_waited_for() {
+        use std::time::{Duration, Instant};
+        let wrong = || Err(crate::Error::empty());
+        // What comes soon is told, wherever it is done.
+        for ms in [0, 5000] {
+            assert!(super::aside(ms, wrong).is_err());
+            assert!(super::aside(ms, || Ok(())).is_ok());
+        }
+        let start = Instant::now();
+        let slow = move || {
+            std::thread::sleep(Duration::from_secs(5));
+            wrong()
+        };
+        assert!(super::aside(20, slow).is_ok());
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 
     #[test]

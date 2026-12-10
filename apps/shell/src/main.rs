@@ -372,6 +372,8 @@ const ALIVE: isize = 0x0C20;
 /// The supervisor asks this often, and starts the dock again after this many failures.
 const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 const PING_FAILURES: u32 = 3;
+/// How long the dock waits for what it opens.
+const OPENING_MS: u32 = 2500;
 const PASTE_DELAY_MS: u32 = 60;
 const TRAY_QUIT_MS: u32 = 3000;
 const PREVIEW_DELAY_MS: u32 = 450;
@@ -6014,6 +6016,8 @@ fn run(
     }
     app.measure = measure;
     app.awaiting = await_explorer;
+    // The dock's thread answers the supervisor, whatever Windows asks the user.
+    crow_win32::shell::wait_at_most(OPENING_MS);
     let window = Window::create(&class, &opts, Box::new(app))?;
     if let Err(e) = console::close_on_ctrl(window.win()) {
         eprintln!("Ctrl+C handler not installed: {e}");
