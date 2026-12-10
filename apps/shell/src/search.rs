@@ -43,7 +43,7 @@ pub fn score(name: &str, query: &str) -> Option<u32> {
         }
     }
     // Loose matches (letters scattered across the name) are noise: keep only tight ones.
-    (qi == q.len() && gaps <= 2 * q.len() as u32).then(|| 300 - gaps * 10)
+    (qi == q.len() && gaps <= 2 * q.len() as u32).then(|| 300u32.saturating_sub(gaps * 10))
 }
 
 #[cfg(test)]
@@ -78,5 +78,13 @@ mod tests {
         assert_eq!(score("Discord", "xyz"), None);
         assert_eq!(score("Discord", "drc d"), None);
         assert_eq!(score("Windows PowerShell", "dis"), None);
+    }
+
+    /// Every letter of a long query is there, with many others between them: the last of all.
+    #[test]
+    fn a_loose_match_of_a_long_query_is_not_the_best() {
+        let query: String = ('a'..='z').collect();
+        let name: String = ('a'..='z').map(|c| format!("{c}00")).collect();
+        assert!(score(&name, &query) < score("the alphabet", "bet"));
     }
 }

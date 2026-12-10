@@ -400,13 +400,13 @@ impl App {
         let program = self.jump.program.clone().unwrap_or_default();
         if id >= LINK {
             if let Some(l) = self.jump.links.get(id - LINK)
-                && let Err(e) = crow_win32::shell::run(&l.program, &l.args)
+                && let Err(e) = crate::opening::run(&l.program, &l.args)
             {
                 crate::failed(&l.program, &e);
             }
         } else if id >= TASK {
             if let Some((_, _, args)) = tasks_of(Some(&program)).get(id - TASK)
-                && let Err(e) = crow_win32::shell::run(&program, &place(args))
+                && let Err(e) = crate::opening::run(&program, &place(args))
             {
                 crate::failed(args, &e);
             }
@@ -455,9 +455,9 @@ pub(crate) fn open_with(program: &str, file: &Path) -> crow_win32::Result<()> {
     let file = file.to_string_lossy();
     // A packaged app's program is not to be started by its path.
     if program.is_empty() || program.to_lowercase().contains("\\windowsapps\\") {
-        return crow_win32::shell::open(&file);
+        return crate::opening::open(&file);
     }
-    crow_win32::shell::run(program, &format!("\"{file}\""))
+    crate::opening::run(program, &format!("\"{file}\""))
 }
 
 /// A menu as it would open for the first pinned app, for design review.

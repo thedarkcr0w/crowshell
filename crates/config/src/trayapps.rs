@@ -31,7 +31,7 @@ pub fn key(program: &str) -> String {
 
 pub fn load() -> Vec<(String, String)> {
     path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|p| crate::file::load(&p))
         .map(|t| parse(&t))
         .unwrap_or_default()
 }
@@ -45,10 +45,7 @@ pub fn add(program: &str, name: &str) -> std::io::Result<()> {
     all.push((exe, name.replace(['\t', '\r', '\n'], " ")));
     let text: String = all.iter().map(|(e, n)| format!("{e}\t{n}\n")).collect();
     let p = path().ok_or(std::io::ErrorKind::NotFound)?;
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(p, text)
+    crate::file::save(&p, &text)
 }
 
 #[cfg(test)]

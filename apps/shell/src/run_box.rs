@@ -24,6 +24,8 @@ const FRAME: u32 = WM_APP + 191;
 pub const CLOSED: u32 = WM_APP + 193;
 /// The programs' names were read, or a file was chosen.
 const READY: u32 = WM_APP + 192;
+/// What was typed runs, or doesn't.
+const RAN: u32 = WM_APP + 194;
 
 pub type Mailbox = Rc<RefCell<Option<Spot>>>;
 
@@ -40,8 +42,8 @@ const SHOWN: usize = 6;
 const KEPT: usize = 30;
 
 /// Runs what was typed: a CrowShell window, an address or path, or a program and what it is
-/// told.
-pub fn run(text: &str) -> crow_win32::Result<()> {
+/// told. It may take long (see [`crate::opening`]).
+fn run(text: &str) -> crow_win32::Result<()> {
     let q = crow_win32::startup::expand_env(text.trim());
     if q.is_empty() {
         return Ok(());
@@ -58,6 +60,12 @@ fn run_as_admin(text: &str) -> crow_win32::Result<()> {
     let q = crow_win32::startup::expand_env(text.trim());
     let (program, args) = crow_win32::installed::split_command(&q);
     shell::run_as(&program, &args)
+}
+
+/// Runs what was typed elsewhere, without waiting for it.
+pub fn run_later(text: &str) -> crow_win32::Result<()> {
+    let t = text.to_string();
+    crate::opening::later(text, move || run(&t))
 }
 
 fn history_file() -> Option<PathBuf> {
@@ -209,6 +217,8 @@ pub struct RunBox {
     hover: Option<Id>,
     hits: Vec<(Rect, Id)>,
     found: Option<Receiver<Found>>,
+    /// What is being run, and what Windows said about it.
+    running: Option<(String, Receiver<crow_win32::Result<()>>)>,
     /// A file is being chosen: the window stays.
     choosing: bool,
     visible: bool,
@@ -238,6 +248,7 @@ impl RunBox {
             hover: None,
             hits: Vec::new(),
             found: None,
+            running: None,
             choosing: false,
             visible: false,
             frame_pending: false,
@@ -440,13 +451,36 @@ impl RunBox {
         if text.is_empty() {
             return;
         }
-        let r = if admin {
-            run_as_admin(&text)
-        } else {
-            run(&text)
+        if self.running.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let t = text.clone();
+        let started = std::thread::Builder::new()
+            .name("run".into())
+            .spawn(move || {
+                let _com = crow_win32::com::init_sta();
+                let r = if admin { run_as_admin(&t) } else { run(&t) };
+                if let Err(unheard) = tx.send(r)
+                    && let Err(e) = unheard.0
+                {
+                    crate::failed(&t, &e); // the window is gone already
+                }
+                win.post(RAN, 0, 0);
+            });
+        match started {
+            Ok(_) => self.running = Some((text, rx)),
+            Err(e) => eprintln!("run: {e}"),
+        }
+    }
+
+    /// What was typed runs, or Windows can't find it.
+    fn ran(&mut self, win: Win) {
+        let Some((text, r)) = self.running.take() else {
+            return;
         };
-        match r {
-            Ok(()) => {
+        match r.try_recv() {
+            Ok(Ok(())) => {
                 remember(&mut self.history, &text);
                 let lines = self.history.join("\n") + "\n";
                 if let Some(f) = history_file()
@@ -456,13 +490,14 @@ impl RunBox {
                 }
                 self.hide(win);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 self.error = Some(match e.message() {
                     m if m.is_empty() => format!("Windows can't find \u{201C}{text}\u{201D}"),
                     m => m,
                 });
                 self.request_frame(win);
             }
+            Err(_) => {}
         }
     }
 
@@ -537,12 +572,16 @@ impl WindowHandler for RunBox {
             SHOW => self.show(win),
             FRAME => self.render(win),
             READY => self.take(win),
+            RAN => self.ran(win),
             WM_TIMER if m.wparam == crate::appear::TIMER => {
                 self.appear.tick(win, self.surface.as_mut());
             }
             WM_PAINT => win.paint(|| ()),
             WM_ACTIVATE => {
-                if (m.wparam & 0xFFFF) as u32 == WA_INACTIVE && !self.choosing {
+                // While something is started it stays: it has an error to show, or a line of
+                // history to keep.
+                let busy = self.choosing || self.running.is_some();
+                if (m.wparam & 0xFFFF) as u32 == WA_INACTIVE && !busy {
                     self.hide(win);
                 }
                 return None;

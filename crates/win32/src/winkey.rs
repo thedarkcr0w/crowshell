@@ -27,16 +27,17 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
-    PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_QUIT,
-    WM_SYSKEYDOWN, WM_USER,
+    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND,
+    GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, PM_NOREMOVE, PeekMessageW,
+    PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN, WM_USER,
 };
 
 use crate::Win;
@@ -543,6 +544,12 @@ impl LoneWin {
         Verdict::Do(Action::Tasks)
     }
 
+    /// The keys may be let go where no hook hears it ([`SwitchedAway`]): they are not held any
+    /// more, or every key would be taken for a shortcut until Win is pressed again.
+    pub fn forget(&mut self) {
+        *self = Self::new();
+    }
+
     /// Win+Alt+R (checked by the caller): taken, and no launcher when Win is let go.
     pub fn take_film(&mut self, vk: u32) -> Verdict {
         self.swallow_up = Some(vk);
@@ -588,6 +595,12 @@ impl AltTab {
 
     pub fn active(&self) -> bool {
         self.active
+    }
+
+    /// As [`LoneWin::forget`]: until Alt is let go, every other key is taken. Whether the
+    /// switcher was open.
+    pub fn forget(&mut self) -> bool {
+        core::mem::take(self).active
     }
 
     pub fn key(
@@ -811,6 +824,16 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
     }
     // SAFETY: plain query.
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    // Every key waits for this thread, and Windows removes the hook of one that lets it wait
+    // too often, as a busy PC would: it goes before what works. It only ever does little.
+    // <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority>
+    // SAFETY: this thread's own handle and a plain value.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     // SAFETY: a global low-level hook in this process (no module injection); removed below.
     let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0) } {
         Ok(h) => h,
@@ -821,6 +844,7 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
     };
     HOOK_THREAD.store(tid, Ordering::SeqCst);
     let _ = tx.send(true);
+    let _away = SwitchedAway::watch();
     let mut mouse: Option<windows::Win32::UI::WindowsAndMessaging::HHOOK> = None;
     // SAFETY: a standard message loop; work is handed to short threads so the hook stays free.
     unsafe {
@@ -871,6 +895,61 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
         if let Some(h) = mouse {
             let _ = UnhookWindowsHookEx(h);
         }
+    }
+}
+
+/// Hears of what takes the keyboard to where the hook hears nothing of it: Windows' own
+/// desktop (an administrator's question, Ctrl+Alt+Del, the lock screen), and windows of
+/// programs that run as an administrator. A key held meanwhile is let go unheard.
+/// <https://learn.microsoft.com/en-us/windows/win32/winauto/event-constants>
+struct SwitchedAway([HWINEVENTHOOK; 2]);
+
+impl SwitchedAway {
+    /// On the hook's thread, which runs a message loop.
+    fn watch() -> Self {
+        Self(
+            [EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND].map(|e| {
+                // SAFETY: an out-of-context hook with a static callback, removed on drop. One that
+                // can't be had is null, and then nothing is heard.
+                unsafe { SetWinEventHook(e, e, None, Some(away), 0, 0, WINEVENT_OUTOFCONTEXT) }
+            }),
+        )
+    }
+}
+
+impl Drop for SwitchedAway {
+    fn drop(&mut self) {
+        for h in self.0.iter().filter(|h| !h.is_invalid()) {
+            // SAFETY: a hook of this thread's, removed once.
+            let _ = unsafe { UnhookWinEvent(*h) };
+        }
+    }
+}
+
+unsafe extern "system" fn away(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let win = || STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let alt = || SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let held = win().down.is_some();
+    if !held && !alt().active() {
+        return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND && foreground_accepts_input() {
+        return;
+    }
+    win().forget();
+    if alt().forget() {
+        notify(Action::SwitchCancel.to_wparam());
+    }
+    if PEEKING.swap(false, Ordering::SeqCst) {
+        notify(Action::PeekEnd.to_wparam());
     }
 }
 
@@ -1456,6 +1535,32 @@ mod tests {
         assert_eq!(s.key(VK_L, true, false), Verdict::Pass);
         assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
         assert_eq!(s.key(VK_LWIN, false, true), Verdict::Do(Action::Launcher));
+    }
+
+    /// Win or Alt let go while an administrator's question is on the screen: nobody tells.
+    #[test]
+    fn keys_let_go_unheard_are_not_held_for_good() {
+        let mut w = LoneWin::new();
+        w.key(VK_LWIN, true, true);
+        assert_eq!(w.key(0x31, true, false), Verdict::Do(Action::DockApp(0)));
+        // Every key is a shortcut, until it is forgotten.
+        assert_eq!(w.key(0x41, true, false), Verdict::Do(Action::QuickSettings));
+        w.forget();
+        assert_eq!(w.key(0x41, true, false), Verdict::Pass);
+        assert_eq!(w.key(VK_LWIN, false, false), Verdict::Pass);
+        assert_eq!(w.key(VK_LWIN, true, true), Verdict::Swallow);
+
+        let mut a = AltTab::new();
+        a.key(VK_TAB, true, true, false, true);
+        assert_eq!(
+            a.key(0x41, true, false, false, false),
+            SwitchVerdict::Swallow
+        );
+        assert!(a.forget() && !a.forget());
+        assert_eq!(
+            a.key(0x41, true, false, false, false),
+            SwitchVerdict::NotMine
+        );
     }
 
     #[test]

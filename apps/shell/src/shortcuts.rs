@@ -153,7 +153,7 @@ impl App {
     pub(crate) fn as_admin(&self, i: usize) {
         let app = self.dock.apps.items.get(i);
         if let Some(p) = app.and_then(|a| a.path.clone())
-            && let Err(e) = crow_win32::shell::run_as(&p, "")
+            && let Err(e) = crate::opening::run_as(&p, "")
         {
             crate::failed(&p, &e);
         }

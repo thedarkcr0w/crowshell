@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use crate::opening;
 use crow_render::{
     Align, Canvas, Color, Frame, Image, LayeredSurface, Pixels, Rect, Renderer, TextStyle,
 };
@@ -1147,9 +1148,9 @@ impl Classic {
                 let r = match &target {
                     Target::Path(p) => {
                         self.count(p);
-                        shell::open(&p.to_string_lossy())
+                        opening::open(&p.to_string_lossy())
                     }
-                    Target::App(id) => shell::open_app(id),
+                    Target::App(id) => opening::open_app(id),
                     Target::Ours(t) => {
                         let exe = t.strip_prefix("crowshell:").unwrap_or(t);
                         crate::open_companion_args(exe, "")
@@ -1180,7 +1181,7 @@ impl Classic {
             Some(Row::Run) => {
                 let q = self.model.query.trim().to_string();
                 self.hide(win);
-                if let Err(e) = crate::run_box::run(&q) {
+                if let Err(e) = crate::run_box::run_later(&q) {
                     eprintln!("could not run {q}: {e}");
                 }
             }
@@ -1214,7 +1215,7 @@ impl Classic {
     fn go(&mut self, win: Win, p: Place) {
         self.hide(win);
         let r = match p {
-            Place::Folder(k, _) => files::known_folder(k).map_or(Ok(()), |f| shell::open(&f)),
+            Place::Folder(k, _) => files::known_folder(k).map_or(Ok(()), |f| opening::open(&f)),
             Place::Companion(exe, _) => crate::open_companion_args(exe, ""),
             Place::User => crate::open_companion_args("crowshell-settings.exe account", ""),
             Place::Run => {
@@ -1381,7 +1382,7 @@ impl Classic {
             }
             MI_ADMIN => {
                 self.hide(win);
-                if let Err(e) = shell::run_as(&text, "") {
+                if let Err(e) = opening::run_as(&text, "") {
                     crate::failed(&text, &e);
                 }
             }

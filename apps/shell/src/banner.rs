@@ -287,7 +287,7 @@ impl WindowHandler for Banner {
                 }
                 Some(Hit::Open(id)) => {
                     if let Some(app) = self.notes.app_id(id)
-                        && let Err(e) = crow_win32::shell::open_app(app)
+                        && let Err(e) = crate::opening::open_app(app)
                     {
                         eprintln!("notification's app: {e}");
                     }
