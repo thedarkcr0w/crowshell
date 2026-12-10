@@ -154,7 +154,12 @@ impl View {
         }
         let line = t.line_of(at);
         let (ls, le) = (t.line_start(line), t.line_end(line));
-        let k = (at.min(le) - ls).min((le - ls).saturating_sub(1)) / STRETCH;
+        let mut k = (at.min(le) - ls).min((le - ls).saturating_sub(1)) / STRETCH;
+        // A stretch starts a little sooner when that would be in the middle of a character.
+        let next = ls + (k + 1) * STRETCH;
+        if next < le && t.floor(next) <= at {
+            k += 1;
+        }
         let start = if k == 0 {
             ls
         } else {
@@ -683,6 +688,37 @@ mod tests {
         assert!(v.cache.len() <= 700);
         v.scroll(&r, &mut d, -1.0e9);
         assert_eq!((d.top, d.dy), (0, 0.0));
+    }
+
+    /// The same where the stretches would begin in the middle of a character.
+    #[test]
+    fn one_long_line_of_wide_characters() {
+        for s in ["中".repeat(9_000), format!("a{}", "é😀".repeat(5_000))] {
+            let (r, mut v, mut d) = set(&s, 400.0, true);
+            // Down from stretch to stretch, and back.
+            let (mut at, mut all, mut starts) = (Some(0), String::new(), Vec::new());
+            while let Some(a) = at {
+                let q = v.seg(&r, &d.text, a).unwrap();
+                assert_eq!(q.start, all.len());
+                all.push_str(&q.s);
+                starts.push(q.start);
+                at = q.next;
+            }
+            assert_eq!(all, s);
+            let mut q = v.seg(&r, &d.text, s.len()).unwrap();
+            for &start in starts.iter().rev() {
+                assert_eq!(q.start, start);
+                v.cache.clear();
+                match v.prev(&r, &d.text, &q) {
+                    Some(p) => q = p,
+                    None => assert_eq!(start, 0),
+                }
+            }
+            d.caret = s.len();
+            v.reveal(&r, &mut d);
+            v.scroll(&r, &mut d, -1.0e9);
+            assert_eq!(d.top, 0);
+        }
     }
 
     #[test]

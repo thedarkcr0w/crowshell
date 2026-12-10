@@ -147,6 +147,7 @@ pub mod registry;
 pub mod remote;
 pub mod runonce;
 pub mod safety;
+pub mod saving;
 pub mod scan;
 pub mod screensaver;
 pub mod searchindex;

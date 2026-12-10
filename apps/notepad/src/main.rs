@@ -39,7 +39,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crow_render::{Backend, Color, Rect, Renderer};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER};
@@ -49,6 +49,7 @@ use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, Ui};
 use crow_ui::menu::Entry;
 use crow_win32::cursor::Cursor;
 use crow_win32::msg::*;
+use crow_win32::process::Only;
 use crow_win32::{Hwnd, console, dpi};
 
 use doc::{Doc, How, State};
@@ -220,6 +221,11 @@ struct Notepad {
     ask: Option<u64>,
     /// Close the tab once it is saved.
     closing: Option<u64>,
+    /// The tabs whose files are being written, and what is to be written after that.
+    saving: Vec<u64>,
+    again: Vec<(u64, PathBuf)>,
+    /// It was said that what is not saved can't be kept.
+    warned: bool,
     /// Words are looked up.
     speller: Option<Speller>,
     /// They were the last time, in this language.
@@ -321,6 +327,9 @@ impl Notepad {
             line: None,
             ask: None,
             closing: None,
+            saving: Vec::new(),
+            again: Vec::new(),
+            warned: false,
             speller: None,
             spell_at_start: s.spell,
             typing: false,
@@ -344,6 +353,7 @@ impl Notepad {
             d.eol = t.eol.unwrap_or(d.eol);
             (d.caret, d.anchor, d.top) = (t.caret, t.anchor, t.top);
             d.stored = t.stored;
+            d.stamp = t.stamp.filter(|_| t.stored);
             d.state = State::Asleep;
             n.docs.push(d);
         }
@@ -390,7 +400,8 @@ impl Notepad {
         }
         let d = self.doc();
         d.path = Some(path.clone());
-        if path.exists() {
+        // One that can't be looked at is no new one.
+        if path.try_exists().unwrap_or(true) {
             d.state = State::Asleep;
         }
         self.remember(path);
@@ -409,6 +420,8 @@ impl Notepad {
         self.active = i.min(self.docs.len() - 1);
         self.focus = Focus::Text;
         self.find.found = None;
+        // What is found yet is in the other one.
+        self.search.fetch_add(1, Ordering::Relaxed);
         self.wake(cx);
         self.doc().check_outside();
         self.retitle(cx);
@@ -431,8 +444,11 @@ impl Notepad {
             _ => d.path.clone().unwrap_or_default(),
         };
         cx.work(&tx, move || {
-            let r = file::load(&path).map_err(|e| e.to_string());
-            Some(Done::Loaded(id, r, stored))
+            let r = match stored {
+                true => file::load_kept(&path),
+                false => file::load(&path),
+            };
+            Some(Done::Loaded(id, r.map_err(|e| e.to_string()), stored))
         });
         if cx.win.is_none() {
             self.ready(cx);
@@ -467,11 +483,21 @@ impl Notepad {
     }
 
     fn save(&mut self, cx: &mut Cx<'_>, id: u64, close: bool) {
-        let Some(d) = self.docs.iter().find(|d| d.id == id) else {
+        let busy = self.saving.contains(&id);
+        let Some(d) = self.by_id(id) else {
             return;
         };
         if d.state != State::Ready {
             return;
+        }
+        // Another program's changes are not written over before that was said.
+        if !busy && !d.changed_outside {
+            d.check_outside();
+            if d.changed_outside {
+                let text =
+                    "Not saved: another program changed this file. Save again to keep yours.";
+                return self.say(cx, text, true);
+            }
         }
         match d.path.clone() {
             Some(p) => {
@@ -510,12 +536,19 @@ impl Notepad {
     }
 
     fn save_to(&mut self, cx: &mut Cx<'_>, id: u64, path: PathBuf) {
+        // Two would write into the same file at once.
+        if self.saving.contains(&id) {
+            self.again.retain(|a| a.0 != id);
+            self.again.push((id, path));
+            return;
+        }
         // What is kept of it stays until the file is written.
-        self.keep(cx, false);
+        let _ = self.keep(cx, false);
         let Some(d) = self.docs.iter().find(|d| d.id == id) else {
             return;
         };
         let (text, e, l, version) = (d.text.clone(), d.encoding, d.eol, d.version());
+        self.saving.push(id);
         cx.work(&self.done.0, move || {
             let r = file::save(&path, &text, e, l);
             Some(Done::Saved(id, path, version, r))
@@ -542,7 +575,7 @@ impl Notepad {
         self.ask = None;
         if self.docs.is_empty() {
             self.blank();
-            self.keep(cx, true);
+            let _ = self.keep(cx, true);
             return cx.close();
         }
         let next = if self.active > i || self.active == self.docs.len() {
@@ -559,10 +592,13 @@ impl Notepad {
         cx.timer(T_STORE, STORE_MS);
     }
 
-    /// Keeps the tabs and what is not saved in them; `now` waits until it is written.
-    fn keep(&mut self, cx: &Cx<'_>, now: bool) {
+    /// Keeps the tabs and what is not saved in them; `now` waits until it is written, and says
+    /// why it could not be.
+    fn keep(&mut self, cx: &Cx<'_>, now: bool) -> Result<(), String> {
         cx.stop(T_STORE);
-        let Some(dir) = self.dir.clone() else { return };
+        let Some(dir) = self.dir.clone() else {
+            return Ok(());
+        };
         let mut texts = Vec::new();
         let mut tabs = Vec::new();
         for d in &mut self.docs {
@@ -587,6 +623,7 @@ impl Notepad {
                 anchor: d.anchor,
                 top: d.top,
                 stored: d.stored,
+                stamp: d.stamp,
             });
         }
         let active = tabs
@@ -607,15 +644,34 @@ impl Notepad {
             },
             texts,
         };
-        let run = move || {
+        if now {
+            return job.run(&dir).map_err(|e| e.to_string());
+        }
+        cx.work(&self.done.0, move || {
             let failed = job.run(&dir).err()?;
             Some(Done::NotKept(failed.to_string()))
-        };
-        if now {
-            run();
-        } else {
-            cx.work(&self.done.0, run);
+        });
+        Ok(())
+    }
+
+    /// The window is going away: what is being written to files is written to its end.
+    fn finish(&mut self, cx: &Cx<'_>) {
+        if self.saving.is_empty() {
+            return;
         }
+        while !self.saving.is_empty() {
+            let Ok(done) = self.done.1.recv_timeout(Duration::from_secs(30)) else {
+                break;
+            };
+            if let Done::Saved(id, path, version, r) = done {
+                self.saving.retain(|s| *s != id);
+                if let (Ok(stamp), Some(d)) = (r, self.by_id(id)) {
+                    d.path = Some(path);
+                    d.saved_as(version, stamp);
+                }
+            }
+        }
+        let _ = self.keep(cx, true);
     }
 
     fn retitle(&mut self, cx: &Cx<'_>) {
@@ -647,10 +703,18 @@ impl Notepad {
                     let Some(d) = self.by_id(id) else { continue };
                     match r {
                         Ok(l) => {
-                            if stored {
-                                d.stamp = d.path.as_deref().and_then(file::stamp);
-                            }
+                            let known = d.stamp.filter(|_| stored);
                             d.loaded(l, stored);
+                            if stored {
+                                let now = || d.path.as_deref().and_then(file::stamp);
+                                d.stamp = known.or_else(now);
+                                d.check_outside();
+                            }
+                        }
+                        // It was read before: what there is stays.
+                        Err(e) if d.edits > 0 => {
+                            d.state = State::Ready;
+                            self.say(cx, format!("This file can't be read again: {e}"), true);
                         }
                         Err(e) => d.state = State::Failed(e),
                     }
@@ -693,16 +757,22 @@ impl Notepad {
         version: u64,
         r: Result<Option<SystemTime>, Failed>,
     ) {
-        let close = self.closing.take_if(|c| *c == id).is_some();
+        self.saving.retain(|s| *s != id);
+        let again = self.again.iter().position(|a| a.0 == id);
+        let again = again.map(|i| self.again.remove(i).1);
+        let close = again.is_none() && self.closing.take_if(|c| *c == id).is_some();
         let Some(d) = self.by_id(id) else { return };
         match r {
             Ok(stamp) => {
                 d.path = Some(path.clone());
                 d.saved_as(version, stamp);
+                let dirty = d.dirty();
                 self.remember(path);
                 self.say(cx, "Saved", false);
                 self.keep_soon(cx);
-                if close {
+                if let Some(p) = again {
+                    self.save_to(cx, id, p);
+                } else if close && !dirty {
                     return self.drop_tab(cx, id);
                 }
             }
@@ -1880,11 +1950,11 @@ impl App for Notepad {
                     self.wake_caret(cx);
                 } else {
                     cx.stop(T_BLINK);
-                    self.keep(cx, false);
+                    let _ = self.keep(cx, false);
                 }
             }
             Ev::Timer(T_STORE) => {
-                self.keep(cx, false);
+                let _ = self.keep(cx, false);
                 return false;
             }
             Ev::Timer(T_BLINK) => {
@@ -1984,14 +2054,25 @@ impl App for Notepad {
             Ev::Char(c) => self.char(cx, c),
             Ev::Close => {
                 // Nothing is asked: what is not saved is kept.
-                self.keep(cx, true);
+                if let Err(e) = self.keep(cx, true)
+                    && !self.warned
+                    && self.docs.iter().any(Doc::dirty)
+                {
+                    self.warned = true;
+                    let text = format!(
+                        "What is not saved can't be kept: {e}. Save it, or close again to lose it."
+                    );
+                    self.say(cx, text, true);
+                    return true;
+                }
                 self.kept = true;
                 return false;
             }
             Ev::End => {
                 if !self.kept {
-                    self.keep(cx, true);
+                    let _ = self.keep(cx, true);
                 }
+                self.finish(cx);
             }
         }
         true
@@ -2279,17 +2360,26 @@ fn run(files: Vec<PathBuf>) -> crow_win32::Result<()> {
         CLASS
     };
     let dir = session::folder();
-    // One window: files go to the one that is open.
-    let checking = std::env::var_os("CROWSHELL_TEST_MONITOR").is_some();
-    if !checking
-        && let Some(open) = Hwnd::find_by_class(class)
-        && let Some(dir) = &dir
-        && session::ask(dir, &files).is_ok()
-    {
-        open.post(crow_win32::msg::register(OPEN), 0, 0);
-        open.activate();
-        return Ok(());
+    // One window: files go to the one that is open. Of several that start at once, and while
+    // one is still closing, the others wait: two would undo what the other keeps.
+    let mut only = None;
+    if std::env::var_os("CROWSHELL_TEST_MONITOR").is_none() {
+        for _ in 0..300 {
+            if let Some(open) = Hwnd::find_by_class(class)
+                && let Some(dir) = &dir
+                && session::ask(dir, &files).is_ok()
+            {
+                open.post(crow_win32::msg::register(OPEN), 0, 0);
+                open.activate();
+                return Ok(());
+            }
+            only = Only::one(&format!("Local\\{class}"), 100);
+            if only.is_some() {
+                break;
+            }
+        }
     }
+    let _only = only;
     let r = Renderer::new()?;
     let n = Notepad::new(&r, dir, files)?;
     let o = app::Options {
@@ -2443,6 +2533,51 @@ mod tests {
         })
         .unwrap();
         let _ = std::fs::remove_file(out);
+    }
+
+    /// Nothing is lost: not what another program wrote, not what can't be kept.
+    #[test]
+    fn what_is_written_is_not_lost() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("crow-notepad-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        // A file where the folder would be.
+        let nowhere = dir.join("not a folder");
+        std::fs::write(&nowhere, "").unwrap();
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let mut n = Notepad::new(&r, Some(nowhere), vec![file.clone()]).unwrap();
+        let out = dir.join("x.png");
+        app::snapshot(&out.to_string_lossy(), (700.0, 400.0), &r, &mut n, |d| {
+            let save = |d: &mut app::Driver<'_, Notepad>| {
+                d.mods.ctrl = true;
+                d.tell(Ev::Key(b'S'.into()));
+                d.mods.ctrl = false;
+                d.tell(Ev::Ready);
+            };
+            d.tell(Ev::Start);
+            d.type_text("two ");
+            save(d);
+            assert_eq!(read(), "two one");
+            assert!(!d.app.docs[0].dirty() && d.app.saving.is_empty());
+            d.type_text("three ");
+            let f = std::fs::File::options().write(true).open(&file).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(9)).unwrap();
+            drop(f);
+            save(d);
+            assert_eq!(read(), "two one");
+            assert!(d.app.docs[0].changed_outside);
+            // Closing can't keep it either: that is said once.
+            assert!(d.tell(Ev::Close));
+            save(d);
+            assert_eq!(read(), "two three one");
+            d.type_text("four ");
+            assert!(!d.tell(Ev::Close));
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
