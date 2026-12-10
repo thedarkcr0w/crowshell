@@ -37,7 +37,7 @@ const ICON: u32 = 16;
 /// What there is to start at in CrowShell's apps: label, icon, command line.
 type Tasks = &'static [(&'static str, char, &'static str)];
 
-const TASKS: [(&str, Tasks); 5] = [
+const TASKS: [(&str, Tasks); 6] = [
     (
         "crowshell-files.exe",
         &[
@@ -79,6 +79,13 @@ const TASKS: [(&str, Tasks); 5] = [
     (
         "crowshell-gadgets.exe",
         &[("All gadgets", '\u{ECAA}', "--gallery")],
+    ),
+    (
+        "crowshell-notes.exe",
+        &[
+            ("New note", '\u{E710}', "--new"),
+            ("All notes", '\u{E8FD}', "--list"),
+        ],
     ),
 ];
 

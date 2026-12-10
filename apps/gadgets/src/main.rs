@@ -7,6 +7,7 @@
 //! - `--gallery`: the window to add gadgets from.
 //! - `--add <gadget> [x y]`: adds one (`clock`, `meter`, `calendar`, `note`, `playing`,
 //!   `slides`, `drives`, `puzzle`, `bin`).
+//! - `--notes`: opens Sticky Notes, which has the notes.
 //! - `--front`: brings them in front of the windows, until another one comes to the front;
 //!   once more puts them back (Windows 7's Win+G).
 //! - `--quit`: closes them until the next start.
@@ -22,7 +23,6 @@ mod bin;
 mod calendar;
 mod clock;
 mod drives;
-mod edit;
 mod frame;
 mod gadget;
 mod gallery;
@@ -59,6 +59,10 @@ fn main() -> ExitCode {
         Some("--gallery") => gallery::run(),
         Some("--front") => {
             host::front();
+            Ok(())
+        }
+        Some("--notes") => {
+            note::open();
             Ok(())
         }
         Some("--quit") => {
