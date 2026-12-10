@@ -313,6 +313,7 @@ impl Action {
             0x28 => Some(Action::LessTall),
             0x54 => Some(Action::PreviousTile), // T
             0x4D => Some(Action::RestoreAll),   // M
+            0x56 => Some(Action::Calendar),     // V: the notifications
             0x31..=0x39 => Some(Action::NewWindow((vk - 0x31) as u8)),
             0x30 => Some(Action::NewWindow(9)),
             _ => None,

@@ -22,6 +22,7 @@ const COLORS: i32 = 3034;
 const ACCESS: i32 = 3035;
 const MAGNIFIER: i32 = 3036;
 const SOUND: i32 = 3037;
+const DOCK: i32 = 3038;
 const ALL: i32 = 3040;
 
 /// Menu items: how to use the displays.
@@ -81,6 +82,7 @@ impl App {
             (ACCESS, c, b'N'),
             (MAGNIFIER, c, b'M'),
             (SOUND, c, b'V'),
+            (DOCK, a, 0x0D), // Enter
         ];
         for n in 0..10u8 {
             let key = b'0' + (n + 1) % 10;
@@ -127,14 +129,8 @@ impl App {
             ACCESS => open("crowshell-settings.exe accessibility"),
             MAGNIFIER => open("crowshell-magnifier.exe"),
             SOUND => self.toggle_quick(win),
-            id if id >= AS_ADMIN => {
-                let app = self.dock.apps.items.get((id - AS_ADMIN) as usize);
-                if let Some(p) = app.and_then(|a| a.path.clone())
-                    && let Err(e) = crow_win32::shell::run_as(&p, "")
-                {
-                    crate::failed(&p, &e);
-                }
-            }
+            DOCK => open("crowshell-settings.exe dock"),
+            id if id >= AS_ADMIN => self.as_admin((id - AS_ADMIN) as usize),
             id if id >= JUMP => {
                 let i = (id - JUMP) as usize;
                 if i < self.layout(win).apps.len() {
@@ -151,6 +147,16 @@ impl App {
             }
         }
         true
+    }
+
+    /// Starts another instance of app `i` as an administrator (Windows asks).
+    pub(crate) fn as_admin(&self, i: usize) {
+        let app = self.dock.apps.items.get(i);
+        if let Some(p) = app.and_then(|a| a.path.clone())
+            && let Err(e) = crow_win32::shell::run_as(&p, "")
+        {
+            crate::failed(&p, &e);
+        }
     }
 
     /// Silences the microphone, or listens again.

@@ -3488,7 +3488,11 @@ impl App {
     /// What a click on a part of the dock does.
     fn press(&mut self, win: Win, hit: Hit) {
         match hit {
-            // Shift+click: another window of the app, as on the Windows taskbar.
+            // Shift+click: another window of the app, as on the Windows taskbar; with Ctrl
+            // as well, as an administrator.
+            Hit::App(i) if msg::key_down(VK_SHIFT) && msg::key_down(VK_CONTROL) => {
+                self.as_admin(i);
+            }
             Hit::App(i) if msg::key_down(VK_SHIFT) => self.new_window(i),
             Hit::App(i) if self.open_folder(win, i) => {}
             Hit::App(i) => self.dock.click_app(i),
