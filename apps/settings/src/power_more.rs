@@ -824,16 +824,13 @@ impl Source for More {
                 self.admin("fast", to, "", "Counts the next time the PC shuts down");
             }
             AWAKE => self.worker.then(|r| {
-                let name = format!("crowshell-awake-{}.txt", std::process::id());
-                let file = std::env::temp_dir().join(name);
-                let _ = std::fs::remove_file(&file);
-                let path = elevated::quoted(&file.to_string_lossy());
-                let note = as_administrator(&format!("--power requests {path} \"\""), "");
-                match std::fs::read_to_string(&file) {
-                    Ok(t) => r.send(Found::Requests(powerplan::parse_requests(&t))),
-                    Err(_) => r.send(Found::Done(note)),
-                }
-                let _ = std::fs::remove_file(&file);
+                // Asked as an administrator, which answers through a pipe.
+                let said = elevated::ask(|pipe| format!("--power requests {pipe} \"\""));
+                r.send(match said {
+                    Ok(t) => Found::Requests(powerplan::parse_requests(&t)),
+                    Err(e) if elevated::cancelled(&e) => Found::Done(None),
+                    Err(e) => Found::Done(failed("Windows doesn't say", e)),
+                });
             }),
             WAKERS => match self.wakers.take() {
                 Some(_) => {}
@@ -933,12 +930,7 @@ pub fn command(what: &str, a: &str, b: &str) -> u32 {
         "fast" => powerplan::set_fast_startup(on(a)),
         "waker" => powerplan::set_waker(a, on(b)),
         "requests" => {
-            // Into a new file only: nothing that is there is written over.
-            let done = powerplan::requests().and_then(|text| {
-                use std::io::Write;
-                let mut f = std::fs::File::create_new(a)?;
-                f.write_all(text.as_bytes())
-            });
+            let done = powerplan::requests().and_then(|text| elevated::answer(a, &text));
             return if done.is_ok() { 0 } else { 31 };
         }
         _ => return 87, // ERROR_INVALID_PARAMETER

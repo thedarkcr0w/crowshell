@@ -411,7 +411,7 @@ impl Dock {
             if let Some(p) = &app.path
                 && let Err(e) = crow_win32::shell::open(p)
             {
-                eprintln!("could not start {p}: {e}");
+                crate::failed(p, &e);
             }
             return;
         }

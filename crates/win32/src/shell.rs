@@ -228,6 +228,13 @@ pub fn control_panel(page: &str) -> crate::Result<()> {
     execute(w!("open"), "rundll32.exe", &args, QUIET)
 }
 
+/// Opens one of Windows' own consoles, such as "devmgmt.msc": [`open`] shows CrowShell's window
+/// in place of those it has one for.
+pub fn console(file: &str) -> crate::Result<()> {
+    let file = crate::elevated::system32(file);
+    execute(w!("open"), "mmc.exe", &format!("\"{file}\""), QUIET)
+}
+
 /// Starts Explorer, which becomes the shell when there is no other desktop. Only for a user who
 /// asked for Windows' desktop: [`open`] and [`run`] never start it.
 pub fn start_explorer() -> crate::Result<()> {

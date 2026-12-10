@@ -33,6 +33,41 @@ pub fn list() -> crate::Result<Vec<App>> {
     Ok(v)
 }
 
+/// A Store app's family name, what it is called and its picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub family: String,
+    pub name: String,
+    pub logo: Option<String>,
+}
+
+/// What every Store app of this user is called, Windows' own too.
+pub fn names() -> crate::Result<Vec<Named>> {
+    let all = PackageManager::new()?.FindPackagesByUserSecurityId(&HSTRING::new())?;
+    let name = |p: Package| -> Option<Named> {
+        if p.IsFramework().unwrap_or(false) || p.IsResourcePackage().unwrap_or(false) {
+            return None;
+        }
+        let id = p.Id().ok()?;
+        let text = |s: crate::Result<HSTRING>| s.map(|s| s.to_string_lossy()).unwrap_or_default();
+        let mut name = text(p.DisplayName());
+        if name.is_empty() || name.starts_with("ms-resource:") {
+            name = text(id.Name());
+        }
+        Some(Named {
+            family: text(id.FamilyName()),
+            name,
+            logo: logo(&p),
+        })
+    };
+    Ok(all.into_iter().filter_map(name).collect())
+}
+
+fn logo(p: &Package) -> Option<String> {
+    let uri = p.Logo().and_then(|u| u.AbsoluteUri()).ok()?;
+    file_of(&uri.to_string_lossy())
+}
+
 fn read(p: &Package) -> Option<App> {
     let yes = |b: crate::Result<bool>| b.unwrap_or(false);
     if yes(p.IsFramework())
@@ -49,11 +84,7 @@ fn read(p: &Package) -> Option<App> {
     if name.is_empty() || name.starts_with("ms-resource:") {
         name = text(id.Name());
     }
-    let logo = p
-        .Logo()
-        .and_then(|u| u.AbsoluteUri())
-        .ok()
-        .and_then(|u| file_of(&u.to_string_lossy()));
+    let logo = logo(p);
     Some(App {
         full_name: text(id.FullName()),
         name,

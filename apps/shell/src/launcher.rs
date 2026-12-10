@@ -216,10 +216,22 @@ pub const PAGES: &[(&str, &str, char, &str)] = &[
         "crowshell:crowshell-settings.exe nightlight",
     ),
     (
-        "Printers",
-        "printers print queue scanner",
+        "Devices & printers",
+        "printers print queue scanner connected hardware",
         '\u{E749}',
         "crowshell:crowshell-settings.exe printers",
+    ),
+    (
+        "Game controllers",
+        "gamepad joystick test vibration",
+        '\u{E7FC}',
+        "crowshell:crowshell-settings.exe game-controllers",
+    ),
+    (
+        "AutoPlay",
+        "usb drive card plugged in eject safely remove",
+        '\u{E88E}',
+        "crowshell:crowshell-settings.exe autoplay",
     ),
     (
         "Fonts",
@@ -382,6 +394,114 @@ pub const PAGES: &[(&str, &str, char, &str)] = &[
         "cursor scheme size color",
         '\u{E962}',
         "crowshell:crowshell-settings.exe mouse-pointers",
+    ),
+    (
+        "System properties",
+        "computer name performance visual effects virtual memory page file sysdm",
+        '\u{E770}',
+        "crowshell:crowshell-settings.exe system-properties",
+    ),
+    (
+        "Recovery",
+        "system restore point safe mode advanced startup reset",
+        '\u{E81C}',
+        "crowshell:crowshell-settings.exe recovery",
+    ),
+    (
+        "Troubleshooting",
+        "fix repair internet sound sfc dism problem",
+        '\u{E90F}',
+        "crowshell:crowshell-settings.exe troubleshooting",
+    ),
+    (
+        "Experience Index",
+        "windows 7 rating score benchmark winsat",
+        '\u{E9D9}',
+        "crowshell:crowshell-settings.exe experience-index",
+    ),
+    (
+        "Backup",
+        "back up file history copy restore",
+        '\u{EDA2}',
+        "crowshell:crowshell-settings.exe backup",
+    ),
+    (
+        "Game controllers",
+        "gamepad joystick xbox joy",
+        '\u{E7FC}',
+        "crowshell:crowshell-settings.exe game-controllers",
+    ),
+    (
+        "AutoPlay",
+        "usb drive plugged in eject",
+        '\u{E88E}',
+        "crowshell:crowshell-settings.exe autoplay",
+    ),
+    (
+        "Sharing",
+        "network folders shared computers drives map",
+        '\u{E902}',
+        "crowshell:crowshell-settings.exe sharing",
+    ),
+    (
+        "Remote Desktop",
+        "rdp mstsc remote connection",
+        '\u{E8AF}',
+        "crowshell:crowshell-settings.exe remote-desktop",
+    ),
+    (
+        "Windows features",
+        "optional features turn on off hyper-v wsl",
+        '\u{E74C}',
+        "crowshell:crowshell-settings.exe windows-features",
+    ),
+    (
+        "Gaming & graphics",
+        "game mode gpu preference",
+        '\u{E7FC}',
+        "crowshell:crowshell-settings.exe gaming",
+    ),
+    (
+        "Users",
+        "accounts people add administrator netplwiz",
+        '\u{E716}',
+        "crowshell:crowshell-settings.exe users",
+    ),
+    (
+        "Saved passwords",
+        "credential manager",
+        '\u{E192}',
+        "crowshell:crowshell-settings.exe saved-passwords",
+    ),
+    (
+        "Virus protection",
+        "defender antivirus scan windows security",
+        '\u{EA18}',
+        "crowshell:crowshell-settings.exe virus-protection",
+    ),
+    (
+        "Firewall",
+        "windows firewall rules allow app wf",
+        '\u{E83D}',
+        "crowshell:crowshell-settings.exe firewall",
+    ),
+    (
+        "App permissions",
+        "camera microphone location privacy",
+        '\u{E8D7}',
+        "crowshell:crowshell-settings.exe app-permissions",
+    ),
+    (
+        "Drive encryption",
+        "bitlocker",
+        '\u{E8A7}',
+        "crowshell:crowshell-settings.exe drive-encryption",
+    ),
+    (
+        "Speech",
+        "voices text to speech narrator",
+        '\u{E720}',
+        "crowshell:crowshell-settings.exe speech",
     ),
     (
         "Gadgets",
@@ -1244,7 +1364,7 @@ impl Launcher {
                 shell::open_app(&p)
             };
             if let Err(e) = r {
-                eprintln!("could not start {p}: {e}");
+                crate::failed(&p, &e);
             }
         }
     }
@@ -1268,7 +1388,7 @@ impl Launcher {
             // A trailing backslash ("C:\") would escape the closing quote: double it.
             Some(files) if dir.ends_with('\\') => shell::run(&files, &format!("\"{dir}\\\"")),
             Some(files) => shell::run(&files, &format!("\"{dir}\"")),
-            None => shell::run("explorer.exe", &format!("\"{dir}\"")),
+            None => shell::open(&dir),
         };
         if let Err(e) = r {
             eprintln!("could not show {dir}: {e}");
@@ -1305,7 +1425,7 @@ impl Launcher {
             shell::run(&program, &args)
         };
         if let Err(e) = r {
-            eprintln!("could not run {q}: {e}");
+            crate::failed(&q, &e);
         }
     }
 

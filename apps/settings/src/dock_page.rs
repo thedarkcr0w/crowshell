@@ -19,7 +19,6 @@ const STYLE: usize = 40;
 const ALIGN: usize = 45;
 const SIZE: usize = 50;
 const COMBINE: usize = 55;
-const START: usize = 60;
 /// Switches: `SWITCH + index` into [`SWITCHES`].
 const SWITCH: usize = 100;
 const ADD_CLOCK: usize = 200;
@@ -57,8 +56,9 @@ const FLIP: usize = 13;
 const EXTRAS: usize = 14;
 const TASKBAR: usize = 15;
 const NO_EXPLORER: usize = 16;
+const CLASSIC: usize = 17;
 
-const SWITCHES: [Switch; 17] = [
+const SWITCHES: [Switch; 18] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -161,6 +161,12 @@ const SWITCHES: [Switch; 17] = [
         title: "Run without Explorer",
         sub: "Closes Windows' taskbar and desktop after sign-in; CrowShell is all there is",
         flag: |s| &mut s.without_explorer,
+    },
+    Switch {
+        glyph: '\u{E71D}',
+        title: "Classic start menu",
+        sub: "Start opens Windows 7's two columns in place of the launcher",
+        flag: |s| &mut s.classic_start,
     },
 ];
 
@@ -333,10 +339,6 @@ impl Source for DockPage {
             };
             choice(label, s.combine == *v, COMBINE + i)
         });
-        let starts = vec![
-            choice("Launcher", !s.classic_start, START),
-            choice("Classic menu", s.classic_start, START + 1),
-        ];
         let sign_in = Row::new(
             '\u{E7B5}',
             "Start CrowShell when I sign in",
@@ -380,7 +382,7 @@ impl Source for DockPage {
             Group::new(
                 "Start",
                 vec![
-                    Row::new('\u{E71D}', "Start opens", "").with(starts),
+                    switch(&s, CLASSIC),
                     switch(&s, WIN_KEY),
                     switch(&s, RUN_BOX),
                 ],
@@ -424,7 +426,6 @@ impl Source for DockPage {
                 let on = (SWITCHES.get(id - SWITCH)?.flag)(&mut s);
                 *on = !*on;
             }
-            id if id >= START => s.classic_start = id > START,
             id if id >= COMBINE => s.combine = *Combine::ALL.get(id - COMBINE)?,
             id if id >= SIZE => s.dock_size = *DockSize::ALL.get(id - SIZE)?,
             id if id >= ALIGN => s.dock_align = *DockAlign::ALL.get(id - ALIGN)?,

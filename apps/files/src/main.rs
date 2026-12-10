@@ -76,6 +76,7 @@ mod desktop;
 mod facts;
 mod fileops;
 mod groups;
+mod import;
 mod listing;
 mod measure;
 mod openwith;
@@ -5724,6 +5725,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        // Run by the dock when a card with pictures was put in.
+        Some("--import") if args.len() == 2 => import::run(&args[1]),
         Some("--pick") => run_pick(&args[1..]),
         Some("--open-with") => openwith::run(&args[1..]),
         Some("--snapshot-open-with") => openwith::snapshot(&args[1..]),

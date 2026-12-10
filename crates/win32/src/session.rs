@@ -54,6 +54,14 @@ pub fn sign_out() -> crate::Result<()> {
     }
 }
 
+/// Leaves everything running and shows the sign-in screen, for somebody else.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsdisconnectsession>
+pub fn switch_user() -> crate::Result<()> {
+    use windows::Win32::System::RemoteDesktop::{WTS_CURRENT_SESSION, WTSDisconnectSession};
+    // SAFETY: plain values: this PC, this session, without waiting.
+    unsafe { WTSDisconnectSession(None, WTS_CURRENT_SESSION, false) }
+}
+
 pub fn sleep() -> crate::Result<()> {
     suspend(false)
 }

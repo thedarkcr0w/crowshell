@@ -11,143 +11,13 @@ use windows::core::PCWSTR;
 
 use crate::shell::display_name;
 
-const SETTINGS: &str = "crowshell-settings.exe";
 const FILES: &str = "crowshell-files.exe";
-
-/// Windows' Settings pages (after `ms-settings:`, the start is enough; the first that fits)
-/// and the CrowShell Settings page for each.
-const PAGES: [(&str, &str); 47] = [
-    ("about", "system"),
-    ("appsfeatures", "apps"),
-    ("optionalfeatures", "apps"),
-    ("appsforwebsites", "default-apps"),
-    ("apps-volume", "sound"),
-    ("autoplay", "default-apps"),
-    ("backup", "account"),
-    ("batterysaver", "power"),
-    ("bluetooth", "bluetooth"),
-    ("colors", "personalization"),
-    ("connecteddevices", "bluetooth"),
-    ("dateandtime", "date"),
-    ("defaultapps", "default-apps"),
-    ("delivery-optimization", "windows-update"),
-    ("devices-touch", "mouse"),
-    ("display", "display"),
-    ("easeofaccess-mousepointer", "mouse-pointers"),
-    ("easeofaccess", "accessibility"),
-    ("emailandaccounts", "account"),
-    ("fonts", "fonts"),
-    ("keyboard", "language"),
-    ("lockscreen", "personalization"),
-    ("mousetouchpad", "mouse"),
-    ("multitasking", "dock"),
-    ("network-proxy", "vpn"),
-    ("network-vpn", "vpn"),
-    ("network-wifi", "wifi"),
-    ("network", "network"),
-    ("nightlight", "night-light"),
-    ("notifications", "notifications"),
-    ("otherusers", "account"),
-    ("personalization", "personalization"),
-    ("powersleep", "power"),
-    ("printers", "printers"),
-    ("privacy-notifications", "notifications"),
-    ("privacy", "privacy"),
-    ("quiethours", "notifications"),
-    ("region", "language"),
-    ("signinoptions", "account"),
-    ("sound", "sound"),
-    ("startupapps", "startup"),
-    ("storage", "storage"),
-    ("taskbar", "dock"),
-    ("themes", "themes"),
-    ("typing", "language"),
-    ("windowsupdate", "windows-update"),
-    ("yourinfo", "account"),
-];
-
-/// Things other than `ms-settings:` links that are Explorer's, by their file name or URI.
-const OTHERS: [(&str, &str); 16] = [
-    ("ms-availablenetworks:", "wifi"),
-    ("ms-settings-displays-topology:projection", "display"),
-    (
-        "ms-settings-connectabledevices:devicediscovery",
-        "bluetooth",
-    ),
-    ("ms-contact-support:", "about"),
-    ("windowsdefender:", "privacy"),
-    ("control", "system"),
-    ("control.exe", "system"),
-    ("appwiz.cpl", "apps"),
-    ("desk.cpl", "display"),
-    ("firewall.cpl", "privacy"),
-    ("ncpa.cpl", "network"),
-    ("powercfg.cpl", "power"),
-    ("wscui.cpl", "privacy"),
-    ("shell:fonts", "fonts"),
-    ("shell:printersfolder", "printers"),
-    ("shell:connectionsfolder", "network"),
-];
-
-/// What `control.exe` can be told that is a window of its own.
-const CONTROLS: [&str; 5] = [
-    "mouse",
-    "keyboard",
-    "international",
-    "date/time",
-    "userpasswords2",
-];
-
-/// The other things it can be told.
-const CONTROL_PAGES: [(&str, &str); 8] = [
-    ("printers", "printers"),
-    ("fonts", "fonts"),
-    ("desktop", "personalization"),
-    ("color", "personalization"),
-    ("netconnections", "network"),
-    ("update", "windows-update"),
-    ("/name microsoft.networkandsharingcenter", "network"),
-    ("/name microsoft.programsandfeatures", "apps"),
-];
 
 /// What to run instead: one of CrowShell's programs and its command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Instead {
     exe: &'static str,
     args: String,
-}
-
-/// CrowShell's Settings page for what is Windows' Settings' or Control Panel's. (Pure; unit
-/// tested.)
-fn settings_page(program: &str, args: &str) -> Option<&'static str> {
-    let program = program.trim().trim_matches('"').to_ascii_lowercase();
-    if let Some(page) = program.strip_prefix("ms-settings:") {
-        let found = PAGES.iter().find(|(p, _)| page.starts_with(p));
-        return Some(found.map_or("system", |f| f.1));
-    }
-    if let Some(app) = program.strip_prefix(r"shell:appsfolder\") {
-        let windows = app.starts_with("windows.immersivecontrolpanel_")
-            || app == "microsoft.windows.controlpanel";
-        return windows.then_some("system");
-    }
-    let name = program.rsplit(['\\', '/']).next().unwrap_or_default();
-    if let Some((_, page)) = OTHERS.iter().find(|(n, _)| *n == program || *n == name)
-        && args.trim().is_empty()
-    {
-        return Some(page);
-    }
-    if matches!(name, "control" | "control.exe") {
-        let a = args.trim().to_ascii_lowercase();
-        if CONTROLS.contains(&a.as_str()) {
-            return None;
-        }
-        if a.contains(".cpl") {
-            return settings_page(a.split(',').next().unwrap_or_default(), "");
-        }
-        let found = CONTROL_PAGES.iter().find(|(p, _)| a.starts_with(p));
-        return Some(found.map_or("system", |f| f.1));
-    }
-    None
 }
 
 /// What to run instead of `program` with `args`, when it is Explorer's. `is_dir` asks the
@@ -159,11 +29,14 @@ fn find(
     is_dir: &dyn Fn(&str) -> bool,
     resolve: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Instead> {
-    if let Some(page) = settings_page(program, args) {
-        return Some(Instead {
-            exe: SETTINGS,
-            args: page.into(),
-        });
+    if let Some((exe, args)) = crate::instead::ours(program, args) {
+        return Some(Instead { exe, args });
+    }
+    // A shortcut to one of them.
+    if program.to_ascii_lowercase().ends_with(".lnk")
+        && let Some((exe, args)) = resolve(program).and_then(|to| crate::instead::ours(&to, args))
+    {
+        return Some(Instead { exe, args });
     }
     Some(Instead {
         exe: FILES,
@@ -243,10 +116,6 @@ fn explorers(
     if let Some(app) = lower.strip_prefix(r"shell:appsfolder\") {
         return match app {
             "microsoft.windows.explorer" => Some(String::new()),
-            // Windows Tools: a folder of shortcuts.
-            "microsoft.windows.administrativetools" => {
-                Some(resolve("shell:Common Administrative Tools").unwrap_or_default())
-            }
             _ => is_explorer(app).then(String::new),
         };
     }
@@ -370,47 +239,5 @@ mod tests {
         assert_eq!(quoted(r"C:\a b"), r#""C:\a b""#);
         assert_eq!(quoted(r"C:\"), r#""C:\\""#);
         assert_eq!(quoted(""), "");
-    }
-
-    fn page(program: &str, args: &str) -> Option<String> {
-        let i = find(program, args, &|_| false, &|_| None)?;
-        (i.exe == SETTINGS).then_some(i.args)
-    }
-
-    #[test]
-    fn windows_settings_is_ours() {
-        for (program, args, want) in [
-            ("ms-settings:", "", "system"),
-            ("ms-settings:sound", "", "sound"),
-            ("ms-settings:network-vpn", "", "vpn"),
-            ("ms-settings:network-status", "", "network"),
-            ("ms-settings:privacy-notifications", "", "notifications"),
-            ("ms-settings:themes", "", "themes"),
-            ("ms-settings:anything", "", "system"),
-            ("MS-AvailableNetworks:", "", "wifi"),
-            ("control", "", "system"),
-            (r"C:\Windows\System32\ncpa.cpl", "", "network"),
-            ("control.exe", "printers", "printers"),
-            ("control.exe", "ncpa.cpl,,1", "network"),
-            ("control.exe", "/name Microsoft.Anything", "system"),
-            (
-                r"shell:AppsFolder\windows.immersivecontrolpanel_x!y",
-                "",
-                "system",
-            ),
-        ] {
-            let found = page(program, args);
-            assert_eq!(found.as_deref(), Some(want), "{program} {args}");
-        }
-        // Those that are windows of their own work without Explorer.
-        for (program, args) in [
-            ("mmsys.cpl", ""),
-            ("control.exe", "main.cpl"),
-            ("control", "keyboard"),
-            (r"shell:AppsFolder\Some.App_x!App", ""),
-        ] {
-            let found = find(program, args, &|_| false, &|_| None);
-            assert_eq!(found, None, "{program} {args}");
-        }
     }
 }

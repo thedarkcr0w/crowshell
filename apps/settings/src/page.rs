@@ -69,6 +69,10 @@ pub trait Page {
     }
     /// The window closes.
     fn closing(&mut self) {}
+    /// The wheel; `true`: something on the page scrolls by itself, and the page doesn't.
+    fn wheel(&mut self, _notches: f32, _area: Rect) -> bool {
+        false
+    }
     /// A click on nothing.
     fn click_away(&mut self) {}
     /// The window was minimized: let go of what pictures keep to be drawn with.
@@ -84,8 +88,6 @@ pub enum Act {
     Go(usize),
     /// Starts a program of Windows' that needs no Explorer.
     Run(&'static str),
-    /// Opens a page of Control Panel that needs no Explorer.
-    Panel(&'static str),
 }
 
 impl Act {
@@ -96,7 +98,6 @@ impl Act {
                 return None;
             }
             Act::Run(p) => crow_win32::shell::run(p, ""),
-            Act::Panel(p) => crow_win32::shell::control_panel(p),
         };
         r.err()
             .map(|e| (format!("Can't open it: {}", e.message()), true))
@@ -153,6 +154,11 @@ impl<T: Send + 'static> Worker<T> {
             rx: None,
             queued: None,
         }
+    }
+
+    /// The window, once there is one.
+    pub fn set_window(&mut self, win: Win) {
+        self.win = Some(win);
     }
 
     /// Something still runs, or has found something that was not taken yet.
@@ -673,7 +679,10 @@ pub fn icon(r: &Renderer, file: &str) -> Option<Image> {
         let pointer = crow_win32::pointers::load(file, 32)?;
         return r.image_from_icon(&pointer).ok();
     }
-    let b = crow_win32::files::icon(file, 48)?;
+    let b = match kind.ends_with(".png") {
+        true => crow_win32::files::thumbnail(file, 48)?, // of a Store app
+        false => crow_win32::files::icon(file, 48)?,
+    };
     let p = Pixels {
         width: b.width,
         height: b.height,
@@ -1011,10 +1020,6 @@ impl<S: Source> Page for ListPage<S> {
         self.source.window(win);
     }
 
-    fn settle(&mut self) {
-        self.woke();
-    }
-
     fn tick(&mut self) -> Note {
         if !self.source.ticking() {
             return None;
@@ -1063,6 +1068,10 @@ impl<S: Source> Page for ListPage<S> {
 
     fn busy(&self) -> bool {
         self.source.busy()
+    }
+
+    fn settle(&mut self) {
+        let _ = self.woke();
     }
 
     fn height(&self, area: Rect) -> f32 {

@@ -1,6 +1,7 @@
 //! Settings > Mouse & keyboard: primary button, pointer speed, "Enhance pointer precision"
-//! (mouse acceleration), wheel scrolling, scrolling inactive windows, double-click speed, and
-//! key repeat delay and rate (`crow_win32::inputprefs`).
+//! (mouse acceleration), wheel scrolling, scrolling inactive windows, double-click speed,
+//! ClickLock, snapping to buttons, hovering, key repeat delay and rate, and the text cursor
+//! (`crow_win32::inputprefs`).
 //!
 //! Sliders follow the cursor while the button is held and apply when it is let go, so
 //! Windows saves and broadcasts each setting once, not on every mouse move.
@@ -8,7 +9,7 @@
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER};
 use crow_theme::{ACCENT, FAINT, FONT, MUTED, TEXT};
-use crow_win32::inputprefs::{self, PAGE_SCROLL, Prefs};
+use crow_win32::inputprefs::{self, NO_BLINK, PAGE_SCROLL, Prefs};
 
 use crate::page::Act;
 
@@ -19,7 +20,7 @@ const SLIDER_W: f32 = 260.0;
 
 pub const LINKS: [(&str, Act); 3] = [
     ("Mouse pointers", Act::Go(crate::SEC_POINTERS)),
-    ("Cursor blinking", Act::Panel("main.cpl,@1")),
+    ("Game controllers", Act::Go(crate::SEC_GAMEPADS)),
     ("Keyboard layouts", Act::Go(crate::SEC_REGION)),
 ];
 
@@ -30,6 +31,12 @@ pub enum Slider {
     DoubleClick,
     RepeatDelay,
     RepeatRate,
+    ScrollChars,
+    LockTime,
+    Hover,
+    /// Its last step is "doesn't blink".
+    Blink,
+    CaretWidth,
 }
 
 impl Slider {
@@ -40,14 +47,25 @@ impl Slider {
             Slider::DoubleClick => (200, 900),
             Slider::RepeatDelay => (0, 3),
             Slider::RepeatRate => (0, 31),
+            Slider::ScrollChars => (1, 20),
+            // In tenths of a second, as the two below.
+            Slider::LockTime => (2, 22),
+            Slider::Hover => (1, 20),
+            Slider::Blink => (2, 13),
+            Slider::CaretWidth => (1, 20),
         }
     }
 }
+
+/// The last step of [`Slider::Blink`].
+const STILL: u32 = 13;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Switch {
     Precision,
     ScrollInactive,
+    ClickLock,
+    Snap,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,7 +85,7 @@ enum Row {
     Switch(Switch, &'static str, &'static str),
 }
 
-const MOUSE: [Row; 7] = [
+const MOUSE: [Row; 12] = [
     Row::Pills(
         "Primary mouse button",
         "The button that clicks; the other one opens menus",
@@ -93,12 +111,27 @@ const MOUSE: [Row; 7] = [
         "Scroll inactive windows when hovering over them",
         "The wheel scrolls the window under the pointer without clicking it first",
     ),
+    Row::Slider(Slider::ScrollChars, "Characters to scroll sideways"),
     Row::Slider(Slider::DoubleClick, "Double-click speed"),
+    Row::Switch(
+        Switch::ClickLock,
+        "ClickLock",
+        "Select or drag without holding the button down: hold it a moment, then click to let go",
+    ),
+    Row::Slider(Slider::LockTime, "Hold for ClickLock"),
+    Row::Switch(
+        Switch::Snap,
+        "Move the pointer to the default button",
+        "In dialog boxes it goes to OK or Apply by itself",
+    ),
+    Row::Slider(Slider::Hover, "Hover time"),
 ];
 
-const KEYBOARD: [Row; 2] = [
+const KEYBOARD: [Row; 4] = [
     Row::Slider(Slider::RepeatDelay, "Repeat delay"),
     Row::Slider(Slider::RepeatRate, "Repeat rate"),
+    Row::Slider(Slider::Blink, "Cursor blinking"),
+    Row::Slider(Slider::CaretWidth, "Cursor width"),
 ];
 
 /// Headings (y, title), rows with their rectangles, and the links, top to bottom.
@@ -163,6 +196,12 @@ impl InputPage {
             Slider::DoubleClick => Some(p.double_click_ms),
             Slider::RepeatDelay => p.repeat_delay,
             Slider::RepeatRate => p.repeat_rate,
+            Slider::ScrollChars => p.scroll_chars,
+            Slider::LockTime => p.click_lock_ms.map(|ms| ms / 100),
+            Slider::Hover => p.hover_ms.map(|ms| ms / 100),
+            Slider::Blink if p.blink_ms == NO_BLINK => Some(STILL),
+            Slider::Blink => Some((p.blink_ms / 100).min(STILL - 1)),
+            Slider::CaretWidth => p.caret_width,
         }
     }
 
@@ -176,6 +215,14 @@ impl InputPage {
             Slider::RepeatRate => {
                 format!("about {:.0} per second", 2.5 + v as f32 * 27.5 / 31.0)
             }
+            Slider::ScrollChars => {
+                format!("{v} character{}", if v == 1 { "" } else { "s" })
+            }
+            Slider::LockTime => format!("{:.1} seconds", v as f32 / 10.0),
+            Slider::Hover => format!("{} ms", v * 100),
+            Slider::Blink if v >= STILL => "Doesn't blink".into(),
+            Slider::Blink => format!("every {:.1} seconds", v as f32 / 5.0),
+            Slider::CaretWidth => format!("{v} pixel{}", if v == 1 { "" } else { "s" }),
         }
     }
 
@@ -188,6 +235,11 @@ impl InputPage {
             }
             Slider::RepeatDelay => "How long a key is held before it starts repeating",
             Slider::RepeatRate => "How fast a held key repeats",
+            Slider::ScrollChars => "Moved by one notch of a wheel that is tilted to the side",
+            Slider::LockTime => "How long the button is held until it stays down",
+            Slider::Hover => "How long the pointer rests on something until it counts",
+            Slider::Blink => "The line in text where you type",
+            Slider::CaretWidth => "How wide that line is; apps see it when they start again",
         }
     }
 
@@ -304,7 +356,19 @@ impl InputPage {
                 Slider::DoubleClick => inputprefs::set_double_click(v),
                 Slider::RepeatDelay => inputprefs::set_repeat_delay(v),
                 Slider::RepeatRate => inputprefs::set_repeat_rate(v),
+                Slider::ScrollChars => inputprefs::set_scroll_chars(v),
+                Slider::LockTime => inputprefs::set_click_lock_ms(v * 100),
+                Slider::Hover => inputprefs::set_hover(v * 100),
+                Slider::Blink if v >= STILL => inputprefs::set_blink(NO_BLINK),
+                Slider::Blink => inputprefs::set_blink(v * 100),
+                Slider::CaretWidth => inputprefs::set_caret_width(v),
             },
+            Hit::Switch(Switch::ClickLock) => {
+                inputprefs::set_click_lock(!self.prefs.click_lock.unwrap_or(false))
+            }
+            Hit::Switch(Switch::Snap) => {
+                inputprefs::set_snap_to_button(!self.prefs.snap_to_button.unwrap_or(false))
+            }
             Hit::Switch(Switch::Precision) => {
                 inputprefs::set_precision(!self.prefs.precision.unwrap_or(false))
             }
@@ -394,7 +458,7 @@ impl InputPage {
                     c.fill_round_rect(t, 3.0, Color::rgba(255, 255, 255, 0.14));
                     if let Some(v) = v {
                         let (lo, hi) = s.range();
-                        let f = (v.saturating_sub(lo)) as f32 / (hi - lo).max(1) as f32;
+                        let f = (v.clamp(lo, hi) - lo) as f32 / (hi - lo).max(1) as f32;
                         let kx = t.x + f * t.w;
                         c.fill_round_rect(Rect::new(t.x, t.y, kx - t.x, t.h), 3.0, ACCENT);
                         c.fill_ellipse(kx, t.y + 3.0, 8.0, 8.0, TEXT);
@@ -409,6 +473,8 @@ impl InputPage {
                     let on = match s {
                         Switch::Precision => p.precision,
                         Switch::ScrollInactive => p.scroll_inactive,
+                        Switch::ClickLock => p.click_lock,
+                        Switch::Snap => p.snap_to_button,
                     };
                     let Some(on) = on else {
                         c.text(
@@ -464,5 +530,8 @@ mod tests {
             InputPage::value_text(Slider::RepeatRate, 31),
             "about 30 per second"
         );
+        assert_eq!(InputPage::value_text(Slider::Blink, 5), "every 1.0 seconds");
+        assert_eq!(InputPage::value_text(Slider::Blink, 13), "Doesn't blink");
+        assert_eq!(InputPage::value_text(Slider::LockTime, 12), "1.2 seconds");
     }
 }

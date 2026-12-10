@@ -73,7 +73,9 @@ mod account_page;
 mod apps_page;
 mod autoplay_page;
 mod background_page;
+mod backup;
 mod backup_page;
+mod bcd;
 mod bluetooth_page;
 mod chimes;
 mod computer_page;
@@ -83,19 +85,21 @@ mod display_more;
 mod display_page;
 mod dock_page;
 mod encryption_page;
+mod errands;
 mod features_page;
 mod firewall_page;
 mod fonts_page;
 mod gamepads_page;
 mod gaming_page;
 mod glass_page;
-mod home_page;
 mod identify;
 mod input_page;
+mod job;
 mod lighting_page;
 mod lighting_pictures;
 mod lists;
 mod nav;
+mod net_admin;
 mod network_page;
 mod notes_page;
 mod page;
@@ -106,12 +110,14 @@ mod pointer_art;
 mod pointers_page;
 mod power_more;
 mod power_page;
+mod print_views;
 mod printers_page;
 mod privacy_page;
 mod rating_page;
 mod recovery_page;
 mod region_page;
 mod remote_page;
+mod report;
 mod saver_page;
 mod search;
 mod sharing_page;
@@ -130,8 +136,10 @@ mod trouble_page;
 mod update_page;
 mod users_page;
 mod vpn_page;
+mod when;
 mod wifi_page;
 
+use nav::NAV;
 use std::collections::HashMap;
 use std::process::ExitCode;
 
@@ -160,7 +168,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 52] = [
+const SECTIONS: [(char, &str); 51] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -172,7 +180,7 @@ const SECTIONS: [(char, &str); 52] = [
     ('\u{EA8F}', "Notifications"),
     ('\u{E962}', "Mouse & keyboard"),
     ('\u{E8B0}', "Mouse pointers"),
-    ('\u{E702}', "Bluetooth"),
+    ('\u{E702}', "Bluetooth & devices"),
     ('\u{E749}', "Devices & printers"),
     ('\u{E701}', "Wi-Fi"),
     ('\u{E839}', "Network"),
@@ -212,7 +220,6 @@ const SECTIONS: [(char, &str); 52] = [
     ('\u{E8D7}', "App permissions"),
     ('\u{E8A7}', "Drive encryption"),
     ('\u{E720}', "Speech"),
-    ('\u{E80F}', "Control Panel"),
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -266,7 +273,6 @@ const SEC_FIREWALL: usize = 47;
 const SEC_PERMISSIONS: usize = 48;
 const SEC_ENCRYPTION: usize = 49;
 const SEC_SPEECH: usize = 50;
-const SEC_HOME: usize = 51;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -385,10 +391,8 @@ impl Model {
         if let Some(win) = self.win
             && self.find.is_empty()
         {
-            let top = nav::lines()
-                .iter()
-                .find(|l| l.what == Ok(i))
-                .map_or(0.0, |l| l.y);
+            let at = NAV.iter().position(|&s| s == i).unwrap_or(0);
+            let top = at as f32 * NAV_ROW;
             let room = App::size(win).1 - NAV_Y;
             if room > NAV_ROW {
                 let least = (top + NAV_ROW + 8.0 - room).max(0.0);
@@ -436,7 +440,7 @@ impl Model {
             }
         }
         if i == SEC_SYSTEM && self.system.is_none() {
-            self.system = system::SystemPage::new(&self.renderer).ok();
+            self.system = system::SystemPage::new(&self.renderer, self.win).ok();
         }
         if i == SEC_APPS && self.apps.is_none() {
             match apps_page::AppsPage::open(&self.renderer, self.win) {
@@ -456,6 +460,9 @@ impl Model {
             note = p.woke().or(note);
         }
         self.kept.retain(|(_, p)| p.busy());
+        if let Some(p) = &mut self.system {
+            p.woke();
+        }
         if let Some(a) = &mut self.apps {
             note = a.woke().or(note);
         }
@@ -491,7 +498,7 @@ impl Model {
             SEC_SOUNDS => list(r, sounds_page::SoundsPage::new(win)),
             SEC_NOTES => list(r, notes_page::NotesPage::new(win)),
             SEC_BLUETOOTH => list(r, bluetooth_page::BluetoothPage::new(win)),
-            SEC_PRINTERS => list(r, printers_page::Printers::default()),
+            SEC_PRINTERS => Some(Box::new(printers_page::DevicesPage::new(r, win).ok()?)),
             SEC_WIFI => list(r, wifi_page::WifiPage::new(win)),
             SEC_NETWORK => list(r, network_page::NetworkPage::new(win)),
             SEC_VPN => list(r, vpn_page::VpnPage::new(win)),
@@ -501,9 +508,9 @@ impl Model {
             SEC_SAVER => tiled(r, saver_page::SaverPage::new(win)),
             SEC_GLASS => Some(Box::new(glass_page::GlassPage::new(r).ok()?)),
             SEC_LIGHTING => Some(Box::new(lighting_page::LightingPage::new(r).ok()?)),
-            SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r).ok()?)),
+            SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r, win).ok()?)),
             SEC_ACCESS => list(r, access_page::AccessPage::new()),
-            SEC_ACCOUNT => list(r, account_page::AccountPage::new()),
+            SEC_ACCOUNT => list(r, account_page::AccountPage::new(win)),
             SEC_TIME => list(r, time_page::TimePage::new(win)),
             SEC_REGION => list(r, region_page::RegionPage::new(win)),
             SEC_PRIVACY => list(r, privacy_page::PrivacyPage::new(win)),
@@ -515,7 +522,7 @@ impl Model {
             SEC_RECOVERY => list(r, recovery_page::RecoveryPage::new(win)),
             SEC_TROUBLE => list(r, trouble_page::TroublePage::new(win)),
             SEC_RATING => list(r, rating_page::RatingPage::new(win)),
-            SEC_GAMEPADS => list(r, gamepads_page::GamepadsPage::new(win)),
+            SEC_GAMEPADS => Some(Box::new(gamepads_page::GamepadsPage::new(r).ok()?)),
             SEC_AUTOPLAY => list(r, autoplay_page::AutoplayPage::new(win)),
             SEC_SHARING => list(r, sharing_page::SharingPage::new(win)),
             SEC_REMOTE => list(r, remote_page::RemotePage::new(win)),
@@ -524,11 +531,10 @@ impl Model {
             SEC_USERS => list(r, users_page::UsersPage::new(win)),
             SEC_PASSWORDS => list(r, passwords_page::PasswordsPage::new(win)),
             SEC_DEFENDER => list(r, defender_page::DefenderPage::new(win)),
-            SEC_FIREWALL => list(r, firewall_page::FirewallPage::new(win)),
+            SEC_FIREWALL => Some(Box::new(firewall_page::FirewallPage::new(r, win).ok()?)),
             SEC_PERMISSIONS => list(r, permissions_page::PermissionsPage::new(win)),
             SEC_ENCRYPTION => list(r, encryption_page::EncryptionPage::new(win)),
             SEC_SPEECH => list(r, speech_page::SpeechPage::new(win)),
-            SEC_HOME => Some(Box::new(home_page::HomePage::new(r).ok()?)),
             _ => None,
         }
     }
@@ -641,7 +647,7 @@ impl Model {
     /// Scrolls the list of sections, where it is longer than the window.
     fn scroll_nav(&mut self, notches: f32, size: (f32, f32)) {
         let list = if self.find.is_empty() {
-            nav::height()
+            NAV.len() as f32 * NAV_ROW
         } else {
             self.found.len() as f32 * FOUND_ROW
         };
@@ -715,12 +721,11 @@ impl Model {
 
     /// The sections' rows in the sidebar.
     fn nav_rows(&self) -> Vec<(usize, Rect)> {
-        nav::lines()
-            .into_iter()
-            .filter_map(|l| {
-                let y = NAV_Y + l.y - self.nav_scroll;
-                let r = Rect::new(10.0, y, SIDEBAR_W - 20.0, NAV_ROW - 4.0);
-                l.what.ok().map(|s| (s, r))
+        NAV.iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let y = NAV_Y + i as f32 * NAV_ROW - self.nav_scroll;
+                (s, Rect::new(10.0, y, SIDEBAR_W - 20.0, NAV_ROW - 4.0))
             })
             .collect()
     }
@@ -977,13 +982,6 @@ impl Model {
         c.clip(list, |c| {
             if !self.find.is_empty() {
                 return self.draw_found(c);
-            }
-            for l in nav::lines() {
-                let Err(i) = l.what else { continue };
-                let y = NAV_Y + l.y - self.nav_scroll;
-                let r = Rect::new(20.0, y + 6.0, SIDEBAR_W - 40.0, nav::HEAD - 6.0);
-                let title = utf16(nav::CATEGORIES[i].title);
-                c.text(&title, &self.st.row_sub, r, MUTED);
             }
             for (i, r) in self.nav_rows() {
                 let active = i == self.section;
@@ -1331,6 +1329,14 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            // Something was plugged in, or taken out.
+            WM_DEVICECHANGE if matches!(self.model.section, SEC_PRINTERS | SEC_AUTOPLAY) => {
+                if let Some((_, p)) = &mut self.model.page {
+                    p.refresh();
+                }
+                win.invalidate();
+                None
+            }
             WM_DISPLAYCHANGE => {
                 if let Some((SEC_DOCK | SEC_DISPLAY, p)) = &mut self.model.page {
                     p.refresh();
@@ -1462,6 +1468,9 @@ impl WindowHandler for App {
                     if let Some(a) = &mut self.model.apps {
                         a.table.wheel(notches, area);
                     }
+                } else if let Some((_, p)) = &mut self.model.page
+                    && p.wheel(notches, area)
+                {
                 } else {
                     let before = self.model.scroll;
                     self.model.scroll_by(notches, size);
@@ -1628,8 +1637,8 @@ fn main() -> ExitCode {
         [flag, date, time] if flag == "--set-clock" => {
             std::process::exit(time_page::set_command(date, time) as i32);
         }
-        [flag, index, to] if flag == "--dns" => {
-            std::process::exit(network_page::dns_command(index, to) as i32);
+        [flag, what @ ..] if flag == "--net" => {
+            std::process::exit(net_admin::command(what) as i32);
         }
         [flag, server] if flag == "--time-server" => {
             std::process::exit(time_page::server_command(server) as i32);
@@ -1643,14 +1652,26 @@ fn main() -> ExitCode {
         [flag, what, id, value] if flag == "--sound-device" => {
             std::process::exit(sound_more::command(what, id, value) as i32);
         }
+        [flag, file, rest @ ..] if flag == job::ARGUMENT => {
+            std::process::exit(job::command(file, rest) as i32);
+        }
+        // Run by Windows' Task Scheduler.
+        [flag] if flag == backup::ARGUMENT => std::process::exit(backup::command() as i32),
         [flag] if flag == "--sync-clock" => std::process::exit(time_page::sync_command() as i32),
+        // By the pages about people and security.
+        [flag, pipe] if flag == crow_win32::errand::ARGUMENT => {
+            std::process::exit(errands::serve(pipe) as i32);
+        }
         [flag, ids] if flag == "--install-updates" => {
             std::process::exit(update_page::command(ids) as i32);
+        }
+        [flag, what, rest @ ..] if flag == "--printer" => {
+            std::process::exit(printers_page::command(what, rest) as i32);
         }
         [flag, location, name, to] if flag == "--startup" => {
             std::process::exit(startup_page::command(location, name, to) as i32);
         }
-        [] => run(SEC_HOME),
+        [] => run(SEC_SYSTEM),
         [flag] if flag == crow_lighting::worker::ARGUMENT => crow_lighting::worker::run(),
         [flag] if flag == "--lighting-devices" => {
             print_lights();
@@ -1701,11 +1722,10 @@ fn print_lights() {
 const SHOW_SECTION: &str = "CrowShell.Settings.ShowSection";
 
 /// Other names of sections (letters and digits only).
-const NAMES: [(&str, usize); 9] = [
+const NAMES: [(&str, usize); 8] = [
     ("printers", SEC_PRINTERS),
     ("scanners", SEC_PRINTERS),
-    ("home", SEC_HOME),
-    ("bluetoothdevices", SEC_BLUETOOTH),
+    ("controlpanel", SEC_SYSTEM),
     ("uac", SEC_PRIVACY),
     ("credentials", SEC_PASSWORDS),
     ("antivirus", SEC_DEFENDER),
@@ -1871,6 +1891,36 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             Box::new(page::ListPage::new(&m.renderer, source)?),
         ));
     }
+    // CROWSHELL_SNAPSHOT_PEOPLE_DEMO: the pages about people and security, with made-up things.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_PEOPLE_DEMO").is_some() {
+        let r = &m.renderer;
+        let made: Option<Box<dyn page::Page>> = match section {
+            SEC_USERS => {
+                let mut p = users_page::UsersPage::new(None);
+                p.demo();
+                Some(Box::new(page::ListPage::new(r, p)?))
+            }
+            SEC_PASSWORDS => {
+                let mut p = passwords_page::PasswordsPage::new(None);
+                p.demo();
+                Some(Box::new(page::ListPage::new(r, p)?))
+            }
+            SEC_PERMISSIONS => {
+                let mut p = permissions_page::PermissionsPage::new(None);
+                p.demo();
+                Some(Box::new(page::ListPage::new(r, p)?))
+            }
+            SEC_ENCRYPTION => {
+                let mut p = encryption_page::EncryptionPage::new(None);
+                p.demo();
+                Some(Box::new(page::ListPage::new(r, p)?))
+            }
+            _ => None,
+        };
+        if let Some(p) = made {
+            m.page = Some((section, p));
+        }
+    }
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1944,6 +1994,24 @@ mod tests {
             "storage",
             "system",
             "vpn",
+            "app-permissions",
+            "autoplay",
+            "backup",
+            "drive-encryption",
+            "experience-index",
+            "firewall",
+            "game-controllers",
+            "gaming",
+            "recovery",
+            "remote-desktop",
+            "saved-passwords",
+            "sharing",
+            "speech",
+            "system-properties",
+            "troubleshooting",
+            "users",
+            "virus-protection",
+            "windows-features",
         ] {
             assert!(section_by_name(name).is_some(), "{name}");
         }

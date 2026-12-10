@@ -1,10 +1,13 @@
-//! Settings > Account: who is signed in, changing the password and the name shown, and the
-//! other people on this PC. What is typed goes straight to Windows and is forgotten.
+//! Settings > Account: who is signed in, changing the password and the name shown, locking and
+//! signing out, and the other people on this PC. What is typed goes straight to Windows and is
+//! forgotten.
 
-use crow_win32::Win;
 use crow_win32::account::{self, Account};
+use crow_win32::power::{self, Setting};
+use crow_win32::{Win, people, session};
 
-use crate::page::{Form, Group, Note, Row, Source, Typed, button, primary};
+use crate::errands;
+use crate::page::{Armed, Form, Group, Note, Row, Source, Tone, Typed, Worker, button, primary};
 
 const LOCK: usize = 1;
 const PASSWORD: usize = 2;
@@ -15,6 +18,9 @@ const SAVE_NAME: usize = 6;
 const ONLINE: usize = 7;
 const PEOPLE: usize = 8;
 const CREDENTIALS: usize = 9;
+const SWITCH: usize = 10;
+const SIGN_OUT: usize = 11;
+const WAKE: usize = 12;
 /// The text boxes' ids.
 const BOX: usize = 20;
 
@@ -35,15 +41,34 @@ pub struct AccountPage {
     all: Vec<Account>,
     editing: Editing,
     form: Form<4>,
+    worker: Worker<Note>,
+    armed: Armed,
 }
 
 impl AccountPage {
-    pub fn new() -> Self {
+    pub fn new(win: Option<Win>) -> Self {
         Self {
             all: account::list(),
             editing: Editing::Nothing,
             form: Form::default(),
+            worker: Worker::new(win),
+            armed: Armed::default(),
         }
+    }
+
+    /// Whether the password is asked for after sleep.
+    fn set_wake(&mut self, yes: bool) {
+        self.worker.then(move |r| {
+            let good = match yes {
+                true => "The password is asked for when the PC wakes up",
+                false => "The password is not asked for when the PC wakes up",
+            };
+            // Where everybody may change it there is no need for an administrator.
+            r.send(match errands::ask_on_wake(yes) {
+                Ok(()) => Some((good.into(), false)),
+                Err(_) => errands::have_done(&["wake", if yes { "1" } else { "0" }], good),
+            });
+        });
     }
 
     fn done(&mut self) {
@@ -108,11 +133,18 @@ fn name(a: &Account) -> &str {
 }
 
 impl Source for AccountPage {
+    fn woke(&mut self) -> Note {
+        self.worker.take().pop()?
+    }
+
     fn groups(&mut self) -> Vec<Group> {
         let mut groups = Vec::new();
         if let Some((me, others)) = self.all.split_first() {
-            let mut rows =
-                vec![Row::new('\u{E77B}', name(me), kind(me)).with(vec![button("Lock", LOCK)])];
+            let mut rows = vec![Row::new('\u{E77B}', name(me), kind(me)).with(vec![
+                button("Lock", LOCK),
+                button("Switch user", SWITCH),
+                self.armed.button("Sign out", SIGN_OUT),
+            ])];
             let field = |i, hint| self.form.field(i, hint, BOX + i, 240.0);
             let mut pw = Row::new(
                 '\u{E8D7}',
@@ -150,6 +182,26 @@ impl Source for AccountPage {
                 let sub = format!("{} \u{B7} signs in as {}", name(me), me.name);
                 Row::new('\u{E8AC}', title, sub).with(vec![button("Change", NAME)])
             });
+            if let Some((ac, dc)) = power::read(Setting::Password) {
+                let sub = match self.armed.is(WAKE) {
+                    true => "Whoever wakes the PC can then use your account: click again",
+                    false => "So that nobody else uses your account while you are away",
+                };
+                rows.push(
+                    Row::new('\u{E72E}', "Ask for the password when the PC wakes up", sub)
+                        .tone(match self.armed.is(WAKE) {
+                            true => Tone::Danger,
+                            false => Tone::Plain,
+                        })
+                        .switched(ac != 0 && dc != 0, WAKE),
+                );
+            }
+            if let Some(who) = people::signs_in_by_itself() {
+                let title = format!("{who} is signed in without a password when the PC starts");
+                let sub = "Whoever turns it on can use this account; administrators can read its \
+                           password";
+                rows.push(Row::new('\u{E7BA}', title, sub).tone(Tone::Warning));
+            }
             groups.push(Group::new("Signed in", rows));
             if !others.is_empty() {
                 let rows = others
@@ -162,7 +214,7 @@ impl Source for AccountPage {
         let people = Row::new(
             '\u{E716}',
             "People and groups",
-            "Add and remove people, change what they may do, sign in without a password",
+            "Add and remove people, change what they may do",
         );
         let saved = Row::new(
             '\u{E72E}',
@@ -184,9 +236,25 @@ impl Source for AccountPage {
         groups
     }
 
-    fn click(&mut self, id: usize, _: Win) -> Note {
+    fn click(&mut self, id: usize, win: Win) -> Note {
         let r = match id {
-            LOCK => crow_win32::session::lock(),
+            LOCK => session::lock(),
+            SWITCH => session::switch_user(),
+            SIGN_OUT => {
+                if !self.armed.click(id, win) {
+                    let text = "Every app is closed. Click again to sign out.";
+                    return Some((text.into(), true));
+                }
+                session::sign_out()
+            }
+            WAKE => {
+                let (ac, dc) = power::read(Setting::Password)?;
+                let on = ac != 0 && dc != 0;
+                if !on || self.armed.click(id, win) {
+                    self.set_wake(!on);
+                }
+                Ok(())
+            }
             PASSWORD => {
                 self.edit(Editing::Password, OLD);
                 Ok(())
@@ -203,9 +271,14 @@ impl Source for AccountPage {
                 Ok(())
             }
             ONLINE => crow_win32::shell::open("https://account.microsoft.com/security"),
-            PEOPLE => crow_win32::shell::run("netplwiz.exe", ""),
-            // The window of "Stored User Names and Passwords".
-            CREDENTIALS => crow_win32::shell::run("rundll32.exe", "keymgr.dll,KRShowKeyMgr"),
+            PEOPLE => {
+                crate::go(win, crate::SEC_USERS);
+                Ok(())
+            }
+            CREDENTIALS => {
+                crate::go(win, crate::SEC_PASSWORDS);
+                Ok(())
+            }
             _ => {
                 self.form.focus = id.checked_sub(BOX).filter(|i| *i < 4);
                 Ok(())

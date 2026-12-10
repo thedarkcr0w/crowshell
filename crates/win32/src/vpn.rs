@@ -11,15 +11,21 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/wininet/ns-wininet-internet_per_conn_optionw>
 
 use windows::Win32::NetworkManagement::Rras::{
-    HRASCONN, RASCM_Password, RASCM_UserName, RASCONNW, RASCREDENTIALSW, RASDIALPARAMSW,
-    RASENTRYNAMEW, RasDeleteEntryW, RasDialW, RasEnumConnectionsW, RasEnumEntriesW,
-    RasGetEntryDialParamsW, RasGetErrorStringW, RasHangUpW, RasSetCredentialsW,
+    ET_Optional, HRASCONN, RASCM_Password, RASCM_UserName, RASCONNW, RASCREDENTIALSW,
+    RASDIALPARAMSW, RASENTRYNAMEW, RASENTRYW, RASEO_PreviewUserPw, RASEO_RemoteDefaultGateway,
+    RASEO2_DontUseRasCredentials, RASEO2_Internet, RASEO2_SecureFileAndPrint, RASET_Broadband,
+    RASFP_Ppp, RASNP_Ip, RASNP_Ipv6, RasDeleteEntryW, RasDialW, RasEnumConnectionsW,
+    RasEnumEntriesW, RasGetEntryDialParamsW, RasGetErrorStringW, RasHangUpW, RasSetCredentialsW,
+    RasSetEntryPropertiesW, RasValidateEntryNameW,
 };
 use windows::Win32::Networking::WinInet::{
-    INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_REFRESH,
-    INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN_FLAGS, INTERNET_PER_CONN_OPTION_LISTW,
-    INTERNET_PER_CONN_OPTIONW, INTERNET_PER_CONN_OPTIONW_0, INTERNET_PER_CONN_PROXY_SERVER,
-    InternetQueryOptionW, InternetSetOptionW, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
+    COOKIE_CACHE_ENTRY, DeleteUrlCacheEntryW, FindCloseUrlCache, FindFirstUrlCacheEntryW,
+    FindNextUrlCacheEntryW, INTERNET_CACHE_ENTRY_INFOW, INTERNET_OPTION_PER_CONNECTION_OPTION,
+    INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN_AUTOCONFIG_URL,
+    INTERNET_PER_CONN_FLAGS, INTERNET_PER_CONN_OPTION_LISTW, INTERNET_PER_CONN_OPTIONW,
+    INTERNET_PER_CONN_OPTIONW_0, INTERNET_PER_CONN_PROXY_BYPASS, INTERNET_PER_CONN_PROXY_SERVER,
+    InternetQueryOptionW, InternetSetOptionW, PROXY_TYPE_AUTO_DETECT, PROXY_TYPE_AUTO_PROXY_URL,
+    PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY, URLHISTORY_CACHE_ENTRY,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -260,12 +266,72 @@ pub fn add(
     }
 }
 
-/// The proxy programs that use Windows' settings go through.
+/// Adds a connection that a cable or DSL modem makes with a name and a password (PPPoE).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/ras/nf-ras-rassetentrypropertiesw>
+pub fn add_broadband(name: &str, user: &str, password: &str) -> Result<(), Failure> {
+    let w = crate::wide(name);
+    // SAFETY: a NUL-terminated name.
+    match unsafe { RasValidateEntryNameW(PCWSTR::null(), PCWSTR(w.as_ptr())) } {
+        0 | 621 | 623 => {} // no phone book yet
+        183 => return Err(Failure::Said("There is one of that name already".into())),
+        _ => return Err(Failure::Said("It can't have that name".into())),
+    }
+    let e = RASENTRYW {
+        dwSize: size_of::<RASENTRYW>() as u32,
+        dwfOptions: RASEO_RemoteDefaultGateway | RASEO_PreviewUserPw,
+        dwfOptions2: RASEO2_Internet | RASEO2_DontUseRasCredentials | RASEO2_SecureFileAndPrint,
+        dwfNetProtocols: RASNP_Ip | RASNP_Ipv6,
+        dwFramingProtocol: RASFP_Ppp,
+        szDeviceType: fill("PPPoE"), // RASDT_PPPoE
+        szDeviceName: fill("WAN Miniport (PPPOE)"),
+        dwType: RASET_Broadband,
+        dwEncryptionType: ET_Optional,
+        ..Default::default()
+    };
+    // SAFETY: a NUL-terminated name; the structure says its size, and no device data goes
+    // with it.
+    said(unsafe {
+        RasSetEntryPropertiesW(
+            PCWSTR::null(),
+            PCWSTR(w.as_ptr()),
+            &e,
+            size_of::<RASENTRYW>() as u32,
+            None,
+            0,
+        )
+    })?;
+    match user {
+        "" => Ok(()),
+        u => set_credentials(name, u, password),
+    }
+}
+
+/// How programs that use Windows' settings get to the internet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Proxy {
     pub on: bool,
     /// "host:port".
     pub server: String,
+    /// Where they go without it: "*.example.com;<local>".
+    pub except: String,
+    /// The network is asked for a script that says it.
+    pub detect: bool,
+    /// The script at this address says it.
+    pub by_script: bool,
+    pub script: String,
+}
+
+/// What is not for the proxy, as Windows wants it, from what was typed: names with spaces,
+/// commas or semicolons between them. `local`: nothing without a dot in its name either.
+pub fn exceptions(typed: &str, local: bool) -> String {
+    let mut v: Vec<&str> = typed
+        .split([' ', ',', ';'])
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("<local>"))
+        .collect();
+    if local {
+        v.push("<local>");
+    }
+    v.join(";")
 }
 
 fn option(id: windows::Win32::Networking::WinInet::INTERNET_PER_CONN) -> INTERNET_PER_CONN_OPTIONW {
@@ -273,6 +339,16 @@ fn option(id: windows::Win32::Networking::WinInet::INTERNET_PER_CONN) -> INTERNE
         dwOption: id,
         Value: INTERNET_PER_CONN_OPTIONW_0::default(),
     }
+}
+
+/// Everything a [`Proxy`] says.
+fn all_options() -> [INTERNET_PER_CONN_OPTIONW; 4] {
+    [
+        option(INTERNET_PER_CONN_FLAGS),
+        option(INTERNET_PER_CONN_PROXY_SERVER),
+        option(INTERNET_PER_CONN_PROXY_BYPASS),
+        option(INTERNET_PER_CONN_AUTOCONFIG_URL),
+    ]
 }
 
 fn options(list: &mut [INTERNET_PER_CONN_OPTIONW]) -> INTERNET_PER_CONN_OPTION_LISTW {
@@ -287,13 +363,10 @@ fn options(list: &mut [INTERNET_PER_CONN_OPTIONW]) -> INTERNET_PER_CONN_OPTION_L
 
 pub fn proxy() -> crate::Result<Proxy> {
     use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
-    let mut o = [
-        option(INTERNET_PER_CONN_FLAGS),
-        option(INTERNET_PER_CONN_PROXY_SERVER),
-    ];
+    let mut o = all_options();
     let mut list = options(&mut o);
     let mut size = list.dwSize;
-    // SAFETY: the list and its options outlive the call; the string it gives is read and
+    // SAFETY: the list and its options outlive the call; the strings it gives are read and
     // freed once, as documented.
     unsafe {
         InternetQueryOptionW(
@@ -302,44 +375,47 @@ pub fn proxy() -> crate::Result<Proxy> {
             Some((&mut list as *mut INTERNET_PER_CONN_OPTION_LISTW).cast()),
             &mut size,
         )?;
-        let p = o[1].Value.pszValue;
-        let mut server = String::new();
-        if !p.is_null() {
-            server = p.to_string().unwrap_or_default();
+        let text = |p: PWSTR| {
+            if p.is_null() {
+                return String::new();
+            }
+            let s = p.to_string().unwrap_or_default();
             let _ = GlobalFree(Some(HGLOBAL(p.0.cast())));
-        }
+            s
+        };
+        let flags = o[0].Value.dwValue;
         Ok(Proxy {
-            on: o[0].Value.dwValue & PROXY_TYPE_PROXY != 0,
-            server,
+            on: flags & PROXY_TYPE_PROXY != 0,
+            detect: flags & PROXY_TYPE_AUTO_DETECT != 0,
+            by_script: flags & PROXY_TYPE_AUTO_PROXY_URL != 0,
+            server: text(o[1].Value.pszValue),
+            except: text(o[2].Value.pszValue),
+            script: text(o[3].Value.pszValue),
         })
     }
 }
 
-/// Sets the proxy, leaving the automatic settings as they are, and tells programs.
+/// Sets all of it, and tells programs.
 pub fn set_proxy(p: &Proxy) -> crate::Result<()> {
-    let mut flags = [option(INTERNET_PER_CONN_FLAGS)];
-    let mut list = options(&mut flags);
-    let mut size = list.dwSize;
+    let mut flags = PROXY_TYPE_DIRECT;
+    for (on, f) in [
+        (p.on, PROXY_TYPE_PROXY),
+        (p.detect, PROXY_TYPE_AUTO_DETECT),
+        (p.by_script, PROXY_TYPE_AUTO_PROXY_URL),
+    ] {
+        flags |= if on { f } else { 0 };
+    }
     let mut server = crate::wide(&p.server);
-    // SAFETY: lists, options and the string outlive the calls that use them.
+    let mut except = crate::wide(&p.except);
+    let mut script = crate::wide(&p.script);
+    let mut o = all_options();
+    o[0].Value.dwValue = flags;
+    o[1].Value.pszValue = PWSTR(server.as_mut_ptr());
+    o[2].Value.pszValue = PWSTR(except.as_mut_ptr());
+    o[3].Value.pszValue = PWSTR(script.as_mut_ptr());
+    let list = options(&mut o);
+    // SAFETY: the list, its options and the strings outlive the calls that use them.
     unsafe {
-        InternetQueryOptionW(
-            None,
-            INTERNET_OPTION_PER_CONNECTION_OPTION,
-            Some((&mut list as *mut INTERNET_PER_CONN_OPTION_LISTW).cast()),
-            &mut size,
-        )?;
-        let mut f = (flags[0].Value.dwValue | PROXY_TYPE_DIRECT) & !PROXY_TYPE_PROXY;
-        if p.on {
-            f |= PROXY_TYPE_PROXY;
-        }
-        let mut o = [
-            option(INTERNET_PER_CONN_FLAGS),
-            option(INTERNET_PER_CONN_PROXY_SERVER),
-        ];
-        o[0].Value.dwValue = f;
-        o[1].Value.pszValue = PWSTR(server.as_mut_ptr());
-        let list = options(&mut o);
         InternetSetOptionW(
             None,
             INTERNET_OPTION_PER_CONNECTION_OPTION,
@@ -351,9 +427,63 @@ pub fn set_proxy(p: &Proxy) -> crate::Result<()> {
     }
 }
 
+/// Deletes what programs that use Windows' own web parts kept: pages and pictures, and the
+/// cookies and the history too when `all`. Browsers keep theirs themselves. How many there
+/// were. Blocks.
+/// <https://learn.microsoft.com/en-us/windows/win32/wininet/url-cache-manipulation>
+pub fn clear_web_cache(all: bool) -> usize {
+    let mut buf = vec![0u64; 1024]; // aligned for INTERNET_CACHE_ENTRY_INFOW
+    let mut names: Vec<String> = Vec::new();
+    let mut find: Option<windows::Win32::Foundation::HANDLE> = None;
+    loop {
+        let mut size = size_of_val(&buf[..]) as u32;
+        let entry = Some(buf.as_mut_ptr().cast());
+        // SAFETY: the buffer's size is passed with it; the handle is live.
+        let r = unsafe {
+            match find {
+                None => FindFirstUrlCacheEntryW(PCWSTR::null(), entry, &mut size).map(Some),
+                Some(h) => FindNextUrlCacheEntryW(h, entry, &mut size).map(|()| Some(h)),
+            }
+        };
+        match r {
+            Ok(h) => find = h,
+            Err(_) if size as usize > size_of_val(&buf[..]) && size < 1 << 20 => {
+                buf.resize((size as usize).div_ceil(8), 0);
+                continue;
+            }
+            Err(_) => break,
+        }
+        // SAFETY: the buffer begins with an entry, whose strings are in it.
+        unsafe {
+            let e = &*buf.as_ptr().cast::<INTERNET_CACHE_ENTRY_INFOW>();
+            let theirs = e.CacheEntryType & (COOKIE_CACHE_ENTRY | URLHISTORY_CACHE_ENTRY) != 0;
+            if (all || !theirs) && !e.lpszSourceUrlName.is_null() {
+                names.extend(e.lpszSourceUrlName.to_string());
+            }
+        }
+    }
+    if let Some(h) = find {
+        // SAFETY: the handle from above, closed once.
+        let _ = unsafe { FindCloseUrlCache(h) };
+    }
+    let gone = names.iter().filter(|n| {
+        let w = crate::wide(n);
+        // SAFETY: a NUL-terminated name.
+        unsafe { DeleteUrlCacheEntryW(PCWSTR(w.as_ptr())) }.is_ok()
+    });
+    gone.count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exceptions_are_read_as_people_type_them() {
+        assert_eq!(exceptions("a.b, *.c ;d", false), "a.b;*.c;d");
+        assert_eq!(exceptions("a.b;<LOCAL>", true), "a.b;<local>");
+        assert_eq!(exceptions("<local>", false), "");
+    }
 
     /// Reads only.
     #[test]

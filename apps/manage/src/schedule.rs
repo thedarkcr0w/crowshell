@@ -521,7 +521,7 @@ impl Tool for Schedule {
                 self.fill();
             }
             Id::Ctl(CTL, C_OLD) => {
-                if let Err(e) = crow_win32::shell::open("taskschd.msc") {
+                if let Err(e) = crow_win32::shell::console("taskschd.msc") {
                     self.note = Some(Note::failed("Can't open Task Scheduler", &e));
                 }
             }
