@@ -1,0 +1,2466 @@
+//! CrowShell Player: the songs and films of this PC, in the spirit of Windows Media Player.
+//!
+//! - The library: albums with their covers, artists, songs, films, playlists (`library.rs`).
+//!   It is the Music and Videos folders; nothing has to be added by hand.
+//! - Songs are played by an engine of our own (`engine.rs`): one goes into the next without a
+//!   gap, with an equalizer (`equalizer.rs`). Films by Media Foundation.
+//! - Visualizations (`visual.rs`): bars, alchemy, strings. Full screen: F11 or a double click.
+//! - Media keys and the dock's card of what is playing (`crow_win32::transport`).
+//! - A small player: Ctrl+M.
+//!
+//! ```text
+//! crowshell-player [files or folders]   # plays them
+//! crowshell-player --snapshot out.png [albums|album|artists|songs|films|now|equalizer|queue|small]
+//! ```
+//!
+//! Space plays and pauses, Ctrl+Left and Ctrl+Right change the song, the arrows move in it,
+//! Ctrl+Up and Ctrl+Down the volume, Ctrl+F searches.
+//!
+//! Known gaps: subtitles and other sound tracks of films; tags cannot be changed; the
+//! library looks in Music and Videos only.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod covers;
+mod engine;
+mod equalizer;
+mod library;
+mod spectrum;
+mod store;
+mod visual;
+
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use crow_render::{
+    Align, Backend, Color, Image, Rect, Renderer, TextStyle, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+};
+use crow_theme::window::{CARD, SELECTED};
+use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, MUTED, TEXT};
+use crow_ui::app::field::Field;
+use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, READY, Ui};
+use crow_ui::menu::Entry;
+use crow_win32::msg::*;
+use crow_win32::transport::{self, Press, Transport};
+use crow_win32::video::{self, Video};
+use crow_win32::{Hwnd, Placement, PxRect, Win, console, dpi, filesapp, power};
+
+use covers::Covers;
+use engine::{Engine, Order};
+use equalizer::{BANDS, MOST, PRESETS};
+use library::Song;
+use store::{Repeat, Store};
+use visual::{KINDS, Visual};
+
+const CLASS: &str = "CrowShell.Player";
+const OPEN: &str = "CrowShell.Player.Open";
+const SIZE: (f32, f32) = (1120.0, 720.0);
+const SMALL: (f32, f32) = (420.0, 132.0);
+const TITLE_H: f32 = 44.0;
+const SIDE_W: f32 = 190.0;
+const BAR_H: f32 = 98.0;
+const PANEL_W: f32 = 312.0;
+const ROW_H: f32 = 36.0;
+
+const M_ENGINE: u32 = WM_APP + 91;
+const M_VIDEO: u32 = WM_APP + 92;
+const M_KEYS: u32 = WM_APP + 93;
+
+const T_TICK: usize = 1;
+/// The controls go away in full screen.
+const T_HIDE: usize = 2;
+
+// What can be clicked.
+const NAV: u16 = 1;
+const LIST: u16 = 2;
+const ROW: u16 = 3;
+const HEAD: u16 = 4;
+const ALBUM: u16 = 5;
+const ARTIST: u16 = 6;
+const QUEUE: u16 = 7;
+const BAND: u16 = 8;
+const PRESET: u16 = 9;
+const VISUAL: Id = (10, 0);
+const BACK: Id = (20, 0);
+const SEARCH: Id = (21, 0);
+const PLAY_ALL: Id = (22, 0);
+const SHUFFLE_ALL: Id = (23, 0);
+const SCROLL: Id = (24, 0);
+const PLAY: Id = (30, 0);
+const PREV: Id = (31, 0);
+const NEXT: Id = (32, 0);
+const STOP: Id = (33, 0);
+const SHUFFLE: Id = (34, 0);
+const REPEAT: Id = (35, 0);
+const MUTE: Id = (36, 0);
+const VOLUME: Id = (37, 0);
+const SEEK: Id = (38, 0);
+const EQUALIZER: Id = (39, 0);
+const UPNEXT: Id = (40, 0);
+const FULL: Id = (41, 0);
+const MINI: Id = (42, 0);
+const SONG: Id = (43, 0);
+const EQ_ON: Id = (44, 0);
+const KEEP: Id = (45, 0);
+const CLEAR: Id = (46, 0);
+const NAME: Id = (47, 0);
+
+// The menu of a song.
+const P_PLAY: usize = 1;
+const P_NEXT: usize = 2;
+const P_LAST: usize = 3;
+const P_ALBUM: usize = 4;
+const P_ARTIST: usize = 5;
+const P_FOLDER: usize = 6;
+const P_OFF: usize = 7;
+const P_DELETE: usize = 8;
+
+const NAVS: [(char, &str); 5] = [
+    ('\u{E768}', "Now playing"),
+    ('\u{E93C}', "Albums"),
+    ('\u{E77B}', "Artists"),
+    ('\u{E8D6}', "Songs"),
+    ('\u{E8B2}', "Films"),
+];
+
+#[derive(Clone, PartialEq, Debug)]
+enum View {
+    Now,
+    Albums,
+    Album(usize),
+    Artists,
+    Artist(usize),
+    Songs,
+    Films,
+    /// One of the user's lists.
+    List(usize),
+}
+
+impl View {
+    fn nav(&self) -> Option<usize> {
+        match self {
+            View::Now => Some(0),
+            View::Albums | View::Album(_) => Some(1),
+            View::Artists | View::Artist(_) => Some(2),
+            View::Songs => Some(3),
+            View::Films => Some(4),
+            View::List(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Column {
+    Number,
+    Title,
+    Artist,
+    Album,
+    Time,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Panel {
+    None,
+    Queue,
+    Equalizer,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drag {
+    Seek(f32),
+    Volume,
+    Band(usize),
+    Scroll,
+}
+
+struct Album {
+    title: String,
+    by: String,
+    year: u32,
+    songs: Vec<Rc<Song>>,
+}
+
+struct Artist {
+    name: String,
+    albums: usize,
+    songs: Vec<Rc<Song>>,
+}
+
+/// What the menu was opened on.
+enum Target {
+    Song(Rc<Song>),
+    /// In the queue.
+    Queued(usize),
+    List(usize),
+}
+
+enum News {
+    Library(Vec<Song>),
+    /// The picture of what is playing, for the rest of Windows.
+    Art(PathBuf, Vec<u8>),
+}
+
+struct Player {
+    win: Option<Win>,
+    big: TextStyle,
+    time: TextStyle,
+    play: TextStyle,
+    store: Store,
+    songs: Vec<Rc<Song>>,
+    albums: Vec<Album>,
+    artists: Vec<Artist>,
+    lists: Vec<PathBuf>,
+    view: View,
+    back: Vec<(View, f32)>,
+    scroll: f32,
+    /// How high what is scrolled is, and where it was drawn.
+    tall: f32,
+    list: Rect,
+    /// The songs of the view.
+    rows: Vec<Rc<Song>>,
+    sort: Option<(Column, bool)>,
+    selected: Option<usize>,
+    search: Field,
+    searching: bool,
+    queue: Vec<Rc<Song>>,
+    /// The places in the queue in the order they are played, and which is playing.
+    order: Vec<usize>,
+    at: Option<usize>,
+    engine: Engine,
+    video: Option<Video>,
+    visual: Option<Visual>,
+    /// Where the visualization is, as it was last told.
+    placed: Option<(Option<visual::Edges>, bool)>,
+    transport: Option<Transport>,
+    panel: Panel,
+    /// The name of a list being saved.
+    naming: Option<Field>,
+    full: Option<Placement>,
+    /// The controls are seen in full screen.
+    bar: bool,
+    /// Where the window was before it was made small.
+    small: Option<PxRect>,
+    drag: Option<Drag>,
+    /// Where the sliders are, after they were drawn.
+    seek_r: Rect,
+    volume_r: Rect,
+    bands_r: Rect,
+    /// The volume before it was muted.
+    loud: f32,
+    covers: Covers,
+    note: Option<String>,
+    target: Option<Target>,
+    news: (Sender<News>, Receiver<News>),
+    /// What to play at the start.
+    files: Vec<PathBuf>,
+    dice: u64,
+    /// The visualization in a snapshot.
+    shot: Option<Image>,
+    demo: bool,
+}
+
+fn minutes(s: f64) -> String {
+    let s = s.max(0.0).round() as u64;
+    match s / 3600 {
+        0 => format!("{}:{:02}", s / 60, s % 60),
+        h => format!("{h}:{:02}:{:02}", s / 60 % 60, s % 60),
+    }
+}
+
+fn white(a: f32) -> Color {
+    Color::rgba(255, 255, 255, a)
+}
+
+fn count(n: usize, one: &str) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {one}s"),
+    }
+}
+
+impl Player {
+    fn new(r: &Renderer) -> crow_render::Result<Self> {
+        let store = Store::load();
+        Ok(Self {
+            win: None,
+            big: r.text_style(FONT_DISPLAY, 24.0, WEIGHT_SEMIBOLD, Align::Leading)?,
+            time: r.text_style(FONT, 11.0, WEIGHT_NORMAL, Align::Center)?,
+            play: r.text_style(crow_theme::FONT_ICONS, 22.0, WEIGHT_NORMAL, Align::Center)?,
+            loud: store.volume,
+            store,
+            songs: Vec::new(),
+            albums: Vec::new(),
+            artists: Vec::new(),
+            lists: Vec::new(),
+            view: View::Albums,
+            back: Vec::new(),
+            scroll: 0.0,
+            tall: 0.0,
+            list: Rect::default(),
+            rows: Vec::new(),
+            sort: None,
+            selected: None,
+            search: Field::default(),
+            searching: false,
+            queue: Vec::new(),
+            order: Vec::new(),
+            at: None,
+            engine: Engine::new(None, 0),
+            video: None,
+            visual: None,
+            placed: None,
+            transport: None,
+            panel: Panel::None,
+            naming: None,
+            full: None,
+            bar: true,
+            small: None,
+            drag: None,
+            seek_r: Rect::default(),
+            volume_r: Rect::default(),
+            bands_r: Rect::default(),
+            covers: Covers::new(r)?,
+            note: None,
+            target: None,
+            news: channel(),
+            files: Vec::new(),
+            dice: 1,
+            shot: None,
+            demo: false,
+        })
+    }
+
+    fn start(&mut self, win: Win, cx: &Cx<'_>) {
+        self.win = Some(win);
+        win.clip_children();
+        self.engine = Engine::new(Some(win), M_ENGINE);
+        self.set_volume(self.store.volume);
+        self.tune();
+        match Visual::new(win, self.engine.shared.clone()) {
+            Ok(v) => {
+                v.set_kind(self.store.visual);
+                self.visual = Some(v);
+            }
+            Err(e) => eprintln!("visualization: {e}"),
+        }
+        if !silent() {
+            match Transport::new(win, M_KEYS) {
+                Ok(t) => self.transport = Some(t),
+                Err(e) => eprintln!("media keys: {e}"),
+            }
+        }
+        self.covers.start(win);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        self.dice = now.map_or(1, |d| d.as_nanos() as u64) | 1;
+        self.learn(library::kept());
+        self.look(cx);
+        let files = std::mem::take(&mut self.files);
+        if !files.is_empty() {
+            self.open(&files, cx);
+        }
+    }
+
+    /// Looks through the folders, on a thread.
+    fn look(&mut self, cx: &Cx<'_>) {
+        let known: Vec<Song> = self.songs.iter().map(|s| Song::clone(s)).collect();
+        cx.work(&self.news.0, move || {
+            library::look(library::files(), &known).map(News::Library)
+        });
+        self.lists = library::lists();
+    }
+
+    /// Sorts the library into albums and artists.
+    fn learn(&mut self, songs: Vec<Song>) {
+        self.songs = songs.into_iter().map(Rc::new).collect();
+        let music = || self.songs.iter().filter(|s| !s.film());
+        let mut albums: Vec<Album> = Vec::new();
+        let mut places = std::collections::HashMap::new();
+        for s in music().filter(|s| !s.album.is_empty()) {
+            let by = match s.album_artist.is_empty() {
+                // Albums of several are one when they are in one folder.
+                true => s.path.parent().map(|p| p.to_string_lossy().into_owned()),
+                false => None,
+            };
+            let key = (
+                s.album.to_lowercase(),
+                by.unwrap_or_else(|| s.album_artist.to_lowercase()),
+            );
+            let i = *places.entry(key).or_insert_with(|| {
+                albums.push(Album {
+                    title: s.album.clone(),
+                    by: s.by().to_string(),
+                    year: s.year,
+                    songs: Vec::new(),
+                });
+                albums.len() - 1
+            });
+            let a = &mut albums[i];
+            if s.album_artist.is_empty() && a.by != s.artist {
+                a.by = "Several artists".into();
+            }
+            a.songs.push(s.clone());
+        }
+        for a in &mut albums {
+            a.songs.sort_by(|a, b| library::in_album(a, b));
+        }
+        albums.sort_by_cached_key(|a| (a.by.to_lowercase(), a.year, a.title.to_lowercase()));
+
+        let mut by: std::collections::BTreeMap<String, Artist> = Default::default();
+        for s in music() {
+            let a = by.entry(s.by().to_lowercase()).or_insert_with(|| Artist {
+                name: s.by().to_string(),
+                albums: 0,
+                songs: Vec::new(),
+            });
+            a.songs.push(s.clone());
+        }
+        let mut artists: Vec<Artist> = by.into_values().collect();
+        for a in &mut artists {
+            a.songs.sort_by(|x, y| {
+                let album = (x.year, &x.album).cmp(&(y.year, &y.album));
+                album.then_with(|| library::in_album(x, y))
+            });
+            let mut names: Vec<&str> = a.songs.iter().map(|s| s.album.as_str()).collect();
+            names.dedup();
+            a.albums = names.iter().filter(|n| !n.is_empty()).count();
+        }
+        (self.albums, self.artists) = (albums, artists);
+        self.fill();
+    }
+
+    /// The songs of the view, searched and sorted.
+    fn fill(&mut self) {
+        let words: Vec<String> = match self.searching || !self.search.text.is_empty() {
+            true => self
+                .search
+                .text
+                .to_lowercase()
+                .split_whitespace()
+                .map(String::from)
+                .collect(),
+            false => Vec::new(),
+        };
+        let mut rows: Vec<Rc<Song>> = match &self.view {
+            View::Album(i) => self.albums.get(*i).map(|a| a.songs.clone()),
+            View::Artist(i) => self.artists.get(*i).map(|a| a.songs.clone()),
+            View::Films => Some(self.songs.iter().filter(|s| s.film()).cloned().collect()),
+            View::List(i) => self.lists.get(*i).map(|f| {
+                let known = library::read_list(f).into_iter();
+                known.map(|p| self.song(&p)).collect()
+            }),
+            View::Songs => {
+                let mut v: Vec<Rc<Song>> =
+                    self.songs.iter().filter(|s| !s.film()).cloned().collect();
+                if self.sort.is_none() {
+                    v.sort_by_cached_key(|s| s.title.to_lowercase());
+                }
+                Some(v)
+            }
+            _ => None,
+        }
+        .unwrap_or_default();
+        if !words.is_empty() && !matches!(self.view, View::Album(_)) {
+            rows.retain(|s| {
+                let text = format!("{} {} {} {}", s.title, s.artist, s.album_artist, s.album);
+                let text = text.to_lowercase();
+                words.iter().all(|w| text.contains(w.as_str()))
+            });
+        }
+        if let Some((c, down)) = self.sort {
+            let text = |a: &str, b: &str| a.to_lowercase().cmp(&b.to_lowercase());
+            rows.sort_by(|a, b| {
+                let o = match c {
+                    Column::Number => library::in_album(a, b),
+                    Column::Title => text(&a.title, &b.title),
+                    Column::Artist => text(a.by(), b.by()).then_with(|| text(&a.album, &b.album)),
+                    Column::Album => text(&a.album, &b.album).then_with(|| library::in_album(a, b)),
+                    Column::Time => a.seconds.partial_cmp(&b.seconds).unwrap_or(Ordering::Equal),
+                };
+                if down { o.reverse() } else { o }
+            });
+        }
+        self.rows = rows;
+        self.selected = None;
+    }
+
+    /// What is known of a file.
+    fn song(&self, path: &Path) -> Rc<Song> {
+        let known = self.songs.iter().find(|s| s.path == path);
+        known.cloned().unwrap_or_else(|| Rc::new(Song::plain(path)))
+    }
+
+    fn go(&mut self, view: View) {
+        if view == self.view {
+            return;
+        }
+        let old = std::mem::replace(&mut self.view, view);
+        self.back.push((old, self.scroll));
+        self.back.drain(..self.back.len().saturating_sub(30));
+        self.scroll = 0.0;
+        self.sort = None;
+        self.fill();
+    }
+
+    fn go_back(&mut self) {
+        if let Some((v, s)) = self.back.pop() {
+            self.view = v;
+            self.sort = None;
+            self.fill();
+            self.scroll = s;
+        }
+    }
+
+    // --- Playing ---
+
+    fn chance(&mut self, n: usize) -> usize {
+        self.dice ^= self.dice << 13;
+        self.dice ^= self.dice >> 7;
+        self.dice ^= self.dice << 17;
+        (self.dice >> 20) as usize % n.max(1)
+    }
+
+    fn now(&self) -> Option<Rc<Song>> {
+        let i = *self.order.get(self.at?)?;
+        self.queue.get(i).cloned()
+    }
+
+    /// Puts the queue in order, `first` playing.
+    fn arrange(&mut self, first: usize) {
+        let n = self.queue.len();
+        self.order = (0..n).collect();
+        self.at = (n > 0).then_some(first.min(n.saturating_sub(1)));
+        if self.store.shuffle && n > 1 {
+            self.order.swap(0, first);
+            for i in (2..n).rev() {
+                let j = 1 + self.chance(i);
+                self.order.swap(i, j);
+            }
+            self.at = Some(0);
+        }
+    }
+
+    fn play_all(&mut self, songs: Vec<Rc<Song>>, first: usize, cx: &Cx<'_>) {
+        if songs.is_empty() {
+            return;
+        }
+        self.queue = songs;
+        self.arrange(first);
+        self.begin(cx);
+    }
+
+    /// Plays files and folders.
+    fn open(&mut self, files: &[PathBuf], cx: &Cx<'_>) {
+        let mut all = Vec::new();
+        for f in files {
+            if f.is_dir() {
+                all.extend(library::files_in(std::slice::from_ref(f)));
+            } else if matches!(
+                f.extension().map(|e| e.to_string_lossy().to_lowercase()),
+                Some(e) if e == "m3u" || e == "m3u8"
+            ) {
+                all.extend(library::read_list(f));
+            } else {
+                all.push(f.clone());
+            }
+        }
+        let songs = all
+            .iter()
+            .map(|p| {
+                let known = self.songs.iter().find(|s| s.path == *p).cloned();
+                known.unwrap_or_else(|| Rc::new(Song::read(p)))
+            })
+            .collect();
+        self.play_all(songs, 0, cx);
+    }
+
+    /// Plays the one that is its turn.
+    fn begin(&mut self, cx: &Cx<'_>) {
+        let Some(song) = self.now() else { return };
+        self.note = None;
+        if song.film() {
+            self.engine.tell(Order::Stop);
+            if let Err(e) = self.film(&song) {
+                self.note = Some(format!("Can't play it: {}", e.message().trim()));
+            }
+        } else {
+            self.video = None;
+            self.engine.tell(Order::Play(song.path.clone(), 0.0));
+            self.after();
+        }
+        self.tell_windows(&song, cx);
+        cx.timer(T_TICK, 500);
+        if let Some(w) = self.win {
+            w.set_title(&format!("{} \u{2013} Player", song.title));
+        }
+        power::keep_display_on(song.film());
+    }
+
+    fn film(&mut self, song: &Song) -> crow_win32::Result<()> {
+        let (Some(win), Some(visual)) = (self.win, &self.visual) else {
+            return Ok(());
+        };
+        let v = match self.video.take() {
+            Some(v) => v,
+            None => Video::new(visual.win(), win, M_VIDEO)?,
+        };
+        let loud = if silent() { 0.0 } else { self.store.volume };
+        v.set_volume(f64::from(loud * loud))?;
+        v.open(&song.path)?;
+        v.play()?;
+        self.video = Some(v);
+        if self.view != View::Now {
+            self.go(View::Now);
+        }
+        Ok(())
+    }
+
+    /// Tells the engine what comes after this one.
+    fn after(&self) {
+        let next = match self.store.repeat {
+            Repeat::One => self.at,
+            _ => self.following(),
+        };
+        let song = next.and_then(|n| self.queue.get(*self.order.get(n)?));
+        let path = song.filter(|s| !s.film()).map(|s| s.path.clone());
+        self.engine.tell(Order::Next(path));
+    }
+
+    /// The place in the order that comes next.
+    fn following(&self) -> Option<usize> {
+        let n = self.at? + 1;
+        match self.store.repeat {
+            _ if n < self.order.len() => Some(n),
+            Repeat::All => Some(0),
+            _ => None,
+        }
+    }
+
+    /// What the rest of Windows shows.
+    fn tell_windows(&self, song: &Song, cx: &Cx<'_>) {
+        let Some(t) = &self.transport else { return };
+        let _ = t.show(&to_show(song, None));
+        let _ = t.state(transport::State::Playing);
+        let _ = t.at(0.0, song.seconds);
+        let path = song.path.clone();
+        cx.work(&self.news.0, move || {
+            let b = crow_win32::files::picture_in(&path.to_string_lossy(), 256)?;
+            let p = crow_render::Pixels {
+                width: b.width,
+                height: b.height,
+                data: b.data,
+            };
+            let f =
+                std::env::temp_dir().join(format!("crowshell-cover-{}.png", std::process::id()));
+            Renderer::new().ok()?.save(&p, &f.to_string_lossy()).ok()?;
+            let bytes = std::fs::read(&f).ok()?;
+            let _ = std::fs::remove_file(&f);
+            Some(News::Art(path, bytes))
+        });
+    }
+
+    fn playing(&self) -> bool {
+        if self.demo {
+            return true;
+        }
+        match &self.video {
+            Some(v) => !v.paused(),
+            None => {
+                self.at.is_some()
+                    && self
+                        .engine
+                        .shared
+                        .playing
+                        .load(std::sync::atomic::Ordering::Relaxed)
+            }
+        }
+    }
+
+    /// Where it is, and how long it is.
+    fn time(&self) -> (f64, f64) {
+        if self.demo {
+            return (83.0, 241.0);
+        }
+        match &self.video {
+            Some(v) => (v.at(), v.seconds()),
+            None if self.at.is_some() => (self.engine.shared.at(), self.engine.shared.seconds()),
+            None => (0.0, 0.0),
+        }
+    }
+
+    fn set_state(&self, s: transport::State) {
+        if let Some(t) = &self.transport {
+            let _ = t.state(s);
+            let (at, long) = self.time();
+            let _ = t.at(at, long);
+        }
+        if let Some(v) = &self.visual {
+            v.wake();
+        }
+    }
+
+    fn toggle(&mut self, cx: &Cx<'_>) {
+        if self.at.is_none() {
+            let (songs, first) = match self.rows.is_empty() {
+                false => (self.rows.clone(), self.selected.unwrap_or(0)),
+                true => {
+                    let music = self.songs.iter().filter(|s| !s.film());
+                    (music.cloned().collect(), 0)
+                }
+            };
+            return match self.queue.is_empty() {
+                true => self.play_all(songs, first, cx),
+                false => {
+                    self.arrange(0);
+                    self.begin(cx);
+                }
+            };
+        }
+        match self.playing() {
+            true => self.pause(cx),
+            false => self.resume(cx),
+        }
+    }
+
+    fn pause(&mut self, cx: &Cx<'_>) {
+        match &self.video {
+            Some(v) => drop(v.pause()),
+            None => self.engine.tell(Order::Pause),
+        }
+        cx.stop(T_TICK);
+        self.set_state(transport::State::Paused);
+        power::keep_display_on(false);
+    }
+
+    fn resume(&mut self, cx: &Cx<'_>) {
+        match &self.video {
+            Some(v) => {
+                let _ = v.play();
+                power::keep_display_on(true);
+            }
+            None => self.engine.tell(Order::Resume),
+        }
+        cx.timer(T_TICK, 500);
+        self.set_state(transport::State::Playing);
+    }
+
+    fn stop(&mut self, cx: &Cx<'_>) {
+        self.engine.tell(Order::Stop);
+        self.video = None;
+        self.at = None;
+        cx.stop(T_TICK);
+        self.set_state(transport::State::Stopped);
+        power::keep_display_on(false);
+        if let Some(w) = self.win {
+            w.set_title("Player");
+        }
+    }
+
+    /// To the next one; `by_itself`: the last one ended.
+    fn next(&mut self, by_itself: bool, cx: &Cx<'_>) {
+        let one = by_itself && self.store.repeat == Repeat::One;
+        match if one { self.at } else { self.following() } {
+            Some(n) => {
+                self.at = Some(n);
+                self.begin(cx);
+            }
+            None => self.stop(cx),
+        }
+    }
+
+    fn previous(&mut self, cx: &Cx<'_>) {
+        // From the beginning first, as everywhere.
+        if self.time().0 > 3.0 {
+            return self.seek(0.0);
+        }
+        if let Some(n) = self.at {
+            self.at = Some(n.saturating_sub(1));
+            self.begin(cx);
+        }
+    }
+
+    fn seek(&mut self, to: f64) {
+        match &self.video {
+            Some(v) => drop(v.seek(to)),
+            None => {
+                self.engine.tell(Order::Seek(to));
+                // The order may be lost with what was made ready.
+                self.after();
+            }
+        }
+        if let Some(t) = &self.transport {
+            let _ = t.at(to, self.time().1);
+        }
+    }
+
+    fn set_volume(&mut self, v: f32) {
+        self.store.volume = v.clamp(0.0, 1.0);
+        let v = match silent() {
+            true => 0.0,
+            false => self.store.volume,
+        };
+        self.engine.tell(Order::Volume(v));
+        if let Some(film) = &self.video {
+            let _ = film.set_volume(f64::from(v * v));
+        }
+    }
+
+    fn tune(&self) {
+        let g = self.store.equalizer.then_some(self.store.gains);
+        self.engine.tell(Order::Equalizer(g));
+    }
+
+    // --- The window ---
+
+    fn set_full(&mut self, on: bool, cx: &Cx<'_>) {
+        let Some(win) = self.win else { return };
+        match (on, self.full.take()) {
+            (true, None) => {
+                if self.view != View::Now {
+                    self.go(View::Now);
+                }
+                self.full = win.enter_fullscreen();
+                self.bar = false;
+            }
+            (false, Some(p)) => {
+                win.leave_fullscreen(&p);
+                self.bar = true;
+                cx.stop(T_HIDE);
+            }
+            (_, p) => self.full = p,
+        }
+        self.placed = None;
+        win.invalidate();
+    }
+
+    fn set_small(&mut self, cx: &Cx<'_>) {
+        let Some(win) = self.win else { return };
+        self.set_full(false, cx);
+        match self.small.take() {
+            Some(r) => win.place(r, false),
+            None => {
+                let Some(r) = win.hwnd().rect() else { return };
+                let d = win.dpi();
+                let (w, h) = (dpi::to_px(SMALL.0, d), dpi::to_px(SMALL.1, d));
+                self.small = Some(r);
+                // Where its bottom right was.
+                let at = PxRect {
+                    left: r.right - w,
+                    top: r.bottom - h,
+                    right: r.right,
+                    bottom: r.bottom,
+                };
+                win.place(at, true);
+            }
+        }
+        win.invalidate();
+    }
+
+    /// The part of the window the view has.
+    fn content(&self, (w, h): (f32, f32)) -> Rect {
+        let right = match self.panel {
+            Panel::None => 0.0,
+            _ => PANEL_W,
+        };
+        Rect::new(SIDE_W, TITLE_H, w - SIDE_W - right, h - TITLE_H - BAR_H)
+    }
+
+    /// Puts the window of visualizations and films where it belongs.
+    fn place(&mut self, size: (f32, f32)) {
+        let (Some(win), Some(visual)) = (self.win, &self.visual) else {
+            return;
+        };
+        let at = match (&self.full, &self.view) {
+            _ if self.at.is_none() || self.small.is_some() => None,
+            (Some(_), _) => {
+                let bar = if self.bar { BAR_H } else { 0.0 };
+                Some(Rect::new(0.0, 0.0, size.0, size.1 - bar))
+            }
+            (None, View::Now) => {
+                let r = self.content(size);
+                Some(Rect::new(r.x, r.y, r.w - 10.0, r.h - 10.0))
+            }
+            _ => None,
+        };
+        let d = win.dpi();
+        let px = |v: f32| dpi::to_px(v, d);
+        let at = at.map(|r| (px(r.x), px(r.y), px(r.right()), px(r.bottom())));
+        let now = Some((at, self.video.is_none()));
+        if now == self.placed {
+            return;
+        }
+        self.placed = now;
+        visual.place(at, self.video.is_none());
+        if let (Some(v), Some((l, t, r, b))) = (&self.video, at) {
+            let _ = v.fit((r - l).max(1) as u32, (b - t).max(1) as u32);
+        }
+    }
+
+    fn reveal(&mut self, song: &Song) {
+        let exe = filesapp::companion("crowshell-files.exe");
+        let r = exe.map(|e| Command::new(e).arg("--select").arg(&song.path).spawn());
+        if let Some(Err(e)) = r {
+            self.note = Some(format!("Can't open Files: {e}"));
+        }
+    }
+
+    fn song_menu(&mut self, song: Rc<Song>, queued: Option<usize>, cx: &mut Cx<'_>) {
+        let item = |id, glyph, label: &str| Entry::Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger: false,
+        };
+        let mut list = vec![item(P_PLAY, '\u{E768}', "Play")];
+        match queued {
+            Some(_) => list.push(item(P_OFF, '\u{E738}', "Take off the list")),
+            None => list.extend([
+                item(P_NEXT, '\u{E893}', "Play next"),
+                item(P_LAST, '\u{E710}', "Add to the list"),
+            ]),
+        }
+        list.push(Entry::Separator);
+        if self.albums.iter().any(|a| a.songs.contains(&song)) {
+            list.push(item(P_ALBUM, '\u{E93C}', "Album"));
+        }
+        if !song.film() {
+            list.push(item(P_ARTIST, '\u{E77B}', "Artist"));
+        }
+        list.push(item(P_FOLDER, '\u{E838}', "Show in folder"));
+        self.target = Some(match queued {
+            Some(i) => Target::Queued(i),
+            None => Target::Song(song),
+        });
+        cx.menu(list, cx.at);
+    }
+
+    fn picked(&mut self, id: usize, cx: &Cx<'_>) {
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        let song = match &target {
+            Target::Song(s) => s.clone(),
+            Target::Queued(i) => match self.queue.get(*i) {
+                Some(s) => s.clone(),
+                None => return,
+            },
+            Target::List(i) => {
+                if id == P_DELETE
+                    && let Some(f) = self.lists.get(*i).cloned()
+                {
+                    cx.work(&self.news.0, move || {
+                        let _ = filesapp::recycle(&[f]);
+                        None
+                    });
+                    self.lists.remove(*i);
+                    self.view = View::Albums;
+                    self.fill();
+                }
+                return;
+            }
+        };
+        match (id, &target) {
+            (P_PLAY, Target::Queued(i)) => {
+                self.at = self.order.iter().position(|o| o == i);
+                self.begin(cx);
+            }
+            (P_PLAY, _) => match self.rows.iter().position(|s| *s == song) {
+                Some(i) => self.play_all(self.rows.clone(), i, cx),
+                None => self.play_all(vec![song], 0, cx),
+            },
+            (P_NEXT, _) => self.add(song, true, cx),
+            (P_LAST, _) => self.add(song, false, cx),
+            (P_OFF, Target::Queued(i)) => self.take_off(*i, cx),
+            (P_ALBUM, _) => {
+                if let Some(i) = self.albums.iter().position(|a| a.songs.contains(&song)) {
+                    self.go(View::Album(i));
+                }
+            }
+            (P_ARTIST, _) => {
+                if let Some(i) = self.artists.iter().position(|a| a.songs.contains(&song)) {
+                    self.go(View::Artist(i));
+                }
+            }
+            (P_FOLDER, _) => self.reveal(&song),
+            _ => {}
+        }
+    }
+
+    /// Adds a song to the queue, right after what is playing or last.
+    fn add(&mut self, song: Rc<Song>, next: bool, cx: &Cx<'_>) {
+        let Some(at) = self.at else {
+            return self.play_all(vec![song], 0, cx);
+        };
+        self.queue.push(song);
+        let place = if next { at + 1 } else { self.order.len() };
+        self.order.insert(place, self.queue.len() - 1);
+        self.after();
+    }
+
+    fn take_off(&mut self, i: usize, cx: &Cx<'_>) {
+        let Some(place) = self.order.iter().position(|o| *o == i) else {
+            return;
+        };
+        self.queue.remove(i);
+        self.order.remove(place);
+        self.order
+            .iter_mut()
+            .filter(|o| **o > i)
+            .for_each(|o| *o -= 1);
+        match self.at {
+            Some(at) if at == place => {
+                self.at = (at < self.order.len()).then_some(at);
+                match self.at {
+                    Some(_) => self.begin(cx),
+                    None => self.stop(cx),
+                }
+            }
+            Some(at) if at > place => self.at = Some(at - 1),
+            _ => {}
+        }
+        self.after();
+    }
+
+    fn save_list(&mut self) {
+        let Some(f) = self.naming.take() else { return };
+        let name = f.text.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let songs: Vec<PathBuf> = self
+            .order
+            .iter()
+            .filter_map(|i| self.queue.get(*i))
+            .map(|s| s.path.clone())
+            .collect();
+        self.note = match library::write_list(&name, &songs) {
+            Ok(_) => Some(format!("Saved as \u{201C}{name}\u{201D}")),
+            Err(e) => Some(format!("Can't save it: {e}")),
+        };
+        self.lists = library::lists();
+    }
+
+    fn clicked(&mut self, id: Id, cx: &Cx<'_>) {
+        match id {
+            (NAV, i) => {
+                let v = match i {
+                    0 => View::Now,
+                    1 => View::Albums,
+                    2 => View::Artists,
+                    3 => View::Songs,
+                    _ => View::Films,
+                };
+                self.go(v);
+            }
+            (LIST, i) => self.go(View::List(i)),
+            (HEAD, i) => {
+                let c = [
+                    Column::Number,
+                    Column::Title,
+                    Column::Artist,
+                    Column::Album,
+                    Column::Time,
+                ][i.min(4)];
+                self.sort = match self.sort {
+                    Some((old, false)) if old == c => Some((c, true)),
+                    Some((old, true)) if old == c => None,
+                    _ => Some((c, false)),
+                };
+                self.fill();
+            }
+            (ALBUM, i) => self.go(View::Album(i)),
+            (ARTIST, i) => self.go(View::Artist(i)),
+            (PRESET, i) => {
+                self.store.gains = PRESETS[i.min(PRESETS.len() - 1)].1;
+                self.store.equalizer = true;
+                self.tune();
+                self.store.save();
+            }
+            VISUAL => {
+                let i = (self.store.visual + 1) % KINDS.len();
+                self.store.visual = i;
+                if let Some(v) = &self.visual {
+                    v.set_kind(i);
+                }
+                self.store.save();
+            }
+            BACK => self.go_back(),
+            PLAY_ALL => self.play_all(self.rows.clone(), 0, cx),
+            SHUFFLE_ALL => {
+                self.store.shuffle = true;
+                let first = self.chance(self.rows.len());
+                self.play_all(self.rows.clone(), first, cx);
+            }
+            PLAY => self.toggle(cx),
+            PREV => self.previous(cx),
+            NEXT => self.next(false, cx),
+            STOP => self.stop(cx),
+            SHUFFLE => {
+                self.store.shuffle = !self.store.shuffle;
+                if let Some(at) = self.at {
+                    let playing = self.order[at];
+                    self.arrange(playing);
+                    self.after();
+                }
+                self.store.save();
+            }
+            REPEAT => {
+                self.store.repeat = match self.store.repeat {
+                    Repeat::Off => Repeat::All,
+                    Repeat::All => Repeat::One,
+                    Repeat::One => Repeat::Off,
+                };
+                self.after();
+                self.store.save();
+            }
+            MUTE => {
+                if self.store.volume > 0.0 {
+                    self.loud = self.store.volume;
+                    self.set_volume(0.0);
+                } else {
+                    self.set_volume(self.loud.max(0.1));
+                }
+                self.store.save();
+            }
+            EQUALIZER => self.show_panel(Panel::Equalizer),
+            UPNEXT => self.show_panel(Panel::Queue),
+            FULL => self.set_full(self.full.is_none(), cx),
+            MINI => self.set_small(cx),
+            SONG => {
+                if self.small.is_some() {
+                    self.set_small(cx);
+                }
+                self.go(View::Now);
+            }
+            EQ_ON => {
+                self.store.equalizer = !self.store.equalizer;
+                self.tune();
+                self.store.save();
+            }
+            KEEP => {
+                self.naming = match self.naming.take() {
+                    Some(_) => None,
+                    None => Some(Field::default()),
+                };
+            }
+            CLEAR => {
+                self.stop(cx);
+                (self.queue, self.order) = (Vec::new(), Vec::new());
+            }
+            _ => {}
+        }
+    }
+
+    fn show_panel(&mut self, p: Panel) {
+        self.panel = if self.panel == p { Panel::None } else { p };
+        self.naming = None;
+    }
+
+    /// A slider is dragged to a place.
+    fn dragged(&mut self, x: f32, y: f32) {
+        let part = |r: Rect| ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+        match self.drag {
+            Some(Drag::Seek(_)) => self.drag = Some(Drag::Seek(part(self.seek_r))),
+            Some(Drag::Volume) => self.set_volume(part(self.volume_r)),
+            Some(Drag::Band(i)) => {
+                let r = self.bands_r;
+                let k = 1.0 - ((y - r.y) / r.h.max(1.0)).clamp(0.0, 1.0);
+                let db = (k * 2.0 - 1.0) * MOST;
+                self.store.gains[i] = if db.abs() < 0.6 { 0.0 } else { db };
+                self.store.equalizer = true;
+                self.tune();
+            }
+            Some(Drag::Scroll) => {
+                let r = self.list;
+                let k = ((y - r.y) / r.h.max(1.0)).clamp(0.0, 1.0);
+                self.scroll = k * (self.tall - r.h).max(0.0);
+            }
+            None => {}
+        }
+    }
+
+    fn down(&mut self, x: f32, y: f32, id: Option<Id>, button: Button, n: u32, cx: &mut Cx<'_>) {
+        let was = self.searching;
+        self.searching = id == Some(SEARCH);
+        if self.searching {
+            self.search.press(x, n, cx);
+        } else if was && self.search.text.is_empty() {
+            self.fill();
+        }
+        if id != Some(NAME) && id != Some(KEEP) {
+            self.naming = None;
+        }
+        match (button, id) {
+            (Button::Left, Some(SEEK)) => {
+                self.drag = Some(Drag::Seek(0.0));
+                self.dragged(x, y);
+            }
+            (Button::Left, Some(VOLUME)) => {
+                self.drag = Some(Drag::Volume);
+                self.dragged(x, y);
+            }
+            (Button::Left, Some(SCROLL)) => {
+                self.drag = Some(Drag::Scroll);
+                self.dragged(x, y);
+            }
+            (Button::Left, Some((BAND, i))) => {
+                self.drag = Some(Drag::Band(i));
+                self.dragged(x, y);
+            }
+            (Button::Left, Some((ROW, i))) => {
+                self.selected = Some(i);
+                if n == 2 {
+                    self.play_all(self.rows.clone(), i, cx);
+                }
+            }
+            (Button::Left, Some((QUEUE, i))) if n == 2 => {
+                self.at = self.order.iter().position(|o| *o == i);
+                self.begin(cx);
+            }
+            (Button::Right, Some((ROW, i))) => {
+                self.selected = Some(i);
+                if let Some(s) = self.rows.get(i).cloned() {
+                    self.song_menu(s, None, cx);
+                }
+            }
+            (Button::Right, Some((QUEUE, i))) => {
+                if let Some(s) = self.queue.get(i).cloned() {
+                    self.song_menu(s, Some(i), cx);
+                }
+            }
+            (Button::Right, Some((LIST, i))) => {
+                self.target = Some(Target::List(i));
+                let item = Entry::Item {
+                    id: P_DELETE,
+                    glyph: '\u{E74D}',
+                    label: "Delete the playlist".into(),
+                    danger: true,
+                };
+                cx.menu(vec![item], cx.at);
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrolls so that the selected row is seen.
+    fn show_selected(&mut self) {
+        let Some(i) = self.selected else { return };
+        let head = self.tall - self.rows.len() as f32 * ROW_H;
+        let y = head + i as f32 * ROW_H;
+        let low = (y + ROW_H - self.list.h).max(0.0);
+        self.scroll = self.scroll.clamp(low.min(y), y);
+    }
+
+    fn key(&mut self, vk: u16, cx: &mut Cx<'_>) -> bool {
+        const SPACE: u16 = 0x20;
+        const F11: u16 = 0x7A;
+        let m = cx.mods;
+        if let Some(f) = &mut self.naming {
+            match vk {
+                k if k == VK_RETURN.0 => self.save_list(),
+                k if k == VK_ESCAPE.0 => self.naming = None,
+                k => return f.key(k, cx),
+            }
+            return true;
+        }
+        let letter = |c: u8| m.ctrl && vk == u16::from(c);
+        let (_, long) = self.time();
+        let at = self.time().0;
+        match vk {
+            k if k == VK_ESCAPE.0 => {
+                if self.full.is_some() {
+                    self.set_full(false, cx);
+                } else if self.searching || !self.search.text.is_empty() {
+                    self.search.clear();
+                    self.searching = false;
+                    self.fill();
+                } else {
+                    return false;
+                }
+            }
+            _ if letter(b'F') => {
+                self.searching = true;
+                self.search.select_all();
+                if matches!(self.view, View::Now) {
+                    self.go(View::Songs);
+                }
+            }
+            _ if letter(b'M') => self.set_small(cx),
+            _ if letter(b'E') => self.show_panel(Panel::Equalizer),
+            _ if letter(b'Q') => self.show_panel(Panel::Queue),
+            _ if letter(b'H') => self.clicked(SHUFFLE, cx),
+            _ if letter(b'T') => self.clicked(REPEAT, cx),
+            F11 => self.set_full(self.full.is_none(), cx),
+            k if k == VK_RETURN.0 && m.alt => self.set_full(self.full.is_none(), cx),
+            k if k == VK_LEFT.0 && m.alt => self.go_back(),
+            k if k == VK_LEFT.0 && m.ctrl => self.previous(cx),
+            k if k == VK_RIGHT.0 && m.ctrl => self.next(false, cx),
+            k if k == VK_UP.0 && m.ctrl => self.set_volume(self.store.volume + 0.05),
+            k if k == VK_DOWN.0 && m.ctrl => self.set_volume(self.store.volume - 0.05),
+            k if k == VK_RETURN.0 && !self.rows.is_empty() => {
+                let i = self.selected.unwrap_or(0);
+                self.play_all(self.rows.clone(), i, cx);
+            }
+            k if (k == VK_UP.0 || k == VK_DOWN.0) && !self.rows.is_empty() => {
+                let last = self.rows.len() - 1;
+                self.selected = Some(match (self.selected, k == VK_DOWN.0) {
+                    (None, _) => 0,
+                    (Some(i), true) => (i + 1).min(last),
+                    (Some(i), false) => i.saturating_sub(1),
+                });
+                self.show_selected();
+            }
+            k if self.searching => {
+                let before = self.search.text.clone();
+                let used = self.search.key(k, cx);
+                if self.search.text != before {
+                    self.fill();
+                }
+                return used;
+            }
+            SPACE => self.toggle(cx),
+            k if k == VK_LEFT.0 => self.seek((at - 5.0).max(0.0)),
+            k if k == VK_RIGHT.0 => self.seek((at + 5.0).min(long)),
+            k if k == VK_BACK.0 => self.go_back(),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// What others are told of a song.
+fn to_show(song: &Song, cover: Option<Vec<u8>>) -> transport::Song {
+    transport::Song {
+        title: song.title.clone(),
+        artist: song.artist.clone(),
+        album: song.album.clone(),
+        video: song.film(),
+        seconds: song.seconds,
+        cover,
+    }
+}
+
+/// What a picture made for it is made from.
+fn named(s: &Song) -> &str {
+    if s.album.is_empty() {
+        &s.title
+    } else {
+        &s.album
+    }
+}
+
+/// `CROWSHELL_PLAYER_SILENT`: checks, which nobody is to hear or see.
+fn silent() -> bool {
+    std::env::var_os("CROWSHELL_PLAYER_SILENT").is_some()
+}
+
+// --- Drawing --------------------------------------------------------------------------------
+
+impl Player {
+    fn draw_side(&mut self, ui: &mut Ui<'_, '_>, h: f32) {
+        let st = ui.st;
+        let on = self.view.nav();
+        let line = |ui: &mut Ui<'_, '_>, y: f32, glyph: char, label: &str, id: Id, on: bool| {
+            let r = Rect::new(10.0, y, SIDE_W - 22.0, 34.0);
+            ui.plate(r, 8.0, id, Kind::Flat(on));
+            if on {
+                let mark = Rect::new(r.x, r.y + 9.0, 3.0, 16.0);
+                ui.c.fill_round_rect(mark, 1.5, ACCENT);
+            }
+            ui.glyph(glyph, &st.glyph, Rect::new(r.x + 6.0, y, 30.0, 34.0), TEXT);
+            ui.text(
+                label,
+                &st.body,
+                Rect::new(r.x + 42.0, y, r.w - 46.0, 34.0),
+                TEXT,
+            );
+        };
+        for (i, (glyph, label)) in NAVS.iter().enumerate() {
+            let y = TITLE_H + 6.0 + i as f32 * 38.0;
+            line(ui, y, *glyph, label, (NAV, i), on == Some(i));
+        }
+        let top = TITLE_H + 6.0 + NAVS.len() as f32 * 38.0 + 10.0;
+        if !self.lists.is_empty() {
+            let r = Rect::new(20.0, top, SIDE_W - 30.0, 26.0);
+            ui.text("Playlists", &st.small, r, FAINT);
+        }
+        for (i, f) in self.lists.iter().enumerate() {
+            let y = top + 28.0 + i as f32 * 36.0;
+            if y + 34.0 > h - BAR_H {
+                break;
+            }
+            let name = f.file_stem().unwrap_or_default().to_string_lossy();
+            let on = self.view == View::List(i);
+            line(ui, y, '\u{E90B}', &name, (LIST, i), on);
+        }
+    }
+
+    /// The table of songs, from `y` on; returns how high it is.
+    fn draw_rows(&mut self, ui: &mut Ui<'_, '_>, area: Rect, y: f32, album: bool) -> f32 {
+        let st = ui.st;
+        let w = area.w - 20.0;
+        let num = 46.0;
+        let time = 64.0;
+        let rest = w - num - time;
+        let parts = match album {
+            true => [0.62, 0.38, 0.0],
+            false if rest < 520.0 => [0.58, 0.42, 0.0],
+            false => [0.42, 0.28, 0.30],
+        };
+        let x1 = area.x + num;
+        let x2 = x1 + rest * parts[0];
+        let x3 = x2 + rest * parts[1];
+        let x4 = area.x + num + rest;
+        let heads = [
+            (Column::Number, "#", area.x + 14.0, num - 14.0),
+            (Column::Title, "Title", x1, rest * parts[0]),
+            (Column::Artist, "Artist", x2, rest * parts[1]),
+            (Column::Album, "Album", x3, rest * parts[2]),
+            (Column::Time, "Time", x4, time),
+        ];
+        for (i, (c, label, x, w)) in heads.into_iter().enumerate() {
+            if w < 1.0 {
+                continue;
+            }
+            let r = Rect::new(x, y, w, 30.0);
+            let sorted = self.sort.filter(|s| s.0 == c);
+            let mark = match sorted {
+                Some((_, false)) => " \u{2191}",
+                Some((_, true)) => " \u{2193}",
+                None => "",
+            };
+            let hot = ui.hot((HEAD, i));
+            let color = if hot || sorted.is_some() { TEXT } else { FAINT };
+            ui.text(&format!("{label}{mark}"), &st.small, r, color);
+            ui.hit(r, (HEAD, i));
+        }
+        let now = self.now();
+        let top = y + 32.0;
+        for (i, s) in self.rows.iter().enumerate() {
+            let y = top + i as f32 * ROW_H;
+            if y + ROW_H < area.y || y > area.bottom() {
+                continue;
+            }
+            let r = Rect::new(area.x, y, w, ROW_H - 2.0);
+            ui.plate(r, 8.0, (ROW, i), Kind::Flat(false));
+            if self.selected == Some(i) {
+                ui.c.fill_round_rect(r, 8.0, SELECTED);
+            }
+            let playing = now.as_ref() == Some(s);
+            let color = if playing { ACCENT } else { TEXT };
+            let n = Rect::new(area.x + 14.0, y, num - 14.0, r.h);
+            match playing {
+                true => ui.glyph(
+                    '\u{E767}',
+                    &st.glyph,
+                    Rect::new(area.x + 4.0, y, 32.0, r.h),
+                    ACCENT,
+                ),
+                false => {
+                    let k = match album && s.track > 0 {
+                        true => s.track as usize,
+                        false => i + 1,
+                    };
+                    ui.text(&k.to_string(), &st.small, n, FAINT);
+                }
+            }
+            let cell = |x: f32, w: f32| Rect::new(x, y, (w - 12.0).max(0.0), r.h);
+            ui.text(&s.title, &st.body, cell(x1, rest * parts[0]), color);
+            let by = match s.film() {
+                true => s.path.parent().and_then(|p| p.file_name()),
+                false => None,
+            };
+            let by = by.map(|n| n.to_string_lossy().into_owned());
+            let by = by.unwrap_or_else(|| match s.artist.is_empty() {
+                true => s.by().to_string(),
+                false => s.artist.clone(),
+            });
+            ui.text(&by, &st.body, cell(x2, rest * parts[1]), MUTED);
+            if parts[2] > 0.0 {
+                ui.text(&s.album, &st.body, cell(x3, rest * parts[2]), MUTED);
+            }
+            if s.seconds > 0.0 {
+                ui.text(&minutes(s.seconds), &st.body, cell(x4, time), MUTED);
+            }
+        }
+        32.0 + self.rows.len() as f32 * ROW_H
+    }
+
+    /// Cards with a picture, for albums and artists. Returns how high they are.
+    fn draw_cards(&mut self, ui: &mut Ui<'_, '_>, area: Rect, y: f32) -> f32 {
+        let st = ui.st;
+        let round = matches!(self.view, View::Artists);
+        let words = self.search.text.to_lowercase();
+        let fits = |t: &str| {
+            words
+                .split_whitespace()
+                .all(|w| t.to_lowercase().contains(w))
+        };
+        // Which, the two lines, and the song whose picture it is.
+        let cards: Vec<(usize, String, String, PathBuf)> = match round {
+            true => self
+                .artists
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| fits(&a.name))
+                .map(|(i, a)| {
+                    let sub = match a.albums {
+                        0 => count(a.songs.len(), "song"),
+                        n => format!("{}, {}", count(n, "album"), count(a.songs.len(), "song")),
+                    };
+                    (i, a.name.clone(), sub, a.songs[0].path.clone())
+                })
+                .collect(),
+            false => self
+                .albums
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| fits(&format!("{} {}", a.title, a.by)))
+                .map(|(i, a)| (i, a.title.clone(), a.by.clone(), a.songs[0].path.clone()))
+                .collect(),
+        };
+        if cards.is_empty() {
+            let text = match self.songs.is_empty() {
+                true => "The songs in your Music folder show here",
+                false => "Nothing found",
+            };
+            let r = Rect::new(area.x, y + 60.0, area.w, 30.0);
+            ui.text(text, &st.body_c, r, MUTED);
+            return 100.0;
+        }
+        const GAP: f32 = 18.0;
+        let cols = ((area.w - 20.0 + GAP) / (150.0 + GAP)).floor().max(1.0);
+        let w = (area.w - 20.0 - GAP * (cols - 1.0)) / cols;
+        let h = w + 56.0;
+        for (n, (i, title, sub, song)) in cards.iter().enumerate() {
+            let (row, col) = ((n / cols as usize) as f32, (n % cols as usize) as f32);
+            let r = Rect::new(area.x + col * (w + GAP), y + row * h, w, h - 12.0);
+            if r.bottom() < area.y || r.y > area.bottom() {
+                continue;
+            }
+            let id = (if round { ARTIST } else { ALBUM }, *i);
+            let hot = ui.hot(id);
+            let pic = Rect::new(r.x, r.y, w, w);
+            if hot {
+                ui.c.shadow(pic, 12.0, 6.0, 18.0, Color::rgba(0, 0, 0, 0.45));
+            }
+            let radius = if round { w / 2.0 } else { 12.0 };
+            self.covers.draw(ui, song, title, pic, radius);
+            if hot {
+                ui.c.stroke_round_rect(pic.inset(1.0, 1.0), radius - 1.0, white(0.55), 2.0);
+            }
+            let style = if round { &st.strong_c } else { &st.strong };
+            ui.text(
+                title,
+                style,
+                Rect::new(r.x, pic.bottom() + 6.0, w, 20.0),
+                TEXT,
+            );
+            let style = if round { &st.small_c } else { &st.small };
+            ui.text(
+                sub,
+                style,
+                Rect::new(r.x, pic.bottom() + 25.0, w, 18.0),
+                MUTED,
+            );
+            ui.hit(r, id);
+        }
+        cards.len().div_ceil(cols as usize) as f32 * h
+    }
+
+    /// The top of a page of one album, artist or list.
+    fn draw_head(&mut self, ui: &mut Ui<'_, '_>, area: Rect, y: f32) -> f32 {
+        let st = ui.st;
+        let long: f64 = self.rows.iter().map(|s| s.seconds).sum();
+        let songs = count(self.rows.len(), "song");
+        let sub = match long {
+            0.0 => songs,
+            s => format!("{songs}, {} min", (s / 60.0).round().max(1.0)),
+        };
+        let (title, by, picture) = match &self.view {
+            View::Album(i) => match self.albums.get(*i) {
+                Some(a) => {
+                    let by = match a.year {
+                        0 => a.by.clone(),
+                        y => format!("{} \u{B7} {y}", a.by),
+                    };
+                    (a.title.clone(), by, true)
+                }
+                None => return 0.0,
+            },
+            View::Artist(i) => match self.artists.get(*i) {
+                Some(a) => (a.name.clone(), String::new(), true),
+                None => return 0.0,
+            },
+            View::List(i) => match self.lists.get(*i) {
+                Some(f) => {
+                    let name = f.file_stem().unwrap_or_default().to_string_lossy();
+                    (name.into_owned(), "Playlist".into(), false)
+                }
+                None => return 0.0,
+            },
+            View::Songs => ("Songs".into(), String::new(), false),
+            _ => ("Films".into(), String::new(), false),
+        };
+        let mut x = area.x;
+        let high = if picture { 148.0 } else { 78.0 };
+        if picture && let Some(s) = self.rows.first() {
+            let round = matches!(self.view, View::Artist(_));
+            let pic = Rect::new(x, y, 132.0, 132.0);
+            let radius = if round { 66.0 } else { 12.0 };
+            let path = s.path.clone();
+            self.covers.draw(ui, &path, &title, pic, radius);
+            x += 152.0;
+        }
+        let w = area.right() - x - 20.0;
+        let mid = if picture { y + 8.0 } else { y };
+        ui.text(&title, &self.big, Rect::new(x, mid, w, 34.0), TEXT);
+        let mut line = mid + 36.0;
+        if !by.is_empty() {
+            ui.text(&by, &st.body, Rect::new(x, line, w, 20.0), MUTED);
+            line += 22.0;
+        }
+        if picture {
+            ui.text(&sub, &st.small, Rect::new(x, line, w, 18.0), FAINT);
+            line += 28.0;
+        }
+        if !self.rows.is_empty() {
+            let (bx, by) = match picture {
+                true => (x, line),
+                false => (area.right() - 246.0, y + 2.0),
+            };
+            ui.button(
+                Rect::new(bx, by, 96.0, 32.0),
+                "Play",
+                PLAY_ALL,
+                Kind::Primary,
+            );
+            let r = Rect::new(bx + 104.0, by, 112.0, 32.0);
+            ui.button(r, "Shuffle", SHUFFLE_ALL, Kind::Normal);
+        }
+        if !picture {
+            ui.text(&sub, &st.small, Rect::new(x, line, w, 18.0), FAINT);
+        }
+        high
+    }
+
+    fn draw_content(&mut self, ui: &mut Ui<'_, '_>, size: (f32, f32)) {
+        let st = ui.st;
+        let area = self.content(size);
+        if self.view == View::Now {
+            return self.draw_now(ui, area);
+        }
+        let area = Rect::new(area.x + 8.0, area.y + 8.0, area.w - 14.0, area.h - 8.0);
+        self.scroll = self.scroll.clamp(0.0, (self.tall - area.h).max(0.0));
+        let y = area.y - self.scroll;
+        let mut tall = 0.0;
+        ui.clip(area, |ui| {
+            tall = match self.view {
+                View::Albums | View::Artists => self.draw_cards(ui, area, y) + 12.0,
+                _ => {
+                    let head = self.draw_head(ui, area, y);
+                    if self.rows.is_empty() {
+                        let text = match (&self.view, self.search.text.is_empty()) {
+                            (_, false) => "Nothing found",
+                            (View::Films, _) => "The films in your Videos folder show here",
+                            _ => "There is nothing here",
+                        };
+                        let r = Rect::new(area.x, y + head + 40.0, area.w, 30.0);
+                        ui.text(text, &st.body_c, r, MUTED);
+                        head + 80.0
+                    } else {
+                        let album = matches!(self.view, View::Album(_));
+                        head + self.draw_rows(ui, area, y + head, album) + 12.0
+                    }
+                }
+            };
+        });
+        (self.tall, self.list) = (tall, area);
+        let most = (tall - area.h).max(1.0);
+        ui.scrollbar(area, self.scroll / most, area.h / tall.max(1.0), SCROLL);
+    }
+
+    fn draw_now(&mut self, ui: &mut Ui<'_, '_>, area: Rect) {
+        let st = ui.st;
+        self.tall = 0.0;
+        let r = Rect::new(area.x, area.y, area.w - 10.0, area.h - 10.0);
+        ui.c.fill_round_rect(r, 12.0, Color::rgba(0, 0, 0, 0.35));
+        if let Some(i) = &self.shot {
+            ui.c.fill_round_rect_image_cover(i, r, 12.0);
+        } else if self.at.is_none() {
+            let g = Rect::new(r.x, r.y + r.h * 0.36, r.w, 40.0);
+            ui.glyph('\u{E8D6}', &st.glyph_big, g, FAINT);
+            let t = Rect::new(r.x, g.bottom() + 8.0, r.w, 24.0);
+            ui.text("Nothing is playing", &st.body_c, t, MUTED);
+            let t = Rect::new(r.x, t.bottom(), r.w, 20.0);
+            ui.text("Songs and films can be dropped here", &st.small_c, t, FAINT);
+        }
+    }
+
+    fn draw_queue(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
+        let st = ui.st;
+        let t = Rect::new(r.x + 16.0, r.y + 4.0, 140.0, 34.0);
+        ui.text("Up next", &st.heading, t, TEXT);
+        if !self.queue.is_empty() {
+            let b = Rect::new(r.right() - 78.0, r.y + 6.0, 32.0, 30.0);
+            ui.icon(b, '\u{E74E}', KEEP, Kind::Flat(self.naming.is_some()));
+            let b = Rect::new(r.right() - 44.0, r.y + 6.0, 32.0, 30.0);
+            ui.icon(b, '\u{E894}', CLEAR, Kind::Flat(false));
+        }
+        let mut top = r.y + 44.0;
+        if let Some(f) = &mut self.naming {
+            let at = Rect::new(r.x + 12.0, top, r.w - 24.0, 34.0);
+            f.draw(ui, at, NAME, true, "Name of the playlist, then Enter");
+            top += 42.0;
+        }
+        let area = Rect::new(r.x + 8.0, top, r.w - 16.0, r.bottom() - top - 6.0);
+        if self.queue.is_empty() {
+            let t = Rect::new(area.x, area.y + 30.0, area.w, 24.0);
+            ui.text("The list is empty", &st.body_c, t, FAINT);
+        }
+        // From what is playing on, as much as there is room for.
+        let shown = (area.h / 46.0).floor().max(1.0) as usize;
+        let at = self.at.unwrap_or(0);
+        let last = self.order.len().saturating_sub(shown);
+        let from = at.saturating_sub(1).min(last);
+        for (n, place) in (from..self.order.len()).take(shown).enumerate() {
+            let i = self.order[place];
+            let Some(s) = self.queue.get(i).cloned() else {
+                continue;
+            };
+            let row = Rect::new(area.x, area.y + n as f32 * 46.0, area.w, 44.0);
+            let on = self.at == Some(place);
+            ui.plate(row, 8.0, (QUEUE, i), Kind::Flat(on));
+            let pic = Rect::new(row.x + 5.0, row.y + 5.0, 34.0, 34.0);
+            self.covers.draw(ui, &s.path, named(&s), pic, 6.0);
+            let x = pic.right() + 10.0;
+            let w = row.right() - x - 8.0;
+            let color = if on { ACCENT } else { TEXT };
+            ui.text(
+                &s.title,
+                &st.body,
+                Rect::new(x, row.y + 4.0, w, 20.0),
+                color,
+            );
+            ui.text(
+                s.by(),
+                &st.small,
+                Rect::new(x, row.y + 22.0, w, 18.0),
+                MUTED,
+            );
+        }
+    }
+
+    fn draw_equalizer(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
+        let st = ui.st;
+        let t = Rect::new(r.x + 16.0, r.y + 4.0, 140.0, 34.0);
+        ui.text("Equalizer", &st.heading, t, TEXT);
+        let on = self.store.equalizer;
+        let b = Rect::new(r.right() - 72.0, r.y + 6.0, 58.0, 30.0);
+        ui.button(b, if on { "On" } else { "Off" }, EQ_ON, Kind::Toggle(on));
+        let (mut x, mut y) = (r.x + 14.0, r.y + 48.0);
+        for (i, (name, gains)) in PRESETS.iter().enumerate() {
+            let w = ui.button_w(name);
+            if x + w > r.right() - 12.0 {
+                (x, y) = (r.x + 14.0, y + 38.0);
+            }
+            let is = on && *gains == self.store.gains;
+            ui.button(
+                Rect::new(x, y, w, 32.0),
+                name,
+                (PRESET, i),
+                Kind::Toggle(is),
+            );
+            x += w + 6.0;
+        }
+        let top = y + 56.0;
+        let area = Rect::new(
+            r.x + 18.0,
+            top,
+            r.w - 36.0,
+            (r.bottom() - top - 56.0).min(230.0),
+        );
+        self.bands_r = area;
+        let step = area.w / BANDS.len() as f32;
+        let mid = area.y + area.h / 2.0;
+        ui.c.fill_rect(Rect::new(area.x, mid, area.w, 1.0), white(0.10));
+        for (i, (hz, db)) in BANDS.iter().zip(self.store.gains).enumerate() {
+            let x = area.x + (i as f32 + 0.5) * step;
+            ui.c.fill_round_rect(Rect::new(x - 2.0, area.y, 4.0, area.h), 2.0, white(0.12));
+            let y = mid - db / MOST * area.h / 2.0;
+            let (a, b) = (y.min(mid), y.max(mid));
+            let color = if on { ACCENT } else { white(0.35) };
+            ui.c.fill_round_rect(Rect::new(x - 2.0, a, 4.0, b - a), 2.0, color);
+            let hot = ui.hot((BAND, i)) || self.drag == Some(Drag::Band(i));
+            let k = if hot { 8.5 } else { 7.0 };
+            ui.c.fill_ellipse(x, y, k, k, if on { TEXT } else { white(0.6) });
+            let col = Rect::new(x - step / 2.0, area.y - 10.0, step, area.h + 20.0);
+            ui.hit(col, (BAND, i));
+            let label = match *hz {
+                h if h >= 1000.0 => format!("{}k", h / 1000.0),
+                h => format!("{h}"),
+            };
+            let t = Rect::new(x - step / 2.0 - 4.0, area.bottom() + 8.0, step + 8.0, 18.0);
+            ui.text(&label, &self.time, t, MUTED);
+        }
+    }
+
+    /// The line that shows where it is.
+    fn draw_seek(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
+        self.seek_r = r;
+        let (at, long) = self.time();
+        let part = match self.drag {
+            Some(Drag::Seek(p)) => p,
+            _ if long > 0.0 => (at / long).clamp(0.0, 1.0) as f32,
+            _ => 0.0,
+        };
+        let hot = long > 0.0 && (ui.hot(SEEK) || matches!(self.drag, Some(Drag::Seek(_))));
+        let h = if hot { 6.0 } else { 4.0 };
+        let line = Rect::new(r.x, r.y + (r.h - h) / 2.0, r.w, h);
+        ui.c.fill_round_rect(line, h / 2.0, white(0.14));
+        if part > 0.0 {
+            let w = (line.w * part).max(h);
+            ui.c.fill_round_rect(Rect::new(line.x, line.y, w, h), h / 2.0, ACCENT);
+        }
+        if hot {
+            let x = line.x + line.w * part;
+            ui.c.fill_ellipse(x, r.y + r.h / 2.0, 7.0, 7.0, TEXT);
+        }
+        if long > 0.0 {
+            ui.hit(r, SEEK);
+        }
+    }
+
+    /// The big round button, with light on its upper half.
+    fn draw_play(&mut self, ui: &mut Ui<'_, '_>, cx: f32, cy: f32, k: f32) {
+        let held = ui.held(PLAY);
+        let k = if held { k - 1.0 } else { k };
+        let r = Rect::new(cx - k, cy - k, 2.0 * k, 2.0 * k);
+        ui.c.shadow(r, k, 3.0, 12.0, ACCENT.with_alpha(0.35));
+        let a = if ui.hot(PLAY) { 1.0 } else { 0.86 };
+        ui.c.fill_ellipse(cx, cy, k, k, ACCENT.with_alpha(a));
+        let top = Rect::new(cx - k * 0.80, cy - k * 0.94, k * 1.60, k * 1.05);
+        ui.c.fill_round_rect_vgradient(top, k * 0.52, white(0.42), white(0.02));
+        ui.c.stroke_ellipse(cx, cy, k - 0.5, k - 0.5, white(0.35), 1.0);
+        let glyph = if self.playing() {
+            '\u{F8AE}'
+        } else {
+            '\u{F5B0}'
+        };
+        let at = match glyph {
+            '\u{F5B0}' => Rect::new(r.x + 1.5, r.y, r.w, r.h),
+            _ => r,
+        };
+        ui.glyph(glyph, &self.play, at, TEXT);
+        ui.hit(r, PLAY);
+    }
+
+    fn draw_song(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
+        let st = ui.st;
+        let Some(s) = self.now() else { return };
+        let pic = Rect::new(r.x, r.y, r.h, r.h);
+        self.covers.draw(ui, &s.path, named(&s), pic, 8.0);
+        let x = pic.right() + 12.0;
+        let w = (r.right() - x).max(0.0);
+        let mid = r.y + r.h / 2.0;
+        ui.text(
+            &s.title,
+            &st.strong,
+            Rect::new(x, mid - 21.0, w, 21.0),
+            TEXT,
+        );
+        let by = match s.film() {
+            true => "Film",
+            false => s.by(),
+        };
+        ui.text(by, &st.small, Rect::new(x, mid, w, 20.0), MUTED);
+        ui.hit(r, SONG);
+    }
+
+    fn draw_bar(&mut self, ui: &mut Ui<'_, '_>, bar: Rect) {
+        let st = ui.st;
+        ui.c.fill_rect(bar, white(0.035));
+        ui.c.fill_rect(Rect::new(bar.x, bar.y, bar.w, 1.0), white(0.06));
+        let (at, long) = self.time();
+        let at = match self.drag {
+            Some(Drag::Seek(p)) => f64::from(p) * long,
+            _ => at,
+        };
+        let line = bar.y + 6.0;
+        ui.text(
+            &minutes(at),
+            &self.time,
+            Rect::new(bar.x + 10.0, line, 52.0, 16.0),
+            MUTED,
+        );
+        let r = Rect::new(bar.right() - 62.0, line, 52.0, 16.0);
+        ui.text(&minutes(long), &self.time, r, MUTED);
+        self.draw_seek(ui, Rect::new(bar.x + 66.0, line, bar.w - 132.0, 16.0));
+
+        let mid = bar.y + 60.0;
+        let cx = bar.x + bar.w / 2.0;
+        let left = cx - 168.0 - bar.x;
+        self.draw_song(ui, Rect::new(bar.x + 14.0, mid - 28.0, left - 24.0, 56.0));
+        let round = |dx: f32, k: f32| Rect::new(cx + dx - k, mid - k, 2.0 * k, 2.0 * k);
+        let s = &self.store;
+        let repeat = match s.repeat {
+            Repeat::One => '\u{E8ED}',
+            _ => '\u{E8EE}',
+        };
+        for (dx, k, glyph, id, on) in [
+            (-144.0, 17.0, '\u{E8B1}', SHUFFLE, s.shuffle),
+            (-102.0, 17.0, '\u{E71A}', STOP, false),
+            (-56.0, 19.0, '\u{F8AC}', PREV, false),
+            (56.0, 19.0, '\u{F8AD}', NEXT, false),
+            (102.0, 17.0, repeat, REPEAT, s.repeat != Repeat::Off),
+        ] {
+            let r = round(dx, k);
+            let color = ui.plate(r, k, id, Kind::Flat(false));
+            ui.glyph(glyph, &st.glyph, r, if on { ACCENT } else { color });
+        }
+        self.draw_play(ui, cx, mid, 27.0);
+
+        // From the right: the volume, then what else there is.
+        let v = Rect::new(bar.right() - 112.0, mid - 8.0, 94.0, 16.0);
+        self.volume_r = v;
+        let vol = self.store.volume;
+        ui.c.fill_round_rect(Rect::new(v.x, mid - 2.0, v.w, 4.0), 2.0, white(0.14));
+        let part = (v.w * vol).max(4.0);
+        ui.c.fill_round_rect(Rect::new(v.x, mid - 2.0, part, 4.0), 2.0, ACCENT);
+        let k = if ui.hot(VOLUME) { 7.0 } else { 5.5 };
+        ui.c.fill_ellipse(v.x + v.w * vol, mid, k, k, TEXT);
+        ui.hit(Rect::new(v.x - 8.0, v.y - 8.0, v.w + 16.0, 32.0), VOLUME);
+        let glyph = match vol {
+            0.0 => '\u{E74F}',
+            v if v < 0.34 => '\u{E993}',
+            v if v < 0.67 => '\u{E994}',
+            _ => '\u{E767}',
+        };
+        let mut x = v.x - 44.0;
+        ui.icon(
+            Rect::new(x, mid - 16.0, 34.0, 32.0),
+            glyph,
+            MUTE,
+            Kind::Flat(false),
+        );
+        let full = self.full.is_some();
+        for (glyph, id, on, wanted) in [
+            ('\u{E740}', FULL, full, true),
+            ('\u{E2B3}', MINI, false, !full),
+            ('\u{E9E9}', EQUALIZER, self.panel == Panel::Equalizer, !full),
+            ('\u{E90B}', UPNEXT, self.panel == Panel::Queue, !full),
+        ] {
+            x -= 36.0;
+            if wanted && x > cx + 130.0 {
+                ui.icon(
+                    Rect::new(x, mid - 16.0, 34.0, 32.0),
+                    glyph,
+                    id,
+                    Kind::Flat(on),
+                );
+            }
+        }
+        // Which visualization.
+        if self.view == View::Now && !self.now().is_some_and(|s| s.film()) && !full {
+            let w = 72.0;
+            let r = Rect::new(x - w - 6.0, mid - 15.0, w, 30.0);
+            if r.x > cx + 130.0 {
+                ui.plate(r, 8.0, VISUAL, Kind::Flat(false));
+                let name = KINDS[self.store.visual.min(KINDS.len() - 1)];
+                ui.text(name, &st.small_c, r, MUTED);
+            }
+        }
+    }
+
+    fn draw_small(&mut self, ui: &mut Ui<'_, '_>, (w, h): (f32, f32)) {
+        let st = ui.st;
+        self.draw_song(ui, Rect::new(14.0, 12.0, w - 14.0 - 138.0, 48.0));
+        if self.now().is_none() {
+            let r = Rect::new(16.0, 12.0, 160.0, 48.0);
+            ui.text("Nothing is playing", &st.body, r, MUTED);
+        }
+        let (at, long) = self.time();
+        let y = h - 56.0;
+        self.draw_seek(ui, Rect::new(14.0, y, w - 28.0, 12.0));
+        let mid = h - 24.0;
+        let t = format!("{} / {}", minutes(at), minutes(long));
+        ui.text(
+            &t,
+            &st.small,
+            Rect::new(14.0, mid - 10.0, 120.0, 20.0),
+            MUTED,
+        );
+        let cx = w / 2.0;
+        for (dx, glyph, id) in [(-44.0, '\u{F8AC}', PREV), (44.0, '\u{F8AD}', NEXT)] {
+            let r = Rect::new(cx + dx - 16.0, mid - 16.0, 32.0, 32.0);
+            ui.icon(r, glyph, id, Kind::Flat(false));
+        }
+        self.draw_play(ui, cx, mid - 2.0, 19.0);
+        let r = Rect::new(w - 46.0, mid - 16.0, 34.0, 32.0);
+        ui.icon(r, '\u{E2B4}', MINI, Kind::Flat(false));
+    }
+}
+
+impl App for Player {
+    fn draw(&mut self, ui: &mut Ui<'_, '_>) {
+        let st = ui.st;
+        let size = ui.size();
+        let (w, h) = size;
+        self.place(size);
+        if self.full.is_some() {
+            ui.c.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 1.0));
+            if self.bar {
+                self.draw_bar(ui, Rect::new(0.0, h - BAR_H, w, BAR_H));
+            }
+            return;
+        }
+        if h < 220.0 {
+            return self.draw_small(ui, size);
+        }
+        // The title bar.
+        ui.text(
+            "Player",
+            &st.heading,
+            Rect::new(18.0, 4.0, 100.0, 36.0),
+            TEXT,
+        );
+        if !self.back.is_empty() {
+            let r = Rect::new(SIDE_W - 44.0, 6.0, 34.0, 32.0);
+            ui.icon(r, '\u{E72B}', BACK, Kind::Flat(false));
+        }
+        let room = w - SIDE_W - crow_ui::caption::WIDTH - 30.0;
+        let f = Rect::new(SIDE_W + 8.0, 6.0, room.clamp(80.0, 320.0), 32.0);
+        let focused = self.searching;
+        self.search
+            .draw(ui, f, SEARCH, focused, "Search songs, artists, albums");
+        if let Some(n) = &self.note {
+            let x = f.right() + 14.0;
+            let r = Rect::new(
+                x,
+                6.0,
+                (w - crow_ui::caption::WIDTH - x - 8.0).max(0.0),
+                32.0,
+            );
+            ui.text(n, &st.small, r, AMBER);
+        }
+        self.draw_side(ui, h);
+        self.draw_content(ui, size);
+        if self.panel != Panel::None {
+            let r = Rect::new(
+                w - PANEL_W,
+                TITLE_H,
+                PANEL_W - 8.0,
+                h - TITLE_H - BAR_H - 8.0,
+            );
+            ui.c.fill_round_rect(r, 12.0, CARD);
+            match self.panel {
+                Panel::Queue => self.draw_queue(ui, r),
+                _ => self.draw_equalizer(ui, r),
+            }
+        }
+        self.draw_bar(ui, Rect::new(0.0, h - BAR_H, w, BAR_H));
+    }
+
+    fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool {
+        match ev {
+            Ev::Start => {
+                if let Some(w) = cx.win {
+                    self.start(w, cx);
+                }
+            }
+            Ev::Down {
+                x,
+                y,
+                id,
+                button,
+                clicks,
+            } => {
+                let taken = matches!(id, Some(SEEK | VOLUME | SCROLL | SEARCH | NAME | (BAND, _)));
+                self.down(x, y, id, button, clicks, cx);
+                return taken || button != Button::Left;
+            }
+            Ev::Move { x, y } => {
+                if self.drag.is_some() {
+                    self.dragged(x, y);
+                    return true;
+                }
+                if self.full.is_some() && self.bar {
+                    cx.timer(T_HIDE, 2500);
+                }
+                return self.searching && self.search.moved(x, cx);
+            }
+            Ev::Up { .. } => {
+                self.search.release();
+                match self.drag.take() {
+                    Some(Drag::Seek(p)) => {
+                        let long = self.time().1;
+                        self.seek(f64::from(p) * long);
+                    }
+                    Some(Drag::Volume | Drag::Band(_)) => self.store.save(),
+                    _ => return false,
+                }
+            }
+            Ev::Leave => {
+                self.drag = None;
+                self.search.release();
+            }
+            Ev::Click(id) => self.clicked(id, cx),
+            Ev::Wheel { x, y, notches, .. } => {
+                let v = self.volume_r;
+                if Rect::new(v.x - 50.0, v.y - 20.0, v.w + 70.0, v.h + 40.0).contains(x, y) {
+                    self.set_volume(self.store.volume + notches * 0.03);
+                } else {
+                    let most = (self.tall - self.list.h).max(0.0);
+                    self.scroll = (self.scroll - notches * 96.0).clamp(0.0, most);
+                }
+            }
+            Ev::Key(vk) => return self.key(vk, cx),
+            Ev::Char(c) => {
+                if let Some(f) = &mut self.naming {
+                    return f.char(c, cx.win);
+                }
+                // Typing searches.
+                if !self.searching && !c.is_control() && c != ' ' && !cx.mods.ctrl {
+                    self.searching = true;
+                    if self.view == View::Now {
+                        self.go(View::Songs);
+                    }
+                }
+                if !self.searching || !self.search.char(c, cx.win) {
+                    return false;
+                }
+                self.scroll = 0.0;
+                self.fill();
+            }
+            Ev::Timer(T_TICK) => {
+                if silent() {
+                    let (at, long) = self.time();
+                    let name = self.now().map_or(String::new(), |s| s.title.clone());
+                    eprintln!("{name}: {at:.2} of {long:.2}, {}", self.playing());
+                }
+                let hidden = cx.win.is_some_and(|w| w.hwnd().is_minimized());
+                return !hidden && (self.full.is_none() || self.bar);
+            }
+            Ev::Timer(T_HIDE) => {
+                cx.stop(T_HIDE);
+                if self.full.is_some() {
+                    self.bar = false;
+                }
+            }
+            Ev::Picked(id) => self.picked(id, cx),
+            Ev::Dropped(files) => self.open(&files, cx),
+            Ev::Ready => {
+                self.covers.take(cx.r);
+                while let Ok(n) = self.news.1.try_recv() {
+                    match n {
+                        News::Library(songs) => self.learn(songs),
+                        News::Art(path, bytes) => {
+                            if let Some(s) = self.now().filter(|s| s.path == path)
+                                && let Some(t) = &self.transport
+                            {
+                                let _ = t.show(&to_show(&s, Some(bytes)));
+                            }
+                        }
+                    }
+                }
+            }
+            Ev::Hidden => self.covers.release(),
+            Ev::Posted(m) => return self.posted(&m, cx),
+            Ev::End => {
+                self.store.save();
+                self.engine.tell(Order::Stop);
+                self.video = None;
+                self.transport = None;
+                self.visual = None;
+                power::keep_display_on(false);
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Player {
+    /// Something happened elsewhere.
+    fn posted(&mut self, m: &crow_win32::Msg, cx: &mut Cx<'_>) -> bool {
+        match m.id {
+            M_ENGINE => match engine::Event::of(m.wparam) {
+                Some(engine::Event::WentOn) => {
+                    if self.store.repeat != Repeat::One {
+                        self.at = self.following();
+                    }
+                    self.after();
+                    if let Some(s) = self.now() {
+                        self.tell_windows(&s, cx);
+                        if let Some(w) = self.win {
+                            w.set_title(&format!("{} \u{2013} Player", s.title));
+                        }
+                    }
+                }
+                Some(engine::Event::Ended) => self.next(true, cx),
+                Some(engine::Event::Failed) => {
+                    let t = self.engine.shared.trouble();
+                    let name = self.now().map_or(String::new(), |s| s.title.clone());
+                    self.stop(cx);
+                    self.note = Some(format!("Can't play {name}: {t}"));
+                }
+                None => return false,
+            },
+            M_VIDEO => match video::Event::of(m.wparam) {
+                Some(video::Event::Known) => self.placed = None,
+                Some(video::Event::Ended) => self.next(true, cx),
+                Some(video::Event::Failed) => {
+                    let name = self.now().map_or(String::new(), |s| s.title.clone());
+                    self.stop(cx);
+                    self.note = Some(format!("Windows can't play {name}"));
+                }
+                _ => return false,
+            },
+            M_KEYS => match Press::of(m.wparam) {
+                Some(Press::Play) if !self.playing() => self.toggle(cx),
+                Some(Press::Pause) if self.playing() => self.toggle(cx),
+                Some(Press::Next) => self.next(false, cx),
+                Some(Press::Previous) => self.previous(cx),
+                Some(Press::Stop) => self.stop(cx),
+                _ => return false,
+            },
+            visual::MOUSE => match m.wparam {
+                visual::TWICE => self.set_full(self.full.is_none(), cx),
+                visual::CLICKED if self.video.is_some() && self.full.is_none() => {}
+                visual::MOVED if self.full.is_some() => {
+                    cx.timer(T_HIDE, 2500);
+                    if std::mem::replace(&mut self.bar, true) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            },
+            id if id == register(OPEN) => {
+                let files = take_left();
+                if files.is_empty() {
+                    return false;
+                }
+                self.open(&files, cx);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+// --- One window ------------------------------------------------------------------------------
+
+/// Leaves what is to be played for the Player that is open already.
+fn leave(files: &[PathBuf]) -> std::io::Result<()> {
+    let dir = library::home().ok_or_else(|| std::io::Error::other("no place for it"))?;
+    std::fs::create_dir_all(&dir)?;
+    let text: String = files.iter().map(|f| format!("{}\n", f.display())).collect();
+    std::fs::write(dir.join(format!("open-{}", std::process::id())), text)
+}
+
+fn take_left() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let dir = library::home().and_then(|d| std::fs::read_dir(d).ok());
+    for e in dir.into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("open-") {
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            out.extend(text.lines().map(PathBuf::from));
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    out
+}
+
+/// Songs that are not there, for a picture of the window.
+fn demo(p: &mut Player) {
+    let albums = [
+        ("Night Drive", "Violet Lanes", 2021),
+        ("Paper Boats", "The Harbour", 2018),
+        ("Slow Light", "Ida Nørgaard", 2023),
+        ("Kitchen Songs", "Two Spoons", 2015),
+        ("Concrete Garden", "Vale", 2020),
+        ("Blue Hour", "Marlow", 2019),
+        ("Static Bloom", "Violet Lanes", 2023),
+        ("Winter Maps", "The Harbour", 2022),
+        ("Small Hours", "Nightjar Trio", 2012),
+        ("Sun on Tiles", "Casa Norte", 2017),
+    ];
+    let names = [
+        "Morning line",
+        "A longer road",
+        "Window seat",
+        "Salt",
+        "Half past",
+        "The other side",
+        "Lanterns",
+        "Homeward",
+    ];
+    let mut songs = Vec::new();
+    for (k, (album, by, year)) in albums.iter().enumerate() {
+        for (i, n) in names.iter().enumerate() {
+            songs.push(Song {
+                path: format!(r"Q:\Music\{by}\{album}\{i} {n}.flac").into(),
+                title: n.to_string(),
+                artist: by.to_string(),
+                album_artist: by.to_string(),
+                album: album.to_string(),
+                track: i as u32 + 1,
+                year: *year,
+                seconds: 160.0 + ((i * 37 + k * 23) % 140) as f64,
+                ..Default::default()
+            });
+        }
+    }
+    for n in ["Harbour at dawn", "Cycling tour", "Garden time lapse"] {
+        songs.push(Song {
+            path: format!(r"Q:\Videos\2025\{n}.mp4").into(),
+            title: n.into(),
+            seconds: 412.0,
+            ..Default::default()
+        });
+    }
+    p.learn(songs);
+    p.lists = ["Evening", "Running"].map(PathBuf::from).into();
+    p.queue = p.albums[2].songs.clone();
+    p.order = (0..p.queue.len()).collect();
+    p.at = Some(1);
+    p.demo = true;
+}
+
+fn snapshot(out: &str, what: &str, r: &Renderer) -> crow_win32::Result<()> {
+    let mut p = Player::new(r)?;
+    p.store = Store {
+        gains: PRESETS[1].1,
+        ..Default::default()
+    };
+    demo(&mut p);
+    let mut size = SIZE;
+    match what {
+        "artists" => p.go(View::Artists),
+        "songs" => p.go(View::Songs),
+        "films" => p.go(View::Films),
+        "album" => p.go(View::Album(3)),
+        "equalizer" => {
+            p.panel = Panel::Equalizer;
+            p.store.equalizer = true;
+        }
+        "queue" => p.panel = Panel::Queue,
+        "now" | "alchemy" | "strings" => {
+            p.go(View::Now);
+            p.panel = Panel::Queue;
+            p.store.visual = match what {
+                "now" => 0,
+                "alchemy" => 1,
+                _ => 2,
+            };
+            let pixels = visual::picture(p.store.visual, (900, 560))?;
+            p.shot = r.image_from_pixels(&pixels, 96.0).ok();
+        }
+        "small" => size = SMALL,
+        _ => {}
+    }
+    app::snapshot(out, size, r, &mut p, |_| ())
+}
+
+fn main() -> ExitCode {
+    console::attach_parent();
+    if let Err(e) = dpi::enable_per_monitor_v2() {
+        eprintln!("per-monitor DPI awareness not set: {e}");
+    }
+    let _com = crow_win32::com::init_sta().ok();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let shot = app::snapshot_arg(&mut args);
+    let go = || -> crow_win32::Result<()> {
+        let r = Renderer::new()?;
+        if let Some(out) = shot {
+            return snapshot(&out, args.first().map_or("albums", String::as_str), &r);
+        }
+        let files: Vec<PathBuf> = args
+            .iter()
+            .map(|a| std::path::absolute(a).unwrap_or_else(|_| a.into()))
+            .collect();
+        let checking = std::env::var_os("CROWSHELL_TEST_MONITOR").is_some();
+        if let Some(open) = Hwnd::find_by_class(CLASS).filter(|_| !checking) {
+            if !files.is_empty() && leave(&files).is_ok() {
+                open.post(register(OPEN), 0, 0);
+            }
+            open.activate();
+            return Ok(());
+        }
+        let mut p = Player::new(&r)?;
+        p.files = files;
+        let o = app::Options {
+            class: CLASS,
+            title: "Player".into(),
+            size: SIZE,
+            min: (360.0, 120.0),
+            caption: TITLE_H,
+            backend: Backend::Software,
+        };
+        app::run(o, r, p)?;
+        crow_win32::process::exit_now(0)
+    };
+    match go() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// What workers post when they are done is [`Ev::Ready`]; nothing else uses its message.
+const _: () = assert!(READY != visual::MOUSE && READY != M_ENGINE);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player(n: usize) -> Player {
+        let r = Renderer::new().unwrap();
+        let mut p = Player::new(&r).unwrap();
+        p.store = Store::default();
+        let songs = (0..n).map(|i| Rc::new(Song::plain(Path::new(&format!("{i}.mp3")))));
+        p.queue = songs.collect();
+        p
+    }
+
+    #[test]
+    fn the_order_goes_around() {
+        let mut p = player(3);
+        p.arrange(2);
+        assert_eq!((p.at, p.following()), (Some(2), None));
+        p.store.repeat = Repeat::All;
+        assert_eq!(p.following(), Some(0));
+        // In no order, each is played once, and what was clicked first.
+        p.store.shuffle = true;
+        p.arrange(1);
+        assert_eq!(p.now().unwrap().title, "1");
+        let mut all = p.order.clone();
+        all.sort_unstable();
+        assert_eq!(all, [0, 1, 2]);
+    }
+
+    #[test]
+    fn the_library_is_sorted() {
+        let mut p = player(0);
+        demo(&mut p);
+        assert_eq!((p.albums.len(), p.artists.len()), (10, 8));
+        assert_eq!(p.albums[0].songs.len(), 8);
+        p.go(View::Songs);
+        assert_eq!(p.rows.len(), 80);
+        p.search.set("salt harbour");
+        p.fill();
+        assert_eq!(p.rows.len(), 2);
+        p.search.clear();
+        p.go(View::Films);
+        assert_eq!(p.rows.len(), 3);
+        p.go_back();
+        assert_eq!(p.view, View::Songs);
+        assert_eq!(minutes(3725.0), "1:02:05");
+    }
+}

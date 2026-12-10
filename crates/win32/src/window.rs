@@ -829,6 +829,23 @@ impl Win {
     /// Files can be dropped on the window from now on; they arrive as `WM_DROPFILES`
     /// ([`Msg::dropped_files`]).
     /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-dragacceptfiles>
+    /// Hides the window.
+    pub fn hide(self) {
+        // SAFETY: valid owned window; the return value is the previous visibility state.
+        let _ = unsafe { ShowWindow(self.0.raw(), SW_HIDE) };
+    }
+
+    /// Its parts that are windows of their own ([`WindowKind::Child`]) are left out when it
+    /// is drawn.
+    pub fn clip_children(self) {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, WS_CLIPCHILDREN};
+        // SAFETY: our own live window; one style bit is added.
+        unsafe {
+            let style = GetWindowLongPtrW(self.0.raw(), GWL_STYLE);
+            SetWindowLongPtrW(self.0.raw(), GWL_STYLE, style | WS_CLIPCHILDREN.0 as isize);
+        }
+    }
+
     pub fn accept_files(self) {
         // SAFETY: a plain call on our own window.
         unsafe { windows::Win32::UI::Shell::DragAcceptFiles(self.0.raw(), true) };

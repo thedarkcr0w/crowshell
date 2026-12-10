@@ -137,6 +137,20 @@ pub fn status() -> Status {
     }
 }
 
+/// Keeps the display on while this thread shows something (a film), or not any more.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate>
+pub fn keep_display_on(on: bool) {
+    use windows::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState,
+    };
+    let state = match on {
+        true => ES_CONTINUOUS | ES_DISPLAY_REQUIRED,
+        false => ES_CONTINUOUS,
+    };
+    // SAFETY: plain flags, for the calling thread only.
+    unsafe { SetThreadExecutionState(state) };
+}
+
 /// Tells a window when the display turns on or off, until dropped (`WM_POWERBROADCAST`; see
 /// [`display_on`]).
 /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerpowersettingnotification>

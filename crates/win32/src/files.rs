@@ -636,6 +636,17 @@ pub fn display_name(path: &str) -> Option<String> {
 /// and caches thumbnails): call it from a worker thread with its own COM apartment.
 pub fn thumbnail(path: &str, px: u32) -> Option<Bgra> {
     use windows::Win32::UI::Shell::SIIGBF_RESIZETOFIT;
+    shell_picture(path, px, SIIGBF_RESIZETOFIT)
+}
+
+/// The picture a file has in it (a song's cover, a frame of a film); none when all there is
+/// is an icon. As for [`thumbnail`].
+pub fn picture_in(path: &str, px: u32) -> Option<Bgra> {
+    use windows::Win32::UI::Shell::{SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY};
+    shell_picture(path, px, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY)
+}
+
+fn shell_picture(path: &str, px: u32, how: windows::Win32::UI::Shell::SIIGBF) -> Option<Bgra> {
     let w = crate::wide(path);
     // SAFETY: NUL-terminated path; interfaces are released on drop; the bitmap is deleted by
     // `take_bitmap`.
@@ -648,7 +659,7 @@ pub fn thumbnail(path: &str, px: u32) -> Option<Bgra> {
                     cx: px as i32,
                     cy: px as i32,
                 },
-                SIIGBF_RESIZETOFIT,
+                how,
             )
             .ok()?;
         crate::shell::take_bitmap(hbm)

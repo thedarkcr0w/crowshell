@@ -29,9 +29,10 @@ $dest = Join-Path $env:LOCALAPPDATA 'Programs\CrowShell'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = 'CrowShell'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrowShell'
-$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notepad', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-saver', 'crowfetch'
+$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notepad', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-player', 'crowshell-saver', 'crowfetch'
 $shortcuts = @(
     @{ Name = 'Files'; Exe = 'crowshell-files.exe'; Info = 'CrowShell Files' },
+    @{ Name = 'Player'; Exe = 'crowshell-player.exe'; Info = 'CrowShell Player: music and films' },
     @{ Name = 'Photos'; Exe = 'crowshell-photos.exe'; Info = 'CrowShell Photos' },
     @{ Name = 'Terminal'; Exe = 'crowshell-terminal.exe'; Info = 'CrowShell Terminal' },
     @{ Name = 'Gadgets'; Exe = 'crowshell-gadgets.exe'; Args = '--gallery'; Info = 'CrowShell Gadgets' },

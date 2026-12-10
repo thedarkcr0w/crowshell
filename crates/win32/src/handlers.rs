@@ -25,6 +25,13 @@ const PICTURES: [&str; 10] = [
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".heic", ".avif",
 ];
 
+/// CrowShell's player of music and films.
+const PLAYER: &str = "crowshell-player.exe";
+const SOUNDS: [&str; 16] = [
+    ".mp3", ".m4a", ".aac", ".flac", ".wma", ".wav", ".ogg", ".opus", ".mp4", ".m4v", ".mkv",
+    ".avi", ".wmv", ".mov", ".webm", ".mpg",
+];
+
 /// A program that opens something.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handler {
@@ -83,10 +90,15 @@ fn id_of(h: &IAssocHandler) -> Option<String> {
 
 /// CrowShell's own program for it, when it is next to this one.
 fn ours(assoc: &str) -> Option<Handler> {
-    let exe = std::env::current_exe().ok()?.parent()?.join(PHOTOS);
-    (PICTURES.contains(&assoc) && exe.is_file()).then(|| Handler {
+    let (exe, name) = match assoc {
+        a if PICTURES.contains(&a) => (PHOTOS, "Photos (CrowShell)"),
+        a if SOUNDS.contains(&a) => (PLAYER, "Player (CrowShell)"),
+        _ => return None,
+    };
+    let exe = std::env::current_exe().ok()?.parent()?.join(exe);
+    exe.is_file().then(|| Handler {
         id: exe.to_string_lossy().into_owned(),
-        name: "Photos (CrowShell)".into(),
+        name: name.into(),
     })
 }
 

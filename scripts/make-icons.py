@@ -182,6 +182,12 @@ def crow(d):
     d.ellipse((668, 440, 704, 476), fill=(20, 24, 34, 255))
 
 
+def play(d):
+    d.ellipse((222, 222, 802, 802), outline=WHITE, width=58)
+    d.polygon([(436, 372), (436, 652), (672, 512)], fill=WHITE)
+    line(d, [(436, 372), (672, 512), (436, 652), (436, 372)], 36)
+
+
 def waves(d):
     # Northern lights over a hill.
     for x, top, a in ((300, 330, 150), (430, 240, 220), (560, 300, 255), (690, 220, 190)):
@@ -197,6 +203,7 @@ ICONS = {
     "terminal": ((64, 70, 84), (22, 24, 32), prompt),
     "photos": ((86, 190, 255), (26, 108, 226), mountains),
     "manage": ((170, 132, 255), (98, 66, 205), wrench),
+    "player": ((255, 168, 76), (226, 84, 40), play),
     "saver": ((46, 196, 182), (28, 58, 140), waves),
     "gadgets": ((255, 134, 150), (214, 52, 92), clock),
     "notepad": ((104, 196, 255), (34, 118, 214), lines),
