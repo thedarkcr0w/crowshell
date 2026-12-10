@@ -1967,7 +1967,12 @@ impl Gadget for Watch {
             for (n, d) in now.disks.iter().enumerate() {
                 put(&d.letter.to_string(), wave(0.25, 0.25, n as f32 * 1.7));
             }
-            for (n, (id, g)) in Self::sensors(&now).into_iter().enumerate() {
+            // Their names are also those of other gauges.
+            let sensors = match self.what {
+                What::Sensors => Self::sensors(&now),
+                _ => Vec::new(),
+            };
+            for (n, (id, g)) in sensors.into_iter().enumerate() {
                 put(&id, g.part * wave(0.9, 0.12, n as f32));
             }
         }
