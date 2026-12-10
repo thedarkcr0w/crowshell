@@ -10,6 +10,8 @@
 //!   and drive letters. Formatting and partitioning stay with Windows.
 //! - **Environment** (System Properties' environment variables): yours and the PC's, with
 //!   Path as a list.
+//! - **Registry** (Registry Editor): keys, values, an address bar, searching, exporting; a
+//!   key that is deleted is exported first.
 //!
 //! Every tool reads on worker threads, when it is opened and not before. Whatever changes
 //! something asks for a second click; whatever needs administrator rights says so, and the
@@ -28,6 +30,7 @@ mod disks;
 mod environment;
 mod events;
 mod kit;
+mod registry;
 mod schedule;
 
 use std::process::ExitCode;
@@ -65,7 +68,7 @@ const TIMER_DISARM: usize = 1;
 const TIMER_DEVICES: usize = 2;
 
 /// Glyph, title, other names for the command line.
-const TOOLS: [(char, &str, &[&str]); 5] = [
+const TOOLS: [(char, &str, &[&str]); 6] = [
     (
         '\u{E950}',
         "Devices",
@@ -91,12 +94,14 @@ const TOOLS: [(char, &str, &[&str]); 5] = [
         "Environment",
         &["variables", "environment-variables", "path"],
     ),
+    ('\u{E74C}', "Registry", &["regedit", "registry-editor"]),
 ];
 const DEVICES: usize = 0;
 const EVENTS: usize = 1;
 const SCHEDULE: usize = 2;
 const DISKS: usize = 3;
 const ENVIRONMENT: usize = 4;
+const REGISTRY: usize = 5;
 
 /// Where a tool draws.
 #[derive(Clone, Copy)]
@@ -170,6 +175,7 @@ impl Model {
                 SCHEDULE => schedule::Schedule::new(r).map(|t| Box::new(t) as _),
                 DISKS => Ok(Box::new(disks::Disks::new())),
                 ENVIRONMENT => Ok(Box::new(environment::Environment::new())),
+                REGISTRY => registry::Registry::new(r).map(|t| Box::new(t) as _),
                 _ => unreachable!(),
             };
             match made {
@@ -200,11 +206,12 @@ impl Model {
 
     fn page(size: (f32, f32), title_w: f32) -> Page {
         let x = SIDEBAR_W + PAD;
-        let w = (size.0 - x - PAD).max(0.0);
+        // Smaller windows cut it off: it has no smaller form.
+        let w = (size.0 - x - PAD).max(760.0);
         let left = x + title_w + 24.0;
         Page {
             bar: Rect::new(left, 38.0, (x + w - left).max(0.0), 36.0),
-            body: Rect::new(x, PAGE_Y, w, (size.1 - PAGE_Y - FOOT_H).max(0.0)),
+            body: Rect::new(x, PAGE_Y, w, (size.1 - PAGE_Y - FOOT_H).max(380.0)),
         }
     }
 
@@ -772,6 +779,10 @@ mod tests {
         assert_eq!(tool_by_name("devmgmt.msc"), Some(DEVICES));
         assert_eq!(tool_by_name("Dev"), Some(DEVICES));
         assert_eq!(tool_by_name("eventvwr.msc"), Some(EVENTS));
+        assert_eq!(tool_by_name("tasks"), Some(SCHEDULE));
+        assert_eq!(tool_by_name("diskmgmt.msc"), Some(DISKS));
+        assert_eq!(tool_by_name("environment"), Some(ENVIRONMENT));
+        assert_eq!(tool_by_name("regedit"), Some(REGISTRY));
         assert_eq!(tool_by_name("nope"), None);
         assert_eq!(tool_by_name(""), None);
     }

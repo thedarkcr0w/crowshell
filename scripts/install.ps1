@@ -29,12 +29,13 @@ $dest = Join-Path $env:LOCALAPPDATA 'Programs\CrowShell'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = 'CrowShell'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrowShell'
-$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowfetch'
+$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowfetch'
 $shortcuts = @(
     @{ Name = 'Files'; Exe = 'crowshell-files.exe'; Info = 'CrowShell Files' },
     @{ Name = 'Photos'; Exe = 'crowshell-photos.exe'; Info = 'CrowShell Photos' },
     @{ Name = 'Terminal'; Exe = 'crowshell-terminal.exe'; Info = 'CrowShell Terminal' },
     @{ Name = 'Tasks'; Exe = 'crowshell-tasks.exe'; Info = 'CrowShell Tasks' },
+    @{ Name = 'Manage'; Exe = 'crowshell-manage.exe'; Info = 'CrowShell Manage: devices, events, tasks, disks, environment, registry' },
     @{ Name = 'CrowShell Settings'; Exe = 'crowshell-settings.exe'; Info = 'CrowShell Settings' }
 )
 

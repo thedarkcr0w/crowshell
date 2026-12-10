@@ -347,7 +347,7 @@ impl Value {
                     .bytes()
                     .filter(|b| !b.is_ascii_whitespace() && *b != b',')
                     .collect();
-                if digits.len() % 2 != 0 || !digits.iter().all(u8::is_ascii_hexdigit) {
+                if !digits.len().is_multiple_of(2) || !digits.iter().all(u8::is_ascii_hexdigit) {
                     return Err(WRONG);
                 }
                 digits

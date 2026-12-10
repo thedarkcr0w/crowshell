@@ -3564,6 +3564,11 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_SETTINGCHANGE => {
+                // "Environment", among others: programs started from here get the new
+                // variables, as they do from Explorer.
+                if m.wparam == 0 && m.lparam != 0 {
+                    crow_win32::environment::reload();
+                }
                 if m.wparam == msg::SPI_SETDESKWALLPAPER
                     && let (Some(mon), Some(band)) = (self.mon, self.band)
                 {
