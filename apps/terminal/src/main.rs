@@ -215,6 +215,9 @@ fn run(s: Start) -> crow_win32::Result<()> {
     let named = s.profile.as_deref();
     let profile = named.and_then(|p| profiles::named(&model.profiles, p));
     let mut app = App::new(model);
+    // Not a window that is there for one program: it would take the others' place, and the
+    // program would be run again the next time.
+    app.keeps = s.snapshot.is_none() && !s.quake && !s.embedding && s.run.is_none();
     app.start = match (s.run, profile) {
         (Some(line), _) => {
             let (line, name) = runner(&line);

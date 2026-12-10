@@ -1,7 +1,7 @@
 //! Reading and writing files: what they are encoded in and how their lines end, both kept as
 //! they were found. Slow for large files: on a worker.
 
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -95,6 +95,21 @@ pub fn load(path: &Path) -> std::io::Result<Loaded> {
         encoding,
         eol,
         stamp,
+    })
+}
+
+/// Reads what Notepad kept itself: always UTF-8, whatever it looks like.
+pub fn load_kept(path: &Path) -> std::io::Result<Loaded> {
+    let bytes = std::fs::read(path)?;
+    let (text, encoding, eol) = match String::from_utf8(bytes) {
+        Ok(s) => (Text::from(s), Encoding::Utf8, Eol::Crlf),
+        Err(e) => decode(e.into_bytes()),
+    };
+    Ok(Loaded {
+        text,
+        encoding,
+        eol,
+        stamp: None,
     })
 }
 
@@ -225,20 +240,7 @@ pub fn save(
     encoding: Encoding,
     eol: Eol,
 ) -> Result<Option<SystemTime>, Failed> {
-    if encoding == Encoding::Ansi {
-        // Before the file is emptied.
-        write(text, encoding, eol, &mut std::io::sink())?;
-    }
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    file.set_len(0)?;
-    let mut out = BufWriter::with_capacity(256 * 1024, file);
-    write(text, encoding, eol, &mut out)?;
-    out.flush()?;
-    out.get_ref().sync_all()?;
+    crow_win32::saving::over(path, |mut out| write(text, encoding, eol, &mut out))?;
     Ok(stamp(path))
 }
 
@@ -316,6 +318,11 @@ mod tests {
         let r = save(&p, &Text::from("é\r\n"), Encoding::Utf8, Eol::Crlf);
         assert!(r.unwrap().is_some());
         assert_eq!(std::fs::read(&p).unwrap(), "é\r\n".as_bytes());
+        // What an encoding does not have leaves the file alone.
+        let r = save(&p, &Text::from("日本 😀"), Encoding::Ansi, Eol::Crlf);
+        if r.is_err() {
+            assert_eq!(std::fs::read(&p).unwrap(), "é\r\n".as_bytes());
+        }
         let _ = std::fs::remove_file(&p);
     }
 }

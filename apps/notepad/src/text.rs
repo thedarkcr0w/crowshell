@@ -22,7 +22,7 @@ struct Piece {
 
 impl Piece {
     fn new(src: Arc<String>, a: usize, b: usize) -> Self {
-        let breaks = breaks_in(&src[a..b]);
+        let breaks = breaks_in(&src.as_bytes()[a..b]);
         Self { src, a, b, breaks }
     }
 
@@ -35,8 +35,8 @@ impl Piece {
     }
 }
 
-fn breaks_in(s: &str) -> usize {
-    s.as_bytes().iter().filter(|&&b| b == b'\n').count()
+fn breaks_in(s: &[u8]) -> usize {
+    s.iter().filter(|&&b| b == b'\n').count()
 }
 
 /// The character boundary at or before `at`.
@@ -153,7 +153,9 @@ impl Text {
             if a >= end {
                 break;
             }
-            s.push_str(&p.str()[r.start.max(a) - a..end.min(b) - a]);
+            let p = p.str();
+            let from = floor(p, r.start.max(a) - a);
+            s.push_str(&p[from..floor(p, end.min(b) - a)]);
         }
         s
     }
@@ -172,7 +174,7 @@ impl Text {
             return 0;
         };
         let before: usize = self.pieces[..i].iter().map(|p| p.breaks).sum();
-        before + breaks_in(&self.pieces[i].str()[..o])
+        before + breaks_in(&self.pieces[i].str().as_bytes()[..o])
     }
 
     /// Where a line starts.
@@ -218,8 +220,8 @@ impl Text {
             let p = &mut self.pieces[i];
             let stop = o + (end - start);
             if stop <= p.len() && p.len() + with.len() <= 2 * PIECE {
-                let gone = breaks_in(&p.str()[o..stop]);
-                let new = breaks_in(with);
+                let gone = breaks_in(&p.str().as_bytes()[o..stop]);
+                let new = breaks_in(with.as_bytes());
                 let whole = p.a == 0 && p.b == p.src.len();
                 match Arc::get_mut(&mut p.src).filter(|_| whole) {
                     Some(s) => s.replace_range(o..stop, with),

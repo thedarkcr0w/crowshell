@@ -91,6 +91,8 @@ pub struct App {
     picks: Vec<Cmd>,
     pub start: Vec<What>,
     pub reopen: bool,
+    /// Its tabs are written down when it goes.
+    pub keeps: bool,
     pub inbox: Inbox,
     /// Keeps Windows' programs coming.
     pub server: Option<crow_win32::handoff::Server>,
@@ -131,6 +133,7 @@ impl App {
             picks: Vec::new(),
             start: Vec::new(),
             reopen: false,
+            keeps: false,
             inbox: Inbox::default(),
             server: None,
             snap_size: SNAPSHOT_SIZE,
@@ -1709,6 +1712,13 @@ impl App {
         }
     }
 
+    /// Writes down the tabs, to open them again, when that is wanted.
+    fn keep_tabs(&self) {
+        if self.keeps && self.model.cfg.restore {
+            self.model.session().save();
+        }
+    }
+
     /// `CROWSHELL_SNAPSHOT_OVER=palette|find:text|name|ask|split|tabs`: what a snapshot shows.
     fn pose(&mut self, win: Win, what: &str) {
         for what in what.split(',') {
@@ -2185,10 +2195,13 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            // Windows goes: it destroys no windows before.
+            WM_ENDSESSION if m.wparam != 0 => {
+                self.keep_tabs();
+                Some(0)
+            }
             WM_DESTROY => {
-                if self.model.cfg.restore && self.model.snapshot.is_none() && !self.model.quake {
-                    self.model.session().save();
-                }
+                self.keep_tabs();
                 self.server = None;
                 self.model.tabs.clear();
                 msg::post_quit(0);

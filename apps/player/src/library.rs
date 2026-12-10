@@ -297,7 +297,7 @@ pub fn write_list(name: &str, songs: &[PathBuf]) -> std::io::Result<PathBuf> {
         text.push_str(&s.to_string_lossy());
         text.push('\n');
     }
-    std::fs::write(&f, text)?;
+    crow_win32::saving::over_with(&f, text.as_bytes())?;
     Ok(f)
 }
 

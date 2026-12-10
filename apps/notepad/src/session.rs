@@ -3,9 +3,11 @@
 //! elsewhere, for checks): `session`, and `tab-N.txt` with the unsaved text of tab N.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crow_win32::saving;
 
 use crate::file::{Encoding, Eol};
 use crate::text::Text;
@@ -21,6 +23,8 @@ pub struct Tab {
     pub top: usize,
     /// `tab-N.txt` has its text.
     pub stored: bool,
+    /// When its file was written last, as far as was known.
+    pub stamp: Option<SystemTime>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +99,10 @@ impl Session {
                 ("anchor", Some(t)) => t.anchor = v.parse().unwrap_or(0),
                 ("top", Some(t)) => t.top = v.parse().unwrap_or(0),
                 ("stored", Some(t)) => t.stored = on,
+                ("stamp", Some(t)) => {
+                    let n = v.parse().ok();
+                    t.stamp = n.and_then(|n| UNIX_EPOCH.checked_add(Duration::from_nanos(n)));
+                }
                 _ => {}
             }
         }
@@ -134,14 +142,41 @@ impl Session {
                 t.top,
                 u8::from(t.stored)
             ));
+            let stamp = t.stamp.and_then(|s| s.duration_since(UNIX_EPOCH).ok());
+            if let Some(d) = stamp {
+                s.push_str(&format!("stamp={}\n", d.as_nanos()));
+            }
         }
         s
     }
 
+    /// What was kept. Texts the list of tabs does not tell of (it is damaged, or the PC went
+    /// off before it was written) are tabs of their own.
     pub fn load(dir: &Path) -> Self {
-        std::fs::read_to_string(dir.join("session"))
-            .map(|s| Self::parse(&s))
-            .unwrap_or_default()
+        let b = std::fs::read(dir.join("session")).unwrap_or_default();
+        let mut out = Self::parse(&String::from_utf8_lossy(&b));
+        let mut texts: Vec<u64> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let n = name.to_str()?.strip_prefix("tab-")?.strip_suffix(".txt")?;
+                n.parse().ok().filter(|&n| n != 0 && n < u64::MAX)
+            })
+            .collect();
+        texts.sort_unstable();
+        for id in texts {
+            match out.tabs.iter_mut().find(|t| t.id == id) {
+                Some(t) => t.stored = true,
+                None => out.tabs.push(Tab {
+                    id,
+                    stored: true,
+                    ..Tab::default()
+                }),
+            }
+        }
+        out
     }
 }
 
@@ -159,19 +194,6 @@ pub struct Job {
 /// The newest session that was written, and the newest text of each tab.
 static LAST: Mutex<(u64, BTreeMap<u64, u64>)> = Mutex::new((0, BTreeMap::new()));
 
-/// Writes a file so that there is always a whole one.
-fn whole(
-    path: &Path,
-    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let tmp = path.with_extension("new");
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-    write(&mut f)?;
-    f.flush()?;
-    drop(f);
-    std::fs::rename(&tmp, path)
-}
-
 impl Job {
     /// Writes what is in it and removes the texts of tabs that are gone.
     pub fn run(self, dir: &Path) -> std::io::Result<()> {
@@ -181,7 +203,7 @@ impl Job {
             if last.1.get(id).is_some_and(|&s| s > self.seq) {
                 continue;
             }
-            whole(&tab_file(dir, *id), |f| {
+            saving::whole(&tab_file(dir, *id), |f| {
                 t.pieces().try_for_each(|p| f.write_all(p.as_bytes()))
             })?;
             last.1.insert(*id, self.seq);
@@ -190,7 +212,7 @@ impl Job {
             return Ok(());
         }
         let s = self.session.to_text();
-        whole(&dir.join("session"), |f| f.write_all(s.as_bytes()))?;
+        saving::whole_with(&dir.join("session"), s.as_bytes())?;
         last.0 = self.seq;
         let keep: HashMap<PathBuf, ()> = self
             .session
@@ -214,9 +236,8 @@ impl Job {
 pub fn ask(dir: &Path, files: &[PathBuf]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let s: String = files.iter().map(|p| format!("{}\n", p.display())).collect();
-    whole(&dir.join(format!("open-{}.txt", std::process::id())), |f| {
-        f.write_all(s.as_bytes())
-    })
+    let file = dir.join(format!("open-{}.txt", std::process::id()));
+    saving::whole_with(&file, s.as_bytes())
 }
 
 /// The files others left to be opened.
@@ -256,6 +277,7 @@ mod tests {
                     anchor: 3,
                     top: 5,
                     stored: false,
+                    stamp: UNIX_EPOCH.checked_add(Duration::new(1_790_000_000, 123_456_700)),
                 },
                 Tab {
                     id: 4,
@@ -291,6 +313,13 @@ mod tests {
         job(6, vec![tab(1)], "newer").run(&dir).unwrap();
         assert_eq!(std::fs::read_to_string(tab_file(&dir, 1)).unwrap(), "newer");
         assert!(!tab_file(&dir, 2).exists());
+        assert_eq!(Session::load(&dir).tabs, [tab(1)]);
+        // Without the list of tabs, their texts are still there.
+        for damaged in [&b"\0\0\0\0"[..], b"[tab]\nid=1\nstored=0\n\xFF\xFE"] {
+            std::fs::write(dir.join("session"), damaged).unwrap();
+            assert_eq!(Session::load(&dir).tabs, [tab(1)]);
+        }
+        std::fs::remove_file(dir.join("session")).unwrap();
         assert_eq!(Session::load(&dir).tabs, [tab(1)]);
         ask(&dir, &[r"C:\one.txt".into(), r"C:\two.txt".into()]).unwrap();
         assert_eq!(asked(&dir).len(), 2);

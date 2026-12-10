@@ -1066,7 +1066,7 @@ impl Player {
         let next = self.show_subtitles(cx.r);
         match next.filter(|_| self.playing()) {
             Some(s) => {
-                let ms = s * 1000.0 / f64::from(self.speed);
+                let ms = (s * 1000.0 / f64::from(self.speed)).min(10_000.0);
                 cx.timer(T_SUBS, (ms as u32 + 8).clamp(15, 10_000));
             }
             None => cx.stop(T_SUBS),

@@ -1,9 +1,9 @@
 //! Files: what is in them, and what Write keeps for itself (the files of late, the zoom, and
 //! what was not saved when Windows went off) in `%LOCALAPPDATA%\CrowShell\write`.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use crow_ui::draft::Draft;
 use crow_win32::codepage;
 
 use crate::model::{Doc, Look, Para, Pos, Style};
@@ -140,16 +140,8 @@ pub fn bytes(d: &Doc, f: Format) -> Vec<u8> {
 
 /// Writes a file: a whole new one beside it first, so that there is always one of the two.
 pub fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let write = |p: &Path| -> std::io::Result<()> {
-        // Into the file that is there: what may be done with it stays as it is.
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(p)?;
-        f.write_all(bytes)?;
-        f.sync_all()
-    };
+    // Into the file that is there: what may be done with it stays as it is.
+    let write = |p: &Path| crow_win32::saving::over_with(p, bytes);
     let aside = path.with_extension("crow-saving");
     let safe = path.exists() && write(&aside).is_ok();
     let r = write(path);
@@ -242,19 +234,9 @@ pub fn keep(dir: &Path, recent: &[PathBuf], zoom: f32) {
     }
 }
 
-pub fn keep_unsaved(dir: &Path, d: &Doc) {
-    let _ = std::fs::create_dir_all(dir);
-    if let Err(e) = std::fs::write(dir.join("unsaved.rtf"), bytes(d, Format::Rtf)) {
-        eprintln!("not kept: {e}");
-    }
-}
-
-/// What was not saved the last time, once.
-pub fn take_unsaved(dir: &Path) -> Option<Vec<Para>> {
-    let p = dir.join("unsaved.rtf");
-    let b = std::fs::read(&p).ok()?;
-    let _ = std::fs::remove_file(&p);
-    Some(rtf::read(&b)?.paras)
+/// What a window that is gone had not saved.
+pub fn take_unsaved(d: &Draft) -> Option<Vec<Para>> {
+    d.take(|p| Some(rtf::read(&std::fs::read(p).ok()?)?.paras))
 }
 
 #[cfg(test)]

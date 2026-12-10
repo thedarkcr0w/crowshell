@@ -191,7 +191,10 @@ impl Page {
         };
         let para = &d.paras[p];
         let (left, _) = self.across(para);
-        let u = text.layout.at(x - left, (y - top).clamp(0.0, h - 1.0));
+        // Tiny letters make rows of less than a pixel.
+        let u = text
+            .layout
+            .at(x - left, (y - top).clamp(0.0, (h - 1.0).max(0.0)));
         Pos::new(p, to_byte(&para.text, u))
     }
 
@@ -407,6 +410,18 @@ mod tests {
         let texts = laid.values().filter_map(|l| l.text.as_ref());
         let wide = texts.map(|t| t.layout.size().0);
         assert!(wide.fold(0.0, f32::max) <= SHEET - 2.0 * MARGIN + 1.0);
+    }
+
+    #[test]
+    fn letters_of_no_size() {
+        let r = Renderer::new().unwrap();
+        let mut d = Doc::default();
+        d.restyle(|s| s.size = 2);
+        d.insert("tiny", How::Other);
+        let mut p = Page::new();
+        p.zoom = 0.4;
+        p.settle(&r, &d);
+        assert_eq!(p.at(&d, 300.0, 300.0).p, 0);
     }
 
     #[test]

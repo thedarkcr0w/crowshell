@@ -1,7 +1,8 @@
 //! The one process that has the notes on the screen. Its own window is the notes' button in
 //! the taskbar, as Windows 7's was: they are minimized, restored and brought to the front
 //! with it. It is never seen itself (it is off the screens), but for its picture where
-//! windows are previewed. The program ends with the last note.
+//! windows are previewed. The program ends with the last note, but for a reminder that is
+//! still to come: then it waits for that, with nothing on the screen.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -276,7 +277,9 @@ impl Host {
         if wish == Wish::Arrived {
             self.shared.store.borrow_mut().take_arrived();
         }
-        self.open_all(win);
+        if wish != Wish::SignIn || self.shared.store.borrow().open {
+            self.open_all(win);
+        }
         match wish {
             Wish::Open if self.windows.is_empty() => self.add(win, Note::new(), None),
             Wish::Open => {
@@ -305,10 +308,15 @@ impl Host {
             Wish::Restore(id) => self.restore(win, id),
             Wish::SignIn | Wish::Arrived | Wish::Quit => {}
         }
-        if self.windows.is_empty() {
+        self.arm(win);
+        self.end_if_done();
+    }
+
+    /// Nothing on the screen, and nothing to come.
+    fn end_if_done(&self) {
+        if self.windows.is_empty() && !self.shared.store.borrow().reminds() {
             post_quit(0);
         }
-        self.arm(win);
     }
 
     fn unminimize(&self, win: Win) {
@@ -410,10 +418,18 @@ impl Host {
 
     fn closed(&mut self, win: Win, id: u32) {
         self.windows.remove(&id);
-        if self.windows.is_empty() {
-            return post_quit(0);
-        }
         self.changed(win);
+        self.end_if_done();
+    }
+
+    /// All notes are put away, until they are asked for again (or one has to remind).
+    fn put_away(&mut self, win: Win) {
+        self.shared.store.borrow_mut().set_open(false);
+        // Saved when its window goes.
+        self.windows.clear();
+        self.last = None;
+        self.changed(win);
+        self.end_if_done();
     }
 
     /// Ends the program; the notes are saved when their windows go.
@@ -440,6 +456,10 @@ impl Host {
     fn remind(&mut self, win: Win) {
         let due = self.shared.store.borrow_mut().take_due(store::now());
         for id in &due {
+            if !self.windows.contains_key(id) {
+                self.open(win, *id, None, false);
+                self.changed(win);
+            }
             if let Some(w) = self.windows.get(id) {
                 w.win().post(window::RING, 0, 0);
             }
@@ -510,10 +530,7 @@ impl WindowHandler for Host {
             COLORED => self.changed(win),
             ARM => self.arm(win),
             RAISE | BRING => self.bring(),
-            END => {
-                self.shared.store.borrow_mut().set_open(false);
-                self.end(win);
-            }
+            END => self.put_away(win),
             RESTORE => self.restore(win, id),
             BALLOON => {
                 if let Some(a) = balloon::answer(m.lparam)
@@ -553,10 +570,7 @@ impl WindowHandler for Host {
             WM_PAINT => win.paint(|| ()),
             WM_ERASEBKGND => return Some(1),
             // "Close" at the button in the taskbar.
-            WM_CLOSE => {
-                self.shared.store.borrow_mut().set_open(false);
-                self.end(win);
-            }
+            WM_CLOSE => self.put_away(win),
             WM_DESTROY => {
                 self.shared.host.set(None);
                 self.picture = None;
@@ -590,7 +604,8 @@ pub fn run(wish: Wish) -> crow_win32::Result<()> {
     if came > 0 {
         store.set_open(true);
     }
-    if wish == Wish::SignIn && came == 0 && (!store.open || store.all().next().is_none()) {
+    let none = !store.open || store.all().next().is_none();
+    if wish == Wish::SignIn && came == 0 && none && !store.reminds() {
         return Ok(());
     }
     if let Err(e) = monitor::test_area() {

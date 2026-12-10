@@ -488,6 +488,11 @@ impl Store {
         due
     }
 
+    /// Something is still to be reminded of.
+    pub fn reminds(&self) -> bool {
+        self.all().any(|n| n.remind.is_some())
+    }
+
     /// Takes a thrown away note back.
     pub fn dig(&mut self, id: u32) -> bool {
         let Some(n) = self
@@ -621,8 +626,10 @@ mod tests {
         let gone = s.add(n);
         s.bury(gone);
         assert!(s.take_due(999).is_empty());
+        assert!(s.reminds());
         assert_eq!(s.take_due(1000), [a]);
         assert!(s.take_due(5000).is_empty());
+        assert!(!s.reminds());
     }
 
     #[test]

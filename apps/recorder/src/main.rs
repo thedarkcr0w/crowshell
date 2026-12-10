@@ -185,6 +185,8 @@ impl Window {
                 self.note = Some(if denied {
                     "Windows does not let desktop apps use the microphone (Settings, Privacy)."
                         .into()
+                } else if !empty {
+                    format!("The recording ended early: {}", e.message().trim())
                 } else {
                     format!("No sound came in: {}", e.message().trim())
                 });

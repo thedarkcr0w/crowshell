@@ -40,7 +40,12 @@ pub fn decode(bytes: &[u8]) -> String {
 
 impl Text {
     pub fn new(name: String, bytes: &[u8]) -> Self {
-        let text = decode(&bytes[..bytes.len().min(MOST)]);
+        // Not in the middle of a character: it would not be taken for UTF-8 then.
+        let mut end = bytes.len().min(MOST);
+        while end < bytes.len() && MOST - end < 3 && bytes[end] & 0xC0 == 0x80 {
+            end -= 1;
+        }
+        let text = decode(&bytes[..end]);
         let text = text.replace("\r\n", "\n").replace(['\r', '\u{C}'], "\n");
         let mut lines: Vec<String> = text.split('\n').map(|l| l.replace('\t', "    ")).collect();
         while lines.last().is_some_and(|l| l.trim().is_empty()) {
@@ -147,6 +152,11 @@ mod tests {
         assert_eq!(decode("ä".as_bytes()), "ä");
         let t = Text::new("x".into(), b"one\r\ntwo\tthree\n\n\n");
         assert_eq!(t.lines, ["one", "two    three"]);
+        let t = Text::new(
+            "x".into(),
+            ("a".to_string() + &"é".repeat(MOST / 2)).as_bytes(),
+        );
+        assert!(t.lines[0].ends_with('é'));
 
         let r = Renderer::new().unwrap();
         let area = Area {

@@ -225,6 +225,10 @@ impl Renderer {
             for i in 0..count {
                 let f = decoder.GetFrame(i)?;
                 let (fw, fh) = frame_size(&f)?;
+                // A broken one says it is larger than there is memory for.
+                if u64::from(fw) * u64::from(fh) * 4 > MAX_ANIMATION {
+                    return Ok(None);
+                }
                 let m = f.GetMetadataQueryReader()?;
                 let left = number(&m, "/imgdesc/Left").unwrap_or(0);
                 let top = number(&m, "/imgdesc/Top").unwrap_or(0);

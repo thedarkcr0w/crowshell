@@ -85,7 +85,8 @@ pub enum Ev {
     Ready,
     /// It was minimized: nothing needs to be at hand for drawing.
     Hidden,
-    /// A message of the app's own, or `WM_MOVE`: the window is somewhere else.
+    /// A message of the app's own, or `WM_MOVE`: the window is somewhere else; or
+    /// `WM_TIMECHANGE` and `WM_POWERBROADCAST`: the PC's clock was set, or it was asleep.
     Posted(Msg),
     /// The window is asked to close; wanted means it stays.
     Close,
@@ -745,7 +746,7 @@ impl<A: App> WindowHandler for Host<A> {
                 self.tell(win, Ev::Hidden);
             }
             WM_SIZE | WM_DISPLAYCHANGE => win.invalidate(),
-            WM_MOVE => {
+            WM_MOVE | WM_TIMECHANGE | WM_POWERBROADCAST => {
                 self.tell(win, Ev::Posted(m));
                 return None;
             }
