@@ -138,6 +138,7 @@ impl Shape {
             upright: self.upright(),
             bar: self.bar,
             start: self.start,
+            other: false,
         }
     }
 

@@ -1,5 +1,6 @@
 //! How full the batteries of mice, keyboards and headsets are: for the quick settings, which
-//! ask when they open, and to say once when one gets empty.
+//! ask when they open, for the dock, where the user wants them shown (`bar.rs`), and to say
+//! once when one gets empty.
 //!
 //! Asking takes libraries and device handles that the dock has no use for otherwise, so it
 //! starts itself as `crowshell --batteries`, which prints them and ends. Looking for an empty
@@ -28,6 +29,8 @@ const NO_WINDOW: u32 = 0x0800_0000;
 const PATIENCE: Duration = Duration::from_secs(8);
 
 const FIRST_MS: u32 = 3 * 60_000;
+/// The first time when they are shown on the dock.
+const SHOWN_MS: u32 = 5_000;
 const OFTEN_MS: u32 = 10 * 60_000;
 /// Nothing here has a battery: it may be plugged in later.
 const SELDOM_MS: u32 = 30 * 60_000;
@@ -104,7 +107,8 @@ impl App {
     /// The dock was made.
     pub(crate) fn watch_batteries(&mut self, win: Win) {
         if self.measure.is_none() {
-            win.set_timer(TIMER, FIRST_MS);
+            let shown = self.shows_batteries();
+            win.set_timer(TIMER, if shown { SHOWN_MS } else { FIRST_MS });
         }
     }
 
@@ -113,9 +117,11 @@ impl App {
         win.kill_timer(TIMER);
         win.set_timer(TIMER, OFTEN_MS);
         let away = crow_win32::input::idle().is_none_or(|t| t > AWAY);
-        if !self.settings.battery_banners || away || !self.fullscreen.is_empty() {
+        let wanted = self.settings.battery_banners || self.shows_batteries();
+        if !wanted || away || !self.fullscreen.is_empty() {
             return;
         }
+        self.dock.more.asked = Some(std::time::Instant::now());
         let found = self.batteries.found.clone();
         ask(move |all| {
             if let Ok(mut f) = found.lock() {
@@ -131,6 +137,10 @@ impl App {
         if all.is_empty() {
             win.kill_timer(TIMER);
             win.set_timer(TIMER, SELDOM_MS);
+        }
+        self.show_batteries(win, &all);
+        if !self.settings.battery_banners {
+            return;
         }
         if !self.fullscreen.is_empty() || self.settings.quiet {
             return; // said at the next look

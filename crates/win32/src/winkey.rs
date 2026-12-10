@@ -153,6 +153,9 @@ pub enum Action {
     Language,
     /// Win+Shift+1 ... 9, 0: another window of the dock's app at this position.
     NewWindow(u8),
+    /// Caps Lock or Num Lock was pressed (told while [`set_lock_keys`] is on; the key goes on
+    /// to Windows).
+    LockKey,
     /// Win+L: lock. Not left to Windows: pressing it for the user (the replay) may not count.
     Lock,
 }
@@ -217,6 +220,7 @@ impl Action {
             71 => Action::Gadgets,
             72 => Action::SwitchStay,
             73 => Action::Language,
+            43 => Action::LockKey,
             100..=109 => Action::DockApp((w - 100) as u8),
             120..=129 => Action::NewWindow((w - 120) as u8),
             _ => return None,
@@ -283,6 +287,7 @@ impl Action {
             Action::Gadgets => 71,
             Action::SwitchStay => 72,
             Action::Language => 73,
+            Action::LockKey => 43,
             Action::DockApp(i) => 100 + (i as usize).min(9),
             Action::NewWindow(i) => 120 + (i as usize).min(9),
         }
@@ -636,6 +641,13 @@ const MSG_MOUSE: u32 = WM_APP + 6;
 
 static PRINT_SCREEN: AtomicBool = AtomicBool::new(true);
 
+static LOCK_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// Tells when Caps Lock or Num Lock is pressed ([`Action::LockKey`]).
+pub fn set_lock_keys(on: bool) {
+    LOCK_KEYS.store(on, Ordering::SeqCst);
+}
+
 /// Print Screen is the screenshot tool's, or Windows'.
 pub fn set_print_screen(on: bool) {
     PRINT_SCREEN.store(on, Ordering::SeqCst);
@@ -876,6 +888,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                         PostThreadMessageW(tid, MSG_MOUSE, WPARAM(want.into()), LPARAM(0))
                     };
                 }
+            }
+            if !pressed
+                && matches!(code, 0x14 | 0x90) // VK_CAPITAL, VK_NUMLOCK
+                && LOCK_KEYS.load(Ordering::Relaxed)
+            {
+                let key = WPARAM(Action::LockKey.to_wparam());
+                // SAFETY: a plain message to our hook thread.
+                let _ = unsafe { PostThreadMessageW(tid, MSG_NOTIFY, key, LPARAM(0)) };
             }
             // Volume and media keys: the dock applies them and shows its pop-up. Presses (and
             // auto-repeats) are posted; releases are swallowed too.
@@ -1283,11 +1303,11 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=42).chain(60..=73).chain(100..=109).chain(120..=129) {
+        for w in (0..=43).chain(60..=73).chain(100..=109).chain(120..=129) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(43), None);
+        assert_eq!(Action::from_wparam(44), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));

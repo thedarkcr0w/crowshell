@@ -101,6 +101,7 @@ mod desktop_page;
 mod developer_page;
 mod display_more;
 mod display_page;
+mod dock_items;
 mod dock_page;
 mod elevate;
 mod encryption_page;

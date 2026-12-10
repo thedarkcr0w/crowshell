@@ -26,7 +26,7 @@ const DOCK: i32 = 3038;
 const ALL: i32 = 3040;
 
 /// Menu items: how to use the displays.
-const PROJECT: usize = 7000;
+const PROJECT: usize = 8000;
 
 #[derive(Default)]
 pub struct Shortcuts {

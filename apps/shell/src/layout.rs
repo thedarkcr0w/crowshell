@@ -4,13 +4,19 @@
 //! | PAD | start | apps ... | GAP | sep | GAP | media | GAP | tray | GAP | status | GAP | hdr | GAP | date | GAP | clock | PAD |
 //! ```
 //!
+//! The cards after the separator are in the user's order ([`Parts::order`]), with those that
+//! are extra ([`Parts::extra`]); a place to search may follow Start.
+//!
 //! On the left or right edge of the screen the same goes from top to bottom. A bar along the
 //! whole edge keeps the part from the separator on at its far end, and the apps at its start
 //! or in its middle.
 //!
-//! When the apps do not fit, labels get shorter, and then the trailing apps are not shown (no
-//! overflow menu yet).
+//! When the apps do not fit, labels get shorter and then go, then the extra cards and the place
+//! to search, and then the trailing apps are not shown (no overflow menu yet).
 
+use std::borrow::Cow;
+
+use crow_config::bar::Card;
 use crow_render::Rect;
 
 use crate::theme::{BAR_H, GAP, PAD_X, PAD_Y, TILE};
@@ -33,6 +39,10 @@ const HDR_H: f32 = 34.0;
 pub const UPRIGHT_W: f32 = 70.0;
 /// How long the strip at the end is that shows the desktop, when it is drawn.
 pub const DESKTOP_W: f32 = 16.0;
+/// How much of the dock the line between pinned and other apps takes.
+pub const SPLIT_W: f32 = 9.0;
+/// How long a button of the media card is, beside its end.
+pub const MEDIA_BUTTON: f32 = 26.0;
 
 /// How long what is on the dock is, along it. 0 leaves a card out.
 #[derive(Clone, Debug, Default)]
@@ -52,6 +62,97 @@ pub struct Parts {
     pub clock: f32,
     /// The strip that shows the desktop is always seen, not only where the bar ends.
     pub desktop: bool,
+    /// Room between apps, more than there is anyway.
+    pub apart: f32,
+    /// The line between pinned and other apps is after so many.
+    pub split: Option<usize>,
+    /// No Start tile.
+    pub no_start: bool,
+    /// No chevron of the background apps.
+    pub no_tray: bool,
+    /// The place to search.
+    pub search: f32,
+    /// Previous and next are on the media card.
+    pub media_buttons: bool,
+    /// One of the two on the network and volume card is not there.
+    pub no_network: bool,
+    pub no_volume: bool,
+    /// Cards that are not there by themselves.
+    pub extra: Vec<(Card, f32)>,
+    /// The cards' order; empty: the usual one.
+    pub order: Vec<Card>,
+}
+
+impl Parts {
+    fn cards(&self) -> Vec<Card> {
+        match self.order.is_empty() {
+            true => Card::ALL.to_vec(),
+            false => self.order.clone(),
+        }
+    }
+
+    fn card(&self, card: Card, upright: bool) -> f32 {
+        match card {
+            Card::Media => self.media,
+            Card::Tray => match self.no_tray {
+                true => 0.0,
+                false => TRAY_W,
+            },
+            Card::Icons => icons_len(self),
+            Card::Pc => self.pc,
+            Card::Language => language_len(self),
+            Card::Status => self.volume,
+            Card::Hdr => hdr_len(self, upright),
+            Card::Date => self.date,
+            Card::Clock => self.clock,
+            _ => self.extra.iter().find(|e| e.0 == card).map_or(0.0, |e| e.1),
+        }
+    }
+
+    /// Where the first app is.
+    fn first(&self) -> f32 {
+        let mut at = PAD_X;
+        if !self.no_start {
+            at += TILE + self.gap();
+        }
+        if self.search > 0.0 {
+            at += self.search + GAP;
+        }
+        at
+    }
+
+    fn gap(&self) -> f32 {
+        APP_GAP + self.apart
+    }
+
+    /// How long all of it is with apps as short as `app` says.
+    fn len(&self, upright: bool, app: impl Fn(f32) -> f32) -> f32 {
+        let apps = self.apps.iter().map(|a| app(a.0) + self.gap());
+        let split = if self.split.is_some() { SPLIT_W } else { 0.0 };
+        self.first() + apps.sum::<f32>() - self.gap() + split + tail(self, upright)
+    }
+
+    /// Without the extra things that the apps, as icons, have no room beside.
+    fn fitted(&self, room: Room) -> Cow<'_, Self> {
+        let mut p = Cow::Borrowed(self);
+        let full = |p: &Self| p.len(room.upright, |min| min.min(TILE)) > room.len;
+        // What can be missed best goes first.
+        use Card::*;
+        for card in [Uptime, Focus, Locks, Speed, Batteries] {
+            if full(&p) && p.extra.iter().any(|e| e.0 == card) {
+                p.to_mut().extra.retain(|e| e.0 != card);
+            }
+            if card == Locks && p.search > 0.0 && full(&p) {
+                p.to_mut().search = 0.0;
+            }
+        }
+        p
+    }
+
+    /// The line before app `i`, and after the ones before it.
+    fn split_at(&self, i: usize) -> bool {
+        i > 0 && i < self.apps.len() && self.split == Some(i)
+    }
 }
 
 /// The room there is, and how the dock stands in it.
@@ -65,6 +166,18 @@ pub struct Room {
     pub bar: bool,
     /// The apps of a bar are at its start, not in its middle.
     pub start: bool,
+    /// Not the main dock, but one on another display.
+    pub other: bool,
+}
+
+impl Room {
+    /// On another display.
+    pub fn other(self) -> Self {
+        Self {
+            other: true,
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +209,14 @@ pub struct Layout {
     /// The very end, which shows the desktop.
     pub desktop: Rect,
     pub desktop_shown: bool,
+    /// The line between pinned and other apps, when there is one.
+    pub split: Option<Rect>,
+    /// The place to search; zero width without it.
+    pub search: Rect,
+    /// The media card's buttons: previous and next.
+    pub media_buttons: Option<[Rect; 2]>,
+    /// Cards that are not there by themselves.
+    pub extra: Vec<(Card, Rect)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,6 +234,10 @@ pub enum Hit {
     Date,
     Clock,
     Desktop,
+    Search,
+    MediaBack,
+    MediaNext,
+    Extra(Card),
 }
 
 /// A card and the gap after it.
@@ -139,33 +264,24 @@ fn language_len(p: &Parts) -> f32 {
 /// What the cards from the separator on need, the bar's end included.
 fn tail(p: &Parts, upright: bool) -> f32 {
     let end = if p.desktop { GAP + DESKTOP_W } else { PAD_X };
-    let hdr = hdr_len(p, upright);
-    let cards = and_gap(p.media)
-        + and_gap(TRAY_W)
-        + and_gap(icons_len(p))
-        + and_gap(p.pc)
-        + and_gap(language_len(p))
-        + and_gap(p.volume)
-        + and_gap(hdr)
-        + and_gap(p.date);
-    GAP + 1.0 + GAP + cards + p.clock + end
+    let cards = p.cards().into_iter().map(|c| and_gap(p.card(c, upright)));
+    GAP + 1.0 + GAP + (cards.sum::<f32>() - GAP).max(0.0) + end
 }
-
-/// Where the first app is.
-const FIRST: f32 = PAD_X + TILE + APP_GAP;
 
 impl Layout {
     /// Whether every app has room, with the labels as short as they may be.
     pub fn fits(p: &Parts, room: Room) -> bool {
-        let apps: f32 = p.apps.iter().map(|a| a.0 + APP_GAP).sum();
-        FIRST + apps - APP_GAP + tail(p, room.upright) <= room.len
+        p.fitted(room).len(room.upright, |min| min) <= room.len
     }
 
     pub fn new(p: &Parts, room: Room) -> Self {
+        let p = &*p.fitted(room);
         let tail = tail(p, room.upright);
-        let avail = (room.len - FIRST - tail).max(0.0);
+        let (first, gap) = (p.first(), p.gap());
+        let avail = (room.len - first - tail).max(0.0);
         let sum = |f: fn(&(f32, f32)) -> f32| {
-            p.apps.iter().map(|a| f(a) + APP_GAP).sum::<f32>() - APP_GAP
+            p.apps.iter().map(|a| f(a) + gap).sum::<f32>() - gap
+                + if p.split.is_some() { SPLIT_W } else { 0.0 }
         };
         let (short, long) = (sum(|a| a.0), sum(|a| a.1));
         let k = if long > short {
@@ -173,18 +289,30 @@ impl Layout {
         } else {
             0.0
         };
+        // Not even the shortest labels fit: icons.
+        let icons = avail < short;
         // The apps from the start on, as many as there is room for.
         let mut tiles: Vec<(f32, f32)> = Vec::new();
-        let mut at = FIRST;
-        for (min, want) in &p.apps {
-            let len = (min + (want - min) * k).floor();
-            if at + len > FIRST + avail + 0.5 {
+        let mut split = None;
+        let mut at = first;
+        for (i, (min, want)) in p.apps.iter().enumerate() {
+            let len = match icons {
+                true => TILE.min(*min),
+                false => (min + (want - min) * k).floor(),
+            };
+            let line = if p.split_at(i) { SPLIT_W } else { 0.0 };
+            if at + line + len > first + avail + 0.5 {
                 break;
             }
+            if line > 0.0 {
+                split = Some(at + (line - gap) / 2.0);
+                at += line;
+            }
             tiles.push((at, len));
-            at += len + APP_GAP;
+            at += len + gap;
         }
-        let end = tiles.last().map_or(PAD_X + TILE, |t| t.0 + t.1);
+        let none = first - if p.search > 0.0 { GAP } else { gap };
+        let end = tiles.last().map_or(none.max(PAD_X), |t| t.0 + t.1);
         let len = if room.bar {
             room.len.max(end + tail)
         } else {
@@ -206,11 +334,14 @@ impl Layout {
             }
         };
         let mut at = len - tail + GAP;
-        let sep = if room.upright {
-            Rect::new((UPRIGHT_W - SEP_H) / 2.0, at, SEP_H, 1.0)
-        } else {
-            Rect::new(at, (BAR_H - SEP_H) / 2.0, 1.0, SEP_H)
+        let line = |at: f32| {
+            if room.upright {
+                Rect::new((UPRIGHT_W - SEP_H) / 2.0, at, SEP_H, 1.0)
+            } else {
+                Rect::new(at, (BAR_H - SEP_H) / 2.0, 1.0, SEP_H)
+            }
         };
+        let sep = line(at);
         at += 1.0 + GAP;
         let mut next = |len: f32| {
             let r = if len > 0.0 {
@@ -221,16 +352,31 @@ impl Layout {
             at += and_gap(len);
             r
         };
-        let media = next(p.media);
-        let tray = next(TRAY_W);
-        let icons = next(icons_len(p));
-        let pc = next(p.pc);
-        let language = next(language_len(p));
-        let volume = next(p.volume);
-        let hdr = next(hdr_len(p, room.upright));
-        let date = next(p.date);
-        let clock = next(p.clock);
-        let network = if room.upright {
+        let cards: Vec<(Card, Rect)> = (p.cards().into_iter())
+            .map(|c| (c, next(p.card(c, room.upright))))
+            .collect();
+        let nowhere = Rect::new(0.0, 0.0, 0.0, 0.0);
+        let of = |card: Card| cards.iter().find(|c| c.0 == card).map_or(nowhere, |c| c.1);
+        let icons = of(Card::Icons);
+        let volume = of(Card::Status);
+        let media = of(Card::Media);
+        // Their own end of the card, or its lower part.
+        let media_buttons = (p.media_buttons && media.w > 0.0).then(|| {
+            [2.0, 1.0].map(|n| {
+                if room.upright {
+                    let w = media.w / 2.0;
+                    Rect::new(media.right() - n * w, media.bottom() - 24.0, w, 24.0)
+                } else {
+                    let x = media.right() - 4.0 - n * MEDIA_BUTTON;
+                    Rect::new(x, media.y, MEDIA_BUTTON, media.h)
+                }
+            })
+        });
+        let network = if p.no_network {
+            Rect::new(volume.x, volume.y, 0.0, volume.h)
+        } else if p.no_volume {
+            volume
+        } else if room.upright {
             Rect::new(volume.x, volume.y, volume.w / 2.0, volume.h)
         } else {
             Rect::new(volume.x, volume.y, NETWORK_W.min(volume.w), volume.h)
@@ -254,23 +400,35 @@ impl Layout {
         Self {
             len,
             upright: room.upright,
-            start: cell(PAD_X + shift, TILE),
+            start: match p.no_start {
+                true => nowhere,
+                false => cell(PAD_X + shift, TILE),
+            },
+            search: match p.search > 0.0 {
+                true => cell(first - GAP - p.search + shift, p.search),
+                false => nowhere,
+            },
+            split: split.map(|at| line(at + shift)),
+            media_buttons,
+            extra: (cards.iter().copied())
+                .filter(|(c, r)| c.extra() && r.w > 0.0)
+                .collect(),
             apps: tiles
                 .into_iter()
                 .map(|(at, len)| cell(at + shift, len))
                 .collect(),
             sep,
             media,
-            tray,
             tray_icons,
-            language,
-            pc,
+            language: of(Card::Language),
+            tray: of(Card::Tray),
+            pc: of(Card::Pc),
             volume,
             network,
-            hdr,
+            hdr: of(Card::Hdr),
             hdr_on: p.hdr,
-            date,
-            clock,
+            date: of(Card::Date),
+            clock: of(Card::Clock),
             desktop,
             desktop_shown: p.desktop,
         }
@@ -292,8 +450,20 @@ impl Layout {
         if let Some(i) = self.tray_icons.iter().position(|r| r.contains(x, y)) {
             return Some(Hit::TrayIcon(i));
         }
+        if let Some([back, next]) = &self.media_buttons {
+            if back.contains(x, y) {
+                return Some(Hit::MediaBack);
+            }
+            if next.contains(x, y) {
+                return Some(Hit::MediaNext);
+            }
+        }
+        if let Some((c, _)) = self.extra.iter().find(|(_, r)| r.contains(x, y)) {
+            return Some(Hit::Extra(*c));
+        }
         let cards = [
             (&self.start, Hit::Start),
+            (&self.search, Hit::Search),
             (&self.media, Hit::Media),
             (&self.tray, Hit::Tray),
             (&self.pc, Hit::Pc),
@@ -315,26 +485,67 @@ impl Layout {
     pub fn stops(&self) -> Vec<Hit> {
         let apps = (0..self.apps.len()).map(Hit::App);
         let icons = (0..self.tray_icons.len()).map(Hit::TrayIcon);
-        let all = core::iter::once(Hit::Start)
-            .chain(apps)
-            .chain([Hit::Media, Hit::Tray])
-            .chain(icons)
-            .chain([
-                Hit::Pc,
-                Hit::Language,
-                Hit::Volume,
-                Hit::Hdr,
-                Hit::Date,
-                Hit::Clock,
-            ]);
-        all.filter(|h| self.rect_of(*h).is_some_and(|r| r.w > 0.0))
-            .collect()
+        let extra = self.extra.iter().map(|(c, _)| Hit::Extra(*c));
+        let cards = [
+            Hit::Start,
+            Hit::Search,
+            Hit::Media,
+            Hit::MediaBack,
+            Hit::MediaNext,
+            Hit::Tray,
+            Hit::Pc,
+            Hit::Language,
+            Hit::Volume,
+            Hit::Hdr,
+            Hit::Date,
+            Hit::Clock,
+        ];
+        let all = cards.into_iter().chain(apps).chain(icons).chain(extra);
+        let mut v: Vec<(f32, Hit)> = all
+            .filter_map(|h| Some((self.part(h).filter(|r| r.w > 0.0)?, h)))
+            .map(|(r, h)| (if self.upright { r.y } else { r.x }, h))
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.into_iter().map(|(_, h)| h).collect()
     }
 
-    /// Where a part is.
+    /// Where a part is; of one that is not shown, where the next best is.
     pub fn rect_of(&self, hit: Hit) -> Option<Rect> {
+        let r = self.part(hit)?;
+        if r.w > 0.0 {
+            return Some(r);
+        }
+        let instead = match hit {
+            Hit::Start => [self.search, self.sep, self.clock],
+            _ => [self.clock, self.volume, self.sep],
+        };
+        instead.into_iter().find(|r| r.w > 0.0)
+    }
+
+    /// The numbers: what is drawn anew when they change.
+    pub fn numbers(&self) -> Rect {
+        let speed = self.part(Hit::Extra(Card::Speed)).filter(|r| r.w > 0.0);
+        match (self.pc.w > 0.0, speed) {
+            (_, None) => self.pc,
+            (false, Some(s)) => s,
+            (true, Some(s)) => {
+                let (x, y) = (self.pc.x.min(s.x), self.pc.y.min(s.y));
+                let (r, b) = (
+                    self.pc.right().max(s.right()),
+                    self.pc.bottom().max(s.bottom()),
+                );
+                Rect::new(x, y, r - x, b - y)
+            }
+        }
+    }
+
+    fn part(&self, hit: Hit) -> Option<Rect> {
         Some(match hit {
             Hit::Start => self.start,
+            Hit::Search => self.search,
+            Hit::MediaBack => self.media_buttons?[0],
+            Hit::MediaNext => self.media_buttons?[1],
+            Hit::Extra(c) => self.extra.iter().find(|e| e.0 == c)?.1,
             Hit::App(i) => *self.apps.get(i)?,
             Hit::Media => self.media,
             Hit::Tray => self.tray,
@@ -366,7 +577,7 @@ mod tests {
             hdr,
             date: 120.0,
             clock: 70.0,
-            desktop: false,
+            ..Default::default()
         }
     }
 
@@ -436,6 +647,12 @@ mod tests {
         assert_eq!(l.tray_icons[0].x, l.tray.right() + GAP);
         assert_eq!(l.hit(l.tray_icons[2].x + 1.0, 20.0), Some(Hit::TrayIcon(2)));
         assert_eq!(l.hit(l.language.x + 1.0, 20.0), Some(Hit::Language));
+        // They go where the user wants them.
+        p.order = vec![Card::Language, Card::Clock, Card::Icons];
+        let other = Layout::new(&p, room(2000.0));
+        assert!(other.language.x < other.clock.x && other.clock.x < other.tray_icons[0].x);
+        let stops = other.stops();
+        assert_eq!(stops.last(), Some(&Hit::TrayIcon(2)));
         let stops = l.stops();
         assert_eq!((stops[0], stops[1]), (Hit::Start, Hit::App(0)));
         assert!(stops.contains(&Hit::TrayIcon(2)) && stops.contains(&Hit::Language));
@@ -480,6 +697,90 @@ mod tests {
     }
 
     #[test]
+    fn cards_are_in_the_order_and_number_wanted() {
+        let mut p = parts(2, Some(true));
+        let usual = Layout::new(&p, room(2000.0));
+        p.extra = vec![(Card::Speed, 90.0)];
+        let more = Layout::new(&p, room(2000.0));
+        assert_eq!(more.len, usual.len + 90.0 + GAP);
+        let (_, speed) = more.extra[0];
+        assert_eq!(speed.x, more.tray.right() + GAP);
+        assert_eq!(more.hit(speed.x + 1.0, 20.0), Some(Hit::Extra(Card::Speed)));
+        // The numbers are drawn together.
+        assert_eq!(more.numbers(), speed);
+        p.pc = 100.0;
+        let both = Layout::new(&p, room(2000.0));
+        assert!(both.numbers().x < both.pc.x && both.numbers().right() == both.pc.right());
+
+        // The clock first, the date and the chevron not at all.
+        p.order = vec![Card::Clock, Card::Media, Card::Status, Card::Hdr];
+        (p.date, p.no_tray) = (0.0, true);
+        let l = Layout::new(&p, room(2000.0));
+        assert_eq!(l.clock.x, l.sep.right() + GAP);
+        assert_eq!(l.hdr.right() + PAD_X, l.len);
+        assert_eq!((l.date.w, l.tray.w), (0.0, 0.0));
+        // What would open from the date opens from the clock.
+        assert_eq!(l.rect_of(Hit::Date), Some(l.clock));
+    }
+
+    #[test]
+    fn extra_cards_go_before_apps_do() {
+        let mut p = parts(10, None);
+        p.extra = vec![(Card::Uptime, 100.0), (Card::Batteries, 100.0)];
+        p.search = 150.0;
+        let usual = Layout::new(&parts(10, None), room(2000.0)).len;
+        let l = Layout::new(&p, room(usual + 110.0));
+        assert_eq!(l.apps.len(), 10);
+        assert_eq!((l.extra.len(), l.search.w), (1, 0.0));
+        assert_eq!(l.extra[0].0, Card::Batteries);
+        assert!(l.len <= usual + 110.0);
+        let none = Layout::new(&p, room(usual));
+        assert!(none.extra.is_empty() && none.apps.len() == 10);
+    }
+
+    #[test]
+    fn start_may_go_and_a_place_to_search_come() {
+        let mut p = parts(3, None);
+        let usual = Layout::new(&p, room(2000.0));
+        p.no_start = true;
+        let l = Layout::new(&p, room(2000.0));
+        assert_eq!(l.apps[0].x, PAD_X);
+        assert_eq!(l.len, usual.len - TILE - APP_GAP);
+        assert_eq!(l.hit(PAD_X + 1.0, 20.0), Some(Hit::App(0)));
+        (p.no_start, p.search) = (false, 150.0);
+        let l = Layout::new(&p, room(2000.0));
+        assert_eq!(l.search.x, l.start.right() + APP_GAP);
+        assert_eq!(l.apps[0].x, l.search.right() + GAP);
+        assert_eq!(l.hit(l.search.x + 1.0, 20.0), Some(Hit::Search));
+        // With no apps and nothing at all.
+        p.apps.clear();
+        let l = Layout::new(&p, room(2000.0));
+        assert_eq!(l.sep.x, l.search.right() + GAP);
+        let none = Parts {
+            no_start: true,
+            no_tray: true,
+            ..Default::default()
+        };
+        let l = Layout::new(&none, room(2000.0));
+        assert!(l.len > 0.0 && l.rect_of(Hit::Clock).is_some());
+    }
+
+    #[test]
+    fn a_line_parts_the_pinned_apps() {
+        let mut p = parts(4, None);
+        let usual = Layout::new(&p, room(2000.0));
+        (p.split, p.apart) = (Some(2), 4.0);
+        let l = Layout::new(&p, room(2000.0));
+        let line = l.split.unwrap();
+        assert!(line.x > l.apps[1].right() && line.right() < l.apps[2].x);
+        let middle = (l.apps[1].right() + l.apps[2].x) / 2.0;
+        assert!((line.x - middle).abs() <= 1.5, "{line:?} {middle}");
+        assert_eq!(l.len, usual.len + SPLIT_W + 4.0 * 4.0);
+        p.split = Some(4); // nothing after it
+        assert!(Layout::new(&p, room(2000.0)).split.is_none());
+    }
+
+    #[test]
     fn labels_get_shorter_before_apps_go() {
         let mut p = parts(4, None);
         p.apps = vec![(60.0, 180.0); 4];
@@ -489,5 +790,10 @@ mod tests {
         assert_eq!(narrow.apps.len(), 4);
         assert!(narrow.apps[0].w < 180.0 && narrow.apps[0].w >= 60.0);
         assert!(narrow.len <= 1000.0);
+        // Then icons, and only then some of the apps go.
+        p.apps = vec![(72.0, 180.0); 9];
+        let full = Layout::new(&p, room(1000.0));
+        assert_eq!(full.apps.len(), 9);
+        assert!(full.apps.iter().all(|r| r.w == TILE) && full.len <= 1000.0);
     }
 }

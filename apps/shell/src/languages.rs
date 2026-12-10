@@ -11,8 +11,8 @@ use crate::layout::Hit;
 use crate::{App, TIMER_LANGUAGE, osd};
 
 /// Menu items: the keyboards.
-const PICK: usize = 7100;
-const END: usize = 7150;
+const PICK: usize = 8100;
+const END: usize = 8150;
 /// After the keys, until the app has taken the change.
 const WAIT_MS: u32 = 120;
 

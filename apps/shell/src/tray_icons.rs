@@ -46,6 +46,7 @@ impl App {
     pub(crate) fn on_dock_icon(&self, program: Option<&str>) -> bool {
         let chosen = &self.settings.tray_apps;
         !chosen.is_empty()
+            && self.settings.bar.cards.shows(crow_config::bar::Card::Icons)
             && program.is_some_and(|p| {
                 let key = trayapps::key(p);
                 chosen.iter().any(|c| c.eq_ignore_ascii_case(&key))
