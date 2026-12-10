@@ -361,6 +361,15 @@ impl Row {
         }
     }
 
+    /// A lifetime count that has not moved: its lowest, highest and average say nothing.
+    pub fn settled(&self) -> bool {
+        self.min == self.max
+            && matches!(
+                self.unit(),
+                Some(Unit::Hours | Unit::Terabytes | Unit::Count)
+            )
+    }
+
     pub fn number(&self) -> Option<f64> {
         match self.value {
             Value::Num(v, _) => Some(v),

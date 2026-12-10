@@ -523,7 +523,9 @@ impl Model {
             Some((w, h)) => heat_color(v as f32, w, h),
             None => TEXT,
         };
-        if let Some((x, w)) = cols.graph {
+        if let Some((x, w)) = cols.graph
+            && !row.settled()
+        {
             let g = Rect::new(x, r.y + 5.0, w - 18.0, r.h - 10.0);
             let line = match row.heat {
                 Some(_) => color(row.number().unwrap_or(0.0)).with_alpha(0.8),
@@ -536,7 +538,9 @@ impl Model {
             Some(v) => cell(c, &now, cols.now, color(v)),
             None => cell(c, &now, cols.now, FAINT),
         }
-        if let (Some(avg), Some(u)) = (row.average(), row.unit()) {
+        if let (Some(avg), Some(u)) = (row.average(), row.unit())
+            && !row.settled()
+        {
             let dim = |v: f64| match row.heat {
                 Some(_) => color(v).with_alpha(0.8),
                 None => MUTED,

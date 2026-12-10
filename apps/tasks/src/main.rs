@@ -41,7 +41,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chrome;
+mod columns;
 mod list;
+mod pane_tabs;
 mod perf_details;
 mod perf_page;
 mod sampler;
@@ -128,6 +130,7 @@ enum Hit {
     Device(perf_page::Device),
     Setting(settings_page::Choice),
     Sensors(sensors::Hit),
+    PaneTab(pane_tabs::Tab),
     /// The Run new task flyout.
     RunField,
     RunGo,
@@ -200,6 +203,8 @@ struct Model {
     startup: Option<sysviews::StartupView>,
     settings: crow_config::Settings,
     sensors: sensors::State,
+    extras: columns::State,
+    pane: pane_tabs::State,
     /// The window, once there is one: workers post to it.
     win: Option<Win>,
 }
@@ -266,6 +271,8 @@ impl Model {
             startup: None,
             settings,
             sensors,
+            extras: Default::default(),
+            pane: Default::default(),
             win: None,
         };
         m.open_page(page);
@@ -278,6 +285,7 @@ impl Model {
         self.perf
             .sample(&self.sampler, self.page == Page::Performance);
         self.sensors_tick();
+        self.sample_extras();
         if let Some(v) = &mut self.services {
             v.refresh();
         }
@@ -290,6 +298,7 @@ impl Model {
         {
             self.selected = None;
         }
+        self.refresh_pane(false);
     }
 
     fn refresh_view(&mut self) {
@@ -304,6 +313,7 @@ impl Model {
                 expanded: &self.expanded,
             },
         );
+        self.sort_by_extra();
         if let Some(v) = &mut self.services {
             v.table.set_query(&self.query);
         }
@@ -516,6 +526,7 @@ impl Model {
             Some(_) => {}
             None => self.selected_user = None,
         }
+        self.refresh_pane(false);
     }
 
     /// Opens or closes an app or user group.
@@ -750,7 +761,29 @@ impl App {
         w.win().post(crow_ui::menu::SHOW, 0, 0);
     }
 
+    /// The header's menu: which columns Details shows.
+    fn column_menu(&mut self, win: Win, at: (i32, i32)) {
+        if self.menu.is_none() {
+            self.menu = create_menu().ok();
+        }
+        let Some((w, _, mailbox)) = &self.menu else {
+            return;
+        };
+        *mailbox.borrow_mut() = Some(crow_ui::menu::Request {
+            entries: self.model.column_menu(),
+            at,
+            placement: crow_ui::menu::Placement::AtCursor,
+            reply_to: win,
+        });
+        w.win().post(crow_ui::menu::SHOW, 0, 0);
+    }
+
     fn menu_pick(&mut self, win: Win, id: usize) {
+        if id >= columns::MENU_FIRST {
+            self.model.pick_column(id);
+            win.invalidate();
+            return;
+        }
         let Some(item) = self.model.selected_item().cloned() else {
             return;
         };
@@ -1049,6 +1082,7 @@ impl App {
                 m.perf.device = d;
                 m.sensors_tick();
             }
+            Hit::PaneTab(t) => m.open_pane_tab(t),
             Hit::Sensors(h) => {
                 if matches!(h, sensors::Hit::Tab(_)) {
                     m.scroll = 0.0;
@@ -1247,6 +1281,22 @@ impl WindowHandler for App {
             }
             WM_MOUSEWHEEL => {
                 let size = Self::size(win);
+                let notches = m.wheel_delta() as f32 / 120.0;
+                if msg::key_down(VK_SHIFT) {
+                    if self.model.scroll_columns(-notches.signum() as isize) {
+                        win.invalidate();
+                    }
+                    return Some(0);
+                }
+                let (sx, sy) = m.point();
+                let (cx, cy) = win.screen_to_client(sx, sy);
+                let d = win.dpi();
+                let at = (dpi::to_dips(cx, d), dpi::to_dips(cy, d));
+                let pane = self.model.pane_rect(size);
+                if self.model.pane_open() && self.model.wheel_pane(pane, at.0, at.1, notches) {
+                    win.invalidate();
+                    return Some(0);
+                }
                 let body = self.model.body(size);
                 if let Some(t) = self.model.sys_table_mut() {
                     t.wheel(m.wheel_delta() as f32 / 120.0, body);
@@ -1257,6 +1307,12 @@ impl WindowHandler for App {
                     .clamp(0.0, self.model.max_scroll(size));
                 if next != self.model.scroll {
                     self.model.scroll = next;
+                    win.invalidate();
+                }
+                Some(0)
+            }
+            WM_MOUSEHWHEEL => {
+                if self.model.scroll_columns(m.wheel_delta().signum() as isize) {
                     win.invalidate();
                 }
                 Some(0)
@@ -1282,6 +1338,13 @@ impl WindowHandler for App {
             }
             WM_RBUTTONUP => {
                 let (x, y) = Self::point(win, &m);
+                if self.model.page == Page::Details
+                    && let Some(Hit::Column(_)) = self.model.hit(Self::size(win), x, y)
+                {
+                    let (px, py) = m.point();
+                    self.column_menu(win, win.client_to_screen(px, py));
+                    return Some(0);
+                }
                 if let Some(Hit::Row(k) | Hit::Chevron(k)) = self.model.hit(Self::size(win), x, y)
                     && let Some(Line::Item(i)) = self.model.lines.get(k)
                 {
@@ -1512,7 +1575,8 @@ fn run() -> crow_win32::Result<()> {
 /// device (cpu, cores, clocks, memory, disk, network, gpu; on the sensors page: latency),
 /// `CROWSHELL_SNAPSHOT_SCROLL` how far down, `CROWSHELL_SNAPSHOT_QUERY` a search, `CROWSHELL_SNAPSHOT_NAV=closed` folds the
 /// navigation, `CROWSHELL_SNAPSHOT_TREE` shows the process tree, `CROWSHELL_SNAPSHOT_EXPAND`
-/// opens the first app, `CROWSHELL_SNAPSHOT_RUN=text` opens Run new task with that text.
+/// opens the first app, `CROWSHELL_SNAPSHOT_PANE` the pane's tab (libraries, network),
+/// `CROWSHELL_SNAPSHOT_COLUMNS` the columns of Details (as in settings.ini), `CROWSHELL_SNAPSHOT_RUN=text` opens Run new task with that text.
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
     m.opaque = true;
@@ -1541,6 +1605,9 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             }
         }
         Err(_) => {}
+    }
+    if let Ok(c) = std::env::var("CROWSHELL_SNAPSHOT_COLUMNS") {
+        m.settings.tasks_details_columns = c;
     }
     m.sample();
     let rounds = match m.page {
@@ -1573,20 +1640,25 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
     {
         m.toggle_expand(&k);
     }
+    if let Ok(q) = std::env::var("CROWSHELL_SNAPSHOT_QUERY") {
+        m.query = q;
+        m.refresh_view();
+    }
     if let Some(Line::Item(i)) = m.lines.get(2) {
         m.selected = Some(i.key.clone());
     }
     m.refresh_selected_user();
+    match std::env::var("CROWSHELL_SNAPSHOT_PANE").as_deref() {
+        Ok("libraries") => m.open_pane_tab(pane_tabs::Tab::Modules),
+        Ok("network") => m.open_pane_tab(pane_tabs::Tab::Network),
+        _ => {}
+    }
     m.hover = Some(Hit::Row(5));
     let body = m.body(size);
     if let Some(t) = m.sys_table_mut() {
         t.step(2, body);
         t.step(1, body);
         t.hover = Some(crow_ui::table::Hit::Row(5));
-    }
-    if let Ok(q) = std::env::var("CROWSHELL_SNAPSHOT_QUERY") {
-        m.query = q;
-        m.refresh_view();
     }
     if let Some(y) = std::env::var("CROWSHELL_SNAPSHOT_SCROLL")
         .ok()

@@ -118,11 +118,16 @@ pub enum Sort {
     DiskRead,
     DiskWritten,
     Started,
+    /// A column only Details has (`columns`).
+    Extra(crate::columns::Extra),
 }
 
 impl Sort {
     /// Whether a first click sorts largest first.
     pub fn desc_first(self) -> bool {
+        if let Sort::Extra(e) = self {
+            return e.numeric();
+        }
         matches!(
             self,
             Sort::Cpu
@@ -237,6 +242,7 @@ fn cmp_items(a: &Item, b: &Item, sort: Sort, descending: bool) -> core::cmp::Ord
             .map_or(0, |t| t.1)
             .cmp(&b.io_total.map_or(0, |t| t.1)),
         Sort::Started => a.started.cmp(&b.started),
+        Sort::Extra(_) => Equal, // `Model::sort_by_extra`
     };
     let o = if descending { o.reverse() } else { o };
     o.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))

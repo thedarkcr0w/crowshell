@@ -473,10 +473,15 @@ impl Model {
                     String::new()
                 };
                 format!(
-                    "{} processes · {} threads · {} handles{denied}",
+                    "{} processes · {} threads · {} handles{denied}{}",
                     fmt_int(s.rows.len() as u64),
                     fmt_int(s.threads),
                     fmt_int(s.handles),
+                    if self.page == Page::Details {
+                        self.columns_note(size)
+                    } else {
+                        String::new()
+                    },
                 )
             }
         });

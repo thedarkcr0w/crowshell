@@ -105,6 +105,8 @@ pub struct Settings {
     pub tasks_start_page: String,
     /// How often Tasks refreshes, in milliseconds: 500, 1000 or 4000; 0 is paused.
     pub tasks_update_ms: u32,
+    /// The columns of Tasks' Details page, parted by commas; empty is the usual ones.
+    pub tasks_details_columns: String,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -132,6 +134,7 @@ impl Default for Settings {
             files_show_hidden: false,
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
+            tasks_details_columns: String::new(),
             extra: Vec::new(),
         }
     }
@@ -228,6 +231,10 @@ impl Settings {
                     .filter(|n| [0, 500, 1000, 4000].contains(n))
                     .map(|n| s.tasks_update_ms = n)
                     .is_some(),
+                "tasks.details_columns" => {
+                    s.tasks_details_columns = v.to_string();
+                    true
+                }
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -292,6 +299,12 @@ impl Settings {
             self.tasks_start_page,
             self.tasks_update_ms
         );
+        if !self.tasks_details_columns.is_empty() {
+            out.push_str(&format!(
+                "tasks.details_columns = {}\n",
+                self.tasks_details_columns
+            ));
+        }
         for l in &self.extra {
             out.push_str(l);
             out.push('\n');
@@ -348,6 +361,9 @@ mod tests {
         assert!(!s.replace_taskbar);
         assert!(problems.is_empty());
         assert!(s.to_text().contains("future.key = x"));
+        let (s, _) = Settings::parse("tasks.details_columns = pid,cpu\n");
+        assert_eq!(s.tasks_details_columns, "pid,cpu");
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
         let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
         assert!(s.aero_glass);
         assert_eq!((s.glass_effect, s.glass_tint), (GlassEffect::Frosted, 50));

@@ -35,6 +35,10 @@ impl Model {
     pub fn sensors_ready(&mut self) -> bool {
         let sensors = self.sensors.take();
         let latency = self.sensors.latency.take();
+        if self.page == Page::Details {
+            self.take_command_lines();
+            return true;
+        }
         match self.page {
             Page::Sensors => match self.sensors.tab {
                 Tab::Sensors => sensors,

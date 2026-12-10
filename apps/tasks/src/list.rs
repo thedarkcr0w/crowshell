@@ -23,7 +23,7 @@ pub struct Col {
     pub right: bool,
 }
 
-const fn col(
+pub const fn col(
     sort: Sort,
     title: &'static str,
     width: f32,
@@ -137,7 +137,7 @@ impl Model {
         self.page.is_list() && self.selected_item().is_some()
     }
 
-    fn pane_rect(&self, size: (f32, f32)) -> Rect {
+    pub fn pane_rect(&self, size: (f32, f32)) -> Rect {
         let b = self.body(size);
         Rect::new(b.right() - PANE_W, b.y, PANE_W, b.h - 12.0)
     }
@@ -176,7 +176,20 @@ impl Model {
     /// Name and the columns that fit: the most droppable ones go first.
     pub fn columns(&self, size: (f32, f32)) -> (Rect, Vec<(Col, Rect)>) {
         let l = self.list_rect(size);
-        let mut shown = columns_of(self.page);
+        let details = self.page == Page::Details && self.columns_chosen();
+        let mut shown = if details {
+            self.details_columns()
+        } else {
+            columns_of(self.page)
+        };
+        // Columns the user chose scroll sideways when they do not fit; otherwise the least
+        // important ones are left out.
+        while details
+            && shown.len() > 1
+            && l.w - shown.iter().map(|c| c.width).sum::<f32>() < NAME_MIN
+        {
+            shown.pop();
+        }
         while l.w - shown.iter().map(|c| c.width).sum::<f32>() < NAME_MIN {
             let Some((i, _)) = shown
                 .iter()
@@ -231,6 +244,13 @@ impl Model {
                 .find(|(_, r)| r.contains(x, y))
             {
                 return Some(h);
+            }
+            if let Some((t, _, _)) = self
+                .pane_tab_rects(self.pane_rect(size))
+                .into_iter()
+                .find(|(_, _, r)| r.contains(x, y))
+            {
+                return Some(Hit::PaneTab(t));
             }
             if self.pane_rect(size).contains(x, y) {
                 return None;
@@ -501,6 +521,7 @@ impl Model {
             Sort::DiskRead => item.io_total.map_or_else(denied, |t| (bytes(t.0), TEXT)),
             Sort::DiskWritten => item.io_total.map_or_else(denied, |t| (bytes(t.1), TEXT)),
             Sort::Started => (started_text(item.started), MUTED),
+            Sort::Extra(e) => self.extra_cell(item, e),
         }
     }
 
@@ -604,7 +625,26 @@ impl Model {
         let facts_end = controls
             .first()
             .map_or(p.bottom(), |(_, r)| r.y - if single { 30.0 } else { 12.0 });
-        let mut y = ir.bottom() + 16.0;
+        let tabs = self.pane_tab_rects(p);
+        let list_top = tabs.first().map_or(ir.bottom(), |(_, _, r)| r.bottom()) + 10.0;
+        self.draw_pane_tabs(
+            c,
+            p,
+            Rect::new(
+                p.x + 16.0,
+                list_top,
+                p.w - 32.0,
+                (facts_end - list_top).max(0.0),
+            ),
+        );
+        if !tabs.is_empty() && self.pane.tab != crate::pane_tabs::Tab::Overview {
+            facts.clear();
+        }
+        let mut y = if tabs.is_empty() {
+            ir.bottom() + 16.0
+        } else {
+            list_top
+        };
         for (k, v) in facts {
             if y + 22.0 > facts_end {
                 break;
