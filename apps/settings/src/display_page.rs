@@ -12,7 +12,9 @@
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER};
 use crow_theme::{ACCENT, AMBER, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, TEXT};
-use crow_win32::display::{self, Mode, Orientation, Output};
+use crow_win32::display::{self, Mode, Orientation, Output, Project};
+
+use crate::page::Act;
 
 /// Seconds before an unconfirmed change is undone.
 pub const KEEP_SECONDS: u32 = 15;
@@ -24,10 +26,10 @@ const PICTURE_H: f32 = 190.0;
 const PILL_H: f32 = 32.0;
 const BANNER_H: f32 = 72.0;
 
-pub const LINKS: [(&str, &str); 3] = [
-    ("Night light", "ms-settings:nightlight"),
-    ("Graphics", "ms-settings:display-advancedgraphics"),
-    ("Advanced display", "ms-settings:display-advanced"),
+pub const LINKS: [(&str, Act); 3] = [
+    ("Night light", Act::Go(crate::SEC_NIGHT)),
+    ("Sharper text (ClearType)", Act::Run("cttune.exe")),
+    ("Color profiles", Act::Run("colorcpl.exe")),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,6 +46,7 @@ pub enum Hit {
     Rate(u32),
     Orient(Orientation),
     Scale,
+    Project(Project),
     MakePrimary,
     Hdr,
     Link(usize),
@@ -62,6 +65,7 @@ enum Undo {
     Primary {
         device: String,
     },
+    Project(Project),
 }
 
 struct Pending {
@@ -85,6 +89,8 @@ pub struct DisplayPage {
     selected: usize,
     expanded: Option<List>,
     pending: Option<Pending>,
+    /// How more than one display is used.
+    project: Option<Project>,
     st: Styles,
 }
 
@@ -99,6 +105,8 @@ struct Layout {
     orient_row: Rect,
     orient_pills: Vec<(Orientation, Rect)>,
     scale_row: Rect,
+    project_row: Rect,
+    project_pills: Vec<(Project, Rect)>,
     primary_row: Rect,
     hdr_row: Rect,
     links: Vec<Rect>,
@@ -164,6 +172,7 @@ impl DisplayPage {
             selected: 0,
             expanded: None,
             pending: None,
+            project: None,
             st: Styles {
                 head: r.text_style(FONT, 13.0, S, Align::Leading)?,
                 title: r.text_style(FONT, 13.0, S, Align::Leading)?,
@@ -183,6 +192,7 @@ impl DisplayPage {
     pub fn refresh(&mut self) {
         let keep = self.outputs.get(self.selected).map(|o| o.device.clone());
         self.outputs = display::outputs();
+        self.project = display::project();
         self.selected = keep
             .and_then(|d| self.outputs.iter().position(|o| o.device == d))
             .unwrap_or(0);
@@ -282,6 +292,18 @@ impl DisplayPage {
         y += ROW_H + GAP;
         heads.push((y, "Multiple displays and HDR"));
         y += HEAD;
+        let project_row = Rect::new(area.x, y, area.w, ROW_H);
+        let w = 104.0;
+        let x0 = project_row.right() - 14.0 - 4.0 * (w + 4.0) + 4.0;
+        let project_pills = Project::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let x = x0 + i as f32 * (w + 4.0);
+                (p, Rect::new(x, y + (ROW_H - 30.0) / 2.0, w, 30.0))
+            })
+            .collect();
+        y += ROW_H + GAP;
         let primary_row = Rect::new(area.x, y, area.w, ROW_H);
         y += ROW_H + GAP;
         let hdr_row = Rect::new(area.x, y, area.w, ROW_H);
@@ -303,6 +325,8 @@ impl DisplayPage {
             orient_row,
             orient_pills,
             scale_row,
+            project_row,
+            project_pills,
             primary_row,
             hdr_row,
             links,
@@ -422,6 +446,9 @@ impl DisplayPage {
         if Self::button(l.scale_row, 150.0).contains(x, y) {
             return Some(Hit::Scale);
         }
+        if let Some((p, _)) = l.project_pills.iter().find(|(_, r)| r.contains(x, y)) {
+            return Some(Hit::Project(*p));
+        }
         if Self::button(l.primary_row, 196.0).contains(x, y) {
             return Some(Hit::MakePrimary);
         }
@@ -488,9 +515,25 @@ impl DisplayPage {
                 }
                 self.change_mode(&o, mode, to)
             }
-            Hit::Scale => crow_win32::shell::open("ms-settings:display")
-                .err()
-                .and_then(|e| err("Can't open Windows Settings", e)),
+            Hit::Project(p) => {
+                if self.project == Some(p) {
+                    return None;
+                }
+                let before = self.project;
+                let r = display::set_project(p);
+                self.refresh();
+                match (r, before) {
+                    (Ok(()), Some(before)) => {
+                        self.pending = Some(Pending {
+                            undo: Undo::Project(before),
+                            left: KEEP_SECONDS,
+                        });
+                        None
+                    }
+                    (Ok(()), None) => None,
+                    (Err(e), _) => err("Can't change that", e),
+                }
+            }
             Hit::MakePrimary => {
                 let o = self.output()?.clone();
                 if o.primary {
@@ -520,9 +563,7 @@ impl DisplayPage {
                 self.refresh();
                 r.err().and_then(|e| err("Can't change HDR", e))
             }
-            Hit::Link(i) => crow_win32::shell::open(LINKS[i].1)
-                .err()
-                .and_then(|e| err("Can't open it", e)),
+            Hit::Scale | Hit::Link(_) => None, // `main` goes there
             Hit::Keep => {
                 self.pending = None;
                 Some(("Kept the new display settings.".into(), false))
@@ -577,6 +618,7 @@ impl DisplayPage {
                 orientation,
             } => display::set_mode(device, *mode, *orientation),
             Undo::Primary { device } => display::set_primary(device),
+            Undo::Project(p) => display::set_project(*p),
         };
         self.refresh();
         Some(match r {
@@ -825,7 +867,7 @@ impl DisplayPage {
             c,
             l.scale_row,
             &format!("Scale: {} %", o.scale),
-            "Size of text, apps and other items. Changed in Windows Settings.",
+            "Windows lets only its own Settings change it; the size of text can be changed here",
             b.x,
         );
         c.fill_round_rect(
@@ -837,7 +879,23 @@ impl DisplayPage {
                 Color::rgba(255, 255, 255, 0.06)
             },
         );
-        c.text(&utf16("Open Windows Settings"), &self.st.button, b, TEXT);
+        c.text(&utf16("Text size"), &self.st.button, b, TEXT);
+
+        // Which displays show what (Win+P).
+        c.fill_round_rect(l.project_row, 12.0, CARD);
+        let first = l.project_pills.first().map_or(0.0, |p| p.1.x);
+        let sub = "What each one shows";
+        self.row_text(c, l.project_row, "Displays", sub, first);
+        for (p, r) in &l.project_pills {
+            let label = match p {
+                Project::First => "Only the first",
+                Project::Duplicate => "The same",
+                Project::Extend => "Extended",
+                Project::Second => "Only the second",
+            };
+            let on = self.project == Some(*p);
+            self.pill(c, *r, label, on, hover == Some(Hit::Project(*p)));
+        }
 
         // Main display.
         c.fill_round_rect(l.primary_row, 12.0, CARD);

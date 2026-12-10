@@ -86,7 +86,9 @@ impl Banner {
         for f in self.channel.1.try_iter() {
             self.notes.take(f, &self.renderer, W);
         }
-        let news = self.notes.newest_unread();
+        let s = crow_config::Settings::load();
+        let may = |id: &u32| s.banner_from(self.notes.app_id(*id).unwrap_or_default());
+        let news = self.notes.newest_unread().filter(may);
         self.notes.mark_seen();
         if let Some(id) = news {
             self.show(win, id);

@@ -15,6 +15,8 @@ use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_ICONS, MUTED, RED, TEXT};
 use crow_win32::Win;
 use crow_win32::files::{self, Drive, Known};
 
+use crate::page::Act;
+
 /// Posted by the worker when a measurement or cleanup finished.
 pub const READY: u32 = crow_win32::msg::WM_APP + 40;
 
@@ -27,13 +29,10 @@ const CONFIRM: Duration = Duration::from_secs(4);
 /// Temporary files newer than this are left alone (an installer or app may still need them).
 const TEMP_MIN_AGE: Duration = Duration::from_secs(24 * 3600);
 
-pub const LINKS: [(&str, &str); 3] = [
-    ("Storage Sense", "ms-settings:storagesense"),
-    (
-        "Cleanup recommendations",
-        "ms-settings:storagerecommendations",
-    ),
-    ("Disk Cleanup", "cleanmgr.exe"),
+pub const LINKS: [(&str, Act); 3] = [
+    ("Remove apps", Act::Go(crate::SEC_APPS)),
+    ("Disk Cleanup", Act::Run("cleanmgr.exe")),
+    ("Optimize drives", Act::Run("dfrgui.exe")),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -336,18 +335,8 @@ impl StoragePage {
                     });
                 (None, false)
             }
-            Hit::Link(i) => {
-                let target = LINKS[i].1;
-                let r = if target.ends_with(".exe") {
-                    crow_win32::shell::run(target, "")
-                } else {
-                    crow_win32::shell::open(target)
-                };
-                (
-                    r.err()
-                        .map(|e| (format!("Can't open it: {}", e.message()), true)),
-                    false,
-                )
+            Hit::Link(_) => {
+                (None, false) // `main` goes there
             }
         }
     }

@@ -82,6 +82,14 @@ fn read(n: &UserNotification) -> crate::Result<Note> {
     })
 }
 
+/// Asks Windows to let this program read notifications (Windows may ask the user).
+pub fn ask() -> crate::Result<bool> {
+    let status = UserNotificationListener::Current()?
+        .RequestAccessAsync()?
+        .join()?;
+    Ok(status == UserNotificationListenerAccessStatus::Allowed)
+}
+
 /// Removes one notification.
 pub fn remove(id: u32) -> crate::Result<()> {
     UserNotificationListener::Current()?.RemoveNotification(id)

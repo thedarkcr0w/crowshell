@@ -8,10 +8,11 @@
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SPIF_UPDATEINIFILE, SYSTEM_PARAMETERS_INFO_ACTION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendNotifyMessageW, SystemParametersInfoW,
-    WM_SETTINGCHANGE,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPIF_UPDATEINIFILE, SYSTEM_PARAMETERS_INFO_ACTION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SendNotifyMessageW,
+    SystemParametersInfoW, WM_SETTINGCHANGE,
 };
+use windows::core::PCWSTR;
 
 /// Tells every window that system parameter `action` changed; returns at once.
 fn announce(action: SYSTEM_PARAMETERS_INFO_ACTION) {
@@ -24,6 +25,30 @@ fn announce(action: SYSTEM_PARAMETERS_INFO_ACTION) {
             LPARAM(0),
         )
     };
+}
+
+/// Tells every window that the settings of `section` ("intl", "ImmersiveColorSet") changed.
+/// They have to be waited for, one after the other: on a thread of its own.
+pub(crate) fn broadcast(section: PCWSTR) {
+    let section = section.0 as usize; // a string of the program's own, which never goes
+    let _ = std::thread::Builder::new()
+        .name("settings-broadcast".into())
+        .spawn(move || {
+            let mut result = 0usize;
+            // SAFETY: a static string; windows that hang are skipped, the wait for each is
+            // bounded.
+            unsafe {
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    WPARAM(0),
+                    LPARAM(section as isize),
+                    SMTO_ABORTIFHUNG,
+                    500,
+                    Some(&mut result),
+                );
+            }
+        });
 }
 
 /// Sets a parameter for this session and tells windows.

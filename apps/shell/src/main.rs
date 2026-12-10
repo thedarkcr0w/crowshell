@@ -155,15 +155,20 @@ const WINX: [(char, &str, &str, bool); 18] = [
     ),
     (
         '\u{E839}',
-        "Network Connections",
+        "Network",
         "crowshell:crowshell-settings.exe network",
         false,
     ),
-    ('\u{E945}', "Power Options", "ms-settings:powersleep", false),
+    (
+        '\u{E945}',
+        "Power",
+        "crowshell:crowshell-settings.exe power",
+        false,
+    ),
     (
         '\u{E7EE}',
         "Installed apps",
-        "ms-settings:appsfeatures",
+        "crowshell:crowshell-settings.exe apps",
         false,
     ),
     ('\u{E72E}', "Lock", "session:lock", true),
@@ -1365,7 +1370,7 @@ impl App {
                 }
             }
             MI_DATE_SETTINGS => {
-                if let Err(e) = crow_win32::shell::open("ms-settings:dateandtime") {
+                if let Err(e) = open_companion_args("crowshell-settings.exe date", "ms-settings:") {
                     eprintln!("date settings: {e}");
                 }
             }
@@ -1674,7 +1679,7 @@ impl App {
                     && let Err(e) = crow_win32::sound::set_default(&id)
                 {
                     eprintln!("default output not changed ({e}); opening Sound settings");
-                    let _ = crow_win32::shell::open("ms-settings:sound");
+                    let _ = open_companion_args("crowshell-settings.exe sound", "ms-settings:");
                 }
             }
             Pick::Mute => {
@@ -3674,7 +3679,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             calendar_panel::PICKED => {
-                if let Err(e) = crow_win32::shell::open("ms-settings:dateandtime") {
+                if let Err(e) = open_companion_args("crowshell-settings.exe date", "ms-settings:") {
                     eprintln!("date settings: {e}");
                 }
                 Some(0)

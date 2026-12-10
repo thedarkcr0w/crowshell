@@ -6,7 +6,7 @@ use windows::Win32::Globalization::{
     DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx,
     LOCALE_SMONTHDAY, TIME_NOSECONDS,
 };
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, SetLocalTime};
 use windows::core::PCWSTR;
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +61,25 @@ pub fn date(year: u16, month: u16, day: u16) -> LocalTime {
         wDayOfWeek: weekday(year, month, day) as u16,
         ..Default::default()
     })
+}
+
+/// Sets this PC's clock to a local date and time; needs an administrator.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-setlocaltime>
+pub fn set(date: (u16, u16, u16), time: (u16, u16)) -> crate::Result<()> {
+    let st = SYSTEMTIME {
+        wYear: date.0,
+        wMonth: date.1,
+        wDay: date.2,
+        wHour: time.0,
+        wMinute: time.1,
+        ..Default::default()
+    };
+    // Twice, as documented: the first call may still go by the old date's daylight saving.
+    // SAFETY: the structure outlives the calls.
+    unsafe {
+        SetLocalTime(&st)?;
+        SetLocalTime(&st)
+    }
 }
 
 /// A time of a day (local), for formatting.

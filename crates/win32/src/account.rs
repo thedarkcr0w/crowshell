@@ -1,12 +1,15 @@
-//! The signed-in account and the others on this PC (read only).
+//! The signed-in account and the others on this PC, the signed-in one's password and name.
 //!
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/lmaccess/nf-lmaccess-netusergetinfo>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/lmaccess/nf-lmaccess-netuserenum>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getusernamew>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/lmaccess/nf-lmaccess-netuserchangepassword>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/lmaccess/nf-lmaccess-netusersetinfo>
 
 use windows::Win32::NetworkManagement::NetManagement::{
-    FILTER_NORMAL_ACCOUNT, MAX_PREFERRED_LENGTH, NetApiBufferFree, NetUserEnum, NetUserGetInfo,
-    UF_ACCOUNTDISABLE, USER_INFO_2, USER_INFO_24, USER_PRIV_ADMIN,
+    FILTER_NORMAL_ACCOUNT, MAX_PREFERRED_LENGTH, NetApiBufferFree, NetUserChangePassword,
+    NetUserEnum, NetUserGetInfo, NetUserSetInfo, UF_ACCOUNTDISABLE, USER_INFO_2, USER_INFO_24,
+    USER_INFO_1011, USER_PRIV_ADMIN,
 };
 use windows::Win32::System::WindowsProgramming::GetUserNameW;
 use windows::core::{PCWSTR, PWSTR};
@@ -153,6 +156,55 @@ fn online(name: &str) -> Option<String> {
     // SAFETY: on success the buffer holds one USER_INFO_24.
     let i = unsafe { &*buf.0.cast::<USER_INFO_24>() };
     (i.usri24_internet_identity.as_bool()).then(|| text(i.usri24_internet_principal_name))
+}
+
+/// What the Net functions' errors mean here.
+fn said(code: u32) -> Result<(), String> {
+    Err(match code {
+        0 => return Ok(()),
+        5 => "Windows doesn't allow it (it needs an administrator)".into(),
+        86 => "the password now is not right".into(),
+        1327 => "this account may not change it".into(),
+        // NERR_PasswordTooShort: also when it is not complex, or new, enough.
+        2245 => "the new one is too short, too simple or was used before".into(),
+        n => windows::Win32::Foundation::WIN32_ERROR(n)
+            .to_hresult()
+            .message(),
+    })
+}
+
+/// Changes the signed-in account's password.
+pub fn change_password(old: &str, new: &str) -> Result<(), String> {
+    let me = crate::wide(&user_name());
+    let (old, new) = (crate::wide(old), crate::wide(new));
+    // SAFETY: NUL-terminated strings that outlive the call; no domain is this PC's accounts.
+    said(unsafe {
+        NetUserChangePassword(
+            PCWSTR::null(),
+            PCWSTR(me.as_ptr()),
+            PCWSTR(old.as_ptr()),
+            PCWSTR(new.as_ptr()),
+        )
+    })
+}
+
+/// Changes the name shown for the signed-in account.
+pub fn set_full_name(name: &str) -> Result<(), String> {
+    let me = crate::wide(&user_name());
+    let mut name = crate::wide(name.trim());
+    let info = USER_INFO_1011 {
+        usri1011_full_name: PWSTR(name.as_mut_ptr()),
+    };
+    // SAFETY: level 1011 takes a USER_INFO_1011; it and its string outlive the call.
+    said(unsafe {
+        NetUserSetInfo(
+            PCWSTR::null(),
+            PCWSTR(me.as_ptr()),
+            1011,
+            (&info as *const USER_INFO_1011).cast(),
+            None,
+        )
+    })
 }
 
 #[cfg(test)]

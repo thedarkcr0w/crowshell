@@ -23,8 +23,11 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
     DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
-    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_CLONE, DISPLAYCONFIG_TOPOLOGY_EXTEND,
+    DISPLAYCONFIG_TOPOLOGY_EXTERNAL, DISPLAYCONFIG_TOPOLOGY_ID, DISPLAYCONFIG_TOPOLOGY_INTERNAL,
+    DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_CLONE,
+    SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, LUID, POINTL};
 use windows::Win32::Graphics::Gdi::{
@@ -430,6 +433,80 @@ pub fn set_primary(device: &str) -> crate::Result<()> {
     }
     // SAFETY: no device and no mode: applies the staged changes (documented usage).
     disp_result(unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) })
+}
+
+/// How more than one display is used, as Win+P offers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Project {
+    /// Only the first one (a laptop's own).
+    First,
+    /// The same on each.
+    Duplicate,
+    Extend,
+    /// Only the second one.
+    Second,
+}
+
+impl Project {
+    pub const ALL: [Project; 4] = [
+        Project::First,
+        Project::Duplicate,
+        Project::Extend,
+        Project::Second,
+    ];
+
+    fn id(self) -> DISPLAYCONFIG_TOPOLOGY_ID {
+        match self {
+            Project::First => DISPLAYCONFIG_TOPOLOGY_INTERNAL,
+            Project::Duplicate => DISPLAYCONFIG_TOPOLOGY_CLONE,
+            Project::Extend => DISPLAYCONFIG_TOPOLOGY_EXTEND,
+            Project::Second => DISPLAYCONFIG_TOPOLOGY_EXTERNAL,
+        }
+    }
+}
+
+/// How the displays are used now; `None` when Windows doesn't say.
+pub fn project() -> Option<Project> {
+    let (mut np, mut nm) = (0u32, 0u32);
+    let mut id = DISPLAYCONFIG_TOPOLOGY_ID::default();
+    // SAFETY: the arrays hold the counts asked for first; out-pointers are locals.
+    unsafe {
+        if GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut np, &mut nm) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        let r = QueryDisplayConfig(
+            QDC_DATABASE_CURRENT,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            Some(&mut id),
+        );
+        if r != ERROR_SUCCESS {
+            return None;
+        }
+    }
+    Project::ALL.into_iter().find(|p| p.id() == id)
+}
+
+/// Uses the displays another way, with the resolutions Windows remembers for it.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setdisplayconfig>
+pub fn set_project(p: Project) -> crate::Result<()> {
+    let topology = match p {
+        Project::First => SDC_TOPOLOGY_INTERNAL,
+        Project::Duplicate => SDC_TOPOLOGY_CLONE,
+        Project::Extend => SDC_TOPOLOGY_EXTEND,
+        Project::Second => SDC_TOPOLOGY_EXTERNAL,
+    };
+    // SAFETY: no paths or modes: those of the database are used, as documented.
+    match unsafe { SetDisplayConfig(None, None, topology | SDC_APPLY) } {
+        0 => Ok(()),
+        e => Err(windows::Win32::Foundation::WIN32_ERROR(e as u32)
+            .to_hresult()
+            .into()),
+    }
 }
 
 /// Turns HDR on or off for a display that supports it.
