@@ -1453,19 +1453,22 @@ impl App {
     }
 
     /// Opens the window switcher (Alt+Tab) on the monitor under the cursor, with the windows
-    /// in z-order (most recently used first) and the next (or last) one selected.
+    /// most recently used first and the next (or last) one selected.
     fn open_switcher(&mut self, forward: bool) {
         let Some((w, _, mailbox)) = &self.switcher else {
             return;
         };
         let me = std::process::id();
-        let windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
+        let mut windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
             .into_iter()
             .filter(|h| {
                 crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
             })
             .filter(|h| h.process_id() != Some(me))
             .collect();
+        apps::most_recent_first(&mut windows, crow_win32::hwnd::foreground(), |h| {
+            self.dock.apps.last_used(h)
+        });
         let n = windows.len();
         let selected = match (forward, n) {
             (_, 0 | 1) => 0,
