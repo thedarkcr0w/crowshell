@@ -198,7 +198,7 @@ pub const PAGES: &[(&str, &str, char, &str)] = &[
         "crowshell:crowshell-settings.exe sound",
     ),
     (
-        "Bluetooth",
+        "Bluetooth & devices",
         "bluetooth devices pair",
         '\u{E702}',
         "crowshell:crowshell-settings.exe bluetooth",

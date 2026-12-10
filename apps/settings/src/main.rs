@@ -88,7 +88,6 @@ mod fonts_page;
 mod gamepads_page;
 mod gaming_page;
 mod glass_page;
-mod home_page;
 mod input_page;
 mod lighting_page;
 mod lighting_pictures;
@@ -128,6 +127,7 @@ mod users_page;
 mod vpn_page;
 mod wifi_page;
 
+use nav::NAV;
 use std::collections::HashMap;
 use std::process::ExitCode;
 
@@ -156,7 +156,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 52] = [
+const SECTIONS: [(char, &str); 51] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -168,7 +168,7 @@ const SECTIONS: [(char, &str); 52] = [
     ('\u{EA8F}', "Notifications"),
     ('\u{E962}', "Mouse & keyboard"),
     ('\u{E8B0}', "Mouse pointers"),
-    ('\u{E702}', "Bluetooth"),
+    ('\u{E702}', "Bluetooth & devices"),
     ('\u{E749}', "Devices & printers"),
     ('\u{E701}', "Wi-Fi"),
     ('\u{E839}', "Network"),
@@ -208,7 +208,6 @@ const SECTIONS: [(char, &str); 52] = [
     ('\u{E8D7}', "App permissions"),
     ('\u{E8A7}', "Drive encryption"),
     ('\u{E720}', "Speech"),
-    ('\u{E80F}', "Control Panel"),
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -262,7 +261,6 @@ const SEC_FIREWALL: usize = 47;
 const SEC_PERMISSIONS: usize = 48;
 const SEC_ENCRYPTION: usize = 49;
 const SEC_SPEECH: usize = 50;
-const SEC_HOME: usize = 51;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -387,10 +385,8 @@ impl Model {
         if let Some(win) = self.win
             && self.find.is_empty()
         {
-            let top = nav::lines()
-                .iter()
-                .find(|l| l.what == Ok(i))
-                .map_or(0.0, |l| l.y);
+            let at = NAV.iter().position(|&s| s == i).unwrap_or(0);
+            let top = at as f32 * NAV_ROW;
             let room = App::size(win).1 - NAV_Y;
             if room > NAV_ROW {
                 let least = (top + NAV_ROW + 8.0 - room).max(0.0);
@@ -528,7 +524,6 @@ impl Model {
             SEC_PERMISSIONS => list(r, permissions_page::PermissionsPage::new(win)),
             SEC_ENCRYPTION => list(r, encryption_page::EncryptionPage::new(win)),
             SEC_SPEECH => list(r, speech_page::SpeechPage::new(win)),
-            SEC_HOME => Some(Box::new(home_page::HomePage::new(r).ok()?)),
             _ => None,
         }
     }
@@ -646,7 +641,7 @@ impl Model {
     /// Scrolls the list of sections, where it is longer than the window.
     fn scroll_nav(&mut self, notches: f32, size: (f32, f32)) {
         let list = if self.find.is_empty() {
-            nav::height()
+            NAV.len() as f32 * NAV_ROW
         } else {
             self.found.len() as f32 * FOUND_ROW
         };
@@ -721,12 +716,11 @@ impl Model {
 
     /// The sections' rows in the sidebar.
     fn nav_rows(&self) -> Vec<(usize, Rect)> {
-        nav::lines()
-            .into_iter()
-            .filter_map(|l| {
-                let y = NAV_Y + l.y - self.nav_scroll;
-                let r = Rect::new(10.0, y, SIDEBAR_W - 20.0, NAV_ROW - 4.0);
-                l.what.ok().map(|s| (s, r))
+        NAV.iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let y = NAV_Y + i as f32 * NAV_ROW - self.nav_scroll;
+                (s, Rect::new(10.0, y, SIDEBAR_W - 20.0, NAV_ROW - 4.0))
             })
             .collect()
     }
@@ -1022,13 +1016,6 @@ impl Model {
         c.clip(list, |c| {
             if !self.find.is_empty() {
                 return self.draw_found(c);
-            }
-            for l in nav::lines() {
-                let Err(i) = l.what else { continue };
-                let y = NAV_Y + l.y - self.nav_scroll;
-                let r = Rect::new(20.0, y + 6.0, SIDEBAR_W - 40.0, nav::HEAD - 6.0);
-                let title = utf16(nav::CATEGORIES[i].title);
-                c.text(&title, &self.st.row_sub, r, MUTED);
             }
             for (i, r) in self.nav_rows() {
                 let active = i == self.section;
@@ -1742,7 +1729,7 @@ fn main() -> ExitCode {
         [flag, location, name, to] if flag == "--startup" => {
             std::process::exit(startup_page::command(location, name, to) as i32);
         }
-        [] => run(SEC_HOME),
+        [] => run(SEC_SYSTEM),
         [flag] if flag == crow_lighting::worker::ARGUMENT => crow_lighting::worker::run(),
         [flag] if flag == "--lighting-devices" => {
             print_lights();
@@ -1793,11 +1780,10 @@ fn print_lights() {
 const SHOW_SECTION: &str = "CrowShell.Settings.ShowSection";
 
 /// Other names of sections (letters and digits only).
-const NAMES: [(&str, usize); 9] = [
+const NAMES: [(&str, usize); 8] = [
     ("printers", SEC_PRINTERS),
     ("scanners", SEC_PRINTERS),
-    ("home", SEC_HOME),
-    ("bluetoothdevices", SEC_BLUETOOTH),
+    ("controlpanel", SEC_SYSTEM),
     ("uac", SEC_PRIVACY),
     ("credentials", SEC_PASSWORDS),
     ("antivirus", SEC_DEFENDER),
@@ -2044,7 +2030,6 @@ mod tests {
             "app-permissions",
             "autoplay",
             "backup",
-            "control-panel",
             "drive-encryption",
             "experience-index",
             "firewall",

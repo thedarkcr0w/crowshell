@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn finds_by_name_and_by_other_words() {
-        assert_eq!(first("blue"), Some(("Bluetooth", SEC_BLUETOOTH)));
+        assert_eq!(first("blue"), Some(("Bluetooth & devices", SEC_BLUETOOTH)));
         assert_eq!(first("hz"), Some(("Refresh rate", SEC_DISPLAY)));
         assert_eq!(first("wallp"), Some(("Wallpaper", SEC_PERSONAL)));
         assert_eq!(first("rotate wall").map(|f| f.1), Some(SEC_PERSONAL));

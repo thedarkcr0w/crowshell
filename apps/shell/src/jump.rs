@@ -53,7 +53,7 @@ const TASKS: [(&str, Tasks); 5] = [
             ("Display", '\u{E7F4}', "display"),
             ("Sound", '\u{E767}', "sound"),
             ("Devices & printers", '\u{E749}', "printers"),
-            ("Bluetooth", '\u{E702}', "bluetooth"),
+            ("Bluetooth & devices", '\u{E702}', "bluetooth"),
             ("Personalization", '\u{E771}', "personalization"),
             ("Dock", '\u{E75B}', "dock"),
             ("Windows Update", '\u{E895}', "windows-update"),

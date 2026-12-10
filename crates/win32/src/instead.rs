@@ -172,7 +172,7 @@ const NAMES: &[(&str, Place)] = &[
     ("taskmgr", (T, "")),
     ("winver", (S, "about")),
     ("wscui", (S, "privacy")),
-    ("systemsettings", (S, "control-panel")),
+    ("systemsettings", (S, "system")),
     ("calc", ("crowshell-calc.exe", "")),
     ("notepad", ("crowshell-notepad.exe", "")),
     ("mspaint", ("crowshell-paint.exe", "")),
@@ -249,9 +249,9 @@ const CONTROLS: &[(&str, Place)] = &[
 /// Control Panel's class ids, and other names of shell folders.
 #[rustfmt::skip]
 const FOLDERS: &[(&str, Place)] = &[
-    ("{26ee0668-a00a-44d7-9371-beb064c98683}", (S, "control-panel")),
-    ("{21ec2020-3aea-1069-a2dd-08002b30309d}", (S, "control-panel")),
-    ("{5399e694-6ce5-4d6c-8fce-1d8870fdcba0}", (S, "control-panel")),
+    ("{26ee0668-a00a-44d7-9371-beb064c98683}", (S, "system")),
+    ("{21ec2020-3aea-1069-a2dd-08002b30309d}", (S, "system")),
+    ("{5399e694-6ce5-4d6c-8fce-1d8870fdcba0}", (S, "system")),
     ("{025a5937-a6be-4686-a844-36fe4bec8b6d}", (S, "power")),
     ("{0df44eaa-ff21-4412-828e-260a8728e7f1}", (S, "dock")),
     ("{1206f5f1-0569-412c-8fec-3204630dfb70}", (S, "saved-passwords")),
@@ -291,7 +291,7 @@ const FOLDERS: &[(&str, Place)] = &[
     ("{f6b6e965-e9b2-444b-9286-10c9152edbc5}", (S, "backup")),
     ("{f82df8f7-8b9f-442e-a48c-818ea735ff9b}", (S, "mouse")),
     ("{f942c606-0914-47ab-be56-1321b8035096}", (S, "storage")),
-    ("controlpanelfolder", (S, "control-panel")),
+    ("controlpanelfolder", (S, "system")),
     ("connectionsfolder", (S, "network")),
     ("fonts", (S, "fonts")),
     ("printersfolder", (S, "printers")),
@@ -304,8 +304,8 @@ const FOLDERS: &[(&str, Place)] = &[
 /// with numbers are the shell's own names for Windows' shortcuts to its consoles.)
 #[rustfmt::skip]
 const APPS: &[(&str, Place)] = &[
-    ("windows.immersivecontrolpanel_", (S, "control-panel")),
-    ("microsoft.windows.controlpanel", (S, "control-panel")),
+    ("windows.immersivecontrolpanel_", (S, "system")),
+    ("microsoft.windows.controlpanel", (S, "system")),
     ("microsoft.windows.administrativetools", (M, "")),
     ("microsoft.sechealthui_", (S, "virus-protection")),
     ("microsoft.windowscalculator_", ("crowshell-calc.exe", "")),
@@ -340,7 +340,7 @@ pub(crate) fn ours(program: &str, args: &str) -> Option<(&'static str, String)> 
     let place = |p: Place| Some((p.0, p.1.to_string()));
     if let Some(page) = program.strip_prefix("ms-settings:") {
         let found = PAGES.iter().find(|(p, _)| page.starts_with(p));
-        return place((S, found.map_or("control-panel", |f| f.1)));
+        return place((S, found.map_or("system", |f| f.1)));
     }
     if let Some(p) = start(LINKS, &program) {
         return place(p);
@@ -392,10 +392,10 @@ fn by_name(name: &str, told: &str) -> Option<(&'static str, String)> {
         let a = a.strip_prefix("microsoft.").unwrap_or(a);
         let a = a.split([' ', ',']).next().unwrap_or_default();
         return match a {
-            "" => place((S, "control-panel")),
+            "" => place((S, "system")),
             a => exact(CONTROLS, a)
                 .or_else(|| start(CONTROLS, a))
-                .or(Some((S, "control-panel")))
+                .or(Some((S, "system")))
                 .and_then(place),
         };
     }
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn windows_settings_is_ours() {
         for (program, args, want) in [
-            ("ms-settings:", "", "settings control-panel"),
+            ("ms-settings:", "", "settings system"),
             ("ms-settings:sound", "", "settings sound"),
             ("ms-settings:network-vpn", "", "settings vpn"),
             ("ms-settings:network-status", "", "settings network"),
@@ -446,12 +446,12 @@ mod tests {
                 "settings gaming",
             ),
             ("ms-settings:themes", "", "settings themes"),
-            ("ms-settings:anything", "", "settings control-panel"),
+            ("ms-settings:anything", "", "settings system"),
             ("MS-AvailableNetworks:", "", "settings wifi"),
             (
                 r"shell:AppsFolder\windows.immersivecontrolpanel_x!y",
                 "",
-                "settings control-panel",
+                "settings system",
             ),
             (r"shell:AppsFolder\Some.App_x!App", "", "-"),
         ] {
@@ -462,7 +462,7 @@ mod tests {
     #[test]
     fn control_panel_is_ours() {
         for (program, args, want) in [
-            ("control", "", "settings control-panel"),
+            ("control", "", "settings system"),
             (r"C:\Windows\System32\ncpa.cpl", "", "settings network"),
             ("mmsys.cpl", "", "settings sound"),
             ("control.exe", "main.cpl", "settings mouse"),
@@ -479,11 +479,7 @@ mod tests {
                 "/name Microsoft.TaskbarAndStartMenu",
                 "settings dock",
             ),
-            (
-                "control.exe",
-                "/name Microsoft.Anything",
-                "settings control-panel",
-            ),
+            ("control.exe", "/name Microsoft.Anything", "settings system"),
             ("control.exe", r"C:\Program Files\x\Sound.cpl", "-"),
             (
                 "shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}",
@@ -495,7 +491,7 @@ mod tests {
                 "",
                 "settings apps",
             ),
-            ("shell:ControlPanelFolder", "", "settings control-panel"),
+            ("shell:ControlPanelFolder", "", "settings system"),
             ("shell:Downloads", "", "-"),
         ] {
             assert_eq!(at(program, args), want, "{program} {args}");
