@@ -445,6 +445,8 @@ pub struct DirEntry<'a> {
     pub name: &'a [u16],
     /// End of file in bytes (0 for folders).
     pub size: u64,
+    /// Bytes it takes up on the disk.
+    pub allocated: u64,
     /// `FILE_ATTRIBUTE_*` bits.
     pub attributes: u32,
     /// Last write time, in 100 ns units since 1601 (FILETIME), UTC.
@@ -554,6 +556,7 @@ impl DirReader {
                     f(DirEntry {
                         name,
                         size: info.EndOfFile.max(0) as u64,
+                        allocated: info.AllocationSize.max(0) as u64,
                         attributes: info.FileAttributes,
                         modified: info.LastWriteTime,
                     });

@@ -116,7 +116,8 @@ pub fn size_text(bytes: u64) -> String {
     }
 }
 
-fn group(n: u64) -> String {
+/// A number with separators ("1,234").
+pub fn group(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {

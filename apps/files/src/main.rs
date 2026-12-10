@@ -79,6 +79,7 @@ mod measure;
 mod pathbar;
 mod pins;
 mod preview;
+mod props;
 mod rename;
 mod thumbs;
 mod worker;
@@ -906,15 +907,20 @@ impl Model {
         });
     }
 
+    /// Selects an entry and scrolls it into view.
+    fn select_path(&mut self, path: &Path) {
+        self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
+        if let Some(k) = self.selected {
+            self.scroll = (k as f32 * ROW_H - 120.0).max(0.0);
+        }
+    }
+
     /// Opens `dir` and selects `path` in it (from the disk usage view).
     fn reveal(&mut self, dir: PathBuf, path: &Path) {
         self.analysis = None;
         self.disk_mode = false;
         self.open_dir(dir, true);
-        self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
-        if let Some(k) = self.selected {
-            self.scroll = (k as f32 * ROW_H - 120.0).max(0.0);
-        }
+        self.select_path(path);
     }
 
     fn reload(&mut self) {
@@ -3511,6 +3517,25 @@ impl App {
         win.invalidate();
     }
 
+    /// Alt+Enter: the properties of files, in a window of their own.
+    fn show_properties(&mut self, win: Win, items: Vec<PathBuf>) {
+        let shown = match items.as_slice() {
+            // What is no file: Windows knows about it.
+            [] => Err("Properties are not available here".into()),
+            [one] if is_virtual(one) || one.to_string_lossy().starts_with("::") => {
+                match files::properties(win, &one.to_string_lossy()) {
+                    true => Ok(()),
+                    false => Err("Properties are not available here".into()),
+                }
+            }
+            _ => props::open(&items),
+        };
+        if let Err(e) = shown {
+            self.model.note = Some((e, true));
+        }
+        win.invalidate();
+    }
+
     /// Ctrl+N: another Files window on the folder shown.
     fn new_window(&mut self) {
         let Ok(exe) = std::env::current_exe() else {
@@ -3852,9 +3877,13 @@ impl App {
                 );
             }
             MI_PROPERTIES => {
-                if !files::properties(win, &path.to_string_lossy()) {
-                    self.model.note = Some(("Properties are not available here".into(), true));
-                }
+                let items = self.model.selection();
+                let items = if items.contains(&path) {
+                    items
+                } else {
+                    vec![path]
+                };
+                self.show_properties(win, items);
             }
             MI_DELETE => {
                 let items = self.model.selection();
@@ -4656,15 +4685,11 @@ impl WindowHandler for App {
                 }
                 if k == VK_RETURN.0 {
                     // Alt+Enter: Properties of the selection (or of the folder shown).
-                    let path = self
-                        .model
-                        .selected_entry()
-                        .map(|e| e.path.clone())
-                        .unwrap_or_else(|| self.model.cwd.clone());
-                    if is_virtual(&path) || !files::properties(win, &path.to_string_lossy()) {
-                        self.model.note = Some(("Properties are not available here".into(), true));
-                        win.invalidate();
+                    let mut items = self.model.selection();
+                    if items.is_empty() && self.model.selected.is_none() {
+                        items.push(self.model.cwd.clone());
                     }
+                    self.show_properties(win, items);
                 } else if k == b'D' as u16 {
                     self.start_path_edit();
                     win.invalidate();
@@ -4968,6 +4993,20 @@ fn open_terminal(dir: &Path) -> crow_win32::Result<()> {
     }
 }
 
+/// Opens a Files window on `dir` with an item in it selected.
+pub fn reveal_in_files(dir: &Path, item: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut c = std::process::Command::new(exe);
+    if item.exists() && item != dir {
+        c.arg("--select").arg(item);
+    } else {
+        c.arg(dir);
+    }
+    c.spawn()
+        .map(drop)
+        .map_err(|e| format!("Can't open Files: {e}"))
+}
+
 /// Creates the (hidden) context menu window and its mailbox.
 fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
     use crow_win32::WindowKind;
@@ -5024,7 +5063,16 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
-        _ => run(start_folder(args.first())),
+        Some("--properties") => props::run(&args[1..]),
+        Some("--snapshot-properties") => props::snapshot(&args[1..]),
+        // A folder with something in it selected.
+        Some("--select") => {
+            let item = args.get(1).map(PathBuf::from);
+            let dir = item.as_deref().and_then(Path::parent);
+            let dir = dir.map(|d| d.to_string_lossy().into_owned());
+            run(start_folder(dir.as_ref()), item)
+        }
+        _ => run(start_folder(args.first()), None),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -5229,7 +5277,7 @@ fn run_desktop() -> crow_win32::Result<()> {
     Ok(())
 }
 
-fn run(start: PathBuf) -> crow_win32::Result<()> {
+fn run(start: PathBuf, select: Option<PathBuf>) -> crow_win32::Result<()> {
     let class = WindowClass::register_with(CLASS, true)?;
     let opts = WindowOptions {
         title: "Files".into(),
@@ -5238,7 +5286,10 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         height_dips: 700.0,
         no_redirection_bitmap: false,
     };
-    let model = Model::new(start)?;
+    let mut model = Model::new(start)?;
+    if let Some(item) = select {
+        model.select_path(&item);
+    }
     let app = App {
         caption: Some(Caption::new(&model.renderer, BAR_Y)?),
         model,
