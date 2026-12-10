@@ -10,6 +10,9 @@
 
 #![forbid(unsafe_code)]
 
+#[macro_use]
+extern crate crow_win32;
+
 pub mod ajazz;
 pub mod batteries;
 pub mod hidpp;

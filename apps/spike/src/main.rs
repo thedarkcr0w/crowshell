@@ -14,6 +14,9 @@
 
 #![forbid(unsafe_code)]
 
+#[macro_use]
+extern crate crow_win32;
+
 use std::process::ExitCode;
 
 use crow_render::{Align, Backend, Canvas, Color, Frame, Rect, Renderer, Surface, TextStyle};

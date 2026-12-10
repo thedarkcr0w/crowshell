@@ -13,6 +13,9 @@
 
 #![forbid(unsafe_code)]
 
+#[macro_use]
+extern crate crow_win32;
+
 pub mod backend;
 pub mod config;
 pub mod effect;

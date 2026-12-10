@@ -8,6 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+#[macro_use]
+extern crate crow_win32;
+
 use std::fmt::Write as _;
 
 use crow_win32::{adapters, files, installed, personalize, procs, sysinfo};

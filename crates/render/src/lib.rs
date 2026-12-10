@@ -13,6 +13,9 @@
 //!
 //! This is still the spike-level API. The retained-mode UI layer (review R3) will sit above it.
 
+#[macro_use]
+extern crate crow_win32;
+
 pub mod accent;
 mod composed;
 mod copies;

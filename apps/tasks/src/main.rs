@@ -40,6 +40,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+extern crate crow_win32;
+
 mod chrome;
 mod columns;
 mod list;

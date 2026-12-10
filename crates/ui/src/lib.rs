@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+#[macro_use]
+extern crate crow_win32;
+
 pub mod app;
 pub mod caption;
 pub mod field;
