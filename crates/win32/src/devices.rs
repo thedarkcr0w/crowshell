@@ -20,8 +20,9 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_LOCATE_DEVNODE_PHANTOM, CM_Locate_DevNodeW, CM_MapCrToWin32Err, CM_PROB,
     CM_REENUMERATE_SYNCHRONOUS, CM_Reenumerate_DevNode, CONFIGRET, CR_BUFFER_SMALL,
     CR_NEED_RESTART, CR_SUCCESS, DN_DISABLEABLE, DN_HAS_PROBLEM, DN_NO_SHOW_IN_DM, DN_STARTED,
-    DiUninstallDevice, SP_DEVINFO_DATA, SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList,
-    SetupDiOpenDeviceInfoW,
+    DiRollbackDriver, DiUninstallDevice, ROLLBACK_FLAG_NO_UI, SP_DEVINFO_DATA,
+    SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList, SetupDiOpenDeviceInfoW,
+    UPDATEDRIVERFORPLUGANDPLAYDEVICES_FLAGS, UpdateDriverForPlugAndPlayDevicesW,
 };
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_Class, DEVPKEY_Device_ClassGuid, DEVPKEY_Device_CompatibleIds,
@@ -31,7 +32,7 @@ use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_Manufacturer, DEVPKEY_Device_Parent, DEVPKEY_Device_Service,
     DEVPKEY_DeviceClass_Name, DEVPKEY_DeviceClass_NoDisplayClass, DEVPKEY_NAME, DEVPROPTYPE,
 };
-use windows::Win32::Foundation::{DEVPROPKEY, HWND, WIN32_ERROR};
+use windows::Win32::Foundation::{DEVPROPKEY, ERROR_NO_MORE_ITEMS, HWND, WIN32_ERROR};
 use windows::core::{BOOL, GUID, PCWSTR};
 
 /// A device's state.
@@ -374,6 +375,135 @@ pub fn uninstall(id: &str) -> crate::Result<Done> {
         } else {
             Done::Now
         })
+    }
+}
+
+/// The driver files (.inf) in `dir` and the folders in it that name one of these hardware
+/// ids. (Reads files only.)
+fn fitting(dir: &std::path::Path, ids: &[String], depth: u32, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in read.flatten() {
+        let path = e.path();
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() && depth > 0 {
+            fitting(&path, ids, depth - 1, out);
+        } else if kind.is_file()
+            && path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("inf"))
+            && e.metadata().is_ok_and(|m| m.len() < 16 << 20)
+            && let Ok(bytes) = std::fs::read(&path)
+            && names_one(&bytes, ids)
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Whether the text of an .inf file, in either encoding, has one of these ids as a word.
+fn names_one(bytes: &[u8], ids: &[String]) -> bool {
+    let text = match bytes {
+        [0xFF, 0xFE, rest @ ..] => {
+            let u: Vec<u16> = rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            String::from_utf16_lossy(&u)
+        }
+        b => String::from_utf8_lossy(b).into_owned(),
+    }
+    .to_lowercase();
+    let end = |c: char| !(c.is_ascii_alphanumeric() || "&_\\.-".contains(c));
+    ids.iter().any(|id| {
+        let id = id.to_lowercase();
+        text.match_indices(&id)
+            .any(|(i, _)| text[i + id.len()..].chars().next().is_none_or(end))
+    })
+}
+
+/// Installs the driver in `dir` that is for this device. Administrators only; Windows checks
+/// its signature, and may ask about its maker.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/newdev/nf-newdev-updatedriverforplugandplaydevicesw>
+pub fn install_driver(id: &str, dir: &std::path::Path) -> Result<Done, String> {
+    let d = details(id).map_err(|e| e.message())?;
+    let ids: Vec<String> = d
+        .hardware_ids
+        .iter()
+        .chain(&d.compatible_ids)
+        .cloned()
+        .collect();
+    let mut infs = Vec::new();
+    fitting(dir, &ids, 8, &mut infs);
+    if infs.is_empty() {
+        return Err("no driver in that folder is for this device".into());
+    }
+    let mut last = String::new();
+    // The best fitting id first, as Windows lists them.
+    for id in &ids {
+        for inf in &infs {
+            let (w, path) = (crate::wide(id), crate::wide(&inf.to_string_lossy()));
+            let mut restart = BOOL(0);
+            // SAFETY: NUL-terminated strings and an out-pointer that outlive the call; no
+            // window.
+            let r = unsafe {
+                UpdateDriverForPlugAndPlayDevicesW(
+                    None,
+                    PCWSTR(w.as_ptr()),
+                    PCWSTR(path.as_ptr()),
+                    UPDATEDRIVERFORPLUGANDPLAYDEVICES_FLAGS(0),
+                    Some(&mut restart),
+                )
+            };
+            match r {
+                Ok(()) => {
+                    return Ok(if restart.as_bool() {
+                        Done::AfterRestart
+                    } else {
+                        Done::Now
+                    });
+                }
+                Err(e) if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() => {
+                    last = "the driver it has is newer, or fits better".into();
+                }
+                Err(e) if last.is_empty() => last = e.message(),
+                Err(_) => {}
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Goes back to the driver the device had before. Administrators only.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/newdev/nf-newdev-dirollbackdriver>
+pub fn roll_back(id: &str) -> Result<Done, String> {
+    let w = crate::wide(id);
+    // SAFETY: as in `uninstall`.
+    let r = unsafe {
+        let set = SetupDiCreateDeviceInfoList(None, None).map_err(|e| e.message())?;
+        let mut data = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        let mut restart = BOOL(0);
+        let r = SetupDiOpenDeviceInfoW(set, PCWSTR(w.as_ptr()), None, 0, Some(&mut data))
+            .and_then(|()| {
+                DiRollbackDriver(set, &data, None, ROLLBACK_FLAG_NO_UI, Some(&mut restart))
+            })
+            .map(|()| restart.as_bool());
+        let _ = SetupDiDestroyDeviceInfoList(set);
+        r
+    };
+    match r {
+        Ok(true) => Ok(Done::AfterRestart),
+        Ok(false) => Ok(Done::Now),
+        Err(e) if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() => {
+            Err("Windows kept no earlier driver for it".into())
+        }
+        Err(e) => Err(e.message()),
     }
 }
 

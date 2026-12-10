@@ -5,10 +5,21 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createnamedpipew>
 //! - <https://learn.microsoft.com/en-us/windows/win32/ipc/impersonating-a-named-pipe-client>
 
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WIN32_ERROR};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, SECURITY_IDENTIFICATION,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetExitCodeProcess, GetProcessId, INFINITE, WaitForSingleObject,
 };
@@ -213,6 +224,106 @@ pub fn this() -> crate::Result<String> {
         .map_err(|_| crate::Error::empty())
 }
 
+// --- An elevated run that tells things -------------------------------------------------------
+
+/// Before the name of every pipe of ours.
+const TOLD: &str = "crowshell-told-";
+
+fn pipe_path(name: &str) -> String {
+    format!(r"\\.\pipe\{name}")
+}
+
+/// Runs this program as an administrator with `args` and, after them, the name of a pipe, and
+/// hands on each line that it says there ([`Teller`]): its exit code.
+pub fn told(args: &str, mut line: impl FnMut(&str)) -> crate::Result<u32> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let name = format!(
+        "{TOLD}{}-{}",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    );
+    let path = pipe_path(&name);
+    let w = crate::wide(&path);
+    // SAFETY: a NUL-terminated name; the only instance of it, read from here, by programs of
+    // this PC; the handle is checked below and owned by the file.
+    let pipe = unsafe {
+        let h = CreateNamedPipeW(
+            PCWSTR(w.as_ptr()),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            0,
+            1 << 16,
+            0,
+            None,
+        );
+        if h.is_invalid() {
+            return Err(crate::Error::from_thread());
+        }
+        File::from_raw_handle(h.0)
+    };
+    let program = this()?;
+    let args = format!("{args} {name}");
+    let runs = std::thread::Builder::new()
+        .name("elevated".into())
+        .spawn(move || {
+            let _com = crate::com::init_sta();
+            let code = run(&program, &args);
+            // Nobody came to the pipe (the user said no): it must not be waited for.
+            drop(File::options().write(true).open(&path));
+            code
+        })
+        .map_err(|_| crate::Error::empty())?;
+    // SAFETY: the pipe is open. An error means that somebody already came, or came and left.
+    let _ = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) };
+    for l in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+        line(String::from_utf8_lossy(&l).trim_end());
+    }
+    runs.join().map_err(|_| crate::Error::empty())?
+}
+
+/// The elevated side of [`told`].
+pub struct Teller(Option<File>);
+
+impl Teller {
+    /// `name` as it came on the command line. Only a pipe of this PC with a name of ours is
+    /// written to, and whoever made it may not act with the rights we have.
+    pub fn open(name: &str) -> Self {
+        let ours =
+            name.starts_with(TOLD) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        let file = ours.then(|| {
+            File::options()
+                .write(true)
+                .security_qos_flags(SECURITY_IDENTIFICATION.0)
+                .open(pipe_path(name))
+                .ok()
+        });
+        Self(file.flatten())
+    }
+
+    /// Says one line.
+    pub fn say(&mut self, line: &str) {
+        if let Some(f) = &mut self.0 {
+            let _ = f.write_all(format!("{}\n", line.replace(['\r', '\n'], " ")).as_bytes());
+        }
+    }
+}
+
+/// Any text as a word for a command line.
+pub fn word(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The text that [`word`] made a word of.
+pub fn unword(s: &str) -> Option<String> {
+    let bytes: Option<Vec<u8>> = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect();
+    String::from_utf8(bytes?).ok()
+}
+
 /// A program in System32, by its full path: nothing else of that name runs as an
 /// administrator.
 pub fn system32(name: &str) -> String {
@@ -255,13 +366,7 @@ mod tests {
     #[test]
     fn answers_come_back() {
         let said = hear(|pipe| {
-            answer(
-                pipe,
-                &"Kr{E4}he
-"
-                .repeat(20_000),
-            )
-            .unwrap();
+            answer(pipe, &"Kr\u{E4}he\n".repeat(20_000)).unwrap();
             Ok(0)
         });
         assert_eq!(said.unwrap().lines().count(), 20_000);
@@ -271,7 +376,17 @@ mod tests {
             hear(|_| Ok(5)).unwrap_err().code(),
             WIN32_ERROR(5).to_hresult()
         );
-        assert!(answer(r"C:ile", "x").is_err() && answer(r"\.pipeother", "x").is_err());
+        assert!(answer(r"C:\file", "x").is_err() && answer(r"\\.\pipe\other", "x").is_err());
+    }
+
+    #[test]
+    fn texts_travel_as_words() {
+        let name = "Crow's \"App\" \u{E9}";
+        assert_eq!(unword(&word(name)).as_deref(), Some(name));
+        assert_eq!(unword("zz"), None);
+        // Pipes of other names are not touched.
+        assert!(Teller::open("lsass").0.is_none());
+        assert!(Teller::open(r"crowshell-told-..\x").0.is_none());
     }
 
     #[test]

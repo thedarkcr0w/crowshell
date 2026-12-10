@@ -17,7 +17,7 @@ use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WbemLocator,
 };
-use windows::core::{BSTR, PCWSTR};
+use windows::core::{BSTR, IUnknown, Interface, PCWSTR, w};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -302,6 +302,122 @@ unsafe fn read_array(
         }
     }
     out
+}
+
+/// What a method of WMI's is given.
+#[derive(Clone, Copy, Debug)]
+pub enum Given<'a> {
+    Text(&'a str),
+    Number(u32),
+    /// 64 bits.
+    Big(u64),
+    Yes(bool),
+    /// One UTF-16 unit: a drive letter.
+    Letter(char),
+}
+
+/// What a method gave back.
+#[derive(Debug)]
+pub struct Called {
+    /// 0 is good.
+    pub code: u32,
+    pub outs: Vec<Value>,
+    /// What went wrong, where the provider says (storage management does).
+    pub message: Option<String>,
+}
+
+impl Wmi {
+    /// Calls `method` of class `class` on the object at `path` (its `__PATH`): what it gave
+    /// back, with the values asked for in `outs`. May take as long as what it does.
+    ///
+    /// - <https://learn.microsoft.com/en-us/windows/win32/wmisdk/calling-a-provider-method>
+    /// - <https://learn.microsoft.com/en-us/windows/win32/wmisdk/numbers>
+    pub fn run(
+        &self,
+        class: &str,
+        path: &str,
+        method: &str,
+        args: &[(&str, Given<'_>)],
+        outs: &[&str],
+    ) -> crate::Result<Called> {
+        let missing = || crate::Error::from(windows::Win32::Foundation::E_FAIL);
+        let name = crate::wide(method);
+        // SAFETY: as in `query`; the parameters are an instance of the method's own class.
+        unsafe {
+            let mut object = None;
+            self.0.GetObject(
+                &BSTR::from(class),
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                Some(&mut object),
+                None,
+            )?;
+            let mut takes = None;
+            let name = PCWSTR(name.as_ptr());
+            object
+                .ok_or_else(missing)?
+                .GetMethod(name, 0, &mut takes, core::ptr::null_mut())?;
+            // A method that takes nothing has no class for it.
+            let given = takes.map(|t| t.SpawnInstance(0)).transpose()?;
+            for (n, a) in args {
+                let v = match a {
+                    Given::Text(t) => VARIANT::from(BSTR::from(*t)),
+                    Given::Number(n) => VARIANT::from(*n as i32),
+                    Given::Big(n) => VARIANT::from(BSTR::from(n.to_string().as_str())),
+                    Given::Yes(b) => VARIANT::from(*b),
+                    Given::Letter(c) => VARIANT::from(*c as u32 as u16 as i16),
+                };
+                let w = crate::wide(n);
+                let put = given.as_ref().ok_or_else(missing)?;
+                put.Put(PCWSTR(w.as_ptr()), 0, &v, 0)?;
+            }
+            let mut result = None;
+            self.0.ExecMethod(
+                &BSTR::from(path),
+                &BSTR::from(method),
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                given.as_ref(),
+                Some(&mut result),
+                None,
+            )?;
+            let Some(result) = result else {
+                return Ok(Called {
+                    code: 0,
+                    outs: outs.iter().map(|_| Value::None).collect(),
+                    message: None,
+                });
+            };
+            let get = |n: &str| {
+                let n = crate::wide(n);
+                let mut v = VARIANT::default();
+                match result.Get(PCWSTR(n.as_ptr()), 0, &mut v, None, None) {
+                    Ok(()) => read(&v),
+                    Err(_) => Value::None,
+                }
+            };
+            let code = get("ReturnValue").number().unwrap_or(0.0) as i64 as u32;
+            let mut message = None;
+            let mut v = VARIANT::default();
+            if code != 0
+                && result
+                    .Get(w!("ExtendedStatus"), 0, &mut v, None, None)
+                    .is_ok()
+                && let Ok(status) = IUnknown::try_from(&v)
+                && let Ok(status) = status.cast::<IWbemClassObject>()
+            {
+                let mut v = VARIANT::default();
+                if status.Get(w!("Message"), 0, &mut v, None, None).is_ok() {
+                    message = read(&v).text().map(str::to_string);
+                }
+            }
+            Ok(Called {
+                code,
+                outs: outs.iter().map(|o| get(o)).collect(),
+                message,
+            })
+        }
+    }
 }
 
 /// # Safety

@@ -1,14 +1,22 @@
 //! Disks: what Disk Management shows, and how the disks are doing. Each disk with its
-//! partitions drawn to scale; a volume's name and letter can be changed. Formatting and
-//! partitioning stay with Windows.
+//! partitions drawn to scale; a volume's name and letter can be changed. Partitions can be
+//! formatted, made, resized and deleted (`crow_win32::partition`, which refuses what the PC
+//! needs), behind a form that wants the drive's name typed and two clicks where something is
+//! lost (`disk_forms.rs`). Disk images become drives (`crow_win32::diskimage`).
+
+use std::time::Duration;
 
 use crow_render::{Color, Rect};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER};
 use crow_theme::{ACCENT, AMBER, GREEN, MUTED, PURPLE, RED, TEXT};
 use crow_win32::Win;
+use crow_win32::diskimage;
 use crow_win32::disks::{self, Disk, Kind as PartKind, Part, Style, Volume};
+use crow_win32::filesapp::{self, Pick, Picker};
 use crow_win32::msg::{VK_ESCAPE, VK_RETURN};
+use crow_win32::partition::{self, Target};
 
+use crate::disk_forms::{Form, Ids, What};
 use crate::kit::{
     self, Armed, Cx, Field, GAP, Id, Kind, Note, PANE_W, Pane, Typed, Ui, Worker, button,
 };
@@ -16,7 +24,7 @@ use crate::{Page, Tool};
 
 const CTL: u16 = 30;
 const C_REFRESH: usize = 0;
-const C_OLD: usize = 1;
+const C_IMAGE: usize = 1;
 const C_RENAME: usize = 2;
 const C_LETTER: usize = 3;
 const C_OPEN: usize = 4;
@@ -24,22 +32,44 @@ const C_COPY: usize = 5;
 const C_FIELD: usize = 6;
 const C_SAVE: usize = 7;
 const C_CANCEL: usize = 8;
+const C_GO: usize = 9;
+const C_FULL: usize = 10;
+const C_NEW_IMAGE: usize = 11;
+const C_FORMAT: usize = 12;
+const C_DELETE: usize = 13;
+const C_RESIZE: usize = 14;
+const C_MAKE: usize = 15;
+const C_SET_UP: usize = 16;
+const C_TAKE_OUT: usize = 17;
 const DISK: u16 = 31;
 /// Number: 1000 times the disk's, plus the partition's, by their places in the lists.
 const PART: u16 = 32;
 const LETTER: u16 = 33;
+const FIELD: u16 = 34;
+const FS: u16 = 35;
+
+const FORM_IDS: Ids = Ids {
+    field: FIELD,
+    fs: FS,
+    full: Id::Ctl(CTL, C_FULL),
+    go: Id::Ctl(CTL, C_GO),
+    cancel: Id::Ctl(CTL, C_CANCEL),
+};
 
 const CARD_H: f32 = 148.0;
 
 enum Reply {
     List(Vec<Disk>),
     Done(Note),
+    /// How small and large a partition can be.
+    Limits(Target, Result<(u64, u64), String>),
 }
 
 /// What is being changed about the selected volume.
 enum Edit {
     Name(Field),
     Letter(Vec<char>),
+    Form(Form),
 }
 
 pub struct Disks {
@@ -88,6 +118,15 @@ fn part_name(p: &Part) -> String {
             _ => format!("Partition {}", p.number),
         },
         (None, n) => n.into(),
+    }
+}
+
+/// What is typed to be sure about a drive: its name, or its letter.
+fn word(p: &Part) -> String {
+    match &p.volume {
+        Some(v) if !v.label.trim().is_empty() => v.label.trim().to_string(),
+        Some(v) if v.letter().is_some() => format!("{}:", v.letter().unwrap_or('?')),
+        _ => format!("Partition {}", p.number),
     }
 }
 
@@ -247,6 +286,26 @@ impl Disks {
                     }
                 }
             }
+            match partition::why_not(&d, &part) {
+                _ if part.kind == PartKind::Free => {
+                    if d.style != Style::Raw && partition::most(&part) > 0 {
+                        p.buttons.push(on('\u{E710}', "New partition", C_MAKE));
+                    }
+                }
+                Some(why) => {
+                    p.fact("Can't be formatted or deleted", why);
+                    if part.volume.as_ref().is_some_and(|v| v.system) {
+                        p.buttons.push(on('\u{E740}', "Resize", C_RESIZE));
+                    }
+                }
+                None => {
+                    if part.volume.is_some() {
+                        p.buttons.push(on('\u{E740}', "Resize", C_RESIZE));
+                        p.buttons.push(on('\u{E75C}', "Format", C_FORMAT));
+                    }
+                    p.buttons.push(on('\u{E74D}', "Delete", C_DELETE));
+                }
+            }
         } else {
             p = Pane::new(d.name.clone(), disk_words(&d));
             let trouble = d.health.trouble();
@@ -290,6 +349,18 @@ impl Disks {
                 },
             );
             p.fact("Serial number", d.serial.clone());
+            if d.style == Style::Raw && d.size > 0 && d.parts.is_empty() {
+                p.buttons.push(self.armed.button(
+                    '\u{E710}',
+                    "Set it up",
+                    &["Really set it up?"],
+                    "set up",
+                    Id::Ctl(CTL, C_SET_UP),
+                ));
+            }
+            if d.bus == "Virtual disk" {
+                p.buttons.push(on('\u{F847}', "Take it out", C_TAKE_OUT));
+            }
         }
         p.buttons.push(on('\u{E8C8}', "Copy", C_COPY));
         self.pane.show(p);
@@ -314,6 +385,117 @@ impl Disks {
             }));
             send(Reply::List(disks::list()));
         });
+    }
+
+    /// Whether the rights a change needs are there; says so otherwise.
+    fn allowed(&mut self, what: &str) -> bool {
+        let yes = crow_win32::elevation::elevated();
+        if !yes {
+            let text = format!("{what} needs administrator rights.");
+            self.note = Some(Note::Admin(text));
+        }
+        yes
+    }
+
+    /// Does something on a worker, then reads the disks again.
+    fn run(
+        &mut self,
+        win: Option<Win>,
+        doing: &str,
+        did: &'static str,
+        could_not: &'static str,
+        f: impl FnOnce() -> Result<bool, String> + Send + 'static,
+    ) {
+        self.edit = None;
+        self.armed.clear();
+        self.note = Some(Note::Info(doing.into()));
+        self.worker.run(win, move |send| {
+            let note = match f() {
+                Ok(true) => Note::Info(did.into()),
+                Ok(false) => Note::Info("Nothing was changed.".into()),
+                Err(e) => Note::Bad(format!("{could_not}: {e}")),
+            };
+            send(Reply::Done(note));
+            send(Reply::List(disks::list()));
+        });
+    }
+
+    /// Opens the form for what is selected.
+    fn ask(&mut self, what: What, win: Option<Win>) {
+        let (Some(d), Some(p)) = (self.disk().cloned(), self.part().cloned()) else {
+            return;
+        };
+        let t = Target::part(&d, &p);
+        let (name, word) = (part_name(&p), word(&p));
+        let form = match what {
+            What::Format => {
+                let label = p.volume.map(|v| v.label).unwrap_or_default();
+                Form::format(t, &name, &label, &word)
+            }
+            What::Delete => Form::delete(t, &name, &word),
+            What::New => Form::make(t, partition::most(&p)),
+            What::Image => Form::image(),
+            What::Resize => {
+                self.note = Some(Note::Info("Looking how far it can go\u{2026}".into()));
+                self.worker.run(win, move |send| {
+                    let limits = partition::limits(&t);
+                    send(Reply::Limits(t, limits));
+                });
+                return;
+            }
+        };
+        self.armed.clear();
+        self.edit = Some(Edit::Form(form));
+    }
+
+    /// The form is filled in: does what it is for, after the last click.
+    fn go(&mut self, win: Option<Win>) {
+        let Some(Edit::Form(f)) = &self.edit else {
+            return;
+        };
+        if !f.press(&mut self.armed) {
+            return;
+        }
+        let (what, target) = (f.what, f.target.clone());
+        let (name, size, fs, full) = (f.name(), f.size().unwrap_or(0), f.file_system(), f.full);
+        match (what, target) {
+            (What::Format, Some(t)) => self.run(
+                win,
+                "Formatting\u{2026}",
+                "It is formatted.",
+                "Can't format it",
+                move || partition::format(&t, fs, &name, full).map(|()| true),
+            ),
+            (What::Delete, Some(t)) => self.run(
+                win,
+                "Deleting the partition\u{2026}",
+                "The partition is gone.",
+                "Can't delete it",
+                move || partition::delete(&t).map(|()| true),
+            ),
+            (What::Resize, Some(t)) => self.run(
+                win,
+                "Resizing; this can take a while\u{2026}",
+                "It has its new size.",
+                "Can't resize it",
+                move || partition::resize(&t, size).map(|()| true),
+            ),
+            (What::New, Some(t)) => self.run(
+                win,
+                "Making the partition\u{2026}",
+                "The partition is there.",
+                "Can't make it",
+                move || partition::create(&t, size, fs, &name).map(|()| true),
+            ),
+            (What::Image, _) => self.run(
+                win,
+                "Choose where the file goes\u{2026}",
+                "The virtual disk is there. Select it to set it up.",
+                "Can't make it",
+                move || new_image(size),
+            ),
+            _ => {}
+        }
     }
 
     fn save_name(&mut self, win: Option<Win>) {
@@ -441,6 +623,7 @@ impl Disks {
         let (x, w) = (r.x + 16.0, r.w - 32.0);
         let armed = &self.armed;
         match &mut self.edit {
+            Some(Edit::Form(f)) => f.draw(ui, r, armed, FORM_IDS),
             Some(Edit::Name(f)) => {
                 let at = Rect::new(x, r.y + 12.0, w, 22.0);
                 ui.text("Name of the volume", &st.strong, at, TEXT);
@@ -488,6 +671,50 @@ impl Disks {
     }
 }
 
+/// Lets the user choose a disk image, and makes it a drive. Worker threads only.
+fn open_image() -> Result<bool, String> {
+    let picker = Picker {
+        what: Pick::File,
+        title: "Choose a disk image".into(),
+        filters: vec![("Disk images".into(), "*.iso;*.img;*.vhd;*.vhdx".into())],
+        ..Default::default()
+    };
+    let chosen = filesapp::pick(&picker).map_err(|e| e.to_string())?;
+    let Some(path) = chosen.first().map(|p| p.to_string_lossy().into_owned()) else {
+        return Ok(false);
+    };
+    diskimage::attach(&path, false).map_err(|e| match crow_win32::elevation::denied(&e) {
+        true => "a virtual disk needs administrator rights".into(),
+        false => e.message(),
+    })?;
+    diskimage::letters(&path, Duration::from_secs(5));
+    Ok(true)
+}
+
+/// Lets the user say where a virtual disk goes, makes it and makes it a drive. Worker
+/// threads only.
+fn new_image(size: u64) -> Result<bool, String> {
+    let picker = Picker {
+        what: Pick::Save,
+        title: "Where the virtual disk goes".into(),
+        filters: vec![("Virtual disks".into(), "*.vhdx".into())],
+        name: "Virtual disk.vhdx".into(),
+        ..Default::default()
+    };
+    let chosen = filesapp::pick(&picker).map_err(|e| e.to_string())?;
+    let Some(mut path) = chosen.into_iter().next() else {
+        return Ok(false);
+    };
+    path.set_extension("vhdx");
+    if path.exists() {
+        return Err("there is a file of that name already".into());
+    }
+    let path = path.to_string_lossy().into_owned();
+    diskimage::create(&path, size).map_err(|e| e.message())?;
+    diskimage::attach(&path, false).map_err(|e| e.message())?;
+    Ok(true)
+}
+
 impl Tool for Disks {
     fn refresh(&mut self, win: Option<Win>) {
         self.worker
@@ -520,6 +747,18 @@ impl Tool for Disks {
                     self.show_selected();
                 }
                 Reply::Done(n) => self.note = Some(n),
+                Reply::Limits(t, Ok(limits)) => {
+                    self.note = None;
+                    // Unless something else was selected in the meantime.
+                    let now = self.disk().zip(self.part());
+                    let now = now.filter(|(d, p)| Target::part(d, p) == t);
+                    if let Some((name, size)) = now.map(|(_, p)| (part_name(p), p.size)) {
+                        self.edit = Some(Edit::Form(Form::resize(t, &name, size, limits)));
+                    }
+                }
+                Reply::Limits(_, Err(e)) => {
+                    self.note = Some(Note::Bad(format!("It can't be resized: {e}")));
+                }
             }
         }
     }
@@ -532,7 +771,8 @@ impl Tool for Disks {
         let on = |glyph, label, id| button(Some(glyph), label, Id::Ctl(CTL, id), Kind::Normal);
         let buttons = [
             on('\u{E72C}', "Refresh", C_REFRESH),
-            on('\u{E8A7}', "Format or partition", C_OLD),
+            on('\u{E958}', "Open a disk image", C_IMAGE),
+            on('\u{E710}', "New virtual disk", C_NEW_IMAGE),
         ];
         let bar = page.bar;
         ui.buttons_right(bar.right(), bar.y, bar.h, &buttons);
@@ -560,6 +800,7 @@ impl Tool for Disks {
         let edit_h = match &self.edit {
             None => 0.0,
             Some(Edit::Name(_)) => 136.0,
+            Some(Edit::Form(f)) => f.height(ui, pane.w).min(pane.h - 120.0),
             Some(Edit::Letter(free)) => 72.0 + free.len().div_ceil(8) as f32 * 38.0,
         };
         if edit_h > 0.0 {
@@ -588,9 +829,86 @@ impl Tool for Disks {
                 }
             }
             Id::Ctl(CTL, C_REFRESH) => self.refresh(cx.win),
-            Id::Ctl(CTL, C_OLD) => {
-                if let Err(e) = crow_win32::shell::console("diskmgmt.msc") {
-                    self.note = Some(Note::failed("Can't open Disk Management", &e));
+            Id::Ctl(CTL, C_IMAGE) => self.run(
+                cx.win,
+                "Choose a disk image\u{2026}",
+                "The image is a drive now.",
+                "Can't open it",
+                open_image,
+            ),
+            Id::Ctl(CTL, C_NEW_IMAGE) => {
+                if self.allowed("A virtual disk") {
+                    self.armed.clear();
+                    self.edit = Some(Edit::Form(Form::image()));
+                }
+            }
+            Id::Ctl(CTL, C_FORMAT) => {
+                if self.allowed("Formatting") {
+                    self.ask(What::Format, cx.win);
+                }
+            }
+            Id::Ctl(CTL, C_DELETE) => {
+                if self.allowed("Deleting a partition") {
+                    self.ask(What::Delete, cx.win);
+                }
+            }
+            Id::Ctl(CTL, C_RESIZE) => {
+                if self.allowed("Resizing") {
+                    self.ask(What::Resize, cx.win);
+                }
+            }
+            Id::Ctl(CTL, C_MAKE) => {
+                if self.allowed("A new partition") {
+                    self.ask(What::New, cx.win);
+                }
+            }
+            Id::Ctl(CTL, C_SET_UP) => {
+                if self.allowed("Setting up a disk")
+                    && self.armed.press("set up", 2)
+                    && let Some(t) = self.disk().map(Target::disk)
+                {
+                    self.run(
+                        cx.win,
+                        "Setting up the disk\u{2026}",
+                        "The disk is set up.",
+                        "Can't set it up",
+                        move || partition::initialize(&t).map(|()| true),
+                    );
+                }
+                self.show_selected();
+            }
+            Id::Ctl(CTL, C_TAKE_OUT) => {
+                if let Some(n) = self.disk().map(|d| d.number)
+                    && self.allowed("Taking out a virtual disk")
+                {
+                    self.run(
+                        cx.win,
+                        "Taking it out\u{2026}",
+                        "The virtual disk was taken out; its file stays.",
+                        "Can't take it out",
+                        move || {
+                            let file = diskimage::file_behind(n)
+                                .ok_or("Windows doesn't say which file it is")?;
+                            diskimage::detach(&file).map_err(|e| e.message())?;
+                            Ok(true)
+                        },
+                    );
+                }
+            }
+            Id::Ctl(CTL, C_GO) => self.go(cx.win),
+            Id::Ctl(CTL, C_FULL) => {
+                if let Some(Edit::Form(f)) = &mut self.edit {
+                    f.full = !f.full;
+                }
+            }
+            Id::Ctl(FIELD, i) => {
+                if let Some(Edit::Form(f)) = &mut self.edit {
+                    f.click_field(i, cx);
+                }
+            }
+            Id::Ctl(FS, i) => {
+                if let Some(Edit::Form(f)) = &mut self.edit {
+                    f.fs = i;
                 }
             }
             Id::Ctl(CTL, C_RENAME) => {
@@ -626,6 +944,9 @@ impl Tool for Disks {
             self.edit = None;
             return true;
         }
+        if let Some(Edit::Form(f)) = &mut self.edit {
+            return f.key(vk, shift);
+        }
         let Some(Edit::Name(f)) = &mut self.edit else {
             return false;
         };
@@ -638,6 +959,7 @@ impl Tool for Disks {
 
     fn char(&mut self, c: char, cx: &Cx<'_>) -> bool {
         match &mut self.edit {
+            Some(Edit::Form(f)) => f.char(c, cx.win),
             // NTFS allows 32 characters.
             Some(Edit::Name(f)) if c.is_control() || f.text.chars().count() < 32 => {
                 f.char(c, cx.win) != Typed::No
@@ -656,10 +978,11 @@ impl Tool for Disks {
         if self.first {
             return String::new();
         }
-        format!(
-            "{}. Formatting and partitioning stay with Windows' Disk Management.",
-            kit::count(self.list.len(), "disk", "disks")
-        )
+        let n = kit::count(self.list.len(), "disk", "disks");
+        match self.selected {
+            Some((_, Some(_))) => n,
+            _ => format!("{n}. Select a part of one to change it."),
+        }
     }
 
     fn note(&mut self) -> &mut Option<Note> {
@@ -678,6 +1001,21 @@ impl Tool for Disks {
     }
 
     fn demo(&mut self) {
+        // CROWSHELL_SNAPSHOT_FORM: the form before a drive is formatted (nothing is done).
+        if std::env::var_os("CROWSHELL_SNAPSHOT_FORM").is_some() {
+            let at = self.list.iter().enumerate().find_map(|(i, d)| {
+                let p = d
+                    .parts
+                    .iter()
+                    .position(|p| p.volume.is_some() && partition::why_not(d, p).is_none())?;
+                Some((i, p))
+            });
+            if let Some((d, p)) = at {
+                self.select(d, Some(p));
+                self.ask(What::Format, None);
+            }
+            return;
+        }
         if std::env::var_os("CROWSHELL_SNAPSHOT_EDIT").is_some() {
             let at = self.list.iter().enumerate().find_map(|(i, d)| {
                 let p = d.parts.iter().position(|p| {
