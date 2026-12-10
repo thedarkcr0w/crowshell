@@ -2,8 +2,9 @@
 //! from half blocks in the accent gradient, a summary of the system beside it, usage as
 //! segmented bars, and the palette as dots.
 //!
-//! `crowfetch` prints everything; `--no-logo` leaves the crow out; `NO_COLOR` (or `--plain`)
-//! prints without colors.
+//! `crowfetch` prints everything; `--no-logo` leaves the crow out; `--private` leaves out
+//! whose PC it is and its address, for pictures to show around; `NO_COLOR` (or `--plain`) prints
+//! without colors.
 
 #![forbid(unsafe_code)]
 
@@ -178,8 +179,15 @@ fn shell_and_terminal() -> (String, String) {
 fn info_lines(s: &Style) -> Vec<String> {
     let label = |name: &str| format!("{}{}{:<9}{} ", s.fg(s.accent), s.bold(), name, s.reset());
     let mut out = Vec::new();
-    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-    let host = sysinfo::device_name();
+    let private = std::env::args().any(|a| a == "--private");
+    let (user, host) = if private {
+        ("crow".to_string(), "nest".to_string())
+    } else {
+        (
+            std::env::var("USERNAME").unwrap_or_else(|_| "user".into()),
+            sysinfo::device_name(),
+        )
+    };
     out.push(format!(
         "{}{}{user}{}{}@{}{}{host}{}",
         s.bold(),
@@ -296,7 +304,9 @@ fn info_lines(s: &Style) -> Vec<String> {
         )),
     }
     if let Some(a) = adapters::list().iter().find(|a| {
-        a.up && !a.ipv4.is_empty()
+        !private
+            && a.up
+            && !a.ipv4.is_empty()
             && !a.gateways.is_empty()
             && !matches!(a.kind, adapters::Kind::Loopback | adapters::Kind::Tunnel)
     }) {
@@ -343,7 +353,7 @@ fn readable(c: Rgb) -> Rgb {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: crowfetch [--no-logo] [--plain]");
+        println!("usage: crowfetch [--no-logo] [--plain] [--private]");
         return;
     }
     let color = std::env::var_os("NO_COLOR").is_none() && !args.iter().any(|a| a == "--plain");

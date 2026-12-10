@@ -5969,8 +5969,11 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
     let mut dock = Dock::new()?;
     dock.look(&settings);
     dock.apps.pins = pins::load();
-    dock.list.resync();
-    dock.list.foreground = crow_win32::hwnd::foreground();
+    // CROWSHELL_SNAPSHOT_ALONE=1: without the windows that are open, for pictures to show around.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_ALONE").is_none() {
+        dock.list.resync();
+        dock.list.foreground = crow_win32::hwnd::foreground();
+    }
     if let Some(fg) = dock.list.foreground {
         dock.apps.touch(fg);
     }
