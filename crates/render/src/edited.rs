@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Foundation::{E_ACCESSDENIED, GENERIC_WRITE};
 use windows::Win32::Graphics::Imaging::{
     GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
     GUID_ContainerFormatTiff, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
@@ -43,10 +43,25 @@ pub fn can_write(path: &Path) -> bool {
 }
 
 impl Renderer {
+    /// How many pictures a file has in it: the pages of a fax or a scan, the frames of an
+    /// animation. (One, also when it can't be read.)
+    pub fn pages(&self, path: &Path) -> u32 {
+        let Ok(d) = self.decoder(&path.to_string_lossy()) else {
+            return 1;
+        };
+        // SAFETY: a live decoder.
+        unsafe { d.GetFrameCount() }.unwrap_or(1)
+    }
+
     /// Writes `p` (upright, sRGB) to `to`, which is there whole or not at all, with the
-    /// metadata of `from`, the picture it was made of.
+    /// metadata of `from`, the picture it was made of. Not over a file of several pages, of
+    /// which only this one would be left.
     pub fn save_edited(&self, from: &Path, to: &Path, p: &Pixels) -> Result<()> {
         let kind = container(to).ok_or_else(crow_win32::Error::empty)?;
+        if to.exists() && self.pages(to) > 1 {
+            let text = "the file has several pages, and only this one would be left";
+            return Err(crow_win32::Error::new(E_ACCESSDENIED, text));
+        }
         let mut name = to.as_os_str().to_owned();
         name.push(".new");
         let tmp = PathBuf::from(name);

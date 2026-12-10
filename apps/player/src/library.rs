@@ -250,6 +250,10 @@ pub fn in_album(a: &Song, b: &Song) -> std::cmp::Ordering {
 
 /// Where lists of songs are kept.
 pub fn lists_folder() -> Option<PathBuf> {
+    // Tests make lists, too, but not among the user's.
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("crow-lists-{}", std::process::id())));
+    }
     music().map(|m| m.join("Playlists"))
 }
 
@@ -281,9 +285,8 @@ pub fn read_list(file: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn write_list(name: &str, songs: &[PathBuf]) -> std::io::Result<PathBuf> {
-    let dir = lists_folder().ok_or_else(|| std::io::Error::other("there is no Music folder"))?;
-    std::fs::create_dir_all(&dir)?;
+/// The file of a list of that name, whether there is one or not.
+pub fn list_file(name: &str) -> Option<PathBuf> {
     let plain: String = name
         .chars()
         .map(|c| match c {
@@ -291,7 +294,14 @@ pub fn write_list(name: &str, songs: &[PathBuf]) -> std::io::Result<PathBuf> {
             c => c,
         })
         .collect();
-    let f = dir.join(format!("{plain}.m3u8"));
+    Some(lists_folder()?.join(format!("{plain}.m3u8")))
+}
+
+pub fn write_list(name: &str, songs: &[PathBuf]) -> std::io::Result<PathBuf> {
+    let f = list_file(name).ok_or_else(|| std::io::Error::other("there is no Music folder"))?;
+    if let Some(dir) = f.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let mut text = String::from("#EXTM3U\n");
     for s in songs {
         text.push_str(&s.to_string_lossy());

@@ -11,10 +11,17 @@ use crow_win32::Hwnd;
 use crow_win32::msg::*;
 
 use crate::paper::PAPERS;
-use crate::store::{KEPT_DAYS, Note, Store};
+use crate::store::{self, KEPT_DAYS, Note, Store};
 use crate::when;
 
-pub const CLASS: &str = "CrowShell.NotesList";
+/// As [`crate::host::class`].
+pub fn class() -> &'static str {
+    match store::checking() {
+        false => "CrowShell.NotesList",
+        true => "CrowShell.NotesListCheck",
+    }
+}
+
 /// There is something new to read.
 pub const CHANGED: u32 = WM_APP + 70;
 
@@ -271,13 +278,13 @@ impl App for List {
 
 /// Opens the list, or brings the one there is to the front.
 pub fn run() -> crow_win32::Result<()> {
-    if let Some(h) = Hwnd::find_by_class(CLASS) {
+    if let Some(h) = Hwnd::find_by_class(class()) {
         h.activate();
         return Ok(());
     }
     let r = Renderer::new()?;
     let o = app::Options {
-        class: CLASS,
+        class: class(),
         title: "Sticky Notes".into(),
         size: SIZE,
         min: (320.0, 320.0),
