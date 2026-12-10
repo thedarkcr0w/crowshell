@@ -902,7 +902,11 @@ impl WindowHandler for App {
             }
             WM_MOUSEWHEEL => self.wheel(win, &m),
             menu::PICKED => self.picked(win, m.wparam),
+            WM_ENDSESSION if m.wparam != 0 => {
+                crow_ui::place::keep(win, CLASS);
+            }
             WM_DESTROY => {
+                crow_ui::place::keep(win, CLASS);
                 self.loader = None;
                 self.menu = None;
                 msg::post_quit(0);
@@ -1044,7 +1048,7 @@ fn run(path: &Path, quick: bool) -> crow_win32::Result<()> {
     let window = Window::create(&class, &opts, Box::new(app))?;
     match test_area {
         Some(area) => window.show_inactive_in(area),
-        None => window.show(),
+        None => crow_ui::place::show(&window, CLASS),
     }
     msg::run_message_loop();
     drop(window);

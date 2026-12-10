@@ -692,6 +692,7 @@ impl WindowHandler for Gallery {
                 }
             }
             WM_DESTROY => {
+                crow_ui::place::keep(win, CLASS);
                 host::touch(false);
                 post_quit(0);
             }
@@ -736,7 +737,7 @@ pub fn run() -> crow_win32::Result<()> {
     host::touch(true);
     match test_area {
         Some(area) => window.show_inactive_in(area),
-        None => window.show(),
+        None => crow_ui::place::show(&window, CLASS),
     }
     run_message_loop();
     drop(window);

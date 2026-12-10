@@ -2654,6 +2654,10 @@ impl Player {
 }
 
 impl App for Player {
+    fn keeps_place(&self) -> bool {
+        self.small.is_none()
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let size = ui.size();

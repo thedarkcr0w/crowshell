@@ -23,7 +23,7 @@ use crow_win32::{
 };
 
 use crate::caption::Caption;
-use crate::{glass, menu};
+use crate::{glass, menu, place};
 
 /// Posted to the window when a worker has something for the app ([`Cx::work`]).
 pub const READY: u32 = WM_APP + 60;
@@ -120,6 +120,10 @@ pub trait App: 'static {
     /// Whether it was wanted: then the window is drawn again (and, for keys, Windows does
     /// nothing with them).
     fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool;
+    /// Whether the window is, the next time, where it is now and as large.
+    fn keeps_place(&self) -> bool {
+        true
+    }
     /// The pointer over what is at a place.
     fn cursor(&self, _x: f32, _y: f32, _over: Option<Id>) -> Cursor {
         Cursor::Arrow
@@ -271,6 +275,39 @@ pub enum Kind {
     Off,
 }
 
+/// The question over the window ([`Ui::ask`]), as it was drawn last: what can be chosen, and
+/// which of it has the keyboard.
+#[derive(Default)]
+struct Asked {
+    choices: Vec<(Id, String, Kind)>,
+    on: Option<usize>,
+}
+
+impl Asked {
+    /// On to the next choice, from the one Enter would take.
+    fn step(&mut self, back: bool) {
+        let n = self.choices.len();
+        let usual = self.choices.iter().position(|c| c.2 == Kind::Primary);
+        let from = self.on.or(usual).unwrap_or(n - 1);
+        self.on = Some((from + if back { n - 1 } else { 1 }) % n);
+    }
+
+    /// The one that begins with a letter; N is also what "Don't save" goes by. Not one that
+    /// is there to be careful with.
+    fn letter(&self, c: char) -> Option<Id> {
+        let fits = |label: &str| {
+            let l = label.to_lowercase();
+            match l.starts_with("don't") {
+                true => c == 'N',
+                false => l.starts_with(c.to_ascii_lowercase()),
+            }
+        };
+        let mut all = self.choices.iter().filter(|c| fits(&c.1));
+        let (one, more) = (all.next()?, all.next());
+        (more.is_none() && one.2 != Kind::Danger).then_some(one.0)
+    }
+}
+
 /// One frame of an app.
 pub struct Ui<'a, 'c> {
     pub c: &'a mut Canvas<'c>,
@@ -282,6 +319,7 @@ pub struct Ui<'a, 'c> {
     /// The window does not let anything through.
     pub opaque: bool,
     hits: &'a mut Vec<(Rect, Id)>,
+    asked: &'a mut Asked,
     clip: Option<Rect>,
 }
 
@@ -328,6 +366,7 @@ impl<'c> Ui<'_, 'c> {
             down,
             opaque,
             hits,
+            asked,
             ..
         } = self;
         c.clip(r, |c| {
@@ -339,6 +378,7 @@ impl<'c> Ui<'_, 'c> {
                 down: *down,
                 opaque: *opaque,
                 hits,
+                asked,
                 clip: Some(inner),
             })
         });
@@ -460,12 +500,21 @@ impl<'c> Ui<'_, 'c> {
         let b = Rect::new(x, r.y + 52.0, cw - 48.0, bh + 4.0);
         self.text(body, &st.wrap, b, MUTED);
         let mut right = r.right() - 20.0;
-        for (label, id, kind) in choices.iter().rev() {
+        for (i, (label, id, kind)) in choices.iter().enumerate().rev() {
             let bw = self.button_w(label).max(84.0);
             let at = Rect::new(right - bw, r.bottom() - 54.0, bw, 34.0);
             self.button(at, label, *id, *kind);
+            if self.asked.on == Some(i) {
+                let ring = at.inset(-2.0, -2.0);
+                self.c
+                    .stroke_round_rect(ring, 10.0, TEXT.with_alpha(0.9), 1.5);
+            }
             right -= bw + 8.0;
         }
+        self.asked.choices = choices
+            .iter()
+            .map(|(label, id, kind)| (*id, label.to_string(), *kind))
+            .collect();
     }
 }
 
@@ -491,10 +540,13 @@ struct Host<A: App> {
     backend: Backend,
     /// It never takes the focus.
     aside: bool,
+    /// What its place is kept as ([`place`]).
+    class: &'static str,
     min: (f32, f32),
     menu_class: String,
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     hits: Vec<(Rect, Id)>,
+    asked: Asked,
     hover: Option<Id>,
     press: Option<Id>,
     captured: bool,
@@ -509,6 +561,13 @@ struct Host<A: App> {
     with_alt: bool,
     /// The same with Ctrl.
     with_ctrl: bool,
+    /// The last key answered a question: it types nothing.
+    answered: bool,
+}
+
+/// How fast two clicks have to be, as it is set in Windows.
+fn twice_within() -> Duration {
+    Duration::from_millis(crow_win32::inputprefs::double_click_ms().into())
 }
 
 fn client_size(win: Win) -> (f32, f32) {
@@ -525,6 +584,7 @@ fn frame<A: App>(
     r: &Renderer,
     st: &Styles,
     hits: &mut Vec<(Rect, Id)>,
+    asked: &mut Asked,
     hover: Option<Id>,
     down: Option<Id>,
     opaque: bool,
@@ -539,6 +599,7 @@ fn frame<A: App>(
     c.fill_rect(Rect::new(0.0, 0.0, w, h), base);
     glass::sheen(c);
     hits.clear();
+    asked.choices.clear();
     app.draw(&mut Ui {
         c,
         r,
@@ -547,8 +608,12 @@ fn frame<A: App>(
         down,
         opaque,
         hits,
+        asked,
         clip: None,
     });
+    if asked.choices.is_empty() {
+        asked.on = None;
+    }
 }
 
 fn find(hits: &[(Rect, Id)], x: f32, y: f32) -> Option<Id> {
@@ -621,7 +686,7 @@ impl<A: App> Host<A> {
         let id = find(&self.hits, x, y);
         let (when, (px, py), n) = self.clicks;
         let again = button == Button::Left
-            && when.is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+            && when.is_some_and(|t| t.elapsed() < twice_within())
             && (x - px).abs() < 4.0
             && (y - py).abs() < 4.0;
         let clicks = if again { n + 1 } else { 1 };
@@ -659,6 +724,43 @@ impl<A: App> Host<A> {
         win.invalidate();
     }
 
+    /// A key while there is a question: the arrows and Tab go from one choice to the next,
+    /// Enter and Space take it, and so does the letter one begins with.
+    fn answer(&mut self, win: Win, m: &Msg) -> bool {
+        if self.asked.choices.is_empty() {
+            return false;
+        }
+        // Whatever becomes of it: what is asked then is what is drawn next.
+        win.invalidate();
+        let vk = m.vkey();
+        let id = match vk {
+            k if k == VK_LEFT.0 || k == VK_RIGHT.0 || k == VK_TAB.0 => {
+                let back = k == VK_LEFT.0 || k == VK_TAB.0 && key_down(VK_SHIFT);
+                self.asked.step(back);
+                return true;
+            }
+            k if k == VK_RETURN.0 || k == 0x20 => {
+                let on = self.asked.on.and_then(|i| self.asked.choices.get(i));
+                on.map(|c| c.0)
+            }
+            0x41..=0x5A if !m.repeated() && !key_down(VK_CONTROL) => {
+                self.asked.letter(char::from(vk as u8))
+            }
+            _ => None,
+        };
+        self.asked.choices.clear();
+        id.is_some_and(|id| {
+            self.tell(win, Ev::Click(id));
+            true
+        })
+    }
+
+    fn keep_place(&self, win: Win) {
+        if !self.aside && self.app.keeps_place() {
+            place::keep(win, self.class);
+        }
+    }
+
     fn char(&mut self, unit: u16) -> Option<char> {
         match unit {
             0xD800..0xDC00 => {
@@ -678,6 +780,7 @@ impl<A: App> Host<A> {
             surface,
             caption,
             hits,
+            asked,
             hover,
             press,
             opaque,
@@ -688,7 +791,7 @@ impl<A: App> Host<A> {
         };
         let drawn = win.paint(|| {
             s.draw(r, |c| {
-                frame(app, c, r, st, hits, *hover, *press, *opaque);
+                frame(app, c, r, st, hits, asked, *hover, *press, *opaque);
                 caption.draw(c, win);
             })
         });
@@ -836,7 +939,8 @@ impl<A: App> WindowHandler for Host<A> {
                 );
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let wanted = self.tell(win, Ev::Key(m.vkey()));
+                self.answered = self.answer(win, &m);
+                let wanted = self.answered || self.tell(win, Ev::Key(m.vkey()));
                 self.with_alt = wanted && m.id == WM_SYSKEYDOWN;
                 // Ctrl+H is a backspace too, Ctrl+M an Enter: not when it was wanted already.
                 self.with_ctrl = wanted && key_down(VK_CONTROL);
@@ -844,6 +948,7 @@ impl<A: App> WindowHandler for Host<A> {
             }
             // Windows would beep: there is no menu with that letter.
             WM_SYSCHAR if self.with_alt => {}
+            WM_CHAR if self.answered => {}
             WM_KEYUP => {
                 self.tell(win, Ev::KeyUp(m.vkey()));
                 return None;
@@ -873,9 +978,11 @@ impl<A: App> WindowHandler for Host<A> {
             }
             WM_CLOSE => return self.tell(win, Ev::Close).then_some(0),
             WM_ENDSESSION if m.wparam != 0 => {
+                self.keep_place(win);
                 self.tell(win, Ev::End);
             }
             WM_DESTROY => {
+                self.keep_place(win);
                 self.tell(win, Ev::End);
                 self.menu = None;
                 msg::post_quit(0);
@@ -945,10 +1052,12 @@ fn open_as<A: App>(
         r,
         backend: o.backend,
         aside: kind == WindowKind::Aside,
+        class: o.class,
         min: o.min,
         menu_class: format!("{}.Menu", o.class),
         menu: None,
         hits: Vec::new(),
+        asked: Asked::default(),
         hover: None,
         press: None,
         captured: false,
@@ -959,6 +1068,7 @@ fn open_as<A: App>(
         half: None,
         with_alt: false,
         with_ctrl: false,
+        answered: false,
     };
     let class = WindowClass::register(o.class)?;
     let opts = WindowOptions {
@@ -969,8 +1079,13 @@ fn open_as<A: App>(
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(host))?;
+    let known = match kind {
+        WindowKind::Normal => place::restore(&window, o.class),
+        _ => None,
+    };
     // Windows puts it anywhere, as large as it wishes to be.
     if kind == WindowKind::Normal
+        && known.is_none()
         && let Some(r) = window.win().hwnd().rect()
         && let Some(m) = crow_win32::monitor::of_window(window.win().hwnd())
         && let Some(r) = fitted(r, m.work)
@@ -981,6 +1096,7 @@ fn open_as<A: App>(
         Some(area) => window.show_inactive_in(area),
         None if seen == Seen::Minimized => window.show_minimized(),
         None if seen == Seen::Quietly => window.win().set_visible(true),
+        None if known == Some(true) => window.show_maximized(),
         None => window.show(),
     }
     msg::run_message_loop();
@@ -1028,6 +1144,7 @@ pub fn snapshot<A: App>(
         out,
         dpi: d,
         hits: Vec::new(),
+        asked: Asked::default(),
     };
     driver.draw()?;
     prepare(&mut driver);
@@ -1045,6 +1162,7 @@ pub struct Driver<'a, A: App> {
     out: &'a str,
     dpi: u32,
     hits: Vec<(Rect, Id)>,
+    asked: Asked,
 }
 
 impl<A: App> Driver<'_, A> {
@@ -1059,10 +1177,11 @@ impl<A: App> Driver<'_, A> {
             out,
             dpi,
             hits,
+            asked,
             ..
         } = self;
         r.snapshot(w, h, *dpi, out, |c| {
-            frame(*app, c, r, st, hits, *hover, None, true)
+            frame(*app, c, r, st, hits, asked, *hover, None, true)
         })
     }
 
@@ -1147,6 +1266,30 @@ pub fn snapshot_arg(args: &mut Vec<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_are_answered_by_keys() {
+        let choice = |i, label: &str, kind| ((1, i), label.to_string(), kind);
+        let mut a = Asked {
+            choices: vec![
+                choice(2, "Cancel", Kind::Normal),
+                choice(1, "Don't save", Kind::Normal),
+                choice(0, "Save", Kind::Primary),
+            ],
+            on: None,
+        };
+        assert_eq!(a.letter('N'), Some((1, 1)));
+        assert_eq!(a.letter('S'), Some((1, 0)));
+        assert_eq!(a.letter('C'), Some((1, 2)));
+        assert_eq!((a.letter('D'), a.letter('X')), (None, None));
+        a.step(true);
+        assert_eq!(a.on, Some(1));
+        a.step(false);
+        a.step(false);
+        assert_eq!(a.on, Some(0));
+        a.choices[2] = choice(0, "Delete", Kind::Danger);
+        assert_eq!(a.letter('D'), None);
+    }
 
     #[test]
     fn windows_fit_their_display() {
