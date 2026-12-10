@@ -2,10 +2,11 @@
 //! are, which is in use, and what is in one.
 //!
 //! The memory is sectors with a checksum at the end; sector 0 lists the profiles. Where things
-//! are in a profile depends on its format. Only format 8, which the SUPERSTRIKE mice have, is
-//! known well enough here to change something; its layout was worked out by
+//! are in a profile depends on its format. Formats 6 to 8, which the newer mice have (8: the
+//! SUPERSTRIKE), are known well enough here to change something; their layout was worked out by
+//! <https://github.com/libratbag/libratbag/pull/1896>,
 //! <https://github.com/Adhamura/superstrike-studio> and
-//! <https://github.com/mclol0/linux-superstrike> (both MIT), and a profile that doesn't look
+//! <https://github.com/mclol0/linux-superstrike> (all MIT), and a profile that doesn't look
 //! like that ([`Profile::read`]) is left alone. Changing one keeps every byte that is not
 //! meant, makes a copy of the profile as it was first, and reads back what was written.
 
@@ -23,15 +24,17 @@ pub const MODE_PC: u8 = 2;
 
 /// Sectors from here on are the factory's and can't be written.
 const ROM: u16 = 0x0100;
-const FORMAT: u8 = 8;
+/// The formats we know; from the second on they have a filter for the wheel, the third has
+/// what the analog buttons do.
+const FORMATS: [u8; 3] = [6, 7, 8];
 const SIZE: usize = 255;
 
-// Where things are in a profile of format 8.
+// Where things are in a profile of these formats.
 pub const RATE_WIRELESS: usize = 0x00;
 pub const RATE_CABLE: usize = 0x01;
 pub const STAGE_FIRST: usize = 0x02;
 const STAGES: usize = 0x04;
-pub const ANGLE: usize = 0x22;
+const FILTER: usize = 0x25;
 const HITS: usize = 0x26;
 const DIM: usize = 0x2C;
 const SLEEP: usize = 0x2E;
@@ -185,9 +188,26 @@ fn name_in(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units).trim().to_string()
 }
 
-/// A profile in format 8.
+/// The PC sets the mouse up no more, its own memory does: only where there is a profile in it.
+/// Without one, some mice are left with buttons that do nothing.
+pub fn use_own(t: &mut Talk) -> Answer<()> {
+    let m = memory(t)?;
+    let table = match m.size {
+        64.. => read_sector(t, 0, m.size as usize)?,
+        _ => None,
+    };
+    match table.is_some_and(|t| !entries(&t).is_empty()) {
+        true => set_mode(t, MODE_OWN),
+        false => Err(Trouble::Broken(refused(
+            "there is no profile in the mouse's memory; G HUB can put one there",
+        ))),
+    }
+}
+
+/// A profile in one of the [`FORMATS`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
+    pub format: u8,
     pub sector: u16,
     pub bytes: Vec<u8>,
 }
@@ -237,7 +257,7 @@ impl Profile {
     /// why not, in words.
     pub fn read(t: &mut Talk, m: &Memory) -> Answer<Result<Self, &'static str>> {
         let sector = current(t)?;
-        if m.format != FORMAT || m.size as usize != SIZE {
+        if !FORMATS.contains(&m.format) || m.size as usize != SIZE {
             return Ok(Err(
                 "The profile is in a form CrowShell doesn't know; it isn't touched.",
             ));
@@ -248,7 +268,11 @@ impl Profile {
             ));
         }
         let p = match read_sector(t, sector, SIZE)? {
-            Some(bytes) => Self { sector, bytes },
+            Some(bytes) => Self {
+                format: m.format,
+                sector,
+                bytes,
+            },
             None => return Ok(Err("The profile can't be read without errors.")),
         };
         Ok(match p.makes_sense() {
@@ -307,6 +331,24 @@ impl Profile {
         }
     }
 
+    /// Whether it says how the analog buttons click.
+    pub fn has_hits(&self) -> bool {
+        self.format >= 8
+    }
+
+    /// Tenths of a second in which the wheel has to be turned a second time to count; `None`
+    /// where there is no such thing. Games that jump by the wheel are what it is for.
+    pub fn filter(&self) -> Option<u8> {
+        (self.format >= 7).then(|| match self.bytes[FILTER] {
+            v @ 10..=100 => v / 10,
+            _ => 0,
+        })
+    }
+
+    pub fn set_filter(&mut self, tenths: u8) {
+        self.bytes[FILTER] = tenths.min(10) * 10;
+    }
+
     pub fn hits(&self, button: usize) -> Hits {
         Hits::parse(&self.bytes[HITS + 3 * button..])
     }
@@ -345,6 +387,7 @@ impl Profile {
     pub fn copy(&self, unit: &str) -> Option<Self> {
         let bytes = std::fs::read(Self::copy_file(unit, self.sector)?).ok()?;
         let p = Self {
+            format: self.format,
             sector: self.sector,
             bytes,
         };
@@ -560,7 +603,6 @@ pub mod tests {
             let d = dpi.to_le_bytes();
             b[STAGES + 5 * i..][..5].copy_from_slice(&[d[0], d[1], d[0], d[1], 2]);
         }
-        b[ANGLE] = 0;
         b[HITS..][..6].copy_from_slice(&[5 << 2, 2 << 2 | 1, 3 << 2, 4 << 2, 5 << 2, 0]);
         b[DIM..][..4].copy_from_slice(&[60, 0, 44, 1]);
         for (i, mask) in [1, 2, 4, 8, 16].into_iter().enumerate() {
@@ -572,6 +614,7 @@ pub mod tests {
         let crc = checksum(&b[..SIZE - 2]).to_be_bytes();
         b[SIZE - 2..].copy_from_slice(&crc);
         Profile {
+            format: 8,
             sector: 1,
             bytes: b,
         }

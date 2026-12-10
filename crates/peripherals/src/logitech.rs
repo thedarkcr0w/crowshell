@@ -8,6 +8,7 @@
 //! - 0x1001, 0x1004, 0x1F20, 0x2202, 0x8061, and what receivers tell:
 //!   <https://github.com/torvalds/linux/blob/master/drivers/hid/hid-logitech-hidpp.c>,
 //!   <https://pwr-solaar.github.io/Solaar/capabilities>
+//!   <https://github.com/libratbag/libratbag/pull/1896> (MIT)
 //! - 0x1B0C, the buttons of the SUPERSTRIKE mice:
 //!   <https://github.com/pwr-Solaar/Solaar/pull/3132>,
 //!   <https://github.com/kazehana99k/Logitech-PRO-X2-SUPERSTRIKE-Linux-haptics-actuation-control-/blob/main/PROTOCOL.md>
@@ -505,14 +506,6 @@ fn sheet(t: &mut Talk, kind: Kind, hub: bool) -> Answer<Sheet> {
     let speed = lenient(speed(t))?;
     let mut pointer = dpi;
     pointer.extend(speed);
-    if let Some(p) = &profile {
-        pointer.push(setting(
-            "p.angle",
-            "Straighten lines",
-            "What is nearly straight becomes straight (angle snapping)",
-            Control::Switch(p.bytes[onboard::ANGLE] == 1),
-        ));
-    }
     if !pointer.is_empty() {
         s.sections.push(section("Pointer", "", pointer));
     }
@@ -536,7 +529,15 @@ fn sheet(t: &mut Talk, kind: Kind, hub: bool) -> Answer<Sheet> {
         };
         s.sections.push(section(title, "", buttons));
     }
-    let wheel = wheel(t)?;
+    let mut wheel = wheel(t)?;
+    if let Some(tenths) = profile.as_ref().and_then(Profile::filter) {
+        wheel.push(setting(
+            "p.filter",
+            "Ignore single steps",
+            "A step counts only when another one follows within this time (BHOP mode); 0 is off",
+            number(0, 1000, 100, i32::from(tenths) * 100, "ms"),
+        ));
+    }
     if !wheel.is_empty() {
         s.sections.push(section("Wheel", "", wheel));
     }
@@ -602,8 +603,8 @@ fn clicks(t: &mut Talk, profile: Option<&Profile>) -> Answer<Vec<Setting>> {
     let mut out = Vec::new();
     for (i, hand) in HANDS.iter().enumerate() {
         let h = match profile {
-            Some(p) => p.hits(i),
-            None => Hits::parse(&t.call(CLICKS, 2, &[i as u8])?[1..]),
+            Some(p) if p.has_hits() => p.hits(i),
+            _ => Hits::parse(&t.call(CLICKS, 2, &[i as u8])?[1..]),
         };
         out.push(setting(
             &format!("act.{i}"),
@@ -640,52 +641,66 @@ fn clicks(t: &mut Talk, profile: Option<&Profile>) -> Answer<Vec<Setting>> {
     Ok(out)
 }
 
-/// What a sensor can do: single values, or from, to and how far apart.
+/// What a sensor can be set to, in order.
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum Dpis {
-    Some(Vec<u16>),
-    Range(u16, u16, u16),
-}
+struct Dpis(Vec<u16>);
 
 impl Dpis {
-    /// From the list a device tells (pure; unit tested): numbers, and before a number from
-    /// 0xE000 on, how far apart those from the one before up to the next one are. 0 ends it.
+    /// From the list a device tells (pure; unit tested): numbers, and between two of them, from
+    /// 0xE000 on, how far apart those in between are. 0 ends it.
     fn parse(words: &[u16]) -> Option<Self> {
-        let words: Vec<u16> = words.iter().copied().take_while(|w| *w != 0).collect();
-        let plain: Vec<u16> = words.iter().copied().filter(|w| *w < 0xE000).collect();
-        let step = words.iter().find(|w| **w >= 0xE000).map(|w| w - 0xE000);
-        let (first, last) = (*plain.first()?, *plain.last()?);
-        Some(match step {
-            Some(s) if s > 0 && last > first => Self::Range(first, last, s),
-            _ => Self::Some(plain),
-        })
+        let mut all: Vec<u16> = Vec::new();
+        let mut step = None;
+        for w in words.iter().copied().take_while(|w| *w != 0) {
+            match (w, step.take(), all.last().copied()) {
+                (0xE000.., _, _) => step = Some(w & 0x1FFF),
+                (w, Some(s @ 1..), Some(from)) if w > from => {
+                    let between = (from..=w).step_by(usize::from(s)).skip(1);
+                    all.extend(between);
+                    if all.last() != Some(&w) {
+                        all.push(w);
+                    }
+                }
+                _ => all.push(w),
+            }
+        }
+        all.sort_unstable();
+        all.dedup();
+        (!all.is_empty()).then_some(Self(all))
     }
 
+    fn most(&self) -> u16 {
+        self.0.last().copied().unwrap_or(0)
+    }
+
+    /// Few are chosen from; of many, one types a number.
     fn control(&self, now: u16) -> Control {
-        match self {
-            Self::Some(v) => Control::Choice {
-                options: v.iter().map(u16::to_string).collect(),
-                now: v.iter().position(|d| *d == now),
+        match self.0.as_slice() {
+            all if all.len() <= 12 => Control::Choice {
+                options: all.iter().map(u16::to_string).collect(),
+                now: all.iter().position(|d| *d == now),
             },
-            Self::Range(a, b, s) => number(
-                i32::from(*a),
-                i32::from(*b),
-                i32::from(*s),
+            all => number(
+                i32::from(all[0]),
+                i32::from(self.most()),
+                50,
                 i32::from(now),
                 "DPI",
             ),
         }
     }
 
+    /// The one nearest to a number.
+    fn nearest(&self, n: i32) -> u16 {
+        let far = |d: &&u16| (i32::from(**d) - n).abs();
+        self.0.iter().min_by_key(far).copied().unwrap_or(0)
+    }
+
     /// What a [`Value`] for [`Dpis::control`] means.
     fn value(&self, v: &Value) -> Answer<u16> {
-        match (self, v) {
-            (Self::Some(all), Value::Choice(i)) => all.get(*i).copied().ok_or(Trouble::No(2)),
-            (Self::Range(a, b, s), Value::Number(n)) => {
-                let (a, b, s) = (i32::from(*a), i32::from(*b), i32::from(*s));
-                let n = (*n).clamp(a, b);
-                Ok((a + (n - a + s / 2) / s * s).min(b) as u16)
-            }
+        match v {
+            Value::Choice(i) => self.0.get(*i).copied().ok_or(Trouble::No(2)),
+            Value::Number(n) => Ok(self.nearest(*n)),
             _ => Err(Trouble::No(2)),
         }
     }
@@ -700,7 +715,7 @@ fn words(b: &[u8]) -> Vec<u16> {
 fn dpis(t: &mut Talk) -> Answer<Dpis> {
     let all = if t.has(DPI_2) {
         let mut bytes = Vec::new();
-        for page in 0..8 {
+        for page in 0..32 {
             let a = t.call(DPI_2, 2, &[0, 0, page])?;
             bytes.extend_from_slice(&a[3..]);
             if words(&bytes).contains(&0) {
@@ -720,6 +735,7 @@ fn live_dpi(t: &mut Talk) -> Answer<Vec<Setting>> {
     if t.has(DPI_2) {
         let can = dpis(t)?;
         let has = t.call(DPI_2, 1, &[0])?[2];
+        // Its lift-off distance is left as it is: what its numbers mean isn't certain.
         let a = t.call(DPI_2, 5, &[0])?;
         let w = words(&a[1..9]);
         out.push(setting(
@@ -730,14 +746,6 @@ fn live_dpi(t: &mut Talk) -> Answer<Vec<Setting>> {
         ));
         if has & 1 != 0 && w[2] != 0 && w[2] != w[0] {
             out.push(setting("dpi.y", "DPI up and down", "", can.control(w[2])));
-        }
-        if has & 2 != 0 {
-            out.push(setting(
-                "dpi.lift",
-                "Lift-off distance",
-                "How high it is lifted until the pointer stands still",
-                choice(&LIFTS, Some(usize::from(a[9])).filter(|l| *l < 3)),
-            ));
         }
     } else if t.has(DPI) {
         let can = dpis(t)?;
@@ -754,11 +762,7 @@ fn live_dpi(t: &mut Talk) -> Answer<Vec<Setting>> {
 
 /// The DPI stages of the profile in the mouse.
 fn profile_dpi(t: &mut Talk, p: &Profile) -> Answer<Vec<Setting>> {
-    let most = match lenient(dpis(t).map(Some))? {
-        Some(Dpis::Range(_, most, _)) => i32::from(most),
-        Some(Dpis::Some(v)) => i32::from(v.last().copied().unwrap_or(32_000)),
-        None => 32_000,
-    };
+    let most = lenient(dpis(t).map(Some))?.map_or(32_000, |d| i32::from(d.most()));
     let stages: Vec<_> = (0..onboard::STAGE_COUNT).map(|i| p.stage(i)).collect();
     let names: Vec<String> = stages
         .iter()
@@ -867,7 +871,9 @@ fn rates(t: &mut Talk, profile: Option<&Profile>) -> Answer<Vec<Setting>> {
     }
     if t.has(RATE_2) {
         let all = rates_2(t)?;
-        let now = t.call(RATE_2, 2, &[])?[0];
+        // Of the two ways it may be connected: on its cable, or by radio.
+        let wireless = u8::from(t.device() != ITSELF);
+        let now = t.call(RATE_2, 2, &[wireless])?[0];
         let names: Vec<&str> = all.iter().map(|i| RATES[usize::from(*i)]).collect();
         let now = all.iter().position(|i| *i == now);
         return Ok(vec![setting(
@@ -1225,7 +1231,10 @@ fn set(t: &mut Talk, id: &str, value: &Value) -> Answer<()> {
     };
     let done = |r: Answer<Vec<u8>>| r.map(|_| ());
     match id {
-        "mode" => onboard::set_mode(t, if as_choice()? == 0 { MODE_OWN } else { MODE_PC }),
+        "mode" => match as_choice()? {
+            0 => onboard::use_own(t),
+            _ => onboard::set_mode(t, MODE_PC),
+        },
         "profile" => {
             let m = onboard::memory(t)?;
             let list = onboard::list(t, &m)?;
@@ -1250,7 +1259,7 @@ fn set(t: &mut Talk, id: &str, value: &Value) -> Answer<()> {
             // It holds until the mouse reads its profile again, where it is kept too.
             if t.has(onboard::FEATURE) && onboard::mode(t)? == MODE_OWN {
                 let m = onboard::memory(t)?;
-                if Profile::read(t, &m)?.is_ok() {
+                if Profile::read(t, &m)?.is_ok_and(|p| p.has_hits()) {
                     return change(t, |p| {
                         p.set_hits(hand, h);
                         Ok(())
@@ -1279,10 +1288,10 @@ fn set(t: &mut Talk, id: &str, value: &Value) -> Answer<()> {
                 Ok(())
             })
         }
-        "p.angle" => {
-            let on = as_switch()?;
+        "p.filter" => {
+            let tenths = (as_number()?.clamp(0, 1000) / 100) as u8;
             change(t, |p| {
-                p.bytes[onboard::ANGLE] = u8::from(on);
+                p.set_filter(tenths);
                 Ok(())
             })
         }
@@ -1348,17 +1357,16 @@ fn set(t: &mut Talk, id: &str, value: &Value) -> Answer<()> {
                 }
             })
         }
-        "dpi.x" | "dpi.y" | "dpi.lift" => {
+        "dpi.x" | "dpi.y" => {
             if !t.has(DPI_2) {
                 let d = dpis(t)?.value(value)?.to_be_bytes();
                 return done(t.call(DPI, 3, &[0, d[0], d[1]]));
             }
             let a = t.call(DPI_2, 5, &[0])?;
             let w = words(&a[1..9]);
-            let (mut x, mut y, mut lift) = (w[0], w[2], a[9]);
+            let (mut x, mut y, lift) = (w[0], w[2], a[9]);
             let alike = x == y || y == 0;
             match id {
-                "dpi.lift" => lift = as_choice()?.min(2) as u8,
                 "dpi.y" => y = dpis(t)?.value(value)?,
                 _ => {
                     x = dpis(t)?.value(value)?;

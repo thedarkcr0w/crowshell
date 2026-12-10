@@ -273,6 +273,11 @@ impl<'a> Talk<'a> {
         }
     }
 
+    /// Its number at the receiver, or [`ITSELF`].
+    pub fn device(&self) -> u8 {
+        self.device
+    }
+
     /// Whether it is there; which version of the protocol it speaks.
     pub fn version(&mut self) -> Answer<(u8, u8)> {
         let a = ask(self.link, self.device, 0, 1, &[0, 0, 0x5A])?;

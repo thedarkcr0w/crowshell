@@ -20,6 +20,8 @@ struct Fake {
     writing: Option<Vec<u8>>,
     /// Its memory doesn't keep what is written.
     broken: bool,
+    /// There is no profile in it.
+    empty: bool,
     dpi: [u8; 5],
     key: (u16, u16),
     shift: [u8; 2],
@@ -47,6 +49,7 @@ impl Default for Fake {
             profile: sample().bytes,
             writing: None,
             broken: false,
+            empty: false,
             dpi: [0x06, 0x40, 0x06, 0x40, 1],
             key: (0, 0),
             shift: [2, 10],
@@ -101,7 +104,7 @@ impl Fake {
                 vec![a[0], c[0], c[1], c[2]]
             }
             (RATE_2, 1) => vec![0, 0x7F],
-            (RATE_2, 2) => vec![6],
+            (RATE_2, 2) if a[0] == 1 => vec![6],
             (onboard::FEATURE, 0) => vec![1, 8, 1, 2, 1, 5, 16, 0, 255],
             (onboard::FEATURE, 1) => {
                 self.mode = a[0];
@@ -119,7 +122,11 @@ impl Fake {
             (onboard::FEATURE, 5) => {
                 let from = usize::from(u16::from_be_bytes([a[2], a[3]]));
                 let mut table = vec![0xFF; 255];
-                table[..8].copy_from_slice(&[0, 1, 1, 0xFF, 0, 2, 1, 0xFF]);
+                if !self.empty {
+                    table[..8].copy_from_slice(&[0, 1, 1, 0xFF, 0, 2, 1, 0xFF]);
+                }
+                let crc = onboard::checksum(&table[..253]).to_be_bytes();
+                table[253..].copy_from_slice(&crc);
                 let s = match sector {
                     0 => &table,
                     _ => &self.profile,
@@ -297,6 +304,7 @@ fn what_a_superstrike_has() {
             "Pointer",
             "Report rate",
             "Buttons",
+            "Wheel",
             "Battery",
             "Memory",
             "About"
@@ -320,7 +328,6 @@ fn what_a_superstrike_has() {
     let s = sheet(&mut Talk::new(&mut f, 1), Kind::Mouse, true).unwrap();
     assert!(s.notes[0].contains("G HUB"));
     assert_eq!(*get(&s, "dpi.x"), number(100, 45_000, 50, 1600, "DPI"));
-    assert_eq!(*get(&s, "dpi.lift"), choice(&LIFTS, Some(1)));
     assert_eq!(*get(&s, "rate"), choice(&RATES, Some(6)));
 }
 
@@ -365,6 +372,7 @@ fn buttons_and_stages_are_set() {
     set(&mut t, "p.lift", &Value::Choice(0)).unwrap();
     set(&mut t, "p.sleep", &Value::Number(10)).unwrap();
     let p = Profile {
+        format: 8,
         sector: 1,
         bytes: f.profile.clone(),
     };
@@ -401,13 +409,20 @@ fn by_the_pc_only_the_mouse_itself_is_set() {
     let mut t = Talk::new(&mut f, 1);
     set(&mut t, "act.1", &Value::Number(9)).unwrap();
     set(&mut t, "dpi.x", &Value::Number(812)).unwrap();
-    set(&mut t, "dpi.lift", &Value::Choice(2)).unwrap();
     assert_eq!(f.clicks[1][0], 9 << 2);
     assert_eq!(f.profile, sample().bytes);
-    assert_eq!(f.dpi, [0x03, 0x20, 0x03, 0x20, 2]); // 800 both ways
+    assert_eq!(f.dpi, [0x03, 0x20, 0x03, 0x20, 1]); // 800 both ways
     let mut t = Talk::new(&mut f, 1);
     set(&mut t, "mode", &Value::Choice(0)).unwrap();
     assert_eq!(f.mode, MODE_OWN);
+    // Without a profile its buttons might do nothing.
+    let mut f = Fake {
+        mode: MODE_PC,
+        empty: true,
+        ..Default::default()
+    };
+    let r = set(&mut Talk::new(&mut f, 1), "mode", &Value::Choice(0));
+    assert!(r.is_err() && f.mode == MODE_PC);
 }
 
 #[test]
@@ -432,10 +447,12 @@ fn an_office_mouse() {
 
 #[test]
 fn what_a_sensor_can() {
-    let range = Dpis::parse(&[100, 0xE000 + 50, 25_600, 0, 7]).unwrap();
-    assert_eq!(range, Dpis::Range(100, 25_600, 50));
+    // To 1000 in steps of 50, then of 100.
+    let range = Dpis::parse(&[100, 0xE000 + 50, 1000, 0xE000 + 100, 25_600, 0, 7]).unwrap();
     let set = |n| range.value(&Value::Number(n)).unwrap();
     assert_eq!((set(812), set(50), set(99_999)), (800, 100, 25_600));
+    assert_eq!((set(951), set(1060), range.0.len()), (950, 1100, 19 + 246));
+    assert_eq!(range.control(800), number(100, 25_600, 50, 800, "DPI"));
     let some = Dpis::parse(&[400, 800, 1600, 0]).unwrap();
     assert_eq!(some.value(&Value::Choice(1)).unwrap(), 800);
     assert!(some.value(&Value::Choice(3)).is_err());
