@@ -2,7 +2,7 @@
 //! each gadget, its kind in brackets. `CROWSHELL_GADGETS_FILE` names another file (checks).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::gadget::Kind;
 use crate::place::Place;
@@ -29,7 +29,8 @@ impl Opts {
     }
 
     pub fn number(&self, key: &str) -> Option<f32> {
-        self.get(key)?.parse().ok()
+        let n: f32 = self.get(key)?.parse().ok()?;
+        n.is_finite().then_some(n)
     }
 
     pub fn is_on(&self, key: &str, default: bool) -> bool {
@@ -104,6 +105,8 @@ pub struct Store {
     /// Sections this version does not know, kept as they are.
     unknown: String,
     next: u32,
+    /// There is a file that could not be read: it is not written over.
+    unread: bool,
 }
 
 fn escape(s: &str) -> String {
@@ -159,9 +162,28 @@ impl Store {
 
     pub fn load() -> Self {
         Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|t| Self::parse(&t))
+            .map(|p| Self::load_from(&p))
             .unwrap_or_default()
+    }
+
+    fn load_from(p: &Path) -> Self {
+        let mut tries = 0;
+        loop {
+            match std::fs::read(p) {
+                Ok(b) => return Self::parse(&String::from_utf8_lossy(&b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+                // Somebody has it open (a backup, a virus scanner): not for long.
+                Err(_) if tries < 10 => tries += 1,
+                Err(e) => {
+                    eprintln!("{}: {e}", p.display());
+                    return Self {
+                        unread: true,
+                        ..Self::default()
+                    };
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     pub fn parse(text: &str) -> Self {
@@ -236,16 +258,16 @@ impl Store {
     }
 
     pub fn save(&self) {
+        if self.unread {
+            return eprintln!("gadgets not saved: what there was could not be read");
+        }
         let r = Self::path()
             .ok_or_else(|| std::io::Error::other("LOCALAPPDATA is not set"))
             .and_then(|p| {
                 if let Some(dir) = p.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                // Written then renamed, so a crash never leaves half a file.
-                let tmp = p.with_extension("ini.tmp");
-                std::fs::write(&tmp, self.to_text())?;
-                std::fs::rename(&tmp, &p)
+                crow_win32::saving::whole_with(&p, self.to_text().as_bytes())
             });
         if let Err(e) = r {
             eprintln!("gadgets not saved: {e}");
@@ -298,6 +320,30 @@ mod tests {
         s.add(clock.clone());
         let back = Store::parse(&s.to_text());
         assert_eq!(back.items, vec![(1, note), (2, clock)]);
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = std::env::temp_dir().join(format!("crow-gadgets-{}.ini", std::process::id()));
+        std::fs::write(&p, b"[clock]\nface = \xFF\xFE\n").unwrap();
+        assert_eq!(Store::load_from(&p).items.len(), 1);
+        let mine = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&p)
+            .unwrap();
+        assert!(Store::load_from(&p).unread);
+        drop(mine);
+        let _ = std::fs::remove_file(&p);
+        assert!(!Store::load_from(&p).unread);
+        assert_eq!(
+            Store::parse("[picture]\nw = NaN\n").items[0]
+                .1
+                .opts
+                .number("w"),
+            None
+        );
     }
 
     #[test]
