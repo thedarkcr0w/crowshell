@@ -214,8 +214,13 @@ impl Model {
         let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(dir.unwrap_or(Path::new(".")))
             .map(|it| {
                 it.flatten()
+                    // Windows is only asked again about links: of 10,000 files, it takes a second.
+                    .filter(|e| match e.file_type() {
+                        Ok(t) => t.is_file() || t.is_symlink() && e.path().is_file(),
+                        Err(_) => false,
+                    })
                     .map(|e| e.path())
-                    .filter(|p| is_picture(p) && p.is_file())
+                    .filter(|p| is_picture(p))
                     .map(|p| (name_of(&p).to_lowercase(), p))
                     .collect()
             })
