@@ -2,8 +2,8 @@
 //! there is, and which names are taken at the other end, which is asked about first.
 //!
 //! What never happens: a file there is never written over unless the user said so for that
-//! file; a file is copied under a name of its own and only gets its real one when it is whole
-//! (its size is checked); what is moved to another drive is only deleted once its copy is
+//! file; a file of some size is copied under a name of its own and only gets its real one when
+//! it is whole (its size is checked; a small one is written in one go); what is moved to another drive is only deleted once its copy is
 //! whole and on the disk; a link to a folder is never followed when something is deleted.
 //!
 //! Nothing here shows anything: a [`Judge`] hears how it goes and answers questions.
@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use crate::archive::{self, Fail, Index};
 use crate::listing;
 use crate::phone;
+
+use super::many::{self, End, Job};
 
 use crow_win32::copying::{self, Helper, Step};
 use crow_win32::fileinfo::{self, long, plain};
@@ -212,6 +214,8 @@ struct Node {
     choice: Option<Choice>,
     /// What to call it beside another of its name.
     copy_of_itself: bool,
+    /// The folder it goes to isn't there yet, so its name can't be taken.
+    fresh: bool,
     /// Where it went.
     to: Option<PathBuf>,
 }
@@ -222,6 +226,16 @@ struct Back {
     is_dir: bool,
     /// Where its name is taken.
     choice: Option<Choice>,
+}
+
+/// Where something is to go, as far as that is known while looking.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    target: &'a Path,
+    /// It is there already: it gets a name beside itself.
+    beside: bool,
+    /// The folder isn't there yet.
+    fresh: bool,
 }
 
 /// What became of one step.
@@ -494,24 +508,103 @@ impl Engine<'_> {
             let whole = self.what == What::Move
                 && !self.by_copy
                 && copying::volume_of(from).is_some_and(|v| Some(v) == copying::volume_of(&dest));
-            self.look(long(from), name_of(from), None, whole, &dest, beside)?;
+            let place = Place {
+                target: &dest,
+                beside,
+                fresh: false,
+            };
+            self.look(long(from), name_of(from), None, whole, place, None)?;
         }
         self.clashes()?;
         self.room()?;
         self.p.phase = Phase::Working;
         self.tell(true)?;
-        let mut i = 0;
-        let r = loop {
-            if i >= self.nodes.len() {
-                break Some(());
-            }
-            if self.put(i).is_none() {
-                break None;
-            }
-            i += 1;
-        };
+        let r = self.put_all(items);
         self.finish();
         r
+    }
+
+    /// Copies or moves everything: what nobody has to be asked about first, then the rest.
+    fn put_all(&mut self, items: &[PathBuf]) -> Option<()> {
+        let mut done = vec![false; self.nodes.len()];
+        self.put_many(items, &mut done)?;
+        let mut i = 0;
+        while i < self.nodes.len() {
+            // There may be more of them than there were.
+            if !done.get(i).is_some_and(|d| *d) {
+                self.put(i)?;
+            }
+            i += 1;
+        }
+        Some(())
+    }
+
+    /// Makes the folders, and copies the files whose names are free, several at a time.
+    fn put_many(&mut self, items: &[PathBuf], done: &mut [bool]) -> Option<()> {
+        let easy = |n: &Node| n.kind == Kind::File && n.choice.is_none();
+        if self.nodes.iter().filter(|n| easy(n)).count() < 2 {
+            return Some(());
+        }
+        for (i, done) in done.iter_mut().enumerate() {
+            if self.nodes[i].kind == Kind::Folder {
+                self.put(i)?;
+                *done = true;
+            }
+        }
+        let (mut at, mut jobs) = (Vec::new(), Vec::new());
+        for (i, n) in self.nodes.iter().enumerate().filter(|(_, n)| easy(n)) {
+            let base = match n.parent {
+                None => Some(&self.dest),
+                Some(p) => self.nodes[p].to.as_ref(),
+            };
+            let Some(base) = base else { continue };
+            at.push(i);
+            jobs.push(Job {
+                from: n.from.clone(),
+                to: base.join(&n.name),
+                part: (n.size > many::SMALL).then(|| self.part_name(base, i)),
+                size: n.size,
+            });
+        }
+        let mut places: Vec<String> = std::iter::once(&self.dest)
+            .chain(items)
+            .filter_map(|p| copying::volume_of(p))
+            .collect();
+        places.sort();
+        places.dedup();
+        let quick = places.iter().all(|v| crow_win32::disks::no_seeks(v));
+        let (bytes, files) = (self.p.bytes_done, self.p.items_done);
+        let (judge, p) = (&mut *self.judge, &mut self.p);
+        let every = EVERY.max(Duration::from_millis(1));
+        let moving = self.what == What::Move;
+        let (ends, on) = many::run(&jobs, moving, quick, every, &mut |b, f, now| {
+            p.bytes_done = bytes + b;
+            p.items_done = files + f;
+            p.now = plain(now);
+            judge.heard(p)
+        });
+        for ((&i, job), end) in at.iter().zip(&jobs).zip(&ends) {
+            if *end == End::Not {
+                continue;
+            }
+            done[i] = true;
+            if self.nodes[i].parent.is_none() {
+                self.out.created.push(plain(&job.to));
+            }
+            self.nodes[i].to = Some(job.to.clone());
+        }
+        if !on {
+            return None;
+        }
+        for (job, end) in jobs.iter().zip(&ends) {
+            // The copy is whole: that the other one can't go loses nothing.
+            if *end == End::Kept
+                && let Did::Stop = self.step(&Step::DeleteFile(job.from.clone()), &job.from)
+            {
+                return None;
+            }
+        }
+        Some(())
     }
 
     /// Whether an item can go into `dest` at all; `Some(false)` leaves it out.
@@ -543,10 +636,18 @@ impl Engine<'_> {
         name: OsString,
         parent: Option<usize>,
         whole: bool,
-        target: &Path,
-        beside: bool,
+        place: Place<'_>,
+        known: Option<std::fs::Metadata>,
     ) -> Option<()> {
+        let Place {
+            target,
+            beside,
+            fresh,
+        } = place;
         let m = loop {
+            if let Some(m) = known {
+                break m;
+            }
             match std::fs::symlink_metadata(&from) {
                 Ok(m) => break m,
                 Err(e) => {
@@ -562,7 +663,8 @@ impl Engine<'_> {
             return Some(());
         }
         let to = target.join(&name);
-        let taken = there(&to);
+        let taken = if fresh { None } else { there(&to) };
+        let inside = fresh || taken.is_none();
         let is_dir = m.is_dir();
         // Its own name in another case is not taken.
         let taken = taken.filter(|_| beside || !copying::same_file(&from, &to));
@@ -592,6 +694,7 @@ impl Engine<'_> {
             size,
             choice,
             copy_of_itself: beside,
+            fresh,
             to: None,
         });
         self.p.items += 1;
@@ -612,8 +715,15 @@ impl Engine<'_> {
                 }
             }
         };
+        let place = Place {
+            target: &to,
+            beside: false,
+            fresh: inside,
+        };
         for e in list {
-            self.look(e.path(), e.file_name(), Some(at), whole, &to, false)?;
+            // What the folder says of it, so that it needn't be asked.
+            let m = e.metadata().ok();
+            self.look(e.path(), e.file_name(), Some(at), whole, place, m)?;
         }
         Some(())
     }
@@ -627,6 +737,7 @@ impl Engine<'_> {
             let base = n.parent.map_or(&self.dest, |p| &places[p]);
             let to = base.join(&n.name);
             if n.choice.is_none()
+                && !n.fresh
                 && let Some(t) = there(&to)
                 && !(n.kind == Kind::Folder && t.is_dir())
                 && !copying::same_file(&n.from, &to)
@@ -835,7 +946,12 @@ impl Engine<'_> {
             return self.put_file(i, base);
         }
         let at = self.nodes.len();
-        self.look(from, name, parent, false, base, false)?;
+        let place = Place {
+            target: base,
+            beside: false,
+            fresh: false,
+        };
+        self.look(from, name, parent, false, place, None)?;
         if let Some(n) = self.nodes.get_mut(at) {
             n.choice = choice;
         }
@@ -2236,6 +2352,106 @@ mod tests {
         assert_eq!(j.asked.len(), 1);
         assert_eq!(t.read("b\\file.txt"), "new");
         assert_eq!(t.list("b").len(), 1);
+    }
+
+    /// Many files of all sizes, and what they are like at the other end.
+    fn many(t: &Temp) -> (PathBuf, Vec<(String, Vec<u8>)>) {
+        let a = t.dir("many");
+        let mut list = Vec::new();
+        for i in 0..120usize {
+            let name = format!("{}\\{i}.bin", i % 7);
+            let size = [0, 1, 4096, 70_000, 300_000, 1_500_000][i % 6];
+            let bytes: Vec<u8> = (0..size).map(|k| (k * 31 + i) as u8).collect();
+            let p = a.join(&name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, &bytes).unwrap();
+            list.push((name, bytes));
+        }
+        fileinfo::set_attributes(&a.join("0\\0.bin"), fileinfo::READ_ONLY, 0).unwrap();
+        fileinfo::set_attributes(&a.join("1\\1.bin"), fileinfo::HIDDEN, 0).unwrap();
+        (a, list)
+    }
+
+    #[test]
+    fn many_files_arrive_whole() {
+        let t = Temp::new("many");
+        let (a, list) = many(&t);
+        for by_copy in [false, true] {
+            let b = t.dir(if by_copy { "moved" } else { "copied" });
+            let what = if by_copy { What::Move } else { What::Copy };
+            let mut j = script(&[]);
+            let out = start(&task(what, &[&a], Some(&b)), &mut j, by_copy);
+            assert!(!out.stopped && out.skipped == 0 && j.asked.is_empty());
+            assert_eq!(out.created, [b.join("many")]);
+            assert_eq!(
+                (j.last.items_done, j.last.bytes_done),
+                (j.last.items, {
+                    list.iter().map(|(_, b)| b.len() as u64).sum::<u64>()
+                })
+            );
+            for (name, bytes) in &list {
+                assert_eq!(&std::fs::read(b.join("many").join(name)).unwrap(), bytes);
+                assert_eq!(a.join(name).exists(), !by_copy);
+            }
+            let m = std::fs::metadata(b.join("many\\0\\0.bin")).unwrap();
+            assert!(m.permissions().readonly());
+            assert!(!t.list(".").iter().any(|n| n.ends_with(PART)));
+        }
+        assert!(!a.exists());
+    }
+
+    #[test]
+    fn many_files_stop_when_asked() {
+        let t = Temp::new("manystop");
+        let (a, list) = many(&t);
+        let all: u64 = list.iter().map(|(_, b)| b.len() as u64).sum();
+        for (k, at) in [1, all / 3, all - 1].into_iter().enumerate() {
+            let b = t.dir(&format!("b{k}"));
+            let mut j = script(&[]);
+            j.stop_at = Some(at);
+            let out = run(&task(What::Copy, &[&a], Some(&b)), &mut j);
+            assert!(j.asked.is_empty());
+            // What is there is whole, and nothing else is.
+            let mut found = 0;
+            for (name, bytes) in &list {
+                if let Ok(there) = std::fs::read(b.join("many").join(name)) {
+                    assert_eq!(&there, bytes);
+                    found += 1;
+                }
+            }
+            assert!(out.stopped || found == list.len());
+            let files = t.list(&format!("b{k}"));
+            assert_eq!(files.iter().filter(|n| !n.ends_with('\\')).count(), found);
+        }
+        assert_eq!(
+            t.list("many").iter().filter(|n| !n.ends_with('\\')).count(),
+            120
+        );
+    }
+
+    #[test]
+    fn many_files_with_names_that_are_taken() {
+        let t = Temp::new("manytaken");
+        let (a, list) = many(&t);
+        let there = t.file("b\\many\\3\\3.bin", "mine");
+        let b = t.0.join("b");
+        let mut j = script(&[all(Choice::Skip, 1)]);
+        let out = run(&task(What::Copy, &[&a], Some(&b)), &mut j);
+        assert!(!out.stopped && j.asked.len() == 1);
+        assert_eq!(std::fs::read(&there).unwrap(), b"mine");
+        assert_eq!(
+            t.list("b").iter().filter(|n| !n.ends_with('\\')).count(),
+            list.len()
+        );
+        // Two of one name from two folders: the second is asked about.
+        let (x, y) = (t.file("x\\same.txt", "one"), t.file("y\\same.txt", "two"));
+        let c = t.dir("c");
+        let mut j = script(&[all(Choice::Both, 1)]);
+        let out = run(&task(What::Copy, &[&x, &y], Some(&c)), &mut j);
+        assert!(!out.stopped && j.asked.len() == 1, "{:?}", j.asked);
+        let mut got = [t.read("c\\same.txt"), t.read("c\\same (2).txt")];
+        got.sort();
+        assert_eq!(got, ["one", "two"]);
     }
 
     /// How fast it is beside plain copies, with `CROWSHELL_MEASURE_COPY` set: 5,000 files of

@@ -29,6 +29,7 @@ Half of Windows 11 is web pages pretending to be programs. There is none of that
 | Player, playing a song | 13 MB | |
 | Sticky Notes | 8 MB | |
 
+- Copying is faster too. On an SSD, Files copies 5,000 small files in under a second, where Windows takes almost 20.
 - The dock and the desktop together take a bit over 30 MB of RAM. The first version of the dock alone took 54 MB, and I keep cutting it down.
 - When you aren't touching it, the dock uses about 0.05 seconds of CPU time per minute.
 - The full install is 27 programs in 45 MB.

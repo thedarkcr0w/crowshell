@@ -19,8 +19,9 @@ use windows::Win32::Storage::FileSystem::{
     BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUsb, BusTypeVirtual, BusTypeiScsi,
     CreateFileW, DeleteVolumeMountPointW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetLogicalDrives,
-    GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-    OPEN_EXISTING, STORAGE_BUS_TYPE, SetVolumeLabelW, SetVolumeMountPointW,
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNamesForVolumeNameW,
+    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING, STORAGE_BUS_TYPE, SetVolumeLabelW,
+    SetVolumeMountPointW,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -304,6 +305,27 @@ fn query(h: &Handle, property: STORAGE_PROPERTY_ID, room: usize) -> crate::Resul
     q[..4].copy_from_slice(&property.0.to_le_bytes());
     q[4..8].copy_from_slice(&PropertyStandardQuery.0.to_le_bytes());
     ask(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, room)
+}
+
+/// Whether a drive of this PC ("c:\\", or a folder another is mounted in, with "\\" at the end)
+/// has no moving parts, and so does several things at once as fast as one. False if that can't
+/// be told.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-device_seek_penalty_descriptor>
+pub fn no_seeks(volume: &str) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
+    let (w, mut name) = (crate::wide(volume), [0u16; 64]);
+    // SAFETY: NUL-terminated path; the buffer is passed with its length.
+    let known = unsafe {
+        GetDriveTypeW(PCWSTR(w.as_ptr())) == DRIVE_FIXED
+            && GetVolumeNameForVolumeMountPointW(PCWSTR(w.as_ptr()), &mut name).is_ok()
+    };
+    let n = name.iter().position(|&c| c == 0).unwrap_or(0);
+    let name = String::from_utf16_lossy(&name[..n]);
+    known
+        && open(name.trim_end_matches('\\'))
+            .and_then(|h| query(&h, StorageDeviceSeekPenaltyProperty, 16))
+            .is_ok_and(|b| b.get(8) == Some(&0))
 }
 
 /// How busy the disks are, read every now and then.
@@ -704,6 +726,15 @@ pub fn set_letter(volume: &Volume, letter: char) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drives_without_moving_parts() {
+        // Whatever they are, asking does no harm, and what isn't there has none.
+        for d in ["c", "d", "e", "f", "g"] {
+            println!("{d}: {}", no_seeks(&format!("{d}:\\")));
+        }
+        assert!(!no_seeks("nowhere") && !no_seeks(""));
+    }
 
     #[test]
     fn layouts_are_read() {

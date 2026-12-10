@@ -6,6 +6,7 @@
 //! until everything is done.
 
 pub mod engine;
+mod many;
 mod window;
 
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
