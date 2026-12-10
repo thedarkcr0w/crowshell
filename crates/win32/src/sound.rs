@@ -82,6 +82,33 @@ fn endpoint_volume(d: &IMMDevice) -> Option<IAudioEndpointVolume> {
     unsafe { d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok() }
 }
 
+/// How a device is driven: (samples per second, bits per sample, channels), the format the
+/// audio engine mixes to. <https://learn.microsoft.com/en-us/windows/win32/coreaudio/pkey-audioengine-deviceformat>
+pub fn format(id: &str) -> Option<(u32, u16, u16)> {
+    use windows::Win32::Media::Audio::PKEY_AudioEngine_DeviceFormat;
+    let d = device(id).ok()?;
+    // SAFETY: read-only property store; the blob holds a WAVEFORMATEX, at least 16 bytes long
+    // as checked, read unaligned; the PROPVARIANT is cleared once.
+    unsafe {
+        let store = d.OpenPropertyStore(STGM_READ).ok()?;
+        let mut v = store.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
+        let a = &v.Anonymous.Anonymous;
+        let out = (a.vt == windows::Win32::System::Variant::VT_BLOB)
+            .then(|| a.Anonymous.blob)
+            .filter(|b| b.cbSize >= 16 && !b.pBlobData.is_null())
+            .map(|b| {
+                let b = core::slice::from_raw_parts(b.pBlobData, 16);
+                (
+                    u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    u16::from_le_bytes([b[14], b[15]]),
+                    u16::from_le_bytes([b[2], b[3]]),
+                )
+            });
+        let _ = PropVariantClear(&mut v);
+        out
+    }
+}
+
 /// Active output devices, then input devices; defaults first.
 pub fn devices() -> crate::Result<Vec<Device>> {
     let en = enumerator()?;

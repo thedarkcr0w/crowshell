@@ -33,6 +33,7 @@ pub mod files;
 pub mod glass;
 pub mod hid;
 pub mod hotkey;
+pub mod hw;
 pub mod hwnd;
 pub mod icon;
 pub mod index;
