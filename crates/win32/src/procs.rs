@@ -167,9 +167,31 @@ pub fn uptime_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
+/// Whether Windows stops with a blue screen when a process ends; `None` when it doesn't say.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocesscritical>
+pub fn critical(pid: u32) -> Option<bool> {
+    use windows::Win32::System::Threading::IsProcessCritical;
+    let mut yes = windows::core::BOOL(0);
+    // SAFETY: the handle is ours and closed once; an out-pointer to a local.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let r = IsProcessCritical(h, &mut yes);
+        let _ = CloseHandle(h);
+        r.ok()?;
+    }
+    Some(yes.as_bool())
+}
+
 /// Ends a process immediately, without letting it save (Task Manager's "End task" for a
-/// process). Fails with access denied for processes of other users or protected ones.
+/// process). Fails with access denied for processes of other users or protected ones, and
+/// for those Windows can't go on without.
 pub fn terminate(pid: u32) -> crate::Result<()> {
+    if critical(pid) == Some(true) {
+        return Err(crate::Error::new(
+            windows::Win32::Foundation::E_ACCESSDENIED,
+            "Windows can't go on without it",
+        ));
+    }
     // SAFETY: the handle is closed below on every path.
     let h = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid)? };
     // SAFETY: valid handle with terminate access.
@@ -529,6 +551,11 @@ mod tests {
         let all = snapshot().unwrap();
         assert!(all.iter().any(|e| e.pid == me));
         assert!(ids().unwrap().contains(&me));
+        assert_eq!(critical(me), Some(false));
+        let wininit = all
+            .iter()
+            .find(|e| e.exe.eq_ignore_ascii_case("wininit.exe"));
+        assert!(wininit.is_none_or(|e| critical(e.pid) != Some(false)));
         let s = stats(me).unwrap();
         let p = Proc::open(me).unwrap();
         assert!(p.image_path().is_some_and(|i| i.ends_with(".exe")));

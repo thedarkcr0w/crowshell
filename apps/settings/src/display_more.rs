@@ -281,7 +281,7 @@ impl More {
     /// Sets the display to something off this thread.
     fn turn(&mut self, k: Knob, value: u32) {
         let (device, built_in) = (self.device.clone(), self.mine().is_some_and(|a| a.built_in));
-        self.setter.then(move |r| {
+        self.setter.instead(move |r| {
             let e = match built_in {
                 true => ddc::set_panel(value),
                 false => ddc::set(&device, k, value),

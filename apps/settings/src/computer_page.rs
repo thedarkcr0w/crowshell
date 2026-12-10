@@ -333,7 +333,7 @@ impl ComputerPage {
         self.group = computer::group();
         self.priority = number(PRIORITY, "Win32PrioritySeparation");
         self.paging = Paging::read();
-        self.drives = crow_win32::files::drives()
+        self.drives = crow_win32::files::drives_here()
             .into_iter()
             .filter(|d| crow_win32::files::is_on_fixed_drive(&d.root))
             .filter_map(|d| Some((d.root.chars().next()?, d.free)))
@@ -507,7 +507,7 @@ impl ComputerPage {
                 .and_then(unix_date)
                 .map(|d| format!("installed {d}")),
         );
-        let row = Row::new('\u{E782}', title, sub)
+        let row = Row::new('\u{E977}', title, sub)
             .tone(tone)
             .detail(detail.join(" \u{B7} "))
             .with(vec![button("Product key", KEY)]);

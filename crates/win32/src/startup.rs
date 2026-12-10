@@ -10,7 +10,7 @@
 //! show it); anything else counts as on. Turning one on or off writes what Task Manager does:
 //! 2 or 3, and the time it was turned off. The entries themselves are never changed.
 
-use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
     RegEnumValueW, RegOpenKeyExW,
@@ -298,11 +298,11 @@ pub(crate) fn values(root: HKEY, sub: &str, mut f: impl FnMut(&str, u32, &[u8]))
                 Some(&mut data_len),
             )
         };
-        if r == ERROR_NO_MORE_ITEMS {
-            break;
-        }
-        if r != ERROR_SUCCESS {
-            continue; // too long for the buffers
+        match r {
+            ERROR_SUCCESS => {}
+            ERROR_MORE_DATA => continue, // too long for the buffers
+            // Also when the key is deleted meanwhile, which it goes on saying for ever.
+            _ => break,
         }
         let text = String::from_utf16_lossy(&name[..name_len as usize]);
         f(&text, kind, &data[..(data_len as usize).min(data.len())]);

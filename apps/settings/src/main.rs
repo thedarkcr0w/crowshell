@@ -1397,7 +1397,7 @@ impl WindowHandler for App {
                     self.model
                         .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d))
                 {
-                    if self.model.apply(win, hit) {
+                    if page::clicked(|| self.model.apply(win, hit)) {
                         win.invalidate();
                     }
                 } else {

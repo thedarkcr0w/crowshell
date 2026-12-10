@@ -238,10 +238,12 @@ impl Model {
         }
         let half = (p.w - 32.0 - 8.0) / 2.0;
         out.push((Hit::OpenLocation, Rect::new(p.x + 16.0, by, half, 32.0)));
-        out.push((
-            Hit::EndTree,
-            Rect::new(p.x + 16.0 + half + 8.0, by, half, 32.0),
-        ));
+        if self.selected_item().is_some_and(Item::ends) {
+            out.push((
+                Hit::EndTree,
+                Rect::new(p.x + 16.0 + half + 8.0, by, half, 32.0),
+            ));
+        }
         out
     }
 

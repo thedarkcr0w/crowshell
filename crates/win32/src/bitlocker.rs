@@ -429,8 +429,10 @@ pub fn good_password(p: &str) -> Result<(), &'static str> {
 /// Takes the recovery key of a drive that was not encrypted after all away again.
 pub fn forget_key(letter: char) -> Result<(), String> {
     let v = Volume::find(letter)?;
+    // It has to say so: a drive that doesn't answer may be encrypted, and need its key.
+    let open = v.number("GetConversionStatus", "ConversionStatus") == Some(0);
     let d = v.read();
-    if d.protection == Protection::Off && !d.after_restart {
+    if open && d.protection == Protection::Off && !d.after_restart {
         for id in v.protectors(NUMBERS)? {
             v.delete_protector(&id);
         }

@@ -110,8 +110,8 @@ pub struct More {
     leftovers: Option<Vec<(Leftover, bool)>>,
     plan: Plan,
     doing: Option<String>,
-    /// The drive whose name is typed.
-    naming: Option<usize>,
+    /// The drive whose name is typed, by its volume: the list may be read again meanwhile.
+    naming: Option<String>,
     name: Form<1>,
     armed: Armed,
     worker: Worker<Msg>,
@@ -315,11 +315,10 @@ impl More {
     }
 
     fn save_name(&mut self) -> Note {
-        let i = self.naming.take()?;
+        let id = self.naming.take()?;
         let name = self.name.get(0).trim().to_string();
         self.name.clear();
-        let d = self.found.as_ref()?.drives.get(i)?;
-        let args = format!("label {} {}", word(&d.volume.id), word(&format!("={name}")));
+        let args = format!("label {} {}", word(&id), word(&format!("={name}")));
         self.ask("Renaming the drive", args, "The drive has its new name");
         None
     }
@@ -438,7 +437,7 @@ impl More {
                     .tone(d.tone)
                     .with(buttons),
             );
-            if self.naming == Some(i) {
+            if self.naming.as_ref() == Some(&d.volume.id) {
                 rows.push(
                     Row::new(
                         '\u{E8AC}',
@@ -624,11 +623,12 @@ impl Source for More {
             }
             id if id >= RENAME => {
                 let i = id - RENAME;
-                let label = self.found.as_ref()?.drives.get(i)?.volume.label.clone();
+                let v = &self.found.as_ref()?.drives.get(i)?.volume;
+                let (id, label) = (v.id.clone(), v.label.clone());
                 self.name.clear();
                 self.name.text[0].paste(&label);
                 self.name.focus = Some(0);
-                self.naming = Some(i);
+                self.naming = Some(id);
             }
             id if id >= OPTIMIZE => {
                 let c = self.found.as_ref()?.drives.get(id - OPTIMIZE)?.letter;

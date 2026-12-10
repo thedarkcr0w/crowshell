@@ -246,7 +246,7 @@ pub fn list() -> Vec<Program> {
                 publisher: s("Publisher").unwrap_or_default(),
                 version,
                 size: d("EstimatedSize").map(|kb| kb as u64 * 1024),
-                install_date: s("InstallDate").filter(|d| d.len() == 8),
+                install_date: s("InstallDate").filter(|d| is_date(d)),
                 location: s("InstallLocation").map(|l| l.trim_matches('"').to_string()),
                 icon: s("DisplayIcon").and_then(|v| icon_file(&v)),
                 uninstall: s("UninstallString"),
@@ -280,6 +280,11 @@ fn start(cmd: Option<&str>) -> crate::Result<()> {
     crate::shell::run(&program, &args)
 }
 
+/// Whether what an installer wrote is a date, as it should be: YYYYMMDD. Some write others.
+fn is_date(d: &str) -> bool {
+    d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Splits a command line into the program and the rest.
 pub fn split_command(cmd: &str) -> (String, String) {
     let cmd = cmd.trim();
@@ -301,6 +306,21 @@ pub fn split_command(cmd: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_of_installers() {
+        assert!(is_date("20261210"));
+        // As long in bytes, and cut in the middle of a letter where it is shown.
+        for odd in [
+            "",
+            "3/5/2026",
+            "10 d\u{E9}c.",
+            "\u{FF12}\u{FF10}26",
+            "2026121",
+        ] {
+            assert!(!is_date(odd), "{odd}");
+        }
+    }
 
     #[test]
     fn splits_commands_and_icon_values() {

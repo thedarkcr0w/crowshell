@@ -99,6 +99,12 @@ impl Msg {
         (x, y)
     }
 
+    /// Of `WM_KEYDOWN`: the key was down before, and is held.
+    /// <https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keydown>
+    pub fn repeated(&self) -> bool {
+        self.lparam & (1 << 30) != 0
+    }
+
     /// Wheel delta for `WM_MOUSEWHEEL`, in multiples of 120 per notch.
     pub fn wheel_delta(&self) -> i32 {
         ((self.wparam >> 16) & 0xFFFF) as u16 as i16 as i32

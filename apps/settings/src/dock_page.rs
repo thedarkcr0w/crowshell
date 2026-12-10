@@ -124,7 +124,7 @@ const SWITCHES: [Switch; 23] = [
         flag: |s| &mut s.weeks,
     },
     Switch {
-        glyph: '\u{E782}',
+        glyph: '\u{E765}',
         title: "Windows key opens Start",
         sub: "CrowShell's; off: Windows' own",
         flag: |s| &mut s.win_key,
