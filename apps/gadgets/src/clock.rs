@@ -139,6 +139,9 @@ impl Clock {
     fn arm(&self, cx: &mut Cx<'_>) {
         if !self.seconds {
             cx.set_paused(false);
+            if !cx.shared.display_on.get() {
+                return cx.win.kill_timer(T_TICK); // until it is on again
+            }
             let ms = clock::now().ms_until_next_minute() + 20;
             cx.win.set_timer(T_TICK, ms);
             return;

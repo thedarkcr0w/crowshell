@@ -823,6 +823,8 @@ impl WindowHandler for Frame {
             // Alt+F4 on a note, and programs that close every window: the gadget stays.
             WM_CLOSE => {}
             WM_DESTROY => {
+                // What was written last is kept.
+                self.with(win, |g, cx| g.focus(cx, false));
                 self.shared.bodies.borrow_mut().remove(&self.id);
                 self.shared.paused.borrow_mut().remove(&self.id);
                 self.surface = None;
