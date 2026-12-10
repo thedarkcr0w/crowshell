@@ -35,7 +35,8 @@ const OFTEN: [(&str, u32); 7] = [
 const TILE_W: f32 = 170.0;
 const TILE_H: f32 = 100.0;
 
-pub const LINKS: [(&str, Act); 3] = [
+pub const LINKS: [(&str, Act); 4] = [
+    ("Themes", Act::Go(crate::SEC_THEMES)),
     ("Aero-glass", Act::Go(crate::SEC_GLASS)),
     ("Night light", Act::Go(crate::SEC_NIGHT)),
     ("Fonts", Act::Go(crate::SEC_FONTS)),
@@ -657,7 +658,7 @@ impl PersonalPage {
         }
         let y = self.themes_y(area);
         let head = Rect::new(area.x + 4.0, y, area.w, HEAD);
-        c.text(&utf16("Themes"), &self.st.head, head, TEXT);
+        c.text(&utf16("Windows’ themes"), &self.st.head, head, TEXT);
         for (i, (r, t)) in self
             .theme_buttons(area)
             .iter()

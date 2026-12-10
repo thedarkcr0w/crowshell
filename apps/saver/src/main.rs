@@ -8,6 +8,7 @@
 //! crowshell-saver /p <window>          # small, in a window of another program's
 //! crowshell-saver /c                   # opens Settings on the page of the screen savers
 //! crowshell-saver --snapshot out.png aurora [width height seconds]
+//! crowshell-saver --wallpaper luna 3840 2160 out.jpg   # the picture of a theme
 //! ```
 //!
 //! The arguments are those of any screen saver:
@@ -24,6 +25,7 @@ mod ribbons;
 mod stars;
 mod styles;
 mod text;
+mod wallpapers;
 
 use std::cell::Cell;
 use std::process::ExitCode;
@@ -178,7 +180,7 @@ fn run(saver: &Saver) -> crow_win32::Result<()> {
         style.frame(&mut stage, 0.0, 0.0);
         stage.show(0)?;
         screens.push(Screen {
-            window: window,
+            window,
             stage,
             style,
         });
@@ -222,7 +224,7 @@ fn preview(saver: &Saver, parent: isize) -> crow_win32::Result<()> {
     })?;
     window.show();
     let mut one = [Screen {
-        window: window,
+        window,
         stage,
         style,
     }];
@@ -338,6 +340,13 @@ fn main() -> ExitCode {
             }
             let size = (number(3, 1280.0) as u32, number(4, 720.0) as u32);
             snapshot(&saver, &args[1], size, number(5, 12.0))
+        }
+        "--wallpaper" if args.len() == 5 => {
+            let size = |i: usize| args[i].parse().unwrap_or(1920).clamp(16, 8192);
+            match wallpapers::write(&args[1], (size(2), size(3)), &args[4]) {
+                Ok(false) => return ExitCode::from(2),
+                r => r.map(drop),
+            }
         }
         // "/c", "/c:<window>" or nothing: how it is set up.
         _ => {

@@ -131,6 +131,14 @@ pub struct Settings {
     pub sound_sign_in: bool,
     /// Notification banners of the dock's play Windows' notification sound.
     pub sound_notify: bool,
+    /// The color of what is chosen, switched on or to be clicked; `None` is CrowShell's blue.
+    pub accent: Option<(u8, u8, u8)>,
+    /// The theme used last; empty for none.
+    pub theme: String,
+    /// What a theme changes besides colors and the wallpaper.
+    pub theme_sounds: bool,
+    pub theme_saver: bool,
+    pub theme_pointers: bool,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -171,6 +179,11 @@ impl Default for Settings {
             tasks_details_columns: String::new(),
             sound_sign_in: false,
             sound_notify: true,
+            accent: None,
+            theme: String::new(),
+            theme_sounds: true,
+            theme_saver: true,
+            theme_pointers: true,
             extra: Vec::new(),
         }
     }
@@ -313,6 +326,18 @@ impl Settings {
                 }
                 "sound.sign_in" => parse_bool(v).map(|b| s.sound_sign_in = b).is_some(),
                 "sound.notify" => parse_bool(v).map(|b| s.sound_notify = b).is_some(),
+                "accent" if v == "default" => {
+                    s.accent = None;
+                    true
+                }
+                "accent" => parse_color(v).map(|c| s.accent = Some(c)).is_some(),
+                "theme" => {
+                    s.theme = v.to_string();
+                    true
+                }
+                "theme.change_sounds" => parse_bool(v).map(|b| s.theme_sounds = b).is_some(),
+                "theme.change_saver" => parse_bool(v).map(|b| s.theme_saver = b).is_some(),
+                "theme.change_pointers" => parse_bool(v).map(|b| s.theme_pointers = b).is_some(),
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -409,6 +434,19 @@ impl Settings {
         }
         out.push_str(&format!("sound.sign_in = {}\n", self.sound_sign_in));
         out.push_str(&format!("sound.notify = {}\n", self.sound_notify));
+        let accent = self.accent.map_or("default".to_string(), |(r, g, b)| {
+            format!("#{r:02X}{g:02X}{b:02X}")
+        });
+        out.push_str(&format!("accent = {accent}\n"));
+        if !self.theme.is_empty() {
+            out.push_str(&format!("theme = {}\n", self.theme));
+        }
+        out.push_str(&format!("theme.change_sounds = {}\n", self.theme_sounds));
+        out.push_str(&format!("theme.change_saver = {}\n", self.theme_saver));
+        out.push_str(&format!(
+            "theme.change_pointers = {}\n",
+            self.theme_pointers
+        ));
         for l in &self.extra {
             out.push_str(l);
             out.push('\n');
@@ -490,6 +528,9 @@ mod tests {
         assert!(parse_color("#fff").is_none() && parse_color("red").is_none());
         let s = Settings {
             glass_color: Some((1, 2, 3)),
+            accent: Some((200, 0, 16)),
+            theme: "Aero".into(),
+            theme_sounds: false,
             ..Default::default()
         };
         assert_eq!(Settings::parse(&s.to_text()).0, s);

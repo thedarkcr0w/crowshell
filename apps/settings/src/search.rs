@@ -4,8 +4,8 @@ use crate::{
     SEC_ABOUT, SEC_ACCESS, SEC_ACCOUNT, SEC_APPS, SEC_BACKGROUND, SEC_BLUETOOTH, SEC_DEFAULTS,
     SEC_DISPLAY, SEC_DOCK, SEC_FONTS, SEC_GLASS, SEC_INPUT, SEC_LIGHTING, SEC_NETWORK, SEC_NIGHT,
     SEC_NOTES, SEC_PERSONAL, SEC_POWER, SEC_PRINTERS, SEC_PRIVACY, SEC_REGION, SEC_SAVER,
-    SEC_SOUND, SEC_SOUNDS, SEC_STARTUP, SEC_STORAGE, SEC_SYSTEM, SEC_TIME, SEC_UPDATE, SEC_VPN,
-    SEC_WIFI, SECTIONS,
+    SEC_SOUND, SEC_SOUNDS, SEC_STARTUP, SEC_STORAGE, SEC_SYSTEM, SEC_THEMES, SEC_TIME, SEC_UPDATE,
+    SEC_VPN, SEC_WIFI, SECTIONS,
 };
 
 /// Title, other words people may type for it, section.
@@ -41,6 +41,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Volume mixer", "app volume", SEC_SOUND),
     ("Device for calls", "communications headset chat", SEC_SOUND),
     ("Sound format", "bit khz quality balance enhancements", SEC_SOUND),
+    ("Themes", "aero luna glass look windows 7 xp save wallpaper sounds", SEC_THEMES),
     ("Screen saver", "idle bubbles ribbons pipes aurora starfield password resume", SEC_SAVER),
     ("3D text", "clock flying time screen saver", SEC_SAVER),
     ("Sound scheme", "windows sounds beep events chimes mute", SEC_SOUNDS),
@@ -85,7 +86,6 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Change wallpaper automatically", "rotate slideshow seconds minutes shuffle", SEC_PERSONAL),
     ("Dark mode", "light theme app color", SEC_PERSONAL),
     ("Accent color", "theme colour", SEC_PERSONAL),
-    ("Themes", "look style windows", SEC_PERSONAL),
     ("Transparency effects", "see-through acrylic mica", SEC_PERSONAL),
     ("RGB lighting", "lights led color keyboard motherboard fans strip argb", SEC_LIGHTING),
     ("Lighting effect", "rgb breathing rainbow wave solid brightness", SEC_LIGHTING),
@@ -244,7 +244,9 @@ mod tests {
             ("sysmain", SEC_BACKGROUND),
             ("dns", SEC_NETWORK),
             ("password", SEC_ACCOUNT),
-            ("themes", SEC_PERSONAL),
+            ("themes", SEC_THEMES),
+            ("screen saver", SEC_SAVER),
+            ("sound scheme", SEC_SOUNDS),
             ("text size", SEC_ACCESS),
             ("magnifier", SEC_ACCESS),
             ("narrator", SEC_ACCESS),
