@@ -182,8 +182,8 @@ impl Action {
             41 => Action::MagnifyOut,
             42 => Action::MagnifyOff,
             43 => Action::ReadText,
-            45 => Action::Film,
-            46 => Action::FilmNow,
+            44 => Action::Film,
+            45 => Action::FilmNow,
             100..=109 => Action::DockApp((w - 100) as u8),
             _ => return None,
         })
@@ -236,8 +236,8 @@ impl Action {
             Action::MagnifyOut => 41,
             Action::MagnifyOff => 42,
             Action::ReadText => 43,
-            Action::Film => 45,
-            Action::FilmNow => 46,
+            Action::Film => 44,
+            Action::FilmNow => 45,
             Action::DockApp(i) => 100 + (i as usize).min(9),
         }
     }
@@ -1183,11 +1183,11 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=42).chain(100..=109) {
+        for w in (0..=45).chain(100..=109) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(43), None);
+        assert_eq!(Action::from_wparam(46), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));
