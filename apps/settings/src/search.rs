@@ -187,7 +187,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Dark mode", "light theme app color", SEC_PERSONAL),
     ("Accent color", "theme colour", SEC_THEMES),
     ("Transparency effects", "see-through acrylic mica", SEC_PERSONAL),
-    ("RGB lighting", "lights led color keyboard motherboard fans strip argb", SEC_LIGHTING),
+    ("RGB lighting", "lights led color keyboard motherboard fans strip argb graphics card gpu", SEC_LIGHTING),
     ("Lighting effect", "rgb breathing rainbow wave solid brightness", SEC_LIGHTING),
     ("Aero-glass", "transparent glass blur clear frosted see-through windows 7", SEC_GLASS),
     ("Glass tint", "dark light transparency opacity color strength", SEC_GLASS),

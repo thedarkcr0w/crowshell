@@ -64,6 +64,7 @@ pub fn find() -> Vec<Box<dyn Lights>> {
             via: "SteelSeries GG",
             note: "All SteelSeries devices together".into(),
             windows_too: false,
+            consent: false,
         },
         port,
         bound: false,

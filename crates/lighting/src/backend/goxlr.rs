@@ -43,6 +43,7 @@ pub fn find() -> Vec<Box<dyn Lights>> {
                            Breathing and Wave show as a still color"
                         .into(),
                     windows_too: false,
+                    consent: false,
                 },
                 serial,
                 profile,

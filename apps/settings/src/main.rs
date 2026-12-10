@@ -1665,8 +1665,11 @@ fn main() -> ExitCode {
 fn print_lights() {
     let s = crow_lighting::survey();
     for d in s.devices {
-        let n = d.lights.len();
-        println!("{} ({:?}, {n} lights, {}) {}", d.name, d.kind, d.via, d.id);
+        let n = match d.lights.len() {
+            0 => "lights not counted yet".to_string(),
+            n => format!("{n} lights"),
+        };
+        println!("{} ({:?}, {n}, {}) {}", d.name, d.kind, d.via, d.id);
         if !d.note.is_empty() {
             println!("    {}", d.note);
         }
@@ -1679,6 +1682,9 @@ fn print_lights() {
             "{} ({:?}): not controllable\n    {}",
             o.name, o.kind, o.reason
         );
+        if let Some(offer) = o.offer {
+            println!("    Settings > Lighting offers: {}", offer.label);
+        }
     }
 }
 

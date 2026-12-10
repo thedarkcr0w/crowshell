@@ -114,16 +114,22 @@ pub fn picture(c: &mut Canvas<'_>, glyph: &TextStyle, kind: Kind, r: Rect, look:
             }
         }
         Kind::Gpu => {
-            let b = mid(56.0, 26.0);
+            let b = mid(56.0, 28.0);
+            // The bracket it is screwed to the case with.
+            let bracket = Rect::new(b.x - 1.0, b.y - 3.0, 2.0, b.h + 8.0);
+            c.fill_rect(bracket, LINE);
             shell(c, b, 4.0);
-            for dx in [-13.0, 13.0] {
-                c.stroke_ellipse(mx + dx, my + 2.0, 8.5, 8.5, LINE, 1.5);
-                c.fill_ellipse(mx + dx, my + 2.0, 2.5, 2.5, LINE);
+            for (dx, r) in [(-17.0, 6.5), (0.0, 7.5), (17.0, 6.5)] {
+                c.stroke_ellipse(mx + dx, my + 2.5, r, r, LINE, 1.5);
+                c.fill_ellipse(mx + dx, my + 2.5, 2.0, 2.0, LINE);
             }
-            for i in 0..6 {
-                let x = b.x + 4.0 + i as f32 * 8.0;
-                c.fill_rect(Rect::new(x, b.y + 1.5, 8.0, 2.5), light(i as f32 / 6.0));
+            for i in 0..7 {
+                let x = b.x + 3.0 + i as f32 * 7.0;
+                let bar = Rect::new(x, b.y + 1.0, 7.0, 2.5);
+                c.fill_rect(bar, light(i as f32 / 7.0));
             }
+            let end = Rect::new(b.right() - 3.0, b.y + 3.0, 2.5, b.h - 6.0);
+            c.fill_round_rect(end, 1.2, light(0.95));
         }
         Kind::Cooler | Kind::Case => {
             let mut size = 18.0;

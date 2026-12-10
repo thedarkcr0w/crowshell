@@ -15,6 +15,7 @@ pub mod audio;
 pub mod bitlocker;
 pub mod bluetooth;
 pub mod capture;
+pub mod cardlights;
 pub mod certificates;
 pub mod cleartype;
 pub mod clipboard;

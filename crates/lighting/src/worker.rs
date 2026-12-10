@@ -70,6 +70,7 @@ pub fn run() -> crow_win32::Result<()> {
     let mut signals = vec![&changed, &rescan];
     signals.extend(accent_watch.as_ref().map(|w| &w.changed));
 
+    backend::cards::start_over();
     let start = Instant::now();
     let mut later = LATER.iter().map(|d| start + *d).peekable();
     let mut config = Config::load();
@@ -219,6 +220,7 @@ impl Slot {
     }
 
     fn begin(&mut self, look: Look) -> backend::Result<State> {
+        self.lights.prepare()?;
         if look.effect.moves() {
             if self.lights.run(look)? {
                 return Ok(State::Still(look));
@@ -332,6 +334,7 @@ mod tests {
                 via: "",
                 note: String::new(),
                 windows_too: false,
+                consent: false,
             },
             log: log.clone(),
             runs: false,
