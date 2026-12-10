@@ -124,6 +124,15 @@ fn read_news(win: Win, px: u32, tx: std::sync::mpsc::Sender<Load>) {
 /// How long after the start the apps are read again, where those of the last time are known:
 /// it takes a second of a whole processor, when others want it.
 const AGAIN: std::time::Duration = std::time::Duration::from_secs(4);
+/// Right after the sign-in Windows may not know all of them yet.
+const AGAIN_AT_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn again() -> std::time::Duration {
+    match crate::just_signed_in() {
+        true => AGAIN_AT_SIGN_IN,
+        false => AGAIN,
+    }
+}
 
 /// Posted by the dock: where the launcher opens ([`spot_params`]).
 pub const TOGGLE: u32 = WM_APP + 20;
@@ -1826,7 +1835,7 @@ impl StartLoad {
         let tx = self.tx;
         let spawned = std::thread::Builder::new()
             .name("launcher-apps".into())
-            .spawn(move || read_apps(win, px, &tx, AGAIN));
+            .spawn(move || read_apps(win, px, &tx, again()));
         if let Err(e) = spawned {
             eprintln!("could not start the app worker: {e}");
         }

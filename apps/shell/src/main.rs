@@ -395,6 +395,9 @@ const TIMER_SECOND: usize = 23;
 const TIMER_MARKS: usize = 60;
 /// One-shot: keys that change the keyboard's language were pressed.
 const TIMER_LANGUAGE: usize = 61;
+/// One-shot, at the sign-in: the services for sound and the network are there by now.
+const TIMER_SERVICES: usize = 62;
+const SERVICES_MS: u32 = 15_000;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -439,6 +442,11 @@ fn close_wait() -> u32 {
     let since = crow_win32::session::signed_in_for().unwrap_or(CLOSE_AFTER_SIGN_IN);
     let wait = CLOSE_AFTER_SIGN_IN.saturating_sub(since).as_millis() as u32;
     wait.max(CLOSE_MS)
+}
+
+/// Windows is still starting what it starts at the sign-in.
+pub(crate) fn just_signed_in() -> bool {
+    crow_win32::session::signed_in_for().is_some_and(|d| d < std::time::Duration::from_secs(60))
 }
 
 fn debug() -> bool {
@@ -1130,6 +1138,24 @@ impl App {
             Ok(w) => self.network = Some(w),
             Err(e) => eprintln!("network status changes unavailable: {e}"),
         }
+        if just_signed_in() {
+            win.set_timer(TIMER_SERVICES, SERVICES_MS);
+        }
+        self.request_frame(win);
+    }
+
+    /// What Windows had no answer about so soon after the sign-in.
+    fn ask_services_again(&mut self, win: Win) {
+        match &mut self.audio {
+            Some(a) if a.get().is_none() => a.rebind(),
+            Some(_) => {}
+            none => *none = crow_win32::audio::Volume::open(win, NOTIFY_AUDIO).ok(),
+        }
+        self.dock.volume = self.audio.as_ref().and_then(|a| a.get());
+        if self.network.is_none() {
+            self.network = crow_win32::network::Watch::start(win, NOTIFY_NETWORK).ok();
+        }
+        self.dock.network = crow_win32::network::current();
         self.request_frame(win);
     }
 
@@ -4359,6 +4385,11 @@ impl WindowHandler for App {
                 {
                     eprintln!("Explorer stays: {e}");
                 }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_SERVICES => {
+                win.kill_timer(TIMER_SERVICES);
+                self.ask_services_again(win);
                 Some(0)
             }
             WM_TIMER if m.wparam == measure::TIMER => {

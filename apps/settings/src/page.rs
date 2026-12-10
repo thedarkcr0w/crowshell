@@ -362,15 +362,29 @@ fn disarm() {
 /// Only the very next click counts as the second: after one on another account, rule or
 /// device, the same button means something else.
 #[derive(Default)]
-pub struct Armed(Option<(usize, std::time::Instant, usize)>);
+pub struct Armed {
+    first: Option<(usize, std::time::Instant, usize)>,
+    /// What it asks takes a while to read.
+    patient: bool,
+}
 
 impl Armed {
-    const TIME: std::time::Duration = std::time::Duration::from_secs(4);
+    /// One that waits for as long as it takes to read a few sentences.
+    pub fn patient() -> Self {
+        Self {
+            first: None,
+            patient: true,
+        }
+    }
+
+    fn time(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(if self.patient { 30 } else { 4 })
+    }
 
     pub fn is(&self, id: usize) -> bool {
         let clicks = CLICKS.load(Ordering::Relaxed);
-        self.0.is_some_and(|(i, t, n)| {
-            i == id && t.elapsed() < Self::TIME && clicks.wrapping_sub(n) <= 2
+        self.first.is_some_and(|(i, t, n)| {
+            i == id && t.elapsed() < self.time() && clicks.wrapping_sub(n) <= 2
         })
     }
 
@@ -390,25 +404,25 @@ impl Armed {
     /// first, the button goes back by itself (the window's disarm timer).
     pub fn click(&mut self, id: usize, win: Win) -> bool {
         if self.confirms(id) {
-            self.0 = None;
+            self.first = None;
             return true;
         }
         self.arm(id);
         win.kill_timer(crate::TIMER_DISARM);
         win.set_timer(
             crate::TIMER_DISARM,
-            Self::TIME.as_millis() as u32 + 50, // not drawn while it still counts
+            self.time().as_millis() as u32 + 50, // not drawn while it still counts
         );
         false
     }
 
     fn confirms(&self, id: usize) -> bool {
-        self.is(id) && self.0.is_some_and(|a| !rest_of_double_click(a.1))
+        self.is(id) && self.first.is_some_and(|a| !rest_of_double_click(a.1))
     }
 
     fn arm(&mut self, id: usize) {
         let clicks = CLICKS.load(Ordering::Relaxed);
-        self.0 = Some((id, std::time::Instant::now(), clicks));
+        self.first = Some((id, std::time::Instant::now(), clicks));
     }
 }
 
@@ -1620,8 +1634,19 @@ mod tests {
         let mut a = Armed::default();
         a.arm(7);
         assert!(a.is(7) && !a.confirms(7));
-        let Some((_, t, _)) = &mut a.0 else { panic!() };
+        let Some((_, t, _)) = &mut a.first else {
+            panic!()
+        };
         *t -= std::time::Duration::from_millis(1500);
         assert!(a.confirms(7) && !a.confirms(8));
+        // There is time to read what is asked, where that is long.
+        for (mut a, waits) in [(Armed::default(), false), (Armed::patient(), true)] {
+            a.arm(7);
+            let Some((_, t, _)) = &mut a.first else {
+                panic!()
+            };
+            *t -= std::time::Duration::from_secs(20);
+            assert_eq!(a.confirms(7), waits);
+        }
     }
 }

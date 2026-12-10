@@ -52,7 +52,7 @@ impl SignIn {
             manager: Holder::Windows,
             older: false,
             folders: false,
-            armed: Armed::default(),
+            armed: Armed::patient(),
             worker: Worker::new(None),
         };
         s.refresh();
@@ -227,8 +227,8 @@ impl SignIn {
         }
         if how == How::Shell && !self.armed.click(id, win) {
             return Some((
-                "CrowShell becomes your account's desktop, in place of Windows' (Explorer), the \
-                 next time you sign in. Click again if you want that."
+                "Not done yet: click again, and CrowShell is your account's desktop in place of \
+                 Windows' (Explorer) from the next time you sign in."
                     .into(),
                 false,
             ));
@@ -247,9 +247,9 @@ impl SignIn {
         }
         if !self.armed.click(ALL, win) {
             return Some((
-                "CrowShell becomes your desktop in place of Explorer from the next sign-in, and \
-                 Tasks takes Task Manager's place. Click again if you want that. Shift held while \
-                 signing in brings Windows' desktop back."
+                "Not done yet: click again, and from the next sign-in CrowShell is your desktop \
+                 in place of Explorer, and Tasks is Task Manager. Shift held while signing in \
+                 brings Windows' desktop back."
                     .into(),
                 false,
             ));
