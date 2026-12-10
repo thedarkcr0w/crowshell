@@ -183,6 +183,10 @@ struct State {
     keep_bottom: Cell<bool>,
     /// Every z-order change puts it right above this window.
     keep_above: Cell<Option<Hwnd>>,
+    /// The glass below it ([`crate::glass::Pane`]), which goes where it goes.
+    glass: Cell<Option<Hwnd>>,
+    /// Its frame is drawn as if the window were active, so an acrylic backdrop stays.
+    look_active: Cell<bool>,
 }
 
 impl Drop for State {
@@ -214,6 +218,8 @@ impl Window {
             custom_caption: Cell::new(false),
             keep_bottom: Cell::new(opts.kind == WindowKind::Desktop),
             keep_above: Cell::new(None),
+            glass: Cell::new(None),
+            look_active: Cell::new(false),
         }));
 
         let (style, mut ex_style) = match opts.kind {
@@ -510,6 +516,38 @@ impl Win {
         };
     }
 
+    /// Keeps the frame looking active when the window is not: Windows turns an acrylic
+    /// backdrop solid in windows that look inactive.
+    pub fn set_look_active(self, on: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, WM_NCACTIVATE};
+        // SAFETY: as in `set_custom_caption`; then the frame of our own window is redrawn by
+        // default processing.
+        unsafe {
+            let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
+            let Some(st) = st.as_ref() else { return };
+            if st.look_active.replace(on) != on {
+                let active = on || GetForegroundWindow() == self.0.raw();
+                DefWindowProcW(
+                    self.0.raw(),
+                    WM_NCACTIVATE,
+                    WPARAM(active.into()),
+                    LPARAM(-1),
+                );
+            }
+        }
+    }
+
+    /// The glass that follows this window.
+    pub(crate) fn set_glass(self, pane: Option<Hwnd>) {
+        // SAFETY: as in `set_custom_caption`: only a `Cell` of the window's live state.
+        unsafe {
+            let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
+            if let Some(st) = st.as_ref() {
+                st.glass.set(pane);
+            }
+        }
+    }
+
     /// The window draws its own title bar from now on: the client area takes the caption
     /// (see [`client_takes_caption`]) and the frame is recalculated. Safe to call from a
     /// handler (`WM_CREATE`): the frame message is answered without the handler.
@@ -698,6 +736,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
     // SAFETY: GWLP_USERDATA holds either 0 or a live `State` pointer installed above.
     let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const State;
+    let mut wparam = wparam;
     if state.is_null() {
         // Messages before WM_NCCREATE (such as WM_GETMINMAXINFO) and after WM_NCDESTROY.
         // SAFETY: default processing with the original arguments.
@@ -754,6 +793,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         );
         st.depth.set(st.depth.get() - 1);
         return LRESULT(r);
+    }
+
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCACTIVATE && st.look_active.get() {
+        wparam = WPARAM(1);
+    }
+
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED
+        && let Some(pane) = st.glass.get()
+    {
+        crate::glass::follow(pane, Hwnd::from_raw(hwnd));
     }
 
     let handled = match st.handler.try_borrow_mut() {

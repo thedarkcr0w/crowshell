@@ -238,7 +238,7 @@ impl Preview {
     fn draw(&self, c: &mut Canvas<'_>) {
         let p = self.panel();
         c.shadow(p, RADIUS, 6.0, 20.0, Color::rgba(0, 0, 0, 0.45));
-        c.fill_round_rect(p, RADIUS, MENU);
+        c.panel(p, RADIUS, MENU);
         c.stroke_round_rect(p.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
         for (i, card) in self.cards.iter().enumerate() {
             let r = self.card(i);

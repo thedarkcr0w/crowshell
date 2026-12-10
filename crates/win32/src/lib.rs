@@ -25,6 +25,7 @@ pub mod dpi;
 pub mod dragdrop;
 pub mod dwm;
 pub mod files;
+pub mod glass;
 pub mod hotkey;
 pub mod hwnd;
 pub mod icon;

@@ -367,12 +367,12 @@ impl Dock {
     pub fn draw(&self, c: &mut Canvas<'_>, origin: (f32, f32), l: &Layout, glass: Option<&Image>) {
         let bar = Rect::new(origin.0, origin.1, l.width, BAR_H);
         c.shadow(bar, RADIUS, 4.0, 16.0, SHADOW);
-        match glass {
+        match glass.filter(|_| c.glass().is_none()) {
             Some(img) => {
                 c.fill_round_rect_image(img, bar, RADIUS);
                 c.fill_round_rect(bar, RADIUS, SURFACE);
             }
-            None => c.fill_round_rect(bar, RADIUS, SURFACE_SOLID),
+            None => c.panel(bar, RADIUS, SURFACE_SOLID),
         }
         c.fill_round_rect_vgradient(
             Rect::new(bar.x + 1.0, bar.y + 1.0, bar.w - 2.0, BAR_H / 2.0),
@@ -729,7 +729,7 @@ impl Dock {
 
     pub fn draw_tooltip(&self, c: &mut Canvas<'_>, text: &[u16], r: Rect) {
         c.shadow(r, 10.0, 3.0, 12.0, Color::rgba(0, 0, 0, 0.35));
-        c.fill_round_rect(r, 10.0, MENU);
+        c.panel(r, 10.0, MENU);
         c.stroke_round_rect(r.inset(0.5, 0.5), 9.5, BORDER, 1.0);
         c.text(text, &self.styles.tooltip, r.inset(10.0, 0.0), TEXT);
     }

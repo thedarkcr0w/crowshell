@@ -421,6 +421,7 @@ struct App {
 impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         let settings = Settings::load();
+        crow_ui::glass::load();
         Ok(Self {
             pc_prev: None,
             pc_counters: None,
@@ -2029,6 +2030,14 @@ impl App {
             self.night_hours = None;
         }
         self.check_night(win);
+        let look = crow_render::glass::get();
+        if crow_ui::glass::load() != look {
+            for m in &mut self.mirrors {
+                (m.glass, m.glass_image) = (None, None);
+            }
+            (self.glass, self.glass_image) = (None, None);
+            self.reserve(win);
+        }
         let want_hidden = self.settings.replace_taskbar && !self.keep_taskbar;
         if want_hidden && self.stock.is_none() {
             match StockTaskbar::hide() {
@@ -2338,8 +2347,11 @@ impl App {
         if rebuild {
             let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
             let mon = self.mirrors[i].mon;
-            self.mirrors[i].glass =
-                Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION);
+            self.mirrors[i].glass = if crow_render::glass::get().is_some() {
+                None
+            } else {
+                Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION)
+            };
             self.mirrors[i].glass_image = None;
         }
         self.mirrors[i].band = Some(band);
@@ -2450,6 +2462,11 @@ impl App {
     }
 
     fn rebuild_glass(&mut self, mon: MonitorRects, band: PxRect, d: u32) {
+        self.glass_image = None;
+        if crow_render::glass::get().is_some() {
+            self.glass = None; // Aero-glass shows what is really behind
+            return;
+        }
         let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
         self.glass = Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION);
         self.glass_image = None;

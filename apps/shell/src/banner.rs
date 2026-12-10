@@ -136,7 +136,7 @@ impl Banner {
             return;
         };
         c.shadow(card, RADIUS, 6.0, 18.0, Color::rgba(0, 0, 0, 0.45));
-        c.fill_round_rect(card, RADIUS, SURFACE_SOLID);
+        c.panel(card, RADIUS, SURFACE_SOLID);
         self.notes.draw_one(c, id, card);
         c.stroke_round_rect(card.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
     }

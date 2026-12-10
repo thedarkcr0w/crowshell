@@ -759,12 +759,12 @@ impl Model {
     pub fn draw(&self, c: &mut Canvas<'_>, o: (f32, f32), glass: Option<&Image>) {
         let panel = Rect::new(o.0, o.1, PANEL_W, PANEL_H);
         c.shadow(panel, PANEL_RADIUS, 8.0, 28.0, Color::rgba(0, 0, 0, 0.45));
-        match glass {
+        match glass.filter(|_| c.glass().is_none()) {
             Some(img) => {
                 c.fill_round_rect_image(img, panel, PANEL_RADIUS);
                 c.fill_round_rect(panel, PANEL_RADIUS, PANEL_TINT);
             }
-            None => c.fill_round_rect(panel, PANEL_RADIUS, SURFACE_SOLID),
+            None => c.panel(panel, PANEL_RADIUS, SURFACE_SOLID),
         }
         c.fill_round_rect_vgradient(
             Rect::new(panel.x + 1.0, panel.y + 1.0, panel.w - 2.0, 80.0),
@@ -1024,7 +1024,9 @@ impl Launcher {
             right: center_x - w / 2 + w,
             bottom,
         };
-        if self.glass.as_ref().map(|(r, _)| *r) != Some(rect) {
+        if crow_render::glass::get().is_some() {
+            self.glass = None;
+        } else if self.glass.as_ref().map(|(r, _)| *r) != Some(rect) {
             self.glass = monitor::primary().and_then(|mon: MonitorRects| {
                 let sigma = PANEL_BLUR * d as f32 / dpi::BASE_DPI as f32;
                 let g = Glass::build(&self.model.renderer, mon, rect, sigma, GLASS_SATURATION)?;

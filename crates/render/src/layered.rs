@@ -9,6 +9,7 @@
 //!
 //! Microsoft Learn: "Layered Windows", `UpdateLayeredWindow`, `ID2D1DCRenderTarget::BindDC`.
 
+use crow_win32::glass::{Pane, Shape};
 use crow_win32::{PxRect, Win};
 use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::{
@@ -23,6 +24,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
+use crate::glass;
 use crate::{Canvas, Color, Frame, Renderer, Result, next_target_id, premultiplied_bgra};
 
 /// A memory DC with a selected top-down 32-bit DIB section.
@@ -104,6 +106,9 @@ pub struct LayeredSurface {
     dy: i32,
     /// Where the last frame was presented (before `dy`).
     last: Option<PxRect>,
+    /// The blurred glass behind it while Aero-glass is on, and where it is.
+    pane: Option<Pane>,
+    shapes: Vec<Shape>,
 }
 
 impl LayeredSurface {
@@ -116,6 +121,8 @@ impl LayeredSurface {
             alpha: 255,
             dy: 0,
             last: None,
+            pane: None,
+            shapes: Vec::new(),
         }
     }
 
@@ -135,7 +142,26 @@ impl LayeredSurface {
             return Ok(false);
         }
         self.update(rect)?;
+        self.place_glass();
         Ok(true)
+    }
+
+    /// Blurred glass behind the panels drawn in the last frame, or none.
+    fn place_glass(&mut self) {
+        if self.shapes.is_empty() || !glass::get().is_some_and(|g| g.blurs()) {
+            self.pane = None;
+            return;
+        }
+        if self.pane.is_none() {
+            self.pane = Pane::behind(self.win)
+                .inspect_err(|e| eprintln!("glass unavailable: {e}"))
+                .ok();
+        }
+        if let Some(p) = &mut self.pane
+            && let Err(e) = p.set(&self.shapes, self.alpha)
+        {
+            eprintln!("glass: {e}");
+        }
     }
 
     fn update(&self, rect: PxRect) -> Result<()> {
@@ -246,8 +272,10 @@ impl LayeredSurface {
         let mut canvas = Canvas::new(&t.rt, &t.brush, t.id, size);
         // SAFETY: BeginDraw/EndDraw are paired because `f` cannot unwind.
         unsafe { t.rt.BeginDraw() };
+        canvas.glass = glass::get();
         canvas.clear(Color::TRANSPARENT);
         f(&mut canvas);
+        let panels = core::mem::take(&mut canvas.panels);
         // SAFETY: as above.
         match unsafe { t.rt.EndDraw(None, None) } {
             Ok(()) => {}
@@ -258,8 +286,22 @@ impl LayeredSurface {
             Err(e) => return Err(e),
         }
 
+        let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
+        self.shapes = panels
+            .into_iter()
+            .map(|(p, radius)| Shape {
+                rect: PxRect {
+                    left: px(p.x),
+                    top: px(p.y),
+                    right: px(p.right()),
+                    bottom: px(p.bottom()),
+                },
+                radius: radius * dpi as f32 / 96.0,
+            })
+            .collect();
         self.last = Some(rect);
         self.update(rect)?;
+        self.place_glass();
         self.frames += 1;
         Ok(Frame::Presented)
     }

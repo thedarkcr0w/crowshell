@@ -77,10 +77,10 @@ use crow_config::{DockDisplay, Settings};
 use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, Pixels, Rect, Renderer, Surface, TextStyle,
 };
-use crow_theme::window::{BASE_MICA, BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
+use crow_theme::window::{BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
 use crow_ui::table;
-use crow_win32::dwm::{self, Backdrop};
+use crow_win32::dwm;
 use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::{self, *};
 use crow_win32::{Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
@@ -99,7 +99,7 @@ const NAV_ROW: f32 = 34.0;
 const NAV_Y: f32 = 52.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 22] = [
+const SECTIONS: [(char, &str); 23] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -114,6 +114,7 @@ const SECTIONS: [(char, &str); 22] = [
     ('\u{E945}', "Power"),
     ('\u{EDA2}', "Storage"),
     ('\u{E771}', "Personalization"),
+    ('\u{E81E}', "Aero-glass"),
     ('\u{E8D2}', "Fonts"),
     ('\u{E776}', "Accessibility"),
     ('\u{E77B}', "Account"),
@@ -185,13 +186,14 @@ const SEC_NETWORK: usize = 10;
 const SEC_POWER: usize = 11;
 const SEC_STORAGE: usize = 12;
 const SEC_PERSONAL: usize = 13;
-const SEC_FONTS: usize = 14;
-const SEC_ACCESS: usize = 15;
-const SEC_ACCOUNT: usize = 16;
-const SEC_TIME: usize = 17;
-const SEC_UPDATE: usize = 18;
-const SEC_DOCK: usize = 19;
-const SEC_LINKS: usize = 20;
+const SEC_GLASS: usize = 14;
+const SEC_FONTS: usize = 15;
+const SEC_ACCESS: usize = 16;
+const SEC_ACCOUNT: usize = 17;
+const SEC_TIME: usize = 18;
+const SEC_UPDATE: usize = 19;
+const SEC_DOCK: usize = 20;
+const SEC_LINKS: usize = 21;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -445,6 +447,7 @@ impl Model {
         let r = &self.renderer;
         Some(match section {
             SEC_NIGHT => Box::new(page::ListPage::new(r, lists::Night).ok()?),
+            SEC_GLASS => Box::new(page::ListPage::new(r, lists::AeroGlass).ok()?),
             SEC_PRINTERS => Box::new(page::ListPage::new(r, lists::Printers::default()).ok()?),
             SEC_ACCOUNT => Box::new(page::ListPage::new(r, lists::Account).ok()?),
             SEC_FONTS => Box::new(fonts_page::FontsPage::new(r).ok()?),
@@ -1047,8 +1050,8 @@ impl Model {
         }
         self.note = Some(match self.settings.save() {
             Ok(()) => match Hwnd::find_by_class(DOCK_CLASS) {
-                Some(dock) => {
-                    dock.post(msg::register(crow_config::CHANGED_MESSAGE), 0, 0);
+                Some(_) => {
+                    tell_dock();
                     ("Saved. The dock has been updated.".into(), false)
                 }
                 None => (
@@ -1099,7 +1102,11 @@ impl Model {
         c.clear(Color::TRANSPARENT);
         c.fill_rect(
             Rect::new(0.0, 0.0, w, h),
-            if self.opaque { BASE_OPAQUE } else { BASE_MICA },
+            if self.opaque {
+                BASE_OPAQUE
+            } else {
+                crow_theme::window::base()
+            },
         );
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
 
@@ -1545,11 +1552,16 @@ impl App {
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            id if id == crow_ui::glass::changed() && id != 0 => {
+                self.model.opaque = !crow_ui::glass::dress(win);
+                win.invalidate();
+                Some(0)
+            }
             WM_CREATE => {
                 if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
                     eprintln!("dark mode: {e}");
                 }
-                if dwm::set_backdrop(win.hwnd(), Backdrop::Mica).is_err() {
+                if !crow_ui::glass::dress(win) {
                     self.model.opaque = true;
                 }
                 self.surface = Some(Surface::new(win, Backend::Software));
@@ -1951,11 +1963,9 @@ fn section_by_name(name: &str) -> Option<usize> {
         })
 }
 
-/// Tells the dock the settings file changed.
+/// Tells the dock and the apps the settings file changed.
 fn tell_dock() {
-    if let Some(dock) = Hwnd::find_by_class(DOCK_CLASS) {
-        dock.post(msg::register(crow_config::CHANGED_MESSAGE), 0, 0);
-    }
+    crow_ui::glass::tell();
 }
 
 fn run(section: usize) -> crow_win32::Result<()> {

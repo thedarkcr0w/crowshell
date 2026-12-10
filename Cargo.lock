@@ -33,6 +33,7 @@ dependencies = [
 name = "crow-ui"
 version = "0.0.1"
 dependencies = [
+ "crow-config",
  "crow-render",
  "crow-theme",
  "crow-win32",
@@ -44,6 +45,7 @@ version = "0.0.1"
 dependencies = [
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]

@@ -89,7 +89,7 @@ use crow_render::{
     TextStyle,
 };
 use crow_ui::menu;
-use crow_win32::dwm::{self, Backdrop};
+use crow_win32::dwm;
 use crow_win32::files::{self, Known};
 use crow_win32::msg::{self, *};
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
@@ -197,9 +197,7 @@ fn folder_label(p: &Path) -> String {
         .unwrap_or_else(|| p.to_string_lossy().into_owned())
 }
 
-use crow_theme::window::{
-    BASE_MICA, BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED, SIDEBAR_TINT,
-};
+use crow_theme::window::{BASE_OPAQUE, BORDER, CARD, CARD_HOVER, SELECTED, SIDEBAR_TINT};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, MUTED, RED, TEXT};
 
 // Layout, DIPs.
@@ -1756,7 +1754,11 @@ impl Model {
         }
         c.fill_rect(
             Rect::new(0.0, 0.0, w, h),
-            if self.opaque { BASE_OPAQUE } else { BASE_MICA },
+            if self.opaque {
+                BASE_OPAQUE
+            } else {
+                crow_theme::window::base()
+            },
         );
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
         let side = self.side_area(size);
@@ -3717,11 +3719,23 @@ impl App {
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            id if id == crow_ui::glass::changed() && id != 0 => {
+                if self.model.desktop {
+                    crow_ui::glass::load();
+                } else {
+                    self.model.opaque = !crow_ui::glass::dress(win);
+                }
+                win.invalidate();
+                Some(0)
+            }
             WM_CREATE => {
                 if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
                     eprintln!("dark mode: {e}");
                 }
-                if !self.model.desktop && dwm::set_backdrop(win.hwnd(), Backdrop::Mica).is_err() {
+                if self.model.desktop {
+                    crow_ui::glass::load();
+                }
+                if !self.model.desktop && !crow_ui::glass::dress(win) {
                     self.model.opaque = true;
                 }
                 self.surface = Some(Surface::new(win, Backend::Software));

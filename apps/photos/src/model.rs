@@ -703,7 +703,7 @@ impl Model {
             c.clear(if self.opaque {
                 wt::BASE_OPAQUE
             } else {
-                wt::BASE_MICA
+                wt::base()
             });
             c.fill_round_rect(l.stage, 10.0, Color::rgba(0, 0, 0, 0.28));
         }

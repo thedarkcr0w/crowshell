@@ -360,7 +360,7 @@ impl Panel {
 
     fn draw_glass(c: &mut Canvas<'_>, p: Rect) {
         c.shadow(p, RADIUS, 6.0, 20.0, Color::rgba(0, 0, 0, 0.45));
-        c.fill_round_rect(p, RADIUS, MENU);
+        c.panel(p, RADIUS, MENU);
         c.fill_round_rect_vgradient(
             Rect::new(p.x + 1.0, p.y + 1.0, p.w - 2.0, 40.0),
             RADIUS - 1.0,

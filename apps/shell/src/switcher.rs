@@ -237,7 +237,7 @@ impl Switcher {
     fn draw(&self, c: &mut Canvas<'_>) {
         let p = self.panel();
         c.shadow(p, RADIUS, 8.0, 28.0, Color::rgba(0, 0, 0, 0.5));
-        c.fill_round_rect(p, RADIUS, MENU);
+        c.panel(p, RADIUS, MENU);
         c.fill_round_rect_vgradient(
             Rect::new(p.x + 1.0, p.y + 1.0, p.w - 2.0, 48.0),
             RADIUS - 1.0,

@@ -48,6 +48,23 @@ impl NightSchedule {
     }
 }
 
+/// What Aero-glass does to what is behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GlassEffect {
+    Clear,
+    #[default]
+    Blurry,
+    Frosted,
+}
+
+impl GlassEffect {
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Clear, "clear"),
+        (Self::Blurry, "blurry"),
+        (Self::Frosted, "frosted"),
+    ];
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub dock_display: DockDisplay,
@@ -77,6 +94,11 @@ pub struct Settings {
     pub night_warmth: u8,
     /// The hours Night light turns itself on for.
     pub night_schedule: Option<NightSchedule>,
+    /// See-through windows, dock and panels, as Windows 7's Aero. Off by default.
+    pub aero_glass: bool,
+    pub glass_effect: GlassEffect,
+    /// How dark the glass is, 0 to 100.
+    pub glass_tint: u8,
     /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
     pub files_show_hidden: bool,
     /// The page Tasks opens on: one of [`TASKS_PAGES`].
@@ -104,6 +126,9 @@ impl Default for Settings {
             night_on: false,
             night_warmth: 50,
             night_schedule: None,
+            aero_glass: false,
+            glass_effect: GlassEffect::Blurry,
+            glass_tint: 50,
             files_show_hidden: false,
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
@@ -179,6 +204,18 @@ impl Settings {
                 "night.schedule" => NightSchedule::parse(v)
                     .map(|n| s.night_schedule = Some(n))
                     .is_some(),
+                "glass.on" => parse_bool(v).map(|b| s.aero_glass = b).is_some(),
+                "glass.effect" => GlassEffect::ALL
+                    .iter()
+                    .find(|(_, n)| *n == v)
+                    .map(|(e, _)| s.glass_effect = *e)
+                    .is_some(),
+                "glass.tint" => v
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| *n <= 100)
+                    .map(|n| s.glass_tint = n)
+                    .is_some(),
                 "files.show_hidden" => parse_bool(v).map(|b| s.files_show_hidden = b).is_some(),
                 "tasks.start_page" => TASKS_PAGES
                     .contains(&v)
@@ -224,6 +261,9 @@ impl Settings {
              night.on = {}\n\
              night.warmth = {}\n\
              night.schedule = {}\n\
+             glass.on = {}\n\
+             glass.effect = {}\n\
+             glass.tint = {}\n\
              files.show_hidden = {}\n\
              tasks.start_page = {}\n\
              tasks.update_ms = {}\n",
@@ -241,6 +281,12 @@ impl Settings {
             self.night_warmth,
             self.night_schedule
                 .map_or("never".to_string(), NightSchedule::to_text),
+            self.aero_glass,
+            GlassEffect::ALL
+                .iter()
+                .find(|(e, _)| *e == self.glass_effect)
+                .map_or("", |(_, n)| n),
+            self.glass_tint,
             self.files_show_hidden,
             self.tasks_start_page,
             self.tasks_update_ms
@@ -301,6 +347,9 @@ mod tests {
         assert!(!s.replace_taskbar);
         assert!(problems.is_empty());
         assert!(s.to_text().contains("future.key = x"));
+        let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
+        assert!(s.aero_glass);
+        assert_eq!((s.glass_effect, s.glass_tint), (GlassEffect::Frosted, 50));
     }
 
     #[test]

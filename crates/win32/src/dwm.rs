@@ -25,6 +25,84 @@ pub enum Backdrop {
     Mica,
     /// Acrylic: blurred, for transient and floating surfaces such as the dock and menus.
     Acrylic,
+    /// Nothing: what is behind shows through (Aero-glass, clear).
+    Clear,
+    /// What is behind, blurred (Aero-glass, blurry). Uses the undocumented
+    /// `SetWindowCompositionAttribute`, which is why Aero-glass is off until asked for.
+    Blur,
+}
+
+/// Sets DWM's "blur behind", which on Windows 11 only means that transparent pixels of the
+/// whole window, frame included, show what is behind it.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmenableblurbehindwindow>
+fn set_see_through(hwnd: HWND, on: bool) -> crate::Result<()> {
+    use windows::Win32::Graphics::Dwm::{
+        DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DwmEnableBlurBehindWindow,
+    };
+    use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+    // SAFETY: an empty region of ours, deleted after the call that copies it.
+    unsafe {
+        let region = CreateRectRgn(0, 0, -1, -1);
+        let bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: on.into(),
+            hRgnBlur: region,
+            fTransitionOnMaximized: false.into(),
+        };
+        let r = DwmEnableBlurBehindWindow(hwnd, &bb);
+        let _ = DeleteObject(region.into());
+        r
+    }
+}
+
+/// Turns the accent blur of a window on or off. False when this Windows has no such thing.
+fn set_accent_blur(hwnd: HWND, on: bool) -> bool {
+    #[repr(C)]
+    struct Policy {
+        state: i32,
+        flags: u32,
+        color: u32,
+        animation: i32,
+    }
+    #[repr(C)]
+    struct Data {
+        attribute: i32,
+        data: *mut c_void,
+        size: usize,
+    }
+    type Set = unsafe extern "system" fn(HWND, *mut Data) -> BOOL;
+    const WCA_ACCENT_POLICY: i32 = 19;
+    const ACCENT_ENABLE_BLURBEHIND: i32 = 3;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // SAFETY: user32 is always loaded; the function, when there is one, has this signature
+    // (unchanged since Windows 10); both structs outlive the call.
+    unsafe {
+        let Some(f) = GetModuleHandleW(windows::core::w!("user32.dll"))
+            .ok()
+            .and_then(|m| GetProcAddress(m, windows::core::s!("SetWindowCompositionAttribute")))
+        else {
+            return false;
+        };
+        let set = core::mem::transmute::<unsafe extern "system" fn() -> isize, Set>(f);
+        let mut policy = Policy {
+            state: if on { ACCENT_ENABLE_BLURBEHIND } else { 0 },
+            flags: 0,
+            color: 0,
+            animation: 0,
+        };
+        let mut data = Data {
+            attribute: WCA_ACCENT_POLICY,
+            data: &mut policy as *mut Policy as *mut c_void,
+            size: size_of::<Policy>(),
+        };
+        set(hwnd, &mut data).as_bool()
+    }
+}
+
+thread_local! {
+    /// The windows Aero-glass changed, to be put back.
+    static GLASSY: core::cell::RefCell<Vec<(isize, Backdrop)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
 }
 
 fn set_attr<T>(
@@ -49,10 +127,28 @@ fn set_attr<T>(
 /// `Backdrop::None` also restores the normal frame, so DWM stops spending GPU time on it.
 pub fn set_backdrop(win: Hwnd, backdrop: Backdrop) -> crate::Result<()> {
     let hwnd = win.raw();
+    let key = hwnd.0 as isize;
+    let glassy = matches!(backdrop, Backdrop::Clear | Backdrop::Blur);
+    let before = GLASSY.with(|g| {
+        let mut g = g.borrow_mut();
+        let at = g.iter().position(|(h, _)| *h == key);
+        let before = at.map(|i| g.swap_remove(i).1);
+        if glassy {
+            g.push((key, backdrop));
+        }
+        before
+    });
+    if before == Some(Backdrop::Blur) && backdrop != Backdrop::Blur {
+        set_accent_blur(hwnd, false);
+    }
+    if before.is_some() && !glassy {
+        let _ = set_see_through(hwnd, false);
+    }
     let (kind, margin): (DWM_SYSTEMBACKDROP_TYPE, i32) = match backdrop {
         Backdrop::None => (DWMSBT_NONE, 0),
         Backdrop::Mica => (DWMSBT_MAINWINDOW, -1),
         Backdrop::Acrylic => (DWMSBT_TRANSIENTWINDOW, -1),
+        Backdrop::Clear | Backdrop::Blur => (DWMSBT_NONE, -1),
     };
     let margins = MARGINS {
         cxLeftWidth: margin,
@@ -62,7 +158,14 @@ pub fn set_backdrop(win: Hwnd, backdrop: Backdrop) -> crate::Result<()> {
     };
     // SAFETY: `margins` is a valid MARGINS that outlives the call.
     unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins)? };
-    set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind)
+    set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind)?;
+    if glassy {
+        set_see_through(hwnd, true)?;
+    }
+    if backdrop == Backdrop::Blur && !set_accent_blur(hwnd, true) {
+        return Err(crate::Error::from_thread());
+    }
+    Ok(())
 }
 
 pub fn set_dark_mode(win: Hwnd, dark: bool) -> crate::Result<()> {
