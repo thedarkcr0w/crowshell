@@ -73,7 +73,9 @@ mod account_page;
 mod apps_page;
 mod autoplay_page;
 mod background_page;
+mod backup;
 mod backup_page;
+mod bcd;
 mod bluetooth_page;
 mod chimes;
 mod computer_page;
@@ -90,6 +92,7 @@ mod gamepads_page;
 mod gaming_page;
 mod glass_page;
 mod input_page;
+mod job;
 mod lighting_page;
 mod lighting_pictures;
 mod lists;
@@ -109,6 +112,7 @@ mod rating_page;
 mod recovery_page;
 mod region_page;
 mod remote_page;
+mod report;
 mod saver_page;
 mod search;
 mod sharing_page;
@@ -448,7 +452,7 @@ impl Model {
             }
         }
         if i == SEC_SYSTEM && self.system.is_none() {
-            self.system = system::SystemPage::new(&self.renderer).ok();
+            self.system = system::SystemPage::new(&self.renderer, self.win).ok();
         }
         if i == SEC_APPS && self.apps.is_none() {
             match apps_page::AppsPage::open(&self.renderer, self.win) {
@@ -468,6 +472,9 @@ impl Model {
             note = p.woke().or(note);
         }
         self.kept.retain(|(_, p)| p.busy());
+        if let Some(p) = &mut self.system {
+            p.woke();
+        }
         if let Some(a) = &mut self.apps {
             note = a.woke().or(note);
         }
@@ -1724,6 +1731,11 @@ fn main() -> ExitCode {
         [flag, index, to] if flag == "--dns" => {
             std::process::exit(network_page::dns_command(index, to) as i32);
         }
+        [flag, file, rest @ ..] if flag == job::ARGUMENT => {
+            std::process::exit(job::command(file, rest) as i32);
+        }
+        // Run by Windows' Task Scheduler.
+        [flag] if flag == backup::ARGUMENT => std::process::exit(backup::command() as i32),
         [flag] if flag == "--sync-clock" => std::process::exit(time_page::sync_command() as i32),
         // By the pages about people and security.
         [flag, pipe] if flag == crow_win32::errand::ARGUMENT => {

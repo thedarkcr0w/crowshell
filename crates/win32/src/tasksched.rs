@@ -14,12 +14,13 @@ use windows::Win32::System::TaskScheduler::{
     IMonthlyDOWTrigger, IMonthlyTrigger, IRegisteredTask, ISessionStateChangeTrigger, ITaskFolder,
     ITaskService, ITrigger, IWeeklyTrigger, TASK_ACTION_COM_HANDLER, TASK_ACTION_EXEC,
     TASK_ACTION_SEND_EMAIL, TASK_ACTION_SHOW_MESSAGE, TASK_CONSOLE_CONNECT,
-    TASK_CONSOLE_DISCONNECT, TASK_ENUM_HIDDEN, TASK_REMOTE_CONNECT, TASK_REMOTE_DISCONNECT,
-    TASK_RUNLEVEL_HIGHEST, TASK_SESSION_LOCK, TASK_SESSION_UNLOCK, TASK_STATE_DISABLED,
-    TASK_STATE_QUEUED, TASK_STATE_READY, TASK_STATE_RUNNING, TASK_TRIGGER_BOOT, TASK_TRIGGER_DAILY,
-    TASK_TRIGGER_EVENT, TASK_TRIGGER_IDLE, TASK_TRIGGER_LOGON, TASK_TRIGGER_MONTHLY,
-    TASK_TRIGGER_MONTHLYDOW, TASK_TRIGGER_REGISTRATION, TASK_TRIGGER_SESSION_STATE_CHANGE,
-    TASK_TRIGGER_TIME, TASK_TRIGGER_WEEKLY, TaskScheduler,
+    TASK_CONSOLE_DISCONNECT, TASK_CREATE_OR_UPDATE, TASK_ENUM_HIDDEN, TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_REMOTE_CONNECT, TASK_REMOTE_DISCONNECT, TASK_RUNLEVEL_HIGHEST, TASK_SESSION_LOCK,
+    TASK_SESSION_UNLOCK, TASK_STATE_DISABLED, TASK_STATE_QUEUED, TASK_STATE_READY,
+    TASK_STATE_RUNNING, TASK_TRIGGER_BOOT, TASK_TRIGGER_DAILY, TASK_TRIGGER_EVENT,
+    TASK_TRIGGER_IDLE, TASK_TRIGGER_LOGON, TASK_TRIGGER_MONTHLY, TASK_TRIGGER_MONTHLYDOW,
+    TASK_TRIGGER_REGISTRATION, TASK_TRIGGER_SESSION_STATE_CHANGE, TASK_TRIGGER_TIME,
+    TASK_TRIGGER_WEEKLY, TaskScheduler,
 };
 use windows::Win32::System::Variant::{VARIANT, VariantTimeToSystemTime};
 use windows::Win32::UI::Shell::SHLoadIndirectString;
@@ -639,6 +640,27 @@ pub fn end(path: &str) -> crate::Result<()> {
 pub fn set_enabled(path: &str, on: bool) -> crate::Result<()> {
     // SAFETY: live interface.
     unsafe { find(path)?.SetEnabled(VARIANT_BOOL::from(on)) }
+}
+
+/// Makes a task of this user's, or changes the one of that name, which runs while the user is
+/// signed in. `xml` is as Windows describes tasks.
+/// <https://learn.microsoft.com/en-us/windows/win32/taskschd/task-scheduler-schema>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-itaskfolder-registertask>
+pub fn register(path: &str, xml: &str) -> crate::Result<()> {
+    let no = VARIANT::default();
+    // SAFETY: live interfaces; empty variants: this user, no password, the usual rights.
+    unsafe {
+        service()?.GetFolder(&BSTR::from("\\"))?.RegisterTask(
+            &BSTR::from(path),
+            &BSTR::from(xml),
+            TASK_CREATE_OR_UPDATE.0,
+            &no,
+            &no,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &no,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn delete(path: &str) -> crate::Result<()> {

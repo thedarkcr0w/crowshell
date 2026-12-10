@@ -164,7 +164,6 @@ const NAMES: &[(&str, Place)] = &[
     ("sndvol", (S, "sound")),
     ("soundrecorder", ("crowshell-recorder.exe", "")),
     ("systempropertiesadvanced", (S, "system-properties")),
-    ("systempropertiescomputername", (S, "system-properties")),
     ("systempropertieshardware", (M, "devices")),
     ("systempropertiesperformance", (S, "system-properties")),
     ("systempropertiesprotection", (S, "recovery")),

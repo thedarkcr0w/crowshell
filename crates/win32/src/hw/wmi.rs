@@ -111,7 +111,7 @@ pub fn quoted(text: &str) -> String {
 }
 
 /// A connection to one namespace. Not `Send`: it stays on the thread that made it.
-pub struct Wmi(IWbemServices);
+pub struct Wmi(pub(crate) IWbemServices);
 
 impl Wmi {
     /// Connects to a namespace such as `root\cimv2`; an error when it does not exist.
@@ -306,7 +306,7 @@ unsafe fn read_array(
 
 /// # Safety
 /// `v` must be an initialized VARIANT.
-unsafe fn read(v: &VARIANT) -> Value {
+pub(crate) unsafe fn read(v: &VARIANT) -> Value {
     // SAFETY: the member read is the one `vt` names.
     unsafe {
         let a = &v.Anonymous.Anonymous;

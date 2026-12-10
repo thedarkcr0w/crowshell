@@ -870,6 +870,10 @@ impl<S: Source> Page for ListPage<S> {
         self.source.busy()
     }
 
+    fn settle(&mut self) {
+        let _ = self.woke();
+    }
+
     fn height(&self, area: Rect) -> f32 {
         self.lay_out(area, |_, _| ()) + 8.0
     }
