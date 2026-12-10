@@ -1,17 +1,14 @@
 //! Doing one thing as an administrator: a program is run elevated (Windows asks the user with
 //! its UAC prompt, nothing is bypassed) and waited for. Blocks: worker threads only.
 //!
-//! - <https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_elevation>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-shellexecuteinfow>
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WIN32_ERROR};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WIN32_ERROR};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, GetExitCodeProcess, INFINITE, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -20,27 +17,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, w};
 
-/// Whether this program already runs with an administrator's rights.
-pub fn already() -> bool {
-    let mut token = HANDLE::default();
-    let mut e = TOKEN_ELEVATION::default();
-    let mut len = 0u32;
-    // SAFETY: the token handle is ours and closed once; `e` has room for the class asked.
-    unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let r = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some((&mut e as *mut TOKEN_ELEVATION).cast()),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        );
-        let _ = CloseHandle(token);
-        r.is_ok() && e.TokenIsElevated != 0
-    }
-}
+pub use crate::elevation::elevated as already;
 
 /// Runs a console program without a window and waits for it: its exit code.
 pub fn quietly(program: &str, args: &str) -> crate::Result<u32> {

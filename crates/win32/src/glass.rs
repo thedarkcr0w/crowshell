@@ -8,7 +8,7 @@
 //! Microsoft Learn: `Compositor.CreateHostBackdropBrush`, `DWMWA_USE_HOSTBACKDROPBRUSH`,
 //! `ICompositorDesktopInterop::CreateDesktopWindowTarget`, "Using the Visual layer with Win32".
 
-use std::cell::RefCell;
+use std::cell::Cell;
 
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -46,30 +46,31 @@ struct Shared {
 }
 
 thread_local! {
-    static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
+    /// Never freed: the thread's COM apartment is gone by the time thread locals are, and
+    /// releasing the compositor then reads memory that is not there any more.
+    static SHARED: Cell<Option<&'static Shared>> = const { Cell::new(None) };
 }
 
 fn with_shared<T>(f: impl FnOnce(&Shared) -> Result<T>) -> Result<T> {
-    SHARED.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.is_none() {
-            let options = DispatcherQueueOptions {
-                dwSize: size_of::<DispatcherQueueOptions>() as u32,
-                threadType: DQTYPE_THREAD_CURRENT,
-                apartmentType: DQTAT_COM_NONE,
-            };
-            // SAFETY: initialized options. Fails harmlessly when the thread has a queue.
-            let queue = unsafe { CreateDispatcherQueueController(options) }.ok();
-            let compositor = Compositor::new()?;
-            let brush = compositor.CreateHostBackdropBrush()?;
-            *s = Some(Shared {
-                compositor,
-                brush,
-                _queue: queue,
-            });
-        }
-        f(s.as_ref().expect("set above"))
-    })
+    if let Some(s) = SHARED.get() {
+        return f(s);
+    }
+    let options = DispatcherQueueOptions {
+        dwSize: size_of::<DispatcherQueueOptions>() as u32,
+        threadType: DQTYPE_THREAD_CURRENT,
+        apartmentType: DQTAT_COM_NONE,
+    };
+    // SAFETY: initialized options. Fails harmlessly when the thread has a queue.
+    let queue = unsafe { CreateDispatcherQueueController(options) }.ok();
+    let compositor = Compositor::new()?;
+    let brush = compositor.CreateHostBackdropBrush()?;
+    let s: &'static Shared = Box::leak(Box::new(Shared {
+        compositor,
+        brush,
+        _queue: queue,
+    }));
+    SHARED.set(Some(s));
+    f(s)
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {

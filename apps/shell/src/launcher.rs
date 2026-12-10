@@ -344,6 +344,48 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "crowshell:crowshell-settings.exe aero-glass",
     ),
     (
+        "Manage",
+        "computer management mmc admin tools crowshell",
+        '\u{E7F8}',
+        "crowshell:crowshell-manage.exe",
+    ),
+    (
+        "Device Manager",
+        "devices drivers hardware devmgmt",
+        '\u{E772}',
+        "crowshell:crowshell-manage.exe devices",
+    ),
+    (
+        "Event Viewer",
+        "events log errors crash reliability eventvwr",
+        '\u{E7BA}',
+        "crowshell:crowshell-manage.exe events",
+    ),
+    (
+        "Task Scheduler",
+        "scheduled tasks taskschd",
+        '\u{E823}',
+        "crowshell:crowshell-manage.exe tasks",
+    ),
+    (
+        "Disk Management",
+        "disks partitions drive letter health smart diskmgmt",
+        '\u{EDA2}',
+        "crowshell:crowshell-manage.exe disks",
+    ),
+    (
+        "Environment variables",
+        "path env system properties",
+        '\u{E756}',
+        "crowshell:crowshell-manage.exe environment",
+    ),
+    (
+        "Registry Editor",
+        "regedit registry keys",
+        '\u{E74C}',
+        "crowshell:crowshell-manage.exe registry",
+    ),
+    (
         "Control Panel",
         "control panel classic",
         '\u{E713}',
