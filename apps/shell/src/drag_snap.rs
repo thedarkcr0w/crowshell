@@ -1,19 +1,25 @@
 //! Snapping a window by dragging it to an edge of the screen, with a preview of where it will
 //! go. Explorer does this while it runs; the dock uses this only without it. A short timer
 //! follows the pointer from the start of a drag (`EVENT_SYSTEM_MOVESIZESTART`) to its end, and
-//! only then. Shaking the window (Aero Shake) is noticed with the same timer.
+//! only then. Shaking the window (Aero Shake) is noticed with the same timer. As options, the
+//! layouts come down at the display's top ([`crate::snap_layouts::Bar`]), and with Shift the
+//! window goes into a place the user drew.
 //! <https://learn.microsoft.com/en-us/windows/win32/winauto/event-constants>
 
 use std::time::Instant;
 
+use crow_config::zones::Zones;
 use crow_render::{LayeredSurface, Rect, Renderer};
 use crow_theme::ACCENT;
+use crow_win32::msg::{VK_SHIFT, key_held};
 use crow_win32::{
     Hwnd, Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions, dpi,
     monitor,
 };
 
-use crate::snap;
+use crate::arrange::Part;
+use crate::snap_layouts::Bar;
+use crate::{snap, theme};
 
 const CLASS: &str = "CrowShell.SnapPreview";
 
@@ -27,6 +33,8 @@ pub enum Zone {
     TopRight,
     BottomLeft,
     BottomRight,
+    /// A part of a layout, or a place of the user's.
+    Exact(PxRect),
 }
 
 impl Zone {
@@ -72,8 +80,55 @@ impl Zone {
                 top: mid,
                 ..half(snap::Side::Right)
             },
+            Zone::Exact(r) => r,
         }
     }
+}
+
+/// What dragging a window can do with it, by the settings.
+#[derive(Clone, Copy, Default)]
+pub struct Ways {
+    /// The edges of the screen.
+    pub edges: bool,
+    /// The layouts at the top.
+    pub bar: bool,
+    /// The user's places, with Shift.
+    pub zones: bool,
+}
+
+/// The places the user drew on a display.
+struct Drawn {
+    display: PxRect,
+    work: PxRect,
+    places: Vec<PxRect>,
+}
+
+/// The places of every display that has some.
+fn drawn() -> Vec<Drawn> {
+    let zones = Zones::load();
+    if zones.is_empty() {
+        return Vec::new();
+    }
+    let all = monitor::named().into_iter().map(|m| Drawn {
+        display: m.rects.monitor,
+        work: m.rects.work,
+        places: zones
+            .of(&m.name)
+            .iter()
+            .map(|p| Part::from(*p).of(m.rects.work))
+            .collect(),
+    });
+    all.filter(|d| !d.places.is_empty()).collect()
+}
+
+/// The place under the pointer; of several the smallest.
+fn place_at(places: &[PxRect], (x, y): (i32, i32)) -> Option<PxRect> {
+    let under = places
+        .iter()
+        .filter(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+    under
+        .min_by_key(|r| i64::from(r.width()) * i64::from(r.height()))
+        .copied()
 }
 
 /// A window being dragged.
@@ -86,6 +141,11 @@ pub struct Drag {
     preview: Option<Preview>,
     shake: (Shake, Shake),
     since: Instant,
+    ways: Ways,
+    drawn: Vec<Drawn>,
+    bar: Option<Bar>,
+    /// Its visible frame when the drag began.
+    frame: Option<PxRect>,
 }
 
 /// Notices the pointer going back and forth quickly, along one axis.
@@ -131,7 +191,7 @@ impl Shake {
 }
 
 impl Drag {
-    pub fn begin(hwnd: Hwnd) -> Self {
+    pub fn begin(hwnd: Hwnd, ways: Ways) -> Self {
         Self {
             size: (!hwnd.is_maximized())
                 .then(|| hwnd.rect().map(|r| (r.width(), r.height())))
@@ -141,7 +201,49 @@ impl Drag {
             preview: None,
             shake: Default::default(),
             since: Instant::now(),
+            ways,
+            drawn: if ways.zones { drawn() } else { Vec::new() },
+            bar: None,
+            frame: (!hwnd.is_maximized())
+                .then(|| crow_win32::dwm::frame_bounds(hwnd))
+                .flatten(),
         }
+    }
+
+    /// The visible frame it had before it was resized; `None` when it was moved.
+    pub fn resized_from(&self) -> Option<PxRect> {
+        self.frame.filter(|_| self.resized())
+    }
+
+    /// Where the window would go from here.
+    fn zone_at(&mut self, at: (i32, i32)) -> Option<(Zone, PxRect)> {
+        let m = monitor::containing(at.0, at.1)?;
+        if key_held(VK_SHIFT)
+            && let Some(d) = self.drawn.iter().find(|d| d.display == m.monitor)
+        {
+            self.bar = None;
+            return Some((Zone::Exact(place_at(&d.places, at)?), d.work));
+        }
+        if self.ways.bar {
+            let near = Bar::near(at, m);
+            match &mut self.bar {
+                Some(b) if !near || b.display() != m.monitor => self.bar = None,
+                None if near => self.bar = Bar::new(m).ok(),
+                _ => {}
+            }
+            if let Some(r) = self.bar.as_mut().and_then(|b| b.follow(at)) {
+                return Some((Zone::Exact(r), m.work));
+            }
+        }
+        let zone = self.ways.edges.then(|| Zone::at(at, m.monitor)).flatten()?;
+        Some((zone, m.work))
+    }
+
+    /// The places to show while Shift is held.
+    fn places(&self, at: Option<(i32, i32)>) -> Option<&Drawn> {
+        let (x, y) = at.filter(|_| !self.drawn.is_empty() && key_held(VK_SHIFT))?;
+        let d = monitor::containing(x, y)?.monitor;
+        self.drawn.iter().find(|z| z.display == d)
     }
 
     /// It is being resized, not moved.
@@ -158,25 +260,28 @@ impl Drag {
             let (a, b) = &mut self.shake;
             a.feed(x, now) | b.feed(y, now)
         });
-        let zone = at.and_then(|at| {
-            let m = monitor::containing(at.0, at.1)?;
-            Some((Zone::at(at, m.monitor)?, m.work))
-        });
-        if zone == self.zone {
+        let zone = at.and_then(|at| self.zone_at(at));
+        let places = self.places(at).map(|d| (d.work, d.places.clone()));
+        let all = places.is_some();
+        if zone == self.zone && all == self.preview.as_ref().is_some_and(|p| p.all) {
             return shaken;
         }
         self.zone = zone;
-        match zone {
-            Some((z, work)) => {
-                if self.preview.is_none() {
-                    self.preview = Preview::new().ok();
-                }
-                if let Some(p) = &mut self.preview {
-                    p.show(z.rect(work));
+        let here = zone.map(|(z, work)| z.rect(work));
+        if self.preview.is_none() && (all || here.is_some()) {
+            self.preview = Preview::new().ok();
+        }
+        match (here, places, &mut self.preview) {
+            (here, Some((work, places)), Some(p)) => p.show_all(work, &places, here),
+            (Some(r), _, Some(p)) => {
+                p.show(r);
+                if let Some(b) = &self.bar {
+                    b.raise();
                 }
             }
-            None => {
-                if let Some(p) = &self.preview {
+            _ => {
+                if let Some(p) = &mut self.preview {
+                    p.all = false;
                     p.window.win().set_visible(false);
                 }
             }
@@ -184,11 +289,13 @@ impl Drag {
         shaken
     }
 
-    /// The drag ended: where the window goes, and the display's work area.
-    pub fn end(mut self) -> Option<(Hwnd, Zone, PxRect)> {
+    /// The drag ended: where the window goes, the display's work area, and the other parts
+    /// of the layout.
+    pub fn end(mut self) -> Option<(Hwnd, Zone, PxRect, Vec<PxRect>)> {
         self.follow();
         let (zone, work) = self.zone?;
-        Some((self.hwnd, zone, work))
+        let rest = self.bar.as_ref().map(Bar::rest).unwrap_or_default();
+        Some((self.hwnd, zone, work, rest))
     }
 }
 
@@ -198,6 +305,8 @@ struct Preview {
     _class: WindowClass,
     renderer: Renderer,
     surface: LayeredSurface,
+    /// It shows all places of the user's.
+    all: bool,
 }
 
 struct Passive;
@@ -228,10 +337,41 @@ impl Preview {
             renderer: Renderer::new()?,
             window,
             _class: class,
+            all: false,
         })
     }
 
+    /// The user's places on a display, and the one the window would go to.
+    fn show_all(&mut self, work: PxRect, places: &[PxRect], here: Option<PxRect>) {
+        self.all = true;
+        let d = self.window.win().dpi();
+        let dip = |px: i32| dpi::to_dips(px, d);
+        let rects: Vec<(Rect, bool)> = places
+            .iter()
+            .map(|r| {
+                let (x, y) = (dip(r.left - work.left), dip(r.top - work.top));
+                let card = Rect::new(x, y, dip(r.width()), dip(r.height()));
+                (card.inset(6.0, 6.0), here == Some(*r))
+            })
+            .collect();
+        let r = self.surface.draw(&self.renderer, work, d, |c| {
+            for (card, on) in &rects {
+                let (fill, edge) = match on {
+                    true => (ACCENT.with_alpha(0.3), ACCENT.with_alpha(0.85)),
+                    false => (theme::MENU.with_alpha(0.35), theme::TEXT.with_alpha(0.3)),
+                };
+                c.fill_round_rect(*card, 12.0, fill);
+                c.stroke_round_rect(card.inset(1.0, 1.0), 11.0, edge, 2.0);
+            }
+        });
+        match r {
+            Ok(_) => self.window.win().set_visible(true),
+            Err(e) => eprintln!("snap preview: {e}"),
+        }
+    }
+
     fn show(&mut self, at: PxRect) {
+        self.all = false;
         let d = self.window.win().dpi();
         let size = (dpi::to_dips(at.width(), d), dpi::to_dips(at.height(), d));
         let r = self.surface.draw(&self.renderer, at, d, |c| {
@@ -286,6 +426,14 @@ mod tests {
         // Once there and back is not a shake, nor is a trembling hand.
         assert_eq!(shaken(&[0, 300, 600, 300, 0], 50), 0);
         assert_eq!(shaken(&[0, 9, 0, 9, 0, 9, 0, 9], 20), 0);
+    }
+
+    #[test]
+    fn the_smallest_place_under_the_pointer() {
+        let (all, half) = (WORK, Zone::Left.rect(WORK));
+        assert_eq!(place_at(&[all, half], (2600, 10)), Some(half));
+        assert_eq!(place_at(&[all, half], (5000, 10)), Some(all));
+        assert_eq!(place_at(&[half], (5000, 10)), None);
     }
 
     #[test]

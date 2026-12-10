@@ -109,6 +109,7 @@ mod keyboard_page;
 mod lighting_page;
 mod lighting_pictures;
 mod lists;
+mod multitask_page;
 mod nav;
 mod net_admin;
 mod network_page;
@@ -181,7 +182,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 54] = [
+const SECTIONS: [(char, &str); 55] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -236,6 +237,7 @@ const SECTIONS: [(char, &str); 54] = [
     ('\u{E9F3}', "Fans"),
     ('\u{E765}', "Your keyboard"), // not in the sidebar: from "Mouse & keyboard"
     ('\u{E99A}', "Agents"),
+    ('\u{E7C4}', "Multitasking"),
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -292,6 +294,7 @@ const SEC_SPEECH: usize = 50;
 const SEC_FANS: usize = 51;
 const SEC_KEYBOARD: usize = 52;
 const SEC_AGENTS: usize = 53;
+const SEC_MULTITASK: usize = 54;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -541,6 +544,7 @@ impl Model {
                 keyboard_page::KeyboardPage::new(r, win, None).ok()?,
             )),
             SEC_AGENTS => list(r, agents_page::AgentsPage::new(win)),
+            SEC_MULTITASK => Some(Box::new(multitask_page::MultitaskPage::new(r).ok()?)),
             _ => None,
         }
     }
@@ -1294,7 +1298,7 @@ impl WindowHandler for App {
                 None
             }
             WM_DISPLAYCHANGE => {
-                if let Some((SEC_DOCK | SEC_DISPLAY, p)) = &mut self.model.page {
+                if let Some((SEC_DOCK | SEC_DISPLAY | SEC_MULTITASK, p)) = &mut self.model.page {
                     p.refresh();
                 }
                 win.invalidate();

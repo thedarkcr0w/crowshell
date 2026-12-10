@@ -114,6 +114,19 @@ pub fn age_ms() -> f64 {
     t(now).saturating_sub(t(created)) as f64 / 1e4
 }
 
+/// When a process began (a `FILETIME`), which tells it from a later one with the same number.
+/// `None` when it is gone or may not be asked.
+pub fn started(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let h = open_limited(pid).ok()?;
+    let (mut created, mut x, mut k, mut u) = Default::default();
+    // SAFETY: a live handle and four out-pointers that outlive the call.
+    unsafe { GetProcessTimes(h.0, &mut created, &mut x, &mut k, &mut u) }.ok()?;
+    let t: FILETIME = created;
+    Some((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64)
+}
+
 /// The "FileDescription" of an executable's version resource, which is the name apps are
 /// shown under (for example "Google Chrome"). `None` when the file has no version resource.
 pub fn file_description(path: &str) -> Option<String> {
