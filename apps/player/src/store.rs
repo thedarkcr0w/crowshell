@@ -41,6 +41,11 @@ impl Default for Store {
     }
 }
 
+/// A number that is one ("NaN" would be heard).
+fn number(s: &str) -> Option<f32> {
+    s.parse().ok().filter(|n: &f32| n.is_finite())
+}
+
 impl Store {
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
@@ -50,7 +55,7 @@ impl Store {
             };
             let v = v.trim();
             match k.trim() {
-                "volume" => s.volume = v.parse().unwrap_or(s.volume).clamp(0.0, 1.0),
+                "volume" => s.volume = number(v).unwrap_or(s.volume).clamp(0.0, 1.0),
                 "shuffle" => s.shuffle = v == "true",
                 "repeat" => {
                     s.repeat = match v {
@@ -62,7 +67,7 @@ impl Store {
                 "equalizer" => s.equalizer = v == "true",
                 "gains" => {
                     for (g, v) in s.gains.iter_mut().zip(v.split(',')) {
-                        *g = v.trim().parse().unwrap_or(0.0f32).clamp(-12.0, 12.0);
+                        *g = number(v.trim()).unwrap_or(0.0).clamp(-12.0, 12.0);
                     }
                 }
                 "visual" => s.visual = v.parse().unwrap_or(0),
@@ -202,5 +207,7 @@ mod tests {
         s.gains[3] = -4.5;
         assert_eq!(Store::parse(&s.to_text()), s);
         assert_eq!(Store::parse("volume = loud\nx\n"), Store::default());
+        let odd = "volume = NaN\ngains = nan,inf,-inf\n";
+        assert_eq!(Store::parse(odd), Store::default());
     }
 }

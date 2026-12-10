@@ -169,10 +169,17 @@ impl Editor {
 
     fn add(&mut self, s: Step) {
         self.steps.truncate(self.at + 1);
+        // What was saved was taken back, and is no step any more.
+        if self.kept > self.at {
+            self.kept = usize::MAX;
+        }
         // More than anyone goes back.
         if self.steps.len() >= 200 {
             self.steps.remove(0);
-            self.kept = self.kept.saturating_sub(1);
+            self.kept = match self.kept {
+                0 | usize::MAX => usize::MAX,
+                n => n - 1,
+            };
         }
         self.steps.push(s);
         self.at = self.steps.len() - 1;
@@ -928,6 +935,41 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Saved, taken back, and something else drawn: that is not saved.
+    #[test]
+    fn what_is_not_saved_is_asked_about() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let p = Pixels {
+            width: 30,
+            height: 20,
+            data: vec![255; 2400],
+        };
+        let mut e = Editor::new(&r, Path::new("a.png"), p).unwrap();
+        let mark = || Mark::Arrow {
+            from: (1.0, 1.0),
+            to: (20.0, 9.0),
+            color: COLORS[0],
+            width: 2.0,
+        };
+        assert_eq!(e.at, e.kept);
+        e.add_mark(mark());
+        e.kept = e.at;
+        e.undo();
+        e.add_mark(mark());
+        assert_ne!(e.at, e.kept);
+        // Very many of them.
+        e.kept = e.at;
+        for _ in 0..500 {
+            e.add_mark(mark());
+            assert_ne!(e.at, e.kept);
+        }
+        e.kept = e.at;
+        e.undo();
+        e.redo();
+        assert_eq!(e.at, e.kept);
+    }
 
     #[test]
     fn edits() {

@@ -851,6 +851,9 @@ impl Table {
             draw: n()? as u8,
             suits: n()? as u8,
         };
+        if ![1, 3].contains(&rules.draw) || ![1, 2, 4].contains(&rules.suits) {
+            return None;
+        }
         let (seed, secs, moves) = (n()?, n()?, n()?);
         let piles: Vec<Vec<Card>> = it
             .next()?

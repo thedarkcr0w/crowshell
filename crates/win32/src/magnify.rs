@@ -251,10 +251,19 @@ impl Magnifier {
 
 impl Drop for Magnifier {
     fn drop(&mut self) {
-        self.post(WM_QUIT);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(t) = self.thread.take() else { return };
+        // Until it hears of it: a message can be lost (its queue is full), and the screen must
+        // not stay enlarged.
+        while !t.is_finished() {
+            self.post(WM_QUIT);
+            for _ in 0..50 {
+                if t.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
         }
+        let _ = t.join();
     }
 }
 

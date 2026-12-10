@@ -51,6 +51,8 @@ const SIZE: (f32, f32) = (1180.0, 780.0);
 const NEW: (u32, u32) = (1000, 600);
 const TITLE_H: f32 = 42.0;
 const RIBBON_H: f32 = 98.0;
+/// How wide the ribbon is.
+const RIBBON_W: f32 = 1118.0;
 const STATUS_H: f32 = 30.0;
 const ZOOMS: std::ops::RangeInclusive<f32> = 0.05..=32.0;
 /// What can be taken back is kept up to this many bytes.
@@ -79,6 +81,8 @@ const FIELD: u16 = 18;
 const CARD: Id = (19, 0);
 const LOOK: u16 = 20;
 const FONT: u16 = 21;
+/// To the rest of the ribbon, where there is no room for all of it.
+const RIBBON: u16 = 22;
 
 // Commands: buttons and menu entries.
 const C_NEW: usize = 1;
@@ -475,6 +479,8 @@ struct Paint {
     chance: u32,
     /// The picture as small as it is seen: of which state, and how large.
     small: Option<((u64, u32, u32), Image)>,
+    /// How far the ribbon is scrolled, where there is no room for all of it.
+    ribbon: f32,
     sizer: Rect,
     zoomer: Rect,
     sv: Rect,
@@ -594,6 +600,7 @@ impl Paint {
             drafting: false,
             chance: 0x9E37_79B9,
             small: None,
+            ribbon: 0.0,
             sizer: Rect::default(),
             zoomer: Rect::default(),
             sv: Rect::default(),
@@ -2375,10 +2382,29 @@ impl Paint {
         x + w + 21.0
     }
 
+    /// The ribbon, or as much of it as there is room for.
     fn draw_ribbon(&mut self, ui: &mut Ui<'_, '_>) {
+        let w = ui.size().0;
+        let over = (RIBBON_W - w).max(0.0);
+        self.ribbon = self.ribbon.clamp(0.0, over);
+        let mut part = Rect::new(0.0, TITLE_H, w, RIBBON_H);
+        let button = |x: f32| Rect::new(x, TITLE_H + 2.0, 24.0, RIBBON_H - 18.0);
+        if self.ribbon > 0.0 {
+            ui.icon(button(2.0), '\u{E76B}', (RIBBON, 0), Kind::Flat(false));
+            (part.x, part.w) = (28.0, part.w - 28.0);
+        }
+        if self.ribbon < over {
+            ui.icon(button(w - 26.0), '\u{E76C}', (RIBBON, 1), Kind::Flat(false));
+            part.w -= 28.0;
+        }
+        part.w = part.w.max(0.0);
+        let from = 12.0 - self.ribbon;
+        ui.clip(part, |ui| self.draw_groups(ui, from));
+    }
+
+    fn draw_groups(&mut self, ui: &mut Ui<'_, '_>, mut x: f32) {
         let st = ui.st;
         let top = TITLE_H + 2.0;
-        let mut x = 12.0;
         // The picture as a whole.
         for (i, (id, glyph)) in [
             (C_CROP, '\u{E7A8}'),
@@ -2925,6 +2951,7 @@ impl Paint {
                 self.relook();
             }
             (COLOR, i) => self.color_on = i,
+            (RIBBON, i) => self.ribbon += if i == 0 { -320.0 } else { 320.0 },
             EDIT => {
                 self.over = match self.over {
                     Over::Colors(..) => Over::None,
@@ -3607,7 +3634,10 @@ impl App for Paint {
                 notches,
                 across,
             } => {
-                if cx.mods.ctrl {
+                let ribbon = (TITLE_H..TITLE_H + RIBBON_H).contains(&y);
+                if ribbon && cx.size.0 < RIBBON_W {
+                    self.ribbon -= notches * 80.0;
+                } else if cx.mods.ctrl {
                     self.zoom_step(notches > 0.0, Some((x, y)));
                 } else if across || cx.mods.shift {
                     self.pan.0 -= notches * 60.0;
@@ -3744,7 +3774,7 @@ fn main() -> ExitCode {
                 class: CLASS,
                 title: "Paint".into(),
                 size: SIZE,
-                min: (1120.0, 480.0),
+                min: (640.0, 440.0),
                 caption: TITLE_H,
                 backend: Backend::Software,
             };
@@ -3772,6 +3802,32 @@ mod tests {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let out = std::env::temp_dir().join(format!("crow-paint-{}-{n}.png", std::process::id()));
         app::snapshot(&out.to_string_lossy(), SIZE, &r, &mut p, f).unwrap();
+        let _ = std::fs::remove_file(out);
+    }
+
+    /// Where there is no room for the whole ribbon.
+    #[test]
+    fn a_small_window_has_everything() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut p = Paint::new(&r, None).unwrap();
+        let out = std::env::temp_dir().join(format!("crow-paint-small-{}.png", std::process::id()));
+        app::snapshot(&out.to_string_lossy(), (640.0, 440.0), &r, &mut p, |d| {
+            d.click((TOOL, 3));
+            assert_eq!(d.app.tool, Tool::ALL[3].0);
+            d.click(EDIT); // not to be seen
+            assert!(matches!(d.app.over, Over::None));
+            d.click((RIBBON, 1));
+            d.click((RIBBON, 1));
+            d.click(EDIT);
+            assert!(matches!(d.app.over, Over::Colors(..)));
+            d.click((RIBBON, 0));
+            d.click((RIBBON, 0));
+            d.click((TOOL, 0));
+            assert_eq!(d.app.tool, Tool::ALL[0].0);
+            assert_eq!(d.app.ribbon, 0.0);
+        })
+        .unwrap();
         let _ = std::fs::remove_file(out);
     }
 

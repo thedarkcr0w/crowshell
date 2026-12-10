@@ -201,7 +201,11 @@ impl WindowHandler for Engine {
                     msg::post_quit(0);
                 }
             }
-            WM_ENDSESSION if m.wparam != 0 => msg::post_quit(0),
+            WM_ENDSESSION if m.wparam != 0 => {
+                // Right away: Windows need not wait for what comes after.
+                self.magnifier = None;
+                msg::post_quit(0);
+            }
             msg::WM_CLOSE => msg::post_quit(0),
             _ => return None,
         }

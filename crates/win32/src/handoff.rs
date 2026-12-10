@@ -713,6 +713,34 @@ mod tests {
         check(&t, &got);
     }
 
+    /// Windows opens a program in its own console then: it has to be told, and nothing of the
+    /// program be kept.
+    #[test]
+    fn what_cannot_be_taken_is_refused() {
+        let (t, got) = object();
+        let (_ours, theirs) = crate::pty::pipe().unwrap();
+        let none = HANDLE::default();
+        let (mut i, mut o) = (HANDLE::default(), HANDLE::default());
+        // SAFETY: as the interface wants it, but for what is tried: nowhere to write to, and
+        // handles that are none.
+        unsafe {
+            let me = GetCurrentProcess();
+            let h = theirs.0;
+            let null = core::ptr::null_mut();
+            let start = core::ptr::null();
+            for r in [
+                t.establish_pty_handoff(null, &mut o, h, h, me, me, start),
+                t.establish_pty_handoff(&mut i, null, h, h, me, me, start),
+                t.establish_pty_handoff(&mut i, &mut o, none, h, me, me, start),
+                t.establish_pty_handoff(&mut i, &mut o, h, h, me, none, start),
+            ] {
+                assert!(r.is_err());
+            }
+        }
+        assert!(got.lock().unwrap().is_empty());
+        assert_eq!((i, o), (none, none));
+    }
+
     /// The same from one process to another, through the proxy that Windows Terminal brings
     /// along: whether it can be used by programs without a package, and carries what we
     /// expect. Nothing is registered for that: COM finds the class where it is running.

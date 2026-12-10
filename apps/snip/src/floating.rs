@@ -121,6 +121,20 @@ impl<F: Face> Floating<F> {
         }
     }
 
+    /// The display it was on may be gone: then it goes to the nearest there is.
+    fn stay_seen(&mut self) {
+        let middle = |r: PxRect| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let (x, y) = middle(self.area);
+        if let Some(m) = monitor::containing(x, y) {
+            self.area = m.work;
+        }
+        let inside = |(x, y): (i32, i32)| {
+            let m = monitor::containing(x, y).map(|m| m.monitor);
+            m.is_some_and(|r| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
+        };
+        self.moved = self.moved.filter(|p| inside(*p));
+    }
+
     fn render(&mut self, win: Win) {
         let d = win.dpi();
         let rect = self.rect(d);
@@ -243,7 +257,11 @@ impl<F: Face> WindowHandler for Floating<F> {
                 }
             }
             WM_CAPTURECHANGED => self.drag = None,
-            WM_DPICHANGED | WM_DISPLAYCHANGE => self.render(win),
+            WM_DPICHANGED => self.render(win),
+            WM_DISPLAYCHANGE => {
+                self.stay_seen();
+                self.render(win);
+            }
             WM_ENDSESSION if m.wparam != 0 => self.tell(win, What::End),
             WM_DESTROY => {
                 self.tell(win, What::End);

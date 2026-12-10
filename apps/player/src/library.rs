@@ -250,6 +250,10 @@ pub fn in_album(a: &Song, b: &Song) -> std::cmp::Ordering {
 
 /// Where lists of songs are kept.
 pub fn lists_folder() -> Option<PathBuf> {
+    // Tests make lists, too, but not among the user's.
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("crow-lists-{}", std::process::id())));
+    }
     music().map(|m| m.join("Playlists"))
 }
 
@@ -271,7 +275,8 @@ pub fn read_list(file: &Path) -> Vec<PathBuf> {
     let Ok(bytes) = std::fs::read(file) else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&bytes);
+    // Older programs write the names as Windows' code page has them.
+    let text = crate::subtitles::text_of(&bytes);
     let dir = file.parent().unwrap_or(Path::new(""));
     text.trim_start_matches('\u{FEFF}')
         .lines()
@@ -281,9 +286,8 @@ pub fn read_list(file: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn write_list(name: &str, songs: &[PathBuf]) -> std::io::Result<PathBuf> {
-    let dir = lists_folder().ok_or_else(|| std::io::Error::other("there is no Music folder"))?;
-    std::fs::create_dir_all(&dir)?;
+/// The file of a list of that name, whether there is one or not.
+pub fn list_file(name: &str) -> Option<PathBuf> {
     let plain: String = name
         .chars()
         .map(|c| match c {
@@ -291,7 +295,14 @@ pub fn write_list(name: &str, songs: &[PathBuf]) -> std::io::Result<PathBuf> {
             c => c,
         })
         .collect();
-    let f = dir.join(format!("{plain}.m3u8"));
+    Some(lists_folder()?.join(format!("{plain}.m3u8")))
+}
+
+pub fn write_list(name: &str, songs: &[PathBuf]) -> std::io::Result<PathBuf> {
+    let f = list_file(name).ok_or_else(|| std::io::Error::other("there is no Music folder"))?;
+    if let Some(dir) = f.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let mut text = String::from("#EXTM3U\n");
     for s in songs {
         text.push_str(&s.to_string_lossy());
@@ -349,6 +360,23 @@ mod tests {
         std::fs::write(&list, "\u{FEFF}#EXTM3U\r\nin/c.FLAC\r\n\r\nD:\\z.mp3\n").unwrap();
         let files = read_list(&list);
         assert_eq!(files, [dir.join(r"in\c.FLAC"), PathBuf::from(r"D:\z.mp3")]);
+        // As older programs write them, and what is no list at all.
+        std::fs::write(&list, b"caf\xE9.mp3\r\n").unwrap();
+        let name = read_list(&list)[0].to_string_lossy().into_owned();
+        assert!(name.ends_with(".mp3") && !name.contains('\u{FFFD}'));
+        let mut x = 0x2545_F491u32;
+        for _ in 0..200 {
+            let b: Vec<u8> = (0..200)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect();
+            std::fs::write(&list, b).unwrap();
+            let _ = read_list(&list).iter().filter(|p| playable(p)).count();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

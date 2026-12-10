@@ -542,6 +542,80 @@ fn owner_signal(hwnd: u64) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// Shells that end, also in the middle of much they write, and ones that are closed while
+    /// they run: all they wrote comes, and nothing is left of them.
+    #[test]
+    #[ignore = "starts programs"]
+    fn shells_that_end() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let handles = || {
+            let mut n = 0;
+            // SAFETY: the pseudo handle of this process; the out-pointer is a local.
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) }.unwrap();
+            n
+        };
+        let start = |line: &str| {
+            let cmd = Command {
+                command_line: line,
+                cwd: Some(r"C:\Windows"),
+                env: &[],
+                cols: 80,
+                rows: 20,
+            };
+            Pty::spawn(&cmd, Box::new(|| ())).unwrap()
+        };
+        let much = "cmd.exe /d /c (for /l %i in (1,1,1500) do @echo line %i) & exit 7";
+        let mut first = 0;
+        for round in 0..6 {
+            let p = start(much);
+            let (began, mut all) = (Instant::now(), Vec::new());
+            loop {
+                let ended = p.exited();
+                all.extend(p.take_output());
+                if ended {
+                    break;
+                }
+                assert!(began.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let text = String::from_utf8_lossy(&all);
+            assert!(
+                text.contains("line 1\r") && text.contains("line 1500"),
+                "{text}"
+            );
+            assert_eq!(p.exit_code(), 7);
+            p.write(b"anybody there?\r");
+            p.resize(50, 10);
+            drop(p);
+            // Closed while they write and nobody reads it, and while they wait.
+            drop(start(much));
+            let p = start("cmd.exe /d /k");
+            std::thread::sleep(Duration::from_millis(200));
+            p.resize(30, 5);
+            drop(p);
+            assert!(
+                Pty::spawn(
+                    &Command {
+                        command_line: "no-such-program.exe",
+                        cwd: None,
+                        env: &[],
+                        cols: 0,
+                        rows: 0,
+                    },
+                    Box::new(|| ())
+                )
+                .is_err()
+            );
+            std::thread::sleep(Duration::from_millis(900));
+            if round == 1 {
+                first = handles();
+            }
+        }
+        let last = handles();
+        assert!(last <= first + 6, "{first} handles, then {last}");
+    }
+
     #[test]
     fn signals_are_as_the_host_reads_them() {
         assert_eq!(resize_signal(120, 30), [8, 0, 120, 0, 30, 0]);

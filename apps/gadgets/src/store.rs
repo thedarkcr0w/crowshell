@@ -149,6 +149,9 @@ fn unescape(s: &str) -> String {
 }
 
 impl Store {
+    /// What the file begins with.
+    pub const HEAD: &str = "# CrowShell's gadgets.";
+
     pub fn path() -> Option<PathBuf> {
         if let Some(p) = std::env::var_os("CROWSHELL_GADGETS_FILE") {
             return Some(p.into());
@@ -230,7 +233,7 @@ impl Store {
     }
 
     pub fn to_text(&self) -> String {
-        let mut out = String::from("# CrowShell's gadgets.\n");
+        let mut out = format!("{}\n", Self::HEAD);
         if !self.desktop.0.is_empty() {
             out.push_str("\n[desktop]\n");
             for (k, v) in &self.desktop.0 {

@@ -246,6 +246,11 @@ fn folder() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("CrowShell"))
 }
 
+/// With a file of its own: a check, not the user's notes.
+pub fn checking() -> bool {
+    std::env::var_os("CROWSHELL_NOTES_FILE").is_some()
+}
+
 pub fn path() -> Option<PathBuf> {
     match std::env::var_os("CROWSHELL_NOTES_FILE") {
         Some(p) => Some(p.into()),

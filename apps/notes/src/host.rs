@@ -27,7 +27,15 @@ use crate::store::{self, Note, Store};
 use crate::text::Kit;
 use crate::window::{self, Sticker};
 
-pub const CLASS: &str = "CrowShell.Notes";
+/// The window's class. In a check (with a file of its own) another one: it must not find the
+/// user's notes, nor be found by what looks for them.
+pub fn class() -> &'static str {
+    match store::checking() {
+        false => "CrowShell.Notes",
+        true => "CrowShell.NotesCheck",
+    }
+}
+
 const NOTE_CLASS: &str = "CrowShell.Note";
 const MENU_CLASS: &str = "CrowShell.NotesMenu";
 
@@ -588,7 +596,7 @@ pub fn run(wish: Wish) -> crow_win32::Result<()> {
     if tell(wish) || wish == Wish::Quit {
         return Ok(());
     }
-    let Some(_only) = Only::one("Local\\CrowShell.Notes", 3000) else {
+    let Some(_only) = Only::one(&format!("Local\\{}", class()), 3000) else {
         tell(wish);
         return Ok(());
     };
@@ -613,7 +621,7 @@ pub fn run(wish: Wish) -> crow_win32::Result<()> {
         return Ok(());
     }
     crow_ui::glass::load();
-    let class = WindowClass::register(CLASS)?;
+    let class = WindowClass::register(class())?;
     let host = Host {
         shared: Rc::new(Shared {
             kit: Kit::new()?,
@@ -642,7 +650,7 @@ pub fn run(wish: Wish) -> crow_win32::Result<()> {
 
 /// Whether another process has the notes; it does what is wished for.
 fn tell(wish: Wish) -> bool {
-    let Some(h) = Hwnd::find_by_class(CLASS) else {
+    let Some(h) = Hwnd::find_by_class(class()) else {
         return false;
     };
     h.allow_foreground(); // a note takes the keyboard
@@ -653,7 +661,7 @@ fn tell(wish: Wish) -> bool {
 
 /// Tells the list of notes that there is something new.
 pub fn tell_list() {
-    if let Some(h) = Hwnd::find_by_class(list::CLASS) {
+    if let Some(h) = Hwnd::find_by_class(list::class()) {
         h.post(list::CHANGED, 0, 0);
     }
 }

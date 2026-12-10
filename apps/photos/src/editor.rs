@@ -102,6 +102,9 @@ struct Seen {
 
 pub struct Editor {
     pub path: PathBuf,
+    /// The original can be written over: not one of a kind that can't be written, nor one of
+    /// several pages, of which only one would be left.
+    over: bool,
     /// Size of the whole picture, upright.
     full: (u32, u32),
     base: Pixels,
@@ -162,6 +165,7 @@ impl Editor {
         };
         Ok(Self {
             path: path.to_path_buf(),
+            over: can_write(path) && r.pages(path) == 1,
             full,
             base: small,
             first: Edit::default(),
@@ -563,7 +567,7 @@ impl Editor {
             0x5A if ctrl && shift => self.step(false),
             0x5A if ctrl => self.step(true),
             0x59 if ctrl => self.step(false),
-            0x53 if ctrl && !shift && can_write(&self.path) => self.click(Id::Save),
+            0x53 if ctrl && !shift && self.over => self.click(Id::Save),
             0x53 if ctrl => self.click(Id::Copy),
             0x52 if shift => self.click(Id::TurnLeft),
             0x52 => self.click(Id::TurnRight),
@@ -824,7 +828,7 @@ impl Editor {
         ui.button(Rect::new(x, y, w, 32.0), &copy);
         let y = y + 38.0;
         let half = (w - 8.0) / 2.0;
-        let over = changed && can_write(&self.path);
+        let over = changed && self.over;
         let save = button(None, "Save", Id::Save, on(over, Kind::Normal));
         ui.button(Rect::new(x, y, half, 32.0), &save);
         let cancel = button(None, "Cancel", Id::Cancel, Kind::Normal);
@@ -906,7 +910,7 @@ pub fn save(path: &Path, edit: &Edit, over: bool) -> Result<PathBuf, String> {
         out = r.resized(&out, w, h, true).map_err(words)?;
     }
     let see_through = out.data.as_chunks::<4>().0.iter().any(|c| c[3] < 255);
-    let to = match over {
+    let to = match over && r.pages(path) == 1 {
         true => path.to_path_buf(),
         false => copy_name(path, see_through),
     };
@@ -960,6 +964,69 @@ mod tests {
         assert_eq!(r.file_image_size(&p.to_string_lossy()), Ok((40, 20)));
         save(&p, &e, true).unwrap();
         assert_eq!(r.file_image_size(&p.to_string_lossy()), Ok((30, 30)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file with pages of two by two gray pixels.
+    fn fax(pages: usize) -> Vec<u8> {
+        let mut b = b"II*\0\x08\0\0\0".to_vec();
+        for n in 0..pages {
+            let at = b.len() as u32;
+            let pixels = at + 102;
+            let next = if n + 1 < pages { at + 106 } else { 0 };
+            b.extend(8u16.to_le_bytes());
+            // Width, height, bits, not compressed, black is zero, where, rows, bytes.
+            for (tag, v) in [
+                (256u16, 2u32),
+                (257, 2),
+                (258, 8),
+                (259, 1),
+                (262, 1),
+                (273, pixels),
+                (278, 2),
+                (279, 4),
+            ] {
+                b.extend(tag.to_le_bytes());
+                b.extend(4u16.to_le_bytes());
+                b.extend(1u32.to_le_bytes());
+                b.extend(v.to_le_bytes());
+            }
+            b.extend(next.to_le_bytes());
+            b.extend([n as u8, 60, 120, 240]);
+        }
+        b
+    }
+
+    #[test]
+    fn no_page_is_lost() {
+        let _com = crow_win32::com::init_mta();
+        let dir = std::env::temp_dir().join(format!("crow-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("fax.tif");
+        std::fs::write(&p, fax(3)).unwrap();
+        let r = Renderer::new().unwrap();
+        assert_eq!(r.pages(&p), 3);
+        let mut edit = Edit::default();
+        edit.mirror();
+        let to = save(&p, &edit, true).unwrap();
+        assert_eq!(to, dir.join("fax (edited).tif"));
+        assert_eq!((r.pages(&to), r.pages(&p)), (1, 3));
+        assert_eq!(std::fs::read(&p).unwrap(), fax(3));
+        let px = || Pixels {
+            width: 2,
+            height: 2,
+            data: vec![255; 16],
+        };
+        assert!(r.save_edited(&to, &p, &px()).is_err());
+        // Nor is it offered.
+        let mut e = Editor::new(&r, &p, (2, 2), px(), 0).unwrap();
+        e.click(Id::Mirror);
+        assert!(!e.over);
+        assert_eq!(e.key(b'S'.into(), true, false), Did::Save { over: false });
+        // With one page, it can be.
+        std::fs::write(&p, fax(1)).unwrap();
+        assert!(Editor::new(&r, &p, (2, 2), px(), 0).unwrap().over);
+        assert_eq!(save(&p, &edit, true).unwrap(), p);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

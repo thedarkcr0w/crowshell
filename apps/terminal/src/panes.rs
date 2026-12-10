@@ -254,6 +254,59 @@ mod tests {
         assert_eq!(Node::Leaf(1).without(1), None);
     }
 
+    /// Split, closed and dragged this way and that: each pane has its place, and they fill
+    /// the room.
+    #[test]
+    fn any_number_of_panes() {
+        let mut x = 0x9E37_79B9u32;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        for round in 0..200 {
+            let (mut n, mut id) = (Node::Leaf(0), 0);
+            let area = match round % 4 {
+                0 => Rect::new(0.0, 0.0, 3.0, 2.0),
+                1 => Rect::new(5.0, 5.0, 0.0, 0.0),
+                _ => AREA,
+            };
+            for _ in 0..60 {
+                let there = n.panes();
+                let one = there[next(there.len())];
+                match next(5) {
+                    0 | 1 if there.len() < 12 => {
+                        id += 1;
+                        assert!(n.split(one, next(2) == 0, id));
+                    }
+                    2 => {
+                        n = n.without(one).unwrap_or(Node::Leaf(id));
+                    }
+                    3 => {
+                        let d = n.dividers(area);
+                        if let Some(d) = d.get(next(d.len().max(1))) {
+                            let at = |n: usize| n as f32 * 3.0 - 500.0;
+                            n.drag(d, at(next(600)), at(next(600)));
+                        }
+                    }
+                    _ => {
+                        let side = [Side::Left, Side::Right, Side::Up, Side::Down][next(4)];
+                        n.push(one, side, next(20) as f32 / 20.0);
+                        let _ = neighbor(&n.places(area), one, side);
+                    }
+                }
+                let (places, ids) = (n.places(area), n.panes());
+                assert!(places.iter().map(|p| p.0).eq(ids.iter().copied()));
+                assert_eq!(n.dividers(area).len() + 1, ids.len());
+                for (_, r) in places {
+                    assert!(r.w >= 0.0 && r.h >= 0.0, "{r:?}");
+                    assert!(area != AREA || r.right() <= area.right() + 8.0, "{r:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn one_goes_to_the_next() {
         let p = three().places(AREA);

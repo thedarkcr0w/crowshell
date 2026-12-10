@@ -313,8 +313,14 @@ impl Face for Film {
             }
             What::End => {
                 // Windows waits for the file to be complete.
-                if let State::On(f) = std::mem::replace(&mut self.state, State::Saving) {
-                    let _ = f.stop();
+                match std::mem::replace(&mut self.state, State::Saving) {
+                    State::On(f) => drop(f.stop()),
+                    State::Saving => {
+                        let long = std::time::Duration::from_secs(20);
+                        let _ = self.result.1.recv_timeout(long);
+                        self.state = State::Done(String::new());
+                    }
+                    other => self.state = other,
                 }
                 return Then::Nothing;
             }

@@ -127,6 +127,7 @@ const NAME: Id = (47, 0);
 const SAVE_DETAILS: Id = (48, 0);
 const CLOSE_DETAILS: Id = (49, 0);
 const MORE: Id = (50, 0);
+const REPLACE: Id = (52, 0);
 const SPEED: Id = (51, 0);
 
 // The menu of a song.
@@ -315,6 +316,8 @@ struct Player {
     panel: Panel,
     /// The name of a list being saved.
     naming: Option<Field>,
+    /// The name of a playlist there is already: whether to replace it is asked.
+    taken: Option<String>,
     full: Option<Placement>,
     /// The controls are seen in full screen.
     bar: bool,
@@ -404,6 +407,7 @@ impl Player {
             transport: None,
             panel: Panel::None,
             naming: None,
+            taken: None,
             full: None,
             bar: true,
             small: None,
@@ -1576,10 +1580,15 @@ impl Player {
         self.after();
     }
 
-    fn save_list(&mut self) {
+    /// `sure`: also in place of one there is already.
+    fn save_list(&mut self, sure: bool) {
         let Some(f) = self.naming.take() else { return };
         let name = f.text.trim().to_string();
         if name.is_empty() {
+            return;
+        }
+        if !sure && library::list_file(&name).is_some_and(|p| p.exists()) {
+            (self.naming, self.taken) = (Some(f), Some(name));
             return;
         }
         let songs: Vec<PathBuf> = self
@@ -1700,7 +1709,9 @@ impl Player {
                     Some(_) => None,
                     None => Some(Field::default()),
                 };
+                self.taken = None;
             }
+            REPLACE => self.save_list(true),
             CLEAR => {
                 self.stop(cx);
                 (self.queue, self.order) = (Vec::new(), Vec::new());
@@ -1746,7 +1757,7 @@ impl Player {
         } else if was && self.search.text.is_empty() {
             self.fill();
         }
-        if id != Some(NAME) && id != Some(KEEP) {
+        if ![Some(NAME), Some(KEEP), Some(REPLACE)].contains(&id) {
             self.naming = None;
         }
         match (button, id) {
@@ -1822,7 +1833,7 @@ impl Player {
         let m = cx.mods;
         if let Some(f) = &mut self.naming {
             match vk {
-                k if k == VK_RETURN.0 => self.save_list(),
+                k if k == VK_RETURN.0 => self.save_list(false),
                 k if k == VK_ESCAPE.0 => self.naming = None,
                 k => return f.key(k, cx),
             }
@@ -2298,6 +2309,15 @@ impl Player {
             let at = Rect::new(r.x + 12.0, top, r.w - 24.0, 34.0);
             f.draw(ui, at, NAME, true, "Name of the playlist, then Enter");
             top += 42.0;
+            // Asked until it has another name.
+            if self.taken.as_deref() == Some(f.text.trim()) {
+                let bw = ui.button_w("Replace");
+                let b = Rect::new(at.right() - bw, top, bw, 30.0);
+                let t = Rect::new(at.x + 4.0, top, at.w - bw - 12.0, 30.0);
+                ui.text("There is one of that name", &st.body, t, AMBER);
+                ui.button(b, "Replace", REPLACE, Kind::Danger);
+                top += 38.0;
+            }
         }
         let area = Rect::new(r.x + 8.0, top, r.w - 16.0, r.bottom() - top - 6.0);
         if self.queue.is_empty() {
@@ -3169,6 +3189,32 @@ mod tests {
         let mut all = p.order.clone();
         all.sort_unstable();
         assert_eq!(all, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_list_is_not_replaced_unasked() {
+        let mut p = player(2);
+        p.arrange(0);
+        let dir = library::lists_folder().unwrap();
+        let name = |p: &mut Player, name: &str| {
+            p.naming = Some(Field::with(name));
+            p.save_list(false);
+        };
+        name(&mut p, "mine: 1");
+        assert!(p.naming.is_none() && p.taken.is_none());
+        let file = dir.join("mine- 1.m3u8");
+        let first = std::fs::read_to_string(&file).unwrap();
+        assert!(first.contains("0.mp3\n1.mp3\n"));
+        // Another list, by a name that becomes the same file's.
+        let mut q = player(1);
+        q.arrange(0);
+        name(&mut q, "Mine? 1");
+        assert!(q.naming.is_some() && q.taken.as_deref() == Some("Mine? 1"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+        q.save_list(true);
+        assert!(q.naming.is_none());
+        assert_ne!(std::fs::read_to_string(&file).unwrap(), first);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
