@@ -687,6 +687,9 @@ impl Model {
         }
         s.push(SideLine::Header("This PC"));
         for d in &self.drives {
+            if self.options.hide_empty && d.total.is_none() {
+                continue;
+            }
             let letter = d.root.trim_end_matches('\\').to_string();
             let label = if d.label.is_empty() {
                 format!("Local Disk ({letter})")
@@ -1175,6 +1178,12 @@ impl Model {
             self.note = Some((format!("Couldn't save the choice: {e}"), true));
         }
         self.preview = None;
+        // Other pictures, and other drives.
+        self.thumbs.clear();
+        self.pending.clear();
+        let scroll = self.side_scroll;
+        self.build_sidebar();
+        self.side_scroll = scroll;
         let keep = self.selected_entry().map(|e| e.path.clone());
         self.refresh_view();
         self.selected =
@@ -3562,7 +3571,7 @@ impl App {
             }
             for p in self.model.wanted_thumbs(size) {
                 self.model.pending.insert(p.clone());
-                t.request(p, px);
+                t.request(p, px, self.model.options.icons_only && !self.model.desktop);
             }
         }
         if self.model.over_wallpaper {
@@ -3790,7 +3799,7 @@ impl App {
             let ours = desk::is_special(&e.path) || matches!(e.ext().as_str(), "lnk" | "url");
             if ours && self.model.thumbs.contains_key(&path) {
                 self.model.pending.insert(path.clone());
-                t.request(path, px);
+                t.request(path, px, false);
             }
         }
     }
@@ -5108,6 +5117,9 @@ impl App {
         }
         if let Some(p) = &self.model.pick {
             return p.title.clone();
+        }
+        if self.model.options.full_path && !is_virtual(&self.model.cwd) {
+            return self.model.cwd.to_string_lossy().into_owned();
         }
         format!("{} - Files", folder_label(&self.model.cwd))
     }
