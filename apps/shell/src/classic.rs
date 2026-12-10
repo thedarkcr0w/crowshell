@@ -41,7 +41,7 @@ const MENU_CLASS: &str = "CrowShell.StartMenu";
 
 // Geometry, DIPs.
 const W: f32 = 476.0;
-const H: f32 = 570.0;
+const H: f32 = 592.0;
 const PAD: f32 = 10.0;
 const LEFT_W: f32 = 290.0;
 const RADIUS: f32 = 18.0;
