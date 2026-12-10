@@ -296,13 +296,10 @@ impl Reader {
                     | "fieldset"
             );
         match name.as_str() {
-            "br" => return if self.hidden { () } else { self.line() },
+            "br" if self.hidden => return,
+            "br" => return self.line(),
             "hr" => return self.paragraph(),
-            "td" | "th" if end => {
-                if !self.para.text.is_empty() && !self.hidden {
-                    self.push("\t");
-                }
-            }
+            "td" | "th" if end && !self.para.text.is_empty() && !self.hidden => self.push("\t"),
             _ => {}
         }
         if block {

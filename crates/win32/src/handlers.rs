@@ -119,7 +119,7 @@ fn own(assoc: &str) -> impl Iterator<Item = (&'static str, &'static str)> + use<
         (&SOUNDS, PLAYER, "Player (CrowShell)"),
         (&TEXTS, NOTEPAD, "Notepad (CrowShell)"),
         (&WRITTEN, WRITE, "Write (CrowShell)"),
-        (&crate::explorerless::ARCHIVES, FILES, "Files (CrowShell)"),
+        (crate::explorerless::ARCHIVES, FILES, "Files (CrowShell)"),
         (&FONT_FILES, FONTS, "Font viewer (CrowShell)"),
     ];
     let fits = all.map(|(kinds, exe, name)| (kinds.contains(&assoc), exe, name));

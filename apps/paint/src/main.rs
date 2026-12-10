@@ -430,6 +430,7 @@ enum Drag {
 }
 
 /// A card over the window.
+#[allow(clippy::large_enum_variant)] // there is one
 enum Over {
     None,
     /// The color being mixed: hue, saturation, value.
