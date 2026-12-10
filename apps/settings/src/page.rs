@@ -93,14 +93,9 @@ pub enum Act {
 
 impl Act {
     pub fn run(self, win: Win) -> Note {
-        let r = match self {
-            Act::Go(s) => {
-                crate::go(win, s);
-                return None;
-            }
-        };
-        r.err()
-            .map(|e| (format!("Can't open it: {}", e.message()), true))
+        let Act::Go(section) = self;
+        crate::go(win, section);
+        None
     }
 }
 
