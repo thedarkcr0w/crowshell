@@ -375,6 +375,31 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Tooltips", "dock hover", SEC_DOCK),
     ("PC info in the dock", "cpu ram gpu load monitor", SEC_DOCK),
     ("Windows key", "start launcher", SEC_DOCK),
+    (
+        "Progress and badges on icons",
+        "taskbar download copying unread overlay thumbnail buttons",
+        SEC_DOCK,
+    ),
+    (
+        "Flashing apps",
+        "taskbar attention blink orange amber",
+        SEC_DOCK,
+    ),
+    (
+        "Icons beside the clock",
+        "system tray notification area always show corner overflow",
+        SEC_DOCK,
+    ),
+    (
+        "Quick settings tiles",
+        "airplane mode hotspot vpn magnifier panel win+a",
+        SEC_DOCK,
+    ),
+    (
+        "Keyboard language on the dock",
+        "input indicator language bar layout",
+        SEC_DOCK,
+    ),
     ("Virtual desktops", "several desktops win+ctrl+d workspaces task view", SEC_MULTITASK),
     ("Alt+Tab", "switcher windows of all desktops", SEC_MULTITASK),
     ("Snap windows", "split half side by side win+arrows edges quarters tile", SEC_MULTITASK),

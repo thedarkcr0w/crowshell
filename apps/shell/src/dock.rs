@@ -195,6 +195,12 @@ pub struct Dock {
     pub seconds: bool,
     /// Other places' clocks: a name, and Windows' time zone.
     pub zones: Vec<(String, String)>,
+    /// What apps show on their tiles.
+    pub marks: crate::marks::Shown,
+    /// The icons of background apps that stand on the dock.
+    pub tray: Vec<crate::tray_icons::TrayIcon>,
+    /// The keyboard's language in short and in full, where there is more than one.
+    pub language: Option<(Vec<u16>, String)>,
     /// What else the user wants on the dock (`bar.rs`), and what it shows.
     pub bar: Bar,
     pub more: More,
@@ -226,6 +232,9 @@ impl Dock {
             desktop_strip: false,
             seconds: false,
             zones: Vec::new(),
+            marks: Default::default(),
+            tray: Vec::new(),
+            language: None,
             bar: Bar::default(),
             more: More::default(),
             readings: Readings::default(),
@@ -311,7 +320,9 @@ impl Dock {
         let mut parts = Parts {
             apps: apps.collect(),
             media,
+            tray_icons: self.tray.len(),
             pc,
+            language: self.language.is_some(),
             volume: volume.ceil(),
             hdr,
             date: date.ceil(),
@@ -441,6 +452,8 @@ impl Dock {
             }
             Hit::Start => Some(utf16("Start")),
             Hit::Tray => Some(utf16("Background apps")),
+            Hit::TrayIcon(i) => Some(utf16(&self.tray.get(i)?.tip)),
+            Hit::Language => Some(utf16(&self.language.as_ref()?.1)),
             Hit::Pc => Some(utf16(
                 "CPU, memory, GPU and temperature  ·  click for the system monitor",
             )),
@@ -623,6 +636,10 @@ impl Dock {
             } else if let Some(bg) = tile_bg(Hit::App(i), active) {
                 c.fill_round_rect(r, TILE_RADIUS, bg);
             }
+            let wants = self.marks.attention(app);
+            if let Some(amber) = wants {
+                c.fill_round_rect(r, TILE_RADIUS, amber);
+            }
             // Where there is no room for a label, there is the icon.
             let labelled = self.labelled(app, l.upright) && r.w >= LABEL_MIN;
             let ir = if labelled {
@@ -661,7 +678,11 @@ impl Dock {
             // Running indicator under the icon.
             let y = r.bottom() - 4.0;
             let cx = ir.x + ir.w / 2.0;
-            if active {
+            if self.marks.has_progress(app) {
+                // The progress is there instead.
+            } else if wants.is_some() {
+                c.fill_round_rect(Rect::new(cx - 7.0, y, 14.0, 3.0), 1.5, AMBER);
+            } else if active {
                 c.fill_round_rect(Rect::new(cx - 7.0, y, 14.0, 3.0), 1.5, TEXT);
             } else {
                 let color = if self.all_minimized(app) {
@@ -676,6 +697,7 @@ impl Dock {
                     c.fill_round_rect(Rect::new(x - 1.5, y, 3.0, 3.0), 1.5, color);
                 }
             }
+            self.marks.draw(c, app, ir, r.bottom());
         }
 
         c.fill_rect(at(l.sep), BORDER);
@@ -739,6 +761,32 @@ impl Dock {
                 Edge::Right => "\u{E76B}",
             };
             c.text(&utf16(glyph), &self.styles.glyph, tr, MUTED);
+        }
+
+        // The icons beside it.
+        for (i, (icon, r)) in self.tray.iter().zip(&l.tray_icons).enumerate() {
+            if !shows(r) {
+                continue;
+            }
+            let t = at(*r);
+            if let Some(bg) = tile_bg(Hit::TrayIcon(i), false) {
+                c.fill_round_rect(t.inset(0.5, 3.0), 9.0, bg);
+            }
+            let ir = t.inset((t.w - 16.0) / 2.0, (t.h - 16.0) / 2.0);
+            match &icon.image {
+                Some(img) => c.image(img, ir, 1.0),
+                None => c.text(&utf16("\u{E7C4}"), &self.styles.glyph, ir, MUTED),
+            }
+        }
+
+        // The keyboard's language.
+        if let Some((short, _)) = &self.language
+            && shows(&l.language)
+        {
+            let k = at(l.language);
+            let bg = tile_bg(Hit::Language, false).unwrap_or(CARD);
+            c.fill_round_rect(k, CARD_RADIUS, bg);
+            c.text(short, &self.styles.pc_value, k, TEXT);
         }
 
         // PC info card: `numbers.rs`.

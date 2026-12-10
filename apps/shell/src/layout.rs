@@ -28,6 +28,10 @@ const SEP_H: f32 = 22.0;
 pub const NETWORK_W: f32 = 34.0;
 /// Width of the background apps chevron.
 pub const TRAY_W: f32 = 30.0;
+/// How long an icon beside it is.
+pub const TRAY_ICON: f32 = 28.0;
+/// The keyboard's language.
+pub const LANGUAGE_W: f32 = 38.0;
 /// Width of the HDR switch card.
 pub const HDR_W: f32 = 26.0;
 const HDR_H: f32 = 34.0;
@@ -46,7 +50,11 @@ pub struct Parts {
     /// Each app's tile: how short it may get, and how long it wants to be.
     pub apps: Vec<(f32, f32)>,
     pub media: f32,
+    /// How many icons of background apps there are.
+    pub tray_icons: usize,
     pub pc: f32,
+    /// The keyboard's language is shown.
+    pub language: bool,
     pub volume: f32,
     /// The HDR state of the dock's monitor, `None` to leave the switch out.
     pub hdr: Option<bool>,
@@ -90,7 +98,9 @@ impl Parts {
                 true => 0.0,
                 false => TRAY_W,
             },
+            Card::Icons => icons_len(self),
             Card::Pc => self.pc,
+            Card::Language => language_len(self),
             Card::Status => self.volume,
             Card::Hdr => hdr_len(self, upright),
             Card::Date => self.date,
@@ -181,6 +191,10 @@ pub struct Layout {
     pub media: Rect,
     /// The chevron that opens the background (tray) apps panel.
     pub tray: Rect,
+    /// The icons beside it.
+    pub tray_icons: Vec<Rect>,
+    /// The keyboard's language; zero width where there is only one.
+    pub language: Rect,
     /// CPU / RAM / GPU card; zero width when turned off.
     pub pc: Rect,
     /// The quick-status card; `network` is its left part, the rest is volume.
@@ -211,7 +225,9 @@ pub enum Hit {
     App(usize),
     Media,
     Tray,
+    TrayIcon(usize),
     Pc,
+    Language,
     Network,
     Volume,
     Hdr,
@@ -235,6 +251,14 @@ fn hdr_len(p: &Parts, upright: bool) -> f32 {
         Some(_) => HDR_W,
         None => 0.0,
     }
+}
+
+fn icons_len(p: &Parts) -> f32 {
+    p.tray_icons as f32 * TRAY_ICON
+}
+
+fn language_len(p: &Parts) -> f32 {
+    if p.language { LANGUAGE_W } else { 0.0 }
 }
 
 /// What the cards from the separator on need, the bar's end included.
@@ -333,6 +357,7 @@ impl Layout {
             .collect();
         let nowhere = Rect::new(0.0, 0.0, 0.0, 0.0);
         let of = |card: Card| cards.iter().find(|c| c.0 == card).map_or(nowhere, |c| c.1);
+        let icons = of(Card::Icons);
         let volume = of(Card::Status);
         let media = of(Card::Media);
         // Their own end of the card, or its lower part.
@@ -356,6 +381,16 @@ impl Layout {
         } else {
             Rect::new(volume.x, volume.y, NETWORK_W.min(volume.w), volume.h)
         };
+        let tray_icons = (0..p.tray_icons)
+            .map(|i| {
+                let at = i as f32 * TRAY_ICON;
+                if room.upright {
+                    Rect::new(icons.x, icons.y + at, icons.w, TRAY_ICON)
+                } else {
+                    Rect::new(icons.x + at, icons.y, TRAY_ICON, icons.h)
+                }
+            })
+            .collect();
         let end = if p.desktop { DESKTOP_W } else { PAD_X };
         let desktop = if room.upright {
             Rect::new(0.0, len - end, UPRIGHT_W, end)
@@ -384,6 +419,8 @@ impl Layout {
                 .collect(),
             sep,
             media,
+            tray_icons,
+            language: of(Card::Language),
             tray: of(Card::Tray),
             pc: of(Card::Pc),
             volume,
@@ -410,6 +447,9 @@ impl Layout {
         if let Some(i) = self.apps.iter().position(|r| r.contains(x, y)) {
             return Some(Hit::App(i));
         }
+        if let Some(i) = self.tray_icons.iter().position(|r| r.contains(x, y)) {
+            return Some(Hit::TrayIcon(i));
+        }
         if let Some([back, next]) = &self.media_buttons {
             if back.contains(x, y) {
                 return Some(Hit::MediaBack);
@@ -427,6 +467,7 @@ impl Layout {
             (&self.media, Hit::Media),
             (&self.tray, Hit::Tray),
             (&self.pc, Hit::Pc),
+            (&self.language, Hit::Language),
             (&self.network, Hit::Network),
             (&self.volume, Hit::Volume),
             (&self.hdr, Hit::Hdr),
@@ -438,6 +479,34 @@ impl Layout {
             .into_iter()
             .find(|(r, _)| r.w > 0.0 && r.contains(x, y))
             .map(|(_, h)| h)
+    }
+
+    /// Everything that can be gone through with the keyboard, in order.
+    pub fn stops(&self) -> Vec<Hit> {
+        let apps = (0..self.apps.len()).map(Hit::App);
+        let icons = (0..self.tray_icons.len()).map(Hit::TrayIcon);
+        let extra = self.extra.iter().map(|(c, _)| Hit::Extra(*c));
+        let cards = [
+            Hit::Start,
+            Hit::Search,
+            Hit::Media,
+            Hit::MediaBack,
+            Hit::MediaNext,
+            Hit::Tray,
+            Hit::Pc,
+            Hit::Language,
+            Hit::Volume,
+            Hit::Hdr,
+            Hit::Date,
+            Hit::Clock,
+        ];
+        let all = cards.into_iter().chain(apps).chain(icons).chain(extra);
+        let mut v: Vec<(f32, Hit)> = all
+            .filter_map(|h| Some((self.part(h).filter(|r| r.w > 0.0)?, h)))
+            .map(|(r, h)| (if self.upright { r.y } else { r.x }, h))
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.into_iter().map(|(_, h)| h).collect()
     }
 
     /// Where a part is; of one that is not shown, where the next best is.
@@ -480,6 +549,8 @@ impl Layout {
             Hit::App(i) => *self.apps.get(i)?,
             Hit::Media => self.media,
             Hit::Tray => self.tray,
+            Hit::TrayIcon(i) => *self.tray_icons.get(i)?,
+            Hit::Language => self.language,
             Hit::Pc => self.pc,
             Hit::Network => self.network,
             Hit::Volume => self.volume,
@@ -499,7 +570,9 @@ mod tests {
         Parts {
             apps: vec![(TILE, TILE); apps],
             media: 190.0,
+            tray_icons: 0,
             pc: 0.0,
+            language: false,
             volume: 70.0,
             hdr,
             date: 120.0,
@@ -561,6 +634,29 @@ mod tests {
         assert_eq!(with.len, without.len + HDR_W + GAP);
         assert_eq!(with.hit(with.hdr.x + 2.0, 20.0), Some(Hit::Hdr));
         assert_eq!(with.hit(with.date.x + 2.0, 20.0), Some(Hit::Date));
+    }
+
+    #[test]
+    fn icons_and_the_language_have_their_place_only_when_there_are_any() {
+        let plain = Layout::new(&parts(2, None), room(2000.0));
+        assert!(plain.tray_icons.is_empty() && plain.language.w == 0.0);
+        let mut p = parts(2, None);
+        (p.tray_icons, p.language) = (3, true);
+        let l = Layout::new(&p, room(2000.0));
+        assert_eq!(l.len, plain.len + 3.0 * TRAY_ICON + LANGUAGE_W + 2.0 * GAP);
+        assert_eq!(l.tray_icons[0].x, l.tray.right() + GAP);
+        assert_eq!(l.hit(l.tray_icons[2].x + 1.0, 20.0), Some(Hit::TrayIcon(2)));
+        assert_eq!(l.hit(l.language.x + 1.0, 20.0), Some(Hit::Language));
+        // They go where the user wants them.
+        p.order = vec![Card::Language, Card::Clock, Card::Icons];
+        let other = Layout::new(&p, room(2000.0));
+        assert!(other.language.x < other.clock.x && other.clock.x < other.tray_icons[0].x);
+        let stops = other.stops();
+        assert_eq!(stops.last(), Some(&Hit::TrayIcon(2)));
+        let stops = l.stops();
+        assert_eq!((stops[0], stops[1]), (Hit::Start, Hit::App(0)));
+        assert!(stops.contains(&Hit::TrayIcon(2)) && stops.contains(&Hit::Language));
+        assert!(!plain.stops().contains(&Hit::Language) && !stops.contains(&Hit::Pc));
     }
 
     #[test]

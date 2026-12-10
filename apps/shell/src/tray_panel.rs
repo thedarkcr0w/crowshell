@@ -2,8 +2,10 @@
 //! notification area (see `crow_win32::tray`), as a grid of icons with names.
 //!
 //! Its own window and handler, like the menu: the dock fills the [`Mailbox`] and posts [`SHOW`];
-//! the panel posts [`PICKED`] back with the app's index in `wparam` and `lparam` = 1 for a
-//! right-click. It takes focus while open and closes on a pick, Esc, or a click elsewhere.
+//! the panel posts [`PICKED`] back with the app's index in `wparam` and how it was clicked in
+//! `lparam` ([`click_of`]). It takes focus while open and closes on a pick, Esc, or a click
+//! elsewhere; after a click on a hosted icon only when no second one follows, as some apps
+//! open on a double click only.
 //! A right-click on a hosted icon (ADR-0004) keeps it open while the app shows its own menu;
 //! the dock posts [`HIDE`] when that menu closes or another app comes to the front.
 
@@ -13,11 +15,14 @@ use std::rc::Rc;
 use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Rect, Renderer, TextStyle};
 use crow_theme::*;
 use crow_win32::msg::*;
+use crow_win32::trayhost::Click;
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
 
 pub const SHOW: u32 = WM_APP + 50;
 pub const PICKED: u32 = WM_APP + 51;
 const FRAME: u32 = WM_APP + 52;
+/// No second click came.
+const T_CLICK: usize = 0x7A01;
 /// Closes the panel (the dock, after an app's menu closed).
 pub const HIDE: u32 = WM_APP + 53;
 
@@ -29,6 +34,21 @@ const HEADER: f32 = 34.0;
 const ICON: f32 = 32.0;
 const RADIUS: f32 = 16.0;
 const MARGIN: f32 = 20.0;
+
+/// How an icon was clicked, as [`PICKED`] tells it.
+const CLICKS: [Click; 6] = [
+    Click::Left,
+    Click::Right,
+    Click::Middle,
+    Click::Double,
+    Click::Enter,
+    Click::Menu,
+];
+
+pub fn click_of(lparam: isize) -> Click {
+    let i = usize::try_from(lparam).unwrap_or(0);
+    CLICKS.get(i).copied().unwrap_or(Click::Left)
+}
 
 pub struct App {
     pub name: Vec<u16>,
@@ -58,6 +78,8 @@ pub struct Panel {
     hosted: usize,
     /// An app's own menu is open over the panel: losing focus does not close it.
     menu_open: bool,
+    /// The hosted icon clicked a moment ago.
+    clicked: Option<usize>,
     apps: Vec<App>,
     reply_to: Option<Win>,
     rect: Option<PxRect>,
@@ -85,6 +107,7 @@ impl Panel {
             appear: Default::default(),
             hosted: 0,
             menu_open: false,
+            clicked: None,
             apps: Vec::new(),
             reply_to: None,
             rect: None,
@@ -131,6 +154,7 @@ impl Panel {
         self.apps = req.apps;
         self.hosted = req.hosted;
         self.menu_open = false;
+        self.clicked = None;
         self.reply_to = Some(req.reply_to);
         self.hover = None;
         let d = win.dpi();
@@ -148,6 +172,7 @@ impl Panel {
 
     fn hide(&mut self, win: Win) {
         self.appear.stop(win);
+        win.kill_timer(T_CLICK);
         if self.visible {
             self.visible = false;
             win.set_visible(false);
@@ -157,16 +182,63 @@ impl Panel {
         }
     }
 
-    fn pick(&mut self, win: Win, i: usize, right: bool) {
-        if right && i < self.hosted {
+    fn pick(&mut self, win: Win, i: usize, click: Click) {
+        let hosted = i < self.hosted;
+        let again = self.clicked.take() == Some(i);
+        win.kill_timer(T_CLICK);
+        let click = match click {
+            Click::Left if hosted && again => Click::Double,
+            c => c,
+        };
+        match click {
             // The app shows its own menu now; stay open behind it.
-            self.menu_open = true;
-        } else {
-            self.hide(win);
+            Click::Right | Click::Menu if hosted => self.menu_open = true,
+            // Perhaps the first click of two.
+            Click::Left if hosted => {
+                self.clicked = Some(i);
+                win.set_timer(T_CLICK, crow_win32::inputprefs::double_click_ms());
+            }
+            _ => self.hide(win),
         }
         if let Some(to) = self.reply_to {
-            to.post(PICKED, i, right as isize);
+            let how = CLICKS.iter().position(|c| *c == click).unwrap_or(0);
+            to.post(PICKED, i, how as isize);
         }
+    }
+
+    /// The arrow keys go through the icons, Enter clicks one, the menu key is the right
+    /// button. Whether the key was one of these.
+    fn key(&mut self, win: Win, k: u16) -> bool {
+        let n = self.apps.len();
+        let at = self.hover;
+        let step = |by: isize| match at {
+            None => (n > 0).then_some(0),
+            Some(i) => i.checked_add_signed(by).filter(|i| *i < n).or(at),
+        };
+        self.hover = match k {
+            k if k == VK_RIGHT.0 => step(1),
+            k if k == VK_LEFT.0 => step(-1),
+            k if k == VK_DOWN.0 => step(COLS as isize),
+            k if k == VK_UP.0 => step(-(COLS as isize)),
+            k if k == VK_TAB.0 && key_down(VK_SHIFT) => step(-1),
+            k if k == VK_TAB.0 => step(1),
+            k if k == VK_HOME.0 => (n > 0).then_some(0),
+            k if k == VK_END.0 => n.checked_sub(1),
+            // Return and Space; the menu key and Shift+F10.
+            0x0D | 0x20 | 0x5D | 0x79 => {
+                let menu = k == 0x5D || k == 0x79;
+                if k == 0x79 && !key_down(VK_SHIFT) {
+                    return false;
+                }
+                if let Some(i) = at {
+                    self.pick(win, i, if menu { Click::Menu } else { Click::Enter });
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        self.request_frame(win);
+        true
     }
 
     fn render(&mut self, win: Win) {
@@ -277,6 +349,13 @@ impl WindowHandler for Panel {
                 self.hide(win);
                 Some(0)
             }
+            WM_KEYDOWN | WM_SYSKEYDOWN if self.key(win, m.vkey()) => Some(0),
+            WM_TIMER if m.wparam == T_CLICK => {
+                win.kill_timer(T_CLICK);
+                self.clicked = None;
+                self.hide(win);
+                Some(0)
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = self.point(win, &m);
                 let h = self.tile_at(x, y);
@@ -286,10 +365,15 @@ impl WindowHandler for Panel {
                 }
                 Some(0)
             }
-            WM_LBUTTONUP | WM_RBUTTONUP => {
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 let (x, y) = self.point(win, &m);
+                let click = match m.id {
+                    WM_RBUTTONUP => Click::Right,
+                    WM_MBUTTONUP => Click::Middle,
+                    _ => Click::Left,
+                };
                 match self.tile_at(x, y) {
-                    Some(i) => self.pick(win, i, m.id == WM_RBUTTONUP),
+                    Some(i) => self.pick(win, i, click),
                     None => {
                         let (pw, ph) = self.panel_size();
                         if !Rect::new(MARGIN, MARGIN, pw, ph).contains(x, y) {

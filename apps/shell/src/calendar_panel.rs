@@ -36,6 +36,10 @@ pub const UNREAD: u32 = WM_APP + 85;
 const NOTES: u32 = WM_APP + 86;
 /// Windows' notification store changed.
 const STORE: u32 = WM_APP + 87;
+/// Messages were left with [`keep`].
+pub const KEPT_ONE: u32 = WM_APP + 88;
+/// So many messages of tray icons are kept.
+const MOST: usize = 20;
 /// The moment between a change and reading the list (several changes come together).
 const T_READ: usize = 0x4E01;
 const READ_MS: u32 = 400;
@@ -59,6 +63,25 @@ pub struct Request {
 }
 
 pub type Mailbox = Rc<RefCell<Option<Request>>>;
+
+/// A message an app showed at its tray icon, which Windows keeps no list of.
+pub struct Kept {
+    pub app: String,
+    pub image: Option<crow_render::Image>,
+    pub title: String,
+    pub text: String,
+    /// The app's program.
+    pub program: Option<String>,
+}
+
+thread_local! {
+    static KEPT: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Leaves a message for the panel, which is told with [`KEPT_ONE`].
+pub fn keep(k: Kept) {
+    KEPT.with_borrow_mut(|v| v.push(k));
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
@@ -110,6 +133,9 @@ pub struct Panel {
     /// From a change to the reading after it.
     read_ms: u32,
     read_armed: bool,
+    /// The messages of tray icons: how many there were, and whose they are.
+    last_own: u32,
+    programs: Vec<(u32, String)>,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -143,6 +169,8 @@ impl Panel {
             channel: channel(),
             read_ms: READ_MS,
             read_armed: false,
+            last_own: 0,
+            programs: Vec::new(),
             renderer: r,
             mailbox,
             surface: None,
@@ -334,15 +362,37 @@ impl Panel {
 
     fn pick_note(&mut self, win: Win, h: notes::Hit) {
         match h {
-            notes::Hit::Clear => self.read(win, Ask::Clear),
-            notes::Hit::Dismiss(id) => self.read(win, Ask::Remove(id)),
+            notes::Hit::Clear => {
+                self.forget(win, self.notes.own());
+                self.read(win, Ask::Clear);
+            }
+            notes::Hit::Dismiss(id) => self.forget(win, vec![id]),
+            notes::Hit::ClearApp(id) => self.forget(win, self.notes.same_app(id)),
+            notes::Hit::Open(id) if id & notes::OWN != 0 => {
+                // The app of a tray icon shows its window when it is started again.
+                let program = self.programs.iter().find(|p| p.0 == id);
+                if let Some(Err(e)) = program.map(|(_, p)| crow_win32::shell::open(p)) {
+                    eprintln!("message's app: {e}");
+                }
+                self.forget(win, vec![id]);
+                self.hide(win);
+            }
+            hit @ (notes::Hit::Open(id) | notes::Hit::Button(id, _))
+                if self.notes.does(id, hit.button()).is_some() =>
+            {
+                if let Some((app_id, what)) = self.notes.does(id, hit.button()) {
+                    self.read(win, Ask::Do { id, app_id, what });
+                }
+                self.hide(win);
+            }
+            notes::Hit::Button(..) => {}
             notes::Hit::Open(id) => {
                 if let Some(app) = self.notes.app_id(id)
                     && let Err(e) = crow_win32::shell::open_app(app)
                 {
                     eprintln!("notification's app: {e}");
                 }
-                self.read(win, Ask::Remove(id));
+                self.read(win, Ask::Remove(vec![id]));
                 self.hide(win);
             }
             notes::Hit::Allow => {
@@ -354,6 +404,52 @@ impl Panel {
                 self.hide(win);
             }
         }
+    }
+
+    /// Removes notifications, Windows' and others.
+    fn forget(&mut self, win: Win, ids: Vec<u32>) {
+        let (own, theirs): (Vec<u32>, Vec<u32>) =
+            ids.into_iter().partition(|id| id & notes::OWN != 0);
+        for id in &own {
+            self.notes.remove(*id);
+        }
+        self.programs.retain(|(id, _)| !own.contains(id));
+        if !theirs.is_empty() {
+            self.read(win, Ask::Remove(theirs));
+        }
+        if !own.is_empty() && self.visible {
+            self.place(win);
+            self.request_frame(win);
+        }
+    }
+
+    /// Takes the messages left by [`keep`].
+    fn take_kept(&mut self, win: Win) {
+        for k in KEPT.take() {
+            self.last_own += 1;
+            let id = notes::OWN | self.last_own;
+            let note = crow_win32::notify::Note {
+                id,
+                app_id: format!("message {}", k.app),
+                app: k.app,
+                title: k.title,
+                body: k.text,
+                time: notes::now(),
+                toast: None,
+            };
+            self.notes.add(note, k.image, &self.renderer, W);
+            if let Some(p) = k.program {
+                self.programs.push((id, p));
+            }
+        }
+        let old: Vec<u32> = self.notes.own().split_off(MOST.min(self.notes.own().len()));
+        self.forget(win, old);
+        if self.visible {
+            self.notes.mark_seen();
+            self.place(win);
+            self.request_frame(win);
+        }
+        self.tell();
     }
 
     /// Starts listening for notifications (the window was just created).
@@ -574,6 +670,10 @@ impl WindowHandler for Panel {
             }
             NOTES => {
                 self.found(win);
+                Some(0)
+            }
+            KEPT_ONE => {
+                self.take_kept(win);
                 Some(0)
             }
             SHOW => {

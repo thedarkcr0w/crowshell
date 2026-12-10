@@ -39,7 +39,49 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, PCWSTR, w};
 
+use crate::taskbarlist::Marks;
 use crate::{PxRect, Win};
+
+/// What the user does to an icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    Left,
+    /// The second click of a double click, after a [`Click::Left`].
+    Double,
+    Right,
+    Middle,
+    /// Enter, or the menu key, while the icon was chosen with the keyboard.
+    Enter,
+    Menu,
+}
+
+impl Click {
+    /// What an app hears that uses this version of the interface: mouse messages, and since
+    /// version 3 what they mean.
+    fn events(self, version: u32) -> Vec<u32> {
+        const WM_LBUTTONDOWN: u32 = 0x201;
+        const WM_LBUTTONUP: u32 = 0x202;
+        const WM_LBUTTONDBLCLK: u32 = 0x203;
+        const WM_RBUTTONDOWN: u32 = 0x204;
+        const WM_RBUTTONUP: u32 = 0x205;
+        const WM_MBUTTONDOWN: u32 = 0x207;
+        const WM_MBUTTONUP: u32 = 0x208;
+        const WM_CONTEXTMENU: u32 = 0x7B;
+        let new = version >= 3;
+        let (mut events, then) = match self {
+            Click::Enter if new => return vec![NIN_KEYSELECT],
+            Click::Menu if new => return vec![WM_CONTEXTMENU],
+            Click::Left | Click::Enter => (vec![WM_LBUTTONDOWN, WM_LBUTTONUP], NIN_SELECT),
+            Click::Double => (vec![WM_LBUTTONDBLCLK, WM_LBUTTONUP], NIN_SELECT),
+            Click::Right | Click::Menu => (vec![WM_RBUTTONDOWN, WM_RBUTTONUP], WM_CONTEXTMENU),
+            Click::Middle => return vec![WM_MBUTTONDOWN, WM_MBUTTONUP],
+        };
+        if new {
+            events.push(then);
+        }
+        events
+    }
+}
 
 /// One icon as the dock sees it.
 #[derive(Clone, Debug)]
@@ -48,6 +90,8 @@ pub struct HostedIcon {
     pub id: u64,
     pub tip: String,
     pub pid: u32,
+    /// Changes when the app changes its picture.
+    pub look: u64,
 }
 
 /// A message an app shows at its icon (`NIF_INFO`): a notification, in the old way.
@@ -70,6 +114,7 @@ struct Entry {
     tip: String,
     /// Our copy of the app's icon (`CopyIcon`), 0 for none.
     icon: isize,
+    look: u64,
     hidden: bool,
     pid: u32,
 }
@@ -88,6 +133,7 @@ impl Entry {
             let _ = unsafe { DestroyIcon(HICON(self.icon as *mut _)) };
         }
         self.icon = h;
+        self.look += 1;
     }
 }
 
@@ -123,6 +169,8 @@ thread_local! {
 pub struct TrayHost {
     shared: Shared,
     window: isize,
+    /// What apps put on their taskbar buttons, received on the same thread.
+    marks: Option<Marks>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -143,6 +191,7 @@ const NIF_INFO: u32 = 0x10;
 const NIF_GUID: u32 = 0x20;
 const NIS_HIDDEN: u32 = 0x1;
 const NIN_SELECT: u32 = WM_USER;
+const NIN_KEYSELECT: u32 = WM_USER + 1;
 const NIN_BALLOONTIMEOUT: u32 = WM_USER + 4;
 const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 /// Notification `wparam`: an app shows a message ([`TrayHost::take_balloon`]).
@@ -385,6 +434,7 @@ fn apply_notify_icon(state: &mut State, b: &[u8]) -> Applied {
                         version: 0,
                         tip: String::new(),
                         icon: 0,
+                        look: 0,
                         hidden: false,
                         pid: 0,
                     });
@@ -597,13 +647,13 @@ impl TrayHost {
             notify,
             ..State::default()
         }));
-        let (tx, rx) = std::sync::mpsc::channel::<crate::Result<isize>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Started>();
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("tray-host".into())
             .spawn(move || run(s, tx))
             .map_err(|_| crate::Error::from_thread())?;
-        let window = match rx.recv() {
+        let (window, marks) = match rx.recv() {
             Ok(Ok(h)) => h,
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -617,8 +667,14 @@ impl TrayHost {
         Ok(Self {
             shared,
             window,
+            marks,
             thread: Some(thread),
         })
+    }
+
+    /// What apps put on their taskbar buttons.
+    pub fn marks(&self) -> Option<&Marks> {
+        self.marks.as_ref()
     }
 
     /// Visible icons, in the order they were added.
@@ -634,6 +690,7 @@ impl TrayHost {
                 id: e.id,
                 tip: e.tip.clone(),
                 pid: e.pid,
+                look: e.look,
             })
             .collect()
     }
@@ -682,29 +739,19 @@ impl TrayHost {
         });
     }
 
-    /// Sends a click to the icon's app, as Explorer does, at the cursor. The app may then show
-    /// its menu or window; it is allowed to take the foreground.
-    pub fn click(&self, id: u64, right: bool) {
-        const WM_LBUTTONDOWN: u32 = 0x201;
-        const WM_LBUTTONUP: u32 = 0x202;
-        const WM_RBUTTONDOWN: u32 = 0x204;
-        const WM_RBUTTONUP: u32 = 0x205;
-        const WM_CONTEXTMENU: u32 = 0x7B;
-        self.tell(id, |version| {
-            let (mut events, then) = if right {
-                (vec![WM_RBUTTONDOWN, WM_RBUTTONUP], WM_CONTEXTMENU)
-            } else {
-                (vec![WM_LBUTTONDOWN, WM_LBUTTONUP], NIN_SELECT)
-            };
-            if version >= 3 {
-                events.push(then);
-            }
-            events
-        });
+    /// Sends a click to the icon's app, as Explorer does, at the cursor (or, from the
+    /// keyboard, at `at`). The app may then show its menu or window; it is allowed to take
+    /// the foreground.
+    pub fn click(&self, id: u64, click: Click, at: Option<(i32, i32)>) {
+        self.tell_at(id, at, |version| click.events(version));
     }
 
     /// Sends the icon's app the events `what` gives for its version of the interface.
     fn tell(&self, id: u64, what: impl FnOnce(u32) -> Vec<u32>) {
+        self.tell_at(id, None, what);
+    }
+
+    fn tell_at(&self, id: u64, at: Option<(i32, i32)>, what: impl FnOnce(u32) -> Vec<u32>) {
         let target = self.shared.lock().ok().and_then(|st| {
             st.icons
                 .iter()
@@ -718,8 +765,13 @@ impl TrayHost {
             return;
         }
         let mut pt = POINT::default();
-        // SAFETY: `pt` outlives the call.
-        let _ = unsafe { GetCursorPos(&mut pt) };
+        match at {
+            Some((x, y)) => pt = POINT { x, y },
+            None => {
+                // SAFETY: `pt` outlives the call.
+                let _ = unsafe { GetCursorPos(&mut pt) };
+            }
+        }
         // SAFETY: lets the app bring its menu or window to the front; it fails harmlessly if
         // this process may not grant it.
         let _ = unsafe { AllowSetForegroundWindow(pid) };
@@ -757,7 +809,10 @@ impl Drop for TrayHost {
     }
 }
 
-fn run(shared: Shared, tx: std::sync::mpsc::Sender<crate::Result<isize>>) {
+/// What the thread says once its windows are there: the host's, and the marks.
+type Started = crate::Result<(isize, Option<Marks>)>;
+
+fn run(shared: Shared, tx: std::sync::mpsc::Sender<Started>) {
     // SAFETY: a null module name returns this executable's handle.
     let hinstance = match unsafe { GetModuleHandleW(PCWSTR::null()) } {
         Ok(h) => h,
@@ -845,7 +900,11 @@ fn run(shared: Shared, tx: std::sync::mpsc::Sender<crate::Result<isize>>) {
             WINEVENT_OUTOFCONTEXT,
         )
     };
-    let _ = tx.send(Ok(own.0 as isize));
+    let notify = shared.lock().ok().and_then(|st| st.notify);
+    let marks = Marks::start(own, notify)
+        .inspect_err(|e| eprintln!("no progress on the dock's icons: {e}"))
+        .ok();
+    let _ = tx.send(Ok((own.0 as isize, marks)));
     // Running apps add their icons again; this time they reach us.
     broadcast_taskbar_created();
     let mut m = MSG::default();
@@ -1011,6 +1070,16 @@ mod tests {
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
         assert!(!host.icons().iter().any(|i| i.tip == "crowshell test icon"));
         drop(host);
+    }
+
+    #[test]
+    fn apps_hear_of_clicks_in_the_words_of_their_version() {
+        assert_eq!(Click::Left.events(0), [0x201, 0x202]);
+        assert_eq!(Click::Left.events(4), [0x201, 0x202, NIN_SELECT]);
+        assert_eq!(Click::Double.events(0), [0x203, 0x202]);
+        assert_eq!(Click::Right.events(4), [0x204, 0x205, 0x7B]);
+        assert_eq!(Click::Enter.events(4), [NIN_KEYSELECT]);
+        assert_eq!(Click::Menu.events(0), [0x204, 0x205]);
     }
 
     #[test]

@@ -7,6 +7,8 @@ named! {
         Media = "media",
         /// The background apps' chevron.
         Tray = "tray",
+        /// The icons of background apps that always show (`dock.tray_apps`).
+        Icons = "icons",
         /// Download and upload speed.
         Speed = "speed",
         /// The numbers about the PC ([`Meter`]); `dock.pc_info` switches them.
@@ -18,6 +20,8 @@ named! {
         Locks = "locks",
         /// A timer to work by.
         Focus = "focus",
+        /// The keyboard's language; `dock.language` switches it.
+        Language = "language",
         /// Network and volume.
         #[default]
         Status = "status",
@@ -398,7 +402,7 @@ mod tests {
     #[test]
     fn cards_move_past_those_that_are_there() {
         let mut c = Cards::default();
-        let there = |c: Card| !c.extra();
+        let there = |c: Card| !c.extra() && !matches!(c, Card::Icons | Card::Language);
         let order = |c: &Cards| c.order().filter(|c| there(*c)).collect::<Vec<_>>();
         c.shift(Card::Status, true, there); // past the batteries and all, to before the PC card
         use Card::*;

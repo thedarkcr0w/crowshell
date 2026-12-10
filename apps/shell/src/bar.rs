@@ -234,6 +234,10 @@ impl Dock {
         p.split = Some(pinned).filter(|n| bar.split && *n > 0 && *n < self.apps.items.len());
         p.no_start = !bar.start;
         p.no_tray = !there(Card::Tray);
+        if !there(Card::Icons) {
+            p.tray_icons = 0;
+        }
+        p.language &= there(Card::Language);
         if bar.search {
             p.search = if up { TILE } else { SEARCH_W };
         }

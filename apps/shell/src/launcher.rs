@@ -1417,6 +1417,29 @@ impl Launcher {
         }
     }
 
+    /// Ctrl+Shift+Enter: starts a program as an administrator (Windows asks). Anything else
+    /// opens as usual.
+    fn launch_as_admin(&mut self, win: Win, result: usize) {
+        let what = match self.model.parsing(result) {
+            Some(p) if p.starts_with("file:") && p.to_lowercase().ends_with(".exe") => {
+                p["file:".len()..].to_string()
+            }
+            Some(p)
+                if ["file:", "uri:", "calc:", "crowshell:"]
+                    .iter()
+                    .any(|k| p.starts_with(k)) =>
+            {
+                return self.launch(win, result);
+            }
+            Some(p) => format!("shell:AppsFolder\\{p}"),
+            None => return,
+        };
+        self.hide(win);
+        if let Err(e) = shell::run_as(&what, "") {
+            crate::failed(&what, &e);
+        }
+    }
+
     /// Ctrl+Enter on a file: opens its folder in Files (or File Explorer).
     fn reveal(&mut self, win: Win, result: usize) {
         let Some(path) = self
@@ -1656,7 +1679,9 @@ impl WindowHandler for Launcher {
                         return Some(0);
                     }
                     let sel = self.model.selected;
-                    if key_down(VK_CONTROL) {
+                    if key_down(VK_CONTROL) && key_down(VK_SHIFT) {
+                        self.launch_as_admin(win, sel);
+                    } else if key_down(VK_CONTROL) {
                         self.reveal(win, sel);
                     } else {
                         self.launch(win, sel);

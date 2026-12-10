@@ -129,6 +129,7 @@ impl Banner {
             title: b.title,
             body: b.text,
             time: notes::now(),
+            toast: None,
         };
         self.balloon_gone(false);
         self.notes.add(note, b.image, &self.renderer, W);
@@ -276,17 +277,25 @@ impl WindowHandler for Banner {
                     self.balloon_gone(matches!(hit, Hit::Open(_)));
                     self.hide(win);
                 }
+                Some(hit @ (Hit::Open(id) | Hit::Button(id, _)))
+                    if self.notes.does(id, hit.button()).is_some() =>
+                {
+                    if let Some((app_id, what)) = self.notes.does(id, hit.button()) {
+                        self.read(win, Ask::Do { id, app_id, what });
+                    }
+                    self.hide(win);
+                }
                 Some(Hit::Open(id)) => {
                     if let Some(app) = self.notes.app_id(id)
                         && let Err(e) = crow_win32::shell::open_app(app)
                     {
                         eprintln!("notification's app: {e}");
                     }
-                    self.read(win, Ask::Remove(id));
+                    self.read(win, Ask::Remove(vec![id]));
                     self.hide(win);
                 }
                 Some(Hit::Dismiss(id)) => {
-                    self.read(win, Ask::Remove(id));
+                    self.read(win, Ask::Remove(vec![id]));
                     self.hide(win);
                 }
                 _ => {}

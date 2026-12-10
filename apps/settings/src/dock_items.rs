@@ -135,6 +135,16 @@ fn about(card: Card) -> (char, &'static str, &'static str) {
     match card {
         Card::Media => ('\u{E768}', "What's playing", "While something plays"),
         Card::Tray => ('\u{E70E}', "Background apps", "The arrow that shows them"),
+        Card::Icons => (
+            '\u{E7C4}',
+            "Icons of background apps",
+            "Those chosen below, always",
+        ),
+        Card::Language => (
+            '\u{E765}',
+            "Keyboard language",
+            "Where there is more than one keyboard",
+        ),
         Card::Speed => ('\u{E896}', "Network speed", "Upload and download, now"),
         Card::Pc => (
             '\u{E9D9}',
@@ -177,6 +187,7 @@ fn name(m: Meter) -> &'static str {
 fn shows(s: &Settings, card: Card) -> bool {
     match card {
         Card::Pc => s.pc_info,
+        Card::Language => s.language,
         _ => s.bar.cards.shows(card),
     }
 }
@@ -563,6 +574,10 @@ impl Items {
             }
             _ => match card(CARD) {
                 Some(Card::Pc) => s.pc_info = !s.pc_info,
+                Some(Card::Language) => {
+                    s.language = !s.language;
+                    s.bar.cards.show(Card::Language, true);
+                }
                 Some(c) => {
                     let on = !s.bar.cards.shows(c);
                     s.bar.cards.show(c, on);
@@ -609,9 +624,11 @@ mod tests {
         assert!(s.bar.cards.shows(Card::Speed));
         assert!(items.click(CARD + at(Card::Pc), &mut s) && !s.pc_info);
         assert!(items.click(CARD + at(Card::Pc), &mut s) && s.pc_info);
+        assert!(items.click(CARD + at(Card::Language), &mut s) && !s.language);
+        assert!(items.click(CARD + at(Card::Language), &mut s) && s.language);
         assert!(items.click(LATER + at(Card::Speed), &mut s));
         let order: Vec<Card> = s.bar.cards.order().filter(|c| shows(&s, *c)).collect();
-        assert_eq!(order[2..4], [Card::Pc, Card::Speed]);
+        assert_eq!(order[3..5], [Card::Pc, Card::Speed]);
         assert!(items.click(EARLIER + at(Card::Speed), &mut s));
         assert!(items.click(CARD + at(Card::Speed), &mut s));
         assert_eq!(s, usual);
