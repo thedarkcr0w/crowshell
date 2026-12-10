@@ -142,7 +142,7 @@ impl Session {
 
     pub fn save(&self) {
         if let Some(p) = Self::path() {
-            let _ = std::fs::write(p, self.to_text());
+            let _ = crow_win32::saving::whole_with(&p, self.to_text().as_bytes());
         }
     }
 }

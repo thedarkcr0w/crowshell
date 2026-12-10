@@ -542,3 +542,107 @@ fn what_was_painted_for_another_size_is_no_news() {
     t.feed(b"\x1b[2;1H1\r\n2\r\n3");
     assert_eq!((screen(&t), t.back()), ("2|3".into(), 4));
 }
+
+/// Anything at all that a program may write, in windows of any size.
+#[test]
+fn nonsense_does_no_harm() {
+    let mut x = 0x2545_F491u32;
+    let mut next = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x as usize % n
+    };
+    let texts = [
+        "a",
+        "word ",
+        "中",
+        "😀",
+        "e\u{301}",
+        "👨\u{200D}👩",
+        "❤\u{FE0F}",
+        "\r\n",
+        "\n",
+        "\r",
+        "\t",
+        "\x08",
+        "\x0e",
+        "\x0f",
+        "\x1b(0",
+        "\x1b)0",
+        "\x1b#8",
+        "\x1b7",
+        "\x1b8",
+        "\x1bM",
+        "\x1bD",
+        "\x1bE",
+        "\x1bH",
+        "\x1bc",
+        "\x1b[!p",
+        "\x1b]8;;http://x\x07",
+        "\x1b]8;;\x07",
+        "\x1b]4;1;#123456\x07",
+        "\x1b]133;A\x07",
+        "\x1b]133;C\x07",
+        "\x1b]52;c;YQ==\x07",
+        "\x1b]9;4;1;250\x07",
+        "\x1b]2;x\x1b\\",
+        "\x1b]7;file://h/C:/%zz\x07",
+        "\x1bP$qm\x1b\\",
+        "\x1bP+q544e\x1b\\",
+        "\x1b]10;?\x07",
+        "\x1b]104\x07",
+    ];
+    for round in 0..300 {
+        let mut t = Term::new(1 + next(40), next(12));
+        t.joining = round % 2 == 0;
+        t.follow_size = round % 3 == 0;
+        t.set_limit(1 + next(60));
+        for _ in 0..400 {
+            match next(12) {
+                0..4 => t.feed(texts[next(texts.len())].as_bytes()),
+                4..8 => {
+                    let numbers = [
+                        0, 1, 2, 3, 5, 7, 25, 47, 999, 1000, 1002, 1006, 1049, 2004, 2026, 65_535,
+                    ];
+                    let mut s = String::from("\x1b[");
+                    s.push_str(["", "", "", "?", ">", "="][next(6)]);
+                    for i in 0..next(5) {
+                        if i > 0 {
+                            s.push_str([";", ";", ":"][next(3)]);
+                        }
+                        let n = if next(3) == 0 {
+                            numbers[next(16)]
+                        } else {
+                            next(14)
+                        };
+                        s.push_str(&n.to_string());
+                    }
+                    s.push_str(["", "", "", " ", "$", "!"][next(6)]);
+                    s.push((0x40 + next(0x3F) as u8) as char);
+                    t.feed(s.as_bytes());
+                }
+                8 => {
+                    let b: Vec<u8> = (0..next(30)).map(|_| next(256) as u8).collect();
+                    t.feed(&b);
+                }
+                9 => t.resize(next(50), next(14)),
+                10 => t.settling = next(2) == 0,
+                _ => {
+                    let at = (t.first_line() + next(30), next(50));
+                    let _ = crate::find::link(&t, at);
+                    let _ = crate::find::word(&t, at);
+                    let _ = crate::find::line(&t, at);
+                    let _ = t.text(at, (t.first_line() + next(90), next(50)));
+                    let _ = t.block(at, (t.first_line() + next(9), next(50)));
+                }
+            }
+            let (cols, rows) = t.size();
+            assert!(t.cursor.0 < rows && t.cursor.1 < cols, "{:?}", t.cursor);
+            assert!(t.screen.len() == rows && t.screen.iter().all(|l| l.len() == cols));
+            t.take_responses();
+        }
+        let _ = t.everything();
+        let _ = crate::find::all(&t, "a", false);
+    }
+}
