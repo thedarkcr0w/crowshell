@@ -95,7 +95,7 @@ impl Page {
             self.key = key;
             laid.clear();
         }
-        if laid.len() > 2 * d.paras.len() + 64 {
+        if laid.len() > d.paras.len() + 32 {
             let there: std::collections::HashSet<_> = d.paras.iter().map(Rc::as_ptr).collect();
             laid.retain(|k, _| there.contains(k));
         }
