@@ -103,7 +103,7 @@ impl WindowClass {
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
         // The program's own icon, resource 1 (build/resources.rs); none is not an error.
         // SAFETY: an integer resource id in the form the API documents; the icon is shared.
-        let icon = unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)) };
+        let icon = unsafe { LoadIconW(Some(hinstance), PCWSTR(core::ptr::without_provenance(1))) };
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: if double_clicks {
