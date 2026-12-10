@@ -4421,6 +4421,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             NOTIFY_NETWORK => {
+                self.look_for_adapters();
                 let now = crow_win32::network::current();
                 if now != self.dock.network {
                     self.dock.network = now;

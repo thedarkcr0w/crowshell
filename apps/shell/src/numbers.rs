@@ -418,6 +418,16 @@ impl App {
         }
     }
 
+    /// The network changed: its speed may be another adapter's.
+    pub(crate) fn look_for_adapters(&mut self) {
+        if let Some(c) = &mut self.pc_counters {
+            c.network_changed();
+        }
+        if let Some(n) = &mut self.numbers.net {
+            n.network_changed();
+        }
+    }
+
     /// The timer went off.
     pub(crate) fn numbers_due(&mut self, win: Win) {
         let pc = self.settings.pc_info;
