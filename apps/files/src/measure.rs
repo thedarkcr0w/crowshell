@@ -25,8 +25,6 @@ pub const STEP: u32 = msg::WM_APP + 20;
 pub const PAINT: u32 = msg::WM_APP + 21;
 
 pub struct Measure {
-    /// Where the displays end: everything is to the right of it.
-    pub left: i32,
     count: usize,
     /// How long it stays at the end, for a look from outside.
     look_ms: u32,
@@ -57,6 +55,7 @@ pub fn displays() -> Vec<(MonitorRects, bool)> {
     all
 }
 
+/// Where the displays end: everything is to the right of it.
 pub fn left() -> i32 {
     let all = monitor::all();
     all.iter().map(|(m, _)| m.monitor.right).max().unwrap_or(0)
@@ -69,7 +68,6 @@ impl Measure {
         let mut asked = asked.split(',').map(|n| n.parse().unwrap_or(0u32));
         let count = asked.next().unwrap_or(0) as usize;
         Some(Self {
-            left: left(),
             count,
             look_ms: asked.next().unwrap_or(2).saturating_mul(1000),
             running: false,

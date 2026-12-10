@@ -2698,6 +2698,8 @@ struct App {
     /// The desktop's own menu, and whether it is to be shown when it has been read.
     desk_menu: desk_menu::DeskMenu,
     desk_menu_wanted: bool,
+    /// The wallpapers below the desktop's icons, without Explorer.
+    walls: Option<desktop::Walls>,
     /// Desktop mode, being measured.
     measure: Option<measure::Measure>,
     /// Text of the name being changed on the desktop is being selected with the mouse.
@@ -3957,7 +3959,10 @@ impl App {
             return;
         };
         // Being measured: out of sight.
-        let off = self.measure.as_ref().map_or(0, |t| t.left - m.left);
+        let off = self
+            .measure
+            .as_ref()
+            .map_or(0, |_| measure::left() - m.left);
         win.set_rect_px(m.left + off, m.top, m.right + off, m.bottom);
         let d = win.dpi();
         self.model.lay_desk(m, &all, d);
@@ -4247,7 +4252,7 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
-            WM_DPICHANGED => {
+            WM_DPICHANGED if !self.model.desktop => {
                 if let Some((l, t, r, b)) = m.dpi_changed_rect() {
                     win.set_rect_px(l, t, r, b);
                 }
@@ -4574,7 +4579,11 @@ impl WindowHandler for App {
             // The desktop has no path bar, tabs or filter, and isn't closed by keys (the dock
             // closes it with a posted WM_CLOSE).
             WM_SYSCOMMAND if self.model.desktop && (m.wparam & 0xFFF0) == 0xF060 => Some(0),
-            WM_DISPLAYCHANGE if self.model.desktop => {
+            // Another scale may come without the other message.
+            WM_DISPLAYCHANGE | WM_DPICHANGED if self.model.desktop => {
+                if let Some(Err(e)) = self.walls.as_mut().map(desktop::Walls::fit) {
+                    eprintln!("no wallpaper on a new display: {e}");
+                }
                 self.place_desktop(win);
                 Some(0)
             }
@@ -5030,12 +5039,11 @@ fn run_desktop() -> crow_win32::Result<()> {
         .map(PathBuf::from)
         .ok_or_else(crow_win32::Error::empty)?;
     let alone = measure.is_some() || crow_win32::taskbar::primary().is_none();
-    let (name, wall_name) = match measure {
-        Some(_) => (measure::CLASS, measure::WALL_CLASS),
-        None => (desktop::CLASS, desktop::WALL_CLASS),
+    let name = match measure {
+        Some(_) => measure::CLASS,
+        None => desktop::CLASS,
     };
     let class = WindowClass::register_with(name, true)?;
-    let wall_class = WindowClass::register(wall_name)?;
     // From the bottom up: the wallpapers, the windows wallpaper apps look for, the icons.
     let host = if alone && measure.is_none() {
         crow_win32::desktop_host::Host::start()
@@ -5044,12 +5052,9 @@ fn run_desktop() -> crow_win32::Result<()> {
     } else {
         None
     };
-    let walls = if measure.is_some() {
-        desktop::test_walls(&wall_class)?
-    } else if alone {
-        desktop::walls(&wall_class)?
-    } else {
-        Vec::new()
+    let walls = match alone {
+        true => Some(desktop::Walls::new(measure.is_some())?),
+        false => None,
     };
     let opts = WindowOptions {
         title: "Desktop".into(),
@@ -5088,6 +5093,7 @@ fn run_desktop() -> crow_win32::Result<()> {
         dragging: false,
         drag_from: (0, 0),
         dragged: Vec::new(),
+        walls,
         measure,
         selecting_text: false,
         moving: false,
@@ -5113,8 +5119,7 @@ fn run_desktop() -> crow_win32::Result<()> {
         crow_win32::desktop_host::announce();
     }
     msg::run_message_loop();
-    drop(window);
-    drop(walls);
+    drop(window); // and the wallpapers
     drop(host);
     Ok(())
 }
@@ -5149,6 +5154,7 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         dragging: false,
         drag_from: (0, 0),
         dragged: Vec::new(),
+        walls: None,
         measure: None,
         selecting_text: false,
         moving: false,
