@@ -156,6 +156,9 @@ pub enum Action {
     /// Caps Lock or Num Lock was pressed (told while [`set_lock_keys`] is on; the key goes on
     /// to Windows).
     LockKey,
+    /// Win and the key left of 1 (taken while [`set_terminal`] is on): the terminal that
+    /// slides down.
+    Terminal,
     /// Win+L: lock. Not left to Windows: pressing it for the user (the replay) may not count.
     Lock,
     /// The words in a part of the screen, a film of it.
@@ -229,6 +232,7 @@ impl Action {
             43 => Action::ReadText,
             44 => Action::Film,
             45 => Action::FilmNow,
+            47 => Action::Terminal,
             100..=109 => Action::DockApp((w - 100) as u8),
             120..=129 => Action::NewWindow((w - 120) as u8),
             _ => return None,
@@ -299,6 +303,7 @@ impl Action {
             Action::ReadText => 43,
             Action::Film => 44,
             Action::FilmNow => 45,
+            Action::Terminal => 47,
             Action::DockApp(i) => 100 + (i as usize).min(9),
             Action::NewWindow(i) => 120 + (i as usize).min(9),
         }
@@ -357,7 +362,8 @@ impl Action {
             0x30 => Some(Action::DockApp(9)),  // 0
             0x55 => Some(Action::Accessibility), // U
             0x13 => Some(Action::About),       // Pause
-            0xBB | 0x6B => Some(Action::MagnifyIn), // +
+            vk if vk == TERMINAL.load(Ordering::SeqCst) => Some(Action::Terminal),
+            0xBB | 0x6B => Some(Action::MagnifyIn),  // +
             0xBD | 0x6D => Some(Action::MagnifyOut), // -
             VK_ESC if crate::magnify::running() => Some(Action::MagnifyOff),
             0x24 if SNAP.load(Ordering::SeqCst) => Some(Action::OnlyThis), // Home
@@ -702,6 +708,21 @@ fn changes_language(vk: u32, shift: bool, alt: bool, ctrl: bool, win: bool) -> b
 /// Explorer is not running: with it, Windows' Snap (and Snap Assist) is better.
 pub fn set_snap(on: bool) {
     SNAP.store(on, Ordering::SeqCst);
+}
+
+/// The key left of 1 while Win and it are the terminal's, or 0.
+static TERMINAL: AtomicU32 = AtomicU32::new(0);
+
+/// Takes Win and the key left of 1 (` on a US keyboard) for the terminal that slides down,
+/// or leaves them to Windows.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapvirtualkeyw>
+pub fn set_terminal(on: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK, MapVirtualKeyW};
+    // The place of that key, whatever character is on it.
+    const LEFT_OF_ONE: u32 = 0x29;
+    // SAFETY: a plain query.
+    let vk = unsafe { MapVirtualKeyW(LEFT_OF_ONE, MAPVK_VSC_TO_VK) };
+    TERMINAL.store(if on { vk } else { 0 }, Ordering::SeqCst);
 }
 /// `CROWSHELL_DEBUG`: trace the Windows key decisions to stderr.
 static TRACE: AtomicBool = AtomicBool::new(false);
@@ -1334,11 +1355,11 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=46).chain(60..=73).chain(100..=109).chain(120..=129) {
+        for w in (0..=47).chain(60..=73).chain(100..=109).chain(120..=129) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(47), None);
+        assert_eq!(Action::from_wparam(48), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));

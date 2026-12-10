@@ -172,6 +172,7 @@ macro_rules! named {
 }
 
 pub mod bar; // after the macro it uses
+pub mod terminal;
 
 named! {
     /// The edge of the screen the dock is on.

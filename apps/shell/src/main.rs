@@ -1207,6 +1207,7 @@ impl App {
     fn apply_win_key(&mut self, win: Win) {
         let want = self.settings.win_key && self.launcher.is_some();
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
+        crow_win32::winkey::set_terminal(crow_config::terminal::Terminal::load().quake);
         match (&self.win_key, want) {
             (None, true) => match crow_win32::winkey::WinKey::start(win, NOTIFY_WINKEY) {
                 Ok(k) => {
@@ -2675,6 +2676,7 @@ impl App {
         self.refresh_tray_icons(win);
         self.refresh_language(win, false);
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
+        crow_win32::winkey::set_terminal(crow_config::terminal::Terminal::load().quake);
         self.apply_tricks(win);
         self.apply_multitask(win);
         self.apply_snapping(win);
@@ -4641,6 +4643,16 @@ impl WindowHandler for App {
                         companion("crowshell-settings.exe system", "ms-settings:about");
                     }
                     Some(Action::LockKey) => self.lock_key(win),
+                    Some(Action::Terminal) => {
+                        match Hwnd::find_by_class("CrowShell.Terminal.Quake") {
+                            Some(h) => {
+                                h.allow_foreground();
+                                let toggle = msg::register("CrowShell.Terminal.Toggle");
+                                h.post(toggle, 0, 0);
+                            }
+                            None => companion("crowshell-terminal.exe --quake", ""),
+                        }
+                    }
                     Some(Action::Lock) => {
                         if let Err(e) = crow_win32::session::lock() {
                             eprintln!("could not lock: {e}");
