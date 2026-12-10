@@ -285,9 +285,18 @@ fn snapshot_theme(kit: &Kit, out: &str, name: &str, d: u32) -> crow_win32::Resul
     s.work = s.whole;
     s.work.bottom -= 48 * d as i32 / 96;
     let items = t.items(&s, d);
+    // CROWSHELL_SNAPSHOT_WALLPAPER=file: over that picture instead of the theme's own.
+    let wall = std::env::var("CROWSHELL_SNAPSHOT_WALLPAPER")
+        .ok()
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|b| kit.r.decode_bytes(&b, size.0.max(size.1) as u32).ok())
+        .and_then(|p| kit.r.image_from_pixels(&p, 96.0).ok());
     kit.r.snapshot(size.0 as u32, size.1 as u32, 96, out, |c| {
         let r = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-        t.scene.draw(c, r);
+        match &wall {
+            Some(w) => c.image(w, r, 1.0),
+            None => t.scene.draw(c, r),
+        }
         themes::draw(c, kit, &items, &s, d, r);
     })?;
     println!("gadgets snapshot {out}");

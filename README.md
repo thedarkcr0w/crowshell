@@ -4,13 +4,13 @@ Windows UI sucks. It has always sucked, and it has gotten worse with each new ve
 
 I make this for my own machines. I also plan to make a custom Windows ISO that strips out the original Windows UI and puts this shell in its place. **Coming soon.**
 
-![The CrowShell desktop with the Aurora theme](docs/images/desktop.webp)
+![My desktop with CrowShell](docs/images/desktop.webp)
 
 CrowShell replaces the taskbar, Start menu, desktop, File Explorer, Settings, Control Panel, Task Manager and pretty much every other program that comes with Windows 11. Explorer doesn't even have to be running. Everything is written from scratch in Rust and looks like it belongs together.
 
 **Jump to:** [How fast it is](#how-fast-it-is) · [What it brings back](#what-it-brings-back) · [What's new](#whats-new) · [Everything that gets replaced](#everything-that-gets-replaced) · [Shortcuts](#shortcuts) · [Install](#install) · [What doesn't work yet](#what-doesnt-work-yet)
 
-![Files and Player open on the desktop](docs/images/windows.webp)
+![Files and Photos open on my desktop](docs/images/windows.webp)
 
 ## How fast it is
 
@@ -47,23 +47,16 @@ Clocks, calendars, notes, CPU/GPU/RAM/disk/network meters, a music player, visua
 
 There are 14 clocks, 7 visualizers and 11 PC meters that come in 7 styles. If you ever used Rainmeter, the 8 themes give you a finished desktop in one click, and you can save and share your own.
 
+Some of the themes on my own wallpapers:
+
 | | |
 |---|---|
-| ![Neon theme](docs/images/theme-neon.webp) | ![Paper theme](docs/images/theme-paper.webp) |
-| **Neon** | **Paper** |
-| ![Studio theme](docs/images/theme-studio.webp) | ![Choosing a theme](docs/images/gadgets-themes.webp) |
-| **Studio** | Pick a theme, click once |
-
-<table>
-<tr>
-<td width="68%"><img src="docs/images/gadgets-clocks.webp" alt="Some of the clocks"></td>
-<td width="32%"><img src="docs/images/gadgets-sidebar.webp" alt="The sidebar with PC meters"></td>
-</tr>
-<tr>
-<td>Some of the clocks</td>
-<td>The sidebar</td>
-</tr>
-</table>
+| ![Neon theme](docs/images/gadgets-neon.webp) | ![Studio theme](docs/images/gadgets-studio.webp) |
+| **Neon** | **Studio** |
+| ![Aurora theme](docs/images/gadgets-aurora.webp) | ![Mono theme](docs/images/gadgets-mono.webp) |
+| **Aurora** | **Mono** |
+| ![Retro 7 theme](docs/images/gadgets-retro.webp) | ![Choosing a theme](docs/images/gadgets-themes.webp) |
+| **Retro 7**, like it was in 2009 | Pick one, click once |
 
 ### Sticky Notes
 
@@ -101,11 +94,11 @@ Luna, Royale Noir, Aero and more. One click changes the wallpaper, colors, sound
 
 ### The games
 
-Solitaire, FreeCell, Spider, Minesweeper, Hearts and Pinball. No ads and no subscription for solitaire.
+Solitaire, FreeCell, Spider, Minesweeper and Hearts. No ads and no subscription for solitaire.
 
 | | |
 |---|---|
-| ![Solitaire](docs/images/game-solitaire.webp) | ![Pinball](docs/images/game-pinball.webp) |
+| ![Solitaire](docs/images/game-solitaire.webp) | ![FreeCell](docs/images/game-freecell.webp) |
 | ![Hearts](docs/images/game-hearts.webp) | ![Minesweeper](docs/images/game-minesweeper.webp) |
 
 ### A proper media player
@@ -146,7 +139,7 @@ Starts as a small floating bar. Everything on it can be switched on, off or move
 
 It can float or fill the whole edge, sit on any side of the screen and show up on every monitor.
 
-![The dock with app names, speeds, meters and batteries](docs/images/dock-names.webp)
+![The dock with app names](docs/images/dock-names.webp)
 
 ![Launcher, quick settings, emoji, Run, notifications and calendar](docs/images/panels.webp)
 
@@ -158,7 +151,7 @@ Set your fans from Settings. Make groups, name them ("Front Intake"), then pick 
 
 Graphics card fans work on NVIDIA. Motherboard fans work on Gigabyte boards without installing anything, and on others if you have PawnIO or LibreHardwareMonitor.
 
-![Fan curve](docs/images/settings-fans.webp)
+![My fans](docs/images/settings-fans.webp)
 
 ### RGB, mouse and keyboard
 
@@ -178,9 +171,7 @@ Every power setting Windows has, including the ones it hides, with an explanatio
 
 A local AI that helps with problems on your PC. It looks at your hardware and tells you which model to get, or it connects to one that runs on another PC in your house. Nothing leaves your network. It can only look; anything it wants to change is a button you have to press. Off by default.
 
-| | |
-|---|---|
-| ![Asking about the sound](docs/images/pc-helper.webp) | ![Choosing a model](docs/images/settings-agents.webp) |
+![The model it picked for my PC](docs/images/settings-agents.webp)
 
 ### Color picker
 
@@ -219,7 +210,7 @@ Win+Shift+C, click anywhere and the color is copied. The editor shows it in ever
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/files.webp" alt="Files with the preview pane"><br><b>Files.</b> Tabs, preview, search in subfolders, ZIPs and phones as folders, undo for almost everything.</td>
+<td width="50%"><img src="docs/images/files.webp" alt="Files with the preview pane"><br><b>Files.</b> Tabs, preview, search in subfolders, ZIPs and phones as folders, undo for almost everything. Copying shows the speed and time left, and lets you pause.</td>
 <td width="50%"><img src="docs/images/tasks.webp" alt="Tasks on its Performance page"><br><b>Tasks.</b> What Task Manager has, plus sensors, network connections, loaded libraries and a process tree.</td>
 </tr>
 <tr>
@@ -227,7 +218,7 @@ Win+Shift+C, click anywhere and the color is copied. The editor shows it in ever
 <td><img src="docs/images/photos.webp" alt="Editing a picture in Photos"><br><b>Photos.</b> Opens fast, zooms smoothly, crops and fixes colors.</td>
 </tr>
 <tr>
-<td><img src="docs/images/paint.webp" alt="Paint"><br><b>Paint.</b> Brushes, shapes, text, crop, undo. No AI buttons.</td>
+<td><img src="docs/images/paint.webp" alt="A picture open in Paint"><br><b>Paint.</b> Brushes, shapes, text, crop, undo. No AI buttons.</td>
 <td><img src="docs/images/tasks-sensors.webp" alt="Sensors"><br><b>Sensors.</b> Now, lowest, highest, average, and a log to CSV.</td>
 </tr>
 <tr>
@@ -235,10 +226,6 @@ Win+Shift+C, click anywhere and the color is copied. The editor shows it in ever
 <td><img src="docs/images/charmap.webp" alt="Character map"><br><b>Character map.</b> Search any symbol by its name.</td>
 </tr>
 </table>
-
-Copying files shows the speed, the time left and one question for everything that clashes:
-
-<img src="docs/images/files-copy.webp" alt="Copying files" width="420">
 
 ## Shortcuts
 
@@ -288,7 +275,7 @@ I'm still working on this every day, and a lot of it is fresh and barely tested.
 - Printing and scanning have never met a real printer or scanner.
 - The custom ISO.
 
-Want to know how it's built? [AGENTS.md](AGENTS.md) explains the code, [docs/spec](docs/spec) has the plan and [docs/adr](docs/adr) the decisions. The pictures here are drawn by the programs themselves, with made-up files and songs.
+Want to know how it's built? [AGENTS.md](AGENTS.md) explains the code, [docs/spec](docs/spec) has the plan and [docs/adr](docs/adr) the decisions. The pictures are from my own PC, drawn by the programs themselves. I have no music on it, so the songs are made up, and so are the sticky notes.
 
 ## License
 

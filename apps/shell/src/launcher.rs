@@ -1837,7 +1837,15 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
                 });
             }
         }
-        Err(_) => shell::installed_apps(px, |a| model.add(a))?,
+        // CROWSHELL_SNAPSHOT_WITHOUT=word: not the apps with it in their name.
+        Err(_) => {
+            let without = std::env::var("CROWSHELL_SNAPSHOT_WITHOUT").unwrap_or_default();
+            shell::installed_apps(px, |a| {
+                if without.is_empty() || !a.name.contains(&without) {
+                    model.add(a);
+                }
+            })?;
+        }
     }
     model.loading = false;
     model.set_query(query);
