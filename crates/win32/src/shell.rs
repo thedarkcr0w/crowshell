@@ -217,6 +217,39 @@ pub fn run(program: &str, args: &str) -> crate::Result<()> {
     }
 }
 
+/// Runs `program` with `args` as [`run`] does, and waits until it ends, but no longer than
+/// `limit`. Worker threads only.
+pub fn run_and_wait(program: &str, args: &str, limit: std::time::Duration) -> crate::Result<()> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    use windows::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS;
+    if crate::explorerless::instead(program, args)?.is_some() {
+        return run(program, args);
+    }
+    let program = crate::wide(program);
+    let params = crate::wide(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: QUIET | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(program.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    let ms = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: `info` and the strings outlive the call; the process handle, where there is
+    // one, is ours, waited for and closed once.
+    unsafe {
+        ShellExecuteExW(&mut info)?;
+        if !info.hProcess.is_invalid() {
+            WaitForSingleObject(info.hProcess, ms);
+            let _ = CloseHandle(info.hProcess);
+        }
+    }
+    Ok(())
+}
+
 /// Runs `program` elevated: Windows shows its UAC prompt (`runas` verb), nothing is bypassed.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw>
 pub fn run_as(program: &str, args: &str) -> crate::Result<()> {

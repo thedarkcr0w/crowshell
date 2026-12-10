@@ -112,7 +112,7 @@ fn parse_theme(text: &str) -> ThemeFile {
 }
 
 /// A name that is in a library: "@%SystemRoot%\System32\themeui.dll,-2060".
-pub(crate) fn resolve_name(name: &str) -> Option<String> {
+pub fn resolve_name(name: &str) -> Option<String> {
     if !name.starts_with('@') {
         return Some(name.to_string()).filter(|n| !n.is_empty());
     }

@@ -338,6 +338,13 @@ fn exact(table: &[(&str, Place)], what: &str) -> Option<Place> {
 /// line. (Pure; unit tested.)
 pub(crate) fn ours(program: &str, args: &str) -> Option<(&'static str, String)> {
     let told = args.trim();
+    // Windows' themes, whose own window is one of its Settings'.
+    let file = program.trim().trim_matches('"');
+    let lower = file.to_ascii_lowercase();
+    let theme = [".theme", ".themepack", ".deskthemepack", ".crowtheme"];
+    if lower.contains('\\') && theme.iter().any(|e| lower.ends_with(e)) {
+        return Some((S, format!("--theme \"{file}\"")));
+    }
     let program = program.trim().trim_matches('"').to_ascii_lowercase();
     let place = |p: Place| Some((p.0, p.1.to_string()));
     if let Some(page) = program.strip_prefix("ms-settings:") {
@@ -498,6 +505,14 @@ mod tests {
         ] {
             assert_eq!(at(program, args), want, "{program} {args}");
         }
+    }
+
+    #[test]
+    fn themes_are_ours() {
+        let lake = r"C:\My Themes\Lake.DeskThemePack";
+        let want = r#"settings --theme "C:\My Themes\Lake.DeskThemePack""#;
+        assert_eq!(at(lake, ""), want);
+        assert_eq!(at("x.theme", ""), "-");
     }
 
     #[test]

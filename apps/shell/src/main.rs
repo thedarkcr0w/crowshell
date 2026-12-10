@@ -4754,7 +4754,8 @@ const STARTUP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5 * 6
 ///
 /// Entries turned off in Task Manager or Windows' Startup apps page stay off. Not long after
 /// the sign-in only: a dock started later (Explorer was closed) must not start apps the user
-/// has closed since. PARTIAL: RunOnce keys are not run.
+/// has closed since. On a thread of their own: what is to run once, for all users, is waited
+/// for first (`crow_win32::runonce`), as installers want it.
 fn start_startup_apps() {
     let recent = crow_win32::session::signed_in_for().is_some_and(|d| d < STARTUP_WITHIN);
     if !recent || std::env::var_os("CROWSHELL_NO_STARTUP").is_some() {
@@ -4779,19 +4780,44 @@ fn start_startup_apps() {
         }
         let _ = std::fs::write(m, id.to_string());
     }
-    // Settings > Startup apps: they may wait a little, on a thread of their own.
+    // Settings > Startup apps: they may wait a little.
     let wait = crow_config::Settings::load().startup_delay;
-    if wait == 0 {
-        start_them();
-        return;
-    }
     let _ = std::thread::Builder::new()
         .name("startup-apps".into())
         .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(wait.into()));
             let _com = crow_win32::com::init_sta();
+            run_once_for_all();
+            std::thread::sleep(std::time::Duration::from_secs(wait.into()));
             start_them();
+            run_once(false);
         });
+}
+
+/// What is to be run once for all users, which takes an administrator: Windows asks, and only
+/// when there is something. One who can't is not asked; it waits for one who can.
+fn run_once_for_all() {
+    let all = crow_win32::runonce::list();
+    if !all.iter().any(|o| o.place.all_users()) {
+        return;
+    }
+    if crow_win32::elevation::elevated() {
+        run_once(true);
+    } else if crow_win32::elevation::could() {
+        use crow_win32::elevated;
+        if let Err(e) = elevated::this().and_then(|exe| elevated::run(&exe, RUN_ONCE)) {
+            eprintln!("supervisor: what is to run once waits: {e}");
+        }
+    }
+}
+
+/// `crowshell --run-once`: this program as an administrator, for that.
+const RUN_ONCE: &str = "--run-once";
+
+fn run_once(all_users: bool) {
+    crow_win32::runonce::run(all_users, &mut |o, r| match r {
+        Ok(()) => eprintln!("supervisor: ran {} once", o.name),
+        Err(e) => eprintln!("supervisor: could not run {}: {e}", o.name),
+    });
 }
 
 fn start_them() {
@@ -4923,6 +4949,13 @@ fn main() -> ExitCode {
     }
     if helper == [batteries::HELPER] {
         return ExitCode::from(batteries::helper() as u8);
+    }
+    if helper == [RUN_ONCE] {
+        let _com = crow_win32::com::init_sta();
+        if crow_win32::elevation::elevated() {
+            run_once(true);
+        }
+        return ExitCode::SUCCESS;
     }
     if helper == [gpu::HELPER] {
         return ExitCode::from(gpu::helper() as u8);

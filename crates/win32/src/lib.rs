@@ -125,6 +125,7 @@ pub mod recycle;
 pub mod region;
 pub mod registry;
 pub mod remote;
+pub mod runonce;
 pub mod safety;
 pub mod scan;
 pub mod screensaver;

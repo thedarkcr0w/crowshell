@@ -141,6 +141,7 @@ mod startup_page;
 mod storage_more;
 mod storage_page;
 mod system;
+mod theme_file;
 mod themes;
 mod themes_page;
 mod tiles;
@@ -1626,6 +1627,17 @@ fn main() -> ExitCode {
         }
         [flag] if flag == fans_page::START => {
             std::process::exit(fans_page::start_command() as i32);
+        }
+        // One of Windows' themes was opened.
+        [flag, file] if flag == "--theme" => {
+            let file = std::path::Path::new(file);
+            match themes::Theme::import(file) {
+                Ok(_) => run(SEC_THEMES),
+                Err(e) => Err(crow_win32::Error::new(
+                    crow_win32::Error::empty().code(),
+                    format!("{}: {e}", file.display()),
+                )),
+            }
         }
         [flag] if flag == "--lighting-devices" => {
             print_lights();
