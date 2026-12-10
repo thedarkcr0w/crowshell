@@ -213,7 +213,9 @@ impl DefaultsPage {
 impl Source for DefaultsPage {
     fn woke(&mut self) -> Note {
         for (assoc, o) in self.reader.take() {
-            if let Some(k) = self.kinds.iter_mut().find(|k| k.assoc == assoc) {
+            // What was chosen meanwhile is newer.
+            let wanted = |k: &&mut Kind| k.assoc == assoc && k.stale;
+            if let Some(k) = self.kinds.iter_mut().find(wanted) {
                 (k.opens, k.stale) = (Some(o), false);
             }
         }
@@ -323,7 +325,7 @@ impl Source for DefaultsPage {
         let (_, programs) = self.open.take()?;
         let id = programs.get(p).map(|h| h.id.as_str());
         let r = handlers::choose(&k.assoc, id.filter(|_| p != WINDOWS));
-        k.opens = Some(opens(&k.assoc));
+        (k.opens, k.stale) = (Some(opens(&k.assoc)), false);
         r.err().map(|e| (format!("Not changed: {e}"), true))
     }
 
