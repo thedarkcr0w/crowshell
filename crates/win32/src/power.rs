@@ -283,7 +283,8 @@ pub fn display_on(m: &crate::Msg) -> Option<bool> {
     (s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE).then_some(s.Data[0] != 0)
 }
 
-pub(crate) fn active_guid() -> Option<GUID> {
+/// The plan in use.
+pub fn active_guid() -> Option<GUID> {
     let mut p: *mut GUID = core::ptr::null_mut();
     // SAFETY: on success `p` is a LocalAlloc'd GUID, read once and freed once.
     unsafe {

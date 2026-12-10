@@ -132,6 +132,9 @@ mod passwords_page;
 mod peripherals_page;
 mod permissions_page;
 mod personal_page;
+mod plan_maker;
+mod plan_model;
+mod plans_page;
 mod pointer_art;
 mod pointers_page;
 mod power_more;
@@ -198,7 +201,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 63] = [
+const SECTIONS: [(char, &str); 64] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -262,6 +265,7 @@ const SECTIONS: [(char, &str); 63] = [
     ('\u{E721}', "Search index"),
     ('\u{EC7A}', "Windows tools"),
     ('\u{E81C}', "Older programs"),
+    ('\u{E945}', "Power plan maker"), // not in the sidebar: from "Power"
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -327,6 +331,7 @@ const SEC_CAMERAS: usize = 59;
 const SEC_INDEX: usize = 60;
 const SEC_TOOLS: usize = 61;
 const SEC_OLD: usize = 62;
+const SEC_PLANS: usize = 63;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -590,6 +595,7 @@ impl Model {
             SEC_INDEX => list(r, index_page::IndexPage::new(win)),
             SEC_TOOLS => list(r, tools_page::ToolsPage::new(win)),
             SEC_OLD => list(r, compat_page::CompatPage::new(win)),
+            SEC_PLANS => Some(Box::new(plans_page::PlansPage::new(r, win).ok()?)),
             _ => None,
         }
     }
@@ -1532,6 +1538,18 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            WM_KEYDOWN if self.model.page.is_some() => {
+                let area = self.model.page_area(Self::size(win));
+                let used = match &mut self.model.page {
+                    Some((_, p)) => p.key(m.vkey(), area),
+                    None => false,
+                };
+                if !used {
+                    return None;
+                }
+                win.invalidate();
+                Some(0)
+            }
             WM_CHAR if self.model.page.is_some() => {
                 let c = char::from_u32(m.wparam as u32);
                 if let (Some(c), Some((_, p))) = (c, &mut self.model.page) {
@@ -1734,7 +1752,8 @@ fn print_lights() {
 const SHOW_SECTION: &str = "CrowShell.Settings.ShowSection";
 
 /// Other names of sections (letters and digits only).
-const NAMES: [(&str, usize); 10] = [
+const NAMES: [(&str, usize); 11] = [
+    ("powerplans", SEC_PLANS),
     ("printers", SEC_PRINTERS),
     ("scanners", SEC_PRINTERS),
     ("controlpanel", SEC_SYSTEM),
@@ -1915,6 +1934,13 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         let p = keyboard_page::KeyboardPage::demo(&m.renderer, &tab)?;
         m.section = SEC_KEYBOARD;
         m.page = Some((SEC_KEYBOARD, Box::new(p)));
+    }
+    // CROWSHELL_SNAPSHOT_PLANS=settings, processor, search, edit, compare, new or auto: the
+    // power plan maker there.
+    if let Ok(what) = std::env::var("CROWSHELL_SNAPSHOT_PLANS") {
+        let p = plans_page::PlansPage::picture(&m.renderer, &what)?;
+        m.section = SEC_PLANS;
+        m.page = Some((SEC_PLANS, Box::new(p)));
     }
     // CROWSHELL_SNAPSHOT_PEOPLE_DEMO: the pages about people and security, with made-up things.
     if std::env::var_os("CROWSHELL_SNAPSHOT_PEOPLE_DEMO").is_some() {

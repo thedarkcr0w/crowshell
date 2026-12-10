@@ -42,6 +42,10 @@ pub trait Page {
     fn typed(&mut self, _c: char) -> Option<Note> {
         None
     }
+    /// A key went down (arrows and the like); whether it used it.
+    fn key(&mut self, _vk: u16, _area: Rect) -> bool {
+        false
+    }
     /// Ctrl+V.
     fn pasted(&mut self, _text: &str) {}
     /// Typing searches a list, which then starts from its top again.

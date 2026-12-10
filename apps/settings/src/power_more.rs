@@ -88,26 +88,38 @@ fn failed(what: &str, e: crow_win32::Error) -> Note {
 }
 
 /// A value of a range, as it is read.
-fn shown(v: u32, unit: &str) -> String {
+pub fn shown(v: u32, unit: &str) -> String {
     match unit {
         "Seconds" if v == 0 => "Never".into(),
         "Seconds" if v.is_multiple_of(3600) => format!("{} h", v / 3600),
         "Seconds" if v.is_multiple_of(60) => format!("{} min", v / 60),
         "Seconds" => format!("{v} s"),
         "%" => format!("{v}%"),
-        "" => v.to_string(),
-        u => format!("{v} {}", u.to_lowercase()),
+        u => match u.to_lowercase().as_str() {
+            "milliseconds" | "millisecond" => format!("{v} ms"),
+            "microseconds" => format!("{v} \u{b5}s"),
+            "mhz" if v == 0 => "No limit".into(),
+            "mhz" => format!("{v} MHz"),
+            "time check intervals" if v == 1 => "1 check".into(),
+            "time check intervals" => format!("{v} checks"),
+            // "Percent battery charge", "Processor restriction count".
+            _ => v.to_string(),
+        },
     }
 }
 
 /// A value as it is typed: a number, where it is a time also "10 min", "2 h" or "never".
-fn typed_value(s: &str, unit: &str) -> Option<u32> {
+pub fn typed_value(s: &str, unit: &str) -> Option<u32> {
     let s = s.trim().trim_end_matches('%').trim().to_lowercase();
-    if unit != "Seconds" {
-        return s.parse().ok();
-    }
-    if s == "never" {
+    if s == "never" || s == "no limit" {
         return Some(0);
+    }
+    if unit != "Seconds" {
+        // "200 ms" too.
+        let at = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let (n, rest) = s.split_at(at);
+        let word = rest.trim().chars().all(char::is_alphabetic);
+        return n.parse().ok().filter(|_| word);
     }
     let at = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let n: u32 = s[..at].parse().ok()?;
@@ -119,7 +131,7 @@ fn typed_value(s: &str, unit: &str) -> Option<u32> {
     }
 }
 
-fn value_text(i: &Item, v: u32) -> String {
+pub fn value_text(i: &Item, v: u32) -> String {
     match &i.kind {
         Kind::Choices(all) => all
             .get(v as usize)
@@ -929,6 +941,10 @@ pub fn command(what: &str, a: &str, b: &str) -> u32 {
         }
         "fast" => powerplan::set_fast_startup(on(a)),
         "waker" => powerplan::set_waker(a, on(b)),
+        "hide" => match crate::plan_model::hide_command(a, on(b)) {
+            Some(r) => r,
+            None => return 87,
+        },
         "requests" => {
             let done = powerplan::requests().and_then(|text| elevated::answer(a, &text));
             return if done.is_ok() { 0 } else { 31 };
@@ -951,6 +967,14 @@ mod tests {
         assert_eq!(typed_value("x", "Seconds"), None);
         assert_eq!(typed_value("80%", "%"), Some(80));
         assert_eq!(typed_value("-1", "%"), None);
+        assert_eq!(typed_value("1.5", "%"), None);
+        for (v, unit) in [
+            (200, "milliseconds"),
+            (3, "Time check intervals"),
+            (0, "MHz"),
+        ] {
+            assert_eq!(typed_value(&shown(v, unit), unit), Some(v), "{unit}");
+        }
         // What is shown can be typed.
         for v in [0, 60, 90, 600, 7200, 86_400] {
             let text = shown(v, "Seconds");

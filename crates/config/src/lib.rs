@@ -9,7 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod colors;
 pub mod magnifier;
+pub mod power;
 pub mod saver;
 pub mod zones;
 
@@ -48,7 +50,17 @@ impl NightSchedule {
         Some(Self((time(from)?, time(to)?)))
     }
 
-    fn to_text(self) -> String {
+    /// Whether a minute of the day is among them.
+    pub fn contains(self, minute: u16) -> bool {
+        let (from, to) = self.0;
+        match from <= to {
+            true => (from..to).contains(&minute),
+            false => minute >= from || minute < to,
+        }
+    }
+
+    /// "21:00-07:00".
+    pub fn to_text(self) -> String {
         let (f, t) = self.0;
         format!("{:02}:{:02}-{:02}:{:02}", f / 60, f % 60, t / 60, t % 60)
     }
@@ -390,6 +402,10 @@ pub struct Settings {
     /// Print Screen opens CrowShell's screenshot tool; otherwise it is Windows' (the whole
     /// screen to the clipboard).
     pub print_screen: bool,
+    /// Win+Shift+C picks a color from the screen.
+    pub color_picker: bool,
+    /// Power plans that are used by themselves.
+    pub power: power::Rules,
     /// The dock remembers what was copied (Win+V), and so many things at most besides the
     /// pinned ones.
     pub clip_history: bool,
@@ -490,6 +506,8 @@ impl Default for Settings {
             sound_sign_in: false,
             sound_notify: true,
             print_screen: true,
+            color_picker: true,
+            power: power::Rules::default(),
             clip_history: true,
             clip_most: 30,
             end_task: false,
@@ -721,6 +739,14 @@ impl Settings {
                 "sound.sign_in" => parse_bool(v).map(|b| s.sound_sign_in = b).is_some(),
                 "sound.notify" => parse_bool(v).map(|b| s.sound_notify = b).is_some(),
                 "keys.print_screen" => parse_bool(v).map(|b| s.print_screen = b).is_some(),
+                "keys.color_picker" => parse_bool(v).map(|b| s.color_picker = b).is_some(),
+                k if k.starts_with("power.") => {
+                    let known = s.power.line(&k["power.".len()..], v);
+                    if known.is_none() {
+                        s.extra.push(raw.to_string());
+                    }
+                    known.unwrap_or(true)
+                }
                 "clip.history" => parse_bool(v).map(|b| s.clip_history = b).is_some(),
                 "clip.most" => v
                     .parse::<u32>()
@@ -913,6 +939,8 @@ impl Settings {
         out.push_str(&format!("sound.sign_in = {}\n", self.sound_sign_in));
         out.push_str(&format!("sound.notify = {}\n", self.sound_notify));
         out.push_str(&format!("keys.print_screen = {}\n", self.print_screen));
+        out.push_str(&format!("keys.color_picker = {}\n", self.color_picker));
+        out.push_str(&self.power.to_text());
         out.push_str(&format!("clip.history = {}\n", self.clip_history));
         out.push_str(&format!("clip.most = {}\n", self.clip_most));
         out.push_str(&format!("dock.end_task = {}\n", self.end_task));
@@ -948,12 +976,7 @@ impl Settings {
 
     /// "Do not disturb" is on at this minute of the day.
     pub fn quiet_at(&self, minute: u16) -> bool {
-        let hours = self
-            .quiet_schedule
-            .is_some_and(|NightSchedule((from, to))| match from <= to {
-                true => (from..to).contains(&minute),
-                false => minute >= from || minute < to,
-            });
+        let hours = self.quiet_schedule.is_some_and(|h| h.contains(minute));
         self.quiet || hours
     }
 

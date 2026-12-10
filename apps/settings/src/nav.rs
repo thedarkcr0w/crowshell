@@ -3,7 +3,7 @@
 use crate::*;
 
 #[rustfmt::skip]
-pub const NAV: [usize; SECTIONS.len() - 1] = [
+pub const NAV: [usize; SECTIONS.len() - 2] = [
     SEC_SYSTEM, SEC_COMPUTER, SEC_DISPLAY, SEC_NIGHT,
     SEC_APPS, SEC_FEATURES, SEC_STARTUP, SEC_DEFAULTS, SEC_GAMING, SEC_OLD,
     SEC_SOUND, SEC_SOUNDS, SEC_SPEECH, SEC_NOTES,
@@ -21,6 +21,7 @@ pub const NAV: [usize; SECTIONS.len() - 1] = [
 pub fn shown(section: usize) -> usize {
     match section {
         SEC_KEYBOARD => SEC_INPUT,
+        SEC_PLANS => SEC_POWER,
         s => s,
     }
 }
@@ -31,7 +32,7 @@ mod tests {
 
     #[test]
     fn every_section_is_listed_once() {
-        let mut all: Vec<usize> = NAV.into_iter().chain([SEC_KEYBOARD]).collect();
+        let mut all: Vec<usize> = NAV.into_iter().chain([SEC_KEYBOARD, SEC_PLANS]).collect();
         all.sort_unstable();
         assert!(all.iter().enumerate().all(|(i, s)| i == *s));
         assert_eq!(all.len(), SECTIONS.len());
