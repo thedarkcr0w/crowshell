@@ -493,6 +493,8 @@ struct Host<A: App> {
     clicks: (Option<Instant>, (f32, f32), u32),
     /// The first half of a character that comes in two.
     half: Option<u16>,
+    /// The last key was one with Alt that the app wanted.
+    with_alt: bool,
 }
 
 fn client_size(win: Win) -> (f32, f32) {
@@ -788,8 +790,12 @@ impl<A: App> WindowHandler for Host<A> {
                 );
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                return self.tell(win, Ev::Key(m.vkey())).then_some(0);
+                let wanted = self.tell(win, Ev::Key(m.vkey()));
+                self.with_alt = wanted && m.id == WM_SYSKEYDOWN;
+                return wanted.then_some(0);
             }
+            // Windows would beep: there is no menu with that letter.
+            WM_SYSCHAR if self.with_alt => {}
             WM_CHAR => {
                 if let Some(c) = self.char(m.wparam as u16) {
                     self.tell(win, Ev::Char(c));
@@ -859,6 +865,7 @@ pub fn run<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
         at: (0.0, 0.0),
         clicks: (None, (0.0, 0.0), 0),
         half: None,
+        with_alt: false,
     };
     let class = WindowClass::register(o.class)?;
     let opts = WindowOptions {

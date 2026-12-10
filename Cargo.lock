@@ -85,6 +85,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-notepad"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-photos"
 version = "0.0.1"
 dependencies = [
