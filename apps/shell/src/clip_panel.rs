@@ -287,7 +287,7 @@ impl Panel {
         let mut surface = self
             .surface
             .take()
-            .unwrap_or_else(|| LayeredSurface::popup(win));
+            .unwrap_or_else(|| LayeredSurface::new(win));
         let (alpha, dy) = self.appear.state(win.dpi());
         surface.set_presentation(alpha, dy);
         let r = surface.draw(&self.renderer, rect, win.dpi(), |c| self.draw(c));
@@ -313,7 +313,7 @@ impl Panel {
     pub fn draw(&self, c: &mut Canvas<'_>) {
         let p = Rect::new(MARGIN, MARGIN, W, H);
         c.shadow(p, RADIUS, 8.0, 24.0, Color::rgba(0, 0, 0, 0.45));
-        c.fill_round_rect(p, RADIUS, MENU);
+        c.panel(p, RADIUS, MENU);
         c.fill_round_rect_vgradient(
             Rect::new(p.x + 1.0, p.y + 1.0, p.w - 2.0, 60.0),
             RADIUS - 1.0,

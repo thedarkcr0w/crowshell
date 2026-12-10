@@ -118,6 +118,35 @@ pub fn taskbar_created_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
 }
 
+/// Moves minimized windows off the screen. Windows does it where there is a taskbar
+/// (Explorer's); without one it leaves a title bar of each in a corner of the screen, even
+/// when asked not to ([`hide_minimized_windows`]).
+pub fn park_minimized_windows() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+    /// Where Windows puts them.
+    const AWAY: i32 = -32000;
+    for h in crate::toplevel::enumerate() {
+        if h.is_visible() && h.is_minimized() && h.rect().is_some_and(|r| r.left > AWAY + 2000) {
+            // SAFETY: position only, without activation and without waiting for the window's
+            // thread; a window that is gone is an error that does not matter. Where it comes
+            // back to is kept elsewhere (its normal position).
+            let _ = unsafe {
+                SetWindowPos(
+                    h.raw(),
+                    None,
+                    AWAY,
+                    AWAY,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                )
+            };
+        }
+    }
+}
+
 /// Makes minimized windows disappear instead of shrinking to little title bars on the desktop,
 /// as a shell does (Explorer does it itself). For this session only.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-minimizedmetrics>

@@ -2,3 +2,6 @@
 *.pdb
 *.etl
 /measurements/*.local.*
+
+# Agents' working copies
+/.claude/worktrees/

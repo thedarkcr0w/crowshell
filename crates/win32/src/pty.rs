@@ -93,10 +93,13 @@ pub struct Command<'a> {
     pub rows: u16,
 }
 
+/// Room for output on its way to us, so a chatty program is read in large pieces.
+const BUFFER: usize = 64 * 1024;
+
 fn pipe() -> crate::Result<(Handle, Handle)> {
     let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
     // SAFETY: out-pointers outlive the call; both handles are owned below.
-    unsafe { CreatePipe(&mut r, &mut w, None, 0)? };
+    unsafe { CreatePipe(&mut r, &mut w, None, BUFFER as u32)? };
     Ok((Handle(r), Handle(w)))
 }
 
@@ -165,7 +168,7 @@ impl Pty {
             .name("pty-read".into())
             .spawn(move || {
                 let out = out_read;
-                let mut buf = vec![0u8; 64 * 1024];
+                let mut buf = vec![0u8; BUFFER];
                 loop {
                     let mut n = 0u32;
                     // SAFETY: `buf` and `n` outlive the call; the pipe end is owned here.

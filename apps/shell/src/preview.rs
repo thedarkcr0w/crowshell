@@ -230,7 +230,7 @@ impl Preview {
         let mut surface = self
             .surface
             .take()
-            .unwrap_or_else(|| LayeredSurface::popup(win));
+            .unwrap_or_else(|| LayeredSurface::new(win));
         let r = surface.draw(&self.renderer, rect, win.dpi(), |c| self.draw(c));
         self.surface = Some(surface);
         if let Err(e) = r {
@@ -241,7 +241,7 @@ impl Preview {
     fn draw(&self, c: &mut Canvas<'_>) {
         let p = self.panel();
         c.shadow(p, RADIUS, 6.0, 20.0, Color::rgba(0, 0, 0, 0.45));
-        c.fill_round_rect(p, RADIUS, MENU);
+        c.panel(p, RADIUS, MENU);
         c.stroke_round_rect(p.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
         for (i, card) in self.cards.iter().enumerate() {
             let r = self.card(i);

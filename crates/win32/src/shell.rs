@@ -193,55 +193,66 @@ pub fn open_app(parsing: &str) -> crate::Result<()> {
     open(&format!("shell:AppsFolder\\{parsing}"))
 }
 
-/// Opens a file, folder, program or URI (such as `ms-settings:network-status`) the way the
-/// shell would on a double-click.
+/// Opens a file, folder, program or URI the way the shell would on a double-click. What is
+/// Explorer's (folders, Windows' Settings) opens in CrowShell's apps, and what the user chose
+/// a program for with that ([`crate::handlers`]).
 pub fn open(target: &str) -> crate::Result<()> {
-    let target = crate::wide(target);
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: w!("open"),
-        lpFile: PCWSTR(target.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    // SAFETY: `info` and the target string outlive the call; no process handle is requested.
-    unsafe { ShellExecuteExW(&mut info) }
+    run(target, "")
 }
 
 /// Runs `program` with `args` (a command line split by the caller), as the shell would; the
-/// program may ask for elevation itself.
+/// program may ask for elevation itself. Nothing that is run or opened starts Explorer:
+/// `explorerless` says what opens instead.
 pub fn run(program: &str, args: &str) -> crate::Result<()> {
-    let program = crate::wide(program);
-    let args = crate::wide(args);
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: w!("open"),
-        lpFile: PCWSTR(program.as_ptr()),
-        lpParameters: PCWSTR(args.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    // SAFETY: `info` and both strings outlive the call; no process handle is requested.
-    unsafe { ShellExecuteExW(&mut info) }
+    match crate::explorerless::instead(program, args)? {
+        Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
+        None if args.is_empty() && crate::handlers::open_chosen(program) => Ok(()),
+        None => execute(w!("open"), program, args, QUIET),
+    }
 }
 
 /// Runs `program` elevated: Windows shows its UAC prompt (`runas` verb), nothing is bypassed.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw>
 pub fn run_as(program: &str, args: &str) -> crate::Result<()> {
+    match crate::explorerless::instead(program, args)? {
+        Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
+        None => execute(w!("runas"), program, args, SEE_MASK_NOASYNC),
+    }
+}
+
+/// Opens one of Control Panel's pages that is a window of its own, such as "mmsys.cpl" (or
+/// "main.cpl,@1" for another of its windows): those work without Explorer.
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/executing-control-panel-items>
+pub fn control_panel(page: &str) -> crate::Result<()> {
+    let args = format!("shell32.dll,Control_RunDLL {page}");
+    execute(w!("open"), "rundll32.exe", &args, QUIET)
+}
+
+/// Starts Explorer, which becomes the shell when there is no other desktop. Only for a user who
+/// asked for Windows' desktop: [`open`] and [`run`] never start it.
+pub fn start_explorer() -> crate::Result<()> {
+    execute(w!("open"), "explorer.exe", "", QUIET)
+}
+
+const QUIET: u32 = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+
+fn execute(verb: PCWSTR, program: &str, args: &str, mask: u32) -> crate::Result<()> {
     let program = crate::wide(program);
-    let args = crate::wide(args);
+    let params = crate::wide(args);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC,
-        lpVerb: w!("runas"),
+        fMask: mask,
+        lpVerb: verb,
         lpFile: PCWSTR(program.as_ptr()),
-        lpParameters: PCWSTR(args.as_ptr()),
+        lpParameters: if args.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(params.as_ptr())
+        },
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    // SAFETY: `info` and both strings outlive the call; no process handle is requested.
+    // SAFETY: `info` and the strings outlive the call; no process handle is requested.
     unsafe { ShellExecuteExW(&mut info) }
 }
 

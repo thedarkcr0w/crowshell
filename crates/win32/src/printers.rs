@@ -28,6 +28,8 @@ pub enum Dialog {
     Queue,
     Properties,
     TestPage,
+    /// Asks Windows to remove it.
+    Remove,
 }
 
 /// The printers. Fails while Windows' print service is off.
@@ -125,11 +127,17 @@ pub fn open(name: &str, d: Dialog) -> crate::Result<()> {
         Dialog::Queue => "/o",
         Dialog::Properties => "/p",
         Dialog::TestPage => "/k",
+        Dialog::Remove => "/dl",
     };
     crate::shell::run(
         "rundll32.exe",
         &format!("printui.dll,PrintUIEntry {switch} /n \"{name}\""),
     )
+}
+
+/// Opens Windows' window for adding a printer.
+pub fn add() -> crate::Result<()> {
+    crate::shell::run("rundll32.exe", "printui.dll,PrintUIEntry /il")
 }
 
 #[cfg(test)]

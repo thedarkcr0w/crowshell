@@ -17,6 +17,7 @@ use crate::sampler::Row;
 pub enum Page {
     Processes,
     Performance,
+    Sensors,
     AppHistory,
     Startup,
     Users,
@@ -27,9 +28,10 @@ pub enum Page {
 
 impl Page {
     /// The pages in the navigation, in order (Settings sits at the bottom, apart).
-    pub const NAV: [Page; 7] = [
+    pub const NAV: [Page; 8] = [
         Page::Processes,
         Page::Performance,
+        Page::Sensors,
         Page::AppHistory,
         Page::Startup,
         Page::Users,
@@ -41,6 +43,7 @@ impl Page {
         match self {
             Page::Processes => "Processes",
             Page::Performance => "Performance",
+            Page::Sensors => "Sensors",
             Page::AppHistory => "App history",
             Page::Startup => "Startup apps",
             Page::Users => "Users",
@@ -55,6 +58,7 @@ impl Page {
         match self {
             Page::Processes => '\u{E71D}',
             Page::Performance => '\u{E9D9}',
+            Page::Sensors => '\u{E9CA}',
             Page::AppHistory => '\u{E81C}',
             Page::Startup => '\u{E7E8}',
             Page::Users => '\u{E716}',
@@ -69,6 +73,7 @@ impl Page {
         match self {
             Page::Processes => "processes",
             Page::Performance => "performance",
+            Page::Sensors => "sensors",
             Page::AppHistory => "app_history",
             Page::Startup => "startup",
             Page::Users => "users",
@@ -113,11 +118,16 @@ pub enum Sort {
     DiskRead,
     DiskWritten,
     Started,
+    /// A column only Details has (`columns`).
+    Extra(crate::columns::Extra),
 }
 
 impl Sort {
     /// Whether a first click sorts largest first.
     pub fn desc_first(self) -> bool {
+        if let Sort::Extra(e) = self {
+            return e.numeric();
+        }
         matches!(
             self,
             Sort::Cpu
@@ -194,12 +204,20 @@ fn status_of(hung: bool, eff_on: usize, eff_known: usize) -> String {
     }
 }
 
+/// Compares without regard to case.
+fn cmp_lower(a: &str, b: &str) -> core::cmp::Ordering {
+    let lower = |s| str::chars(s).flat_map(char::to_lowercase);
+    lower(a).cmp(lower(b))
+}
+
 fn cmp_items(a: &Item, b: &Item, sort: Sort, descending: bool) -> core::cmp::Ordering {
     use core::cmp::Ordering::Equal;
     let f = |x: Option<f32>| x.unwrap_or(-1.0);
-    let text = |x: &Option<String>| x.clone().unwrap_or_default().to_lowercase();
+    let text = |x: &Option<String>, y: &Option<String>| {
+        cmp_lower(x.as_deref().unwrap_or(""), y.as_deref().unwrap_or(""))
+    };
     let o = match sort {
-        Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        Sort::Name => cmp_lower(&a.name, &b.name),
         Sort::Pid => a
             .pids
             .len()
@@ -216,12 +234,9 @@ fn cmp_items(a: &Item, b: &Item, sort: Sort, descending: bool) -> core::cmp::Ord
         Sort::Gpu => f(a.gpu).partial_cmp(&f(b.gpu)).unwrap_or(Equal),
         Sort::Threads => a.threads.cmp(&b.threads),
         Sort::Handles => a.handles.unwrap_or(0).cmp(&b.handles.unwrap_or(0)),
-        Sort::Publisher => text(&a.publisher).cmp(&text(&b.publisher)),
-        Sort::User => text(&a.user).cmp(&text(&b.user)),
-        Sort::Description => a
-            .description
-            .to_lowercase()
-            .cmp(&b.description.to_lowercase()),
+        Sort::Publisher => text(&a.publisher, &b.publisher),
+        Sort::User => text(&a.user, &b.user),
+        Sort::Description => cmp_lower(&a.description, &b.description),
         Sort::CpuTime => a.cpu_time.unwrap_or(0).cmp(&b.cpu_time.unwrap_or(0)),
         Sort::DiskRead => a
             .io_total
@@ -232,16 +247,17 @@ fn cmp_items(a: &Item, b: &Item, sort: Sort, descending: bool) -> core::cmp::Ord
             .map_or(0, |t| t.1)
             .cmp(&b.io_total.map_or(0, |t| t.1)),
         Sort::Started => a.started.cmp(&b.started),
+        Sort::Extra(_) => Equal, // `Model::sort_by_extra`
     };
     let o = if descending { o.reverse() } else { o };
-    o.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    o.then_with(|| cmp_lower(&a.name, &b.name))
         .then_with(|| a.pids.first().cmp(&b.pids.first()))
 }
 
 fn item_of(r: &Row) -> Item {
     Item {
         key: format!("pid:{}", r.pid),
-        name: String::from_utf16_lossy(&r.name),
+        name: r.info.name.clone(),
         pids: vec![r.pid],
         cpu: r.cpu,
         private: r.private,
@@ -249,7 +265,7 @@ fn item_of(r: &Row) -> Item {
         gpu: r.gpu,
         threads: r.threads,
         handles: r.handles,
-        icon_path: r.path.clone(),
+        icon_path: r.info.path.clone(),
         depth: 0,
         expandable: false,
         expanded: false,
@@ -259,9 +275,9 @@ fn item_of(r: &Row) -> Item {
             r.efficiency.is_some() as usize,
         ),
         hung: r.hung,
-        publisher: r.publisher.clone(),
+        publisher: r.info.publisher.clone(),
         user: r.user.clone(),
-        description: r.app_name.clone(),
+        description: r.info.app_name.clone(),
         efficiency: r.efficiency,
         cpu_time: r.cpu_time,
         io_total: r.io_total,
@@ -297,15 +313,15 @@ fn group_item(key: String, name: String, members: &[&Row]) -> Item {
         gpu: sum(members.iter().map(|r| r.gpu)).map(|g| g.min(100.0)),
         threads: members.iter().map(|r| r.threads).sum(),
         handles: sum(members.iter().map(|r| r.handles)),
-        icon_path: members.iter().find_map(|r| r.path.clone()),
+        icon_path: members.iter().find_map(|r| r.info.path.clone()),
         depth: 0,
         expandable: members.len() > 1,
         expanded: false,
         status: status_of(hung, eff_on, eff_known),
         hung,
-        publisher: members.iter().find_map(|r| r.publisher.clone()),
+        publisher: members.iter().find_map(|r| r.info.publisher.clone()),
         user: members.iter().find_map(|r| r.user.clone()),
-        description: members[0].app_name.clone(),
+        description: members[0].info.app_name.clone(),
         efficiency: (eff_known > 0).then_some(eff_on == eff_known),
         cpu_time: sum(members.iter().map(|r| r.cpu_time)),
         io_total,
@@ -324,24 +340,14 @@ pub struct Query<'a> {
     pub expanded: &'a HashSet<String>,
 }
 
-/// The program key rows are grouped by: the executable path, else its file name.
-fn program_key(r: &Row) -> String {
-    let p = r
-        .path
-        .as_deref()
-        .map(str::to_lowercase)
-        .unwrap_or_else(|| format!("exe:{}", r.name_lower));
-    format!("app:{p}")
-}
-
 /// Groups `rows` by program into items, sorted, each with its members' indexes in `rows`.
 fn programs(rows: &[&Row], q: &Query) -> Vec<(Item, Vec<usize>)> {
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
-        let k = program_key(r);
+        let k = r.info.program.as_str();
         groups
-            .entry(k.clone())
+            .entry(k)
             .or_insert_with(|| {
                 order.push(k);
                 Vec::new()
@@ -351,9 +357,9 @@ fn programs(rows: &[&Row], q: &Query) -> Vec<(Item, Vec<usize>)> {
     let mut out: Vec<(Item, Vec<usize>)> = order
         .into_iter()
         .map(|k| {
-            let idx = groups.remove(&k).unwrap_or_default();
+            let idx = groups.remove(k).unwrap_or_default();
             let members: Vec<&Row> = idx.iter().map(|&i| rows[i]).collect();
-            let mut it = group_item(k, members[0].app_name.clone(), &members);
+            let mut it = group_item(k.into(), members[0].info.app_name.clone(), &members);
             it.expanded = it.expandable && q.expanded.contains(&it.key);
             (it, idx)
         })
@@ -385,15 +391,8 @@ fn push_with_children(out: &mut Vec<Line>, mut item: Item, members: Vec<&Row>, q
 /// PID).
 pub fn build(rows: &[Row], q: &Query) -> Vec<Line> {
     let text = q.text.trim().to_lowercase();
-    let matches = |r: &Row| {
-        text.is_empty()
-            || r.name_lower.contains(&text)
-            || r.app_name.to_lowercase().contains(&text)
-            || r.publisher
-                .as_deref()
-                .is_some_and(|p| p.to_lowercase().contains(&text))
-            || r.pid.to_string() == text
-    };
+    let matches =
+        |r: &Row| text.is_empty() || r.info.search.contains(&text) || r.pid.to_string() == text;
     match q.page {
         Page::Details if q.tree && text.is_empty() => tree(rows, q),
         Page::Details => {
@@ -413,7 +412,7 @@ pub fn build(rows: &[Row], q: &Query) -> Vec<Line> {
                 let members: Vec<&Row> = idx.iter().map(|&i| shown[i]).collect();
                 let s = if members.iter().any(|r| r.has_window) {
                     0
-                } else if members.iter().all(|r| r.windows_part) {
+                } else if members.iter().all(|r| r.info.windows_part) {
                     2
                 } else {
                     1
@@ -471,7 +470,9 @@ pub fn build(rows: &[Row], q: &Query) -> Vec<Line> {
             }
             out
         }
-        Page::Performance | Page::Startup | Page::Services | Page::Settings => Vec::new(),
+        Page::Performance | Page::Sensors | Page::Startup | Page::Services | Page::Settings => {
+            Vec::new()
+        }
     }
 }
 
@@ -554,17 +555,16 @@ mod tests {
         Row {
             pid,
             parent,
-            path: Some(path.into()),
-            app_name: app.into(),
+            info: std::rc::Rc::new(crate::sampler::Info::new(
+                &exe,
+                Some(path.into()),
+                Some((app.into(), None)),
+            )),
             has_window: window,
             hung: false,
-            windows_part: path.starts_with(r"C:\Windows"),
-            publisher: None,
             efficiency: None,
             user: None,
             cpu_time: None,
-            name: exe.encode_utf16().collect(),
-            name_lower: exe.to_lowercase(),
             threads: 4,
             cpu,
             private: mem,

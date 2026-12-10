@@ -211,9 +211,7 @@ impl Snip {
         win.release_capture();
         win.set_visible(false);
         self.shot = None;
-        if let Some(s) = self.surface.take() {
-            s.put_away();
-        }
+        self.surface = None;
         self.windows.clear();
         self.drag = None;
         if notify && let Some(to) = self.reply_to {

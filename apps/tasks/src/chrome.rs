@@ -160,7 +160,14 @@ impl Model {
                         glyph: '\u{E8A9}',
                         label: "Logical processors".into(),
                         enabled: !self.perf.cores.is_empty(),
-                        on: self.perf.logical,
+                        on: self.perf.logical && !self.perf.clocks,
+                    });
+                    v.push(Command {
+                        cmd: Cmd::Clocks,
+                        glyph: '\u{EC4A}',
+                        label: "Clocks".into(),
+                        enabled: true,
+                        on: self.perf.clocks,
                     });
                 }
                 v.push(Command {
@@ -193,6 +200,7 @@ impl Model {
                 },
             ],
             Page::AppHistory => vec![run],
+            Page::Sensors => self.sensors_commands(),
             Page::Settings => Vec::new(),
         }
     }
@@ -397,7 +405,7 @@ impl Model {
         // Content layer: a rounded top-left corner, the rest runs off the window edges.
         let ct = self.content(size);
         let layer = Rect::new(ct.x, ct.y, ct.w + 20.0, ct.h + 20.0);
-        c.fill_round_rect(layer, 8.0, LAYER);
+        c.fill_round_rect_on_base(layer, 8.0, LAYER);
         c.stroke_round_rect(layer.inset(0.5, 0.5), 7.5, LAYER_BORDER, 1.0);
 
         // Page header: title, then the command bar.
@@ -457,6 +465,7 @@ impl Model {
                 .unwrap_or_default(),
             Page::AppHistory => "CPU time and disk totals since each process started. Windows' own app history database has no public API, so it is not read.".into(),
             Page::Settings => String::new(),
+            Page::Sensors => self.sensors.summary(),
             _ => {
                 let denied = if s.denied > 0 {
                     format!(" · {} not readable without administrator rights", s.denied)
@@ -464,10 +473,15 @@ impl Model {
                     String::new()
                 };
                 format!(
-                    "{} processes · {} threads · {} handles{denied}",
+                    "{} processes · {} threads · {} handles{denied}{}",
                     fmt_int(s.rows.len() as u64),
                     fmt_int(s.threads),
                     fmt_int(s.handles),
+                    if self.page == Page::Details {
+                        self.columns_note(size)
+                    } else {
+                        String::new()
+                    },
                 )
             }
         });

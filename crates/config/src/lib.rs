@@ -48,6 +48,23 @@ impl NightSchedule {
     }
 }
 
+/// What Aero-glass does to what is behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GlassEffect {
+    Clear,
+    #[default]
+    Blurry,
+    Frosted,
+}
+
+impl GlassEffect {
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Clear, "clear"),
+        (Self::Blurry, "blurry"),
+        (Self::Frosted, "frosted"),
+    ];
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub dock_display: DockDisplay,
@@ -77,12 +94,37 @@ pub struct Settings {
     pub night_warmth: u8,
     /// The hours Night light turns itself on for.
     pub night_schedule: Option<NightSchedule>,
+    /// Where wallpapers are picked from; empty: Windows' own.
+    pub wallpaper_folders: Vec<String>,
+    /// Change the wallpaper by itself every so many seconds.
+    pub wallpaper_rotate: bool,
+    pub wallpaper_seconds: u32,
+    /// In no order.
+    pub wallpaper_shuffle: bool,
+    /// See-through windows, dock and panels, as Windows 7's Aero. Off by default.
+    pub aero_glass: bool,
+    pub glass_effect: GlassEffect,
+    /// How solid the tint of the dock and the panels is, in percent.
+    pub glass_tint: u8,
+    /// The same for app windows.
+    pub glass_window_tint: u8,
+    /// The light on the glass, and the grain of frosted glass: 50 is normal.
+    pub glass_shine: u8,
+    pub glass_grain: u8,
+    /// The tint's color; `None` is the effect's own.
+    pub glass_color: Option<(u8, u8, u8)>,
+    /// Do not disturb: no notification banners.
+    pub quiet: bool,
+    /// Apps (their AppUserModelIDs) that show no banners.
+    pub quiet_apps: Vec<String>,
     /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
     pub files_show_hidden: bool,
     /// The page Tasks opens on: one of [`TASKS_PAGES`].
     pub tasks_start_page: String,
     /// How often Tasks refreshes, in milliseconds: 500, 1000 or 4000; 0 is paused.
     pub tasks_update_ms: u32,
+    /// The columns of Tasks' Details page, parted by commas; empty is the usual ones.
+    pub tasks_details_columns: String,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -104,18 +146,36 @@ impl Default for Settings {
             night_on: false,
             night_warmth: 50,
             night_schedule: None,
+            wallpaper_folders: Vec::new(),
+            wallpaper_rotate: false,
+            wallpaper_seconds: 600,
+            wallpaper_shuffle: false,
+            aero_glass: false,
+            glass_effect: GlassEffect::Blurry,
+            glass_tint: 50,
+            glass_window_tint: 50,
+            glass_shine: 50,
+            glass_grain: 50,
+            glass_color: None,
+            quiet: false,
+            quiet_apps: Vec::new(),
             files_show_hidden: false,
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
+            tasks_details_columns: String::new(),
             extra: Vec::new(),
         }
     }
 }
 
+/// How often a wallpaper may change: every 3 seconds to once a week.
+pub const WALLPAPER_SECONDS: std::ops::RangeInclusive<u32> = 3..=604_800;
+
 /// Pages Tasks can open on (`tasks.start_page`).
-pub const TASKS_PAGES: [&str; 7] = [
+pub const TASKS_PAGES: [&str; 8] = [
     "processes",
     "performance",
+    "sensors",
     "app_history",
     "startup",
     "users",
@@ -129,6 +189,17 @@ fn parse_bool(v: &str) -> Option<bool> {
         "false" | "no" | "off" | "0" => Some(false),
         _ => None,
     }
+}
+
+fn percent(v: &str) -> Option<u8> {
+    v.parse::<u8>().ok().filter(|n| *n <= 100)
+}
+
+/// "#1A2B3C", with or without the "#".
+pub fn parse_color(v: &str) -> Option<(u8, u8, u8)> {
+    let v = v.trim().trim_start_matches('#');
+    let n = u32::from_str_radix(v, 16).ok().filter(|_| v.len() == 6)?;
+    Some(((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
 impl Settings {
@@ -179,6 +250,44 @@ impl Settings {
                 "night.schedule" => NightSchedule::parse(v)
                     .map(|n| s.night_schedule = Some(n))
                     .is_some(),
+                "wallpaper.folders" => {
+                    // No Windows path has a "|" in it.
+                    s.wallpaper_folders = v
+                        .split('|')
+                        .map(|f| f.trim().to_string())
+                        .filter(|f| !f.is_empty())
+                        .collect();
+                    true
+                }
+                "wallpaper.rotate" => parse_bool(v).map(|b| s.wallpaper_rotate = b).is_some(),
+                "wallpaper.seconds" => v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| WALLPAPER_SECONDS.contains(n))
+                    .map(|n| s.wallpaper_seconds = n)
+                    .is_some(),
+                "wallpaper.shuffle" => parse_bool(v).map(|b| s.wallpaper_shuffle = b).is_some(),
+                "glass.on" => parse_bool(v).map(|b| s.aero_glass = b).is_some(),
+                "glass.effect" => GlassEffect::ALL
+                    .iter()
+                    .find(|(_, n)| *n == v)
+                    .map(|(e, _)| s.glass_effect = *e)
+                    .is_some(),
+                "glass.tint" => percent(v).map(|n| s.glass_tint = n).is_some(),
+                "glass.window_tint" => percent(v).map(|n| s.glass_window_tint = n).is_some(),
+                "glass.shine" => percent(v).map(|n| s.glass_shine = n).is_some(),
+                "glass.grain" => percent(v).map(|n| s.glass_grain = n).is_some(),
+                "glass.color" if v == "default" => {
+                    s.glass_color = None;
+                    true
+                }
+                "glass.color" => parse_color(v).map(|c| s.glass_color = Some(c)).is_some(),
+                "notify.quiet" => parse_bool(v).map(|b| s.quiet = b).is_some(),
+                "notify.quiet_apps" => {
+                    let ids = v.split(';').map(str::trim).filter(|a| !a.is_empty());
+                    s.quiet_apps = ids.map(String::from).collect();
+                    true
+                }
                 "files.show_hidden" => parse_bool(v).map(|b| s.files_show_hidden = b).is_some(),
                 "tasks.start_page" => TASKS_PAGES
                     .contains(&v)
@@ -190,6 +299,10 @@ impl Settings {
                     .filter(|n| [0, 500, 1000, 4000].contains(n))
                     .map(|n| s.tasks_update_ms = n)
                     .is_some(),
+                "tasks.details_columns" => {
+                    s.tasks_details_columns = v.to_string();
+                    true
+                }
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -224,6 +337,17 @@ impl Settings {
              night.on = {}\n\
              night.warmth = {}\n\
              night.schedule = {}\n\
+             wallpaper.folders = {}\n\
+             wallpaper.rotate = {}\n\
+             wallpaper.seconds = {}\n\
+             wallpaper.shuffle = {}\n\
+             glass.on = {}\n\
+             glass.effect = {}\n\
+             glass.tint = {}\n\
+             glass.window_tint = {}\n\
+             glass.shine = {}\n\
+             glass.grain = {}\n\
+             glass.color = {}\n\
              files.show_hidden = {}\n\
              tasks.start_page = {}\n\
              tasks.update_ms = {}\n",
@@ -241,15 +365,48 @@ impl Settings {
             self.night_warmth,
             self.night_schedule
                 .map_or("never".to_string(), NightSchedule::to_text),
+            self.wallpaper_folders.join("|"),
+            self.wallpaper_rotate,
+            self.wallpaper_seconds,
+            self.wallpaper_shuffle,
+            self.aero_glass,
+            GlassEffect::ALL
+                .iter()
+                .find(|(e, _)| *e == self.glass_effect)
+                .map_or("", |(_, n)| n),
+            self.glass_tint,
+            self.glass_window_tint,
+            self.glass_shine,
+            self.glass_grain,
+            self.glass_color
+                .map_or("default".to_string(), |(r, g, b)| format!(
+                    "#{r:02X}{g:02X}{b:02X}"
+                )),
             self.files_show_hidden,
             self.tasks_start_page,
             self.tasks_update_ms
         );
+        out.push_str(&format!("notify.quiet = {}\n", self.quiet));
+        if !self.quiet_apps.is_empty() {
+            let ids = self.quiet_apps.join("; ");
+            out.push_str(&format!("notify.quiet_apps = {ids}\n"));
+        }
+        if !self.tasks_details_columns.is_empty() {
+            out.push_str(&format!(
+                "tasks.details_columns = {}\n",
+                self.tasks_details_columns
+            ));
+        }
         for l in &self.extra {
             out.push_str(l);
             out.push('\n');
         }
         out
+    }
+
+    /// Whether a notification of the app with this id shows a banner.
+    pub fn banner_from(&self, app_id: &str) -> bool {
+        !self.quiet && !self.quiet_apps.iter().any(|a| a == app_id)
     }
 
     pub fn path() -> Option<PathBuf> {
@@ -301,6 +458,41 @@ mod tests {
         assert!(!s.replace_taskbar);
         assert!(problems.is_empty());
         assert!(s.to_text().contains("future.key = x"));
+        let (s, _) = Settings::parse("tasks.details_columns = pid,cpu\n");
+        assert_eq!(s.tasks_details_columns, "pid,cpu");
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
+        let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
+        assert!(s.aero_glass);
+        let (s, problems) = Settings::parse("notify.quiet_apps = A.b!App; C\n");
+        assert_eq!(s.quiet_apps, ["A.b!App", "C"]);
+        assert!(!s.banner_from("C") && s.banner_from("D"));
+        assert_eq!(Settings::parse(&s.to_text()), (s, problems));
+        let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
+        assert_eq!((s.glass_effect, s.glass_tint), (GlassEffect::Frosted, 50));
+    }
+
+    #[test]
+    fn colors_are_hex() {
+        assert_eq!(parse_color("#1a2B3c"), Some((0x1A, 0x2B, 0x3C)));
+        assert_eq!(parse_color("000010"), Some((0, 0, 16)));
+        assert!(parse_color("#fff").is_none() && parse_color("red").is_none());
+        let s = Settings {
+            glass_color: Some((1, 2, 3)),
+            ..Default::default()
+        };
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
+    }
+
+    #[test]
+    fn wallpaper_folders_are_a_list() {
+        let (s, problems) =
+            Settings::parse("wallpaper.folders = C:\\a b | D:\\c=d |\nwallpaper.seconds = 1\n");
+        assert_eq!(s.wallpaper_folders, ["C:\\a b", "D:\\c=d"]);
+        assert_eq!(s.wallpaper_seconds, 600);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
+        let none = Settings::default();
+        assert_eq!(Settings::parse(&none.to_text()).0, none);
     }
 
     #[test]

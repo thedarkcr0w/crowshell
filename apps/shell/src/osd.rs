@@ -103,7 +103,7 @@ impl Osd {
         let mut surface = self
             .surface
             .take()
-            .unwrap_or_else(|| LayeredSurface::popup(win));
+            .unwrap_or_else(|| LayeredSurface::new(win));
         let r = surface.draw(&self.renderer, rect, win.dpi(), |c| self.draw(c));
         self.surface = Some(surface);
         if let Err(e) = r {
@@ -114,7 +114,7 @@ impl Osd {
     pub fn draw(&self, c: &mut Canvas<'_>) {
         let p = Rect::new(MARGIN, MARGIN, W, H);
         c.shadow(p, RADIUS, 6.0, 20.0, Color::rgba(0, 0, 0, 0.45));
-        c.fill_round_rect(p, RADIUS, MENU);
+        c.panel(p, RADIUS, MENU);
         c.stroke_round_rect(p.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
         let gr = Rect::new(p.x + 14.0, p.y + (H - 36.0) / 2.0, 36.0, 36.0);
         match &self.content {

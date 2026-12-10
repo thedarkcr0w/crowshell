@@ -1,6 +1,6 @@
 //! Device-independent images (icons, backdrops), decoding, and offscreen snapshots.
 
-use std::rc::{Rc, Weak};
+use core::cell::RefCell;
 
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Graphics::Direct2D::{
@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::core::{Interface, PCWSTR};
 
-use crate::{Bitmaps, Canvas, Color, Renderer, Result, next_image_id, premultiplied_bgra};
+use crate::{BitmapCache, Canvas, Color, Renderer, Result, next_target_id, premultiplied_bgra};
 
 /// A device-independent bitmap, such as a window icon. Not `Send` (COM objects of the UI
 /// thread's apartment).
@@ -24,9 +24,7 @@ pub struct Image {
     /// Pixels per inch the image is meant for: 96 for icons (one pixel per DIP), the surface
     /// DPI for backdrops made to match a window pixel for pixel.
     pub(crate) dpi: f32,
-    pub(crate) id: u64,
-    /// Lets the targets' Direct2D copies notice that this image is gone.
-    alive: Rc<()>,
+    pub(crate) cache: BitmapCache,
 }
 
 impl Image {
@@ -34,13 +32,13 @@ impl Image {
         Self {
             wic,
             dpi,
-            id: next_image_id(),
-            alive: Rc::new(()),
+            cache: RefCell::new(None),
         }
     }
 
-    pub(crate) fn alive(&self) -> Weak<()> {
-        Rc::downgrade(&self.alive)
+    /// Lets go of the copy made for drawing it; the next time it is drawn makes another.
+    pub fn release(&self) {
+        *self.cache.borrow_mut() = None;
     }
 
     /// Size in pixels.
@@ -88,6 +86,45 @@ impl Renderer {
             )?
         };
         Ok(Image::new(bitmap, dpi))
+    }
+
+    /// Decodes a picture file's bytes (a cover an app gives), no larger than `max` pixels
+    /// either way.
+    pub fn decode_bytes(&self, bytes: &[u8], max: u32) -> Result<Pixels> {
+        let wic = self.wic()?;
+        // SAFETY: `bytes` outlives the stream made over it and everything that reads from it
+        // (all released in this block); the pixel buffer holds `h` rows of `w * 4` bytes.
+        unsafe {
+            let stream = wic.CreateStream()?;
+            stream.InitializeFromMemory(bytes)?;
+            let decoder = wic.CreateDecoderFromStream(
+                &stream,
+                core::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let frame = decoder.GetFrame(0)?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h)?;
+            let (w, h) = crate::fit_within((w, h), (max, max));
+            let scaler = wic.CreateBitmapScaler()?;
+            scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant)?;
+            let converter = wic.CreateFormatConverter()?;
+            converter.Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )?;
+            let mut data = vec![0u8; (w * h * 4) as usize];
+            converter.CopyPixels(core::ptr::null(), w * 4, &mut data)?;
+            Ok(Pixels {
+                width: w,
+                height: h,
+                data,
+            })
+        }
     }
 
     /// Pixel size of an image file.
@@ -184,15 +221,14 @@ impl Renderer {
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
-            let rt = self.0.d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
+            let rt = self.d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = rt.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?;
             let size = (
                 crow_win32::dpi::to_dips(width as i32, dpi),
                 crow_win32::dpi::to_dips(height as i32, dpi),
             );
-            let bitmaps = Bitmaps::default();
-            let mut canvas = Canvas::new(&rt, &brush, &bitmaps, size);
+            let mut canvas = Canvas::new(&rt, &brush, next_target_id(), size);
             rt.BeginDraw();
             canvas.clear(Color::TRANSPARENT);
             f(&mut canvas);

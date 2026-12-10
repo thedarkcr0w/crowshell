@@ -47,6 +47,8 @@ pub struct Gpu {
     pub vendor: u32,
     /// Identifies the adapter until the next restart (its `LUID`).
     pub luid: i64,
+    /// PCI vendor of the card's maker (ASUS 0x1043, MSI 0x1462 ...).
+    pub maker: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -250,6 +252,7 @@ pub fn gpus() -> Vec<Gpu> {
             shared: d.SharedSystemMemory as u64,
             vendor: d.VendorId,
             luid: (d.AdapterLuid.HighPart as i64) << 32 | d.AdapterLuid.LowPart as i64,
+            maker: d.SubSysId & 0xFFFF,
         });
     }
     out
@@ -282,6 +285,53 @@ pub fn board() -> Board {
             hklm_string(key, "BIOSReleaseDate"),
         ),
     }
+}
+
+/// The memory modules, as the BIOS tells: maker and part number.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemfirmwaretable>
+pub fn memory_modules() -> Vec<(String, String)> {
+    use windows::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
+    // SAFETY: without a buffer it only returns the size.
+    let size = unsafe { GetSystemFirmwareTable(RSMB, 0, None) };
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: the buffer's length is passed by the binding.
+    let n = unsafe { GetSystemFirmwareTable(RSMB, 0, Some(&mut buf)) } as usize;
+    // RawSMBIOSData: 8 bytes, then the table.
+    buf.get(8..n).map(memory_devices).unwrap_or_default()
+}
+
+/// "Memory Device" structures (type 17) of an SMBIOS table (pure; unit tested).
+/// <https://www.dmtf.org/standards/smbios>
+fn memory_devices(mut t: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    while t.len() >= 4 {
+        let len = t[1] as usize;
+        if len < 4 || len > t.len() {
+            break;
+        }
+        let (head, rest) = t.split_at(len);
+        // The strings end with two zeros.
+        let Some(end) = rest.windows(2).position(|w| w == [0, 0]) else {
+            break;
+        };
+        let strings: Vec<&[u8]> = rest[..end].split(|&b| b == 0).collect();
+        let text = |at: usize| {
+            let i = (*head.get(at)? as usize).checked_sub(1)?;
+            let s = String::from_utf8_lossy(strings.get(i)?).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        };
+        let size = head
+            .get(0x0C..0x0E)
+            .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        if t[0] == 17 && size != 0 {
+            out.push((
+                text(0x17).unwrap_or_default(),
+                text(0x1A).unwrap_or_default(),
+            ));
+        }
+        t = &rest[end + 2..];
+    }
+    out
 }
 
 fn connection(tech: i32) -> &'static str {
@@ -403,6 +453,25 @@ fn monitor_scale(x: i32, y: i32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_from_smbios() {
+        let mut t = vec![4u8, 6, 0, 0, 1, 0]; // another structure, no strings
+        t.extend([0, 0]);
+        let mut m = vec![0u8; 0x1B];
+        (m[0], m[1]) = (17, 0x1B);
+        m[0x0C..0x0E].copy_from_slice(&16384u16.to_le_bytes());
+        (m[0x17], m[0x1A]) = (1, 2);
+        let module = |m: &[u8]| [m, b"Kingston KF564C32-16    "].concat();
+        t.extend(module(&m));
+        m[0x0C..0x0E].fill(0); // an empty slot
+        t.extend(module(&m));
+        let one = ("Kingston".to_string(), "KF564C32-16".to_string());
+        assert_eq!(super::memory_devices(&t), [one]);
+        for n in 0..t.len() {
+            super::memory_devices(&t[..n]); // cut short: no panic
+        }
+    }
 
     #[test]
     fn reads_this_pc() {

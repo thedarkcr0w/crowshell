@@ -105,6 +105,12 @@ pub fn drives() -> Vec<Drive> {
         .collect()
 }
 
+/// How many drive letters there are. Unlike [`drives`], never waits for a drive.
+pub fn drive_letters() -> usize {
+    // SAFETY: no arguments.
+    unsafe { GetLogicalDrives() }.count_ones() as usize
+}
+
 /// (free bytes available to the user, total bytes) of the volume holding `path`.
 pub fn free_space(path: &str) -> Option<(u64, u64)> {
     let w = crate::wide(path);
@@ -187,6 +193,31 @@ pub fn link_target(lnk: &std::path::Path) -> Option<std::path::PathBuf> {
     }
     let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
     (n > 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+}
+
+/// Lets the user choose a folder. Blocks, and runs a message loop of its own: call it on a
+/// worker thread with a COM apartment. `None` when nothing was chosen.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileopendialog>
+pub fn pick_folder(title: &str) -> Option<String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    let title = crate::wide(title);
+    // SAFETY: COM is initialized on this thread; the title is NUL-terminated and outlives the
+    // call; the returned string is CoTaskMemAlloc'd, read once and freed once.
+    unsafe {
+        let d: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        d.SetTitle(PCWSTR(title.as_ptr())).ok()?;
+        d.Show(None).ok()?;
+        let path = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as *const core::ffi::c_void));
+        s
+    }
 }
 
 /// What [`perform`] does with the items.

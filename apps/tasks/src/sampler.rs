@@ -1,40 +1,75 @@
 //! Samples processes and system load once per tick (only while the window is visible).
 //!
 //! Each process is opened once (`procs::Proc`) and the handle is kept while the process lives,
-//! so a refresh is one Toolhelp snapshot plus cheap queries on open handles: no reopening of
-//! every process every second. A reused PID is detected by its creation time.
+//! so a refresh is cheap queries on open handles: no reopening of every process every second.
+//! (While its handle is open a PID is not reused.) The Toolhelp snapshot, the dearest part by
+//! far, is only taken when a process started or ended, or where thread counts are shown.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::time::Instant;
 
-use crow_win32::procs::{self, Proc};
+use crow_win32::procs::{self, Entry, Proc};
 
 pub const HISTORY: usize = 60;
 
-pub struct Row {
-    pub pid: u32,
-    pub parent: u32,
+/// What does not change while a process runs.
+pub struct Info {
     /// Full executable path; `None` when access is denied.
     pub path: Option<String>,
     /// The app's display name (FileDescription), or the file name.
     pub app_name: String,
-    /// Owns a window that the dock would list (an "app" rather than a background process).
-    pub has_window: bool,
-    /// One of its windows has stopped answering messages ("Not responding").
-    pub hung: bool,
     /// Part of Windows: its program is under the Windows folder, or it cannot be read at all
     /// (protected system processes). Task Manager's "Windows processes" group.
     pub windows_part: bool,
     /// The program's publisher (CompanyName); `None` when unknown or not readable.
     pub publisher: Option<String>,
+    pub name: String,
+    /// The program processes are grouped by: `app:` and the path, else the file name.
+    pub program: String,
+    /// What the search looks in: name, display name and publisher, in lowercase.
+    pub search: String,
+}
+
+impl Info {
+    pub fn new(exe: &str, path: Option<String>, about: Option<(String, Option<String>)>) -> Self {
+        let lower = path.as_deref().map(str::to_lowercase);
+        let (app_name, publisher) =
+            about.unwrap_or_else(|| (exe.trim_end_matches(".exe").to_string(), None));
+        Self {
+            windows_part: lower.as_ref().is_none_or(|p| {
+                let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+                p.starts_with(&(root.to_lowercase() + "\\"))
+            }),
+            program: match &lower {
+                Some(p) => format!("app:{p}"),
+                None => format!("app:exe:{}", exe.to_lowercase()),
+            },
+            search: [exe, &app_name, publisher.as_deref().unwrap_or("")]
+                .join("\n")
+                .to_lowercase(),
+            path,
+            app_name,
+            publisher,
+            name: exe.to_string(),
+        }
+    }
+}
+
+pub struct Row {
+    pub pid: u32,
+    pub parent: u32,
+    pub info: Rc<Info>,
+    /// Owns a window that the dock would list (an "app" rather than a background process).
+    pub has_window: bool,
+    /// One of its windows has stopped answering messages ("Not responding").
+    pub hung: bool,
     /// Efficiency mode (EcoQoS); `None` when it cannot be read.
     pub efficiency: Option<bool>,
     /// Owner ("DOMAIN\user"), read only while a page needs it; `None` when not read or denied.
     pub user: Option<String>,
     /// CPU time used since the process started, 100 ns units; `None` when denied.
     pub cpu_time: Option<u64>,
-    pub name: Vec<u16>,
-    pub name_lower: String,
     pub threads: u32,
     /// Percent of all processors; `None` when access is denied.
     pub cpu: Option<f32>,
@@ -60,20 +95,28 @@ struct Tracked {
     io: u64,
 }
 
+/// A program's display name and publisher.
+type About = (String, Option<String>);
+
 pub struct Sampler {
     ncpu: u32,
+    /// The processes, and their PIDs as `procs::ids` gave them then.
+    entries: Vec<Entry>,
+    ids: Vec<u32>,
     tracked: HashMap<u32, Tracked>,
     /// PIDs that refused a limited open, so they are not retried every second.
     denied_pids: HashSet<u32>,
-    paths: HashMap<u32, Option<String>>,
-    names: HashMap<String, String>,
-    companies: HashMap<String, Option<String>>,
-    /// Owners by PID with the creation time they were read for.
-    users: HashMap<u32, (u64, Option<String>)>,
+    infos: HashMap<u32, Rc<Info>>,
+    /// By lowercase path.
+    programs: HashMap<String, About>,
+    /// Owners by PID.
+    users: HashMap<u32, Option<String>>,
     /// Read process owners in `sample` (the Users and Details pages show them).
     pub want_users: bool,
-    windows_dir: String,
-    gpu: Option<crow_win32::perf::GpuByProcess>,
+    /// Read the thread count of each process afresh (where it is shown).
+    pub want_threads: bool,
+    /// GPU use by PID; `None` without GPU counters.
+    pub gpu: Option<HashMap<u32, f64>>,
     prev_sys: Option<(u64, u64)>,
     prev_at: Option<Instant>,
     pub rows: Vec<Row>,
@@ -94,18 +137,16 @@ impl Sampler {
     pub fn new() -> Self {
         Self {
             ncpu: procs::processor_count(),
+            entries: Vec::new(),
+            ids: Vec::new(),
             tracked: HashMap::new(),
             denied_pids: HashSet::new(),
-            paths: HashMap::new(),
-            names: HashMap::new(),
-            companies: HashMap::new(),
+            infos: HashMap::new(),
+            programs: HashMap::new(),
             users: HashMap::new(),
             want_users: false,
-            windows_dir: std::env::var("SystemRoot")
-                .unwrap_or_else(|_| r"C:\Windows".into())
-                .to_lowercase()
-                + "\\",
-            gpu: crow_win32::perf::GpuByProcess::open().ok(),
+            want_threads: false,
+            gpu: Some(HashMap::new()),
             prev_sys: None,
             prev_at: None,
             rows: Vec::new(),
@@ -120,6 +161,52 @@ impl Sampler {
         }
     }
 
+    /// Brings the list of processes up to date.
+    fn list(&mut self) {
+        let ids = procs::ids().unwrap_or_default();
+        let same = !ids.is_empty() && ids == self.ids;
+        if same && !self.want_threads {
+            return;
+        }
+        self.ids = ids;
+        self.entries = procs::snapshot().unwrap_or_default();
+        if same {
+            return;
+        }
+        let live: HashSet<u32> = self.entries.iter().map(|e| e.pid).collect();
+        self.tracked.retain(|p, _| live.contains(p));
+        self.denied_pids.retain(|p| live.contains(p));
+        self.infos.retain(|p, _| live.contains(p));
+        self.users.retain(|p, _| live.contains(p));
+        for e in &self.entries {
+            // System Idle Process: the idle part of the CPU card.
+            if e.pid == 0 || self.tracked.contains_key(&e.pid) || self.denied_pids.contains(&e.pid)
+            {
+                continue;
+            }
+            let Some(proc) = Proc::open(e.pid) else {
+                self.denied_pids.insert(e.pid);
+                continue;
+            };
+            let path = proc.image_path();
+            let about = path.as_ref().map(|p| {
+                self.programs
+                    .entry(p.to_lowercase())
+                    .or_insert_with(|| {
+                        let (name, company) = crow_win32::process::file_names(p);
+                        let plain = || e.exe.trim_end_matches(".exe").to_string();
+                        (name.unwrap_or_else(plain), company)
+                    })
+                    .clone()
+            });
+            self.infos
+                .insert(e.pid, Rc::new(Info::new(&e.exe, path, about)));
+            let cpu = proc.times().map_or(0, |(_, c)| c);
+            let io = proc.io().map_or(0, |(r, w, o)| r + w + o);
+            self.tracked.insert(e.pid, Tracked { proc, cpu, io });
+        }
+    }
+
     pub fn sample(&mut self) {
         let started = Instant::now();
         let elapsed_s = self
@@ -127,14 +214,7 @@ impl Sampler {
             .map(|t| started.duration_since(t).as_secs_f64())
             .unwrap_or(0.0);
         self.prev_at = Some(started);
-
-        let entries = procs::snapshot().unwrap_or_default();
-        let live: HashSet<u32> = entries.iter().map(|e| e.pid).collect();
-        self.tracked.retain(|p, _| live.contains(p));
-        self.denied_pids.retain(|p| live.contains(p));
-        self.paths.retain(|p, _| live.contains(p));
-        self.users.retain(|p, _| live.contains(p));
-        let gpu = self.gpu.as_ref().map(|g| g.sample());
+        self.list();
 
         let (mut with_windows, mut hung) = (HashSet::new(), HashSet::new());
         for h in crow_win32::toplevel::enumerate() {
@@ -149,66 +229,27 @@ impl Sampler {
             }
         }
 
-        let mut rows = Vec::with_capacity(entries.len());
-        let (mut threads, mut handles, mut denied) = (0u64, 0u64, 0usize);
-        for e in entries {
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.clear();
+        let (mut handles, mut denied) = (0u64, 0usize);
+        for e in &self.entries {
             if e.pid == 0 {
-                continue; // System Idle Process: the idle part of the CPU card
+                continue;
             }
-            threads += e.threads as u64;
-            if !self.tracked.contains_key(&e.pid) && !self.denied_pids.contains(&e.pid) {
-                match Proc::open(e.pid) {
-                    Some(p) => {
-                        let (cpu, io) = (
-                            p.times().map_or(0, |(_, c)| c),
-                            p.io().map_or(0, |(r, w, o)| r + w + o),
-                        );
-                        self.tracked.insert(e.pid, Tracked { proc: p, cpu, io });
-                    }
-                    None => {
-                        self.denied_pids.insert(e.pid);
-                    }
-                }
-            }
-            let path = self
-                .paths
+            let info = self
+                .infos
                 .entry(e.pid)
-                .or_insert_with(|| crow_win32::process::image_path(e.pid).ok())
+                .or_insert_with(|| Rc::new(Info::new(&e.exe, None, None)))
                 .clone();
-            let app_name = match &path {
-                Some(p) => self
-                    .names
-                    .entry(p.to_lowercase())
-                    .or_insert_with(|| {
-                        crow_win32::process::file_description(p)
-                            .unwrap_or_else(|| e.exe.trim_end_matches(".exe").to_string())
-                    })
-                    .clone(),
-                None => e.exe.trim_end_matches(".exe").to_string(),
-            };
-            let publisher = path.as_ref().and_then(|p| {
-                self.companies
-                    .entry(p.to_lowercase())
-                    .or_insert_with(|| crow_win32::process::file_company(p))
-                    .clone()
-            });
-            let windows_part = path
-                .as_ref()
-                .is_none_or(|p| p.to_lowercase().starts_with(&self.windows_dir));
             let mut row = Row {
                 pid: e.pid,
                 parent: e.parent,
-                path,
-                app_name,
+                info,
                 has_window: with_windows.contains(&e.pid),
                 hung: hung.contains(&e.pid),
-                windows_part,
-                publisher,
                 efficiency: None,
                 user: None,
                 cpu_time: None,
-                name_lower: e.exe.to_lowercase(),
-                name: e.exe.encode_utf16().collect(),
                 threads: e.threads,
                 cpu: None,
                 private: None,
@@ -217,7 +258,8 @@ impl Sampler {
                 handles: None,
                 io_rate: None,
                 io_total: None,
-                gpu: gpu
+                gpu: self
+                    .gpu
                     .as_ref()
                     .map(|g| g.get(&e.pid).copied().unwrap_or(0.0) as f32),
                 created: 0,
@@ -254,15 +296,11 @@ impl Sampler {
                     row.efficiency = t.proc.efficiency();
                     row.cpu_time = Some(cpu);
                     if self.want_users {
-                        let created = t.proc.created;
-                        let u = self
+                        row.user = self
                             .users
                             .entry(e.pid)
-                            .or_insert_with(|| (created, t.proc.user()));
-                        if u.0 != created {
-                            *u = (created, t.proc.user());
-                        }
-                        row.user = u.1.clone();
+                            .or_insert_with(|| t.proc.user())
+                            .clone();
                     }
                 }
                 None => denied += 1,
@@ -270,7 +308,6 @@ impl Sampler {
             rows.push(row);
         }
         self.rows = rows;
-        self.threads = threads;
         self.handles = handles;
         self.denied = denied;
 
@@ -290,6 +327,10 @@ impl Sampler {
         self.history.push_back(self.cpu);
         self.memory = procs::memory();
         self.performance = procs::performance();
+        self.threads = match self.performance {
+            Some(p) => p.threads as u64,
+            None => self.entries.iter().map(|e| e.threads as u64).sum(),
+        };
         self.last_cost_ms = started.elapsed().as_secs_f32() * 1000.0;
     }
 

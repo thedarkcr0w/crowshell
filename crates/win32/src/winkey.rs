@@ -10,7 +10,7 @@
 //! (or the arrows) move while Alt is held, Esc cancels, releasing Alt switches. The volume and
 //! media keys are applied by the dock, which shows its own pop-up instead of Windows'. The hook steps aside (the key
 //! goes to Windows as usual) when it is off, when a fullscreen app is in front (games), when
-//! Ctrl, Alt or Shift is already down, and when the foreground window is elevated (UIPI would
+//! Ctrl or Alt is already down, and when the foreground window is elevated (UIPI would
 //! drop the replayed keys there). Safety fallback: while the dock is not responding
 //! (`IsHungAppWindow`) the key goes to Windows, so a frozen dock never takes Start away.
 //!
@@ -43,6 +43,7 @@ use crate::Win;
 
 pub const VK_LWIN: u32 = 0x5B;
 pub const VK_RWIN: u32 = 0x5C;
+const VK_L: u32 = 0x4C;
 
 /// What the dock is asked to do (`wparam` of its notification).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,8 @@ pub enum Action {
     Accessibility,
     /// Win+Pause: this PC's details.
     About,
+    /// Win+L: lock. Not left to Windows: pressing it for the user (the replay) may not count.
+    Lock,
 }
 
 impl Action {
@@ -149,6 +152,7 @@ impl Action {
             31 => Action::OnlyThis,
             32 => Action::Accessibility,
             33 => Action::About,
+            34 => Action::Lock,
             100..=109 => Action::DockApp((w - 100) as u8),
             _ => return None,
         })
@@ -191,6 +195,7 @@ impl Action {
             Action::OnlyThis => 31,
             Action::Accessibility => 32,
             Action::About => 33,
+            Action::Lock => 34,
             Action::DockApp(i) => 100 + (i as usize).min(9),
         }
     }
@@ -221,21 +226,22 @@ impl Action {
     /// The Win+<key> shortcuts CrowShell takes over.
     fn for_key(vk: u32) -> Option<Self> {
         match vk {
-            0x45 => Some(Action::Files),                                   // E
-            0x49 => Some(Action::Settings),                                // I
-            0x41 => Some(Action::QuickSettings),                           // A
-            0x4E => Some(Action::Calendar),                                // N
-            0x58 => Some(Action::PowerMenu),                               // X
-            0x56 => Some(Action::Clipboard),                               // V
-            0x09 => Some(Action::TaskView),                                // Tab
-            0xBE | 0xBA => Some(Action::Emoji),                            // . and ;
-            0x53 | 0x52 => Some(Action::Launcher),                         // S (search), R (run)
-            0x44 => Some(Action::ShowDesktop),                             // D
-            0x4D => Some(Action::MinimizeAll),                             // M
-            0x31..=0x39 => Some(Action::DockApp((vk - 0x31) as u8)),       // 1 ... 9
-            0x30 => Some(Action::DockApp(9)),                              // 0
-            0x55 => Some(Action::Accessibility),                           // U
-            0x13 => Some(Action::About),                                   // Pause
+            0x45 => Some(Action::Files),           // E
+            0x49 => Some(Action::Settings),        // I
+            0x41 => Some(Action::QuickSettings),   // A
+            0x4E => Some(Action::Calendar),        // N
+            0x58 => Some(Action::PowerMenu),       // X
+            0x56 => Some(Action::Clipboard),       // V
+            0x09 => Some(Action::TaskView),        // Tab
+            0xBE | 0xBA => Some(Action::Emoji),    // . and ;
+            0x51..=0x53 => Some(Action::Launcher), // Q and S (search), R (run)
+            VK_L => Some(Action::Lock),
+            0x44 => Some(Action::ShowDesktop), // D
+            0x4D => Some(Action::MinimizeAll), // M
+            0x31..=0x39 => Some(Action::DockApp((vk - 0x31) as u8)), // 1 ... 9
+            0x30 => Some(Action::DockApp(9)),  // 0
+            0x55 => Some(Action::Accessibility), // U
+            0x13 => Some(Action::About),       // Pause
             0x24 if SNAP.load(Ordering::SeqCst) => Some(Action::OnlyThis), // Home
             0x25..=0x28 if SNAP.load(Ordering::SeqCst) => Some(match vk {
                 0x25 => Action::SnapLeft,
@@ -275,6 +281,8 @@ pub struct LoneWin {
     swallow_up: Option<u32>,
     /// Shift pressed while Win is held back (perhaps Win+Shift+S): held back too.
     shift: Option<u32>,
+    /// Shift was down before Win, so Windows knows (set by the caller).
+    shift_before: bool,
 }
 
 fn is_shift(vk: u32) -> bool {
@@ -289,6 +297,7 @@ impl LoneWin {
             consumed: false,
             swallow_up: None,
             shift: None,
+            shift_before: false,
         }
     }
 
@@ -342,7 +351,7 @@ impl LoneWin {
             // Win+Shift+S and the like: CrowShell's.
             (Some(_), false, true)
                 if self.held_back
-                    && self.shift.is_some()
+                    && (self.shift.is_some() || self.shift_before)
                     && Action::for_shift_key(vk).is_some() =>
             {
                 self.consumed = true;
@@ -356,8 +365,21 @@ impl LoneWin {
                 self.consumed = false;
                 Verdict::ReplayWinShiftThen(shift)
             }
+            // Win+L locks: the keys are let go on the lock screen, where no hook hears it.
+            // Forget them, or the first Win press after unlocking would do nothing.
+            (Some(_), false, true) if vk == VK_L && !self.shift_before => {
+                let held_back = self.held_back;
+                *self = Self::new();
+                if held_back {
+                    Verdict::Do(Action::Lock)
+                } else {
+                    Verdict::Pass
+                }
+            }
             // Win+E, Win+I, Win+A, Win+N: CrowShell's.
-            (Some(_), false, true) if self.held_back && Action::for_key(vk).is_some() => {
+            (Some(_), false, true)
+                if self.held_back && !self.shift_before && Action::for_key(vk).is_some() =>
+            {
                 self.consumed = true;
                 self.swallow_up = Some(vk);
                 Verdict::Do(Action::for_key(vk).unwrap_or(Action::Launcher))
@@ -742,6 +764,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 && !key_held(VK_MENU)
                 && dock_responding();
             let was_down = state.down;
+            state.shift_before = key_held(VK_SHIFT);
             let verdict = if tasks_chord {
                 state.take_chord(info.vkCode)
             } else {
@@ -828,7 +851,7 @@ fn key_held(k: VIRTUAL_KEY) -> bool {
 }
 
 fn modifiers_held() -> bool {
-    [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(key_held)
+    [VK_CONTROL, VK_MENU].into_iter().any(key_held)
 }
 
 /// Only when our replayed keys can reach the foreground window (UIPI drops input into an
@@ -1011,11 +1034,11 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=33).chain(100..=109) {
+        for w in (0..=34).chain(100..=109) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(34), None);
+        assert_eq!(Action::from_wparam(35), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));
@@ -1061,5 +1084,34 @@ mod tests {
         // Ctrl+Shift+Esc.
         assert_eq!(s.take_chord(0x1B), Verdict::Do(Action::Tasks));
         assert_eq!(s.key(0x1B, false, false), Verdict::Swallow);
+    }
+
+    #[test]
+    fn win_l_locks_and_the_next_win_press_is_a_new_one() {
+        let mut s = LoneWin::new();
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(s.key(VK_L, true, true), Verdict::Do(Action::Lock));
+        // L and Win are let go on the lock screen; after it:
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(s.key(VK_LWIN, false, true), Verdict::Do(Action::Launcher));
+        // The same where the key is Windows' (a fullscreen app).
+        assert_eq!(s.key(VK_LWIN, true, false), Verdict::Pass);
+        assert_eq!(s.key(VK_L, true, false), Verdict::Pass);
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(s.key(VK_LWIN, false, true), Verdict::Do(Action::Launcher));
+    }
+
+    #[test]
+    fn shift_may_be_pressed_before_win() {
+        let mut s = LoneWin::new();
+        s.shift_before = true; // Windows saw it go down
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(s.key(0x53, true, true), Verdict::Do(Action::Screenshot));
+        assert_eq!(s.key(0x53, false, true), Verdict::Swallow);
+        assert_eq!(s.key(0xA0, false, true), Verdict::Pass);
+        assert_eq!(s.key(VK_LWIN, false, true), Verdict::Swallow);
+        // Win+Shift+E is not Win+E: Windows gets Win (it has Shift) and E.
+        assert_eq!(s.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(s.key(0x45, true, true), Verdict::ReplayWinThen);
     }
 }

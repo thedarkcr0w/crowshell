@@ -7,6 +7,13 @@ name = "crow-config"
 version = "0.0.1"
 
 [[package]]
+name = "crow-lighting"
+version = "0.0.1"
+dependencies = [
+ "crow-win32",
+]
+
+[[package]]
 name = "crow-render"
 version = "0.0.1"
 dependencies = [
@@ -33,6 +40,7 @@ dependencies = [
 name = "crow-ui"
 version = "0.0.1"
 dependencies = [
+ "crow-config",
  "crow-render",
  "crow-theme",
  "crow-win32",
@@ -44,6 +52,7 @@ version = "0.0.1"
 dependencies = [
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
@@ -55,6 +64,27 @@ dependencies = [
 
 [[package]]
 name = "crowshell-files"
+version = "0.0.1"
+dependencies = [
+ "crow-config",
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-gadgets"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-manage"
 version = "0.0.1"
 dependencies = [
  "crow-config",
@@ -79,6 +109,7 @@ name = "crowshell-settings"
 version = "0.0.1"
 dependencies = [
  "crow-config",
+ "crow-lighting",
  "crow-render",
  "crow-theme",
  "crow-ui",
@@ -90,6 +121,7 @@ name = "crowshell-shell"
 version = "0.0.1"
 dependencies = [
  "crow-config",
+ "crow-lighting",
  "crow-render",
  "crow-tasklist",
  "crow-theme",

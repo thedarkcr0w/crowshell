@@ -7,27 +7,27 @@
 //!   [`LayeredSurface`] (a shaped, per-pixel translucent shell surface presented with
 //!   `UpdateLayeredWindow`), and [`Renderer::snapshot`] (offscreen, saved as PNG, so the UI can
 //!   be checked without a display).
-//! - Images are device-independent WIC bitmaps; each target keeps the Direct2D copies of the
-//!   images it drew, for as long as both exist (dropping a hidden panel's surface frees them),
-//!   and makes them again after device loss. WIC needs a COM apartment on the thread
-//!   (`crow_win32::com::init_sta`).
+//! - Images are device-independent WIC bitmaps; each [`Image`] caches the Direct2D bitmap for
+//!   the target that last drew it and rebuilds it after device loss. WIC needs a COM apartment
+//!   on the thread (`crow_win32::com::init_sta`).
 //!
 //! This is still the spike-level API. The retained-mode UI layer (review R3) will sit above it.
 
+pub mod glass;
 mod image;
 mod layered;
+mod mono;
 mod photo;
 mod surface;
+mod target;
+mod text;
 
-use core::cell::RefCell;
-use core::mem::ManuallyDrop;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::HashMap;
-use std::rc::{Rc, Weak};
 
 use windows::Win32::Foundation::E_NOINTERFACE;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
     D2D1_PIXEL_FORMAT,
 };
@@ -35,12 +35,14 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget,
-    ID2D1SolidColorBrush,
+    D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
+use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -57,9 +59,11 @@ use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub use image::{Image, Pixels};
-pub use layered::LayeredSurface;
+pub use layered::{LayeredParts, LayeredSurface};
+pub use mono::MonoFont;
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use surface::Surface;
+pub use text::TextBlock;
 pub use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD as WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL as WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD as WEIGHT_SEMIBOLD,
@@ -90,6 +94,21 @@ impl Color {
 
     pub const fn with_alpha(self, a: f32) -> Self {
         Self { a, ..self }
+    }
+
+    /// This color drawn on top of `below`.
+    pub fn over(self, below: Color) -> Color {
+        let a = self.a + below.a * (1.0 - self.a);
+        if a <= 0.0 {
+            return Color::TRANSPARENT;
+        }
+        let mix = |x: f32, y: f32| (x * self.a + y * below.a * (1.0 - self.a)) / a;
+        Color {
+            r: mix(self.r, below.r),
+            g: mix(self.g, below.g),
+            b: mix(self.b, below.b),
+            a,
+        }
     }
 
     fn d2d(self) -> D2D1_COLOR_F {
@@ -182,81 +201,32 @@ pub enum Frame {
     Empty,
 }
 
-/// The factories. All renderers of a thread share one set, kept as long as any of them lives:
-/// the software device behind each Direct2D factory costs several megabytes.
-pub struct Renderer(Rc<Factories>);
-
-struct Factories {
+/// Process-wide factories. Create one per UI thread and share it between surfaces (clones use
+/// the same factories).
+#[derive(Clone)]
+pub struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     /// `None` when COM is not initialized on this thread; images are then unavailable.
     wic: Option<IWICImagingFactory>,
 }
 
-thread_local! {
-    static SHARED: RefCell<Weak<Factories>> = const { RefCell::new(Weak::new()) };
-    /// What pop-ups are drawn with ([`LayeredSurface::popup`]). Not released when the thread
-    /// ends: that may be when Direct2D is gone already.
-    static POPUPS: ManuallyDrop<RefCell<Option<Rc<ID2D1Factory>>>> =
-        const { ManuallyDrop::new(RefCell::new(None)) };
-}
-
-fn d2d_factory() -> Result<ID2D1Factory> {
-    // SAFETY: plain factory creation with default options; the returned interface is reference
-    // counted and released on drop.
-    unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-}
-
-/// The factory of this thread's pop-ups, made if there is none.
-fn popup_factory() -> Result<Rc<ID2D1Factory>> {
-    POPUPS.with(|p| {
-        let mut p = p.borrow_mut();
-        if let Some(f) = &*p {
-            return Ok(f.clone());
-        }
-        let f = Rc::new(d2d_factory()?);
-        *p = Some(f.clone());
-        Ok(f)
-    })
-}
-
-/// Frees what drawing pop-ups left behind (some 20 MB), if none is showing. To be called now
-/// and then by a thread that shows them: the next one takes 10 ms longer to appear.
-pub fn forget_popups() {
-    POPUPS.with(|p| {
-        let mut p = p.borrow_mut();
-        if p.as_ref().is_some_and(|f| Rc::strong_count(f) == 1) {
-            *p = None;
-        }
-    });
-}
-
-impl Factories {
-    fn new() -> Result<Self> {
-        let d2d = d2d_factory()?;
-        // SAFETY: plain factory creation, as above. The shared factory reuses the system font cache.
+impl Renderer {
+    pub fn new() -> Result<Self> {
+        // SAFETY: plain factory creation with default options; the returned interfaces are
+        // reference counted and released on drop.
+        let d2d: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        // SAFETY: as above. The shared factory reuses the system font cache.
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         // SAFETY: in-process class creation; fails cleanly (CO_E_NOTINITIALIZED) without COM.
         let wic: Option<IWICImagingFactory> =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
         Ok(Self { d2d, dwrite, wic })
     }
-}
-
-impl Renderer {
-    pub fn new() -> Result<Self> {
-        let shared = SHARED.with(|s| s.borrow().upgrade());
-        // Made before COM was there: look for WIC again.
-        if let Some(f) = shared.filter(|f| f.wic.is_some()) {
-            return Ok(Self(f));
-        }
-        let f = Rc::new(Factories::new()?);
-        SHARED.with(|s| *s.borrow_mut() = Rc::downgrade(&f));
-        Ok(Self(f))
-    }
 
     fn wic(&self) -> Result<&IWICImagingFactory> {
-        self.0.wic.as_ref().ok_or_else(|| {
+        self.wic.as_ref().ok_or_else(|| {
             crow_win32::Error::new(E_NOINTERFACE, "WIC unavailable: no COM apartment")
         })
     }
@@ -274,7 +244,7 @@ impl Renderer {
         let locale = crow_win32::wide("");
         // SAFETY: both strings are NUL-terminated and outlive the call.
         let format = unsafe {
-            self.0.dwrite.CreateTextFormat(
+            self.dwrite.CreateTextFormat(
                 windows::core::PCWSTR(family.as_ptr()),
                 None,
                 weight,
@@ -298,7 +268,7 @@ impl Renderer {
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
-            let sign = self.0.dwrite.CreateEllipsisTrimmingSign(&format).ok();
+            let sign = self.dwrite.CreateEllipsisTrimmingSign(&format).ok();
             format.SetTrimming(&trimming, sign.as_ref())?;
         }
         Ok(TextStyle { format })
@@ -312,7 +282,7 @@ impl Renderer {
         // length asked for plus the terminator.
         unsafe {
             let mut fonts = None;
-            self.0.dwrite.GetSystemFontCollection(&mut fonts, false)?;
+            self.dwrite.GetSystemFontCollection(&mut fonts, false)?;
             let fonts = fonts.ok_or_else(crow_win32::Error::empty)?;
             for i in 0..fonts.GetFontFamilyCount() {
                 let family = fonts.GetFontFamily(i)?;
@@ -337,8 +307,7 @@ impl Renderer {
     pub fn measure_height(&self, text: &[u16], style: &TextStyle, width: f32) -> f32 {
         // SAFETY: `text` and the format are valid for the call; the layout is released on drop.
         let layout = unsafe {
-            self.0
-                .dwrite
+            self.dwrite
                 .CreateTextLayout(text, &style.format, width.max(1.0), 100_000.0)
         };
         let Ok(layout) = layout else { return 0.0 };
@@ -354,8 +323,7 @@ impl Renderer {
     pub fn measure(&self, text: &[u16], style: &TextStyle) -> f32 {
         // SAFETY: `text` and the format are valid for the call; the layout is released on drop.
         let layout = unsafe {
-            self.0
-                .dwrite
+            self.dwrite
                 .CreateTextLayout(text, &style.format, 100_000.0, 1_000.0)
         };
         let Ok(layout) = layout else { return 0.0 };
@@ -399,26 +367,11 @@ impl TextStyle {
     }
 }
 
-/// Unique id per image, for the targets' copies of it.
-fn next_image_id() -> u64 {
+/// Unique id per render target, so images can tell whether their cached bitmap belongs to the
+/// target drawing them now.
+fn next_target_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// The Direct2D device behind a target: the factory's, shared by all its targets.
-fn device_of(rt: &ID2D1RenderTarget) -> Option<ID2D1Device> {
-    let dc = rt.cast::<ID2D1DeviceContext>().ok()?;
-    // SAFETY: a live device context; its device is a counted reference.
-    unsafe { dc.GetDevice() }.ok()
-}
-
-/// Frees what the device keeps from drawing (glyphs, gradients, vertices) to use again.
-/// <https://learn.microsoft.com/en-us/windows/win32/api/d2d1_1/nf-d2d1_1-id2d1device-clearresources>
-fn clear(device: Option<ID2D1Device>) {
-    if let Some(d) = device {
-        // SAFETY: a live device, on the thread that draws with it.
-        unsafe { d.ClearResources(0) };
-    }
 }
 
 fn premultiplied_bgra() -> D2D1_PIXEL_FORMAT {
@@ -428,45 +381,169 @@ fn premultiplied_bgra() -> D2D1_PIXEL_FORMAT {
     }
 }
 
-/// A render target's Direct2D copies of the images it drew, by image id, each with whether its
-/// image still exists.
-#[derive(Default)]
-struct Bitmaps(RefCell<HashMap<u64, (Weak<()>, ID2D1Bitmap)>>);
-
-impl Bitmaps {
-    /// Frees the copies of images that are gone. Called before each frame.
-    fn forget_dropped(&self) {
-        self.0
-            .borrow_mut()
-            .retain(|_, (image, _)| image.strong_count() > 0);
-    }
-}
+/// The per-image cache of the Direct2D copy, keyed by render target id.
+type BitmapCache = RefCell<Option<(u64, ID2D1Bitmap)>>;
 
 /// Drawing operations for one frame. Coordinates are DIPs.
 pub struct Canvas<'a> {
     rt: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
-    bitmaps: &'a Bitmaps,
+    target_id: u64,
     size: (f32, f32),
-    /// Where the canvas's corner is on the target: not at its corner when only a part of a
-    /// surface is drawn.
-    base: (f32, f32),
+    /// Where drawing waits to be done, and about how much of it does.
+    queue: Option<&'a ID3D11DeviceContext>,
+    queued: Cell<usize>,
+    /// The color the frame was cleared to, and whether that is still all there is.
+    base: Option<Color>,
+    bare: bool,
+    origin: (f32, f32),
+    /// How the surface is see-through; `None` when it is not ([`Canvas::panel`]).
+    glass: Option<glass::Glass>,
+    /// The panels drawn in this frame, for the glass behind them.
+    panels: Vec<(Rect, f32)>,
 }
+
+/// The most that waits, in shapes and characters (a screen of text is several thousand).
+const MAX_QUEUED: usize = 1600;
 
 impl<'a> Canvas<'a> {
     fn new(
         rt: &'a ID2D1RenderTarget,
         brush: &'a ID2D1SolidColorBrush,
-        bitmaps: &'a Bitmaps,
+        target_id: u64,
         size: (f32, f32),
     ) -> Self {
-        bitmaps.forget_dropped();
         Self {
             rt,
             brush,
-            bitmaps,
+            target_id,
             size,
-            base: (0.0, 0.0),
+            queue: None,
+            queued: Cell::new(0),
+            base: None,
+            bare: false,
+            origin: (0.0, 0.0),
+            glass: None,
+            panels: Vec::new(),
+        }
+    }
+
+    /// Has what is drawn done a piece at a time. WARP otherwise collects a whole frame's work
+    /// (over a kilobyte for every character: several megabytes for a window full of text), and
+    /// keeps the memory.
+    fn in_pieces(mut self, context: &'a ID3D11DeviceContext) -> Self {
+        self.queue = Some(context);
+        self
+    }
+
+    /// `work` more shapes or characters are about to be drawn.
+    fn queue(&mut self, work: usize) {
+        self.bare = false;
+        let waiting = self.queued.get() + work;
+        self.queued.set(waiting);
+        if let Some(q) = self.queue
+            && waiting > MAX_QUEUED
+        {
+            self.queued.set(work);
+            // SAFETY: between BeginDraw and EndDraw on a live target of this device. A failure
+            // is reported again by EndDraw.
+            unsafe {
+                let _ = self.rt.Flush(None, None);
+                q.Flush();
+            }
+        }
+    }
+
+    /// How this surface is see-through (Aero-glass), if it is.
+    pub fn glass(&self) -> Option<glass::Glass> {
+        self.glass
+    }
+
+    /// The background of a shell surface: filled with `solid`, or a pane of Aero-glass when
+    /// that is on (and the surface is one that lets what is behind it through).
+    pub fn panel(&mut self, r: Rect, radius: f32, solid: Color) {
+        let Some(g) = self.glass else {
+            return self.fill_round_rect(r, radius, solid);
+        };
+        let (ox, oy) = self.origin;
+        self.panels.push((r.offset(ox, oy), radius));
+        // The tint *replaces* what is there: the panel's shadow must not darken the glass.
+        match self.rt.cast::<ID2D1DeviceContext>() {
+            // SAFETY: between BeginDraw and EndDraw on the same target; set back right after.
+            Ok(dc) => unsafe {
+                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                self.fill_round_rect(r, radius, g.color());
+                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            },
+            Err(_) => self.fill_round_rect(r, radius, g.color()),
+        }
+        if g.effect == glass::Effect::Frosted {
+            self.grain(r, radius, f32::from(g.grain) / 50.0);
+        }
+        if g.shine > 0 {
+            self.gloss(r, radius, g);
+            let edge = g.light(0.16);
+            self.stroke_round_rect(r.inset(1.5, 1.5), (radius - 1.5).max(0.0), edge, 1.0);
+        }
+    }
+
+    /// The light on the upper part of a pane of glass, as on Windows 7's.
+    fn gloss(&mut self, r: Rect, radius: f32, g: glass::Glass) {
+        let h = (r.h * 0.48).min(26.0);
+        self.clip(Rect::new(r.x, r.y, r.w, h), |c| {
+            c.fill_round_rects_linear(
+                &[r],
+                radius,
+                (r.x, r.y),
+                (r.x, r.y + h),
+                g.light(0.17),
+                g.light(0.05),
+            );
+        });
+    }
+
+    /// Frosted glass' fine grain.
+    fn grain(&mut self, r: Rect, radius: f32, strength: f32) {
+        const N: u32 = 64;
+        static NOISE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let noise = NOISE.get_or_init(|| {
+            let mut x = 0x2545_F491u32;
+            (0..N * N)
+                .flat_map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    let a = (x >> 24) as u8 / 7; // premultiplied white, up to 14 %
+                    [a; 4]
+                })
+                .collect()
+        });
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: premultiplied_bgra(),
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let wrap = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_WRAP,
+            extendModeY: D2D1_EXTEND_MODE_WRAP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        let size = D2D_SIZE_U {
+            width: N,
+            height: N,
+        };
+        // SAFETY: live target; `noise` holds N rows of N 4-byte pixels and, like the property
+        // structs, outlives the calls.
+        unsafe {
+            let data = Some(noise.as_ptr() as *const core::ffi::c_void);
+            let Ok(bitmap) = self.rt.CreateBitmap(size, data, N * 4, &props) else {
+                return;
+            };
+            let Ok(brush) = self.rt.CreateBitmapBrush(&bitmap, Some(&wrap), None) else {
+                return;
+            };
+            brush.SetOpacity(0.5 * strength);
+            self.rt.FillRoundedRectangle(&rounded(r, radius), &brush);
         }
     }
 
@@ -474,7 +551,8 @@ impl<'a> Canvas<'a> {
         self.size
     }
 
-    fn brush(&self, c: Color) -> &ID2D1SolidColorBrush {
+    fn brush(&mut self, c: Color) -> &'a ID2D1SolidColorBrush {
+        self.queue(8);
         // SAFETY: live brush; the color struct outlives the call.
         unsafe { self.brush.SetColor(&c.d2d()) };
         self.brush
@@ -482,15 +560,39 @@ impl<'a> Canvas<'a> {
 
     /// Moves the origin for the drawing calls that follow (absolute, not cumulative).
     pub fn set_origin(&mut self, x: f32, y: f32) {
+        self.origin = (x, y);
         // SAFETY: called between BeginDraw and EndDraw on a live target.
-        unsafe {
-            self.rt
-                .SetTransform(&Matrix3x2::translation(self.base.0 + x, self.base.1 + y))
+        unsafe { self.rt.SetTransform(&Matrix3x2::translation(x, y)) };
+    }
+
+    /// Runs `f` with everything it draws scaled about a point: `scale` times as large as
+    /// otherwise, across and down. [`Canvas::set_origin`] must not be called in it, and
+    /// panels in it are drawn solid.
+    pub fn scaled(&mut self, about: (f32, f32), scale: (f32, f32), f: impl FnOnce(&mut Self)) {
+        let mut before = Matrix3x2::identity();
+        let m = Matrix3x2 {
+            m11: scale.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: scale.1,
+            m31: about.0 * (1.0 - scale.0),
+            m32: about.1 * (1.0 - scale.1),
         };
+        // SAFETY: between BeginDraw and EndDraw on a live target; `before` outlives the call.
+        unsafe {
+            self.rt.GetTransform(&mut before);
+            self.rt.SetTransform(&(m * before));
+        }
+        let glass = self.glass.take();
+        f(self);
+        self.glass = glass;
+        // SAFETY: as above.
+        unsafe { self.rt.SetTransform(&before) };
     }
 
     /// Runs `f` with drawing clipped to `r`.
     pub fn clip(&mut self, r: Rect, f: impl FnOnce(&mut Self)) {
+        self.bare = false;
         // SAFETY: between BeginDraw and EndDraw; push and pop are paired because `f` cannot
         // unwind (panic = "abort").
         unsafe {
@@ -502,15 +604,60 @@ impl<'a> Canvas<'a> {
         unsafe { self.rt.PopAxisAlignedClip() };
     }
 
+    /// Gives every pixel (inside the clip) this color.
     pub fn clear(&mut self, c: Color) {
+        (self.base, self.bare) = (Some(c), true);
         // SAFETY: called between BeginDraw and EndDraw on a live target.
         unsafe { self.rt.Clear(Some(&c.d2d())) };
     }
 
     pub fn fill_rect(&mut self, r: Rect, c: Color) {
+        // The window's background: blending it with every pixel is dear, and all of them are
+        // the same.
+        let all = r.x <= 0.0 && r.y <= 0.0 && r.right() >= self.size.0 && r.bottom() >= self.size.1;
+        if let (true, true, Some(base)) = (all, self.bare && self.origin == (0.0, 0.0), self.base) {
+            return self.clear(c.over(base));
+        }
         let b = self.brush(c);
         // SAFETY: as above; `r` is converted to a temporary that outlives the call.
         unsafe { self.rt.FillRectangle(&r.d2d(), b) };
+    }
+
+    /// [`Canvas::fill_round_rect`] for a large area in which nothing was drawn since the frame
+    /// was cleared: nearly all of it can be given its color without blending, for a fraction
+    /// of the work in software.
+    pub fn fill_round_rect_on_base(&mut self, r: Rect, radius: f32, c: Color) {
+        let mut dpi = (96.0, 96.0);
+        // SAFETY: live target; out-pointers outlive the call.
+        unsafe { self.rt.GetDpi(&mut dpi.0, &mut dpi.1) };
+        let k = dpi.0 / 96.0;
+        let (ox, oy) = self.origin;
+        // The middle, from pixel to pixel, clear of the corners and the edges.
+        let left = ((r.x + ox) * k).ceil() + 1.0;
+        let right = ((r.right() + ox) * k).floor() - 1.0;
+        let top = ((r.y + oy + radius) * k).ceil();
+        let bottom = ((r.bottom() + oy - radius) * k).floor();
+        let base = match self.base {
+            Some(b) if right > left && bottom > top => b,
+            _ => return self.fill_round_rect(r, radius, c),
+        };
+        let x = (left / k - ox, right / k - ox);
+        let y = (top / k - oy, bottom / k - oy);
+        let edges = [
+            (r.x - 1.0, r.y - 1.0, r.right() + 1.0, y.0),
+            (r.x - 1.0, y.1, r.right() + 1.0, r.bottom() + 1.0),
+            (r.x - 1.0, y.0, x.0, y.1),
+            (x.1, y.0, r.right() + 1.0, y.1),
+        ];
+        for (x0, y0, x1, y1) in edges {
+            self.clip(Rect::new(x0, y0, x1 - x0, y1 - y0), |t| {
+                t.fill_round_rect(r, radius, c)
+            });
+        }
+        let middle = Rect::new(x.0, y.0, x.1 - x.0, y.1 - y.0);
+        let flat = c.over(base);
+        // SAFETY: between BeginDraw and EndDraw on a live target; Clear keeps to the clip.
+        self.clip(middle, |t| unsafe { t.rt.Clear(Some(&flat.d2d())) });
     }
 
     pub fn fill_round_rect(&mut self, r: Rect, radius: f32, c: Color) {
@@ -658,6 +805,7 @@ impl<'a> Canvas<'a> {
             },
             endPoint: Vector2 { x: to.0, y: to.1 },
         };
+        self.queue(32);
         // SAFETY: live target; the stop array and property struct outlive the calls. The brush
         // is created per call: frames are rare, and gradients are few.
         unsafe {
@@ -695,9 +843,12 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn bitmap(&self, img: &Image) -> Option<ID2D1Bitmap> {
-        let mut bitmaps = self.bitmaps.0.borrow_mut();
-        if let Some((_, b)) = bitmaps.get(&img.id) {
+    fn bitmap(&mut self, img: &Image) -> Option<ID2D1Bitmap> {
+        self.queue(16);
+        let mut cache = img.cache.borrow_mut();
+        if let Some((id, b)) = cache.as_ref()
+            && *id == self.target_id
+        {
             return Some(b.clone());
         }
         let props = D2D1_BITMAP_PROPERTIES {
@@ -707,7 +858,7 @@ impl<'a> Canvas<'a> {
         };
         // SAFETY: live target and WIC bitmap (premultiplied BGRA); `props` outlives the call.
         let b = unsafe { self.rt.CreateBitmapFromWicBitmap(&img.wic, Some(&props)) }.ok()?;
-        bitmaps.insert(img.id, (img.alive(), b.clone()));
+        *cache = Some((self.target_id, b.clone()));
         Some(b)
     }
 
@@ -726,6 +877,25 @@ impl<'a> Canvas<'a> {
                 opacity,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
+            )
+        };
+    }
+
+    /// Draws the part `src` (pixels) of an image scaled into `r`.
+    pub fn image_part(&mut self, img: &Image, src: Rect, r: Rect, opacity: f32) {
+        let Some(bitmap) = self.bitmap(img) else {
+            return;
+        };
+        let k = 96.0 / img.dpi;
+        let src = Rect::new(src.x * k, src.y * k, src.w * k, src.h * k);
+        // SAFETY: as in `image`.
+        unsafe {
+            self.rt.DrawBitmap(
+                &bitmap,
+                Some(&r.d2d()),
+                opacity,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&src.d2d()),
             )
         };
     }
@@ -810,6 +980,7 @@ impl<'a> Canvas<'a> {
 
     /// Draws UTF-16 text in `r`, clipped and trimmed to it.
     pub fn text(&mut self, text: &[u16], style: &TextStyle, r: Rect, c: Color) {
+        self.queue(text.len());
         let b = self.brush(c);
         // SAFETY: as above; `text` is a valid slice for the duration of the call.
         unsafe {

@@ -20,6 +20,18 @@ impl Drop for OwnedHandle {
     }
 }
 
+/// Ends this process at once. Windows' orderly exit stops every other thread and then asks
+/// each DLL to clean up, and some of Windows' own (WinRT, app launching) wait there for a
+/// thread that is gone: a closed app would stay in the process list for good. Only after
+/// everything worth keeping is saved.
+pub fn exit_now(code: u32) -> ! {
+    // SAFETY: no pointers; does not return.
+    unsafe {
+        let _ = windows::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), code);
+    }
+    std::process::abort()
+}
+
 pub fn current_pid() -> u32 {
     // SAFETY: no arguments.
     unsafe { GetCurrentProcessId() }
@@ -81,20 +93,56 @@ pub fn current_memory() -> MemoryInfo {
     }
 }
 
+/// Milliseconds since this process was created, for measuring how long it takes to show its
+/// first frame.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemtimepreciseasfiletime>
+pub fn age_ms() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let (mut created, mut x, mut k, mut u) = Default::default();
+    // SAFETY: four out-pointers that outlive the call; the pseudo-handle needs no closing.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut x, &mut k, &mut u) }
+        .is_err()
+    {
+        return 0.0;
+    }
+    // SAFETY: no arguments.
+    let now = unsafe { GetSystemTimePreciseAsFileTime() };
+    let t = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    t(now).saturating_sub(t(created)) as f64 / 1e4
+}
+
 /// The "FileDescription" of an executable's version resource, which is the name apps are
 /// shown under (for example "Google Chrome"). `None` when the file has no version resource.
 pub fn file_description(path: &str) -> Option<String> {
-    version_string(path, "FileDescription")
+    let [d] = version_strings(path, ["FileDescription"]);
+    d
+}
+
+/// [`file_description`] and [`file_company`], reading the file once.
+pub fn file_names(path: &str) -> (Option<String>, Option<String>) {
+    let [d, c] = version_strings(path, ["FileDescription", "CompanyName"]);
+    (d, c)
 }
 
 /// The "CompanyName" of an executable's version resource (Task Manager's "Publisher").
 pub fn file_company(path: &str) -> Option<String> {
-    version_string(path, "CompanyName")
+    let [c] = version_strings(path, ["CompanyName"]);
+    c
 }
 
-/// A string from the first string table of a file's version resource (Microsoft Learn:
+/// Strings from the first string table of a file's version resource (Microsoft Learn:
 /// `GetFileVersionInfoW`, `VerQueryValueW`).
-fn version_string(path: &str, field: &str) -> Option<String> {
+fn version_strings<const N: usize>(path: &str, fields: [&str; N]) -> [Option<String>; N] {
+    read_version_strings(path, fields).unwrap_or([const { None }; N])
+}
+
+fn read_version_strings<const N: usize>(
+    path: &str,
+    fields: [&str; N],
+) -> Option<[Option<String>; N]> {
     use windows::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
     };
@@ -148,12 +196,14 @@ fn version_string(path: &str, field: &str) -> Option<String> {
             core::ptr::read_unaligned(ptr.add(2) as *const u16),
         )
     };
-    let (ptr, len) = query(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}"))?;
-    // SAFETY: string values are `len` UTF-16 units (including the terminator) inside `block`.
-    let units = unsafe { core::slice::from_raw_parts(ptr as *const u16, len as usize) };
-    let s = String::from_utf16_lossy(units);
-    let s = s.trim_end_matches('\0').trim();
-    (!s.is_empty()).then(|| s.to_string())
+    Some(fields.map(|field| {
+        let (ptr, len) = query(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}"))?;
+        // SAFETY: string values are `len` UTF-16 units (with the terminator) inside `block`.
+        let units = unsafe { core::slice::from_raw_parts(ptr as *const u16, len as usize) };
+        let s = String::from_utf16_lossy(units);
+        let s = s.trim_end_matches('\0').trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }))
 }
 
 /// Held by the one process that may do something; released when dropped (or when the process

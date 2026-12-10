@@ -1,36 +1,29 @@
 //! Shaped, per-pixel translucent shell surfaces (dock, tooltips, menus).
 //!
-//! Direct2D draws in software into a 32-bit premultiplied DIB section through an
-//! `ID2D1DCRenderTarget`; `UpdateLayeredWindow` (`ULW_ALPHA`) hands the pixels to the window
-//! manager, which also moves and sizes the window in the same call. Fully transparent pixels
-//! do not take clicks, so the shadow margin around a shape passes clicks through only where it
-//! is fully transparent. The window must have `WS_EX_LAYERED` and is never painted through
+//! Direct2D draws in software into a texture GDI can read ([`Target`]);
+//! `UpdateLayeredWindow` (`ULW_ALPHA`) hands its premultiplied pixels to the window manager,
+//! which also moves and sizes the window in the same call. Fully transparent pixels do not
+//! take clicks, so the shadow margin around a shape passes clicks through only where it is
+//! fully transparent. The window must have `WS_EX_LAYERED` and is never painted through
 //! `WM_PAINT` (validate it with an empty `Win::paint`).
 //!
-//! Microsoft Learn: "Layered Windows", `UpdateLayeredWindow`, `ID2D1DCRenderTarget::BindDC`.
+//! Microsoft Learn: "Layered Windows", `UpdateLayeredWindow`, `IDXGISurface1::GetDC`.
 
-use std::rc::Rc;
-
+use crow_win32::glass::{Pane, Shape};
 use crow_win32::{PxRect, Win};
-use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, POINT, RECT, SIZE};
-use windows::Win32::Graphics::Direct2D::{
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1DCRenderTarget,
-    ID2D1Factory, ID2D1SolidColorBrush,
-};
+use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
-    HDC, HGDIOBJ, ReleaseDC, SelectObject,
+    HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect,
 };
 
-use crate::{
-    Bitmaps, Canvas, Color, Frame, Renderer, Result, clear, device_of, popup_factory,
-    premultiplied_bgra,
-};
+use crate::glass;
+use crate::target::{self, Target};
+use crate::{Canvas, Color, Frame, Rect, Renderer, Result};
 
 /// A memory DC with a selected top-down 32-bit DIB section.
 struct Dib {
@@ -38,6 +31,7 @@ struct Dib {
     bitmap: HBITMAP,
     previous: HGDIOBJ,
     size: (i32, i32),
+    bits: *mut u32,
 }
 
 impl Dib {
@@ -78,7 +72,16 @@ impl Dib {
             bitmap,
             previous,
             size: (w, h),
+            bits: bits.cast(),
         })
+    }
+
+    /// Sets every pixel.
+    fn fill(&mut self, pixel: u32) {
+        let n = self.size.0 as usize * self.size.1 as usize;
+        // SAFETY: the section holds `n` 32-bit pixels, lives as long as `self`, and GDI has
+        // nothing queued for it (nothing was drawn yet).
+        unsafe { core::slice::from_raw_parts_mut(self.bits, n) }.fill(pixel);
     }
 }
 
@@ -93,18 +96,9 @@ impl Drop for Dib {
     }
 }
 
-struct Target {
-    bitmaps: Bitmaps,
-    rt: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
-}
-
 /// Drawing state for one layered window.
 pub struct LayeredSurface {
     win: Win,
-    /// A pop-up's factory, instead of the renderer's.
-    popup: Option<Rc<ID2D1Factory>>,
-    dib: Option<Dib>,
     target: Option<Target>,
     frames: u64,
     /// Whole-window opacity and vertical offset (physical pixels, down positive) applied when
@@ -113,30 +107,22 @@ pub struct LayeredSurface {
     dy: i32,
     /// Where the last frame was presented (before `dy`).
     last: Option<PxRect>,
+    /// The blurred glass behind it while Aero-glass is on, and where it is.
+    pane: Option<Pane>,
+    shapes: Vec<Shape>,
 }
 
 impl LayeredSurface {
     pub fn new(win: Win) -> Self {
         Self {
             win,
-            popup: None,
-            dib: None,
             target: None,
             frames: 0,
             alpha: 255,
             dy: 0,
             last: None,
-        }
-    }
-
-    /// For a window that comes and goes (a panel): drawn with resources that only pop-ups
-    /// share, so that they can all go when none is showing (`forget_popups`).
-    pub fn popup(win: Win) -> Self {
-        Self {
-            popup: popup_factory()
-                .inspect_err(|e| eprintln!("pop-up drawn with the lasting resources: {e}"))
-                .ok(),
-            ..Self::new(win)
+            pane: None,
+            shapes: Vec::new(),
         }
     }
 
@@ -152,20 +138,49 @@ impl LayeredSurface {
         let Some(rect) = self.last else {
             return Ok(false);
         };
-        if self.dib.as_ref().map(|d| d.size) != Some((rect.width(), rect.height())) {
+        let size = (rect.width() as u32, rect.height() as u32);
+        if !self
+            .target
+            .as_ref()
+            .is_some_and(|t| t.kept && t.size == size)
+        {
             return Ok(false);
         }
         self.update(rect, None)?;
+        self.place_glass();
         Ok(true)
     }
 
-    /// Hands the picture to the window manager; `dirty` is the part that changed since the
-    /// last time (all of it if `None`).
+    /// Blurred glass behind the panels drawn in the last frame, or none.
+    fn place_glass(&mut self) {
+        if self.shapes.is_empty() || !glass::get().is_some_and(|g| g.blurs()) {
+            self.pane = None;
+            return;
+        }
+        if self.pane.is_none() {
+            self.pane = Pane::behind(self.win)
+                .inspect_err(|e| eprintln!("glass unavailable: {e}"))
+                .ok();
+        }
+        if let Some(p) = &mut self.pane
+            && let Err(e) = p.set(&self.shapes, self.alpha)
+        {
+            eprintln!("glass: {e}");
+        }
+    }
+
+    /// Hands the last frame to the window manager; `dirty` is the part of it that changed
+    /// since the last time (all of it if `None`).
     /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatelayeredwindowindirect>
     fn update(&self, rect: PxRect, dirty: Option<RECT>) -> Result<()> {
-        let Some(dib) = self.dib.as_ref() else {
+        let Some(target) = self.target.as_ref() else {
             return Ok(());
         };
+        target.with_dc(|dc| self.hand_over(dc, rect, dirty))
+    }
+
+    /// Makes the window the pixels of `dc`, at `rect`.
+    fn hand_over(&self, dc: HDC, rect: PxRect, dirty: Option<RECT>) -> Result<()> {
         let dst = POINT {
             x: rect.left,
             y: rect.top + self.dy,
@@ -181,8 +196,8 @@ impl LayeredSurface {
             SourceConstantAlpha: self.alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        // SAFETY: the screen DC is released below on every path; all structs outlive the call;
-        // the window is our own layered window.
+        // SAFETY: the screen DC is released below on every path; all structs `info` points to
+        // outlive the call; the window is our own layered window.
         unsafe {
             let screen = GetDC(None);
             let info = UPDATELAYEREDWINDOWINFO {
@@ -190,12 +205,12 @@ impl LayeredSurface {
                 hdcDst: screen,
                 pptDst: &dst,
                 psize: &sz,
-                hdcSrc: dib.dc,
+                hdcSrc: dc,
                 pptSrc: &src,
                 crKey: COLORREF(0),
                 pblend: &blend,
                 dwFlags: ULW_ALPHA,
-                prcDirty: dirty.as_ref().map_or(core::ptr::null(), |r| r),
+                prcDirty: dirty.as_ref().map_or(core::ptr::null(), |d| d),
             };
             let r = UpdateLayeredWindowIndirect(self.win.hwnd().raw(), &info).ok();
             ReleaseDC(None, screen);
@@ -203,64 +218,26 @@ impl LayeredSurface {
         }
     }
 
-    /// Gives back what a window that was just hidden holds: the picture here, its copy inside
-    /// Windows (as large as the window, so the window becomes one transparent pixel), and what
-    /// drawing it left in the Direct2D device, which all of a thread's surfaces share (the
-    /// emoji picker's glyphs alone are tens of megabytes; the others make again what they need
-    /// at their next frame). Make a new surface when the window shows again.
+    /// Gives back what a window that was just hidden holds: the glass behind it, the picture
+    /// here, and its copy inside Windows, which is as large as the window, so the window
+    /// becomes one transparent pixel. Make a new surface when it shows again.
     pub fn put_away(mut self) {
-        self.dib = None;
+        self.pane = None;
+        self.target = None;
         if let Some(at) = self.last
             && let Ok(dib) = Dib::new(1, 1)
         {
-            self.dib = Some(dib);
             let pixel = PxRect {
                 right: at.left + 1,
                 bottom: at.top + 1,
                 ..at
             };
-            let _ = self.update(pixel, None); // only the memory is at stake
-        }
-        if let Some(t) = self.target.take() {
-            let device = device_of(&t.rt);
-            drop(t); // the target's own resources first
-            clear(device);
+            let _ = self.hand_over(dib.dc, pixel, None); // only the memory is at stake
         }
     }
 
     pub fn frames(&self) -> u64 {
         self.frames
-    }
-
-    fn ensure(&mut self, r: &Renderer, w: i32, h: i32, dpi: u32) -> Result<()> {
-        if self.dib.as_ref().map(|d| d.size) != Some((w, h)) {
-            self.dib = None; // free the old section first
-            self.dib = Some(Dib::new(w, h)?);
-        }
-        if self.target.is_none() {
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: premultiplied_bgra(),
-                dpiX: dpi as f32,
-                dpiY: dpi as f32,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let factory = self.popup.as_deref().unwrap_or(&r.0.d2d);
-            // SAFETY: `props` outlives the call.
-            let rt = unsafe { factory.CreateDCRenderTarget(&props)? };
-            // SAFETY: live target; grayscale text is required with per-pixel alpha.
-            let brush = unsafe {
-                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                rt.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?
-            };
-            self.target = Some(Target {
-                bitmaps: Bitmaps::default(),
-                rt,
-                brush,
-            });
-        }
-        Ok(())
     }
 
     /// Draws one frame `rect.width()` x `rect.height()` physical pixels and shows it at `rect`
@@ -272,154 +249,425 @@ impl LayeredSurface {
         dpi: u32,
         f: impl FnOnce(&mut Canvas<'_>),
     ) -> Result<Frame> {
-        self.frame(r, rect, dpi, None, f)
-    }
-
-    /// Draws only `part` of the frame again (pixels, from the window's corner): `f` draws as
-    /// for [`LayeredSurface::draw`] (but may leave out what is elsewhere), and nothing outside
-    /// of `part` changes. [`Frame::DeviceLost`], without drawing, when there is no whole frame
-    /// at `rect` yet.
-    pub fn draw_part(
-        &mut self,
-        r: &Renderer,
-        rect: PxRect,
-        dpi: u32,
-        part: PxRect,
-        f: impl FnOnce(&mut Canvas<'_>),
-    ) -> Result<Frame> {
-        let there = self.last == Some(rect)
-            && self.target.is_some()
-            && self.dib.as_ref().map(|d| d.size) == Some((rect.width(), rect.height()));
-        if !there {
-            return Ok(Frame::DeviceLost);
-        }
-        self.frame(r, rect, dpi, Some(part), f)
-    }
-
-    fn frame(
-        &mut self,
-        r: &Renderer,
-        rect: PxRect,
-        dpi: u32,
-        part: Option<PxRect>,
-        f: impl FnOnce(&mut Canvas<'_>),
-    ) -> Result<Frame> {
         let (w, h) = (rect.width(), rect.height());
         if w <= 0 || h <= 0 {
             return Ok(Frame::Empty);
         }
-        self.ensure(r, w, h, dpi)?;
-        let (Some(dib), Some(t)) = (self.dib.as_ref(), self.target.as_ref()) else {
-            return Ok(Frame::Empty);
-        };
-        let all = RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        // A part's corner is a whole number of DIPs from the window's: everything then lands on
-        // the same fractions of a pixel as in a whole frame (text is placed by them).
-        let (mut a, mut b) = (dpi, crow_win32::dpi::BASE_DPI);
-        while b != 0 {
-            (a, b) = (b, a % b);
+        let size = (w as u32, h as u32);
+        let mut panels = Vec::new();
+        let drawn = match self.target.take() {
+            Some(mut t) => t.fit(size, dpi).map(|()| t),
+            None => Target::texture(r, size, dpi),
         }
-        let step = (dpi / a.max(1)).max(1) as i32;
-        let bounds = part.map_or(all, |p| RECT {
-            left: p.left.clamp(0, w) / step * step,
-            top: p.top.clamp(0, h) / step * step,
-            right: p.right.clamp(0, w),
-            bottom: p.bottom.clamp(0, h),
+        .and_then(|mut t| {
+            t.frame(None, None, |c| {
+                c.glass = glass::get();
+                c.clear(Color::TRANSPARENT);
+                f(c);
+                panels = core::mem::take(&mut c.panels);
+            })?;
+            Ok(t)
         });
-        if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
-            return Ok(Frame::Empty);
-        }
-        // SAFETY: live target and memory DC; `bounds` outlives the call.
-        unsafe {
-            t.rt.BindDC(dib.dc, &bounds)?;
-            t.rt.SetDpi(dpi as f32, dpi as f32);
-        }
-        let size = (
-            crow_win32::dpi::to_dips(w, dpi),
-            crow_win32::dpi::to_dips(h, dpi),
-        );
-        let mut canvas = Canvas::new(&t.rt, &t.brush, &t.bitmaps, size);
-        // SAFETY: BeginDraw/EndDraw are paired because `f` cannot unwind.
-        unsafe { t.rt.BeginDraw() };
-        // The target is the part: its corner is `bounds`' corner.
-        canvas.base = (
-            -crow_win32::dpi::to_dips(bounds.left, dpi),
-            -crow_win32::dpi::to_dips(bounds.top, dpi),
-        );
-        canvas.set_origin(0.0, 0.0);
-        canvas.clear(Color::TRANSPARENT);
-        f(&mut canvas);
-        // SAFETY: as above.
-        match unsafe { t.rt.EndDraw(None, None) } {
-            Ok(()) => {}
-            Err(e) if e.code() == D2DERR_RECREATE_TARGET => {
-                self.target = None;
-                return Ok(Frame::DeviceLost);
-            }
+        match drawn {
+            Ok(t) => self.target = Some(t),
+            Err(e) if target::lost(&e) => return Ok(Frame::DeviceLost),
             Err(e) => return Err(e),
         }
 
+        let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
+        self.shapes = panels
+            .into_iter()
+            .map(|(p, radius)| Shape {
+                rect: PxRect {
+                    left: px(p.x),
+                    top: px(p.y),
+                    right: px(p.right()),
+                    bottom: px(p.bottom()),
+                },
+                radius: radius * dpi as f32 / 96.0,
+            })
+            .collect();
         self.last = Some(rect);
-        self.update(rect, part.map(|_| bounds))?;
+        self.update(rect, None)?;
+        self.place_glass();
+        self.frames += 1;
+        Ok(Frame::Presented)
+    }
+
+    /// Draws only `part` (DIPs) of the frame again: `f` draws as for [`LayeredSurface::draw`]
+    /// (but may leave out what is elsewhere), and nothing outside of `part` changes.
+    /// [`Frame::DeviceLost`], without drawing, when there is no whole frame at `rect` yet.
+    pub fn draw_part(
+        &mut self,
+        rect: PxRect,
+        dpi: u32,
+        part: Rect,
+        f: impl FnOnce(&mut Canvas<'_>),
+    ) -> Result<Frame> {
+        let (w, h) = (rect.width(), rect.height());
+        let there = self.last == Some(rect)
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kept && t.dpi == dpi && t.size == (w as u32, h as u32));
+        let Some(mut t) = self.target.take().filter(|_| there) else {
+            return Ok(Frame::DeviceLost);
+        };
+        // Out to whole pixels.
+        let k = dpi as f32 / 96.0;
+        let dirty = RECT {
+            left: ((part.x * k).floor() as i32).clamp(0, w),
+            top: ((part.y * k).floor() as i32).clamp(0, h),
+            right: ((part.right() * k).ceil() as i32).clamp(0, w),
+            bottom: ((part.bottom() * k).ceil() as i32).clamp(0, h),
+        };
+        let dips = |px: i32| crow_win32::dpi::to_dips(px, dpi);
+        let clip = Rect::new(
+            dips(dirty.left),
+            dips(dirty.top),
+            dips(dirty.right - dirty.left),
+            dips(dirty.bottom - dirty.top),
+        );
+        if clip.w <= 0.0 || clip.h <= 0.0 {
+            self.target = Some(t);
+            return Ok(Frame::Empty);
+        }
+        let drawn = t.frame(None, Some(clip), |c| {
+            c.glass = glass::get();
+            c.clear(Color::TRANSPARENT);
+            f(c);
+        });
+        match drawn {
+            Ok(()) => self.target = Some(t),
+            Err(e) if target::lost(&e) => return Ok(Frame::DeviceLost),
+            Err(e) => return Err(e),
+        }
+        self.update(rect, Some(dirty))?;
         self.frames += 1;
         Ok(Frame::Presented)
     }
 }
 
+/// Drawing state for a layered window as big as the desktop, on which little changes at a
+/// time. Windows keeps the window's pixels; here there are none between frames, and a frame
+/// draws and hands over only the parts that changed (`UpdateLayeredWindowIndirect` with a
+/// dirty rectangle), one tile at a time, so Direct2D's own copy stays small too.
+///
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-updatelayeredwindowinfo>
+pub struct LayeredParts {
+    win: Win,
+    target: Option<Target>,
+    /// What the window shows: its place, and at which DPI it was drawn.
+    shown: Option<(PxRect, u32)>,
+}
+
+/// Pixels on a side of the tiles [`LayeredParts`] draws: small ones for an icon or two, which
+/// is nearly always all there is; bigger ones where that takes fewer (and not much bigger:
+/// Direct2D keeps some of the memory).
+const TILES: [i32; 2] = [128, 256];
+
+impl LayeredParts {
+    pub fn new(win: Win) -> Self {
+        Self {
+            win,
+            target: None,
+            shown: None,
+        }
+    }
+
+    /// Whether the window shows a frame at `rect` and `dpi`, so that drawing what changed is
+    /// enough.
+    pub fn shows(&self, rect: PxRect, dpi: u32) -> bool {
+        self.shown == Some((rect, dpi))
+    }
+
+    /// The next frame is drawn whole.
+    pub fn forget(&mut self) {
+        self.shown = None;
+    }
+
+    /// Draws `parts` (DIPs; where anything is, or with [`LayeredParts::shows`], where it
+    /// changed) of a window at `rect` (virtual-screen pixels). The rest keeps what it shows,
+    /// or becomes `empty`: black with that little opacity. `f` is called for each tile with
+    /// the part of the window it covers, which it must draw completely.
+    pub fn draw(
+        &mut self,
+        r: &Renderer,
+        rect: PxRect,
+        dpi: u32,
+        empty: u8,
+        parts: &[Rect],
+        mut f: impl FnMut(&mut Canvas<'_>, Rect),
+    ) -> Result<Frame> {
+        let (w, h) = (rect.width(), rect.height());
+        if w <= 0 || h <= 0 {
+            return Ok(Frame::Empty);
+        }
+        let whole = !self.shows(rect, dpi);
+        let side = tile_side(parts, dpi);
+        let parts = pieces(parts, (w, h), dpi, side);
+        if !whole && parts.is_empty() {
+            return Ok(Frame::Presented);
+        }
+        // Its memory is only touched where something is drawn.
+        let mut dib = Dib::new(w, h)?;
+        if whole {
+            dib.fill(u32::from(empty) << 24);
+        }
+        self.shown = None; // until all of it is there
+        let square = (side as u32, side as u32);
+        let mut t = match self.target.take() {
+            Some(mut t) => t.fit(square, dpi).map(|()| t)?,
+            None => Target::texture(r, square, dpi)?,
+        };
+        let dips = |px: i32| crow_win32::dpi::to_dips(px, dpi);
+        for tile in tiles(&parts, (w, h), side) {
+            let area = Rect::new(
+                dips(tile.left),
+                dips(tile.top),
+                dips(tile.width()),
+                dips(tile.height()),
+            );
+            let drawn = t.frame(Some((dips(w), dips(h))), None, |c| {
+                c.set_origin(-area.x, -area.y);
+                c.clear(Color::rgba(0, 0, 0, f32::from(empty) / 255.0));
+                f(c, area);
+            });
+            match drawn {
+                Ok(()) => {}
+                Err(e) if target::lost(&e) => return Ok(Frame::DeviceLost),
+                Err(e) => return Err(e),
+            }
+            let (x, y, tw, th) = (tile.left, tile.top, tile.width(), tile.height());
+            // SAFETY: two live DCs; the tile lies inside both bitmaps.
+            t.with_dc(|dc| unsafe { BitBlt(dib.dc, x, y, tw, th, Some(dc), 0, 0, SRCCOPY) })?;
+        }
+        self.target = Some(t);
+        if whole {
+            self.update(&dib, rect, None)?;
+        } else {
+            for p in &parts {
+                self.update(&dib, rect, Some(*p))?;
+            }
+        }
+        self.shown = Some((rect, dpi));
+        Ok(Frame::Presented)
+    }
+
+    fn update(&self, dib: &Dib, rect: PxRect, dirty: Option<PxRect>) -> Result<()> {
+        let dst = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let size = SIZE {
+            cx: rect.width(),
+            cy: rect.height(),
+        };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let dirty = dirty.map(|d| RECT {
+            left: d.left,
+            top: d.top,
+            right: d.right,
+            bottom: d.bottom,
+        });
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            hdcDst: HDC::default(),
+            pptDst: &dst,
+            psize: &size,
+            hdcSrc: dib.dc,
+            pptSrc: &src,
+            crKey: COLORREF(0),
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: dirty.as_ref().map_or(core::ptr::null(), |d| d),
+        };
+        // SAFETY: every struct `info` points to outlives the call; the window is our own
+        // layered window.
+        unsafe { UpdateLayeredWindowIndirect(self.win.hwnd().raw(), &info) }.ok()
+    }
+}
+
+/// The size of tiles to draw `parts` in.
+fn tile_side(parts: &[Rect], dpi: u32) -> i32 {
+    let longest = parts.iter().map(|p| p.w.max(p.h)).fold(0.0, f32::max);
+    // Parts grow by a pixel at most on each side (see [`pieces`]).
+    let px = (longest * dpi as f32 / 96.0) as i32 + 2;
+    let [.., biggest] = TILES;
+    if parts.len() > 4 {
+        return biggest;
+    }
+    TILES.into_iter().find(|t| px <= *t).unwrap_or(biggest)
+}
+
+/// `parts` in pixels, inside a surface of `size`, none bigger than a tile.
+fn pieces(parts: &[Rect], size: (i32, i32), dpi: u32, side: i32) -> Vec<PxRect> {
+    let scale = dpi as f32 / 96.0;
+    let mut out: Vec<PxRect> = Vec::new();
+    for p in parts {
+        let left = ((p.x * scale).floor() as i32).max(0);
+        let top = ((p.y * scale).floor() as i32).max(0);
+        let right = ((p.right() * scale).ceil() as i32).min(size.0);
+        let bottom = ((p.bottom() * scale).ceil() as i32).min(size.1);
+        for y in (top..bottom).step_by(side as usize) {
+            for x in (left..right).step_by(side as usize) {
+                out.push(PxRect {
+                    left: x,
+                    top: y,
+                    right: (x + side).min(right),
+                    bottom: (y + side).min(bottom),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Tiles that cover all the pieces: all of one size, inside the surface where that is bigger.
+fn tiles(pieces: &[PxRect], size: (i32, i32), side: i32) -> Vec<PxRect> {
+    let mut out: Vec<PxRect> = Vec::new();
+    let inside = |p: &PxRect, t: &PxRect| {
+        p.left >= t.left && p.top >= t.top && p.right <= t.right && p.bottom <= t.bottom
+    };
+    for p in pieces {
+        if out.iter().any(|t| inside(p, t)) {
+            continue;
+        }
+        let left = p.left.min(size.0 - side).max(0);
+        let top = p.top.min(size.1 - side).max(0);
+        out.push(PxRect {
+            left,
+            top,
+            right: (left + side).min(size.0),
+            bottom: (top + side).min(size.1),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Align, Rect, TextStyle, WEIGHT_NORMAL};
-    use crow_win32::{Msg, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
-    use windows::Win32::Graphics::Gdi::GetDIBits;
+
+    fn px(left: i32, top: i32, right: i32, bottom: i32) -> PxRect {
+        PxRect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn parts_become_pixels_of_tile_size_at_most() {
+        let size = (5120, 1440);
+        let p = pieces(&[Rect::new(10.2, 20.0, 75.0, 98.5)], size, 96, 512);
+        assert_eq!(p, [px(10, 20, 86, 119)]);
+        // At 150 %, and cut at the edges.
+        let p = pieces(&[Rect::new(-5.0, 900.0, 20.0, 100.0)], size, 144, 512);
+        assert_eq!(p, [px(0, 1350, 23, 1440)]);
+        let p = pieces(&[Rect::new(0.0, 0.0, 700.0, 1440.0)], size, 96, 512);
+        assert_eq!(p.len(), 6);
+        assert_eq!(p[5], px(512, 1024, 700, 1440));
+        assert!(pieces(&[Rect::new(6000.0, 0.0, 10.0, 10.0)], size, 96, 512).is_empty());
+    }
+
+    #[test]
+    fn tiles_fit_what_changed() {
+        let cell = Rect::new(3459.0, 195.0, 77.0, 100.0);
+        assert_eq!(tile_side(&[cell, cell], 96), 128);
+        assert_eq!(tile_side(&[cell, cell], 144), 256);
+        assert_eq!(tile_side(&[Rect::new(0.0, 0.0, 2000.0, 3.0)], 96), 256);
+        assert_eq!(tile_side(&[cell; 80], 96), 256);
+    }
+
+    #[test]
+    fn tiles_cover_the_pieces_inside_the_surface() {
+        let size = (5120, 1440);
+        let near = [px(100, 100, 175, 198), px(175, 100, 250, 198)];
+        assert_eq!(tiles(&near, size, 512), [px(100, 100, 612, 612)]);
+        let corner = [px(5050, 1400, 5120, 1440)];
+        assert_eq!(tiles(&corner, size, 512), [px(4608, 928, 5120, 1440)]);
+        // A surface smaller than a tile.
+        assert_eq!(
+            tiles(&[px(5, 5, 20, 20)], (300, 200), 512),
+            [px(0, 0, 300, 200)]
+        );
+    }
 
     struct Nothing;
 
-    impl WindowHandler for Nothing {
-        fn on_message(&mut self, _: Win, _: Msg) -> Option<isize> {
+    impl crow_win32::WindowHandler for Nothing {
+        fn on_message(&mut self, _: Win, _: crow_win32::Msg) -> Option<isize> {
             None
         }
     }
 
+    /// Two windows that are never shown.
+    #[test]
+    fn layered_windows_take_frames() {
+        use crow_win32::{Window, WindowClass, WindowKind, WindowOptions};
+        let class = WindowClass::register("CrowShell.LayeredTest").unwrap();
+        let opts = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredDock,
+            width_dips: 10.0,
+            height_dips: 10.0,
+            no_redirection_bitmap: false,
+        };
+        let window = || Window::create(&class, &opts, Box::new(Nothing)).unwrap();
+        let r = Renderer::new().unwrap();
+        let white = Color::rgba(255, 255, 255, 0.5);
+
+        let w = window();
+        let mut s = LayeredSurface::new(w.win());
+        assert!(!s.present().unwrap());
+        for side in [300, 310, 90] {
+            let drawn = s.draw(&r, px(0, 0, side, 200), 96, |c| {
+                c.fill_round_rect(Rect::new(5.0, 5.0, 50.0, 50.0), 8.0, white)
+            });
+            assert_eq!(drawn.unwrap(), Frame::Presented);
+            assert!(s.present().unwrap());
+        }
+
+        let w = window();
+        let mut p = LayeredParts::new(w.win());
+        let (rect, icon) = (px(0, 0, 700, 400), Rect::new(600.0, 300.0, 60.0, 60.0));
+        for (parts, tiles) in [(vec![icon; 5], 1), (vec![icon], 1), (vec![], 0)] {
+            let mut n = 0;
+            let drawn = p.draw(&r, rect, 96, 1, &parts, |c, area| {
+                assert!(area.contains(icon.x, icon.y));
+                c.fill_rect(icon, white);
+                n += 1;
+            });
+            assert_eq!(drawn.unwrap(), Frame::Presented);
+            assert_eq!(n, tiles);
+            assert!(p.shows(rect, 96));
+        }
+    }
+
     fn pixels(s: &LayeredSurface) -> Vec<u32> {
-        let dib = s.dib.as_ref().expect("drawn");
-        let (w, h) = dib.size;
-        let mut out = vec![0u32; (w * h) as usize];
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        // SAFETY: live handles; `out` holds `h` rows of `w` 32-bit pixels, as asked for.
-        let rows = unsafe {
-            GetDIBits(
-                dib.dc,
-                dib.bitmap,
-                0,
-                h as u32,
-                Some(out.as_mut_ptr().cast()),
-                &mut info,
-                DIB_RGB_COLORS,
-            )
-        };
-        assert_eq!(rows, h);
-        out
+        let t = s.target.as_ref().expect("drawn");
+        let (w, h) = (t.size.0 as i32, t.size.1 as i32);
+        let dib = Dib::new(w, h).unwrap();
+        // SAFETY: two live DCs of at least that size; afterwards the section's `w` x `h`
+        // pixels are only read.
+        unsafe {
+            t.with_dc(|dc| BitBlt(dib.dc, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY))
+                .unwrap();
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+            core::slice::from_raw_parts(dib.bits, (w * h) as usize).to_vec()
+        }
     }
 
     /// Something like the dock: a shadow, a gradient, translucent cards and text.
-    fn scene(c: &mut Canvas<'_>, font: &TextStyle, middle: &str) {
+    fn scene(c: &mut Canvas<'_>, font: &crate::TextStyle, middle: &str) {
         let bar = Rect::new(20.0, 8.0, 360.0, 48.0);
         c.shadow(bar, 22.0, 4.0, 16.0, Color::rgba(0, 0, 0, 0.5));
         c.fill_round_rect(bar, 22.0, Color::rgba(30, 30, 34, 0.7));
@@ -439,11 +687,11 @@ mod tests {
 
     #[test]
     fn a_part_drawn_again_is_what_drawing_all_would_make() {
-        let _com = crow_win32::com::init_sta();
+        use crow_win32::{Window, WindowClass, WindowKind, WindowOptions};
         let r = Renderer::new().unwrap();
-        let class = WindowClass::register("CrowRender.LayeredTest").unwrap();
+        let class = WindowClass::register("CrowShell.LayeredPartTest").unwrap();
         let options = WindowOptions {
-            title: "test".into(),
+            title: String::new(),
             kind: WindowKind::LayeredPopup, // created hidden, and stays so
             width_dips: 1.0,
             height_dips: 1.0,
@@ -451,29 +699,20 @@ mod tests {
         };
         let window = Window::create(&class, &options, Box::new(Nothing)).unwrap();
         let font = r
-            .text_style("Segoe UI", 13.0, WEIGHT_NORMAL, Align::Center)
+            .text_style("Segoe UI", 13.0, crate::WEIGHT_NORMAL, crate::Align::Center)
             .unwrap();
         for dpi in [96u32, 120, 144] {
-            let px = |v: f32| (v * dpi as f32 / 96.0) as i32;
-            let at = PxRect {
-                left: 100,
-                top: 100,
-                right: 100 + px(400.0),
-                bottom: 100 + px(64.0),
-            };
+            let at = px(0, 0, 400 * dpi as i32 / 96, 64 * dpi as i32 / 96);
+            let card = Rect::new(144.0, 12.0, 110.0, 40.0);
             let mut part = LayeredSurface::new(window.win());
+            let early = part.draw_part(at, dpi, card, |_| ()).unwrap();
+            assert_eq!(early, Frame::DeviceLost, "nothing to draw a part of");
             part.draw(&r, at, dpi, |c| scene(c, &font, "before"))
                 .unwrap();
             let before = pixels(&part);
-            let card = PxRect {
-                left: px(143.0),
-                top: px(11.0),
-                right: px(256.0),
-                bottom: px(53.0),
-            };
-            part.draw_part(&r, at, dpi, card, |c| scene(c, &font, "after"))
+            part.draw_part(at, dpi, card, |c| scene(c, &font, "after"))
                 .unwrap();
-            let mut all = LayeredSurface::popup(window.win());
+            let mut all = LayeredSurface::new(window.win());
             all.draw(&r, at, dpi, |c| scene(c, &font, "after")).unwrap();
             let (got, wanted) = (pixels(&part), pixels(&all));
             assert_ne!(before, wanted);
@@ -492,6 +731,5 @@ mod tests {
             }
             all.put_away();
         }
-        crate::forget_popups();
     }
 }

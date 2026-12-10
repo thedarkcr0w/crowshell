@@ -11,12 +11,8 @@
 //! are not an API Microsoft documents, so a write is followed by the same `WM_SETTINGCHANGE`
 //! ("ImmersiveColorSet") broadcast Settings sends, and nothing else is changed.
 
-use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RegSetKeyValueW};
-use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
-};
-use windows::core::{PCWSTR, w};
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::core::w;
 
 use crate::sysinfo::reg_dword;
 
@@ -39,11 +35,11 @@ pub enum Switch {
 }
 
 impl Switch {
-    fn value(self) -> PCWSTR {
+    fn value(self) -> &'static str {
         match self {
-            Switch::AppsLight => w!("AppsUseLightTheme"),
-            Switch::SystemLight => w!("SystemUsesLightTheme"),
-            Switch::Transparency => w!("EnableTransparency"),
+            Switch::AppsLight => "AppsUseLightTheme",
+            Switch::SystemLight => "SystemUsesLightTheme",
+            Switch::Transparency => "EnableTransparency",
         }
     }
 }
@@ -69,42 +65,131 @@ pub fn theme() -> Theme {
 
 /// Turns a switch on or off and tells running apps (as Windows' Settings does).
 pub fn set(s: Switch, on: bool) -> crate::Result<()> {
-    let sub = crate::wide(PERSONALIZE);
-    let v: u32 = on as u32;
-    // SAFETY: NUL-terminated key and value names; the data is one DWORD.
+    crate::userreg::set_dword(PERSONALIZE, s.value(), on as u32)?;
+    crate::sysparam::broadcast(w!("ImmersiveColorSet"));
+    Ok(())
+}
+
+/// A theme: a wallpaper and light or dark, by a name.
+/// <https://learn.microsoft.com/en-us/windows/win32/controls/themesfileformat-overview>
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThemeFile {
+    pub name: String,
+    pub wallpaper: Option<String>,
+    pub apps_light: Option<bool>,
+    pub system_light: Option<bool>,
+}
+
+/// Reads what is used of a theme file (pure; unit tested).
+fn parse_theme(text: &str) -> ThemeFile {
+    let mut t = ThemeFile::default();
+    let mut section = String::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(s) = line.strip_prefix('[') {
+            section = s.trim_end_matches(']').to_ascii_lowercase();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        let light = || match v.to_ascii_lowercase().as_str() {
+            "light" => Some(true),
+            "dark" => Some(false),
+            _ => None,
+        };
+        match (section.as_str(), k.as_str()) {
+            ("theme", "displayname") => t.name = v.into(),
+            (r"control panel\desktop", "wallpaper") if !v.is_empty() => {
+                t.wallpaper = Some(crate::startup::expand_env(v));
+            }
+            ("visualstyles", "appmode") => t.apps_light = light(),
+            ("visualstyles", "systemmode") => t.system_light = light(),
+            _ => {}
+        }
+    }
+    t
+}
+
+/// A name that is in a library: "@%SystemRoot%\System32\themeui.dll,-2060".
+fn resolve_name(name: &str) -> Option<String> {
+    if !name.starts_with('@') {
+        return Some(name.to_string()).filter(|n| !n.is_empty());
+    }
+    let w = crate::wide(name);
+    let mut buf = [0u16; 256];
+    // SAFETY: a NUL-terminated string; the buffer's length travels with it.
     let r = unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(sub.as_ptr()),
-            s.value(),
-            REG_DWORD.0,
-            Some((&v as *const u32).cast()),
-            4,
+        windows::Win32::UI::Shell::SHLoadIndirectString(
+            windows::core::PCWSTR(w.as_ptr()),
+            &mut buf,
+            None,
         )
     };
-    if r != ERROR_SUCCESS {
-        return Err(r.to_hresult().into());
-    }
-    // Windows that do not answer are waited for one after the other: not on this thread.
-    let _ = std::thread::Builder::new()
-        .name("theme-broadcast".into())
-        .spawn(|| {
-            let mut result = 0usize;
-            // SAFETY: a broadcast with a static string; hung windows are skipped, the wait
-            // for each is bounded.
-            unsafe {
-                SendMessageTimeoutW(
-                    HWND_BROADCAST,
-                    WM_SETTINGCHANGE,
-                    WPARAM(0),
-                    LPARAM(w!("ImmersiveColorSet").as_ptr() as isize),
-                    SMTO_ABORTIFHUNG,
-                    500,
-                    Some(&mut result),
-                );
+    let n = buf.iter().position(|c| *c == 0)?;
+    (r.is_ok() && n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+}
+
+/// The themes of this PC and this user.
+pub fn themes() -> Vec<ThemeFile> {
+    let dirs = [
+        crate::startup::expand_env(r"%SystemRoot%\Resources\Themes"),
+        crate::startup::expand_env(r"%LOCALAPPDATA%\Microsoft\Windows\Themes"),
+    ];
+    let mut out: Vec<ThemeFile> = Vec::new();
+    let files = dirs.iter().filter_map(|d| std::fs::read_dir(d).ok());
+    for e in files.flatten().flatten() {
+        let p = e.path();
+        if !p
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("theme"))
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&p) else {
+            continue;
+        };
+        let text = match bytes.strip_prefix(&[0xFF, 0xFE]) {
+            Some(b) => {
+                let units: Vec<u16> = b
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                String::from_utf16_lossy(&units)
             }
-        });
-    Ok(())
+            None => String::from_utf8_lossy(&bytes).into_owned(),
+        };
+        let mut t = parse_theme(&text);
+        let Some(name) = resolve_name(&t.name) else {
+            continue;
+        };
+        t.name = name;
+        if !out.iter().any(|o| o.name == t.name) {
+            out.push(t);
+        }
+    }
+    out.sort_by_key(|t| t.name.to_lowercase());
+    out
+}
+
+/// Uses a theme: its wallpaper, and light or dark.
+pub fn apply(t: &ThemeFile) -> crate::Result<()> {
+    if let Some(l) = t.apps_light {
+        set(Switch::AppsLight, l)?;
+    }
+    if let Some(l) = t.system_light {
+        set(Switch::SystemLight, l)?;
+    }
+    match t
+        .wallpaper
+        .as_ref()
+        .filter(|w| std::path::Path::new(w).is_file())
+    {
+        Some(w) => crate::wallpaper::set_all(w),
+        None => Ok(()),
+    }
 }
 
 /// Image files to offer as wallpapers: Windows' own wallpapers and the current wallpaper's
@@ -144,9 +229,61 @@ pub fn wallpaper_choices(current: Option<&str>, max: usize) -> Vec<String> {
     out
 }
 
+/// The pictures in `folders` and the folders in them, by path; at most `max`.
+pub fn pictures(folders: &[String], max: usize) -> Vec<String> {
+    const EXTS: [&str; 5] = ["jpg", "jpeg", "png", "bmp", "webp"];
+    let mut out = Vec::new();
+    let mut dirs: Vec<(std::path::PathBuf, u32)> =
+        folders.iter().rev().map(|f| (f.into(), 0)).collect();
+    while let Some((dir, depth)) = dirs.pop() {
+        let mut entries: Vec<_> = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+            Err(_) => continue, // gone, or a drive that is not there now
+        };
+        entries.sort();
+        let mut inside = Vec::new();
+        for p in entries {
+            if p.is_dir() {
+                if depth < 3 {
+                    inside.push((p, depth + 1));
+                }
+            } else if p
+                .extension()
+                .is_some_and(|x| EXTS.contains(&x.to_string_lossy().to_lowercase().as_str()))
+            {
+                out.push(p.to_string_lossy().into_owned());
+                if out.len() >= max {
+                    return out;
+                }
+            }
+        }
+        dirs.extend(inside.into_iter().rev());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_pictures_folder_by_folder() {
+        let dir = std::env::temp_dir().join(format!("crow-pictures-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        for f in ["b.JPG", "a.png", "notes.txt", "in/c.webp"] {
+            std::fs::write(dir.join(f), []).unwrap();
+        }
+        let folders = [dir.to_string_lossy().into_owned(), r"Q:\nowhere".into()];
+        let names = |max| -> Vec<String> {
+            pictures(&folders, max)
+                .iter()
+                .map(|p| p.rsplit('\\').next().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(names(9), ["a.png", "b.JPG", "c.webp"]);
+        assert_eq!(names(1), ["a.png"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn reads_theme_and_choices() {
@@ -154,5 +291,18 @@ mod tests {
         assert!(t.accent.is_some());
         let c = wallpaper_choices(None, 12);
         assert!(c.len() <= 12);
+        println!("{:?}", themes());
+    }
+
+    #[test]
+    fn reads_theme_files() {
+        let t = parse_theme(
+            "[Theme]\r\nDisplayName=Crow\r\n[Control Panel\\Desktop]\r\nWallpaper=C:\\a.jpg\r\n\
+             [VisualStyles]\r\nSystemMode=Dark\r\nAppMode=Light\r\nPath=x\r\n",
+        );
+        assert_eq!(t.name, "Crow");
+        assert_eq!(t.wallpaper.as_deref(), Some(r"C:\a.jpg"));
+        assert_eq!((t.apps_light, t.system_light), (Some(true), Some(false)));
+        assert_eq!(resolve_name("Crow").as_deref(), Some("Crow"));
     }
 }

@@ -5,5 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod caption;
+pub mod glass;
 pub mod menu;
 pub mod table;

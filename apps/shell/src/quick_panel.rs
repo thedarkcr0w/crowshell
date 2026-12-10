@@ -97,7 +97,11 @@ pub const TILES: [(char, &str, &str); 9] = [
         "Night light",
         "crowshell:crowshell-settings.exe nightlight",
     ),
-    ('\u{E708}', "Focus", "ms-settings:quiethours"),
+    (
+        '\u{E708}',
+        "Focus",
+        "crowshell:crowshell-settings.exe notifications",
+    ),
     (
         '\u{E776}',
         "Accessibility",
@@ -106,7 +110,7 @@ pub const TILES: [(char, &str, &str); 9] = [
     (
         '\u{E7F4}',
         "Project",
-        "ms-settings-displays-topology:projection",
+        "crowshell:crowshell-settings.exe display",
     ),
     ('\u{F406}', "Snip", SNIP),
     ('\u{E713}', "Settings", "crowshell:crowshell-settings.exe"),
@@ -513,7 +517,7 @@ impl Panel {
         let mut surface = self
             .surface
             .take()
-            .unwrap_or_else(|| LayeredSurface::popup(win));
+            .unwrap_or_else(|| LayeredSurface::new(win));
         let (alpha, dy) = self.appear.state(win.dpi());
         surface.set_presentation(alpha, dy);
         let r = surface.draw(&self.renderer, rect, win.dpi(), |c| self.draw(c));
@@ -527,7 +531,7 @@ impl Panel {
         let (pw, ph) = self.size();
         let p = Rect::new(MARGIN, MARGIN, pw, ph);
         c.shadow(p, RADIUS, 6.0, 20.0, Color::rgba(0, 0, 0, 0.45));
-        c.fill_round_rect(p, RADIUS, MENU);
+        c.panel(p, RADIUS, MENU);
         c.fill_round_rect_vgradient(
             Rect::new(p.x + 1.0, p.y + 1.0, p.w - 2.0, 40.0),
             RADIUS - 1.0,

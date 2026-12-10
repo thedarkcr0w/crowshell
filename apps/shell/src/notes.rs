@@ -28,6 +28,8 @@ const MIN_LIST: f32 = 110.0;
 /// Icons are read at this size (sharp up to 200 %).
 const ICON_PX: u32 = 48;
 const MINUTE: u64 = 600_000_000; // file time units
+/// In the id of a message that is not Windows' (those are counted from 1).
+pub const OWN: u32 = 0x8000_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
@@ -170,7 +172,7 @@ fn utf16(s: &str) -> Vec<u16> {
 }
 
 /// Now, as a file time.
-fn now() -> u64 {
+pub fn now() -> u64 {
     const UNIX: u64 = 116_444_736_000_000_000;
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -241,18 +243,18 @@ impl Notes {
             Ok(None) => {
                 let news = !matches!(self.state, State::NotAllowed);
                 self.state = State::NotAllowed;
-                self.items.clear();
+                self.items.retain(|i| i.note.id & OWN != 0);
                 return news;
             }
             Err(e) => {
                 let news = !matches!(&self.state, State::Failed(old) if *old == e);
                 self.state = State::Failed(e);
-                self.items.clear();
+                self.items.retain(|i| i.note.id & OWN != 0);
                 return news;
             }
         };
-        let same = matches!(self.state, State::Read)
-            && notes.iter().eq(self.items.iter().map(|i| &i.note));
+        let same =
+            matches!(self.state, State::Read) && notes.iter().eq(self.theirs().map(|i| &i.note));
         if same {
             return false;
         }
@@ -261,7 +263,9 @@ impl Notes {
         if self.seen.is_none() {
             self.seen = Some(notes.first().map_or(0, |n| n.time));
         }
-        self.items = notes.into_iter().map(|n| self.item(n, r, w)).collect();
+        self.items.retain(|i| i.note.id & OWN != 0);
+        let theirs: Vec<Item> = notes.into_iter().map(|n| self.item(n, r, w)).collect();
+        self.items.extend(theirs);
         true
     }
 
@@ -294,6 +298,25 @@ impl Notes {
         }
     }
 
+    /// Adds a message that is not one of Windows' notifications (its id has [`OWN`]), until
+    /// it is removed. `note.app_id` is only the name its icon is kept under.
+    pub fn add(&mut self, note: Note, icon: Option<Image>, r: &Renderer, w: f32) {
+        self.icons.insert(note.app_id.clone(), icon);
+        self.remove(note.id);
+        let item = self.item(note, r, w);
+        self.items.insert(0, item);
+    }
+
+    /// Removes a message that was added.
+    pub fn remove(&mut self, id: u32) {
+        self.items.retain(|i| i.note.id != id);
+    }
+
+    /// Windows' notifications.
+    fn theirs(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(|i| i.note.id & OWN == 0)
+    }
+
     /// How many arrived since the user last looked.
     pub fn unread(&self) -> usize {
         let seen = self.seen.unwrap_or(u64::MAX);
@@ -303,7 +326,7 @@ impl Notes {
     /// The newest one that arrived since the user last looked.
     pub fn newest_unread(&self) -> Option<u32> {
         let seen = self.seen?;
-        let i = self.items.first()?;
+        let i = self.theirs().next()?;
         (i.note.time > seen).then_some(i.note.id)
     }
 
@@ -339,8 +362,9 @@ impl Notes {
 
     /// The user is looking at them now.
     pub fn mark_seen(&mut self) {
-        if let Some(i) = self.items.first() {
-            self.seen = self.seen.max(Some(i.note.time));
+        let newest = self.theirs().next().map(|i| i.note.time);
+        if newest.is_some() {
+            self.seen = self.seen.max(newest);
         }
     }
 
@@ -554,6 +578,31 @@ mod tests {
         n.mark_seen(); // nothing to see: what was seen stays seen
         assert!(n.take(found(&[40, 30]), &r, 330.0));
         assert_eq!(n.unread(), 1);
+    }
+
+    #[test]
+    fn messages_of_our_own_stay_beside_windows() {
+        let r = Renderer::new().unwrap();
+        let mut n = Notes::new(&r).unwrap();
+        n.take(found(&[20]), &r, 330.0);
+        let own = Note {
+            id: OWN | 7,
+            app: "qBittorrent".into(),
+            app_id: "tray icon 7".into(),
+            title: "Done".into(),
+            body: String::new(),
+            time: 100,
+        };
+        n.add(own, None, &r, 330.0);
+        assert!(!n.take(found(&[20]), &r, 330.0)); // nothing changed at Windows'
+        assert!(n.take(found(&[50, 20]), &r, 330.0));
+        assert!(n.has(OWN | 7));
+        assert_eq!(n.newest_unread(), Some(50));
+        n.mark_seen();
+        n.take(found(&[60, 50, 20]), &r, 330.0);
+        assert_eq!(n.newest_unread(), Some(60)); // also after a later one of our own
+        n.remove(OWN | 7);
+        assert!(!n.has(OWN | 7) && n.has(60));
     }
 
     #[test]
