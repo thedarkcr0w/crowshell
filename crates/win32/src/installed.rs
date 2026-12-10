@@ -127,6 +127,71 @@ pub fn wsl_distributions() -> Vec<String> {
     v
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShellKind {
+    PowerShell,
+    Prompt,
+    Linux,
+}
+
+/// A program one types commands into.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Shell {
+    pub name: String,
+    pub command: String,
+    pub kind: ShellKind,
+}
+
+/// PowerShell 7 (where installed), Windows PowerShell, Command Prompt, Git Bash (where Git
+/// for Windows is installed) and each WSL distribution.
+pub fn shells() -> Vec<Shell> {
+    use std::path::PathBuf;
+    let shell = |name: &str, command: String, kind| Shell {
+        name: name.into(),
+        command,
+        kind,
+    };
+    let mut v = Vec::new();
+    let pwsh = std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("pwsh.exe"))
+                .find(|f| f.is_file())
+        })
+        .or_else(|| {
+            let f = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
+            f.is_file().then_some(f)
+        });
+    if let Some(p) = pwsh {
+        let command = format!("\"{}\" -NoLogo", p.display());
+        v.push(shell("PowerShell", command, ShellKind::PowerShell));
+    }
+    let command = "powershell.exe -NoLogo".to_string();
+    v.push(shell("Windows PowerShell", command, ShellKind::PowerShell));
+    v.push(shell("Command Prompt", "cmd.exe".into(), ShellKind::Prompt));
+    // Git for Windows: its bash, as a login shell (so its profile and prompt load).
+    let git_bash = ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .flat_map(|base| {
+            let base = PathBuf::from(base);
+            [
+                base.join(r"Git\bin\bash.exe"),
+                base.join(r"Programs\Git\bin\bash.exe"),
+            ]
+        })
+        .find(|p| p.is_file());
+    if let Some(bash) = git_bash {
+        let command = format!("\"{}\" --login -i", bash.display());
+        v.push(shell("Git Bash", command, ShellKind::Linux));
+    }
+    for d in wsl_distributions() {
+        let command = format!("wsl.exe -d \"{d}\"");
+        v.push(shell(&d, command, ShellKind::Linux));
+    }
+    v
+}
+
 /// The file part of a `DisplayIcon` value (`"C:\x\app.exe",0` -> `C:\x\app.exe`).
 fn icon_file(v: &str) -> Option<String> {
     let v = v.trim();

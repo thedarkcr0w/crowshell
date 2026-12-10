@@ -10,14 +10,17 @@
 //!
 //! ```text
 //! crowshell-player [files or folders]   # plays them
-//! crowshell-player --snapshot out.png [albums|album|artists|songs|films|now|equalizer|queue|small]
+//! crowshell-player --snapshot out.png [albums|album|artists|songs|films|now|equalizer|queue|
+//!                                      details|subtitles|small]
 //! ```
 //!
 //! Space plays and pauses, Ctrl+Left and Ctrl+Right change the song, the arrows move in it,
-//! Ctrl+Up and Ctrl+Down the volume, Ctrl+F searches.
+//! Ctrl+Up and Ctrl+Down the volume, Ctrl+F searches, Ctrl+O opens files. Ctrl+Shift+F, S and N:
+//! faster, slower, normal speed. The button with three dots: speed, sleep timer, subtitles
+//! (`.srt` and `.vtt` beside the film, `subtitles.rs`), the film's sound tracks.
 //!
-//! Known gaps: subtitles and other sound tracks of films; tags cannot be changed; the
-//! library looks in Music and Videos only.
+//! Known gaps: subtitles inside a film's file; covers cannot be changed; the library looks in
+//! Music and Videos only.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -28,6 +31,8 @@ mod equalizer;
 mod library;
 mod spectrum;
 mod store;
+mod stretch;
+mod subtitles;
 mod visual;
 
 use std::cmp::Ordering;
@@ -35,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use crow_render::{
     Align, Backend, Color, Image, Rect, Renderer, TextStyle, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
@@ -45,6 +51,7 @@ use crow_ui::app::field::Field;
 use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, READY, Ui};
 use crow_ui::menu::Entry;
 use crow_win32::msg::*;
+use crow_win32::tags::{self, Tags};
 use crow_win32::transport::{self, Press, Transport};
 use crow_win32::video::{self, Video};
 use crow_win32::{Hwnd, Placement, PxRect, Win, console, dpi, filesapp, power};
@@ -53,7 +60,8 @@ use covers::Covers;
 use engine::{Engine, Order};
 use equalizer::{BANDS, MOST, PRESETS};
 use library::Song;
-use store::{Repeat, Store};
+use store::{Positions, Repeat, Store};
+use subtitles::{Cue, Pane};
 use visual::{KINDS, Visual};
 
 const CLASS: &str = "CrowShell.Player";
@@ -73,6 +81,10 @@ const M_KEYS: u32 = WM_APP + 93;
 const T_TICK: usize = 1;
 /// The controls go away in full screen.
 const T_HIDE: usize = 2;
+/// The next subtitle.
+const T_SUBS: usize = 3;
+/// Time to sleep.
+const T_SLEEP: usize = 4;
 
 // What can be clicked.
 const NAV: u16 = 1;
@@ -84,6 +96,7 @@ const ARTIST: u16 = 6;
 const QUEUE: u16 = 7;
 const BAND: u16 = 8;
 const PRESET: u16 = 9;
+const DETAIL: u16 = 11;
 const VISUAL: Id = (10, 0);
 const BACK: Id = (20, 0);
 const SEARCH: Id = (21, 0);
@@ -108,6 +121,10 @@ const EQ_ON: Id = (44, 0);
 const KEEP: Id = (45, 0);
 const CLEAR: Id = (46, 0);
 const NAME: Id = (47, 0);
+const SAVE_DETAILS: Id = (48, 0);
+const CLOSE_DETAILS: Id = (49, 0);
+const MORE: Id = (50, 0);
+const SPEED: Id = (51, 0);
 
 // The menu of a song.
 const P_PLAY: usize = 1;
@@ -118,6 +135,27 @@ const P_ARTIST: usize = 5;
 const P_FOLDER: usize = 6;
 const P_OFF: usize = 7;
 const P_DELETE: usize = 8;
+const P_DETAILS: usize = 9;
+
+// The menu of everything else.
+const P_OPEN: usize = 20;
+const P_OPEN_FOLDER: usize = 21;
+const P_OPEN_SUBS: usize = 22;
+const P_SOONER: usize = 23;
+const P_LATER: usize = 24;
+const P_SLEEP_OFF: usize = 25;
+const P_SLEEP_SONG: usize = 26;
+const P_NO_SUBS: usize = 27;
+const P_SLEEP: usize = 40;
+const P_SPEED: usize = 60;
+const P_SUBS: usize = 100;
+const P_TRACK: usize = 200;
+
+const SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+/// After so many minutes.
+const SLEEPS: [u32; 5] = [15, 30, 45, 60, 90];
+/// Songs as long as this go on where they were left, as films do (seconds).
+const LONG: f64 = 1200.0;
 
 const NAVS: [(char, &str); 5] = [
     ('\u{E768}', "Now playing"),
@@ -167,6 +205,7 @@ enum Panel {
     None,
     Queue,
     Equalizer,
+    Details,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -198,8 +237,42 @@ enum Target {
     List(usize),
 }
 
+/// What a song says about itself, being changed.
+struct Details {
+    song: Rc<Song>,
+    fields: [Field; DETAILS.len()],
+    at: usize,
+    busy: bool,
+}
+
+const DETAILS: [&str; 7] = [
+    "Title",
+    "Artist",
+    "Album",
+    "Album artist",
+    "Genre",
+    "Year",
+    "Track",
+];
+
+/// A film's subtitles.
+#[derive(Default)]
+struct Subtitles {
+    files: Vec<(String, PathBuf)>,
+    chosen: Option<usize>,
+    cues: Vec<Cue>,
+    /// They come so much later than they say (seconds).
+    delay: f64,
+    pane: Option<Pane>,
+}
+
 enum News {
     Library(Vec<Song>),
+    /// Files to play, and a file of subtitles.
+    Open(Vec<PathBuf>),
+    Subtitles(PathBuf),
+    /// What a file says about itself was changed.
+    Changed(PathBuf, Result<(), String>),
     /// The picture of what is playing, for the rest of Windows.
     Art(PathBuf, Vec<u8>),
 }
@@ -261,6 +334,18 @@ struct Player {
     /// The visualization in a snapshot.
     shot: Option<Image>,
     demo: bool,
+    speed: f32,
+    subs: Subtitles,
+    positions: Positions,
+    /// What plays, and where a film is to go on.
+    running: Option<Rc<Song>>,
+    resume_at: Option<f64>,
+    /// It stops by itself then, or when this song ends.
+    sleep: Option<Instant>,
+    stop_after: bool,
+    details: Option<Details>,
+    /// The song whose details were changed.
+    follow: Option<PathBuf>,
 }
 
 fn minutes(s: f64) -> String {
@@ -331,6 +416,15 @@ impl Player {
             dice: 1,
             shot: None,
             demo: false,
+            speed: 1.0,
+            subs: Subtitles::default(),
+            positions: Positions::load(),
+            running: None,
+            resume_at: None,
+            sleep: None,
+            stop_after: false,
+            details: None,
+            follow: None,
         })
     }
 
@@ -585,7 +679,18 @@ impl Player {
     /// Plays the one that is its turn.
     fn begin(&mut self, cx: &Cx<'_>) {
         let Some(song) = self.now() else { return };
+        self.remember();
+        self.running = Some(song.clone());
         self.note = None;
+        let left = match song.film() || song.seconds >= LONG {
+            true => self.positions.of(&song.path),
+            false => None,
+        };
+        self.resume_at = left.filter(|_| song.film());
+        if let Some(at) = left {
+            self.note = Some(format!("Goes on at {}", minutes(at)));
+        }
+        self.find_subtitles(&song);
         if song.film() {
             self.engine.tell(Order::Stop);
             if let Err(e) = self.film(&song) {
@@ -593,7 +698,8 @@ impl Player {
             }
         } else {
             self.video = None;
-            self.engine.tell(Order::Play(song.path.clone(), 0.0));
+            let from = left.unwrap_or(0.0);
+            self.engine.tell(Order::Play(song.path.clone(), from));
             self.after();
         }
         self.tell_windows(&song, cx);
@@ -626,6 +732,7 @@ impl Player {
     /// Tells the engine what comes after this one.
     fn after(&self) {
         let next = match self.store.repeat {
+            _ if self.stop_after => None,
             Repeat::One => self.at,
             _ => self.following(),
         };
@@ -736,6 +843,8 @@ impl Player {
             None => self.engine.tell(Order::Pause),
         }
         cx.stop(T_TICK);
+        self.remember();
+        self.tick_subtitles(cx);
         self.set_state(transport::State::Paused);
         power::keep_display_on(false);
     }
@@ -749,10 +858,16 @@ impl Player {
             None => self.engine.tell(Order::Resume),
         }
         cx.timer(T_TICK, 500);
+        self.tick_subtitles(cx);
         self.set_state(transport::State::Playing);
     }
 
     fn stop(&mut self, cx: &Cx<'_>) {
+        self.remember();
+        self.running = None;
+        self.subs.chosen = None;
+        self.subs.cues.clear();
+        self.tick_subtitles(cx);
         self.engine.tell(Order::Stop);
         self.video = None;
         self.at = None;
@@ -766,6 +881,9 @@ impl Player {
 
     /// To the next one; `by_itself`: the last one ended.
     fn next(&mut self, by_itself: bool, cx: &Cx<'_>) {
+        if by_itself && std::mem::take(&mut self.stop_after) {
+            return self.stop(cx);
+        }
         let one = by_itself && self.store.repeat == Repeat::One;
         match if one { self.at } else { self.following() } {
             Some(n) => {
@@ -816,6 +934,427 @@ impl Player {
     fn tune(&self) {
         let g = self.store.equalizer.then_some(self.store.gains);
         self.engine.tell(Order::Equalizer(g));
+    }
+
+    // --- What else there is ---
+
+    /// Keeps where a film or a long recording is.
+    fn remember(&mut self) {
+        let Some(s) = self.running.clone().filter(|_| !self.demo) else {
+            return;
+        };
+        let (at, long) = self.time();
+        if long > 0.0 && (s.film() || long >= LONG) {
+            self.positions.keep(&s.path, at, long);
+        }
+    }
+
+    fn set_speed(&mut self, v: f32, cx: &Cx<'_>) {
+        self.speed = v.clamp(SPEEDS[0], SPEEDS[SPEEDS.len() - 1]);
+        if let Some(film) = &self.video {
+            let _ = film.set_speed(f64::from(self.speed));
+        }
+        self.engine.tell(Order::Speed(self.speed));
+        // What was made ready may be lost.
+        if self.video.is_none() && self.at.is_some() {
+            self.after();
+        }
+        self.tick_subtitles(cx);
+    }
+
+    /// To the next of the speeds.
+    fn change_speed(&mut self, faster: bool, cx: &Cx<'_>) {
+        let mut all = SPEEDS.iter();
+        let to = match faster {
+            true => all.find(|s| **s > self.speed + 0.01),
+            false => all.rfind(|s| **s < self.speed - 0.01),
+        };
+        if let Some(v) = to {
+            self.set_speed(*v, cx);
+        }
+    }
+
+    fn set_sleep(&mut self, minutes: Option<u32>, cx: &Cx<'_>) {
+        self.stop_after = false;
+        self.sleep = minutes.map(|m| Instant::now() + Duration::from_secs(u64::from(m) * 60));
+        self.note = match minutes {
+            Some(m) => {
+                cx.timer(T_SLEEP, m * 60_000);
+                Some(format!("Stops in {m} minutes"))
+            }
+            None => {
+                cx.stop(T_SLEEP);
+                Some("Sleep timer off".into())
+            }
+        };
+        self.after();
+    }
+
+    /// Looks for the subtitles of what begins.
+    fn find_subtitles(&mut self, song: &Song) {
+        self.subs.files = match song.film() {
+            true => subtitles::beside(&song.path),
+            false => Vec::new(),
+        };
+        self.subs.delay = 0.0;
+        let first = (self.store.subtitles && !self.subs.files.is_empty()).then_some(0);
+        self.choose_subtitles(first);
+    }
+
+    fn choose_subtitles(&mut self, which: Option<usize>) {
+        self.subs.chosen = which.filter(|i| *i < self.subs.files.len());
+        self.subs.cues = Vec::new();
+        let Some((_, file)) = self.subs.chosen.map(|i| &self.subs.files[i]) else {
+            return;
+        };
+        match subtitles::read(file) {
+            Ok(c) if !c.is_empty() => self.subs.cues = c,
+            Ok(_) => self.note = Some("There are no subtitles in that file".into()),
+            Err(e) => self.note = Some(format!("Can't read the subtitles: {e}")),
+        }
+    }
+
+    /// Where the film itself is on the screen, if it is seen.
+    fn film_area(&self) -> Option<PxRect> {
+        let (win, video) = (self.win?, self.video.as_ref()?);
+        let (Some(at), false) = self.placed? else {
+            return None;
+        };
+        if win.hwnd().is_minimized() {
+            return None;
+        }
+        let (l, t) = win.client_to_screen(at.0, at.1);
+        let (w, h) = (at.2 - at.0, at.3 - at.1);
+        let (fw, fh) = video.size().unwrap_or((w.max(1) as u32, h.max(1) as u32));
+        let k = (w as f32 / fw as f32).min(h as f32 / fh as f32);
+        let (fw, fh) = ((fw as f32 * k) as i32, (fh as f32 * k) as i32);
+        let (x, y) = (l + (w - fw) / 2, t + (h - fh) / 2);
+        Some(PxRect {
+            left: x,
+            top: y,
+            right: x + fw,
+            bottom: y + fh,
+        })
+    }
+
+    /// Shows the subtitle of this moment; says how long until it is another's turn.
+    fn show_subtitles(&mut self, r: &Renderer) -> Option<f64> {
+        if self.subs.cues.is_empty() {
+            self.subs.pane = None;
+            return None;
+        }
+        let area = self.film_area();
+        let t = self.time().0 - self.subs.delay;
+        let (text, next) = subtitles::at(&self.subs.cues, t);
+        if self.subs.pane.is_none() {
+            self.subs.pane = Pane::new(self.win?.hwnd())
+                .inspect_err(|e| eprintln!("subtitles: {e}"))
+                .ok();
+        }
+        let pane = self.subs.pane.as_mut()?;
+        match area {
+            Some(a) => pane.show(r, &text, a),
+            None => pane.hide(),
+        }
+        next
+    }
+
+    fn tick_subtitles(&mut self, cx: &Cx<'_>) {
+        let next = self.show_subtitles(cx.r);
+        match next.filter(|_| self.playing()) {
+            Some(s) => {
+                let ms = s * 1000.0 / f64::from(self.speed);
+                cx.timer(T_SUBS, (ms as u32 + 8).clamp(15, 10_000));
+            }
+            None => cx.stop(T_SUBS),
+        }
+    }
+
+    /// Asks for files to play, or a folder.
+    fn choose_files(&mut self, folder: bool, cx: &Cx<'_>) {
+        if cx.win.is_none() {
+            return;
+        }
+        let owner = cx.win.map(Win::hwnd);
+        cx.work(&self.news.0, move || {
+            let files = match folder {
+                true => filesapp::pick(&filesapp::Picker {
+                    what: filesapp::Pick::Folder,
+                    ..Default::default()
+                })
+                .unwrap_or_default(),
+                false => {
+                    let kinds = [("Songs and films", library::PATTERNS), ("All files", "*.*")];
+                    crow_win32::pick::open(owner, &kinds, None, true)
+                }
+            };
+            (!files.is_empty()).then_some(News::Open(files))
+        });
+    }
+
+    fn more(&mut self, at: (f32, f32), cx: &mut Cx<'_>) {
+        let item = |id, glyph, label: &str| Entry::Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger: false,
+        };
+        let choice = |id, label: String, checked| Entry::Rich {
+            id,
+            glyph: ' ',
+            picture: None,
+            label,
+            checked,
+            enabled: true,
+        };
+        let sub = |glyph, label: &str, entries| Entry::Sub {
+            glyph,
+            picture: None,
+            label: label.into(),
+            entries,
+        };
+        let mut list = vec![
+            item(P_OPEN, '\u{E8E5}', "Open files\tCtrl+O"),
+            item(P_OPEN_FOLDER, '\u{E838}', "Play a folder"),
+            Entry::Separator,
+        ];
+        let speeds = SPEEDS.iter().enumerate().map(|(i, s)| {
+            let label = match *s {
+                1.0 => "Normal".to_string(),
+                s => format!("{s}\u{D7}"),
+            };
+            choice(P_SPEED + i, label, (s - self.speed).abs() < 0.01)
+        });
+        list.push(sub('\u{EC4A}', "Speed", speeds.collect()));
+        let mut sleep = vec![choice(
+            P_SLEEP_SONG,
+            "When this one ends".into(),
+            self.stop_after,
+        )];
+        let after = |(i, m): (usize, &u32)| choice(P_SLEEP + i, format!("In {m} minutes"), false);
+        sleep.extend(SLEEPS.iter().enumerate().map(after));
+        if let Some(t) = self.sleep {
+            let left = t.saturating_duration_since(Instant::now()).as_secs();
+            sleep.insert(0, Entry::Header(format!("In {} min", left.div_ceil(60))));
+        }
+        if self.sleep.is_some() || self.stop_after {
+            sleep.push(item(P_SLEEP_OFF, '\u{E711}', "Off"));
+        }
+        list.push(sub('\u{E708}', "Sleep timer", sleep));
+        if let Some(film) = &self.video {
+            let s = &self.subs;
+            let mut subs = vec![choice(P_NO_SUBS, "None".into(), s.chosen.is_none())];
+            subs.extend(s.files.iter().enumerate().map(|(i, (name, _))| {
+                let name = match name.as_str() {
+                    "srt" | "vtt" => "Subtitles",
+                    n => n,
+                };
+                choice(P_SUBS + i, name.to_string(), s.chosen == Some(i))
+            }));
+            subs.push(Entry::Separator);
+            subs.push(item(P_OPEN_SUBS, '\u{E8E5}', "Open a file"));
+            if s.chosen.is_some() {
+                subs.push(item(P_SOONER, '\u{E738}', "Half a second sooner"));
+                subs.push(item(P_LATER, '\u{E710}', "Half a second later"));
+            }
+            list.push(sub('\u{E7F0}', "Subtitles", subs));
+            let tracks = film.tracks();
+            if tracks.len() > 1 {
+                let all = tracks.iter().enumerate().map(|(i, t)| {
+                    let name = match t.name.as_str() {
+                        "" => format!("Track {}", i + 1),
+                        n => n.to_string(),
+                    };
+                    choice(P_TRACK + t.stream as usize, name, t.on)
+                });
+                list.push(sub('\u{E8D6}', "Sound track", all.collect()));
+            }
+        }
+        cx.menu(list, at);
+    }
+
+    /// A choice in that menu; whether it was one.
+    fn more_picked(&mut self, id: usize, cx: &Cx<'_>) -> bool {
+        match id {
+            P_OPEN => self.choose_files(false, cx),
+            P_OPEN_FOLDER => self.choose_files(true, cx),
+            P_OPEN_SUBS => {
+                let owner = cx.win.map(Win::hwnd);
+                let dir = self.now();
+                let dir = dir.and_then(|s| s.path.parent().map(Path::to_path_buf));
+                cx.work(&self.news.0, move || {
+                    let kinds = [("Subtitles", "*.srt;*.vtt")];
+                    let files = crow_win32::pick::open(owner, &kinds, dir.as_deref(), false);
+                    files.into_iter().next().map(News::Subtitles)
+                });
+            }
+            P_SOONER | P_LATER => {
+                self.subs.delay += if id == P_LATER { 0.5 } else { -0.5 };
+                self.note = Some(format!("Subtitles: {:+.1} s", self.subs.delay));
+                self.tick_subtitles(cx);
+            }
+            P_NO_SUBS => {
+                self.store.subtitles = false;
+                self.store.save();
+                self.choose_subtitles(None);
+                self.tick_subtitles(cx);
+            }
+            P_SLEEP_OFF => self.set_sleep(None, cx),
+            P_SLEEP_SONG => {
+                self.set_sleep(None, cx);
+                self.stop_after = true;
+                self.note = Some("Stops when this one ends".into());
+                self.after();
+            }
+            _ if id >= P_TRACK => {
+                if let Some(v) = &self.video
+                    && let Err(e) = v.choose_track((id - P_TRACK) as u32)
+                {
+                    self.note = Some(format!("Can't change it: {}", e.message().trim()));
+                }
+            }
+            _ if id >= P_SUBS => {
+                self.store.subtitles = true;
+                self.store.save();
+                self.choose_subtitles(Some(id - P_SUBS));
+                self.tick_subtitles(cx);
+            }
+            _ if id >= P_SPEED => {
+                let v = SPEEDS[(id - P_SPEED).min(SPEEDS.len() - 1)];
+                self.set_speed(v, cx);
+            }
+            _ if id >= P_SLEEP => {
+                let m = SLEEPS[(id - P_SLEEP).min(SLEEPS.len() - 1)];
+                self.set_sleep(Some(m), cx);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn edit_details(&mut self, song: Rc<Song>) {
+        let n = |n: u32| match n {
+            0 => String::new(),
+            n => n.to_string(),
+        };
+        let fields = [
+            &song.title,
+            &song.artist,
+            &song.album,
+            &song.album_artist,
+            &song.genre,
+            &n(song.year),
+            &n(song.track),
+        ]
+        .map(|t| Field::with(t));
+        self.details = Some(Details {
+            song,
+            fields,
+            at: 0,
+            busy: false,
+        });
+        self.panel = Panel::Details;
+    }
+
+    fn save_details(&mut self, cx: &Cx<'_>) {
+        let Some(d) = self.details.as_mut().filter(|d| !d.busy) else {
+            return;
+        };
+        let s = &d.song;
+        let old = Tags {
+            title: s.title.clone(),
+            artist: s.artist.clone(),
+            album_artist: s.album_artist.clone(),
+            album: s.album.clone(),
+            genre: s.genre.clone(),
+            track: s.track,
+            disc: s.disc,
+            year: s.year,
+            seconds: s.seconds,
+        };
+        let text = |i: usize| d.fields[i].text.trim().to_string();
+        let new = Tags {
+            title: text(0),
+            artist: text(1),
+            album: text(2),
+            album_artist: text(3),
+            genre: text(4),
+            year: text(5).parse().unwrap_or(0),
+            track: text(6).parse().unwrap_or(0),
+            ..old.clone()
+        };
+        if old == new {
+            return self.close_details();
+        }
+        d.busy = true;
+        let path = s.path.clone();
+        cx.work(&self.news.0, move || {
+            let r = tags::write(&path, &old, &new);
+            let r = r.map_err(|e| e.message().trim().to_string());
+            Some(News::Changed(path, r))
+        });
+    }
+
+    fn close_details(&mut self) {
+        self.details = None;
+        if self.panel == Panel::Details {
+            self.panel = Panel::None;
+        }
+    }
+
+    fn changed(&mut self, path: PathBuf, r: Result<(), String>, cx: &Cx<'_>) {
+        match r {
+            Ok(()) => {
+                self.close_details();
+                self.note = Some("Saved".into());
+                self.follow = Some(path);
+                self.look(cx);
+            }
+            Err(e) => {
+                if let Some(d) = &mut self.details {
+                    d.busy = false;
+                }
+                let plays = self.now().is_some_and(|s| s.path == path);
+                self.note = Some(match plays {
+                    true => "It can't be changed while it plays".into(),
+                    false => format!("Not saved: {e}"),
+                });
+            }
+        }
+    }
+
+    /// The library was read again: what is seen and what plays stay the same.
+    fn learn_again(&mut self, songs: Vec<Song>) {
+        let seen = |v: &Option<&Vec<Rc<Song>>>| v.and_then(|s| Some(s.first()?.path.clone()));
+        let of_view = match &self.view {
+            View::Album(i) => seen(&self.albums.get(*i).map(|a| &a.songs)),
+            View::Artist(i) => seen(&self.artists.get(*i).map(|a| &a.songs)),
+            _ => None,
+        };
+        let path = self.follow.take().or(of_view);
+        self.learn(songs);
+        let has = |v: &[Rc<Song>]| v.iter().any(|s| Some(&s.path) == path.as_ref());
+        match self.view {
+            View::Album(_) => {
+                let i = self.albums.iter().position(|a| has(&a.songs));
+                self.view = i.map_or(View::Albums, View::Album);
+                self.fill();
+            }
+            View::Artist(_) => {
+                let i = self.artists.iter().position(|a| has(&a.songs));
+                self.view = i.map_or(View::Artists, View::Artist);
+                self.fill();
+            }
+            _ => {}
+        }
+        let queue = std::mem::take(&mut self.queue);
+        self.queue = queue
+            .into_iter()
+            .map(|q| {
+                let known = self.songs.iter().find(|s| s.path == q.path);
+                known.cloned().unwrap_or(q)
+            })
+            .collect();
     }
 
     // --- The window ---
@@ -933,6 +1472,7 @@ impl Player {
         }
         if !song.film() {
             list.push(item(P_ARTIST, '\u{E77B}', "Artist"));
+            list.push(item(P_DETAILS, '\u{E70F}', "Edit details"));
         }
         list.push(item(P_FOLDER, '\u{E838}', "Show in folder"));
         self.target = Some(match queued {
@@ -943,6 +1483,9 @@ impl Player {
     }
 
     fn picked(&mut self, id: usize, cx: &Cx<'_>) {
+        if id >= P_OPEN && self.more_picked(id, cx) {
+            return;
+        }
         let Some(target) = self.target.take() else {
             return;
         };
@@ -990,6 +1533,7 @@ impl Player {
                 }
             }
             (P_FOLDER, _) => self.reveal(&song),
+            (P_DETAILS, _) => self.edit_details(song),
             _ => {}
         }
     }
@@ -1132,6 +1676,9 @@ impl Player {
             }
             EQUALIZER => self.show_panel(Panel::Equalizer),
             UPNEXT => self.show_panel(Panel::Queue),
+            SPEED => self.set_speed(1.0, cx),
+            SAVE_DETAILS => self.save_details(cx),
+            CLOSE_DETAILS => self.close_details(),
             FULL => self.set_full(self.full.is_none(), cx),
             MINI => self.set_small(cx),
             SONG => {
@@ -1162,6 +1709,7 @@ impl Player {
     fn show_panel(&mut self, p: Panel) {
         self.panel = if self.panel == p { Panel::None } else { p };
         self.naming = None;
+        self.details = None;
     }
 
     /// A slider is dragged to a place.
@@ -1199,6 +1747,12 @@ impl Player {
             self.naming = None;
         }
         match (button, id) {
+            (Button::Left, Some((DETAIL, i))) => {
+                if let Some(d) = &mut self.details {
+                    d.at = i.min(DETAILS.len() - 1);
+                    d.fields[d.at].press(x, n, cx);
+                }
+            }
             (Button::Left, Some(SEEK)) => {
                 self.drag = Some(Drag::Seek(0.0));
                 self.dragged(x, y);
@@ -1271,7 +1825,21 @@ impl Player {
             }
             return true;
         }
-        let letter = |c: u8| m.ctrl && vk == u16::from(c);
+        if let Some(d) = &mut self.details {
+            match vk {
+                k if k == VK_RETURN.0 => self.save_details(cx),
+                k if k == VK_ESCAPE.0 => self.close_details(),
+                k if k == VK_TAB.0 => {
+                    let n = DETAILS.len();
+                    d.at = (d.at + if m.shift { n - 1 } else { 1 }) % n;
+                    d.fields[d.at].select_all();
+                }
+                k => return d.fields[d.at].key(k, cx),
+            }
+            return true;
+        }
+        let letter = |c: u8| m.ctrl && !m.shift && vk == u16::from(c);
+        let speed = |c: u8| m.ctrl && m.shift && vk == u16::from(c);
         let (_, long) = self.time();
         let at = self.time().0;
         match vk {
@@ -1293,6 +1861,10 @@ impl Player {
                     self.go(View::Songs);
                 }
             }
+            _ if speed(b'F') => self.change_speed(true, cx),
+            _ if speed(b'S') => self.change_speed(false, cx),
+            _ if speed(b'N') => self.set_speed(1.0, cx),
+            _ if letter(b'O') => self.choose_files(false, cx),
             _ if letter(b'M') => self.set_small(cx),
             _ if letter(b'E') => self.show_panel(Panel::Equalizer),
             _ if letter(b'Q') => self.show_panel(Panel::Queue),
@@ -1703,6 +2275,9 @@ impl Player {
             let t = Rect::new(r.x, t.bottom(), r.w, 20.0);
             ui.text("Songs and films can be dropped here", &st.small_c, t, FAINT);
         }
+        if self.demo && self.shot.is_some() && !self.subs.cues.is_empty() {
+            subtitles::picture(ui.c, ui.r, &self.subs.cues[0].text, r);
+        }
     }
 
     fn draw_queue(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
@@ -1757,6 +2332,42 @@ impl Player {
                 MUTED,
             );
         }
+    }
+
+    fn draw_details(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
+        let st = ui.st;
+        let Some(d) = &mut self.details else { return };
+        let t = Rect::new(r.x + 16.0, r.y + 4.0, 200.0, 34.0);
+        ui.text("Details", &st.heading, t, TEXT);
+        let (x, w) = (r.x + 16.0, r.w - 32.0);
+        let mut y = r.y + 44.0;
+        for (i, (label, f)) in DETAILS.iter().zip(&mut d.fields).enumerate() {
+            // The last two, numbers, are beside each other.
+            let half = (w - 12.0) / 2.0;
+            let (x, w) = match i {
+                5 => (x, half),
+                6 => (x + half + 12.0, half),
+                _ => (x, w),
+            };
+            ui.text(label, &st.small, Rect::new(x, y, w, 18.0), MUTED);
+            let at = Rect::new(x, y + 20.0, w, 32.0);
+            f.draw(ui, at, (DETAIL, i), d.at == i, "");
+            if i != 5 {
+                y += 60.0;
+            }
+        }
+        let half = (w - 8.0) / 2.0;
+        let y = y + 6.0;
+        let (label, kind) = match d.busy {
+            true => ("Saving\u{2026}", Kind::Off),
+            false => ("Save", Kind::Primary),
+        };
+        ui.button(Rect::new(x, y, half, 34.0), label, SAVE_DETAILS, kind);
+        let at = Rect::new(x + half + 8.0, y, half, 34.0);
+        ui.button(at, "Cancel", CLOSE_DETAILS, Kind::Normal);
+        let name = d.song.path.file_name().unwrap_or_default();
+        let at = Rect::new(x, y + 46.0, w, 18.0);
+        ui.text(&name.to_string_lossy(), &st.small, at, FAINT);
     }
 
     fn draw_equalizer(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
@@ -1957,6 +2568,7 @@ impl Player {
             ('\u{E2B3}', MINI, false, !full),
             ('\u{E9E9}', EQUALIZER, self.panel == Panel::Equalizer, !full),
             ('\u{E90B}', UPNEXT, self.panel == Panel::Queue, !full),
+            ('\u{E712}', MORE, false, true),
         ] {
             x -= 36.0;
             if wanted && x > cx + 130.0 {
@@ -1966,6 +2578,15 @@ impl Player {
                     id,
                     Kind::Flat(on),
                 );
+            }
+        }
+        if self.speed != 1.0 {
+            let r = Rect::new(x - 52.0, mid - 15.0, 48.0, 30.0);
+            if r.x > cx + 130.0 {
+                ui.plate(r, 8.0, SPEED, Kind::Flat(false));
+                let label = format!("{}\u{D7}", self.speed);
+                ui.text(&label, &st.small_c, r, ACCENT);
+                x = r.x;
             }
         }
         // Which visualization.
@@ -2015,6 +2636,7 @@ impl App for Player {
         let size = ui.size();
         let (w, h) = size;
         self.place(size);
+        self.show_subtitles(ui.r);
         if self.full.is_some() {
             ui.c.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 1.0));
             if self.bar {
@@ -2063,6 +2685,7 @@ impl App for Player {
             ui.c.fill_round_rect(r, 12.0, CARD);
             match self.panel {
                 Panel::Queue => self.draw_queue(ui, r),
+                Panel::Details => self.draw_details(ui, r),
                 _ => self.draw_equalizer(ui, r),
             }
         }
@@ -2083,7 +2706,10 @@ impl App for Player {
                 button,
                 clicks,
             } => {
-                let taken = matches!(id, Some(SEEK | VOLUME | SCROLL | SEARCH | NAME | (BAND, _)));
+                let taken = matches!(
+                    id,
+                    Some(SEEK | VOLUME | SCROLL | SEARCH | NAME | (BAND | DETAIL, _))
+                );
                 self.down(x, y, id, button, clicks, cx);
                 return taken || button != Button::Left;
             }
@@ -2098,10 +2724,18 @@ impl App for Player {
                         return true;
                     }
                 }
+                if let Some(d) = &mut self.details
+                    && d.fields[d.at].moved(x, cx)
+                {
+                    return true;
+                }
                 return self.searching && self.search.moved(x, cx);
             }
             Ev::Up { .. } => {
                 self.search.release();
+                if let Some(d) = &mut self.details {
+                    d.fields[d.at].release();
+                }
                 match self.drag.take() {
                     Some(Drag::Seek(p)) => {
                         let long = self.time().1;
@@ -2115,6 +2749,7 @@ impl App for Player {
                 self.drag = None;
                 self.search.release();
             }
+            Ev::Click(MORE) => self.more(cx.at, cx),
             Ev::Click(id) => self.clicked(id, cx),
             Ev::Wheel { x, y, notches, .. } => {
                 let v = self.volume_r;
@@ -2127,6 +2762,9 @@ impl App for Player {
             }
             Ev::Key(vk) => return self.key(vk, cx),
             Ev::Char(c) => {
+                if let Some(d) = &mut self.details {
+                    return d.fields[d.at].char(c, cx.win);
+                }
                 if let Some(f) = &mut self.naming {
                     return f.char(c, cx.win);
                 }
@@ -2144,13 +2782,34 @@ impl App for Player {
                 self.fill();
             }
             Ev::Timer(T_TICK) => {
+                self.tick_subtitles(cx);
                 if silent() {
                     let (at, long) = self.time();
                     let name = self.now().map_or(String::new(), |s| s.title.clone());
                     eprintln!("{name}: {at:.2} of {long:.2}, {}", self.playing());
+                    if let Some(v) = &self.video {
+                        let (text, _) = subtitles::at(&self.subs.cues, at);
+                        eprintln!("  {:?}, subtitle {text:?}", v.tracks());
+                    }
                 }
                 let hidden = cx.win.is_some_and(|w| w.hwnd().is_minimized());
                 return !hidden && (self.full.is_none() || self.bar);
+            }
+            Ev::Timer(T_SUBS) => {
+                self.tick_subtitles(cx);
+                return false;
+            }
+            Ev::Posted(m) if m.id == WM_MOVE => {
+                self.show_subtitles(cx.r);
+                return false;
+            }
+            Ev::Timer(T_SLEEP) => {
+                cx.stop(T_SLEEP);
+                self.sleep = None;
+                if self.playing() {
+                    self.pause(cx);
+                }
+                self.note = Some("Stopped by the sleep timer".into());
             }
             Ev::Timer(T_HIDE) => {
                 cx.stop(T_HIDE);
@@ -2159,26 +2818,27 @@ impl App for Player {
                 }
             }
             Ev::Picked(id) => self.picked(id, cx),
+            // Subtitles for the film that plays.
+            Ev::Dropped(files)
+                if self.video.is_some() && files.iter().all(|f| subtitles::is(f)) =>
+            {
+                for f in files {
+                    let _ = self.news.0.send(News::Subtitles(f));
+                }
+                self.take_news(cx);
+            }
             Ev::Dropped(files) => self.open(&files, cx),
             Ev::Ready => {
                 self.covers.take(cx.r);
-                while let Ok(n) = self.news.1.try_recv() {
-                    match n {
-                        News::Library(songs) => self.learn(songs),
-                        News::Art(path, bytes) => {
-                            if let Some(s) = self.now().filter(|s| s.path == path)
-                                && let Some(t) = &self.transport
-                            {
-                                let _ = t.show(&to_show(&s, Some(bytes)));
-                            }
-                        }
-                    }
-                }
+                self.take_news(cx);
             }
             Ev::Hidden => self.covers.release(),
             Ev::Posted(m) => return self.posted(&m, cx),
             Ev::End => {
                 self.store.save();
+                self.remember();
+                self.running = None;
+                self.subs.pane = None;
                 self.engine.tell(Order::Stop);
                 self.video = None;
                 self.transport = None;
@@ -2193,6 +2853,31 @@ impl App for Player {
 }
 
 impl Player {
+    /// What the workers found out.
+    fn take_news(&mut self, cx: &Cx<'_>) {
+        while let Ok(n) = self.news.1.try_recv() {
+            match n {
+                News::Library(songs) => self.learn_again(songs),
+                News::Open(files) => self.open(&files, cx),
+                News::Subtitles(f) => {
+                    let label = f.file_name().unwrap_or_default();
+                    let label = label.to_string_lossy().into_owned();
+                    self.subs.files.push((label, f));
+                    self.choose_subtitles(Some(self.subs.files.len() - 1));
+                    self.tick_subtitles(cx);
+                }
+                News::Changed(path, r) => self.changed(path, r, cx),
+                News::Art(path, bytes) => {
+                    if let Some(s) = self.now().filter(|s| s.path == path)
+                        && let Some(t) = &self.transport
+                    {
+                        let _ = t.show(&to_show(&s, Some(bytes)));
+                    }
+                }
+            }
+        }
+    }
+
     /// Something happened elsewhere.
     fn posted(&mut self, m: &crow_win32::Msg, cx: &mut Cx<'_>) -> bool {
         match m.id {
@@ -2201,6 +2886,7 @@ impl Player {
                     if self.store.repeat != Repeat::One {
                         self.at = self.following();
                     }
+                    self.running = self.now();
                     self.after();
                     if let Some(s) = self.now() {
                         self.tell_windows(&s, cx);
@@ -2219,7 +2905,16 @@ impl Player {
                 None => return false,
             },
             M_VIDEO => match video::Event::of(m.wparam) {
-                Some(video::Event::Known) => self.placed = None,
+                Some(video::Event::Known) => {
+                    self.placed = None;
+                    if let Some(v) = &self.video {
+                        if let Some(at) = self.resume_at.take() {
+                            let _ = v.seek(at);
+                        }
+                        let _ = v.set_speed(f64::from(self.speed));
+                    }
+                    self.tick_subtitles(cx);
+                }
                 Some(video::Event::Ended) => self.next(true, cx),
                 Some(video::Event::Failed) => {
                     let name = self.now().map_or(String::new(), |s| s.title.clone());
@@ -2238,6 +2933,13 @@ impl Player {
             },
             visual::MOUSE => match m.wparam {
                 visual::TWICE => self.set_full(self.full.is_none(), cx),
+                visual::RIGHT => {
+                    if let (Some(w), Some((x, y))) = (self.win, crow_win32::monitor::cursor()) {
+                        let (x, y) = w.screen_to_client(x, y);
+                        let d = w.dpi();
+                        self.more((dpi::to_dips(x, d), dpi::to_dips(y, d)), cx);
+                    }
+                }
                 visual::CLICKED if self.video.is_some() && self.full.is_none() => {}
                 visual::MOVED if self.full.is_some() => {
                     cx.timer(T_HIDE, 2500);
@@ -2357,16 +3059,29 @@ fn snapshot(out: &str, what: &str, r: &Renderer) -> crow_win32::Result<()> {
             p.store.equalizer = true;
         }
         "queue" => p.panel = Panel::Queue,
-        "now" | "alchemy" | "strings" => {
+        "details" => {
+            p.speed = 1.5;
+            p.go(View::Album(3));
+            p.edit_details(p.rows[1].clone());
+        }
+        "now" | "subtitles" | "alchemy" | "strings" => {
             p.go(View::Now);
             p.panel = Panel::Queue;
             p.store.visual = match what {
-                "now" => 0,
+                "now" | "subtitles" => 0,
                 "alchemy" => 1,
                 _ => 2,
             };
             let pixels = visual::picture(p.store.visual, (900, 560))?;
             p.shot = r.image_from_pixels(&pixels, 96.0).ok();
+            if what == "subtitles" {
+                let text = "We should have turned left\nat the lighthouse.".into();
+                p.subs.cues = vec![Cue {
+                    from: 0.0,
+                    to: 1.0,
+                    text,
+                }];
+            }
         }
         "small" => size = SMALL,
         _ => {}

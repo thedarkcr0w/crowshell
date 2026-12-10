@@ -5,12 +5,13 @@
 //! chosen here is for what CrowShell opens (Files, the desktop, the launcher), and Windows'
 //! own default, which other programs go by, is shown beside it. Any other kind of file is
 //! found by its ending; and folders that other programs open can open in Files
-//! (`crow_win32::folderverb`).
+//! (`crow_win32::folderverb`), console programs in Terminal (`crow_win32::handoff`).
 
 use crow_win32::handlers::{self, Handler};
 use crow_win32::{Win, defaults, files, folderverb};
 
 use crate::page::{Form, Group, Note, Row, Source, Typed, button};
+use crate::terminal_page::Consoles;
 
 /// (association, what it is, glyph when there is no icon).
 const TYPES: [(&str, &str, char); 13] = [
@@ -37,6 +38,8 @@ const WINDOWS: usize = 99;
 const FIND: usize = 1;
 const FOLDERS: usize = 2;
 const CLEAR: usize = 3;
+const CONSOLES: usize = 4;
+const TERMINAL: usize = 5;
 /// So many are shown of what is found.
 const MOST: usize = 12;
 
@@ -59,17 +62,19 @@ pub struct DefaultsPage {
     all: Option<Vec<String>>,
     /// Folders other programs open do in Files.
     folders: bool,
+    consoles: Consoles,
     /// The type whose programs are listed, and they.
     open: Option<(usize, Vec<Handler>)>,
 }
 
 impl DefaultsPage {
-    pub fn new() -> Self {
+    pub fn new(win: Option<Win>) -> Self {
         let mut p = Self {
             kinds: Vec::new(),
             find: Form::default(),
             all: None,
             folders: false,
+            consoles: Consoles::new(win),
             open: None,
         };
         p.refresh();
@@ -153,8 +158,17 @@ impl DefaultsPage {
 }
 
 impl Source for DefaultsPage {
+    fn woke(&mut self) -> Note {
+        self.consoles.woke()
+    }
+
+    fn busy(&self) -> bool {
+        self.consoles.busy()
+    }
+
     fn refresh(&mut self) {
         self.folders = folderverb::is_on();
+        self.consoles.refresh();
         self.kinds = TYPES
             .iter()
             .map(|(assoc, title, glyph)| {
@@ -201,16 +215,33 @@ impl Source for DefaultsPage {
             Group::new("", rows).about(about),
             Group::new("Other kinds of files", others),
             Group::new("Folders", vec![folders]),
+            Group::new(
+                "Console programs",
+                vec![
+                    self.consoles.row(CONSOLES),
+                    Row::new(
+                        '\u{E756}',
+                        "Terminal",
+                        "How it looks, what runs in it, and where console programs open",
+                    )
+                    .with(vec![button("Terminal's settings", TERMINAL)]),
+                ],
+            ),
         ]
     }
 
-    fn click(&mut self, id: usize, _: Win) -> Note {
+    fn click(&mut self, id: usize, win: Win) -> Note {
         self.find.focus = (id == FIND).then_some(0);
         match id {
             FIND => return None,
             CLEAR => {
                 self.find.clear();
                 self.look();
+                return None;
+            }
+            CONSOLES => return self.consoles.switch(),
+            TERMINAL => {
+                crate::go(win, crate::SEC_TERMINAL);
                 return None;
             }
             FOLDERS => {

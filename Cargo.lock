@@ -121,6 +121,7 @@ dependencies = [
 name = "crowshell-clock"
 version = "0.0.1"
 dependencies = [
+ "crow-config",
  "crow-render",
  "crow-theme",
  "crow-ui",
@@ -193,6 +194,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-notes"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-osk"
 version = "0.0.1"
 dependencies = [
@@ -226,6 +237,17 @@ dependencies = [
 name = "crowshell-player"
 version = "0.0.1"
 dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-print"
+version = "0.0.1"
+dependencies = [
+ "crow-config",
  "crow-render",
  "crow-theme",
  "crow-ui",
@@ -292,6 +314,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-snip"
+version = "0.0.1"
+dependencies = [
+ "crow-config",
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-spike"
 version = "0.0.1"
 dependencies = [
@@ -314,6 +347,17 @@ dependencies = [
 
 [[package]]
 name = "crowshell-terminal"
+version = "0.0.1"
+dependencies = [
+ "crow-config",
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-write"
 version = "0.0.1"
 dependencies = [
  "crow-render",

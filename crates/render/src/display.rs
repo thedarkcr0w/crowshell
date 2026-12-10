@@ -32,7 +32,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteTextLayout,
     IDWriteTextLayout1,
 };
-use windows::core::{BOOL, Interface, PCWSTR};
+use windows::core::{Interface, PCWSTR};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{Align, Canvas, Color, Pen, Rect, Renderer, Result};
@@ -183,24 +183,6 @@ impl Renderer {
                     (bottom - top).max(0.0),
                 ),
             })
-        }
-    }
-
-    /// Whether a font family is installed.
-    pub fn has_font(&self, family: &str) -> bool {
-        let name = crow_win32::wide(family);
-        let mut fonts = None;
-        let (mut at, mut found) = (0, BOOL(0));
-        // SAFETY: live factory; every out-pointer and the name outlive the calls.
-        unsafe {
-            let got = self.dwrite.GetSystemFontCollection(&mut fonts, false);
-            let (Ok(()), Some(fonts)) = (got, fonts) else {
-                return false;
-            };
-            fonts
-                .FindFamilyName(PCWSTR(name.as_ptr()), &mut at, &mut found)
-                .is_ok()
-                && found.as_bool()
         }
     }
 }

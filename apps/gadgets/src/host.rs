@@ -40,8 +40,6 @@ const START: u32 = WM_APP + 1;
 pub const ADD: u32 = WM_APP + 2;
 /// Take a gadget (`wparam`, its id) off the desktop.
 pub const CLOSE: u32 = WM_APP + 3;
-/// Open another one like the gadget `wparam` beside it.
-pub const ANOTHER: u32 = WM_APP + 4;
 /// Gadgets paused or went on.
 pub const PAUSED: u32 = WM_APP + 5;
 /// Bring every gadget in front of the windows, until another window comes to the front
@@ -166,15 +164,6 @@ fn window_options(title: &str, kind: WindowKind) -> WindowOptions {
     }
 }
 
-/// How a gadget comes to the desktop.
-#[derive(Clone, Copy, Default)]
-struct Arrival {
-    /// Where its middle goes.
-    at: Option<(i32, i32)>,
-    /// The user just asked for it.
-    asked: bool,
-}
-
 /// A gadget to add: its design, and where its middle goes.
 pub type Added = (usize, Option<(i32, i32)>);
 
@@ -197,20 +186,17 @@ struct Host {
 }
 
 impl Host {
-    fn open(&mut self, id: u32, arrival: Arrival) {
+    /// `at`: where its middle goes, if not to its place.
+    fn open(&mut self, id: u32, at: Option<(i32, i32)>) {
         let Some(item) = self.shared.store.borrow().get(id).cloned() else {
             return;
         };
         let kind = item.kind;
-        let note = kind == Kind::Note;
-        let opts = window_options(kind.name(), WindowKind::Gadget { focus: note });
-        let frame = Frame::new(
-            id,
-            self.shared.clone(),
-            item,
-            arrival.at,
-            note && arrival.asked,
-        );
+        if kind == Kind::Note {
+            return; // Sticky Notes has them
+        }
+        let opts = window_options(kind.name(), WindowKind::Gadget { focus: false });
+        let frame = Frame::new(id, self.shared.clone(), item, at, false);
         match Window::create(&self.class, &opts, Box::new(frame)) {
             Ok(w) => {
                 self.windows.insert(id, w);
@@ -290,7 +276,7 @@ impl Host {
 
     fn add(&mut self, item: Item, at: Option<(i32, i32)>) {
         let id = self.shared.store.borrow_mut().add(item);
-        self.open(id, Arrival { at, asked: true });
+        self.open(id, at);
     }
 
     fn start(&mut self) {
@@ -299,7 +285,7 @@ impl Host {
             s.items.iter().map(|(id, _)| *id).collect()
         };
         for id in ids {
-            self.open(id, Arrival::default());
+            self.open(id, None);
         }
         if let Some((design, at)) = self.first.take() {
             self.add_design(design, at);
@@ -423,22 +409,6 @@ impl WindowHandler for Host {
                     post_quit(0);
                 }
             }
-            ANOTHER => {
-                let id = m.wparam as u32;
-                let from = self.shared.store.borrow().get(id).cloned();
-                let body = self.shared.bodies.borrow().get(&id).copied();
-                if let (Some(from), Some(b)) = (from, body) {
-                    let mut item = Item::new(from.kind);
-                    // The same paper, with nothing on it.
-                    for key in ["color", "hand"] {
-                        if let Some(v) = from.opts.get(key) {
-                            item.opts.set(key, v);
-                        }
-                    }
-                    let at = ((b.left + b.right) / 2 + 28, (b.top + b.bottom) / 2 + 28);
-                    self.add(item, Some(at));
-                }
-            }
             PAUSED => self.set_hooks(win),
             FRONT => self.set_front(win, !self.front),
             EVENTS => {
@@ -483,7 +453,20 @@ pub fn run_sidebar() -> crow_win32::Result<()> {
     run_with(None, None, true)
 }
 
+/// Whether a design is a note, which Sticky Notes makes.
+fn is_note(design: usize) -> bool {
+    designs::all()
+        .get(design)
+        .is_some_and(|d| d.kind == Kind::Note)
+}
+
 fn run_with(add: Option<Added>, load: Option<bool>, sidebar: bool) -> crow_win32::Result<()> {
+    if let Some((design, at)) = add
+        && is_note(design)
+    {
+        crate::note::add(at);
+        return Ok(());
+    }
     if tell(add) {
         if let Some(h) = Hwnd::find_by_class(class()) {
             if let Some(keep) = load {
@@ -500,10 +483,12 @@ fn run_with(add: Option<Added>, load: Option<bool>, sidebar: bool) -> crow_win32
         return Ok(());
     };
     let mut store = Store::load();
+    // Notes are no gadgets any more, whatever the theme.
+    crate::note::hand_over(&mut store);
     if let Some(keep) = load {
         crate::themes::swap(&mut store, keep);
     }
-    if store.items.is_empty() && add.is_none() && !sidebar {
+    if store.items.iter().all(|(_, i)| i.kind == Kind::Note) && add.is_none() && !sidebar {
         return Ok(());
     }
     if let Err(e) = crow_win32::monitor::test_area() {
@@ -569,6 +554,9 @@ pub fn edit() {
 
 /// Adds a gadget to the desktop, starting the process that hosts them if it is not there.
 pub fn add(design: usize, at: Option<(i32, i32)>) {
+    if is_note(design) {
+        return crate::note::add(at);
+    }
     if tell(Some((design, at))) {
         return;
     }

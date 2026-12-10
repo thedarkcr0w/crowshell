@@ -196,7 +196,7 @@ impl Kind {
             Kind::Calendar => Box::new(crate::calendar::Calendar::new(opts)),
             Kind::Clock => Box::new(crate::clock::Clock::new(opts)),
             Kind::Meter => Box::new(crate::meter::Meter::new(opts)),
-            Kind::Note => Box::new(crate::note::Note::new(kit, opts)),
+            Kind::Note => Box::new(crate::note::Note),
             Kind::Playing => Box::new(crate::playing::Playing::new()),
             Kind::Slides => Box::new(crate::slides::Slides::new(opts)),
             Kind::Drives => Box::new(crate::drives::Drives::new()),
@@ -247,6 +247,7 @@ pub struct Look {
 
 /// What pressing the mouse button on a gadget starts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)] // the notes, which are sized and written on, are elsewhere now
 pub enum Grab {
     /// The gadget is moved; without moving the mouse it is a click.
     Move,
@@ -444,15 +445,12 @@ impl Cx<'_> {
     }
 
     /// Takes the gadget off the desktop.
+    #[allow(dead_code)]
     pub fn close(&self) {
         self.tell_host(host::CLOSE);
     }
 
-    /// Opens another note beside this one.
-    pub fn another(&self) {
-        self.tell_host(host::ANOTHER);
-    }
-
+    #[allow(dead_code)]
     fn tell_host(&self, msg: u32) {
         if let Some(h) = self.shared.host.get() {
             h.post(msg, self.id as usize, 0);

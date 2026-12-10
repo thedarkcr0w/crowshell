@@ -388,6 +388,11 @@ impl Dock {
     /// Whether `app` owns the foreground window (and it is not minimized).
     pub fn is_active(&self, app: &App) -> bool {
         self.list.foreground.is_some_and(|fg| {
+            // One that belongs to another (a dialog, a sticky note) stands for that one.
+            let fg = match app.windows.contains(&fg) {
+                true => fg,
+                false => crow_win32::otherwin::root_owner(fg),
+            };
             app.windows.contains(&fg)
                 && self
                     .list

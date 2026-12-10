@@ -1,0 +1,21 @@
+[package]
+name = "crowshell-print"
+description = "CrowShell Print: text and pictures on paper."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crowshell-print"
+path = "src/main.rs"
+
+[dependencies]
+crow-config.workspace = true
+crow-win32.workspace = true
+crow-render.workspace = true
+crow-theme.workspace = true
+crow-ui.workspace = true
+
+[lints]
+workspace = true

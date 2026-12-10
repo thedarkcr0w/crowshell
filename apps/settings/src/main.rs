@@ -156,6 +156,7 @@ mod startup_page;
 mod storage_more;
 mod storage_page;
 mod system;
+mod terminal_page;
 mod theme_file;
 mod themes;
 mod themes_page;
@@ -200,7 +201,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 63] = [
+const SECTIONS: [(char, &str); 64] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -264,6 +265,7 @@ const SECTIONS: [(char, &str); 63] = [
     ('\u{E721}', "Search index"),
     ('\u{EC7A}', "Windows tools"),
     ('\u{E81C}', "Older programs"),
+    ('\u{E756}', "Terminal"),
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -329,6 +331,7 @@ const SEC_CAMERAS: usize = 59;
 const SEC_INDEX: usize = 60;
 const SEC_TOOLS: usize = 61;
 const SEC_OLD: usize = 62;
+const SEC_TERMINAL: usize = 63;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -533,7 +536,7 @@ impl Model {
         match section {
             SEC_NIGHT => list(r, lists::Night),
             SEC_STARTUP => list(r, startup_page::StartupPage::new(win)),
-            SEC_DEFAULTS => list(r, defaults_page::DefaultsPage::new()),
+            SEC_DEFAULTS => list(r, defaults_page::DefaultsPage::new(win)),
             SEC_DISPLAY => Some(Box::new(display_page::DisplayPage::new(r, win).ok()?)),
             SEC_SOUND => Some(Box::new(sound_page::SoundPage::new(r, win).ok()?)),
             SEC_SOUNDS => list(r, sounds_page::SoundsPage::new(win)),
@@ -592,6 +595,7 @@ impl Model {
             SEC_INDEX => list(r, index_page::IndexPage::new(win)),
             SEC_TOOLS => list(r, tools_page::ToolsPage::new(win)),
             SEC_OLD => list(r, compat_page::CompatPage::new(win)),
+            SEC_TERMINAL => list(r, terminal_page::TerminalPage::new(r, win)),
             _ => None,
         }
     }

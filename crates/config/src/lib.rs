@@ -11,6 +11,7 @@
 
 pub mod magnifier;
 pub mod saver;
+pub mod snip;
 pub mod trayapps;
 pub mod zones;
 
@@ -171,6 +172,7 @@ macro_rules! named {
 }
 
 pub mod bar; // after the macro it uses
+pub mod terminal;
 
 named! {
     /// The edge of the screen the dock is on.
@@ -321,6 +323,8 @@ pub struct Settings {
     pub glass_color: Option<(u8, u8, u8)>,
     /// Do not disturb: no notification banners.
     pub quiet: bool,
+    /// The same until then, in seconds since 1970 (a focus session of Clock's).
+    pub quiet_until: u64,
     /// Apps (their AppUserModelIDs) that show no banners.
     pub quiet_apps: Vec<String>,
     /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
@@ -419,6 +423,11 @@ pub struct Settings {
     pub clip_most: u32,
     /// The menu of an app on the dock can end it, too.
     pub end_task: bool,
+    /// After a screenshot a card with the picture shows in the corner; otherwise only a word.
+    pub shot_card: bool,
+    /// Films of the screen have what the PC plays, and the microphone, in them.
+    pub film_sound: bool,
+    pub film_microphone: bool,
     /// Startup apps that the dock starts (without Explorer) wait so many seconds.
     pub startup_delay: u32,
     /// The color of what is chosen, switched on or to be clicked; `None` is CrowShell's blue.
@@ -478,6 +487,7 @@ impl Default for Settings {
             glass_grain: 50,
             glass_color: None,
             quiet: false,
+            quiet_until: 0,
             quiet_apps: Vec::new(),
             files_show_hidden: false,
             tasks_start_page: "processes".into(),
@@ -526,6 +536,9 @@ impl Default for Settings {
             clip_history: true,
             clip_most: 30,
             end_task: false,
+            shot_card: true,
+            film_sound: true,
+            film_microphone: false,
             startup_delay: 0,
             accent: None,
             theme: String::new(),
@@ -684,6 +697,7 @@ impl Settings {
                     true
                 }
                 "glass.color" => parse_color(v).map(|c| s.glass_color = Some(c)).is_some(),
+                "notify.quiet_until" => v.parse().map(|n| s.quiet_until = n).is_ok(),
                 "notify.quiet" => parse_bool(v).map(|b| s.quiet = b).is_some(),
                 "notify.quiet_apps" => {
                     s.quiet_apps = ids(v);
@@ -798,6 +812,9 @@ impl Settings {
                     .map(|n| s.clip_most = n)
                     .is_some(),
                 "dock.end_task" => parse_bool(v).map(|b| s.end_task = b).is_some(),
+                "snip.card" => parse_bool(v).map(|b| s.shot_card = b).is_some(),
+                "snip.film_sound" => parse_bool(v).map(|b| s.film_sound = b).is_some(),
+                "snip.film_microphone" => parse_bool(v).map(|b| s.film_microphone = b).is_some(),
                 "accent" if v == "default" => {
                     s.accent = None;
                     true
@@ -905,6 +922,9 @@ impl Settings {
             self.tasks_update_ms
         );
         out.push_str(&format!("notify.quiet = {}\n", self.quiet));
+        if self.quiet_until > 0 {
+            out.push_str(&format!("notify.quiet_until = {}\n", self.quiet_until));
+        }
         for (k, apps) in [
             ("notify.quiet_apps", &self.quiet_apps),
             ("notify.loud_apps", &self.loud_apps),
@@ -1042,7 +1062,13 @@ impl Settings {
                 true => (from..to).contains(&minute),
                 false => minute >= from || minute < to,
             });
-        self.quiet || hours
+        self.quiet_now() || hours
+    }
+
+    /// "Do not disturb" was turned on, or a focus session is going on.
+    pub fn quiet_now(&self) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        self.quiet || now.is_ok_and(|d| d.as_secs() < self.quiet_until)
     }
 
     /// The tiles of quick settings in their order, as places in [`QUICK_TILES`].
@@ -1147,6 +1173,17 @@ mod tests {
              notify.silent_apps = Chat\n",
         );
         assert!(problems.is_empty());
+        let focus = Settings {
+            quiet_until: u64::MAX,
+            ..Settings::default()
+        };
+        assert!(focus.quiet_now() && focus.quiet_at(600));
+        assert_eq!(Settings::parse(&focus.to_text()).0, focus);
+        let over = Settings {
+            quiet_until: 1000,
+            ..focus
+        };
+        assert!(!over.quiet_now());
         assert!(s.quiet_at(23 * 60) && s.quiet_at(0) && !s.quiet_at(7 * 60));
         assert!(!s.banner_from("Chat", 0, false) && s.banner_from("Alarm", 0, true));
         assert!(s.banner_from("Chat", 12 * 60, false));

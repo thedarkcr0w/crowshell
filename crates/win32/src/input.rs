@@ -63,6 +63,14 @@ pub fn send_paste() {
     }
 }
 
+/// How long a caret shows and hides; `None` when the user wants one that does not blink.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcaretblinktime>
+pub fn caret_blink() -> Option<u32> {
+    // SAFETY: a plain query; 0 on failure, INFINITE for no blinking.
+    let ms = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
+    (ms > 0 && ms < u32::MAX).then_some(ms)
+}
+
 /// The shapes of the mouse pointer CrowShell's own windows use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pointer {

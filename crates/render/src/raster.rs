@@ -349,7 +349,7 @@ impl Renderer {
 }
 
 /// Premultiplied pixels over white.
-fn on_white(data: &[u8]) -> Vec<u8> {
+pub(crate) fn on_white(data: &[u8]) -> Vec<u8> {
     let mut v = data.to_vec();
     for p in v.as_chunks_mut::<4>().0 {
         let rest = 255 - p[3];

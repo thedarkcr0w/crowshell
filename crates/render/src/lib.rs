@@ -16,16 +16,21 @@
 pub mod accent;
 mod composed;
 mod display;
+mod edited;
+mod fontfile;
 mod fonts;
 mod gauge;
 pub mod glass;
 mod image;
 mod layered;
 mod layout;
+mod looks;
 mod mono;
 mod outline;
 mod photo;
+mod print;
 mod raster;
+mod rich;
 pub mod stage;
 mod surface;
 mod target;
@@ -53,13 +58,13 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_TRIMMING_GRANULARITY_NONE,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_TRIMMING_GRANULARITY_NONE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
@@ -69,14 +74,18 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 pub use composed::Composed;
 pub use display::{Face, Line, Paint, Paragraph};
+pub use edited::can_write;
+pub use fontfile::{FontFace, FontFile};
 pub use gauge::Arc;
 pub use image::{Image, Pixels};
 pub use layered::{LayeredParts, LayeredSurface};
 pub use layout::TextLayout;
+pub use looks::Looks;
 pub use mono::MonoFont;
 pub use outline::Shape;
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use raster::{Pen, Raster, TextLook};
+pub use rich::{RichAlign, RichText, Run};
 pub use surface::Surface;
 pub use text::TextBlock;
 pub use windows::Win32::Graphics::DirectWrite::{
@@ -277,16 +286,33 @@ impl Renderer {
         weight: DWRITE_FONT_WEIGHT,
         align: Align,
     ) -> Result<TextStyle> {
+        let (style, stretch) = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
+        self.text_style_of(family, size_dips, (None, weight, style, stretch), align)
+    }
+
+    /// The same in a font of a collection's.
+    fn text_style_of(
+        &self,
+        family: &str,
+        size_dips: f32,
+        (fonts, weight, style, stretch): (
+            Option<&IDWriteFontCollection>,
+            DWRITE_FONT_WEIGHT,
+            DWRITE_FONT_STYLE,
+            DWRITE_FONT_STRETCH,
+        ),
+        align: Align,
+    ) -> Result<TextStyle> {
         let family = crow_win32::wide(family);
         let locale = crow_win32::wide("");
         // SAFETY: both strings are NUL-terminated and outlive the call.
         let format = unsafe {
             self.dwrite.CreateTextFormat(
                 windows::core::PCWSTR(family.as_ptr()),
-                None,
+                fonts,
                 weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
+                style,
+                stretch,
                 size_dips,
                 windows::core::PCWSTR(locale.as_ptr()),
             )?

@@ -142,7 +142,7 @@ impl App {
         if !self.settings.battery_banners {
             return;
         }
-        if !self.fullscreen.is_empty() || self.settings.quiet {
+        if !self.fullscreen.is_empty() || self.settings.quiet_now() {
             return; // said at the next look
         }
         // This PC's own battery is in the dock's hands elsewhere.

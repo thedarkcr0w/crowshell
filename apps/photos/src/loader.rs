@@ -170,15 +170,30 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Why a picture can't be read. Some kinds need an extension of Windows' that not every PC has.
+fn unreadable(path: &std::path::Path) -> &'static str {
+    let ext = path.extension().unwrap_or_default().to_string_lossy();
+    match ext.to_lowercase().as_str() {
+        "heic" | "heif" => {
+            "It is damaged, or Windows' HEIF and HEVC extensions (Microsoft Store) are missing."
+        }
+        "avif" => "It is damaged, or Windows' AV1 extension (Microsoft Store) is missing.",
+        "webp" => "It is damaged, or Windows' WebP extension (Microsoft Store) is missing.",
+        "jxl" => "It is damaged, or Windows' JPEG XL extension (Microsoft Store) is missing.",
+        "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2" => {
+            "It is damaged, or Windows' Raw Image extension (Microsoft Store) is missing."
+        }
+        _ => "It is damaged, or of a kind Windows can't read.",
+    }
+}
+
 pub fn decode(r: &Renderer, job: &Job) -> Result<Decoded, String> {
     let path = job.path.to_string_lossy();
     let photo = r
         .decode_photo(&path, job.max, job.turns)
         .map_err(|e| match e.code().0 as u32 {
             // WINCODEC_ERR_COMPONENTNOTFOUND, _UNKNOWNIMAGEFORMAT, _BADIMAGE
-            0x8898_2F50 | 0x8898_2F07 | 0x8898_2F60 => {
-                "It is damaged, or of a kind Windows can't read.".into()
-            }
+            0x8898_2F50 | 0x8898_2F07 | 0x8898_2F60 => unreadable(&job.path).into(),
             _ => e.message(),
         })?;
     let mut frames = Vec::new();

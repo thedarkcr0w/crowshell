@@ -1,7 +1,7 @@
 //! Themes: whole desktops of gadgets. Each of ours is placed for the display it goes on,
 //! whatever its resolution and scale; the user's own are arrangements they kept. What was on
-//! the desktop before is kept, too, and can be put back. Sticky notes always stay: they are
-//! nobody's decoration.
+//! the desktop before is kept, too, and can be put back. Notes are never touched: they are
+//! Sticky Notes' ([`crate::note`]), and those that still wait here to go there stay.
 
 use std::path::PathBuf;
 

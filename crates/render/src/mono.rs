@@ -9,8 +9,9 @@ use core::mem::ManuallyDrop;
 use std::collections::HashMap;
 
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_GLYPH_RUN,
-    DWRITE_LINE_METRICS, DWRITE_MEASURING_MODE_NATURAL, IDWriteFontFace,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_GLYPH_RUN, DWRITE_LINE_METRICS, DWRITE_MEASURING_MODE_NATURAL,
+    IDWriteFontFace,
 };
 use windows::core::PCWSTR;
 use windows_numerics::Vector2;
@@ -32,12 +33,12 @@ pub struct MonoFont {
 
 impl Renderer {
     /// The font that `style` (made from the same family, size and weight) draws with, whose
-    /// characters are `advance` wide.
+    /// characters are `advance` wide; or its italics.
     pub fn mono_font(
         &self,
         family: &str,
         size: f32,
-        weight: DWRITE_FONT_WEIGHT,
+        (weight, italic): (DWRITE_FONT_WEIGHT, bool),
         style: &TextStyle,
         advance: f32,
     ) -> Result<MonoFont> {
@@ -54,9 +55,13 @@ impl Renderer {
             if !found.as_bool() {
                 return Err(crow_win32::Error::empty());
             }
+            let slope = match italic {
+                true => DWRITE_FONT_STYLE_ITALIC,
+                false => DWRITE_FONT_STYLE_NORMAL,
+            };
             let face = fonts
                 .GetFontFamily(at)?
-                .GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)?
+                .GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, slope)?
                 .CreateFontFace()?;
             let sample: Vec<u16> = "M".encode_utf16().collect();
             let layout = self
@@ -77,6 +82,35 @@ impl Renderer {
                 others: Default::default(),
             })
         }
+    }
+}
+
+impl Renderer {
+    /// The installed font families whose characters are all as wide as each other.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/dwrite_1/nf-dwrite_1-idwritefont1-ismonospacedfont>
+    pub fn mono_families(&self) -> Result<Vec<String>> {
+        use windows::Win32::Graphics::DirectWrite::IDWriteFont1;
+        use windows::core::Interface;
+        let all = self.font_families()?;
+        let mut fonts = None;
+        // SAFETY: live factory; the out-pointer outlives the call.
+        unsafe { self.dwrite.GetSystemFontCollection(&mut fonts, false)? };
+        let fonts = fonts.ok_or_else(crow_win32::Error::empty)?;
+        let mono = |i: u32| -> Result<bool> {
+            // SAFETY: live interfaces, and an index below the collection's count.
+            unsafe {
+                let font = fonts.GetFontFamily(i)?.GetFont(0)?;
+                Ok(font.cast::<IDWriteFont1>()?.IsMonospacedFont().as_bool()
+                    && !font.IsSymbolFont().as_bool())
+            }
+        };
+        let mut v: Vec<String> = (0u32..)
+            .zip(all)
+            .filter(|(i, _)| mono(*i).unwrap_or(false))
+            .map(|(_, (name, _))| name)
+            .collect();
+        v.sort();
+        Ok(v)
     }
 }
 

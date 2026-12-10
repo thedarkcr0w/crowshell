@@ -17,10 +17,12 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
     MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_CANPLAY,
     MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
-    MF_MEDIA_ENGINE_PLAYBACK_HWND, MFARGB, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MT_MAJOR_TYPE, MF_SD_LANGUAGE, MF_SD_STREAM_NAME, MFARGB,
+    MFCreateAttributes, MFCreateDXGIDeviceManager, MFMediaType_Audio,
 };
+use windows::Win32::System::Com::StructuredStorage::{PropVariantToBSTR, PropVariantToGUID};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::{BSTR, IUnknown, Interface, implement};
+use windows::core::{BSTR, GUID, IUnknown, Interface, implement};
 
 use crate::{Hwnd, Win};
 
@@ -62,6 +64,16 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
         self.win.post(self.msg, e as usize, 0);
         Ok(())
     }
+}
+
+/// One of a film's sound tracks.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Track {
+    /// Which of the film's streams it is.
+    pub stream: u32,
+    /// What it is called in the file, or its language ("de"); empty when neither is said.
+    pub name: String,
+    pub on: bool,
 }
 
 /// A film in a window.
@@ -176,6 +188,59 @@ impl Video {
     pub fn set_speed(&self, v: f64) -> crate::Result<()> {
         // SAFETY: as above.
         unsafe { self.engine.SetPlaybackRate(v) }
+    }
+
+    /// The film's sound tracks, once it is open.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/mfmediaengine/nf-mfmediaengine-imfmediaengineex-getstreamattribute>
+    pub fn tracks(&self) -> Vec<Track> {
+        let Ok(e) = self.engine.cast::<IMFMediaEngineEx>() else {
+            return Vec::new();
+        };
+        let text = |stream: u32, what: &GUID| {
+            // SAFETY: live engine; the value is cleared when it is dropped.
+            let v = unsafe { e.GetStreamAttribute(stream, what) }.ok()?;
+            // SAFETY: a live value.
+            let s = unsafe { PropVariantToBSTR(&v) }.ok()?;
+            let s = String::from_utf16_lossy(&s).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        };
+        // SAFETY: live engine.
+        let n = unsafe { e.GetNumberOfStreams() }.unwrap_or(0);
+        (0..n)
+            .filter(|s| {
+                // SAFETY: as above.
+                let kind = unsafe {
+                    e.GetStreamAttribute(*s, &MF_MT_MAJOR_TYPE)
+                        .and_then(|v| PropVariantToGUID(&v))
+                };
+                kind == Ok(MFMediaType_Audio)
+            })
+            .map(|stream| {
+                let language = text(stream, &MF_SD_LANGUAGE);
+                let name = text(stream, &MF_SD_STREAM_NAME);
+                Track {
+                    stream,
+                    name: match (name, language) {
+                        (Some(n), Some(l)) => format!("{n} ({l})"),
+                        (n, l) => n.or(l).unwrap_or_default(),
+                    },
+                    // SAFETY: as above.
+                    on: unsafe { e.GetStreamSelection(stream) }.is_ok_and(|b| b.as_bool()),
+                }
+            })
+            .collect()
+    }
+
+    /// Plays this one of the sound tracks.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/mfmediaengine/nf-mfmediaengine-imfmediaengineex-setstreamselection>
+    pub fn choose_track(&self, stream: u32) -> crate::Result<()> {
+        let e: IMFMediaEngineEx = self.engine.cast()?;
+        for t in self.tracks() {
+            // SAFETY: live engine; a stream it said it has.
+            unsafe { e.SetStreamSelection(t.stream, t.stream == stream)? };
+        }
+        // SAFETY: as above.
+        unsafe { e.ApplyStreamSelections() }
     }
 
     /// Width and height of the film.

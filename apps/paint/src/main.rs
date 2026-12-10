@@ -83,6 +83,7 @@ const C_SAVE: usize = 3;
 const C_SAVE_AS: usize = 4;
 const C_WALLPAPER: usize = 5;
 const C_EXIT: usize = 6;
+const C_PRINT: usize = 7;
 const C_UNDO: usize = 10;
 const C_REDO: usize = 11;
 const C_CUT: usize = 12;
@@ -94,6 +95,9 @@ const C_CROP: usize = 20;
 const C_RESIZE: usize = 21;
 const C_ROTATE: usize = 22;
 const C_INVERT: usize = 23;
+const C_SEE: usize = 24;
+const C_REPLACE: usize = 25;
+const C_NOTHING: usize = 26;
 const C_TURN: usize = 30;
 const C_FONT: usize = 50;
 
@@ -235,6 +239,8 @@ enum What {
     Pixels {
         raster: Raster,
         cut: bool,
+        /// As it was before the second color was made see-through in it.
+        solid: Option<Pixels>,
     },
     Shape(Shape, Look),
     Text(TextBox),
@@ -313,9 +319,25 @@ enum Over {
     Resize {
         w: Field,
         h: Field,
+        /// Degrees it is slanted by, across and down.
+        slant: [Field; 2],
         keep: bool,
         smooth: bool,
     },
+}
+
+impl Over {
+    /// The fields of the resize card: width, height, slant across and down.
+    fn resize_field(&mut self, i: usize) -> Option<&mut Field> {
+        let Over::Resize { w, h, slant, .. } = self else {
+            return None;
+        };
+        match i {
+            0 => Some(w),
+            1 => Some(h),
+            i => slant.get_mut(i - 2),
+        }
+    }
 }
 
 /// What is done once unsaved changes are dealt with.
@@ -353,6 +375,8 @@ struct Paint {
     sizes: [f32; 7],
     /// Left and right button.
     colors: [Color; 2],
+    /// What is moved or pasted is see-through where it is of the second color.
+    see_through: bool,
     /// Which of them the palette sets.
     color_on: usize,
     stroke: Option<Stroke>,
@@ -429,6 +453,21 @@ fn item(id: usize, glyph: char, label: &str) -> Entry {
     }
 }
 
+/// A side of a picture, as it was typed.
+fn side(f: &Field) -> Option<u32> {
+    let v = f.text.trim().parse().ok();
+    v.filter(|v| (1..=MAX_SIDE).contains(v))
+}
+
+/// How much it is slanted, as it was typed.
+fn degrees(f: &Field) -> Option<f32> {
+    let t = f.text.trim().replace('−', "-").replace(',', ".");
+    if t.is_empty() {
+        return Some(0.0);
+    }
+    t.parse().ok().filter(|v: &f32| v.abs() <= 80.0)
+}
+
 fn is_writable(p: &Path) -> bool {
     let e = p.extension().unwrap_or_default().to_string_lossy();
     ["png", "jpg", "jpeg", "jpe", "jfif", "bmp", "dib"]
@@ -455,6 +494,7 @@ impl Paint {
             filled: false,
             sizes: [1.0, 6.0, 8.0, 18.0, 24.0, 16.0, 3.0],
             colors: [Color::rgba(0, 0, 0, 1.0), Color::rgba(255, 255, 255, 1.0)],
+            see_through: false,
             color_on: 0,
             stroke: None,
             float: None,
@@ -776,8 +816,60 @@ impl Paint {
         self.float = Some(Float {
             a: (s.left as f32, s.top as f32),
             b: (s.right as f32, s.bottom as f32),
-            kind: What::Pixels { raster, cut: true },
+            kind: What::Pixels {
+                raster,
+                cut: true,
+                solid: None,
+            },
         });
+        self.look_through(r);
+    }
+
+    /// What floats is see-through where it is of the second color, or all of it solid again.
+    fn look_through(&mut self, r: &Renderer) {
+        let Some(Float {
+            kind: What::Pixels { raster, solid, .. },
+            ..
+        }) = &mut self.float
+        else {
+            return;
+        };
+        let mut p = match solid.take() {
+            Some(p) => p,
+            None if self.see_through => raster.read(raster.area()),
+            None => return,
+        };
+        let before = self.see_through.then(|| p.data.clone());
+        if self.see_through {
+            pixels::replace(&mut p.data, ink(self.colors[1]), None);
+        }
+        let Ok(i) = r.raster_from(&p) else { return };
+        *raster = i;
+        *solid = before.map(|data| Pixels {
+            width: p.width,
+            height: p.height,
+            data,
+        });
+    }
+
+    /// The first color becomes the second one, or the second one nothing.
+    fn replace(&mut self, r: &Renderer, with_nothing: bool) {
+        if self.float.is_some() {
+            self.settle(r);
+        }
+        let s = self.img.within(self.sel.unwrap_or(self.img.area()));
+        let before = self.img.read(s);
+        let (a, b) = (ink(self.colors[0]), ink(self.colors[1]));
+        self.img.rows(s, |_, row| {
+            if with_nothing {
+                pixels::replace(row, b, None);
+            } else {
+                pixels::replace(row, a, Some(b));
+            }
+        });
+        if self.img.read(s).data != before.data {
+            self.push(Step::Patch(s, before.data), false);
+        }
     }
 
     /// Fills a part with the second color.
@@ -802,8 +894,13 @@ impl Paint {
         self.float = Some(Float {
             a: (x, y),
             b: (x + p.width as f32, y + p.height as f32),
-            kind: What::Pixels { raster, cut: false },
+            kind: What::Pixels {
+                raster,
+                cut: false,
+                solid: None,
+            },
         });
+        self.look_through(r);
         self.tool = Tool::Select;
     }
 
@@ -860,9 +957,10 @@ impl Paint {
         if let Some(Float {
             a,
             b,
-            kind: What::Pixels { raster, .. },
+            kind: What::Pixels { raster, solid, .. },
         }) = &mut self.float
         {
+            *solid = None;
             let p = pixels::turned(&raster.read(raster.area()), t);
             if let Ok(i) = r.raster_from(&p) {
                 let (w, h) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
@@ -1366,6 +1464,13 @@ impl Paint {
                     self.say(cx, "Save the picture first", true);
                 }
             }
+            C_PRINT => {
+                self.settle(cx.r);
+                let p = self.img.read(self.img.area());
+                if let Err(e) = crow_ui::print::picture(cx.r, &p, &self.name()) {
+                    self.say(cx, format!("Can't print: {}", e.message()), true);
+                }
+            }
             C_EXIT => cx.close(),
             C_UNDO => self.undo(cx.r),
             C_REDO => self.redo(cx.r),
@@ -1395,11 +1500,16 @@ impl Paint {
                 }
             }
             C_RESIZE => {
-                self.settle(cx.r);
-                let (w, h) = self.img.size();
+                // What is selected, or else all of it.
+                self.lift(cx.r);
+                if !self.floats() {
+                    self.settle(cx.r);
+                }
+                let (w, h) = self.resized();
                 self.over = Over::Resize {
                     w: Field::with(&w.to_string()),
                     h: Field::with(&h.to_string()),
+                    slant: [Field::with("0"), Field::with("0")],
                     keep: true,
                     smooth: true,
                 };
@@ -1407,6 +1517,12 @@ impl Paint {
             }
             C_ROTATE => self.turn(cx.r, Turn::Right),
             C_INVERT => self.invert(),
+            C_REPLACE => self.replace(cx.r, false),
+            C_NOTHING => self.replace(cx.r, true),
+            C_SEE => {
+                self.see_through = !self.see_through;
+                self.look_through(cx.r);
+            }
             c if (C_TURN..C_TURN + 5).contains(&c) => {
                 let t = [
                     Turn::Right,
@@ -1826,9 +1942,10 @@ impl Paint {
             Drag::Field => {
                 let f = match (&mut self.over, self.focus) {
                     (Over::Colors(.., f), _) => f,
-                    (Over::Resize { w, .. }, 0) => w,
-                    (Over::Resize { h, .. }, _) => h,
-                    _ => return false,
+                    (o, i) => match o.resize_field(i) {
+                        Some(f) => f,
+                        None => return false,
+                    },
                 };
                 return f.moved(x, cx);
             }
@@ -1872,9 +1989,10 @@ impl Paint {
                 if let Over::Colors(.., f) = &mut self.over {
                     f.release();
                 }
-                if let Over::Resize { w, h, .. } = &mut self.over {
-                    w.release();
-                    h.release();
+                for i in 0..4 {
+                    if let Some(f) = self.over.resize_field(i) {
+                        f.release();
+                    }
                 }
             }
             _ => {}
@@ -1908,7 +2026,22 @@ impl Paint {
                 Entry::Separator,
                 item(C_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
                 maybe(C_CROP, '\u{E7A8}', "Crop to this", some),
+                item(C_RESIZE, '\u{E744}', "Resize and slant"),
                 item(C_INVERT, '\u{E7A1}', "Invert colors"),
+                Entry::Rich {
+                    id: C_SEE,
+                    glyph: ' ',
+                    picture: None,
+                    label: "See-through where it is of the second color".into(),
+                    checked: self.see_through,
+                    enabled: true,
+                },
+                item(
+                    C_REPLACE,
+                    '\u{E8AB}',
+                    "Replace the first color by the second",
+                ),
+                item(C_NOTHING, '\u{E75C}', "Make the second color see-through"),
             ],
             (x, y),
         );
@@ -1933,24 +2066,88 @@ impl Paint {
         self.new_text(r);
     }
 
+    /// Something that was cut out or pasted floats.
+    fn floats(&self) -> bool {
+        matches!(
+            &self.float,
+            Some(Float {
+                kind: What::Pixels { .. },
+                ..
+            })
+        )
+    }
+
+    /// The size of what the resize card is about.
+    fn resized(&self) -> (u32, u32) {
+        match &self.float {
+            Some(f) => {
+                let r = f.rect();
+                ((r.w.round() as u32).max(1), (r.h.round() as u32).max(1))
+            }
+            None => self.img.size(),
+        }
+    }
+
     fn do_resize(&mut self, r: &Renderer) {
-        let Over::Resize { w, h, smooth, .. } = &self.over else {
-            return;
-        };
-        let n = |f: &Field| f.text.trim().parse::<u32>().ok();
-        let size = n(w).zip(n(h));
-        let Some((w, h)) =
-            size.filter(|&(w, h)| (1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h))
+        let Over::Resize {
+            w,
+            h,
+            smooth,
+            slant,
+            ..
+        } = &self.over
         else {
             return;
         };
-        let smooth = *smooth;
-        self.over = Over::None;
-        if (w, h) == self.img.size() {
+        let Some((w, h)) = side(w).zip(side(h)) else {
+            return;
+        };
+        let [Some(across), Some(down)] = [degrees(&slant[0]), degrees(&slant[1])] else {
+            return;
+        };
+        // How large it gets by slanting.
+        let wide = pixels::slanted_width(w, h, across);
+        let high = pixels::slanted_width(h, wide, down);
+        if wide > MAX_SIDE || high > MAX_SIDE {
+            self.note = Some(("That would be too large".into(), true));
             return;
         }
-        let p = self.img.read(self.img.area());
-        match r.resized(&p, w, h, smooth) {
+        let smooth = *smooth;
+        let now = self.resized();
+        self.over = Over::None;
+        if (w, h) == now && across == 0.0 && down == 0.0 {
+            return;
+        }
+        let floats = self.floats();
+        let p = self.chosen();
+        let corners = if floats { [0; 4] } else { ink(self.colors[1]) };
+        let done = r.resized(&p, w, h, smooth).map(|mut p| {
+            if across != 0.0 {
+                p = pixels::slanted(&p, across, corners);
+            }
+            if down != 0.0 {
+                p = pixels::slanted_down(&p, down, corners);
+            }
+            p
+        });
+        match done {
+            Ok(p) if floats => {
+                if let (
+                    Some(Float {
+                        a,
+                        b,
+                        kind: What::Pixels { raster, solid, .. },
+                    }),
+                    Ok(i),
+                ) = (&mut self.float, r.raster_from(&p))
+                {
+                    let (x, y) = (a.0.min(b.0), a.1.min(b.1));
+                    *a = (x, y);
+                    *b = (x + p.width as f32, y + p.height as f32);
+                    *raster = i;
+                    *solid = None;
+                }
+            }
             Ok(p) => {
                 self.become_(r, &p);
                 if self.fit {
@@ -1963,9 +2160,10 @@ impl Paint {
 
     /// One of the size fields changed: the other follows.
     fn proportion(&mut self) {
-        let (iw, ih) = self.img.size();
+        let (iw, ih) = self.resized();
         if let Over::Resize { w, h, keep, .. } = &mut self.over
             && *keep
+            && self.focus < 2
         {
             let (from, to, k) = if self.focus == 0 {
                 (w, h, ih as f32 / iw as f32)
@@ -2425,7 +2623,8 @@ impl Paint {
             ui.c.stroke_round_rect(r.inset(0.5, 0.5), 11.5, BORDER, 1.0);
             ui.hit(r, CARD);
         };
-        let img = self.img.size();
+        let img = self.resized();
+        let floats = self.floats();
         match &mut self.over {
             Over::None => {}
             Over::Colors(h, s, v, f) => {
@@ -2484,30 +2683,42 @@ impl Paint {
             Over::Resize {
                 w: fw,
                 h: fh,
+                slant,
                 keep,
                 smooth,
             } => {
                 let (ww, wh) = ui.size();
                 ui.c.fill_rect(Rect::new(0.0, 0.0, ww, wh), Color::rgba(0, 0, 0, 0.4));
                 ui.hit(Rect::new(0.0, 0.0, ww, wh), SCRIM);
-                let r = Rect::new((ww - 360.0) / 2.0, (wh - 268.0) * 0.42, 360.0, 268.0);
+                let r = Rect::new((ww - 360.0) / 2.0, (wh - 336.0) * 0.42, 360.0, 336.0);
                 card(ui, r);
                 let x = r.x + 24.0;
                 let t = Rect::new(x, r.y + 16.0, 300.0, 28.0);
-                ui.text("Resize the picture", &st.heading, t, TEXT);
-                let bad = |f: &Field| {
-                    !f.text
-                        .trim()
-                        .parse::<u32>()
-                        .is_ok_and(|v| (1..=MAX_SIDE).contains(&v))
+                let title = if floats {
+                    "Resize what is selected"
+                } else {
+                    "Resize the picture"
                 };
-                let ok = !bad(fw) && !bad(fh);
+                ui.text(title, &st.heading, t, TEXT);
+                let ok = side(fw).is_some()
+                    && side(fh).is_some()
+                    && slant.iter().all(|f| degrees(f).is_some());
                 let half = (r.w - 60.0) / 2.0;
-                for (i, (f, label)) in [(fw, "Width"), (fh, "Height")].into_iter().enumerate() {
-                    let fx = x + i as f32 * (half + 12.0);
-                    let l = Rect::new(fx, r.y + 52.0, half, 20.0);
+                let [across, down] = slant;
+                for (i, (f, label)) in [
+                    (fw, "Width"),
+                    (fh, "Height"),
+                    (across, "Slant across (degrees)"),
+                    (down, "Slant down (degrees)"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let fx = x + (i % 2) as f32 * (half + 12.0);
+                    let fy = r.y + 52.0 + (i / 2) as f32 * 64.0;
+                    let l = Rect::new(fx, fy, half, 20.0);
                     ui.text(label, &st.small, l, MUTED);
-                    let at = Rect::new(fx, r.y + 74.0, half, 34.0);
+                    let at = Rect::new(fx, fy + 22.0, half, 34.0);
                     f.draw(ui, at, (FIELD, i), self.focus == i, "");
                 }
                 for (i, (label, on)) in [
@@ -2517,7 +2728,7 @@ impl Paint {
                 .into_iter()
                 .enumerate()
                 {
-                    let at = Rect::new(x, r.y + 120.0 + i as f32 * 34.0, r.w - 48.0, 30.0);
+                    let at = Rect::new(x, r.y + 186.0 + i as f32 * 34.0, r.w - 48.0, 30.0);
                     check(ui, at, label, on, (RESIZE, 2 + i));
                 }
                 let note = format!("Now {} × {}", img.0, img.1);
@@ -2543,6 +2754,12 @@ impl Paint {
                         item(C_TURN + 3, '\u{E7EA}', "Mirror left to right"),
                         item(C_TURN + 4, '\u{E7EB}', "Mirror top to bottom"),
                         item(C_INVERT, '\u{E7A1}', "Invert colors"),
+                        item(
+                            C_REPLACE,
+                            '\u{E8AB}',
+                            "Replace the first color by the second",
+                        ),
+                        item(C_NOTHING, '\u{E75C}', "Make the second color see-through"),
                     ];
                     return cx.menu(v, (46.0, TITLE_H + 70.0));
                 }
@@ -2661,6 +2878,7 @@ impl Paint {
                 ('V', _) => C_PASTE,
                 ('A', _) => C_ALL,
                 ('R', _) => C_ROTATE,
+                ('P', _) => C_PRINT,
                 _ => match vk {
                     0xBB | 0x6B => {
                         self.zoom_step(true, self.pointer);
@@ -2767,15 +2985,19 @@ impl Paint {
                 }
                 f.key(vk, cx)
             }
-            Over::Resize { w, h, .. } => {
+            Over::Resize { .. } => {
                 if vk == VK_RETURN.0 {
                     self.do_resize(cx.r);
                 } else if vk == VK_TAB.0 {
-                    self.focus = 1 - self.focus.min(1);
-                    let f = if self.focus == 0 { w } else { h };
-                    f.select_all();
+                    let by = if cx.mods.shift { 3 } else { 1 };
+                    self.focus = (self.focus + by) % 4;
+                    if let Some(f) = self.over.resize_field(self.focus) {
+                        f.select_all();
+                    }
                 } else {
-                    let f = if self.focus == 0 { w } else { h };
+                    let Some(f) = self.over.resize_field(self.focus) else {
+                        return true;
+                    };
                     if !f.key(vk, cx) {
                         return true;
                     }
@@ -2795,10 +3017,12 @@ impl Paint {
                 f.char(c, cx.win);
                 return;
             }
-            (Over::Resize { w, h, .. }, i) => {
+            (o @ Over::Resize { .. }, i) => {
                 // Typed or pasted: digits.
-                if c.is_ascii_digit() || c.is_control() {
-                    let f = if i == 0 { w } else { h };
+                if c.is_ascii_digit() || c.is_control() || i > 1 && "-,.".contains(c) {
+                    let Some(f) = o.resize_field(i) else {
+                        return;
+                    };
                     if f.char(c, cx.win) {
                         self.proportion();
                     }
@@ -3165,8 +3389,7 @@ impl App for Paint {
                     Some((FIELD, i)) => {
                         self.focus = i;
                         self.drag = Drag::Field;
-                        if let Over::Resize { w, h, .. } = &mut self.over {
-                            let f = if i == 0 { w } else { h };
+                        if let Some(f) = self.over.resize_field(i) {
                             f.press(x, clicks, cx);
                         }
                     }
@@ -3188,6 +3411,7 @@ impl App for Paint {
                             Entry::Separator,
                             item(C_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
                             item(C_COPY, '\u{E8C8}', "Copy\tCtrl+C"),
+                            item(C_PRINT, '\u{E749}', "Print…\tCtrl+P"),
                             item(C_WALLPAPER, '\u{E771}', "Set as wallpaper"),
                             Entry::Separator,
                             item(C_EXIT, '\u{E711}', "Exit"),
@@ -3525,6 +3749,46 @@ mod tests {
             d.app.undo(&r);
             assert_eq!(d.app.img.size(), NEW);
             assert!(!d.app.dirty());
+        });
+    }
+
+    #[test]
+    fn slanting_replacing_and_seeing_through() {
+        with(|d| {
+            let r = Renderer::new().unwrap();
+            // The whole picture, 45 degrees.
+            d.tell(Ev::Picked(C_RESIZE));
+            let _ = d.draw();
+            for _ in 0..2 {
+                d.tell(Ev::Key(VK_TAB.0));
+            }
+            d.type_text("45");
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert_eq!(d.app.img.size(), (NEW.0 + NEW.1 - 1, NEW.1));
+            ctrl(d, 'Z');
+            assert_eq!(d.app.img.size(), NEW);
+            // A black dot in white, pasted where the second color (white) can be seen through.
+            let mut data = [255u8; 3 * 3 * 4];
+            data[16..20].copy_from_slice(&BLACK);
+            let p = Pixels {
+                width: 3,
+                height: 3,
+                data: data.to_vec(),
+            };
+            d.app.colors[0] = Color::rgba(0, 0, 255, 1.0);
+            d.tell(Ev::Picked(C_SEE));
+            d.app.paste(&r, &p);
+            assert_eq!(pixels::at(&d.app.chosen(), 0, 0), Some([0; 4]));
+            d.tell(Ev::Picked(C_SEE));
+            assert_eq!(pixels::at(&d.app.chosen(), 0, 0), Some([255; 4]));
+            d.app.undo(&r);
+            // White (the second color) becomes nothing, and blue goes white.
+            d.tell(Ev::Picked(C_NOTHING));
+            assert_eq!(pixels::at(&all(d), 5, 5), Some([0; 4]));
+            ctrl(d, 'Z');
+            d.app.colors = [Color::rgba(255, 255, 255, 1.0), Color::rgba(255, 0, 0, 1.0)];
+            d.tell(Ev::Picked(C_REPLACE));
+            assert_eq!(pixels::at(&all(d), 5, 5), Some([0, 0, 255, 255]));
         });
     }
 

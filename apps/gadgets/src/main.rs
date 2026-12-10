@@ -12,6 +12,7 @@
 //! - `--add time:neon`: a design of one ([`designs`]).
 //! - `--edit`: edits the layout ([`layout`]); `--load`: shows the theme made ready
 //!   ([`themes`]).
+//! - `--notes`: opens Sticky Notes, which has the notes.
 //! - `--front`: brings them in front of the windows, until another one comes to the front;
 //!   once more puts them back (Windows 7's Win+G).
 //! - `--quit`: closes them until the next start.
@@ -30,7 +31,6 @@ mod calendar;
 mod clock;
 mod designs;
 mod drives;
-mod edit;
 mod frame;
 mod gadget;
 mod gallery;
@@ -92,6 +92,10 @@ fn main() -> ExitCode {
         Some("--gallery") => gallery::run(),
         Some("--front") => {
             host::front();
+            Ok(())
+        }
+        Some("--notes") => {
+            note::open();
             Ok(())
         }
         Some("--quit") => {

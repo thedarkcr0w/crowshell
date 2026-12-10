@@ -31,6 +31,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod aero;
+mod alarms;
 mod app_list;
 mod appear;
 mod apps;
@@ -1206,6 +1207,7 @@ impl App {
     fn apply_win_key(&mut self, win: Win) {
         let want = self.settings.win_key && self.launcher.is_some();
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
+        crow_win32::winkey::set_terminal(crow_config::terminal::Terminal::load().quake);
         match (&self.win_key, want) {
             (None, true) => match crow_win32::winkey::WinKey::start(win, NOTIFY_WINKEY) {
                 Ok(k) => {
@@ -1985,9 +1987,11 @@ impl App {
             .filter(|h| h.process_id() != Some(me))
             .collect();
         self.of_desktops(&mut windows);
-        apps::most_recent_first(&mut windows, crow_win32::hwnd::foreground(), |h| {
-            self.dock.apps.last_used(h)
+        let front = crow_win32::hwnd::foreground().map(|h| match windows.contains(&h) {
+            true => h,
+            false => crow_win32::otherwin::root_owner(h),
         });
+        apps::most_recent_first(&mut windows, front, |h| self.dock.apps.last_used(h));
         let n = windows.len();
         let selected = match (forward, n) {
             (_, 0 | 1) => 0,
@@ -2189,7 +2193,7 @@ impl App {
                     .is_some_and(|t| t.2 == quick_panel::SNIP) =>
             {
                 refresh = false;
-                self.screenshot(win);
+                self.screenshot(win, snip::Mode::Region);
             }
             Pick::Tile => {
                 refresh = false;
@@ -2255,10 +2259,13 @@ impl App {
     }
 
     /// The screenshot tool over the monitor under the cursor.
-    fn screenshot(&mut self, win: Win) {
+    fn screenshot(&mut self, win: Win, mode: snip::Mode) {
         let Some((w, _, mailbox)) = &self.snip else {
             return;
         };
+        if mode == snip::Mode::Film && snip::stop_film() {
+            return;
+        }
         let Some(m) = monitor::cursor()
             .and_then(|(x, y)| monitor::containing(x, y))
             .or_else(monitor::primary)
@@ -2267,6 +2274,7 @@ impl App {
         };
         *mailbox.borrow_mut() = Some(snip::Request {
             monitor: m.monitor,
+            mode,
             reply_to: win,
         });
         w.win().post(snip::SHOW, 0, 0);
@@ -2610,6 +2618,7 @@ impl App {
         }
         self.correct_colors();
         self.check_night(win);
+        self.look_at_alarms(win);
         let rotation = |s: &Settings| (s.wallpaper_rotate, s.wallpaper_seconds);
         if rotation(&old) != rotation(&self.settings) {
             self.arm_wallpaper(win);
@@ -2667,6 +2676,7 @@ impl App {
         self.refresh_tray_icons(win);
         self.refresh_language(win, false);
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
+        crow_win32::winkey::set_terminal(crow_config::terminal::Terminal::load().quake);
         self.apply_tricks(win);
         self.apply_multitask(win);
         self.apply_snapping(win);
@@ -3471,6 +3481,7 @@ impl App {
         }
         self.check_night(win);
         self.minute_passed(win);
+        self.look_at_alarms(win);
         self.remember_desktop();
         self.check_space(win);
         // One-shot, re-armed each minute: the only periodic wake-up in the dock.
@@ -4014,6 +4025,18 @@ impl WindowHandler for App {
                 {
                     eprintln!("gadgets not started: {e}");
                 }
+                // The sticky notes that were on the screen.
+                let any = std::env::var_os("LOCALAPPDATA").is_some_and(|d| {
+                    std::path::Path::new(&d)
+                        .join(r"CrowShell\notes.ini")
+                        .is_file()
+                });
+                if any
+                    && let Some(exe) = companion_path("crowshell-notes.exe")
+                    && let Err(e) = crow_win32::shell::run(&exe, "--start")
+                {
+                    eprintln!("notes not started: {e}");
+                }
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_PARK => {
@@ -4321,6 +4344,8 @@ impl WindowHandler for App {
                         && let Some(fg) = self.dock.list.foreground
                     {
                         self.dock.apps.touch(fg);
+                        // Or the one it belongs to, which is listed.
+                        self.dock.apps.touch(crow_win32::otherwin::root_owner(fg));
                         self.group_comes(fg);
                         self.note_places();
                     }
@@ -4492,6 +4517,10 @@ impl WindowHandler for App {
                 self.devices_changed(win, m.wparam);
                 None
             }
+            WM_TIMER if m.wparam == alarms::TIMER => {
+                self.look_at_alarms(win);
+                Some(0)
+            }
             WM_TIMER if m.wparam == plugged::TIMER => {
                 self.look_what_is_plugged(win);
                 Some(0)
@@ -4556,7 +4585,10 @@ impl WindowHandler for App {
                         }
                     }
                     Some(Action::Run) => self.toggle_run(win),
-                    Some(Action::Screenshot) => self.screenshot(win),
+                    Some(Action::Screenshot) => self.screenshot(win, snip::Mode::Region),
+                    Some(Action::ReadText) => self.screenshot(win, snip::Mode::Text),
+                    Some(Action::Film) => self.screenshot(win, snip::Mode::Film),
+                    Some(Action::FilmNow) => snip::film_now(),
                     Some(Action::Emoji) => self.toggle_emoji(win),
                     Some(Action::ShowDesktop) => self.show_desktop(),
                     Some(Action::MinimizeAll) => {
@@ -4611,6 +4643,16 @@ impl WindowHandler for App {
                         companion("crowshell-settings.exe system", "ms-settings:about");
                     }
                     Some(Action::LockKey) => self.lock_key(win),
+                    Some(Action::Terminal) => {
+                        match Hwnd::find_by_class("CrowShell.Terminal.Quake") {
+                            Some(h) => {
+                                h.allow_foreground();
+                                let toggle = msg::register("CrowShell.Terminal.Toggle");
+                                h.post(toggle, 0, 0);
+                            }
+                            None => companion("crowshell-terminal.exe --quake", ""),
+                        }
+                    }
                     Some(Action::Lock) => {
                         if let Err(e) = crow_win32::session::lock() {
                             eprintln!("could not lock: {e}");
@@ -4688,15 +4730,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             snip::SAVED => {
-                let detail = if m.wparam == 1 {
-                    "Copied, and saved to Pictures\\Screenshots"
-                } else {
-                    "Copied to the clipboard"
-                };
-                self.show_osd(
-                    win,
-                    osd::Content::Notice('\u{E722}', "Screenshot taken".into(), detail.into()),
-                );
+                if let Some(said) = snip::said(&m) {
+                    self.show_osd(win, said);
+                }
                 Some(0)
             }
             snip::CLOSED => Some(0),

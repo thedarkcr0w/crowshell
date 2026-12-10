@@ -1,13 +1,15 @@
-//! CrowShell Games: what came with Windows XP and 7. Solitaire (Klondike), FreeCell, Spider
-//! and Minesweeper, in one window. A game that is not finished is there again the next time.
+//! CrowShell Games: what came with Windows XP and 7. Solitaire (Klondike), FreeCell, Spider,
+//! Minesweeper, Hearts and a pinball table, in one window. A game that is not finished is
+//! there again the next time.
 //!
 //! Cards: drag them, or click twice for the best place; the right button sends home all that
 //! can go. Ctrl+Z takes back, H hints, Space turns over, F2 or Ctrl+N deals, Esc goes back.
 //! Minesweeper: left opens, right flags; on a number the right button (or the middle one, or
 //! both) opens what is around it when its mines are flagged. Arrows, Space and F work too.
+//! Pinball: the arrow keys (or the mouse's buttons) are the flippers, Space shoots.
 //!
 //! ```text
-//! crowshell-games [solitaire|freecell|spider|minesweeper]
+//! crowshell-games [solitaire|freecell|spider|minesweeper|hearts|pinball]
 //! crowshell-games --snapshot out.png [game] [demo|won|lost]
 //! ```
 
@@ -15,7 +17,9 @@
 #![forbid(unsafe_code)]
 
 mod cards;
+mod hearts;
 mod mines;
+mod pinball;
 mod rules;
 mod table;
 
@@ -35,7 +39,9 @@ use crow_win32::msg::*;
 use crow_win32::{console, dpi};
 
 use cards::{Card, Pictures};
+use hearts::Hearts;
 use mines::{LEVELS, Mines, Phase};
+use pinball::Pinball;
 use rules::{Kind, Rules};
 use table::{Party, Table};
 
@@ -67,13 +73,22 @@ const C_HOME: usize = 8;
 const C_DRAW: usize = 10;
 const C_SUITS: usize = 20;
 const C_LEVEL: usize = 30;
+const C_GOOD: usize = 40;
 
 /// Something that counts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum News {
     Played,
+    /// And in how many seconds.
     Won(u32),
+    /// Won with so many points, of which fewer are better.
+    Fewest(u32),
+    /// Over, with so many points.
+    Score(u32),
 }
+
+/// So many of the best scores at pinball are kept.
+const SCORES: usize = 5;
 
 /// How long a game has been going on; stands still while one is elsewhere.
 #[derive(Clone, Copy, Default, Debug)]
@@ -124,14 +139,18 @@ enum Game {
     FreeCell,
     Spider,
     Minesweeper,
+    Hearts,
+    Pinball,
 }
 
 impl Game {
-    const ALL: [(Self, &'static str, &'static str); 4] = [
+    const ALL: [(Self, &'static str, &'static str); 6] = [
         (Self::Solitaire, "Solitaire", "klondike"),
         (Self::FreeCell, "FreeCell", "freecell"),
         (Self::Spider, "Spider", "spider"),
         (Self::Minesweeper, "Minesweeper", "mines"),
+        (Self::Hearts, "Hearts", "hearts"),
+        (Self::Pinball, "Pinball", "pinball"),
     ];
 
     fn name(self) -> &'static str {
@@ -153,7 +172,7 @@ impl Game {
 struct Stats {
     played: u32,
     won: u32,
-    /// Seconds; 0 for none yet.
+    /// Seconds (at Hearts and pinball: points); 0 for none yet.
     best: u32,
 }
 
@@ -161,6 +180,8 @@ enum Scene {
     Home,
     Cards(Game, Box<Table>),
     Mines(Box<Mines>),
+    Hearts(Box<Hearts>),
+    Pinball(Box<Pinball>),
 }
 
 struct Games {
@@ -172,6 +193,10 @@ struct Games {
     draw: u8,
     suits: u8,
     level: usize,
+    /// How well the others play at Hearts.
+    good: bool,
+    /// The best at pinball, the most first.
+    scores: Vec<u32>,
     /// The deal's number is being typed.
     number: Option<Field>,
     say: Option<String>,
@@ -191,6 +216,8 @@ impl Games {
             draw: 1,
             suits: 1,
             level: 0,
+            good: true,
+            scores: Vec::new(),
             number: None,
             say: None,
             file,
@@ -220,12 +247,17 @@ impl Games {
                     best: n(),
                 };
                 self.stats.insert(g.to_string(), s);
+            } else if k == "scores" {
+                self.scores = v.split(' ').filter_map(|n| n.parse().ok()).collect();
+                self.scores.sort_unstable_by(|a, b| b.cmp(a));
+                self.scores.truncate(SCORES);
             } else {
                 let n: usize = v.parse().unwrap_or(0);
                 match k {
                     "draw" if n == 3 => self.draw = 3,
                     "suits" if matches!(n, 1 | 2 | 4) => self.suits = n as u8,
                     "level" => self.level = n.min(2),
+                    "easy" => self.good = n != 1,
                     _ => {}
                 }
             }
@@ -237,6 +269,13 @@ impl Games {
             "draw={}\nsuits={}\nlevel={}\n",
             self.draw, self.suits, self.level
         );
+        if !self.good {
+            s.push_str("easy=1\n");
+        }
+        if !self.scores.is_empty() {
+            let v: Vec<String> = self.scores.iter().map(u32::to_string).collect();
+            s.push_str(&format!("scores={}\n", v.join(" ")));
+        }
         for (g, st) in &self.stats {
             s.push_str(&format!("stats.{g}={} {} {}\n", st.played, st.won, st.best));
         }
@@ -252,6 +291,8 @@ impl Games {
             Scene::Home => return,
             Scene::Cards(g, t) => (g.key(), t.started().then(|| t.to_text())),
             Scene::Mines(m) => ("mines", m.started().then(|| m.to_text())),
+            Scene::Hearts(h) => ("hearts", h.started().then(|| h.to_text())),
+            Scene::Pinball(p) => ("pinball", p.started().then(|| p.to_text())),
         };
         match text {
             Some(t) => {
@@ -286,6 +327,8 @@ impl Games {
                 _ => g.key().to_string(),
             },
             Scene::Mines(m) => format!("mines{}", m.level),
+            Scene::Hearts(_) => "hearts".into(),
+            Scene::Pinball(_) => "pinball".into(),
         })
     }
 
@@ -296,6 +339,7 @@ impl Games {
             Game::FreeCell => "freecell".into(),
             Game::Spider => format!("spider{}", self.suits),
             Game::Minesweeper => format!("mines{}", self.level),
+            Game::Hearts | Game::Pinball => g.key().into(),
         };
         self.stats.get(&key).copied().unwrap_or_default()
     }
@@ -305,6 +349,8 @@ impl Games {
             Scene::Home => None,
             Scene::Cards(_, t) => t.take_news(),
             Scene::Mines(m) => m.take_news(),
+            Scene::Hearts(h) => h.take_news(),
+            Scene::Pinball(p) => p.take_news(),
         };
         let Some((news, key)) = news.zip(self.variant()) else {
             return;
@@ -319,6 +365,22 @@ impl Games {
                     s.best = secs;
                     self.say = Some("Your best time yet".into());
                 }
+            }
+            News::Fewest(n) => {
+                s.won += 1;
+                let n = n.max(1);
+                if s.best == 0 || n < s.best {
+                    s.best = n;
+                }
+            }
+            News::Score(n) => {
+                if n > s.best {
+                    s.best = n;
+                    self.say = Some("Your best yet".into());
+                }
+                self.scores.push(n);
+                self.scores.sort_unstable_by(|a, b| b.cmp(a));
+                self.scores.truncate(SCORES);
             }
         }
         self.save();
@@ -348,6 +410,19 @@ impl Games {
                     self.level = m.level;
                 }
                 Scene::Mines(Box::new(m.unwrap_or_else(|| Mines::new(self.level))))
+            }
+            Game::Hearts => {
+                let h = kept.and_then(|s| Hearts::from_text(&s));
+                if let Some(h) = &h {
+                    self.good = h.good;
+                }
+                let mut h = h.unwrap_or_else(|| Hearts::new(self.good));
+                h.wake(cx);
+                Scene::Hearts(Box::new(h))
+            }
+            Game::Pinball => {
+                let p = kept.and_then(|s| Pinball::from_text(&s));
+                Scene::Pinball(Box::new(p.unwrap_or_else(Pinball::new)))
             }
             _ => {
                 let r = self.rules(g);
@@ -380,9 +455,10 @@ impl Games {
 
     fn clock(&mut self, f: impl FnOnce(&mut Clock)) {
         match &mut self.scene {
-            Scene::Home => {}
+            Scene::Home | Scene::Pinball(_) => {}
             Scene::Cards(_, t) => f(&mut t.clock),
             Scene::Mines(m) => f(&mut m.clock),
+            Scene::Hearts(h) => f(&mut h.clock),
         }
     }
 
@@ -391,6 +467,8 @@ impl Games {
             Scene::Home => false,
             Scene::Cards(_, t) => t.started(),
             Scene::Mines(m) => m.started(),
+            Scene::Hearts(h) => h.started(),
+            Scene::Pinball(p) => p.started(),
         }
     }
 
@@ -408,13 +486,17 @@ impl Games {
         match c {
             C_HOME => self.leave(cx),
             C_NEW => {
-                if let Scene::Mines(m) = &mut self.scene {
-                    m.clock.stop(cx);
-                    **m = Mines::new(self.level);
-                    self.say = None;
-                } else {
-                    self.deal(cx, Table::fresh_seed());
+                self.clock(|c| c.stop(cx));
+                match &mut self.scene {
+                    Scene::Mines(m) => **m = Mines::new(self.level),
+                    Scene::Hearts(h) => {
+                        **h = Hearts::new(self.good);
+                        h.wake(cx);
+                    }
+                    Scene::Pinball(p) => **p = Pinball::new(),
+                    _ => self.deal(cx, Table::fresh_seed()),
                 }
+                self.say = None;
             }
             C_AGAIN => {
                 if let Scene::Cards(_, t) = &self.scene {
@@ -455,6 +537,10 @@ impl Games {
                 self.level = c - C_LEVEL;
                 self.command(cx, C_NEW);
             }
+            c if (C_GOOD..C_GOOD + 2).contains(&c) => {
+                self.good = c == C_GOOD;
+                self.command(cx, C_NEW);
+            }
             _ => {}
         }
         self.take_word(cx);
@@ -462,9 +548,12 @@ impl Games {
 
     /// What a game has to say, for a while.
     fn take_word(&mut self, cx: &Cx<'_>) {
-        if let Scene::Cards(_, t) = &mut self.scene
-            && let Some(s) = t.say.take()
-        {
+        let word = match &mut self.scene {
+            Scene::Cards(_, t) => t.say.take(),
+            Scene::Hearts(h) => h.say.take(),
+            _ => None,
+        };
+        if let Some(s) = word {
             self.say = Some(s);
             cx.timer(T_SAY, 3500);
         }
@@ -491,7 +580,7 @@ impl Games {
                 item(C_NEW, '\u{E710}', "New game\tF2"),
                 item(C_AGAIN, '\u{E72C}', "The same game again"),
             ],
-            Scene::Mines(_) => vec![item(C_NEW, '\u{E710}', "New game\tF2")],
+            _ => vec![item(C_NEW, '\u{E710}', "New game\tF2")],
         };
         match &self.scene {
             Scene::Cards(Game::FreeCell, _) => {
@@ -520,7 +609,12 @@ impl Games {
                     v.push(choice(C_LEVEL + i, &label, m.level == i));
                 }
             }
-            Scene::Home => {}
+            Scene::Hearts(h) => {
+                v.push(Entry::Header("A new game against".into()));
+                v.push(choice(C_GOOD, "Players who think", h.good));
+                v.push(choice(C_GOOD + 1, "Players who don't (easy)", !h.good));
+            }
+            Scene::Home | Scene::Pinball(_) => {}
         }
         cx.menu(v, (cx.at.0, TITLE_H));
     }
@@ -530,16 +624,16 @@ impl Games {
     fn draw_home(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let (w, h) = ui.size();
-        let tw = ((w - 100.0) / 2.0).min(460.0);
+        let tw = ((w - 120.0) / 3.0).min(460.0);
         let th = ((h - TITLE_H - 90.0) / 2.0).min(270.0);
         let (x0, y0) = (
-            (w - 2.0 * tw - 20.0) / 2.0,
+            (w - 3.0 * tw - 40.0) / 2.0,
             TITLE_H + (h - TITLE_H - 2.0 * th - 20.0) / 2.0 - 8.0,
         );
         for (i, (g, name, key)) in Game::ALL.into_iter().enumerate() {
             let r = Rect::new(
-                x0 + (i % 2) as f32 * (tw + 20.0),
-                y0 + (i / 2) as f32 * (th + 20.0),
+                x0 + (i % 3) as f32 * (tw + 20.0),
+                y0 + (i / 3) as f32 * (th + 20.0),
                 tw,
                 th,
             );
@@ -562,11 +656,18 @@ impl Games {
             let s = self.stats_of(g);
             let mut line = if s.played == 0 {
                 "Not played yet".to_string()
+            } else if g == Game::Pinball {
+                format!("Played {}", s.played)
             } else {
                 format!("Won {} of {}", s.won, s.played)
             };
             if s.best > 0 {
-                line.push_str(&format!("  ·  best {}", time(s.best)));
+                let best = match g {
+                    Game::Hearts => format!("{} points", s.best),
+                    Game::Pinball => pinball::sim::number(s.best),
+                    _ => time(s.best),
+                };
+                line.push_str(&format!("  ·  best {best}"));
             }
             let t = Rect::new(r.x + 18.0, r.bottom() - 38.0, r.w - 36.0, 22.0);
             ui.text(&line, &st.small, t, MUTED);
@@ -599,14 +700,22 @@ impl Games {
             ui.hit(r, (TILE, 3));
             return;
         }
-        let w = (r.h * 0.5).round();
+        if g == Game::Pinball {
+            return pinball::art(ui, r);
+        }
+        let w = (r.h * 0.5).min(r.w / 3.3).round();
         self.pics.fit(ui.r, w, self.scale);
+        if g == Game::Hearts {
+            return hearts::art(ui, &mut self.pics, r, w);
+        }
         let show: &[(u8, u8)] = match g {
             Game::Solitaire => &[(13, 2), (12, 3), (11, 2), (10, 0)],
             Game::FreeCell => &[(1, 0), (1, 1), (1, 2), (1, 3)],
             _ => &[(13, 3), (12, 3), (11, 3), (10, 3), (9, 3)],
         };
-        let step = w * if g == Game::FreeCell { 1.1 } else { 0.5 };
+        // Aces side by side, where they have room.
+        let side = ((r.w - 20.0 - w) / 3.0 / w).clamp(0.5, 1.1);
+        let step = w * if g == Game::FreeCell { side } else { 0.5 };
         let all = step * (show.len() - 1) as f32 + w;
         let x = r.x + (r.w - all) / 2.0;
         for (i, &(rank, suit)) in show.iter().enumerate() {
@@ -637,6 +746,8 @@ impl Games {
             }
             Scene::Cards(g, _) => g.name(),
             Scene::Mines(_) => "Minesweeper",
+            Scene::Hearts(_) => "Hearts",
+            Scene::Pinball(_) => "Pinball",
         };
         ui.icon(
             Rect::new(8.0, y, 34.0, 32.0),
@@ -692,7 +803,8 @@ impl Games {
                 v
             }
             Scene::Mines(m) => vec![format!("{} left", m.left_over()), time(m.clock.secs())],
-            Scene::Home => Vec::new(),
+            Scene::Hearts(h) => vec![h.status(), time(h.clock.secs())],
+            Scene::Home | Scene::Pinball(_) => Vec::new(),
         };
         let right = w - crow_ui::caption::WIDTH - 16.0;
         let r = Rect::new(x, y, (right - x).max(0.0), 32.0);
@@ -703,10 +815,16 @@ impl Games {
     fn draw_words(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let (w, h) = ui.size();
+        let ended = match &self.scene {
+            Scene::Hearts(h) => h.outcome(),
+            _ => Default::default(),
+        };
         let (title, color) = match &self.scene {
             Scene::Cards(_, t) if t.party == Party::Over => ("You won!", TEXT),
             Scene::Mines(m) if m.phase == Phase::Won => ("All clear!", TEXT),
             Scene::Mines(m) if matches!(m.phase, Phase::Lost(_)) => ("Boom", TEXT),
+            Scene::Hearts(h) if h.is_over() => (ended.0.as_str(), TEXT),
+            Scene::Pinball(p) if p.is_over() => ("Game over", TEXT),
             _ => {
                 if let Some(s) = &self.say {
                     let tw = ui.width(s, &st.body) + 36.0;
@@ -722,6 +840,8 @@ impl Games {
                 format!("{} moves in {}", t.moves(), time(t.clock.secs()))
             }
             Scene::Mines(m) if m.phase == Phase::Won => time(m.clock.secs()),
+            Scene::Hearts(_) => ended.1.clone(),
+            Scene::Pinball(p) => format!("{} points", pinball::sim::number(p.score())),
             _ => "Better luck next time".into(),
         };
         let line = match &self.say {
@@ -826,7 +946,7 @@ impl Games {
             ('N', _) if ctrl => self.command(cx, C_NEW),
             ('Z', _) if ctrl => self.command(cx, C_UNDO),
             _ if vk == VK_BACK.0 => self.command(cx, C_UNDO),
-            ('1'..='4', _) if matches!(self.scene, Scene::Home) => {
+            ('1'..='6', _) if matches!(self.scene, Scene::Home) => {
                 let g = Game::ALL[(vk - 0x31) as usize].0;
                 self.open(cx, g);
             }
@@ -835,6 +955,17 @@ impl Games {
                 match &mut self.scene {
                     Scene::Mines(m) => {
                         let wanted = m.on(&key, cx);
+                        self.hear();
+                        return wanted;
+                    }
+                    Scene::Hearts(h) => {
+                        let wanted = h.on(&key, cx);
+                        self.take_word(cx);
+                        self.hear();
+                        return wanted;
+                    }
+                    Scene::Pinball(p) => {
+                        let wanted = p.on(&key, cx);
                         self.hear();
                         return wanted;
                     }
@@ -858,6 +989,8 @@ fn felt(g: Game) -> (Color, Color) {
         Game::FreeCell => (c(30, 92, 134), c(12, 46, 78)),
         Game::Spider => (c(96, 58, 128), c(46, 26, 72)),
         Game::Minesweeper => (c(52, 62, 84), c(26, 32, 46)),
+        Game::Hearts => (c(140, 44, 66), c(70, 18, 36)),
+        Game::Pinball => (c(50, 54, 120), c(20, 20, 48)),
     }
 }
 
@@ -869,6 +1002,8 @@ impl App for Games {
             Scene::Home => None,
             Scene::Cards(g, _) => Some(*g),
             Scene::Mines(_) => Some(Game::Minesweeper),
+            Scene::Hearts(_) => Some(Game::Hearts),
+            Scene::Pinball(_) => Some(Game::Pinball),
         };
         if let Some(g) = g {
             let (top, bottom) = felt(g);
@@ -885,6 +1020,8 @@ impl App for Games {
                 let board = Rect::new(0.0, TITLE_H, w, h - TITLE_H - 56.0);
                 m.draw(ui, board);
             }
+            Scene::Hearts(h) => h.draw(ui, area, scale),
+            Scene::Pinball(p) => p.draw(ui, area, scale, &self.scores),
         }
         self.draw_bar(ui);
         self.draw_words(ui);
@@ -967,12 +1104,20 @@ impl App for Games {
                         c.start(cx);
                     }
                 });
+                if let Scene::Pinball(p) = &mut self.scene
+                    && !on
+                {
+                    p.pause(cx);
+                }
                 true
             }
             Ev::Hidden => {
                 self.pics.release();
-                if let Scene::Cards(_, t) = &mut self.scene {
-                    t.release();
+                match &mut self.scene {
+                    Scene::Cards(_, t) => t.release(),
+                    Scene::Hearts(h) => h.release(),
+                    Scene::Pinball(p) => p.release(),
+                    _ => {}
                 }
                 false
             }
@@ -1006,6 +1151,8 @@ impl App for Games {
                     }
                     Scene::Cards(_, t) => t.on(&ev, cx),
                     Scene::Mines(m) => m.on(&ev, cx),
+                    Scene::Hearts(h) => h.on(&ev, cx),
+                    Scene::Pinball(p) => p.on(&ev, cx),
                 }
             }
         };
@@ -1033,6 +1180,8 @@ fn snapshot(out: &str, args: &[String]) -> crow_win32::Result<()> {
     if let Some(game) = args.first().and_then(|a| Game::by_name(a)) {
         g.scene = match game {
             Game::Minesweeper => Scene::Mines(Box::new(Mines::new(1))),
+            Game::Hearts => Scene::Hearts(Box::new(Hearts::new(true))),
+            Game::Pinball => Scene::Pinball(Box::new(Pinball::new())),
             _ => Scene::Cards(game, Box::new(Table::new(g.rules(game), 617))),
         };
         if game == Game::Spider {
@@ -1049,6 +1198,10 @@ fn snapshot(out: &str, args: &[String]) -> crow_win32::Result<()> {
         }));
         let _ = d.draw();
         match (&mut d.app.scene, demo) {
+            (Scene::Hearts(h), "pass") => h.demo(0),
+            (Scene::Hearts(h), "demo") => h.demo(4),
+            (Scene::Hearts(h), "over") => h.demo(13),
+            (Scene::Pinball(p), "demo") => p.demo(26.0),
             (Scene::Mines(m), "demo" | "lost") => m.demo(demo == "lost"),
             (Scene::Cards(_, t), "won") => {
                 t.win_now();

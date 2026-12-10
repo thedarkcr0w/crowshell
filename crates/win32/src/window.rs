@@ -29,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE,
     WM_NCDESTROY, WNDCLASSEXW, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
@@ -191,9 +191,21 @@ pub enum WindowKind {
     /// where it goes ([`Win::set_picture`]). Clicks pass through it. It has no pixels of its
     /// own: what it shows is composed (`crow_render::Composed`). Created hidden.
     Picture { over: Hwnd },
+    /// The one entry in taskbars and Alt+Tab of several windows ([`WindowKind::Grouped`]),
+    /// which are minimized, restored and brought to the front with it. Layered; where it
+    /// goes, and that it is not seen there, is up to its program. Created hidden.
+    Group,
+    /// One of the windows of a [`WindowKind::Group`]: a layered popup that takes focus, among
+    /// the other windows ([`Win::set_layer`]). Created hidden.
+    /// <https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#owned-windows>
+    Grouped { by: Hwnd },
     /// A part of another window, which may be another program's (a screen saver's preview):
     /// it moves, shows and goes with it. Created hidden, at its top left.
     Child { parent: Hwnd },
+    /// A layered, click-through pane that is always right above one of our windows and goes
+    /// with it when it is minimized or closed (a film's subtitles). Created hidden.
+    /// <https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#owned-windows>
+    Above { owner: Hwnd },
 }
 
 /// Where a gadget's window is among the others.
@@ -307,6 +319,15 @@ impl Window {
                     | WS_EX_NOREDIRECTIONBITMAP,
             ),
             WindowKind::Child { .. } => (WS_CHILD, WINDOW_EX_STYLE(0)),
+            WindowKind::Above { .. } => (
+                WS_POPUP,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            ),
+            WindowKind::Group => (
+                WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
+                WS_EX_APPWINDOW | WS_EX_LAYERED,
+            ),
+            WindowKind::Grouped { .. } => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
             WindowKind::Gadget { focus: true } => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
             WindowKind::Gadget { focus: false } => (
                 WS_POPUP,
@@ -351,7 +372,10 @@ impl Window {
                 w,
                 h,
                 match opts.kind {
-                    WindowKind::Child { parent } => Some(parent.raw()),
+                    WindowKind::Above { owner } => Some(owner.raw()),
+                    WindowKind::Child { parent } | WindowKind::Grouped { by: parent } => {
+                        Some(parent.raw())
+                    }
                     // Its owner: it stays above that.
                     WindowKind::Picture { over } => Some(over.raw()),
                     _ => None,
@@ -842,6 +866,18 @@ impl Win {
         };
         // SAFETY: `tme` is fully initialized and outlives the call.
         let _ = unsafe { TrackMouseEvent(&mut tme) };
+    }
+
+    /// Keeps it out of pictures and films of the screen (the pill of a recording).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity>
+    pub fn leave_out_of_captures(self) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
+        // SAFETY: our own window; a plain value.
+        if let Err(e) = unsafe { SetWindowDisplayAffinity(self.0.raw(), WDA_EXCLUDEFROMCAPTURE) } {
+            eprintln!("window stays in captures: {e}");
+        }
     }
 
     /// Sets the window's title (shown in its title bar and in Alt+Tab).
