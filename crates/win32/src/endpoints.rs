@@ -115,8 +115,9 @@ pub fn all() -> crate::Result<Vec<Endpoint>> {
     for (flow, output) in [(eRender, true), (eCapture, false)] {
         let default = default_id(&en, flow, eMultimedia);
         let calls = default_id(&en, flow, eCommunications);
-        let mask =
-            DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0);
+        let mask = DEVICE_STATE(
+            DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0,
+        );
         // SAFETY: plain enumeration on a live enumerator.
         let (list, n) = unsafe {
             let list = en.EnumAudioEndpoints(flow, mask)?;
@@ -324,7 +325,10 @@ impl Ear {
     /// `listens` opens a microphone, which is silent unless some app does; Windows then shows
     /// that it is in use.
     pub fn new(id: &str, listens: bool) -> Option<Self> {
-        let (stop, peak) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+        let (stop, peak) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+        );
         let (s, p, id) = (stop.clone(), peak.clone(), id.to_string());
         let thread = std::thread::Builder::new()
             .name("sound-level".into())
@@ -406,11 +410,17 @@ pub fn tone(id: &str, channel: usize) -> crate::Result<()> {
         let f = client.GetMixFormat()?;
         let w = f.read_unaligned();
         let float = w.wFormatTag == FLOAT
-            || w.wFormatTag == EXTENSIBLE
-                && w.cbSize >= 22
-                && { f.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned().SubFormat }
-                    == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-        let r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, Default::default(), HNS, 0, f, None);
+            || w.wFormatTag == EXTENSIBLE && w.cbSize >= 22 && {
+                f.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned().SubFormat
+            } == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+        let r = client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            Default::default(),
+            HNS,
+            0,
+            f,
+            None,
+        );
         CoTaskMemFree(Some(f as *const _));
         r?;
         let (n, rate) = (usize::from(w.nChannels), w.nSamplesPerSec);
@@ -516,7 +526,11 @@ pub fn levels_inside(id: &str) -> Vec<Level> {
             && most > least
         {
             out.push(Level {
-                name: if name.is_empty() { "Boost".into() } else { name },
+                name: if name.is_empty() {
+                    "Boost".into()
+                } else {
+                    name
+                },
                 now,
                 least,
                 most,

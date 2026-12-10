@@ -605,7 +605,11 @@ impl Page for SoundPage {
 
     fn minimized(&self) {
         self.more.minimized();
-        self.icons.borrow().values().flatten().for_each(Image::release);
+        self.icons
+            .borrow()
+            .values()
+            .flatten()
+            .for_each(Image::release);
     }
 
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {
@@ -625,7 +629,13 @@ mod tests {
 
     #[test]
     fn hits_have_numbers() {
-        for h in [Hit::Mute(3), Hit::Link(1), Hit::MakeDefault(0), Hit::Calls(12), Hit::More(0)] {
+        for h in [
+            Hit::Mute(3),
+            Hit::Link(1),
+            Hit::MakeDefault(0),
+            Hit::Calls(12),
+            Hit::More(0),
+        ] {
             assert_eq!(Hit::of(h.code()), Some(h));
         }
         assert_eq!(Hit::of(Hit::Level(5, 40).code()), None);

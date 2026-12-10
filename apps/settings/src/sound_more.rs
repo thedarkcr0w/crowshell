@@ -272,10 +272,12 @@ impl More {
             rows.push(row.with(vec![button("Windows' window", WINDOW)]));
         }
         rows.push(match e.state {
-            State::Off if endpoints::can_turn_on(&e.id) => {
-                Row::new('\u{E7E8}', "Use this device", "No app can use it while it is off")
-                    .with(vec![button("Turn on", ON)])
-            }
+            State::Off if endpoints::can_turn_on(&e.id) => Row::new(
+                '\u{E7E8}',
+                "Use this device",
+                "No app can use it while it is off",
+            )
+            .with(vec![button("Turn on", ON)]),
             State::Off => Row::new(
                 '\u{E7E8}',
                 "Use this device",
@@ -311,9 +313,11 @@ impl More {
                 for (i, v) in all.iter().enumerate() {
                     let name = endpoints::speaker(i, all.len());
                     let text = format!("{:.0}%", v * 100.0);
-                    rows.push(
-                        Row::new('\u{E7F5}', name, "").slider(Slider::new(*v, text, SPEAKER + i)),
-                    );
+                    rows.push(Row::new('\u{E7F5}', name, "").slider(Slider::new(
+                        *v,
+                        text,
+                        SPEAKER + i,
+                    )));
                 }
             }
         }
@@ -483,7 +487,11 @@ impl Source for More {
             }
             id => {
                 // The driver is asked once, where it was let go.
-                let b = self.detail.as_mut()?.boosts.get_mut(id.checked_sub(BOOST)?)?;
+                let b = self
+                    .detail
+                    .as_mut()?
+                    .boosts
+                    .get_mut(id.checked_sub(BOOST)?)?;
                 let raw = b.least + (b.most - b.least) * value;
                 let step = b.step.max(0.1);
                 b.now = (b.least + ((raw - b.least) / step).round() * step).min(b.most);

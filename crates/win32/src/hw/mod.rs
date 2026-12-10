@@ -15,7 +15,7 @@
 //! Everything blocks for as long as the hardware takes to answer: worker threads only.
 
 pub mod cpu;
-mod dev;
+pub(crate) mod dev;
 pub mod drive;
 pub mod firmware;
 pub mod gpu;

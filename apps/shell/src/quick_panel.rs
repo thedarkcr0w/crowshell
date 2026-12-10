@@ -6,12 +6,17 @@
 //! `wparam` (and the level in `lparam` for the volume) and [`CLOSED`]. Volume changes keep it
 //! open; tiles and power actions close it. Restart and shut down need a second click.
 //!
+//! Where the main display can be asked over its cable (`crow_win32::ddc`), its brightness is a
+//! slider under the volume; it is asked and told on a worker too, which posts [`BRIGHT`].
+//!
 //! The Wi-Fi and Bluetooth tiles are switches, as in Windows 11: the tile turns the radio on
 //! or off, its right edge (the arrow) opens the Settings page. The radios are read and switched on
 //! a worker thread (WinRT, blocking), which posts [`RADIOS`] back to the panel.
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crow_render::{Align, Canvas, Color, LayeredSurface, Rect, Renderer, TextStyle};
@@ -29,6 +34,9 @@ pub const HIDE: u32 = WM_APP + 74;
 const FRAME: u32 = WM_APP + 75;
 /// From the radio worker: `wparam` packs the Wi-Fi and Bluetooth states (see [`pack`]).
 const RADIOS: u32 = WM_APP + 76;
+/// From the brightness worker: `wparam` is the main display's, in percent and one more, or 0
+/// when it doesn't answer.
+const BRIGHT: u32 = WM_APP + 77;
 /// Width of the "more" strip on the right of a switch tile.
 const MORE_W: f32 = 30.0;
 /// Tiles that are switches: 0 Wi-Fi, 1 Bluetooth, 2 Night light.
@@ -40,6 +48,7 @@ const PAD: f32 = 14.0;
 const RADIUS: f32 = 16.0;
 const MARGIN: f32 = 20.0;
 const TILE_H: f32 = 64.0;
+const BRIGHT_H: f32 = 40.0;
 const CONFIRM: Duration = Duration::from_secs(4);
 
 /// What a click asks the dock to do (`wparam` of [`PICKED`]).
@@ -156,6 +165,8 @@ pub type Mailbox = Rc<RefCell<Option<Request>>>;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
     Slider(u32),
+    /// The brightness slider.
+    Bright(u32),
     Mute,
     Mic,
     Prev,
@@ -194,6 +205,13 @@ pub struct Panel {
     hover: Option<Hit>,
     armed: Option<(usize, Instant)>,
     dragging: bool,
+    /// What is dragged is the brightness.
+    dragging_bright: bool,
+    /// The main display's brightness in percent, as it was last known.
+    bright: Option<u32>,
+    dimmer: Arc<Dimmer>,
+    /// Where it opened.
+    spot: Option<Spot>,
     /// The output device list is shown instead of the tiles.
     picking: bool,
     frame_pending: bool,
@@ -202,6 +220,59 @@ pub struct Panel {
     /// Whether each radio exists, once read (a missing one shows its tile dimmed).
     radio_known: bool,
     radio_busy: bool,
+}
+
+/// Tells the display its brightness on a worker, which a monitor takes a while for: only the
+/// last of what was wished meanwhile.
+struct Dimmer {
+    wish: AtomicU32,
+    busy: AtomicBool,
+}
+
+const NO_WISH: u32 = u32::MAX;
+
+impl Default for Dimmer {
+    fn default() -> Self {
+        Self {
+            wish: AtomicU32::new(NO_WISH),
+            busy: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Dimmer {
+    fn set(self: &Arc<Self>, percent: u32) {
+        self.wish.store(percent, Ordering::SeqCst);
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("quick-brightness".into())
+            .spawn(move || me.work());
+        if spawned.is_err() {
+            self.busy.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn work(&self) {
+        loop {
+            let percent = self.wish.swap(NO_WISH, Ordering::SeqCst);
+            if percent != NO_WISH {
+                if let Err(e) = crow_win32::ddc::set_main_brightness(percent) {
+                    eprintln!("quick settings: brightness: {e}");
+                }
+                continue;
+            }
+            self.busy.store(false, Ordering::SeqCst);
+            // Another wish that came right now is either ours or a new worker's.
+            if self.wish.load(Ordering::SeqCst) == NO_WISH
+                || self.busy.swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+        }
+    }
 }
 
 fn pack_one(o: Option<bool>) -> usize {
@@ -274,6 +345,10 @@ impl Panel {
             hover: None,
             armed: None,
             dragging: false,
+            dragging_bright: false,
+            bright: None,
+            dimmer: Arc::default(),
+            spot: None,
             picking: false,
             frame_pending: false,
             radios: [None; NIGHT],
@@ -307,14 +382,25 @@ impl Panel {
         let r = Self::volume_row();
         Rect::new(r.right() - 34.0, r.y + 16.0, 34.0, 34.0)
     }
+    /// Room for the brightness, where it is known.
+    fn extra(&self) -> f32 {
+        match self.bright {
+            Some(_) => BRIGHT_H,
+            None => 0.0,
+        }
+    }
+    fn bright_slider() -> Rect {
+        let s = Self::slider();
+        Rect::new(s.x, MARGIN + 107.0 + BRIGHT_H / 2.0 - 3.0, s.w, s.h)
+    }
     fn media_row(&self) -> Option<Rect> {
-        self.state
-            .media
-            .as_ref()
-            .map(|_| Rect::new(Self::x0(), MARGIN + 110.0, Self::inner_w(), 56.0))
+        let y = MARGIN + 110.0 + self.extra();
+        let row = Rect::new(Self::x0(), y, Self::inner_w(), 56.0);
+        self.state.media.as_ref().map(|_| row)
     }
     fn tiles_y(&self) -> f32 {
         MARGIN
+            + self.extra()
             + if self.state.media.is_some() {
                 176.0
             } else {
@@ -363,12 +449,22 @@ impl Panel {
         (W, self.status_y() + 30.0 + 40.0 + PAD - MARGIN)
     }
 
+    fn percent_at(slider: Rect, x: f32) -> u32 {
+        (((x - slider.x) / slider.w).clamp(0.0, 1.0) * 100.0).round() as u32
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let s = Self::slider();
         if Rect::new(s.x - 8.0, s.y - 12.0, s.w + 16.0, 30.0).contains(x, y) {
             return Some(Hit::Slider(
                 (((x - s.x) / s.w).clamp(0.0, 1.0) * 100.0).round() as u32,
             ));
+        }
+        let s = Self::bright_slider();
+        if self.bright.is_some()
+            && Rect::new(s.x - 8.0, s.y - 12.0, s.w + 16.0, 30.0).contains(x, y)
+        {
+            return Some(Hit::Bright(Self::percent_at(s, x)));
         }
         if Self::mute_button().contains(x, y) {
             return Some(Hit::Mute);
@@ -440,6 +536,27 @@ impl Panel {
         }
     }
 
+    /// Asks the display how bright it is.
+    fn ask_brightness(&self, win: Win) {
+        let spawned = std::thread::Builder::new()
+            .name("quick-brightness".into())
+            .spawn(move || {
+                let is = crow_win32::ddc::main_brightness();
+                win.post(BRIGHT, is.map_or(0, |p| p as usize + 1), 0);
+            });
+        if let Err(e) = spawned {
+            eprintln!("quick settings: brightness: {e}");
+        }
+    }
+
+    fn set_bright(&mut self, win: Win, percent: u32) {
+        if self.bright != Some(percent) {
+            self.bright = Some(percent);
+            self.dimmer.set(percent);
+            self.request_frame(win);
+        }
+    }
+
     fn request_frame(&mut self, win: Win) {
         if self.visible && !self.frame_pending {
             self.frame_pending = true;
@@ -455,6 +572,7 @@ impl Panel {
     }
 
     fn place(&mut self, win: Win, at: Spot) {
+        self.spot = Some(at);
         let d = win.dpi();
         let (pw, ph) = self.size();
         let w = dpi::to_px(pw + 2.0 * MARGIN, d);
@@ -470,6 +588,7 @@ impl Panel {
         self.armed = None;
         self.picking = false;
         self.radio_work(win, None);
+        self.ask_brightness(win);
         self.appear.begin(win, at.edge);
         self.render(win);
         if !win.show_and_activate() {
@@ -598,6 +717,24 @@ impl Panel {
             None => ("\u{F781}", FAINT),
         };
         c.text(&utf16(mg), &self.st.glyph, mic, mc);
+
+        // The display's brightness.
+        if let Some(percent) = self.bright {
+            let sl = Self::bright_slider();
+            let mid = sl.y + sl.h / 2.0;
+            let glyph = Rect::new(m.x, mid - 17.0, m.w, 34.0);
+            c.text(&utf16("\u{E706}"), &self.st.glyph, glyph, TEXT);
+            let level = percent as f32 / 100.0;
+            c.fill_round_rect(sl, 3.0, BORDER);
+            c.fill_round_rect(Rect::new(sl.x, sl.y, sl.w * level, sl.h), 3.0, ACCENT);
+            c.fill_ellipse(sl.x + sl.w * level, mid, 8.0, 8.0, TEXT);
+            c.text(
+                &utf16(&percent.to_string()),
+                &self.st.value,
+                Rect::new(sl.right() + 4.0, mid - 13.0, 36.0, 26.0),
+                TEXT,
+            );
+        }
 
         // Media.
         if let (Some(mr), Some((title, artist, playing))) = (self.media_row(), &s.media) {
@@ -817,6 +954,16 @@ impl WindowHandler for Panel {
                 self.request_frame(win);
                 Some(0)
             }
+            BRIGHT => {
+                let is = m.wparam.checked_sub(1).map(|p| p as u32);
+                let grows = is.is_some() != self.bright.is_some();
+                self.bright = is;
+                if let (true, true, Some(at)) = (grows, self.visible, self.spot) {
+                    self.place(win, at);
+                }
+                self.request_frame(win);
+                Some(0)
+            }
             WM_TIMER if m.wparam == crate::appear::TIMER => {
                 self.appear.tick(win, self.surface.as_mut());
                 Some(0)
@@ -836,7 +983,11 @@ impl WindowHandler for Panel {
                 Some(0)
             }
             WM_MOUSEWHEEL => {
-                if let Some((level, _)) = self.state.volume {
+                if let (Some(Hit::Bright(_)), Some(now)) = (self.hover, self.bright) {
+                    let step = m.wheel_delta() as f32 / 120.0 * 5.0;
+                    let to = (now as f32 + step).round().clamp(0.0, 100.0) as u32;
+                    self.set_bright(win, to);
+                } else if let Some((level, _)) = self.state.volume {
                     let step = m.wheel_delta() as f32 / 120.0 * 2.0;
                     let pct = (level * 100.0 + step).round().clamp(0.0, 100.0) as u32;
                     self.set_level(win, pct);
@@ -845,18 +996,27 @@ impl WindowHandler for Panel {
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = self.point(win, &m);
-                if let Some(Hit::Slider(pct)) = self.hit(x, y) {
-                    self.dragging = true;
-                    self.set_level(win, pct);
+                match self.hit(x, y) {
+                    Some(Hit::Slider(pct)) => {
+                        (self.dragging, self.dragging_bright) = (true, false);
+                        self.set_level(win, pct);
+                    }
+                    Some(Hit::Bright(pct)) => {
+                        (self.dragging, self.dragging_bright) = (true, true);
+                        self.set_bright(win, pct);
+                    }
+                    _ => {}
                 }
                 Some(0)
             }
             WM_MOUSEMOVE => {
                 let (x, y) = self.point(win, &m);
                 if self.dragging && m.wparam & 1 != 0 {
-                    let s = Self::slider();
-                    let pct = (((x - s.x) / s.w).clamp(0.0, 1.0) * 100.0).round() as u32;
-                    self.set_level(win, pct);
+                    if self.dragging_bright {
+                        self.set_bright(win, Self::percent_at(Self::bright_slider(), x));
+                    } else {
+                        self.set_level(win, Self::percent_at(Self::slider(), x));
+                    }
                     return Some(0);
                 }
                 let h = self.hit(x, y);
@@ -921,7 +1081,7 @@ impl WindowHandler for Panel {
                             self.pick(POWER[i].2, 0);
                         }
                     }
-                    Some(Hit::Slider(_)) => {}
+                    Some(Hit::Slider(_) | Hit::Bright(_)) => {}
                     None => {
                         if !Rect::new(MARGIN, MARGIN, pw, ph).contains(x, y) {
                             self.hide(win);
@@ -940,6 +1100,7 @@ pub fn snapshot(path: &str, state: State) -> crow_win32::Result<()> {
     let mut p = Panel::new(Default::default())?;
     p.state = state;
     p.hover = Some(Hit::Tile(4));
+    p.bright = crow_win32::ddc::main_brightness();
     {
         let _com = crow_win32::com::init_mta();
         p.radios = read_radios();
