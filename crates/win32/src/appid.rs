@@ -37,6 +37,24 @@ pub fn of_window(h: Hwnd) -> Option<String> {
     }
 }
 
+/// The id of a packaged (Store) app's process.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getapplicationusermodelid>
+pub fn of_process(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
+    use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut buf = [0u16; 256];
+    let mut n = buf.len() as u32;
+    // SAFETY: the buffer holds `n` characters and outlives the call; the handle is closed.
+    let r = unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let r = GetApplicationUserModelId(p, &mut n, Some(windows::core::PWSTR(buf.as_mut_ptr())));
+        let _ = CloseHandle(p);
+        r
+    };
+    (r == ERROR_SUCCESS && n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+}
+
 /// The id Windows gives a program that gives itself none: its path, with the folders Windows
 /// knows by a name replaced by it. (It is also what the Start menu lists the program as.)
 pub fn of_program(path: &str) -> String {

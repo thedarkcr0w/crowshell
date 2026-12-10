@@ -48,6 +48,7 @@ mod file_search;
 mod flip;
 mod glass;
 mod gpu;
+mod jump;
 mod launcher;
 mod layout;
 mod measure;
@@ -222,7 +223,8 @@ const TIMER_PREVIEW_HIDE: usize = 4;
 const TIMER_TRAY_QUIT: usize = 6;
 /// An app tile pressed on the dock; dragging it reorders the apps.
 struct Drag {
-    /// Where the press was, in bar DIPs.
+    /// Where the press was, in bar DIPs; and along the dock.
+    from: (f32, f32),
     start_x: f32,
     /// The tile's position now (it moves while dragged).
     index: usize,
@@ -266,6 +268,8 @@ const TIMER_DESKTOP: usize = 18;
 /// A dock that hides: it was left, and it is coming or going.
 const TIMER_HIDE: usize = 19;
 const TIMER_SLIDE: usize = 20;
+/// The menu of an app waits for the files that go on it.
+const TIMER_JUMP: usize = 21;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -356,6 +360,7 @@ struct App {
     input_from: Option<usize>,
     aero: aero::Aero,
     hide: autohide::AutoHide,
+    jump: jump::Jump,
     /// Win+D: the windows it minimized and the one that was in front, to bring them back on
     /// the next Win+D.
     desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
@@ -495,6 +500,7 @@ impl App {
             input_from: None,
             aero: Default::default(),
             hide: Default::default(),
+            jump: Default::default(),
             desktop_shown: None,
             drag: None,
             snap_restore: std::collections::HashMap::new(),
@@ -1209,12 +1215,17 @@ impl App {
         }
     }
 
-    fn app_menu(&mut self, win: Win, i: usize) {
+    /// The menu of app `i`, with `files` and tasks of its jump list.
+    fn app_menu(&mut self, win: Win, i: usize, files: Vec<menu::Entry>) {
         use menu::Entry::*;
         let Some(app) = self.dock.apps.items.get(i) else {
             return;
         };
         let mut entries = vec![Header(String::from_utf16_lossy(&app.name))];
+        if !files.is_empty() {
+            entries.extend(files);
+            entries.push(Separator);
+        }
         if app.path.is_some() {
             entries.push(Item {
                 id: MI_NEW_WINDOW,
@@ -1402,6 +1413,9 @@ impl App {
     }
 
     fn on_menu_pick(&mut self, win: Win, id: usize) {
+        if self.jump_pick(id) {
+            return;
+        }
         if id == MI_EXPLORER {
             self.bring_explorer_back(win);
             return;
@@ -3146,12 +3160,22 @@ impl App {
             return false;
         };
         if !d.active {
-            if (x - d.start_x).abs() < THRESHOLD {
+            let (index, from) = (d.index, d.from);
+            let far = (x - d.start_x).abs() >= THRESHOLD;
+            if self.pulled_out(from, self.point_dips(win, m)) {
+                self.drag = None;
+                self.dock.pressed = None;
+                self.jump_list(win, index);
+                return true;
+            }
+            if !far {
                 return false;
             }
-            d.active = true;
+            if let Some(d) = self.drag.as_mut() {
+                d.active = true;
+            }
             self.dock.pressed = None;
-            self.dock.lifted = Some(d.index);
+            self.dock.lifted = Some(index);
             self.hide_preview(win);
             if let Some(t) = self.tooltip.as_mut() {
                 t.hide();
@@ -3457,6 +3481,14 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            jump::READY => {
+                self.open_jump_list(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_JUMP => {
+                self.open_jump_list(win);
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_DESKTOP => {
                 win.kill_timer(TIMER_DESKTOP);
                 if self.dock.hover == Some(Hit::Desktop) {
@@ -3720,6 +3752,7 @@ impl WindowHandler for App {
                 self.dock.pressed = self.hit(win, &m);
                 self.drag = match self.dock.pressed {
                     Some(Hit::App(i)) => Some(Drag {
+                        from: self.point_dips(win, &m),
                         start_x: if self.shape.upright() {
                             self.point_dips(win, &m).1
                         } else {
@@ -3781,7 +3814,7 @@ impl WindowHandler for App {
                 self.hide_preview(win);
                 match self.hit(win, &m) {
                     Some(Hit::Start) => self.winx_menu(win),
-                    Some(Hit::App(i)) => self.app_menu(win, i),
+                    Some(Hit::App(i)) => self.jump_list(win, i),
                     Some(Hit::Clock) => self.clock_menu(win),
                     _ => {}
                 }
@@ -4159,6 +4192,7 @@ enum Mode {
     SnapshotEmoji(String),
     SnapshotOsd(String),
     SnapshotPeek(String),
+    SnapshotJump(String),
     SnapshotFlip(String),
     Supervise,
     /// Seconds to idle, and how often to open and close every panel.
@@ -4197,6 +4231,9 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--snapshot-peek" => {
                 mode = Mode::SnapshotPeek(it.next().ok_or("--snapshot-peek needs a file path")?);
+            }
+            "--snapshot-jump" => {
+                mode = Mode::SnapshotJump(it.next().ok_or("--snapshot-jump needs a file path")?);
             }
             "--snapshot-flip" => {
                 mode = Mode::SnapshotFlip(it.next().ok_or("--snapshot-flip needs a file path")?);
@@ -4518,6 +4555,7 @@ fn main() -> ExitCode {
         Mode::SnapshotScreenshot(path) => snip::snapshot(&path).map(|()| 0),
         Mode::SnapshotEmoji(path) => emoji_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotPeek(path) => peek::snapshot(&path).map(|()| 0),
+        Mode::SnapshotJump(path) => jump::snapshot(&path).map(|()| 0),
         Mode::SnapshotFlip(path) => flip::snapshot(&path).map(|()| 0),
         Mode::SnapshotOsd(path) => {
             osd::snapshot(&path, osd::Content::Volume(crow_win32::audio::peek())).map(|()| 0)

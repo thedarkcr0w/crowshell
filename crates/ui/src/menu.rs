@@ -33,6 +33,8 @@ const HEADER_H: f32 = 30.0;
 const SEP_H: f32 = 9.0;
 const RADIUS: f32 = 14.0;
 const MARGIN: f32 = 20.0;
+/// The pin at the end of a file.
+const PIN_W: f32 = 34.0;
 
 /// A small picture in an entry.
 #[derive(Clone)]
@@ -41,6 +43,16 @@ pub struct Picture(pub Rc<Image>);
 impl core::fmt::Debug for Picture {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Picture")
+    }
+}
+
+/// Makes the entries of an [`Entry::Folder`].
+#[derive(Clone)]
+pub struct Fill(pub Rc<dyn Fn(usize) -> Vec<Entry>>);
+
+impl core::fmt::Debug for Fill {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Fill")
     }
 }
 
@@ -61,6 +73,22 @@ pub enum Entry {
         label: String,
         checked: bool,
         enabled: bool,
+    },
+    /// A file, with a pin at its end that can be clicked by itself.
+    Pinnable {
+        id: usize,
+        /// What is picked by the pin.
+        pin: usize,
+        pinned: bool,
+        picture: Option<Picture>,
+        label: String,
+    },
+    /// Opens a menu of its own, of entries made when it opens, from its key.
+    Folder {
+        key: usize,
+        fill: Fill,
+        picture: Option<Picture>,
+        label: String,
     },
     /// Opens a menu of its own.
     Sub {
@@ -99,7 +127,11 @@ impl Entry {
     fn height(&self) -> f32 {
         match self {
             Entry::Header(_) => HEADER_H,
-            Entry::Item { .. } | Entry::Rich { .. } | Entry::Sub { .. } => ITEM_H,
+            Entry::Item { .. }
+            | Entry::Rich { .. }
+            | Entry::Pinnable { .. }
+            | Entry::Folder { .. }
+            | Entry::Sub { .. } => ITEM_H,
             Entry::Separator => SEP_H,
         }
     }
@@ -107,7 +139,10 @@ impl Entry {
     /// Can be hovered and chosen.
     fn live(&self) -> bool {
         match self {
-            Entry::Item { .. } | Entry::Sub { .. } => true,
+            Entry::Item { .. }
+            | Entry::Sub { .. }
+            | Entry::Pinnable { .. }
+            | Entry::Folder { .. } => true,
             Entry::Rich { enabled, .. } => *enabled,
             Entry::Header(_) | Entry::Separator => false,
         }
@@ -163,6 +198,8 @@ pub struct Menu {
     surface: Option<LayeredSurface>,
     levels: Vec<Level>,
     reply_to: Option<Win>,
+    /// The pointer is on the pin of the entry it is on.
+    on_pin: bool,
     rect: Option<PxRect>,
     /// The first level's top left, and the part of the display menus stay in, in pixels.
     origin: (i32, i32),
@@ -189,6 +226,7 @@ impl Menu {
             surface: None,
             levels: Vec::new(),
             reply_to: None,
+            on_pin: false,
             rect: None,
             origin: (0, 0),
             work: None,
@@ -205,7 +243,9 @@ impl Menu {
                 Entry::Item { label, .. } | Entry::Rich { label, .. } => {
                     self.renderer.measure(&utf16(label), &self.label) + 2.0 * PAD + 56.0
                 }
-                Entry::Sub { label, .. } => {
+                Entry::Sub { label, .. }
+                | Entry::Pinnable { label, .. }
+                | Entry::Folder { label, .. } => {
                     self.renderer.measure(&utf16(label), &self.label) + 2.0 * PAD + 76.0
                 }
                 _ => 0.0,
@@ -272,7 +312,11 @@ impl Menu {
         }
         let sub = match level.entries.get(i) {
             Some(Entry::Sub { entries, .. }) => Some(entries.clone()),
+            Some(Entry::Folder { key, fill, .. }) => Some((fill.0)(*key)),
             _ => None,
+        };
+        let Some(level) = self.levels.get(l) else {
+            return;
         };
         let parent = level.rect();
         let row_y = level.rows().get(i).map_or(parent.y, |r| r.y);
@@ -365,6 +409,13 @@ impl Menu {
 
     fn pick(&mut self, win: Win, l: usize, i: usize) {
         match self.levels.get(l).and_then(|x| x.entries.get(i)) {
+            Some(Entry::Pinnable { id, pin, .. }) => {
+                let id = if self.on_pin { *pin } else { *id };
+                self.hide(win);
+                if let Some(to) = self.reply_to {
+                    to.post(PICKED, id, 0);
+                }
+            }
             Some(Entry::Item { id, .. } | Entry::Rich { id, .. }) => {
                 let id = *id;
                 self.hide(win);
@@ -372,7 +423,7 @@ impl Menu {
                     to.post(PICKED, id, 0);
                 }
             }
-            Some(Entry::Sub { .. }) => self.open_sub(win, l, i),
+            Some(Entry::Sub { .. } | Entry::Folder { .. }) => self.open_sub(win, l, i),
             _ => {}
         }
     }
@@ -456,6 +507,36 @@ impl Menu {
                     let color = if *enabled { TEXT } else { FAINT };
                     let glyph = if *checked { '\u{E73E}' } else { *glyph };
                     self.draw_entry(c, r, glyph, picture.as_ref(), label, color);
+                }
+                Entry::Pinnable {
+                    pinned,
+                    picture,
+                    label,
+                    ..
+                } => {
+                    if lit {
+                        c.fill_round_rect(r, 9.0, CARD_HOVER);
+                    }
+                    let text = Rect::new(r.x, r.y, r.w - PIN_W + 8.0, r.h);
+                    self.draw_entry(c, text, '\u{E8A5}', picture.as_ref(), label, TEXT);
+                    if lit || *pinned {
+                        let at = Rect::new(r.right() - PIN_W, r.y, PIN_W, r.h);
+                        let on = lit && self.on_pin;
+                        if on {
+                            c.fill_round_rect(at.inset(3.0, 4.0), 7.0, CARD_HOVER);
+                        }
+                        let glyph = if *pinned { "\u{E77A}" } else { "\u{E718}" };
+                        let color = if on { TEXT } else { MUTED };
+                        c.text(&utf16(glyph), &self.glyph, at, color);
+                    }
+                }
+                Entry::Folder { picture, label, .. } => {
+                    if lit {
+                        c.fill_round_rect(r, 9.0, CARD_HOVER);
+                    }
+                    self.draw_entry(c, r, '\u{E8B7}', picture.as_ref(), label, TEXT);
+                    let arrow = Rect::new(r.right() - 24.0, r.y, 18.0, r.h);
+                    c.text(&utf16("\u{E76C}"), &self.arrow, arrow, MUTED);
                 }
                 Entry::Sub {
                     glyph,
@@ -550,7 +631,7 @@ impl WindowHandler for Menu {
                     }
                 } else if k == VK_RIGHT.0 {
                     if let Some(i) = hover
-                        && matches!(last.entries[i], Entry::Sub { .. })
+                        && matches!(last.entries[i], Entry::Sub { .. } | Entry::Folder { .. })
                     {
                         self.open_sub(win, l, i);
                         if let Some(sub) = self.levels.get_mut(l + 1) {
@@ -578,6 +659,15 @@ impl WindowHandler for Menu {
                 let Some((l, i)) = self.find(x, y) else {
                     return Some(0);
                 };
+                let level = &self.levels[l];
+                let on_pin = i.is_some_and(|i| {
+                    matches!(level.entries[i], Entry::Pinnable { .. })
+                        && x >= level.rect().right() - PAD - PIN_W
+                });
+                if on_pin != self.on_pin {
+                    self.on_pin = on_pin;
+                    self.request_frame(win);
+                }
                 if self.levels[l].hover != i {
                     self.levels[l].hover = i;
                     // Resting here opens this entry's submenu or closes another's.
