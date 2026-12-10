@@ -655,6 +655,14 @@ impl Tool for Environment {
                     };
                     (self.user, self.system) = (take(user), take(system));
                     self.arrange();
+                    // What is shown may be another now: a change that isn't saved stays.
+                    if self
+                        .editing
+                        .as_ref()
+                        .is_some_and(|e| e.original.is_some() && !e.dirty())
+                    {
+                        self.editing = None;
+                    }
                     self.reopen();
                     self.look(win);
                 }
@@ -663,11 +671,14 @@ impl Tool for Environment {
                     self.arrange();
                 }
                 Reply::Saved(note) => {
-                    if !matches!(note, Note::Info(_)) {
-                        self.undo = None;
-                    }
+                    // When it worked, the list comes next, with what there is now: opened
+                    // before that, the editor would show (and save) what there was.
+                    let worked = matches!(note, Note::Info(_));
                     self.note = Some(note);
-                    self.reopen();
+                    if !worked {
+                        self.undo = None;
+                        self.reopen();
+                    }
                 }
             }
         }
@@ -939,6 +950,38 @@ mod tests {
         e.edit(1);
         assert_eq!(e.list.as_ref().unwrap(), &[r"X:\1", r"X:\2", r"C:\b"]);
         assert_eq!(e.value.text, r"C:\b");
+    }
+
+    #[test]
+    fn what_was_saved_is_shown() {
+        let var = |value: &str| Variable {
+            name: "Crow".into(),
+            value: value.into(),
+            expand: false,
+        };
+        let all = |value: &str| Reply::List((Ok(vec![var(value)]), Ok(Vec::new())));
+        let mut t = Environment::new();
+        let hear = |t: &mut Environment, r: Reply| {
+            t.worker.run(None, move |send| send(r));
+            while t.busy() {
+                t.poll(None);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        hear(&mut t, all("old"));
+        t.select(1);
+        assert_eq!(t.editing.as_ref().unwrap().value.text, "old");
+        // Saved: the answer to that comes before the list.
+        t.editing = None;
+        hear(&mut t, Reply::Saved(Note::Info(String::new())));
+        hear(&mut t, all("new"));
+        assert_eq!(t.editing.as_ref().unwrap().variable(), var("new"));
+        // Changed by another program; what is typed here stays.
+        hear(&mut t, all("newer"));
+        assert_eq!(t.editing.as_ref().unwrap().variable(), var("newer"));
+        t.editing.as_mut().unwrap().value.set("mine");
+        hear(&mut t, all("newest"));
+        assert_eq!(t.editing.as_ref().unwrap().variable(), var("mine"));
     }
 
     #[test]

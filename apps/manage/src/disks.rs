@@ -72,12 +72,14 @@ enum Edit {
     Form(Form),
 }
 
+/// Place of a disk in the list, and of a partition in it.
+type Place = (usize, Option<usize>);
+
 pub struct Disks {
     worker: Worker<Reply>,
     list: Vec<Disk>,
     first: bool,
-    /// Place of the selected disk, and partition of it.
-    selected: Option<(usize, Option<usize>)>,
+    selected: Option<Place>,
     edit: Option<Edit>,
     scroll: f32,
     area: Rect,
@@ -205,6 +207,22 @@ fn widths(sizes: &[u64], room: f32, least: f32, gap: f32) -> Vec<f32> {
             }
         }
     }
+}
+
+/// Where what was at `at` of the list before is now: what is there by then may be another.
+/// (Pure; unit tested.)
+fn again(before: &[Disk], now: &[Disk], at: Place) -> Option<Place> {
+    let old = before.get(at.0)?;
+    let disk = now
+        .iter()
+        .position(|d| d.number == old.number && d.name == old.name && d.serial == old.serial)?;
+    let part = at.1.and_then(|p| old.parts.get(p)).and_then(|old| {
+        let id = |p: &Part| p.volume.as_ref().map(|v| v.id.clone());
+        now[disk].parts.iter().position(|p| {
+            p.offset == old.offset && (id(p) == id(old) || id(p).is_none() || id(old).is_none())
+        })
+    });
+    Some((disk, part))
 }
 
 impl Disks {
@@ -725,17 +743,21 @@ impl Tool for Disks {
         for r in self.worker.poll() {
             match r {
                 Reply::List(list) => {
-                    self.first = false;
-                    self.list = list;
-                    // What was selected may be gone.
-                    if let Some((d, p)) = self.selected {
-                        let parts = self.list.get(d).map(|d| d.parts.len());
-                        match parts {
-                            None => self.selected = None,
-                            Some(n) if p.is_some_and(|p| p >= n) => self.selected = Some((d, None)),
-                            _ => {}
+                    let before = std::mem::replace(&mut self.list, list);
+                    // The same disk and part as before, wherever they are in the list now.
+                    let same = self.selected.and_then(|at| again(&before, &self.list, at));
+                    let part = |s: Option<Place>| s.map(|s| s.1.is_some());
+                    if part(same) != part(self.selected) {
+                        // A name or a letter must not go to another one. (A form knows itself
+                        // what it is for.)
+                        self.armed.clear();
+                        if !matches!(self.edit, Some(Edit::Form(_))) {
+                            self.edit = None;
                         }
-                    } else if !self.list.is_empty() {
+                    }
+                    self.selected = same;
+                    self.first = false;
+                    if same.is_none() && !self.list.is_empty() {
                         // The disk Windows is on.
                         let of_windows = |d: &Disk| {
                             let mut all = d.parts.iter().filter_map(|p| p.volume.as_ref());
@@ -1036,6 +1058,55 @@ impl Tool for Disks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_selected_stays_so_when_disks_come_and_go() {
+        let part = |offset: u64, volume: &str| Part {
+            number: 1,
+            offset,
+            size: 100,
+            kind: PartKind::Data,
+            volume: (!volume.is_empty()).then(|| Volume {
+                id: volume.into(),
+                paths: Vec::new(),
+                label: String::new(),
+                fs: "NTFS".into(),
+                free: 0,
+                total: 0,
+                system: false,
+            }),
+        };
+        let disk = |number, serial: &str, parts| Disk {
+            number,
+            name: "Maker Model".into(),
+            serial: serial.into(),
+            bus: "USB",
+            ssd: None,
+            removable: false,
+            size: 1000,
+            style: Style::Gpt,
+            parts,
+            health: Default::default(),
+        };
+        let a = disk(0, "a", vec![part(10, "v1"), part(200, "v2")]);
+        let b = disk(2, "b", vec![part(10, "v3")]);
+        let before = [a.clone(), b.clone()];
+        // Another disk comes between them; a partition goes.
+        let c = disk(1, "c", vec![part(10, "v4")]);
+        let now = [a.clone(), c.clone(), b.clone()];
+        assert_eq!(again(&before, &now, (1, Some(0))), Some((2, Some(0))));
+        assert_eq!(again(&before, &now, (1, None)), Some((2, None)));
+        let mut less = a.clone();
+        less.parts.remove(0);
+        assert_eq!(again(&before, &[less], (0, Some(1))), Some((0, Some(0))));
+        // Unplugged, or another under its number: not that one.
+        assert_eq!(again(&before, &[a.clone(), c], (1, Some(0))), None);
+        let other = disk(2, "x", vec![part(10, "v3")]);
+        assert_eq!(again(&before, &[a.clone(), other], (1, Some(0))), None);
+        let mut other = b.clone();
+        other.parts[0] = part(10, "v9");
+        assert_eq!(again(&before, &[a, other], (1, Some(0))), Some((1, None)));
+    }
 
     #[test]
     fn bars_fill_their_room() {
