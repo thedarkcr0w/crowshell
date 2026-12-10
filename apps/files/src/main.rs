@@ -6163,6 +6163,9 @@ impl WindowHandler for App {
                 {
                     self.again = self.model.path_at(k).cloned();
                 }
+                if let Some(Hit::Tab(_)) = hit {
+                    win.set_capture();
+                }
                 // It is seen at once which one was clicked.
                 if let Some(Hit::Row(k)) = hit
                     && plain
@@ -6450,6 +6453,9 @@ impl WindowHandler for App {
                 if self.edge.is_some() && m.wparam & 0x1 == 0 {
                     self.release_edge(win);
                 }
+                if m.wparam & 0x1 != 0 && self.drag_tab(win, Self::point(win, &m)) {
+                    return Some(0);
+                }
                 if self.move_edge(win, Self::point(win, &m).0) {
                     return Some(0);
                 }
@@ -6591,6 +6597,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_LBUTTONUP if self.release_bar(win) || self.release_edge(win) => Some(0),
+            WM_LBUTTONUP if self.drop_tab(win, Self::point(win, &m)) => Some(0),
             WM_SETCURSOR if matches!(self.model.hover, Some(Hit::Edge(_))) => {
                 crow_win32::cursor::set(crow_win32::cursor::Cursor::Horizontal);
                 Some(1)

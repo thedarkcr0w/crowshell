@@ -10,7 +10,7 @@ use crow_win32::{Win, copying, dpi, files, shell};
 
 use crate::fileops::{self, Undo};
 use crate::options::ViewMode;
-use crate::{App, Model, Nav, folder_label, goto, open_terminal, pathbar, tick};
+use crate::{App, Hit, Model, Nav, folder_label, goto, open_terminal, pathbar, tick};
 
 const VK_F3: u16 = 0x72;
 const VK_F11: u16 = 0x7A;
@@ -244,6 +244,44 @@ impl App {
         self.show_menu(win, entries, at, menu::Placement::AtCursor);
     }
 
+    /// A tab is dragged along the others: they make room. Whether one is.
+    pub(crate) fn drag_tab(&mut self, win: Win, (x, y): (f32, f32)) -> bool {
+        let Some(Hit::Tab(i)) = self.down else {
+            return false;
+        };
+        let m = &mut self.model;
+        let (rects, _) = m.tab_rects(Self::size(win));
+        let Some(own) = rects.get(i) else {
+            return false;
+        };
+        let near = (y - own.y - own.h / 2.0).abs() < 2.0 * own.h;
+        let to = rects.iter().position(|r| (r.x..r.right()).contains(&x));
+        if let Some(to) = to.filter(|to| near && *to != i) {
+            m.move_tab(i, to);
+            self.down = Some(Hit::Tab(to));
+            win.invalidate();
+        }
+        true
+    }
+
+    /// The button goes up with a tab: out of the window, it gets one of its own. Whether it
+    /// did.
+    pub(crate) fn drop_tab(&mut self, win: Win, (x, y): (f32, f32)) -> bool {
+        let Some(Hit::Tab(i)) = self.down else {
+            return false;
+        };
+        win.release_capture();
+        let (w, h) = Self::size(win);
+        const FAR: f32 = 30.0;
+        let out = x < -FAR || y < -FAR || x > w + FAR || y > h + FAR;
+        if !out || self.model.tabs.len() < 2 {
+            return false;
+        }
+        self.down = None;
+        self.tab_asked = i;
+        self.on_tab_pick(win, MI_TAB_WINDOW)
+    }
+
     /// A pick from that menu: whether it was one.
     pub(crate) fn on_tab_pick(&mut self, win: Win, id: usize) -> bool {
         let i = self.tab_asked;
@@ -320,12 +358,30 @@ impl App {
 }
 
 impl Model {
+    /// Puts a tab at another place among them.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        let t = self.tabs.remove(from);
+        self.tabs.insert(to, t);
+        self.active = match self.active {
+            a if a == from => to,
+            a if from < a && a <= to => a - 1,
+            a if to <= a && a < from => a + 1,
+            a => a,
+        };
+    }
+
     /// The filter field has the keyboard.
     pub(crate) fn begin_search(&mut self) {
         self.searching = true;
         if let Some(p) = &mut self.pick {
             p.typing = false;
         }
+    }
+
+    /// For the tests.
+    #[cfg(test)]
+    fn tab_names(&self) -> Vec<String> {
+        (0..self.tabs.len()).map(|i| self.tab_title(i)).collect()
     }
 
     /// One more character in the filter field.
@@ -336,6 +392,7 @@ impl Model {
 
     /// What is in the filter field has changed.
     pub(crate) fn queried(&mut self) {
+        // (What is selected may not be among what is found.)
         self.selected = None;
         self.marked.clear();
         self.scroll = 0.0;
@@ -344,5 +401,28 @@ impl Model {
             self.reload();
         }
         self.refresh_view();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_change_places() {
+        let mut m = Model::empty().unwrap();
+        m.cwd = "Z:\\a".into();
+        for n in ["d", "c", "b"] {
+            m.new_tab(format!("Z:\\{n}").into(), false);
+        }
+        assert_eq!(m.tab_names(), ["a", "b", "c", "d"]);
+        m.move_tab(0, 2);
+        assert_eq!((m.tab_names().concat(), m.active), ("bcad".into(), 2));
+        m.move_tab(3, 0);
+        assert_eq!((m.tab_names().concat(), m.active), ("dbca".into(), 3));
+        m.move_tab(0, 1);
+        assert_eq!((m.tab_names().concat(), m.active), ("bdca".into(), 3));
+        m.move_tab(0, 3);
+        assert_eq!((m.tab_names().concat(), m.active), ("dcab".into(), 2));
     }
 }
