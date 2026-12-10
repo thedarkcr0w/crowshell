@@ -93,8 +93,7 @@ if ($Uninstall) {
     return
 }
 
-# The dock may be running from target\release, which would lock its file during the build.
-Stop-Dock
+# Built before the dock is closed: a build that fails leaves everything running.
 
 if (-not $NoBuild) {
     Write-Host 'Building the release...'
