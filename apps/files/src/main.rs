@@ -69,6 +69,7 @@
 
 mod analyze;
 mod analyze_view;
+mod archive;
 mod deep;
 mod desk;
 mod desk_menu;

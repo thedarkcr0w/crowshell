@@ -200,6 +200,12 @@ pub fn open(target: &str) -> crate::Result<()> {
     run(target, "")
 }
 
+/// Whether a file opens in CrowShell's Files when it is opened: an archive, which Files shows
+/// as a folder, where Windows has only Explorer for it and the user chose no program.
+pub fn opens_in_files(path: &str) -> bool {
+    crate::explorerless::in_files(path)
+}
+
 /// Runs `program` with `args` (a command line split by the caller), as the shell would; the
 /// program may ask for elevation itself. Nothing that is run or opened starts Explorer:
 /// `explorerless` says what opens instead.

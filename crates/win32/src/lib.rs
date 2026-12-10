@@ -19,6 +19,7 @@ pub mod capture;
 pub mod cardlights;
 pub mod certificates;
 pub mod child;
+pub mod cipher;
 pub mod cleartype;
 pub mod clipboard;
 pub mod clock;
