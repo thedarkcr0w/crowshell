@@ -244,8 +244,8 @@ static LIST: &[Design] = &[
         Music,
         "edge",
         "Edge",
-        "A wide strip along the bottom of the display.",
-        &[],
+        "Along the bottom of the display. Clicks go through it: change it with Edit layout.",
+        &[("through", "yes")],
     ),
     only(Kind::Playing, Music),
     of(

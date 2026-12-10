@@ -23,7 +23,7 @@ use crate::moving::{Brush, Moving, Spot};
 use crate::options::Control;
 use crate::spectrum::{Manner, Spectrum};
 use crate::store::Opts;
-use crate::style::{self, color, face, parse_color};
+use crate::style::{self, Ink, color, face, parse_color};
 
 /// The thread began to draw, or stopped.
 const BEGAN: u32 = TOLD;
@@ -75,6 +75,8 @@ struct Setup {
     title: String,
     artist: String,
     spot: Spot,
+    /// It is light behind it, and the color is nobody's choice.
+    dark: bool,
 }
 
 impl Setup {
@@ -125,6 +127,7 @@ impl Setup {
             title: String::new(),
             artist: String::new(),
             spot: Spot::default(),
+            dark: false,
         }
     }
 
@@ -132,8 +135,20 @@ impl Setup {
     fn ends(&self) -> (Color, Color) {
         match (self.colors, self.covers) {
             (Colors::Cover, Some(c)) => c,
-            _ => (self.color, self.fade.unwrap_or(self.color)),
+            _ => (self.main(), self.fade.unwrap_or(self.main())),
         }
+    }
+
+    fn main(&self) -> Color {
+        match self.dark {
+            true => Color::rgba(26, 28, 34, 1.0),
+            false => self.color,
+        }
+    }
+
+    /// What stands out from it, for shadows.
+    fn other(&self, a: f32) -> Color {
+        if self.dark { white(a) } else { black(a) }
     }
 
     fn rainbow(&self) -> bool {
@@ -147,7 +162,7 @@ impl Design {
         match self {
             Design::Bars => ((460.0, 130.0), 46.0, 35.0),
             Design::Mirror => ((460.0, 150.0), 58.0, 45.0),
-            Design::Circle => ((320.0, 320.0), 96.0, 55.0),
+            Design::Circle => ((320.0, 320.0), 72.0, 50.0),
             Design::Wave => ((520.0, 130.0), 40.0, 80.0),
             Design::Dots => ((440.0, 132.0), 32.0, 30.0),
             Design::Stage => ((600.0, 250.0), 60.0, 40.0),
@@ -405,7 +420,7 @@ fn draw_bars(c: &mut Canvas<'_>, set: &Setup, now: &Now<'_>, at: Rect, around: b
     let a = now.alpha;
     // A soft edge, so that it reads on any wallpaper.
     let edge: Vec<Rect> = rects.iter().map(|r| r.inset(-1.0, -1.0)).collect();
-    c.fill_round_rects_paint(&edge, radius + 1.0, &Paint::Flat(black(0.16 * a)));
+    c.fill_round_rects_paint(&edge, radius + 1.0, &Paint::Flat(set.other(0.16 * a)));
     if set.rainbow() {
         for (i, r) in rects.iter().enumerate() {
             let k = rainbow(i as f32 / n as f32);
@@ -430,7 +445,7 @@ fn draw_circle(c: &mut Canvas<'_>, set: &Setup, now: &Now<'_>) {
     let n = now.s.bars.len();
     let a = now.alpha;
     let (top, foot) = set.ends();
-    let width = (core::f32::consts::TAU * r0 / (2.0 * n.max(1) as f32) * 0.52).max(2.0);
+    let width = (core::f32::consts::TAU * r0 / (2.0 * n.max(1) as f32) * 0.58).max(2.0);
     // Low tones at the bottom, the same on both sides.
     for (i, v) in now.s.bars.iter().enumerate() {
         let t = (i as f32 + 0.5) / n as f32;
@@ -539,7 +554,12 @@ fn draw_dots(c: &mut Canvas<'_>, set: &Setup, now: &Now<'_>, at: Rect) {
             c.fill_round_rect(dot, r, color.with_alpha(a));
         }
     }
-    c.fill_round_rects_paint(&off, r, &Paint::Flat(white(0.10 * a)));
+    let faint = if set.dark {
+        black(0.12 * a)
+    } else {
+        white(0.10 * a)
+    };
+    c.fill_round_rects_paint(&off, r, &Paint::Flat(faint));
 }
 
 fn draw_stage(c: &mut Canvas<'_>, kit: &Kit, set: &Setup, now: &Now<'_>) {
@@ -565,14 +585,15 @@ fn draw_stage(c: &mut Canvas<'_>, kit: &Kit, set: &Setup, now: &Now<'_>) {
         true => "Nothing is playing",
         false => &set.title,
     };
-    let color = set.color;
+    let color = set.main();
+    let under = set.other(0.45 * a);
     if let Some(l) = style::fitted(kit, shown, &title, w - x) {
-        for (dy, k) in [(1.0, black(0.45 * a)), (0.0, color.with_alpha(a))] {
+        for (dy, k) in [(1.0, under), (0.0, color.with_alpha(a))] {
             c.line_of_text(&l, x - l.ink.x, y + side * 0.47 + dy, &Paint::Flat(k));
         }
     }
     if let Some(l) = style::fitted(kit, &set.artist, &artist, w - x) {
-        for (dy, k) in [(1.0, black(0.45 * a)), (0.0, color.with_alpha(0.85 * a))] {
+        for (dy, k) in [(1.0, under), (0.0, color.with_alpha(0.85 * a))] {
             c.line_of_text(&l, x - l.ink.x, y + side * 0.88 + dy, &Paint::Flat(k));
         }
     }
@@ -636,6 +657,8 @@ fn colors_of(p: &Pixels) -> Option<(Color, Color)> {
 
 pub struct Visual {
     setup: Setup,
+    /// Only whether it is dark behind it is of use here.
+    ink: Ink,
     media: Option<Media>,
     song: Option<NowPlaying>,
     live: Option<Live>,
@@ -649,6 +672,7 @@ impl Visual {
     pub fn new(_kit: &Kit, opts: &Opts) -> Self {
         Self {
             setup: Setup::read(opts),
+            ink: Ink::read(opts, ("white", "accent", style::Shade::None)),
             media: None,
             song: None,
             live: None,
@@ -663,9 +687,10 @@ impl Visual {
         let Some(l) = &self.live else { return };
         {
             let mut s = l.state.setup();
-            let spot = s.spot;
+            let (spot, dark) = (s.spot, s.dark);
             *s = Setup {
                 spot,
+                dark,
                 ..self.setup.clone()
             };
         }
@@ -727,10 +752,12 @@ impl Gadget for Visual {
     fn draw(&self, c: &mut Canvas<'_>, kit: &Kit, _look: Look) {
         if let Some(l) = &self.live {
             // The picture's window draws it, where this one is.
-            l.state.setup().spot = Spot {
+            let mut s = l.state.setup();
+            s.spot = Spot {
                 origin: c.origin(),
                 dpi: c.dpi(),
             };
+            s.dark = self.ink.dark && self.ink.plain;
             return;
         }
         let Some(s) = &self.sample else { return };
@@ -740,11 +767,19 @@ impl Gadget for Visual {
             cover: self.cover.as_ref(),
             alpha: 1.0,
         };
-        paint(c, kit, &self.setup, &now);
+        let setup = Setup {
+            dark: self.ink.dark && self.ink.plain,
+            ..self.setup.clone()
+        };
+        paint(c, kit, &setup, &now);
     }
 
     fn solid(&self) -> bool {
         true
+    }
+
+    fn ink(&mut self) -> Option<&mut Ink> {
+        Some(&mut self.ink)
     }
 
     fn start(&mut self, cx: &mut Cx<'_>) {
@@ -822,6 +857,7 @@ impl Gadget for Visual {
             artist: old.artist,
             ..s
         };
+        self.ink = Ink::read(cx.opts, ("white", "accent", style::Shade::None));
         self.listen(cx);
         self.tell();
         cx.redraw = true;

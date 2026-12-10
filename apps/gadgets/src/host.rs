@@ -220,7 +220,7 @@ impl Host {
     fn look_behind(&self, win: Win) {
         let wants = self.shared.store.borrow().items.iter().any(|(_, i)| {
             use Kind::*;
-            matches!(i.kind, Time | Month | Song | Words | Strip)
+            matches!(i.kind, Time | Month | Song | Words | Strip | Visual)
         });
         if wants && !self.shared.hidden {
             crate::behind::look(win, BEHIND);

@@ -206,10 +206,15 @@ impl Gadget for Launcher {
             // Its name, below or beside.
             let r = self.at(i as usize);
             let n = name(p);
-            let tw = kit.measure(&n, Type::text(12.0)).min(220.0) + 20.0;
+            let tw = kit.measure(&n, Type::text(12.0)).min(w + 30.0) + 20.0;
             let tip = match self.tall {
                 true => return,
-                false => Rect::new(r.x + r.w / 2.0 - tw / 2.0, h + 4.0, tw, 24.0),
+                false => {
+                    // Within what its window has room for.
+                    let x = r.x + r.w / 2.0 - tw / 2.0;
+                    let x = x.min(w + 30.0 - tw).max(-30.0);
+                    Rect::new(x, h + 4.0, tw, 24.0)
+                }
             };
             c.fill_round_rect(tip, 8.0, Color::rgba(24, 26, 32, 0.94));
             let t = Type::text(12.0).center();

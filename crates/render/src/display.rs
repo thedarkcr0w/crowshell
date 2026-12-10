@@ -7,9 +7,11 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/direct2d/drop-shadow>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/d2d1_1/nn-d2d1_1-id2d1commandlist>
 
+use core::mem::ManuallyDrop;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP,
 };
+
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1Shadow, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
@@ -17,6 +19,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,
     D2D1_SHADOW_PROP_COLOR, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Brush, ID2D1DeviceContext,
     ID2D1GradientStopCollection, ID2D1Image, ID2D1RenderTarget,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    ID2D1Factory, ID2D1Geometry,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH,
@@ -377,6 +383,36 @@ impl Canvas<'_> {
             if let Ok(b) = self.rt.CreateRadialGradientBrush(&props, None, &stops) {
                 self.rt.FillEllipse(&e, &b);
             }
+        }
+    }
+
+    /// Runs `f` with drawing clipped to a rounded rectangle.
+    pub fn clip_round(&mut self, r: Rect, radius: f32, f: impl FnOnce(&mut Self)) {
+        // SAFETY: between BeginDraw and EndDraw; the layer is popped as `f` cannot unwind;
+        // the geometry lives until then, and is let go of once.
+        unsafe {
+            let shape = (|| {
+                let factory: ID2D1Factory = self.rt.GetFactory()?;
+                let g = factory.CreateRoundedRectangleGeometry(&crate::rounded(r, radius))?;
+                g.cast::<ID2D1Geometry>()
+            })();
+            let Ok(shape) = shape else {
+                return self.clip(r, f);
+            };
+            let p = D2D1_LAYER_PARAMETERS {
+                contentBounds: r.d2d(),
+                geometricMask: ManuallyDrop::new(Some(shape)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            self.queue(100);
+            self.rt.PushLayer(&p, None);
+            f(self);
+            self.rt.PopLayer();
+            drop(ManuallyDrop::into_inner(p.geometricMask));
         }
     }
 

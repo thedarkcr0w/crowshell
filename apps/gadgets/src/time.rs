@@ -703,7 +703,7 @@ impl Time {
             let r = Rect::new(i as f32 * (CARD.0 + 12.0), 0.0, CARD.0, CARD.1);
             let half = r.h / 2.0;
             let mid = r.y + half;
-            c.shadow(r, 14.0, 3.0, 14.0, black(0.42));
+            style::shadow(c, r, 14.0, 22.0, 0.55);
             let (new, old) = (&self.cards[i], &self.old[i]);
             let card = |c: &mut Canvas<'_>, s: &str| self.draw_card(c, kit, &f, r, s);
             let top = Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, half + 1.0);
@@ -756,7 +756,7 @@ impl Time {
         let hour = f32::from(h) + f32::from(m) / 60.0;
         let r = Rect::new(0.0, 0.0, SKY.0, SKY.1);
         let (a, b) = sky(hour);
-        c.shadow(r, 22.0, 4.0, 18.0, black(0.36));
+        style::shadow(c, r, 22.0, 24.0, 0.45);
         c.fill_round_rect_vgradient(r, 22.0, a, b);
         // The sun's way over the day, the moon's over the night.
         let day = (6.0..19.0).contains(&hour);
@@ -770,7 +770,7 @@ impl Time {
             r.w * 0.76 + a.sin() * (r.w * 0.24 - 34.0),
             r.h + 4.0 - a.cos() * (r.h - 38.0),
         );
-        c.clip(r, |c| {
+        c.clip_round(r, 22.0, |c| {
             if !day {
                 for i in 0..26u32 {
                     let x = (i * 37 % 101) as f32 / 101.0 * r.w;
