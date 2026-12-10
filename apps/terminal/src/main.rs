@@ -223,6 +223,10 @@ struct Model {
     font_size: f32,
     mono: TextStyle,
     mono_bold: TextStyle,
+    /// For symbols wider than the one column they get.
+    mono_small: TextStyle,
+    /// Whether a symbol is such a one (measured once).
+    oversize: std::cell::RefCell<std::collections::HashMap<char, bool>>,
     ui: TextStyle,
     ui_bold: TextStyle,
     glyph: TextStyle,
@@ -328,6 +332,8 @@ impl Model {
             mono: r
                 .text_style("Cascadia Mono", DEFAULT_FONT, WEIGHT_NORMAL, Align::Leading)?
                 .untrimmed()?,
+            mono_small: r.text_style("Cascadia Mono", 8.0, WEIGHT_NORMAL, Align::Center)?,
+            oversize: Default::default(),
             mono_bold: r
                 .text_style("Cascadia Mono", DEFAULT_FONT, WEIGHT_BOLD, Align::Leading)?
                 .untrimmed()?,
@@ -364,8 +370,16 @@ impl Model {
             "Consolas"
         };
         let r = &self.renderer;
-        self.mono = r.text_style(family, size, WEIGHT_NORMAL, Align::Leading)?;
-        self.mono_bold = r.text_style(family, size, WEIGHT_BOLD, Align::Leading)?;
+        self.mono = r
+            .text_style(family, size, WEIGHT_NORMAL, Align::Leading)?
+            .untrimmed()?;
+        self.mono_bold = r
+            .text_style(family, size, WEIGHT_BOLD, Align::Leading)?
+            .untrimmed()?;
+        self.mono_small = r
+            .text_style(family, size * 0.58, WEIGHT_NORMAL, Align::Center)?
+            .untrimmed()?;
+        self.oversize.borrow_mut().clear();
         self.font_size = size;
         let sample = utf16(&"M".repeat(40));
         self.cell_w = (r.measure(&sample, &self.mono) / 40.0).max(1.0);
@@ -894,12 +908,21 @@ impl Model {
                     next += n.wide.max(1) as usize;
                 }
                 let room = (next - x) as f32 * cw;
-                c.text(
-                    &utf16(&text),
-                    style,
-                    Rect::new(cx, ry, room + cw, ch),
-                    color,
-                );
+                let units = utf16(&text);
+                let over = cell.wide == 0
+                    && *self
+                        .oversize
+                        .borrow_mut()
+                        .entry(cell.ch)
+                        .or_insert_with(|| {
+                            self.renderer.measure(&utf16(&cell.ch.to_string()), style) > cw * 1.25
+                        });
+                if over {
+                    let at = Rect::new(cx - cw * 0.5, ry, room + cw, ch);
+                    c.text(&units, &self.mono_small, at, color);
+                } else {
+                    c.text(&units, style, Rect::new(cx, ry, room + cw, ch), color);
+                }
                 self.decorate(c, cell.attr.flags, cx, ry, room, color);
                 x = next;
                 continue;
