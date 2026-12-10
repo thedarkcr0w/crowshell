@@ -57,7 +57,9 @@ pub struct View {
     pub size: f32,
     pub wrap: bool,
     pub numbers: bool,
-    family: &'static str,
+    family: String,
+    /// What it is as long as none was chosen.
+    usual: &'static str,
     style: TextStyle,
     number: TextStyle,
     row: f32,
@@ -101,7 +103,8 @@ impl View {
             size: DEFAULT_SIZE,
             wrap: true,
             numbers: false,
-            family,
+            family: family.into(),
+            usual: family,
             style,
             number,
             row,
@@ -117,11 +120,26 @@ impl View {
 
     pub fn set_size(&mut self, r: &Renderer, size: f32) {
         let size = size.clamp(*SIZES.start(), *SIZES.end());
-        if let Ok((style, number, row, char_w)) = styles(r, self.family, size) {
+        if let Ok((style, number, row, char_w)) = styles(r, &self.family, size) {
             (self.style, self.number, self.row, self.char_w) = (style, number, row, char_w);
             self.size = size;
             self.forget();
         }
+    }
+
+    pub fn set_font(&mut self, r: &Renderer, family: &str) {
+        self.family = family.into();
+        self.set_size(r, self.size);
+        self.widest = 0.0;
+    }
+
+    pub fn family(&self) -> &str {
+        &self.family
+    }
+
+    /// The font that was chosen, if it is not the usual one.
+    pub fn font(&self) -> Option<&str> {
+        Some(self.family.as_str()).filter(|f| *f != self.usual)
     }
 
     pub fn row(&self) -> f32 {
@@ -621,6 +639,8 @@ mod tests {
     use super::*;
 
     fn set(s: &str, w: f32, wrap: bool) -> (Renderer, View, Doc) {
+        // As long as its thread.
+        std::mem::forget(crow_win32::com::init_sta());
         let r = Renderer::new().unwrap();
         let mut v = View::new(&r).unwrap();
         v.area = Rect::new(0.0, 0.0, w, 200.0);

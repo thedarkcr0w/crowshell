@@ -5320,7 +5320,7 @@ impl App {
         }
         if id >= MI_FILTER {
             if let Some(p) = &mut self.model.pick {
-                p.filter = id - MI_FILTER;
+                p.choose_kind(id - MI_FILTER);
                 self.model.refresh_view();
                 self.model.selected = None;
                 win.invalidate();

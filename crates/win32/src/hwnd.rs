@@ -165,8 +165,10 @@ impl Hwnd {
         };
         // SAFETY: `wp` has its length set and outlives the call; a stale handle fails.
         unsafe { GetWindowPlacement(self.raw(), &mut wp) }.ok()?;
-        // Workspace coordinates: from the primary display's work area.
-        let origin = crate::monitor::primary().map_or((0, 0), |m| (m.work.left, m.work.top));
+        // Workspace coordinates: moved by what is reserved at the top and left of its display.
+        let origin = crate::monitor::of_window(self).map_or((0, 0), |m| {
+            (m.work.left - m.monitor.left, m.work.top - m.monitor.top)
+        });
         let r = wp.rcNormalPosition;
         let rect = crate::PxRect {
             left: r.left + origin.0,

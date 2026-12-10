@@ -17,7 +17,7 @@ const FILMS: [&str; 12] = [
 ];
 
 /// The same, to choose files from.
-pub const PATTERNS: &str = "*.mp3;*.m4a;*.aac;*.flac;*.wma;*.wav;*.ogg;*.opus;*.mka;*.m3u;*.m3u8;\
+pub const PATTERNS: &str = "*.mp3;*.m4a;*.aac;*.flac;*.wma;*.wav;*.ogg;*.opus;*.mka;*.m3u;*.m3u8;*.wpl;*.pls;\
      *.mp4;*.m4v;*.mkv;*.avi;*.wmv;*.mov;*.webm;*.mpg;*.mpeg;*.m2ts;*.3gp;*.asf";
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -264,10 +264,48 @@ pub fn lists() -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| ["m3u", "m3u8"].contains(&extension(p).as_str()))
+        .filter(|p| is_list(p))
         .collect();
     out.sort();
     out
+}
+
+/// A playlist: ours, Windows Media Player's, or Winamp's.
+pub fn is_list(file: &Path) -> bool {
+    ["m3u", "m3u8", "wpl", "pls"].contains(&extension(file).as_str())
+}
+
+/// The files Windows Media Player's list names: `<media src="..\a &amp; b.mp3"/>`.
+fn named_in_wpl(text: &str) -> Vec<String> {
+    let media = text.split("<media").skip(1);
+    media
+        .filter_map(|m| {
+            let m = &m[..m.find('>')?];
+            let m = m[m.find("src")? + 3..].trim_start().strip_prefix('=')?;
+            let m = m.trim_start();
+            let quote = m.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let m = &m[1..];
+            Some(&m[..m.find(quote)?])
+        })
+        .map(|s| {
+            let s = s.replace("&lt;", "<").replace("&gt;", ">");
+            let s = s.replace("&quot;", "\"").replace("&apos;", "'");
+            s.replace("&#39;", "'").replace("&amp;", "&")
+        })
+        .collect()
+}
+
+/// The files Winamp's list names: `File1=a.mp3`.
+fn named_in_pls(text: &str) -> Vec<String> {
+    let line = |l: &str| {
+        let (k, v) = l.split_once('=')?;
+        let k = k.trim().to_lowercase();
+        let n = k.strip_prefix("file")?;
+        n.parse::<u32>().ok().map(|n| (n, v.trim().to_string()))
+    };
+    let mut all: Vec<(u32, String)> = text.lines().filter_map(line).collect();
+    all.sort_by_key(|f| f.0);
+    all.into_iter().map(|f| f.1).collect()
 }
 
 /// The files a list names.
@@ -278,10 +316,19 @@ pub fn read_list(file: &Path) -> Vec<PathBuf> {
     // Older programs write the names as Windows' code page has them.
     let text = crate::subtitles::text_of(&bytes);
     let dir = file.parent().unwrap_or(Path::new(""));
-    text.trim_start_matches('\u{FEFF}')
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    let names = match extension(file).as_str() {
+        "wpl" => named_in_wpl(&text),
+        "pls" => named_in_pls(&text),
+        _ => text
+            .trim_start_matches('\u{FEFF}')
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(String::from)
+            .collect(),
+    };
+    names
+        .into_iter()
         .map(|l| dir.join(l.replace('/', "\\")))
         .collect()
 }
@@ -315,6 +362,17 @@ pub fn write_list(name: &str, songs: &[PathBuf]) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_of_other_programs() {
+        let wpl = r#"<?wpl version="1.0"?><smil><body><seq>
+            <media src="..\A &amp; B\It&apos;s.mp3" tid="{1}"/>
+            <media albumTitle="x" src='C:\c.wma'/><media/></seq></body></smil>"#;
+        assert_eq!(named_in_wpl(wpl), [r"..\A & B\It's.mp3", r"C:\c.wma"]);
+        let pls = "[playlist]\nFile2=b.mp3\nTitle1=One\nFile1 = a=1.mp3\nNumberOfEntries=2";
+        assert_eq!(named_in_pls(pls), ["a=1.mp3", "b.mp3"]);
+        assert!(is_list(Path::new("x.WPL")) && !is_list(Path::new("x.mp3")));
+    }
 
     #[test]
     fn songs_are_kept_as_lines() {

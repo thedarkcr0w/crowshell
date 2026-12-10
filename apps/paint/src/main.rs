@@ -7,9 +7,11 @@
 //!
 //! Keys: P pencil, B brush, I pen, M marker, Y spray, F fill, T text, E eraser, K pick a color,
 //! S select, L line, R rectangle, O ellipse; [ and ] the size, X swaps the colors; Ctrl+Z/Y,
-//! X/C/V/A, N/O/S, Shift+S; Ctrl+wheel, Ctrl+plus and minus zoom, Ctrl+1 100 %, Ctrl+0 all of
-//! it; Space or the middle button and the mouse move the picture about; Ctrl+R turns it.
-//! Shift while drawing: straight lines, squares and circles.
+//! X/C/V/A, N/O/S, Shift+S; Ctrl+wheel, Ctrl+plus and minus (or Page Up and Down) zoom, Ctrl+1
+//! 100 %, Ctrl+0 all of it; Space or the middle button and the mouse move the picture about;
+//! Ctrl+R turns it, Ctrl+W resizes, Ctrl+Shift+X crops, Ctrl+Shift+I inverts the colors.
+//! Shift while drawing: straight lines, squares and circles. Ctrl while a selection is dragged
+//! leaves a copy where it was.
 //!
 //! ```text
 //! crowshell-paint [picture]
@@ -35,7 +37,7 @@ use crow_render::{
 };
 use crow_theme::window::BORDER;
 use crow_theme::{ACCENT, AMBER, FAINT, MUTED, TEXT};
-use crow_ui::app::field::{Field, to_byte, to_unit};
+use crow_ui::app::field::{Field, to_byte, to_unit, word_after, word_before};
 use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, SCRIM, Ui, utf16};
 use crow_ui::draft::Draft;
 use crow_ui::menu::Entry;
@@ -108,6 +110,9 @@ const C_REPLACE: usize = 25;
 const C_NOTHING: usize = 26;
 const C_TURN: usize = 30;
 const C_FONT: usize = 50;
+const C_RECENT: usize = 100;
+/// So many pictures of late are listed.
+const RECENT: usize = 10;
 
 const T_SPRAY: usize = 1;
 const T_NOTE: usize = 2;
@@ -304,11 +309,69 @@ enum What {
     Text(TextBox),
 }
 
+#[derive(Default)]
 struct TextBox {
     text: String,
     caret: usize,
+    /// The selection's other end.
+    anchor: usize,
+    /// What the text was, for Ctrl+Z.
+    past: Vec<(String, usize)>,
+    /// The last change was typing.
+    typing: bool,
     raster: Option<Raster>,
     style: Option<TextStyle>,
+}
+
+impl TextBox {
+    fn selection(&self) -> (usize, usize) {
+        (self.caret.min(self.anchor), self.caret.max(self.anchor))
+    }
+
+    fn go(&mut self, to: usize, select: bool) {
+        self.caret = to;
+        if !select {
+            self.anchor = to;
+        }
+        self.typing = false;
+    }
+
+    /// Types something in place of what is selected.
+    fn insert(&mut self, s: &str) {
+        let (a, b) = self.selection();
+        if a == b && s.is_empty() {
+            return;
+        }
+        // What is typed in one go is taken back in one go.
+        let typing = a == b && s.chars().count() == 1 && s != "\n";
+        if !(typing && self.typing) {
+            self.past.push((self.text.clone(), self.caret));
+        }
+        self.typing = typing;
+        self.text.replace_range(a..b, s);
+        self.caret = a + s.len();
+        self.anchor = self.caret;
+    }
+
+    /// Takes the last change of the text back; whether there was one.
+    fn undo(&mut self) -> bool {
+        let Some((text, caret)) = self.past.pop() else {
+            return false;
+        };
+        self.text = text;
+        self.go(caret, false);
+        true
+    }
+
+    fn before(&self) -> usize {
+        let before = self.text[..self.caret].char_indices().next_back();
+        before.map_or(0, |(i, _)| i)
+    }
+
+    fn after(&self) -> usize {
+        let c = self.text[self.caret..].chars().next();
+        c.map_or(self.caret, |c| self.caret + c.len_utf8())
+    }
 }
 
 impl Float {
@@ -370,6 +433,7 @@ enum Drag {
 }
 
 /// A card over the window.
+#[allow(clippy::large_enum_variant)] // there is one
 enum Over {
     None,
     /// The color being mixed: hue, saturation, value.
@@ -469,9 +533,13 @@ struct Paint {
     shrunk: bool,
     /// It was not saved the last time.
     recovered: bool,
+    /// What was saved here last.
+    written: Option<PathBuf>,
     /// Where what is not saved is kept, how often it was, what of it ([`Raster::changes`]),
     /// and whether it will be soon.
     dir: Option<PathBuf>,
+    /// The pictures of late, as the menu lists them.
+    recent: Vec<PathBuf>,
     draft: Option<Draft>,
     drafts: u64,
     drafted: Option<u64>,
@@ -547,6 +615,15 @@ fn is_writable(p: &Path) -> bool {
         .any(|w| e.eq_ignore_ascii_case(w))
 }
 
+/// What Paint can write, though not without a thought: a GIF has few colors, and what there
+/// was may have moved, or had more pages.
+fn is_other(p: &Path) -> bool {
+    let e = p.extension().unwrap_or_default().to_string_lossy();
+    ["gif", "tif", "tiff"]
+        .iter()
+        .any(|w| e.eq_ignore_ascii_case(w))
+}
+
 impl Paint {
     fn new(r: &Renderer, opening: Option<PathBuf>) -> crow_win32::Result<Self> {
         let mut img = r.raster(NEW.0, NEW.1)?;
@@ -593,7 +670,9 @@ impl Paint {
             opening,
             shrunk: false,
             recovered: false,
+            written: None,
             dir: None,
+            recent: Vec::new(),
             draft: None,
             drafts: 0,
             drafted: None,
@@ -1440,7 +1519,7 @@ impl Paint {
         self.img = img;
         self.small = None;
         self.path = path;
-        (self.shrunk, self.recovered) = (false, false);
+        (self.shrunk, self.recovered, self.written) = (false, false, None);
         (self.undo, self.redo) = (Vec::new(), Vec::new());
         (self.saved, self.forgotten) = (Some(0), 0);
         (self.float, self.sel, self.stroke) = (None, None, None);
@@ -1459,6 +1538,29 @@ impl Paint {
         });
         if cx.win.is_none() {
             self.ready(cx);
+        }
+    }
+
+    /// The pictures opened and saved of late, the last one first; every window of Paint adds
+    /// to them.
+    fn of_late(&self) -> Vec<PathBuf> {
+        let file = self.dir.as_ref().map(|d| d.join("recent"));
+        let text = file.and_then(|f| std::fs::read_to_string(f).ok());
+        let all = text.unwrap_or_default();
+        all.lines().take(RECENT).map(PathBuf::from).collect()
+    }
+
+    fn remember(&self, p: &Path) {
+        let Some(dir) = &self.dir else { return };
+        let mut all = self.of_late();
+        all.retain(|o| !o.as_os_str().eq_ignore_ascii_case(p));
+        all.insert(0, p.to_path_buf());
+        all.truncate(RECENT);
+        let text: String = all.iter().map(|p| format!("{}\n", p.display())).collect();
+        let kept = std::fs::create_dir_all(dir)
+            .and_then(|()| crow_win32::saving::whole_with(&dir.join("recent"), text.as_bytes()));
+        if let Err(e) = kept {
+            eprintln!("recent pictures: {e}");
         }
     }
 
@@ -1488,7 +1590,8 @@ impl Paint {
 
     fn save(&mut self, cx: &mut Cx<'_>) {
         let fits = !self.shrunk;
-        match self.path.clone().filter(|p| fits && is_writable(p)) {
+        let ours = |p: &PathBuf| is_writable(p) || self.written.as_ref() == Some(p);
+        match self.path.clone().filter(|p| fits && ours(p)) {
             Some(p) => self.save_to(cx, p),
             None => self.ask_where(cx),
         }
@@ -1511,6 +1614,8 @@ impl Paint {
                 ("PNG", "*.png"),
                 ("JPEG", "*.jpg;*.jpeg"),
                 ("Bitmap", "*.bmp"),
+                ("GIF (256 colors)", "*.gif"),
+                ("TIFF", "*.tif;*.tiff"),
             ];
             let p = crow_win32::pick::save(owner, &kinds, folder.as_deref(), &name, "png");
             Some(Done::SaveTo(p))
@@ -1540,6 +1645,7 @@ impl Paint {
                     self.busy = None;
                     match r.and_then(|p| cx.r.raster_from(&p).map_err(|e| e.message())) {
                         Ok(i) => {
+                            self.remember(&path);
                             self.fresh(i, Some(path));
                             self.shrunk = shrunk;
                             if shrunk {
@@ -1557,10 +1663,11 @@ impl Paint {
                 }
                 Done::Chosen(p) => self.open(cx, p),
                 Done::SaveTo(Some(p)) => {
-                    if is_writable(&p) {
+                    if is_writable(&p) || is_other(&p) {
                         self.save_to(cx, p);
                     } else {
-                        self.say(cx, "Paint saves as PNG, JPEG or BMP", true);
+                        self.then = None;
+                        self.say(cx, "Paint saves as PNG, JPEG, BMP, GIF or TIFF", true);
                     }
                 }
                 Done::SaveTo(None) => self.then = None,
@@ -1568,6 +1675,8 @@ impl Paint {
                     self.busy = None;
                     match r {
                         Ok(()) => {
+                            self.remember(&path);
+                            self.written = Some(path.clone());
                             self.path = Some(path);
                             self.saved = Some(step);
                             (self.shrunk, self.recovered) = (false, false);
@@ -1684,6 +1793,11 @@ impl Paint {
                     self.zoom_fit();
                 }
             }
+            c if (C_RECENT..C_RECENT + RECENT).contains(&c) => {
+                if let Some(p) = self.recent.get(c - C_RECENT).cloned() {
+                    self.first_save(cx, Then::Open(p));
+                }
+            }
             c if (C_FONT..C_FONT + FONTS.len()).contains(&c) => {
                 self.font = c - C_FONT;
                 self.new_text(cx.r);
@@ -1707,22 +1821,18 @@ impl Paint {
             }
             return;
         }
-        match crow_win32::clipboard::read(win) {
-            Some(crow_win32::clipboard::Clip::Dib(d)) => match cx.r.decode_dib(&d) {
-                Ok(p) => self.paste(cx.r, &p),
-                Err(e) => self.say(cx, format!("Can't paste it: {}", e.message()), true),
-            },
-            Some(crow_win32::clipboard::Clip::Text(t)) => {
-                if let Some(Float {
-                    kind: What::Text(b),
-                    ..
-                }) = &mut self.float
-                {
-                    let t = t.replace("\r\n", "\n").replace('\r', "\n");
-                    b.text.insert_str(b.caret, &t);
-                    b.caret += t.len();
-                    self.new_text(cx.r);
-                }
+        let text = || crow_win32::clipboard::get_text(win).filter(|t| !t.trim().is_empty());
+        if self.text_box().is_some()
+            && let Some(t) = text()
+        {
+            return self.type_text(cx, &t.replace("\r\n", "\n").replace('\r', "\n"));
+        }
+        // A table is on the clipboard as a text and as a picture: here it is the picture.
+        match crow_win32::clipboard::get_dib(win).map(|d| cx.r.decode_dib(&d)) {
+            Some(Ok(p)) => self.paste(cx.r, &p),
+            Some(Err(e)) => self.say(cx, format!("Can't paste it: {}", e.message()), true),
+            None if text().is_some() => {
+                self.say(cx, "To paste a text, begin one with the text tool", false);
             }
             None => self.say(cx, "There is no picture on the clipboard", false),
         }
@@ -1797,24 +1907,20 @@ impl Paint {
     /// A key in the text box; whether it was wanted.
     fn text_key(&mut self, cx: &mut Cx<'_>, vk: u16) -> bool {
         let width = self.float.as_ref().map_or(0.0, |f| f.rect().w);
+        let (ctrl, shift) = (cx.mods.ctrl, cx.mods.shift);
         let Some(t) = self.text_box() else {
             return false;
         };
-        let prev = |t: &TextBox| {
-            t.text[..t.caret]
-                .char_indices()
-                .next_back()
-                .map_or(0, |(i, _)| i)
-        };
-        let next = |t: &TextBox| {
-            t.text[t.caret..]
-                .chars()
-                .next()
-                .map_or(t.caret, |c| t.caret + c.len_utf8())
-        };
+        let (a, b) = t.selection();
         match vk {
-            k if k == VK_LEFT.0 => t.caret = prev(t),
-            k if k == VK_RIGHT.0 => t.caret = next(t),
+            k if k == VK_LEFT.0 && ctrl => t.go(word_before(&t.text, t.caret), shift),
+            k if k == VK_RIGHT.0 && ctrl => t.go(word_after(&t.text, t.caret), shift),
+            k if k == VK_LEFT.0 && a != b && !shift => t.go(a, false),
+            k if k == VK_RIGHT.0 && a != b && !shift => t.go(b, false),
+            k if k == VK_LEFT.0 => t.go(t.before(), shift),
+            k if k == VK_RIGHT.0 => t.go(t.after(), shift),
+            k if k == VK_HOME.0 && ctrl => t.go(0, shift),
+            k if k == VK_END.0 && ctrl => t.go(t.text.len(), shift),
             k if k == VK_UP.0 || k == VK_DOWN.0 || k == VK_HOME.0 || k == VK_END.0 => {
                 let Some(style) = &t.style else { return true };
                 let Ok(l) = cx.r.layout(&utf16(&t.text), style, Some(width)) else {
@@ -1828,26 +1934,71 @@ impl Paint {
                     _ => (1.0e6, c.y + c.h / 2.0),
                 };
                 if y >= 0.0 {
-                    t.caret = to_byte(&t.text, l.at(x, y));
+                    t.go(to_byte(&t.text, l.at(x, y)), shift);
                 }
             }
-            k if k == VK_BACK.0 => {
-                let a = prev(t);
-                t.text.replace_range(a..t.caret, "");
-                t.caret = a;
+            k if k == VK_BACK.0 || k == VK_DELETE.0 => {
+                if a == b {
+                    t.anchor = match (k == VK_BACK.0, ctrl) {
+                        (true, true) => word_before(&t.text, t.caret),
+                        (true, false) => t.before(),
+                        (false, true) => word_after(&t.text, t.caret),
+                        (false, false) => t.after(),
+                    };
+                }
+                t.insert("");
             }
-            0x2E => {
-                let b = next(t);
-                t.text.replace_range(t.caret..b, "");
+            k if k == VK_RETURN.0 && !ctrl => t.insert("\n"),
+            0x41 if ctrl => (t.anchor, t.caret) = (0, t.text.len()),
+            0x43 | 0x58 if ctrl => {
+                if a != b && cx.copy(&t.text[a..b]) && vk == 0x58 {
+                    t.insert("");
+                }
             }
-            k if k == VK_RETURN.0 && !cx.mods.ctrl => {
-                t.text.insert(t.caret, '\n');
-                t.caret += 1;
+            0x5A if ctrl && !shift => {
+                if !t.undo() {
+                    return false;
+                }
             }
+            0x42 if ctrl => self.bold = !self.bold,
             _ => return false,
         }
         self.new_text(cx.r);
         true
+    }
+
+    /// Puts a text into the text box.
+    fn type_text(&mut self, cx: &Cx<'_>, s: &str) {
+        if let Some(t) = self.text_box() {
+            t.insert(s);
+            self.new_text(cx.r);
+        }
+    }
+
+    /// What floats stays where it is as a part of the picture, and another of it floats.
+    fn stamp(&mut self, r: &Renderer) {
+        let Some(Float {
+            a,
+            b,
+            kind: What::Pixels { raster, .. },
+        }) = &self.float
+        else {
+            return;
+        };
+        let (a, b) = (*a, *b);
+        let Ok(raster) = r.raster_from(&raster.read(raster.area())) else {
+            return;
+        };
+        self.settle(r);
+        self.float = Some(Float {
+            a,
+            b,
+            kind: What::Pixels {
+                raster,
+                cut: false,
+                solid: None,
+            },
+        });
     }
 
     // --- Mouse ---
@@ -1865,8 +2016,19 @@ impl Paint {
             if inside && !right {
                 if matches!(f.kind, What::Text(_)) && at.inset(5.0, 5.0).contains(x, y) {
                     self.drag = Drag::Caret;
-                    return self.place_caret(cx, x, y);
+                    self.place_caret(cx, x, y, cx.mods.shift);
+                    if clicks == 2
+                        && let Some(t) = self.text_box()
+                    {
+                        t.caret = word_after(&t.text, t.caret);
+                        t.anchor = word_before(&t.text, t.caret);
+                    }
+                    return;
                 }
+                if cx.mods.ctrl {
+                    self.stamp(cx.r);
+                }
+                let Some(f) = &self.float else { return };
                 self.drag = Drag::Move {
                     from: p,
                     a: f.a,
@@ -1892,7 +2054,11 @@ impl Paint {
                     (s.left..s.right).contains(&px) && (s.top..s.bottom).contains(&py)
                 });
                 if inside && clicks == 1 {
+                    let s = self.sel;
                     self.lift(cx.r);
+                    if cx.mods.ctrl && s.is_some() {
+                        self.stamp(cx.r);
+                    }
                     if let Some(f) = &self.float {
                         self.drag = Drag::Move {
                             from: p,
@@ -1935,12 +2101,7 @@ impl Paint {
                 self.float = Some(Float {
                     a: p,
                     b: (p.0 + 1.0, p.1 + 1.0),
-                    kind: What::Text(TextBox {
-                        text: String::new(),
-                        caret: 0,
-                        raster: None,
-                        style: None,
-                    }),
+                    kind: What::Text(TextBox::default()),
                 });
                 self.drag = Drag::Grip((1, 1));
             }
@@ -1956,7 +2117,7 @@ impl Paint {
         }
     }
 
-    fn place_caret(&mut self, cx: &Cx<'_>, x: f32, y: f32) {
+    fn place_caret(&mut self, cx: &Cx<'_>, x: f32, y: f32, select: bool) {
         let p = self.to_picture(x, y);
         let Some(f) = &mut self.float else { return };
         let at = f.rect();
@@ -1964,7 +2125,7 @@ impl Paint {
             && let Some(style) = &t.style
             && let Ok(l) = cx.r.layout(&utf16(&t.text), style, Some(at.w))
         {
-            t.caret = to_byte(&t.text, l.at(p.0 - at.x, p.1 - at.y));
+            t.go(to_byte(&t.text, l.at(p.0 - at.x, p.1 - at.y)), select);
         }
     }
 
@@ -2097,7 +2258,7 @@ impl Paint {
                 };
                 return f.moved(x, cx);
             }
-            Drag::Caret => self.place_caret(cx, x, y),
+            Drag::Caret => self.place_caret(cx, x, y, true),
         }
         true
     }
@@ -2654,6 +2815,12 @@ impl Paint {
                 if let Some(style) = &t.style
                     && let Ok(l) = ui.r.layout(&utf16(&t.text), style, Some(f.rect().w))
                 {
+                    let (a, b) = t.selection();
+                    for s in l.range(to_unit(&t.text, a), to_unit(&t.text, b)) {
+                        let (x, y) = (at.x + s.x * k, at.y + s.y * k);
+                        let s = Rect::new(x, y, s.w * k, s.h * k);
+                        ui.c.fill_rect(s, ACCENT.with_alpha(0.4));
+                    }
                     let c = l.caret(to_unit(&t.text, t.caret));
                     let (x, y) = (at.x + c.x * k, at.y + c.y * k);
                     let r = Rect::new(x, y, 1.5, c.h * k);
@@ -3030,11 +3197,43 @@ impl Paint {
         let letter = vk as u8 as char;
         let in_field = matches!(self.over, Over::Resize { .. })
             || matches!(self.over, Over::Colors(..)) && self.focus == 1;
-        if ctrl && in_field && b"ACVX".contains(&(vk as u8)) {
+        if ctrl && in_field && b"ACVXZ".contains(&(vk as u8)) {
             return false; // the field's
+        }
+        let card = !matches!(self.over, Over::None);
+        if ctrl && typing && !card && self.text_key(cx, vk) {
+            return true;
+        }
+        // Copy, paste and cut as they were before Ctrl+C, V and X, and still are.
+        let old = match vk {
+            k if k == VK_INSERT.0 && ctrl && !shift => Some(b'C'),
+            k if k == VK_INSERT.0 && shift && !ctrl => Some(b'V'),
+            k if k == VK_DELETE.0 && shift && !ctrl => Some(b'X'),
+            _ => None,
+        };
+        if let Some(l) = old.filter(|_| !card) {
+            match (l, typing) {
+                (b'V', _) | (_, false) => self.command(
+                    cx,
+                    match l {
+                        b'C' => C_COPY,
+                        b'X' => C_CUT,
+                        _ => C_PASTE,
+                    },
+                ),
+                (_, true) => {
+                    cx.mods.ctrl = true;
+                    cx.mods.shift = false;
+                    self.text_key(cx, l.into());
+                }
+            }
+            return true;
         }
         if ctrl {
             let c = match (letter, shift) {
+                ('W' | 'E', false) => C_RESIZE,
+                ('X', true) => C_CROP,
+                ('I', true) => C_INVERT,
                 ('N', _) => C_NEW,
                 ('O', _) => C_OPEN,
                 ('S', false) => C_SAVE,
@@ -3048,11 +3247,11 @@ impl Paint {
                 ('R', _) => C_ROTATE,
                 ('P', _) => C_PRINT,
                 _ => match vk {
-                    0xBB | 0x6B => {
+                    0xBB | 0x6B | 0x21 => {
                         self.zoom_step(true, self.pointer);
                         return true;
                     }
-                    0xBD | 0x6D => {
+                    0xBD | 0x6D | 0x22 => {
                         self.zoom_step(false, self.pointer);
                         return true;
                     }
@@ -3102,6 +3301,7 @@ impl Paint {
             }
             k if k == VK_RETURN.0 && !typing => self.settle(cx.r),
             0x2E => self.delete(cx.r),
+            0x7B => self.command(cx, C_SAVE_AS), // F12
             k if [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, VK_DOWN.0].contains(&k) => {
                 if self.sel.is_some() {
                     self.lift(cx.r);
@@ -3199,11 +3399,9 @@ impl Paint {
             }
             _ => {}
         }
-        if let Some(t) = self.text_box() {
+        if self.text_box().is_some() {
             if !c.is_control() {
-                t.text.insert(t.caret, c);
-                t.caret += c.len_utf8();
-                self.new_text(cx.r);
+                self.type_text(cx, c.encode_utf8(&mut [0; 4]));
             }
             return;
         }
@@ -3597,9 +3795,27 @@ impl App for Paint {
                         self.set_color(cx.r, to, Color::rgba(r, g, b, 1.0));
                     }
                     Some(FILE) => {
-                        let v = vec![
+                        let mut v = vec![
                             item(C_NEW, '\u{E710}', "New\tCtrl+N"),
                             item(C_OPEN, '\u{E8E5}', "Open…\tCtrl+O"),
+                        ];
+                        self.recent = self.of_late();
+                        if !self.recent.is_empty() {
+                            let name = |p: &PathBuf| {
+                                let n = p.file_name().unwrap_or(p.as_os_str());
+                                n.to_string_lossy().into_owned()
+                            };
+                            let all = self.recent.iter().enumerate();
+                            v.push(Entry::Sub {
+                                glyph: '\u{E823}',
+                                picture: None,
+                                label: "Recent".into(),
+                                entries: all
+                                    .map(|(i, p)| item(C_RECENT + i, '\u{EB9F}', &name(p)))
+                                    .collect(),
+                            });
+                        }
+                        v.extend([
                             Entry::Separator,
                             item(C_SAVE, '\u{E74E}', "Save\tCtrl+S"),
                             item(C_SAVE_AS, '\u{E792}', "Save as…\tCtrl+Shift+S"),
@@ -3610,7 +3826,7 @@ impl App for Paint {
                             item(C_WALLPAPER, '\u{E771}', "Set as wallpaper"),
                             Entry::Separator,
                             item(C_EXIT, '\u{E711}', "Exit"),
-                        ];
+                        ]);
                         cx.menu(v, (8.0, TITLE_H - 2.0));
                     }
                     Some(SCRIM | CARD) => {}
@@ -3833,6 +4049,25 @@ mod tests {
 
     /// Windows goes while something is not saved.
     #[test]
+    fn pictures_of_late() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut p = Paint::new(&r, None).unwrap();
+        assert!(p.of_late().is_empty());
+        p.remember(Path::new("nowhere.png")); // there is no place for it
+        let dir = std::env::temp_dir().join(format!("crow-paint-late-{}", std::process::id()));
+        p.dir = Some(dir.clone());
+        for i in 0..12 {
+            p.remember(Path::new(&format!(r"C:\{i}.png")));
+        }
+        p.remember(Path::new(r"c:\5.PNG"));
+        let all = p.of_late();
+        assert_eq!(all.len(), RECENT);
+        assert_eq!(all[..2], [r"c:\5.PNG", r"C:\11.png"].map(PathBuf::from));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn what_is_not_saved_comes_back() {
         let _com = crow_win32::com::init_sta();
         let r = Renderer::new().unwrap();
@@ -4003,6 +4238,32 @@ mod tests {
     }
 
     #[test]
+    fn dragging_with_ctrl_leaves_a_copy() {
+        with(|d| {
+            let r = Renderer::new().unwrap();
+            let data = [0, 0, 0, 255].repeat(100);
+            let (width, height) = (10, 10);
+            let p = Pixels {
+                width,
+                height,
+                data,
+            };
+            d.app.paste(&r, &p);
+            let f = d.app.float.as_mut().unwrap();
+            (f.a, f.b) = ((20.0, 20.0), (30.0, 30.0));
+            d.mods.ctrl = true;
+            let (from, to) = (at(d, 25.0, 25.0), at(d, 85.0, 25.0));
+            d.drag(&[from, to]);
+            d.mods.ctrl = false;
+            d.app.settle(&r);
+            let black = |d: &app::Driver<'_, Paint>, x| pixels::at(&all(d), x, 25);
+            assert_eq!(black(d, 25), Some([0, 0, 0, 255]));
+            assert_eq!(black(d, 85), Some([0, 0, 0, 255]));
+            assert_eq!(black(d, 50), Some([255; 4]));
+        });
+    }
+
+    #[test]
     fn pasting_makes_room() {
         with(|d| {
             let r = Renderer::new().unwrap();
@@ -4071,10 +4332,24 @@ mod tests {
             d.type_text("Hi");
             d.tell(Ev::Key(VK_RETURN.0));
             d.type_text("there");
-            assert!(matches!(
-                &d.app.float,
-                Some(Float { kind: What::Text(t), .. }) if t.text == "Hi\nthere"
-            ));
+            let text = |d: &mut app::Driver<'_, Paint>| d.app.text_box().unwrap().text.clone();
+            assert_eq!(text(d), "Hi\nthere");
+            // It is edited as any text is.
+            d.mods.shift = true;
+            d.tell(Ev::Key(VK_HOME.0));
+            d.mods.shift = false;
+            d.type_text("you");
+            assert_eq!(text(d), "Hi\nyou");
+            ctrl(d, 'A');
+            d.tell(Ev::Key(VK_DELETE.0));
+            assert_eq!(text(d), "");
+            ctrl(d, 'Z');
+            assert_eq!(text(d), "Hi\nyou");
+            d.mods.ctrl = true;
+            d.tell(Ev::Key(VK_BACK.0));
+            d.mods.ctrl = false;
+            assert_eq!(text(d), "Hi\n");
+            ctrl(d, 'Z');
             let blank = all(d).data;
             let away = at(d, 600.0, 400.0);
             d.drag(&[away, away]);

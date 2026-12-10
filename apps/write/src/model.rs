@@ -738,13 +738,13 @@ impl Doc {
         (Pos::new(at.p, a), Pos::new(at.p, b))
     }
 
-    /// The next place some text is at, going round at the end; letters may be large or small.
-    pub fn find(&self, what: &str, from: Pos, back: bool) -> Option<(Pos, Pos)> {
+    /// The places some text is at; letters may be large or small.
+    fn places(&self, what: &str) -> Vec<(Pos, Pos)> {
         let what: Vec<char> = what.chars().flat_map(char::to_lowercase).collect();
-        if what.is_empty() {
-            return None;
-        }
         let mut all = Vec::new();
+        if what.is_empty() {
+            return all;
+        }
         for (p, para) in self.paras.iter().enumerate() {
             let t = &para.text;
             let mut at = 0;
@@ -758,6 +758,50 @@ impl Doc {
                 }
             }
         }
+        all
+    }
+
+    /// Whether what is selected is what is looked for.
+    pub fn is_at(&self, what: &str) -> bool {
+        let (a, b) = self.selection();
+        a.p == b.p && a != b && {
+            let what: Vec<char> = what.chars().flat_map(char::to_lowercase).collect();
+            found(&self.paras[a.p].text[a.o..b.o], &what) == Some(b.o - a.o)
+        }
+    }
+
+    /// Puts one text in place of another wherever it is, as one change; how often that was.
+    pub fn replace_all(&mut self, what: &str, with: &str) -> usize {
+        let all = self.places(what);
+        if all.is_empty() {
+            return 0;
+        }
+        self.begin(How::Other);
+        // From the end, so that the places before stay where they are.
+        for (a, b) in all.iter().rev() {
+            let para = self.para(a.p);
+            let style = para.style_at(para.next(a.o)).clone();
+            para.remove(a.o, b.o);
+            para.insert(a.o, with, &style);
+            self.caret = Pos::new(a.p, a.o + with.len());
+        }
+        self.done(How::Other);
+        all.len()
+    }
+
+    /// The start of the paragraph, or of the one before or after it.
+    pub fn paragraph(&self, at: Pos, forward: bool) -> Pos {
+        match forward {
+            true if at.p + 1 < self.paras.len() => Pos::new(at.p + 1, 0),
+            true => self.end(),
+            false if at.o == 0 => Pos::new(at.p.saturating_sub(1), 0),
+            false => Pos::new(at.p, 0),
+        }
+    }
+
+    /// The next place some text is at, going round at the end.
+    pub fn find(&self, what: &str, from: Pos, back: bool) -> Option<(Pos, Pos)> {
+        let all = self.places(what);
         if back {
             let before = all.iter().rev().find(|(_, b)| *b < from);
             before.or(all.last()).copied()

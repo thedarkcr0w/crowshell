@@ -77,6 +77,10 @@ use sampler::Sampler;
 use view::{Item, Line, Page, Sort};
 
 const CLASS: &str = "CrowShell.Tasks";
+/// The registered message that Tasks was started again, with a page and what it shows of.
+const SHOW: &str = "CrowShell.Tasks.Show";
+/// As many rows as there are.
+const ALL: isize = 1 << 30;
 const MENU_CLASS: &str = "CrowShell.Tasks.Menu";
 const TIMER_SAMPLE: usize = 1;
 const TIMER_DISARM: usize = 2;
@@ -739,6 +743,7 @@ impl App {
         });
         let next = match cur {
             Some(c) => (c as isize + delta).clamp(0, items.len() as isize - 1) as usize,
+            None if delta == ALL => items.len() - 1,
             None => 0,
         };
         let line = items[next];
@@ -1410,6 +1415,18 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            // Started again: this is the one window there is.
+            id if id == msg::register(SHOW) => {
+                let page = Page::NAV.into_iter().chain([Page::Settings]);
+                if let Some(p) = page.into_iter().nth(m.wparam.wrapping_sub(1)) {
+                    self.set_page(win, p);
+                }
+                if let Some(d) = perf_page::Device::ALL.get((m.lparam as usize).wrapping_sub(1)) {
+                    self.model.perf.device = *d;
+                }
+                win.invalidate();
+                Some(0)
+            }
             WM_DPICHANGED => {
                 if let Some((l, t, r, b)) = m.dpi_changed_rect() {
                     win.set_rect_px(l, t, r, b);
@@ -1419,6 +1436,15 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_SAMPLE && win.hwnd().is_minimized() => {
                 self.model.sensors_tick();
+                Some(0)
+            }
+            // As in Task Manager: while Ctrl is down, nothing moves away from the mouse.
+            WM_TIMER
+                if m.wparam == TIMER_SAMPLE
+                    && self.model.page.is_list()
+                    && msg::key_held(VK_CONTROL)
+                    && crow_win32::hwnd::foreground() == Some(win.hwnd()) =>
+            {
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_SAMPLE => {
@@ -1606,6 +1632,8 @@ impl WindowHandler for App {
                     _ if k == VK_UP.0 => -1,
                     _ if k == VK_NEXT.0 => 15,
                     _ if k == VK_PRIOR.0 => -15,
+                    _ if k == VK_HOME.0 => -ALL,
+                    _ if k == VK_END.0 => ALL,
                     _ => 0,
                 };
                 let body = self.model.body(Self::size(win));
@@ -1628,6 +1656,15 @@ impl WindowHandler for App {
                         self.model.toggle_expand(&key);
                         win.invalidate();
                     }
+                } else if k == VK_TAB.0 && msg::key_down(VK_CONTROL) {
+                    let pages: Vec<Page> = Page::NAV.into_iter().chain([Page::Settings]).collect();
+                    let n = pages.len();
+                    let at = pages
+                        .iter()
+                        .position(|p| *p == self.model.page)
+                        .unwrap_or(0);
+                    let by = if msg::key_down(VK_SHIFT) { n - 1 } else { 1 };
+                    self.set_page(win, pages[(at + by) % n]);
                 } else if k == 0x2E {
                     // Delete: pressed twice, not held down.
                     if !m.repeated() {
@@ -1687,6 +1724,14 @@ impl WindowHandler for App {
                 self.model.refresh_view();
                 win.invalidate();
                 Some(0)
+            }
+            WM_ENDSESSION if m.wparam != 0 => {
+                crow_ui::place::keep(win, CLASS);
+                Some(0)
+            }
+            WM_CLOSE => {
+                crow_ui::place::keep(win, CLASS);
+                None
             }
             WM_DESTROY => {
                 win.kill_timer(TIMER_SAMPLE);
@@ -1759,6 +1804,18 @@ fn windows_own() -> crow_win32::Result<()> {
 }
 
 fn run(page: Option<Page>, device: Option<perf_page::Device>) -> crow_win32::Result<()> {
+    if std::env::var_os("CROWSHELL_TEST_MONITOR").is_none()
+        && let Some(open) = Hwnd::find_by_class(CLASS).filter(|h| h.is_visible() && !h.is_hung())
+    {
+        // Counted from 1; 0 is as it is.
+        let mut pages = Page::NAV.into_iter().chain([Page::Settings]);
+        let p = page.and_then(|p| pages.position(|q| q == p));
+        let d = device.and_then(|d| perf_page::Device::ALL.iter().position(|e| *e == d));
+        let number = |i: Option<usize>| i.map_or(0, |i| i + 1);
+        open.post(msg::register(SHOW), number(p), number(d) as isize);
+        open.activate();
+        return Ok(());
+    }
     let class = WindowClass::register_with(CLASS, true)?;
     let opts = WindowOptions {
         title: "Tasks".into(),
@@ -1792,7 +1849,7 @@ fn run(page: Option<Page>, device: Option<perf_page::Device>) -> crow_win32::Res
     let window = Window::create(&class, &opts, Box::new(app))?;
     match test_area {
         Some(area) => window.show_inactive_in(area),
-        None => window.show(),
+        None => crow_ui::place::show(&window, CLASS),
     }
     msg::run_message_loop();
     drop(window);
