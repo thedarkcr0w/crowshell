@@ -135,7 +135,12 @@ const NARRATOR_SWITCHES: [OwnSwitch; 7] = [
         "Say letters as you type",
         "Also numbers and signs",
     ),
-    switch(ownpage::NARRATOR_WORDS, '\u{E8D2}', "Say words as you type", ""),
+    switch(
+        ownpage::NARRATOR_WORDS,
+        '\u{E8D2}',
+        "Say words as you type",
+        "",
+    ),
     switch(
         ownpage::NARRATOR_HINTS,
         '\u{E82F}',
@@ -162,7 +167,8 @@ const NARRATOR_SWITCHES: [OwnSwitch; 7] = [
     ),
 ];
 /// How fast it speaks, and how much it says.
-const NARRATOR_SPEEDS: [(u32, &str); 4] = [(5, "Slowly"), (10, "Normal"), (14, "Fast"), (18, "Faster")];
+const NARRATOR_SPEEDS: [(u32, &str); 4] =
+    [(5, "Slowly"), (10, "Normal"), (14, "Fast"), (18, "Faster")];
 const NARRATOR_MUCH: [(u32, &str); 5] = [
     (1, "Text only"),
     (2, "Less"),
@@ -183,13 +189,21 @@ const CAPTION_COLORS: [(u32, (u8, u8, u8)); 8] = [
     (7, (255, 0, 255)),
     (8, (0, 255, 255)),
 ];
+type Look = (Own, char, &'static str, &'static [(u32, &'static str)]);
+
 /// The other looks of captions, with the numbers of the enumerations there.
-const CAPTION_LOOKS: [(Own, char, &str, &[(u32, &str)]); 5] = [
+const CAPTION_LOOKS: [Look; 5] = [
     (
         ownpage::CAPTION_SIZE,
         '\u{E8E9}',
         "Size",
-        &[(0, "The film's"), (1, "50%"), (2, "100%"), (3, "150%"), (4, "200%")],
+        &[
+            (0, "The film's"),
+            (1, "50%"),
+            (2, "100%"),
+            (3, "150%"),
+            (4, "200%"),
+        ],
     ),
     (
         ownpage::CAPTION_STYLE,
@@ -226,7 +240,13 @@ const CAPTION_LOOKS: [(Own, char, &str, &[(u32, &str)]); 5] = [
         ownpage::CAPTION_BACK_CLEAR,
         '\u{E793}',
         "How solid what is behind them is",
-        &[(0, "The film's"), (1, "Solid"), (2, "75%"), (3, "25%"), (4, "Not at all")],
+        &[
+            (0, "The film's"),
+            (1, "Solid"),
+            (2, "75%"),
+            (3, "25%"),
+            (4, "Not at all"),
+        ],
     ),
 ];
 
@@ -677,9 +697,18 @@ impl AccessPage {
         let colors = |own: Own, id: usize| {
             let now = own.get();
             let mut v = vec![choice("The film's", now == 0, id)];
-            v.extend(CAPTION_COLORS.iter().enumerate().map(|(i, (n, (r, g, b)))| {
-                spot(crow_render::Color::rgba(*r, *g, *b, 1.0), now == *n, id + 1 + i)
-            }));
+            v.extend(
+                CAPTION_COLORS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (n, (r, g, b)))| {
+                        spot(
+                            crow_render::Color::rgba(*r, *g, *b, 1.0),
+                            now == *n,
+                            id + 1 + i,
+                        )
+                    }),
+            );
             v
         };
         let mut rows = vec![
@@ -700,10 +729,16 @@ impl AccessPage {
         let speed = nearest(&NARRATOR_SPEEDS, Some(ownpage::NARRATOR_SPEED.get()));
         let much = ownpage::NARRATOR_SAYS.get();
         let mut rows = vec![
-            Row::new('\u{E7F3}', "It speaks", "")
-                .with(choices(&NARRATOR_SPEEDS, speed.as_ref(), READER_SPEED)),
-            Row::new('\u{E7F3}', "It says", "Of what is on the screen")
-                .with(choices(&NARRATOR_MUCH, Some(&much), READER_MUCH)),
+            Row::new('\u{E7F3}', "It speaks", "").with(choices(
+                &NARRATOR_SPEEDS,
+                speed.as_ref(),
+                READER_SPEED,
+            )),
+            Row::new('\u{E7F3}', "It says", "Of what is on the screen").with(choices(
+                &NARRATOR_MUCH,
+                Some(&much),
+                READER_MUCH,
+            )),
         ];
         rows.extend(owned::rows(&NARRATOR_SWITCHES, READER));
         Group::new("Narrator", rows).about("It looks at these when it starts.")

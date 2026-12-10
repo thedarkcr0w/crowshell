@@ -796,10 +796,12 @@ impl App {
         } else {
             self.look_for_explorer();
         }
-        self.clip.borrow_mut().keep(match self.settings.clip_history {
-            true => self.settings.clip_most as usize,
-            false => 0,
-        });
+        self.clip
+            .borrow_mut()
+            .keep(match self.settings.clip_history {
+                true => self.settings.clip_most as usize,
+                false => 0,
+            });
         let shared = self.clip.clone();
         match create_panel(CLIP_CLASS, "CrowShell clipboard", |mb| {
             clip_panel::Panel::new(mb, shared)

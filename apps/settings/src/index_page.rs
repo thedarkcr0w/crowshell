@@ -200,8 +200,12 @@ impl Source for IndexPage {
         let repair = vec![
             Row::new('\u{E72C}', "Build it again", again)
                 .with(vec![self.armed.button("Build again", REBUILD)]),
-            Row::new('\u{E90F}', "Search finds too little", "Looks for what is wrong")
-                .with(vec![button("Troubleshooting", DAMAGED)]),
+            Row::new(
+                '\u{E90F}',
+                "Search finds too little",
+                "Looks for what is wrong",
+            )
+            .with(vec![button("Troubleshooting", DAMAGED)]),
         ];
         vec![
             Group::new("", state).about(about),

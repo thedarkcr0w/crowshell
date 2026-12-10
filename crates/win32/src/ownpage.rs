@@ -119,11 +119,9 @@ pub const DISPLAY_BACK: Own = Own::new(DESKTOP, "RestorePreviousStateRecalcBehav
 /// The pointer gets past the corners of displays of different sizes.
 pub const POINTER_EDGES: Own =
     Own::new(r"Control Panel\Cursors", "CursorDeadzoneJumpingSetting", 1);
-pub const WHEEL_REVERSED: Own =
-    Own::new(r"Control Panel\Mouse", "ReverseMouseWheelDirection", 0);
+pub const WHEEL_REVERSED: Own = Own::new(r"Control Panel\Mouse", "ReverseMouseWheelDirection", 0);
 /// 0: scroll bars always show. Windows' apps from the Store read it.
-pub const THIN_SCROLLBARS: Own =
-    Own::new(r"Control Panel\Accessibility", "DynamicScrollbars", 1);
+pub const THIN_SCROLLBARS: Own = Own::new(r"Control Panel\Accessibility", "DynamicScrollbars", 1);
 pub const TITLE_BARS: Own = Own::new(r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 0);
 
 // Signing in.

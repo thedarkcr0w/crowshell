@@ -93,7 +93,9 @@ impl Source for LockPage {
         let spotlight = ownpage::LOCK_SPOTLIGHT.on();
         let name = match &self.picture {
             _ if self.worker.busy() => "A moment\u{2026}".into(),
-            Some(p) => p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into()),
+            Some(p) => p
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into()),
             None => "Windows doesn't say which".into(),
         };
         let mut what = vec![button("Choose\u{2026}", CHOOSE)];
@@ -120,8 +122,12 @@ impl Source for LockPage {
                 .switched(ownpage::LOCK_WIDGETS.on(), WIDGETS),
         ];
         let locking = vec![
-            Row::new('\u{E72E}', "Lock the PC now", "Windows and L does it anywhere")
-                .with(vec![button("Lock", LOCK)]),
+            Row::new(
+                '\u{E72E}',
+                "Lock the PC now",
+                "Windows and L does it anywhere",
+            )
+            .with(vec![button("Lock", LOCK)]),
             Row::new(
                 '\u{E708}',
                 "When nobody uses it",

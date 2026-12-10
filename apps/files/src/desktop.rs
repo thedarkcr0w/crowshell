@@ -163,8 +163,7 @@ fn tiled(one: &Pixels, w: u32, h: u32) -> Pixels {
     for y in 0..h {
         let from = (y % one.height.max(1)) as usize * line;
         let row = &one.data[from..from + line];
-        all.data
-            .extend(row.iter().cycle().take((w * 4) as usize));
+        all.data.extend(row.iter().cycle().take((w * 4) as usize));
     }
     all
 }

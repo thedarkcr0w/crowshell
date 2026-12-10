@@ -132,15 +132,22 @@ impl Source for CamerasPage {
                 "When a phone or this PC charges slowly over USB",
             )
             .switched(ownpage::USB_CHARGER.on(), CHARGER),
-            Row::new('\u{E945}', "USB sleep", "Devices rest when nobody uses them")
-                .with(vec![button("Power", POWER)]),
-            Row::new('\u{E88E}', "AutoPlay", "What happens when a drive is plugged in")
-                .with(vec![button("AutoPlay", AUTOPLAY)]),
+            Row::new(
+                '\u{E945}',
+                "USB sleep",
+                "Devices rest when nobody uses them",
+            )
+            .with(vec![button("Power", POWER)]),
+            Row::new(
+                '\u{E88E}',
+                "AutoPlay",
+                "What happens when a drive is plugged in",
+            )
+            .with(vec![button("AutoPlay", AUTOPLAY)]),
         ]);
         vec![
-            Group::new("Cameras", cameras).about(
-                "How bright a picture is, and the like, is set in the app that shows it.",
-            ),
+            Group::new("Cameras", cameras)
+                .about("How bright a picture is, and the like, is set in the app that shows it."),
             Group::new("USB", usb),
         ]
     }

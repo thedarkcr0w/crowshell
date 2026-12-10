@@ -109,7 +109,11 @@ pub fn set_windows_accent(c: (u8, u8, u8)) -> crate::Result<()> {
 
 /// The accent color of Windows as it is set, (r, g, b).
 pub fn windows_accent() -> Option<(u8, u8, u8)> {
-    let n = reg_dword(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor")?;
+    let n = reg_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\DWM",
+        "AccentColor",
+    )?;
     let [_, b, g, r] = n.to_be_bytes();
     Some((r, g, b))
 }

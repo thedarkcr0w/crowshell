@@ -6,8 +6,8 @@
 use std::path::Path;
 
 use crow_win32::filesapp::{self, Pick, Picker};
-use crow_win32::ownpage;
 use crow_win32::gaming::{self, AppChoice, Gpu, Scheduling, Switch};
+use crow_win32::ownpage;
 use crow_win32::{Win, session};
 
 use crate::elevate;
@@ -101,7 +101,12 @@ const MORE_RECORDING: [owned::Switch; 4] = [
         "60 pictures a second",
         "Off: 30, and the files are smaller",
     ),
-    owned::switch(ownpage::RECORD_POINTER, '\u{E962}', "Record the mouse pointer", ""),
+    owned::switch(
+        ownpage::RECORD_POINTER,
+        '\u{E962}',
+        "Record the mouse pointer",
+        "",
+    ),
     owned::switch(
         ownpage::RECORD_SOUND,
         '\u{E767}',

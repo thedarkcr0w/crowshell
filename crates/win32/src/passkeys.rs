@@ -64,7 +64,10 @@ pub fn list() -> crate::Result<Vec<Passkey>> {
             let id = core::slice::from_raw_parts(c.pbCredentialID, c.cbCredentialID as usize);
             out.push(Passkey {
                 id: id.to_vec(),
-                place: c.pRpInformation.as_ref().map_or_else(String::new, |r| text(r.pwszId)),
+                place: c
+                    .pRpInformation
+                    .as_ref()
+                    .map_or_else(String::new, |r| text(r.pwszId)),
                 user: c.pUserInformation.as_ref().map_or_else(String::new, |u| {
                     match text(u.pwszDisplayName) {
                         n if n.is_empty() => text(u.pwszName),

@@ -129,7 +129,10 @@ pub fn others() -> Others {
     // SAFETY: the array has room for as many as said.
     let got = unsafe { GetRawInputDeviceList(Some(all.as_mut_ptr()), &mut n, size) };
     let mut out = Others::default();
-    for d in all.iter().take(if got == u32::MAX { 0 } else { got as usize }) {
+    for d in all
+        .iter()
+        .take(if got == u32::MAX { 0 } else { got as usize })
+    {
         if d.dwType != RIM_TYPEHID {
             continue;
         }

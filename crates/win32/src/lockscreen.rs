@@ -73,9 +73,9 @@ pub fn set_account_picture(path: &str) -> Result<(), String> {
         Ok(SetAccountPictureResult::ChangeDisabled) => {
             Err("Windows doesn't let programs change it".into())
         }
-        Ok(SetAccountPictureResult::LargeOrDynamicError | SetAccountPictureResult::FileSizeError) => {
-            Err("The picture is too big".into())
-        }
+        Ok(
+            SetAccountPictureResult::LargeOrDynamicError | SetAccountPictureResult::FileSizeError,
+        ) => Err("The picture is too big".into()),
         Ok(_) => Err("Windows didn't take it".into()),
         Err(e) => Err(e.message()),
     }
@@ -87,7 +87,10 @@ mod tests {
 
     #[test]
     fn reads_addresses_of_files() {
-        assert_eq!(unescaped("C:/My%20Pictures/a%C3%A4.jpg"), "C:/My Pictures/aä.jpg");
+        assert_eq!(
+            unescaped("C:/My%20Pictures/a%C3%A4.jpg"),
+            "C:/My Pictures/aä.jpg"
+        );
         assert_eq!(unescaped("100%"), "100%");
         assert_eq!(unescaped("%zz"), "%zz");
     }

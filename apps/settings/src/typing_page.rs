@@ -202,8 +202,12 @@ impl TypingPage {
                     "Emoji",
                     "Windows and . (the full stop) anywhere",
                 ),
-                Row::new('\u{E8C1}', "Special characters", "All of them, of every font")
-                    .with(vec![button("Character map", CHARACTERS)]),
+                Row::new(
+                    '\u{E8C1}',
+                    "Special characters",
+                    "All of them, of every font",
+                )
+                .with(vec![button("Character map", CHARACTERS)]),
                 Row::new('\u{E720}', "By voice", "Languages Windows understands")
                     .with(vec![button("Speech", SPEECH)]),
             ],
@@ -226,9 +230,7 @@ impl TypingPage {
             .switched(s.clip_history, HISTORY),
         ];
         if s.clip_history {
-            rows.push(
-                Row::new('\u{E81C}', "How many", "Besides the pinned ones").with(many),
-            );
+            rows.push(Row::new('\u{E81C}', "How many", "Besides the pinned ones").with(many));
         }
         rows.push(
             Row::new(

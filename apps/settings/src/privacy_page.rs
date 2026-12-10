@@ -308,6 +308,23 @@ impl PrivacyPage {
                 Vec::new(),
             );
         }
+        let exploit = safety::exploit();
+        add(
+            '\u{E7BA}',
+            "Protection against attacks on programs",
+            match (exploit.off.is_empty(), exploit.more.is_empty()) {
+                (true, true) => ("On, as Windows sets it".into(), Tone::Good),
+                (true, false) => (
+                    format!("On, and more: {}", exploit.more.join(", ")),
+                    Tone::Good,
+                ),
+                (false, _) => (
+                    format!("Turned off: {}", exploit.off.join(", ")),
+                    Tone::Danger,
+                ),
+            },
+            Vec::new(),
+        );
         add(
             '\u{E896}',
             "Checking programs from the internet (SmartScreen)",

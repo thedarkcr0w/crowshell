@@ -135,6 +135,7 @@ pub mod searchindex;
 pub mod security;
 pub mod services;
 pub mod session;
+pub mod settingslist;
 pub mod shares;
 pub mod shell;
 pub mod shellmenu;

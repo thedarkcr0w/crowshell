@@ -21,7 +21,11 @@ const SCRIPTS: &str = r"Software\Microsoft\PowerShell\1\ShellIds\Microsoft.Power
 
 /// Apps from anywhere can be installed, and links made without an administrator.
 pub fn developer_mode() -> bool {
-    reg_dword(HKEY_LOCAL_MACHINE, UNLOCK, "AllowDevelopmentWithoutDevLicense") == Some(1)
+    reg_dword(
+        HKEY_LOCAL_MACHINE,
+        UNLOCK,
+        "AllowDevelopmentWithoutDevLicense",
+    ) == Some(1)
 }
 
 /// Paths may be longer than 260 characters, for programs that know of it.
@@ -124,7 +128,10 @@ impl Console {
         };
         [Console::Windows, Console::Old, Console::Terminal]
             .into_iter()
-            .find(|c| c.classes().is_some_and(|(_, t)| t.eq_ignore_ascii_case(&is)))
+            .find(|c| {
+                c.classes()
+                    .is_some_and(|(_, t)| t.eq_ignore_ascii_case(&is))
+            })
             .unwrap_or(Console::Other)
     }
 

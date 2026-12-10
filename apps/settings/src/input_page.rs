@@ -578,13 +578,14 @@ mod tests {
             Hit::ScrollPage(false),
             Hit::Switch(Switch::Precision),
             Hit::Switch(Switch::Snap),
-            Hit::Link(2),
+            Hit::Switch(Switch::Reverse),
+            Hit::Link(3),
         ] {
             assert_eq!(Hit::from_code(h.code()), Some(h));
         }
         let slider = Hit::from_code(Hit::Slider(Slider::CaretWidth, 3).code());
         assert!(matches!(slider, Some(Hit::Slider(..))));
-        assert_eq!(Hit::from_code(33), None);
+        assert_eq!(Hit::from_code(30 + super::LINKS.len()), None);
     }
 
     #[test]

@@ -149,7 +149,12 @@ pub fn include(folder: &Path, yes: bool) -> crate::Result<()> {
     // SAFETY: a NUL-terminated string that outlives the calls.
     unsafe {
         let scope = catalog()?.GetCrawlScopeManager()?;
-        scope.AddUserScopeRule(PCWSTR(url.as_ptr()), yes, true, FF_INDEXCOMPLEXURLS.0 as u32)?;
+        scope.AddUserScopeRule(
+            PCWSTR(url.as_ptr()),
+            yes,
+            true,
+            FF_INDEXCOMPLEXURLS.0 as u32,
+        )?;
         scope.SaveAll()
     }
 }

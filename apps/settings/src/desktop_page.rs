@@ -10,9 +10,7 @@ use crow_win32::ownpage::{self, DesktopIcon, Own};
 use crow_win32::wallpaper::{self, Fit, Wallpaper};
 use crow_win32::{Win, personalize};
 
-use crate::page::{
-    Form, Group, Note, Row, Source, Typed, Worker, button, choice, primary, spot,
-};
+use crate::page::{Form, Group, Note, Row, Source, Typed, Worker, button, choice, primary, spot};
 
 const PLAIN: usize = 1;
 const TITLE_BARS: usize = 2;
@@ -139,9 +137,8 @@ impl DesktopPage {
             .enumerate()
             .map(|(i, (f, label))| choice(*label, now.is_some_and(|w| w.fit == *f), FIT + i))
             .collect();
-        let mut rows = vec![
-            Row::new('\u{E740}', "Fit", "How pictures are placed on the desktop").with(fits),
-        ];
+        let mut rows =
+            vec![Row::new('\u{E740}', "Fit", "How pictures are placed on the desktop").with(fits)];
         let many = self.displays.len() > 1;
         for (i, d) in self.displays.iter().enumerate() {
             let r = d.display.rects.monitor;
@@ -171,11 +168,13 @@ impl DesktopPage {
             .map(|(i, c)| spot(shade(*c), back == Some(*c), BACK + i))
             .collect();
         buttons.push(button("Only the color", PLAIN));
-        rows.push(
-            Row::new('\u{E790}', "Color", "Behind and around pictures").with(buttons),
-        );
-        let mut own = Row::new('\u{E790}', "Another color", "Red, green and blue as six digits")
-            .field(self.form.field(0, "#2E8BDE", BOX, 130.0));
+        rows.push(Row::new('\u{E790}', "Color", "Behind and around pictures").with(buttons));
+        let mut own = Row::new(
+            '\u{E790}',
+            "Another color",
+            "Red, green and blue as six digits",
+        )
+        .field(self.form.field(0, "#2E8BDE", BOX, 130.0));
         if !self.form.get(0).is_empty() {
             own = own.with(vec![primary("Use", USE_COLOR)]);
         }

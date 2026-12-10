@@ -95,6 +95,62 @@ pub fn checks_downloads() -> Option<bool> {
     }
 }
 
+/// Windows' protection against attacks on programs (Windows Security's "Exploit protection"),
+/// as it is set for all of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Exploit {
+    /// What was turned off, in words.
+    pub off: Vec<&'static str>,
+    /// What was turned on besides what Windows turns on by itself.
+    pub more: Vec<&'static str>,
+}
+
+/// What each two bits of the kernel's `MitigationOptions` are about, and whether Windows does
+/// it by itself: the bits of `PROCESS_CREATION_MITIGATION_POLICY`.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute>
+/// <https://learn.microsoft.com/en-us/windows/security/operating-system-security/device-management/override-mitigation-options-for-app-related-security-policies>
+const MITIGATIONS: [(u32, &str, bool); 5] = [
+    (8, "moving all programs in memory (ASLR)", false),
+    (12, "checking memory for damage (heap integrity)", true),
+    (16, "random places in memory (ASLR)", true),
+    (20, "random places far apart (high-entropy ASLR)", true),
+    (40, "control flow guard (CFG)", true),
+];
+
+/// (Pure; unit tested.)
+fn exploit_of(bits: u64, dep: u32) -> Exploit {
+    let mut e = Exploit::default();
+    if dep == 0 {
+        e.off.push("data execution prevention (DEP)");
+    }
+    for (at, name, usual) in MITIGATIONS {
+        match (bits >> at & 3, usual) {
+            (2, true) => e.off.push(name),
+            (1, false) => e.more.push(name),
+            _ => {}
+        }
+    }
+    e
+}
+
+pub fn exploit() -> Exploit {
+    use crate::registry::{self, Key, Root};
+    use windows::Win32::System::SystemInformation::GetSystemDEPPolicy;
+    let key = Key::new(
+        Root::LocalMachine,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\kernel",
+    );
+    let v = registry::value(&key, "MitigationOptions").ok().flatten();
+    let bytes = v.map(|v| v.data).unwrap_or_default();
+    let mut first = [0u8; 8];
+    for (to, from) in first.iter_mut().zip(&bytes) {
+        *to = *from;
+    }
+    // SAFETY: a plain query.
+    let dep = unsafe { GetSystemDEPPolicy() };
+    exploit_of(u64::from_le_bytes(first), dep.0 as u32)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reports {
     /// Only what keeps the PC secure.
@@ -139,6 +195,15 @@ mod tests {
         assert_eq!(Asks::of(1, 5, 0), Asks::ProgramsUndimmed);
         assert_eq!(Asks::of(1, 0, 1), Asks::Never);
         assert_eq!(Asks::of(0, 5, 1), Asks::Off);
+    }
+
+    #[test]
+    fn reads_mitigations() {
+        assert_eq!(exploit_of(0, 2), Exploit::default());
+        let e = exploit_of(2 << 40 | 1 << 8, 0);
+        assert_eq!(e.off.len(), 2);
+        assert_eq!(e.more.len(), 1);
+        assert_eq!(exploit_of(1 << 40, 1), Exploit::default());
     }
 
     /// Reads only.

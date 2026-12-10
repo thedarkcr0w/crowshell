@@ -126,10 +126,7 @@ impl DeveloperPage {
                 Row::new('\u{E756}', "Console programs", sub).with(consoles),
                 Row::new('\u{E943}', "PowerShell scripts", says)
                     .tone(tone)
-                    .switched(
-                        matches!(scripts, Scripts::Own | Scripts::All),
-                        SCRIPTS,
-                    ),
+                    .switched(matches!(scripts, Scripts::Own | Scripts::All), SCRIPTS),
             ],
         )
         .about(

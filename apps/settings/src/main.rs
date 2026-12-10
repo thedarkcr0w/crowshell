@@ -165,6 +165,7 @@ mod users_page;
 mod vpn_page;
 mod when;
 mod wifi_page;
+mod windows_names;
 
 use nav::NAV;
 use std::collections::HashMap;
@@ -494,6 +495,11 @@ impl Model {
             note = a.woke().or(note);
         }
         self.note = note.or(self.note.take());
+        // Windows' names of things may have come.
+        if !self.find.is_empty() {
+            self.found = search::find(&self.find);
+            self.found_at = self.found_at.min(self.found.len().saturating_sub(1));
+        }
     }
 
     /// Lets pages go on with what moves by itself; whether one still does.
@@ -627,6 +633,9 @@ impl Model {
     }
 
     fn set_find(&mut self, text: String) {
+        if !text.is_empty() {
+            windows_names::load(self.win);
+        }
         self.found = search::find(&text);
         self.find = text;
         self.found_at = 0;

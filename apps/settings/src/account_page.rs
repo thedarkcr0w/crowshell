@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use crow_win32::account::{self, Account};
-use crow_win32::power::{self, Setting};
 use crow_win32::filesapp::{self, Pick, Picker};
+use crow_win32::power::{self, Setting};
 use crow_win32::{Win, lockscreen, ownpage, people, session};
 
 use crate::errands;
