@@ -56,7 +56,7 @@ pub struct Program {
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const UNINSTALL32: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
 
-fn subkeys(root: HKEY, sub: &str) -> Vec<String> {
+pub(crate) fn subkeys(root: HKEY, sub: &str) -> Vec<String> {
     let mut key = HKEY::default();
     let w = crate::wide(sub);
     // SAFETY: well-known root, NUL-terminated subkey; closed below.

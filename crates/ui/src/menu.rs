@@ -4,11 +4,14 @@
 //! posts [`SHOW`]; the menu posts [`PICKED`] back to the dock with the item id in `wparam`.
 //! Neither side calls into the other, so neither handler can be re-entered. The menu takes
 //! focus while open and closes on a pick, Esc, or a click anywhere else.
+//!
+//! Submenus open beside their entry, in the same window (it grows to hold them): resting on
+//! the entry, a click, or the right arrow key.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crow_render::{Align, Canvas, Color, LayeredSurface, Rect, Renderer, TextStyle};
+use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Rect, Renderer, TextStyle};
 use crow_win32::msg::*;
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
 
@@ -18,14 +21,28 @@ pub const SHOW: u32 = WM_APP + 30;
 /// Posted to the requesting window: `wparam` = the picked item's id.
 pub const PICKED: u32 = WM_APP + 31;
 const FRAME: u32 = WM_APP + 32;
+/// Resting on an entry opens its submenu, or closes another one's.
+const T_SUB: usize = 1;
+const SUB_MS: u32 = 170;
 
 const WIDTH: f32 = 236.0;
+const MAX_WIDTH: f32 = 380.0;
 const PAD: f32 = 6.0;
 const ITEM_H: f32 = 34.0;
 const HEADER_H: f32 = 30.0;
 const SEP_H: f32 = 9.0;
 const RADIUS: f32 = 14.0;
 const MARGIN: f32 = 20.0;
+
+/// A small picture in an entry.
+#[derive(Clone)]
+pub struct Picture(pub Rc<Image>);
+
+impl core::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Picture")
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum Entry {
@@ -35,6 +52,22 @@ pub enum Entry {
         glyph: char,
         label: String,
         danger: bool,
+    },
+    /// An item with a picture of its own, a mark, or that cannot be picked now.
+    Rich {
+        id: usize,
+        glyph: char,
+        picture: Option<Picture>,
+        label: String,
+        checked: bool,
+        enabled: bool,
+    },
+    /// Opens a menu of its own.
+    Sub {
+        glyph: char,
+        picture: Option<Picture>,
+        label: String,
+        entries: Vec<Entry>,
     },
     Separator,
 }
@@ -62,9 +95,57 @@ impl Entry {
     fn height(&self) -> f32 {
         match self {
             Entry::Header(_) => HEADER_H,
-            Entry::Item { .. } => ITEM_H,
+            Entry::Item { .. } | Entry::Rich { .. } | Entry::Sub { .. } => ITEM_H,
             Entry::Separator => SEP_H,
         }
+    }
+
+    /// Can be hovered and chosen.
+    fn live(&self) -> bool {
+        match self {
+            Entry::Item { .. } | Entry::Sub { .. } => true,
+            Entry::Rich { enabled, .. } => *enabled,
+            Entry::Header(_) | Entry::Separator => false,
+        }
+    }
+}
+
+/// One open menu: the first, or a submenu. Lengths are DIPs from the first one's top left.
+struct Level {
+    entries: Vec<Entry>,
+    at: (f32, f32),
+    w: f32,
+    hover: Option<usize>,
+    /// The entry whose submenu is the next level.
+    open: Option<usize>,
+}
+
+impl Level {
+    fn h(&self) -> f32 {
+        2.0 * PAD + self.entries.iter().map(Entry::height).sum::<f32>()
+    }
+
+    fn rect(&self) -> Rect {
+        Rect::new(self.at.0, self.at.1, self.w, self.h())
+    }
+
+    fn rows(&self) -> Vec<Rect> {
+        let mut y = self.at.1 + PAD;
+        self.entries
+            .iter()
+            .map(|e| {
+                let r = Rect::new(self.at.0 + PAD, y, self.w - 2.0 * PAD, e.height());
+                y += e.height();
+                r
+            })
+            .collect()
+    }
+
+    fn at_point(&self, x: f32, y: f32) -> Option<usize> {
+        self.rows()
+            .iter()
+            .zip(&self.entries)
+            .position(|(r, e)| e.live() && r.contains(x, y))
     }
 }
 
@@ -74,11 +155,14 @@ pub struct Menu {
     label: TextStyle,
     header: TextStyle,
     glyph: TextStyle,
+    arrow: TextStyle,
     surface: Option<LayeredSurface>,
-    entries: Vec<Entry>,
+    levels: Vec<Level>,
     reply_to: Option<Win>,
     rect: Option<PxRect>,
-    hover: Option<usize>,
+    /// The first level's top left, and the part of the display menus stay in, in pixels.
+    origin: (i32, i32),
+    work: Option<PxRect>,
     visible: bool,
     frame_pending: bool,
 }
@@ -95,40 +179,123 @@ impl Menu {
             label: renderer.text_style(FONT, 12.5, N, Align::Leading)?,
             header: renderer.text_style(FONT, 11.5, S, Align::Leading)?,
             glyph: renderer.text_style(FONT_ICONS, 14.0, N, Align::Center)?,
+            arrow: renderer.text_style(FONT_ICONS, 9.0, N, Align::Center)?,
             renderer,
             mailbox,
             surface: None,
-            entries: Vec::new(),
+            levels: Vec::new(),
             reply_to: None,
             rect: None,
-            hover: None,
+            origin: (0, 0),
+            work: None,
             visible: false,
             frame_pending: false,
         })
     }
 
-    fn panel_h(&self) -> f32 {
-        2.0 * PAD + self.entries.iter().map(Entry::height).sum::<f32>()
-    }
-
-    /// Rectangles of the entries, relative to the panel.
-    fn rows(&self) -> Vec<Rect> {
-        let mut y = PAD;
-        self.entries
+    /// A menu of these entries.
+    fn level(&self, entries: Vec<Entry>, at: (f32, f32)) -> Level {
+        let w = entries
             .iter()
-            .map(|e| {
-                let r = Rect::new(PAD, y, WIDTH - 2.0 * PAD, e.height());
-                y += e.height();
-                r
+            .map(|e| match e {
+                Entry::Item { label, .. } | Entry::Rich { label, .. } => {
+                    self.renderer.measure(&utf16(label), &self.label) + 2.0 * PAD + 56.0
+                }
+                Entry::Sub { label, .. } => {
+                    self.renderer.measure(&utf16(label), &self.label) + 2.0 * PAD + 76.0
+                }
+                _ => 0.0,
             })
-            .collect()
+            .fold(WIDTH, f32::max)
+            .min(MAX_WIDTH)
+            .ceil();
+        Level {
+            entries,
+            at,
+            w,
+            hover: None,
+            open: None,
+        }
     }
 
-    fn item_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.rows()
+    /// Everything that is open, in DIPs from the first level's top left.
+    fn bounds(&self) -> Rect {
+        self.levels
             .iter()
-            .zip(&self.entries)
-            .position(|(r, e)| matches!(e, Entry::Item { .. }) && r.contains(x, y))
+            .map(Level::rect)
+            .reduce(|a, b| {
+                let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                Rect::new(
+                    x,
+                    y,
+                    a.right().max(b.right()) - x,
+                    a.bottom().max(b.bottom()) - y,
+                )
+            })
+            .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
+    }
+
+    /// Sizes the window to everything that is open.
+    fn fit(&mut self, win: Win) {
+        let d = win.dpi();
+        let b = self.bounds();
+        let left = self.origin.0 + dpi::to_px(b.x - MARGIN, d);
+        let top = self.origin.1 + dpi::to_px(b.y - MARGIN, d);
+        self.rect = Some(PxRect {
+            left,
+            top,
+            right: left + dpi::to_px(b.w + 2.0 * MARGIN, d),
+            bottom: top + dpi::to_px(b.h + 2.0 * MARGIN, d),
+        });
+    }
+
+    /// The level and entry at a point; `None` outside every menu.
+    fn find(&self, x: f32, y: f32) -> Option<(usize, Option<usize>)> {
+        let l = (0..self.levels.len())
+            .rev()
+            .find(|&l| self.levels[l].rect().contains(x, y))?;
+        Some((l, self.levels[l].at_point(x, y)))
+    }
+
+    /// Opens the submenu of entry `i` of level `l` (closing others), or closes submenus when
+    /// it has none.
+    fn open_sub(&mut self, win: Win, l: usize, i: usize) {
+        let Some(level) = self.levels.get(l) else {
+            return;
+        };
+        if level.open == Some(i) && self.levels.len() > l + 1 {
+            return;
+        }
+        let sub = match level.entries.get(i) {
+            Some(Entry::Sub { entries, .. }) => Some(entries.clone()),
+            _ => None,
+        };
+        let parent = level.rect();
+        let row_y = level.rows().get(i).map_or(parent.y, |r| r.y);
+        self.levels.truncate(l + 1);
+        self.levels[l].open = None;
+        if let Some(entries) = sub {
+            let d = win.dpi();
+            let mut child = self.level(entries, (parent.right() - 5.0, row_y - PAD));
+            if let Some(work) = self.work {
+                let px = |v: f32| dpi::to_px(v, d);
+                if self.origin.0 + px(child.at.0 + child.w) > work.right {
+                    child.at.0 = parent.x - child.w + 5.0;
+                }
+                let over = self.origin.1 + px(child.at.1 + child.h()) - work.bottom;
+                if over > 0 {
+                    child.at.1 -= dpi::to_dips(over, d);
+                }
+                let above = work.top - (self.origin.1 + px(child.at.1));
+                if above > 0 {
+                    child.at.1 += dpi::to_dips(above, d);
+                }
+            }
+            self.levels[l].open = Some(i);
+            self.levels.push(child);
+        }
+        self.fit(win);
+        self.render(win);
     }
 
     fn request_frame(&mut self, win: Win) {
@@ -142,37 +309,25 @@ impl Menu {
         let Some(req) = self.mailbox.borrow_mut().take() else {
             return;
         };
-        self.entries = req.entries;
+        self.levels = vec![self.level(req.entries, (0.0, 0.0))];
         self.reply_to = Some(req.reply_to);
-        self.hover = None;
         let d = win.dpi();
-        let w = dpi::to_px(WIDTH + 2.0 * MARGIN, d);
-        let h = dpi::to_px(self.panel_h() + 2.0 * MARGIN, d);
-        let m = dpi::to_px(MARGIN, d);
+        let w = dpi::to_px(self.levels[0].w, d);
+        let h = dpi::to_px(self.levels[0].h(), d);
         let (x, y) = req.at;
-        let (left, top) = match req.placement {
-            Placement::Above => (x - w / 2, y + m - h),
-            Placement::AtCursor => {
-                // The panel sits `m` inside the window; keep the panel on the display.
-                let (mut l, mut t) = (x - m, y - m);
-                if let Some(mon) = crow_win32::monitor::containing(x, y) {
-                    let work = mon.work;
-                    if t + h - m > work.bottom {
-                        t = y - h + m; // open upward
-                    }
-                    if l + w - m > work.right {
-                        l = x - w + m; // open leftward
-                    }
-                }
-                (l, t)
+        self.work = crow_win32::monitor::containing(x, y).map(|m| m.work);
+        self.origin = match (req.placement, self.work) {
+            (Placement::Above, _) => (x - w / 2, y - h),
+            (Placement::AtCursor, Some(work)) => {
+                // Upward and leftward where it would leave the display.
+                let up = y + h > work.bottom;
+                let left = x + w > work.right;
+                let top = if up { (y - h).max(work.top) } else { y };
+                (if left { x - w } else { x }, top)
             }
+            (Placement::AtCursor, None) => (x, y),
         };
-        self.rect = Some(PxRect {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        });
+        self.fit(win);
         self.visible = true;
         self.render(win);
         if !win.show_and_activate() {
@@ -183,17 +338,22 @@ impl Menu {
     fn hide(&mut self, win: Win) {
         if self.visible {
             self.visible = false;
+            win.kill_timer(T_SUB);
             win.set_visible(false);
         }
     }
 
-    fn pick(&mut self, win: Win, index: usize) {
-        if let Some(Entry::Item { id, .. }) = self.entries.get(index) {
-            let id = *id;
-            self.hide(win);
-            if let Some(to) = self.reply_to {
-                to.post(PICKED, id, 0);
+    fn pick(&mut self, win: Win, l: usize, i: usize) {
+        match self.levels.get(l).and_then(|x| x.entries.get(i)) {
+            Some(Entry::Item { id, .. } | Entry::Rich { id, .. }) => {
+                let id = *id;
+                self.hide(win);
+                if let Some(to) = self.reply_to {
+                    to.post(PICKED, id, 0);
+                }
             }
+            Some(Entry::Sub { .. }) => self.open_sub(win, l, i),
+            _ => {}
         }
     }
 
@@ -214,7 +374,15 @@ impl Menu {
     }
 
     fn draw(&self, c: &mut Canvas<'_>) {
-        let panel = Rect::new(MARGIN, MARGIN, WIDTH, self.panel_h());
+        let b = self.bounds();
+        let (dx, dy) = (MARGIN - b.x, MARGIN - b.y);
+        for l in &self.levels {
+            self.draw_level(c, l, dx, dy);
+        }
+    }
+
+    fn draw_level(&self, c: &mut Canvas<'_>, l: &Level, dx: f32, dy: f32) {
+        let panel = l.rect().offset(dx, dy);
         c.shadow(panel, RADIUS, 6.0, 20.0, Color::rgba(0, 0, 0, 0.45));
         c.fill_round_rect(panel, RADIUS, MENU);
         c.fill_round_rect_vgradient(
@@ -224,8 +392,9 @@ impl Menu {
             HIGHLIGHT.with_alpha(0.0),
         );
         c.stroke_round_rect(panel.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
-        for (i, (e, r)) in self.entries.iter().zip(self.rows()).enumerate() {
-            let r = r.offset(MARGIN, MARGIN);
+        for (i, (e, r)) in l.entries.iter().zip(l.rows()).enumerate() {
+            let r = r.offset(dx, dy);
+            let lit = l.hover == Some(i) || l.open == Some(i);
             match e {
                 Entry::Header(t) => {
                     c.text(&utf16(t), &self.header, r.inset(10.0, 0.0), MUTED);
@@ -242,8 +411,7 @@ impl Menu {
                     danger,
                     ..
                 } => {
-                    let hover = self.hover == Some(i);
-                    if hover {
+                    if lit {
                         let bg = if *danger {
                             RED.with_alpha(0.85)
                         } else {
@@ -251,28 +419,70 @@ impl Menu {
                         };
                         c.fill_round_rect(r, 9.0, bg);
                     }
-                    let color = if *danger && !hover { RED } else { TEXT };
-                    c.text(
-                        &utf16(&glyph.to_string()),
-                        &self.glyph,
-                        Rect::new(r.x + 6.0, r.y, 24.0, r.h),
-                        color,
-                    );
-                    c.text(
-                        &utf16(label),
-                        &self.label,
-                        Rect::new(r.x + 36.0, r.y, r.w - 44.0, r.h),
-                        color,
-                    );
+                    let color = if *danger && !lit { RED } else { TEXT };
+                    self.draw_entry(c, r, *glyph, None, label, color);
+                }
+                Entry::Rich {
+                    glyph,
+                    picture,
+                    label,
+                    checked,
+                    enabled,
+                    ..
+                } => {
+                    if lit {
+                        c.fill_round_rect(r, 9.0, CARD_HOVER);
+                    }
+                    let color = if *enabled { TEXT } else { FAINT };
+                    let glyph = if *checked { '\u{E73E}' } else { *glyph };
+                    self.draw_entry(c, r, glyph, picture.as_ref(), label, color);
+                }
+                Entry::Sub {
+                    glyph,
+                    picture,
+                    label,
+                    ..
+                } => {
+                    if lit {
+                        c.fill_round_rect(r, 9.0, CARD_HOVER);
+                    }
+                    self.draw_entry(c, r, *glyph, picture.as_ref(), label, TEXT);
+                    let arrow = Rect::new(r.right() - 24.0, r.y, 18.0, r.h);
+                    c.text(&utf16("\u{E76C}"), &self.arrow, arrow, MUTED);
                 }
             }
         }
     }
 
+    fn draw_entry(
+        &self,
+        c: &mut Canvas<'_>,
+        r: Rect,
+        glyph: char,
+        picture: Option<&Picture>,
+        label: &str,
+        color: Color,
+    ) {
+        let at = Rect::new(r.x + 6.0, r.y, 24.0, r.h);
+        match picture {
+            Some(Picture(img)) => {
+                let pic = Rect::new(at.x + 4.0, at.y + (at.h - 16.0) / 2.0, 16.0, 16.0);
+                c.photo(img, pic, 1.0, false);
+            }
+            None => c.text(&utf16(&glyph.to_string()), &self.glyph, at, color),
+        }
+        let at = Rect::new(r.x + 36.0, r.y, r.w - 44.0, r.h);
+        c.text(&utf16(label), &self.label, at, color);
+    }
+
     fn point(&self, win: Win, m: &Msg) -> (f32, f32) {
         let (x, y) = m.point();
         let d = win.dpi();
-        (dpi::to_dips(x, d) - MARGIN, dpi::to_dips(y, d) - MARGIN)
+        let b = self.bounds();
+        (
+            dpi::to_dips(x, d) - MARGIN + b.x,
+            dpi::to_dips(y, d) - MARGIN + b.y,
+        )
     }
 }
 
@@ -299,23 +509,44 @@ impl WindowHandler for Menu {
             }
             WM_KEYDOWN => {
                 let k = m.vkey();
-                let items: Vec<usize> = (0..self.entries.len())
-                    .filter(|&i| matches!(self.entries[i], Entry::Item { .. }))
+                let l = self.levels.len().checked_sub(1)?;
+                let last = &self.levels[l];
+                let live: Vec<usize> = (0..last.entries.len())
+                    .filter(|&i| last.entries[i].live())
                     .collect();
-                if k == VK_ESCAPE.0 {
-                    self.hide(win);
+                let hover = last.hover;
+                if k == VK_ESCAPE.0 || k == VK_LEFT.0 {
+                    if l > 0 {
+                        self.levels.truncate(l);
+                        self.levels[l - 1].open = None;
+                        self.fit(win);
+                        self.render(win);
+                    } else if k == VK_ESCAPE.0 {
+                        self.hide(win);
+                    }
                 } else if k == VK_RETURN.0 {
-                    if let Some(i) = self.hover {
-                        self.pick(win, i);
+                    if let Some(i) = hover {
+                        self.pick(win, l, i);
+                    }
+                } else if k == VK_RIGHT.0 {
+                    if let Some(i) = hover
+                        && matches!(last.entries[i], Entry::Sub { .. })
+                    {
+                        self.open_sub(win, l, i);
+                        if let Some(sub) = self.levels.get_mut(l + 1) {
+                            sub.hover = sub.entries.iter().position(Entry::live);
+                        }
+                        self.request_frame(win);
                     }
                 } else if k == VK_DOWN.0 || k == VK_UP.0 {
-                    let pos = self.hover.and_then(|h| items.iter().position(|&i| i == h));
+                    let pos = hover.and_then(|h| live.iter().position(|&i| i == h));
                     let next = match (pos, k == VK_DOWN.0) {
-                        (None, _) => items.first().copied(),
-                        (Some(p), true) => items.get((p + 1).min(items.len() - 1)).copied(),
-                        (Some(p), false) => items.get(p.saturating_sub(1)).copied(),
+                        (None, true) => live.first().copied(),
+                        (None, false) => live.last().copied(),
+                        (Some(p), true) => live.get((p + 1) % live.len()).copied(),
+                        (Some(p), false) => live.get((p + live.len() - 1) % live.len()).copied(),
                     };
-                    self.hover = next;
+                    self.levels[l].hover = next;
                     self.request_frame(win);
                 } else {
                     return None;
@@ -324,21 +555,43 @@ impl WindowHandler for Menu {
             }
             WM_MOUSEMOVE => {
                 let (x, y) = self.point(win, &m);
-                let hover = self.item_at(x, y);
-                if hover != self.hover {
-                    self.hover = hover;
+                let Some((l, i)) = self.find(x, y) else {
+                    return Some(0);
+                };
+                if self.levels[l].hover != i {
+                    self.levels[l].hover = i;
+                    // Resting here opens this entry's submenu or closes another's.
+                    win.kill_timer(T_SUB);
+                    if i.is_some() {
+                        win.set_timer(T_SUB, SUB_MS);
+                    }
                     self.request_frame(win);
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == T_SUB => {
+                win.kill_timer(T_SUB);
+                // The deepest level the pointer is on.
+                if let Some((x, y)) = crow_win32::monitor::cursor() {
+                    let (cx, cy) = win.screen_to_client(x, y);
+                    let d = win.dpi();
+                    let b = self.bounds();
+                    let at = (
+                        dpi::to_dips(cx, d) - MARGIN + b.x,
+                        dpi::to_dips(cy, d) - MARGIN + b.y,
+                    );
+                    if let Some((l, Some(i))) = self.find(at.0, at.1) {
+                        self.open_sub(win, l, i);
+                    }
                 }
                 Some(0)
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.point(win, &m);
-                match self.item_at(x, y) {
-                    Some(i) => self.pick(win, i),
-                    None if !Rect::new(0.0, 0.0, WIDTH, self.panel_h()).contains(x, y) => {
-                        self.hide(win)
-                    }
-                    None => {}
+                match self.find(x, y) {
+                    Some((l, Some(i))) => self.pick(win, l, i),
+                    Some((_, None)) => {}
+                    None => self.hide(win),
                 }
                 Some(0)
             }
@@ -349,8 +602,7 @@ impl WindowHandler for Menu {
 
 /// Renders a sample app menu (hover on the second item) to a PNG, for design review.
 pub fn snapshot(path: &str) -> crow_win32::Result<i32> {
-    let mut m = Menu::new(Default::default())?;
-    m.entries = vec![
+    let entries = vec![
         Entry::Header("Brave Browser".into()),
         Entry::Item {
             id: 1,
@@ -364,6 +616,29 @@ pub fn snapshot(path: &str) -> crow_win32::Result<i32> {
             label: "Pin to dock".into(),
             danger: false,
         },
+        Entry::Sub {
+            glyph: '\u{E8FD}',
+            picture: None,
+            label: "Recent".into(),
+            entries: vec![
+                Entry::Rich {
+                    id: 7,
+                    glyph: ' ',
+                    picture: None,
+                    label: "Checked".into(),
+                    checked: true,
+                    enabled: true,
+                },
+                Entry::Rich {
+                    id: 8,
+                    glyph: '\u{E8A5}',
+                    picture: None,
+                    label: "Not now".into(),
+                    checked: false,
+                    enabled: false,
+                },
+            ],
+        },
         Entry::Separator,
         Entry::Item {
             id: 3,
@@ -372,18 +647,37 @@ pub fn snapshot(path: &str) -> crow_win32::Result<i32> {
             danger: true,
         },
     ];
-    m.hover = Some(2);
+    snapshot_of(path, entries, Some(3)).map(|()| 0)
+}
+
+/// Renders a menu to a PNG, with the submenu of entry `open` open.
+pub fn snapshot_of(path: &str, entries: Vec<Entry>, open: Option<usize>) -> crow_win32::Result<()> {
+    let mut m = Menu::new(Default::default())?;
+    let mut first = m.level(entries, (0.0, 0.0));
+    first.hover = first.entries.iter().position(Entry::live);
+    first.open = open;
+    let sub = open.and_then(|i| match &first.entries[i] {
+        Entry::Sub { entries, .. } => Some((first.rows()[i].y, entries.clone())),
+        _ => None,
+    });
+    let at = first.w - 5.0;
+    m.levels = vec![first];
+    if let Some((y, entries)) = sub {
+        let l = m.level(entries, (at, y - PAD));
+        m.levels.push(l);
+    }
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let w = dpi::to_px(WIDTH + 2.0 * MARGIN, d) as u32;
-    let h = dpi::to_px(m.panel_h() + 2.0 * MARGIN, d) as u32;
+    let b = m.bounds();
+    let w = dpi::to_px(b.w + 2.0 * MARGIN, d) as u32;
+    let h = dpi::to_px(b.h + 2.0 * MARGIN, d) as u32;
     m.renderer.snapshot(w, h, d, path, |c| {
         let (cw, ch) = c.size();
         c.fill_rect(Rect::new(0.0, 0.0, cw, ch), Color::rgba(70, 90, 120, 1.0));
         m.draw(c);
     })?;
     println!("menu snapshot {path}");
-    Ok(0)
+    Ok(())
 }

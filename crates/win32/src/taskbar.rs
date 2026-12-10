@@ -104,3 +104,32 @@ pub fn taskbar_created_message() -> u32 {
     // SAFETY: static NUL-terminated literal.
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
 }
+
+/// Makes minimized windows disappear instead of shrinking to little title bars on the desktop,
+/// as a shell does (Explorer does it itself). For this session only.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-minimizedmetrics>
+pub fn hide_minimized_windows() -> crate::Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ARW_HIDE, MINIMIZEDMETRICS, MINIMIZEDMETRICS_ARRANGE, SPI_GETMINIMIZEDMETRICS,
+        SPI_SETMINIMIZEDMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut m = MINIMIZEDMETRICS {
+        cbSize: size_of::<MINIMIZEDMETRICS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure has its size set, as documented, and outlives both calls.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETMINIMIZEDMETRICS,
+            m.cbSize,
+            Some((&mut m as *mut MINIMIZEDMETRICS).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )?;
+        m.iArrange = MINIMIZEDMETRICS_ARRANGE(m.iArrange.0 | ARW_HIDE);
+        crate::sysparam::set(
+            SPI_SETMINIMIZEDMETRICS,
+            m.cbSize,
+            Some((&mut m as *mut MINIMIZEDMETRICS).cast()),
+        )
+    }
+}

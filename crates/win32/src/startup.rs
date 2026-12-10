@@ -5,9 +5,10 @@
 //!   `FOLDERID_CommonStartup`)
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regenumvaluew>
 //!
-//! Read-only. Whether Windows' Startup apps page has turned an entry off is kept in a registry
-//! format Microsoft does not document, so it is not read here; the Settings page
-//! (`ms-settings:startupapps`) is the place to turn entries on or off.
+//! Read-only: the Settings page (`ms-settings:startupapps`) is the place to turn entries on or
+//! off. Whether one is off is kept under `Explorer\StartupApproved`, in values Microsoft does
+//! not document; they are only read, and only their first byte, whose lowest bit set means
+//! "off" (as Task Manager and Autoruns show it). Anything else counts as on.
 
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
@@ -70,6 +71,8 @@ pub struct Entry {
     pub location: Location,
     /// The program the command runs (or the file itself), when it can be told.
     pub program: Option<String>,
+    /// Not turned off in Task Manager or Windows' Startup apps page.
+    pub enabled: bool,
 }
 
 /// Every startup entry, user entries first.
@@ -82,13 +85,23 @@ pub fn list() -> Vec<Entry> {
         (HKEY_LOCAL_MACHINE, run, Location::MachineRun),
         (HKEY_LOCAL_MACHINE, run32, Location::MachineRun32),
     ] {
+        let off = turned_off(
+            root,
+            if loc == Location::MachineRun32 {
+                "Run32"
+            } else {
+                "Run"
+            },
+        );
         for (name, command) in string_values(root, sub) {
             let program = program_of(&command);
+            let enabled = !off.contains(&name.to_lowercase());
             out.push(Entry {
                 name,
                 command,
                 location: loc,
                 program,
+                enabled,
             });
         }
     }
@@ -99,6 +112,12 @@ pub fn list() -> Vec<Entry> {
         let Some(dir) = crate::files::known_folder(k) else {
             continue;
         };
+        let root = if loc == Location::UserFolder {
+            HKEY_CURRENT_USER
+        } else {
+            HKEY_LOCAL_MACHINE
+        };
+        let off = turned_off(root, "StartupFolder");
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -112,6 +131,7 @@ pub fn list() -> Vec<Entry> {
                 continue;
             }
             let full = path.to_string_lossy().into_owned();
+            let file = e.file_name().to_string_lossy().to_lowercase();
             out.push(Entry {
                 name: path
                     .file_stem()
@@ -120,27 +140,69 @@ pub fn list() -> Vec<Entry> {
                 command: full.clone(),
                 location: loc,
                 program: Some(full),
+                enabled: !off.contains(&file),
             });
         }
     }
     out
 }
 
+/// The entries (lowercase value names) of a `StartupApproved` key that are turned off.
+fn turned_off(root: HKEY, sub: &str) -> Vec<String> {
+    let path = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{sub}");
+    let mut off = Vec::new();
+    values(root, &path, |name, _, data| {
+        if is_off(data) {
+            off.push(name.to_lowercase());
+        }
+    });
+    off
+}
+
+/// Whether a `StartupApproved` value means "off".
+fn is_off(data: &[u8]) -> bool {
+    data.first().is_some_and(|b| b & 1 == 1)
+}
+
 /// The `REG_SZ` and `REG_EXPAND_SZ` values of a key (expanded), in registry order.
 fn string_values(root: HKEY, sub: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    values(root, sub, |name, kind, data| {
+        if kind != REG_SZ.0 && kind != REG_EXPAND_SZ.0 {
+            return;
+        }
+        let units: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let mut value = String::from_utf16_lossy(&units);
+        while value.ends_with('\0') {
+            value.pop();
+        }
+        if kind == REG_EXPAND_SZ.0 {
+            value = expand_env(&value);
+        }
+        out.push((name.to_string(), value));
+    });
+    out
+}
+
+/// Calls `f` with the name, type and data of each value of a key, in registry order.
+pub(crate) fn values(root: HKEY, sub: &str, mut f: impl FnMut(&str, u32, &[u8])) {
     let mut key = HKEY::default();
     let w = crate::wide(sub);
     // SAFETY: well-known root, NUL-terminated subkey; the key is closed below.
     if unsafe { RegOpenKeyExW(root, PCWSTR(w.as_ptr()), None, KEY_READ, &mut key) } != ERROR_SUCCESS
     {
-        return Vec::new();
+        return;
     }
-    let mut out = Vec::new();
     let mut name = vec![0u16; 16384];
-    let mut data = vec![0u16; 16384];
+    let mut data = vec![0u8; 32768];
     for i in 0.. {
         let mut name_len = name.len() as u32;
-        let mut data_len = (data.len() * 2) as u32;
+        let mut data_len = data.len() as u32;
         let mut kind = 0u32;
         // SAFETY: both buffers hold the lengths passed; the reserved pointer is unused.
         let r = unsafe {
@@ -151,29 +213,21 @@ fn string_values(root: HKEY, sub: &str) -> Vec<(String, String)> {
                 &mut name_len,
                 None,
                 Some(&mut kind),
-                Some(data.as_mut_ptr().cast()),
+                Some(data.as_mut_ptr()),
                 Some(&mut data_len),
             )
         };
         if r == ERROR_NO_MORE_ITEMS {
             break;
         }
-        if r != ERROR_SUCCESS || (kind != REG_SZ.0 && kind != REG_EXPAND_SZ.0) {
-            continue; // too long for the buffers, or not a string
+        if r != ERROR_SUCCESS {
+            continue; // too long for the buffers
         }
-        let units = (data_len as usize / 2).min(data.len());
-        let mut value = String::from_utf16_lossy(&data[..units]);
-        while value.ends_with('\0') {
-            value.pop();
-        }
-        if kind == REG_EXPAND_SZ.0 {
-            value = expand_env(&value);
-        }
-        out.push((String::from_utf16_lossy(&name[..name_len as usize]), value));
+        let text = String::from_utf16_lossy(&name[..name_len as usize]);
+        f(&text, kind, &data[..(data_len as usize).min(data.len())]);
     }
     // SAFETY: closes the key opened above.
     let _ = unsafe { RegCloseKey(key) };
-    out
 }
 
 /// Replaces `%NAME%` with environment variables (unknown names are left as they are).
@@ -295,6 +349,14 @@ pub fn set_user_run(name: &str, command: Option<&str>) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_off_switch() {
+        assert!(is_off(&[3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]));
+        assert!(!is_off(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!is_off(&[6, 0, 0, 0]));
+        assert!(!is_off(&[]));
+    }
 
     #[test]
     fn finds_the_program_in_a_command() {

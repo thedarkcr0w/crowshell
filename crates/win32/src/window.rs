@@ -152,6 +152,9 @@ pub enum WindowKind {
     /// bottom of the z-order on every move, `WM_WINDOWPOSCHANGING`). Drawn with an ordinary
     /// `Surface`. Created hidden.
     Desktop,
+    /// The desktop's icons over a [`crate::desktop_host`]: like `Desktop`, but layered (the
+    /// wallpaper shows through) and kept right above the host ([`Win::keep_above`]).
+    DesktopIcons,
 }
 
 /// How to create a window. Sizes are client-area sizes in device-independent pixels.
@@ -178,6 +181,8 @@ struct State {
     custom_caption: Cell<bool>,
     /// A desktop window: every z-order change sends it to the bottom.
     keep_bottom: Cell<bool>,
+    /// Every z-order change puts it right above this window.
+    keep_above: Cell<Option<Hwnd>>,
 }
 
 impl Drop for State {
@@ -208,6 +213,7 @@ impl Window {
             alive: alive.clone(),
             custom_caption: Cell::new(false),
             keep_bottom: Cell::new(opts.kind == WindowKind::Desktop),
+            keep_above: Cell::new(None),
         }));
 
         let (style, mut ex_style) = match opts.kind {
@@ -225,6 +231,7 @@ impl Window {
             }
             WindowKind::Popup => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST),
             WindowKind::Desktop => (WS_POPUP, WS_EX_TOOLWINDOW),
+            WindowKind::DesktopIcons => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
             WindowKind::Overlay => (
                 WS_POPUP,
                 WS_EX_TOOLWINDOW
@@ -566,6 +573,18 @@ impl Win {
         self.frame_changed();
     }
 
+    /// Keeps the window right above another one (of any process) in the z-order from now on.
+    pub fn keep_above(self, below: Hwnd) {
+        // SAFETY: GWLP_USERDATA holds 0 or the live `State` of this window; only a `Cell` is
+        // written.
+        unsafe {
+            let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
+            if let Some(st) = st.as_ref() {
+                st.keep_above.set(Some(below));
+            }
+        }
+    }
+
     /// Requests `WM_NCMOUSELEAVE` when the cursor leaves the window's non-client parts
     /// (custom caption buttons).
     pub fn track_mouse_leave_nonclient(self) {
@@ -694,6 +713,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 && wp.flags.0 & SWP_NOZORDER.0 == 0
             {
                 wp.hwndInsertAfter = HWND_BOTTOM;
+            }
+        }
+    }
+
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGING
+        && let Some(below) = st.keep_above.get()
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GW_HWNDPREV, GetWindow, HWND_TOP, SWP_NOZORDER, WINDOWPOS,
+        };
+        // SAFETY: as above; `below` may be gone, then GetWindow fails.
+        unsafe {
+            if let Some(wp) = (lparam.0 as *mut WINDOWPOS).as_mut()
+                && wp.flags.0 & SWP_NOZORDER.0 == 0
+            {
+                match GetWindow(below.raw(), GW_HWNDPREV) {
+                    Ok(h) if h == hwnd => wp.flags |= SWP_NOZORDER,
+                    Ok(h) => wp.hwndInsertAfter = h,
+                    Err(_) => wp.hwndInsertAfter = HWND_TOP,
+                }
             }
         }
     }

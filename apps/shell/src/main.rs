@@ -112,6 +112,7 @@ const MI_TRAY_QUIT: usize = 21;
 const MI_QUIT: usize = 11;
 /// Win+X menu items: `MI_WINX + index` into [`WINX`].
 const MI_WINX: usize = 100;
+const MI_EXPLORER: usize = 1000;
 
 /// The Win+X power menu: glyph, label, what it opens (`crowshell:` a CrowShell app,
 /// `admin:` elevated, `launcher`, `session:` a power action), and a separator before it.
@@ -190,6 +191,12 @@ const NIGHT_STEP_MS: u32 = 40;
 /// While a window is dragged (without Explorer).
 const TIMER_DRAG: usize = 10;
 const DRAG_STEP_MS: u32 = 25;
+/// Explorer went away: it may be back in a moment (Windows starts it again after a crash).
+const TIMER_SHELL: usize = 11;
+const SHELL_MS: u32 = 2500;
+/// CrowShell's desktop is closing; then Explorer is started.
+const TIMER_EXPLORER: usize = 12;
+const EXPLORER_MS: u32 = 900;
 /// The supervisor asks whether the dock still works (a registered message): a dock whose
 /// handler is running normally answers [`ALIVE`]; one that is stuck inside a handler does not.
 const PING: &str = "CrowShell.Ping";
@@ -363,6 +370,15 @@ struct App {
     hotkey: Option<HotKey>,
     taskbar_created: u32,
     ping: u32,
+    /// Explorer is running; its taskbar window.
+    explorer: bool,
+    explorer_tray: Option<Hwnd>,
+    /// The hour the desktop's icons were last remembered in, and whether the dock has run
+    /// for a minute.
+    remembered: Option<u16>,
+    settled: bool,
+    /// Work areas of other displays as they were before the dock set them itself.
+    own_mirror_work: Vec<PxRect>,
     /// Notification banners, where Windows does not show them.
     banner: Option<(Window, WindowClass)>,
     /// Night light's strength now, 0 to 1.
@@ -460,6 +476,11 @@ impl App {
             hotkey: None,
             taskbar_created: crow_win32::taskbar::taskbar_created_message(),
             ping: msg::register(PING),
+            explorer: true,
+            explorer_tray: None,
+            remembered: None,
+            settled: false,
+            own_mirror_work: Vec::new(),
             banner: None,
             night: 0.0,
             night_hours: None,
@@ -537,13 +558,7 @@ impl App {
             Ok(p) => self.calendar = Some(p),
             Err(e) => eprintln!("calendar unavailable: {e}"),
         }
-        let explorer = crow_win32::session::explorer_running();
-        if !explorer || self.settings.banners {
-            match create_banner() {
-                Ok(b) => self.banner = Some(b),
-                Err(e) => eprintln!("notification banners unavailable: {e}"),
-            }
-        }
+        self.look_for_explorer();
         let shared = self.clip.clone();
         match create_panel(CLIP_CLASS, "CrowShell clipboard", |mb| {
             clip_panel::Panel::new(mb, shared)
@@ -617,6 +632,10 @@ impl App {
                 winevent::EVENT_SYSTEM_MINIMIZESTART,
                 winevent::EVENT_SYSTEM_MINIMIZEEND,
             ),
+            (
+                winevent::EVENT_SYSTEM_MOVESIZESTART,
+                winevent::EVENT_SYSTEM_MOVESIZEEND,
+            ),
             (winevent::EVENT_OBJECT_CREATE, winevent::EVENT_OBJECT_HIDE),
             (
                 winevent::EVENT_OBJECT_NAMECHANGE,
@@ -627,13 +646,7 @@ impl App {
                 winevent::EVENT_OBJECT_UNCLOAKED,
             ),
         ];
-        // Dragging windows to the screen's edges is Explorer's while it runs.
-        let drags = (
-            winevent::EVENT_SYSTEM_MOVESIZESTART,
-            winevent::EVENT_SYSTEM_MOVESIZEEND,
-        );
-        let drags = (!explorer).then_some(drags);
-        for (min, max) in ranges.into_iter().chain(drags) {
+        for (min, max) in ranges {
             match WinEventHook::install(min, max) {
                 Ok(h) => self.hooks.push(h),
                 Err(e) => eprintln!("WinEvent hook {min:#x}-{max:#x} failed: {e}"),
@@ -715,8 +728,10 @@ impl App {
     fn follow_window_drag(&mut self, win: Win, events: &[winevent::WinEvent]) {
         for e in events {
             match e.event {
+                // Dragging windows to the screen's edges is Explorer's while it runs.
                 winevent::EVENT_SYSTEM_MOVESIZESTART
-                    if self.dock.list.entries.iter().any(|w| w.hwnd == e.hwnd) =>
+                    if !self.explorer
+                        && self.dock.list.entries.iter().any(|w| w.hwnd == e.hwnd) =>
                 {
                     self.window_drag = Some(drag_snap::Drag::begin(e.hwnd));
                     win.set_timer(TIMER_DRAG, DRAG_STEP_MS);
@@ -1071,6 +1086,15 @@ impl App {
     fn winx_menu(&mut self, win: Win) {
         use menu::Entry::*;
         let mut entries = vec![Header("Power menu".into())];
+        if !self.explorer {
+            entries.push(Item {
+                id: MI_EXPLORER,
+                glyph: '\u{EC50}',
+                label: "Bring Windows' desktop back".into(),
+                danger: false,
+            });
+            entries.push(Separator);
+        }
         for (i, (glyph, label, target, sep)) in WINX.iter().enumerate() {
             if *sep {
                 entries.push(Separator);
@@ -1084,6 +1108,37 @@ impl App {
         }
         let anchor = self.layout(win).start;
         self.open_menu(win, anchor, entries);
+    }
+
+    /// Starts Explorer as the shell again. It only becomes the shell when there is no other
+    /// desktop, so CrowShell's goes first.
+    fn bring_explorer_back(&self, win: Win) {
+        if let Some(h) = Hwnd::find_by_class("CrowShell.Desktop") {
+            h.post(WM_CLOSE, 0, 0);
+        }
+        win.set_timer(TIMER_EXPLORER, EXPLORER_MS);
+    }
+
+    /// Explorer's arrangement of the desktop's icons, for when Explorer is not there: once
+    /// after the start and then every hour.
+    fn remember_desktop(&mut self) {
+        let hour = crow_win32::clock::now().hour();
+        if !self.explorer || self.remembered == Some(hour) {
+            return;
+        }
+        let first = self.remembered.is_none();
+        self.remembered = Some(hour);
+        if first && !self.settled {
+            // Explorer may still be starting: at the next minute.
+            self.settled = true;
+            self.remembered = None;
+            return;
+        }
+        if let Some(exe) = companion_path("crowshell-files.exe")
+            && let Err(e) = crow_win32::shell::run(&exe, "--remember-desktop")
+        {
+            eprintln!("the desktop's icons are not remembered: {e}");
+        }
     }
 
     fn winx_pick(&mut self, win: Win, i: usize) {
@@ -1166,6 +1221,10 @@ impl App {
     }
 
     fn on_menu_pick(&mut self, win: Win, id: usize) {
+        if id == MI_EXPLORER {
+            self.bring_explorer_back(win);
+            return;
+        }
         if (MI_WINX..MI_WINX + WINX.len()).contains(&id) {
             self.winx_pick(win, id - MI_WINX);
             return;
@@ -1996,7 +2055,7 @@ impl App {
     /// isn't running; closes it (posted WM_CLOSE) when the setting is off.
     fn apply_desktop(&self) {
         let open = crow_win32::Hwnd::find_by_class("CrowShell.Desktop");
-        match (self.settings.desktop, open) {
+        match (self.settings.desktop || !self.explorer, open) {
             (true, None) => {
                 if let Err(e) = open_companion_args("crowshell-files.exe --desktop", "") {
                     eprintln!("could not start the desktop: {e}");
@@ -2009,11 +2068,51 @@ impl App {
         }
     }
 
-    /// Explorer restarted: its new taskbar forgot our appbar and is visible again.
-    fn on_taskbar_created(&mut self, win: Win) {
-        if let Some(s) = &self.stock {
-            s.reapply();
+    /// Notes whether Explorer runs, and does what it does not do when it doesn't.
+    fn look_for_explorer(&mut self) {
+        // Explorer is the shell when it has a taskbar; its process alone may be a window of
+        // files.
+        self.explorer_tray = crow_win32::taskbar::primary();
+        self.explorer = self.explorer_tray.is_some();
+        if !self.explorer
+            && let Err(e) = crow_win32::taskbar::hide_minimized_windows()
+        {
+            eprintln!("minimized windows stay visible: {e}");
         }
+        let banners = !self.explorer || self.settings.banners;
+        if !banners {
+            self.banner = None;
+        } else if self.banner.is_none() {
+            match create_banner() {
+                Ok(b) => self.banner = Some(b),
+                Err(e) => eprintln!("notification banners unavailable: {e}"),
+            }
+        }
+    }
+
+    /// Explorer started (again), or is gone: its new taskbar forgot our appbar and is
+    /// visible, or there is no taskbar and no desktop.
+    fn on_shell_changed(&mut self, win: Win) {
+        win.kill_timer(TIMER_SHELL);
+        self.look_for_explorer();
+        if debug() {
+            eprintln!("shell: Explorer is running: {}", self.explorer);
+        }
+        if self.explorer {
+            self.own_mirror_work.clear();
+            self.own_work_area = None;
+        }
+        match &self.stock {
+            Some(s) => s.reapply(),
+            None if self.explorer && self.settings.replace_taskbar && !self.keep_taskbar => {
+                match StockTaskbar::hide() {
+                    Ok(s) => self.stock = Some(s),
+                    Err(e) => eprintln!("stock taskbar left as it is: {e}"),
+                }
+            }
+            None => {}
+        }
+        self.apply_desktop();
         self.register_appbar(win);
         self.band = None;
         self.mirrors.clear(); // re-created with fresh appbars by reserve
@@ -2025,7 +2124,7 @@ impl App {
     fn reserve(&mut self, win: Win) {
         self.hdr = crow_win32::display::hdr_at_positions();
         // Win+arrows snap windows only when Explorer is not there to do it.
-        crow_win32::winkey::set_snap(!crow_win32::session::explorer_running());
+        crow_win32::winkey::set_snap(!self.explorer);
         let Some(mon) = dock_monitor(&monitor::all(), self.settings.dock_display) else {
             eprintln!("primary monitor unavailable");
             return;
@@ -2192,10 +2291,30 @@ impl App {
                         ab.reserve_bottom(m.mon.monitor, thickness)
                     }
                 }
-                None => PxRect {
+                None if self.explorer => PxRect {
                     top: m.mon.work.bottom - thickness,
                     ..m.mon.work
                 },
+                // Nothing manages appbars: the work area is ours to set, as in `reserve`.
+                None => {
+                    let full = m.mon.monitor;
+                    let work = crow_win32::workarea::above_bottom_band(full, thickness);
+                    let now = monitor::all()
+                        .into_iter()
+                        .map(|(x, _)| x)
+                        .find(|x| x.monitor == full)
+                        .map_or(m.mon.work, |x| x.work);
+                    if now.bottom > work.bottom {
+                        self.own_mirror_work.push(now);
+                        if let Err(e) = crow_win32::workarea::set(work) {
+                            eprintln!("work area left as it is: {e}");
+                        }
+                    }
+                    PxRect {
+                        top: work.bottom,
+                        ..full
+                    }
+                }
             };
             (band, d)
         };
@@ -2533,6 +2652,7 @@ impl App {
             }
         }
         self.check_night(win);
+        self.remember_desktop();
         // One-shot, re-armed each minute: the only periodic wake-up in the dock.
         win.kill_timer(TIMER_CLOCK);
         win.set_timer(TIMER_CLOCK, ms + 20);
@@ -2915,6 +3035,17 @@ impl WindowHandler for App {
                 Some(0)
             }
             id if id == self.ping && id != 0 => Some(ALIVE),
+            WM_TIMER if m.wparam == TIMER_EXPLORER => {
+                win.kill_timer(TIMER_EXPLORER);
+                if let Err(e) = crow_win32::shell::run("explorer.exe", "") {
+                    eprintln!("could not start Explorer: {e}");
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_SHELL => {
+                self.on_shell_changed(win);
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_NIGHT => {
                 self.fade_night(win);
                 Some(0)
@@ -2932,7 +3063,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             id if id == self.taskbar_created && id != 0 => {
-                self.on_taskbar_created(win);
+                self.on_shell_changed(win);
                 Some(0)
             }
             WM_HOTKEY if m.wparam == HOTKEY_RESTORE as usize => {
@@ -3030,6 +3161,10 @@ impl WindowHandler for App {
                 let preview_before = previewed(&self.dock, &self.preview_for);
                 let fg_before = self.dock.list.foreground;
                 self.follow_window_drag(win, &events);
+                if self.explorer && self.explorer_tray.is_some_and(|h| !h.is_window()) {
+                    self.explorer_tray = None;
+                    win.set_timer(TIMER_SHELL, SHELL_MS);
+                }
                 let changed = self.dock.list.apply(&events, overflowed);
                 if debug() && changed {
                     eprintln!("winevents: {} events changed the list", events.len());
@@ -3411,7 +3546,8 @@ impl WindowHandler for App {
                 }
                 self.banner = None;
                 // A work area we set ourselves (no appbar manager) goes back as it was.
-                if let Some(work) = self.own_work_area.take() {
+                let mine = self.own_work_area.take();
+                for work in mine.into_iter().chain(self.own_mirror_work.drain(..)) {
                     let _ = crow_win32::workarea::set(work);
                 }
                 // Quitting CrowShell gives Explorer's desktop back.
@@ -3593,14 +3729,22 @@ fn should_start_apps(explorer: bool, last: Option<u64>, now: Option<u64>) -> boo
     !explorer && now.is_some() && last != now
 }
 
+/// How long after the sign-in startup apps are started.
+const STARTUP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// Starts what Explorer starts at sign-in when it is the shell: the Run keys (user, machine,
 /// 32-bit) and both Startup folders, CrowShell's own entry left out. Only when CrowShell is
 /// the shell, once per sign-in (the logon session id is kept in
 /// `%LOCALAPPDATA%\CrowShell\startup-ran`).
 ///
-/// PARTIAL: entries turned off in Task Manager / Windows' Startup apps page still start
-/// (Windows keeps that switch in an undocumented format); RunOnce keys are not run.
+/// Entries turned off in Task Manager or Windows' Startup apps page stay off. Not long after
+/// the sign-in only: a dock started later (Explorer was closed) must not start apps the user
+/// has closed since. PARTIAL: RunOnce keys are not run.
 fn start_startup_apps() {
+    let recent = crow_win32::session::signed_in_for().is_some_and(|d| d < STARTUP_WITHIN);
+    if !recent || std::env::var_os("CROWSHELL_NO_STARTUP").is_some() {
+        return;
+    }
     let marker = std::env::var_os("LOCALAPPDATA").map(|l| {
         std::path::PathBuf::from(l)
             .join("CrowShell")
@@ -3627,7 +3771,7 @@ fn start_startup_apps() {
     for e in crow_win32::startup::list() {
         let ours = e.name.eq_ignore_ascii_case("CrowShell")
             || e.program.as_ref().map(|p| p.to_lowercase()) == me;
-        if ours {
+        if ours || !e.enabled {
             continue;
         }
         let r = match e.location {
@@ -3703,6 +3847,10 @@ fn supervise() -> crow_win32::Result<i32> {
                 let _ = std::process::Command::new(&exe)
                     .arg("--restore-taskbar")
                     .status();
+                // Nothing would be left without Explorer.
+                if crow_win32::taskbar::primary().is_none() {
+                    let _ = crow_win32::shell::run("explorer.exe", "");
+                }
                 return Ok(1);
             }
         }
@@ -3876,7 +4024,25 @@ fn run(hide_taskbar: bool) -> crow_win32::Result<i32> {
     window.show();
     let code = msg::run_message_loop();
     drop(window);
+    leave_a_desktop();
     Ok(code)
+}
+
+/// The dock was quit: without Explorer nothing would be left on the screen, so Explorer is
+/// started, once CrowShell's desktop is gone (it does not become the shell beside another).
+fn leave_a_desktop() {
+    if crow_win32::taskbar::primary().is_some() {
+        return;
+    }
+    for _ in 0..30 {
+        if Hwnd::find_by_class("CrowShell.Desktop").is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if let Err(e) = crow_win32::shell::run("explorer.exe", "") {
+        eprintln!("could not start Explorer: {e}");
+    }
 }
 
 /// Renders what the dock would look like right now, over the wallpaper, with a tooltip on the

@@ -18,6 +18,8 @@ pub mod clock;
 pub mod com;
 pub mod console;
 pub mod defaults;
+pub mod desktop_host;
+pub mod desktop_icons;
 pub mod display;
 pub mod dpi;
 pub mod dragdrop;

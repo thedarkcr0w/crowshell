@@ -327,7 +327,8 @@ impl StartupView {
                     .unwrap_or_default();
                 let ok = exists(e.program.as_deref());
                 let (status, dot, rank) = match ok {
-                    Some(true) => ("OK", GREEN, 0),
+                    _ if !e.enabled => ("Off", crow_theme::FAINT, 3),
+                    Some(true) => ("On", GREEN, 0),
                     Some(false) => ("File missing", RED, 1),
                     None => ("Uses PATH", AMBER, 2),
                 };

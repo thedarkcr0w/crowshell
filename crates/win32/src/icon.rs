@@ -98,6 +98,37 @@ pub fn file_icon(path: &str) -> Option<Icon> {
     })
 }
 
+/// The little arrow Windows puts on shortcuts, as a whole icon of `px` x `px` pixels to lay
+/// over the shortcut's own.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetstockiconinfo>
+pub fn shortcut_arrow(px: u32) -> Option<Icon> {
+    use windows::Win32::UI::Shell::{
+        SHGSI_ICONLOCATION, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_LINK,
+    };
+    let mut info = SHSTOCKICONINFO {
+        cbSize: size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    let mut large = HICON::default();
+    // SAFETY: the structure has its size set and outlives both calls; its path is
+    // NUL-terminated; only the large icon is requested, and we own it on success.
+    let hr = unsafe {
+        SHGetStockIconInfo(SIID_LINK, SHGSI_ICONLOCATION, &mut info).ok()?;
+        SHDefExtractIconW(
+            PCWSTR(info.szPath.as_ptr()),
+            info.iIcon,
+            0,
+            Some(&mut large),
+            None,
+            px & 0xFFFF,
+        )
+    };
+    (hr.is_ok() && hr.0 == 0 && !large.is_invalid()).then_some(Icon {
+        handle: large,
+        owned: true,
+    })
+}
+
 /// The first icon of a file rendered at `px` x `px` pixels (`SHDefExtractIconW`), picking the
 /// best embedded size. Use this for crisp icons at high DPI.
 pub fn file_icon_sized(path: &str, px: u32) -> Option<Icon> {

@@ -1,0 +1,310 @@
+//! The menu of the desktop itself: CrowShell's entries where Explorer has its own (View, Sort
+//! by, Refresh, Paste), and between them everything Windows and apps add to the desktop's
+//! menu (graphics drivers' panels, "Open Git Bash here", submenus from the registry), read
+//! from the shell (`crow_win32::shellmenu::background`).
+//!
+//! The shell's part takes a moment to read, so it is read ahead: when the desktop starts, and
+//! again after each time the menu was opened.
+
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, channel};
+
+use crow_render::{Pixels, Renderer};
+use crow_ui::menu::{Entry, Picture};
+use crow_win32::shellmenu::{self, Node};
+use crow_win32::{Hwnd, Win};
+
+/// Ids of the shell's entries start here.
+pub const FIRST: usize = 5000;
+
+pub const LARGE: usize = 60;
+pub const MEDIUM: usize = 61;
+pub const SMALL: usize = 62;
+pub const BY_NAME: usize = 63;
+pub const BY_SIZE: usize = 64;
+pub const BY_TYPE: usize = 65;
+pub const BY_DATE: usize = 66;
+
+/// Commands of the shell's that CrowShell has entries of its own for, or that only Explorer's
+/// desktop can do.
+const OURS: [&str; 11] = [
+    "paste",
+    "pastelink",
+    "undo",
+    "redo",
+    "refresh",
+    "Display",
+    "Personalize",
+    ".SpotlightLearnMore",
+    ".SpotlightNextImage",
+    "NextDesktopBackground",
+    "{9F156763-7844-4DC4-B2B1-901F640F5155}", // Open in Terminal
+];
+
+/// NVIDIA's panel, where it is installed: its own entry appears only in Explorer.
+const NVIDIA: &str =
+    "shell:AppsFolder\\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel";
+
+#[derive(Default)]
+pub struct DeskMenu {
+    nodes: Vec<Node>,
+    read: bool,
+    rx: Option<Receiver<Vec<Node>>>,
+    /// What each entry from [`FIRST`] on does.
+    commands: Vec<Command>,
+}
+
+#[derive(Clone)]
+enum Command {
+    Id(u32),
+    Line(String),
+}
+
+/// Ids of Files' own commands the menu uses.
+pub struct Ids {
+    pub new_folder: usize,
+    pub new_text: usize,
+    pub paste: usize,
+    pub undo: usize,
+    pub refresh: usize,
+    pub terminal: usize,
+    pub display: usize,
+    pub personalize: usize,
+}
+
+fn read() -> Vec<Node> {
+    let _com = crow_win32::com::init_sta();
+    let mut v = shellmenu::background()
+        .inspect_err(|e| eprintln!("the desktop's menu: {e}"))
+        .unwrap_or_default();
+    let named = v.iter().any(|n| n.label == "NVIDIA Control Panel");
+    if !named && let Some(image) = crow_win32::files::thumbnail(NVIDIA, 32) {
+        let at = v
+            .iter()
+            .position(|n| n.label.starts_with("NVIDIA"))
+            .map_or(v.len(), |i| i + 1);
+        v.insert(
+            at,
+            Node {
+                label: "NVIDIA Control Panel".into(),
+                image: Some(image),
+                command: Some(NVIDIA.into()),
+                ..Default::default()
+            },
+        );
+    }
+    v
+}
+
+impl DeskMenu {
+    /// Reads the shell's entries on a worker; `msg` is posted to `win` when they are there.
+    pub fn start(&mut self, win: Win, msg: u32) {
+        if self.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let spawned = std::thread::Builder::new()
+            .name("desktop-menu".into())
+            .spawn(move || {
+                if tx.send(read()).is_ok() {
+                    win.post(msg, 0, 0);
+                }
+            });
+        if spawned.is_ok() {
+            self.rx = Some(rx);
+        }
+    }
+
+    /// Takes the worker's result.
+    pub fn take(&mut self) {
+        if let Some(nodes) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.nodes = nodes;
+            self.read = true;
+            self.rx = None;
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.read
+    }
+
+    /// Reads synchronously (snapshots).
+    pub fn read_now(&mut self) {
+        self.nodes = read();
+        self.read = true;
+    }
+
+    /// The whole menu.
+    pub fn entries(
+        &mut self,
+        r: &Renderer,
+        ids: &Ids,
+        icon: i32,
+        can_paste: bool,
+        can_undo: bool,
+    ) -> Vec<Entry> {
+        self.commands.clear();
+        let plain = |id, glyph, label: &str, checked, enabled| Entry::Rich {
+            id,
+            glyph,
+            picture: None,
+            label: label.into(),
+            checked,
+            enabled,
+        };
+        let sub = |glyph, label: &str, entries| Entry::Sub {
+            glyph,
+            picture: None,
+            label: label.into(),
+            entries,
+        };
+        let mut out = vec![
+            sub(
+                '\u{E8A9}',
+                "View",
+                vec![
+                    plain(LARGE, ' ', "Large icons", icon == 96, true),
+                    plain(MEDIUM, ' ', "Medium icons", icon == 48, true),
+                    plain(SMALL, ' ', "Small icons", icon == 32, true),
+                ],
+            ),
+            sub(
+                '\u{E8CB}',
+                "Sort by",
+                vec![
+                    plain(BY_NAME, ' ', "Name", false, true),
+                    plain(BY_SIZE, ' ', "Size", false, true),
+                    plain(BY_TYPE, ' ', "Item type", false, true),
+                    plain(BY_DATE, ' ', "Date modified", false, true),
+                ],
+            ),
+            plain(ids.refresh, '\u{E72C}', "Refresh", false, true),
+            Entry::Separator,
+            plain(ids.paste, '\u{E77F}', "Paste", false, can_paste),
+            plain(ids.undo, '\u{E7A7}', "Undo", false, can_undo),
+            Entry::Separator,
+        ];
+        // The shell's "New" menu goes into ours.
+        let mut fresh = vec![
+            plain(ids.new_folder, '\u{E8F4}', "Folder", false, true),
+            plain(ids.new_text, '\u{E8A5}', "Text document", false, true),
+        ];
+        let nodes = std::mem::take(&mut self.nodes);
+        for n in &nodes {
+            let is_new = n
+                .sub
+                .iter()
+                .any(|x| x.verb.eq_ignore_ascii_case("NewFolder"));
+            if is_new {
+                for x in &n.sub {
+                    let have = ["NewFolder", ".txt"].contains(&x.verb.as_str());
+                    if !have && !(x.separator && fresh.len() <= 2) {
+                        fresh.extend(self.entry(r, x));
+                    }
+                }
+            } else if !OURS.iter().any(|v| v.eq_ignore_ascii_case(&n.verb)) {
+                let after_line = matches!(out.last(), Some(Entry::Separator));
+                if !(n.separator && after_line) {
+                    out.extend(self.entry(r, n));
+                }
+            }
+        }
+        self.nodes = nodes;
+        if !matches!(out.last(), Some(Entry::Separator)) {
+            out.push(Entry::Separator);
+        }
+        out.push(sub('\u{E710}', "New", fresh));
+        out.push(Entry::Separator);
+        out.push(plain(
+            ids.terminal,
+            '\u{E756}',
+            "Open in Terminal",
+            false,
+            true,
+        ));
+        out.push(plain(
+            ids.display,
+            '\u{E7F4}',
+            "Display settings",
+            false,
+            true,
+        ));
+        out.push(plain(
+            ids.personalize,
+            '\u{E771}',
+            "Personalize",
+            false,
+            true,
+        ));
+        out
+    }
+
+    /// One of the shell's entries.
+    fn entry(&mut self, r: &Renderer, n: &Node) -> Option<Entry> {
+        if n.separator {
+            return Some(Entry::Separator);
+        }
+        let picture = n.image.as_ref().and_then(|b| {
+            let p = Pixels {
+                width: b.width,
+                height: b.height,
+                data: b.data.clone(),
+            };
+            let img = r.image_from_pixels(&p, 96.0).ok()?;
+            Some(Picture(Rc::new(img)))
+        });
+        if !n.sub.is_empty() {
+            let entries: Vec<Entry> = n.sub.iter().filter_map(|x| self.entry(r, x)).collect();
+            return Some(Entry::Sub {
+                glyph: ' ',
+                picture,
+                label: n.label.clone(),
+                entries,
+            });
+        }
+        let command = match &n.command {
+            Some(line) => Command::Line(line.clone()),
+            None if n.id != 0 => Command::Id(n.id),
+            None => return None,
+        };
+        self.commands.push(command);
+        Some(Entry::Rich {
+            id: FIRST + self.commands.len() - 1,
+            glyph: ' ',
+            picture,
+            label: n.label.clone(),
+            checked: n.checked,
+            enabled: !n.disabled,
+        })
+    }
+
+    /// Runs the shell's entry `id` on a worker (it may show windows of its own).
+    pub fn run(&self, owner: Hwnd, id: usize) {
+        let Some(command) = id
+            .checked_sub(FIRST)
+            .and_then(|i| self.commands.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("desktop-command".into())
+            .spawn(move || {
+                let _com = crow_win32::com::init_sta();
+                let r = match &command {
+                    Command::Id(i) => shellmenu::invoke_background(Some(owner), *i),
+                    Command::Line(l) if l.starts_with("shell:") => crow_win32::shell::open(l),
+                    Command::Line(l) => {
+                        let (program, args) = crow_win32::installed::split_command(l);
+                        crow_win32::shell::run(&program, &args)
+                    }
+                };
+                if let Err(e) = r {
+                    eprintln!("the desktop's menu: {e}");
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("the desktop's menu: {e}");
+        }
+    }
+}

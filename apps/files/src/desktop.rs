@@ -3,6 +3,11 @@
 //! (`WindowKind::Desktop`). It is the same app as the file browser: selection, open, rename,
 //! delete with undo, cut/copy/paste, drag and drop and the shell menu all work on it.
 //!
+//! Without Explorer it is the whole desktop: [`walls`] show each display's wallpaper at the
+//! very bottom, `crow_win32::desktop_host` gives wallpaper apps (Wallpaper Engine) the windows
+//! they look for above those, and the icons are a layered window above both. With Explorer
+//! the one opaque window covers Explorer's desktop instead.
+//!
 //! What it shows is the user's Desktop folder and the Public Desktop together, laid out in
 //! columns from the top left, as Windows does. Opening a folder opens it in a Files window.
 //!
@@ -13,20 +18,17 @@
 
 use std::path::{Path, PathBuf};
 
-use crow_render::{Image, Pixels, Renderer};
-use crow_win32::PxRect;
+use crow_render::{Backend, Image, Pixels, Rect, Renderer, Surface};
+use crow_win32::msg::{WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_PAINT, WM_SETTINGCHANGE};
 use crow_win32::wallpaper::{self, Fit};
+use crow_win32::{Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
 
 use crate::listing::{self, Entry};
 
 /// The window class of the desktop (one per session; the dock finds it by this).
 pub const CLASS: &str = "CrowShell.Desktop";
-/// Grid cell of an icon, DIPs.
-pub const CELL_W: f32 = 92.0;
-pub const CELL_H: f32 = 98.0;
-/// Icon size on the desktop, DIPs.
-pub const ICON: f32 = 48.0;
-
+/// The class of the wallpaper windows.
+pub const WALL_CLASS: &str = "CrowShell.Wallpaper";
 /// The Public Desktop (shared by every user), when it exists.
 pub fn public_desktop() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var_os("PUBLIC")?).join("Desktop");
@@ -34,9 +36,23 @@ pub fn public_desktop() -> Option<PathBuf> {
 }
 
 /// The user's Desktop and the Public Desktop, merged: folders first, then by name, each name
-/// once (the user's own wins).
-pub fn read(user: &Path) -> std::io::Result<Vec<Entry>> {
+/// once (the user's own wins); and Windows' own items (Recycle Bin).
+pub fn read(user: &Path, special: &[PathBuf]) -> std::io::Result<Vec<Entry>> {
     let mut all = listing::read(user, false)?;
+    for p in special {
+        let path = p.to_string_lossy();
+        if let Some(name) = crow_win32::files::display_name(&path) {
+            all.push(Entry {
+                name_lower: name.to_lowercase(),
+                name,
+                path: p.clone(),
+                is_dir: false,
+                size: None,
+                modified: None,
+                hidden: false,
+            });
+        }
+    }
     if let Some(public) = public_desktop()
         && let Ok(shared) = listing::read(&public, false)
     {
@@ -47,14 +63,6 @@ pub fn read(user: &Path) -> std::io::Result<Vec<Entry>> {
         }
     }
     Ok(all)
-}
-
-/// Where icon `k` goes: columns from the top left of `area` (DIPs), as on Windows' desktop.
-pub fn cell(k: usize, area: (f32, f32, f32, f32)) -> (f32, f32) {
-    let (x, y, _, h) = area;
-    let rows = ((h / CELL_H).floor() as usize).max(1);
-    let (col, row) = (k / rows, k % rows);
-    (x + col as f32 * CELL_W, y + row as f32 * CELL_H)
 }
 
 /// The wallpaper of the monitor `mon` (virtual-screen pixels), placed as Windows places it
@@ -115,15 +123,95 @@ fn paste(dst: &mut Pixels, src: &Pixels, x: u32, y: u32) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{CELL_H, CELL_W, cell};
+/// Without Explorer: the wallpaper of one display, on a window below everything. Wallpaper
+/// apps draw above it (`crow_win32::desktop_host`).
+struct Wall {
+    /// Which display, in Windows' order.
+    index: usize,
+    renderer: Renderer,
+    surface: Option<Surface>,
+    image: Option<Image>,
+}
 
-    #[test]
-    fn icons_fill_columns_first() {
-        let area = (10.0, 20.0, 1000.0, 3.0 * CELL_H + 5.0); // three rows fit
-        assert_eq!(cell(0, area), (10.0, 20.0));
-        assert_eq!(cell(2, area), (10.0, 20.0 + 2.0 * CELL_H));
-        assert_eq!(cell(3, area), (10.0 + CELL_W, 20.0));
+impl Wall {
+    /// Covers its display (or hides, when there is none any more) and reads its wallpaper.
+    fn place(&mut self, win: Win) {
+        let all = crow_win32::monitor::all();
+        let Some((m, _)) = all.get(self.index) else {
+            win.set_visible(false);
+            return;
+        };
+        let r = m.monitor;
+        win.set_rect_px(r.left, r.top, r.right, r.bottom);
+        // One image pixel per window pixel: the wallpaper is made for this display.
+        self.image = wallpaper_image(&self.renderer, r, win.dpi());
+        win.invalidate();
     }
+}
+
+impl WindowHandler for Wall {
+    fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        match m.id {
+            crow_win32::msg::WM_CREATE => {
+                self.surface = Some(Surface::new(win, Backend::Software));
+                self.place(win);
+            }
+            WM_ERASEBKGND => return Some(1),
+            WM_PAINT => {
+                let Wall {
+                    renderer,
+                    surface,
+                    image,
+                    ..
+                } = self;
+                let drawn = win.paint(|| {
+                    surface.as_mut().map(|s| {
+                        s.draw(renderer, |c| {
+                            let (w, h) = c.size();
+                            c.clear(crow_render::Color::rgba(0, 0, 0, 1.0));
+                            if let Some(img) = image {
+                                c.image(img, Rect::new(0.0, 0.0, w, h), 1.0);
+                            }
+                        })
+                    })
+                });
+                if let Some(Ok(crow_render::Frame::DeviceLost)) = drawn {
+                    win.invalidate();
+                }
+            }
+            WM_DISPLAYCHANGE => self.place(win),
+            // SPI_SETDESKWALLPAPER (20): the wallpaper changed.
+            WM_SETTINGCHANGE if m.wparam == 20 => self.place(win),
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+
+/// One wallpaper window per display, at the very bottom.
+pub fn walls(class: &WindowClass) -> crow_win32::Result<Vec<Window>> {
+    (0..crow_win32::monitor::all().len())
+        .map(|index| {
+            let opts = WindowOptions {
+                title: "Wallpaper".into(),
+                kind: WindowKind::Desktop,
+                width_dips: 1.0,
+                height_dips: 1.0,
+                no_redirection_bitmap: false,
+            };
+            let wall = Wall {
+                index,
+                renderer: Renderer::new()?,
+                surface: None,
+                image: None,
+            };
+            let w = Window::create(class, &opts, Box::new(wall))?;
+            w.show();
+            // Below the windows wallpaper apps draw in, which are at the bottom already.
+            if let Some(r) = w.win().hwnd().rect() {
+                w.win().place(r, false);
+            }
+            Ok(w)
+        })
+        .collect()
 }

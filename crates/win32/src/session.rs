@@ -147,6 +147,37 @@ pub fn logon_id() -> Option<u64> {
     Some(((id.HighPart as u32 as u64) << 32) | id.LowPart as u64)
 }
 
+/// How long ago the user signed in.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsagetlogonsessiondata>
+pub fn signed_in_for() -> Option<std::time::Duration> {
+    use windows::Win32::Security::Authentication::Identity::{
+        LsaFreeReturnBuffer, LsaGetLogonSessionData,
+    };
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    let id = logon_id()?;
+    let luid = LUID {
+        LowPart: id as u32,
+        HighPart: (id >> 32) as i32,
+    };
+    let mut data = core::ptr::null_mut();
+    // SAFETY: out-pointer outlives the call; on success the structure is read once and freed
+    // once with the function documented for it.
+    let start = unsafe {
+        if LsaGetLogonSessionData(&luid, &mut data).is_err() || data.is_null() {
+            return None;
+        }
+        let t = (*data).LogonTime;
+        let _ = LsaFreeReturnBuffer(data as *const _);
+        t
+    };
+    // SAFETY: a plain query.
+    let now = unsafe { GetSystemTimeAsFileTime() };
+    let now = (i64::from(now.dwHighDateTime) << 32) | i64::from(now.dwLowDateTime);
+    Some(std::time::Duration::from_nanos(
+        (now - start).max(0) as u64 * 100,
+    ))
+}
+
 /// The Remote Desktop session a process runs in (`None` when it can't be read).
 /// <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-processidtosessionid>
 pub fn process_session(pid: u32) -> Option<u32> {

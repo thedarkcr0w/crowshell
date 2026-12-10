@@ -578,6 +578,16 @@ pub fn natural(a: &str, b: &str) -> core::cmp::Ordering {
     }
 }
 
+/// An item's name as Explorer shows it (extension hidden or not, as the user set; "Recycle
+/// Bin" for its `::{...}` path).
+pub fn display_name(path: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{IShellItem, SIGDN_NORMALDISPLAY};
+    let w = crate::wide(path);
+    // SAFETY: NUL-terminated path; the item is released on drop.
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
+    crate::shell::display_name(&item, SIGDN_NORMALDISPLAY)
+}
+
 /// A thumbnail of `path` fitting in `px` x `px` (photos, videos, documents with previews), or
 /// its icon when there is no thumbnail. Can take a while the first time (the shell generates
 /// and caches thumbnails): call it from a worker thread with its own COM apartment.

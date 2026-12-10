@@ -28,6 +28,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, PCSTR, PCWSTR, PWSTR};
 
+/// One entry of the desktop's own menu ([`background`]).
+#[derive(Clone, Debug, Default)]
+pub struct Node {
+    /// Pass to [`invoke_background`]; 0 for submenus and separators.
+    pub id: u32,
+    pub label: String,
+    /// The command's name for programs ("paste", "undo"), where it has one.
+    pub verb: String,
+    pub image: Option<crate::shell::Bgra>,
+    pub separator: bool,
+    pub disabled: bool,
+    pub checked: bool,
+    pub sub: Vec<Node>,
+    /// A command line to run instead of an id (submenus from the registry).
+    pub command: Option<String>,
+}
+
 /// The first command id handed to the handler; ids run up from here.
 const FIRST: u32 = 1;
 const LAST: u32 = 0x7FFF;
@@ -214,6 +231,289 @@ pub fn items(paths: &[std::path::PathBuf]) -> crate::Result<Vec<Item>> {
     Ok(out)
 }
 
+/// The menu Explorer gets for a right-click on the desktop itself, with what apps add to it
+/// (NVIDIA Control Panel), submenus and pictures included.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellfolder-createviewobject>
+pub fn background() -> crate::Result<Vec<Node>> {
+    let built = build_background()?;
+    let menu2: Option<IContextMenu2> = built.menu.cast().ok();
+    Ok(read_nodes(&built.menu, menu2.as_ref(), built.hmenu, 0))
+}
+
+/// Runs command `id` of [`background`].
+pub fn invoke_background(owner: Option<crate::Hwnd>, id: u32) -> crate::Result<()> {
+    let built = build_background()?;
+    let menu2: Option<IContextMenu2> = built.menu.cast().ok();
+    // Submenus are filled when read, so the ids exist again.
+    read_nodes(&built.menu, menu2.as_ref(), built.hmenu, 0);
+    run(&built, owner, id)
+}
+
+fn build_background() -> crate::Result<Built> {
+    use windows::Win32::UI::Shell::{CMF_SYNCCASCADEMENU, IShellFolder, SHGetDesktopFolder};
+    // SAFETY: COM is initialized on this thread; interfaces are released on drop; the menu
+    // is freed by `Built` and never shown.
+    unsafe {
+        let folder: IShellFolder = SHGetDesktopFolder()?;
+        let menu: IContextMenu = folder.CreateViewObject(Default::default())?;
+        let built = Built {
+            menu,
+            hmenu: CreatePopupMenu()?,
+            pidls: Vec::new(),
+        };
+        built
+            .menu
+            .QueryContextMenu(
+                built.hmenu,
+                0,
+                FIRST,
+                LAST,
+                CMF_NORMAL | CMF_SYNCCASCADEMENU,
+            )
+            .ok()?;
+        Ok(built)
+    }
+}
+
+/// Reads a menu and (two levels of) its submenus.
+fn read_nodes(
+    menu: &IContextMenu,
+    menu2: Option<&IContextMenu2>,
+    hmenu: HMENU,
+    depth: u32,
+) -> Vec<Node> {
+    use windows::Win32::UI::Shell::GCS_VERBW;
+    use windows::Win32::UI::WindowsAndMessaging::{MFS_CHECKED, MIIM_BITMAP};
+    let mut out: Vec<Node> = Vec::new();
+    // SAFETY: `hmenu` is a live menu filled by the handler.
+    let n = unsafe { GetMenuItemCount(Some(hmenu)) };
+    for i in 0..n.max(0) as u32 {
+        let mut buf = [0u16; 260];
+        let mut mii = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU | MIIM_BITMAP,
+            dwTypeData: PWSTR(buf.as_mut_ptr()),
+            cch: buf.len() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the text buffer's length is passed with it.
+        if unsafe { GetMenuItemInfoW(hmenu, i, true, &mut mii) }.is_err() {
+            continue;
+        }
+        if mii.fType.0 & MFT_SEPARATOR.0 != 0 {
+            if out.last().is_some_and(|n| !n.separator) {
+                out.push(Node {
+                    separator: true,
+                    ..Default::default()
+                });
+            }
+            continue;
+        }
+        let len = (mii.cch as usize).min(buf.len());
+        let label = clean_label(&String::from_utf16_lossy(&buf[..len]));
+        if label.is_empty() || mii.fType.0 & MFT_OWNERDRAW.0 != 0 {
+            continue;
+        }
+        let mut node = Node {
+            label,
+            image: crate::shell::copy_bitmap(mii.hbmpItem),
+            disabled: mii.fState.0 & MFS_DISABLED.0 != 0,
+            checked: mii.fState.0 & MFS_CHECKED.0 != 0,
+            ..Default::default()
+        };
+        if !mii.hSubMenu.is_invalid() {
+            if depth >= 2 {
+                continue;
+            }
+            if let Some(m2) = menu2 {
+                // SAFETY: the documented message for a submenu about to open.
+                let _ = unsafe {
+                    m2.HandleMenuMsg(
+                        WM_INITMENUPOPUP,
+                        WPARAM(mii.hSubMenu.0 as usize),
+                        LPARAM(i as isize),
+                    )
+                };
+            }
+            node.sub = read_nodes(menu, menu2, mii.hSubMenu, depth + 1);
+            if node.sub.is_empty() {
+                // Submenus made of registry keys are filled only for a menu on screen.
+                node.sub = cascade(&node.label);
+            }
+            if node.sub.is_empty() {
+                continue;
+            }
+        } else if (FIRST..=LAST).contains(&mii.wID) {
+            node.id = mii.wID;
+            let mut verb = [0u16; 128];
+            // SAFETY: the buffer holds the length passed; the handler writes a wide string
+            // for GCS_VERBW (documented).
+            let got = unsafe {
+                menu.GetCommandString(
+                    (mii.wID - FIRST) as usize,
+                    GCS_VERBW,
+                    None,
+                    windows::core::PSTR(verb.as_mut_ptr().cast()),
+                    verb.len() as u32,
+                )
+            };
+            if got.is_ok() {
+                let end = verb.iter().position(|&c| c == 0).unwrap_or(0);
+                node.verb = String::from_utf16_lossy(&verb[..end]);
+            }
+        } else {
+            continue;
+        }
+        out.push(node);
+    }
+    while out.last().is_some_and(|n| n.separator) {
+        out.pop();
+    }
+    out
+}
+
+/// The submenu of a desktop verb that keeps it in the registry (`SubCommands` empty, entries
+/// under `Shell`), found by its label.
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/how-to-create-cascading-menus-with-the-subcommands-registry-entry>
+fn cascade(label: &str) -> Vec<Node> {
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
+    for base in [r"DesktopBackground\shell", r"Directory\Background\shell"] {
+        for k in crate::installed::subkeys(HKEY_CLASSES_ROOT, base) {
+            let path = format!(r"{base}\{k}");
+            if Verb::read(&path, &k).label == label {
+                return registry_entries(&path, 0);
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// A verb's registry key.
+struct Verb {
+    label: String,
+    icon: Option<String>,
+    flags: u32,
+}
+
+impl Verb {
+    fn read(path: &str, name: &str) -> Self {
+        use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
+        let (mut verb, mut default, mut icon, mut flags) = (None, None, None, 0);
+        crate::startup::values(HKEY_CLASSES_ROOT, path, |n, _, data| {
+            match n.to_lowercase().as_str() {
+                "muiverb" => verb = Some(registry_text(data)),
+                "" => default = Some(registry_text(data)),
+                "icon" => icon = Some(registry_text(data)),
+                "commandflags" if data.len() >= 4 => {
+                    flags = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                }
+                _ => {}
+            }
+        });
+        let text = verb
+            .or(default)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| name.to_string());
+        Self {
+            label: clean_label(&resolve(&text)),
+            icon,
+            flags,
+        }
+    }
+}
+
+fn registry_text(data: &[u8]) -> String {
+    let units: Vec<u16> = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|c| *c != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// "@file.dll,-123" is a text in that file.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-shloadindirectstring>
+fn resolve(text: &str) -> String {
+    if !text.starts_with('@') {
+        return text.to_string();
+    }
+    let w = crate::wide(text);
+    let mut buf = [0u16; 256];
+    // SAFETY: NUL-terminated source; the buffer's length is passed with it.
+    let r = unsafe {
+        windows::Win32::UI::Shell::SHLoadIndirectString(PCWSTR(w.as_ptr()), &mut buf, None)
+    };
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    match r {
+        Ok(()) => String::from_utf16_lossy(&buf[..end]),
+        Err(_) => text.to_string(),
+    }
+}
+
+/// The entries under a verb's `Shell` key.
+fn registry_entries(path: &str, depth: u32) -> Vec<Node> {
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
+    const SEPARATOR_BEFORE: u32 = 0x20;
+    const SEPARATOR_AFTER: u32 = 0x40;
+    let line = || Node {
+        separator: true,
+        ..Default::default()
+    };
+    let shell = format!(r"{path}\Shell");
+    let mut names = crate::installed::subkeys(HKEY_CLASSES_ROOT, &shell);
+    names.sort();
+    let mut out: Vec<Node> = Vec::new();
+    for name in names {
+        let key = format!(r"{shell}\{name}");
+        let verb = Verb::read(&key, &name);
+        let mut command = None;
+        crate::startup::values(
+            HKEY_CLASSES_ROOT,
+            &format!(r"{key}\command"),
+            |n, _, data| {
+                if n.is_empty() {
+                    command = Some(crate::startup::expand_env(&registry_text(data)));
+                }
+            },
+        );
+        let sub = if command.is_none() && depth < 2 {
+            registry_entries(&key, depth + 1)
+        } else {
+            Vec::new()
+        };
+        if command.is_none() && sub.is_empty() {
+            continue;
+        }
+        if verb.flags & SEPARATOR_BEFORE != 0 && out.last().is_some_and(|n| !n.separator) {
+            out.push(line());
+        }
+        out.push(Node {
+            label: verb.label,
+            image: verb.icon.as_deref().and_then(registry_icon),
+            command,
+            sub,
+            ..Default::default()
+        });
+        if verb.flags & SEPARATOR_AFTER != 0 {
+            out.push(line());
+        }
+    }
+    out
+}
+
+/// The picture of an `Icon` value: a file, with or without ",index".
+fn registry_icon(value: &str) -> Option<crate::shell::Bgra> {
+    let v = crate::startup::expand_env(value);
+    let v = v.trim().trim_matches('"');
+    let file = match v.rsplit_once(',') {
+        Some((f, n)) if n.trim().parse::<i32>().is_ok() => f.trim().trim_matches('"'),
+        _ => v,
+    };
+    crate::files::icon(file, 16)
+}
+
 /// Runs command `id` (from [`items`] for the same paths). Handlers may show their own
 /// windows, owned by `owner`.
 pub fn invoke(
@@ -227,6 +527,10 @@ pub fn invoke(
         let mut ignored = Vec::new();
         read_menu(Some(m2), built.hmenu, "", &mut ignored, 0);
     }
+    run(&built, owner, id)
+}
+
+fn run(built: &Built, owner: Option<crate::Hwnd>, id: u32) -> crate::Result<()> {
     let info = CMINVOKECOMMANDINFO {
         cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
         hwnd: owner.map(|h| h.raw()).unwrap_or_default(),
@@ -250,6 +554,32 @@ mod tests {
         assert_eq!(clean_label("Open &with Code\tCtrl+O"), "Open with Code");
         assert_eq!(clean_label("Tom && Jerry"), "Tom & Jerry");
         assert_eq!(clean_label("  "), "");
+    }
+
+    /// Reads the desktop's own menu (machine dependent; shows nothing, runs nothing).
+    #[test]
+    #[ignore = "reads this machine's menu"]
+    fn reads_the_desktops_menu() {
+        fn show(v: &[super::Node], indent: usize) {
+            for n in v {
+                println!(
+                    "{:indent$}{:>4} {} [{}] image {} {}{}",
+                    "",
+                    n.id,
+                    if n.separator { "----" } else { &n.label },
+                    n.verb,
+                    n.image.as_ref().map_or(0, |i| i.width),
+                    if n.disabled { "disabled " } else { "" },
+                    if n.checked { "checked" } else { "" }
+                );
+                show(&n.sub, indent + 6);
+            }
+        }
+        let _com = crate::com::init_sta().unwrap();
+        let t = std::time::Instant::now();
+        let v = super::background().unwrap();
+        println!("{:?}", t.elapsed());
+        show(&v, 0);
     }
 
     /// Reads the shell menu of a real folder (machine dependent; shows nothing, runs nothing).

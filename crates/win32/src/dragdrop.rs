@@ -79,6 +79,11 @@ pub struct DropState {
     /// The folder under the cursor while a drag is over the window (for highlighting).
     pub hover: Option<PathBuf>,
     pub dropped: Vec<Dropped>,
+    /// Items of this folder are being dragged by the window itself: dropping them on the
+    /// folder again moves them within the view (the desktop's icons).
+    pub rearranging: Option<PathBuf>,
+    /// Where they were dropped, in client pixels.
+    pub rearranged: Option<(i32, i32)>,
 }
 
 /// Whether two paths are on the same volume (same drive letter or UNC share).
@@ -213,6 +218,12 @@ impl Inner {
                 allowed.0 & DROPEFFECT_MOVE.0 != 0,
             )
         });
+        let own = folder.is_some() && self.state.borrow().rearranging == folder;
+        let chosen = if own && keys.0 & MK_CONTROL.0 == 0 {
+            (allowed.0 & DROPEFFECT_MOVE.0 != 0).then_some(Effect::Move)
+        } else {
+            chosen
+        };
         let out = match chosen {
             Some(Effect::Copy) => DROPEFFECT_COPY,
             Some(Effect::Move) => DROPEFFECT_MOVE,
@@ -306,11 +317,15 @@ impl IDropTarget_Impl for Target_Impl {
             let paths = std::mem::take(&mut *self.paths.borrow_mut());
             let mut st = self.state.borrow_mut();
             st.hover = None;
-            st.dropped.push(Dropped {
-                paths,
-                folder,
-                effect: eff,
-            });
+            if eff == Effect::Move && st.rearranging.as_ref() == Some(&folder) {
+                st.rearranged = Some(self.win.screen_to_client(pt.x, pt.y));
+            } else {
+                st.dropped.push(Dropped {
+                    paths,
+                    folder,
+                    effect: eff,
+                });
+            }
             // We do the move ourselves (an optimized move): tell the source nothing is left
             // for it to delete.
             if eff == Effect::Move {

@@ -104,6 +104,16 @@ pub(crate) fn take_bitmap(hbm: HBITMAP) -> Option<Bgra> {
     out
 }
 
+/// A menu item's bitmap, which stays the menu's. Values up to 11 are not bitmaps but ask for
+/// system pictures or a callback.
+pub(crate) fn copy_bitmap(hbm: HBITMAP) -> Option<Bgra> {
+    let v = hbm.0 as isize;
+    if v == -1 || (0..=11).contains(&v) {
+        return None;
+    }
+    read_bitmap(hbm)
+}
+
 /// Copies a 32-bit bitmap's pixels, premultiplying them if they are straight alpha and making
 /// bitmaps without any alpha opaque.
 fn read_bitmap(hbm: HBITMAP) -> Option<Bgra> {

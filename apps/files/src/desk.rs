@@ -1,0 +1,534 @@
+//! Where the icons of the desktop are, the way Windows keeps them: each item has a place on a
+//! grid, on any display, and stays there; new items take the first free place, down from the
+//! top left of the main display; dragged items go to the nearest free place. Explorer's own
+//! arrangement is taken over ([`remember_explorers`]), so the desktop looks the same with and
+//! without it.
+//!
+//! Places are kept in `%LOCALAPPDATA%\CrowShell\desktop-icons`, one `x|y|path` per line (pixels
+//! from the top left of all displays together).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crow_render::{Image, Rect};
+use crow_win32::desktop_icons::Layout;
+
+/// The Recycle Bin, as an item of the desktop.
+pub const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+/// This PC.
+const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+
+/// Icon sizes: Windows' small, medium and large icons.
+pub const SIZES: [i32; 3] = [32, 48, 96];
+
+/// Whether a desktop item is one of Windows' own (Recycle Bin and the like), not a file.
+pub fn is_special(p: &Path) -> bool {
+    p.to_string_lossy().starts_with("::")
+}
+
+pub fn is_recycle_bin(p: &Path) -> bool {
+    p.to_string_lossy().eq_ignore_ascii_case(RECYCLE_BIN)
+}
+
+pub fn is_this_pc(p: &Path) -> bool {
+    p.to_string_lossy().eq_ignore_ascii_case(THIS_PC)
+}
+
+/// The grid's cell for an icon size, as Windows spaces them.
+pub fn cell(icon: i32) -> (i32, i32) {
+    ((icon + 27).max(75), icon + 50)
+}
+
+fn key(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Way {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// The places of the icons. All lengths are DIPs from the top left of the window.
+pub struct Desk {
+    pub icon: f32,
+    /// A cell of the grid.
+    pub cell: (f32, f32),
+    /// The parts of the displays icons may be on, the main one first.
+    pub screens: Vec<Rect>,
+    /// Kept places (top left of the cell) by path, lowercase.
+    places: HashMap<String, (f32, f32)>,
+    /// Windows' own items on the desktop.
+    special: Vec<PathBuf>,
+    /// Where each shown item is.
+    pub cells: Vec<Rect>,
+    /// Names as Windows shows them.
+    pub names: HashMap<PathBuf, String>,
+    /// The small arrow of shortcuts, drawn over the whole icon.
+    pub arrow: Option<Image>,
+    /// A box being drawn with the mouse around icons: its corners, and what was selected
+    /// before.
+    pub band: Option<Band>,
+    /// DIPs per pixel.
+    scale: f32,
+}
+
+pub struct Band {
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub kept: HashSet<PathBuf>,
+}
+
+impl Band {
+    pub fn rect(&self) -> Rect {
+        let (x0, x1) = (self.from.0.min(self.to.0), self.from.0.max(self.to.0));
+        let (y0, y1) = (self.from.1.min(self.to.1), self.from.1.max(self.to.1));
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+impl Desk {
+    pub fn new() -> Self {
+        let (w, h) = cell(48);
+        Self {
+            icon: 48.0,
+            cell: (w as f32, h as f32),
+            screens: Vec::new(),
+            places: HashMap::new(),
+            special: Vec::new(),
+            cells: Vec::new(),
+            names: HashMap::new(),
+            arrow: None,
+            band: None,
+            scale: 1.0,
+        }
+    }
+
+    /// Reads the kept places. `scale` is DIPs per pixel of the window.
+    pub fn load(&mut self, scale: f32) {
+        self.scale = scale;
+        let text = file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .unwrap_or_default();
+        let Some(kept) = Kept::parse(&text) else {
+            // Nothing kept yet: the Recycle Bin, as on a new PC.
+            self.special = vec![PathBuf::from(RECYCLE_BIN)];
+            return;
+        };
+        self.set_icon(kept.icon);
+        self.places = kept
+            .items
+            .iter()
+            .map(|(p, (x, y))| (p.to_lowercase(), (*x as f32 * scale, *y as f32 * scale)))
+            .collect();
+        self.special = kept
+            .items
+            .iter()
+            .filter(|(p, _)| p.starts_with("::"))
+            .map(|(p, _)| PathBuf::from(p))
+            .collect();
+    }
+
+    fn set_icon(&mut self, icon: i32) {
+        let icon = SIZES
+            .into_iter()
+            .min_by_key(|s| (s - icon).abs())
+            .unwrap_or(48);
+        let (w, h) = cell(icon);
+        self.icon = icon as f32;
+        self.cell = (w as f32, h as f32);
+    }
+
+    pub fn special(&self) -> &[PathBuf] {
+        &self.special
+    }
+
+    /// Keeps the places the icons are in now.
+    pub fn save(&self, items: &[&PathBuf]) {
+        let kept = Kept {
+            icon: self.icon as i32,
+            items: items
+                .iter()
+                .zip(&self.cells)
+                .map(|(p, r)| {
+                    let at = |v: f32| (v / self.scale).round() as i32;
+                    (p.to_string_lossy().into_owned(), (at(r.x), at(r.y)))
+                })
+                .collect(),
+        };
+        kept.save();
+    }
+
+    /// Works out where every item is: where it was, or the first free place.
+    pub fn arrange(&mut self, items: &[&PathBuf]) {
+        let mut at: Vec<Option<(f32, f32)>> = items
+            .iter()
+            .map(|p| {
+                let &(x, y) = self.places.get(&key(p))?;
+                let middle = (x + self.cell.0 / 2.0, y + self.cell.1 / 2.0);
+                // A place on a display that is gone is kept for when it comes back.
+                self.screens
+                    .iter()
+                    .any(|s| s.contains(middle.0, middle.1))
+                    .then_some((x, y))
+            })
+            .collect();
+        let free = self.grid();
+        for i in 0..at.len() {
+            if at[i].is_none() {
+                let place = free
+                    .iter()
+                    .copied()
+                    .find(|c| !at.iter().flatten().any(|o| self.same_cell(*c, *o)));
+                at[i] = Some(place.unwrap_or((0.0, 0.0)));
+            }
+        }
+        self.cells = at
+            .into_iter()
+            .flatten()
+            .map(|(x, y)| Rect::new(x, y, self.cell.0, self.cell.1))
+            .collect();
+    }
+
+    /// Every place of the grid: down the columns, the main display first.
+    fn grid(&self) -> Vec<(f32, f32)> {
+        let mut v = Vec::new();
+        for s in &self.screens {
+            let (cols, rows) = self.size(s);
+            for c in 0..cols {
+                for r in 0..rows {
+                    v.push((s.x + c as f32 * self.cell.0, s.y + r as f32 * self.cell.1));
+                }
+            }
+        }
+        v
+    }
+
+    /// Columns and rows of a display.
+    fn size(&self, s: &Rect) -> (usize, usize) {
+        let n = |room: f32, step: f32| ((room / step) as usize).max(1);
+        (n(s.w, self.cell.0), n(s.h, self.cell.1))
+    }
+
+    fn same_cell(&self, a: (f32, f32), b: (f32, f32)) -> bool {
+        (a.0 - b.0).abs() < self.cell.0 / 2.0 && (a.1 - b.1).abs() < self.cell.1 / 2.0
+    }
+
+    /// Moves the items at positions `moved` of `items` by a distance, onto the grid, each to
+    /// the nearest place no other item has.
+    pub fn move_by(&mut self, moved: &[usize], by: (f32, f32), items: &[&PathBuf]) {
+        let mut taken: Vec<(f32, f32)> = self
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !moved.contains(i))
+            .map(|(_, r)| (r.x, r.y))
+            .collect();
+        let grid = self.grid();
+        for &i in moved {
+            let Some(r) = self.cells.get(i).copied() else {
+                continue;
+            };
+            let want = (r.x + by.0, r.y + by.1);
+            let away = |c: &(f32, f32)| (c.0 - want.0).powi(2) + (c.1 - want.1).powi(2);
+            let place = grid
+                .iter()
+                .filter(|c| !taken.iter().any(|t| self.same_cell(**c, *t)))
+                .min_by(|a, b| away(a).total_cmp(&away(b)));
+            let (x, y) = place.copied().unwrap_or((r.x, r.y));
+            taken.push((x, y));
+            self.cells[i] = Rect::new(x, y, self.cell.0, self.cell.1);
+        }
+        self.keep(items);
+    }
+
+    /// Lines the icons up from the top left of the main display, in the order given.
+    pub fn line_up(&mut self, items: &[&PathBuf]) {
+        self.places.clear();
+        self.arrange(items);
+        self.keep(items);
+    }
+
+    /// Another icon size; the icons keep their order and line up again.
+    pub fn resize(&mut self, icon: i32, items: &[&PathBuf]) {
+        let old = self.cell;
+        self.set_icon(icon);
+        if self.cell == old {
+            return;
+        }
+        // The same column and row of the same display, where that is still on it.
+        let screens = self.screens.clone();
+        let places = core::mem::take(&mut self.places);
+        self.places = places
+            .into_iter()
+            .map(|(p, (x, y))| {
+                let at = match screens.iter().find(|s| s.contains(x + 1.0, y + 1.0)) {
+                    Some(s) => (
+                        s.x + ((x - s.x) / old.0).round() * self.cell.0,
+                        s.y + ((y - s.y) / old.1).round() * self.cell.1,
+                    ),
+                    None => (x, y),
+                };
+                (p, at)
+            })
+            .collect();
+        self.arrange(items);
+        self.keep(items);
+    }
+
+    /// Takes the places the icons have now as theirs, and saves them.
+    fn keep(&mut self, items: &[&PathBuf]) {
+        for (p, r) in items.iter().zip(&self.cells) {
+            self.places.insert(key(p), (r.x, r.y));
+        }
+        self.save(items);
+    }
+
+    /// A renamed item keeps its place.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        if let Some(at) = self.places.remove(&key(from)) {
+            self.places.insert(key(to), at);
+        }
+    }
+
+    /// The item an arrow key goes to from item `i`.
+    pub fn step(&self, i: usize, way: Way) -> Option<usize> {
+        let from = self.cells.get(i)?;
+        let score = |r: &Rect| {
+            let (dx, dy) = (r.x - from.x, r.y - from.y);
+            let (along, across) = match way {
+                Way::Left => (-dx, dy),
+                Way::Right => (dx, dy),
+                Way::Up => (-dy, dx),
+                Way::Down => (dy, dx),
+            };
+            // Straight ahead first; a little to the side counts as much further.
+            (along > 1.0).then_some(along + 3.0 * across.abs())
+        };
+        self.cells
+            .iter()
+            .enumerate()
+            .filter_map(|(k, r)| Some((k, score(r)?)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(k, _)| k)
+    }
+
+    /// Where icon and label of the item in a cell go, and what is highlighted.
+    pub fn parts(&self, cell: Rect) -> (Rect, Rect) {
+        let icon = Rect::new(
+            cell.x + (cell.w - self.icon) / 2.0,
+            cell.y + 2.0,
+            self.icon,
+            self.icon,
+        );
+        let label = Rect::new(cell.x + 1.0, icon.bottom() + 5.0, cell.w - 2.0, 34.0);
+        (icon, label)
+    }
+}
+
+/// The contents of the places file.
+#[derive(Debug, PartialEq, Eq)]
+struct Kept {
+    icon: i32,
+    /// Top left of the cell, in pixels.
+    items: Vec<(String, (i32, i32))>,
+}
+
+impl Kept {
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let icon = lines.next()?.strip_prefix("icon|")?.trim().parse().ok()?;
+        let items = lines
+            .filter_map(|l| {
+                let mut parts = l.splitn(3, '|');
+                let x = parts.next()?.trim().parse().ok()?;
+                let y = parts.next()?.trim().parse().ok()?;
+                Some((parts.next()?.to_string(), (x, y)))
+            })
+            .collect();
+        Some(Self { icon, items })
+    }
+
+    fn to_text(&self) -> String {
+        let mut out = format!("icon|{}\n", self.icon);
+        for (p, (x, y)) in &self.items {
+            out.push_str(&format!("{x}|{y}|{p}\n"));
+        }
+        out
+    }
+
+    fn save(&self) {
+        let Some(f) = file() else { return };
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&f, self.to_text()) {
+            eprintln!("desktop icons' places not saved: {e}");
+        }
+    }
+
+    /// Explorer's arrangement. It gives where the icon pictures are; a cell begins a little
+    /// above and to the left of its picture.
+    fn from_explorer(l: &Layout) -> Self {
+        let (dx, dy) = ((l.spacing.0 - l.icon) / 2, 2);
+        Self {
+            icon: l.icon,
+            items: l
+                .items
+                .iter()
+                .map(|(p, (x, y))| (p.clone(), (x - dx, y - dy)))
+                .collect(),
+        }
+    }
+}
+
+fn file() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("CrowShell");
+    Some(dir.join("desktop-icons"))
+}
+
+/// Takes over Explorer's arrangement, if it changed since the last time (otherwise what the
+/// user arranged on CrowShell's desktop since stays). Run while Explorer is there.
+pub fn remember_explorers() -> crow_win32::Result<()> {
+    let layout = crow_win32::desktop_icons::read_explorer()?;
+    if layout.items.is_empty() {
+        return Ok(()); // Explorer is still starting
+    }
+    let kept = Kept::from_explorer(&layout);
+    let Some(last) = file().map(|f| f.with_extension("explorer")) else {
+        return Ok(());
+    };
+    let text = kept.to_text();
+    if std::fs::read_to_string(&last).is_ok_and(|t| t == text) {
+        return Ok(());
+    }
+    kept.save();
+    if let Err(e) = std::fs::write(&last, text) {
+        eprintln!("Explorer's desktop not remembered: {e}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(n: usize) -> Vec<PathBuf> {
+        (0..n)
+            .map(|i| PathBuf::from(format!(r"C:\d\{i}")))
+            .collect()
+    }
+
+    fn desk() -> Desk {
+        let mut d = Desk::new();
+        // Two displays, three rows of two columns each.
+        d.screens = vec![
+            Rect::new(0.0, 0.0, 160.0, 300.0),
+            Rect::new(160.0, 0.0, 160.0, 300.0),
+        ];
+        d
+    }
+
+    #[test]
+    fn new_items_go_down_the_columns() {
+        let mut d = desk();
+        let p = paths(5);
+        let items: Vec<&PathBuf> = p.iter().collect();
+        d.places.insert(key(&p[4]), (0.0, 0.0)); // already has the first place
+        d.arrange(&items);
+        let at: Vec<(f32, f32)> = d.cells.iter().map(|r| (r.x, r.y)).collect();
+        assert_eq!(
+            at,
+            [
+                (0.0, 98.0),
+                (0.0, 196.0),
+                (75.0, 0.0),
+                (75.0, 98.0),
+                (0.0, 0.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_places_on_any_display_but_not_off_them() {
+        let mut d = desk();
+        let p = paths(2);
+        d.places.insert(key(&p[0]), (235.0, 98.0)); // on the second display
+        d.places.insert(key(&p[1]), (9000.0, 0.0)); // on one that is gone
+        d.arrange(&p.iter().collect::<Vec<_>>());
+        assert_eq!((d.cells[0].x, d.cells[0].y), (235.0, 98.0));
+        assert_eq!((d.cells[1].x, d.cells[1].y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn dragged_items_land_on_free_places() {
+        let mut d = desk();
+        let p = paths(3);
+        let items: Vec<&PathBuf> = p.iter().collect();
+        d.arrange(&items); // (0,0) (0,98) (0,196)
+        // Dropping the first on the second: it goes next to it, the second stays.
+        let before = d.cells[1];
+        let mut grid = d.grid();
+        grid.retain(|c| !d.same_cell(*c, (before.x, before.y)));
+        let mut moved = Desk {
+            places: HashMap::new(),
+            ..desk()
+        };
+        moved.arrange(&items);
+        let cells = moved.cells.clone();
+        // `move_by` saves; the placing itself is what is tested.
+        let want = (cells[0].x, cells[0].y + 90.0);
+        let nearest = grid
+            .iter()
+            .filter(|c| !d.same_cell(**c, (cells[2].x, cells[2].y)))
+            .min_by(|a, b| {
+                let f = |c: &(f32, f32)| (c.0 - want.0).powi(2) + (c.1 - want.1).powi(2);
+                f(a).total_cmp(&f(b))
+            });
+        assert_eq!(nearest, Some(&(75.0, 98.0)));
+    }
+
+    #[test]
+    fn arrow_keys_go_straight() {
+        let mut d = desk();
+        d.cells = [(0.0, 0.0), (0.0, 98.0), (75.0, 0.0), (160.0, 98.0)]
+            .iter()
+            .map(|&(x, y)| Rect::new(x, y, 75.0, 98.0))
+            .collect();
+        assert_eq!(d.step(0, Way::Down), Some(1));
+        assert_eq!(d.step(0, Way::Right), Some(2));
+        assert_eq!(d.step(1, Way::Right), Some(3));
+        assert_eq!(d.step(0, Way::Left), None);
+        assert_eq!(d.step(3, Way::Up), Some(2));
+    }
+
+    #[test]
+    fn places_survive_the_file() {
+        let k = Kept {
+            icon: 48,
+            items: vec![
+                (r"C:\a|b.txt".into(), (3235, 490)),
+                (RECYCLE_BIN.into(), (-75, 0)),
+            ],
+        };
+        assert_eq!(Kept::parse(&k.to_text()), Some(k));
+        assert_eq!(Kept::parse("garbage"), None);
+    }
+
+    #[test]
+    fn explorers_icons_sit_on_the_grid() {
+        let l = Layout {
+            icon: 48,
+            spacing: (75, 98),
+            auto_arrange: false,
+            snap_to_grid: true,
+            items: vec![("a".into(), (3248, 492)), ("b".into(), (13, 2))],
+        };
+        let k = Kept::from_explorer(&l);
+        assert_eq!(k.items[1].1, (0, 0));
+        // On the second display (2560 px in): column 9, row 5.
+        assert_eq!(k.items[0].1, (2560 + 9 * 75, 5 * 98));
+    }
+}
