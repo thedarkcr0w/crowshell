@@ -118,6 +118,11 @@ pub trait App: 'static {
     /// Whether it was wanted: then the window is drawn again (and, for keys, Windows does
     /// nothing with them).
     fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool;
+    /// Whether Tab goes through what can be clicked, and Enter and Space click it then, where
+    /// the app has no use of its own for Tab.
+    fn tabs(&self) -> bool {
+        false
+    }
     /// The pointer over what is at a place.
     fn cursor(&self, _x: f32, _y: f32, _over: Option<Id>) -> Cursor {
         Cursor::Arrow
@@ -495,6 +500,10 @@ struct Host<A: App> {
     hits: Vec<(Rect, Id)>,
     hover: Option<Id>,
     press: Option<Id>,
+    /// What the keyboard is on ([`App::tabs`]).
+    keyed: Option<Id>,
+    /// The key that is down did something here: it types nothing.
+    eaten: bool,
     captured: bool,
     tracking: bool,
     opaque: bool,
@@ -549,6 +558,37 @@ fn frame<A: App>(
     });
 }
 
+/// Where something can be clicked: nothing lies on it there.
+fn click_at(hits: &[(Rect, Id)], (r, id): (Rect, Id)) -> Option<(f32, f32)> {
+    let y = r.y + r.h / 2.0;
+    [r.x + r.w / 2.0, r.x + 10.0, r.right() - 10.0]
+        .into_iter()
+        .map(|x| (x, y))
+        .find(|(x, y)| find(hits, *x, *y) == Some(id))
+}
+
+/// What the keyboard goes to after `now` (or before it): the next thing that can be clicked,
+/// where a question is asked only of its answers. (Pure; unit tested.)
+fn next_stop(hits: &[(Rect, Id)], now: Option<Id>, back: bool) -> Option<Id> {
+    let asked = hits.iter().rposition(|h| h.1 == SCRIM).map_or(0, |i| i + 1);
+    let mut stops: Vec<Id> = Vec::new();
+    for (r, id) in &hits[asked..] {
+        // Not what scrolls.
+        let thin = r.w.min(r.h) <= 12.0;
+        if !thin && !stops.contains(id) && click_at(hits, (*r, *id)).is_some() {
+            stops.push(*id);
+        }
+    }
+    let n = stops.len();
+    let i = match now.and_then(|id| stops.iter().position(|s| *s == id)) {
+        Some(i) if back => (i + n - 1) % n,
+        Some(i) => (i + 1) % n,
+        None if back => n.checked_sub(1)?,
+        None => 0,
+    };
+    stops.get(i).copied()
+}
+
 fn find(hits: &[(Rect, Id)], x: f32, y: f32) -> Option<Id> {
     hits.iter()
         .rev()
@@ -557,6 +597,34 @@ fn find(hits: &[(Rect, Id)], x: f32, y: f32) -> Option<Id> {
 }
 
 impl<A: App> Host<A> {
+    fn new(o: &Options, r: Renderer, app: A, aside: bool) -> crow_win32::Result<Self> {
+        Ok(Host {
+            app,
+            st: Styles::new(&r)?,
+            surface: None,
+            caption: Caption::new(&r, o.caption)?,
+            r,
+            backend: o.backend,
+            aside,
+            min: o.min,
+            menu_class: format!("{}.Menu", o.class),
+            menu: None,
+            hits: Vec::new(),
+            hover: None,
+            press: None,
+            keyed: None,
+            eaten: false,
+            captured: false,
+            tracking: false,
+            opaque: false,
+            at: (0.0, 0.0),
+            clicks: (None, (0.0, 0.0), 0),
+            half: None,
+            with_alt: false,
+            with_ctrl: false,
+        })
+    }
+
     fn point(win: Win, m: &Msg) -> (f32, f32) {
         let (x, y) = m.point();
         let d = win.dpi();
@@ -584,6 +652,38 @@ impl<A: App> Host<A> {
             win.invalidate();
         }
         wanted
+    }
+
+    /// Tab, and what clicks what it is on. Whether the key was one of these.
+    fn stop_key(&mut self, win: Win, m: &Msg) -> bool {
+        if !self.app.tabs() || key_down(VK_CONTROL) || key_down(VK_MENU) {
+            return false;
+        }
+        let k = m.vkey();
+        if k == VK_TAB.0 {
+            self.keyed = next_stop(&self.hits, self.keyed, key_down(VK_SHIFT));
+            win.invalidate();
+            return true;
+        }
+        // Return and Space.
+        if k != 0x0D && k != 0x20 {
+            return false;
+        }
+        let here = |h: &&(Rect, Id)| Some(h.1) == self.keyed;
+        let Some(hit) = self.hits.iter().rev().find(here).copied() else {
+            return false;
+        };
+        if !m.repeated()
+            && let Some(at) = click_at(&self.hits, hit)
+        {
+            let keyed = self.keyed;
+            self.down(win, at, Button::Left);
+            // A line of text takes the press itself: then the keys are its own.
+            let pressed = self.press.is_some();
+            self.up(win, at, Button::Left);
+            (self.hover, self.keyed) = (None, keyed.filter(|_| pressed));
+        }
+        true
     }
 
     fn open_menu(&mut self, win: Win, entries: Vec<menu::Entry>, at: (f32, f32)) {
@@ -616,6 +716,7 @@ impl<A: App> Host<A> {
     fn down(&mut self, win: Win, at: (f32, f32), button: Button) {
         let (x, y) = at;
         self.at = (x, y);
+        self.keyed = None;
         let id = find(&self.hits, x, y);
         let (when, (px, py), n) = self.clicks;
         let again = button == Button::Left
@@ -678,6 +779,7 @@ impl<A: App> Host<A> {
             hits,
             hover,
             press,
+            keyed,
             opaque,
             ..
         } = self;
@@ -687,6 +789,9 @@ impl<A: App> Host<A> {
         let drawn = win.paint(|| {
             s.draw(r, |c| {
                 frame(app, c, r, st, hits, *hover, *press, *opaque);
+                if let Some((at, _)) = hits.iter().rev().find(|h| Some(h.1) == *keyed) {
+                    c.stroke_round_rect(at.inset(-1.0, -1.0), 9.0, TEXT, 2.0);
+                }
                 caption.draw(c, win);
             })
         });
@@ -834,6 +939,10 @@ impl<A: App> WindowHandler for Host<A> {
                 );
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                self.eaten = m.id == WM_KEYDOWN && self.stop_key(win, &m);
+                if self.eaten {
+                    return Some(0);
+                }
                 let wanted = self.tell(win, Ev::Key(m.vkey()));
                 self.with_alt = wanted && m.id == WM_SYSKEYDOWN;
                 // Ctrl+H is a backspace too, Ctrl+M an Enter: not when it was wanted already.
@@ -847,8 +956,9 @@ impl<A: App> WindowHandler for Host<A> {
                 return None;
             }
             WM_CHAR => {
-                let done = self.with_ctrl && m.wparam < 0x20;
+                let done = self.eaten || self.with_ctrl && m.wparam < 0x20;
                 if let Some(c) = self.char(m.wparam as u16).filter(|_| !done) {
+                    self.keyed = None; // writing
                     self.tell(win, Ev::Char(c));
                 }
             }
@@ -935,29 +1045,7 @@ fn open_as<A: App>(
             return Ok(());
         }
     };
-    let host = Host {
-        app,
-        st: Styles::new(&r)?,
-        surface: None,
-        caption: Caption::new(&r, o.caption)?,
-        r,
-        backend: o.backend,
-        aside: kind == WindowKind::Aside,
-        min: o.min,
-        menu_class: format!("{}.Menu", o.class),
-        menu: None,
-        hits: Vec::new(),
-        hover: None,
-        press: None,
-        captured: false,
-        tracking: false,
-        opaque: false,
-        at: (0.0, 0.0),
-        clicks: (None, (0.0, 0.0), 0),
-        half: None,
-        with_alt: false,
-        with_ctrl: false,
-    };
+    let host = Host::new(&o, r, app, kind == WindowKind::Aside)?;
     let class = WindowClass::register(o.class)?;
     let opts = WindowOptions {
         title: o.title,
@@ -1117,4 +1205,121 @@ pub fn snapshot_arg(args: &mut Vec<String>) -> Option<String> {
         return Some(args.remove(0));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two buttons and a line of text.
+    struct Few(std::rc::Rc<std::cell::RefCell<String>>);
+
+    impl App for Few {
+        fn draw(&mut self, ui: &mut Ui<'_, '_>) {
+            for i in 0..2 {
+                let r = Rect::new(20.0, 60.0 + 50.0 * i as f32, 120.0, 34.0);
+                ui.button(r, "A button", (1, i), Kind::Normal);
+            }
+            ui.hit(Rect::new(20.0, 160.0, 200.0, 30.0), (2, 0));
+        }
+
+        fn on(&mut self, ev: Ev, _: &mut Cx<'_>) -> bool {
+            let mut said = self.0.borrow_mut();
+            match ev {
+                Ev::Click((1, i)) => said.push_str(&format!("click {i} ")),
+                Ev::Char(c) => said.push(c),
+                Ev::Key(k) if k == VK_RETURN.0 => said.push_str("enter "),
+                // The line takes the press itself, as fields do.
+                Ev::Down { id, .. } => return id == Some((2, 0)),
+                _ => return false,
+            }
+            true
+        }
+
+        fn tabs(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn buttons_are_clicked_by_the_keyboard() {
+        let said = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let o = Options {
+            class: "CrowShell.TabsTest",
+            title: String::new(),
+            size: (300.0, 220.0),
+            min: (100.0, 100.0),
+            caption: 40.0,
+            backend: Backend::Software,
+        };
+        let r = Renderer::new().unwrap();
+        let host = Host::new(&o, r, Few(said.clone()), false).unwrap();
+        let class = WindowClass::register(o.class).unwrap();
+        // Never shown.
+        let opts = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredPopup,
+            width_dips: o.size.0,
+            height_dips: o.size.1,
+            no_redirection_bitmap: false,
+        };
+        let w = Window::create(&class, &opts, Box::new(host)).unwrap();
+        let win = w.win();
+        win.post(WM_PAINT, 0, 0);
+        msg::handle_waiting();
+        let key = |k: u16| {
+            win.post(WM_KEYDOWN, k as usize, 1);
+            msg::handle_waiting();
+            said.take()
+        };
+        // Before Tab they are the app's.
+        assert!(key(VK_RETURN.0).starts_with("enter"));
+        assert_eq!(key(VK_TAB.0), "");
+        assert_eq!(key(VK_RETURN.0), "click 0 ");
+        assert_eq!(key(VK_TAB.0), "");
+        assert_eq!(key(0x20), "click 1 ");
+        assert_eq!(key(0x20), "click 1 ");
+        // On the line of text it begins to be written.
+        assert_eq!(key(VK_TAB.0), "");
+        assert_eq!(key(0x20), "");
+        assert_eq!(key(0x20), " ");
+        assert!(key(VK_RETURN.0).starts_with("enter"));
+        drop(w);
+        msg::handle_waiting();
+    }
+
+    #[test]
+    fn tab_goes_through_what_can_be_clicked() {
+        let r = |x: f32, y: f32, w: f32, h: f32| Rect::new(x, y, w, h);
+        let id = |n: usize| (1u16, n);
+        // A card with a switch at its right end, a button, a scroll bar.
+        let mut hits = vec![
+            (r(0.0, 0.0, 200.0, 60.0), id(0)),
+            (r(150.0, 10.0, 44.0, 40.0), id(1)),
+            (r(0.0, 70.0, 100.0, 30.0), id(2)),
+            (r(290.0, 0.0, 12.0, 300.0), id(3)),
+        ];
+        let go = |hits: &[(Rect, Id)], now, back| next_stop(hits, now, back);
+        assert_eq!(go(&hits, None, false), Some(id(0)));
+        assert_eq!(go(&hits, Some(id(0)), false), Some(id(1)));
+        assert_eq!(go(&hits, Some(id(2)), false), Some(id(0)));
+        assert_eq!(go(&hits, Some(id(0)), true), Some(id(2)));
+        assert_eq!(go(&hits, None, true), Some(id(2)));
+        // What is gone starts over.
+        assert_eq!(go(&hits, Some(id(9)), false), Some(id(0)));
+        assert_eq!((go(&[], None, false), go(&[], None, true)), (None, None));
+        // A question: only its answers.
+        hits.push((r(0.0, 0.0, 300.0, 300.0), SCRIM));
+        hits.push((r(50.0, 200.0, 80.0, 34.0), id(7)));
+        hits.push((r(140.0, 200.0, 80.0, 34.0), id(8)));
+        assert_eq!(go(&hits, Some(id(0)), false), Some(id(7)));
+        assert_eq!(go(&hits, Some(id(8)), false), Some(id(7)));
+        // A click lands on it, not on what covers its middle.
+        let covered = [
+            (r(0.0, 0.0, 100.0, 20.0), id(0)),
+            (r(30.0, 0.0, 40.0, 20.0), id(1)),
+        ];
+        assert_eq!(click_at(&covered, covered[0]), Some((10.0, 10.0)));
+        assert_eq!(click_at(&covered, covered[1]), Some((50.0, 10.0)));
+    }
 }

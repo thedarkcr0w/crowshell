@@ -558,6 +558,10 @@ fn stepper(ui: &mut Ui<'_, '_>, r: Rect, text: &str, less: Id, more: Id) {
 }
 
 impl App for Page {
+    fn tabs(&self) -> bool {
+        true
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let name = self.doc.name();

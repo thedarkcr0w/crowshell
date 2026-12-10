@@ -1095,6 +1095,10 @@ fn switch(ui: &mut Ui<'_, '_>, r: Rect, on: bool, id: Id) {
 }
 
 impl App for Clock {
+    fn tabs(&self) -> bool {
+        true
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let (w, h) = ui.size();

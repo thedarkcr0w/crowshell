@@ -204,6 +204,10 @@ impl List {
 }
 
 impl App for List {
+    fn tabs(&self) -> bool {
+        true
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let (w, h) = ui.size();

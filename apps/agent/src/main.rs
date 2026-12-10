@@ -790,6 +790,10 @@ fn ask_here(question: &str) -> Result<(), String> {
 }
 
 impl App for Helper {
+    fn tabs(&self) -> bool {
+        true
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let (w, h) = ui.size();
