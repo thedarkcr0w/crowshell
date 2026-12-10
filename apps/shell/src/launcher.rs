@@ -498,6 +498,12 @@ pub const PAGES: &[(&str, &str, char, &str)] = &[
         "crowshell:crowshell-settings.exe windows-tools",
     ),
     (
+        "Older programs",
+        "compatibility previous windows administrator dpi",
+        '\u{E81C}',
+        "crowshell:crowshell-settings.exe older-programs",
+    ),
+    (
         "Gaming & graphics",
         "game mode gpu preference",
         '\u{E7FC}',

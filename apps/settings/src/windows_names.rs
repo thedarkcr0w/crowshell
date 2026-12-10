@@ -353,6 +353,7 @@ pub const TASKS: &[(usize, &[&str])] = &[
     (SEC_TOOLS, &["Manage disk space used by your offline files", "Schedule tasks",
         "Set up ODBC data sources", "Set up iSCSI initiator", "Task Manager", "View event logs",
         "View local services"]),
+    (SEC_OLD, &["Run programs made for previous versions of Windows"]),
     (SEC_STARTUP, &["See which processes start up automatically when you start Windows"]),
     (SEC_DEVELOPER, &["Show hidden files and folders", "Show or hide file extensions"]),
     (SEC_UPDATE, &["View installed updates"]),

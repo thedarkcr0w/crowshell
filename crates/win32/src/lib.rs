@@ -25,6 +25,7 @@ pub mod clock;
 pub mod codepage;
 pub mod colorprofile;
 pub mod com;
+pub mod compat;
 pub mod compress;
 pub mod computer;
 pub mod consent;

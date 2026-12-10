@@ -39,7 +39,7 @@
 //! - **Typing & clipboard**: spelling, suggestions, Num Lock, the keys that change the
 //!   keyboard, what is remembered of what was copied.
 //! - **For developers**, **Cameras & USB**, **Search index**, **Windows tools** (Control
-//!   Panel's that few people need).
+//!   Panel's that few people need), **Older programs** (compatibility).
 //! - **Lighting**: the PC's RGB lights, all together or one device at a time (`lighting_page`).
 //! - **Fonts**.
 //! - **Accessibility**: text size, Magnifier, Narrator and the on-screen keyboard, Sticky,
@@ -93,6 +93,7 @@ mod bluetooth_page;
 mod cameras_page;
 mod chimes;
 mod cleanup;
+mod compat_page;
 mod computer_page;
 mod defaults_page;
 mod defender_page;
@@ -196,7 +197,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 61] = [
+const SECTIONS: [(char, &str); 62] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -258,6 +259,7 @@ const SECTIONS: [(char, &str); 61] = [
     ('\u{E722}', "Cameras & USB"),
     ('\u{E721}', "Search index"),
     ('\u{EC7A}', "Windows tools"),
+    ('\u{E81C}', "Older programs"),
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -321,6 +323,7 @@ const SEC_DEVELOPER: usize = 57;
 const SEC_CAMERAS: usize = 58;
 const SEC_INDEX: usize = 59;
 const SEC_TOOLS: usize = 60;
+const SEC_OLD: usize = 61;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -582,6 +585,7 @@ impl Model {
             SEC_CAMERAS => list(r, cameras_page::CamerasPage::new(win)),
             SEC_INDEX => list(r, index_page::IndexPage::new(win)),
             SEC_TOOLS => list(r, tools_page::ToolsPage::new(win)),
+            SEC_OLD => list(r, compat_page::CompatPage::new(win)),
             _ => None,
         }
     }

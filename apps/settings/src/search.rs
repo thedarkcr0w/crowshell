@@ -72,6 +72,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Game Bar", "xbox dvr recording clips capture background", SEC_GAMING),
     ("Variable refresh rate", "vrr gsync freesync games", SEC_GAMING),
     ("Auto HDR", "games windowed optimizations", SEC_GAMING),
+    ("Older programs", "compatibility mode previous versions run as administrator xp vista windows 7 blurry dpi", SEC_OLD),
     ("Fullscreen optimizations", "borderless games compatibility", SEC_GAMING),
     ("Game recordings", "captures clips 60 fps audio voice mouse", SEC_GAMING),
     ("Video playback", "films enhance hdr stream lower resolution", SEC_GAMING),
