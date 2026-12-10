@@ -193,6 +193,36 @@ pub struct Outcome {
     pub skipped: u64,
     /// Links to folders that were left alone.
     pub links: u64,
+    /// What went to the Recycle Bin.
+    pub thrown: Thrown,
+}
+
+/// What went to the Recycle Bin, so that just that can be brought back: there may be others
+/// of their names.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Thrown {
+    /// Where they were, and what they are called there, as far as Windows said so.
+    pub items: Vec<(PathBuf, Option<String>)>,
+    /// From when to when they went (file times).
+    pub when: (u64, u64),
+    /// How many could not, and were deleted for good.
+    pub for_good: u64,
+}
+
+impl Thrown {
+    /// Those of `todo` that are there no more have gone; `gone` is what Windows said of some.
+    fn note(&mut self, todo: Vec<PathBuf>, gone: &[(PathBuf, String)], is: &dyn Fn(&Path) -> bool) {
+        for p in todo {
+            if is(&p) {
+                continue;
+            }
+            let s = p.to_string_lossy();
+            let mut all = gone.iter();
+            let of = all.find(|(q, _)| q.to_string_lossy().eq_ignore_ascii_case(&s));
+            let name = of.map(|(_, name)| name.clone());
+            self.items.push((p, name));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1120,6 +1150,13 @@ impl Engine<'_> {
     // --- Deleting ---------------------------------------------------------------------------
 
     fn recycle(&mut self, items: &[PathBuf]) -> Option<()> {
+        let begin = listing::now();
+        let r = self.recycle_all(items);
+        self.out.thrown.when = (begin, listing::now());
+        r
+    }
+
+    fn recycle_all(&mut self, items: &[PathBuf]) -> Option<()> {
         self.p.phase = Phase::Waiting;
         self.p.items = items.len() as u64;
         self.p.now = items.first().cloned().unwrap_or_default();
@@ -1145,8 +1182,11 @@ impl Engine<'_> {
                     continue;
                 }
             };
+            let mut went = std::mem::take(&mut todo);
+            went.retain(|p| !r.kept.contains(p));
             nuke.extend(r.kept);
-            todo.clear();
+            let is = |p: &Path| there(p).is_some();
+            self.out.thrown.note(went, &r.gone, &is);
             for (p, e) in r.failed {
                 let t = Trouble {
                     verb: self.verb(),
@@ -1177,7 +1217,10 @@ impl Engine<'_> {
         if nuke.is_empty() {
             return Some(());
         }
-        self.delete(&nuke, Why::NoBin)
+        let r = self.delete(&nuke, Why::NoBin);
+        let gone = nuke.iter().filter(|p| there(p).is_none());
+        self.out.thrown.for_good = gone.count() as u64;
+        r
     }
 
     /// Deletes files and folders for good, after asking.
@@ -2593,6 +2636,32 @@ mod tests {
                 std::fs::remove_dir_all(&plain).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn what_was_thrown_away_is_known() {
+        let mut t = Thrown::default();
+        let p = |s: &str| PathBuf::from(s);
+        let gone = [(p(r"C:\A\one.TXT"), r"C:\$Recycle.Bin\$R1.txt".to_string())];
+        let todo = vec![p(r"C:\a\one.txt"), p(r"C:\a\two"), p(r"C:\a\left")];
+        t.note(todo, &gone, &|p| p.ends_with("left"));
+        let one = Some(gone[0].1.clone());
+        assert_eq!(t.items, [(p(r"C:\a\one.txt"), one), (p(r"C:\a\two"), None)]);
+    }
+
+    /// What can't go to the Recycle Bin (here for its name) is not looked for there.
+    #[test]
+    fn what_is_deleted_for_good_is_not_undone() {
+        let t = Temp::new("forgood");
+        std::fs::write(long(&t.0).join("x."), "odd").unwrap();
+        let mut j = script(&[Answer::Yes]);
+        let out = run(&task(What::Recycle, &[&t.0.join("x.")], None), &mut j);
+        assert_eq!((out.thrown.items.len(), out.thrown.for_good), (0, 1));
+        // Not deleted after all.
+        std::fs::write(long(&t.0).join("x."), "odd").unwrap();
+        let mut j = script(&[Answer::Stop]);
+        let out = run(&task(What::Recycle, &[&t.0.join("x.")], None), &mut j);
+        assert_eq!((out.thrown.items.len(), out.thrown.for_good), (0, 0));
     }
 
     #[test]

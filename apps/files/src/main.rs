@@ -5131,6 +5131,9 @@ impl App {
                 self.submit(win, files::FileOp::Recycle, items, None, false);
                 self.model.note = Some((text, false));
             }
+            fileops::Undo::Recycled(t) if t.items.is_empty() => {
+                self.model.note = Some((text, true));
+            }
             fileops::Undo::Recycled(originals) => {
                 let bin = crow_win32::recycle::list().unwrap_or_default();
                 let found = fileops::pick_recycled(&bin, &originals);

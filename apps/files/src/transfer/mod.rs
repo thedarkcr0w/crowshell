@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crow_win32::Win;
 use crow_win32::msg::WM_APP;
 
-pub use engine::{Outcome, PART, Task, What};
+pub use engine::{Outcome, PART, Task, Thrown, What};
 pub use window::snapshot;
 
 use engine::{Answer, Judge, Phase, Progress, Question};
