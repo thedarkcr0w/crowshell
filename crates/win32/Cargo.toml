@@ -26,6 +26,7 @@ features = [
     "Networking_Connectivity",
     "Storage_Streams",
     "System",
+    "System_UserProfile",
     "UI_Composition",
     "UI_Composition_Desktop",
     "UI_Notifications",

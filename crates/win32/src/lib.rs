@@ -78,6 +78,7 @@ pub mod pick;
 pub mod playback;
 pub mod pointers;
 pub mod power;
+pub mod powerplan;
 pub mod printers;
 pub mod privacy;
 pub mod process;

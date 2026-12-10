@@ -104,6 +104,7 @@ mod permissions_page;
 mod personal_page;
 mod pointer_art;
 mod pointers_page;
+mod power_more;
 mod power_page;
 mod printers_page;
 mod privacy_page;
@@ -494,7 +495,7 @@ impl Model {
             SEC_WIFI => list(r, wifi_page::WifiPage::new(win)),
             SEC_NETWORK => list(r, network_page::NetworkPage::new(win)),
             SEC_VPN => list(r, vpn_page::VpnPage::new(win)),
-            SEC_POWER => list(r, power_page::PowerPage::new()),
+            SEC_POWER => list(r, power_page::PowerPage::new(win)),
             SEC_POINTERS => tiled(r, pointers_page::PointersPage::new(r, win)),
             SEC_THEMES => tiled(r, themes_page::ThemesPage::new(win)),
             SEC_SAVER => tiled(r, saver_page::SaverPage::new(win)),
@@ -504,7 +505,7 @@ impl Model {
             SEC_ACCESS => list(r, access_page::AccessPage::new()),
             SEC_ACCOUNT => list(r, account_page::AccountPage::new()),
             SEC_TIME => list(r, time_page::TimePage::new(win)),
-            SEC_REGION => list(r, region_page::RegionPage::new()),
+            SEC_REGION => list(r, region_page::RegionPage::new(win)),
             SEC_PRIVACY => list(r, privacy_page::PrivacyPage::new(win)),
             SEC_UPDATE => list(r, update_page::UpdatePage::new(win)),
             SEC_BACKGROUND => list(r, background_page::BackgroundPage::new(win)),
@@ -1629,6 +1630,12 @@ fn main() -> ExitCode {
         }
         [flag, index, to] if flag == "--dns" => {
             std::process::exit(network_page::dns_command(index, to) as i32);
+        }
+        [flag, what, language] if flag == "--region" => {
+            std::process::exit(region_page::command(what, language) as i32);
+        }
+        [flag, what, a, b] if flag == "--power" => {
+            std::process::exit(power_more::command(what, a, b) as i32);
         }
         [flag, what, id, value] if flag == "--sound-device" => {
             std::process::exit(sound_more::command(what, id, value) as i32);
