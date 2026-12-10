@@ -512,7 +512,9 @@ impl Firewall {
             let (text, tone) = match (g.on, g.closed) {
                 (false, _) => ("Off: everything may try to come in", Tone::Danger),
                 (true, true) => ("On, and nothing comes in", Tone::Good),
-                (true, false) if g.open => ("On, but it lets in what no rule is about", Tone::Warning),
+                (true, false) if g.open => {
+                    ("On, but it lets in what no rule is about", Tone::Warning)
+                }
                 (true, false) => ("On: only what a rule allows comes in", Tone::Good),
             };
             let id = PART + 10 * g.network as usize;
@@ -588,10 +590,7 @@ impl Firewall {
                 .with(vec![button("Choose", CHOOSE)]),
             true => Row::new('\u{E968}', "Ports", "One or more, or from one to another")
                 .field(field(PORTS, "80, 5000-5010", 220.0))
-                .with(vec![
-                    choice("TCP", !d.udp, TCP),
-                    choice("UDP", d.udp, UDP),
-                ]),
+                .with(vec![choice("TCP", !d.udp, TCP), choice("UDP", d.udp, UDP)]),
         });
         rows.push(
             Row::new('\u{E8AB}', "Way", "Others reach it, or it reaches others").with(vec![
@@ -676,10 +675,7 @@ fn rule_line(r: &Rule) -> table::Row {
     ];
     table::Row {
         key: format!("{:x}", r.key()),
-        sort: cells
-            .iter()
-            .map(|c| Key::Text(c.to_lowercase()))
-            .collect(),
+        sort: cells.iter().map(|c| Key::Text(c.to_lowercase())).collect(),
         dot: Some(match (r.enabled, r.allow) {
             (false, _) => FAINT,
             (true, true) => GREEN,
@@ -712,8 +708,12 @@ impl Source for Firewall {
         self.take();
         let top = |title: &str, sub: String| {
             let sub = self.doing.map(str::to_string).unwrap_or(sub);
-            Row::new('\u{E83D}', title, sub)
-                .field(self.form.field(SEARCH, "Search", BOX + SEARCH, 220.0))
+            Row::new('\u{E83D}', title, sub).field(self.form.field(
+                SEARCH,
+                "Search",
+                BOX + SEARCH,
+                220.0,
+            ))
         };
         match self.mode {
             Mode::Home => self.home(),

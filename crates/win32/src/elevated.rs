@@ -77,6 +77,11 @@ const PIPE: &str = r"\\.\pipe\crowshell-";
 /// pipe, which that program gives to [`answer`]. What it answered; fails with its exit code
 /// when that is not 0.
 pub fn ask(args: impl FnOnce(&str) -> String) -> crate::Result<String> {
+    hear(|pipe| this().and_then(|p| run(&p, &args(pipe))))
+}
+
+/// What a program that `start` runs and waits for (its exit code) [`answer`]s.
+fn hear(start: impl FnOnce(&str) -> crate::Result<u32>) -> crate::Result<String> {
     use std::io::Read;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::Foundation::HANDLE;
@@ -116,7 +121,7 @@ pub fn ask(args: impl FnOnce(&str) -> String) -> crate::Result<String> {
             .read_to_end(&mut text);
         String::from_utf8_lossy(&text).into_owned()
     });
-    let code = this().and_then(|p| run(&p, &args(&name)));
+    let code = start(&name);
     // Where nobody came (the user said no), the reader waits for somebody.
     drop(std::fs::OpenOptions::new().write(true).open(&name));
     let text = reader.join().unwrap_or_default();
@@ -188,6 +193,28 @@ pub fn code_of(r: &crate::Result<()>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_come_back() {
+        let said = hear(|pipe| {
+            answer(
+                pipe,
+                &"Kr{E4}he
+"
+                .repeat(20_000),
+            )
+            .unwrap();
+            Ok(0)
+        });
+        assert_eq!(said.unwrap().lines().count(), 20_000);
+        // Nobody came: the user said no, or it failed.
+        assert!(hear(|_| Err(WIN32_ERROR(1223).to_hresult().into())).is_err());
+        assert_eq!(
+            hear(|_| Ok(5)).unwrap_err().code(),
+            WIN32_ERROR(5).to_hresult()
+        );
+        assert!(answer(r"C:ile", "x").is_err() && answer(r"\.pipeother", "x").is_err());
+    }
 
     #[test]
     fn errors_travel_as_exit_codes() {

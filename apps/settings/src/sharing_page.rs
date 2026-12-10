@@ -530,9 +530,13 @@ impl SharingPage {
         };
         rows.push(look(&sub, "Look again"));
         for (i, s) in sessions.iter().enumerate() {
-            let user = if s.user.is_empty() { "Somebody" } else { &s.user };
+            let user = if s.user.is_empty() {
+                "Somebody"
+            } else {
+                &s.user
+            };
             let sub = format!(
-                "From {} \u{B7} for {} \u{B7} {} files open",
+                "From {} \u{B7} for {} \u{B7} files open: {}",
                 s.pc.trim_start_matches('\\'),
                 minutes(s.seconds),
                 s.files

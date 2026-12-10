@@ -80,7 +80,7 @@ const OTHERS: [(&str, &str); 16] = [
     ("control.exe", "system"),
     ("appwiz.cpl", "apps"),
     ("desk.cpl", "display"),
-    ("firewall.cpl", "privacy"),
+    ("firewall.cpl", "firewall"),
     ("ncpa.cpl", "network"),
     ("powercfg.cpl", "power"),
     ("wscui.cpl", "privacy"),
