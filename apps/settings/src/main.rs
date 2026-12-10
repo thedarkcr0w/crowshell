@@ -525,7 +525,7 @@ impl Model {
             SEC_USERS => list(r, users_page::UsersPage::new(win)),
             SEC_PASSWORDS => list(r, passwords_page::PasswordsPage::new(win)),
             SEC_DEFENDER => list(r, defender_page::DefenderPage::new(win)),
-            SEC_FIREWALL => list(r, firewall_page::FirewallPage::new(win)),
+            SEC_FIREWALL => Some(Box::new(firewall_page::FirewallPage::new(r, win).ok()?)),
             SEC_PERMISSIONS => list(r, permissions_page::PermissionsPage::new(win)),
             SEC_ENCRYPTION => list(r, encryption_page::EncryptionPage::new(win)),
             SEC_SPEECH => list(r, speech_page::SpeechPage::new(win)),
@@ -1565,6 +1565,9 @@ impl WindowHandler for App {
                     if let Some(a) = &mut self.model.apps {
                         a.table.wheel(notches, area);
                     }
+                } else if let Some((_, p)) = &mut self.model.page
+                    && p.wheel(notches, area)
+                {
                 } else {
                     let before = self.model.scroll;
                     self.model.scroll_by(notches, size);

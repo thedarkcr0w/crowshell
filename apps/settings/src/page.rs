@@ -59,6 +59,10 @@ pub trait Page {
     fn release(&mut self) -> Note {
         None
     }
+    /// The wheel; `true`: something on the page scrolls by itself, and the page doesn't.
+    fn wheel(&mut self, _notches: f32, _area: Rect) -> bool {
+        false
+    }
     /// A click on nothing.
     fn click_away(&mut self) {}
     /// The window was minimized: let go of what pictures keep to be drawn with.
