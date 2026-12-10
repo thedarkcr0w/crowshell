@@ -666,7 +666,7 @@ impl Games {
             };
             if s.best > 0 {
                 let best = match g {
-                    Game::Hearts => format!("{} points", s.best),
+                    Game::Hearts => crow_ui::counted(s.best as usize, "point"),
                     Game::Pinball => pinball::sim::number(s.best),
                     _ => time(s.best),
                 };

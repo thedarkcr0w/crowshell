@@ -394,13 +394,7 @@ impl Page {
             y += 42.0;
         };
         let turn = usize::from(self.landscape);
-        choose(
-            ui,
-            "Paper stands or lies",
-            TURN,
-            &["Upright", "Lying"],
-            turn,
-        );
+        choose(ui, "Orientation", TURN, &["Portrait", "Landscape"], turn);
         if let Some(on) = self.color {
             let names = ["Color", "Black and white"];
             choose(ui, "Colors", COLOR, &names, usize::from(!on));

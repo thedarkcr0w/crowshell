@@ -657,7 +657,10 @@ impl App {
         let left = end.saturating_duration_since(Instant::now());
         if left < Duration::from_millis(500) {
             self.dock.more.focus = None;
-            let text = format!("{minutes} minutes are over.");
+            let text = match minutes {
+                1 => "A minute is over.".to_string(),
+                n => format!("{n} minutes are over."),
+            };
             self.device_banner(win, "Focus timer", "Time for a break".into(), text, None);
         } else {
             // Until the next whole minute.

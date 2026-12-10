@@ -104,13 +104,15 @@ impl Date {
     }
 
     pub fn long(self) -> String {
-        format!(
-            "{}, {} {} {}",
-            self.weekday(),
-            self.d,
-            MONTHS[self.m as usize - 1],
-            self.y
-        )
+        let t = crow_win32::clock::date(self.y as u16, self.m as u16, self.d as u16);
+        match t.date_words("MMMM d, yyyy") {
+            // Windows' calendar starts later than ours.
+            date if date.is_empty() => {
+                let month = MONTHS[self.m as usize - 1];
+                format!("{}, {month} {}, {}", self.weekday(), self.d, self.y)
+            }
+            date => format!("{}, {}", self.weekday(), String::from_utf16_lossy(&date)),
+        }
     }
 }
 

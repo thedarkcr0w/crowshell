@@ -502,7 +502,7 @@ fn day_name(midnight: u64, d: usize, picture: &str) -> String {
     // Noon, so that a change to or from summer time makes no other day of it.
     let t = midnight + DAY_LONG / 2 - d as u64 * DAY_LONG;
     clock::from_file_time(t)
-        .map(|l| String::from_utf16_lossy(&l.date_picture(picture)))
+        .map(|l| String::from_utf16_lossy(&l.date_words(picture)))
         .unwrap_or_default()
 }
 

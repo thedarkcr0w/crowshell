@@ -219,7 +219,7 @@ impl World {
                 ui.text(p.map_or("Here", |p| &p.name), &st.heading, n, TEXT);
                 let d = Rect::new(n.x, r.y + 38.0, n.w, 20.0);
                 let text = match p {
-                    None => String::from_utf16_lossy(&t.date_picture("dddd, d MMMM")),
+                    None => String::from_utf16_lossy(&t.date_words("dddd, d MMMM")),
                     Some(p) if p.clock.is_none() => "Windows no longer knows this place".into(),
                     Some(_) => difference(&here, &t),
                 };

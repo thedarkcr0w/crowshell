@@ -619,7 +619,7 @@ pub fn pieces(opts: &Opts, (h, m, s): (u16, u16, u16)) -> Pieces {
 }
 
 pub fn picture(t: &LocalTime, what: &str) -> String {
-    String::from_utf16_lossy(&t.date_picture(what))
+    String::from_utf16_lossy(&t.date_words(what))
 }
 
 /// Puts a clock's timer to the next second, or minute. False when nobody can see it: then it

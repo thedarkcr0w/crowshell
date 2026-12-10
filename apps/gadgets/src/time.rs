@@ -186,7 +186,7 @@ impl Time {
         let o = &self.opts;
         let small = |size, weight| face(o, FONT_DISPLAY, size, weight);
         let day = picture(&at.t, "dddd").to_uppercase();
-        let mut date = format!("{} {}", at.t.day(), picture(&at.t, "MMMM yyyy"));
+        let mut date = picture(&at.t, "d MMMM yyyy");
         if !p.half.is_empty() {
             date = format!("{date}   {}", p.half);
         }
@@ -278,7 +278,7 @@ impl Time {
             Tone::Main(1.0),
         );
         let small = face(o, FONT_DISPLAY, 14.0, 400).spaced(2.0);
-        let date = format!("{} {}", at.t.day(), picture(&at.t, "MMMM yyyy"));
+        let date = picture(&at.t, "d MMMM yyyy");
         // Between the lines' end and the tail of a "y".
         let y = base + 34.0;
         s.text(
