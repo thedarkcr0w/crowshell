@@ -48,9 +48,10 @@ impl Surface {
     }
 
     /// Lets go of everything to draw with; the next frame makes it again. For windows that are
-    /// minimized: most of what such a process keeps in memory is this. Images drawn in the
-    /// window hold on to it too, until their own [`crate::Image::release`].
+    /// minimized: most of what such a process keeps in memory is this. The copies of images
+    /// drawn on this thread, too.
     pub fn release(&mut self) {
+        crate::copies::release(|_| true);
         self.trim();
         self.target = None;
         crate::rest::later();

@@ -8,14 +8,18 @@
 //!   `nvmlDeviceGetUtilizationRates`, `nvmlDeviceGetMemoryInfo`, `nvmlDeviceGetName`)
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw>
 //!   (`LOAD_LIBRARY_SEARCH_SYSTEM32`: only the driver's copy is ever loaded)
+//!
+//! System32's nvml.dll only finds the driver's own one, loads it, and stays in the process
+//! for good, with the 19 MB that takes. So it is the driver's that is loaded, from where
+//! Windows keeps the driver; it goes when it is let go of.
 
 use core::ffi::c_void;
 
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::core::{PCSTR, w};
+use windows::core::{PCSTR, PCWSTR, w};
 
 type Device = *mut c_void;
 type FnVoid = unsafe extern "C" fn() -> i32;
@@ -72,11 +76,33 @@ pub(crate) unsafe fn sym<T: Copy>(lib: HMODULE, name: &[u8]) -> Option<T> {
     Some(unsafe { core::mem::transmute_copy::<_, T>(&f) })
 }
 
+/// Loads NVML: the driver's own, or else the one in System32. To be released with
+/// `FreeLibrary`.
+pub(crate) fn library() -> Option<HMODULE> {
+    let store = crate::startup::expand_env(r"%SystemRoot%\System32\DriverStore\").to_lowercase();
+    let adapters = crate::hw::gpu::adapters();
+    let file = adapters
+        .iter()
+        .filter(|a| a.vendor == 0x10DE)
+        .filter_map(|a| a.driver())
+        .map(|d| d.with_file_name("nvml.dll"))
+        .find(|f| f.to_string_lossy().to_lowercase().starts_with(&store) && f.is_file());
+    if let Some(f) = file {
+        let name = crate::wide(&f.to_string_lossy());
+        let from = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        // SAFETY: a full path, NUL-terminated, in the folder of drivers, which only Windows
+        // writes to.
+        if let Ok(lib) = unsafe { LoadLibraryExW(PCWSTR(name.as_ptr()), None, from) } {
+            return Some(lib);
+        }
+    }
+    // SAFETY: loads only System32\nvml.dll (the driver's), never from the app folder or PATH.
+    unsafe { LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
+}
+
 impl Nvml {
     pub fn open() -> Option<Self> {
-        // SAFETY: loads only System32\nvml.dll (the driver's), never from the app folder or PATH.
-        let lib =
-            unsafe { LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
+        let lib = library()?;
         // SAFETY: each type matches the nvml.h declaration of that export.
         let loaded = unsafe {
             (|| {

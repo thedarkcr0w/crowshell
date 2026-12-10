@@ -31,6 +31,7 @@ pub enum Action {
 }
 
 enum Msg {
+    Programs(Vec<Program>),
     Read(Vec<App>),
     /// How large Store apps are, with what they saved.
     Sizes(Vec<(String, u64)>),
@@ -65,6 +66,15 @@ pub struct AppsPage {
     /// Sizes of Store apps, by their full names.
     sizes: HashMap<String, u64>,
     armed: Option<(Do, String, Instant)>,
+}
+
+/// The programs, with the icons that are there.
+fn programs() -> Vec<Program> {
+    let mut v = installed::list();
+    for p in &mut v {
+        p.icon = p.icon.take().filter(|i| Path::new(i).exists());
+    }
+    v
 }
 
 fn row_key(p: &Program) -> String {
@@ -126,10 +136,10 @@ impl AppsPage {
     }
 
     pub fn refresh(&mut self) {
-        self.list = installed::list();
         // Measured once: it takes a moment.
         let known: Vec<String> = self.sizes.keys().cloned().collect();
         self.worker.run(move |r| {
+            r.send(Msg::Programs(programs()));
             let apps = packages::list().unwrap_or_default();
             r.send(Msg::Read(apps.clone()));
             let new = apps.iter().filter(|a| !known.contains(&a.full_name));
@@ -142,7 +152,6 @@ impl AppsPage {
                 .collect();
             r.send(Msg::Sizes(sizes));
         });
-        self.show();
     }
 
     /// The worker has something.
@@ -150,6 +159,7 @@ impl AppsPage {
         let mut note = None;
         for m in self.worker.take() {
             match m {
+                Msg::Programs(v) => self.list = v,
                 Msg::Read(v) => self.store = v,
                 Msg::Sizes(v) => self.sizes.extend(v),
                 Msg::Done(n) => note = n,
@@ -178,7 +188,7 @@ impl AppsPage {
             ],
             dot: None,
             search: format!("{} {}", p.name.to_lowercase(), p.publisher.to_lowercase()),
-            icon: p.icon.clone().filter(|i| Path::new(i).exists()),
+            icon: p.icon.clone(),
         });
         let store = self.store.iter().map(|a| Row {
             key: store_key(a),
@@ -419,6 +429,9 @@ impl AppsPage {
     }
 
     pub fn footer(&self) -> String {
+        if self.table.total() == 0 {
+            return String::new(); // they are there in a moment
+        }
         let total: u64 = self.list.iter().filter_map(|p| p.size).sum();
         format!(
             "{} programs, {} of them from the Store · {} recorded by their installers · type to search",

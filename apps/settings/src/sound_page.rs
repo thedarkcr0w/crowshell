@@ -2,16 +2,14 @@
 //! a level slider and mute. Read when the page opens and when the window is activated; changes
 //! apply at once. Below them, what else there is to set ([`crate::sound_more`]).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextStyle};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, GREEN, MUTED, RED, TEXT};
 use crow_win32::Win;
 use crow_win32::sound::{self, AppSession, Device};
 
-use crate::page::{Act, ListPage, Note, Page, icon as icon_of};
+use crate::icons::Icons;
+use crate::page::{Act, ListPage, Note, Page};
 use crate::sound_more::More;
 
 const ROW_H: f32 = 56.0;
@@ -89,7 +87,7 @@ pub struct SoundPage {
     st: Styles,
     more: ListPage<More>,
     /// The app icons seen so far.
-    icons: RefCell<HashMap<String, Option<Image>>>,
+    icons: Icons,
     /// The row whose level is dragged.
     dragged: Option<usize>,
 }
@@ -114,7 +112,7 @@ impl SoundPage {
                 link: r.text_style(FONT, 12.0, S, Align::Center)?,
             },
             more: ListPage::new(r, More::new(win))?,
-            icons: Default::default(),
+            icons: Icons::new(48),
             dragged: None,
         };
         p.read();
@@ -315,7 +313,6 @@ impl SoundPage {
     }
 
     fn draw_lines(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, hover: Option<Hit>) {
-        let mut icons = self.icons.borrow_mut();
         let mut y = area.y;
         for (i, l) in self.lines().iter().enumerate() {
             let h = Self::line_h(l);
@@ -363,10 +360,11 @@ impl SoundPage {
                 }
                 Line::App(a) => {
                     let a = &self.apps[*a];
-                    let icon = a.exe.as_ref().and_then(|e| {
-                        let icon = icons.entry(e.to_lowercase());
-                        icon.or_insert_with(|| icon_of(r, e)).as_ref()
-                    });
+                    if let Some(e) = &a.exe {
+                        self.icons.want(r, e);
+                    }
+                    let icons = self.icons.images();
+                    let icon = a.exe.as_ref().and_then(|e| icons.get(e)?.as_ref());
                     let sub = if a.active { "Playing" } else { "" };
                     self.draw_row(
                         c,
@@ -374,6 +372,7 @@ impl SoundPage {
                         i,
                         match icon {
                             Some(img) => RowIcon::Image(img),
+                            None if a.exe.is_some() && self.icons.coming() => RowIcon::Glyph(" "),
                             None => RowIcon::Glyph(if a.system_sounds {
                                 "\u{E7F3}"
                             } else {
@@ -605,11 +604,7 @@ impl Page for SoundPage {
 
     fn minimized(&self) {
         self.more.minimized();
-        self.icons
-            .borrow()
-            .values()
-            .flatten()
-            .for_each(Image::release);
+        self.icons.release();
     }
 
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {

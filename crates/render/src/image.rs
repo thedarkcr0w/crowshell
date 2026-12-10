@@ -1,7 +1,5 @@
 //! Device-independent images (icons, backdrops), decoding, and offscreen snapshots.
 
-use core::cell::RefCell;
-
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -16,7 +14,9 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::core::{Interface, PCWSTR};
 
-use crate::{BitmapCache, Canvas, Color, Renderer, Result, next_target_id, premultiplied_bgra};
+use crate::copies::Copy;
+use crate::target::Target;
+use crate::{Canvas, Color, Renderer, Result, next_target_id, premultiplied_bgra};
 
 /// A device-independent bitmap, such as a window icon. Not `Send` (COM objects of the UI
 /// thread's apartment).
@@ -25,7 +25,7 @@ pub struct Image {
     /// Pixels per inch the image is meant for: 96 for icons (one pixel per DIP), the surface
     /// DPI for backdrops made to match a window pixel for pixel.
     pub(crate) dpi: f32,
-    pub(crate) cache: BitmapCache,
+    pub(crate) copy: Copy,
 }
 
 impl Image {
@@ -33,13 +33,13 @@ impl Image {
         Self {
             wic,
             dpi,
-            cache: RefCell::new(None),
+            copy: Copy::default(),
         }
     }
 
     /// Lets go of the copy made for drawing it; the next time it is drawn makes another.
     pub fn release(&self) {
-        *self.cache.borrow_mut() = None;
+        self.copy.release();
     }
 
     /// A copy of its pixels.
@@ -214,17 +214,43 @@ impl Renderer {
         })
     }
 
-    /// Renders `f` offscreen into a `width` x `height` pixel canvas at `dpi`.
-    fn render(
+    /// What `f` draws on a transparent `width` x `height` pixel canvas at `dpi`. Drawn on
+    /// this thread's software device, which its windows draw with anyway; only what is larger
+    /// than any display by Direct2D's own, which needs no copy of it.
+    pub fn pixels(
         &self,
         width: u32,
         height: u32,
         dpi: u32,
         f: impl FnOnce(&mut Canvas<'_>),
-    ) -> Result<IWICBitmap> {
+    ) -> Result<Pixels> {
+        if width > 4096 || height > 4096 {
+            return self.pixels_of_wic(width, height, dpi, f);
+        }
+        let mut t = Target::texture(self, (width, height), dpi)?;
+        t.frame(None, None, |c| {
+            c.clear(Color::TRANSPARENT);
+            f(c);
+        })?;
+        Ok(Pixels {
+            width,
+            height,
+            data: t.pixels()?,
+        })
+    }
+
+    fn pixels_of_wic(
+        &self,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        f: impl FnOnce(&mut Canvas<'_>),
+    ) -> Result<Pixels> {
         let wic = self.wic()?;
+        let mut data = vec![0u8; width as usize * height as usize * 4];
         // SAFETY: all objects are released on drop; property structs outlive their calls;
-        // BeginDraw/EndDraw are paired because `f` cannot unwind.
+        // BeginDraw/EndDraw are paired because `f` cannot unwind; `data` has room for all of
+        // the rows of `width * 4` bytes.
         unsafe {
             let bitmap = wic.CreateBitmap(
                 width,
@@ -252,22 +278,8 @@ impl Renderer {
             canvas.clear(Color::TRANSPARENT);
             f(&mut canvas);
             rt.EndDraw(None, None)?;
-            Ok(bitmap)
+            bitmap.CopyPixels(core::ptr::null(), width * 4, &mut data)?;
         }
-    }
-
-    /// What `f` draws on a transparent `width` x `height` pixel canvas at `dpi`.
-    pub fn pixels(
-        &self,
-        width: u32,
-        height: u32,
-        dpi: u32,
-        f: impl FnOnce(&mut Canvas<'_>),
-    ) -> Result<Pixels> {
-        let bitmap = self.render(width, height, dpi, f)?;
-        let mut data = vec![0u8; (width * height * 4) as usize];
-        // SAFETY: a live bitmap; `data` has room for all of its rows of `width * 4` bytes.
-        unsafe { bitmap.CopyPixels(core::ptr::null(), width * 4, &mut data)? };
         Ok(Pixels {
             width,
             height,
@@ -286,9 +298,7 @@ impl Renderer {
         path: &str,
         f: impl FnOnce(&mut Canvas<'_>),
     ) -> Result<()> {
-        let bitmap = self.render(width, height, dpi, f)?;
-        // SAFETY: a live bitmap of that size.
-        unsafe { self.write(&bitmap, (width, height), path) }
+        self.save(&self.pixels(width, height, dpi, f)?, path)
     }
 
     /// Writes a picture to a file: a JPEG if its name ends so, else a PNG.
@@ -369,5 +379,43 @@ impl Renderer {
             )?;
             wic.CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Align, Rect, WEIGHT_NORMAL};
+
+    /// What the device draws, in many pieces, is what Direct2D's own target draws.
+    #[test]
+    fn pixels_are_the_same_on_both() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let style = r
+            .text_style("Segoe UI", 13.0, WEIGHT_NORMAL, Align::Leading)
+            .unwrap();
+        let text: Vec<u16> = "The quick brown fox".encode_utf16().collect();
+        let draw = |c: &mut Canvas<'_>| {
+            for i in 0..120 {
+                let (x, y) = ((i % 6) as f32 * 60.0, (i / 6) as f32 * 14.5);
+                let at = Rect::new(x, y, 57.0, 13.0);
+                c.fill_round_rect(at, 5.0, Color::rgba(i as u8 * 2, 90, 200, 0.4));
+                c.clip(at, |c| {
+                    c.text(&text, &style, at, Color::rgba(255, 255, 255, 0.9))
+                });
+                c.fill_ellipse(x, y, 6.0, 4.0, Color::rgba(255, 60, 0, 0.5));
+            }
+        };
+        let a = r.pixels(400, 300, 96, draw).unwrap();
+        let b = r.pixels_of_wic(400, 300, 96, draw).unwrap();
+        let far = a
+            .data
+            .iter()
+            .zip(&b.data)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max();
+        assert!(far <= Some(1), "{far:?}");
+        assert!(a.data.iter().any(|v| *v > 200));
     }
 }

@@ -37,15 +37,19 @@ const LOCATIONS: [Location; 5] = [
 type Costs = HashMap<String, (u64, u64)>;
 
 enum Msg {
+    List(Entries),
     Costs(Costs),
     Store(Vec<(StoreTask, String)>),
     Added(Option<PathBuf>),
     Done(Note),
 }
 
+/// Each with its program (what a shortcut points to) and who made it.
+type Entries = Vec<(Entry, String, String)>;
+
 pub struct StartupPage {
-    /// Each with its program (what a shortcut points to) and who made it.
-    list: Vec<(Entry, String, String)>,
+    /// `None`: not read yet.
+    list: Option<Entries>,
     store: Vec<(StoreTask, String)>,
     costs: Costs,
     worker: Worker<Msg>,
@@ -114,10 +118,22 @@ fn about(e: &Entry) -> (String, String) {
     (program, text)
 }
 
+fn entries() -> Entries {
+    let mut list: Entries = startup::list()
+        .into_iter()
+        .map(|e| {
+            let (program, text) = about(&e);
+            (e, program, text)
+        })
+        .collect();
+    list.sort_by_key(|(e, ..)| (e.location.all_users(), e.name.to_lowercase()));
+    list
+}
+
 impl StartupPage {
     pub fn new(win: Option<Win>) -> Self {
         let mut p = Self {
-            list: Vec::new(),
+            list: None,
             store: Vec::new(),
             costs: Costs::new(),
             worker: Worker::new(win),
@@ -128,21 +144,14 @@ impl StartupPage {
     }
 
     fn read_list(&mut self) {
-        self.list = startup::list()
-            .into_iter()
-            .map(|e| {
-                let (program, text) = about(&e);
-                (e, program, text)
-            })
-            .collect();
-        self.list
-            .sort_by_key(|(e, ..)| (e.location.all_users(), e.name.to_lowercase()));
+        self.list = Some(entries());
     }
 
     fn take(&mut self) -> Note {
         let mut note = None;
         for m in self.worker.take() {
             match m {
+                Msg::List(l) => self.list = Some(l),
                 Msg::Costs(c) => self.costs = c,
                 Msg::Store(s) => self.store = s,
                 Msg::Added(None) => {}
@@ -175,8 +184,8 @@ fn add(p: &Path) -> Note {
 
 impl Source for StartupPage {
     fn refresh(&mut self) {
-        self.read_list();
         self.worker.run(|r| {
+            r.send(Msg::List(entries()));
             r.send(Msg::Costs(costs()));
             r.send(Msg::Store(store()));
         });
@@ -192,8 +201,11 @@ impl Source for StartupPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
+        let Some(list) = &self.list else {
+            return Vec::new(); // in a moment
+        };
         let rows = |everyone: bool| -> Vec<Row> {
-            let all = self.list.iter().enumerate();
+            let all = list.iter().enumerate();
             all.filter(|(_, (e, ..))| e.location.all_users() == everyone)
                 .map(|(i, (e, program, about))| {
                     let glyph = match e.location {
@@ -208,11 +220,11 @@ impl Source for StartupPage {
                 })
                 .collect()
         };
-        let on = self.list.iter().filter(|e| e.0.enabled).count();
+        let on = list.iter().filter(|e| e.0.enabled).count();
         let mut groups = vec![Group::default().about(format!(
             "{on} of {} start when you sign in. Turning one off leaves the app as it is: it \
              just doesn't start by itself.",
-            self.list.len()
+            list.len()
         ))];
         for (title, rows) in [
             ("For you", rows(false)),
@@ -324,7 +336,7 @@ impl Source for StartupPage {
             }
             _ => {}
         }
-        let e = self.list.get(id.checked_sub(SWITCH)?)?.0.clone();
+        let e = self.list.as_ref()?.get(id.checked_sub(SWITCH)?)?.0.clone();
         let on = !e.enabled;
         if e.location.all_users() && !elevated::already() {
             self.worker.then(move |r| {

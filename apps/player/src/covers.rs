@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 use crow_render::{Align, Color, Image, Pixels, Rect, Renderer, TextStyle, WEIGHT_BOLD};
 use crow_theme::FONT_DISPLAY;
@@ -12,14 +13,14 @@ use crow_win32::{Win, com, files};
 
 /// Pixels of a picture: as large as they are shown on a display of 150 %.
 const SIZE: u32 = 260;
-/// More than these are not kept.
-const MOST: usize = 220;
+/// More than these are not kept (a quarter of a megabyte each).
+const MOST: usize = 120;
 
 pub struct Covers {
     ask: Sender<PathBuf>,
     come: Receiver<(PathBuf, Option<Pixels>)>,
-    /// `None`: asked for, or there is none.
-    known: HashMap<PathBuf, Option<Image>>,
+    /// `None`: asked for, or there is none. And when it was last drawn.
+    known: HashMap<PathBuf, (Option<Image>, Instant)>,
     letter: TextStyle,
     live: bool,
 }
@@ -65,7 +66,7 @@ impl Covers {
         let mut any = false;
         while let Ok((path, pixels)) = self.come.try_recv() {
             let image = pixels.and_then(|p| r.image_from_pixels(&p, 96.0).ok());
-            self.known.insert(path, image);
+            self.known.insert(path, (image, Instant::now()));
             any = true;
         }
         any
@@ -73,21 +74,30 @@ impl Covers {
 
     /// Lets go of what the pictures are drawn with.
     pub fn release(&self) {
-        self.known.values().flatten().for_each(Image::release);
+        let images = self.known.values().filter_map(|k| k.0.as_ref());
+        images.for_each(Image::release);
     }
 
     /// Draws the picture of a song's album into a square.
     pub fn draw(&mut self, ui: &mut Ui<'_, '_>, song: &Path, name: &str, r: Rect, radius: f32) {
         if self.live && !self.known.contains_key(song) {
             if self.known.len() >= MOST {
-                self.known.clear();
+                // The half that was drawn last stays.
+                let mut drawn: Vec<Instant> = self.known.values().map(|k| k.1).collect();
+                drawn.sort_unstable();
+                let middle = drawn[drawn.len() / 2];
+                self.known.retain(|_, k| k.1 >= middle);
             }
-            self.known.insert(song.to_path_buf(), None);
+            self.known
+                .insert(song.to_path_buf(), (None, Instant::now()));
             let _ = self.ask.send(song.to_path_buf());
         }
-        if let Some(Some(img)) = self.known.get(song) {
-            ui.c.fill_round_rect_image_cover(img, r, radius);
-            return;
+        if let Some((img, drawn)) = self.known.get_mut(song) {
+            *drawn = Instant::now();
+            if let Some(img) = img {
+                ui.c.fill_round_rect_image_cover(img, r, radius);
+                return;
+            }
         }
         // Colors of its own, always the same ones.
         let h = name

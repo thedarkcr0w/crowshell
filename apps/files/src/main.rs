@@ -101,6 +101,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
 use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, LayeredParts, Pixels, Rect, Renderer, Surface,
@@ -158,6 +159,8 @@ const PHONE_READY: u32 = WM_APP + 16;
 /// Posted when the first frame was drawn: what can wait is started.
 const SETTLE: u32 = WM_APP + 17;
 const NAMES_READY: u32 = WM_APP + 18;
+/// There are icons still to be read ([`Model::ensure_icons`]).
+const MORE_ICONS: u32 = WM_APP + 19;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 /// Sent to every window when devices come and go.
 /// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
@@ -550,6 +553,8 @@ const KEPT_ARROW: &str = ":arrow";
 const KEPT_FILE_ICONS: &str = "files";
 const KEPT_TYPES: &str = "types";
 const KEPT_MOST: usize = 400;
+/// More icons are not held in memory (a folder of thousands of programs).
+const ICONS_MOST: usize = 600;
 
 /// Tells the pictures of icons apart.
 fn look_of(data: Option<&[u8]>) -> u64 {
@@ -2356,10 +2361,13 @@ impl Model {
         self.list_hit(size, x, y)
     }
 
-    fn ensure_icons(&mut self, size: (f32, f32), d: u32) {
+    /// Reads the icons of what is seen. The shell takes a few milliseconds for one: those that
+    /// don't fit into `most` are left for the next frame (`false`).
+    fn ensure_icons(&mut self, size: (f32, f32), d: u32, most: Duration) -> bool {
         if self.desktop {
-            return; // it has thumbnails of everything
+            return true; // it has thumbnails of everything
         }
+        let started = std::time::Instant::now();
         let px = dpi::to_px(ICON, d).max(16) as u32;
         if px != self.icon_px {
             self.icons.clear();
@@ -2373,9 +2381,16 @@ impl Model {
             .map(|e| (icon_key(e), e.path.to_string_lossy().into_owned()))
             .collect();
         let inside = self.elsewhere();
+        if self.icons.len() > ICONS_MOST {
+            let seen: HashSet<&str> = wanted.iter().map(|w| w.0.as_str()).collect();
+            self.icons.retain(|k, _| seen.contains(k.as_str()));
+        }
         for (key, path) in wanted {
             if self.icons.contains_key(&key) {
                 continue;
+            }
+            if started.elapsed() > most {
+                return false;
             }
             if inside {
                 // It is not on the disk: the icon of its kind.
@@ -2402,6 +2417,7 @@ impl Model {
             };
             self.icons.insert(key, img);
         }
+        true
     }
 
     fn icon_image(&self, width: u32, height: u32, data: Vec<u8>) -> Option<Image> {
@@ -3868,7 +3884,12 @@ impl App {
         }
         self.model.scroll = self.model.scroll.clamp(0.0, self.model.max_scroll(size));
         self.model.want_facts(size);
-        self.model.ensure_icons(size, win.dpi());
+        if !self
+            .model
+            .ensure_icons(size, win.dpi(), Duration::from_millis(8))
+        {
+            win.post(MORE_ICONS, 0, 0); // after this frame
+        }
         let recheck = std::mem::take(&mut self.model.recheck);
         if let Some(t) = &self.thumbs {
             for (key, path) in recheck {
@@ -3899,9 +3920,13 @@ impl App {
                 self.model.pending.clear();
                 self.model.thumb_px = px;
             }
-            for p in self.model.wanted_thumbs(size) {
-                self.model.pending.insert(p.clone());
-                t.request(p, px, self.model.options.icons_only && !self.model.desktop);
+            self.model.drop_far_thumbs(size);
+            let wanted = self.model.wanted_thumbs(size);
+            self.model.pending.extend(wanted.iter().cloned());
+            if self.model.desktop {
+                wanted.into_iter().for_each(|p| t.request(p, px, false));
+            } else {
+                t.request_first(wanted, px, self.model.options.icons_only);
             }
         }
         if self.model.over_wallpaper {
@@ -5670,6 +5695,10 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            MORE_ICONS => {
+                win.invalidate();
+                Some(0)
+            }
             THUMB_READY => {
                 if let Some(t) = &self.thumbs {
                     for (key, px) in t.take() {
@@ -5986,6 +6015,12 @@ impl WindowHandler for App {
             WM_ERASEBKGND => Some(1),
             WM_PAINT => {
                 self.paint(win);
+                Some(0)
+            }
+            WM_SIZE if m.wparam == SIZE_MINIMIZED => {
+                if let Some(s) = &mut self.surface {
+                    s.release();
+                }
                 Some(0)
             }
             WM_SIZE => {
@@ -7193,7 +7228,7 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         let t = files::thumbnail(&p, px);
         m.add_thumb(p, t);
     }
-    m.ensure_icons(size, d);
+    m.ensure_icons(size, d, Duration::MAX);
     // CROWSHELL_SNAPSHOT_PATH_EDIT=1: the path bar in edit mode, all selected; any other
     // value: that text with the caret at its end.
     if let Ok(v) = std::env::var("CROWSHELL_SNAPSHOT_PATH_EDIT") {

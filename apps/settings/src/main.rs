@@ -113,6 +113,7 @@ mod fonts_page;
 mod gamepads_page;
 mod gaming_page;
 mod glass_page;
+mod icons;
 mod identify;
 mod index_page;
 mod input_page;
@@ -177,12 +178,9 @@ mod wifi_page;
 mod windows_names;
 
 use nav::NAV;
-use std::collections::HashMap;
 use std::process::ExitCode;
 
-use crow_render::{
-    Align, Backend, Canvas, Color, Frame, Image, Pixels, Rect, Renderer, Surface, TextStyle,
-};
+use crow_render::{Align, Backend, Canvas, Color, Frame, Rect, Renderer, Surface, TextStyle};
 use crow_theme::window::{BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
 use crow_ui::table;
@@ -384,7 +382,8 @@ struct Model {
     apps: Option<apps_page::AppsPage>,
     query: String,
     copied: bool,
-    icons: HashMap<String, Option<Image>>,
+    /// Those of the apps.
+    icons: icons::Icons,
     personal: Option<personal_page::PersonalPage>,
     /// The open section, when it is one of the simpler pages.
     page: Option<(usize, Box<dyn page::Page>)>,
@@ -429,7 +428,7 @@ impl Model {
             apps: None,
             query: String::new(),
             copied: false,
-            icons: HashMap::new(),
+            icons: icons::Icons::new(20),
             personal: None,
             page: None,
             kept: Vec::new(),
@@ -445,7 +444,14 @@ impl Model {
 
     /// Shows a section, reading its data the first time.
     fn open_section(&mut self, i: usize) {
-        self.section = i;
+        let left = std::mem::replace(&mut self.section, i);
+        if left != i {
+            match left {
+                SEC_APPS => self.icons.clear(),
+                SEC_PERSONAL => self.personal.iter_mut().for_each(|p| p.left()),
+                _ => {}
+            }
+        }
         // Its line in the list is in view.
         if let Some(win) = self.win
             && self.find.is_empty()
@@ -748,26 +754,9 @@ impl Model {
                 .collect(),
             _ => return,
         };
+        self.icons.resize(px);
         for p in paths {
-            let key = p.to_lowercase();
-            if self.icons.contains_key(&key) {
-                continue;
-            }
-            let picture = key.ends_with(".png"); // of a Store app
-            let pixels = match picture {
-                true => crow_win32::files::thumbnail(&p, px),
-                false => crow_win32::files::icon(&p, px),
-            };
-            let img = pixels.and_then(|b| {
-                let scale = dpi::BASE_DPI as f32 * b.width as f32 / 20.0;
-                let pixels = Pixels {
-                    width: b.width,
-                    height: b.height,
-                    data: b.data,
-                };
-                self.renderer.image_from_pixels(&pixels, scale).ok()
-            });
-            self.icons.insert(key, img);
+            self.icons.want(&self.renderer, &p);
         }
     }
 
@@ -891,7 +880,7 @@ impl Model {
             }
             Hit::Personal(h) => {
                 if let Some(p) = &mut self.personal {
-                    self.note = p.apply(h, &self.renderer, win);
+                    self.note = p.apply(h, win);
                 }
                 self.scroll_by(0.0, App::size(win));
                 true
@@ -1080,13 +1069,16 @@ impl Model {
                         _ => None,
                     };
                     let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
+                    c.clip(self.page_area(size), |c| {
+                        p.draw(c, &self.renderer, area, hover)
+                    });
                 }
             }
             SEC_APPS => {
                 if let Some(a) = &self.apps {
                     self.draw_search(c, size);
-                    let icon = |p: &str| self.icons.get(&p.to_lowercase()).and_then(|o| o.as_ref());
+                    let icons = self.icons.images();
+                    let icon = |p: &str| icons.get(p).and_then(|o| o.as_ref());
                     let pane = self.apps_pane();
                     a.table.draw(
                         c,
@@ -1234,6 +1226,7 @@ impl WindowHandler for App {
                 self.surface = Some(Surface::new(win, Backend::Software));
                 // The pages that work off this thread need the window to post to.
                 self.model.win = Some(win);
+                icons::drawn_in(win);
                 self.model.open_section(self.first);
                 Some(0)
             }
@@ -1331,7 +1324,7 @@ impl WindowHandler for App {
                 if let Some(s) = &mut self.surface {
                     s.release();
                 }
-                self.model.icons.values().flatten().for_each(Image::release);
+                self.model.icons.release();
                 self.model.personal.iter().for_each(|p| p.release());
                 let pages = self.model.page.iter().chain(&self.model.kept);
                 pages.for_each(|(_, p)| p.minimized());
@@ -1478,11 +1471,8 @@ impl WindowHandler for App {
                 Some(0)
             }
             personal_page::PICKED => {
-                let Model {
-                    personal, renderer, ..
-                } = &mut self.model;
-                if let Some(p) = personal {
-                    p.picked(renderer);
+                if let Some(p) = &mut self.model.personal {
+                    p.picked();
                 }
                 win.invalidate();
                 Some(0)

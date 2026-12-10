@@ -4,12 +4,13 @@
 //! of the pictures; a click shows one on every monitor.
 
 use crow_config::{Settings, WALLPAPER_SECONDS};
-use crow_render::{Align, Canvas, Color, Image, Pixels, Rect, Renderer, TextStyle};
+use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER};
 use crow_theme::{ACCENT, FONT, FONT_ICONS, MUTED, TEXT};
 use crow_win32::Win;
 use crow_win32::personalize::{self, Switch, Theme, ThemeFile};
 
+use crate::icons::Icons;
 use crate::page::Act;
 
 const GAP: f32 = 10.0;
@@ -85,27 +86,16 @@ pub struct PersonalPage {
     covered: bool,
     theme: Theme,
     current: Option<String>,
-    current_img: Option<Image>,
-    choices: Vec<(String, Option<Image>)>,
+    /// The one shown now, large, and the choices, small.
+    large: Icons,
+    small: Icons,
+    choices: Vec<String>,
     themes: Vec<ThemeFile>,
     st: Styles,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
-}
-
-fn thumb(r: &Renderer, path: &str, px: u32) -> Option<Image> {
-    let b = crow_win32::files::thumbnail(path, px)?;
-    r.image_from_pixels(
-        &Pixels {
-            width: b.width,
-            height: b.height,
-            data: b.data,
-        },
-        96.0,
-    )
-    .ok()
 }
 
 impl PersonalPage {
@@ -116,7 +106,7 @@ impl PersonalPage {
             .and_then(|w| w.path);
         let px = crow_win32::dpi::to_px(TILE_W, crow_win32::dpi::system_dpi()) as u32;
         let settings = Settings::load();
-        let choices = Self::load_choices(r, &settings, current.as_deref(), px);
+        let choices = Self::load_choices(&settings, current.as_deref());
         let big = crow_win32::dpi::to_px(PREVIEW_H * 1.8, crow_win32::dpi::system_dpi()) as u32;
         Ok(Self {
             typed: None,
@@ -124,7 +114,8 @@ impl PersonalPage {
             covered: covered(),
             settings,
             theme: personalize::theme(),
-            current_img: current.as_deref().and_then(|p| thumb(r, p, big)),
+            large: Icons::pictures(big),
+            small: Icons::pictures(px),
             current,
             choices,
             themes: personalize::themes(),
@@ -141,26 +132,22 @@ impl PersonalPage {
 
     /// Lets go of what its pictures keep to be drawn with (the window is minimized).
     pub fn release(&self) {
-        let pictures = self.choices.iter().filter_map(|c| c.1.as_ref());
-        pictures.chain(&self.current_img).for_each(Image::release);
+        self.small.release();
+        self.large.release();
     }
 
-    fn load_choices(
-        r: &Renderer,
-        s: &Settings,
-        current: Option<&str>,
-        px: u32,
-    ) -> Vec<(String, Option<Image>)> {
-        let paths = if s.wallpaper_folders.is_empty() {
+    /// Lets go of the pictures (another page is shown); they are read again when it is drawn.
+    pub fn left(&mut self) {
+        self.small.clear();
+        self.large.clear();
+    }
+
+    fn load_choices(s: &Settings, current: Option<&str>) -> Vec<String> {
+        if s.wallpaper_folders.is_empty() {
             personalize::wallpaper_choices(current, 18)
         } else {
             personalize::pictures(&s.wallpaper_folders, 48)
-        };
-        let with_img = |p: String| {
-            let img = thumb(r, &p, px);
-            (p, img)
-        };
-        paths.into_iter().map(with_img).collect()
+        }
     }
 
     pub fn refresh(&mut self) {
@@ -178,13 +165,12 @@ impl PersonalPage {
         r.map_err(crow_win32::Error::from)
     }
 
-    fn reload_pictures(&mut self, r: &Renderer) {
-        let px = crow_win32::dpi::to_px(TILE_W, crow_win32::dpi::system_dpi()) as u32;
-        self.choices = Self::load_choices(r, &self.settings, self.current.as_deref(), px);
+    fn reload_pictures(&mut self) {
+        self.choices = Self::load_choices(&self.settings, self.current.as_deref());
     }
 
     /// A folder was chosen ([`PICKED`]).
-    pub fn picked(&mut self, r: &Renderer) {
+    pub fn picked(&mut self) {
         let new: Vec<String> = self.picked.1.try_iter().collect();
         let _ = self.save(|s| {
             for f in new {
@@ -197,7 +183,7 @@ impl PersonalPage {
                 }
             }
         });
-        self.reload_pictures(r);
+        self.reload_pictures();
     }
 
     /// Whether what is typed goes into the seconds box.
@@ -417,16 +403,8 @@ impl PersonalPage {
             .map(Hit::Link)
     }
 
-    /// The wallpaper is `path` now.
-    fn show(&mut self, r: &Renderer, path: String) {
-        let dpi = crow_win32::dpi::system_dpi();
-        let big = crow_win32::dpi::to_px(PREVIEW_H * 1.8, dpi) as u32;
-        self.current_img = thumb(r, &path, big);
-        self.current = Some(path);
-    }
-
     /// Applies a click; returns (message, is error).
-    pub fn apply(&mut self, hit: Hit, r: &Renderer, win: Win) -> Option<(String, bool)> {
+    pub fn apply(&mut self, hit: Hit, win: Win) -> Option<(String, bool)> {
         if hit != Hit::Seconds {
             self.done_typing();
         }
@@ -434,10 +412,10 @@ impl PersonalPage {
             Hit::Mode(s, light) => personalize::set(s, light),
             Hit::Transparency => personalize::set(Switch::Transparency, !self.theme.transparency),
             Hit::Wallpaper(i) => {
-                let p = self.choices.get(i)?.0.clone();
+                let p = self.choices.get(i)?.clone();
                 let res = crow_win32::wallpaper::set_all(&p);
                 if res.is_ok() {
-                    self.show(r, p);
+                    self.current = Some(p);
                 }
                 res
             }
@@ -445,7 +423,7 @@ impl PersonalPage {
                 let t = self.themes.get(i)?.clone();
                 let res = personalize::apply(&t);
                 if let (Ok(()), Some(w)) = (&res, t.wallpaper) {
-                    self.show(r, w);
+                    self.current = Some(w);
                 }
                 res
             }
@@ -455,7 +433,7 @@ impl PersonalPage {
                         s.wallpaper_folders.remove(i);
                     }
                 });
-                self.reload_pictures(r);
+                self.reload_pictures();
                 res
             }
             Hit::AddFolder => {
@@ -483,7 +461,7 @@ impl PersonalPage {
             .map(|e| (format!("Can't change it: {}", e.message()), true))
     }
 
-    pub fn draw(&self, c: &mut Canvas<'_>, area: Rect, hover: Option<Hit>) {
+    pub fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, hover: Option<Hit>) {
         // Preview: the wallpaper, with the accent color and the mode.
         let p = Self::preview_rect(area);
         c.fill_round_rect(p, 14.0, CARD);
@@ -493,9 +471,15 @@ impl PersonalPage {
             (p.h - 28.0) * 16.0 / 9.0,
             p.h - 28.0,
         );
-        match &self.current_img {
-            Some(img) => c.fill_round_rect_image_cover(img, pic, 10.0),
-            None => c.fill_round_rect(pic, 10.0, Color::rgba(0, 0, 0, 0.3)),
+        let mut there = false;
+        if let Some(path) = &self.current {
+            self.large.with(r, path, |img| {
+                there = true;
+                c.fill_round_rect_image_cover(img, pic, 10.0);
+            });
+        }
+        if !there {
+            c.fill_round_rect(pic, 10.0, Color::rgba(0, 0, 0, 0.3));
         }
         let tx = pic.right() + 20.0;
         let tw = p.right() - tx - 16.0;
@@ -643,10 +627,15 @@ impl PersonalPage {
             Rect::new(area.x + 4.0, y, area.w, HEAD),
             TEXT,
         );
-        for (i, ((path, img), r)) in self.choices.iter().zip(self.tiles(area)).enumerate() {
-            match img {
-                Some(img) => c.fill_round_rect_image_cover(img, r, 10.0),
-                None => c.fill_round_rect(r, 10.0, CARD),
+        for (i, (path, at)) in self.choices.iter().zip(self.tiles(area)).enumerate() {
+            let mut there = false;
+            self.small.with(r, path, |img| {
+                there = true;
+                c.fill_round_rect_image_cover(img, at, 10.0);
+            });
+            let r = at;
+            if !there {
+                c.fill_round_rect(r, 10.0, CARD);
             }
             let current = self
                 .current

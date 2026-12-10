@@ -1,7 +1,7 @@
 //! Giving memory back when a window comes to rest. Direct3D's software device keeps what it
 //! drew a frame with (buffers, pieces of it: up to 10 MB), and the heap what was let go of;
 //! two seconds after the last frame that goes back to Windows, and the next frame makes it
-//! again, for half a millisecond. A window that draws all the time does it every 30 seconds.
+//! again, for half a millisecond. So do the copies of pictures that aren't seen any more. A window that draws all the time does it every 30 seconds.
 //!
 //! One timer for each thread that draws, only while there is something to give back; it needs
 //! the thread's message loop, which windows have anyway.
@@ -74,6 +74,10 @@ unsafe extern "system" fn tick(_: HWND, _: u32, timer: usize, _: u32) {
     }
     STATE.set(s);
     if due {
+        // What was not in the last frame: scrolled away, on another page.
+        if let (true, Some(last)) = (resting, s.drawn) {
+            crate::copies::release(|drawn| drawn + REST < last);
+        }
         crate::target::trim(resting);
         crow_win32::process::trim_heaps();
     }

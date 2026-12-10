@@ -3,12 +3,12 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crow_render::{Align, Canvas, Rect, Renderer, TextStyle, WEIGHT_NORMAL};
+use crow_render::{Align, Canvas, Rect, Renderer, RichText, TextStyle, WEIGHT_NORMAL};
 use crow_ui::app::utf16;
 use crow_ui::print::{Area, Document, Look, Pages, Sort};
 
 use crate::model::{List, Para};
-use crate::page::{BLACK, Laid, dips, lay, points, rgb};
+use crate::page::{BLACK, dips, lay, points, rgb};
 
 pub struct Sheets {
     pub name: String,
@@ -73,11 +73,11 @@ impl Document for Sheets {
         for p in &self.paras {
             let p = Rc::new(p.clone());
             let indent = dips(p.look.indent).clamp(0.0, area.inner.w * 0.7);
-            let laid = lay(r, &p, area.inner.w - indent, 1.0)?;
+            let (text, h) = lay(r, &p, area.inner.w - indent, 1.0)?;
             let mut at = 0;
             let mut tops: Vec<f32> = Vec::new();
-            for n in laid.text.layout.rows() {
-                let y = laid.text.layout.caret(at).y;
+            for n in text.layout.rows() {
+                let y = text.layout.caret(at).y;
                 tops.push(if tops.is_empty() { 0.0 } else { y });
                 at += n;
             }
@@ -91,12 +91,12 @@ impl Document for Sheets {
                 _ => Some("•".into()),
             };
             let (before, after) = (dips(p.look.before), dips(p.look.after));
-            rooms.push((before, tops, laid.h, after));
+            rooms.push((before, tops, h, after));
             let size = points(p.style_at(0).size);
             let style = r.text_style("Segoe UI", size, WEIGHT_NORMAL, Align::Trailing)?;
             items.push(Item {
                 x: area.inner.x + indent,
-                laid,
+                text,
                 mark: mark.map(|m| (m, style)),
                 para: p,
             });
@@ -116,7 +116,7 @@ impl Document for Sheets {
 
 struct Item {
     x: f32,
-    laid: Laid,
+    text: RichText,
     mark: Option<(String, TextStyle)>,
     para: Rc<Para>,
 }
@@ -139,7 +139,7 @@ impl Pages for OnSheets {
             let item = &mut self.items[s.para];
             let y = a.inner.y + s.y;
             c.clip(Rect::new(0.0, y, a.w, s.h), |c| {
-                let text = &item.laid.text;
+                let text = &item.text;
                 c.rich_back(text, item.x, y - s.top);
                 c.rich_text(text, item.x, y - s.top);
                 if let (Some((mark, style)), true) = (&item.mark, s.top == 0.0) {
