@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 
 use crow_render::{Color, Renderer};
 use crow_theme::{AMBER, FAINT, GREEN, PURPLE, RED};
+use crow_win32::inputprefs::rest_of_double_click;
 use crow_win32::services::{self, StartType, State};
 use crow_win32::{Win, elevated, elevation, startup};
 
+use crow_ui::doing::Doing;
 use crow_ui::table::{Col, Key, Pane, Row, Table};
 
 fn col(title: &'static str, width: f32, right: bool, desc_first: bool) -> Col {
@@ -444,10 +446,10 @@ impl ServicesView {
             }
             // What other things may miss is asked for twice.
             Do::Stop | Do::Restart | Do::Type(StartType::Disabled) => {
-                let again = self
-                    .armed
-                    .take()
-                    .is_some_and(|(a, n, t)| a == d && n == s.name && t.elapsed() < CONFIRM);
+                let again = self.armed.take().is_some_and(|(a, n, t)| {
+                    let second = !rest_of_double_click(t);
+                    a == d && n == s.name && t.elapsed() < CONFIRM && second
+                });
                 if !again {
                     self.armed = Some((d, s.name, Instant::now()));
                     return Some(ServiceAction::Said(None));
@@ -458,6 +460,7 @@ impl ServicesView {
         let what = word(d)?;
         let (tx, rx) = channel();
         let (name, display) = (s.name.clone(), s.display.clone());
+        let doing = Doing::begin();
         let thread = std::thread::Builder::new()
             .name("tasks-service".into())
             .spawn(move || {
@@ -473,6 +476,7 @@ impl ServicesView {
                 };
                 let _ = tx.send(said);
                 win.post(message, 0, 0);
+                drop(doing);
             });
         if thread.is_err() {
             return None;

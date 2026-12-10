@@ -705,7 +705,6 @@ impl Source for Firewall {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let top = |title: &str, sub: String| {
             let sub = self.doing.map(str::to_string).unwrap_or(sub);
             Row::new('\u{E83D}', title, sub).field(self.form.field(

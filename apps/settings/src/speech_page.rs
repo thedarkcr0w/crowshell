@@ -193,7 +193,6 @@ impl Source for SpeechPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let on = access::starts_at_sign_in("Narrator");
         let narrator = vec![
             Row::new(

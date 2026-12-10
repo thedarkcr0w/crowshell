@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crow_render::Renderer;
 use crow_ui::table::{Col, Key, Pane, Row, Table};
 use crow_win32::Win;
+use crow_win32::inputprefs::rest_of_double_click;
 use crow_win32::installed::{self, Program};
 use crow_win32::packages::{self, App};
 
@@ -240,7 +241,8 @@ impl AppsPage {
 
     /// Whether this is the second click on the app's button.
     fn arm(&mut self, what: Do, key: String) -> bool {
-        if self.armed_for(what, &key) {
+        let second = |a: &(Do, String, Instant)| !rest_of_double_click(a.2);
+        if self.armed_for(what, &key) && self.armed.as_ref().is_some_and(second) {
             self.armed = None;
             return true;
         }

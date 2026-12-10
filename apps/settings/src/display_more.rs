@@ -597,7 +597,6 @@ impl Source for More {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let all = vec![
             Row::new(
                 '\u{E8A3}',

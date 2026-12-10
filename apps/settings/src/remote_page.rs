@@ -324,7 +324,6 @@ impl Source for RemotePage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let Some(r) = &self.read else {
             return vec![Group::new(
                 "",

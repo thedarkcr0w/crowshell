@@ -4,13 +4,16 @@
 //! and [`Worker`], for pages that wait on Windows (never on the window's thread).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER, SELECTED};
 use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, GREEN, MUTED, RED, TEXT};
+use crow_ui::doing::Doing;
 use crow_win32::Win;
+use crow_win32::inputprefs::rest_of_double_click;
 
 use crate::icons::Icons;
 
@@ -144,13 +147,18 @@ pub fn reply<T>(win: Option<Win>) -> (Reply<T>, Receiver<T>) {
 
 type Job<T> = Box<dyn FnOnce(&Reply<T>) + Send>;
 
+/// What the user asked for, until it ran and what it found was taken.
+type Asked = Arc<Doing>;
+
 /// One thread at a time, whose findings come back through [`READY`]. Without a window (in a
 /// snapshot) the work is waited for.
 pub struct Worker<T> {
     win: Option<Win>,
     rx: Option<Receiver<T>>,
+    /// What runs was asked for by the user.
+    asked: Option<Asked>,
     /// What waits its turn, the first to start first.
-    queued: VecDeque<Job<T>>,
+    queued: VecDeque<(Job<T>, Asked)>,
 }
 
 impl<T: Send + 'static> Worker<T> {
@@ -158,6 +166,7 @@ impl<T: Send + 'static> Worker<T> {
         Self {
             win,
             rx: None,
+            asked: None,
             queued: VecDeque::new(),
         }
     }
@@ -176,16 +185,18 @@ impl<T: Send + 'static> Worker<T> {
     /// do): for reading.
     pub fn run(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) {
         if !self.busy() {
-            self.start(f);
+            self.start(f, None);
         }
     }
 
-    /// Starts `f` now, or after what still runs and waits: for what the user asked for.
+    /// Starts `f` now, or after what still runs and waits: for what the user asked for. It is
+    /// done to its end, also when its page is left or the window closed.
     pub fn then(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) {
+        let asked = Arc::new(Doing::begin());
         if self.busy() {
-            self.queued.push_back(Box::new(f));
+            self.queued.push_back((Box::new(f), asked));
         } else {
-            self.start(f);
+            self.start(f, Some(asked));
         }
     }
 
@@ -196,9 +207,10 @@ impl<T: Send + 'static> Worker<T> {
         self.then(f);
     }
 
-    fn start(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) {
+    fn start(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static, asked: Option<Asked>) {
         let (tx, rx) = channel();
         self.rx = Some(rx);
+        self.asked = asked.clone();
         let win = self.win;
         let thread = std::thread::Builder::new()
             .name("settings-page".into())
@@ -207,6 +219,7 @@ impl<T: Send + 'static> Worker<T> {
                 let reply = Reply { tx, win };
                 f(&reply);
                 drop(reply);
+                drop(asked);
                 if let Some(w) = win {
                     w.post(READY, 0, 0); // free again
                 }
@@ -216,7 +229,7 @@ impl<T: Send + 'static> Worker<T> {
                 let _ = t.join();
             }
             (Ok(_), Some(_)) => {}
-            (Err(_), _) => self.rx = None,
+            (Err(_), _) => (self.rx, self.asked) = (None, None),
         }
     }
 
@@ -228,9 +241,9 @@ impl<T: Send + 'static> Worker<T> {
                 Ok(t) => v.push(t),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    self.rx = None;
-                    if let Some(f) = self.queued.pop_front() {
-                        self.start(f);
+                    (self.rx, self.asked) = (None, None);
+                    if let Some((f, asked)) = self.queued.pop_front() {
+                        self.start(f, Some(asked));
                     }
                 }
             }
@@ -352,10 +365,10 @@ impl Armed {
         }
     }
 
-    /// A click: whether it is the second one. After the first, the button goes back by itself
-    /// (the window's disarm timer).
+    /// A click: whether it is the second one (and not the rest of a double click). After the
+    /// first, the button goes back by itself (the window's disarm timer).
     pub fn click(&mut self, id: usize, win: Win) -> bool {
-        if self.is(id) {
+        if self.confirms(id) {
             self.0 = None;
             return true;
         }
@@ -366,6 +379,10 @@ impl Armed {
             Self::TIME.as_millis() as u32 + 50, // not drawn while it still counts
         );
         false
+    }
+
+    fn confirms(&self, id: usize) -> bool {
+        self.is(id) && self.0.is_some_and(|a| !rest_of_double_click(a.1))
     }
 
     fn arm(&mut self, id: usize) {
@@ -1278,5 +1295,29 @@ mod tests {
         w.instead(|r| r.send(2));
         w.instead(|r| r.send(3));
         assert_eq!(w.take(), [1, 3]);
+    }
+
+    #[test]
+    fn what_was_asked_for_lasts_until_it_was_seen() {
+        use crow_ui::doing;
+        doing::at(78);
+        let mut w = Worker::new(None);
+        w.then(|r| r.send(1));
+        w.then(|r| r.send(2));
+        doing::at(0);
+        // The first ran; its page stays until it has seen that, and the second ran too.
+        assert!(doing::on(78));
+        assert_eq!(w.take(), [1, 2]);
+        assert!(!doing::on(78));
+    }
+
+    #[test]
+    fn a_double_click_confirms_nothing() {
+        let mut a = Armed::default();
+        a.arm(7);
+        assert!(a.is(7) && !a.confirms(7));
+        let Some((_, t, _)) = &mut a.0 else { panic!() };
+        *t -= std::time::Duration::from_millis(1500);
+        assert!(a.confirms(7) && !a.confirms(8));
     }
 }

@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER, SELECTED};
 use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
+use crow_ui::doing::Doing;
 use crow_ui::table;
 use crow_win32::Win;
+use crow_win32::inputprefs::rest_of_double_click;
 use crow_win32::msg::{VK_BACK, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, WM_APP};
 
 /// Posted to the window when a worker has something for a tool.
@@ -903,15 +905,30 @@ impl Armed {
         }
     }
 
-    /// A click on `what`, which takes `clicks` of them: whether this was the last.
+    /// A click on `what`, which takes `clicks` of them: whether this was the last. Those of a
+    /// double click are one.
     pub fn press(&mut self, what: &str, clicks: u8) -> bool {
-        let n = self.level(what) + 1;
+        let n = match &mut self.0 {
+            Some((w, n, t)) if w == what && rest_of_double_click(*t) => {
+                *t = Instant::now();
+                return *n >= clicks;
+            }
+            _ => self.level(what) + 1,
+        };
         if n >= clicks {
             self.0 = None;
             return true;
         }
         self.0 = Some((what.to_string(), n, Instant::now()));
         false
+    }
+
+    /// As if a second and a half passed, which is no double click, whatever the user's speed.
+    #[cfg(test)]
+    pub fn later(&mut self) {
+        if let Some((_, _, t)) = &mut self.0 {
+            *t -= Duration::from_millis(1500);
+        }
     }
 
     pub fn waiting(&self) -> bool {
@@ -936,10 +953,17 @@ impl Armed {
 
 // --- Workers --------------------------------------------------------------------------------
 
+/// What a [`Worker`]'s thread sends.
+enum Sent<T> {
+    Found(T),
+    /// It is done (and so is what the user asked for, when this was seen).
+    End(Option<Doing>),
+}
+
 /// Work on other threads whose results come back to the window's.
 pub struct Worker<T> {
-    tx: Sender<Option<T>>,
-    rx: Receiver<Option<T>>,
+    tx: Sender<Sent<T>>,
+    rx: Receiver<Sent<T>>,
     running: usize,
 }
 
@@ -950,8 +974,26 @@ impl<T: Send + 'static> Worker<T> {
     }
 
     /// Runs `f` on a thread of its own, with COM. What it passes to its argument arrives in
-    /// [`Worker::poll`].
+    /// [`Worker::poll`]. For reading: it ends with the window.
     pub fn run(&mut self, win: Option<Win>, f: impl FnOnce(&dyn Fn(T)) + Send + 'static) {
+        self.start(win, None, f);
+    }
+
+    /// As [`Worker::run`], for what the user asked for: it is done to its end, also when the
+    /// window is closed meanwhile.
+    pub fn act(&mut self, win: Option<Win>, f: impl FnOnce(&dyn Fn(T)) + Send + 'static) {
+        if let Some(w) = win {
+            w.hold_shutdown(Some("Finishing what you asked for"));
+        }
+        self.start(win, Some(Doing::begin()), f);
+    }
+
+    fn start(
+        &mut self,
+        win: Option<Win>,
+        doing: Option<Doing>,
+        f: impl FnOnce(&dyn Fn(T)) + Send + 'static,
+    ) {
         self.running += 1;
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new()
@@ -959,12 +1001,12 @@ impl<T: Send + 'static> Worker<T> {
             .spawn(move || {
                 let _com = crow_win32::com::init_mta();
                 f(&|t| {
-                    let _ = tx.send(Some(t));
+                    let _ = tx.send(Sent::Found(t));
                     if let Some(w) = win {
                         w.post(READY, 0, 0);
                     }
                 });
-                let _ = tx.send(None);
+                let _ = tx.send(Sent::End(doing));
                 if let Some(w) = win {
                     w.post(READY, 0, 0);
                 }
@@ -978,8 +1020,11 @@ impl<T: Send + 'static> Worker<T> {
         let mut out = Vec::new();
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Some(t) => out.push(t),
-                None => self.running -= 1,
+                Sent::Found(t) => out.push(t),
+                Sent::End(done) => {
+                    self.running -= 1;
+                    drop(done);
+                }
             }
         }
         out
@@ -1084,16 +1129,55 @@ mod tests {
     #[test]
     fn confirming_takes_the_clicks() {
         let mut a = Armed::default();
+        let later = Armed::later;
         assert!(!a.press("x", 2));
         assert_eq!(a.level("x"), 1);
         assert_eq!(a.level("y"), 0);
+        later(&mut a);
         assert!(a.press("x", 2));
-        assert!(!a.press("x", 3));
-        assert!(!a.press("x", 3));
-        assert!(a.press("x", 3));
+        for last in [false, false, true] {
+            assert_eq!(a.press("x", 3), last);
+            later(&mut a);
+        }
         assert!(!a.press("x", 2));
+        later(&mut a);
         assert!(!a.press("y", 2)); // another thing starts over
+        later(&mut a);
         assert!(!a.press("x", 2));
+    }
+
+    #[test]
+    fn what_was_asked_for_lasts_until_its_end_is_seen() {
+        use crow_ui::doing;
+        let mut w = Worker::<u32>::new();
+        let (go, wait) = channel::<()>();
+        doing::at(77);
+        w.act(None, move |send| {
+            let _ = wait.recv();
+            send(1);
+        });
+        doing::at(0);
+        assert!(w.busy() && doing::on(77));
+        drop(go);
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut got = Vec::new();
+        while w.busy() && Instant::now() < end {
+            got.extend(w.poll());
+        }
+        assert_eq!(got, [1]);
+        assert!(!doing::on(77));
+    }
+
+    #[test]
+    fn a_double_click_is_one() {
+        let mut a = Armed::default();
+        for _ in 0..5 {
+            assert!(!a.press("x", 2));
+            assert_eq!(a.level("x"), 1);
+        }
+        // What takes one click takes it.
+        assert!(a.press("y", 1));
+        assert!(a.press("y", 1));
     }
 
     #[test]

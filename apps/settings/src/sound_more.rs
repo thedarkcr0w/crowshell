@@ -378,7 +378,6 @@ impl Source for More {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let now = endpoints::ducking();
         let ducks = DUCKS
             .iter()
@@ -542,7 +541,8 @@ impl Source for More {
 
     fn tick(&mut self) -> Note {
         // Nobody looks: until the window is back ([`Source::refresh`]).
-        if self.win.is_some_and(|w| w.hwnd().is_minimized()) {
+        let unseen = |w: Win| w.hwnd().is_minimized() || !w.hwnd().is_visible();
+        if self.win.is_some_and(unseen) {
             self.ear = None;
             return None;
         }

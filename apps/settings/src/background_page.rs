@@ -333,7 +333,6 @@ impl Source for BackgroundPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let found = match &self.found {
             None => {
                 return vec![Group::new(

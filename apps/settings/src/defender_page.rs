@@ -335,7 +335,7 @@ impl DefenderPage {
         }
         let now = String::from_utf16_lossy(&clock::now().time_short());
         self.doing = Some(format!("{doing} since {now}"));
-        self.scan.run(move |r| r.send(f()));
+        self.scan.then(move |r| r.send(f()));
         None
     }
 
@@ -621,7 +621,6 @@ impl Source for DefenderPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let Some(r) = &self.read else {
             let row = Row::new('\u{EA18}', "Reading\u{2026}", "");
             return vec![Group::new("", vec![row])];

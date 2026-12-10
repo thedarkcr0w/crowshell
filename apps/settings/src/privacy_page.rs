@@ -532,7 +532,6 @@ impl Source for PrivacyPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let guards = self.guards();
         let wrong = guards
             .iter()

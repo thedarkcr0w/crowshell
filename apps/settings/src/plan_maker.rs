@@ -404,7 +404,7 @@ impl Maker {
         if !self.worker.busy()
             && let Some(f) = self.jobs.pop_front()
         {
-            self.worker.run(f);
+            self.worker.then(f);
         }
     }
 

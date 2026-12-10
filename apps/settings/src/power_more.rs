@@ -699,7 +699,6 @@ impl Source for More {
 
     /// The numbers of what is clicked are [`crate::power_page::MORE`] more.
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let mut out = vec![Group::new("Sleeping and waking", self.sleep_rows())];
         if self.battery {
             out.push(Group::new("Battery", self.battery_rows()));

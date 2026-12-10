@@ -142,7 +142,6 @@ impl Source for NotesPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let s = Settings::load();
         let now = access::read().message_seconds;
         let times = TIMES

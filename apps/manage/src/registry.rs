@@ -505,7 +505,7 @@ impl Registry {
         go: Option<Key>,
         f: impl FnOnce(&dyn Fn(Reply)) -> crow_win32::Result<()> + Send + 'static,
     ) {
-        self.worker.run(win, move |send| match f(send) {
+        self.worker.act(win, move |send| match f(send) {
             Ok(()) => send(Reply::Done(Note::Info(did), go)),
             Err(e) => send(Reply::Done(Note::failed(could_not, &e), None)),
         });
@@ -660,7 +660,7 @@ impl Registry {
         let parent = key.parent();
         self.note = Some(Note::Info("Keeping a copy, then deleting…".into()));
         let dir = self.keep_in.clone();
-        self.worker.run(win, move |send| {
+        self.worker.act(win, move |send| {
             let kept = match export_into(&dir, &key) {
                 Ok(p) => p,
                 Err(e) => {
@@ -687,7 +687,7 @@ impl Registry {
     fn export(&mut self, win: Option<Win>) {
         let key = self.current.clone();
         self.note = Some(Note::Info("Exporting…".into()));
-        self.worker.run(win, move |send| {
+        self.worker.act(win, move |send| {
             use crow_win32::files::{Known, known_folder};
             let dir = known_folder(Known::Documents)
                 .map(PathBuf::from)
@@ -1657,6 +1657,7 @@ mod tests {
         // Deleting a value takes two clicks.
         rig.ctl(C_DELETE_VALUE);
         assert!(text("count").is_some());
+        rig.t.armed.later();
         rig.ctl(C_DELETE_VALUE);
         assert_eq!(text("count"), None);
 
@@ -1670,8 +1671,10 @@ mod tests {
         // Deleting the key takes three, says what goes, and keeps a copy.
         rig.ctl(C_DELETE_KEY);
         assert_eq!(rig.t.size, Some((key.clone(), 0, 1)));
+        rig.t.armed.later();
         rig.ctl(C_DELETE_KEY);
         assert!(registry::values(&key).is_ok());
+        rig.t.armed.later();
         rig.ctl(C_DELETE_KEY);
         assert!(registry::values(&key).is_err());
         assert_eq!(rig.t.current.path, r"Software\CrowShellTest");

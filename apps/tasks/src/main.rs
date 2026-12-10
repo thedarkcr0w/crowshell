@@ -57,6 +57,7 @@ mod view;
 
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, Rect, Renderer, Surface, TextStyle,
@@ -195,6 +196,8 @@ struct Model {
     hover: Option<Hit>,
     scroll: f32,
     end_armed: Option<String>,
+    /// When it was.
+    end_at: Instant,
     /// Whether the armed end is for the whole process tree.
     end_tree: bool,
     tree: bool,
@@ -267,6 +270,7 @@ impl Model {
             hover: None,
             scroll: 0.0,
             end_armed: None,
+            end_at: Instant::now(),
             end_tree: false,
             tree: false,
             nav_open: true,
@@ -684,6 +688,14 @@ impl App {
         win.invalidate();
     }
 
+    /// Whether a click on "End" that comes now is only the rest of the double click whose
+    /// first one armed it.
+    fn end_rest(&self, tree: bool) -> bool {
+        self.model.end_armed.is_some()
+            && self.model.end_tree == tree
+            && crow_win32::inputprefs::rest_of_double_click(self.model.end_at)
+    }
+
     fn end_task(&mut self, win: Win, tree: bool) {
         let Some(item) = self.model.selected_item().cloned() else {
             return;
@@ -694,6 +706,7 @@ impl App {
         if self.model.end_armed.as_ref() != Some(&item.key) || self.model.end_tree != tree {
             self.model.end_armed = Some(item.key);
             self.model.end_tree = tree;
+            self.model.end_at = Instant::now();
             win.set_timer(TIMER_DISARM, 4000);
             win.invalidate();
             return;
@@ -1018,6 +1031,7 @@ impl App {
                     None => Some(String::new()),
                 };
             }
+            Cmd::EndTask if self.end_rest(false) => {}
             Cmd::EndTask => self.end_task(win, false),
             Cmd::Efficiency => self.toggle_efficiency(win),
             Cmd::Tree => {
@@ -1100,7 +1114,12 @@ impl App {
                 }
                 m.status = None;
             }
-            Hit::EndTree => self.end_task(win, true),
+            // Not both clicks of a double click.
+            Hit::EndTree => {
+                if !self.end_rest(true) {
+                    self.end_task(win, true);
+                }
+            }
             Hit::OpenLocation => {
                 if let Some(dir) = m
                     .selected_item()
@@ -1688,6 +1707,10 @@ fn run(page: Option<Page>, device: Option<perf_page::Device>) -> crow_win32::Res
     }
     msg::run_message_loop();
     drop(window);
+    // A service that is being restarted starts again.
+    while crow_ui::doing::any() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     Ok(())
 }
 

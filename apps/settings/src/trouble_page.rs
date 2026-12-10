@@ -299,6 +299,18 @@ impl TroublePage {
         o.worker.run(move |r| f(r, &stop));
     }
 
+    /// As [`Self::start`], for what changes something: it is done to its end.
+    fn repair(&mut self, c: usize, f: impl FnOnce(Tell<'_>, &AtomicBool) + Send + 'static) {
+        let o = &mut self.cases[c];
+        if o.worker.busy() {
+            return;
+        }
+        o.stop = Arc::default();
+        o.doing = Some("Repairing\u{2026}".into());
+        let stop = o.stop.clone();
+        o.worker.then(move |r| f(r, &stop));
+    }
+
     fn fix(&mut self, c: usize, fix: Fix, win: Win) -> Note {
         match fix {
             Fix::Go(s) => crate::go(win, s),
@@ -311,8 +323,7 @@ impl TroublePage {
             }
             fix => {
                 let case = Case::ALL[c];
-                self.start(c, move |r, stop| {
-                    doing(r, "Repairing\u{2026}");
+                self.repair(c, move |r, stop| {
                     let note = mend(&fix, r, stop);
                     let worked = note.as_ref().is_none_or(|n| !n.1);
                     // What was wrong may be right now. (Windows' files and drives take minutes.)

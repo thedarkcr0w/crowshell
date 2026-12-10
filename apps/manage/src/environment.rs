@@ -353,7 +353,7 @@ impl Environment {
         f: impl FnOnce() -> crow_win32::Result<()> + Send + 'static,
     ) {
         self.undo = then;
-        self.worker.run(win, move |send| {
+        self.worker.act(win, move |send| {
             match f() {
                 Ok(()) => {
                     send(Reply::Saved(Note::Info(did)));

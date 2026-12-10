@@ -988,9 +988,26 @@ impl Win {
         let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
     }
 
-    /// Files can be dropped on the window from now on; they arrive as `WM_DROPFILES`
-    /// ([`Msg::dropped_files`]).
-    /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-dragacceptfiles>
+    /// Why Windows should not shut down now; it shows this to the user, who can do it all the
+    /// same. `None`: it may again. The window has to answer `WM_QUERYENDSESSION` with 0 too.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-shutdownblockreasoncreate>
+    pub fn hold_shutdown(self, why: Option<&str>) {
+        use windows::Win32::System::Shutdown::{
+            ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy,
+        };
+        // SAFETY: our own window, on its thread; the text is NUL-terminated and outlives the
+        // call. Failing is harmless: Windows then shuts down as ever.
+        let _ = unsafe {
+            match why {
+                Some(t) => {
+                    let t = crate::wide(t);
+                    ShutdownBlockReasonCreate(self.0.raw(), PCWSTR(t.as_ptr()))
+                }
+                None => ShutdownBlockReasonDestroy(self.0.raw()),
+            }
+        };
+    }
+
     /// Hides the window.
     pub fn hide(self) {
         // SAFETY: valid owned window; the return value is the previous visibility state.
@@ -1008,6 +1025,9 @@ impl Win {
         }
     }
 
+    /// Files can be dropped on the window from now on; they arrive as `WM_DROPFILES`
+    /// ([`Msg::dropped_files`]).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-dragacceptfiles>
     pub fn accept_files(self) {
         // SAFETY: a plain call on our own window.
         unsafe { windows::Win32::UI::Shell::DragAcceptFiles(self.0.raw(), true) };

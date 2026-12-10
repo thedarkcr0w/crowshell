@@ -418,7 +418,6 @@ impl Source for UpdatePage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let mut top = vec![self.top()];
         top.extend(self.waiting(Kind::Usual));
         let history = match &self.history {

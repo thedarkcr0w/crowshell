@@ -651,7 +651,6 @@ impl Source for WifiPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let mut tone = Tone::Plain;
         let sub = match &self.state {
             _ if !self.doing.is_empty() => self.doing.to_string(),

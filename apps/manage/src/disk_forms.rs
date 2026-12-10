@@ -308,6 +308,8 @@ mod tests {
         f.char('s', None);
         assert!(f.ready());
         assert!(!f.press(&mut armed), "the first click only asks");
+        assert!(!f.press(&mut armed), "a double click is one");
+        armed.later();
         assert!(f.press(&mut armed));
     }
 }

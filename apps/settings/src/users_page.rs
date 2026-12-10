@@ -451,7 +451,6 @@ impl Source for UsersPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let Some(all) = &self.all else {
             let row = Row::new('\u{E716}', "Reading\u{2026}", "");
             return vec![Group::new("", vec![row])];

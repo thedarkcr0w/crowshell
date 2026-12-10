@@ -14,6 +14,7 @@ use crow_theme::window::{CARD, CARD_HOVER};
 use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_ICONS, MUTED, RED, TEXT};
 use crow_win32::Win;
 use crow_win32::files::{self, Drive, Known};
+use crow_win32::inputprefs::rest_of_double_click;
 
 use crate::page::{Act, ListPage, Note, Page, Worker};
 use crate::storage_more::{self, More};
@@ -393,7 +394,8 @@ impl StoragePage {
                 if self.busy.is_some() {
                     return None;
                 }
-                if !self.armed(k) {
+                let second = |a: (Kind, Instant)| !rest_of_double_click(a.1);
+                if !self.armed(k) || !self.armed.is_some_and(second) {
                     self.armed = Some((k, Instant::now()));
                     win.kill_timer(crate::TIMER_DISARM);
                     win.set_timer(crate::TIMER_DISARM, CONFIRM.as_millis() as u32 + 50);

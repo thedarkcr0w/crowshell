@@ -42,7 +42,7 @@ use std::process::ExitCode;
 use crow_render::{Backend, Canvas, Color, Frame, Rect, Renderer, Surface};
 use crow_theme::window::{BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
 use crow_theme::{ACCENT, MUTED, RED, TEXT};
-use crow_ui::{menu, table};
+use crow_ui::{doing, menu, table};
 use crow_win32::dwm;
 use crow_win32::msg::{self, *};
 use crow_win32::{
@@ -51,9 +51,12 @@ use crow_win32::{
 use kit::{Cx, Id, Kind, Note, Styles, Ui};
 
 const CLASS: &str = "CrowShell.Manage";
+const CHECK_CLASS: &str = "CrowShell.Check.Manage";
 const MENU_CLASS: &str = "CrowShell.Manage.Menu";
 /// The registered message an open window takes to switch to a tool (`wparam`).
 const SHOW_TOOL: &str = "CrowShell.Manage.ShowTool";
+/// Where what went wrong after the window was closed is kept for the next one.
+const WORD: &str = "manage";
 /// Windows' word that devices came or went.
 const WM_DEVICECHANGE: u32 = 0x0219;
 const DBT_DEVNODES_CHANGED: usize = 7;
@@ -304,6 +307,7 @@ struct App {
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     show_tool: u32,
     start: usize,
+    closing: doing::Closing,
 }
 
 fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
@@ -348,6 +352,13 @@ impl App {
         }
         win.invalidate();
         Some(r)
+    }
+
+    /// Says what went wrong while nobody looked.
+    fn say(&mut self, text: String) {
+        if let Some(t) = self.model.current() {
+            *t.note() = Some(Note::Bad(text));
+        }
     }
 
     fn click(&mut self, win: Win, id: Id, at: (f32, f32)) {
@@ -439,8 +450,22 @@ impl WindowHandler for App {
                     self.model.open(m.wparam, &self.renderer);
                     win.invalidate();
                 }
+                if let Some(t) = self.closing.again(win) {
+                    self.say(t);
+                }
                 Some(0)
             }
+            // What is being done is done to its end.
+            WM_CLOSE => {
+                let hidden = self.closing.close(win);
+                if hidden {
+                    // Only what comes from now on is left for the next window to say.
+                    let tools = self.model.tools.iter_mut().flatten();
+                    tools.for_each(|t| *t.note() = None);
+                }
+                hidden.then_some(0)
+            }
+            WM_QUERYENDSESSION if doing::any() => Some(0),
             WM_CREATE => {
                 if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
                     eprintln!("dark mode: {e}");
@@ -449,12 +474,24 @@ impl WindowHandler for App {
                 self.surface = Some(Surface::new(win, Backend::Software));
                 self.model.win = Some(win);
                 self.model.open(self.start, &self.renderer);
+                if let Some(t) = doing::left_word(WORD) {
+                    self.say(t);
+                }
                 Some(0)
             }
             kit::READY => {
-                for t in self.model.tools.iter_mut().flatten() {
+                let hidden = self.closing.hidden();
+                for (t, tool) in self.model.tools.iter_mut().zip(TOOLS) {
+                    let Some(t) = t else { continue };
                     t.poll(Some(win));
+                    if hidden && let Some(Note::Bad(s) | Note::Admin(s)) = t.note().take() {
+                        self.closing.wrong(&format!("{}: {s}", tool.1));
+                    }
                 }
+                if !doing::any() {
+                    win.hold_shutdown(None);
+                }
+                self.closing.settle(win);
                 win.invalidate();
                 Some(0)
             }
@@ -675,7 +712,10 @@ fn run(tool: usize, elevated: bool) -> crow_win32::Result<()> {
     // One window: an open one switches to the tool asked for and comes forward. The one with
     // administrator rights takes the place of the one that asked for it.
     let show_tool = msg::register(SHOW_TOOL);
-    if let Some(open) = Hwnd::find_by_class(CLASS) {
+    // A check has a window of its own, which the user's never meets.
+    let checking = std::env::var_os("CROWSHELL_TEST_MONITOR").is_some();
+    let class = if checking { CHECK_CLASS } else { CLASS };
+    if let Some(open) = Hwnd::find_by_class(class).filter(|_| !checking) {
         if !elevated {
             open.post(show_tool, tool, 0);
             open.activate();
@@ -695,6 +735,7 @@ fn run(tool: usize, elevated: bool) -> crow_win32::Result<()> {
         menu: None,
         show_tool,
         start: tool,
+        closing: doing::Closing::new(WORD),
     };
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus.
     let test_area = match crow_win32::monitor::test_area() {
@@ -704,7 +745,7 @@ fn run(tool: usize, elevated: bool) -> crow_win32::Result<()> {
             return Ok(());
         }
     };
-    let class = WindowClass::register(CLASS)?;
+    let class = WindowClass::register(class)?;
     let opts = WindowOptions {
         title: "Manage".into(),
         kind: Default::default(),

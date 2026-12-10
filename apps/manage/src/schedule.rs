@@ -367,7 +367,7 @@ impl Schedule {
     ) {
         let Some(t) = self.selected() else { return };
         let (path, name) = (t.path.clone(), t.name.clone());
-        self.worker.run(win, move |send| {
+        self.worker.act(win, move |send| {
             send(Reply::Done(match f(&path) {
                 Ok(()) => Note::Info(format!("{did} {name}.")),
                 Err(e) => Note::failed(&format!("{could_not} {name}"), &e),

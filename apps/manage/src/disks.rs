@@ -396,7 +396,7 @@ impl Disks {
             return;
         };
         self.edit = None;
-        self.worker.run(win, move |send| {
+        self.worker.act(win, move |send| {
             send(Reply::Done(match f(&v) {
                 Ok(()) => Note::Info(did),
                 Err(e) => Note::failed(could_not, &e),
@@ -427,7 +427,7 @@ impl Disks {
         self.edit = None;
         self.armed.clear();
         self.note = Some(Note::Info(doing.into()));
-        self.worker.run(win, move |send| {
+        self.worker.act(win, move |send| {
             let note = match f() {
                 Ok(true) => Note::Info(did.into()),
                 Ok(false) => Note::Info("Nothing was changed.".into()),

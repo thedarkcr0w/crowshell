@@ -184,7 +184,6 @@ impl Source for AccountPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.woke();
         let mut groups = Vec::new();
         if let Some((me, others)) = self.all.split_first() {
             let mut rows = vec![Row::new('\u{E77B}', name(me), kind(me)).with(vec![

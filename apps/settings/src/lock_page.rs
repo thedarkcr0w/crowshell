@@ -89,7 +89,6 @@ impl Source for LockPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let spotlight = ownpage::LOCK_SPOTLIGHT.on();
         let name = match &self.picture {
             _ if self.worker.busy() => "A moment\u{2026}".into(),

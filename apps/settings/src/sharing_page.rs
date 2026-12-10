@@ -677,7 +677,6 @@ impl Source for SharingPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         vec![
             Group::new("", self.seen_rows()),
             Group::new("Folders of this PC", self.share_rows()),

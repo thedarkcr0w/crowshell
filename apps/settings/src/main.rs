@@ -186,12 +186,15 @@ use std::process::ExitCode;
 use crow_render::{Align, Backend, Canvas, Color, Frame, Rect, Renderer, Surface, TextStyle};
 use crow_theme::window::{BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
-use crow_ui::table;
+use crow_ui::{doing, table};
 use crow_win32::dwm;
 use crow_win32::msg::{self, *};
 use crow_win32::{Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
 
 const CLASS: &str = "CrowShell.Settings";
+const CHECK_CLASS: &str = "CrowShell.Check.Settings";
+/// Where what went wrong after the window was closed is kept for the next one.
+const WORD: &str = "settings";
 const DOCK_CLASS: &str = "CrowShell.Dock";
 
 const SIDEBAR_W: f32 = 220.0;
@@ -404,6 +407,12 @@ struct Model {
     win: Option<Win>,
     /// Vertical scroll of the page.
     scroll: f32,
+    closing: doing::Closing,
+}
+
+/// Whether a page that was left has to stay: it is in the middle of something.
+fn still((of, p): &(usize, Box<dyn page::Page>)) -> bool {
+    p.busy() || doing::on(*of)
 }
 
 impl Model {
@@ -442,6 +451,7 @@ impl Model {
             nav_scroll: 0.0,
             win: None,
             scroll: 0.0,
+            closing: doing::Closing::new(WORD),
         })
     }
 
@@ -470,6 +480,7 @@ impl Model {
         self.note = None;
         self.copied = false;
         self.scroll = 0.0;
+        doing::at(i);
         if i == SEC_PERSONAL {
             match &mut self.personal {
                 Some(p) => p.refresh(),
@@ -479,8 +490,8 @@ impl Model {
         if let Some((_, p)) = self.page.as_mut().filter(|(of, _)| *of == i) {
             p.refresh();
         } else {
-            if let Some((_, p)) = &self.page
-                && p.busy()
+            if let Some(left) = &self.page
+                && still(left)
             {
                 self.kept.extend(self.page.take());
             }
@@ -510,15 +521,28 @@ impl Model {
     /// A worker of a page's has something, or a "Click again" ended.
     fn woke(&mut self) {
         let mut note = None;
-        for (_, p) in self.page.iter_mut().chain(&mut self.kept) {
-            note = p.woke().or(note);
+        let mut from = self.section;
+        for (of, p) in self.page.iter_mut().chain(&mut self.kept) {
+            doing::at(*of);
+            if let Some(n) = p.woke() {
+                (note, from) = (Some(n), *of);
+            }
         }
-        self.kept.retain(|(_, p)| p.busy());
+        doing::at(self.section);
+        self.kept.retain(still);
         if let Some(p) = &mut self.system {
             p.woke();
         }
-        if let Some(a) = &mut self.apps {
-            note = a.woke().or(note);
+        if let Some(a) = &mut self.apps
+            && let Some(n) = a.woke()
+        {
+            (note, from) = (Some(n), SEC_APPS);
+        }
+        // Nobody sees it any more: the next window says what went wrong.
+        if self.closing.hidden()
+            && let Some((text, true)) = &note
+        {
+            self.closing.wrong(&format!("{}: {text}", SECTIONS[from].1));
         }
         self.note = note.or(self.note.take());
         // Windows' names of things may have come.
@@ -531,12 +555,14 @@ impl Model {
     /// Lets pages go on with what moves by itself; whether one still does.
     fn tick(&mut self) -> bool {
         let mut on = false;
-        for (_, p) in self.page.iter_mut().chain(&mut self.kept) {
+        for (of, p) in self.page.iter_mut().chain(&mut self.kept) {
+            doing::at(*of);
             let note = p.tick();
             self.note = note.or(self.note.take());
             on |= p.ticking();
         }
-        self.kept.retain(|(_, p)| p.busy());
+        doing::at(self.section);
+        self.kept.retain(still);
         on
     }
 
@@ -1231,8 +1257,11 @@ impl WindowHandler for App {
                 self.model.win = Some(win);
                 icons::drawn_in(win);
                 self.model.open_section(self.first);
+                self.model.note = doing::left_word(WORD).map(|t| (t, true));
                 Some(0)
             }
+            // What was asked for is done to its end.
+            WM_CLOSE => self.model.closing.close(win).then_some(0),
             WM_LBUTTONDOWN if self.model.page.is_some() => {
                 let size = Self::size(win);
                 let (x, y) = m.point();
@@ -1279,6 +1308,7 @@ impl WindowHandler for App {
             }
             page::READY => {
                 self.model.woke();
+                self.model.closing.settle(win);
                 win.invalidate();
                 Some(0)
             }
@@ -1294,6 +1324,9 @@ impl WindowHandler for App {
                 if m.wparam < SECTIONS.len() {
                     self.model.open_section(m.wparam);
                     win.invalidate();
+                }
+                if let Some(t) = self.model.closing.again(win) {
+                    self.model.note = Some((t, true));
                 }
                 Some(0)
             }
@@ -1839,7 +1872,8 @@ fn run(section: usize) -> crow_win32::Result<()> {
         open.activate();
         return Ok(());
     }
-    let class = WindowClass::register(CLASS)?;
+    // A check has a window of its own, which the user's never meets.
+    let class = WindowClass::register(if checking { CHECK_CLASS } else { CLASS })?;
     let opts = WindowOptions {
         title: "Settings".into(),
         kind: Default::default(),
@@ -1938,6 +1972,7 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             SEC_BLUETOOTH,
             Box::new(page::ListPage::new(&m.renderer, source)?),
         ));
+        m.woke();
     }
     // CROWSHELL_SNAPSHOT_KEYBOARD_DEMO=1, does, hold, dynamic, snaptap, lights, colors or
     // keyboard: a made-up keyboard.

@@ -11,6 +11,7 @@ extern crate crow_win32;
 
 pub mod app;
 pub mod caption;
+pub mod doing;
 pub mod field;
 pub mod glass;
 pub mod kit;

@@ -336,7 +336,6 @@ impl Source for PermissionsPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         if self.read.is_none() {
             let row = Row::new('\u{E8D7}', "Reading\u{2026}", "");
             return vec![Group::new("", vec![row])];

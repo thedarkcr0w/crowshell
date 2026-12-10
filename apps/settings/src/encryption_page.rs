@@ -442,7 +442,6 @@ impl Source for EncryptionPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let about = Group::default().about(
             "BitLocker encrypts a drive so that nobody can read it who takes it out of the PC, \
              or the whole PC with it. Its recovery key opens it when nothing else does: keep it \
