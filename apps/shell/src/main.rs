@@ -3838,6 +3838,7 @@ impl App {
             snap::snapped(frame, mon.work)
         };
         self.snap_restore.retain(|w, _| w.is_window());
+        let put = self.was_put_at(h, frame) && self.snap_restore.contains_key(&h);
         match a {
             Action::SnapLeft | Action::SnapRight => {
                 let side = if a == Action::SnapLeft {
@@ -3865,7 +3866,8 @@ impl App {
                 };
                 let before = match h.is_maximized() {
                     true => h.restored_rect().map(|r| r.0),
-                    false => current.is_none().then_some(window),
+                    // Of one in a corner, it is known already.
+                    false => (current.is_none() && !put).then_some(window),
                 };
                 if let Some(r) = before {
                     self.snap_restore.insert(h, r);
@@ -3884,7 +3886,7 @@ impl App {
             Action::SnapDown => {
                 if h.is_maximized() {
                     h.restore();
-                } else if current.is_some()
+                } else if (current.is_some() || put)
                     && let Some(r) = self.snap_restore.remove(&h)
                 {
                     h.move_to(r);
