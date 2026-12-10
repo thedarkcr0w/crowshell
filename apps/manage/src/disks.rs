@@ -168,7 +168,7 @@ fn number(n: u64) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
         if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push('\u{2009}');
+            out.push(',');
         }
         out.push(c);
     }
@@ -961,6 +961,14 @@ impl Tool for Disks {
         }
     }
 
+    fn typing(&self) -> Option<Id> {
+        match &self.edit {
+            Some(Edit::Form(f)) => Some(Id::Ctl(FIELD, f.focus())),
+            Some(Edit::Name(_)) => Some(Id::Ctl(CTL, C_FIELD)),
+            _ => None,
+        }
+    }
+
     fn key(&mut self, vk: u16, _ctrl: bool, shift: bool, cx: &Cx<'_>) -> bool {
         if vk == VK_ESCAPE.0 && self.edit.is_some() {
             self.edit = None;
@@ -1121,7 +1129,7 @@ mod tests {
     #[test]
     fn numbers_are_grouped() {
         assert_eq!(number(5), "5");
-        assert_eq!(number(12345), "12\u{2009}345");
-        assert_eq!(number(1234567), "1\u{2009}234\u{2009}567");
+        assert_eq!(number(12345), "12,345");
+        assert_eq!(number(1234567), "1,234,567");
     }
 }

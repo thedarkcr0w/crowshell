@@ -20,6 +20,9 @@ use crow_win32::msg::{VK_BACK, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, WM_APP};
 pub const READY: u32 = WM_APP + 60;
 pub const VK_DELETE: u16 = 0x2E;
 
+/// The parts of the tools that are trees ([`Id::Ctl`]); the next number is their chevrons.
+pub const TREES: [u16; 4] = [1, 20, 40, 50];
+
 pub const ROW_H: f32 = 30.0;
 pub const PANE_W: f32 = 360.0;
 pub const GAP: f32 = 12.0;
@@ -866,7 +869,9 @@ impl Field {
         let scroll = self.scroll;
         ui.clip(Rect::new(area.x - 1.0, r.y, area.w + 3.0, r.h), |ui| {
             if self.text.is_empty() {
-                ui.text(hint, &ui.st.body, area, FAINT);
+                // Not under the caret.
+                let hint_at = Rect::new(area.x + 3.0, area.y, area.w - 3.0, area.h);
+                ui.text(hint, &ui.st.body, hint_at, FAINT);
             }
             if focused && a != b {
                 let sel = Rect::new(

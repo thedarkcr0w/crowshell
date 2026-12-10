@@ -799,17 +799,28 @@ impl Tool for Environment {
         Vec::new()
     }
 
+    fn typing(&self) -> Option<Id> {
+        match self.focus {
+            Focus::Name => Some(Id::Ctl(CTL, C_NAME)),
+            Focus::Value => Some(Id::Ctl(CTL, C_VALUE)),
+            _ => None,
+        }
+    }
+
     fn key(&mut self, vk: u16, ctrl: bool, shift: bool, cx: &Cx<'_>) -> bool {
         if ctrl && vk == u16::from(b'S') {
             self.save(cx.win);
             return true;
         }
         if vk == VK_TAB.0 {
-            self.focus = match self.focus {
-                Focus::Name => Focus::Value,
-                Focus::Value | Focus::Search if self.editing.is_some() => Focus::Name,
-                f => f,
+            // From the search box to what is edited, and from its end on to the buttons.
+            let to = match (self.focus, shift) {
+                _ if self.editing.is_none() => return false,
+                (Focus::Name, false) => Focus::Value,
+                (Focus::Value, true) | (Focus::Search, false) => Focus::Name,
+                _ => return false,
             };
+            self.focus = to;
             return true;
         }
         if self.focus == Focus::Search {
