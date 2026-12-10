@@ -44,12 +44,24 @@ impl WinEvent {
 /// Upper bound on queued events between drains. If the UI thread falls behind, the oldest
 /// events are dropped and `overflowed` is reported so the consumer can resynchronize.
 const QUEUE_CAP: usize = 4096;
+/// The window is told again after so many events that it did not take: the message that told
+/// it may have been lost (in a handler that was busy, or a full message queue).
+const AGAIN: usize = 64;
 
 #[derive(Default)]
 struct Queue {
     events: Vec<WinEvent>,
-    overflowed: bool,
+    /// So many since the last drain.
+    dropped: usize,
     notify: Option<(Win, u32)>,
+}
+
+impl Queue {
+    fn notify(&self) {
+        if let Some((win, msg)) = self.notify {
+            win.post(msg, 0, 0);
+        }
+    }
 }
 
 thread_local! {
@@ -72,7 +84,10 @@ unsafe extern "system" fn callback(
             return;
         };
         if q.events.len() >= QUEUE_CAP {
-            q.overflowed = true;
+            q.dropped += 1;
+            if q.dropped % AGAIN == 1 {
+                q.notify();
+            }
             return;
         }
         q.events.push(WinEvent {
@@ -81,10 +96,8 @@ unsafe extern "system" fn callback(
             object,
             child,
         });
-        if q.events.len() == 1
-            && let Some((win, msg)) = q.notify
-        {
-            win.post(msg, 0, 0);
+        if q.events.len() == 1 || q.events.len() % AGAIN == 0 {
+            q.notify();
         }
     });
 }
@@ -213,7 +226,7 @@ pub fn set_notify(win: Win, msg: u32) {
 pub fn drain() -> (Vec<WinEvent>, bool) {
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
-        let overflowed = core::mem::take(&mut q.overflowed);
+        let overflowed = core::mem::take(&mut q.dropped) > 0;
         (core::mem::take(&mut q.events), overflowed)
     })
 }
