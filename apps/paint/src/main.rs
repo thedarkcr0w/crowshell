@@ -27,7 +27,7 @@ use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crow_render::{
-    Align, Backend, Color, Pen, Pixels, Raster, Rect, Renderer, TextStyle, WEIGHT_BOLD,
+    Align, Backend, Color, Image, Pen, Pixels, Raster, Rect, Renderer, TextStyle, WEIGHT_BOLD,
     WEIGHT_NORMAL,
 };
 use crow_theme::window::BORDER;
@@ -383,6 +383,8 @@ struct Paint {
     done: (Sender<Done>, Receiver<Done>),
     opening: Option<PathBuf>,
     chance: u32,
+    /// The picture as small as it is seen: of which state, and how large.
+    small: Option<((u64, u32, u32), Image)>,
     sizer: Rect,
     zoomer: Rect,
     sv: Rect,
@@ -478,6 +480,7 @@ impl Paint {
             done: channel(),
             opening,
             chance: 0x9E37_79B9,
+            small: None,
             sizer: Rect::default(),
             zoomer: Rect::default(),
             sv: Rect::default(),
@@ -619,6 +622,7 @@ impl Paint {
                 let now = self.img.read(self.img.area());
                 if let Ok(i) = r.raster_from(&p) {
                     self.img = i;
+                    self.small = None;
                 }
                 Step::Whole(now)
             }
@@ -666,6 +670,7 @@ impl Paint {
         match r.raster_from(p) {
             Ok(i) => {
                 self.img = i;
+                self.small = None;
                 self.push(Step::Whole(before), false);
             }
             Err(e) => self.note = Some((e.message(), true)),
@@ -710,6 +715,7 @@ impl Paint {
             let p = pixels::sheet(&before, w.max(right), h.max(bottom), ink(self.colors[1]));
             if let Ok(i) = r.raster_from(&p) {
                 self.img = i;
+                self.small = None;
                 self.push(Step::Whole(before), false);
             }
         }
@@ -1200,6 +1206,7 @@ impl Paint {
     /// Another picture to work on.
     fn fresh(&mut self, img: Raster, path: Option<PathBuf>) {
         self.img = img;
+        self.small = None;
         self.path = path;
         (self.undo, self.redo) = (Vec::new(), Vec::new());
         (self.saved, self.forgotten) = (Some(0), 0);
@@ -2176,7 +2183,9 @@ impl Paint {
         ui.clip(area, |ui| {
             // What can be seen through shows a light gray.
             ui.c.fill_rect(sheet, Color::rgba(214, 214, 220, 1.0));
-            ui.c.raster(&self.img, sheet, self.zoom >= 1.0);
+            if !self.draw_small(ui, sheet) {
+                ui.c.raster(&self.img, sheet, self.zoom >= 1.0);
+            }
             if self.zoom >= 8.0 {
                 self.draw_grid(ui, sheet, k);
             }
@@ -2220,6 +2229,25 @@ impl Paint {
             self.draw_float(ui);
             self.draw_pointer(ui);
         });
+    }
+
+    /// Draws a picture that is seen smaller than it is well, unless it is being changed.
+    fn draw_small(&mut self, ui: &mut Ui<'_, '_>, at: Rect) -> bool {
+        if self.zoom > 0.8 || self.stroke.is_some() {
+            return false;
+        }
+        let (w, h) = self.img.size();
+        let px = |v: u32| ((v as f32 * self.zoom).round() as u32).max(1);
+        let key = (self.img.changes(), px(w), px(h));
+        if self.small.as_ref().is_none_or(|s| s.0 != key) {
+            let i = self.img.smaller(ui.r, key.1, key.2, 96.0 / self.dip);
+            self.small = i.ok().map(|i| (key, i));
+        }
+        match &self.small {
+            Some((_, i)) => ui.c.image(i, at, 1.0),
+            None => return false,
+        }
+        true
     }
 
     fn draw_grid(&self, ui: &mut Ui<'_, '_>, sheet: Rect, k: f32) {
@@ -3205,6 +3233,7 @@ impl App for Paint {
             }
             Ev::Hidden => {
                 self.img.release();
+                self.small = None;
                 return false;
             }
             Ev::Close => {

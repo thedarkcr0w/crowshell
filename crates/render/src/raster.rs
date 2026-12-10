@@ -13,19 +13,20 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_U, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
     D2D1_DASH_STYLE_CUSTOM, D2D1_DASH_STYLE_SOLID, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap,
-    ID2D1DeviceContext, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINE_JOIN_MITER,
+    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Imaging::{
     GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
     GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
     IWICBitmap, IWICBitmapFrameEncode, IWICBitmapSource, WICBitmapCacheOnLoad,
-    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeHighQualityCubic,
-    WICBitmapInterpolationModeNearestNeighbor, WICBitmapLockRead, WICBitmapLockWrite,
-    WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand, WICRect,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
+    WICBitmapInterpolationModeHighQualityCubic, WICBitmapInterpolationModeNearestNeighbor,
+    WICBitmapLockRead, WICBitmapLockWrite, WICBitmapPaletteTypeMedianCut,
+    WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::core::{Interface, PCWSTR};
 
@@ -43,6 +44,8 @@ pub struct Raster {
     height: u32,
     /// What changed since it was last shown.
     dirty: Cell<Option<PxRect>>,
+    /// Goes up with every change.
+    changes: Cell<u64>,
     shown: RefCell<Option<(u64, ID2D1Bitmap)>>,
 }
 
@@ -87,6 +90,7 @@ impl Renderer {
                 width,
                 height,
                 dirty: Cell::new(None),
+                changes: Cell::new(0),
                 shown: RefCell::new(None),
             })
         }
@@ -339,6 +343,7 @@ impl Raster {
     fn touch(&self, r: PxRect) {
         let r = self.within(r);
         if r.width() > 0 && r.height() > 0 {
+            self.changes.set(self.changes.get() + 1);
             let d = self.dirty.get();
             self.dirty.set(Some(d.map_or(r, |d| join(d, r))));
         }
@@ -355,6 +360,24 @@ impl Raster {
             let _ = self.rt.EndDraw(None, None);
         }
         self.touch(touched);
+    }
+
+    /// Tells one state of it from another.
+    pub fn changes(&self) -> u64 {
+        self.changes.get()
+    }
+
+    /// A smaller one of it, `w` by `h` pixels, every pixel of which counts.
+    pub fn smaller(&self, r: &Renderer, w: u32, h: u32, dpi: f32) -> Result<Image> {
+        let wic = r.wic()?;
+        // SAFETY: live WIC objects, released on drop; nothing draws into the bitmap now.
+        unsafe {
+            let scaler = wic.CreateBitmapScaler()?;
+            let mode = WICBitmapInterpolationModeFant;
+            scaler.Initialize(&self.wic, w.max(1), h.max(1), mode)?;
+            let copy = wic.CreateBitmapFromSource(&scaler, WICBitmapCacheOnLoad)?;
+            Ok(Image::new(copy, dpi))
+        }
     }
 
     /// Lets go of its copy for the window it was shown in ([`crate::Surface::release`]).
@@ -448,14 +471,13 @@ pub struct Pen {
 }
 
 impl Canvas<'_> {
-    /// Shows a picture in `dst` (DIPs), with its pixels as squares, or blended.
+    /// Shows a picture in `dst` (DIPs), with its pixels as squares, or blended. Made much
+    /// smaller it flickers; [`Raster::smaller`] does not, and takes time.
     pub fn raster(&mut self, img: &Raster, dst: Rect, squares: bool) {
         self.queue(16);
         let Some(b) = self.upload(img) else { return };
         let mode = if squares {
             D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-        } else if dst.w < img.width as f32 * 0.5 {
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
         } else {
             D2D1_INTERPOLATION_MODE_LINEAR
         };
