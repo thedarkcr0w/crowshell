@@ -44,8 +44,16 @@ enum Msg {
     Done(Note),
 }
 
-/// Each with its program (what a shortcut points to) and who made it.
-type Entries = Vec<(Entry, String, String)>;
+/// One of them: its program (what a shortcut points to), who made that, and the file whose
+/// icon it shows, if it is there.
+struct Started {
+    entry: Entry,
+    program: String,
+    about: String,
+    icon: Option<String>,
+}
+
+type Entries = Vec<Started>;
 
 pub struct StartupPage {
     /// `None`: not read yet.
@@ -118,15 +126,21 @@ fn about(e: &Entry) -> (String, String) {
     (program, text)
 }
 
+/// Worker threads only: programs may be on another PC, which may not answer.
 fn entries() -> Entries {
     let mut list: Entries = startup::list()
         .into_iter()
-        .map(|e| {
-            let (program, text) = about(&e);
-            (e, program, text)
+        .map(|entry| {
+            let (program, about) = about(&entry);
+            Started {
+                icon: entry.program.clone().filter(|p| Path::new(p).is_file()),
+                entry,
+                program,
+                about,
+            }
         })
         .collect();
-    list.sort_by_key(|(e, ..)| (e.location.all_users(), e.name.to_lowercase()));
+    list.sort_by_key(|s| (s.entry.location.all_users(), s.entry.name.to_lowercase()));
     list
 }
 
@@ -144,7 +158,7 @@ impl StartupPage {
     }
 
     fn read_list(&mut self) {
-        self.list = Some(entries());
+        self.worker.then(|r| r.send(Msg::List(entries())));
     }
 
     fn take(&mut self) -> Note {
@@ -206,21 +220,22 @@ impl Source for StartupPage {
         };
         let rows = |everyone: bool| -> Vec<Row> {
             let all = list.iter().enumerate();
-            all.filter(|(_, (e, ..))| e.location.all_users() == everyone)
-                .map(|(i, (e, program, about))| {
+            all.filter(|(_, s)| s.entry.location.all_users() == everyone)
+                .map(|(i, s)| {
+                    let e = &s.entry;
                     let glyph = match e.location {
                         Location::UserFolder | Location::CommonFolder => '\u{E8B7}',
                         _ => '\u{ECAA}',
                     };
-                    let cost = self.costs.get(&program.to_lowercase());
-                    Row::new(glyph, &e.name, about.clone())
+                    let cost = self.costs.get(&s.program.to_lowercase());
+                    Row::new(glyph, &e.name, s.about.clone())
                         .detail(cost.map(|c| cost_text(*c)).unwrap_or_default())
-                        .icon(e.program.clone().filter(|p| Path::new(p).is_file()))
+                        .icon(s.icon.clone())
                         .switched(e.enabled, SWITCH + i)
                 })
                 .collect()
         };
-        let on = list.iter().filter(|e| e.0.enabled).count();
+        let on = list.iter().filter(|s| s.entry.enabled).count();
         let mut groups = vec![Group::default().about(format!(
             "{on} of {} start when you sign in. Turning one off leaves the app as it is: it \
              just doesn't start by itself.",
@@ -336,7 +351,8 @@ impl Source for StartupPage {
             }
             _ => {}
         }
-        let e = self.list.as_ref()?.get(id.checked_sub(SWITCH)?)?.0.clone();
+        let at = id.checked_sub(SWITCH)?;
+        let e = self.list.as_ref()?.get(at)?.entry.clone();
         let on = !e.enabled;
         if e.location.all_users() && !elevated::already() {
             self.worker.then(move |r| {
@@ -360,6 +376,11 @@ impl Source for StartupPage {
             return None;
         }
         let r = startup::set_enabled(&e, on);
+        if r.is_ok()
+            && let Some(s) = self.list.as_mut().and_then(|l| l.get_mut(at))
+        {
+            s.entry.enabled = on;
+        }
         self.read_list();
         r.err()
             .map(|x| (format!("{} was not changed: {}", e.name, x.message()), true))

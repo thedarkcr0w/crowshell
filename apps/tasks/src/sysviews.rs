@@ -12,6 +12,7 @@ use crow_win32::inputprefs::rest_of_double_click;
 use crow_win32::services::{self, StartType, State};
 use crow_win32::{Win, elevated, elevation, startup};
 
+use crate::away;
 use crow_ui::doing::Doing;
 use crow_ui::table::{Col, Key, Pane, Row, Table};
 
@@ -512,16 +513,33 @@ pub enum StartupAction {
 pub struct StartupView {
     pub table: Table,
     list: Vec<startup::Entry>,
-    /// Description and publisher of programs, by lowercase path.
-    names: HashMap<String, (Option<String>, Option<String>)>,
+    /// What is known of the programs, by lowercase path.
+    known: HashMap<String, About>,
     pub cost_ms: f32,
 }
 
-/// Whether the program exists: `Some(true/false)` for a full path, `None` when the command
-/// names a program found through PATH (cannot be told without searching).
-fn exists(program: Option<&str>) -> Option<bool> {
-    let p = Path::new(program?);
-    p.is_absolute().then(|| p.exists())
+/// What there is to know of a program's file.
+#[derive(Clone, Default)]
+pub struct About {
+    there: bool,
+    description: Option<String>,
+    publisher: Option<String>,
+}
+
+impl About {
+    /// Reads it; may take long on another PC's drive.
+    pub fn of(path: &str) -> Self {
+        let p = Path::new(path);
+        let (description, publisher) = match p.is_file() {
+            true => crow_win32::process::file_names(path),
+            false => (None, None),
+        };
+        Self {
+            there: p.exists(),
+            description,
+            publisher,
+        }
+    }
 }
 
 impl StartupView {
@@ -543,7 +561,7 @@ impl StartupView {
         let mut v = Self {
             table,
             list: Vec::new(),
-            names: HashMap::new(),
+            known: HashMap::new(),
             cost_ms: 0.0,
         };
         v.refresh();
@@ -553,23 +571,52 @@ impl StartupView {
     pub fn refresh(&mut self) {
         let t0 = Instant::now();
         self.list = startup::list();
+        for p in self.list.iter().filter_map(|e| e.program.as_ref()) {
+            let key = p.to_lowercase();
+            if Path::new(p).is_absolute() && !away::slow(p) && !self.known.contains_key(&key) {
+                self.known.insert(key, About::of(p));
+            }
+        }
+        self.show();
+        self.cost_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// The programs that have to be looked at elsewhere, on other drives.
+    pub fn wanted(&self) -> Vec<String> {
+        let all = self.list.iter().filter_map(|e| e.program.clone());
+        all.filter(|p| Path::new(p).is_absolute() && !self.known.contains_key(&p.to_lowercase()))
+            .collect()
+    }
+
+    /// What was found out of one of them.
+    pub fn learn(&mut self, path: String, about: About) {
+        self.known.insert(path.to_lowercase(), about);
+        self.show();
+    }
+
+    fn about(&self, e: &startup::Entry) -> Option<&About> {
+        self.known.get(&e.program.as_ref()?.to_lowercase())
+    }
+
+    /// Whether the program exists: `Some(true/false)` for a full path (as long as it isn't
+    /// known, it does), `None` when the command names a program found through PATH (cannot be
+    /// told without searching).
+    fn exists(&self, e: &startup::Entry) -> Option<bool> {
+        let p = Path::new(e.program.as_ref()?);
+        p.is_absolute()
+            .then(|| self.about(e).is_none_or(|a| a.there))
+    }
+
+    fn show(&mut self) {
         let rows = self
             .list
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let program = e.program.as_ref().filter(|p| Path::new(p).is_file());
-                let (desc, publisher) = program
-                    .map(|p| {
-                        let names = || crow_win32::process::file_names(p);
-                        self.names
-                            .entry(p.to_lowercase())
-                            .or_insert_with(names)
-                            .clone()
-                    })
-                    .unwrap_or_default();
-                let (desc, publisher) = (desc.unwrap_or_default(), publisher.unwrap_or_default());
-                let ok = exists(e.program.as_deref());
+                let about = self.about(e).cloned().unwrap_or_default();
+                let desc = about.description.unwrap_or_default();
+                let publisher = about.publisher.unwrap_or_default();
+                let ok = self.exists(e);
                 let (status, dot, rank) = match ok {
                     _ if !e.enabled => ("Off", crow_theme::FAINT, 3),
                     Some(true) => ("On", GREEN, 0),
@@ -610,7 +657,6 @@ impl StartupView {
             })
             .collect();
         self.table.set_rows(rows);
-        self.cost_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
     fn selected(&self) -> Option<&startup::Entry> {
@@ -627,23 +673,16 @@ impl StartupView {
         {
             facts.push(("Program", p.clone()));
         }
-        if let Some(Some(d)) = e
-            .program
-            .as_ref()
-            .map(|p| self.names.get(&p.to_lowercase()).and_then(|n| n.0.clone()))
-        {
+        let about = self.about(e).cloned().unwrap_or_default();
+        if let Some(d) = about.description {
             facts.push(("Description", d));
         }
-        if let Some(Some(p)) = e
-            .program
-            .as_ref()
-            .map(|p| self.names.get(&p.to_lowercase()).and_then(|n| n.1.clone()))
-        {
+        if let Some(p) = about.publisher {
             facts.push(("Publisher", p));
         }
         facts.push((
             "Status",
-            match exists(e.program.as_deref()) {
+            match self.exists(e) {
                 Some(true) => "The program exists".into(),
                 Some(false) => "The program is missing: this entry does nothing".into(),
                 None => "Runs a program found through PATH".into(),
@@ -660,7 +699,7 @@ impl StartupView {
         };
         facts.push(("Registered in", place));
         let mut actions = Vec::new();
-        if exists(e.program.as_deref()) == Some(true) {
+        if self.exists(e) == Some(true) {
             actions.push("Open file location".to_string());
         }
         actions.push("Startup apps in Windows Settings".to_string());
@@ -683,7 +722,7 @@ impl StartupView {
 
     pub fn action(&self, i: usize) -> Option<StartupAction> {
         let e = self.selected()?;
-        let has_file = exists(e.program.as_deref()) == Some(true);
+        let has_file = self.exists(e) == Some(true);
         match (has_file, i) {
             (true, 0) => {
                 let dir = Path::new(e.program.as_deref()?).parent()?;
@@ -698,7 +737,7 @@ impl StartupView {
         let missing = self
             .list
             .iter()
-            .filter(|e| exists(e.program.as_deref()) == Some(false))
+            .filter(|e| self.exists(e) == Some(false))
             .count();
         let mut s = format!(
             "{} startup entries from the Run keys and Startup folders · read in {:.1} ms",

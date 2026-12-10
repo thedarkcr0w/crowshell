@@ -11,6 +11,8 @@ use std::time::Instant;
 
 use crow_win32::procs::{self, Entry, Proc};
 
+use crate::away::{self, Away};
+
 pub const HISTORY: usize = 60;
 
 /// What does not change while a process runs.
@@ -109,6 +111,8 @@ pub struct Sampler {
     infos: HashMap<u32, Rc<Info>>,
     /// By lowercase path.
     programs: HashMap<String, About>,
+    /// Those on drives that may take long to answer.
+    away: Away<Vec<(String, About)>>,
     /// Owners by PID.
     users: HashMap<u32, Option<String>>,
     /// Read process owners in `sample` (the Users and Details pages show them).
@@ -163,6 +167,7 @@ impl Sampler {
             denied_pids: HashSet::new(),
             infos: HashMap::new(),
             programs: HashMap::new(),
+            away: Away::new(),
             users: HashMap::new(),
             want_users: false,
             want_threads: false,
@@ -222,6 +227,18 @@ impl Sampler {
                 }
             }
         }
+        // Those on other PCs' drives come later: they have their file names until then.
+        unknown.retain(|key, (path, exe)| {
+            if !away::slow(path) {
+                return true;
+            }
+            let (key, path, exe) = (key.clone(), path.to_string(), exe.to_string());
+            let plain = exe.trim_end_matches(".exe").to_string();
+            self.programs.insert(key.clone(), (plain, None));
+            self.away
+                .ask(None, move || names(vec![(key, (&path, &exe))]));
+            false
+        });
         self.programs.extend(names(unknown.into_iter().collect()));
         for (e, proc, path) in new {
             let about = path
@@ -235,7 +252,20 @@ impl Sampler {
         }
     }
 
+    /// What a program is called, for its processes that run already.
+    fn learn(&mut self, key: String, about: About) {
+        for i in self.infos.values_mut() {
+            if i.path.as_ref().is_some_and(|p| p.to_lowercase() == key) {
+                *i = Rc::new(Info::new(&i.name, i.path.clone(), Some(about.clone())));
+            }
+        }
+        self.programs.insert(key, about);
+    }
+
     pub fn sample(&mut self) {
+        for (key, about) in self.away.take().into_iter().flatten() {
+            self.learn(key, about);
+        }
         let started = Instant::now();
         let elapsed_s = self
             .prev_at
@@ -386,6 +416,19 @@ mod tests {
     fn formats() {
         assert_eq!(bytes(812 * 1_048_576), "812 MB");
         assert_eq!(bytes(1536 * 1_048_576), "1.5 GB");
+    }
+
+    #[test]
+    fn names_that_come_late_are_taken() {
+        let mut s = Sampler::new();
+        let path = r"\\Server\Share\Game.exe";
+        let new = |p: Option<String>| Rc::new(Info::new("Game.exe", p, None));
+        s.infos.insert(8, new(Some(path.into())));
+        s.infos.insert(12, new(None));
+        s.learn(path.to_lowercase(), ("The Game".into(), Some("Us".into())));
+        assert_eq!(s.infos[&8].app_name, "The Game");
+        assert_eq!(s.infos[&8].publisher.as_deref(), Some("Us"));
+        assert_eq!(s.infos[&12].app_name, "Game");
     }
 
     #[test]

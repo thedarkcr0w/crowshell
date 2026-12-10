@@ -928,14 +928,6 @@ impl Model {
                         win.set_timer(TIMER_DISARM, 4000);
                         None
                     }
-                    Some(Action::Uninstall(p)) => {
-                        Some(match crow_win32::installed::uninstall(&p) {
-                            Ok(()) => (format!("Started the uninstaller of {}", p.name), false),
-                            Err(e) => {
-                                (format!("Can't uninstall {}: {}", p.name, e.message()), true)
-                            }
-                        })
-                    }
                     Some(Action::OpenLocation(l)) => open("the folder", &l),
                     Some(Action::Features) => {
                         go(win, SEC_FEATURES);

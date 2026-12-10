@@ -43,6 +43,7 @@
 #[macro_use]
 extern crate crow_win32;
 
+mod away;
 mod chrome;
 mod columns;
 mod list;
@@ -70,6 +71,8 @@ use crow_win32::{Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowOptio
 
 use crow_win32::procs;
 use crow_win32::taskmanager;
+
+use away::Away;
 use sampler::Sampler;
 use view::{Item, Line, Page, Sort};
 
@@ -81,6 +84,8 @@ const TIMER_DISARM: usize = 2;
 const MSG_METER: u32 = WM_APP + 1;
 /// A service was started, stopped or changed, or not.
 const MSG_SERVICE: u32 = WM_APP + 2;
+/// Something came late ([`Late`]).
+const MSG_LATE: u32 = WM_APP + 3;
 
 // Layout, DIPs.
 /// Title bar: app name, search box, caption buttons.
@@ -219,6 +224,17 @@ struct Model {
     pane: pane_tabs::State,
     /// The window, once there is one: workers post to it.
     win: Option<Win>,
+    away: Away<Late>,
+}
+
+/// What comes when it comes ([`away`]).
+enum Late {
+    /// The icon of a file, by its key in [`Model::icons`], and how wide it is drawn.
+    Icon(String, Option<crow_win32::shell::Bgra>, f32),
+    /// What there is to know of a startup program.
+    Program(String, sysviews::About),
+    /// What came of a new task.
+    Started(String),
 }
 
 impl Model {
@@ -288,6 +304,7 @@ impl Model {
             extras: Default::default(),
             pane: Default::default(),
             win: None,
+            away: Away::new(),
         };
         m.open_page(page);
         Ok(m)
@@ -307,7 +324,43 @@ impl Model {
         }
     }
 
+    /// Takes what came late.
+    fn take_late(&mut self) {
+        for l in self.away.take() {
+            self.late(l);
+        }
+    }
+
+    fn late(&mut self, l: Late) {
+        match l {
+            Late::Icon(key, found, width) => {
+                let img = found.and_then(|b| {
+                    let scale = dpi::BASE_DPI as f32 * b.width as f32 / width;
+                    let pixels = crow_render::Pixels {
+                        width: b.width,
+                        height: b.height,
+                        data: b.data,
+                    };
+                    self.renderer.image_from_pixels(&pixels, scale).ok()
+                });
+                self.icons.insert(key, img);
+            }
+            Late::Program(path, about) => {
+                if let Some(v) = &mut self.startup {
+                    v.learn(path, about);
+                }
+            }
+            Late::Started(said) => self.status = Some(said),
+        }
+    }
+
+    /// Who is told when something came late.
+    fn notify(&self) -> Option<(Win, u32)> {
+        self.win.map(|w| (w, MSG_LATE))
+    }
+
     fn sample(&mut self) {
+        self.take_late();
         self.sampler.want_users = matches!(self.page, Page::Users | Page::Details);
         self.sampler.want_threads = self.page == Page::Details || self.selected.is_some();
         self.sampler.sample();
@@ -383,6 +436,13 @@ impl Model {
         self.selected = None;
         self.end_armed = None;
         self.scroll = 0.0;
+        let wanted = self.startup.iter().flat_map(|v| v.wanted());
+        for path in wanted.collect::<Vec<_>>() {
+            self.away.ask(self.notify(), move || {
+                let about = sysviews::About::of(&path);
+                Late::Program(path, about)
+            });
+        }
         self.refresh_view();
         err
     }
@@ -470,21 +530,11 @@ impl Model {
         }
         let pane_px = dpi::to_px(32.0, d).max(32) as u32;
         for p in paths {
-            let key = p.to_lowercase();
-            if !self.icons.contains_key(&key) {
-                let img = crow_win32::icon::file_icon_sized(&p, px)
-                    .and_then(|i| self.renderer.image_from_icon(&i).ok());
-                self.icons.insert(key, img);
-            }
+            self.want_icon(p.to_lowercase(), p, px, ICON);
         }
         // A larger icon for the detail pane.
         if let Some(p) = self.selected_item().and_then(|i| i.icon_path.clone()) {
-            let key = format!("{}|large", p.to_lowercase());
-            if !self.icons.contains_key(&key) {
-                let img = crow_win32::icon::file_icon_sized(&p, pane_px)
-                    .and_then(|i| self.renderer.image_from_icon(&i).ok());
-                self.icons.insert(key, img);
-            }
+            self.want_icon(format!("{}|large", p.to_lowercase()), p, pane_px, 32.0);
         }
         // Startup entries can be shortcuts and documents: use the shell's icon for those.
         let body = self.body(size);
@@ -495,18 +545,38 @@ impl Model {
         for p in shell {
             let key = p.to_lowercase();
             if !self.icons.contains_key(&key) {
-                let img = crow_win32::files::icon(&p, px).and_then(|b| {
-                    let scale = dpi::BASE_DPI as f32 * b.width as f32 / ICON;
-                    let pixels = crow_render::Pixels {
-                        width: b.width,
-                        height: b.height,
-                        data: b.data,
-                    };
-                    self.renderer.image_from_pixels(&pixels, scale).ok()
-                });
-                self.icons.insert(key, img);
+                // A shortcut may be of a program on another PC.
+                match self.notify() {
+                    Some(win) => {
+                        self.icons.insert(key.clone(), None);
+                        self.away.ask(Some(win), move || {
+                            Late::Icon(key, crow_win32::files::icon(&p, px), ICON)
+                        });
+                    }
+                    None => {
+                        let found = crow_win32::files::icon(&p, px);
+                        self.late(Late::Icon(key, found, ICON));
+                    }
+                }
             }
         }
+    }
+
+    /// Reads a program's icon, if it wasn't.
+    fn want_icon(&mut self, key: String, path: String, px: u32, width: f32) {
+        if self.icons.contains_key(&key) {
+            return;
+        }
+        if away::slow(&path) {
+            self.icons.insert(key.clone(), None);
+            self.away.ask(self.notify(), move || {
+                Late::Icon(key, crow_win32::files::icon(&path, px), width)
+            });
+            return;
+        }
+        let img = crow_win32::icon::file_icon_sized(&path, px)
+            .and_then(|i| self.renderer.image_from_icon(&i).ok());
+        self.icons.insert(key, img);
     }
 
     fn icon_for(&self, item: &Item) -> Option<&Image> {
@@ -940,25 +1010,30 @@ impl App {
             });
             return;
         }
-        let is_target = expanded.contains("://") || std::path::Path::new(&expanded).exists();
-        let r = match (is_target, admin) {
-            (true, false) => crow_win32::shell::open(&expanded),
-            (true, true) => crow_win32::shell::run_as(&expanded, ""),
-            (false, _) => {
-                let (program, args) = crow_win32::installed::split_command(&expanded);
-                if admin {
-                    crow_win32::shell::run_as(&program, &args)
-                } else {
-                    crow_win32::shell::run(&program, &args)
+        // It may be on another PC, and Windows may ask the user first.
+        let doing = crow_ui::doing::Doing::begin();
+        self.model.away.ask(self.model.notify(), move || {
+            let _doing = doing;
+            let is_target = expanded.contains("://") || std::path::Path::new(&expanded).exists();
+            let r = match (is_target, admin) {
+                (true, false) => crow_win32::shell::open(&expanded),
+                (true, true) => crow_win32::shell::run_as(&expanded, ""),
+                (false, _) => {
+                    let (program, args) = crow_win32::installed::split_command(&expanded);
+                    if admin {
+                        crow_win32::shell::run_as(&program, &args)
+                    } else {
+                        crow_win32::shell::run(&program, &args)
+                    }
                 }
-            }
-        };
-        self.model.status = Some(match r {
-            Ok(()) => format!(
-                "Started \u{201C}{cmd}\u{201D}{}",
-                if admin { " as administrator" } else { "" }
-            ),
-            Err(e) => format!("Couldn't run \u{201C}{cmd}\u{201D}: {}", e.message()),
+            };
+            Late::Started(match r {
+                Ok(()) => format!(
+                    "Started \u{201C}{cmd}\u{201D}{}",
+                    if admin { " as administrator" } else { "" }
+                ),
+                Err(e) => format!("Couldn't run \u{201C}{cmd}\u{201D}: {}", e.message()),
+            })
         });
     }
 
@@ -1245,6 +1320,11 @@ impl WindowHandler for App {
                 if !win.hwnd().is_minimized() {
                     self.sample(win);
                 }
+                Some(0)
+            }
+            MSG_LATE => {
+                self.model.take_late();
+                win.invalidate();
                 Some(0)
             }
             MSG_SERVICE => {
