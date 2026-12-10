@@ -56,7 +56,7 @@ const SUCCESS: u32 = 0;
 
 /// Hottest thermal zone in °C: per zone the tenths-of-kelvin reading, else the whole-kelvin one
 /// (older builds have only that). Readings outside -20..150 °C are sensor noise.
-fn hottest_zone(tenths: &[(String, f64)], kelvin: &[(String, f64)]) -> Option<f64> {
+pub(crate) fn hottest_zone(tenths: &[(String, f64)], kelvin: &[(String, f64)]) -> Option<f64> {
     let precise = |z: &str| tenths.iter().any(|(n, v)| n == z && *v > 0.0);
     tenths
         .iter()

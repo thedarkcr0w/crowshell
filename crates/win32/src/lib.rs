@@ -42,6 +42,7 @@ pub mod nightlight;
 pub mod notify;
 pub mod nvidia;
 pub mod perf;
+pub mod perflib;
 pub mod personalize;
 pub mod photo;
 pub mod power;

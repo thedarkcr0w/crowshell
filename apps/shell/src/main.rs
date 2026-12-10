@@ -312,7 +312,7 @@ impl Tooltip {
 struct App {
     /// Previous (idle, busy) system CPU times, and the GPU counters, for the PC info card.
     pc_prev: Option<(u64, u64)>,
-    pc_counters: Option<crow_win32::perf::Counters>,
+    pc_counters: Option<crow_win32::perflib::PcLoad>,
     /// The graphics card (its temperature); opened with the PC card.
     gpu: Option<gpu::Gpu>,
     /// Its other readings, while the system monitor is open.
@@ -2031,7 +2031,7 @@ impl App {
             (m.total - m.available) as f32 / m.total.max(1) as f32 * 100.0
         });
         if self.pc_counters.is_none() {
-            self.pc_counters = crow_win32::perf::Counters::open().ok();
+            self.pc_counters = crow_win32::perflib::PcLoad::open().ok();
         }
         let gpu_card = self.gpu.get_or_insert_with(|| {
             let card = gpu::Gpu::open();
@@ -2039,7 +2039,7 @@ impl App {
             self.pc_hist.gpu_name = card.name.clone();
             card
         });
-        let sample = self.pc_counters.as_ref().map(|c| c.sample());
+        let sample = self.pc_counters.as_mut().map(|c| c.sample());
         let sensors = gpu_card.sensors();
         let gpu_temp = match sensors {
             Some(s) => s.temp_c.map(|t| t as f32),
