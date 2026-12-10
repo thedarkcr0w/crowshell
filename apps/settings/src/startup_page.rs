@@ -84,7 +84,9 @@ impl Source for StartupPage {
                         Location::UserFolder | Location::CommonFolder => '\u{E8B7}',
                         _ => '\u{ECAA}',
                     };
-                    Row::new(glyph, &e.name, about.clone()).switched(e.enabled, SWITCH + i)
+                    Row::new(glyph, &e.name, about.clone())
+                        .icon(e.program.clone().filter(|p| Path::new(p).is_file()))
+                        .switched(e.enabled, SWITCH + i)
                 })
                 .collect()
         };

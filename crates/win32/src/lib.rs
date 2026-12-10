@@ -28,6 +28,7 @@ pub mod elevated;
 mod explorerless;
 pub mod files;
 pub mod glass;
+pub mod handlers;
 pub mod hotkey;
 pub mod hwnd;
 pub mod icon;

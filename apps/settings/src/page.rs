@@ -3,9 +3,11 @@
 //! buttons, switches and text boxes, which only needs to be told what to show ([`Source`]);
 //! and [`Worker`], for pages that wait on Windows (never on the window's thread).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
-use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
+use crow_render::{Align, Canvas, Color, Image, Pixels, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER, SELECTED};
 use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, GREEN, MUTED, RED, TEXT};
 use crow_win32::Win;
@@ -382,6 +384,8 @@ pub struct Row {
     pub pick: Option<(bool, usize)>,
     /// The title is what the page is about.
     pub large: bool,
+    /// The file whose icon is shown instead of the glyph.
+    pub icon: Option<String>,
 }
 
 impl Row {
@@ -425,6 +429,11 @@ impl Row {
 
     pub fn field(mut self, f: Field) -> Self {
         self.field = Some(f);
+        self
+    }
+
+    pub fn icon(mut self, file: Option<String>) -> Self {
+        self.icon = file;
         self
     }
 
@@ -506,6 +515,18 @@ pub struct ListPage<S> {
     glyph: TextStyle,
     button: TextStyle,
     measure: Renderer,
+    /// Icons of files, read when they are first drawn.
+    icons: RefCell<HashMap<String, Option<Image>>>,
+}
+
+fn icon(r: &Renderer, file: &str) -> Option<Image> {
+    let b = crow_win32::files::icon(file, 48)?;
+    let p = Pixels {
+        width: b.width,
+        height: b.height,
+        data: b.data,
+    };
+    r.image_from_pixels(&p, 96.0).ok()
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -527,6 +548,7 @@ impl<S: Source> ListPage<S> {
             glyph: r.text_style(FONT_ICONS, 18.0, N, Align::Center)?,
             button: r.text_style(FONT, 12.0, B, Align::Center)?,
             measure: Renderer::new()?,
+            icons: Default::default(),
         };
         p.reload();
         Ok(p)
@@ -602,7 +624,14 @@ impl<S: Source> ListPage<S> {
         y - area.y
     }
 
-    pub fn draw(&self, c: &mut Canvas<'_>, area: Rect, view: Rect, hover: Option<usize>) {
+    pub fn draw(
+        &self,
+        c: &mut Canvas<'_>,
+        renderer: &Renderer,
+        area: Rect,
+        view: Rect,
+        hover: Option<usize>,
+    ) {
         self.lay_out(area, |part, r| {
             if r.bottom() < view.y || r.y > view.bottom() {
                 return;
@@ -610,7 +639,19 @@ impl<S: Source> ListPage<S> {
             match part {
                 Part::Head(t) => c.text(&utf16(t), &self.head, r, MUTED),
                 Part::About(t) => c.text(&utf16(t), &self.about, r, MUTED),
-                Part::Row(row, right) => self.draw_row(c, row, r, right, hover),
+                Part::Row(row, right) => {
+                    self.draw_row(c, row, r, right, hover);
+                    if let Some(file) = &row.icon {
+                        let mut icons = self.icons.borrow_mut();
+                        let img = icons
+                            .entry(file.clone())
+                            .or_insert_with(|| icon(renderer, file));
+                        if let Some(img) = img {
+                            let at = Rect::new(r.x + 18.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0);
+                            c.image(img, at, 1.0);
+                        }
+                    }
+                }
                 Part::Field(f) => self.draw_field(c, f, r),
                 Part::Switch(on, id) => {
                     let a = if hover == Some(id) { 0.24 } else { 0.16 };
@@ -651,7 +692,9 @@ impl<S: Source> ListPage<S> {
         }
         c.fill_round_rect(r, 12.0, CARD);
         let g = Rect::new(r.x + 14.0, r.y, 32.0, r.h);
-        c.text(&utf16(&row.glyph.to_string()), &self.glyph, g, TEXT);
+        if row.icon.is_none() {
+            c.text(&utf16(&row.glyph.to_string()), &self.glyph, g, TEXT);
+        }
         let x = r.x + 58.0;
         let w = (right - x).max(0.0);
         if row.sub.is_empty() {
@@ -772,8 +815,8 @@ impl<S: Source> Page for ListPage<S> {
         self.reload();
     }
 
-    fn draw(&self, c: &mut Canvas<'_>, _: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {
-        ListPage::draw(self, c, area, view, hover);
+    fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {
+        ListPage::draw(self, c, r, area, view, hover);
     }
 }
 

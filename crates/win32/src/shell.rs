@@ -198,7 +198,8 @@ pub fn open_app(parsing: &str) -> crate::Result<()> {
 }
 
 /// Opens a file, folder, program or URI the way the shell would on a double-click. Folders
-/// and the pages of Windows' Settings open in CrowShell's apps ([`crate::explorerless`]).
+/// and the pages of Windows' Settings open in CrowShell's apps ([`crate::explorerless`]), and
+/// what the user chose a program for with that ([`crate::handlers`]).
 pub fn open(target: &str) -> crate::Result<()> {
     let name = target.trim().to_ascii_lowercase();
     if name == "explorer.exe" || name == "explorer" {
@@ -212,6 +213,7 @@ pub fn open(target: &str) -> crate::Result<()> {
 pub fn run(program: &str, args: &str) -> crate::Result<()> {
     match crate::explorerless::redirect(program, args)? {
         Some((exe, args)) => execute(&exe, &args),
+        None if args.is_empty() && crate::handlers::open_chosen(program) => Ok(()),
         None => execute(program, args),
     }
 }

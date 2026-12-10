@@ -196,7 +196,7 @@ enum Hit {
     Input(input_page::Hit),
     Storage(storage_page::Hit),
 
-    Defaults(defaults_page::Hit),
+
 
     Personal(personal_page::Hit),
     /// Something on a [`page::Page`].
@@ -244,7 +244,7 @@ struct Model {
     input: Option<input_page::InputPage>,
     storage: Option<storage_page::StoragePage>,
 
-    defaults: Option<defaults_page::DefaultsPage>,
+
 
     /// The open section, when it is one of the simpler pages.
     page: Option<(usize, Box<dyn page::Page>)>,
@@ -294,7 +294,7 @@ impl Model {
             input: None,
             storage: None,
 
-            defaults: None,
+
 
             page: None,
             nav_scroll: 0.0,
@@ -335,14 +335,7 @@ impl Model {
             p.refresh();
         }
 
-        if i == SEC_DEFAULTS {
-            match &mut self.defaults {
-                Some(p) => p.refresh(),
-                None => {
-                    self.defaults = defaults_page::DefaultsPage::new(&self.renderer, self.win).ok()
-                }
-            }
-        }
+
 
         if i == SEC_STORAGE {
             match &mut self.storage {
@@ -405,6 +398,9 @@ impl Model {
                 Box::new(page::ListPage::new(r, printers_page::Printers::default()).ok()?)
             }
             SEC_ACCOUNT => Box::new(page::ListPage::new(r, account_page::AccountPage::new()).ok()?),
+            SEC_DEFAULTS => {
+                Box::new(page::ListPage::new(r, defaults_page::DefaultsPage::new()).ok()?)
+            }
             SEC_ACCESS => Box::new(page::ListPage::new(r, access_page::AccessPage::new()).ok()?),
             SEC_TIME => {
                 let source = time_page::TimePage::new(self.win);
@@ -481,10 +477,7 @@ impl Model {
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
 
-            SEC_DEFAULTS => self
-                .defaults
-                .as_ref()
-                .map_or(0.0, |p| p.content_height(area)),
+
 
             SEC_PERSONAL => self
                 .personal
@@ -526,11 +519,7 @@ impl Model {
                 .filter_map(|r| r.icon.clone())
                 .collect(),
             (SEC_SOUND, _, Some(s)) => s.icon_paths(),
-            (SEC_DEFAULTS, ..) => self
-                .defaults
-                .as_ref()
-                .map(|p| p.icon_paths())
-                .unwrap_or_default(),
+
             _ => return,
         };
         for p in paths {
@@ -703,7 +692,7 @@ impl Model {
                         | SEC_SOUND
                         | SEC_INPUT
                         | SEC_STORAGE
-                        | SEC_DEFAULTS
+
                         | SEC_NETWORK
                         | SEC_PERSONAL
                 ) =>
@@ -731,11 +720,7 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Personal),
-            SEC_DEFAULTS => self
-                .defaults
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Defaults),
+
 
             SEC_STORAGE => self
                 .storage
@@ -814,12 +799,7 @@ impl Model {
                 return true;
             }
 
-            Hit::Defaults(h) => {
-                if let Some(p) = &mut self.defaults {
-                    self.note = p.apply(h);
-                }
-                return true;
-            }
+
 
             Hit::Storage(h) => {
                 if let Some(p) = &mut self.storage {
@@ -1091,18 +1071,7 @@ impl Model {
                 }
             }
 
-            SEC_DEFAULTS => {
-                if let Some(p) = &self.defaults {
-                    let hover = match self.hover {
-                        Some(Hit::Defaults(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| {
-                        p.draw(c, area, hover, &self.icons)
-                    });
-                }
-            }
+
 
             SEC_STORAGE => {
                 if let Some(p) = &self.storage {
@@ -1378,13 +1347,7 @@ impl WindowHandler for App {
                 Some(0)
             }
 
-            defaults_page::READY => {
-                if let Some(p) = &mut self.model.defaults {
-                    p.refresh();
-                }
-                win.invalidate();
-                Some(0)
-            }
+
 
             storage_page::READY => {
                 if let Some(p) = &mut self.model.storage
