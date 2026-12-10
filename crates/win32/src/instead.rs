@@ -177,6 +177,9 @@ const NAMES: &[(&str, Place)] = &[
     ("notepad", ("crowshell-notepad.exe", "")),
     ("mspaint", ("crowshell-paint.exe", "")),
     ("regedit", (M, "registry")),
+    ("magnify", ("crowshell-magnifier.exe", "")),
+    ("osk", ("crowshell-osk.exe", "")),
+    ("charmap", ("crowshell-charmap.exe", "")),
 ];
 
 /// Control Panel's canonical names (after `/name microsoft.`), what `control.exe` is told
