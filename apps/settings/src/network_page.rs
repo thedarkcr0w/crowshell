@@ -1,288 +1,327 @@
-//! Settings > Network: every adapter, connected ones first, with kind, link speed, addresses,
-//! gateway, DNS and MAC; "Copy" puts an adapter's details on the clipboard.
+//! Settings > Network: every adapter, connected ones first, with its details (a click copies
+//! one); who is asked for the addresses of websites; and what helps when the internet doesn't
+//! work. Changing the DNS servers needs an administrator: this program runs itself elevated
+//! for it (`--dns`).
 
-use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
-use crow_theme::window::{CARD, CARD_HOVER};
-use crow_theme::{FAINT, FONT, FONT_ICONS, GREEN, MUTED, TEXT};
 use crow_win32::adapters::{self, Adapter, Kind};
+use crow_win32::{Win, clipboard, elevated};
 
-const GAP: f32 = 10.0;
-const LINE: f32 = 20.0;
-const OFF_H: f32 = 52.0;
-const LINKS_H: f32 = 52.0;
+use crate::page::{Group, Note, Row, Source, Tone, Worker, button, choice};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Hit {
-    Copy(usize),
-    Link(usize),
-}
+const RENEW: usize = 1;
+const FLUSH: usize = 2;
+const WIFI: usize = 3;
+const VPN: usize = 4;
+/// Adapter `i`: its details, copying them, fact `f` of it, resolver `s` for it.
+const DETAILS: usize = 100;
+const COPY: usize = 200;
+const FACT: usize = 1000;
+const DNS: usize = 10_000;
 
-pub const LINKS: [(&str, &str); 3] = [
-    ("Network settings", "ms-settings:network-status"),
+/// Who answers for the addresses of websites: name, IPv4 and IPv6 servers.
+const RESOLVERS: [(&str, [&str; 2], [&str; 2]); 3] = [
     (
-        "Advanced network settings",
-        "ms-settings:network-advancedsettings",
+        "Cloudflare",
+        ["1.1.1.1", "1.0.0.1"],
+        ["2606:4700:4700::1111", "2606:4700:4700::1001"],
     ),
-    ("Adapter options", "ncpa.cpl"),
+    (
+        "Google",
+        ["8.8.8.8", "8.8.4.4"],
+        ["2001:4860:4860::8888", "2001:4860:4860::8844"],
+    ),
+    (
+        "Quad9",
+        ["9.9.9.9", "149.112.112.112"],
+        ["2620:fe::fe", "2620:fe::9"],
+    ),
 ];
-
-struct Styles {
-    name: TextStyle,
-    sub: TextStyle,
-    label: TextStyle,
-    value: TextStyle,
-    glyph: TextStyle,
-    button: TextStyle,
-}
 
 pub struct NetworkPage {
     list: Vec<Adapter>,
-    st: Styles,
+    /// The adapter whose details show, by name.
+    open: Option<String>,
+    worker: Worker<Note>,
+    doing: Option<&'static str>,
 }
 
-fn utf16(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+fn joined<T: ToString>(v: &[T]) -> String {
+    v.iter().map(T::to_string).collect::<Vec<_>>().join(", ")
 }
 
 fn facts(a: &Adapter) -> Vec<(&'static str, String)> {
-    let mut f = Vec::new();
+    let mut f = vec![("Hardware", a.description.clone())];
     if let Some(s) = a.speed {
         f.push(("Link speed", adapters::speed_text(s)));
     }
-    if !a.ipv4.is_empty() {
-        f.push((
-            "IPv4",
-            a.ipv4
-                .iter()
-                .map(|i| i.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ));
-    }
-    let v6: Vec<String> = a
-        .ipv6
-        .iter()
-        .filter(|i| !i.is_unicast_link_local())
-        .take(2)
-        .map(|i| i.to_string())
-        .collect();
-    if !v6.is_empty() {
-        f.push(("IPv6", v6.join(", ")));
-    }
-    if !a.gateways.is_empty() {
-        f.push((
-            "Gateway",
-            a.gateways
-                .iter()
-                .map(|i| i.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ));
-    }
-    if !a.dns.is_empty() {
-        f.push((
-            "DNS servers",
-            a.dns
-                .iter()
-                .take(3)
-                .map(|i| i.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ));
-    }
-    if !a.mac.is_empty() {
-        f.push(("Physical address", a.mac.clone()));
+    for (label, text) in [
+        ("IPv4", joined(&a.ipv4)),
+        ("IPv6", joined(&a.ipv6)),
+        ("Gateway", joined(&a.gateways)),
+        ("DNS servers", joined(&a.dns)),
+        ("DNS suffix", a.dns_suffix.clone()),
+        ("Physical address", a.mac.clone()),
+    ] {
+        if !text.is_empty() {
+            f.push((label, text));
+        }
     }
     f
 }
 
+fn details(a: &Adapter) -> String {
+    let mut s = format!("{}\n", a.name);
+    for (l, v) in facts(a) {
+        s.push_str(&format!("{l}: {v}\n"));
+    }
+    s
+}
+
+/// The resolver an adapter asks, of [`RESOLVERS`].
+fn resolver(a: &Adapter) -> Option<usize> {
+    let asks = |s: &str| a.dns.iter().any(|d| d.to_string() == s);
+    RESOLVERS.iter().position(|r| r.1.iter().any(|s| asks(s)))
+}
+
 impl NetworkPage {
-    pub fn new(r: &Renderer) -> crow_render::Result<Self> {
-        use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
-        Ok(Self {
+    pub fn new(win: Option<Win>) -> Self {
+        Self {
             list: adapters::list(),
-            st: Styles {
-                name: r.text_style(FONT, 13.5, S, Align::Leading)?,
-                sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
-                label: r.text_style(FONT, 11.0, N, Align::Leading)?,
-                value: r.text_style(FONT, 12.0, N, Align::Leading)?,
-                glyph: r.text_style(FONT_ICONS, 18.0, N, Align::Center)?,
-                button: r.text_style(FONT, 12.0, S, Align::Center)?,
-            },
-        })
-    }
-
-    pub fn refresh(&mut self) {
-        self.list = adapters::list();
-    }
-
-    fn card_h(a: &Adapter) -> f32 {
-        if !a.up {
-            return OFF_H;
+            open: None,
+            worker: Worker::new(win),
+            doing: None,
         }
-        let rows = facts(a).len().div_ceil(2) as f32;
-        64.0 + rows * (LINE * 2.0 + 6.0) + 8.0
     }
 
-    fn cards(&self, area: Rect) -> Vec<Rect> {
-        let mut y = area.y;
-        self.list
-            .iter()
-            .map(|a| {
-                let r = Rect::new(area.x, y, area.w, Self::card_h(a));
-                y += r.h + GAP;
-                r
+    fn run(&mut self, doing: &'static str, f: impl FnOnce() -> Note + Send + 'static) {
+        self.doing = Some(doing);
+        self.worker.then(move |r| r.send(f()));
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (i, a) in self.list.iter().enumerate() {
+            let glyph = match a.kind {
+                Kind::WiFi => '\u{E701}',
+                Kind::Cellular => '\u{EC3B}',
+                _ => '\u{E839}',
+            };
+            let open = self.open.as_ref() == Some(&a.name);
+            let mut sub = if a.up { "Connected" } else { "Not connected" }.to_string();
+            let mut more: Vec<String> = Vec::new();
+            if a.up {
+                more.extend(a.speed.map(adapters::speed_text));
+                more.extend(a.ipv4.first().map(|i| i.to_string()));
+            } else {
+                more.push(a.description.clone());
+            }
+            for m in more {
+                sub.push_str(&format!(" \u{B7} {m}"));
+            }
+            let tone = if a.up { Tone::Good } else { Tone::Plain };
+            let label = if open { "Close" } else { "Details" };
+            let mut buttons = vec![button(label, DETAILS + i)];
+            if open {
+                buttons.insert(0, button("Copy all", COPY + i));
+            }
+            rows.push(Row::new(glyph, &a.name, sub).tone(tone).with(buttons));
+            if open {
+                let lines = facts(a).into_iter().enumerate();
+                rows.extend(lines.map(|(f, (l, v))| {
+                    Row::pick(format!("{l}   \u{B7}   {v}"), false, FACT + 100 * i + f)
+                }));
+            }
+        }
+        rows
+    }
+
+    fn dns_rows(&self) -> Vec<Row> {
+        let all = self.list.iter().enumerate();
+        all.filter(|(_, a)| a.up && !a.gateways.is_empty())
+            .map(|(i, a)| {
+                let now = resolver(a);
+                let id = DNS + 10 * i;
+                let mut buttons = vec![choice("The router", now.is_none(), id)];
+                buttons.extend(
+                    RESOLVERS
+                        .iter()
+                        .enumerate()
+                        .map(|(s, r)| choice(r.0, now == Some(s), id + 1 + s)),
+                );
+                Row::new('\u{E774}', &a.name, joined(&a.dns)).with(buttons)
             })
             .collect()
     }
+}
 
-    pub fn content_height(&self) -> f32 {
-        self.list.iter().map(|a| Self::card_h(a) + GAP).sum::<f32>() + LINKS_H + 16.0
+impl Source for NetworkPage {
+    fn refresh(&mut self) {
+        self.list = adapters::list();
     }
 
-    fn copy_button(card: Rect) -> Rect {
-        Rect::new(card.right() - 16.0 - 72.0, card.y + 14.0, 72.0, 30.0)
+    fn woke(&mut self) -> Note {
+        let note = self.worker.take().pop()?;
+        self.doing = None;
+        self.refresh();
+        note
     }
 
-    fn links(&self, area: Rect) -> Vec<Rect> {
-        let y = area.y + self.list.iter().map(|a| Self::card_h(a) + GAP).sum::<f32>() + 6.0;
-        let w = (area.w - 16.0) / 3.0;
-        (0..LINKS.len())
-            .map(|i| Rect::new(area.x + i as f32 * (w + 8.0), y, w, 40.0))
-            .collect()
-    }
-
-    pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
-        for (i, (a, r)) in self.list.iter().zip(self.cards(area)).enumerate() {
-            if a.up && Self::copy_button(r).contains(x, y) {
-                return Some(Hit::Copy(i));
-            }
-        }
-        self.links(area)
-            .iter()
-            .position(|r| r.contains(x, y))
-            .map(Hit::Link)
-    }
-
-    pub fn details(&self, i: usize) -> Option<String> {
-        let a = self.list.get(i)?;
-        let mut s = format!("{}\n{}\n", a.name, a.description);
-        for (l, v) in facts(a) {
-            s.push_str(&format!("{l}: {v}\n"));
-        }
-        Some(s)
-    }
-
-    pub fn summary(&self) -> String {
+    fn groups(&mut self) -> Vec<Group> {
         let up = self.list.iter().filter(|a| a.up).count();
-        format!("{} adapters · {up} connected", self.list.len())
+        let about = format!("{up} of {} adapters are connected.", self.list.len());
+        let renew = Row::new(
+            '\u{E72C}',
+            "Get the addresses again",
+            self.doing
+                .unwrap_or("When the router was changed, or pages don't open at all"),
+        );
+        let flush = Row::new(
+            '\u{E894}',
+            "Forget websites' addresses",
+            "When one website doesn't open, though others do",
+        );
+        let other = Row::new('\u{E701}', "Wi-Fi and VPN", "On pages of their own");
+        vec![
+            Group::new("", self.rows()).about(about),
+            Group::new("Who knows the addresses of websites (DNS)", self.dns_rows()),
+            Group::new(
+                "When it doesn't work",
+                vec![
+                    renew.with(vec![button("Renew", RENEW)]),
+                    flush.with(vec![button("Forget", FLUSH)]),
+                ],
+            ),
+            Group::new(
+                "More",
+                vec![other.with(vec![button("Wi-Fi", WIFI), button("VPN & proxy", VPN)])],
+            ),
+        ]
     }
 
-    pub fn draw(&self, c: &mut Canvas<'_>, area: Rect, hover: Option<Hit>, copied: Option<usize>) {
-        for (i, (a, r)) in self.list.iter().zip(self.cards(area)).enumerate() {
-            c.fill_round_rect(r, 14.0, CARD);
-            let glyph = match a.kind {
-                Kind::WiFi => "\u{E701}",
-                Kind::Cellular => "\u{EC3B}",
-                _ => "\u{E839}",
-            };
-            let ir = Rect::new(r.x + 14.0, r.y + if a.up { 14.0 } else { 10.0 }, 32.0, 32.0);
-            c.fill_round_rect(
-                ir,
-                9.0,
-                if a.up {
-                    Color::rgba(48, 209, 88, 0.16)
-                } else {
-                    Color::rgba(255, 255, 255, 0.06)
-                },
-            );
-            c.text(
-                &utf16(glyph),
-                &self.st.glyph,
-                ir,
-                if a.up { GREEN } else { FAINT },
-            );
-            let tx = r.x + 58.0;
-            let tw = r.w - 58.0 - 110.0;
-            if !a.up {
-                c.text(
-                    &utf16(&a.name),
-                    &self.st.name,
-                    Rect::new(tx, r.y, tw * 0.4, OFF_H),
-                    MUTED,
-                );
-                c.text(
-                    &utf16(&format!("Not connected · {}", a.description)),
-                    &self.st.sub,
-                    Rect::new(tx + tw * 0.4, r.y, tw * 0.6 + 90.0, OFF_H),
-                    FAINT,
-                );
-                continue;
+    fn click(&mut self, id: usize, win: Win) -> Note {
+        let copy = |text: &str| {
+            Some(match clipboard::set_text(win, text) {
+                Ok(()) => ("Copied".into(), false),
+                Err(e) => (format!("Can't copy: {}", e.message()), true),
+            })
+        };
+        match id {
+            RENEW => self.run("Asking the router\u{2026}", || {
+                ipconfig("/renew", "The addresses are fresh")
+            }),
+            FLUSH => self.run("Forgetting\u{2026}", || {
+                ipconfig("/flushdns", "They were forgotten")
+            }),
+            WIFI => crate::go(win, crate::SEC_WIFI),
+            VPN => crate::go(win, crate::SEC_VPN),
+            id if id >= DNS => {
+                let (i, to) = ((id - DNS) / 10, (id - DNS) % 10);
+                let index = self.list.get(i)?.index;
+                self.run("Changing it\u{2026}", move || {
+                    let done = elevated::this()
+                        .and_then(|p| elevated::run(&p, &format!("--dns {index} {to}")))
+                        .and_then(elevated::error_of);
+                    match done {
+                        Ok(()) => None,
+                        Err(e) if elevated::cancelled(&e) => {
+                            Some(("Nothing was changed".into(), false))
+                        }
+                        Err(e) => Some((format!("Not changed: {}", e.message()), true)),
+                    }
+                });
             }
-            c.text(
-                &utf16(&a.name),
-                &self.st.name,
-                Rect::new(tx, r.y + 12.0, tw, 22.0),
-                TEXT,
-            );
-            let status = if a.gateways.is_empty() {
-                "Connected (local only)"
-            } else {
-                "Connected"
-            };
-            c.text(
-                &utf16(&format!(
-                    "{} · {} · {}",
-                    status,
-                    a.kind.label(),
-                    a.description
-                )),
-                &self.st.sub,
-                Rect::new(tx, r.y + 34.0, tw, 18.0),
-                MUTED,
-            );
-            let b = Self::copy_button(r);
-            c.fill_round_rect(
-                b,
-                8.0,
-                if hover == Some(Hit::Copy(i)) {
-                    CARD_HOVER
-                } else {
-                    Color::rgba(255, 255, 255, 0.08)
-                },
-            );
-            c.text(
-                &utf16(if copied == Some(i) { "Copied" } else { "Copy" }),
-                &self.st.button,
-                b,
-                TEXT,
-            );
-            let col_w = (r.w - 32.0) / 2.0;
-            for (k, (l, v)) in facts(a).iter().enumerate() {
-                let x = r.x + 16.0 + (k % 2) as f32 * col_w;
-                let y = r.y + 64.0 + (k / 2) as f32 * (LINE * 2.0 + 6.0);
-                c.text(
-                    &utf16(l),
-                    &self.st.label,
-                    Rect::new(x, y, col_w - 12.0, LINE),
-                    FAINT,
-                );
-                c.text(
-                    &utf16(v),
-                    &self.st.value,
-                    Rect::new(x, y + LINE - 2.0, col_w - 12.0, LINE),
-                    TEXT,
-                );
+            id if id >= FACT => {
+                let a = self.list.get((id - FACT) / 100)?;
+                return copy(&facts(a).get((id - FACT) % 100)?.1);
+            }
+            id if id >= COPY => return copy(&details(self.list.get(id - COPY)?)),
+            id => {
+                let name = self.list.get(id.checked_sub(DETAILS)?)?.name.clone();
+                self.open = (self.open.as_ref() != Some(&name)).then_some(name);
             }
         }
-        for (i, r) in self.links(area).iter().enumerate() {
-            let bg = if hover == Some(Hit::Link(i)) {
-                CARD_HOVER
-            } else {
-                CARD
-            };
-            c.fill_round_rect(*r, 10.0, bg);
-            c.text(&utf16(LINKS[i].0), &self.st.button, *r, TEXT);
+        None
+    }
+}
+
+fn ipconfig(what: &str, good: &str) -> Note {
+    Some(
+        match elevated::quietly(&elevated::system32("ipconfig.exe"), what) {
+            Ok(0) => (good.into(), false),
+            Ok(n) => (format!("It didn't work (error {n})"), true),
+            Err(e) => (format!("It didn't work: {}", e.message()), true),
+        },
+    )
+}
+
+/// What `netsh` is told, for the adapter `index` to ask resolver `to` (0: the router, else one
+/// of [`RESOLVERS`]).
+/// <https://learn.microsoft.com/en-us/windows-server/networking/technologies/netsh/netsh-interface-ipv4>
+fn netsh(index: u32, to: usize) -> Option<Vec<String>> {
+    let mut v = Vec::new();
+    let servers = match to {
+        0 => None,
+        n => Some(RESOLVERS.get(n - 1)?),
+    };
+    for (kind, list) in [
+        ("ipv4", servers.map(|s| s.1)),
+        ("ipv6", servers.map(|s| s.2)),
+    ] {
+        let Some([first, second]) = list else {
+            v.push(format!(
+                "interface {kind} set dnsservers name={index} source=dhcp"
+            ));
+            continue;
+        };
+        v.push(format!(
+            "interface {kind} set dnsservers name={index} source=static address={first} \
+             validate=no"
+        ));
+        v.push(format!(
+            "interface {kind} add dnsservers name={index} address={second} index=2 validate=no"
+        ));
+    }
+    Some(v)
+}
+
+/// `--dns INDEX RESOLVER`, run elevated: the exit code.
+pub fn dns_command(index: &str, to: &str) -> u32 {
+    let commands = match (index.parse(), to.parse()) {
+        (Ok(index), Ok(to)) => netsh(index, to),
+        _ => None,
+    };
+    let Some(commands) = commands else {
+        return 87; // ERROR_INVALID_PARAMETER
+    };
+    for (n, c) in commands.iter().enumerate() {
+        match elevated::quietly(&elevated::system32("netsh.exe"), c) {
+            Ok(0) => {}
+            // IPv6 may be off for this adapter.
+            _ if n > 0 => {}
+            Ok(_) => return 31, // ERROR_GEN_FAILURE
+            Err(e) => return elevated::code_of(&Err(e)),
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_netsh_numbers_only() {
+        let router = netsh(12, 0).unwrap();
+        assert_eq!(router.len(), 2);
+        assert!(router[0].ends_with("name=12 source=dhcp"));
+        let quad9 = netsh(12, 3).unwrap();
+        assert_eq!(quad9.len(), 4);
+        assert!(quad9[0].contains("address=9.9.9.9 "));
+        assert_eq!(netsh(12, 4), None);
+        assert_eq!(dns_command("x & calc", "1"), 87);
+        for (_, v4, v6) in RESOLVERS {
+            assert!(v4.iter().all(|s| s.parse::<std::net::Ipv4Addr>().is_ok()));
+            assert!(v6.iter().all(|s| s.parse::<std::net::Ipv6Addr>().is_ok()));
         }
     }
 }

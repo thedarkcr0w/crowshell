@@ -1,51 +1,62 @@
-//! CrowShell Settings (spec §8): the shell's own settings, and shortcuts to the Windows settings
-//! pages people need most.
+//! CrowShell Settings (spec §8): this PC's settings and the shell's own, on pages of our own.
+//! Windows' Settings and most of Control Panel need Explorer, which CrowShell runs without: no
+//! page links to them. What only they can do is said where it would be.
 //!
 //! - **System**: what this PC is (Windows edition and build, device name, processor, memory,
 //!   graphics, motherboard and BIOS, displays with their model names, drives), "Copy specs".
-//! - **Display**: the displays as arranged; resolution, refresh rate, orientation, main display
-//!   and HDR for each, with a 15-second "Keep these display settings?" countdown that goes
-//!   back to the old setting unless kept. Scale is read only (no documented API sets it).
-//! - **Apps**: installed programs from the Uninstall registry keys, searchable and sortable,
-//!   with the program's own uninstaller behind a second click.
-//! - **Default apps**: the app that opens web links, mail, PDFs, pictures, video, music, text
-//!   and archives, and "Change" for each (Windows' own chooser; nothing is written by us).
-//! - **Sound**: output and input devices (default marked) and the apps playing, each with a
-//!   level slider and mute.
+//! - **Display**: the displays as arranged; resolution, refresh rate, orientation, how more
+//!   than one is used, main display and HDR, with a 15-second "Keep these display settings?"
+//!   countdown that goes back to the old setting unless kept. Scale is read only (no
+//!   documented API sets it).
+//! - **Night light**, **Aero-glass** (`lists.rs`).
+//! - **Apps**: installed programs from the Uninstall registry keys and Store apps, searchable
+//!   and sortable, removed behind a second click.
+//! - **Startup apps**: what starts at sign-in, each with a switch.
+//! - **Default apps**: the app that opens links and kinds of files from CrowShell, and
+//!   Windows' own default beside it (never written).
+//! - **Sound**: output and input devices (default, for calls, format) and the apps playing,
+//!   each with a level slider and mute.
+//! - **Notifications**: do not disturb, how long banners stay, which apps show them.
 //! - **Mouse & keyboard**: primary button, pointer speed, enhance pointer precision, wheel
 //!   scrolling, scrolling inactive windows, double-click speed, key repeat delay and rate.
-//! - **Bluetooth & devices**: Bluetooth on or off, paired devices with their connection state,
-//!   Remove (two clicks), Add device (Windows' pairing flow); read and changed on a worker.
+//! - **Bluetooth & devices**: Bluetooth on or off, adding a device (with its PIN), paired
+//!   devices with their connection state, Remove (two clicks).
+//! - **Printers**: default, queue, test page, properties, adding and removing.
 //! - **Wi-Fi**: the radio, networks in range with signal and security, Connect (saved
-//!   networks at once, new ones with the password typed here), Disconnect, Forget (two
-//!   clicks); work and school networks open Windows' own flyout. On a worker.
-//! - **Network**: adapters with link speed, addresses, gateway, DNS and MAC; Copy.
-//! - **Power**: status, power plan, screen and sleep timeouts, lock / sign out / sleep /
-//!   restart / shut down (the last three need a second click).
+//!   networks at once, new and hidden ones with the password typed here), Disconnect, Forget.
+//! - **Network**: adapters with their details, DNS servers, renewing addresses.
+//! - **VPN & proxy**: VPN connections (connect, add, remove), the proxy.
+//! - **Power**: status and power actions, power plan, screen and sleep timeouts, what the
+//!   power buttons and the lid do, what saves power.
 //! - **Storage**: drives and how full they are; cleanup of temporary files (older than a day)
 //!   and crash dumps, Recycle Bin and Downloads sizes (measured and cleaned on a worker).
 //! - **Personalization**: light or dark mode for apps and for Windows, transparency, accent
-//!   color, and a wallpaper grid (a click applies it to every monitor).
-//! - **Accessibility**: Sticky, Filter and Toggle keys and their shortcuts, animation effects,
-//!   always-underlined access keys, how long notifications stay.
-//! - **Date & time**: the time now, the time zone (Windows' list) and automatic daylight
-//!   saving; setting the clock itself opens Windows Settings (it needs administrator rights).
-//! - **Windows Update**: updates waiting to install and the update history (Windows Update
-//!   Agent, on a worker); installing opens Windows Update (it needs administrator rights).
+//!   color, a wallpaper grid (a click applies it to every monitor), themes.
+//! - **Fonts**.
+//! - **Accessibility**: text size, Magnifier, Narrator and the on-screen keyboard, Sticky,
+//!   Filter and Toggle keys and their shortcuts, animation effects, underlined access keys.
+//! - **Account**: password and name of this account, the others on this PC.
+//! - **Date & time**: the time now, setting it, the time zone and daylight saving.
+//! - **Language & region**: date, time and number formats, keyboards.
+//! - **Privacy & security**: antivirus, firewall, what Windows may learn.
+//! - **Windows Update**: updates waiting, installing them with their progress, the history
+//!   (Windows Update Agent, on a worker).
+//! - **Background**: Windows' services that few people need, each with a switch.
 //! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
 //!   window previews. Saved to the user's settings file on every change; the running dock is
 //!   told to re-read it (registered message `CrowShell.SettingsChanged`).
-//! - **Windows settings**: shortcuts to the Windows pages CrowShell doesn't cover itself
-//!   (VPN and proxy, accounts, privacy, notifications, gaming, accessibility, language, night
-//!   light).
 //! - **About**.
+//!
+//! What needs an administrator (a service, the clock, updates, DNS, startup apps of everyone)
+//! is done by this program run elevated for that one thing (`--service` and the like), with
+//! Windows' UAC prompt.
 //!
 //! ```text
 //! crowshell-settings                    # open the window
 //! crowshell-settings bluetooth          # open it on a page (any section name: display,
 //!                                       # sound, network, windows-update, ...); an open
 //!                                       # Settings window switches to it instead
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..17)
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=wifi)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -190,14 +201,9 @@ enum Hit {
     System(system::Hit),
     Table(table::Hit),
     Sound(sound_page::Hit),
-    Net(network_page::Hit),
-
     Screen(display_page::Hit),
     Input(input_page::Hit),
     Storage(storage_page::Hit),
-
-
-
     Personal(personal_page::Hit),
     /// Something on a [`page::Page`].
     Page(usize),
@@ -236,24 +242,19 @@ struct Model {
     copied: bool,
     icons: HashMap<String, Option<Image>>,
     sound: Option<sound_page::SoundPage>,
-    network: Option<network_page::NetworkPage>,
-    net_copied: Option<usize>,
-
     personal: Option<personal_page::PersonalPage>,
     display: Option<display_page::DisplayPage>,
     input: Option<input_page::InputPage>,
     storage: Option<storage_page::StoragePage>,
-
-
-
     /// The open section, when it is one of the simpler pages.
     page: Option<(usize, Box<dyn page::Page>)>,
+    /// Pages left while they were in the middle of something.
+    kept: Vec<(usize, Box<dyn page::Page>)>,
     /// How far the list of sections is scrolled.
     nav_scroll: f32,
-
     /// The window, once it exists (pages with workers post to it).
     win: Option<Win>,
-    /// Vertical scroll of the System, Sound and Network pages.
+    /// Vertical scroll of the page.
     scroll: f32,
 }
 
@@ -286,19 +287,13 @@ impl Model {
             copied: false,
             icons: HashMap::new(),
             sound: None,
-            network: None,
-            net_copied: None,
-
             personal: None,
             display: None,
             input: None,
             storage: None,
-
-
-
             page: None,
+            kept: Vec::new(),
             nav_scroll: 0.0,
-
             win: None,
             scroll: 0.0,
         })
@@ -313,7 +308,6 @@ impl Model {
         self.section = i;
         self.note = None;
         self.copied = false;
-        self.net_copied = None;
         self.scroll = 0.0;
         if i == SEC_SOUND {
             match &mut self.sound {
@@ -321,7 +315,6 @@ impl Model {
                 None => self.sound = sound_page::SoundPage::new(&self.renderer).ok(),
             }
         }
-
         if i == SEC_PERSONAL {
             match &mut self.personal {
                 Some(p) => p.refresh(),
@@ -329,14 +322,20 @@ impl Model {
             }
         }
 
-        if self.page.as_ref().is_none_or(|(of, _)| *of != i) {
-            self.page = self.make_page(i).map(|p| (i, p));
-        } else if let Some((_, p)) = &mut self.page {
+        if let Some((_, p)) = self.page.as_mut().filter(|(of, _)| *of == i) {
             p.refresh();
+        } else {
+            if let Some((_, p)) = &self.page
+                && p.busy()
+            {
+                self.kept.extend(self.page.take());
+            }
+            let kept = self.kept.iter().position(|(of, _)| *of == i);
+            self.page = match kept {
+                Some(k) => Some(self.kept.remove(k)),
+                None => self.make_page(i).map(|p| (i, p)),
+            };
         }
-
-
-
         if i == SEC_STORAGE {
             match &mut self.storage {
                 Some(p) => p.refresh(),
@@ -357,12 +356,6 @@ impl Model {
                 None => self.display = display_page::DisplayPage::new(&self.renderer).ok(),
             }
         }
-        if i == SEC_NETWORK {
-            match &mut self.network {
-                Some(p) => p.refresh(),
-                None => self.network = network_page::NetworkPage::new(&self.renderer).ok(),
-            }
-        }
         if i == SEC_SYSTEM && self.system.is_none() {
             self.system = system::SystemPage::new(&self.renderer).ok();
         }
@@ -380,9 +373,10 @@ impl Model {
     /// A worker of a page's has something, or a "Click again" ended.
     fn woke(&mut self) {
         let mut note = None;
-        if let Some((_, p)) = &mut self.page {
-            note = p.woke();
+        for (_, p) in self.page.iter_mut().chain(&mut self.kept) {
+            note = p.woke().or(note);
         }
+        self.kept.retain(|(_, p)| p.busy());
         if let Some(a) = &mut self.apps {
             note = a.woke().or(note);
         }
@@ -390,59 +384,32 @@ impl Model {
     }
 
     fn make_page(&self, section: usize) -> Option<Box<dyn page::Page>> {
-        let r = &self.renderer;
-        Some(match section {
-            SEC_NIGHT => Box::new(page::ListPage::new(r, lists::Night).ok()?),
-            SEC_GLASS => Box::new(page::ListPage::new(r, lists::AeroGlass).ok()?),
-            SEC_PRINTERS => {
-                Box::new(page::ListPage::new(r, printers_page::Printers::default()).ok()?)
-            }
-            SEC_ACCOUNT => Box::new(page::ListPage::new(r, account_page::AccountPage::new()).ok()?),
-            SEC_DEFAULTS => {
-                Box::new(page::ListPage::new(r, defaults_page::DefaultsPage::new()).ok()?)
-            }
-            SEC_ACCESS => Box::new(page::ListPage::new(r, access_page::AccessPage::new()).ok()?),
-            SEC_TIME => {
-                let source = time_page::TimePage::new(self.win);
-                Box::new(page::ListPage::new(r, source).ok()?)
-            }
-            SEC_UPDATE => {
-                let source = update_page::UpdatePage::new(self.win);
-                Box::new(page::ListPage::new(r, source).ok()?)
-            }
-            SEC_STARTUP => {
-                let source = startup_page::StartupPage::new(self.win);
-                Box::new(page::ListPage::new(r, source).ok()?)
-            }
-            SEC_NOTES => {
-                let source = notes_page::NotesPage::new(self.win);
-                Box::new(page::ListPage::new(r, source).ok()?)
-            }
-            SEC_VPN => {
-                let source = vpn_page::VpnPage::new(self.win);
-                Box::new(page::ListPage::new(r, source).ok()?)
-            }
-            SEC_REGION => Box::new(page::ListPage::new(r, region_page::RegionPage::new()).ok()?),
-            SEC_PRIVACY => {
-                let source = privacy_page::PrivacyPage::new(self.win);
-                Box::new(page::ListPage::new(r, source).ok()?)
-            }
-            SEC_POWER => Box::new(page::ListPage::new(r, power_page::PowerPage::new()).ok()?),
-            SEC_WIFI => {
-                let source = wifi_page::WifiPage::new(self.win);
-                Box::new(page::ListPage::new(r, source).ok()?)
-            }
-            SEC_BLUETOOTH => {
-                let source = bluetooth_page::BluetoothPage::new(self.win);
-                Box::new(page::ListPage::new(r, source).ok()?)
-            }
-            SEC_BACKGROUND => {
-                let source = background_page::BackgroundPage::new(self.win);
-                Box::new(page::ListPage::new(r, source).ok()?)
-            }
-            SEC_FONTS => Box::new(fonts_page::FontsPage::new(r).ok()?),
-            _ => return None,
-        })
+        fn list<S: page::Source + 'static>(r: &Renderer, s: S) -> Option<Box<dyn page::Page>> {
+            Some(Box::new(page::ListPage::new(r, s).ok()?))
+        }
+        let (r, win) = (&self.renderer, self.win);
+        match section {
+            SEC_NIGHT => list(r, lists::Night),
+            SEC_STARTUP => list(r, startup_page::StartupPage::new(win)),
+            SEC_DEFAULTS => list(r, defaults_page::DefaultsPage::new()),
+            SEC_NOTES => list(r, notes_page::NotesPage::new(win)),
+            SEC_BLUETOOTH => list(r, bluetooth_page::BluetoothPage::new(win)),
+            SEC_PRINTERS => list(r, printers_page::Printers::default()),
+            SEC_WIFI => list(r, wifi_page::WifiPage::new(win)),
+            SEC_NETWORK => list(r, network_page::NetworkPage::new(win)),
+            SEC_VPN => list(r, vpn_page::VpnPage::new(win)),
+            SEC_POWER => list(r, power_page::PowerPage::new()),
+            SEC_GLASS => list(r, lists::AeroGlass),
+            SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r).ok()?)),
+            SEC_ACCESS => list(r, access_page::AccessPage::new()),
+            SEC_ACCOUNT => list(r, account_page::AccountPage::new()),
+            SEC_TIME => list(r, time_page::TimePage::new(win)),
+            SEC_REGION => list(r, region_page::RegionPage::new()),
+            SEC_PRIVACY => list(r, privacy_page::PrivacyPage::new(win)),
+            SEC_UPDATE => list(r, update_page::UpdatePage::new(win)),
+            SEC_BACKGROUND => list(r, background_page::BackgroundPage::new(win)),
+            _ => None,
+        }
     }
 
     /// The area under the page title.
@@ -465,8 +432,6 @@ impl Model {
         match self.section {
             SEC_SYSTEM => self.system.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_SOUND => self.sound.as_ref().map_or(0.0, |p| p.content_height()),
-            SEC_NETWORK => self.network.as_ref().map_or(0.0, |p| p.content_height()),
-
             SEC_DISPLAY => self
                 .display
                 .as_ref()
@@ -476,9 +441,6 @@ impl Model {
                 .storage
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
-
-
-
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -519,7 +481,6 @@ impl Model {
                 .filter_map(|r| r.icon.clone())
                 .collect(),
             (SEC_SOUND, _, Some(s)) => s.icon_paths(),
-
             _ => return,
         };
         for p in paths {
@@ -687,14 +648,7 @@ impl Model {
             _ if !self.page_area(size).contains(x, y)
                 && matches!(
                     self.section,
-                    SEC_SYSTEM
-                        | SEC_DISPLAY
-                        | SEC_SOUND
-                        | SEC_INPUT
-                        | SEC_STORAGE
-
-                        | SEC_NETWORK
-                        | SEC_PERSONAL
+                    SEC_SYSTEM | SEC_DISPLAY | SEC_SOUND | SEC_INPUT | SEC_STORAGE | SEC_PERSONAL
                 ) =>
             {
                 None
@@ -709,19 +663,11 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Sound),
-            SEC_NETWORK => self
-                .network
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Net),
-
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Personal),
-
-
             SEC_STORAGE => self
                 .storage
                 .as_ref()
@@ -787,9 +733,23 @@ impl Model {
                 return true;
             }
             Hit::Sound(sound_page::Hit::Link(i)) => {
-                if let Err(e) = crow_win32::shell::open(sound_page::LINKS[i].1) {
-                    self.note = Some((format!("Can't open it: {}", e.message()), true));
-                }
+                self.note = sound_page::LINKS[i].1.run(win);
+                return true;
+            }
+            Hit::Storage(storage_page::Hit::Link(i)) => {
+                self.note = storage_page::LINKS[i].1.run(win);
+                return true;
+            }
+            Hit::Input(input_page::Hit::Link(i)) => {
+                self.note = input_page::LINKS[i].1.run(win);
+                return true;
+            }
+            Hit::Screen(display_page::Hit::Link(i)) => {
+                self.note = display_page::LINKS[i].1.run(win);
+                return true;
+            }
+            Hit::Screen(display_page::Hit::Scale) => {
+                go(win, SEC_ACCESS);
                 return true;
             }
             Hit::Sound(h) => {
@@ -798,9 +758,6 @@ impl Model {
                 }
                 return true;
             }
-
-
-
             Hit::Storage(h) => {
                 if let Some(p) = &mut self.storage {
                     let (note, armed) = p.apply(h);
@@ -830,29 +787,12 @@ impl Model {
                 return true;
             }
             Hit::Personal(personal_page::Hit::Link(i)) => {
-                if let Err(e) = crow_win32::shell::open(personal_page::LINKS[i].1) {
-                    self.note = Some((format!("Can't open it: {}", e.message()), true));
-                }
+                self.note = personal_page::LINKS[i].1.run(win);
                 return true;
             }
             Hit::Personal(h) => {
                 if let Some(p) = &mut self.personal {
                     self.note = p.apply(h, &self.renderer);
-                }
-                return true;
-            }
-            Hit::Net(network_page::Hit::Link(i)) => {
-                if let Err(e) = crow_win32::shell::open(network_page::LINKS[i].1) {
-                    self.note = Some((format!("Can't open it: {}", e.message()), true));
-                }
-                return true;
-            }
-            Hit::Net(network_page::Hit::Copy(i)) => {
-                if let Some(text) = self.network.as_ref().and_then(|p| p.details(i)) {
-                    match crow_win32::clipboard::set_text(win, &text) {
-                        Ok(()) => self.net_copied = Some(i),
-                        Err(e) => self.note = Some((format!("Can't copy: {}", e.message()), true)),
-                    }
                 }
                 return true;
             }
@@ -1059,7 +999,6 @@ impl Model {
                     }
                 }
             }
-
             SEC_PERSONAL => {
                 if let Some(p) = &self.personal {
                     let hover = match self.hover {
@@ -1070,9 +1009,6 @@ impl Model {
                     c.clip(self.page_area(size), |c| p.draw(c, area, hover));
                 }
             }
-
-
-
             SEC_STORAGE => {
                 if let Some(p) = &self.storage {
                     let hover = match self.hover {
@@ -1101,26 +1037,6 @@ impl Model {
                     };
                     let (area, fixed) = (self.scrolled_area(size), self.page_area(size));
                     c.clip(fixed, |c| p.draw(c, area, fixed, hover));
-                }
-            }
-            SEC_NETWORK => {
-                if let Some(p) = &self.network {
-                    let hover = match self.hover {
-                        Some(Hit::Net(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| {
-                        p.draw(c, area, hover, self.net_copied)
-                    });
-                    if self.note.is_none() {
-                        c.text(
-                            &utf16(&p.summary()),
-                            &self.st.row_sub,
-                            Rect::new(x, h - 40.0, w - x - PAD, 30.0),
-                            MUTED,
-                        );
-                    }
                 }
             }
             SEC_APPS => {
@@ -1346,9 +1262,6 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
-
-
-
             storage_page::READY => {
                 if let Some(p) = &mut self.model.storage
                     && let Some(note) = p.poll()
@@ -1515,12 +1428,6 @@ impl WindowHandler for App {
                                 p.refresh();
                             }
                         }
-                        SEC_NETWORK => {
-                            if let Some(p) = &mut self.model.network {
-                                p.refresh();
-                            }
-                        }
-
                         SEC_PERSONAL => {
                             if let Some(p) = &mut self.model.personal {
                                 p.refresh();
@@ -1655,6 +1562,9 @@ fn main() -> ExitCode {
         // As well, by other pages.
         [flag, date, time] if flag == "--set-clock" => {
             std::process::exit(time_page::set_command(date, time) as i32);
+        }
+        [flag, index, to] if flag == "--dns" => {
+            std::process::exit(network_page::dns_command(index, to) as i32);
         }
         [flag] if flag == "--sync-clock" => std::process::exit(time_page::sync_command() as i32),
         [flag, ids] if flag == "--install-updates" => {

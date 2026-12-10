@@ -328,6 +328,10 @@ impl Source for BackgroundPage {
         self.take()
     }
 
+    fn busy(&self) -> bool {
+        self.changing.is_some()
+    }
+
     fn groups(&mut self) -> Vec<Group> {
         self.take();
         let found = match &self.found {

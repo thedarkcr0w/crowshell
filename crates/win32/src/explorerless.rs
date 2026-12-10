@@ -81,6 +81,27 @@ const OTHERS: [(&str, &str); 16] = [
     ("shell:connectionsfolder", "network"),
 ];
 
+/// What `control.exe` can be told that is a window of its own.
+const CONTROLS: [&str; 5] = [
+    "mouse",
+    "keyboard",
+    "international",
+    "date/time",
+    "userpasswords2",
+];
+
+/// The other things it can be told.
+const CONTROL_PAGES: [(&str, &str); 8] = [
+    ("printers", "printers"),
+    ("fonts", "fonts"),
+    ("desktop", "personalization"),
+    ("color", "personalization"),
+    ("netconnections", "network"),
+    ("update", "windows-update"),
+    ("/name microsoft.networkandsharingcenter", "network"),
+    ("/name microsoft.programsandfeatures", "apps"),
+];
+
 /// What to run instead: one of CrowShell's programs and its command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instead {
@@ -123,6 +144,18 @@ fn instead(program: &str, args: &str, is_dir: impl Fn(&str) -> bool) -> Option<I
         && args.trim().is_empty()
     {
         return Some(Instead::settings(page));
+    }
+    if matches!(name, "control" | "control.exe") {
+        let a = args.trim().to_ascii_lowercase();
+        if CONTROLS.contains(&a.as_str()) {
+            return None;
+        }
+        if a.contains(".cpl") {
+            let page = a.split(',').next().unwrap_or_default();
+            return instead(page, "", is_dir);
+        }
+        let found = CONTROL_PAGES.iter().find(|(p, _)| a.starts_with(p));
+        return Some(Instead::settings(found.map_or("system", |f| f.1)));
     }
     if matches!(name, "explorer" | "explorer.exe") && !args.trim().is_empty() {
         // "/select,"C:\x\y.txt"" or "C:\x"; with nothing after it, Explorer itself is wanted.
@@ -220,6 +253,14 @@ mod tests {
             Some("network")
         );
         assert_eq!(of("control.exe", "main.cpl"), None);
+        assert_eq!(of("control", "keyboard"), None);
+        let page_of = |args| of("control.exe", args).map(|i| i.1);
+        assert_eq!(page_of("printers").as_deref(), Some("printers"));
+        assert_eq!(page_of("ncpa.cpl,,1").as_deref(), Some("network"));
+        assert_eq!(
+            page_of("/name Microsoft.Anything").as_deref(),
+            Some("system")
+        );
         // Those that are windows of their own work without Explorer.
         assert_eq!(page("mmsys.cpl"), None);
     }

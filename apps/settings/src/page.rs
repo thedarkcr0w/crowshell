@@ -25,6 +25,10 @@ pub trait Page {
     fn woke(&mut self) -> Note {
         None
     }
+    /// It is in the middle of something, and is kept when another page is shown.
+    fn busy(&self) -> bool {
+        false
+    }
     /// Height of the whole page, for scrolling.
     fn height(&self, area: Rect) -> f32;
     /// What is at a point; `area` is scrolled.
@@ -43,6 +47,32 @@ pub trait Page {
     }
     /// `view` is the part of the window the page shows in.
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>);
+}
+
+/// What a link at the end of a page does.
+#[derive(Clone, Copy)]
+pub enum Act {
+    /// Shows another section.
+    Go(usize),
+    /// Starts a program of Windows' that needs no Explorer.
+    Run(&'static str),
+    /// Opens a page of Control Panel that needs no Explorer.
+    Panel(&'static str),
+}
+
+impl Act {
+    pub fn run(self, win: Win) -> Note {
+        let r = match self {
+            Act::Go(s) => {
+                crate::go(win, s);
+                return None;
+            }
+            Act::Run(p) => crow_win32::shell::run(p, ""),
+            Act::Panel(p) => crow_win32::shell::control_panel(p),
+        };
+        r.err()
+            .map(|e| (format!("Can't open it: {}", e.message()), true))
+    }
 }
 
 // --- Work off the window's thread -------------------------------------------------------------
@@ -483,6 +513,10 @@ pub trait Source {
     fn woke(&mut self) -> Note {
         None
     }
+    /// As [`Page::busy`].
+    fn busy(&self) -> bool {
+        false
+    }
     fn groups(&mut self) -> Vec<Group>;
     /// Button, switch, text box or choice `id` was clicked.
     fn click(&mut self, id: usize, win: Win) -> Note;
@@ -772,6 +806,10 @@ impl<S: Source> Page for ListPage<S> {
         let note = self.source.woke();
         self.reload();
         note
+    }
+
+    fn busy(&self) -> bool {
+        self.source.busy()
     }
 
     fn height(&self, area: Rect) -> f32 {

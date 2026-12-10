@@ -14,12 +14,13 @@
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    AudioSessionStateActive, DEVICE_STATE_ACTIVE, EDataFlow, IAudioSessionControl2,
+    AudioSessionStateActive, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl2,
     IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
-    eCapture, eMultimedia, eRender,
+    PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, eCapture, eCommunications, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
+use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::Interface;
 
 #[derive(Clone, Debug)]
@@ -29,6 +30,10 @@ pub struct Device {
     pub name: String,
     pub output: bool,
     pub default: bool,
+    /// The one calls use.
+    pub calls: bool,
+    /// "24 bit, 48 kHz, 2 channels".
+    pub format: Option<String>,
     /// Master level 0..=1 and mute; `None` when the device gives no volume control.
     pub volume: Option<(f32, bool)>,
 }
@@ -87,7 +92,8 @@ pub fn devices() -> crate::Result<Vec<Device>> {
     let en = enumerator()?;
     let mut out = Vec::new();
     for (flow, output) in [(eRender, true), (eCapture, false)] {
-        let default = default_id(&en, flow);
+        let default = default_id(&en, flow, eMultimedia);
+        let calls = default_id(&en, flow, eCommunications);
         // SAFETY: plain enumeration on a live enumerator.
         let col = unsafe { en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)? };
         // SAFETY: as above.
@@ -110,6 +116,8 @@ pub fn devices() -> crate::Result<Vec<Device>> {
             });
             group.push(Device {
                 default: default.as_ref() == Some(&id),
+                calls: calls.as_ref() == Some(&id),
+                format: format_of(&d),
                 name: name_of(&d).unwrap_or_else(|| "Audio device".into()),
                 id,
                 output,
@@ -122,10 +130,43 @@ pub fn devices() -> crate::Result<Vec<Device>> {
     Ok(out)
 }
 
-fn default_id(en: &IMMDeviceEnumerator, flow: EDataFlow) -> Option<String> {
+fn default_id(en: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
     // SAFETY: a live enumerator; no default device returns an error.
-    let d = unsafe { en.GetDefaultAudioEndpoint(flow, eMultimedia) }.ok()?;
+    let d = unsafe { en.GetDefaultAudioEndpoint(flow, role) }.ok()?;
     id_of(&d)
+}
+
+/// What the device is set to play or record as.
+/// <https://learn.microsoft.com/en-us/windows/win32/coreaudio/pkey-audioengine-deviceformat>
+fn format_of(d: &IMMDevice) -> Option<String> {
+    // SAFETY: read-only property store; the PROPVARIANT is freed once. A blob holds its size
+    // and data; a WAVEFORMATEX is read from it only when it is large enough.
+    unsafe {
+        let store = d.OpenPropertyStore(STGM_READ).ok()?;
+        let mut v = store.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
+        let inner = &v.Anonymous.Anonymous;
+        let mut text = None;
+        if inner.vt == VT_BLOB {
+            let blob = inner.Anonymous.blob;
+            if blob.cbSize as usize >= size_of::<WAVEFORMATEX>() && !blob.pBlobData.is_null() {
+                let f = blob.pBlobData.cast::<WAVEFORMATEX>().read_unaligned();
+                let (bits, rate, n) = (f.wBitsPerSample, f.nSamplesPerSec, f.nChannels);
+                text = Some(format_text(bits, rate, n));
+            }
+        }
+        let _ = PropVariantClear(&mut v);
+        text
+    }
+}
+
+fn format_text(bits: u16, rate: u32, channels: u16) -> String {
+    let khz = rate as f32 / 1000.0;
+    let channels = match channels {
+        1 => "mono".to_string(),
+        2 => "stereo".to_string(),
+        n => format!("{n} channels"),
+    };
+    format!("{bits} bit, {khz} kHz, {channels}")
 }
 
 fn device(id: &str) -> crate::Result<IMMDevice> {
@@ -162,6 +203,15 @@ const SET_DEFAULT_ENDPOINT_SLOT: usize = 13;
 /// does). Uses the undocumented IPolicyConfig (ADR-0005); fails cleanly if Windows no longer
 /// offers it, and the caller then opens Windows' Sound settings.
 pub fn set_default(id: &str) -> crate::Result<()> {
+    set_roles(id, &[0, 1]) // eConsole, eMultimedia
+}
+
+/// Makes `id` the device calls use.
+pub fn set_default_for_calls(id: &str) -> crate::Result<()> {
+    set_roles(id, &[2]) // eCommunications
+}
+
+fn set_roles(id: &str, roles: &[i32]) -> crate::Result<()> {
     use windows::core::{HRESULT, IUnknown, PCWSTR};
     let w = crate::wide(id);
     // SAFETY: COM is initialized on this thread. The object is created and queried for the
@@ -179,9 +229,8 @@ pub fn set_default(id: &str) -> crate::Result<()> {
         let vtbl = *(raw as *const *const usize);
         type SetDefault = unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, i32) -> HRESULT;
         let f: SetDefault = core::mem::transmute(*vtbl.add(SET_DEFAULT_ENDPOINT_SLOT));
-        for role in [0, 1] {
-            // eConsole = 0, eMultimedia = 1
-            f(policy.as_raw(), PCWSTR(w.as_ptr()), role).ok()?;
+        for role in roles {
+            f(policy.as_raw(), PCWSTR(w.as_ptr()), *role).ok()?;
         }
     }
     Ok(())
@@ -315,6 +364,12 @@ mod tests {
                 .iter()
                 .any(|d| d.output && d.default && d.id == cur.id)
         );
+    }
+
+    #[test]
+    fn writes_formats() {
+        assert_eq!(format_text(24, 48_000, 2), "24 bit, 48 kHz, stereo");
+        assert_eq!(format_text(16, 44_100, 8), "16 bit, 44.1 kHz, 8 channels");
     }
 
     #[test]

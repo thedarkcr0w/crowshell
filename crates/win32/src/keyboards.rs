@@ -153,7 +153,10 @@ fn change(function_name: PCSTR, id: &str, flags: u32) -> crate::Result<()> {
     let f = function(function_name).ok_or_else(|| failed("Windows has no such function"))?;
     let w = crate::wide(id);
     // SAFETY: the documented signature: a NUL-terminated string and flags.
-    let ok = unsafe { core::mem::transmute::<_, Change>(f)(PCWSTR(w.as_ptr()), flags) };
+    let ok = unsafe {
+        let f: Change = core::mem::transmute(f);
+        f(PCWSTR(w.as_ptr()), flags)
+    };
     match ok.as_bool() {
         true => Ok(()),
         false => Err(failed("Windows refused it")),

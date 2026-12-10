@@ -103,9 +103,11 @@ impl Source for DefaultsPage {
             );
             let Some((_, programs)) = open else { continue };
             let id = k.chosen.as_ref().map(|h| h.id.as_str());
-            rows.extend(programs.iter().enumerate().map(|(p, h)| {
-                Row::pick(&h.name, id == Some(h.id.as_str()), PICK + 100 * t + p)
-            }));
+            rows.extend(
+                programs.iter().enumerate().map(|(p, h)| {
+                    Row::pick(&h.name, id == Some(h.id.as_str()), PICK + 100 * t + p)
+                }),
+            );
             let text = format!("As Windows does ({windows})");
             rows.push(Row::pick(text, id.is_none(), PICK + 100 * t + WINDOWS));
         }

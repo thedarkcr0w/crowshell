@@ -137,7 +137,10 @@ fn assoc_of(target: &str) -> Option<String> {
         return Some("mailto".into());
     }
     let local = target.get(1..3) == Some(":\\") || target.starts_with("\\\\");
-    let ext = Path::new(&lower).extension()?.to_string_lossy().into_owned();
+    let ext = Path::new(&lower)
+        .extension()?
+        .to_string_lossy()
+        .into_owned();
     local.then(|| format!(".{ext}"))
 }
 

@@ -9,6 +9,8 @@ use crow_theme::window::{BORDER, CARD, CARD_HOVER};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, GREEN, MUTED, TEXT};
 use crow_win32::sound::{self, AppSession, Device};
 
+use crate::page::Act;
+
 const ROW_H: f32 = 56.0;
 const HEAD_H: f32 = 40.0;
 const GAP: f32 = 6.0;
@@ -22,12 +24,14 @@ pub enum Hit {
     Link(usize),
     /// "Make default" on a device row.
     MakeDefault(usize),
+    /// "Use for calls" on a device row.
+    Calls(usize),
 }
 
-pub const LINKS: [(&str, &str); 3] = [
-    ("Sound settings", "ms-settings:sound"),
-    ("Volume mixer", "ms-settings:apps-volume"),
-    ("More sound settings", "mmsys.cpl"),
+pub const LINKS: [(&str, Act); 3] = [
+    ("Format, balance and enhancements", Act::Panel("mmsys.cpl")),
+    ("Microphones", Act::Panel("mmsys.cpl,,1")),
+    ("Windows' sounds", Act::Panel("mmsys.cpl,,2")),
 ];
 
 enum Line {
@@ -151,6 +155,10 @@ impl SoundPage {
         Rect::new(row.x + 50.0, row.y + 29.0, 96.0, 20.0)
     }
 
+    fn for_calls(row: Rect) -> Rect {
+        Rect::new(row.x + 150.0, row.y + 29.0, 100.0, 20.0)
+    }
+
     fn mute_button(row: Rect) -> Rect {
         Rect::new(row.right() - 52.0, row.y + (ROW_H - 36.0) / 2.0, 36.0, 36.0)
     }
@@ -180,6 +188,12 @@ impl SoundPage {
                 && Self::make_default(r).contains(x, y)
             {
                 return Some(Hit::MakeDefault(i));
+            }
+            if let Some(Line::Device(d)) = lines.get(i)
+                && !self.devices[*d].calls
+                && Self::for_calls(r).contains(x, y)
+            {
+                return Some(Hit::Calls(i));
             }
         }
         self.links(area)
@@ -230,7 +244,15 @@ impl SoundPage {
                 }
                 _ => Ok(()),
             },
-            Hit::Link(_) => Ok(()),
+            Hit::Calls(i) => match lines.get(i) {
+                Some(Line::Device(d)) => {
+                    let r = sound::set_default_for_calls(&self.devices[*d].id);
+                    self.refresh();
+                    r
+                }
+                _ => Ok(()),
+            },
+            Hit::Link(_) => Ok(()), // `main` goes there
         };
         r.err().map(|e| format!("Can't change it: {}", e.message()))
     }
@@ -290,6 +312,7 @@ impl SoundPage {
                         d.volume,
                         hover,
                     );
+                    self.draw_device(c, Rect::new(area.x, y, area.w, ROW_H), i, d, hover);
                 }
                 Line::App(a) => {
                     let a = &self.apps[*a];
@@ -329,6 +352,23 @@ impl SoundPage {
             };
             c.fill_round_rect(*r, 10.0, bg);
             c.text(&utf16(LINKS[i].0), &self.st.link, *r, TEXT);
+        }
+    }
+
+    /// What a device's row says besides its name and whether it is the default.
+    fn draw_device(&self, c: &mut Canvas<'_>, r: Rect, i: usize, d: &Device, hover: Option<Hit>) {
+        let at = Self::for_calls(r);
+        let (text, color) = match (d.calls, hover == Some(Hit::Calls(i))) {
+            (true, _) => ("Calls use it", GREEN),
+            (false, true) => ("Use for calls", TEXT),
+            (false, false) => ("Use for calls", ACCENT),
+        };
+        let line = Rect::new(at.x, at.y, at.w, 18.0);
+        c.text(&utf16(text), &self.st.sub, line, color);
+        if let Some(f) = &d.format {
+            let w = Self::slider(r).x - line.right() - 70.0;
+            let line = Rect::new(line.right(), line.y, w.max(0.0), 18.0);
+            c.text(&utf16(f), &self.st.sub, line, MUTED);
         }
     }
 

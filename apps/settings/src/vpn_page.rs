@@ -218,6 +218,10 @@ impl Source for VpnPage {
         self.take()
     }
 
+    fn busy(&self) -> bool {
+        self.doing.is_some()
+    }
+
     fn groups(&mut self) -> Vec<Group> {
         self.take();
         let mut rows = Vec::new();

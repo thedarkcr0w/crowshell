@@ -243,6 +243,10 @@ impl Source for UpdatePage {
         self.take()
     }
 
+    fn busy(&self) -> bool {
+        self.progress.is_some()
+    }
+
     fn groups(&mut self) -> Vec<Group> {
         self.take();
         let mut top = vec![self.top()];

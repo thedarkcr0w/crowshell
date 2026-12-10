@@ -38,6 +38,8 @@ impl Kind {
 
 #[derive(Clone, Debug)]
 pub struct Adapter {
+    /// Its interface index, 0 without IPv4.
+    pub index: u32,
     /// "Ethernet", "Wi-Fi 2" ...
     pub name: String,
     /// The hardware's description ("Realtek Gaming 2.5GbE Family Controller").
@@ -155,6 +157,8 @@ pub fn list() -> Vec<Adapter> {
             }
             let up = a.OperStatus.0 == 1; // IfOperStatusUp
             out.push(Adapter {
+                // SAFETY: the union holds the length and the index in every variant.
+                index: unsafe { a.Anonymous1.Anonymous.IfIndex },
                 name: s(a.FriendlyName),
                 description: s(a.Description),
                 kind: k,
