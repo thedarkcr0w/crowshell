@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, POINT, RECT, 
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1DCRenderTarget,
-    ID2D1DeviceContext, ID2D1SolidColorBrush,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -22,9 +22,10 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HGDIOBJ, ReleaseDC, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
-use windows::core::Interface;
 
-use crate::{Bitmaps, Canvas, Color, Frame, Renderer, Result, premultiplied_bgra};
+use crate::{
+    Bitmaps, Canvas, Color, Frame, Renderer, Result, clear, device_of, premultiplied_bgra,
+};
 
 /// A memory DC with a selected top-down 32-bit DIB section.
 struct Dib {
@@ -183,7 +184,6 @@ impl LayeredSurface {
     /// drawing it left in the Direct2D device, which all of a thread's surfaces share (the
     /// emoji picker's glyphs alone are tens of megabytes; the others make again what they need
     /// at their next frame). Make a new surface when the window shows again.
-    /// <https://learn.microsoft.com/en-us/windows/win32/api/d2d1_1/nf-d2d1_1-id2d1device-clearresources>
     pub fn put_away(mut self) {
         self.dib = None;
         if let Some(at) = self.last
@@ -197,17 +197,10 @@ impl LayeredSurface {
             };
             let _ = self.update(pixel); // only the memory is at stake
         }
-        let Some(t) = self.target.take() else { return };
-        // SAFETY: a live render target; the device is a counted reference that outlives it. A
-        // target that has no device context (none since Windows 8) is left as it is.
-        unsafe {
-            let device =
-                t.rt.cast::<ID2D1DeviceContext>()
-                    .and_then(|dc| dc.GetDevice());
+        if let Some(t) = self.target.take() {
+            let device = device_of(&t.rt);
             drop(t); // the target's own resources first
-            if let Ok(device) = device {
-                device.ClearResources(0);
-            }
+            clear(device);
         }
     }
 

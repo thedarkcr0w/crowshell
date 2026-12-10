@@ -3,12 +3,18 @@
 //! to the top. Only pinned text is saved (`%LOCALAPPDATA%\CrowShell\clipboard-pins.txt`); the
 //! rest lives in memory and is gone when the dock exits. The clipboard reader skips what apps
 //! mark private (see `crow_win32::clipboard::read`).
+//!
+//! Pictures are kept compressed: the clipboard has them as plain pixels, 15 MB for a screenshot
+//! at 2560 x 1440, and thirty of those would be most of what the dock uses.
 
+use std::hash::{DefaultHasher, Hasher};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crow_render::Pixels;
 use crow_win32::clipboard::Clip;
+use crow_win32::compress;
 
 /// Unpinned items kept.
 pub const MAX: usize = 30;
@@ -19,12 +25,75 @@ const THUMB_H: u32 = 180;
 pub enum Content {
     Text(String),
     Image {
-        dib: Rc<Vec<u8>>,
+        dib: Arc<Picture>,
         width: u32,
         height: u32,
         /// A small premultiplied copy for the list; `None` for bitmaps we cannot read.
         thumb: Option<Rc<Pixels>>,
     },
+}
+
+/// A copied picture's `CF_DIB` bytes.
+pub struct Picture {
+    len: usize,
+    hash: u64,
+    stored: Mutex<Stored>,
+}
+
+enum Stored {
+    Plain(Arc<Vec<u8>>),
+    Packed(Vec<u8>),
+}
+
+/// Smaller pictures are not worth a thread.
+const PACK_FROM: usize = 64 * 1024;
+
+fn hash(dib: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write(dib);
+    h.finish()
+}
+
+impl Picture {
+    /// Keeps `dib`, and compresses it on a thread of its own.
+    fn new(dib: Vec<u8>, hash: u64) -> Arc<Self> {
+        let plain = Arc::new(dib);
+        let picture = Arc::new(Self {
+            len: plain.len(),
+            hash,
+            stored: Mutex::new(Stored::Plain(plain.clone())),
+        });
+        if picture.len >= PACK_FROM {
+            let keep = picture.clone();
+            let spawned = std::thread::Builder::new()
+                .name("clip-pack".into())
+                .spawn(move || {
+                    if let Some(packed) = compress::pack(&plain)
+                        && let Ok(mut stored) = keep.stored.lock()
+                    {
+                        *stored = Stored::Packed(packed);
+                    }
+                });
+            if let Err(e) = spawned {
+                eprintln!("clipboard picture stays uncompressed: {e}");
+            }
+        }
+        picture
+    }
+
+    /// The bytes as they were copied.
+    pub fn bytes(&self) -> Option<Arc<Vec<u8>>> {
+        match &*self.stored.lock().ok()? {
+            Stored::Plain(p) => Some(p.clone()),
+            Stored::Packed(p) => compress::unpack(p, self.len).map(Arc::new),
+        }
+    }
+
+    fn is(&self, dib: &[u8], its_hash: u64) -> bool {
+        self.len == dib.len()
+            && self.hash == its_hash
+            && self.bytes().is_some_and(|b| b.as_slice() == dib)
+    }
 }
 
 #[derive(Clone)]
@@ -51,9 +120,13 @@ impl History {
 
     /// Adds what was copied; true when the list changed.
     pub fn add(&mut self, clip: Clip) -> bool {
+        let picture_hash = match &clip {
+            Clip::Dib(dib) => hash(dib),
+            Clip::Text(_) => 0,
+        };
         let same = self.items.iter().position(|i| match (&i.content, &clip) {
             (Content::Text(a), Clip::Text(b)) => a == b,
-            (Content::Image { dib, .. }, Clip::Dib(b)) => dib.as_slice() == b.as_slice(),
+            (Content::Image { dib, .. }, Clip::Dib(b)) => dib.is(b, picture_hash),
             _ => false,
         });
         if let Some(pos) = same {
@@ -68,7 +141,7 @@ impl History {
                 let (width, height) = dib_size(&dib).unwrap_or((0, 0));
                 let thumb = decode_dib(&dib, THUMB_W, THUMB_H).map(Rc::new);
                 Content::Image {
-                    dib: Rc::new(dib),
+                    dib: Picture::new(dib, picture_hash),
                     width,
                     height,
                     thumb,
@@ -333,5 +406,31 @@ mod tests {
         assert!(!h.add(Clip::Dib(d)), "the same picture is not added twice");
         assert_eq!(h.view("image").len(), 1);
         assert_eq!(h.view("text").len(), 0);
+    }
+
+    #[test]
+    fn pictures_are_kept_small_and_come_back_whole() {
+        let d = dib(640, 360, [200, 10, 20]);
+        let mut h = History::new();
+        h.add(Clip::Dib(d.clone()));
+        let Content::Image { dib: kept, .. } = &h.view("")[0].content else {
+            panic!("picture expected");
+        };
+        let kept = kept.clone();
+        let packed = |p: &Picture| match &*p.stored.lock().unwrap() {
+            Stored::Plain(_) => None,
+            Stored::Packed(p) => Some(p.len()),
+        };
+        let start = Instant::now();
+        while packed(&kept).is_none() && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(packed(&kept).is_some_and(|n| n < d.len() / 10));
+        assert_eq!(kept.bytes().unwrap().as_slice(), d.as_slice());
+        assert!(!h.add(Clip::Dib(d)), "still the same picture");
+        assert!(
+            h.add(Clip::Dib(dib(640, 360, [200, 10, 21]))),
+            "another of the same size"
+        );
     }
 }

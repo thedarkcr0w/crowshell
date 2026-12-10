@@ -65,6 +65,24 @@ fn norm(a: (f32, f32), b: (f32, f32)) -> Rect {
     )
 }
 
+/// The frozen screen with the image drawn from it, for a monitor at `d` DPI.
+fn shot(r: &Renderer, px: Bgra, d: u32) -> crow_render::Result<(Bgra, Image)> {
+    let (width, height) = (px.width, px.height);
+    // The pixels (15 MB of them at 2560 x 1440) are lent, not copied.
+    let pixels = Pixels {
+        width,
+        height,
+        data: px.data,
+    };
+    let image = r.image_from_pixels(&pixels, d as f32)?;
+    let px = Bgra {
+        width,
+        height,
+        data: pixels.data,
+    };
+    Ok((px, image))
+}
+
 /// Copies the part of `src` inside `r` (pixels, clamped).
 fn crop(src: &Bgra, r: PxRect) -> Option<Bgra> {
     let l = r.left.clamp(0, src.width as i32) as usize;
@@ -147,19 +165,11 @@ impl Snip {
         };
         win.place(req.monitor, true);
         let d = win.dpi();
-        let image = self.renderer.image_from_pixels(
-            &Pixels {
-                width: px.width,
-                height: px.height,
-                data: px.data.clone(),
-            },
-            d as f32,
-        );
-        let Ok(image) = image else {
+        let Ok(shot) = shot(&self.renderer, px, d) else {
             eprintln!("screenshot: could not make the picture");
             return;
         };
-        self.shot = Some((px, image));
+        self.shot = Some(shot);
         // Windows to offer under the cursor: visible bounds, topmost first, on this monitor.
         let m = req.monitor;
         self.windows = crow_win32::toplevel::enumerate()
@@ -183,7 +193,9 @@ impl Snip {
         self.drag = None;
         self.visible = true;
         if self.surface.is_none() {
-            self.surface = Some(Surface::new(win, Backend::Hardware));
+            // In software: a frame takes 4 ms at 2560 x 1440, and the graphics driver, once
+            // loaded, would keep 50 MB and 20 threads in the dock for good.
+            self.surface = Some(Surface::new(win, Backend::Software));
         }
         if !win.show_and_activate() {
             eprintln!("screenshot: activation refused");
@@ -199,6 +211,9 @@ impl Snip {
         win.release_capture();
         win.set_visible(false);
         self.shot = None;
+        if let Some(s) = self.surface.take() {
+            s.put_away();
+        }
         self.windows.clear();
         self.drag = None;
         if notify && let Some(to) = self.reply_to {
@@ -217,6 +232,14 @@ impl Snip {
     /// The window under the cursor (topmost first).
     fn window_at(&self, x: f32, y: f32) -> Option<Rect> {
         self.windows.iter().copied().find(|r| r.contains(x, y))
+    }
+
+    /// The part that will be taken, which stays bright: the drag, or the window under the cursor.
+    fn focus(&self) -> Option<Rect> {
+        match self.drag {
+            Some((a, b)) => Some(norm(a, b)),
+            None => self.window_at(self.cursor.0, self.cursor.1),
+        }
     }
 
     /// Copies and saves the part of the frozen screen in `r` (DIPs), then closes.
@@ -289,12 +312,7 @@ impl Snip {
             c.image(img, full, 1.0);
         }
         let dim = Color::rgba(0, 0, 0, 0.45);
-        // The part that will be taken stays bright: the drag, or the window under the cursor.
-        let focus = match self.drag {
-            Some((a, b)) => Some(norm(a, b)),
-            None => self.window_at(self.cursor.0, self.cursor.1),
-        };
-        match focus {
+        match self.focus() {
             Some(r) if r.w >= 1.0 && r.h >= 1.0 => {
                 c.fill_rect(Rect::new(0.0, 0.0, w, r.y), dim);
                 c.fill_rect(Rect::new(0.0, r.bottom(), w, h - r.bottom()), dim);
@@ -377,11 +395,15 @@ impl WindowHandler for Snip {
             }
             WM_MOUSEMOVE => {
                 let p = Self::point(win, &m);
+                let before = self.focus();
                 self.cursor = p;
                 if let Some((a, _)) = self.drag {
                     self.drag = Some((a, p));
                 }
-                win.invalidate();
+                // Nothing else follows the cursor.
+                if self.focus() != before {
+                    win.invalidate();
+                }
                 Some(0)
             }
             WM_LBUTTONUP => {
@@ -423,15 +445,7 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let image = s.renderer.image_from_pixels(
-        &Pixels {
-            width: px.width,
-            height: px.height,
-            data: px.data.clone(),
-        },
-        d as f32,
-    )?;
-    s.shot = Some((px, image));
+    s.shot = Some(shot(&s.renderer, px, d)?);
     s.dpi_scale = d as f32 / 96.0;
     let size = (
         dpi::to_dips(m.monitor.width(), d),

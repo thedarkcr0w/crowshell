@@ -37,7 +37,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap,
-    ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -364,6 +365,22 @@ impl TextStyle {
 fn next_image_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The Direct2D device behind a target: the factory's, shared by all its targets.
+fn device_of(rt: &ID2D1RenderTarget) -> Option<ID2D1Device> {
+    let dc = rt.cast::<ID2D1DeviceContext>().ok()?;
+    // SAFETY: a live device context; its device is a counted reference.
+    unsafe { dc.GetDevice() }.ok()
+}
+
+/// Frees what the device keeps from drawing (glyphs, gradients, vertices) to use again.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/d2d1_1/nf-d2d1_1-id2d1device-clearresources>
+fn clear(device: Option<ID2D1Device>) {
+    if let Some(d) = device {
+        // SAFETY: a live device, on the thread that draws with it.
+        unsafe { d.ClearResources(0) };
+    }
 }
 
 fn premultiplied_bgra() -> D2D1_PIXEL_FORMAT {

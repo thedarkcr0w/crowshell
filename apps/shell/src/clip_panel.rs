@@ -268,6 +268,7 @@ impl Panel {
             if let Some(s) = self.surface.take() {
                 s.put_away();
             }
+            self.thumbs.clear(); // made again from the history
             // Thumbnails of items no longer in the history go.
             let history = self.history.borrow();
             self.thumbs.retain(|id, _| history.get(*id).is_some());

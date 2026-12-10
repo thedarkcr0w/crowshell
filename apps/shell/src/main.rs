@@ -1865,9 +1865,10 @@ impl App {
         let content = self.clip.borrow().get(id).map(|i| i.content.clone());
         let r = match content {
             Some(clip_history::Content::Text(t)) => crow_win32::clipboard::set_text(win, &t),
-            Some(clip_history::Content::Image { dib, .. }) => {
-                crow_win32::clipboard::set_dib(win, &dib)
-            }
+            Some(clip_history::Content::Image { dib, .. }) => match dib.bytes() {
+                Some(dib) => crow_win32::clipboard::set_dib(win, &dib),
+                None => return,
+            },
             None => return,
         };
         if let Err(e) = r {

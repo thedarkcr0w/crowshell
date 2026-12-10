@@ -10,7 +10,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 
-use crate::{Backend, Bitmaps, Canvas, Color, Frame, Renderer, Result, premultiplied_bgra};
+use crate::{
+    Backend, Bitmaps, Canvas, Color, Frame, Renderer, Result, clear, device_of, premultiplied_bgra,
+};
 
 struct Target {
     bitmaps: Bitmaps,
@@ -45,6 +47,16 @@ impl Surface {
     /// Frames presented since creation. A static UI must not increase this.
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// Gives back what drawing a window that was just hidden took, also in the Direct2D device
+    /// that all of a thread's surfaces share. Make a new surface when the window shows again.
+    pub fn put_away(mut self) {
+        if let Some(t) = self.target.take() {
+            let device = device_of(&t.rt);
+            drop(t); // the target's own resources first
+            clear(device);
+        }
     }
 
     fn ensure_target(&mut self, r: &Renderer) -> Result<&Target> {

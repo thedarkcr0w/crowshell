@@ -16,6 +16,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod clock;
 pub mod com;
+pub mod compress;
 pub mod console;
 pub mod defaults;
 pub mod desktop_host;
