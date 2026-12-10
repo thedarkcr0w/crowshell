@@ -8,6 +8,8 @@
 //!   running, ending, turning off and deleting them.
 //! - **Disks** (Disk Management): partitions drawn to scale, how the disks are doing, names
 //!   and drive letters. Formatting and partitioning stay with Windows.
+//! - **Environment** (System Properties' environment variables): yours and the PC's, with
+//!   Path as a list.
 //!
 //! Every tool reads on worker threads, when it is opened and not before. Whatever changes
 //! something asks for a second click; whatever needs administrator rights says so, and the
@@ -23,6 +25,7 @@
 
 mod devices;
 mod disks;
+mod environment;
 mod events;
 mod kit;
 mod schedule;
@@ -62,7 +65,7 @@ const TIMER_DISARM: usize = 1;
 const TIMER_DEVICES: usize = 2;
 
 /// Glyph, title, other names for the command line.
-const TOOLS: [(char, &str, &[&str]); 4] = [
+const TOOLS: [(char, &str, &[&str]); 5] = [
     (
         '\u{E950}',
         "Devices",
@@ -83,11 +86,17 @@ const TOOLS: [(char, &str, &[&str]); 4] = [
         "Disks",
         &["diskmgmt", "diskmgmt.msc", "disk-management"],
     ),
+    (
+        '\u{E943}',
+        "Environment",
+        &["variables", "environment-variables", "path"],
+    ),
 ];
 const DEVICES: usize = 0;
 const EVENTS: usize = 1;
 const SCHEDULE: usize = 2;
 const DISKS: usize = 3;
+const ENVIRONMENT: usize = 4;
 
 /// Where a tool draws.
 #[derive(Clone, Copy)]
@@ -160,6 +169,7 @@ impl Model {
                 EVENTS => events::Events::new(r).map(|t| Box::new(t) as _),
                 SCHEDULE => schedule::Schedule::new(r).map(|t| Box::new(t) as _),
                 DISKS => Ok(Box::new(disks::Disks::new())),
+                ENVIRONMENT => Ok(Box::new(environment::Environment::new())),
                 _ => unreachable!(),
             };
             match made {
