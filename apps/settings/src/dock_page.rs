@@ -72,8 +72,9 @@ const FLASH_SHOWS: usize = 18;
 const END_TASK: usize = 19;
 const COLOR_PICKER: usize = 20;
 const FOLDERS: usize = 21;
+const WINDOWS_APPS: usize = 22;
 
-const SWITCHES: [Switch; 22] = [
+const SWITCHES: [Switch; 23] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -209,6 +210,13 @@ const SWITCHES: [Switch; 22] = [
         sub: "While Explorer is off: its window for \u{201C}Show in folder\u{201D} is closed, \
               and Files shows the folder",
         flag: |s| &mut s.folder_windows,
+    },
+    Switch {
+        glyph: '\u{E71D}',
+        title: "Windows' own apps in Start",
+        sub: "Task Manager, Control Panel and others that CrowShell has its own of. Off: they \
+              aren't found while Explorer is off",
+        flag: |s| &mut s.windows_apps,
     },
 ];
 
@@ -477,6 +485,8 @@ impl Source for DockPage {
             switch(&s, NO_EXPLORER),
             switch(&s, FOLDERS),
         ]);
+        let mut shell = self.sign_in.shell_rows(&s);
+        shell.push(switch(&s, WINDOWS_APPS));
 
         let mut apps = self.items.apps(&s);
         apps.extend([
@@ -534,6 +544,7 @@ impl Source for DockPage {
             ),
             Group::new("Colors", self.color_rows(&s)),
             Group::new("CrowShell", crowshell),
+            Group::new("Windows' own shell", shell),
         ]);
         groups
     }
@@ -657,7 +668,7 @@ impl Source for DockPage {
 }
 
 /// Saves the settings and tells the dock.
-fn save(s: &Settings) -> Note {
+pub(crate) fn save(s: &Settings) -> Note {
     if let Err(e) = s.save() {
         return Some((format!("Couldn't save the settings: {e}"), true));
     }

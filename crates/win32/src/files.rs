@@ -13,9 +13,10 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonStartup, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
-    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Startup, FOLDERID_Videos,
-    IShellItemImageFactory, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHFILEINFOW,
-    SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetKnownFolderPath, SIIGBF_ICONONLY,
+    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_ProgramFiles, FOLDERID_Startup,
+    FOLDERID_Videos, IShellItemImageFactory, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
+    SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetKnownFolderPath,
+    SIIGBF_ICONONLY,
 };
 use windows::core::PCWSTR;
 
@@ -41,11 +42,14 @@ pub enum Known {
     CommonPrograms,
     /// What is on everyone's desktop.
     PublicDesktop,
+    /// Where programs are that only an administrator may put there.
+    ProgramFiles,
 }
 
 fn folder_id(k: Known) -> &'static windows::core::GUID {
     match k {
         Known::Profile => &FOLDERID_Profile,
+        Known::ProgramFiles => &FOLDERID_ProgramFiles,
         Known::Desktop => &FOLDERID_Desktop,
         Known::Documents => &FOLDERID_Documents,
         Known::Downloads => &FOLDERID_Downloads,

@@ -42,9 +42,37 @@ pub fn installed(px: u32, mut each: impl FnMut(AppEntry)) -> crow_win32::Result<
         r => {
             eprintln!("app list: {r:?} after {n} apps; reading it in this process");
             // Apps already listed are skipped by whoever lists them.
-            shell::installed_apps(px, each)
+            everything(px, each)
         }
     }
+}
+
+/// Every installed app. Windows' list of them is kept by Explorer: while that doesn't run,
+/// what is installed is missing from it, and what was removed is still there. So the Start
+/// menu's folders are looked at, too.
+pub fn everything(px: u32, mut each: impl FnMut(AppEntry)) -> crow_win32::Result<()> {
+    let mut names = std::collections::HashSet::new();
+    shell::installed_apps(px, |a| {
+        let path = std::path::Path::new(&a.parsing);
+        if path.is_absolute() && !path.exists() {
+            return;
+        }
+        // One of Windows' may have the name of one of ours.
+        if !crow_win32::instead::stands_for_app(&a.parsing) {
+            names.insert(a.name.to_lowercase());
+        }
+        each(a);
+    })?;
+    for (name, parsing) in crate::programs::startable() {
+        if names.insert(name.to_lowercase()) {
+            each(AppEntry {
+                icon: crow_win32::files::icon(&parsing, px),
+                name,
+                parsing,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The apps that were installed the last time, with icons of `px` pixels: a `note` is the name,
@@ -189,7 +217,7 @@ pub fn from_helper(args: &[String], mut each: impl FnMut(AppEntry)) -> io::Resul
 pub fn write_list(px: u32) -> crow_win32::Result<i32> {
     let mut out = BufWriter::new(io::stdout().lock());
     let mut r = Ok(());
-    shell::installed_apps(px, |a| {
+    everything(px, |a| {
         if r.is_ok() {
             r = write(&mut out, &a);
         }

@@ -383,6 +383,8 @@ pub struct Settings {
     pub combine: Combine,
     /// The start menu in two columns instead of the launcher.
     pub classic_start: bool,
+    /// Start lists the apps of Windows' that CrowShell has its own of, also without Explorer.
+    pub windows_apps: bool,
     /// Win+R opens CrowShell's Run window instead of the launcher.
     pub run_box: bool,
     /// The clock shows seconds.
@@ -527,6 +529,7 @@ impl Default for Settings {
             labels: false,
             combine: Combine::default(),
             classic_start: false,
+            windows_apps: false,
             run_box: true,
             seconds: false,
             weeks: false,
@@ -781,6 +784,7 @@ impl Settings {
                 "dock.labels" => parse_bool(v).map(|b| s.labels = b).is_some(),
                 "dock.combine" => Combine::parse(v).map(|x| s.combine = x).is_some(),
                 "start.classic" => parse_bool(v).map(|b| s.classic_start = b).is_some(),
+                "start.windows_apps" => parse_bool(v).map(|b| s.windows_apps = b).is_some(),
                 "run.box" => parse_bool(v).map(|b| s.run_box = b).is_some(),
                 "clock.seconds" => parse_bool(v).map(|b| s.seconds = b).is_some(),
                 "clock.weeks" => parse_bool(v).map(|b| s.weeks = b).is_some(),
@@ -999,6 +1003,7 @@ impl Settings {
             ("dock.flash_shows", self.flash_shows),
             ("dock.language", self.language),
             ("start.classic", self.classic_start),
+            ("start.windows_apps", self.windows_apps),
             ("run.box", self.run_box),
             ("clock.seconds", self.seconds),
             ("clock.weeks", self.weeks),

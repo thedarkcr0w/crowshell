@@ -1,11 +1,15 @@
 //! Settings > Dock, "Start CrowShell when I sign in", and how (`crow_win32::signin`,
 //! ADR-0006): after Windows' desktop as it always was, faster, or in its place. The last one
-//! takes two clicks, and says how to get back.
+//! takes two clicks, and says how to get back. Below it, what else keeps Windows' own shell
+//! away: Task Manager's place (`crow_win32::taskmanager`), and all of it with one button.
 
 use std::path::PathBuf;
 
 use crow_win32::signin::{self, How};
-use crow_win32::{Win, account, com, elevated, elevation, startup};
+use crow_win32::taskmanager::{self, Holder};
+use crow_win32::{Win, account, com, elevated, elevation, folderverb, startup};
+
+use crow_config::Settings;
 
 use crate::elevate;
 use crate::page::{Armed, Note, Row, Tone, Worker, choice};
@@ -15,13 +19,22 @@ const SWITCH: usize = 1;
 const USUAL: usize = 2;
 const FASTER: usize = 3;
 const INSTANTLY: usize = 4;
+const MANAGER: usize = 5;
+const UPDATE: usize = 6;
+const ALL: usize = 7;
 pub const LAST: usize = 9;
 
 /// What [`elevate`] does for this.
 pub const COMMAND: &str = "start-task";
+pub const TASK_MANAGER: &str = "task-manager";
 
 pub struct SignIn {
     how: How,
+    /// Who has Task Manager's place; whether that is an older Tasks.
+    manager: Holder,
+    older: bool,
+    /// Folders open in Files.
+    folders: bool,
     armed: Armed,
     worker: Worker<Note>,
 }
@@ -36,6 +49,9 @@ impl SignIn {
     pub fn new() -> Self {
         let mut s = Self {
             how: How::Not,
+            manager: Holder::Windows,
+            older: false,
+            folders: false,
             armed: Armed::default(),
             worker: Worker::new(None),
         };
@@ -47,11 +63,19 @@ impl SignIn {
         // The window's thread has an apartment; a snapshot may have none.
         let _com = com::init_sta();
         self.how = signin::how();
+        self.manager = taskmanager::holder();
+        self.older =
+            self.manager == Holder::Tasks && tasks().is_some_and(|t| taskmanager::outdated(&t));
+        self.folders = folderverb::is_on();
         // For a look at the page.
         match std::env::var("CROWSHELL_SNAPSHOT_SIGN_IN").as_deref() {
             Ok("run") => self.how = How::Run,
             Ok("task") => self.how = How::Task,
             Ok("shell") => self.how = How::Shell,
+            Ok("all") => {
+                (self.how, self.manager) = (How::Shell, Holder::Tasks);
+                self.folders = true;
+            }
             _ => {}
         }
     }
@@ -81,9 +105,13 @@ impl SignIn {
             )
             .switched(self.how != How::Not, SWITCH),
         ];
-        if self.how == How::Not {
-            return rows;
+        if self.how != How::Not {
+            self.how_rows(&mut rows);
         }
+        rows
+    }
+
+    fn how_rows(&self, rows: &mut Vec<Row>) {
         let sub = match self.how {
             How::Task => "At once, beside Windows' desktop",
             How::Shell => "In place of Windows' desktop, which is never seen",
@@ -115,11 +143,77 @@ impl SignIn {
                 .tone(Tone::Warning),
             );
         }
-        rows
+    }
+
+    /// What of Windows' own shell can still be seen, in words; nothing: all is away.
+    fn left(&self, s: &Settings) -> Vec<&'static str> {
+        let all = [
+            (self.how == How::Shell, "Explorer at sign-in"),
+            (s.without_explorer, "Explorer when it starts"),
+            (s.replace_taskbar, "the taskbar"),
+            (self.manager == Holder::Tasks, "Ctrl+Alt+Del's Task Manager"),
+            (
+                self.folders && s.folder_windows,
+                "folders that programs open",
+            ),
+            (!s.windows_apps, "its apps in Start"),
+            (s.win_key, "the Windows key"),
+        ];
+        all.iter().filter(|a| !a.0).map(|a| a.1).collect()
+    }
+
+    /// What keeps Windows' own shell away.
+    pub fn shell_rows(&self, s: &Settings) -> Vec<Row> {
+        let left = self.left(s);
+        let mut all = match left.is_empty() {
+            true => Row::new(
+                '\u{E73E}',
+                "Windows' own shell is away",
+                "It doesn't start, and nothing opens it",
+            ),
+            false => {
+                let sub = format!("Still Windows': {}", left.join(", "));
+                Row::new('\u{E7BA}', "Replace all of Windows' shell", sub)
+                    .with(vec![self.armed.button("Replace all of it", ALL)])
+            }
+        };
+        if self.busy() {
+            all.buttons.clear();
+        }
+        let ours = self.manager == Holder::Tasks;
+        let sub = match &self.manager {
+            Holder::Other(_) => "Another program has its place",
+            Holder::Tasks if self.older => "Opens Tasks, but an older one",
+            _ => "Opens Tasks. For everybody on this PC; Windows asks for an administrator",
+        };
+        let mut manager =
+            Row::new('\u{E9F9}', "Ctrl+Alt+Del, Task Manager", sub).switched(ours, MANAGER);
+        if ours && self.older {
+            manager = manager.with(vec![crate::page::button("Update", UPDATE)]);
+        }
+        vec![all, manager]
     }
 
     /// Something of [`SignIn::rows`] was clicked.
     pub fn click(&mut self, id: usize, win: Win) -> Note {
+        if id == ALL {
+            return self.replace_all(win);
+        }
+        if id == MANAGER || id == UPDATE {
+            if self.busy() {
+                return None;
+            }
+            let on = id == UPDATE || self.manager != Holder::Tasks;
+            self.worker.then(move |r| {
+                r.send(Some(match give_manager(on) {
+                    Ok(true) if on => ("Ctrl+Alt+Del's Task Manager is Tasks now.".into(), false),
+                    Ok(true) => ("Task Manager is Windows' own again.".into(), false),
+                    Ok(false) => ("Nothing was changed".into(), false),
+                    Err(e) => (e, true),
+                }));
+            });
+            return None;
+        }
         let how = match id {
             SWITCH if self.how == How::Not => How::Run,
             SWITCH => How::Not,
@@ -142,6 +236,85 @@ impl SignIn {
         let before = self.how;
         self.worker.then(move |r| r.send(Some(choose(how, before))));
         None
+    }
+}
+
+impl SignIn {
+    /// Everything that keeps Windows' own shell away, in one go.
+    fn replace_all(&mut self, win: Win) -> Note {
+        if self.busy() {
+            return None;
+        }
+        if !self.armed.click(ALL, win) {
+            return Some((
+                "CrowShell becomes your desktop in place of Explorer from the next sign-in, and \
+                 Tasks takes Task Manager's place. Click again if you want that. Shift held while \
+                 signing in brings Windows' desktop back."
+                    .into(),
+                false,
+            ));
+        }
+        let mut s = Settings::load();
+        s.without_explorer = true;
+        s.replace_taskbar = true;
+        s.folder_windows = true;
+        s.win_key = true;
+        s.windows_apps = false;
+        if let Some((wrong, true)) = crate::dock_page::save(&s) {
+            return Some((wrong, true));
+        }
+        let before = self.how;
+        self.worker.then(move |r| {
+            let mut wrong = Vec::new();
+            if !folderverb::is_on()
+                && let Err(e) = folderverb::turn_on()
+            {
+                wrong.push(format!("Folders still open in Explorer: {}", e.message()));
+            }
+            if before != How::Shell {
+                let (said, bad) = choose(How::Shell, before);
+                if bad {
+                    wrong.push(said);
+                }
+            }
+            match give_manager(true) {
+                Ok(true) => {}
+                Ok(false) => wrong.push("Task Manager stays Windows' own".into()),
+                Err(e) => wrong.push(e),
+            }
+            r.send(Some(match wrong.is_empty() {
+                true => (
+                    "Windows' own shell is gone from the next time you sign in.".into(),
+                    false,
+                ),
+                false => (wrong.join(". "), true),
+            }));
+        });
+        None
+    }
+}
+
+/// The Tasks next to this app.
+fn tasks() -> Option<PathBuf> {
+    Some(dock()?.with_file_name("crowshell-tasks.exe")).filter(|p| p.is_file())
+}
+
+/// Gives Tasks Task Manager's place, or Windows; false: the user said no to Windows.
+fn give_manager(on: bool) -> Result<bool, String> {
+    let what = if on { "on" } else { "off" };
+    match elevate::ask(&format!("{TASK_MANAGER} {what}"), |_| ()) {
+        Ok(()) => Ok(true),
+        Err(Some((text, true))) => Err(format!("Task Manager's place: {text}")),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The same, in the elevated process.
+pub fn task_manager(args: &[&str]) -> Result<(), String> {
+    match args {
+        ["on"] => taskmanager::take(&tasks().ok_or("crowshell-tasks.exe is not next to Settings")?),
+        ["off"] => taskmanager::give_back(),
+        _ => Err("Settings doesn't know how to do that".into()),
     }
 }
 

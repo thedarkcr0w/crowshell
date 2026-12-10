@@ -62,9 +62,10 @@ use crow_theme::window::BASE_OPAQUE;
 use crow_theme::{FONT, FONT_DISPLAY, FONT_ICONS};
 use crow_win32::dwm;
 use crow_win32::msg::{self, *};
-use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
+use crow_win32::{Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
 
 use crow_win32::procs;
+use crow_win32::taskmanager;
 use sampler::Sampler;
 use view::{Item, Line, Page, Sort};
 
@@ -909,6 +910,17 @@ impl App {
             return;
         }
         let expanded = crow_win32::startup::expand_env(&cmd);
+        // Without a dock, whoever types this wants a desktop, not a folder.
+        let explorer = ["explorer", "explorer.exe"]
+            .iter()
+            .any(|e| expanded.eq_ignore_ascii_case(e));
+        if explorer && Hwnd::find_by_class("CrowShell.Dock").is_none() {
+            self.model.status = Some(match crow_win32::shell::start_explorer() {
+                Ok(()) => "Windows' desktop comes back".into(),
+                Err(e) => format!("Windows' desktop can't be started: {}", e.message()),
+            });
+            return;
+        }
         let is_target = expanded.contains("://") || std::path::Path::new(&expanded).exists();
         let r = match (is_target, admin) {
             (true, false) => crow_win32::shell::open(&expanded),
@@ -1585,6 +1597,17 @@ fn main() -> ExitCode {
             std::process::exit(sysviews::command(name, what) as i32);
         }
         [] => run(None, None),
+        // Windows was asked for Task Manager (Ctrl+Alt+Del), whose place this has. With
+        // Shift, it is Windows' own.
+        [flag, rest @ ..] if flag == taskmanager::FLAG => {
+            if msg::key_held(msg::VK_SHIFT) {
+                windows_own()
+            } else {
+                let startup = rest.iter().any(|a| a.eq_ignore_ascii_case("/startup"));
+                run(startup.then_some(Page::Startup), None)
+            }
+        }
+        [flag] if flag == WINDOWS_OWN => taskmanager::open_windows_own(),
         [page] if Page::from_key(page).is_some() => run(Page::from_key(page), None),
         // What it shows of the PC: cpu, memory, disk, network, gpu.
         [page, device] if page == Page::Performance.key() => {
@@ -1605,6 +1628,20 @@ fn main() -> ExitCode {
 }
 
 /// Opens the window, on `page` or on the one chosen in its Settings.
+/// Windows' own Task Manager, though Tasks has its place.
+const WINDOWS_OWN: &str = "--windows-own";
+
+/// Starts it: as an administrator, when it wants one.
+fn windows_own() -> crow_win32::Result<()> {
+    match taskmanager::open_windows_own() {
+        Err(_) if !crow_win32::elevation::elevated() => {
+            let exe = std::env::current_exe().map_err(crow_win32::fileinfo::error)?;
+            crow_win32::shell::run_as(&exe.to_string_lossy(), WINDOWS_OWN)
+        }
+        r => r,
+    }
+}
+
 fn run(page: Option<Page>, device: Option<perf_page::Device>) -> crow_win32::Result<()> {
     let class = WindowClass::register_with(CLASS, true)?;
     let opts = WindowOptions {

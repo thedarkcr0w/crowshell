@@ -15,7 +15,14 @@ const LONGEST: usize = 30_000;
 
 /// A program of CrowShell's, next to this one.
 pub fn companion(exe: &str) -> Option<PathBuf> {
-    let p = std::env::current_exe().ok()?.with_file_name(exe);
+    let here = std::env::current_exe().ok()?.with_file_name(exe);
+    if here.is_file() {
+        return Some(here);
+    }
+    // Task Manager's stand-in ([`crate::taskmanager`]) has none next to it. With an
+    // administrator's rights it must not run what is where anybody can put it.
+    let dir = std::env::var_os("LOCALAPPDATA").filter(|_| !crate::elevation::elevated())?;
+    let p = PathBuf::from(dir).join(r"Programs\CrowShell").join(exe);
     p.is_file().then_some(p)
 }
 

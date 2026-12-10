@@ -101,6 +101,103 @@ pub fn tree() -> Vec<Node> {
     all
 }
 
+/// Something that is another when a program was installed or removed: the Start menu's folders
+/// and when something in them came or went.
+pub fn stamp() -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn look(dir: &Path, depth: usize, h: &mut impl Hasher) {
+        dir.hash(h);
+        if let Ok(m) = std::fs::metadata(dir) {
+            m.modified().ok().hash(h);
+        }
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if depth < 6 && e.file_type().is_ok_and(|t| t.is_dir()) {
+                look(&e.path(), depth + 1, h);
+            }
+        }
+    }
+    let mut h = std::hash::DefaultHasher::new();
+    for k in [Known::CommonPrograms, Known::Programs] {
+        if let Some(dir) = files::known_folder(k) {
+            look(Path::new(&dir), 0, &mut h);
+        }
+    }
+    h.finish()
+}
+
+/// What a link that isn't to a website leads to ("steam://rungameid/..."). (Pure.)
+fn link_of(text: &str) -> Option<&str> {
+    let url = text.lines().find_map(|l| l.trim().strip_prefix("URL="))?;
+    let web = url.starts_with("http:") || url.starts_with("https:") || url.starts_with("file:");
+    (url.contains("://") && !web).then_some(url)
+}
+
+/// The programs in the Start menu's folders that are none of Windows' own: their names, and
+/// what starts them. Reads shortcuts: needs COM.
+pub fn startable() -> Vec<(String, String)> {
+    let starts = |p: &Path| {
+        let is = |x: &str| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(x));
+        if is("url") {
+            let text = std::fs::read(p).ok()?;
+            return link_of(&String::from_utf8_lossy(&text)).map(str::to_string);
+        }
+        if !is("lnk") || windows_own(p) {
+            return None;
+        }
+        let program = files::link_target(p).is_none_or(|to| {
+            to.extension().is_some_and(|e| {
+                let e = e.to_string_lossy().to_lowercase();
+                ["exe", "bat", "cmd", "msc"].contains(&e.as_str())
+            })
+        });
+        program.then(|| p.to_string_lossy().into_owned())
+    };
+    flat(&tree())
+        .into_iter()
+        .filter_map(|(name, p)| Some((name, starts(&p)?)))
+        .collect()
+}
+
+/// Whether a shortcut or program is one of Windows' own that CrowShell has its own of. Reads
+/// the shortcut: needs COM.
+pub fn windows_own(p: &Path) -> bool {
+    use crow_win32::instead;
+    let path = p.to_string_lossy();
+    if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+        return instead::stands_for_file(&path);
+    }
+    match files::link_target(p) {
+        Some(to) => instead::stands_for_file(&to.to_string_lossy()),
+        // Some lead to no file, but to a part of the shell.
+        None => {
+            let name = p.file_stem().map(|s| s.to_string_lossy().to_lowercase());
+            let shells = [
+                "administrative tools",
+                "control panel",
+                "file explorer",
+                "run",
+                "windows tools",
+            ];
+            path.to_lowercase().contains("\\start menu\\")
+                && name.is_some_and(|n| shells.contains(&n.as_str()))
+        }
+    }
+}
+
+/// A tree without Windows' own programs.
+pub fn without_windows(tree: Vec<Node>) -> Vec<Node> {
+    fn pick(tree: &mut Vec<Node>) {
+        tree.retain_mut(|n| {
+            pick(&mut n.children);
+            !n.path.as_deref().is_some_and(windows_own)
+        });
+    }
+    let mut tree = tree;
+    pick(&mut tree);
+    tidy(&mut tree);
+    tree
+}
+
 /// The programs in a tree, at any depth.
 pub fn flat(tree: &[Node]) -> Vec<(String, PathBuf)> {
     let mut v = Vec::new();
@@ -246,6 +343,17 @@ mod tests {
             path: None,
             children,
         }
+    }
+
+    #[test]
+    fn links_that_start_something() {
+        let game = "[InternetShortcut]\r\nIconIndex=0\r\nURL=steam://rungameid/10\r\n";
+        assert_eq!(link_of(game), Some("steam://rungameid/10"));
+        assert_eq!(
+            link_of("[InternetShortcut]\nURL=https://example.com/\n"),
+            None
+        );
+        assert_eq!(link_of("nothing"), None);
     }
 
     #[test]

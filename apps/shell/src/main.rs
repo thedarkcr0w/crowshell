@@ -645,6 +645,7 @@ impl App {
             (crow_win32::audio::peek(), crow_win32::network::current())
         });
         let settings = Settings::load();
+        hide_windows_apps(&settings);
         let cards = settings.pc_info.then(|| aside(read_cards)).flatten();
         let shape = Shape::of(&settings);
         crow_ui::glass::load();
@@ -1179,6 +1180,7 @@ impl App {
     /// Switches Night light and keeps it in the settings file.
     fn set_night(&mut self, on: bool) {
         self.settings = Settings::load();
+        hide_windows_apps(&self.settings);
         self.settings.night_on = on;
         if let Err(e) = self.settings.save() {
             eprintln!("settings not saved: {e}");
@@ -2302,6 +2304,7 @@ impl App {
             Pick::Quiet => {
                 refresh = false;
                 self.settings = Settings::load();
+                hide_windows_apps(&self.settings);
                 self.settings.quiet = l != 0;
                 if let Err(e) = self.settings.save() {
                     eprintln!("settings not saved: {e}");
@@ -2749,6 +2752,7 @@ impl App {
     fn on_settings_changed(&mut self, win: Win) {
         let new = Settings::load();
         let old = core::mem::replace(&mut self.settings, new);
+        hide_windows_apps(&self.settings);
         if old.night_schedule != self.settings.night_schedule {
             self.night_hours = None;
         }
@@ -4821,6 +4825,7 @@ impl WindowHandler for App {
                     Some(Action::LessTall) => self.taller(false),
                     Some(Action::Numbers) => self.numbers(win),
                     Some(Action::Gadgets) => self.gadgets_to_front(),
+                    Some(Action::Helper) => companion("crowshell-agent.exe", ""),
                     Some(Action::SwitchStay) => self.open_switcher(true, true),
                     Some(Action::Language) => self.language_keys(win),
                     Some(Action::NewWindow(i)) => self.new_window(i as usize),
@@ -5188,6 +5193,7 @@ enum Mode {
     SnapshotFlip(String),
     Supervise(Way),
     Unshell,
+    Uninstalling,
     /// Seconds to idle, and how often to open and close every panel.
     Measure(u32, usize, usize),
 }
@@ -5217,6 +5223,7 @@ fn parse_args() -> Result<Mode, String> {
             signin::TASK => mode = Mode::Supervise(Way::Early),
             signin::AS_SHELL => mode = Mode::Supervise(Way::Shell),
             "--unshell" => mode = Mode::Unshell,
+            "--uninstalling" => mode = Mode::Uninstalling,
             "--show-windows" => mode = Mode::ShowWindows,
             "--measure" => {
                 let seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(30);
@@ -5750,12 +5757,29 @@ fn main() -> ExitCode {
             println!("Windows starts Explorer again, the next time you sign in");
             0
         }),
+        // Folders and console programs open in Windows' own again, before ours are gone.
+        Mode::Uninstalling => {
+            use crow_win32::{folderverb, handoff};
+            let folders = folderverb::is_on().then(folderverb::turn_off);
+            let consoles = (handoff::is_on() || handoff::is_partly_on()).then(handoff::turn_off);
+            for e in [folders, consoles]
+                .into_iter()
+                .flatten()
+                .filter_map(Result::err)
+            {
+                eprintln!("not all of it is as it was: {e}");
+            }
+            signin::give_back().map(|()| 0)
+        }
         Mode::ShowWindows => {
             println!("{} windows shown", multitask::rescue());
             Ok(0)
         }
         Mode::Snapshot(path) => snapshot(&path),
-        Mode::SnapshotLauncher(path, query) => launcher::snapshot(&path, &query),
+        Mode::SnapshotLauncher(path, query) => {
+            hide_windows_apps(&snapshot_settings());
+            launcher::snapshot(&path, &query)
+        }
         // CROWSHELL_SNAPSHOT_MENU=1: the dock's own menu, with that entry open.
         Mode::SnapshotMenu(path) => match std::env::var("CROWSHELL_SNAPSHOT_MENU") {
             Ok(open) => {
@@ -6205,6 +6229,13 @@ fn start_fans(needed: fn() -> bool) {
     {
         eprintln!("fans not started: {e}");
     }
+}
+
+/// Windows' own apps aren't in Start where CrowShell is all there is, unless the user wants
+/// them.
+fn hide_windows_apps(s: &Settings) {
+    let alone = s.without_explorer || crow_win32::signin::is_shell();
+    launcher::hide_windows(alone && !s.windows_apps);
 }
 
 /// A CrowShell app next to the dock's executable, when it is there.

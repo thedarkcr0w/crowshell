@@ -190,7 +190,17 @@ fn fix_alpha(data: &mut [u8]) {
 
 /// Starts an app by the parsing name from [`installed_apps`].
 pub fn open_app(parsing: &str) -> crate::Result<()> {
-    open(&format!("shell:AppsFolder\\{parsing}"))
+    open(&app_target(parsing))
+}
+
+/// What to open or run for an app's parsing name: shortcuts and links, which are known from
+/// the Start menu's folders, as they are.
+pub fn app_target(parsing: &str) -> String {
+    let lower = parsing.to_ascii_lowercase();
+    match lower.contains("://") || lower.contains(":\\") && lower.ends_with(".lnk") {
+        true => parsing.to_string(),
+        false => format!("shell:AppsFolder\\{parsing}"),
+    }
 }
 
 /// Opens a file, folder, program or URI the way the shell would on a double-click. What is

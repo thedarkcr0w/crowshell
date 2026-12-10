@@ -363,6 +363,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Start at sign-in", "startup crowshell boot", SEC_DOCK),
     ("Taskbar", "dock replace stock hide", SEC_DOCK),
     ("Run without Explorer", "shell windows desktop", SEC_DOCK),
+    ("Replace Windows' shell", "ctrl alt del task manager explorer hide old desktop", SEC_DOCK),
     ("Color picker", "eyedropper colour hex rgb pick from screen win shift c powertoys", SEC_DOCK),
     ("Dock display", "which monitor all displays", SEC_DOCK),
     ("Dock position", "taskbar edge top left right bottom side move", SEC_DOCK),

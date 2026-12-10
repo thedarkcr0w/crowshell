@@ -149,6 +149,8 @@ pub enum Action {
     Numbers,
     /// Win+W: the gadgets come to the front.
     Gadgets,
+    /// Win+C and the Copilot key: the PC helper, in the place of Windows'.
+    Helper,
     /// Ctrl+Alt+Tab: the switcher stays until a window is chosen.
     SwitchStay,
     /// The keyboard's language may have been changed (told while [`set_languages`] is on).
@@ -229,6 +231,7 @@ impl Action {
             69 => Action::LessTall,
             70 => Action::Numbers,
             71 => Action::Gadgets,
+            74 => Action::Helper,
             72 => Action::SwitchStay,
             73 => Action::Language,
             46 => Action::LockKey,
@@ -301,6 +304,7 @@ impl Action {
             Action::LessTall => 69,
             Action::Numbers => 70,
             Action::Gadgets => 71,
+            Action::Helper => 74,
             Action::SwitchStay => 72,
             Action::Language => 73,
             Action::LockKey => 46,
@@ -333,6 +337,7 @@ impl Action {
             0x54 => Some(Action::ReadText),   // T
             0x52 => Some(Action::Film),       // R
             0x09 => Some(Action::Flip),       // Tab
+            0x86 => Some(Action::Helper),     // F23: the Copilot key
             0x43 if COLORS.load(Ordering::SeqCst) => Some(Action::ColorPicker), // C
             0x25 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveLeft),
             0x27 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveRight),
@@ -386,6 +391,7 @@ impl Action {
             0xBC => Some(Action::Peek),     // ,
             0x47 => Some(Action::Numbers),  // G
             0x57 => Some(Action::Gadgets),  // W
+            0x43 => Some(Action::Helper),   // C
             _ => None,
         }
     }
@@ -1067,12 +1073,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 && dock_responding()
                 && foreground_accepts_input();
             let held = state.down.unwrap_or(0);
-            // Ctrl+Shift+Esc opens Tasks instead of Task Manager.
+            // Ctrl+Shift+Esc opens Tasks instead of Task Manager, in a game too.
             let tasks_chord = pressed
                 && info.vkCode == 0x1B
                 && state.down.is_none()
                 && enabled
-                && !FULLSCREEN.load(Ordering::SeqCst)
                 && key_held(VK_CONTROL)
                 && key_held(VK_SHIFT)
                 && !key_held(VK_MENU)

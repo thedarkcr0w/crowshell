@@ -22,7 +22,9 @@
 //! apps, no recent items; the app list is read once at startup.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Mutex, PoisonError};
 
 use crow_config::Edge;
 use crow_render::kept::Sheet;
@@ -39,6 +41,7 @@ use crate::app_list;
 use crate::file_search;
 use crate::glass::Glass;
 use crate::place::Spot;
+use crate::programs;
 use crate::search;
 use crate::theme::*;
 
@@ -50,6 +53,67 @@ enum Load {
     /// All there are now, from their file (or not, should there be none).
     All(Arc<Sheet>),
     Read(Vec<AppEntry>),
+    /// That was all.
+    Done,
+}
+
+/// What the Start menu's folders were like when the apps were read ([`programs::stamp`]).
+static SEEN: Mutex<Option<u64>> = Mutex::new(None);
+
+/// Reads the installed apps, on a thread of its own.
+fn read_apps(win: Win, px: u32, tx: &std::sync::mpsc::Sender<Load>, wait: std::time::Duration) {
+    let _com = crow_win32::com::init_sta();
+    let before = app_list::kept(px);
+    if !wait.is_zero()
+        && let Some(sheet) = &before
+    {
+        let _ = tx.send(Load::Known(sheet.clone()));
+        win.post(APPS_READY, 0, 0);
+        std::thread::sleep(wait);
+    }
+    let stamp = programs::stamp();
+    let mut news = app_list::News::since(before.as_deref());
+    let mut n = 0;
+    let r = app_list::installed(px, |a| {
+        n += 1;
+        let show = before.is_none() && tx.send(Load::App(a.clone())).is_ok();
+        if show && n % 24 == 1 {
+            win.post(APPS_READY, 0, 0);
+        }
+        news.add(a);
+    });
+    match r.map(|()| news.end()) {
+        Ok(None) => {}
+        Ok(Some(all)) => {
+            app_list::keep(px, &all);
+            let kept = app_list::kept(px);
+            let _ = tx.send(match kept.filter(|s| s.items().len() == all.len()) {
+                Some(sheet) => Load::All(sheet),
+                None => Load::Read(all),
+            });
+        }
+        Err(e) => eprintln!("app list unavailable: {e}"),
+    }
+    *SEEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(stamp);
+    let _ = tx.send(Load::Done);
+    win.post(APPS_READY, 0, 0);
+}
+
+/// Reads them again when a program came or went since.
+fn read_news(win: Win, px: u32, tx: std::sync::mpsc::Sender<Load>) {
+    let spawned = std::thread::Builder::new()
+        .name("launcher-news".into())
+        .spawn(move || {
+            let seen = *SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+            if seen.is_some_and(|s| s != programs::stamp()) {
+                // Not by the next opening as well, while this one reads.
+                *SEEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                read_apps(win, px, &tx, std::time::Duration::ZERO);
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("app list: {e}");
+    }
 }
 
 /// How long after the start the apps are read again, where those of the last time are known:
@@ -187,6 +251,21 @@ struct LApp {
     glyph: Option<char>,
     /// For files: the folder they are in, drawn small under the name (same-named files).
     folder: Option<Vec<u16>>,
+    /// One of Windows' that CrowShell has its own of.
+    windows: bool,
+}
+
+/// Windows' own apps aren't listed.
+static HIDES: AtomicBool = AtomicBool::new(false);
+
+/// Whether Start, the classic one as well, leaves out the apps of Windows' that CrowShell has
+/// its own of. From the next time it opens, or something is typed.
+pub fn hide_windows(on: bool) {
+    HIDES.store(on, Ordering::Relaxed);
+}
+
+pub fn hides_windows() -> bool {
+    HIDES.load(Ordering::Relaxed)
 }
 
 struct Styles {
@@ -821,6 +900,7 @@ impl Model {
             LApp {
                 name: utf16(&name),
                 search_name,
+                windows: crow_win32::instead::stands_for_app(&parsing),
                 parsing,
                 icon,
                 glyph: None,
@@ -876,6 +956,7 @@ impl Model {
                     icon,
                     glyph: None,
                     folder,
+                    windows: false,
                 }
             })
             .collect();
@@ -913,6 +994,7 @@ impl Model {
                     icon: None,
                     glyph: Some(*glyph),
                     folder: None,
+                    windows: false,
                 },
             );
         }
@@ -928,6 +1010,7 @@ impl Model {
                 icon: None,
                 glyph: Some('\u{E8EF}'),
                 folder: Some(utf16("Enter copies it")),
+                windows: false,
             }
         });
         let typed = !self.query.is_empty();
@@ -935,7 +1018,7 @@ impl Model {
             .apps
             .iter()
             .enumerate()
-            .filter(|(_, a)| typed || a.glyph.is_none())
+            .filter(|(_, a)| (typed || a.glyph.is_none()) && !(a.windows && hides_windows()))
             .filter_map(|(i, a)| search::score(&a.search_name, &self.query).map(|s| (s, i)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -1233,6 +1316,8 @@ impl Model {
 pub struct Launcher {
     model: Model,
     rx: Receiver<Load>,
+    /// For those that read the apps again.
+    news: std::sync::mpsc::Sender<Load>,
     files_tx: std::sync::mpsc::Sender<file_search::Request>,
     files_rx: Receiver<file_search::Results>,
     surface: Option<LayeredSurface>,
@@ -1260,6 +1345,7 @@ impl Launcher {
             Self {
                 model: Model::new()?,
                 rx,
+                news: tx.clone(),
                 files_tx,
                 files_rx,
                 surface: None,
@@ -1334,6 +1420,7 @@ impl Launcher {
                             let all = all.into_iter().map(|a| self.model.read(a)).collect();
                             self.model.replace(all);
                         }
+                        Load::Done => self.model.loading = false,
                     }
                     changed = true;
                 }
@@ -1420,6 +1507,8 @@ impl Launcher {
         self.rect = Some(rect);
         self.drain();
         let _ = self.files_tx.send(file_search::Request::Refresh);
+        let px = dpi::to_px(APP_ICON, d).max(16) as u32;
+        read_news(win, px, self.news.clone());
         if !self.fresh {
             self.set_query("");
         }
@@ -1563,7 +1652,7 @@ impl Launcher {
             {
                 return self.launch(win, result);
             }
-            Some(p) => format!("shell:AppsFolder\\{p}"),
+            Some(p) => shell::app_target(p),
             None => return,
         };
         self.hide(win);
@@ -1659,39 +1748,7 @@ impl StartLoad {
         let tx = self.tx;
         let spawned = std::thread::Builder::new()
             .name("launcher-apps".into())
-            .spawn(move || {
-                let _com = crow_win32::com::init_sta();
-                let before = app_list::kept(px);
-                if let Some(sheet) = &before {
-                    let _ = tx.send(Load::Known(sheet.clone()));
-                    win.post(APPS_READY, 0, 0);
-                    std::thread::sleep(AGAIN);
-                }
-                let mut news = app_list::News::since(before.as_deref());
-                let mut n = 0;
-                let r = app_list::installed(px, |a| {
-                    n += 1;
-                    let show = before.is_none() && tx.send(Load::App(a.clone())).is_ok();
-                    if show && n % 24 == 1 {
-                        win.post(APPS_READY, 0, 0);
-                    }
-                    news.add(a);
-                });
-                match r.map(|()| news.end()) {
-                    Ok(None) => {}
-                    Ok(Some(all)) => {
-                        app_list::keep(px, &all);
-                        let kept = app_list::kept(px);
-                        let _ = tx.send(match kept.filter(|s| s.items().len() == all.len()) {
-                            Some(sheet) => Load::All(sheet),
-                            None => Load::Read(all),
-                        });
-                    }
-                    Err(e) => eprintln!("app list unavailable: {e}"),
-                }
-                drop(tx); // closes the channel: the launcher sees loading finished
-                win.post(APPS_READY, 0, 0);
-            });
+            .spawn(move || read_apps(win, px, &tx, AGAIN));
         if let Err(e) = spawned {
             eprintln!("could not start the app worker: {e}");
         }
@@ -1938,7 +1995,7 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
         // CROWSHELL_SNAPSHOT_WITHOUT=word: not the apps with it in their name.
         Err(_) => {
             let without = std::env::var("CROWSHELL_SNAPSHOT_WITHOUT").unwrap_or_default();
-            shell::installed_apps(px, |a| {
+            app_list::everything(px, |a| {
                 if without.is_empty() || !a.name.contains(&without) {
                     model.add(a);
                 }

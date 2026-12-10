@@ -27,6 +27,7 @@ pub fn command(args: &[String]) -> u32 {
             crate::storage_more::command(what, args, &mut t)
         }
         crate::sign_in::COMMAND => crate::sign_in::command(args),
+        crate::sign_in::TASK_MANAGER => crate::sign_in::task_manager(args),
         "other-products" => crate::update_page::other_products(args),
         _ => Err("Settings doesn't know how to do that".into()),
     };

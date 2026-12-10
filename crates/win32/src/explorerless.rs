@@ -61,8 +61,7 @@ fn image(path: &str) -> bool {
 
 /// A program of CrowShell's, next to this one.
 fn ours(exe: &str) -> Option<PathBuf> {
-    let p = std::env::current_exe().ok()?.with_file_name(exe);
-    p.is_file().then_some(p)
+    crate::filesapp::companion(exe)
 }
 
 /// The program and command line to run in place of `program` with `args`: `None` is "as it

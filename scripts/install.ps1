@@ -117,6 +117,20 @@ if ($Uninstall) {
             Write-Warning 'The sign-in task "CrowShell" needs an administrator to be removed.'
         }
     }
+    # What opens CrowShell in place of Windows' own, while the programs that know how are here.
+    $exe = Join-Path $dest 'crowshell.exe'
+    if (Test-Path $exe) { Start-Process $exe '--uninstalling' -Wait -WindowStyle Hidden }
+    $settings = Join-Path $dest 'crowshell-settings.exe'
+    $taskmgr = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe'
+    $held = (Get-ItemProperty $taskmgr -Name Debugger -ErrorAction SilentlyContinue).Debugger
+    if ("$held" -match 'crowshell-tasks' -and (Test-Path $settings)) {
+        try {
+            Start-Process $settings '--elevated task-manager off none' -Verb RunAs -Wait
+            Write-Host 'Ctrl+Alt+Del opens Windows'' Task Manager again.'
+        } catch {
+            Write-Warning 'Ctrl+Alt+Del still opens CrowShell''s Tasks (in Program Files): changing that needs an administrator.'
+        }
+    }
     Remove-ItemProperty -Path $runKey -Name $runName -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $runKey -Name 'CrowShell PC helper' -ErrorAction SilentlyContinue
     Write-Host 'Removed the sign-in entry.'

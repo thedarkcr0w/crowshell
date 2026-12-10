@@ -391,6 +391,7 @@ impl Model {
             .filter(|p| !pinned.contains(&p.to_lowercase()))
             .map(PathBuf::from)
             .filter(|p| p.is_file())
+            .filter(|p| !launcher::hides_windows() || !programs::windows_own(p))
             .map(|p| (name_of(&p), p))
             .collect();
     }
@@ -921,12 +922,18 @@ fn look(ask: Ask, tx: &Sender<Found>, win: Win) {
     };
     match ask {
         Ask::Programs(apps) => {
-            send(Found::Tree(programs::tree()));
+            let mut tree = programs::tree();
+            if launcher::hides_windows() {
+                tree = programs::without_windows(tree);
+            }
+            send(Found::Tree(tree));
             if let Some(px) = apps {
                 let mut store = Vec::new();
                 let r = crate::app_list::installed(px, |a| {
                     // Programs are in the folders; what is not are Store apps.
-                    if a.parsing.contains('!') {
+                    let hidden = launcher::hides_windows()
+                        && crow_win32::instead::stands_for_app(&a.parsing);
+                    if a.parsing.contains('!') && !hidden {
                         store.push(a);
                     }
                 });
