@@ -105,7 +105,7 @@ impl Drop for Handle {
 }
 
 /// Paths of the connected devices with an interface.
-fn interfaces(class: &GUID) -> Vec<String> {
+pub(crate) fn interfaces(class: &GUID) -> Vec<String> {
     // The list can grow between the two calls; a few tries are enough.
     for _ in 0..3 {
         let mut len = 0u32;

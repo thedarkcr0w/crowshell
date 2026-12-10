@@ -96,7 +96,7 @@ pub enum Done {
 const CM_PROB_NEED_RESTART: u32 = 14;
 const CM_PROB_DISABLED: u32 = 22;
 
-fn check(r: CONFIGRET) -> crate::Result<()> {
+pub(crate) fn check(r: CONFIGRET) -> crate::Result<()> {
     if r == CR_SUCCESS {
         return Ok(());
     }
@@ -106,7 +106,7 @@ fn check(r: CONFIGRET) -> crate::Result<()> {
     Err(crate::Error::from_hresult(WIN32_ERROR(code).to_hresult()))
 }
 
-fn locate(id: &str, flags: CM_LOCATE_DEVNODE_FLAGS) -> crate::Result<u32> {
+pub(crate) fn locate(id: &str, flags: CM_LOCATE_DEVNODE_FLAGS) -> crate::Result<u32> {
     let w = crate::wide(id);
     let mut node = 0u32;
     // SAFETY: NUL-terminated id and out-pointer outlive the call.
@@ -132,7 +132,7 @@ fn property(mut f: impl FnMut(Option<*mut u8>, *mut u32) -> CONFIGRET) -> Option
     None
 }
 
-fn node_property(node: u32, key: &DEVPROPKEY) -> Option<Vec<u8>> {
+pub(crate) fn node_property(node: u32, key: &DEVPROPKEY) -> Option<Vec<u8>> {
     let mut kind = DEVPROPTYPE::default();
     property(|p, len| {
         // SAFETY: the buffer holds the number of bytes `len` points at; every pointer
@@ -149,8 +149,13 @@ fn class_property(class: &GUID, key: &DEVPROPKEY) -> Option<Vec<u8>> {
     })
 }
 
+/// A property of a device, as Windows keeps it.
+pub(crate) fn raw_property(id: &str, key: &DEVPROPKEY) -> Option<Vec<u8>> {
+    node_property(locate(id, CM_LOCATE_DEVNODE_PHANTOM).ok()?, key)
+}
+
 /// The strings of a NUL-separated UTF-16 property.
-fn strings(b: &[u8]) -> Vec<String> {
+pub(crate) fn strings(b: &[u8]) -> Vec<String> {
     let units: Vec<u16> = b
         .as_chunks::<2>()
         .0
@@ -168,7 +173,7 @@ fn text(b: Option<Vec<u8>>) -> Option<String> {
     strings(&b?).into_iter().next()
 }
 
-fn guid(b: &[u8]) -> Option<GUID> {
+pub(crate) fn guid(b: &[u8]) -> Option<GUID> {
     let b: &[u8; 16] = b.get(..16)?.try_into().ok()?;
     Some(GUID::from_values(
         u32::from_le_bytes([b[0], b[1], b[2], b[3]]),

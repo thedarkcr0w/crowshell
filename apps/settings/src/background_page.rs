@@ -440,7 +440,7 @@ fn parse(w: &str) -> Option<StartType> {
 }
 
 /// Sets a service's start type, and stops or starts it, as an administrator.
-fn change(name: &str, to: StartType) -> crow_win32::Result<()> {
+pub fn change(name: &str, to: StartType) -> crow_win32::Result<()> {
     if elevated::already() {
         return apply(name, to);
     }

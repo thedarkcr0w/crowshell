@@ -49,6 +49,17 @@ impl Signal {
         unsafe { CreateEventW(None, false, false, PCWSTR(w.as_ptr())) }.map(Self)
     }
 
+    /// An event of this process's own.
+    pub fn new() -> crate::Result<Self> {
+        // SAFETY: no name; auto-reset, not raised; the handle is ours.
+        unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.map(Self)
+    }
+
+    /// For waiting on it with something else of Windows'.
+    pub(crate) fn handle(&self) -> HANDLE {
+        self.0
+    }
+
     /// Raises the event called `name`, if some process waits for it; whether one does.
     pub fn raise_named(name: &str) -> bool {
         let w = crate::wide(name);

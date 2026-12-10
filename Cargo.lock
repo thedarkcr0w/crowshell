@@ -52,6 +52,7 @@ name = "crow-win32"
 version = "0.0.1"
 dependencies = [
  "windows",
+ "windows-collections",
  "windows-core",
  "windows-numerics",
 ]
@@ -181,6 +182,16 @@ version = "0.0.1"
 dependencies = [
  "crow-config",
  "crow-render",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-scan"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
  "crow-win32",
 ]
 

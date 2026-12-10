@@ -106,6 +106,7 @@ mod personal_page;
 mod pointer_art;
 mod pointers_page;
 mod power_page;
+mod print_views;
 mod printers_page;
 mod privacy_page;
 mod rating_page;
@@ -496,7 +497,7 @@ impl Model {
             SEC_SOUNDS => list(r, sounds_page::SoundsPage::new(win)),
             SEC_NOTES => list(r, notes_page::NotesPage::new(win)),
             SEC_BLUETOOTH => list(r, bluetooth_page::BluetoothPage::new(win)),
-            SEC_PRINTERS => list(r, printers_page::Printers::default()),
+            SEC_PRINTERS => Some(Box::new(printers_page::DevicesPage::new(r, win).ok()?)),
             SEC_WIFI => list(r, wifi_page::WifiPage::new(win)),
             SEC_NETWORK => list(r, network_page::NetworkPage::new(win)),
             SEC_VPN => list(r, vpn_page::VpnPage::new(win)),
@@ -520,7 +521,7 @@ impl Model {
             SEC_RECOVERY => list(r, recovery_page::RecoveryPage::new(win)),
             SEC_TROUBLE => list(r, trouble_page::TroublePage::new(win)),
             SEC_RATING => list(r, rating_page::RatingPage::new(win)),
-            SEC_GAMEPADS => list(r, gamepads_page::GamepadsPage::new(win)),
+            SEC_GAMEPADS => Some(Box::new(gamepads_page::GamepadsPage::new(r).ok()?)),
             SEC_AUTOPLAY => list(r, autoplay_page::AutoplayPage::new(win)),
             SEC_SHARING => list(r, sharing_page::SharingPage::new(win)),
             SEC_REMOTE => list(r, remote_page::RemotePage::new(win)),
@@ -1402,6 +1403,14 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            // Something was plugged in, or taken out.
+            WM_DEVICECHANGE if matches!(self.model.section, SEC_PRINTERS | SEC_AUTOPLAY) => {
+                if let Some((_, p)) = &mut self.model.page {
+                    p.refresh();
+                }
+                win.invalidate();
+                None
+            }
             WM_DISPLAYCHANGE => {
                 if let Some((SEC_DOCK, p)) = &mut self.model.page {
                     p.refresh();
@@ -1743,6 +1752,9 @@ fn main() -> ExitCode {
         }
         [flag, ids] if flag == "--install-updates" => {
             std::process::exit(update_page::command(ids) as i32);
+        }
+        [flag, what, rest @ ..] if flag == "--printer" => {
+            std::process::exit(printers_page::command(what, rest) as i32);
         }
         [flag, location, name, to] if flag == "--startup" => {
             std::process::exit(startup_page::command(location, name, to) as i32);

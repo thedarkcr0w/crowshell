@@ -217,9 +217,21 @@ pub const PAGES: &[(&str, &str, char, &str)] = &[
     ),
     (
         "Devices & printers",
-        "printers print queue scanner",
+        "printers print queue scanner connected hardware",
         '\u{E749}',
         "crowshell:crowshell-settings.exe printers",
+    ),
+    (
+        "Game controllers",
+        "gamepad joystick test vibration",
+        '\u{E7FC}',
+        "crowshell:crowshell-settings.exe game-controllers",
+    ),
+    (
+        "AutoPlay",
+        "usb drive card plugged in eject safely remove",
+        '\u{E88E}',
+        "crowshell:crowshell-settings.exe autoplay",
     ),
     (
         "Fonts",

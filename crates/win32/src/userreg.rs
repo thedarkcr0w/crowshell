@@ -6,7 +6,7 @@
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD, RegDeleteKeyValueW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
 };
 use windows::core::PCWSTR;
 
@@ -35,6 +35,15 @@ fn set(root: HKEY, sub: &str, name: &str, kind: u32, data: &[u8]) -> crate::Resu
 /// A number of the user's.
 pub(crate) fn set_dword(sub: &str, name: &str, v: u32) -> crate::Result<()> {
     set(HKEY_CURRENT_USER, sub, name, REG_DWORD.0, &v.to_le_bytes())
+}
+
+/// A text of the user's.
+pub(crate) fn set_text(sub: &str, name: &str, v: &str) -> crate::Result<()> {
+    let data: Vec<u8> = crate::wide(v)
+        .iter()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    set(HKEY_CURRENT_USER, sub, name, REG_SZ.0, &data)
 }
 
 pub(crate) fn set_binary(root: HKEY, sub: &str, name: &str, data: &[u8]) -> crate::Result<()> {
