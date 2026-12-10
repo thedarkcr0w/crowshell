@@ -23,6 +23,7 @@
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use crow_config::Edge;
 use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Pixels, Rect, Renderer, TextStyle};
 use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::*;
@@ -33,14 +34,28 @@ use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
 use crate::app_list;
 use crate::file_search;
 use crate::glass::Glass;
+use crate::place::Spot;
 use crate::search;
 use crate::theme::*;
 
-/// Posted by the dock: `wparam` = top of the bar (screen pixels, as i32), `lparam` = center x.
+/// Posted by the dock: where the launcher opens ([`spot_params`]).
 pub const TOGGLE: u32 = WM_APP + 20;
 const APPS_READY: u32 = WM_APP + 21;
 const FRAME: u32 = WM_APP + 22;
 const FILES_READY: u32 = WM_APP + 23;
+
+/// [`TOGGLE`]'s parameters for a place to open.
+pub fn spot_params(s: Spot) -> (usize, isize) {
+    let edge = Edge::ALL.iter().position(|e| *e == s.edge).unwrap_or(0);
+    (s.at.1 as u32 as usize | edge << 32, s.at.0 as isize)
+}
+
+fn spot_of(wparam: usize, lparam: isize) -> Spot {
+    Spot {
+        at: (lparam as i32, wparam as u32 as i32),
+        edge: Edge::ALL.get(wparam >> 32).copied().unwrap_or_default(),
+    }
+}
 
 /// Files are searched once the query has this many characters.
 const MIN_FILE_QUERY: usize = 2;
@@ -1062,21 +1077,30 @@ impl Launcher {
         changed
     }
 
-    fn show(&mut self, win: Win, bar_top: i32, center_x: i32) {
+    fn show(&mut self, win: Win, spot: Spot) {
         let d = win.dpi();
         let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);
-        let h = dpi::to_px(PANEL_H + M_SIDE + M_BOTTOM, d);
-        let bottom = bar_top - dpi::to_px(ABOVE_BAR - M_BOTTOM, d);
-        let rect = PxRect {
-            left: center_x - w / 2,
-            top: bottom - h,
-            right: center_x - w / 2 + w,
-            bottom,
+        let h = dpi::to_px(PANEL_H + 2.0 * M_SIDE, d);
+        let mut rect = spot.window(w, h, dpi::to_px(M_SIDE, d));
+        rect.bottom -= dpi::to_px(M_SIDE - M_BOTTOM, d);
+        let away = dpi::to_px(ABOVE_BAR - crate::place::GAP, d);
+        let (dx, dy) = match spot.edge {
+            Edge::Bottom => (0, -away),
+            Edge::Top => (0, away),
+            Edge::Left => (away, 0),
+            Edge::Right => (-away, 0),
+        };
+        rect = PxRect {
+            left: rect.left + dx,
+            top: rect.top + dy,
+            right: rect.right + dx,
+            bottom: rect.bottom + dy,
         };
         if crow_render::glass::get().is_some() {
             self.glass = None;
         } else if self.glass.as_ref().map(|(r, _)| *r) != Some(rect) {
-            self.glass = monitor::primary().and_then(|mon: MonitorRects| {
+            let mon = monitor::containing(spot.at.0, spot.at.1).or_else(monitor::primary);
+            self.glass = mon.and_then(|mon: MonitorRects| {
                 let sigma = PANEL_BLUR * d as f32 / dpi::BASE_DPI as f32;
                 let g = Glass::build(&self.model.renderer, mon, rect, sigma, GLASS_SATURATION)?;
                 let img = self
@@ -1094,7 +1118,7 @@ impl Launcher {
         self.model.power_open = false;
         self.model.foot_hover = None;
         self.visible = true;
-        self.appear.begin(win);
+        self.appear.begin(win, spot.edge);
         self.render(win); // draw before showing, so the first frame is complete
         if !win.show_and_activate() {
             eprintln!("launcher activation refused (foreground lock)");
@@ -1318,7 +1342,7 @@ impl WindowHandler for Launcher {
                 if self.visible {
                     self.hide(win);
                 } else {
-                    self.show(win, m.wparam as u32 as i32, m.lparam as i32);
+                    self.show(win, spot_of(m.wparam, m.lparam));
                 }
                 Some(0)
             }

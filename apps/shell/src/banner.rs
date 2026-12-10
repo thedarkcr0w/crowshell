@@ -151,7 +151,7 @@ impl Banner {
             right,
             bottom,
         });
-        self.appear.begin(win);
+        self.appear.begin(win, Default::default());
         self.render(win);
         win.set_visible(true);
         self.start_clock(win);

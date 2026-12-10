@@ -17,12 +17,28 @@ pub struct App {
     /// Windows in list order; empty for a pinned app that is not running.
     pub windows: Vec<Hwnd>,
     pub pinned: bool,
+    /// One of several windows of the app, with a button of its own.
+    pub alone: Option<Hwnd>,
+}
+
+impl App {
+    /// Tells this button from all others.
+    pub fn id(&self) -> String {
+        match self.alone {
+            Some(h) => format!("{}|{}", self.key, h.to_param()),
+            None => self.key.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Apps {
     pub items: Vec<App>,
     pub pins: Vec<crate::pins::Pin>,
+    /// Whether windows of an app share a button,
+    pub combine: crow_config::Combine,
+    /// and the apps (their keys) whose windows do although others' don't.
+    pub together: Vec<String>,
     /// Keys in first-seen order, so tiles do not jump around.
     order: Vec<String>,
     paths: HashMap<Hwnd, Option<String>>,
@@ -37,6 +53,20 @@ fn utf16(s: &str) -> Vec<u16> {
 
 fn file_name(path: &str) -> &str {
     path.rsplit('\\').next().unwrap_or(path)
+}
+
+/// A program that was replaced while it runs has an odd name now (installers rename it
+/// "app.exe.old..."): the one in its place.
+fn current(path: String) -> String {
+    let Some(i) = path.to_ascii_lowercase().find(".exe.") else {
+        return path;
+    };
+    let now = &path[..i + 4];
+    if std::path::Path::new(now).is_file() {
+        now.to_string()
+    } else {
+        path
+    }
 }
 
 impl Apps {
@@ -55,6 +85,7 @@ impl Apps {
                     e.hwnd
                         .process_id()
                         .and_then(|pid| process::image_path(pid).ok())
+                        .map(current)
                 })
                 .clone();
             let shared = path.as_deref().is_some_and(|p| {
@@ -87,6 +118,7 @@ impl Apps {
                     name,
                     windows: Vec::new(),
                     pinned: false,
+                    alone: None,
                 })
                 .windows
                 .push(e.hwnd);
@@ -115,13 +147,48 @@ impl Apps {
                     }),
                     windows: Vec::new(),
                     pinned: true,
+                    alone: None,
                 });
                 app.pinned = true;
                 app
             })
             .collect();
         items.extend(self.order.iter().filter_map(|k| groups.remove(k)));
+        if self.combine != crow_config::Combine::Always {
+            items = items.into_iter().flat_map(|a| self.apart(a)).collect();
+        }
         self.items = items;
+    }
+
+    /// A button for each window of an app, unless they are kept together.
+    fn apart(&self, app: App) -> Vec<App> {
+        if app.windows.len() < 2 || self.together.contains(&app.key) {
+            return vec![app];
+        }
+        let one = |h: &Hwnd| App {
+            key: app.key.clone(),
+            path: app.path.clone(),
+            name: app.name.clone(),
+            windows: vec![*h],
+            pinned: app.pinned,
+            alone: Some(*h),
+        };
+        app.windows.iter().map(one).collect()
+    }
+
+    /// Lets the windows of the app with the most buttons share one; false when no app has
+    /// several.
+    pub fn put_together(&mut self) -> bool {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for a in self.items.iter().filter(|a| a.alone.is_some()) {
+            *counts.entry(&a.key).or_default() += 1;
+        }
+        let most = counts.into_iter().max_by_key(|(k, n)| (*n, *k));
+        let Some(key) = most.map(|(k, _)| k.to_string()) else {
+            return false;
+        };
+        self.together.push(key);
+        true
     }
 
     /// Pins or unpins `app` (shared-host windows cannot be pinned). Returns whether the pin
@@ -210,6 +277,7 @@ mod tests {
             name: utf16(key),
             windows: Vec::new(),
             pinned,
+            alone: None,
         }
     }
 
@@ -230,6 +298,28 @@ mod tests {
         let mut w = [1, 2, 3, 4];
         most_recent_first(&mut w, Some(4), used);
         assert_eq!(w, [4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn windows_get_buttons_of_their_own_until_they_share() {
+        let h = |v| Hwnd::from_param(v).unwrap();
+        let mut a = Apps {
+            combine: crow_config::Combine::Never,
+            ..Default::default()
+        };
+        let mut many = app("a", false);
+        many.windows = vec![h(1), h(2)];
+        let apart = a.apart(many);
+        assert_eq!(apart.len(), 2);
+        assert_ne!(apart[0].id(), apart[1].id());
+        assert_eq!(apart[0].key, apart[1].key);
+        a.items = apart;
+        assert!(a.put_together());
+        let mut many = app("a", false);
+        many.windows = vec![h(1), h(2)];
+        assert_eq!(a.apart(many).len(), 1);
+        a.items.clear();
+        assert!(!a.put_together());
     }
 
     #[test]

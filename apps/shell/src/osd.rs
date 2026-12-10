@@ -33,7 +33,8 @@ pub enum Content {
 
 pub struct Request {
     pub content: Content,
-    pub bottom_center: (i32, i32),
+    /// Where it opens.
+    pub spot: crate::place::Spot,
 }
 
 pub type Mailbox = Rc<RefCell<Option<Request>>>;
@@ -81,14 +82,7 @@ impl Osd {
         let d = win.dpi();
         let w = dpi::to_px(W + 2.0 * MARGIN, d);
         let h = dpi::to_px(H + 2.0 * MARGIN, d);
-        let (cx, bottom) = req.bottom_center;
-        let bottom = bottom + dpi::to_px(MARGIN, d);
-        self.rect = Some(PxRect {
-            left: cx - w / 2,
-            top: bottom - h,
-            right: cx - w / 2 + w,
-            bottom,
-        });
+        self.rect = Some(req.spot.window(w, h, dpi::to_px(MARGIN, d)));
         self.visible = true;
         self.render(win);
         win.set_visible(true);

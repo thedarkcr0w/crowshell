@@ -25,30 +25,3 @@ pub fn set(work: PxRect) -> crate::Result<()> {
     // SAFETY: pvParam points to a RECT that outlives the call, as documented.
     unsafe { crate::sysparam::set(SPI_SETWORKAREA, 0, Some((&mut r as *mut RECT).cast())) }
 }
-
-/// The work area a bottom band of `thickness` pixels leaves on `monitor` (pure).
-pub fn above_bottom_band(monitor: PxRect, thickness: i32) -> PxRect {
-    PxRect {
-        bottom: (monitor.bottom - thickness).max(monitor.top),
-        ..monitor
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::above_bottom_band;
-    use crate::PxRect;
-
-    #[test]
-    fn band_comes_off_the_bottom() {
-        let m = PxRect {
-            left: 2560,
-            top: 0,
-            right: 5120,
-            bottom: 1440,
-        };
-        let w = above_bottom_band(m, 72);
-        assert_eq!((w.left, w.top, w.right, w.bottom), (2560, 0, 5120, 1368));
-        assert_eq!(above_bottom_band(m, 5000).bottom, 0);
-    }
-}

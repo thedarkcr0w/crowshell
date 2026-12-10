@@ -15,6 +15,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use crow_config::Edge;
 use crow_render::{Align, Canvas, Color, LayeredSurface, Rect, Renderer, TextStyle};
 use crow_theme::*;
 use crow_win32::clock;
@@ -22,6 +23,7 @@ use crow_win32::msg::*;
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi, files};
 
 use crate::notes::{self, Ask, Notes};
+use crate::place::Spot;
 
 pub const SHOW: u32 = WM_APP + 80;
 pub const PICKED: u32 = WM_APP + 81;
@@ -52,7 +54,7 @@ const CELL: f32 = (W - 2.0 * PAD) / 7.0;
 const GRID_Y: f32 = 120.0;
 
 pub struct Request {
-    pub bottom_center: (i32, i32),
+    pub spot: Spot,
     pub reply_to: Win,
 }
 
@@ -94,8 +96,8 @@ pub struct Panel {
     notes: Notes,
     /// Height of the notifications card.
     notes_h: f32,
-    /// Where the panel's bottom center goes, in pixels.
-    anchor: (i32, i32),
+    /// Where the panel opens.
+    spot: Spot,
     /// The dock, told about unread notifications.
     owner: Option<Win>,
     watch: Option<files::Watch>,
@@ -126,7 +128,10 @@ impl Panel {
             },
             notes: Notes::new(&r)?,
             notes_h: 0.0,
-            anchor: (0, 0),
+            spot: Spot {
+                at: (0, 0),
+                edge: Default::default(),
+            },
             owner,
             watch: None,
             channel: channel(),
@@ -217,7 +222,7 @@ impl Panel {
         let now = clock::now();
         self.year = now.year();
         self.month = now.month();
-        self.anchor = req.bottom_center;
+        self.spot = req.spot;
         self.notes.mark_seen();
         self.notes.scroll_to_top();
         self.tell();
@@ -225,7 +230,7 @@ impl Panel {
         self.read(win, Ask::Read);
         self.visible = true;
         self.hover = None;
-        self.appear.begin(win);
+        self.appear.begin(win, self.spot.edge);
         self.render(win);
         if !win.show_and_activate() {
             eprintln!("calendar: activation refused");
@@ -235,20 +240,19 @@ impl Panel {
     /// Sizes the panel to its notifications, as far as the display has room.
     fn place(&mut self, win: Win) {
         let d = win.dpi();
-        let (cx, bottom) = self.anchor;
-        let top = crow_win32::monitor::containing(cx, bottom - 1).map_or(0, |m| m.work.top);
-        let room = dpi::to_dips(bottom - top, d) - H - BETWEEN - 12.0;
+        let (x, y) = self.spot.at;
+        let work = crow_win32::monitor::containing(x, y).map(|m| m.work);
+        let room = work.map_or(0, |a| match self.spot.edge {
+            Edge::Bottom => y - a.top,
+            Edge::Top => a.bottom - y,
+            Edge::Left | Edge::Right => a.height(),
+        });
+        let room = dpi::to_dips(room, d) - H - BETWEEN - 12.0;
         self.notes_h = self.notes.height(room);
         self.notes.wheel(0.0, self.notes_rect());
         let w = dpi::to_px(W + 2.0 * MARGIN, d);
         let h = dpi::to_px(self.below() + H + 2.0 * MARGIN, d);
-        let bottom = bottom + dpi::to_px(MARGIN, d);
-        self.rect = Some(PxRect {
-            left: cx - w / 2,
-            top: bottom - h,
-            right: cx - w / 2 + w,
-            bottom,
-        });
+        self.rect = Some(self.spot.window(w, h, dpi::to_px(MARGIN, d)));
     }
 
     /// Reads the notifications on a worker, after doing `ask`.

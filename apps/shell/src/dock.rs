@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 
+use crow_config::{Combine, Edge};
 use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextStyle};
 use crow_tasklist::WindowList;
 use crow_win32::{Hwnd, clock, icon};
 
 use crate::apps::{App, Apps};
-use crate::layout::{Hit, Layout};
+use crate::layout::{Hit, Layout, Parts, Room};
+use crate::place::Shape;
 use crate::theme::*;
 
 pub struct Styles {
@@ -23,6 +25,9 @@ pub struct Styles {
     pub glyph: TextStyle,
     pub card_value: TextStyle,
     pub pc_value: TextStyle,
+    pub label: TextStyle,
+    pub mini: TextStyle,
+    pub mini_value: TextStyle,
 }
 
 impl Styles {
@@ -41,6 +46,9 @@ impl Styles {
             glyph: r.text_style(FONT_ICONS, 16.0, N, Align::Center)?,
             card_value: r.text_style(FONT, 12.0, S, Align::Leading)?,
             pc_value: r.text_style(FONT_DISPLAY, 12.5, S, Align::Center)?,
+            label: r.text_style(FONT, 12.0, N, Align::Leading)?,
+            mini: r.text_style(FONT, 9.5, N, Align::Leading)?,
+            mini_value: r.text_style(FONT, 10.0, S, Align::Trailing)?,
         })
     }
 }
@@ -101,9 +109,21 @@ const PC_W: f32 = 168.0;
 /// The PC card with the temperature gauge.
 const PC_TEMP_W: f32 = 222.0;
 
+/// A labelled tile: how short its window's title may be cut, and how long it may get.
+const LABEL_MIN: f32 = 72.0;
+const LABEL_MAX: f32 = 176.0;
+/// Where the title starts in it, and how far from its end it stops.
+const LABEL_X: f32 = 38.0;
+const LABEL_END: f32 = 10.0;
+/// A line of the PC card where the dock stands upright.
+const MINI_H: f32 = 15.0;
+
 pub fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
+
+/// What shows of an app: key, name, windows, in front, minimized.
+pub type Seen = (String, Vec<u16>, usize, bool, bool);
 
 pub struct Dock {
     pub renderer: Renderer,
@@ -132,6 +152,12 @@ pub struct Dock {
     /// Temperature shown as a fourth gauge, °C: the CPU's when the firmware reports it, else
     /// the GPU's (label "GPU °C").
     pub pc_temp: Option<(f32, &'static str)>,
+    /// Window titles beside the icons of running apps.
+    pub labels: bool,
+    /// The strip that shows the desktop is drawn, not only felt.
+    pub desktop_strip: bool,
+    /// The clock shows seconds.
+    pub seconds: bool,
 }
 
 impl Dock {
@@ -155,12 +181,25 @@ impl Dock {
             network: None,
             pc: None,
             pc_temp: None,
+            labels: false,
+            desktop_strip: false,
+            seconds: false,
         })
     }
 
-    /// Regroups apps and loads icons for new ones, at the size `dpi` needs.
-    pub fn refresh_apps(&mut self, dpi: u32) {
+    /// Regroups apps and loads icons for new ones, at the size `dpi` needs. `room` is what
+    /// the dock has, for windows that share a button only where there is none.
+    pub fn refresh_apps(&mut self, dpi: u32, room: Option<(Room, Option<bool>)>) {
+        self.apps.together.clear();
         self.apps.rebuild(&self.list);
+        if self.apps.combine == Combine::WhenFull
+            && let Some((room, hdr)) = room
+        {
+            // The app with the most windows first.
+            while !Layout::fits(&self.parts(room, hdr), room) && self.apps.put_together() {
+                self.apps.rebuild(&self.list);
+            }
+        }
         let px = crow_win32::dpi::to_px(ICON, dpi).max(16) as u32;
         if px != self.icon_px {
             self.icons.clear();
@@ -188,55 +227,135 @@ impl Dock {
         }
     }
 
-    /// The bar's layout at most `max_w` wide. `hdr` is the HDR state of the monitor this dock
-    /// is on; `None` (no HDR there, or unknown) leaves the switch out.
-    pub fn layout(&self, max_w: f32, hdr: Option<bool>) -> Layout {
+    /// The gauges on the PC card: what it is, how much, its color, and whether it is a
+    /// temperature.
+    fn gauges(&self) -> Vec<(&'static str, Option<f32>, Color, bool)> {
+        let Some((cpu, ram, gpu)) = self.pc else {
+            return Vec::new();
+        };
+        let mut v = vec![
+            ("CPU", Some(cpu), ACCENT, false),
+            ("RAM", Some(ram), GREEN, false),
+            ("GPU", gpu, AMBER, false),
+        ];
+        if let Some((t, label)) = self.pc_temp {
+            v.push((label, Some(t), RED, true));
+        }
+        v
+    }
+
+    /// What is written beside an app's icon: the title of its window, or its name when it
+    /// has several.
+    fn label<'a>(&'a self, app: &'a App) -> &'a [u16] {
+        match app.windows.as_slice() {
+            [one] => self
+                .list
+                .entries
+                .iter()
+                .find(|e| e.hwnd == *one)
+                .map_or(&app.name, |e| &e.title),
+            _ => &app.name,
+        }
+    }
+
+    /// Whether this app's title is written beside its icon.
+    fn labelled(&self, app: &App, upright: bool) -> bool {
+        self.labels && !upright && !app.windows.is_empty()
+    }
+
+    /// How long everything on the dock is.
+    pub fn parts(&self, room: Room, hdr: Option<bool>) -> Parts {
         let r = &self.renderer;
         let st = &self.styles;
-        let text_w = r
-            .measure(&self.cal.weekday, &st.card_title)
-            .max(r.measure(&self.cal.month_day, &st.card_sub));
-        let date_w = (4.0 + 30.0 + 9.0 + text_w + 12.0).ceil();
-        let clock_w = (r
-            .measure(&self.cal.time, &st.time)
-            .max(r.measure(&self.cal.date, &st.date))
-            + 24.0)
-            .max(64.0)
-            .ceil();
-        let volume_w = (crate::layout::NETWORK_W
-            + 22.0
-            + 6.0
-            + r.measure(&utf16("100%"), &st.card_value)
-            + 12.0)
-            .ceil();
-        let pc_w = match (self.pc.is_some(), self.pc_temp.is_some()) {
-            (false, _) => 0.0,
-            (true, false) => PC_W,
-            (true, true) => PC_TEMP_W,
+        let up = room.upright;
+        let apps = self.apps.items.iter().map(|a| {
+            if self.labelled(a, up) {
+                let w = LABEL_X + r.measure(self.label(a), &st.label) + LABEL_END;
+                (LABEL_MIN, w.ceil().clamp(LABEL_MIN, LABEL_MAX))
+            } else {
+                (TILE, TILE)
+            }
+        });
+        let pc = match (up, self.gauges().len()) {
+            (_, 0) => 0.0,
+            (true, n) => n as f32 * MINI_H + 8.0,
+            (false, 4) => PC_TEMP_W,
+            _ => PC_W,
         };
-        Layout::new(
-            self.apps.items.len(),
-            pc_w,
-            // Only while something plays: no "nothing playing" card taking room.
-            if self.media.is_some() { MEDIA_W } else { 0.0 },
-            volume_w,
+        // Only while something plays: no "nothing playing" card taking room.
+        let media = match &self.media {
+            None => 0.0,
+            Some(_) if up => TILE,
+            Some(_) => MEDIA_W,
+        };
+        let (volume, date, clock) = if up {
+            (34.0, TILE, TILE)
+        } else {
+            let text_w = r
+                .measure(&self.cal.weekday, &st.card_title)
+                .max(r.measure(&self.cal.month_day, &st.card_sub));
+            (
+                crate::layout::NETWORK_W
+                    + 22.0
+                    + 6.0
+                    + r.measure(&utf16("100%"), &st.card_value)
+                    + 12.0,
+                4.0 + 30.0 + 9.0 + text_w + 12.0,
+                (self.time_width().max(r.measure(&self.cal.date, &st.date)) + 24.0).max(64.0),
+            )
+        };
+        Parts {
+            apps: apps.collect(),
+            media,
+            pc,
+            volume: volume.ceil(),
             hdr,
-            date_w,
-            clock_w,
-            max_w,
-        )
+            date: date.ceil(),
+            clock: clock.ceil(),
+            desktop: self.desktop_strip,
+        }
+    }
+
+    /// The width of the time, the same for every time of as many digits.
+    fn time_width(&self) -> f32 {
+        if !self.seconds {
+            return self.renderer.measure(&self.cal.time, &self.styles.time);
+        }
+        let digits = (u16::from(b'0')..=u16::from(b'9')).collect::<Vec<_>>();
+        let widest: Vec<u16> = self
+            .cal
+            .time
+            .iter()
+            .map(|c| {
+                if digits.contains(c) {
+                    u16::from(b'0')
+                } else {
+                    *c
+                }
+            })
+            .collect();
+        self.renderer
+            .measure(&widest, &self.styles.time)
+            .max(self.renderer.measure(&self.cal.time, &self.styles.time))
+    }
+
+    /// The bar's layout in `room`. `hdr` is the HDR state of the monitor this dock is on;
+    /// `None` (no HDR there, or unknown) leaves the switch out.
+    pub fn layout(&self, room: Room, hdr: Option<bool>) -> Layout {
+        Layout::new(&self.parts(room, hdr), room)
     }
 
     /// Everything about the apps that the bar shows. Window list changes that leave this
     /// unchanged (for example a title updating every second) do not redraw.
-    pub fn signature(&self) -> Vec<(String, Vec<u16>, usize, bool, bool)> {
+    pub fn signature(&self) -> Vec<Seen> {
         self.apps
             .items
             .iter()
             .map(|a| {
+                let name = if self.labels { self.label(a) } else { &a.name };
                 (
                     a.key.clone(),
-                    a.name.clone(),
+                    name.to_vec(),
                     a.windows.len(),
                     self.is_active(a),
                     self.all_minimized(a),
@@ -348,6 +467,7 @@ impl Dock {
                 Some(_) => "Volume  ·  scroll to change, click to mute",
                 None => "No audio output device",
             })),
+            Hit::Desktop => Some(utf16("Show desktop")),
             Hit::Hdr => None, // depends on the monitor: see `hdr_tooltip`
             Hit::Date | Hit::Clock => None,
         }
@@ -362,34 +482,50 @@ impl Dock {
         })
     }
 
-    /// Draws the bar with its top-left corner at `origin` (DIPs). `glass` is the blurred
-    /// backdrop for the whole surface, drawn at the canvas origin. With `only`, what is
-    /// outside of it (in bar DIPs) may be left out.
+    /// Draws the bar in a window of its shape. `glass` is the blurred backdrop for the whole
+    /// surface, drawn at the canvas origin. With `only`, what is outside of it (in bar DIPs)
+    /// may be left out.
     pub fn draw(
         &self,
         c: &mut Canvas<'_>,
-        origin: (f32, f32),
+        shape: Shape,
         l: &Layout,
         glass: Option<&Image>,
         only: Option<Rect>,
     ) {
         let shows = |r: &Rect| only.is_none_or(|o| o.overlaps(r));
-        let bar = Rect::new(origin.0, origin.1, l.width, BAR_H);
-        c.shadow(bar, RADIUS, 4.0, 16.0, SHADOW);
+        let origin = shape.origin();
+        let (w, h) = l.size();
+        let bar = Rect::new(origin.0, origin.1, w, h);
+        let radius = if shape.bar { 0.0 } else { RADIUS };
+        if !shape.bar {
+            c.shadow(bar, radius, 4.0, 16.0, SHADOW);
+        }
         match glass.filter(|_| c.glass().is_none()) {
             Some(img) => {
-                c.fill_round_rect_image(img, bar, RADIUS);
-                c.fill_round_rect(bar, RADIUS, SURFACE);
+                c.fill_round_rect_image(img, bar, radius);
+                c.fill_round_rect(bar, radius, SURFACE);
             }
-            None => c.panel(bar, RADIUS, SURFACE_SOLID),
+            None => c.panel(bar, radius, SURFACE_SOLID),
         }
         c.fill_round_rect_vgradient(
             Rect::new(bar.x + 1.0, bar.y + 1.0, bar.w - 2.0, BAR_H / 2.0),
-            RADIUS - 1.0,
+            (radius - 1.0).max(0.0),
             HIGHLIGHT,
             HIGHLIGHT.with_alpha(0.0),
         );
-        c.stroke_round_rect(bar.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
+        if shape.bar {
+            // A line along the side that faces the screen.
+            let line = match shape.edge {
+                Edge::Bottom => Rect::new(bar.x, bar.y, bar.w, 1.0),
+                Edge::Top => Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0),
+                Edge::Left => Rect::new(bar.right() - 1.0, bar.y, 1.0, bar.h),
+                Edge::Right => Rect::new(bar.x, bar.y, 1.0, bar.h),
+            };
+            c.fill_rect(line, BORDER);
+        } else {
+            c.stroke_round_rect(bar.inset(0.5, 0.5), radius - 0.5, BORDER, 1.0);
+        }
 
         let (ox, oy) = origin;
         let at = |r: Rect| r.offset(ox, oy);
@@ -448,7 +584,22 @@ impl Dock {
             } else if let Some(bg) = tile_bg(Hit::App(i), active) {
                 c.fill_round_rect(r, TILE_RADIUS, bg);
             }
-            let ir = r.inset((r.w - ICON) / 2.0, (r.h - ICON) / 2.0);
+            let labelled = self.labelled(app, l.upright);
+            let ir = if labelled {
+                Rect::new(r.x + 6.0, r.y + (r.h - ICON) / 2.0, ICON, ICON)
+            } else {
+                r.inset((r.w - ICON) / 2.0, (r.h - ICON) / 2.0)
+            };
+            if labelled {
+                let at = Rect::new(
+                    r.x + LABEL_X,
+                    r.y,
+                    (r.w - LABEL_X - LABEL_END + 4.0).max(0.0),
+                    r.h,
+                );
+                let color = if active { TEXT } else { MUTED };
+                c.text(self.label(app), &self.styles.label, at, color);
+            }
             match self.icons.get(&app.key) {
                 Some(Some(img)) => c.image(img, ir, 1.0),
                 _ => {
@@ -465,7 +616,7 @@ impl Dock {
             }
             // Running indicator under the icon.
             let y = r.bottom() - 4.0;
-            let cx = r.x + r.w / 2.0;
+            let cx = ir.x + ir.w / 2.0;
             if active {
                 c.fill_round_rect(Rect::new(cx - 7.0, y, 14.0, 3.0), 1.5, TEXT);
             } else {
@@ -489,7 +640,11 @@ impl Dock {
         if l.media.w > 0.0 && shows(&l.media) {
             let md = at(l.media);
             c.fill_round_rect(md, CARD_RADIUS, tile_bg(Hit::Media, false).unwrap_or(CARD));
-            let mt = Rect::new(md.x + 4.0, md.y + 4.0, 30.0, 30.0);
+            let mt = if l.upright {
+                Rect::new(md.x + (md.w - 30.0) / 2.0, md.y + 4.0, 30.0, 30.0)
+            } else {
+                Rect::new(md.x + 4.0, md.y + 4.0, 30.0, 30.0)
+            };
             c.fill_round_rect(mt, 8.0, Color::rgba(255, 255, 255, 0.10));
             let (glyph, title, sub) = match &self.media {
                 Some(m) => (
@@ -510,18 +665,20 @@ impl Dock {
             c.text(&utf16(&glyph.to_string()), &self.styles.glyph, mt, TEXT);
             let tx = mt.right() + 9.0;
             let tw = (md.right() - tx - 10.0).max(0.0);
-            c.text(
-                &utf16(&title),
-                &self.styles.card_title,
-                Rect::new(tx, md.y + 3.0, tw, 18.0),
-                TEXT,
-            );
-            c.text(
-                &utf16(&sub),
-                &self.styles.card_sub,
-                Rect::new(tx, md.y + 19.0, tw, 15.0),
-                MUTED,
-            );
+            if !l.upright {
+                c.text(
+                    &utf16(&title),
+                    &self.styles.card_title,
+                    Rect::new(tx, md.y + 3.0, tw, 18.0),
+                    TEXT,
+                );
+                c.text(
+                    &utf16(&sub),
+                    &self.styles.card_sub,
+                    Rect::new(tx, md.y + 19.0, tw, 15.0),
+                    MUTED,
+                );
+            }
         }
 
         // Background apps chevron.
@@ -530,23 +687,41 @@ impl Dock {
             c.fill_round_rect(tr, TILE_RADIUS, bg);
         }
         if shows(&l.tray) {
-            c.text(&utf16("\u{E70E}"), &self.styles.glyph, tr, MUTED);
+            let glyph = match shape.edge {
+                Edge::Bottom => "\u{E70E}",
+                Edge::Top => "\u{E70D}",
+                Edge::Left => "\u{E76C}",
+                Edge::Right => "\u{E76B}",
+            };
+            c.text(&utf16(glyph), &self.styles.glyph, tr, MUTED);
         }
 
-        // PC info card: three gauges (value, label, thin bar).
-        if let Some((cpu, ram, gpu)) = self.pc {
+        // PC info card: gauges (value, label, thin bar).
+        let gauges = self.gauges();
+        if !gauges.is_empty() {
             let pc = at(l.pc);
             c.fill_round_rect(pc, CARD_RADIUS, tile_bg(Hit::Pc, false).unwrap_or(CARD));
-            let mut gauges = vec![
-                ("CPU", Some(cpu), ACCENT, false),
-                ("RAM", Some(ram), GREEN, false),
-                ("GPU", gpu, AMBER, false),
-            ];
-            if let Some((t, label)) = self.pc_temp {
-                gauges.push((label, Some(t), RED, true));
-            }
             let cw = (pc.w - 16.0) / gauges.len() as f32;
             for (i, (label, v, color, is_temp)) in gauges.into_iter().enumerate() {
+                if l.upright {
+                    let row = Rect::new(
+                        pc.x + 8.0,
+                        pc.y + 4.0 + i as f32 * MINI_H,
+                        pc.w - 16.0,
+                        MINI_H,
+                    );
+                    let short = if is_temp { "Temp" } else { label };
+                    c.text(&utf16(short), &self.styles.mini, row, MUTED);
+                    let text = match (v, is_temp) {
+                        (None, _) => "—".to_string(),
+                        (Some(v), true) => format!("{v:.0}°"),
+                        (Some(v), false) => format!("{v:.0}%"),
+                    };
+                    let hot = v.is_some_and(|v| v >= if is_temp { 85.0 } else { 90.0 });
+                    let color = if hot { RED } else { TEXT };
+                    c.text(&utf16(&text), &self.styles.mini_value, row, color);
+                    continue;
+                }
                 let x = pc.x + 8.0 + i as f32 * cw;
                 let text = match (v, is_temp) {
                     (None, _) => "—".to_string(),
@@ -584,7 +759,7 @@ impl Dock {
             }
         }
 
-        let right = [&l.volume, &l.network, &l.hdr, &l.date, &l.clock];
+        let right = [&l.volume, &l.network, &l.hdr, &l.date, &l.clock, &l.desktop];
         if !right.into_iter().any(&shows) {
             return;
         }
@@ -615,7 +790,11 @@ impl Dock {
         c.text(
             &utf16(&net_glyph.to_string()),
             &self.styles.glyph,
-            Rect::new(n.x + 8.0, n.y, 22.0, n.h),
+            if l.upright {
+                Rect::new(n.x + 5.0, n.y, n.w - 5.0, n.h)
+            } else {
+                Rect::new(n.x + 8.0, n.y, 22.0, n.h)
+            },
             net_color,
         );
         let v = Rect::new(n.right(), v.y, v.right() - n.right(), v.h);
@@ -640,15 +819,21 @@ impl Dock {
         c.text(
             &utf16(&glyph.to_string()),
             &self.styles.glyph,
-            Rect::new(v.x, v.y, 22.0, v.h),
+            if l.upright {
+                Rect::new(v.x, v.y, v.w - 5.0, v.h)
+            } else {
+                Rect::new(v.x, v.y, 22.0, v.h)
+            },
             gc,
         );
-        c.text(
-            &utf16(&label),
-            &self.styles.card_value,
-            Rect::new(v.x + 26.0, v.y, v.w - 30.0, v.h),
-            gc,
-        );
+        if !l.upright {
+            c.text(
+                &utf16(&label),
+                &self.styles.card_value,
+                Rect::new(v.x + 26.0, v.y, v.w - 30.0, v.h),
+                gc,
+            );
+        }
 
         // HDR switch: a vertical track whose knob sits up (on, accent) or down (off).
         if let Some(on) = l.hdr_on {
@@ -686,7 +871,11 @@ impl Dock {
         // Calendar card.
         let d = at(l.date);
         c.fill_round_rect(d, CARD_RADIUS, tile_bg(Hit::Date, false).unwrap_or(CARD));
-        let t = Rect::new(d.x + 4.0, d.y + 4.0, 30.0, 30.0);
+        let t = if l.upright {
+            Rect::new(d.x + (d.w - 30.0) / 2.0, d.y + 4.0, 30.0, 30.0)
+        } else {
+            Rect::new(d.x + 4.0, d.y + 4.0, 30.0, 30.0)
+        };
         c.fill_round_rect(t, 8.0, Color::rgba(255, 255, 255, 0.10));
         c.text(
             &self.cal.weekday_abbr,
@@ -712,18 +901,20 @@ impl Dock {
         }
         let tx = t.right() + 9.0;
         let tw = (d.right() - tx - 8.0).max(0.0);
-        c.text(
-            &self.cal.weekday,
-            &self.styles.card_title,
-            Rect::new(tx, d.y + 3.0, tw, 18.0),
-            TEXT,
-        );
-        c.text(
-            &self.cal.month_day,
-            &self.styles.card_sub,
-            Rect::new(tx, d.y + 19.0, tw, 15.0),
-            MUTED,
-        );
+        if !l.upright {
+            c.text(
+                &self.cal.weekday,
+                &self.styles.card_title,
+                Rect::new(tx, d.y + 3.0, tw, 18.0),
+                TEXT,
+            );
+            c.text(
+                &self.cal.month_day,
+                &self.styles.card_sub,
+                Rect::new(tx, d.y + 19.0, tw, 15.0),
+                MUTED,
+            );
+        }
 
         // Clock card.
         let k = at(l.clock);
@@ -740,6 +931,25 @@ impl Dock {
             Rect::new(k.x, k.y + 19.0, k.w, 15.0),
             MUTED,
         );
+
+        // The end, which shows the desktop: a slim card, or nothing until it is pointed at.
+        let e = at(l.desktop);
+        let lit = self.hover == Some(Hit::Desktop);
+        if l.desktop_shown {
+            let card = if l.upright {
+                Rect::new(e.x + PAD_Y, e.y, e.w - 2.0 * PAD_Y, e.h - PAD_X)
+            } else {
+                Rect::new(e.x, e.y + PAD_Y, e.w - PAD_X, e.h - 2.0 * PAD_Y)
+            };
+            c.fill_round_rect(card, 5.0, tile_bg(Hit::Desktop, false).unwrap_or(CARD));
+        } else if lit {
+            let mark = if l.upright {
+                Rect::new(e.x + e.w / 2.0 - 8.0, e.y + 1.0, 16.0, 2.5)
+            } else {
+                Rect::new(e.x + 1.0, e.y + e.h / 2.0 - 8.0, 2.5, 16.0)
+            };
+            c.fill_round_rect(mark, 1.25, MUTED);
+        }
     }
 
     /// Tooltip box size for `text`, in DIPs.

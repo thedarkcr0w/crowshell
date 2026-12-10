@@ -41,7 +41,8 @@ const HEADER: f32 = 26.0;
 const RECENT_MAX: usize = 16;
 
 pub struct Request {
-    pub bottom_center: (i32, i32),
+    /// Where it opens.
+    pub spot: crate::place::Spot,
     /// The window to type into.
     pub target: Option<Hwnd>,
     pub reply_to: Win,
@@ -274,20 +275,13 @@ impl Panel {
         let d = win.dpi();
         let w = dpi::to_px(W + 2.0 * MARGIN, d);
         let h = dpi::to_px(H + 2.0 * MARGIN, d);
-        let (cx, bottom) = req.bottom_center;
-        let bottom = bottom + dpi::to_px(MARGIN, d);
-        self.rect = Some(PxRect {
-            left: cx - w / 2,
-            top: bottom - h,
-            right: cx - w / 2 + w,
-            bottom,
-        });
+        self.rect = Some(req.spot.window(w, h, dpi::to_px(MARGIN, d)));
         match &mut self.pictures {
             Some(p) if p.dpi() == d => p.open(),
             p => *p = Some(Pictures::start(win, PICTURES, d, &self.recent)),
         }
         self.visible = true;
-        self.appear.begin(win);
+        self.appear.begin(win, req.spot.edge);
         self.render(win);
         if !win.show_and_activate() {
             eprintln!("emoji: activation refused");

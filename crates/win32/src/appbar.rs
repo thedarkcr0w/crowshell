@@ -9,8 +9,9 @@
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::Shell::{
-    ABE_BOTTOM, ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_WINDOWPOSCHANGED,
-    ABN_FULLSCREENAPP, ABN_POSCHANGED, ABN_STATECHANGE, APPBARDATA, SHAppBarMessage,
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
+    ABM_SETPOS, ABM_WINDOWPOSCHANGED, ABN_FULLSCREENAPP, ABN_POSCHANGED, ABN_STATECHANGE,
+    APPBARDATA, SHAppBarMessage,
 };
 
 use crate::{Msg, PxRect, Win};
@@ -19,6 +20,15 @@ use crate::{Msg, PxRect, Win};
 /// space back. Drop it in `WM_DESTROY`, while the window still exists.
 pub struct AppBar {
     win: Win,
+}
+
+/// The edge of the screen an appbar is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Bottom,
+    Top,
+    Left,
+    Right,
 }
 
 /// What an appbar callback message means.
@@ -48,25 +58,25 @@ impl AppBar {
         Ok(Self { win })
     }
 
-    /// The band the system would grant for `thickness` pixels at the bottom of `monitor`,
+    /// The band the system would grant for `thickness` pixels on a side of `monitor`,
     /// without changing anything.
-    pub fn query_bottom(&self, monitor: PxRect, thickness: i32) -> PxRect {
-        let mut d = bottom_request(self.win, monitor, thickness);
+    pub fn query(&self, side: Side, monitor: PxRect, thickness: i32) -> PxRect {
+        let mut d = request(self.win, side, monitor, thickness);
         // SAFETY: as above.
         crate::trayhost::aside(|| unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut d) });
-        d.rc.top = d.rc.bottom - thickness;
+        fit(&mut d.rc, side, thickness);
         PxRect::from(d.rc)
     }
 
-    /// Reserves `thickness` pixels at the bottom of `monitor`, above any band the system
+    /// Reserves `thickness` pixels on a side of `monitor`, beside any band the system
     /// already reserved there (such as the taskbar). Returns the granted band; move the
     /// window inside it.
-    pub fn reserve_bottom(&self, monitor: PxRect, thickness: i32) -> PxRect {
-        let mut d = bottom_request(self.win, monitor, thickness);
+    pub fn reserve(&self, side: Side, monitor: PxRect, thickness: i32) -> PxRect {
+        let mut d = request(self.win, side, monitor, thickness);
         // SAFETY: as above. QUERYPOS adjusts `rc` for other appbars; SETPOS reserves it.
         crate::trayhost::aside(|| unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut d);
-            d.rc.top = d.rc.bottom - thickness;
+            fit(&mut d.rc, side, thickness);
             SHAppBarMessage(ABM_SETPOS, &mut d);
         });
         PxRect::from(d.rc)
@@ -113,14 +123,30 @@ fn data(win: Win) -> APPBARDATA {
     }
 }
 
-fn bottom_request(win: Win, monitor: PxRect, thickness: i32) -> APPBARDATA {
+fn request(win: Win, side: Side, monitor: PxRect, thickness: i32) -> APPBARDATA {
     let mut d = data(win);
-    d.uEdge = ABE_BOTTOM;
+    d.uEdge = match side {
+        Side::Bottom => ABE_BOTTOM,
+        Side::Top => ABE_TOP,
+        Side::Left => ABE_LEFT,
+        Side::Right => ABE_RIGHT,
+    };
     d.rc = RECT {
         left: monitor.left,
-        top: monitor.bottom - thickness,
+        top: monitor.top,
         right: monitor.right,
         bottom: monitor.bottom,
     };
+    fit(&mut d.rc, side, thickness);
     d
+}
+
+/// Makes `rc` as thick as asked, from the side the system put it on.
+fn fit(rc: &mut RECT, side: Side, thickness: i32) {
+    match side {
+        Side::Bottom => rc.top = rc.bottom - thickness,
+        Side::Top => rc.bottom = rc.top + thickness,
+        Side::Left => rc.right = rc.left + thickness,
+        Side::Right => rc.left = rc.right - thickness,
+    }
 }

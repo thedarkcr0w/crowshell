@@ -37,8 +37,8 @@ pub struct App {
 
 pub struct Request {
     pub apps: Vec<App>,
-    /// Bottom center of the panel, virtual-screen pixels.
-    pub bottom_center: (i32, i32),
+    /// Where it opens.
+    pub spot: crate::place::Spot,
     pub reply_to: Win,
     /// The first `hosted` apps are icons in the tray host: right-clicks open their own menus.
     pub hosted: usize,
@@ -137,16 +137,9 @@ impl Panel {
         let (pw, ph) = self.panel_size();
         let w = dpi::to_px(pw + 2.0 * MARGIN, d);
         let h = dpi::to_px(ph + 2.0 * MARGIN, d);
-        let (cx, bottom) = req.bottom_center;
-        let bottom = bottom + dpi::to_px(MARGIN, d);
-        self.rect = Some(PxRect {
-            left: cx - w / 2,
-            top: bottom - h,
-            right: cx - w / 2 + w,
-            bottom,
-        });
+        self.rect = Some(req.spot.window(w, h, dpi::to_px(MARGIN, d)));
         self.visible = true;
-        self.appear.begin(win);
+        self.appear.begin(win, req.spot.edge);
         self.render(win);
         if !win.show_and_activate() {
             eprintln!("background apps panel: activation refused");

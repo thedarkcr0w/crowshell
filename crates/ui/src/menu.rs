@@ -77,6 +77,10 @@ pub enum Entry {
 pub enum Placement {
     /// Centered above the point (for the dock).
     Above,
+    /// Centered below, to the right or to the left of the point (for a dock on another edge).
+    Below,
+    RightOf,
+    LeftOf,
     /// Top-left corner at the point, flipped to stay on its display (context menus).
     AtCursor,
 }
@@ -316,8 +320,21 @@ impl Menu {
         let h = dpi::to_px(self.levels[0].h(), d);
         let (x, y) = req.at;
         self.work = crow_win32::monitor::containing(x, y).map(|m| m.work);
+        // On the display, where it is smaller than it.
+        let keep = |at: i32, len: i32, from: i32, to: i32| {
+            if len <= to - from {
+                at.clamp(from, to - len)
+            } else {
+                at
+            }
+        };
+        let across = |at: i32| self.work.map_or(at, |a| keep(at, w, a.left, a.right));
+        let down = |at: i32| self.work.map_or(at, |a| keep(at, h, a.top, a.bottom));
         self.origin = match (req.placement, self.work) {
-            (Placement::Above, _) => (x - w / 2, y - h),
+            (Placement::Above, _) => (across(x - w / 2), y - h),
+            (Placement::Below, _) => (across(x - w / 2), y),
+            (Placement::RightOf, _) => (x, down(y - h / 2)),
+            (Placement::LeftOf, _) => (x - w, down(y - h / 2)),
             (Placement::AtCursor, Some(work)) => {
                 // Upward and leftward where it would leave the display.
                 let up = y + h > work.bottom;

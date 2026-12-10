@@ -57,7 +57,8 @@ pub const MAX_CARDS: usize = 5;
 
 pub struct Request {
     pub windows: Vec<(Hwnd, Vec<u16>)>,
-    pub bottom_center: (i32, i32),
+    /// Where it opens.
+    pub spot: crate::place::Spot,
     /// The app plays something: whether it is playing now (and not paused).
     pub media: Option<bool>,
     pub reply_to: Win,
@@ -219,14 +220,7 @@ impl Preview {
         let p = self.panel();
         let w = dpi::to_px(p.w + 2.0 * MARGIN, d);
         let h = dpi::to_px(p.h + 2.0 * MARGIN, d);
-        let (cx, bottom) = req.bottom_center;
-        let bottom = bottom + dpi::to_px(MARGIN, d);
-        self.rect = Some(PxRect {
-            left: cx - w / 2,
-            top: bottom - h,
-            right: cx - w / 2 + w,
-            bottom,
-        });
+        self.rect = Some(req.spot.window(w, h, dpi::to_px(MARGIN, d)));
         self.visible = true;
         self.render(win);
         self.place_thumbnails(d);

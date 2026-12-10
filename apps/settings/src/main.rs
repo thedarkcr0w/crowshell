@@ -73,6 +73,7 @@ mod background_page;
 mod bluetooth_page;
 mod defaults_page;
 mod display_page;
+mod dock_page;
 mod fonts_page;
 mod glass_page;
 mod input_page;
@@ -100,7 +101,6 @@ mod wifi_page;
 use std::collections::HashMap;
 use std::process::ExitCode;
 
-use crow_config::{DockDisplay, Settings};
 use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, Pixels, Rect, Renderer, Surface, TextStyle,
 };
@@ -108,14 +108,11 @@ use crow_theme::window::{BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
 use crow_ui::table;
 use crow_win32::dwm;
-use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::{self, *};
 use crow_win32::{Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
 
 const CLASS: &str = "CrowShell.Settings";
 const DOCK_CLASS: &str = "CrowShell.Dock";
-/// The name of this user's sign-in (Run) entry for CrowShell.
-const RUN_NAME: &str = "CrowShell";
 
 const SIDEBAR_W: f32 = 220.0;
 const PAD: f32 = 28.0;
@@ -160,18 +157,6 @@ const SECTIONS: [(char, &str); 29] = [
     ('\u{E75B}', "Dock"),
     ('\u{E946}', "About"),
 ];
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Toggle {
-    StartAtSignIn,
-    ReplaceTaskbar,
-    Tooltips,
-    Previews,
-    PcInfo,
-    WinKey,
-    AllDisplays,
-    WithoutExplorer,
-}
 
 const SEC_SYSTEM: usize = 0;
 const SEC_DISPLAY: usize = 1;
@@ -225,8 +210,6 @@ enum Hit {
     Found(usize),
     /// Something on a [`page::Page`].
     Page(usize),
-    Display(DockDisplay),
-    Toggle(Toggle),
 }
 
 struct Styles {
@@ -236,7 +219,6 @@ struct Styles {
     title: TextStyle,
     row_title: TextStyle,
     row_sub: TextStyle,
-    pill: TextStyle,
     body: TextStyle,
 }
 
@@ -248,12 +230,8 @@ struct Model {
     renderer: Renderer,
     st: Styles,
     section: usize,
-    settings: Settings,
-    monitors: Vec<(MonitorRects, bool)>,
     hover: Option<Hit>,
     note: Option<(String, bool)>,
-    /// This user's sign-in entry for CrowShell exists (read from the registry).
-    start_at_sign_in: bool,
     opaque: bool,
     system: Option<system::SystemPage>,
     apps: Option<apps_page::AppsPage>,
@@ -295,18 +273,14 @@ impl Model {
             title: r.text_style(FONT_DISPLAY, 26.0, S, Align::Leading)?,
             row_title: r.text_style(FONT, 13.5, S, Align::Leading)?,
             row_sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
-            pill: r.text_style(FONT, 12.0, S, Align::Center)?,
             body: r.text_style(FONT, 12.5, N, Align::Leading)?,
         };
         Ok(Self {
             renderer: r,
             st,
             section: 0,
-            settings: Settings::load(),
-            monitors: monitor::all(),
             hover: None,
             note: None,
-            start_at_sign_in: crow_win32::startup::user_run(RUN_NAME).is_some(),
             opaque: false,
             system: None,
             apps: None,
@@ -448,6 +422,7 @@ impl Model {
             SEC_PRIVACY => list(r, privacy_page::PrivacyPage::new(win)),
             SEC_UPDATE => list(r, update_page::UpdatePage::new(win)),
             SEC_BACKGROUND => list(r, background_page::BackgroundPage::new(win)),
+            SEC_DOCK => list(r, dock_page::DockPage::new()),
             _ => None,
         }
     }
@@ -638,103 +613,6 @@ impl Model {
         )
     }
 
-    fn display_options(&self) -> Vec<(DockDisplay, String)> {
-        let mut v = vec![
-            (DockDisplay::Primary, "Primary".to_string()),
-            (DockDisplay::Largest, "Largest".to_string()),
-        ];
-        for (i, (m, _)) in self.monitors.iter().enumerate() {
-            v.push((
-                DockDisplay::Index(i),
-                format!("{}×{}", m.monitor.width(), m.monitor.height()),
-            ));
-        }
-        v
-    }
-
-    /// Pills of the display chooser, right-aligned in row 0.
-    fn display_pills(&self, size: (f32, f32)) -> Vec<(DockDisplay, Rect)> {
-        let r = self.row(0, size);
-        let opts = self.display_options();
-        let widths: Vec<f32> = opts
-            .iter()
-            .map(|(_, l)| self.renderer.measure(&utf16(l), &self.st.pill) + 24.0)
-            .collect();
-        let total: f32 = widths.iter().sum::<f32>() + 4.0 * (opts.len() - 1) as f32;
-        let mut x = r.right() - 16.0 - total;
-        opts.into_iter()
-            .zip(widths)
-            .map(|((d, _), w)| {
-                let p = Rect::new(x, r.y + (ROW_H - 30.0) / 2.0, w, 30.0);
-                x += w + 4.0;
-                (d, p)
-            })
-            .collect()
-    }
-
-    fn toggles(&self) -> [(Toggle, &'static str, &'static str, bool); 8] {
-        let s = &self.settings;
-        [
-            (
-                Toggle::StartAtSignIn,
-                "Start CrowShell when I sign in",
-                "Starts the dock at sign-in and starts it again if it crashes. Only your account.",
-                self.start_at_sign_in,
-            ),
-            (
-                Toggle::ReplaceTaskbar,
-                "Replace the Windows taskbar",
-                "Hide the stock taskbar while the dock runs. Off: the dock sits above it.",
-                s.replace_taskbar,
-            ),
-            (
-                Toggle::Tooltips,
-                "Tooltips",
-                "Show the app name above the dock icon under the cursor.",
-                s.tooltips,
-            ),
-            (
-                Toggle::Previews,
-                "Window previews",
-                "Rest the cursor on an app to see live previews of its windows.",
-                s.previews,
-            ),
-            (
-                Toggle::PcInfo,
-                "PC info",
-                "CPU, RAM and GPU load in the dock, updated every 2 seconds.",
-                s.pc_info,
-            ),
-            (
-                Toggle::WinKey,
-                "Windows key opens the launcher",
-                "Press Windows alone for CrowShell's launcher; Win+ shortcuts still work.",
-                s.win_key,
-            ),
-            (
-                Toggle::AllDisplays,
-                "Dock on every display",
-                "A dock at the bottom of each monitor; the main one on the display chosen above.",
-                s.all_displays,
-            ),
-            (
-                Toggle::WithoutExplorer,
-                "Run without Explorer",
-                "Closes Windows' taskbar and desktop after sign-in; CrowShell is all there is.",
-                s.without_explorer,
-            ),
-        ]
-    }
-
-    fn switch_rect(row: Rect) -> Rect {
-        Rect::new(
-            row.right() - 16.0 - 44.0,
-            row.y + (ROW_H - 22.0) / 2.0,
-            44.0,
-            22.0,
-        )
-    }
-
     fn nav_rows(&self) -> Vec<Rect> {
         (0..SECTIONS.len())
             .map(|i| {
@@ -819,38 +697,22 @@ impl Model {
                     .hit(self.page_area(size), self.apps_pane().as_ref(), x, y)
                     .map(Hit::Table)
             }),
-            SEC_DOCK => {
-                if let Some((d, _)) = self
-                    .display_pills(size)
-                    .into_iter()
-                    .find(|(_, r)| r.contains(x, y))
-                {
-                    return Some(Hit::Display(d));
-                }
-                self.toggles()
-                    .iter()
-                    .enumerate()
-                    .find(|(i, _)| self.row(i + 1, size).contains(x, y))
-                    .map(|(_, t)| Hit::Toggle(t.0))
-            }
             _ => None,
         }
     }
 
-    /// Applies a click: changes and saves the settings, then tells the dock.
+    /// Applies a click.
     fn apply(&mut self, win: Win, hit: Hit) -> bool {
-        // The dock and other pages save settings too.
-        self.settings = Settings::load();
         self.finding = matches!(hit, Hit::Find | Hit::FindClear);
         match hit {
-            Hit::Find => return true,
+            Hit::Find => true,
             Hit::FindClear => {
                 self.set_find(String::new());
-                return true;
+                true
             }
             Hit::Found(i) => {
                 self.open_found(i);
-                return true;
+                true
             }
             Hit::Page(h) => {
                 if let Some((_, p)) = &mut self.page {
@@ -858,11 +720,11 @@ impl Model {
                 }
                 let size = App::size(win);
                 self.scroll_by(0.0, size);
-                return true;
+                true
             }
             Hit::Nav(i) => {
                 self.open_section(i);
-                return true;
+                true
             }
             Hit::System(system::Hit::CopySpecs) => {
                 if let Some(p) = &self.system {
@@ -871,33 +733,33 @@ impl Model {
                         Err(e) => self.note = Some((format!("Can't copy: {}", e.message()), true)),
                     }
                 }
-                return true;
+                true
             }
             Hit::Sound(sound_page::Hit::Link(i)) => {
                 self.note = sound_page::LINKS[i].1.run(win);
-                return true;
+                true
             }
             Hit::Storage(storage_page::Hit::Link(i)) => {
                 self.note = storage_page::LINKS[i].1.run(win);
-                return true;
+                true
             }
             Hit::Input(input_page::Hit::Link(i)) => {
                 self.note = input_page::LINKS[i].1.run(win);
-                return true;
+                true
             }
             Hit::Screen(display_page::Hit::Link(i)) => {
                 self.note = display_page::LINKS[i].1.run(win);
-                return true;
+                true
             }
             Hit::Screen(display_page::Hit::Scale) => {
                 go(win, SEC_ACCESS);
-                return true;
+                true
             }
             Hit::Sound(h) => {
                 if let Some(p) = &mut self.sound {
                     self.note = p.apply(h).map(|m| (m, true));
                 }
-                return true;
+                true
             }
             Hit::Storage(h) => {
                 if let Some(p) = &mut self.storage {
@@ -908,13 +770,13 @@ impl Model {
                         win.set_timer(TIMER_DISARM, 4000);
                     }
                 }
-                return true;
+                true
             }
             Hit::Input(h) => {
                 if let Some(p) = &mut self.input {
                     self.note = p.apply(h);
                 }
-                return true;
+                true
             }
             Hit::Screen(h) => {
                 if let Some(p) = &mut self.display {
@@ -925,18 +787,18 @@ impl Model {
                         win.kill_timer(TIMER_REVERT);
                     }
                 }
-                return true;
+                true
             }
             Hit::Personal(personal_page::Hit::Link(i)) => {
                 self.note = personal_page::LINKS[i].1.run(win);
-                return true;
+                true
             }
             Hit::Personal(h) => {
                 if let Some(p) = &mut self.personal {
                     self.note = p.apply(h, &self.renderer, win);
                 }
                 self.scroll_by(0.0, App::size(win));
-                return true;
+                true
             }
             Hit::Table(table::Hit::Action(i)) => {
                 use apps_page::Action;
@@ -965,80 +827,16 @@ impl Model {
                     Some(Action::Removing(name)) => Some((format!("Removing {name}…"), false)),
                     None => None,
                 };
-                return true;
+                true
             }
             Hit::Table(h) => {
                 if let Some(a) = &mut self.apps {
                     a.table.click(h);
                 }
                 self.note = None;
-                return true;
-            }
-            Hit::Display(d) => self.settings.dock_display = d,
-            Hit::Toggle(Toggle::StartAtSignIn) => {
-                self.toggle_sign_in();
-                return true;
-            }
-            Hit::Toggle(Toggle::ReplaceTaskbar) => {
-                self.settings.replace_taskbar = !self.settings.replace_taskbar
-            }
-            Hit::Toggle(Toggle::Tooltips) => self.settings.tooltips = !self.settings.tooltips,
-            Hit::Toggle(Toggle::Previews) => self.settings.previews = !self.settings.previews,
-            Hit::Toggle(Toggle::PcInfo) => self.settings.pc_info = !self.settings.pc_info,
-            Hit::Toggle(Toggle::WinKey) => self.settings.win_key = !self.settings.win_key,
-            Hit::Toggle(Toggle::AllDisplays) => {
-                self.settings.all_displays = !self.settings.all_displays
-            }
-            Hit::Toggle(Toggle::WithoutExplorer) => {
-                self.settings.without_explorer = !self.settings.without_explorer;
+                true
             }
         }
-        self.note = Some(match self.settings.save() {
-            Ok(()) => match Hwnd::find_by_class(DOCK_CLASS) {
-                Some(_) => {
-                    tell_dock();
-                    ("Saved. The dock has been updated.".into(), false)
-                }
-                None => (
-                    "Saved. The dock will use it the next time it starts.".into(),
-                    false,
-                ),
-            },
-            Err(e) => (format!("Couldn't save the settings: {e}"), true),
-        });
-        true
-    }
-
-    /// Adds or removes this user's sign-in entry, which runs the dock's supervisor
-    /// (`crowshell.exe --supervise`, next to this app).
-    fn toggle_sign_in(&mut self) {
-        let want = !self.start_at_sign_in;
-        let dock = std::env::current_exe()
-            .ok()
-            .and_then(|p| Some(p.parent()?.join("crowshell.exe")))
-            .filter(|p| p.is_file());
-        let r = match (want, dock) {
-            (true, Some(d)) => crow_win32::startup::set_user_run(
-                RUN_NAME,
-                Some(&format!("\"{}\" --supervise", d.display())),
-            ),
-            (true, None) => {
-                self.note = Some(("crowshell.exe is not next to Settings.".into(), true));
-                return;
-            }
-            (false, _) => crow_win32::startup::set_user_run(RUN_NAME, None),
-        };
-        self.start_at_sign_in = crow_win32::startup::user_run(RUN_NAME).is_some();
-        self.note = Some(match r {
-            Ok(()) if self.start_at_sign_in => {
-                ("CrowShell will start when you sign in.".into(), false)
-            }
-            Ok(()) => ("CrowShell will no longer start at sign-in.".into(), false),
-            Err(e) => (
-                format!("Couldn't change the sign-in entry: {}", e.message()),
-                true,
-            ),
-        });
     }
 
     fn draw_find(&self, c: &mut Canvas<'_>) {
@@ -1258,7 +1056,6 @@ impl Model {
                     }
                 }
             }
-            SEC_DOCK => self.draw_dock(c, size),
             _ => self.draw_about(c, size),
         }
 
@@ -1300,71 +1097,6 @@ impl Model {
         }
     }
 
-    fn row_text(&self, c: &mut Canvas<'_>, r: Rect, title: &str, sub: &str, right: f32) {
-        c.text(
-            &utf16(title),
-            &self.st.row_title,
-            Rect::new(r.x + 18.0, r.y + 13.0, right - r.x - 30.0, 22.0),
-            TEXT,
-        );
-        c.text(
-            &utf16(sub),
-            &self.st.row_sub,
-            Rect::new(r.x + 18.0, r.y + 35.0, right - r.x - 30.0, 18.0),
-            MUTED,
-        );
-    }
-
-    fn draw_dock(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
-        let r = self.row(0, size);
-        c.fill_round_rect(r, 12.0, CARD);
-        let pills = self.display_pills(size);
-        let first_pill = pills.first().map_or(r.right(), |(_, p)| p.x);
-        self.row_text(
-            c,
-            r,
-            "Dock display",
-            "Where the dock lives. Primary follows Windows.",
-            first_pill,
-        );
-        let labels = self.display_options();
-        for ((d, p), (_, label)) in pills.iter().zip(labels) {
-            let on = self.settings.dock_display == *d;
-            let bg = if on {
-                ACCENT
-            } else if self.hover == Some(Hit::Display(*d)) {
-                CARD_HOVER
-            } else {
-                CARD
-            };
-            c.fill_round_rect(*p, 8.0, bg);
-            c.text(
-                &utf16(&label),
-                &self.st.pill,
-                *p,
-                if on { TEXT } else { MUTED },
-            );
-        }
-        for (i, (t, title, sub, on)) in self.toggles().into_iter().enumerate() {
-            let r = self.row(i + 1, size);
-            let hover = self.hover == Some(Hit::Toggle(t));
-            c.fill_round_rect(r, 12.0, if hover { CARD_HOVER } else { CARD });
-            let sw = Self::switch_rect(r);
-            self.row_text(c, r, title, sub, sw.x);
-            c.fill_round_rect(
-                sw,
-                11.0,
-                if on {
-                    ACCENT
-                } else {
-                    Color::rgba(255, 255, 255, 0.16)
-                },
-            );
-            let kx = if on { sw.right() - 11.0 } else { sw.x + 11.0 };
-            c.fill_ellipse(kx, sw.y + 11.0, 8.0, 8.0, TEXT);
-        }
-    }
-
     fn draw_about(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         let r = self.row(0, size);
         let card = Rect::new(r.x, r.y, r.w, 200.0);
@@ -1375,7 +1107,7 @@ impl Model {
             "No web runtime: every surface is Win32 + Direct2D, drawn by CrowShell.".into(),
             format!(
                 "Settings file: {}",
-                Settings::path()
+                crow_config::Settings::path()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "unavailable".into())
             ),
@@ -1563,7 +1295,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_DISPLAYCHANGE => {
-                self.model.monitors = monitor::all();
+                if let Some((SEC_DOCK, p)) = &mut self.model.page {
+                    p.refresh();
+                }
                 if let Some(p) = &mut self.model.display {
                     p.refresh();
                 }

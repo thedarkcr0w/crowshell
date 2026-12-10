@@ -21,6 +21,8 @@ const RISE: f32 = 10.0;
 #[derive(Default)]
 pub struct Appear {
     start: Option<Instant>,
+    /// The dock is at the top: the panel comes down from it.
+    down: bool,
 }
 
 /// Ease-out cubic: fast at first, settling gently.
@@ -39,7 +41,8 @@ fn at(t: f32, dpi: u32) -> (u8, i32) {
 impl Appear {
     /// Starts the animation; call right before the first frame is drawn and the window shown.
     /// Turned off with the user's "Animation effects" setting off (SPI_GETCLIENTAREAANIMATION).
-    pub fn begin(&mut self, win: Win) {
+    pub fn begin(&mut self, win: Win, edge: crow_config::Edge) {
+        self.down = edge == crow_config::Edge::Top;
         if !crow_win32::access::animations() {
             self.start = None;
             return;
@@ -58,7 +61,10 @@ impl Appear {
     /// The opacity and offset to present with now.
     pub fn state(&self, dpi: u32) -> (u8, i32) {
         match self.start {
-            Some(s) => at(s.elapsed().as_secs_f32() / DURATION.as_secs_f32(), dpi),
+            Some(s) => {
+                let (alpha, dy) = at(s.elapsed().as_secs_f32() / DURATION.as_secs_f32(), dpi);
+                (alpha, if self.down { -dy } else { dy })
+            }
             None => (255, 0),
         }
     }

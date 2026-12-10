@@ -16,6 +16,8 @@ use crow_win32::msg::*;
 use crow_win32::nvidia::Sensors;
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
 
+use crate::place::Spot;
+
 pub const SHOW: u32 = WM_APP + 60;
 pub const UPDATE: u32 = WM_APP + 61;
 pub const PICKED: u32 = WM_APP + 62;
@@ -60,8 +62,8 @@ pub struct Snapshot {
 
 pub struct Request {
     pub snap: Snapshot,
-    /// Bottom center of the panel, virtual-screen pixels (ignored by [`UPDATE`]).
-    pub bottom_center: (i32, i32),
+    /// Where it opens.
+    pub spot: Spot,
     pub reply_to: Win,
 }
 
@@ -194,25 +196,19 @@ impl Panel {
         }
     }
 
-    fn take(&mut self) -> Option<(i32, i32)> {
+    fn take(&mut self) -> Option<Spot> {
         let req = self.mailbox.borrow_mut().take()?;
         self.snap = req.snap;
         self.reply_to = Some(req.reply_to);
-        Some(req.bottom_center)
+        Some(req.spot)
     }
 
-    fn place(&mut self, win: Win, (cx, bottom): (i32, i32)) {
+    fn place(&mut self, win: Win, at: Spot) {
         let d = win.dpi();
         let (pw, ph) = self.size();
         let w = dpi::to_px(pw + 2.0 * MARGIN, d);
         let h = dpi::to_px(ph + 2.0 * MARGIN, d);
-        let bottom = bottom + dpi::to_px(MARGIN, d);
-        self.rect = Some(PxRect {
-            left: cx - w / 2,
-            top: bottom - h,
-            right: cx - w / 2 + w,
-            bottom,
-        });
+        self.rect = Some(at.window(w, h, dpi::to_px(MARGIN, d)));
     }
 
     fn show(&mut self, win: Win) {
@@ -220,7 +216,7 @@ impl Panel {
         self.place(win, at);
         self.visible = true;
         self.hover_button = false;
-        self.appear.begin(win);
+        self.appear.begin(win, at.edge);
         self.render(win);
         if !win.show_and_activate() {
             eprintln!("system monitor: activation refused");

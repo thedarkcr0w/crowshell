@@ -5,9 +5,11 @@
 use crow_win32::toplevel::{self, Eligibility};
 use crow_win32::{Hwnd, Win, monitor};
 
-use crate::{App, FLIP_CLASS, TIMER_PEEK, create_panel, flip, peek};
+use crate::{App, FLIP_CLASS, TIMER_DESKTOP, TIMER_PEEK, create_panel, flip, peek};
 
 const FADE_MS: u32 = 10;
+/// Resting on the dock's end this long peeks at the desktop.
+const REST_MS: u32 = 500;
 
 #[derive(Default)]
 pub struct Aero {
@@ -16,6 +18,8 @@ pub struct Aero {
     shaken: Option<(Hwnd, Vec<Hwnd>)>,
     flip: Option<(crow_win32::Window, crow_win32::WindowClass, flip::Mailbox)>,
     flip_open: bool,
+    /// The desktop is being peeked at.
+    at_desktop: bool,
 }
 
 impl App {
@@ -48,6 +52,21 @@ impl App {
         if let Some(t) = &self.tooltip {
             t.window.win().raise_topmost();
         }
+    }
+
+    /// The pointer came to (or left) the dock's end.
+    pub(crate) fn follow_desktop(&mut self, win: Win, there: bool) {
+        win.kill_timer(TIMER_DESKTOP);
+        if there {
+            win.set_timer(TIMER_DESKTOP, REST_MS);
+        } else if core::mem::take(&mut self.aero.at_desktop) {
+            self.stop_peek(win);
+        }
+    }
+
+    pub(crate) fn peek_desktop(&mut self, win: Win) {
+        self.start_peek(win, None);
+        self.aero.at_desktop = self.aero.peek.is_some();
     }
 
     pub(crate) fn stop_peek(&mut self, win: Win) {

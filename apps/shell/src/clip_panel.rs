@@ -40,7 +40,8 @@ const GAP: f32 = 8.0;
 pub type Shared = Rc<RefCell<History>>;
 
 pub struct Request {
-    pub bottom_center: (i32, i32),
+    /// Where it opens.
+    pub spot: crate::place::Spot,
     pub reply_to: Win,
 }
 
@@ -244,16 +245,9 @@ impl Panel {
         let d = win.dpi();
         let w = dpi::to_px(W + 2.0 * MARGIN, d);
         let h = dpi::to_px(H + 2.0 * MARGIN, d);
-        let (cx, bottom) = req.bottom_center;
-        let bottom = bottom + dpi::to_px(MARGIN, d);
-        self.rect = Some(PxRect {
-            left: cx - w / 2,
-            top: bottom - h,
-            right: cx - w / 2 + w,
-            bottom,
-        });
+        self.rect = Some(req.spot.window(w, h, dpi::to_px(MARGIN, d)));
         self.visible = true;
-        self.appear.begin(win);
+        self.appear.begin(win, req.spot.edge);
         self.render(win);
         if !win.show_and_activate() {
             eprintln!("clipboard: activation refused");
