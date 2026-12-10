@@ -645,6 +645,14 @@ impl WindowHandler for Panel {
                 self.hide(win);
                 Some(0)
             }
+            // Enter and Space: its button.
+            WM_KEYDOWN if [0x0D, 0x20].contains(&m.vkey()) => {
+                self.hide(win);
+                if let Some(to) = self.reply_to {
+                    to.post(PICKED, PICK_TASKS, 0);
+                }
+                Some(0)
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = self.point(win, &m);
                 let h = self.button().contains(x, y);

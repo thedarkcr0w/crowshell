@@ -263,6 +263,8 @@ pub struct Panel {
     rect: Option<PxRect>,
     visible: bool,
     hover: Option<Hit>,
+    /// What the keyboard is on.
+    focus: Option<Hit>,
     armed: Option<(usize, Instant)>,
     dragging: bool,
     /// What is dragged is the brightness.
@@ -443,6 +445,34 @@ fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// What an arrow key goes to from the `i`th of these, `way` being its direction: the nearest
+/// that lies there. (Pure; unit tested.)
+fn beside(all: &[Rect], i: usize, way: (f32, f32)) -> Option<usize> {
+    let here = all[i];
+    // How far the way there is along one side of the two, and beside it.
+    let gap = |a0: f32, a1: f32, b0: f32, b1: f32| (b0 - a1).max(a0 - b1).max(0.0);
+    let far = |r: &Rect| {
+        let (dx, dy) = (
+            r.x + r.w / 2.0 - here.x - here.w / 2.0,
+            r.y + r.h / 2.0 - here.y - here.h / 2.0,
+        );
+        let x = gap(here.x, here.right(), r.x, r.right());
+        let y = gap(here.y, here.bottom(), r.y, r.bottom());
+        let (ahead, along, off) = match way.0 != 0.0 {
+            true => (dx * way.0, x, y),
+            false => (dy * way.1, y, x),
+        };
+        // Beside each other, not only with their middles a little apart.
+        let there = ahead > 1.0 && (along > 0.0 || off == 0.0) && (way.1 == 0.0 || y > 0.0);
+        there.then_some(along + 4.0 * off + 0.01 * (dx.abs() + dy.abs()))
+    };
+    (all.iter().enumerate())
+        .filter(|(k, _)| *k != i)
+        .filter_map(|(k, r)| Some((k, far(r)?)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(k, _)| k)
+}
+
 const POWER: [(char, &str, Pick); 4] = [
     ('\u{E72E}', "Lock", Pick::Lock),
     ('\u{E708}', "Sleep", Pick::Sleep),
@@ -474,6 +504,7 @@ impl Panel {
             rect: None,
             visible: false,
             hover: None,
+            focus: None,
             armed: None,
             dragging: false,
             dragging_bright: false,
@@ -602,6 +633,108 @@ impl Panel {
         (W, self.status_y() + 30.0 + 40.0 + PAD - MARGIN)
     }
 
+    fn media_button(row: Rect, i: usize) -> Rect {
+        let x = row.right() - 3.0 * 34.0 + i as f32 * 34.0 - 6.0;
+        Rect::new(x, row.y + 11.0, 34.0, 34.0)
+    }
+
+    /// What the keyboard goes through, and where it is, in the order it is read.
+    fn stops(&self) -> Vec<(Hit, Rect)> {
+        let around = |s: Rect| Rect::new(s.x - 10.0, s.y - 10.0, s.w + 20.0, s.h + 20.0);
+        let mut v = vec![
+            (Hit::Devices, Self::devices_button()),
+            (Hit::Mute, Self::mute_button()),
+            (Hit::Slider(0), around(Self::slider())),
+        ];
+        if !self.picking {
+            v.push((Hit::Mic, Self::mic_button()));
+        }
+        if self.bright.is_some() {
+            v.push((Hit::Bright(0), around(Self::bright_slider())));
+        }
+        if self.picking {
+            let all = 0..self.state.outputs.len();
+            v.extend(all.map(|i| (Hit::Device(i), self.device_row(i))));
+        } else {
+            if let Some(m) = self.media_row() {
+                let all = [Hit::Prev, Hit::Play, Hit::Next];
+                v.extend((all.into_iter().enumerate()).map(|(i, h)| (h, Self::media_button(m, i))));
+            }
+            for (at, &i) in self.state.tiles.iter().enumerate() {
+                let t = self.tile(at);
+                if is_switch(i) {
+                    let main = Rect::new(t.x, t.y, t.w - MORE_W, t.h);
+                    v.push((Hit::Toggle(i), main));
+                    v.push((Hit::Tile(i), Rect::new(main.right(), t.y, MORE_W, t.h)));
+                } else {
+                    v.push((Hit::Tile(i), t));
+                }
+            }
+            let all = 0..self.battery_count();
+            v.extend(all.map(|i| (Hit::Battery(i), self.battery_row(i))));
+        }
+        v.extend((0..POWER.len()).map(|i| (Hit::Power(i), self.power(i))));
+        v
+    }
+
+    /// Tab, the arrows, Enter and Space. Whether the key was one of these.
+    fn key(&mut self, win: Win, k: u16) -> bool {
+        let stops = self.stops();
+        let now = self.focus.and_then(|f| stops.iter().position(|s| s.0 == f));
+        let last = stops.len() - 1;
+        let more = match k {
+            k if k == VK_RIGHT.0 => 1,
+            k if k == VK_LEFT.0 => -1,
+            _ => 0,
+        };
+        let to = match k {
+            k if k == VK_TAB.0 && key_down(VK_SHIFT) => match now {
+                None | Some(0) => Some(last),
+                Some(i) => Some(i - 1),
+            },
+            k if k == VK_TAB.0 => Some(now.map_or(0, |i| if i == last { 0 } else { i + 1 })),
+            k if k == VK_HOME.0 => Some(0),
+            k if k == VK_END.0 => Some(last),
+            // A slider moves.
+            _ if more != 0 && matches!(self.focus, Some(Hit::Slider(_))) => {
+                if let Some((level, _)) = self.state.volume {
+                    let to = (level * 100.0).round() as i32 + 2 * more;
+                    self.set_level(win, to.clamp(0, 100) as u32);
+                }
+                return true;
+            }
+            _ if more != 0 && matches!(self.focus, Some(Hit::Bright(_))) => {
+                if let Some(is) = self.bright {
+                    self.set_bright(win, (is as i32 + 5 * more).clamp(0, 100) as u32);
+                }
+                return true;
+            }
+            k if [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, VK_DOWN.0].contains(&k) => match now {
+                None => Some(0),
+                Some(i) => {
+                    let way = match k {
+                        k if k == VK_UP.0 => (0.0, -1.0),
+                        k if k == VK_DOWN.0 => (0.0, 1.0),
+                        _ => (more as f32, 0.0),
+                    };
+                    let all: Vec<Rect> = stops.iter().map(|s| s.1).collect();
+                    beside(&all, i, way).or(Some(i))
+                }
+            },
+            // Return and Space.
+            0x0D | 0x20 => {
+                let Some(hit) = self.focus else { return false };
+                self.act(win, hit);
+                return true;
+            }
+            _ => return false,
+        };
+        self.focus = to.map(|i| stops[i].0);
+        self.hover = None;
+        self.request_frame(win);
+        true
+    }
+
     fn percent_at(slider: Rect, x: f32) -> u32 {
         (((x - slider.x) / slider.w).clamp(0.0, 1.0) * 100.0).round() as u32
     }
@@ -639,15 +772,10 @@ impl Panel {
             return Some(Hit::Mic);
         }
         if let Some(m) = self.media_row() {
-            let b = |i: f32| Rect::new(m.right() - 3.0 * 34.0 + i * 34.0, m.y + 11.0, 34.0, 34.0);
-            if b(0.0).contains(x, y) {
-                return Some(Hit::Prev);
-            }
-            if b(1.0).contains(x, y) {
-                return Some(Hit::Play);
-            }
-            if b(2.0).contains(x, y) {
-                return Some(Hit::Next);
+            for (i, h) in [Hit::Prev, Hit::Play, Hit::Next].into_iter().enumerate() {
+                if Self::media_button(m, i).contains(x, y) {
+                    return Some(h);
+                }
             }
         }
         let at = (0..self.state.tiles.len()).find(|&i| self.tile(i).contains(x, y));
@@ -835,6 +963,7 @@ impl Panel {
         self.place(win, at);
         self.visible = true;
         self.hover = None;
+        self.focus = None;
         self.armed = None;
         self.picking = false;
         self.radio_work(win, None);
@@ -1013,12 +1142,7 @@ impl Panel {
                 .zip([Hit::Prev, Hit::Play, Hit::Next])
                 .enumerate()
             {
-                let b = Rect::new(
-                    mr.right() - 3.0 * 34.0 + i as f32 * 34.0 - 6.0,
-                    mr.y + 11.0,
-                    34.0,
-                    34.0,
-                );
+                let b = Self::media_button(mr, i);
                 if self.hover == Some(hit) {
                     c.fill_round_rect(b, 8.0, CARD_HOVER);
                 }
@@ -1121,6 +1245,10 @@ impl Panel {
                 );
             }
         }
+        let on = self.stops().into_iter().find(|s| Some(s.0) == self.focus);
+        if let Some((_, r)) = on {
+            c.stroke_round_rect(r.inset(-1.0, -1.0), 11.0, TEXT, 2.0);
+        }
     }
 
     /// The devices with a battery.
@@ -1215,6 +1343,50 @@ impl Panel {
         (dpi::to_dips(x, d), dpi::to_dips(y, d))
     }
 
+    /// A click on something, or Enter.
+    fn act(&mut self, win: Win, hit: Hit) {
+        match hit {
+            Hit::Mute => self.pick(Pick::Mute, 0),
+            Hit::Devices => {
+                self.picking = !self.picking;
+                self.hover = None;
+                // The height changes: the dock places the panel again with fresh data.
+                self.pick(Pick::Output, -1);
+            }
+            Hit::Device(i) => {
+                self.picking = false;
+                self.pick(Pick::Output, i as isize);
+            }
+            Hit::Mic => self.pick(Pick::MicMute, 0),
+            Hit::Play => self.pick(Pick::PlayPause, 0),
+            Hit::Next => self.pick(Pick::Next, 0),
+            Hit::Prev => self.pick(Pick::Previous, 0),
+            Hit::Tile(i) => {
+                self.hide(win);
+                self.pick(Pick::Tile, i as isize);
+            }
+            Hit::Battery(_) => {
+                self.hide(win);
+                self.pick(Pick::Devices, 0);
+            }
+            Hit::Toggle(i) => self.switch(win, i),
+            Hit::Power(i) => {
+                let needs_confirm = matches!(POWER[i].2, Pick::Restart | Pick::ShutDown);
+                let armed = self
+                    .armed
+                    .is_some_and(|(k, t)| k == i && t.elapsed() < CONFIRM);
+                if needs_confirm && !armed {
+                    self.armed = Some((i, Instant::now()));
+                    self.request_frame(win);
+                } else {
+                    self.hide(win);
+                    self.pick(POWER[i].2, 0);
+                }
+            }
+            Hit::Slider(_) | Hit::Bright(_) => {}
+        }
+    }
+
     fn set_level(&mut self, win: Win, pct: u32) {
         if let Some(v) = self.state.volume.as_mut() {
             v.0 = pct as f32 / 100.0;
@@ -1293,6 +1465,9 @@ impl WindowHandler for Panel {
                 self.hide(win);
                 Some(0)
             }
+            // Held down, a key that clicks would confirm what it just asked.
+            WM_KEYDOWN if m.repeated() && [0x0D, 0x20].contains(&m.vkey()) => Some(0),
+            WM_KEYDOWN => self.key(win, m.vkey()).then_some(0),
             WM_MOUSEWHEEL => {
                 if let (Some(Hit::Bright(_)), Some(now)) = (self.hover, self.bright) {
                     let step = m.wheel_delta() as f32 / 120.0 * 5.0;
@@ -1333,6 +1508,7 @@ impl WindowHandler for Panel {
                 let h = self.hit(x, y);
                 if h != self.hover {
                     self.hover = h;
+                    self.focus = None;
                     self.request_frame(win);
                 }
                 Some(0)
@@ -1345,49 +1521,9 @@ impl WindowHandler for Panel {
                 }
                 let (pw, ph) = self.size();
                 match self.hit(x, y) {
-                    Some(Hit::Mute) => self.pick(Pick::Mute, 0),
-                    Some(Hit::Devices) => {
-                        self.picking = !self.picking;
-                        self.hover = None;
-                        // The height changes: the dock places the panel again with fresh data.
-                        self.pick(Pick::Output, -1);
-                    }
-                    Some(Hit::Device(i)) => {
-                        self.picking = false;
-                        self.pick(Pick::Output, i as isize);
-                    }
-                    Some(Hit::Mic) => self.pick(Pick::MicMute, 0),
-                    Some(Hit::Play) => self.pick(Pick::PlayPause, 0),
-                    Some(Hit::Next) => self.pick(Pick::Next, 0),
-                    Some(Hit::Prev) => self.pick(Pick::Previous, 0),
-                    Some(Hit::Tile(i)) => {
-                        self.hide(win);
-                        self.pick(Pick::Tile, i as isize);
-                    }
-                    Some(Hit::Battery(_)) => {
-                        self.hide(win);
-                        self.pick(Pick::Devices, 0);
-                    }
-                    Some(Hit::Toggle(i)) => self.switch(win, i),
-                    Some(Hit::Power(i)) => {
-                        let needs_confirm = matches!(POWER[i].2, Pick::Restart | Pick::ShutDown);
-                        let armed = self
-                            .armed
-                            .is_some_and(|(k, t)| k == i && t.elapsed() < CONFIRM);
-                        if needs_confirm && !armed {
-                            self.armed = Some((i, Instant::now()));
-                            self.request_frame(win);
-                        } else {
-                            self.hide(win);
-                            self.pick(POWER[i].2, 0);
-                        }
-                    }
-                    Some(Hit::Slider(_) | Hit::Bright(_)) => {}
-                    None => {
-                        if !Rect::new(MARGIN, MARGIN, pw, ph).contains(x, y) {
-                            self.hide(win);
-                        }
-                    }
+                    Some(hit) => self.act(win, hit),
+                    None if !Rect::new(MARGIN, MARGIN, pw, ph).contains(x, y) => self.hide(win),
+                    None => {}
                 }
                 Some(0)
             }
@@ -1415,6 +1551,10 @@ pub fn snapshot(path: &str, state: State) -> crow_win32::Result<()> {
         );
     }
     p.hover = Some(Hit::Tile(4));
+    // CROWSHELL_SNAPSHOT_HOVER=keys: the keyboard is on a tile.
+    if std::env::var("CROWSHELL_SNAPSHOT_HOVER").is_ok_and(|v| v == "keys") {
+        p.focus = Some(Hit::Toggle(1));
+    }
     p.bright = crow_win32::ddc::main_brightness();
     {
         let _com = crow_win32::com::init_mta();
@@ -1452,6 +1592,70 @@ mod tests {
         assert_eq!((TILES[NIGHT].1, TILES[FOCUS].1), ("Night light", "Focus"));
         assert_eq!((TILES[VPN].1, TILES[COLORS].1), ("VPN", "Color filter"));
         assert!(is_switch(0) && !is_switch(4) && is_switch(MAGNIFIER) && !is_switch(14));
+    }
+
+    #[test]
+    fn arrows_go_where_they_point() {
+        // Two rows of three, the first with a wide one, and a row of two.
+        let all = [
+            Rect::new(0.0, 0.0, 100.0, 40.0),
+            Rect::new(110.0, 0.0, 30.0, 40.0),
+            Rect::new(150.0, 0.0, 100.0, 40.0),
+            Rect::new(0.0, 50.0, 100.0, 40.0),
+            Rect::new(110.0, 50.0, 30.0, 40.0),
+            Rect::new(150.0, 50.0, 100.0, 40.0),
+            Rect::new(0.0, 100.0, 120.0, 40.0),
+            Rect::new(130.0, 100.0, 120.0, 40.0),
+        ];
+        let (right, left) = ((1.0, 0.0), (-1.0, 0.0));
+        let (down, up) = ((0.0, 1.0), (0.0, -1.0));
+        assert_eq!(beside(&all, 0, right), Some(1));
+        assert_eq!(beside(&all, 1, right), Some(2));
+        assert_eq!(beside(&all, 2, right), None);
+        assert_eq!(beside(&all, 5, left), Some(4));
+        assert_eq!(beside(&all, 2, down), Some(5));
+        assert_eq!(beside(&all, 5, down), Some(7));
+        assert_eq!(beside(&all, 6, up), Some(3));
+        assert_eq!((beside(&all, 0, up), beside(&all, 7, down)), (None, None));
+    }
+
+    #[test]
+    fn the_keyboard_gets_everywhere() {
+        let mut p = Panel::new(Default::default()).unwrap();
+        p.state.tiles = (0..TILES.len()).collect();
+        p.state.media = Some(("a".into(), "b".into(), true));
+        p.state.outputs = vec![("x".into(), true), ("y".into(), false)];
+        p.bright = Some(50);
+        for picking in [false, true] {
+            p.picking = picking;
+            let stops = p.stops();
+            let all: Vec<Rect> = stops.iter().map(|s| s.1).collect();
+            // Its place is where a click does the same.
+            for (hit, r) in &stops {
+                let at = p.hit(r.x + r.w / 2.0, r.y + r.h / 2.0);
+                let same = match (hit, at) {
+                    (Hit::Slider(_), Some(Hit::Slider(_))) => true,
+                    (Hit::Bright(_), Some(Hit::Bright(_))) => true,
+                    (h, at) => Some(*h) == at,
+                };
+                assert!(same, "{hit:?} {at:?}");
+            }
+            // And the arrows alone reach all of it.
+            let mut seen = vec![0];
+            let mut next = vec![0];
+            while let Some(i) = next.pop() {
+                for way in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    if let Some(k) = beside(&all, i, way)
+                        && !seen.contains(&k)
+                    {
+                        seen.push(k);
+                        next.push(k);
+                    }
+                }
+            }
+            let missed: Vec<_> = (0..all.len()).filter(|i| !seen.contains(i)).collect();
+            assert!(missed.is_empty(), "{missed:?} of {stops:?}");
+        }
     }
 
     #[test]
