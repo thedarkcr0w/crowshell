@@ -1,8 +1,9 @@
 //! Files: what is in them, and what Write keeps for itself (the files of late, the zoom, and
 //! what was not saved when Windows went off) in `%LOCALAPPDATA%\CrowShell\write`.
 
-use std::io::Write as _;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crow_win32::codepage;
 
@@ -140,16 +141,8 @@ pub fn bytes(d: &Doc, f: Format) -> Vec<u8> {
 
 /// Writes a file: a whole new one beside it first, so that there is always one of the two.
 pub fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let write = |p: &Path| -> std::io::Result<()> {
-        // Into the file that is there: what may be done with it stays as it is.
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(p)?;
-        f.write_all(bytes)?;
-        f.sync_all()
-    };
+    // Into the file that is there: what may be done with it stays as it is.
+    let write = |p: &Path| crow_win32::saving::over_with(p, bytes);
     let aside = path.with_extension("crow-saving");
     let safe = path.exists() && write(&aside).is_ok();
     let r = write(path);
@@ -242,19 +235,79 @@ pub fn keep(dir: &Path, recent: &[PathBuf], zoom: f32) {
     }
 }
 
-pub fn keep_unsaved(dir: &Path, d: &Doc) {
-    let _ = std::fs::create_dir_all(dir);
-    if let Err(e) = std::fs::write(dir.join("unsaved.rtf"), bytes(d, Format::Rtf)) {
-        eprintln!("not kept: {e}");
-    }
+/// What is not saved in a window, `unsaved-N.rtf`, for the next time: the PC may go off, or
+/// Write. Each window has its own. A file that is open as long as the window is there
+/// (`unsaved-N.lock`) says so to the others.
+#[derive(Clone)]
+pub struct Draft {
+    file: PathBuf,
+    /// Goes up with each time it is kept or not needed any more: nothing older comes after.
+    newest: Arc<Mutex<u64>>,
+    _mine: Arc<std::fs::File>,
 }
 
-/// What was not saved the last time, once.
-pub fn take_unsaved(dir: &Path) -> Option<Vec<Para>> {
-    let p = dir.join("unsaved.rtf");
-    let b = std::fs::read(&p).ok()?;
-    let _ = std::fs::remove_file(&p);
-    Some(rtf::read(&b)?.paras)
+impl Draft {
+    pub fn new(dir: &Path) -> Option<Self> {
+        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        std::fs::create_dir_all(dir).ok()?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.map_or(0, |d| d.as_nanos());
+        let file = dir.join(format!("unsaved-{}-{now}.rtf", std::process::id()));
+        let mine = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(DELETE_ON_CLOSE)
+            .open(file.with_extension("lock"))
+            .ok()?;
+        Some(Self {
+            file,
+            newest: Arc::default(),
+            _mine: Arc::new(mine),
+        })
+    }
+
+    /// Keeps it, as the `n`th.
+    pub fn keep(&self, n: u64, bytes: &[u8]) {
+        let mut newest = self.newest.lock().unwrap_or_else(|e| e.into_inner());
+        if *newest <= n {
+            *newest = n;
+            if let Err(e) = crow_win32::saving::whole_with(&self.file, bytes) {
+                eprintln!("not kept: {e}");
+            }
+        }
+    }
+
+    /// It is saved, or not wanted.
+    pub fn clear(&self, n: u64) {
+        let mut newest = self.newest.lock().unwrap_or_else(|e| e.into_inner());
+        *newest = n + 1;
+        let _ = std::fs::remove_file(&self.file);
+    }
+
+    /// Takes over what was not saved in a window that is not there any more.
+    pub fn take(&self) -> Option<Vec<Para>> {
+        let all = std::fs::read_dir(self.file.parent()?).ok()?.flatten();
+        for p in all.map(|e| e.path()) {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            if !name.starts_with("unsaved") || !name.ends_with(".rtf") {
+                continue;
+            }
+            match std::fs::File::open(p.with_extension("lock")) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => continue,
+            }
+            let b = std::fs::read(&p).unwrap_or_default();
+            if let Some(r) = rtf::read(&b)
+                && std::fs::rename(&p, &self.file).is_ok()
+            {
+                return Some(r.paras);
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +354,38 @@ mod tests {
         keep(&dir, std::slice::from_ref(&p), 1.5);
         let k = kept(&dir);
         assert_eq!((k.recent, k.zoom), (vec![p], 1.5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_not_saved_stays() {
+        let dir = std::env::temp_dir().join(format!("crow-write-draft-{}", std::process::id()));
+        let of = |text: &str| {
+            let mut d = Doc::default();
+            d.insert(text, crate::model::How::Other);
+            bytes(&d, Format::Rtf)
+        };
+        let text = |p: Option<Vec<Para>>| p.map(|p| p[0].text.clone());
+        // Two windows; nobody takes what is theirs.
+        let a = Draft::new(&dir).unwrap();
+        let b = Draft::new(&dir).unwrap();
+        a.keep(2, &of("a"));
+        a.keep(1, &of("older"));
+        b.keep(1, &of("b"));
+        let c = Draft::new(&dir).unwrap();
+        assert!(c.take().is_none());
+        // Both are gone, one after it had been saved.
+        b.clear(1);
+        b.keep(1, &of("late"));
+        drop((a, b));
+        assert_eq!(text(c.take()).as_deref(), Some("a"));
+        // It is still there when that window goes too, until it is not needed any more.
+        drop(c);
+        let d = Draft::new(&dir).unwrap();
+        assert_eq!(text(d.take()).as_deref(), Some("a"));
+        d.clear(0);
+        drop(d);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

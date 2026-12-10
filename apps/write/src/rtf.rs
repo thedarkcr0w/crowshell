@@ -163,6 +163,10 @@ impl Reader<'_> {
                 b'{' => {
                     self.flush();
                     self.skip = 0;
+                    // Nobody's file goes that deep: it is broken.
+                    if self.stack.len() > 200_000 {
+                        break;
+                    }
                     self.stack.push(self.s.clone());
                     self.s.star = false;
                 }
@@ -225,12 +229,14 @@ impl Reader<'_> {
         self.bytes.push(c);
     }
 
-    /// The bytes there are become text.
+    /// The bytes there are become text. None of it breaks a line: paragraphs have none in
+    /// them.
     fn flush(&mut self) {
         if self.bytes.is_empty() {
             return;
         }
-        let bytes = std::mem::take(&mut self.bytes);
+        let mut bytes = std::mem::take(&mut self.bytes);
+        bytes.retain(|b| !matches!(b, b'\r' | b'\n' | 0));
         if bytes.is_ascii() {
             return self.text(&String::from_utf8_lossy(&bytes));
         }
@@ -459,7 +465,7 @@ impl Reader<'_> {
             "slmult" => {
                 // In 240ths of a line.
                 if n == Some(1) && s.sl > 0 {
-                    s.look.spacing = (s.sl * 10 / 24).clamp(50, 500) as u16;
+                    s.look.spacing = (s.sl.min(10_000) * 10 / 24).clamp(50, 500) as u16;
                 }
             }
             "ls" if on && s.look.list == List::None => s.look.list = List::Bullet,
@@ -792,6 +798,102 @@ mod tests {
         assert!(read(b"hello").is_none());
         let deep = [b"{\\rtf1".to_vec(), vec![b'{'; 100_000]].concat();
         assert!(read(&deep).is_some());
+    }
+
+    /// Anything at all, read; and what came of it comes back the same.
+    #[test]
+    fn nonsense_does_no_harm() {
+        let mut x = 0x9E37_79B9u32;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        let words = [
+            "{",
+            "}",
+            "\\",
+            "\\par ",
+            "\\pard",
+            "\\b",
+            "\\b0 ",
+            "\\i",
+            "\\plain",
+            "\\f1 ",
+            "\\fs9 ",
+            "\\fs999999999 ",
+            "\\u8364?",
+            "\\u-10179?",
+            "\\u-8704?",
+            "\\uc3 ",
+            "\\'e9",
+            "\\'0d",
+            "\\'0a",
+            "\\'00",
+            "\\'",
+            "\\bin3 ",
+            "\\bin99999999999 ",
+            "\\sl2147483647",
+            "\\slmult1",
+            "\\li-9999999999",
+            "\\fi-360",
+            "\\li720",
+            "\\pntext",
+            "{\\*\\pn\\pnlvlblt}",
+            "{\\fonttbl",
+            "{\\f1\\fcharset204 Arial Cyr;}",
+            "{\\colortbl ;\\red300\\green-4\\blue7;}",
+            "\\cf1 ",
+            "\\highlight1 ",
+            "\\ansicpg65001",
+            "\\ansicpg932 ",
+            "\\ansicpg99999999 ",
+            "\\v ",
+            "\\v0 ",
+            "\\cell",
+            "\\row",
+            "\\line ",
+            "\\~",
+            "\\_",
+            "\\*",
+            "text ",
+            "caf\u{e9}",
+            "\u{1F600}",
+            "\r\n",
+            "\0",
+            ";",
+            "\\ls1 ",
+            "{\\listtext 1.\\tab}",
+            "\\qj",
+        ];
+        for _ in 0..3000 {
+            let mut f = b"{\\rtf1\\ansi ".to_vec();
+            for _ in 0..next(60) {
+                f.extend_from_slice(words[next(words.len())].as_bytes());
+            }
+            for _ in 0..next(4) {
+                let at = next(f.len());
+                f[at] = next(256) as u8;
+            }
+            let Some(r) = read(&f) else { continue };
+            for p in &r.paras {
+                assert!(!p.text.contains(['\n', '\r']));
+                let all: usize = p.spans.iter().map(|s| s.len).sum();
+                assert_eq!(all, p.text.len());
+            }
+            let again = read(write(&r.paras).as_bytes()).unwrap();
+            assert_eq!(again.paras.len(), r.paras.len());
+            for (a, b) in r.paras.iter().zip(&again.paras) {
+                let shown: String = a
+                    .text
+                    .chars()
+                    .filter(|c| *c == '\t' || !c.is_control())
+                    .collect();
+                assert_eq!(b.text, shown, "{}", String::from_utf8_lossy(&f));
+                assert_eq!(a.look, b.look);
+            }
+        }
     }
 
     #[test]

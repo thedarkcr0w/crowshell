@@ -102,6 +102,9 @@ const C_RECENT: usize = 300;
 const T_BLINK: usize = 1;
 const T_NOTE: usize = 2;
 const T_DRAG: usize = 3;
+/// Keeping what is not saved, a moment after it changed.
+const T_KEEP: usize = 4;
+const KEEP_MS: u32 = 4000;
 const BLINK_MS: u32 = 530;
 const BLINKS: u32 = 12;
 
@@ -209,6 +212,11 @@ struct Write {
     /// The user knows.
     told: bool,
     dir: Option<PathBuf>,
+    draft: Option<file::Draft>,
+    /// How often it was kept, of which version it is, and whether another is on its way.
+    drafts: u64,
+    drafted: Option<u64>,
+    drafting: bool,
     recent: Vec<PathBuf>,
     opening: Option<PathBuf>,
     fonts: Vec<String>,
@@ -270,6 +278,10 @@ impl Write {
             lost: Vec::new(),
             told: false,
             dir,
+            draft: None,
+            drafts: 0,
+            drafted: None,
+            drafting: false,
             recent: kept.recent,
             opening,
             fonts,
@@ -315,6 +327,45 @@ impl Write {
             cx.title(&t);
             self.title = t;
         }
+        if !self.doc.dirty() {
+            if self.drafted.take().is_some() {
+                self.forget();
+            }
+        } else if !self.drafting && self.drafted != Some(self.doc.version()) {
+            self.drafting = true;
+            cx.timer(T_KEEP, KEEP_MS);
+        }
+    }
+
+    // --- What is kept ---
+
+    /// Keeps what is not saved, on a worker or (`now`) at once.
+    fn keep_draft(&mut self, cx: &Cx<'_>, now: bool) {
+        cx.stop(T_KEEP);
+        self.drafting = false;
+        if !self.doc.dirty() {
+            return;
+        }
+        let Some(d) = self.draft.clone() else { return };
+        self.drafts += 1;
+        self.drafted = Some(self.doc.version());
+        let (n, bytes) = (self.drafts, file::bytes(&self.doc, Format::Rtf));
+        if now {
+            d.keep(n, &bytes);
+        } else {
+            cx.work(&self.done.0, move || {
+                d.keep(n, &bytes);
+                None
+            });
+        }
+    }
+
+    /// Nothing is unsaved any more.
+    fn forget(&mut self) {
+        if let Some(d) = &self.draft {
+            d.clear(self.drafts);
+        }
+        self.drafts += 1;
     }
 
     // --- Files ---
@@ -484,7 +535,8 @@ impl Write {
                     self.path = Some(path.clone());
                     self.remember(&path);
                     self.say(cx, "Saved", false);
-                    if let Some(t) = self.then.take() {
+                    // Not when more was written meanwhile.
+                    if let Some(t) = self.then.take().filter(|_| !self.doc.dirty()) {
                         self.go_on(cx, t);
                     }
                 }
@@ -1421,12 +1473,14 @@ impl App for Write {
     fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool {
         match ev {
             Ev::Start => {
+                self.draft = self.dir.as_deref().and_then(file::Draft::new);
                 if let Some(p) = self.opening.take() {
                     self.open(cx, p);
-                } else if let Some(p) = self.dir.as_deref().and_then(file::take_unsaved) {
+                } else if let Some(p) = self.draft.as_ref().and_then(file::Draft::take) {
                     // Windows went off before it was saved.
                     let mut d = Doc::of(p);
                     d.saved(u64::MAX);
+                    self.drafted = Some(d.version());
                     self.doc = d;
                 }
                 self.retitle(cx);
@@ -1458,6 +1512,10 @@ impl App for Write {
             Ev::Timer(T_NOTE) => {
                 cx.stop(T_NOTE);
                 self.note = None;
+            }
+            Ev::Timer(T_KEEP) => {
+                self.keep_draft(cx, false);
+                return false;
             }
             Ev::Timer(T_DRAG) => {
                 let a = self.page.area;
@@ -1519,11 +1577,14 @@ impl App for Write {
                 self.ask = Some(Ask::Unsaved(Then::Close));
             }
             Ev::End => {
-                if !self.closed
-                    && self.doc.dirty()
-                    && let Some(dir) = &self.dir
-                {
-                    file::keep_unsaved(dir, &self.doc);
+                // Twice, when Windows goes.
+                if self.closed {
+                    if self.drafted.take().is_some() {
+                        self.forget();
+                    }
+                } else {
+                    self.keep_draft(cx, true);
+                    self.drafted = None;
                 }
                 self.closed = true;
                 return false;

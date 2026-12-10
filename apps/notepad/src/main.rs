@@ -2564,7 +2564,8 @@ mod tests {
             assert!(!d.app.docs[0].dirty() && d.app.saving.is_empty());
             d.type_text("three ");
             let f = std::fs::File::options().write(true).open(&file).unwrap();
-            f.set_modified(SystemTime::now() - Duration::from_secs(9)).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(9))
+                .unwrap();
             drop(f);
             save(d);
             assert_eq!(read(), "two one");
