@@ -78,6 +78,7 @@ mod notes;
 mod numbers;
 mod opening;
 mod osd;
+mod overflow;
 mod peek;
 mod pins;
 mod place;
@@ -296,7 +297,10 @@ impl Part {
             Part::Pc => Some(l.numbers()),
             Part::Clock => Some(l.clock),
             Part::Tiles => {
-                let (first, last) = (l.apps.first()?, l.apps.last()?);
+                let (first, mut last) = (l.apps.first()?, l.apps.last()?);
+                if l.more.w > 0.0 {
+                    last = &l.more;
+                }
                 let (w, h) = (last.right() - first.x, last.bottom() - first.y);
                 Some(Rect::new(first.x, first.y, w, h))
             }
@@ -552,6 +556,8 @@ struct App {
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     /// The app a context menu was opened for (its key).
     menu_for: Option<String>,
+    /// The apps in the menu of those there is no room for (`overflow.rs`).
+    more_apps: Vec<String>,
     network: Option<crow_win32::network::Watch>,
     media: Option<crow_win32::media::Media>,
     audio: Option<crow_win32::audio::Volume>,
@@ -724,6 +730,7 @@ impl App {
             preview_hovered: false,
             menu: None,
             menu_for: None,
+            more_apps: Vec::new(),
             network: None,
             media: None,
             audio: None,
@@ -1895,7 +1902,7 @@ impl App {
         if self.jump_pick(id) || self.folder_pick(id) || self.trick_pick(win, id) {
             return;
         }
-        if self.project_pick(id) || self.language_pick(win, id) {
+        if self.project_pick(id) || self.language_pick(win, id) || self.more_pick(win, id) {
             return;
         }
         if self.eject_pick(win, id) || self.desktop_pick(win, id) || self.dock_menu_pick(win, id) {
@@ -3829,6 +3836,7 @@ impl App {
             Hit::App(i) if msg::key_down(VK_SHIFT) => self.new_window(i),
             Hit::App(i) if self.open_folder(win, i) => {}
             Hit::App(i) => self.dock.click_app(i),
+            Hit::More => self.more_menu(win),
             Hit::Start => self.toggle_start(win),
             Hit::Tray => self.open_tray_panel(win),
             Hit::TrayIcon(i) => self.click_tray_icon(i, Click::Left, None),
@@ -5225,6 +5233,7 @@ enum Mode {
     SnapshotBanner(String),
     SnapshotClipboard(String),
     SnapshotTaskView(String),
+    SnapshotSwitcher(String, usize),
     SnapshotScreenshot(String),
     SnapshotEmoji(String),
     SnapshotOsd(String),
@@ -5330,6 +5339,11 @@ fn parse_args() -> Result<Mode, String> {
                 mode = Mode::SnapshotScreenshot(
                     it.next().ok_or("--snapshot-screenshot needs a file path")?,
                 );
+            }
+            "--snapshot-switcher" => {
+                let path = it.next().ok_or("--snapshot-switcher needs a file path")?;
+                let n = it.next().and_then(|n| n.parse().ok()).unwrap_or(7);
+                mode = Mode::SnapshotSwitcher(path, n);
             }
             "--snapshot-taskview" => {
                 mode = Mode::SnapshotTaskView(
@@ -5892,6 +5906,10 @@ fn main() -> ExitCode {
         Mode::SnapshotCalendar(path) => calendar_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotClipboard(path) => clip_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotTaskView(path) => taskview::snapshot(&path).map(|()| 0),
+        Mode::SnapshotSwitcher(path, n) => {
+            let screen = snapshot_screen().unwrap_or((1920, 1000));
+            switcher::snapshot(&path, n, screen).map(|()| 0)
+        }
         Mode::SnapshotScreenshot(path) => snip::snapshot(&path).map(|()| 0),
         Mode::SnapshotEmoji(path) => emoji_panel::snapshot(&path).map(|()| 0),
         Mode::SnapshotPreview(path) => preview::snapshot(&path).map(|()| 0),
@@ -6119,16 +6137,32 @@ fn snapshot_settings() -> Settings {
     Settings::parse(&text).0
 }
 
+/// The dpi of a snapshot: `CROWSHELL_SNAPSHOT_DPI`, or the system's.
+pub(crate) fn snapshot_dpi() -> u32 {
+    std::env::var("CROWSHELL_SNAPSHOT_DPI")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(dpi::system_dpi)
+}
+
+/// `CROWSHELL_SNAPSHOT_SCREEN=1366x768`: a snapshot as on a screen of that size.
+pub(crate) fn snapshot_screen() -> Option<(i32, i32)> {
+    let v = std::env::var("CROWSHELL_SNAPSHOT_SCREEN").ok()?;
+    let (w, h) = v.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
 /// Renders what the dock would look like right now, over the wallpaper, with a tooltip on the
 /// first app, and writes it to `path`. Needs no display: used to review the design.
 fn snapshot(path: &str) -> crow_win32::Result<i32> {
-    let mon = monitor::primary().ok_or_else(crow_win32::Error::empty)?;
+    let mut mon = monitor::primary().ok_or_else(crow_win32::Error::empty)?;
+    if let Some((w, h)) = snapshot_screen() {
+        mon.monitor.right = mon.monitor.left + w;
+        mon.monitor.bottom = mon.monitor.top + h;
+    }
     // CROWSHELL_SNAPSHOT_DPI renders at another scale (for example 144 for 150 %) to review
     // crispness; geometry is then approximate, the drawing is exact.
-    let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(dpi::system_dpi);
+    let d = snapshot_dpi();
     let settings = snapshot_settings();
     let shape = Shape::of(&settings);
     let d = shape.dpi(d);
@@ -6142,6 +6176,16 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
     }
     if let Some(fg) = dock.list.foreground {
         dock.apps.touch(fg);
+    }
+    // CROWSHELL_SNAPSHOT_APPS=n: so many apps that aren't there.
+    let many = std::env::var("CROWSHELL_SNAPSHOT_APPS").ok();
+    if let Some(n) = many.and_then(|n| n.parse::<usize>().ok()) {
+        dock.apps.pins = (0..n)
+            .map(|i| pins::Pin {
+                path: format!("C:\\None\\{i}.exe"),
+                name: format!("App {i}"),
+            })
+            .collect();
     }
     dock.refresh_apps(d, None);
     dock.cal = Calendar::now(dock.seconds, &dock.bar).0;

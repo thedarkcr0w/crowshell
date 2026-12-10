@@ -303,7 +303,7 @@ impl RunBox {
 
     fn place(&mut self, win: Win) {
         let Some(spot) = self.spot else { return };
-        let d = win.dpi();
+        let d = spot.fit(win, W, self.height());
         let w = dpi::to_px(W + 2.0 * M, d);
         let h = dpi::to_px(self.height() + 2.0 * M, d);
         self.rect = Some(spot.window(w, h, dpi::to_px(M, d)));
@@ -664,7 +664,7 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     b.lines = vec!["notepad".into(), "notepad C:\\Windows\\win.ini".into()];
     b.at = Some(0);
     b.hover = Some(Id::Ok);
-    let d = dpi::system_dpi();
+    let d = crate::snapshot_dpi();
     let w = dpi::to_px(W + 2.0 * M, d) as u32;
     let h = dpi::to_px(b.height() + 2.0 * M, d) as u32;
     let r = Renderer::new()?;

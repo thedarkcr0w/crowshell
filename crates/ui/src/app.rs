@@ -18,9 +18,7 @@ use crow_theme::window::{BASE_OPAQUE, BORDER};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
 use crow_win32::cursor::{self, Cursor};
 use crow_win32::msg::{self, *};
-use crow_win32::{
-    Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions, dpi,
-};
+use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions, dpi};
 
 use crate::caption::Caption;
 use crate::{glass, menu};
@@ -969,14 +967,6 @@ fn open_as<A: App>(
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(host))?;
-    // Windows puts it anywhere, as large as it wishes to be.
-    if kind == WindowKind::Normal
-        && let Some(r) = window.win().hwnd().rect()
-        && let Some(m) = crow_win32::monitor::of_window(window.win().hwnd())
-        && let Some(r) = fitted(r, m.work)
-    {
-        window.win().set_rect_px(r.left, r.top, r.right, r.bottom);
-    }
     match test_area {
         Some(area) => window.show_inactive_in(area),
         None if seen == Seen::Minimized => window.show_minimized(),
@@ -986,22 +976,6 @@ fn open_as<A: App>(
     msg::run_message_loop();
     drop(window);
     Ok(())
-}
-
-/// A window that is larger than there is room for, made as large as that and moved into it.
-fn fitted(r: PxRect, work: PxRect) -> Option<PxRect> {
-    let (w, h) = (r.width().min(work.width()), r.height().min(work.height()));
-    if (w, h) == (r.width(), r.height()) || w <= 0 || h <= 0 {
-        return None;
-    }
-    let left = r.left.min(work.right - w).max(work.left);
-    let top = r.top.min(work.bottom - h).max(work.top);
-    Some(PxRect {
-        left,
-        top,
-        right: left + w,
-        bottom: top + h,
-    })
 }
 
 /// Draws the app into a PNG, after `prepare` did to it what a user would have.
@@ -1017,6 +991,7 @@ pub fn snapshot<A: App>(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
+    let size = crate::snapshot_size(size);
     let st = Styles::new(r)?;
     let mut driver = Driver {
         app,
@@ -1142,27 +1117,4 @@ pub fn snapshot_arg(args: &mut Vec<String>) -> Option<String> {
         return Some(args.remove(0));
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_fit_their_display() {
-        let r = |left, top, w, h| PxRect {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        };
-        let work = r(1920, 0, 1920, 1000);
-        assert_eq!(fitted(r(2000, 100, 1920, 1000), work), None);
-        assert_eq!(fitted(r(1940, 20, 2360, 1560), work), Some(work));
-        assert_eq!(
-            fitted(r(2100, 900, 2400, 400), work),
-            Some(r(1920, 600, 1920, 400))
-        );
-        assert_eq!(fitted(r(0, 0, 10, 10), PxRect::default()), None);
-    }
 }

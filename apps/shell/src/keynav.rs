@@ -63,7 +63,9 @@ impl App {
 
     /// Win+T.
     pub(crate) fn keys_to_apps(&mut self, win: Win, forward: bool) {
-        let apps: Vec<Hit> = (0..self.layout(win).apps.len()).map(Hit::App).collect();
+        let l = self.layout(win);
+        let more = (l.more.w > 0.0).then_some(Hit::More);
+        let apps: Vec<Hit> = (0..l.apps.len()).map(Hit::App).chain(more).collect();
         let at = self.dock.hover.filter(|_| self.keynav.on);
         let Some(hit) = next(&apps, at, forward) else {
             return;

@@ -27,6 +27,8 @@ const LINE: f32 = 17.0;
 const BODY_LINES: f32 = 3.0;
 /// The list gets at least this much room when there is more in it.
 const MIN_LIST: f32 = 110.0;
+/// How high the card with them is at least, when there are any.
+pub const LEAST: f32 = HEAD + MIN_LIST;
 /// Above the cards of an app that has several.
 const GROUP: f32 = 24.0;
 /// A notification's own buttons, and its picture.
@@ -606,7 +608,7 @@ impl Notes {
         if self.items.is_empty() {
             return HEAD + 40.0;
         }
-        (HEAD + self.content() + FOOT).min(max.max(HEAD + MIN_LIST))
+        (HEAD + self.content() + FOOT).min(max.max(LEAST))
     }
 
     fn list_area(p: Rect) -> Rect {

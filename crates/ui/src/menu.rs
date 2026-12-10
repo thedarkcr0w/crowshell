@@ -213,6 +213,23 @@ fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// How high the highest of a menu and its submenus is.
+fn longest(entries: &[Entry]) -> f32 {
+    let subs = entries.iter().map(|e| match e {
+        Entry::Sub { entries, .. } => longest(entries),
+        _ => 0.0,
+    });
+    let own = entries.iter().map(Entry::height).sum::<f32>() + 2.0 * PAD;
+    subs.fold(own, f32::max)
+}
+
+/// The dpi something so many DIPs high is drawn at in `room` pixels: `dpi`, or as much less as
+/// it has to be, but never too small to read.
+fn fitting(high: f32, room: i32, dpi: u32) -> u32 {
+    let fits = (room.max(0) as f32 * dpi::BASE_DPI as f32 / high.max(1.0)).floor() as u32;
+    fits.clamp(dpi / 2, dpi)
+}
+
 impl Menu {
     pub fn new(mailbox: Mailbox) -> crow_render::Result<Self> {
         let renderer = Renderer::new()?;
@@ -360,13 +377,22 @@ impl Menu {
         let Some(req) = self.mailbox.borrow_mut().take() else {
             return;
         };
+        let (x, y) = req.at;
+        self.work = crow_win32::monitor::containing(x, y).map(|m| m.work);
+        // As its display is drawn, or smaller where the display is too small for it.
+        let own = crow_win32::monitor::dpi_at(x, y);
+        let room = match (self.work, req.placement) {
+            (Some(a), Placement::Above) => y - a.top,
+            (Some(a), Placement::Below) => a.bottom - y,
+            (Some(a), _) => a.height(),
+            (None, _) => i32::MAX,
+        };
+        win.draw_at(fitting(longest(&req.entries), room, own));
         self.levels = vec![self.level(req.entries, (0.0, 0.0))];
         self.reply_to = Some(req.reply_to);
         let d = win.dpi();
         let w = dpi::to_px(self.levels[0].w, d);
         let h = dpi::to_px(self.levels[0].h(), d);
-        let (x, y) = req.at;
-        self.work = crow_win32::monitor::containing(x, y).map(|m| m.work);
         // On the display, where it is smaller than it.
         let keep = |at: i32, len: i32, from: i32, to: i32| {
             if len <= to - from {
@@ -799,4 +825,38 @@ pub fn snapshot_of(path: &str, entries: Vec<Entry>, open: Option<usize>) -> crow
     })?;
     println!("menu snapshot {path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: usize) -> Entry {
+        Entry::Item {
+            id,
+            glyph: ' ',
+            label: String::new(),
+            danger: false,
+        }
+    }
+
+    #[test]
+    fn a_long_menu_fits_its_display() {
+        let sub = Entry::Sub {
+            glyph: ' ',
+            picture: None,
+            label: String::new(),
+            entries: (0..20).map(item).collect(),
+        };
+        let few = [item(0), Entry::Separator, sub];
+        // Its longest submenu counts.
+        assert_eq!(longest(&few), 2.0 * PAD + 20.0 * ITEM_H);
+        assert_eq!(longest(&few[..2]), 2.0 * PAD + ITEM_H + SEP_H);
+        assert_eq!(fitting(700.0, 1400, 96), 96);
+        assert_eq!(fitting(700.0, 1400, 192), 192);
+        let d = fitting(700.0, 600, 120);
+        assert!(dpi::to_px(700.0, d) <= 600 && d > 70, "{d}");
+        assert_eq!(fitting(5000.0, 600, 96), 48);
+        assert_eq!(fitting(100.0, -5, 96), 48);
+    }
 }

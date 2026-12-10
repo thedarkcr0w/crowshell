@@ -260,8 +260,8 @@ impl Preview {
         self.media = req.media.filter(|_| !own);
         self.over = None;
         win.kill_timer(T_PEEK);
-        let d = win.dpi();
         let p = self.panel();
+        let d = req.spot.fit(win, p.w, p.h);
         let w = dpi::to_px(p.w + 2.0 * MARGIN, d);
         let h = dpi::to_px(p.h + 2.0 * MARGIN, d);
         self.rect = Some(req.spot.window(w, h, dpi::to_px(MARGIN, d)));
@@ -562,7 +562,7 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
         });
     }
     p.over = Some(Over::Button(0, 1));
-    let d = dpi::system_dpi();
+    let d = crate::snapshot_dpi();
     let r = p.panel();
     let (w, h) = (
         dpi::to_px(r.w + 2.0 * MARGIN, d) as u32,

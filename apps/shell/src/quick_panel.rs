@@ -823,8 +823,8 @@ impl Panel {
 
     fn place(&mut self, win: Win, at: Spot) {
         self.spot = Some(at);
-        let d = win.dpi();
         let (pw, ph) = self.size();
+        let d = at.fit(win, pw, ph);
         let w = dpi::to_px(pw + 2.0 * MARGIN, d);
         let h = dpi::to_px(ph + 2.0 * MARGIN, d);
         self.rect = Some(at.window(w, h, dpi::to_px(MARGIN, d)));

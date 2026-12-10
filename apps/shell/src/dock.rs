@@ -22,6 +22,8 @@ pub struct Styles {
     pub card_title: TextStyle,
     pub card_sub: TextStyle,
     pub time: TextStyle,
+    /// Where the dock is upright and the time is long.
+    pub time_small: TextStyle,
     pub date: TextStyle,
     pub badge: TextStyle,
     pub tooltip: TextStyle,
@@ -48,6 +50,7 @@ impl Styles {
             card_title: r.text_style(FONT, 12.0, S, Align::Leading)?,
             card_sub: r.text_style(FONT, 10.0, N, Align::Leading)?,
             time: r.text_style(FONT_DISPLAY, 13.0, S, Align::Center)?,
+            time_small: r.text_style(FONT_DISPLAY, 10.0, S, Align::Center)?,
             date: r.text_style(FONT, 10.0, N, Align::Center)?,
             badge: r.text_style(FONT, 9.0, S, Align::Center)?,
             tooltip: r.text_style(FONT, 12.0, N, Align::Center)?,
@@ -166,7 +169,7 @@ pub struct Dock {
     pub list: WindowList,
     pub apps: Apps,
     /// Icon per app key; `None` when no icon could be read (an initial is drawn).
-    icons: HashMap<String, Option<Image>>,
+    pub icons: HashMap<String, Option<Image>>,
     /// Those of the last time, until they are wanted.
     kept: HashMap<String, kept::Item>,
     icon_px: u32,
@@ -494,6 +497,7 @@ impl Dock {
                 Some(t)
             }
             Hit::Start => Some(utf16("Start")),
+            Hit::More => Some(utf16("More apps")),
             Hit::Tray => Some(utf16("Background apps")),
             Hit::TrayIcon(i) => Some(utf16(&self.tray.get(i)?.tip)),
             Hit::Language => Some(utf16(&self.language.as_ref()?.1)),
@@ -547,7 +551,7 @@ impl Dock {
     /// The time here and in the places the user chose, a line each.
     fn clocks(&self) -> String {
         let now = clock::now();
-        let date = String::from_utf16_lossy(&now.date_picture("dddd, MMMM d"));
+        let date = String::from_utf16_lossy(&now.date_words("dddd, MMMM d"));
         let here = clock::day_number(now.year(), now.month(), now.day());
         let mut s = date;
         for (name, zone) in &self.zones {
@@ -754,6 +758,20 @@ impl Dock {
             self.marks.draw(c, app, ir, r.bottom());
         }
 
+        // The ones there is no room for.
+        if l.more.w > 0.0 && shows(&l.more) {
+            let r = at(l.more);
+            let hidden = self.apps.items.get(l.apps.len()..).unwrap_or_default();
+            let active = hidden.iter().any(|a| self.is_active(a));
+            if let Some(bg) = tile_bg(Hit::More, active) {
+                c.fill_round_rect(r, TILE_RADIUS, bg);
+            }
+            if let Some(amber) = hidden.iter().find_map(|a| self.marks.attention(a)) {
+                c.fill_round_rect(r, TILE_RADIUS, amber);
+            }
+            c.text(&utf16("\u{E712}"), &self.styles.glyph, r, TEXT);
+        }
+
         c.fill_rect(at(l.sep), BORDER);
 
         // Media card (only while something plays): play state glyph, title and artist.
@@ -944,15 +962,21 @@ impl Dock {
             match look {
                 ClockLook::Both => {
                     let time = Rect::new(k.x, k.y + 3.0, k.w, 18.0);
-                    c.text(&self.cal.time, &st.time, time, TEXT);
+                    let style = match l.upright && self.time_width() > k.w - 4.0 {
+                        true => &st.time_small,
+                        false => &st.time,
+                    };
+                    c.text(&self.cal.time, style, time, TEXT);
                     let date = Rect::new(k.x, k.y + 19.0, k.w, 15.0);
                     c.text(&self.cal.date, &st.date, date, MUTED);
                 }
                 ClockLook::Time => c.text(&self.cal.time, &st.time, k, TEXT),
                 ClockLook::Line => {
-                    let time = Rect::new(k.x + 12.0, k.y, self.time_width(), k.h);
+                    // With some room to spare: one that fits to the pixel may be cut off.
+                    let w = self.time_width();
+                    let time = Rect::new(k.x + 10.0, k.y, w + 4.0, k.h);
                     c.text(&self.cal.time, &st.time, time, TEXT);
-                    let x = time.right() + 10.0;
+                    let x = k.x + 12.0 + w + 10.0;
                     let date = Rect::new(x, k.y, (k.right() - x).max(0.0), k.h);
                     c.text(&self.cal.date, &st.clock_date, date, MUTED);
                 }

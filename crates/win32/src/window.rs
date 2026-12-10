@@ -471,6 +471,10 @@ impl Window {
                 )
             };
         }
+        // Windows puts it anywhere, as large as it wishes to be.
+        if opts.kind == WindowKind::Normal {
+            win.keep_on_display();
+        }
         Ok(Self {
             hwnd,
             kind: opts.kind,
@@ -569,6 +573,29 @@ pub struct Placement {
     style: isize,
 }
 
+thread_local! {
+    /// The windows that are not drawn at their display's dpi ([`Win::draw_at`]).
+    static DRAWN_AT: RefCell<Vec<(Hwnd, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Where a window goes that is larger than there is room for, or sticks out of it: all of it
+/// is to be seen.
+fn fitted(r: PxRect, work: PxRect) -> Option<PxRect> {
+    let (w, h) = (r.width().min(work.width()), r.height().min(work.height()));
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let left = r.left.min(work.right - w).max(work.left);
+    let top = r.top.min(work.bottom - h).max(work.top);
+    let to = PxRect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    };
+    (to != r).then_some(to)
+}
+
 /// A handle to one of our own windows, passed to handlers. Copyable; operations on a
 /// destroyed window fail harmlessly.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -579,10 +606,37 @@ impl Win {
         self.0
     }
 
+    /// The dots per inch it is drawn at: its display's, or what [`Win::draw_at`] said.
     pub fn dpi(self) -> u32 {
+        let said = DRAWN_AT.try_with(|all| {
+            let all = all.borrow();
+            all.iter().find(|x| x.0 == self.0).map(|x| x.1)
+        });
+        if let Ok(Some(d)) = said {
+            return d;
+        }
         // SAFETY: returns 0 for an invalid handle, which we map to the base DPI.
         let d = unsafe { GetDpiForWindow(self.0.raw()) };
         if d == 0 { dpi::BASE_DPI } else { d }
+    }
+
+    /// Has a window of this thread drawn at another dpi than its display's: smaller, to fit on it, or already that of the display it is about
+    /// to be on.
+    pub fn draw_at(self, dpi: u32) {
+        DRAWN_AT.with_borrow_mut(|all| match all.iter_mut().find(|x| x.0 == self.0) {
+            Some(x) => x.1 = dpi,
+            None => all.push((self.0, dpi)),
+        });
+    }
+
+    /// Makes it as large as its display has room for, and moves it into that.
+    fn keep_on_display(self) {
+        if let Some(r) = self.0.rect()
+            && let Some(m) = crate::monitor::of_window(self.0)
+            && let Some(r) = fitted(r, m.work)
+        {
+            self.set_rect_px(r.left, r.top, r.right, r.bottom);
+        }
     }
 
     /// Client area size in physical pixels.
@@ -1236,6 +1290,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // SAFETY: detaching the pointer so no later message can reach the state.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
         st.dead.set(true);
+        let _ = DRAWN_AT.try_with(|all| all.borrow_mut().retain(|x| x.0 != win.hwnd()));
     }
 
     let result = match handled {
@@ -1283,6 +1338,26 @@ mod tests {
             }
             Some(0)
         }
+    }
+
+    #[test]
+    fn a_window_is_all_on_its_display() {
+        let r = |l, t, r, b| PxRect {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+        let work = r(1920, 0, 2400, 400);
+        assert_eq!(fitted(r(2000, 100, 2100, 200), work), None);
+        assert_eq!(fitted(work, work), None);
+        // Larger than it, or only out of it.
+        assert_eq!(fitted(r(1940, 20, 2560, 1560), work), Some(work));
+        assert_eq!(
+            fitted(r(2100, 300, 2500, 500), work),
+            Some(r(2000, 200, 2400, 400))
+        );
+        assert_eq!(fitted(r(0, 0, 10, 10), PxRect::default()), None);
     }
 
     #[test]

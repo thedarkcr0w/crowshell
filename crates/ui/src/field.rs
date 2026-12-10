@@ -284,7 +284,9 @@ impl Field {
         let left = area.x - self.scroll;
         ui.clip(Rect::new(area.x - 1.0, r.y, area.w + 3.0, r.h), |ui| {
             if self.text.is_empty() {
-                ui.text(hint, &ui.st.body, area, FAINT);
+                // Beside the caret, not under it.
+                let at = Rect::new(area.x + 3.0, area.y, area.w - 3.0, area.h);
+                ui.text(hint, &ui.st.body, at, FAINT);
             }
             if focused && a != b {
                 let sel = Rect::new(left + from, r.y + (r.h - 20.0) / 2.0, to - from, 20.0);

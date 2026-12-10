@@ -267,7 +267,7 @@ impl Panel {
             n if n > 0 => format!("in {n} days"),
             n => format!("{} days ago", -n),
         };
-        let mut t = clock::date(y, m, d).date_picture("ddd, MMMM d, yyyy");
+        let mut t = clock::date(y, m, d).date_words("ddd, MMMM d, yyyy");
         t.extend(utf16(&format!("  ·  {far}")));
         t
     }
@@ -313,7 +313,8 @@ impl Panel {
 
     /// Sizes the panel to its notifications, as far as the display has room.
     fn place(&mut self, win: Win) {
-        let d = win.dpi();
+        // The calendar, and at least a notification or two.
+        let d = self.spot.fit(win, W, H + BETWEEN + notes::LEAST + 12.0);
         let (x, y) = self.spot.at;
         let work = crow_win32::monitor::containing(x, y).map(|m| m.work);
         let room = work.map_or(0, |a| match self.spot.edge {
@@ -537,7 +538,7 @@ impl Panel {
         );
         let day = match self.cursor {
             Some(at) => self.cursor_text(at),
-            None => now.date_picture("dddd, MMMM d, yyyy"),
+            None => now.date_words("dddd, MMMM d, yyyy"),
         };
         c.text(&day, &self.st.sub, Rect::new(x, p.y + 46.0, w, 20.0), MUTED);
         c.fill_rect(Rect::new(x, p.y + 72.0, w, 1.0), BORDER);
