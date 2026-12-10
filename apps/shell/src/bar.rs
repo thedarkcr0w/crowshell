@@ -35,10 +35,10 @@ const ROW_H: f32 = 17.0;
 const SEARCH_W: f32 = 148.0;
 
 /// The menu's entries: `MENU + index` into [`SWITCHES`], and then these.
-const MENU: usize = 6000;
-const NAMES: usize = 6050;
-const DOCK_SETTINGS: usize = 6060;
-const MENU_END: usize = 6100;
+const MENU: usize = 7000;
+const NAMES: usize = 7050;
+const DOCK_SETTINGS: usize = 7060;
+const MENU_END: usize = 7100;
 
 /// What the cards show, when they do.
 #[derive(Default)]
