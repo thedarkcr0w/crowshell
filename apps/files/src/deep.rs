@@ -168,7 +168,9 @@ fn walk(
                     is_dir,
                     size: (!is_dir).then_some(e.size),
                     modified: u64::try_from(e.modified).ok(),
+                    attrs: e.attributes,
                     hidden,
+                    ..Default::default()
                 });
             }
         });

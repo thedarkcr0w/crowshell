@@ -49,7 +49,7 @@ pub fn read(user: &Path, special: &[PathBuf]) -> std::io::Result<Vec<Entry>> {
                 is_dir: false,
                 size: None,
                 modified: None,
-                hidden: false,
+                ..Default::default()
             });
         }
     }

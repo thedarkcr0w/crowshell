@@ -224,6 +224,24 @@ fn take(p: crate::Result<PWSTR>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// One thing Windows can say about a file, by its name ("System.Media.Duration"), as it shows
+/// it.
+pub fn property(path: &Path, name: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
+    let (w, name) = (crate::wide(&path.to_string_lossy()), crate::wide(name));
+    let mut key = PROPERTYKEY::default();
+    // SAFETY: COM is initialized on this thread; NUL-terminated strings; the interface is
+    // released on drop, and the value cleared once.
+    unsafe {
+        PSGetPropertyKeyFromName(PCWSTR(name.as_ptr()), &mut key).ok()?;
+        let item: IShellItem2 = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+        let mut v = item.GetProperty(&key).ok()?;
+        let text = take(PSFormatForDisplayAlloc(&key, &v, PDFF_DEFAULT));
+        let _ = PropVariantClear(&mut v);
+        text
+    }
+}
+
 /// Everything Windows can say about a file beyond its name, dates and size, as on the Details
 /// page of its own property sheet.
 pub fn details(path: &Path) -> Vec<Group> {

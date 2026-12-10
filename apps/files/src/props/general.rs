@@ -88,6 +88,11 @@ fn of_all(mut all: impl Iterator<Item = bool>) -> Option<bool> {
     all.all(|b| b == first).then_some(first)
 }
 
+/// How big a folder is, with everything in it.
+pub fn folder_size(p: &Path) -> u64 {
+    count(&[p.to_path_buf()], &|_| true).bytes
+}
+
 /// Counts files and what is in folders; `tell` hears how it goes now and then, and may stop
 /// it. Links to folders are not followed.
 fn count(items: &[PathBuf], tell: &dyn Fn(Count) -> bool) -> Count {

@@ -73,16 +73,20 @@ mod deep;
 mod desk;
 mod desk_menu;
 mod desktop;
+mod facts;
 mod fileops;
 mod listing;
 mod measure;
 mod openwith;
+mod options;
 mod pathbar;
 mod pick;
 mod pins;
 mod preview;
 mod props;
 mod rename;
+mod rows;
+mod strip;
 mod thumbs;
 mod transfer;
 mod worker;
@@ -104,6 +108,7 @@ use crow_win32::msg::{self, *};
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
 
 use listing::{Entry, Sort};
+use options::{Options, ViewMode};
 
 const CLASS: &str = "CrowShell.Files";
 const PICK_CLASS: &str = "CrowShell.Pick";
@@ -126,6 +131,8 @@ const DESK_MENU: u32 = WM_APP + 9;
 const SEARCH_PROGRESS: u32 = WM_APP + 7;
 /// The shell menu for "More options" was read.
 const SHELL_MENU_READY: u32 = WM_APP + 8;
+/// Something was found out about files ([`facts`]).
+const FACTS_READY: u32 = WM_APP + 11;
 /// Posted when the drives have been read again.
 const DRIVES_READY: u32 = WM_APP + 10;
 /// Sent to every window when devices come and go.
@@ -178,6 +185,12 @@ const MI_PERSONALIZE: usize = 28;
 const MI_HIDDEN: usize = 29;
 const MI_VIEW: usize = 30;
 
+// Menus of how a folder is shown: a view, an order, a group or a column, by number.
+const MI_OPTIONS: usize = 799;
+const MI_MODE: usize = 800;
+const MI_SORT: usize = 810;
+const MI_GROUP: usize = 840;
+const MI_COLUMN: usize = 850;
 /// Menu ids from this one up choose which files are shown.
 const MI_FILTER: usize = 900;
 
@@ -186,6 +199,13 @@ const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
 
 fn is_recycle_bin(p: &Path) -> bool {
     p.as_os_str() == RECYCLE_BIN
+}
+
+/// The place of Files' own settings.
+const OPTIONS: &str = "crow:FolderOptions";
+
+fn is_options(p: &Path) -> bool {
+    p.as_os_str() == OPTIONS
 }
 
 /// The Recent view's place in the sidebar and as the "folder" shown.
@@ -199,7 +219,7 @@ fn is_recent(p: &Path) -> bool {
 
 /// A view that is not a real folder (nothing can be pasted, made or renamed in it).
 fn is_virtual(p: &Path) -> bool {
-    is_recycle_bin(p) || is_recent(p)
+    is_recycle_bin(p) || is_recent(p) || is_options(p)
 }
 
 /// A system time as a FILETIME (100 ns since 1601).
@@ -215,6 +235,9 @@ fn folder_label(p: &Path) -> String {
     }
     if is_recent(p) {
         return "Recent".into();
+    }
+    if is_options(p) {
+        return "Folder options".into();
     }
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -234,29 +257,16 @@ const BAR_Y: f32 = TAB_Y + TAB_H + 8.0;
 const BAR_H: f32 = 36.0;
 const COLS_Y: f32 = BAR_Y + BAR_H + 14.0;
 const COLS_H: f32 = 30.0;
-const ROW_H: f32 = 32.0;
 const STATUS_H: f32 = 36.0;
 const SIDE_ROW: f32 = 34.0;
 const ICON: f32 = 20.0;
-const COL_DATE: f32 = 170.0;
-const COL_TYPE: f32 = 170.0;
-const COL_SIZE: f32 = 100.0;
 const SEARCH_W: f32 = 230.0;
-const TILE_W: f32 = 132.0;
-const TILE_H: f32 = 132.0;
 const TILE_GAP: f32 = 6.0;
-const THUMB: f32 = 88.0;
 const NAV_BUTTONS: f32 = 7.0;
 /// The box names are changed in on the desktop, as Windows draws it (dark).
 const DESK_EDIT: Color = Color::rgba(32, 32, 32, 1.0);
 const DESK_EDIT_EDGE: Color = Color::rgba(155, 155, 155, 1.0);
 const DESK_EDIT_SELECTED: Color = Color::rgba(0, 120, 215, 1.0);
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ViewMode {
-    List,
-    Grid,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Nav {
@@ -276,6 +286,10 @@ enum Hit {
     Crumb(usize),
     Column(Sort),
     Row(usize),
+    /// The box to tick of a row.
+    Tick(usize),
+    /// A switch of the Folder options.
+    Switch(usize),
     Analyze(analyze_view::Hit),
     /// The Disk usage switch at the bottom of the sidebar.
     DiskUsage,
@@ -302,14 +316,14 @@ struct TabState {
 }
 
 impl TabState {
-    fn new(cwd: PathBuf) -> Self {
+    fn new(cwd: PathBuf, mode: ViewMode) -> Self {
         Self {
+            mode,
             cwd,
             back: Vec::new(),
             forward: Vec::new(),
             sort: Sort::Name,
             descending: false,
-            mode: ViewMode::List,
             scroll: 0.0,
             selected: None,
             disk_mode: false,
@@ -439,6 +453,18 @@ struct Model {
     show_hidden: bool,
     /// Files are chosen here for another app.
     pick: Option<pick::Pick>,
+    /// How folders are shown.
+    options: Options,
+    /// What took a moment to find out about files.
+    facts: facts::Facts,
+    /// Where the rows begin, the groups' headings among them, and how long the list is.
+    tops: Vec<f32>,
+    heads: Vec<(f32, String)>,
+    height: f32,
+    /// The selected entry is to be scrolled into view.
+    into_view: bool,
+    /// What was typed to find a file, and when.
+    jump: Option<(String, std::time::Instant)>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -479,6 +505,7 @@ impl Model {
                 .untrimmed()?,
         };
         let pst = preview::Styles::new(&r)?;
+        let options = Options::load();
         let mut m = Self {
             renderer: r,
             st,
@@ -502,14 +529,14 @@ impl Model {
             opaque: false,
             note: None,
             path_edit: None,
-            mode: ViewMode::List,
+            mode: options.view,
             thumbs: HashMap::new(),
             thumb_looks: HashMap::new(),
             pending: HashSet::new(),
             thumb_px: 0,
             analysis: None,
             disk_mode: false,
-            tabs: vec![TabState::new(PathBuf::new())],
+            tabs: vec![TabState::new(PathBuf::new(), options.view)],
             active: 0,
             preview_on: false,
             preview: None,
@@ -533,6 +560,13 @@ impl Model {
             desk_area: Rect::new(0.0, 0.0, 0.0, 0.0),
             show_hidden: crow_config::Settings::load().files_show_hidden,
             pick: None,
+            options,
+            facts: facts::Facts::new(),
+            tops: Vec::new(),
+            heads: Vec::new(),
+            height: 0.0,
+            into_view: false,
+            jump: None,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -641,7 +675,7 @@ impl Model {
                     is_dir: r.is_dir,
                     size: r.size,
                     modified: r.deleted.map(|t| t as u64),
-                    hidden: false,
+                    ..Default::default()
                 }
             })
             .collect())
@@ -705,7 +739,7 @@ impl Model {
                 is_dir,
                 size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()),
                 modified: file_time(used),
-                hidden: false,
+                ..Default::default()
             });
             self.recent_links.insert(target, lnk);
         }
@@ -722,6 +756,8 @@ impl Model {
             self.read_recycle_bin()
         } else if self.desktop {
             desktop::read(&dir, self.desk.special())
+        } else if is_options(&dir) {
+            Ok(Vec::new())
         } else if is_recent(&dir) {
             // Newest first, the way Recent is meant to be read.
             self.sort = Sort::Modified;
@@ -761,6 +797,7 @@ impl Model {
         self.note = None;
         self.thumbs.clear();
         self.pending.clear();
+        self.facts.forget();
         self.refresh_view();
     }
 
@@ -928,9 +965,7 @@ impl Model {
     /// Selects an entry and scrolls it into view.
     fn select_path(&mut self, path: &Path) {
         self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
-        if let Some(k) = self.selected {
-            self.scroll = (k as f32 * ROW_H - 120.0).max(0.0);
-        }
+        self.into_view = true;
     }
 
     /// Opens `dir` and selects `path` in it (from the disk usage view).
@@ -939,6 +974,64 @@ impl Model {
         self.disk_mode = false;
         self.open_dir(dir, true);
         self.select_path(path);
+    }
+
+    /// Another view of the folder, for the ones opened after it too.
+    fn set_view(&mut self, v: ViewMode) {
+        if self.desktop || v == self.mode {
+            return;
+        }
+        self.mode = v;
+        self.options.view = v;
+        self.save_options();
+        self.into_view = true;
+    }
+
+    /// Keeps how folders are shown, and shows this one so.
+    fn save_options(&mut self) {
+        if let Err(e) = self.options.save() {
+            self.note = Some((format!("Couldn't save the choice: {e}"), true));
+        }
+        self.preview = None;
+        let keep = self.selected_entry().map(|e| e.path.clone());
+        self.refresh_view();
+        self.selected =
+            keep.and_then(|p| self.view.iter().position(|&i| self.entries[i].path == p));
+    }
+
+    /// Turns one of the Folder options on or off.
+    fn flip(&mut self, i: usize) {
+        if i == options::SWITCHES.len() {
+            return self.toggle_hidden();
+        }
+        if let Some(b) = self.options.switch(i) {
+            *b = !*b;
+            self.save_options();
+        }
+    }
+
+    /// A letter was typed: to the file of that name.
+    fn jump_by(&mut self, c: char) {
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(900);
+        let mut typed = match self.jump.take() {
+            Some((t, at)) if at.elapsed() < PAUSE => t,
+            _ => String::new(),
+        };
+        // The same letter again goes to the next one.
+        let again = typed.chars().eq([c]);
+        if !again {
+            typed.push(c);
+        }
+        let from = match self.selected {
+            Some(k) if again || typed.chars().count() == 1 => k + 1,
+            Some(k) => k,
+            None => 0,
+        };
+        if let Some(k) = self.find_name(&typed, from) {
+            self.select_only(k);
+            self.into_view = true;
+        }
+        self.jump = Some((typed, std::time::Instant::now()));
     }
 
     fn reload(&mut self) {
@@ -950,6 +1043,8 @@ impl Model {
             self.read_recycle_bin()
         } else if self.in_recent() {
             self.read_recent()
+        } else if is_options(&self.cwd) {
+            Ok(Vec::new())
         } else if self.desktop {
             desktop::read(&self.cwd, self.desk.special())
         } else {
@@ -1169,29 +1264,41 @@ impl Model {
         } else {
             self.query.as_str()
         };
-        self.view = listing::view(&self.entries, query, self.sort, self.descending, |e| {
-            if e.is_dir {
-                "File folder".into()
+        let special = self.is_special();
+        let order = listing::Order {
+            sort: self.sort,
+            descending: self.descending,
+            folders_first: self.options.folders_first || self.desktop,
+            group: if special || !self.mode.rows() {
+                options::Group::Off
             } else {
-                types.get(&e.ext()).cloned().unwrap_or_default()
-            }
+                self.options.group
+            },
+        };
+        let facts = &self.facts;
+        self.view = listing::view(&self.entries, query, &order, |e, column| match column {
+            Sort::Type if e.is_dir => "File folder".into(),
+            Sort::Type => types.get(&e.ext()).cloned().unwrap_or_default(),
+            Sort::Attributes => format!("{:08x}", e.attrs),
+            other => facts.get(&e.path, other).unwrap_or_default().into(),
         });
         if let Some(p) = &self.pick {
             let entries = &self.entries;
             self.view
                 .retain(|&i| p.shows(&entries[i].name, entries[i].is_dir));
         }
+        self.lay_out();
         self.arrange_desk();
     }
 
     /// How high what is below the list is.
     fn foot(&self) -> f32 {
-        STATUS_H
-            + if self.pick.is_some() {
-                pick::HEIGHT
-            } else {
-                0.0
-            }
+        let strip = match self.pick {
+            Some(_) => pick::HEIGHT,
+            None if self.options.strip => strip::HEIGHT,
+            None => 0.0,
+        };
+        STATUS_H + strip
     }
 
     /// Where files are chosen for another app.
@@ -1241,6 +1348,9 @@ impl Model {
                 self.open_dir(d.into(), true);
             }
             return;
+        }
+        if is_options(&self.cwd) {
+            return self.go_back();
         }
         if self.in_recycle_bin() {
             // Up from the Recycle Bin is the Desktop, as in Explorer.
@@ -1328,6 +1438,11 @@ impl Model {
         self.preview_on && self.analysis.is_none()
     }
 
+    /// What is selected is shown in full somewhere.
+    fn looks_closely(&self) -> bool {
+        self.preview_shown() || self.options.strip && self.pick.is_none() && !self.desktop
+    }
+
     fn preview_rect(&self, size: (f32, f32)) -> Rect {
         Rect::new(
             size.0 - M - preview::WIDTH,
@@ -1374,7 +1489,7 @@ impl Model {
             return;
         }
         let cur = self.snapshot_tab();
-        let target = std::mem::replace(&mut self.tabs[i], TabState::new(PathBuf::new()));
+        let target = std::mem::replace(&mut self.tabs[i], TabState::new(PathBuf::new(), self.mode));
         self.tabs[self.active] = cur;
         self.active = i;
         self.restore_tab(target);
@@ -1386,11 +1501,12 @@ impl Model {
             let cur = self.snapshot_tab();
             self.tabs[self.active] = cur;
             self.tabs
-                .insert(self.active + 1, TabState::new(PathBuf::new()));
+                .insert(self.active + 1, TabState::new(PathBuf::new(), self.mode));
             self.active += 1;
-            self.restore_tab(TabState::new(dir));
+            self.restore_tab(TabState::new(dir, self.options.view));
         } else {
-            self.tabs.insert(self.active + 1, TabState::new(dir));
+            let mode = self.options.view;
+            self.tabs.insert(self.active + 1, TabState::new(dir, mode));
         }
     }
 
@@ -1405,7 +1521,10 @@ impl Model {
             } else {
                 i - 1
             };
-            let target = std::mem::replace(&mut self.tabs[next], TabState::new(PathBuf::new()));
+            let target = std::mem::replace(
+                &mut self.tabs[next],
+                TabState::new(PathBuf::new(), self.mode),
+            );
             self.tabs.remove(i);
             self.active = if next > i { i } else { next };
             self.restore_tab(target);
@@ -1491,7 +1610,7 @@ impl Model {
     /// Reads what the preview pane shows for the selection (when it changed). Returns the
     /// thumbnail to ask the worker for: (key, path).
     fn update_preview(&mut self, d: u32) -> Option<(String, String)> {
-        if !self.preview_shown() {
+        if !self.looks_closely() {
             return None;
         }
         let Some(e) = self.selected_entry().cloned() else {
@@ -1575,60 +1694,17 @@ impl Model {
             return self.desk_area;
         }
         let x = self.main_x();
+        // Only the views with columns need room for their titles.
+        let top = match self.mode.rows() && !is_options(&self.cwd) {
+            true => COLS_Y + COLS_H,
+            false => COLS_Y,
+        };
         Rect::new(
             x,
-            COLS_Y + COLS_H,
+            top,
             self.content_right(size) - x,
-            (size.1 - COLS_Y - COLS_H - self.foot()).max(0.0),
+            (size.1 - top - self.foot()).max(0.0),
         )
-    }
-
-    fn max_scroll(&self, size: (f32, f32)) -> f32 {
-        let content = match self.mode {
-            ViewMode::List => self.view.len() as f32 * ROW_H,
-            ViewMode::Grid => {
-                let rows = self.view.len().div_ceil(self.grid_cols(size));
-                rows as f32 * (TILE_H + TILE_GAP)
-            }
-        };
-        (content - self.table(size).h).max(0.0)
-    }
-
-    fn grid_cols(&self, size: (f32, f32)) -> usize {
-        (((self.table(size).w + TILE_GAP) / (TILE_W + TILE_GAP)) as usize).max(1)
-    }
-
-    /// Rectangle of item `k` in the grid (before clipping).
-    fn tile(&self, k: usize, size: (f32, f32)) -> Rect {
-        if self.desktop {
-            let none = Rect::new(-1000.0, -1000.0, 0.0, 0.0);
-            return self.desk.cells.get(k).copied().unwrap_or(none);
-        }
-        let t = self.table(size);
-        let cols = self.grid_cols(size);
-        let (row, col) = (k / cols, k % cols);
-        Rect::new(
-            t.x + col as f32 * (TILE_W + TILE_GAP),
-            t.y + row as f32 * (TILE_H + TILE_GAP) - self.scroll,
-            TILE_W,
-            TILE_H,
-        )
-    }
-
-    /// Grid thumbnails that should be requested now (visible, not loaded, not pending).
-    fn wanted_thumbs(&self, size: (f32, f32)) -> Vec<String> {
-        if self.mode != ViewMode::Grid {
-            return Vec::new();
-        }
-        self.visible(size)
-            .map(|k| {
-                self.entries[self.view[k]]
-                    .path
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .filter(|p| !self.thumbs.contains_key(p) && !self.pending.contains(p))
-            .collect()
     }
 
     fn add_thumb(&mut self, path: String, px: Option<crow_win32::shell::Bgra>) {
@@ -1654,32 +1730,6 @@ impl Model {
                 .ok()
         });
         self.thumbs.insert(path, img);
-    }
-
-    fn columns(&self, size: (f32, f32)) -> [(Sort, Rect); 4] {
-        let x = self.main_x();
-        let right = self.content_right(size);
-        // When the name would get too narrow (the preview pane is open), drop Type, then Date.
-        let room = right - x - COL_SIZE;
-        let type_w = if room - COL_TYPE - COL_DATE >= 240.0 {
-            COL_TYPE
-        } else {
-            0.0
-        };
-        let date_w = if room - type_w - COL_DATE >= 200.0 {
-            COL_DATE
-        } else {
-            0.0
-        };
-        let x_size = right - COL_SIZE;
-        let x_type = x_size - type_w;
-        let x_date = x_type - date_w;
-        [
-            (Sort::Name, Rect::new(x, COLS_Y, x_date - x, COLS_H)),
-            (Sort::Modified, Rect::new(x_date, COLS_Y, date_w, COLS_H)),
-            (Sort::Type, Rect::new(x_type, COLS_Y, type_w, COLS_H)),
-            (Sort::Size, Rect::new(x_size, COLS_Y, COL_SIZE, COLS_H)),
-        ]
     }
 
     fn nav_buttons(&self) -> [(Nav, Rect); 7] {
@@ -1858,40 +1908,15 @@ impl Model {
         if let Some(a) = &self.analysis {
             return a.hit(self.analysis_area(size), x, y).map(Hit::Analyze);
         }
-        if let Some((s, _)) = self.columns(size).iter().find(|(_, r)| r.contains(x, y)) {
+        if is_options(&self.cwd) {
+            return self.options_hit(size, x, y);
+        }
+        if self.mode.rows()
+            && let Some((s, _)) = self.columns(size).iter().find(|(_, r)| r.contains(x, y))
+        {
             return Some(Hit::Column(*s));
         }
-        let t = self.table(size);
-        if t.contains(x, y) {
-            return match self.mode {
-                ViewMode::List => {
-                    let i = ((y - t.y + self.scroll) / ROW_H) as usize;
-                    (i < self.view.len()).then_some(Hit::Row(i))
-                }
-                ViewMode::Grid => self
-                    .visible(size)
-                    .find(|&k| self.tile(k, size).contains(x, y))
-                    .map(Hit::Row),
-            };
-        }
-        None
-    }
-
-    fn visible(&self, size: (f32, f32)) -> core::ops::Range<usize> {
-        if self.desktop {
-            return 0..self.view.len();
-        }
-        let t = self.table(size);
-        let (first, n) = match self.mode {
-            ViewMode::List => ((self.scroll / ROW_H) as usize, (t.h / ROW_H) as usize + 2),
-            ViewMode::Grid => {
-                let cols = self.grid_cols(size);
-                let step = TILE_H + TILE_GAP;
-                let row = (self.scroll / step) as usize;
-                (row * cols, ((t.h / step) as usize + 2) * cols)
-            }
-        };
-        first.min(self.view.len())..(first + n).min(self.view.len())
+        self.list_hit(size, x, y)
     }
 
     fn ensure_icons(&mut self, size: (f32, f32), d: u32) {
@@ -1973,68 +1998,13 @@ impl Model {
             return;
         }
 
-        // Column headers.
-        for (sort, r) in self.columns(size) {
-            if r.w <= 0.0 {
-                continue;
-            }
-            if self.hover == Some(Hit::Column(sort)) {
-                c.fill_round_rect(r.inset(0.0, 2.0), 8.0, CARD);
-            }
-            let bin = self.in_recycle_bin();
-            let recent = self.in_recent();
-            let name = match sort {
-                Sort::Name => "Name",
-                Sort::Modified if bin => "Date deleted",
-                Sort::Modified if recent => "Opened",
-                Sort::Modified => "Date modified",
-                Sort::Type if bin => "Original location",
-                Sort::Type if recent || self.deep.is_some() => "Location",
-                Sort::Type => "Type",
-                Sort::Size => "Size",
-            };
-            let arrow = match (self.sort == sort, self.descending) {
-                (true, true) => " \u{2193}",
-                (true, false) => " \u{2191}",
-                _ => "",
-            };
-            let t = utf16(&format!("{name}{arrow}"));
-            let color = if self.sort == sort { TEXT } else { MUTED };
-            match sort {
-                Sort::Size => c.text(
-                    &t,
-                    &self.st.col_r,
-                    Rect::new(r.x, r.y, r.w - 12.0, r.h),
-                    color,
-                ),
-                _ => c.text(
-                    &t,
-                    &self.st.col,
-                    Rect::new(r.x + 12.0, r.y, r.w - 12.0, r.h),
-                    color,
-                ),
-            }
-        }
-        let t = self.table(size);
-        c.fill_rect(Rect::new(t.x, t.y - 1.0, t.w, 1.0), BORDER);
-        if let Some(err) = &self.error {
-            c.text(&utf16(err), &self.st.empty, t, RED);
-        } else if self.view.is_empty() {
-            let msg = if self.query.is_empty() {
-                "This folder is empty."
-            } else {
-                "No items match."
-            };
-            c.text(&utf16(msg), &self.st.empty, t, MUTED);
+        if is_options(&self.cwd) {
+            self.draw_options(c, size);
         } else {
-            c.clip(t, |c| match self.mode {
-                ViewMode::List => self.draw_rows(c, size),
-                ViewMode::Grid => self.draw_grid(c, size),
-            });
+            self.draw_list(c, size);
         }
-        // A drag from elsewhere would drop into the folder shown: outline the list.
-        if self.drop_hover.as_ref() == Some(&self.cwd) {
-            c.stroke_round_rect(t.inset(1.0, 1.0), 10.0, ACCENT, 2.0);
+        if self.options.strip {
+            self.draw_strip(c, size);
         }
         self.draw_status(c, size);
     }
@@ -2157,8 +2127,8 @@ impl Model {
                 Nav::Refresh => '\u{E72C}',
                 Nav::NewFolder => '\u{E8F4}',
                 Nav::ViewMode => match self.mode {
-                    ViewMode::List => '\u{F0E2}',
-                    ViewMode::Grid => '\u{EA37}',
+                    m if m.rows() => '\u{F0E2}',
+                    _ => '\u{EA37}',
                 },
                 Nav::Preview => '\u{E8A1}',
             };
@@ -2345,89 +2315,6 @@ impl Model {
         best
     }
 
-    fn draw_rows(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
-        let t = self.table(size);
-        let cols = self.columns(size);
-        for k in self.visible(size) {
-            let e = &self.entries[self.view[k]];
-            let y = t.y + k as f32 * ROW_H - self.scroll;
-            let rr = Rect::new(t.x, y, t.w, ROW_H);
-            if self.drop_hover.as_ref() == Some(&e.path) {
-                c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, ACCENT.with_alpha(0.25));
-                c.stroke_round_rect(rr.inset(0.5, 1.5), 7.5, ACCENT, 1.5);
-            } else if self.is_sel(k) {
-                c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, SELECTED);
-            } else if self.hover == Some(Hit::Row(k)) {
-                c.fill_round_rect(rr.inset(0.0, 1.0), 8.0, CARD_HOVER);
-            }
-            let ir = Rect::new(rr.x + 10.0, y + (ROW_H - ICON) / 2.0, ICON, ICON);
-            let faded = if self.cut.contains(&e.path) {
-                0.45
-            } else {
-                1.0
-            };
-            match self.icons.get(&icon_key(e)) {
-                Some(Some(img)) => c.image(img, ir, faded),
-                _ => {
-                    let g = if e.is_dir { "\u{E8B7}" } else { "\u{E7C3}" };
-                    c.text(&utf16(g), &self.st.glyph, ir, MUTED);
-                }
-            }
-            let name_color = if e.hidden || faded < 1.0 { MUTED } else { TEXT };
-            match &self.rename {
-                Some(r) if r.is(&e.path) => {
-                    let f = Rect::new(
-                        ir.right() + 6.0,
-                        y + 3.0,
-                        (cols[1].1.x - ir.right() - 14.0).max(120.0),
-                        ROW_H - 6.0,
-                    );
-                    self.draw_rename(c, f, &r.edit);
-                }
-                _ => c.text(
-                    &utf16(&e.name),
-                    &self.st.cell,
-                    Rect::new(ir.right() + 10.0, y, cols[1].1.x - ir.right() - 20.0, ROW_H),
-                    name_color,
-                ),
-            }
-            let date = e
-                .modified
-                .and_then(crow_win32::clock::from_file_time)
-                .map(|t| {
-                    let mut s = t.date_short();
-                    s.extend(utf16("  "));
-                    s.extend(t.time_short());
-                    s
-                })
-                .unwrap_or_default();
-            if cols[1].1.w > 0.0 {
-                c.text(
-                    &date,
-                    &self.st.cell,
-                    Rect::new(cols[1].1.x + 12.0, y, cols[1].1.w - 12.0, ROW_H),
-                    MUTED,
-                );
-            }
-            if cols[2].1.w > 0.0 {
-                c.text(
-                    &utf16(&self.type_text(e)),
-                    &self.st.cell,
-                    Rect::new(cols[2].1.x + 12.0, y, cols[2].1.w - 16.0, ROW_H),
-                    MUTED,
-                );
-            }
-            if let Some(sz) = e.size {
-                c.text(
-                    &utf16(&listing::size_text(sz)),
-                    &self.st.cell_r,
-                    Rect::new(cols[3].1.x, y, COL_SIZE - 12.0, ROW_H),
-                    MUTED,
-                );
-            }
-        }
-    }
-
     /// The item on the desktop whose name is being changed.
     fn renamed_at(&self) -> Option<usize> {
         let r = self.rename.as_ref().filter(|_| self.desktop)?;
@@ -2581,60 +2468,6 @@ impl Model {
         }
     }
 
-    fn draw_grid(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
-        for k in self.visible(size) {
-            let e = &self.entries[self.view[k]];
-            let r = self.tile(k, size);
-            if self.drop_hover.as_ref() == Some(&e.path) {
-                c.fill_round_rect(r, 12.0, ACCENT.with_alpha(0.25));
-                c.stroke_round_rect(r.inset(0.75, 0.75), 11.25, ACCENT, 1.5);
-            } else if self.is_sel(k) {
-                c.fill_round_rect(r, 12.0, SELECTED);
-            } else if self.hover == Some(Hit::Row(k)) {
-                c.fill_round_rect(r, 12.0, CARD_HOVER);
-            }
-            let area = Rect::new(r.x + (r.w - THUMB) / 2.0, r.y + 10.0, THUMB, THUMB);
-            let path = e.path.to_string_lossy();
-            match self.thumbs.get(path.as_ref()) {
-                Some(Some(img)) => {
-                    let (iw, ih) = img.size();
-                    let (iw, ih) = (iw.max(1) as f32, ih.max(1) as f32);
-                    let s = (area.w / iw).min(area.h / ih);
-                    let (w, h) = (iw * s, ih * s);
-                    let dst = Rect::new(area.x + (area.w - w) / 2.0, area.bottom() - h, w, h);
-                    c.image(img, dst, 1.0);
-                }
-                _ => match self.icons.get(&icon_key(e)) {
-                    Some(Some(img)) => {
-                        let d =
-                            Rect::new(area.x + 20.0, area.y + 20.0, area.w - 40.0, area.h - 40.0);
-                        c.image(img, d, 1.0);
-                    }
-                    _ => {
-                        let g = if e.is_dir { "\u{E8B7}" } else { "\u{E7C3}" };
-                        c.text(&utf16(g), &self.st.glyph, area, MUTED);
-                    }
-                },
-            }
-            match &self.rename {
-                Some(n) if n.is(&e.path) => {
-                    let f = Rect::new(r.x + 2.0, area.bottom() + 4.0, r.w - 4.0, 26.0);
-                    self.draw_rename(c, f, &n.edit);
-                }
-                _ => c.text(
-                    &utf16(&e.name),
-                    &self.st.tile,
-                    Rect::new(r.x + 6.0, area.bottom() + 6.0, r.w - 12.0, 22.0),
-                    if e.hidden || self.cut.contains(&e.path) {
-                        MUTED
-                    } else {
-                        TEXT
-                    },
-                ),
-            }
-        }
-    }
-
     /// Where drags from elsewhere can drop, in client pixels: the list (the folder shown),
     /// then each visible folder entry and each sidebar place (checked first).
     fn drop_zones(&self, size: (f32, f32), d: u32) -> Vec<crow_win32::dragdrop::Zone> {
@@ -2661,10 +2494,7 @@ impl Model {
             if !e.is_dir {
                 continue;
             }
-            let r = match self.mode {
-                ViewMode::List => Rect::new(t.x, t.y + k as f32 * ROW_H - self.scroll, t.w, ROW_H),
-                ViewMode::Grid => self.tile(k, size),
-            };
+            let r = self.tile(k, size);
             // Only the part inside the list counts.
             let top = r.y.max(t.y);
             let bottom = r.bottom().min(t.bottom());
@@ -2949,6 +2779,102 @@ impl App {
         true
     }
 
+    /// The menu of ways to show a folder.
+    fn view_menu(&self) -> Vec<menu::Entry> {
+        let m = &self.model;
+        let mut out: Vec<menu::Entry> = ViewMode::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, v)| tick(MI_MODE + i, v.title(), *v == m.mode))
+            .collect();
+        out.push(menu::Entry::Separator);
+        out.extend(self.order_menus());
+        out.push(menu::Entry::Separator);
+        out.push(menu::Entry::Item {
+            id: MI_OPTIONS,
+            glyph: '\u{E713}',
+            label: "Folder options".into(),
+            danger: false,
+        });
+        out
+    }
+
+    /// Sorting and grouping.
+    fn order_menus(&self) -> Vec<menu::Entry> {
+        let m = &self.model;
+        let mut by: Vec<menu::Entry> = [Sort::Name]
+            .into_iter()
+            .chain(Sort::COLUMNS)
+            .enumerate()
+            .map(|(i, s)| tick(MI_SORT + i, s.title(), s == m.sort))
+            .collect();
+        by.push(menu::Entry::Separator);
+        by.push(tick(MI_SORT + 20, "The other way around", m.descending));
+        let groups = options::Group::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, (g, t))| tick(MI_GROUP + i, t, *g == m.options.group))
+            .collect();
+        let sub = |glyph, label: &str, entries| menu::Entry::Sub {
+            glyph,
+            picture: None,
+            label: label.into(),
+            entries,
+        };
+        vec![
+            sub('\u{E8CB}', "Sort by", by),
+            sub('\u{F168}', "Group by", groups),
+        ]
+    }
+
+    /// The columns there are.
+    fn column_menu(&self) -> Vec<menu::Entry> {
+        let mut out = vec![menu::Entry::Header("Columns".into())];
+        let on = &self.model.options.columns;
+        out.extend(
+            Sort::COLUMNS
+                .iter()
+                .enumerate()
+                .map(|(i, c)| tick(MI_COLUMN + i, c.title(), on.contains(c))),
+        );
+        out
+    }
+
+    /// Picks from those menus: whether it was one.
+    fn on_view_pick(&mut self, win: Win, id: usize) -> bool {
+        let m = &mut self.model;
+        match id {
+            MI_OPTIONS => self.navigate(win, |m| m.open_dir(OPTIONS.into(), true)),
+            _ if (MI_MODE..MI_MODE + 7).contains(&id) => m.set_view(ViewMode::ALL[id - MI_MODE]),
+            _ if id == MI_SORT + 20 => {
+                m.descending = !m.descending;
+                m.refresh_view();
+            }
+            MI_SORT => m.sort_by(Sort::Name),
+            _ if (MI_SORT..MI_SORT + 10).contains(&id) => {
+                m.sort_by(Sort::COLUMNS[id - MI_SORT - 1]);
+            }
+            _ if (MI_GROUP..MI_GROUP + 5).contains(&id) => {
+                m.options.group = options::Group::ALL[id - MI_GROUP].0;
+                m.save_options();
+            }
+            _ if (MI_COLUMN..MI_COLUMN + 9).contains(&id) => {
+                let c = Sort::COLUMNS[id - MI_COLUMN];
+                let on = &mut m.options.columns;
+                match on.iter().position(|x| *x == c) {
+                    Some(i) => {
+                        on.remove(i);
+                    }
+                    None => on.push(c),
+                }
+                m.save_options();
+            }
+            _ => return false,
+        }
+        win.invalidate();
+        true
+    }
+
     /// Shows a menu whose picks come back to this window.
     fn show_menu(
         &self,
@@ -2979,6 +2905,13 @@ impl App {
             }
         }
         let size = Self::size(win);
+        if std::mem::take(&mut self.model.into_view)
+            && let Some(k) = self.model.selected
+        {
+            self.model.scroll_to(k, size);
+        }
+        self.model.scroll = self.model.scroll.clamp(0.0, self.model.max_scroll(size));
+        self.model.want_facts(size);
         self.model.ensure_icons(size, win.dpi());
         {
             let mut st = self.drop_state.borrow_mut();
@@ -2996,7 +2929,7 @@ impl App {
             let size_dips = if self.model.desktop {
                 self.model.desk.icon
             } else {
-                THUMB
+                self.model.mode.thumb()
             };
             let px = dpi::to_px(size_dips, win.dpi()).max(32) as u32;
             if px != self.model.thumb_px {
@@ -3084,13 +3017,7 @@ impl App {
             None => 0,
         };
         m.select_only(next);
-        let t = m.table(Self::size(win));
-        let top = next as f32 * ROW_H;
-        if top < m.scroll {
-            m.scroll = top;
-        } else if top + ROW_H > m.scroll + t.h {
-            m.scroll = top + ROW_H - t.h;
-        }
+        m.scroll_to(next, Self::size(win));
         win.invalidate();
     }
 
@@ -3369,6 +3296,13 @@ impl App {
                 v
             }
             None => vec![
+                menu::Entry::Sub {
+                    glyph: '\u{E8A9}',
+                    picture: None,
+                    label: "View".into(),
+                    entries: self.view_menu(),
+                },
+                Separator,
                 item(
                     MI_HIDDEN,
                     '\u{E7B3}',
@@ -4065,6 +3999,9 @@ impl App {
             self.run_shell_command(win, id - MI_SHELL);
             return;
         }
+        if self.on_view_pick(win, id) {
+            return;
+        }
         if id >= MI_FILTER {
             if let Some(p) = &mut self.model.pick {
                 p.filter = id - MI_FILTER;
@@ -4356,6 +4293,7 @@ impl WindowHandler for App {
                 win.set_title(&self.window_title());
                 self.rewatch(win);
                 self.thumbs = Some(thumbs::Thumbs::start(win, THUMB_READY));
+                self.model.facts.start(win, FACTS_READY);
                 self.ops = Some(fileops::Ops::start(win, FILEOP_DONE));
                 if self.model.desktop {
                     self.place_desktop(win);
@@ -4376,6 +4314,11 @@ impl WindowHandler for App {
                 if std::mem::take(&mut self.desk_menu_wanted) {
                     self.show_desk_menu(win);
                 }
+                Some(0)
+            }
+            FACTS_READY => {
+                self.model.hear_facts();
+                win.invalidate();
                 Some(0)
             }
             THUMB_READY => {
@@ -4584,6 +4527,12 @@ impl WindowHandler for App {
                             self.open_side_menu(win, &m, path);
                         }
                     }
+                    Some(Hit::Column(_)) => {
+                        let (x, y) = m.point();
+                        let at = win.client_to_screen(x, y);
+                        let entries = self.column_menu();
+                        self.show_menu(win, entries, at, menu::Placement::AtCursor);
+                    }
                     Some(Hit::Row(k)) => {
                         // A right-click inside the selection keeps it (the menu acts on all
                         // of it); elsewhere it selects that entry alone.
@@ -4705,6 +4654,18 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_MOUSEWHEEL if msg::key_down(VK_CONTROL) => {
+                let all = ViewMode::ALL;
+                let now = all.iter().position(|v| *v == self.model.mode).unwrap_or(0);
+                let next = if m.wheel_delta() > 0 {
+                    now.saturating_sub(1)
+                } else {
+                    (now + 1).min(all.len() - 1)
+                };
+                self.model.set_view(all[next]);
+                win.invalidate();
+                Some(0)
+            }
             WM_MOUSEWHEEL => {
                 let size = Self::size(win);
                 // Over the sidebar: scroll it (the wheel's point is in screen pixels).
@@ -4726,7 +4687,7 @@ impl WindowHandler for App {
                     win.invalidate();
                     return Some(0);
                 }
-                let next = (self.model.scroll - m.wheel_delta() as f32 / 120.0 * ROW_H * 3.0)
+                let next = (self.model.scroll - m.wheel_delta() as f32 / 120.0 * 96.0)
                     .clamp(0.0, self.model.max_scroll(size));
                 if next != self.model.scroll {
                     self.model.scroll = next;
@@ -4821,11 +4782,21 @@ impl WindowHandler for App {
                         win.invalidate();
                     }
                     Some(Hit::Nav(Nav::ViewMode)) => {
-                        self.model.mode = match self.model.mode {
-                            ViewMode::List => ViewMode::Grid,
-                            ViewMode::Grid => ViewMode::List,
-                        };
-                        self.model.scroll = 0.0;
+                        let at = self.model.nav_buttons().into_iter();
+                        let r = at.filter(|b| b.0 == Nav::ViewMode).map(|b| b.1).next();
+                        let r = r.unwrap_or_default();
+                        let d = win.dpi();
+                        let at = (dpi::to_px(r.x, d), dpi::to_px(r.bottom() + 4.0, d));
+                        let at = win.client_to_screen(at.0, at.1);
+                        let entries = self.view_menu();
+                        self.show_menu(win, entries, at, menu::Placement::AtCursor);
+                    }
+                    Some(Hit::Switch(i)) => {
+                        self.model.flip(i);
+                        win.invalidate();
+                    }
+                    Some(Hit::Tick(k)) => {
+                        self.model.toggle(k);
                         win.invalidate();
                     }
                     Some(Hit::Crumb(i)) => {
@@ -4835,13 +4806,7 @@ impl WindowHandler for App {
                         }
                     }
                     Some(Hit::Column(s)) => {
-                        if self.model.sort == s {
-                            self.model.descending = !self.model.descending;
-                        } else {
-                            self.model.sort = s;
-                            self.model.descending = matches!(s, Sort::Modified | Sort::Size);
-                        }
-                        self.model.refresh_view();
+                        self.model.sort_by(s);
                         win.invalidate();
                     }
                     Some(Hit::Row(k)) => {
@@ -4851,6 +4816,14 @@ impl WindowHandler for App {
                             self.model.toggle(k);
                         } else {
                             self.model.select_only(k);
+                            if self.model.options.single_click && !self.model.desktop {
+                                let mut note = None;
+                                self.navigate(win, |m| note = m.activate());
+                                self.pick_done(win);
+                                if let Some(n) = note {
+                                    self.model.note = Some((n, true));
+                                }
+                            }
                         }
                         win.invalidate();
                     }
@@ -4892,7 +4865,9 @@ impl WindowHandler for App {
                     win.invalidate();
                     return Some(0);
                 }
-                if let Some(Hit::Row(k)) = self.model.hit(Self::size(win), x, y) {
+                if let Some(Hit::Row(k)) = self.model.hit(Self::size(win), x, y)
+                    && (self.model.desktop || !self.model.options.single_click)
+                {
                     self.model.select_only(k);
                     let mut note = None;
                     self.navigate(win, |m| note = m.activate());
@@ -5080,9 +5055,10 @@ impl WindowHandler for App {
             }
             WM_KEYDOWN => {
                 let k = m.vkey();
-                let cols = match self.model.mode {
-                    ViewMode::List => 1,
-                    ViewMode::Grid => self.model.grid_cols(Self::size(win)) as isize,
+                let grid = !self.model.mode.rows();
+                let cols = match grid {
+                    false => 1,
+                    true => self.model.grid_cols(Self::size(win)) as isize,
                 };
                 let way = match k {
                     _ if k == VK_LEFT.0 => Some(desk::Way::Left),
@@ -5106,9 +5082,9 @@ impl WindowHandler for App {
                     self.select_step(win, cols);
                 } else if k == VK_UP.0 {
                     self.select_step(win, -cols);
-                } else if k == VK_RIGHT.0 && self.model.mode == ViewMode::Grid {
+                } else if k == VK_RIGHT.0 && grid {
                     self.select_step(win, 1);
-                } else if k == VK_LEFT.0 && self.model.mode == ViewMode::Grid {
+                } else if k == VK_LEFT.0 && grid {
                     self.select_step(win, -1);
                 } else if k == VK_NEXT.0 {
                     self.select_step(win, 15);
@@ -5170,6 +5146,13 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_CHAR if self.model.options.jump && m.wparam > 0x20 && m.wparam != 0x7F => {
+                if let Some(c) = char::from_u32(m.wparam as u32) {
+                    self.model.jump_by(c);
+                    win.invalidate();
+                }
+                Some(0)
+            }
             WM_CHAR => {
                 let ch = m.wparam as u32;
                 match ch {
@@ -5218,6 +5201,18 @@ impl WindowHandler for App {
             }
             _ => None,
         }
+    }
+}
+
+/// A menu's entry with a mark or without.
+fn tick(id: usize, label: &str, checked: bool) -> menu::Entry {
+    menu::Entry::Rich {
+        id,
+        glyph: ' ',
+        picture: None,
+        label: label.into(),
+        checked,
+        enabled: true,
     }
 }
 
@@ -5410,7 +5405,7 @@ fn snapshot_desktop(path: &str) -> crow_win32::Result<()> {
         .ok_or_else(crow_win32::Error::empty)?;
     let mut m = Model::new(start.clone())?;
     m.desktop = true;
-    m.mode = ViewMode::Grid;
+    m.mode = ViewMode::Medium;
     m.open_dir(start, false);
     let mut all = crow_win32::monitor::all();
     all.sort_by_key(|(_, main)| !main);
@@ -5511,7 +5506,7 @@ fn run_desktop() -> crow_win32::Result<()> {
     let mut model = Model::new(start.clone())?;
     model.desktop = true;
     model.over_wallpaper = alone;
-    model.mode = ViewMode::Grid;
+    model.mode = ViewMode::Medium;
     model.open_dir(start, false);
     let measured = measure.is_some();
     let mut app = App::new(model, None);
@@ -5641,6 +5636,18 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
     let size = (1120.0, 700.0);
+    // CROWSHELL_SNAPSHOT_OPTIONS="view = Tiles; group = Type": how the folder is shown.
+    let options = std::env::var("CROWSHELL_SNAPSHOT_OPTIONS").unwrap_or_default();
+    m.options = Options::parse(&options.replace(';', "\n"));
+    m.mode = m.options.view;
+    m.refresh_view();
+    m.want_facts(size);
+    let px = dpi::to_px(m.mode.thumb(), d) as u32;
+    for p in m.wanted_thumbs(size) {
+        m.pending.insert(p.clone());
+        let t = files::thumbnail(&p, px);
+        m.add_thumb(p, t);
+    }
     m.ensure_icons(size, d);
     // CROWSHELL_SNAPSHOT_PATH_EDIT=1: the path bar in edit mode, all selected; any other
     // value: that text with the caret at its end.
@@ -5652,8 +5659,11 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         m.path_edit = Some(e);
     }
     if std::env::var_os("CROWSHELL_SNAPSHOT_GRID").is_some() {
-        m.mode = ViewMode::Grid;
-        let px = dpi::to_px(THUMB, d) as u32;
+        let name = std::env::var("CROWSHELL_SNAPSHOT_GRID").unwrap_or_default();
+        let mut all = ViewMode::ALL.into_iter();
+        m.mode = all.find(|v| v.title() == name).unwrap_or(ViewMode::Medium);
+        m.refresh_view();
+        let px = dpi::to_px(m.mode.thumb(), d) as u32;
         for p in m.wanted_thumbs(size) {
             m.pending.insert(p.clone());
             let t = files::thumbnail(&p, px);
@@ -5681,6 +5691,7 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
     } else if m.view.len() > 3 {
         m.selected = Some(2);
         m.hover = Some(Hit::Row(4));
+        m.update_preview(d);
     }
     // CROWSHELL_SNAPSHOT_TABS: two more tabs (Downloads, Pictures) behind this one.
     if std::env::var_os("CROWSHELL_SNAPSHOT_TABS").is_some() {
