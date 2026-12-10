@@ -576,6 +576,7 @@ impl Row {
         match (&self.pick, self.detail.is_empty()) {
             _ if self.room > 0.0 => self.room,
             (Some(_), _) => PICK_H,
+            (_, false) if self.large => LARGE_H + 18.0,
             _ if self.large => LARGE_H,
             (None, true) => ROW_H,
             (None, false) => ROW_H + 18.0,
@@ -907,6 +908,7 @@ impl<S: Source> ListPage<S> {
         if row.large {
             c.text(&utf16(&row.title), &self.large, line(14.0, 48.0), TEXT);
             c.text(&utf16(&row.sub), &self.sub, line(66.0, 20.0), color);
+            c.text(&utf16(&row.detail), &self.sub, line(86.0, 20.0), MUTED);
             return;
         }
         c.text(&utf16(&row.title), &self.title, line(12.0, 21.0), TEXT);
