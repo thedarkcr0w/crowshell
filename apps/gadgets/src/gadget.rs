@@ -28,10 +28,21 @@ pub enum Kind {
     Drives,
     Puzzle,
     Bin,
+    Cpu,
+    Gpu,
+    Memory,
+    Disk,
+    Network,
+    System,
+    Sensors,
+    Programs,
+    Batteries,
+    Pc,
+    Mixer,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 20] = [
         Kind::Calendar,
         Kind::Clock,
         Kind::Meter,
@@ -41,6 +52,17 @@ impl Kind {
         Kind::Drives,
         Kind::Puzzle,
         Kind::Bin,
+        Kind::Cpu,
+        Kind::Gpu,
+        Kind::Memory,
+        Kind::Disk,
+        Kind::Network,
+        Kind::System,
+        Kind::Sensors,
+        Kind::Programs,
+        Kind::Batteries,
+        Kind::Pc,
+        Kind::Mixer,
     ];
 
     /// Its name in `gadgets.ini` and on the command line.
@@ -55,6 +77,17 @@ impl Kind {
             Kind::Drives => "drives",
             Kind::Puzzle => "puzzle",
             Kind::Bin => "bin",
+            Kind::Cpu => "cpu",
+            Kind::Gpu => "gpu",
+            Kind::Memory => "memory",
+            Kind::Disk => "disk",
+            Kind::Network => "network",
+            Kind::System => "system",
+            Kind::Sensors => "sensors",
+            Kind::Programs => "programs",
+            Kind::Batteries => "batteries",
+            Kind::Pc => "pc",
+            Kind::Mixer => "mixer",
         }
     }
 
@@ -73,6 +106,28 @@ impl Kind {
             Kind::Drives => "Drives",
             Kind::Puzzle => "Picture Puzzle",
             Kind::Bin => "Recycle Bin",
+            Kind::Cpu => "CPU",
+            Kind::Gpu => "Graphics Card",
+            Kind::Memory => "Memory",
+            Kind::Disk => "Disks",
+            Kind::Network => "Network",
+            Kind::System => "All in One",
+            Kind::Sensors => "Temperatures and Fans",
+            Kind::Programs => "Busiest Programs",
+            Kind::Batteries => "Batteries",
+            Kind::Pc => "PC Info",
+            Kind::Mixer => "Volume",
+        }
+    }
+
+    /// Where it is in the gallery.
+    pub fn group(self) -> &'static str {
+        match self {
+            Kind::Calendar | Kind::Clock => "Time",
+            Kind::Playing | Kind::Slides | Kind::Mixer => "Music and pictures",
+            Kind::Meter | Kind::Drives | Kind::Bin => "This PC",
+            Kind::Note | Kind::Puzzle => "Notes and play",
+            _ => "This PC",
         }
     }
 
@@ -87,10 +142,25 @@ impl Kind {
             Kind::Drives => "How much space is left on each drive.",
             Kind::Puzzle => "Put the picture back together.",
             Kind::Bin => "Drop files here to delete them.",
+            Kind::Cpu => "How busy the processor is, core by core, its speed and how warm it gets.",
+            Kind::Gpu => "How busy it is, its memory, temperature, fan and power.",
+            Kind::Memory => "How much of it programs use.",
+            Kind::Disk => "How full each drive is, and what it reads and writes.",
+            Kind::Network => "What comes in and what goes out, with today's sum.",
+            Kind::System => {
+                "The processor, graphics card, memory, a drive and the network on one card."
+            }
+            Kind::Sensors => "Those you pick.",
+            Kind::Programs => "By processor, memory, graphics card or what they read and write.",
+            Kind::Batteries => "Of the mouse, keyboard, headset and controllers.",
+            Kind::Pc => "What is in this PC, and how long it has been on.",
+            Kind::Mixer => "How loud the PC is, and each program that makes sound.",
         }
     }
 
     pub fn make(self, kit: &Kit, opts: &Opts) -> Box<dyn Gadget> {
+        use crate::watch::{Watch, What};
+        let watch = |what| Box::new(Watch::new(what, opts));
         match self {
             Kind::Calendar => Box::new(crate::calendar::Calendar::new(opts)),
             Kind::Clock => Box::new(crate::clock::Clock::new(opts)),
@@ -101,6 +171,17 @@ impl Kind {
             Kind::Drives => Box::new(crate::drives::Drives::new()),
             Kind::Puzzle => Box::new(crate::puzzle::Puzzle::new(opts)),
             Kind::Bin => Box::new(crate::bin::Bin::new()),
+            Kind::Cpu => watch(What::Cpu),
+            Kind::Gpu => watch(What::Gpu),
+            Kind::Memory => watch(What::Memory),
+            Kind::Disk => watch(What::Disk),
+            Kind::Network => watch(What::Network),
+            Kind::System => watch(What::System),
+            Kind::Sensors => watch(What::Sensors),
+            Kind::Programs => watch(What::Programs),
+            Kind::Batteries => watch(What::Batteries),
+            Kind::Pc => watch(What::Pc),
+            Kind::Mixer => Box::new(crate::mixer::Mixer::new()),
         }
     }
 
@@ -121,6 +202,8 @@ pub struct Look {
     pub hot: Option<u32>,
     /// It has the keyboard.
     pub focus: bool,
+    /// Only [`Gadget::part`] is drawn: the rest is there from the frame before.
+    pub part: bool,
 }
 
 /// What pressing the mouse button on a gadget starts.
@@ -163,6 +246,14 @@ pub trait Gadget {
 
     /// It can be seen again, or the time, a drive or the power changed: look again.
     fn wake(&mut self, _cx: &mut Cx<'_>) {}
+
+    /// What it asked of the PC ([`crate::live::Live::want`]) is there.
+    fn fresh(&mut self, _cx: &mut Cx<'_>, _now: &crate::live::Now) {}
+
+    /// What is drawn again when it sets [`Cx::redraw_part`].
+    fn part(&self) -> Option<Rect> {
+        None
+    }
 
     fn grab(&mut self, _cx: &mut Cx<'_>, hit: Option<u32>, _x: f32, _y: f32) -> Grab {
         if hit.is_some() {
@@ -233,6 +324,8 @@ pub struct Cx<'a> {
     pub scale: f32,
     /// Set to have it drawn again.
     pub redraw: bool,
+    /// Set to have only [`Gadget::part`] of it drawn again.
+    pub redraw_part: bool,
     /// Set when `opts` changed and should be saved.
     pub save: bool,
 }
@@ -410,6 +503,10 @@ impl Type {
 
     pub fn center(self) -> Self {
         Self { align: 1, ..self }
+    }
+
+    pub fn right(self) -> Self {
+        Self { align: 2, ..self }
     }
 
     pub fn wrapped(self) -> Self {

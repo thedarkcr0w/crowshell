@@ -21,6 +21,43 @@ use windows::Win32::System::Shutdown::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PCWSTR;
 
+/// Tells a window when the session is locked and unlocked, until dropped ([`locked`]).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsregistersessionnotification>
+pub struct LockWatch(crate::Hwnd);
+
+impl LockWatch {
+    pub fn start(win: crate::Win) -> crate::Result<Self> {
+        use windows::Win32::System::RemoteDesktop::{
+            NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+        };
+        // SAFETY: our own window; unregistered once, on drop.
+        unsafe { WTSRegisterSessionNotification(win.hwnd().raw(), NOTIFY_FOR_THIS_SESSION) }?;
+        Ok(Self(win.hwnd()))
+    }
+}
+
+impl Drop for LockWatch {
+    fn drop(&mut self) {
+        use windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification;
+        // SAFETY: the registration made in `start`, ended once.
+        let _ = unsafe { WTSUnRegisterSessionNotification(self.0.raw()) };
+    }
+}
+
+/// Whether a message says that the session was locked (or unlocked).
+/// <https://learn.microsoft.com/en-us/windows/win32/termserv/wm-wtssession-change>
+pub fn locked(m: &crate::Msg) -> Option<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    };
+    match m.wparam as u32 {
+        _ if m.id != WM_WTSSESSION_CHANGE => None,
+        WTS_SESSION_LOCK => Some(true),
+        WTS_SESSION_UNLOCK => Some(false),
+        _ => None,
+    }
+}
+
 /// The user's display name ("Jane Doe"), falling back to the account name.
 pub fn display_name() -> String {
     let mut buf = [0u16; 256];

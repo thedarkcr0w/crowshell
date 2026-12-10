@@ -6,12 +6,15 @@
 //!   are none.
 //! - `--gallery`: the window to add gadgets from.
 //! - `--add <gadget> [x y]`: adds one (`clock`, `meter`, `calendar`, `note`, `playing`,
-//!   `slides`, `drives`, `puzzle`, `bin`).
+//!   `slides`, `drives`, `puzzle`, `bin`, `cpu`, `gpu`, `memory`, `disk`, `network`,
+//!   `system`, `sensors`, `programs`, `batteries`, `pc`, `mixer`), or with `sidebar`, the meters of
+//!   the PC one below the other.
 //! - `--front`: brings them in front of the windows, until another one comes to the front;
 //!   once more puts them back (Windows 7's Win+G).
 //! - `--quit`: closes them until the next start.
-//! - `--snapshot out.png [gadget|gallery]`: draws to a file, without a display; `--snapshot
-//!   out.png <gadget> menu` draws its menu.
+//! - `--snapshot out.png [gadget|gallery|sidebar|meters]`: draws to a file, without a
+//!   display (`meters`: all of those, in every style); `--snapshot out.png <gadget> menu`
+//!   draws its menu.
 //!
 //! Nothing here goes to the network: no weather, no feeds.
 
@@ -27,14 +30,20 @@ mod frame;
 mod gadget;
 mod gallery;
 mod host;
+mod ink;
+mod live;
 mod meter;
+mod mixer;
 mod note;
 mod pictures;
 mod place;
 mod playing;
 mod puzzle;
+mod sidebar;
 mod slides;
+mod sources;
 mod store;
+mod watch;
 
 use std::process::ExitCode;
 
@@ -65,6 +74,15 @@ fn main() -> ExitCode {
             host::quit();
             Ok(())
         }
+        Some(sources::BATTERIES) => {
+            sources::print_batteries();
+            Ok(())
+        }
+        Some(sources::CARD_POWER) => {
+            sources::print_card_power();
+            Ok(())
+        }
+        Some("--add") if arg(1) == Some(sidebar::KEY) => sidebar::add(),
         Some("--add") => match arg(1).and_then(Kind::from_key) {
             Some(kind) => {
                 let n = |i| arg(i).and_then(|s| s.parse().ok());
@@ -121,7 +139,11 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
         .unwrap_or_else(dpi::system_dpi);
     let px = |v: f32| dpi::to_px(v, d) as u32;
     if what == Some("gallery") {
-        let g = gallery::Gallery::new()?;
+        let mut g = gallery::Gallery::new()?;
+        // `CROWSHELL_SNAPSHOT_GROUP="This PC"`, `CROWSHELL_SNAPSHOT_SCROLL=200`.
+        let env = |name| std::env::var(name).unwrap_or_default();
+        let scroll = env("CROWSHELL_SNAPSHOT_SCROLL").parse().unwrap_or(0.0);
+        g.show(&env("CROWSHELL_SNAPSHOT_GROUP"), scroll);
         let (w, h) = gallery::SIZE;
         return g_snapshot(&g, out, (px(w), px(h)), d);
     }
@@ -134,14 +156,26 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
         over,
         hot,
         focus: over,
+        part: false,
     };
-    if let Some(kind) = what.and_then(Kind::from_key) {
+    if what == Some(sidebar::KEY) {
+        let all = sidebar::Sample::new(&kit);
+        let (w, h) = all.size();
+        let edge = 28.0;
+        let (w, h) = (w + 2.0 * edge, h + 2.0 * edge);
+        kit.r.snapshot(px(w), px(h), d, out, |c| {
+            scene(c, Rect::new(0.0, 0.0, w, h));
+            all.draw_at(c, &kit, (edge, edge));
+        })?;
+    } else if what == Some("meters") {
+        snapshot_meters(&kit, out, d)?;
+    } else if let Some(kind) = what.and_then(Kind::from_key) {
         let g = kind.sample(&kit, &snapshot_opts());
         let (w, h) = g.size();
         let edge = 28.0;
         let (w, h) = (w + 2.0 * edge, h + 2.0 * edge);
         kit.r.snapshot(px(w), px(h), d, out, |c| {
-            Scene::Hills.draw(c, Rect::new(0.0, 0.0, w, h));
+            scene(c, Rect::new(0.0, 0.0, w, h));
             draw_at(c, &kit, &*g, (edge, edge), look);
             if over && !g.own_buttons() {
                 c.set_origin(edge, edge);
@@ -173,6 +207,64 @@ fn snapshot(out: &str, what: Option<&str>) -> crow_win32::Result<()> {
         return Ok(());
     }
     println!("gadgets snapshot {out}");
+    Ok(())
+}
+
+/// What is behind the gadgets: `CROWSHELL_SNAPSHOT_SCENE=dusk`, `night` or `paper`.
+fn scene(c: &mut Canvas<'_>, r: Rect) {
+    match std::env::var("CROWSHELL_SNAPSHOT_SCENE").as_deref() {
+        Ok("dusk") => Scene::Dusk.draw(c, r),
+        Ok("night") => Scene::Night.draw(c, r),
+        Ok("paper") => {
+            let grey = |v| crow_render::Color::rgba(v, v, v, 1.0);
+            c.fill_round_rect_vgradient(r, 0.0, grey(250), grey(226));
+        }
+        _ => Scene::Hills.draw(c, r),
+    }
+}
+
+/// Draws every meter in every style.
+fn snapshot_meters(kit: &Kit, out: &str, d: u32) -> crow_win32::Result<()> {
+    let px = |v: f32| dpi::to_px(v, d) as u32;
+    let kinds = [
+        Kind::Cpu,
+        Kind::Gpu,
+        Kind::Memory,
+        Kind::Disk,
+        Kind::Network,
+        Kind::System,
+        Kind::Sensors,
+        Kind::Programs,
+        Kind::Batteries,
+        Kind::Pc,
+    ];
+    let styles = [
+        "graph", "rings", "dials", "bars", "blocks", "numbers", "minimal",
+    ];
+    let mut rows: Vec<Vec<Box<dyn Gadget>>> = Vec::new();
+    for k in kinds {
+        let mut opts = snapshot_opts();
+        let own = styles.map(|s| {
+            opts.set("style", s);
+            k.sample(kit, &opts)
+        });
+        rows.push(own.into());
+    }
+    let (gap, edge) = (20.0, 28.0);
+    let tall = |r: &[Box<dyn Gadget>]| r.iter().map(|g| g.size().1).fold(0.0, f32::max);
+    let h = rows.iter().map(|r| tall(r) + gap).sum::<f32>() + 2.0 * edge - gap;
+    let w = 2.0 * edge + 7.0 * (watch::W + gap) - gap;
+    kit.r.snapshot(px(w), px(h), d, out, |c| {
+        scene(c, Rect::new(0.0, 0.0, w, h));
+        let mut y = edge;
+        for r in &rows {
+            for (i, g) in r.iter().enumerate() {
+                let x = edge + i as f32 * (watch::W + gap);
+                draw_at(c, kit, &**g, (x, y), Look::default());
+            }
+            y += tall(r) + gap;
+        }
+    })?;
     Ok(())
 }
 
