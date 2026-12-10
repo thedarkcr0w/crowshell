@@ -134,6 +134,7 @@ impl Term {
     }
 
     fn control(&mut self, b: u8) {
+        self.last_char = None;
         match b {
             0x07 => self.bell = true,
             0x08 => {
@@ -190,6 +191,9 @@ impl Term {
 
     fn esc(&mut self, b: u8) {
         self.parser.state = State::Ground;
+        if b != b'[' {
+            self.last_char = None;
+        }
         match b {
             b'[' => {
                 let p = &mut self.parser;
@@ -289,6 +293,9 @@ impl Term {
     }
 
     fn csi(&mut self, f: u8) {
+        if f != b'b' {
+            self.last_char = None;
+        }
         let first = self.parser.params.first().map_or(0, |p| p.n as usize);
         match (self.parser.private, self.parser.inter, f) {
             (None, None, f) => self.csi_plain(f, self.parser.p(0, 1)),
@@ -391,10 +398,13 @@ impl Term {
             // With more numbers it is about highlighting with the mouse.
             b'T' if self.parser.params.len() <= 1 => self.scroll_down(n),
             b'b' => {
-                let ch = self.last_char;
+                let Some(ch) = self.last_char.take() else {
+                    return;
+                };
                 for _ in 0..n.min(self.cols * self.rows) {
                     self.print(ch);
                 }
+                self.last_char = None;
                 return;
             }
             b'g' => match first {

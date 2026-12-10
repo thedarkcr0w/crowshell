@@ -640,6 +640,54 @@ mod tests {
         assert_eq!(signal.read(&mut six).unwrap_or(0), 0);
     }
 
+    /// Terminal itself, hidden: it takes a program, and goes when that one ends
+    /// (`CROWSHELL_TERMINAL_EXE`: which one).
+    #[test]
+    #[ignore = "needs Windows Terminal and crowshell-terminal.exe"]
+    fn terminal_takes_a_program() {
+        let exe = std::env::var("CROWSHELL_TERMINAL_EXE").unwrap();
+        let log = std::env::temp_dir().join("crowshell-handoff.log");
+        let _ = std::fs::remove_file(&log);
+        let mut child = std::process::Command::new(exe)
+            .arg("-Embedding")
+            .env("CROWSHELL_TEST_MONITOR", "hidden")
+            .env("CROWSHELL_TERMINAL_LOG", &log)
+            .spawn()
+            .unwrap();
+        let _com = crate::com::init_mta().unwrap();
+        let mut t = Err(crate::Error::empty());
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: COM is initialized.
+            t = unsafe {
+                CoCreateInstance::<_, ITerminalHandoff3>(&TERMINAL, None, CLSCTX_LOCAL_SERVER)
+            };
+            if t.is_ok() {
+                break;
+            }
+        }
+        let (mut input, mut output, mut signal) = hand_over(&t.unwrap());
+        // What the host asks first, and waits for.
+        output.write_all(b"\x1b[c\x1b[?9001h\x1b[?1004h").unwrap();
+        let mut buf = [0u8; 200];
+        let n = input.read(&mut buf).unwrap();
+        println!("answered {:?}", String::from_utf8_lossy(&buf[..n]));
+        assert!(buf[..n].starts_with(b"\x1b[?6"));
+        let mut all = Vec::new();
+        while all.len() < 6 {
+            let n = signal.read(&mut buf).unwrap();
+            all.extend_from_slice(&buf[..n]);
+        }
+        println!("told {all:?}");
+        assert_eq!(all[0], 8);
+        output.write_all(b"hello from a console program\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        drop(output);
+        assert!(child.wait().unwrap().success());
+        let log = std::fs::read(&log).unwrap();
+        assert!(String::from_utf8_lossy(&log).contains("hello from"));
+    }
+
     #[test]
     #[ignore = "started by the test before"]
     fn other_process() {

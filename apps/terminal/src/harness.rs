@@ -19,7 +19,9 @@ struct Case {
 }
 
 impl Case {
+    /// Starts a program, in Windows' own console host or another one.
     fn start(line: &str, cols: usize, rows: usize) -> Self {
+        let host = std::env::var("CROWSHELL_HARNESS_HOST").ok();
         let (tx, news) = channel();
         let cmd = Command {
             command_line: line,
@@ -28,15 +30,16 @@ impl Case {
             cols: cols as u16,
             rows: rows as u16,
         };
-        let pty = Pty::spawn(
-            &cmd,
-            Box::new(move || {
-                let _ = tx.send(());
-            }),
-        )
-        .expect(line);
+        let notify = Box::new(move || {
+            let _ = tx.send(());
+        });
+        let pty = match &host {
+            Some(h) => Pty::spawn_in(h, &cmd, notify),
+            None => Pty::spawn(&cmd, notify),
+        };
         let mut term = Term::new(cols, rows);
-        term.follow_size = false;
+        term.joining = host.is_some();
+        let pty = pty.expect(line);
         Self {
             term,
             pty,
@@ -91,7 +94,11 @@ impl Case {
 
     /// What differs from what ConPTY shows.
     fn differs(&self) -> Option<String> {
-        let want = console_of(self.pty.pid())?;
+        // A host of another kind is no program of its console; what it started is.
+        let host = self.pty.pid();
+        let all = crow_win32::procs::snapshot().ok()?;
+        let child = all.iter().find(|p| p.parent == host && self.pty.handed());
+        let want = console_of(child.map_or(host, |p| p.pid))?;
         let got = self.lines();
         let mut s = String::new();
         if (want.cols, want.rows) != self.term.size() {
@@ -103,8 +110,14 @@ impl Case {
             );
         }
         for (i, w) in want.lines.iter().enumerate() {
-            let g = got.get(i).map_or("(none)", |g| g.as_str());
-            if g != w {
+            // The console tells of no characters beyond the first 65536.
+            let g: String = got
+                .get(i)
+                .map_or("(none)", |g| g.as_str())
+                .chars()
+                .map(|c| if c as u32 > 0xFFFF { '\u{FFFD}' } else { c })
+                .collect();
+            if g != *w {
                 s += &format!("  row {i}: {g:?}\n  should: {w:?}\n");
             }
         }
@@ -288,6 +301,146 @@ fn resizing() {
         }
     }
     assert_eq!(bad, 0);
+}
+
+/// A program that writes whatever there is to write: text, wide characters, and sequences of
+/// every kind, the same ones for the same number.
+const ANYTHING: &str = r#"
+import sys, random, os, time
+os.system("")
+r = random.Random(int(sys.argv[1]))
+C, R = 60, 20
+out = []
+def n(m): return r.randint(1, m)
+words = ["a", "xyz", "word ", "0123456789" * 3, "\u6f22\u5b57", "\u2500" * 5, "x" * 59, "\U0001f680"]
+def one():
+    k = r.randint(0, 34)
+    if k < 12: return r.choice(words)
+    return [
+        lambda: "\r\n", lambda: "\n", lambda: "\r", lambda: "\t", lambda: "\b",
+        lambda: "\x1b[%d;%dH" % (n(R), n(C)), lambda: "\x1b[%d%s" % (n(4), r.choice("ABCDEFG")),
+        lambda: "\x1b[%d%s" % (n(R), r.choice("d")), lambda: "\x1b[%dJ" % r.randint(0, 2),
+        lambda: "\x1b[%dK" % r.randint(0, 2), lambda: "\x1b[%d%s" % (n(6), r.choice("@PXLMST")),
+        lambda: "\x1b[%d;%dr" % (n(8), 10 + n(10)), lambda: "\x1b[r", lambda: "\x1bM",
+        lambda: "\x1bD", lambda: "\x1bE", lambda: "\x1b7", lambda: "\x1b8",
+        lambda: "\x1b[%d%s" % (n(3), r.choice("IZ")), lambda: "\x1b[?6" + r.choice("hl"),
+        lambda: "\x1b[?7h", lambda: "\x1b[4l",
+        lambda: "\x1b[%db" % n(5),
+    ][r.randint(0, 22)]()
+for _ in range(int(sys.argv[2])): out.append(one())
+out.append("\x1b[?6l\x1b[?7h\x1b[4l")
+sys.stdout.buffer.write("".join(out).encode())
+sys.stdout.buffer.flush()
+time.sleep(60)
+"#;
+
+/// What a program writes looks in our grid as it does in the console's own: in Windows
+/// Terminal's host (`CROWSHELL_HARNESS_HOST`), which passes on what programs write as it is.
+#[test]
+#[ignore = "starts programs"]
+fn anything() {
+    let py = std::env::temp_dir().join("crowshell-anything.py");
+    std::fs::write(&py, ANYTHING).unwrap();
+    let run = |seed: u32, n: u32| {
+        let line = format!("python {} {seed} {n}", py.display());
+        let mut case = Case::start(&line, 60, 20);
+        case.run(400);
+        case.settle();
+        (case.differs(), case)
+    };
+    // `CROWSHELL_HARNESS=5`: only that one, and with how much of it the difference begins.
+    let only = std::env::var("CROWSHELL_HARNESS").ok();
+    if let Some(seed) = only.and_then(|o| o.parse::<u32>().ok()) {
+        let (mut good, mut wrong) = (0, 400);
+        while wrong - good > 1 {
+            let n = (good + wrong) / 2;
+            match run(seed, n).0 {
+                Some(_) => wrong = n,
+                None => good = n,
+            }
+        }
+        let (d, case) = run(seed, wrong);
+        let all = String::from_utf8_lossy(&case.all).into_owned();
+        let tail: String = all.chars().rev().take(700).collect();
+        let tail: String = tail.chars().rev().collect();
+        println!("{seed}, {wrong}:\n{}\n{tail:?}", d.unwrap_or_default());
+        return;
+    }
+    let mut bad = 0;
+    for seed in 0..40 {
+        if let Some(d) = run(seed, 400).0 {
+            bad += 1;
+            println!("{seed}:\n{d}");
+        }
+    }
+    assert_eq!(bad, 0);
+}
+
+/// Keys as ConPTY wants them do what they should, and shells tell where they are.
+#[test]
+#[ignore = "starts programs"]
+fn shells_take_keys_and_tell_where_they_are() {
+    use crate::{keys, profiles, vt::PROMPT};
+    for shell in ["cmd.exe /d", "powershell.exe -NoLogo -NoProfile"] {
+        let (line, env) = profiles::with_marks(shell);
+        let (tx, news) = channel();
+        let cmd = Command {
+            command_line: &line,
+            cwd: Some("C:\\Windows"),
+            env: &env
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect::<Vec<_>>(),
+            cols: 100,
+            rows: 25,
+        };
+        let pty = Pty::spawn(
+            &cmd,
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        let mut case = Case {
+            term: Term::new(100, 25),
+            pty: pty.unwrap(),
+            news,
+            all: Vec::new(),
+        };
+        case.run(1500);
+        case.settle();
+        assert!(case.term.modes.win32_input && case.term.modes.focus);
+        let key = |vk: u16, unit: char, state: u32| {
+            let mut b = keys::win32(vk, 0, unit as u16, true, state, 1);
+            b.extend(keys::win32(vk, 0, unit as u16, false, state, 1));
+            b
+        };
+        for c in "echo KEYS".chars() {
+            let vk = c.to_ascii_uppercase() as u16;
+            let shift = if c.is_ascii_uppercase() { 0x10 } else { 0 };
+            case.pty.write(&key(vk, c, shift));
+        }
+        // One letter too many, which Backspace takes away.
+        case.pty.write(&key(0x58, 'x', 0));
+        case.pty.write(&key(0x08, '\u{8}', 0));
+        case.pty.write(&key(0x0D, '\r', 0));
+        case.run(500);
+        case.settle();
+        case.pty.write(b"cd ..\r");
+        case.run(500);
+        case.settle();
+        println!("{shell}:\n{}", case.term.everything());
+        let lines = case.lines();
+        assert!(lines.iter().any(|l| l == "KEYS"));
+        assert_eq!(case.term.folder.as_deref(), Some("C:\\"));
+        let t = &case.term;
+        let marked: Vec<String> = (t.first_line()..t.end_line())
+            .filter(|n| t.marks(*n) & PROMPT != 0)
+            .map(|n| t.text((n, 0), (n, 99)))
+            .collect();
+        println!("marked: {marked:?}");
+        assert_eq!(marked.len(), 3);
+        assert_eq!(case.differs(), None);
+    }
 }
 
 /// A lot of output arrives whole, in order, once.

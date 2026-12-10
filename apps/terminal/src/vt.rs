@@ -245,7 +245,8 @@ pub struct Term {
     /// Text the program put on the clipboard (OSC 52).
     pub clipboard: Option<String>,
     responses: Vec<u8>,
-    last_char: char,
+    /// What REP repeats: the character right before it.
+    last_char: Option<char>,
     parser: parse::Parser,
     /// Lines pushed to the scrollback since the last [`Term::take_scrolled`].
     scrolled: usize,
@@ -302,7 +303,7 @@ impl Term {
             bell: false,
             clipboard: None,
             responses: Vec::new(),
-            last_char: ' ',
+            last_char: None,
             parser: parse::Parser::default(),
             scrolled: 0,
             changed: Some((0, rows - 1)),
@@ -850,7 +851,7 @@ impl Term {
         } else {
             put(&mut line[col], c, 0);
         }
-        self.last_char = c;
+        self.last_char = Some(c);
         if col + w >= self.cols {
             self.cursor.1 = self.cols - 1;
             self.wrap_pending = true;
@@ -972,7 +973,7 @@ impl Term {
                     bits: cell.bits & MARKS,
                 };
             }
-            self.last_char = text[n - 1] as char;
+            self.last_char = Some(text[n - 1] as char);
             self.cursor.1 = col + n;
             text = &text[n..];
         }
@@ -1082,8 +1083,10 @@ impl Term {
     }
 
     fn save_cursor(&mut self) {
+        // In origin mode it counts from the region's top, wherever that is later.
+        let top = if self.modes.origin { self.top } else { 0 };
         let s = Saved {
-            cursor: self.cursor,
+            cursor: (self.cursor.0.saturating_sub(top), self.cursor.1),
             attr: self.attr,
             wrap_pending: self.wrap_pending,
             origin: self.modes.origin,
@@ -1107,6 +1110,9 @@ impl Term {
         self.attr = s.attr;
         self.wrap_pending = s.wrap_pending && self.cursor.1 == self.cols - 1;
         self.modes.origin = s.origin;
+        if s.origin {
+            self.cursor.0 = (self.top + s.cursor.0).min(self.bottom);
+        }
         (self.lines, self.shift) = (s.lines, s.shift);
     }
 
