@@ -3,10 +3,13 @@
 //! process that applies them ([`worker`], `crowshell-settings --lighting`).
 //!
 //! Safety: the only HID devices written to are those that follow the HID LampArray standard
-//! (`crow_win32::lamparray`). Everything else goes through a program the maker or the user runs
-//! (OpenRGB, GoXLR Utility, Razer Chroma, SteelSeries GG), over its documented local
-//! interface. No kernel drivers, no SMBus or I2C, no firmware or flash writes: what is set is
-//! gone when the device restarts, and the worker sets it again at sign-in.
+//! (`crow_win32::lamparray`). Graphics cards are reached through NVIDIA's user-mode driver,
+//! only the ones that are known exactly, and only after the user said yes
+//! (`crow_win32::cardlights`, [`backend::cards`]). Everything else goes through a program the
+//! maker or the user runs (OpenRGB, GoXLR Utility, Razer Chroma, SteelSeries GG), over its
+//! documented local interface. No kernel drivers, nothing on the motherboard's SMBus, no
+//! firmware or flash writes: what is set is gone when the device restarts, and the worker
+//! sets it again at sign-in.
 
 #![forbid(unsafe_code)]
 
@@ -109,7 +112,7 @@ pub struct Info {
     pub name: String,
     pub kind: Kind,
     /// Where each light is along the device, 0 (left) to 1; one entry per light that can
-    /// have its own color.
+    /// have its own color. Empty until it is known how many there are.
     pub lights: Vec<f32>,
     /// How it is controlled: "Windows' lighting standard (LampArray)".
     pub via: &'static str,
@@ -117,6 +120,8 @@ pub struct Info {
     pub note: String,
     /// Windows' own Dynamic Lighting also sets this device's colors.
     pub windows_too: bool,
+    /// It is only touched because the user said yes to it ([`Config::allow`]).
+    pub consent: bool,
 }
 
 impl Info {
@@ -136,6 +141,17 @@ pub struct Other {
     pub reason: String,
     /// A page that helps: label and address.
     pub help: Option<(&'static str, &'static str)>,
+    /// What the user can have CrowShell do about it.
+    pub offer: Option<Offer>,
+}
+
+/// Saying yes to a device ([`Config::allow`]), or having it tried again
+/// ([`backend::cards::try_again`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub label: &'static str,
+    /// The device's [`Info::id`].
+    pub id: String,
 }
 
 /// What is connected: devices under control, and devices that are not.

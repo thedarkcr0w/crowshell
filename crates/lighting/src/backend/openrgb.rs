@@ -366,6 +366,7 @@ fn read_all(have: &[(u16, u16)]) -> Result<Vec<Box<dyn Lights>>> {
                     via: "OpenRGB",
                     note: String::new(),
                     windows_too: false,
+                    consent: false,
                 },
                 server: server.clone(),
                 index,

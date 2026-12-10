@@ -45,6 +45,7 @@ pub fn find() -> Vec<Box<dyn Lights>> {
             via: "Razer Chroma",
             note: "All Razer devices together".into(),
             windows_too: false,
+            consent: false,
         },
         session: None,
     })]

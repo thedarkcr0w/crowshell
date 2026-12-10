@@ -7,6 +7,7 @@
 //! recent = #0a84ff, #ff453a
 //! device.hid-048d-5711 = solid, #ff0000, 80, 50
 //! device.goxlr-s210 = leave
+//! allow.gpu-10de-2684-1043-889c = true
 //! ```
 
 use std::path::PathBuf;
@@ -36,6 +37,8 @@ pub struct Config {
     /// Colors chosen lately, newest first.
     pub recent: Vec<Rgb>,
     devices: Vec<(String, Mode)>,
+    /// Devices that are only touched because the user said yes to them.
+    allowed: Vec<String>,
     extra: Vec<String>,
 }
 
@@ -58,6 +61,10 @@ impl Config {
                 }
                 Some(("recent", v)) => {
                     c.recent = v.split(',').filter_map(Rgb::parse).take(RECENT).collect();
+                    true
+                }
+                Some((k, v)) if k.starts_with("allow.") => {
+                    c.allow(&k["allow.".len()..], v == "true");
                     true
                 }
                 Some((k, v)) => match k.strip_prefix("device.") {
@@ -98,6 +105,9 @@ impl Config {
                 Mode::Own(l) => l.to_text(),
             };
             out.push_str(&format!("device.{id} = {v}\n"));
+        }
+        for id in &self.allowed {
+            out.push_str(&format!("allow.{id} = true\n"));
         }
         for l in &self.extra {
             out.push_str(l);
@@ -147,9 +157,25 @@ impl Config {
         }
     }
 
+    /// The user says yes to a device that is not touched otherwise, or takes it back.
+    pub fn allow(&mut self, id: &str, yes: bool) {
+        self.allowed.retain(|a| a != id);
+        if yes {
+            self.allowed.push(id.to_string());
+        }
+    }
+
+    pub fn allowed(&self, id: &str) -> bool {
+        self.allowed.iter().any(|a| a == id)
+    }
+
+    pub fn any_allowed(&self) -> bool {
+        !self.allowed.is_empty()
+    }
+
     /// What a device shows; `None`: it is not touched.
     pub fn look(&self, d: &Info) -> Option<Look> {
-        if !self.on {
+        if !self.on || d.consent && !self.allowed(&d.id) {
             return None;
         }
         match self.mode(d) {
@@ -181,6 +207,7 @@ mod tests {
             via: "",
             note: String::new(),
             windows_too: false,
+            consent: false,
         }
     }
 
@@ -198,6 +225,7 @@ mod tests {
         c.set_mode("a", Mode::Own(Look::default()));
         c.set_mode("b", Mode::Leave);
         c.set_mode("c", Mode::Follow);
+        c.allow("card", true);
         c.extra.push("# mine".into());
         assert_eq!(Config::parse(&c.to_text()), c);
     }
@@ -209,6 +237,29 @@ mod tests {
         assert_eq!(c.all, Look::default());
         assert_eq!(c.mode(&device("a", Kind::Mouse)), Mode::Follow);
         assert!(c.to_text().contains("x = y"));
+    }
+
+    #[test]
+    fn some_are_only_touched_when_the_user_said_yes() {
+        let mut c = Config {
+            on: true,
+            ..Config::default()
+        };
+        let card = Info {
+            consent: true,
+            ..device("card", Kind::Gpu)
+        };
+        c.set_mode("card", Mode::Own(Look::default()));
+        assert_eq!(c.look(&card), None);
+        assert!(!c.any_allowed());
+        c.allow("card", true);
+        c.allow("card", true);
+        assert_eq!(c.look(&card), Some(Look::default()));
+        c.allow("card", false);
+        assert_eq!(c.look(&card), None);
+        for no in ["allow.card = false", "allow.card", "allow.other = true"] {
+            assert!(!Config::parse(no).allowed("card"), "{no}");
+        }
     }
 
     #[test]

@@ -49,6 +49,7 @@ pub fn find(connected: &[Device]) -> Vec<Box<dyn Lights>> {
                     via: "Windows' lighting standard (HID LampArray)",
                     note: note.into(),
                     windows_too: lamparray::windows_lighting(&d.path),
+                    consent: false,
                 },
                 device,
                 frame: frame_time(a.interval_us),

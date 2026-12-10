@@ -4,15 +4,19 @@
 //!
 //! Devices are looked for on a worker thread that posts [`READY`]. Nothing is sent to a device
 //! from here: changes are saved, and the lighting process (`crow_lighting::worker`) applies
-//! them.
+//! them. A graphics card is only touched once the user said yes to it: it is among the latter,
+//! with a button, until then.
 
 use std::sync::mpsc::{Receiver, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crow_lighting::{Config, Effect, Info, Kind, Look, Mode, Other, Rgb, Survey, worker};
+use crow_lighting::backend::cards;
+use crow_lighting::{Config, Effect, Info, Kind, Look, Mode, Offer, Other, Rgb, Survey, worker};
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER, SELECTED};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, MUTED, TEXT};
+use crow_win32::signal::{Signal, wait_any};
 use crow_win32::{Win, lamparray};
 
 use crate::lighting_pictures::{bulb, picture};
@@ -32,6 +36,8 @@ const TEXT_X: f32 = 88.0;
 const APPLY_EVERY: Duration = Duration::from_millis(60);
 /// A lighting process that was just started reads the settings by itself.
 const STARTING: Duration = Duration::from_secs(3);
+/// How long the lighting process may take to say how it went with a graphics card.
+const CARD_ANSWERS: Duration = Duration::from_secs(8);
 
 const SWATCHES: [Rgb; 8] = [
     Rgb(255, 255, 255),
@@ -47,6 +53,7 @@ const SWATCHES: [Rgb; 8] = [
 const LEAVE_LABEL: &str = "Leave alone";
 const OWN_LABEL: &str = "Its own";
 const FOLLOW_LABEL: &str = "Follows all";
+const STOP_LABEL: &str = "Stop";
 const OFF_LABEL: &str = "Turn it off";
 const ON_LABEL: &str = "Turn it back on";
 
@@ -60,12 +67,14 @@ const RECENTS: usize = 20;
 const FOLLOW: usize = 30;
 const OWN: usize = 31;
 const LEAVE: usize = 32;
+const STOP: usize = 33;
 /// A slider or color picker: for dragging, see [`Page::press`].
 const DRAG: usize = 40;
 // And elsewhere.
 const AGAIN: usize = 1 << 20;
 const WINDOWS_OFF: usize = AGAIN + 1;
 const HELP: usize = 1 << 21;
+const OFFER: usize = 1 << 22;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
@@ -119,7 +128,7 @@ pub struct LightingPage {
     survey: Option<Survey>,
     /// Windows' Dynamic Lighting was turned off here.
     windows_off: bool,
-    looking: Option<Receiver<Survey>>,
+    looking: Option<(Receiver<Survey>, JoinHandle<()>)>,
     win: Option<Win>,
     dragging: Option<(usize, Control)>,
     /// The hue, saturation and value being chosen: gray and black have no hue of their own.
@@ -201,20 +210,35 @@ impl LightingPage {
         }
     }
 
+    /// Unless it is being done already.
     fn look_for_devices(&mut self) {
-        let Some(win) = self.win else { return };
-        if self.looking.is_some() {
-            return;
+        if self.looking.as_ref().is_none_or(|(_, t)| t.is_finished()) {
+            self.look_now(None);
         }
+    }
+
+    /// Looks for devices; and again when the lighting process has said how it went with a
+    /// graphics card, or had time to.
+    fn look_now(&mut self, card_answers: Option<Duration>) {
+        let Some(win) = self.win else { return };
+        // Made before it can be raised.
+        let answer = card_answers.and_then(|d| Some((Signal::named(cards::CHANGED).ok()?, d)));
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("lighting-survey".into())
             .spawn(move || {
-                if tx.send(crow_lighting::survey()).is_ok() {
-                    win.post(READY, 0, 0);
+                let look = || {
+                    if tx.send(crow_lighting::survey()).is_ok() {
+                        win.post(READY, 0, 0);
+                    }
+                };
+                look();
+                if let Some((signal, limit)) = answer {
+                    wait_any(&[&signal], Some(limit));
+                    look();
                 }
             });
-        self.looking = spawned.is_ok().then_some(rx);
+        self.looking = spawned.ok().map(|t| (rx, t));
     }
 
     // Changing things.
@@ -284,6 +308,23 @@ impl LightingPage {
         self.typing = None;
         self.picked = Some((scope, hsv));
         self.change(scope, |l| l.color = Rgb::from_hsv(hsv.0, hsv.1, hsv.2));
+    }
+
+    /// The user says yes to a graphics card (again).
+    fn take_on(&mut self, id: &str) -> Note {
+        self.config.allow(id, true);
+        cards::try_again(id);
+        let note = self.apply();
+        if note.is_some() {
+            return note;
+        }
+        worker::rescan();
+        self.look_now(self.config.on.then_some(CARD_ANSWERS));
+        (!self.config.on).then(|| {
+            let text =
+                "Now turn on \u{201C}All devices\u{201D}: the card shows its first color then";
+            (text.to_string(), false)
+        })
     }
 
     // Where things are.
@@ -423,8 +464,9 @@ impl LightingPage {
                 (OWN, OWN_LABEL, matches!(mode, Mode::Own(_))),
                 (FOLLOW, FOLLOW_LABEL, mode == Mode::Follow),
             ];
+            let stop = d.consent.then_some((STOP, STOP_LABEL, false));
             let mut x = area.right() - PAD;
-            for (id, label, on) in choices {
+            for (id, label, on) in choices.into_iter().chain(stop) {
                 let w = self.button_w(label);
                 x -= w;
                 let at = Rect::new(x, y + (top - PILL_H) / 2.0, w, PILL_H);
@@ -445,10 +487,10 @@ impl LightingPage {
         for (i, o) in self.others().iter().enumerate() {
             let r = card(y, 76.0);
             f(Part::Other(i), r);
-            if let Some((label, _)) = o.help {
+            if let Some((id, label)) = button_of(o) {
                 let w = self.button_w(label);
                 let at = Rect::new(r.right() - PAD - w, y + 22.0, w, PILL_H);
-                f(Part::Button(HELP + i, label, false), at);
+                f(Part::Button(id + i, label, false), at);
             }
             y += r.h + GAP;
         }
@@ -496,14 +538,16 @@ impl LightingPage {
         let look = self.config.look(d).map(worker::resolved);
         picture(c, &self.st.glyph, d.kind, pic, look);
         let lights = match d.lights.len() {
+            0 => "lights not counted yet".into(),
             1 => "1 light".into(),
             n => format!("{n} lights"),
         };
         let sub = format!("{} \u{B7} {lights} \u{B7} {}", kind_name(d.kind), d.via);
-        let buttons = [LEAVE_LABEL, OWN_LABEL, FOLLOW_LABEL];
-        self.draw_text(c, text, &d.name, &sub, &buttons);
+        let all = [LEAVE_LABEL, OWN_LABEL, FOLLOW_LABEL, STOP_LABEL];
+        let buttons = &all[..if d.consent { 4 } else { 3 }];
+        self.draw_text(c, text, &d.name, &sub, buttons);
         if !d.note.is_empty() {
-            let w = self.text_w(r, &buttons);
+            let w = self.text_w(r, buttons);
             let at = Rect::new(r.x + TEXT_X, r.y + 55.0, w, 18.0);
             c.text(&utf16(&d.note), &self.st.sub, at, FAINT);
         }
@@ -513,8 +557,8 @@ impl LightingPage {
         c.fill_round_rect(r, 12.0, CARD);
         let pic = Rect::new(r.x + PAD, r.y + 18.0, 56.0, 40.0);
         picture(c, &self.st.glyph, o.kind, pic, None);
-        let w = match o.help {
-            Some((label, _)) => self.text_w(r, &[label]),
+        let w = match button_of(o) {
+            Some((_, label)) => self.text_w(r, &[label]),
             None => self.text_w(r, &[]),
         };
         let x = r.x + TEXT_X;
@@ -597,6 +641,15 @@ impl LightingPage {
     }
 }
 
+/// The button of a device that isn't controlled: what kind of id it has, and its label.
+fn button_of(o: &Other) -> Option<(usize, &'static str)> {
+    match (&o.offer, o.help) {
+        (Some(offer), _) => Some((OFFER, offer.label)),
+        (None, Some((label, _))) => Some((HELP, label)),
+        (None, None) => None,
+    }
+}
+
 fn kind_name(k: Kind) -> &'static str {
     match k {
         Kind::Keyboard => "Keyboard",
@@ -642,10 +695,11 @@ impl Page for LightingPage {
     }
 
     fn woke(&mut self) -> Note {
-        let s = self.looking.as_ref()?.try_recv().ok()?;
-        self.looking = None;
+        // What is sent last says how things are.
+        let s = self.looking.as_ref()?.0.try_iter().last()?;
         // The lighting process should know of a device that wasn't there before, too.
-        if self.survey.as_ref().is_some_and(|o| o.devices != s.devices) {
+        let ids = |s: &Survey| -> Vec<String> { s.devices.iter().map(|d| d.id.clone()).collect() };
+        if self.survey.as_ref().is_some_and(|o| ids(o) != ids(&s)) {
             worker::rescan();
         }
         self.survey = Some(s);
@@ -731,7 +785,7 @@ impl Page for LightingPage {
         match hit {
             AGAIN => {
                 self.survey = None;
-                self.look_for_devices();
+                self.look_now(None);
                 worker::rescan();
                 return None;
             }
@@ -745,6 +799,10 @@ impl Page for LightingPage {
                 return r
                     .err()
                     .map(|e| (format!("Can't change it: {}", e.message()), true));
+            }
+            h if h >= OFFER => {
+                let id = self.others().get(h - OFFER)?.offer.as_ref()?.id.clone();
+                return self.take_on(&id);
             }
             h if h >= HELP => {
                 let (_, page) = self.others().get(h - HELP)?.help?;
@@ -770,6 +828,13 @@ impl Page for LightingPage {
                 };
                 self.config.set_mode(&id, mode);
                 self.apply()
+            }
+            STOP => {
+                let id = self.device(scope)?.id.clone();
+                self.config.allow(&id, false);
+                let note = self.apply();
+                self.look_now(None);
+                note
             }
             HEX => {
                 let c = self.look(scope)?.color.hex();
@@ -897,13 +962,20 @@ impl LightingPage {
             via,
             note: String::new(),
             windows_too: false,
+            consent: false,
         };
         let lamps = "Windows' lighting standard (HID LampArray)";
-        let devices = [
+        let mut devices = [
             info("k", "Example keyboard", Kind::Keyboard, 104, lamps),
             info("m", "Example mouse", Kind::Mouse, 3, lamps),
             info("r", "Example memory", Kind::Memory, 16, "OpenRGB"),
-            info("g", "Example graphics card", Kind::Gpu, 22, "OpenRGB"),
+            info(
+                "g",
+                "Example graphics card",
+                Kind::Gpu,
+                22,
+                "NVIDIA's driver (I2C)",
+            ),
             info("c", "Example cooler", Kind::Cooler, 12, "OpenRGB"),
             info("s", "Example strip", Kind::Strip, 60, "OpenRGB"),
             info("h", "Example headset", Kind::Headset, 2, "Razer Chroma"),
@@ -913,9 +985,35 @@ impl LightingPage {
             info("x", "GoXLR", Kind::Mixer, 1, "GoXLR Utility"),
             info("o", "Example lamp", Kind::Other, 1, lamps),
         ];
+        devices[3].consent = true;
+        devices[3].note =
+            "Nothing is saved in the card: after a restart CrowShell sets it again".into();
+        let other = |name: &str, reason: &str, label| Other {
+            name: name.into(),
+            kind: Kind::Gpu,
+            reason: reason.into(),
+            help: None,
+            offer: Some(Offer {
+                label,
+                id: "gpu-demo".into(),
+            }),
+        };
         self.survey = Some(Survey {
             devices: devices.into(),
-            others: Vec::new(),
+            others: vec![
+                other(
+                    "Another graphics card",
+                    "CrowShell can set its lights through NVIDIA's driver, over the card's own \
+                     inner wiring (I2C). It only sends colors, and saves nothing in the card",
+                    "Control this card's lights",
+                ),
+                other(
+                    "A third graphics card",
+                    "CrowShell left its lights alone: its lighting chip, AUMA0-E6K5-9999, is one \
+                     that isn't known",
+                    "Try again",
+                ),
+            ],
         });
         self.config = Config::default();
         self.config.on = true;
@@ -932,6 +1030,7 @@ impl LightingPage {
         };
         self.config.set_mode("k", own(Effect::Rainbow));
         self.config.set_mode("m", own(Effect::Dark));
+        self.config.allow("g", true);
     }
 }
 

@@ -1,11 +1,13 @@
 //! Devices that have (or may have) lights and can't be controlled now, each with the reason
 //! and what would make it work.
 
+use crow_win32::cardlights::CardId;
 use crow_win32::hid::{self, Device};
-use crow_win32::{lamparray, procs, sysinfo};
+use crow_win32::{lamparray, sysinfo};
 
-use crate::backend::{Lights, chroma, gamesense, goxlr, openrgb};
-use crate::{Kind, Other};
+use crate::backend::cards::{self, Status};
+use crate::backend::{Lights, chroma, gamesense, goxlr, openrgb, running};
+use crate::{Config, Kind, Offer, Other};
 
 const OPENRGB: Option<(&str, &str)> = Some(("OpenRGB", "https://openrgb.org"));
 const GOXLR: Option<(&str, &str)> = Some((
@@ -42,10 +44,8 @@ impl Programs {
 
 /// `found` are the devices that can be controlled.
 pub fn find(found: &[Box<dyn Lights>]) -> Vec<Other> {
-    let openrgb = procs::snapshot()
-        .unwrap_or_default()
-        .iter()
-        .any(|p| p.exe.eq_ignore_ascii_case("openrgb.exe"));
+    let running = running();
+    let openrgb = running.iter().any(|r| r == "openrgb.exe");
     let programs = Programs {
         openrgb,
         openrgb_answers: openrgb && crate::http::connect(openrgb::PORT).is_ok(),
@@ -57,7 +57,20 @@ pub fn find(found: &[Box<dyn Lights>]) -> Vec<Other> {
         .collect();
     let controls = |id: &str| found.iter().any(|l| l.info().id.starts_with(id));
 
-    let mut out = peripherals(&hid::devices(), programs, controls);
+    let (config, statuses) = (Config::load(), cards::statuses());
+    // First what only waits for the user to say yes.
+    let mut out = Vec::new();
+    let ours = cards::connected();
+    for c in &ours {
+        let d = Driving {
+            controlled: controls(&c.id),
+            allowed: config.allowed(&c.id),
+            rival: cards::rival(&running),
+            status: statuses.get(&c.id),
+        };
+        out.extend(supported(c, d));
+    }
+    out.extend(peripherals(&hid::devices(), programs, controls));
     let usb = hid::usb_ids();
     if usb.iter().any(|id| goxlr::USB_IDS.contains(id)) && !controls("goxlr") {
         out.push(Other {
@@ -67,10 +80,15 @@ pub fn find(found: &[Box<dyn Lights>]) -> Vec<Other> {
                      come back here"
                 .into(),
             help: GOXLR,
+            offer: None,
         });
     }
     // A DXGI adapter shows up once per driver path; one entry per name is enough.
     for g in sysinfo::gpus() {
+        let ids = CardId::new(g.device, g.subsystem);
+        if ours.iter().any(|c| c.ids == ids) {
+            continue;
+        }
         if let Some(o) = card(&g.name, g.maker, g.vram, programs)
             && !out.contains(&o)
         {
@@ -142,6 +160,7 @@ fn peripherals(
             kind,
             reason,
             help,
+            offer: None,
         });
     }
     out
@@ -191,7 +210,58 @@ fn name_of(d: &Device, kind: Kind) -> String {
     }
 }
 
-/// A graphics card (pure; unit tested). `maker` is the card's PCI vendor.
+/// How it stands with a graphics card whose lights can be set.
+#[derive(Clone, Copy, Debug)]
+struct Driving<'a> {
+    /// It is among the devices that are controlled.
+    controlled: bool,
+    /// The user said yes to it.
+    allowed: bool,
+    /// A program that sets the same lights.
+    rival: Option<&'static str>,
+    status: Option<&'a Status>,
+}
+
+/// A graphics card whose lights can be set, and aren't (pure; unit tested).
+fn supported(c: &cards::Card, d: Driving<'_>) -> Option<Other> {
+    let offer = |label| {
+        Some(Offer {
+            label,
+            id: c.id.clone(),
+        })
+    };
+    let trouble = d.status.and_then(Status::trouble);
+    let (reason, offer) = match (d.rival, trouble) {
+        _ if d.controlled => return None,
+        (Some(program), _) => (
+            format!(
+                "{program} is running, which sets these lights too: close it, then come back here"
+            ),
+            None,
+        ),
+        _ if !d.allowed => (
+            "CrowShell can set its lights through NVIDIA's driver, over the card's own inner \
+             wiring (I2C): it only sends colors, and saves nothing in the card"
+                .to_string(),
+            offer("Control this card's lights"),
+        ),
+        (_, Some(why)) => (
+            format!("CrowShell left its lights alone: {why}"),
+            offer("Try again"),
+        ),
+        // Just now, between one look and the next.
+        (None, None) => return None,
+    };
+    Some(Other {
+        name: c.name.clone(),
+        kind: Kind::Gpu,
+        reason,
+        help: None,
+        offer,
+    })
+}
+
+/// Another graphics card (pure; unit tested). `maker` is the card's PCI vendor.
 fn card(name: &str, maker: u32, vram: u64, programs: Programs) -> Option<Other> {
     // Graphics inside the processor have no lights.
     if vram < 2 << 30 {
@@ -220,11 +290,12 @@ fn card(name: &str, maker: u32, vram: u64, programs: Programs) -> Option<Other> 
         name: format!("{maker} {name}").trim().to_string(),
         kind: Kind::Gpu,
         reason: format!(
-            "Its lights are set over the card's inner wiring (I2C), which CrowShell stays away \
-             from; {}",
+            "Its lights are set over the card's inner wiring (I2C), and where isn't known for \
+             sure for this one, so CrowShell stays away from it; {}",
             programs.openrgb_advice()
         ),
         help: if programs.openrgb { None } else { OPENRGB },
+        offer: None,
     })
 }
 
@@ -249,6 +320,7 @@ fn memory(modules: &[(String, String)], programs: Programs) -> Vec<Other> {
                 programs.openrgb_advice()
             ),
             help: if programs.openrgb { None } else { OPENRGB },
+            offer: None,
         })
         .collect()
 }
@@ -334,6 +406,58 @@ mod tests {
         let o = peripherals(&this_pc(), on, |_| false);
         assert!(o[0].reason.contains("SDK Server"));
         assert_eq!(o[0].help, None);
+    }
+
+    #[test]
+    fn a_card_that_can_be_controlled() {
+        let c = cards::Card {
+            ids: CardId::new(0x2684_10DE, 0x889C_1043),
+            id: "gpu-x".into(),
+            name: "ASUS ROG Strix GeForce RTX 4090".into(),
+        };
+        let off = Driving {
+            controlled: false,
+            allowed: false,
+            rival: None,
+            status: None,
+        };
+        let o = supported(&c, off).unwrap();
+        let offer = o.offer.unwrap();
+        assert_eq!(offer.id, "gpu-x");
+        assert_eq!(offer.label, "Control this card's lights");
+        let on = Driving {
+            controlled: true,
+            allowed: true,
+            ..off
+        };
+        assert_eq!(supported(&c, on), None);
+        // A program that does the same, and nothing to click while it runs.
+        let rival = Driving {
+            rival: Some("SignalRGB"),
+            allowed: true,
+            ..off
+        };
+        let o = supported(&c, rival).unwrap();
+        assert!(o.reason.starts_with("SignalRGB is running") && o.offer.is_none());
+        // It didn't work.
+        let why = Status::Refused("it isn't known".into());
+        let refused = Driving {
+            allowed: true,
+            status: Some(&why),
+            ..off
+        };
+        let o = supported(&c, refused).unwrap();
+        assert!(o.reason.ends_with("it isn't known"));
+        assert_eq!(o.offer.unwrap().label, "Try again");
+        // Taken back by the user since: the first question again.
+        let o = supported(
+            &c,
+            Driving {
+                allowed: false,
+                ..refused
+            },
+        );
+        assert!(o.unwrap().offer.unwrap().label.starts_with("Control"));
     }
 
     #[test]

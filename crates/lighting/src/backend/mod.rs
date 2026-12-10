@@ -5,8 +5,11 @@
 //! 2. [`openrgb`]: OpenRGB, when the user runs it with its SDK server on.
 //! 3. [`goxlr`], [`chroma`], [`gamesense`]: GoXLR Utility, Razer Chroma, SteelSeries GG, when
 //!    they run and one of their devices is connected.
+//! 4. [`cards`]: the graphics card itself, when the user said yes to it.
 
+pub mod cards;
 pub mod chroma;
+mod ene;
 pub mod gamesense;
 pub mod goxlr;
 pub mod lamparray;
@@ -26,6 +29,11 @@ pub type Result<T> = std::result::Result<T, String>;
 pub trait Lights {
     fn info(&self) -> &Info;
     fn info_mut(&mut self) -> &mut Info;
+
+    /// Gets ready to show something, which may tell how many lights it has.
+    fn prepare(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Has the device show a moving effect by itself, which costs nothing; `false`: it can't.
     fn run(&mut self, _look: Look) -> Result<bool> {
@@ -54,15 +62,20 @@ pub trait Lights {
     }
 }
 
+/// The programs that run, in lower case.
+pub fn running() -> Vec<String> {
+    crow_win32::procs::snapshot()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.exe.to_ascii_lowercase())
+        .collect()
+}
+
 /// The devices whose lights can be controlled now. Reads only.
 pub fn find() -> Vec<Box<dyn Lights>> {
     let connected = hid::devices();
     let usb = hid::usb_ids();
-    let running: Vec<String> = crow_win32::procs::snapshot()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| p.exe.to_ascii_lowercase())
-        .collect();
+    let running = running();
     let runs = |exe: &str| running.iter().any(|r| r == exe);
     let from = |vendor: u16| connected.iter().any(|d| d.vendor == vendor);
 
@@ -84,6 +97,7 @@ pub fn find() -> Vec<Box<dyn Lights>> {
     if from(gamesense::VENDOR) {
         out.extend(gamesense::find());
     }
+    out.extend(cards::find(&running));
     // Two devices of one sort need names of their own in the settings file.
     let mut seen: Vec<String> = Vec::new();
     for l in &mut out {
