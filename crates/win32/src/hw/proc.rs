@@ -7,7 +7,7 @@
 //! `GetProcessAffinityMask`, `ProcessIdToSessionId`, `CreateToolhelp32Snapshot`
 //! (`TH32CS_SNAPMODULE`).
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_BAD_LENGTH, ERROR_SUCCESS, HANDLE};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::Packaging::Appx::GetPackageFullName;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -168,7 +168,19 @@ pub fn modules(pid: u32) -> crate::Result<Vec<Module>> {
         String::from_utf16_lossy(&u[..n])
     };
     // SAFETY: the snapshot is closed below.
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)? };
+    let take = || unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+    // A process that loads a library meanwhile: to be asked again, as documented.
+    // <https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot>
+    let busy = |e: &crate::Error| e.code() == ERROR_BAD_LENGTH.to_hresult();
+    let mut snap = take();
+    for _ in 0..20 {
+        if !snap.as_ref().is_err_and(busy) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        snap = take();
+    }
+    let snap = snap?;
     let mut e = MODULEENTRY32W {
         dwSize: size_of::<MODULEENTRY32W>() as u32,
         ..Default::default()

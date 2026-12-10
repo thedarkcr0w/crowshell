@@ -405,7 +405,7 @@ impl Model {
         // Content layer: a rounded top-left corner, the rest runs off the window edges.
         let ct = self.content(size);
         let layer = Rect::new(ct.x, ct.y, ct.w + 20.0, ct.h + 20.0);
-        c.fill_round_rect(layer, 8.0, LAYER);
+        c.fill_round_rect_on_base(layer, 8.0, LAYER);
         c.stroke_round_rect(layer.inset(0.5, 0.5), 7.5, LAYER_BORDER, 1.0);
 
         // Page header: title, then the command bar.

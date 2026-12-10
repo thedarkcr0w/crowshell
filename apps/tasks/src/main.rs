@@ -72,6 +72,8 @@ const CLASS: &str = "CrowShell.Tasks";
 const MENU_CLASS: &str = "CrowShell.Tasks.Menu";
 const TIMER_SAMPLE: usize = 1;
 const TIMER_DISARM: usize = 2;
+/// The performance counters were read.
+const MSG_METER: u32 = WM_APP + 1;
 
 // Layout, DIPs.
 /// Title bar: app name, search box, caption buttons.
@@ -199,6 +201,7 @@ struct Model {
     opaque: bool,
     maximized: bool,
     perf: perf_page::PerfState,
+    meter: Option<perf_page::Meter>,
     services: Option<sysviews::ServicesView>,
     startup: Option<sysviews::StartupView>,
     settings: crow_config::Settings,
@@ -267,6 +270,7 @@ impl Model {
             opaque: false,
             maximized: false,
             perf: perf_page::PerfState::default(),
+            meter: None,
             services: None,
             startup: None,
             settings,
@@ -279,11 +283,25 @@ impl Model {
         Ok(m)
     }
 
+    /// Has the performance counters read; [`MSG_METER`] follows. False when they cannot be
+    /// (yet).
+    fn ask_meter(&mut self) -> bool {
+        let sensors = self.page == Page::Performance;
+        self.meter.as_mut().is_some_and(|m| m.ask(sensors))
+    }
+
+    /// What the counters said, if they were read.
+    fn take_meter(&mut self) {
+        if let Some(r) = self.meter.as_mut().and_then(|m| m.take()) {
+            self.sampler.gpu = self.perf.take(r);
+        }
+    }
+
     fn sample(&mut self) {
         self.sampler.want_users = matches!(self.page, Page::Users | Page::Details);
+        self.sampler.want_threads = self.page == Page::Details || self.selected.is_some();
         self.sampler.sample();
-        self.perf
-            .sample(&self.sampler, self.page == Page::Performance);
+        self.perf.sample(&self.sampler);
         self.sensors_tick();
         self.sample_extras();
         if let Some(v) = &mut self.services {
@@ -368,7 +386,7 @@ impl Model {
                         .rows
                         .iter()
                         .find(|r| r.pid == pid)
-                        .map(|r| String::from_utf16_lossy(&r.name))
+                        .map(|r| r.info.name.clone())
                 };
                 (&v.table, v.pane(&names))
             }),
@@ -604,6 +622,16 @@ impl App {
             Ok(Frame::DeviceLost) => win.invalidate(),
             Ok(_) => {}
             Err(e) => eprintln!("draw failed: {e}"),
+        }
+    }
+
+    fn sample(&mut self, win: Win) {
+        self.model.sample();
+        let max = self.model.max_scroll(Self::size(win));
+        self.model.scroll = self.model.scroll.min(max);
+        // The sensors draw when they come, a moment later.
+        if !self.model.sensors_shown() {
+            win.invalidate();
         }
     }
 
@@ -957,6 +985,7 @@ impl App {
                 Page::Users | Page::Details | Page::Performance | Page::Sensors
             ) {
                 self.model.sample();
+                self.model.ask_meter();
             }
             win.invalidate();
         }
@@ -1166,8 +1195,18 @@ impl WindowHandler for App {
                 self.surface = Some(Surface::new(win, Backend::Software));
                 // The title bar is ours: the search box sits in it, as in Task Manager.
                 win.set_custom_caption();
+                let mut meter = perf_page::Meter::start(Some(win), MSG_METER);
+                meter.ask(self.model.page == Page::Performance);
+                self.model.meter = Some(meter);
                 self.model.sample();
                 self.arm_sampling(win);
+                Some(0)
+            }
+            MSG_METER => {
+                self.model.take_meter();
+                if !win.hwnd().is_minimized() {
+                    self.sample(win);
+                }
                 Some(0)
             }
             WM_NCHITTEST => self.hit_test(win, &m),
@@ -1220,9 +1259,15 @@ impl WindowHandler for App {
             }
             WM_SIZE => {
                 // Sample only while visible: minimized costs nothing.
-                // A sensor log the user has started goes on, reading only the sensors.
-                if m.wparam == 1 && !self.model.sensors.logging() {
-                    win.kill_timer(TIMER_SAMPLE);
+                if m.wparam == SIZE_MINIMIZED {
+                    // A sensor log the user has started goes on, reading only the sensors.
+                    if !self.model.sensors.logging() {
+                        win.kill_timer(TIMER_SAMPLE);
+                    }
+                    if let Some(s) = &mut self.surface {
+                        s.release();
+                    }
+                    self.model.icons.values().flatten().for_each(Image::release);
                 } else {
                     self.arm_sampling(win);
                 }
@@ -1243,12 +1288,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_SAMPLE => {
-                self.model.sample();
-                let max = self.model.max_scroll(Self::size(win));
-                self.model.scroll = self.model.scroll.min(max);
-                // The sensors draw when they come, a moment later.
-                if !self.model.sensors_shown() {
-                    win.invalidate();
+                // The rest is read when the counters have been, to draw it all at once.
+                if !self.model.ask_meter() {
+                    self.sample(win);
                 }
                 Some(0)
             }
@@ -1456,8 +1498,10 @@ impl WindowHandler for App {
                     // Delete
                     self.end_task(win, false);
                 } else if k == VK_F5.0 {
-                    self.model.sample();
-                    win.invalidate();
+                    if !self.model.ask_meter() {
+                        self.sample(win);
+                        win.invalidate();
+                    }
                 } else if k == VK_ESCAPE.0 {
                     if self.model.query.is_empty() {
                         self.model.selected = None;
@@ -1618,16 +1662,24 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
     if let Ok(c) = std::env::var("CROWSHELL_SNAPSHOT_COLUMNS") {
         m.settings.tasks_details_columns = c;
     }
-    m.sample();
+    let mut meter = perf_page::Meter::start(None, 0);
+    let of_gpu = m.page == Page::Performance;
     let rounds = match m.page {
         Page::Performance => 12,
         Page::Sensors => 6,
         _ => 1,
     };
-    for _ in 0..rounds {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+    for round in 0..=rounds {
+        if round > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if let Some(r) = meter.read_now(of_gpu) {
+            m.sampler.gpu = m.perf.take(r);
+        }
         m.sample();
-        m.sensors.read_now();
+        if round > 0 {
+            m.sensors.read_now();
+        }
     }
     if m.page == Page::Sensors && m.sensors.tab == sensors::Tab::Latency {
         m.sensors.latency.run_now();

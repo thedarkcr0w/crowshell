@@ -97,8 +97,12 @@ impl ServicesView {
         let t0 = Instant::now();
         match services::list() {
             Ok(l) => {
-                self.list = l;
                 self.error = None;
+                if l == self.list {
+                    self.cost_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    return; // the rows are as they were
+                }
+                self.list = l;
             }
             Err(e) => {
                 self.error = Some(format!("Can't list services: {}", e.message()));
@@ -256,8 +260,8 @@ pub enum StartupAction {
 pub struct StartupView {
     pub table: Table,
     list: Vec<startup::Entry>,
-    descriptions: HashMap<String, Option<String>>,
-    publishers: HashMap<String, Option<String>>,
+    /// Description and publisher of programs, by lowercase path.
+    names: HashMap<String, (Option<String>, Option<String>)>,
     pub cost_ms: f32,
 }
 
@@ -287,8 +291,7 @@ impl StartupView {
         let mut v = Self {
             table,
             list: Vec::new(),
-            descriptions: HashMap::new(),
-            publishers: HashMap::new(),
+            names: HashMap::new(),
             cost_ms: 0.0,
         };
         v.refresh();
@@ -303,28 +306,17 @@ impl StartupView {
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let desc = e
-                    .program
-                    .as_ref()
-                    .filter(|p| Path::new(p).is_file())
-                    .and_then(|p| {
-                        self.descriptions
+                let program = e.program.as_ref().filter(|p| Path::new(p).is_file());
+                let (desc, publisher) = program
+                    .map(|p| {
+                        let names = || crow_win32::process::file_names(p);
+                        self.names
                             .entry(p.to_lowercase())
-                            .or_insert_with(|| crow_win32::process::file_description(p))
+                            .or_insert_with(names)
                             .clone()
                     })
                     .unwrap_or_default();
-                let publisher = e
-                    .program
-                    .as_ref()
-                    .filter(|p| Path::new(p).is_file())
-                    .and_then(|p| {
-                        self.publishers
-                            .entry(p.to_lowercase())
-                            .or_insert_with(|| crow_win32::process::file_company(p))
-                            .clone()
-                    })
-                    .unwrap_or_default();
+                let (desc, publisher) = (desc.unwrap_or_default(), publisher.unwrap_or_default());
                 let ok = exists(e.program.as_deref());
                 let (status, dot, rank) = match ok {
                     _ if !e.enabled => ("Off", crow_theme::FAINT, 3),
@@ -386,14 +378,14 @@ impl StartupView {
         if let Some(Some(d)) = e
             .program
             .as_ref()
-            .map(|p| self.descriptions.get(&p.to_lowercase()).cloned().flatten())
+            .map(|p| self.names.get(&p.to_lowercase()).and_then(|n| n.0.clone()))
         {
             facts.push(("Description", d));
         }
         if let Some(Some(p)) = e
             .program
             .as_ref()
-            .map(|p| self.publishers.get(&p.to_lowercase()).cloned().flatten())
+            .map(|p| self.names.get(&p.to_lowercase()).and_then(|n| n.1.clone()))
         {
             facts.push(("Publisher", p));
         }

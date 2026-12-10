@@ -1660,7 +1660,7 @@ impl App for Notepad {
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let (w, h) = ui.size();
         let mut frame = self.frame((w, h));
-        ui.c.fill_rect(frame, Color::rgba(0, 0, 0, 0.14));
+        ui.c.fill_round_rect_on_base(frame, 0.0, Color::rgba(0, 0, 0, 0.14));
         ui.hit(frame, EDITOR);
         self.draw_tabs(ui);
         self.draw_bar(ui);
@@ -1804,7 +1804,7 @@ impl App for Notepad {
                     self.select_to(cx, x, y);
                 }
             }
-            Ev::Timer(_) | Ev::Posted(_) => return false,
+            Ev::Timer(_) | Ev::Posted(_) | Ev::Hidden => return false,
             Ev::Down {
                 x,
                 y,

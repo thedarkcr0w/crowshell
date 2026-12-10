@@ -170,6 +170,7 @@ impl TextLayout {
 impl Canvas<'_> {
     /// Draws laid-out text with its top left at a point.
     pub fn text_layout(&mut self, t: &TextLayout, x: f32, y: f32, c: Color) {
+        self.queue(t.len);
         let b = self.brush(c);
         // SAFETY: between BeginDraw and EndDraw on a live target; live layout and brush.
         unsafe {

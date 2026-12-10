@@ -70,6 +70,7 @@ pub struct Ids {
     pub terminal: usize,
     pub display: usize,
     pub personalize: usize,
+    pub gadgets: usize,
 }
 
 fn read() -> Vec<Node> {
@@ -229,6 +230,7 @@ impl DeskMenu {
             false,
             true,
         ));
+        out.push(plain(ids.gadgets, '\u{ECAA}', "Gadgets", false, true));
         out.push(plain(
             ids.personalize,
             '\u{E771}',

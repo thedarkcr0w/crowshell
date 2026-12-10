@@ -1,0 +1,211 @@
+"""Draws the apps' icons into assets/icons/*.ico (needs Pillow). Run from the repository root.
+
+Each is a glossy rounded tile with a white sign, drawn at eight times the size and scaled
+down; at 24 pixels and less the sign is larger and plainer.
+"""
+import math
+import os
+
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+N = 1024  # the drawing's size
+WHITE = (255, 255, 255, 255)
+
+
+def vertical(top, bottom):
+    g = Image.new("RGBA", (1, N))
+    for y in range(N):
+        t = y / (N - 1)
+        g.putpixel((0, y), tuple(round(a + (b - a) * t) for a, b in zip(top, bottom)) + (255,))
+    return g.resize((N, N))
+
+
+def tile(top, bottom):
+    mask = Image.new("L", (N, N), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((40, 40, N - 40, N - 40), 220, fill=255)
+    img = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+    img.paste(vertical(top, bottom), (0, 0), mask)
+    # The light on its upper half.
+    shine = Image.new("L", (N, N), 0)
+    d = ImageDraw.Draw(shine)
+    d.ellipse((-N * 0.35, -N * 0.75, N * 1.35, N * 0.47), fill=44)
+    shine = ImageChops.multiply(shine, mask)
+    img.alpha_composite(Image.merge("RGBA", [Image.new("L", (N, N), 255)] * 3 + [shine]))
+    edge = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+    ImageDraw.Draw(edge).rounded_rectangle(
+        (46, 46, N - 46, N - 46), 214, outline=(255, 255, 255, 70), width=12
+    )
+    img.alpha_composite(edge)
+    return img
+
+
+def sign(paint):
+    layer = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+    paint(ImageDraw.Draw(layer))
+    return layer
+
+
+def put(base, layer, scale):
+    if scale != 1:
+        n = round(N * scale)
+        big = layer.resize((n, n), Image.LANCZOS)
+        at = (n - N) // 2
+        layer = big.crop((at, at, at + N, at + N))
+    shadow = Image.new("RGBA", (N, N), (0, 0, 0, 0))
+    a = layer.getchannel("A").filter(ImageFilter.GaussianBlur(18)).point(lambda v: v * 0.35)
+    shadow.putalpha(a)
+    base.alpha_composite(shadow, (0, 14))
+    base.alpha_composite(layer)
+    return base
+
+
+def rr(d, box, r, **k):
+    d.rounded_rectangle(box, r, **k)
+
+
+def line(d, points, width, color=WHITE):
+    d.line(points, fill=color, width=width, joint="curve")
+    r = width // 2
+    for x, y in (points[0], points[-1]):
+        d.ellipse((x - r, y - r, x + r, y + r), fill=color)
+
+
+def files(d):
+    rr(d, (230, 300, 560, 500), 50, fill=(255, 255, 255, 210))
+    rr(d, (230, 360, 794, 740), 56, fill=(255, 255, 255, 210))
+    rr(d, (230, 450, 794, 740), 56, fill=WHITE)
+
+
+def gear(d):
+    c, teeth = N / 2, 8
+    for i in range(teeth):
+        a = math.tau * i / teeth
+        pts = []
+        for r, da in ((200, -0.26), (312, -0.17), (312, 0.17), (200, 0.26)):
+            pts.append((c + r * math.sin(a + da), c - r * math.cos(a + da)))
+        d.polygon(pts, fill=WHITE)
+    d.ellipse((c - 235, c - 235, c + 235, c + 235), fill=WHITE)
+    d.ellipse((c - 105, c - 105, c + 105, c + 105), fill=(0, 0, 0, 0))
+
+
+def pulse(d):
+    pts = [(200, 540), (340, 540), (420, 330), (560, 720), (650, 470), (700, 540), (824, 540)]
+    line(d, pts, 62)
+
+
+def prompt(d):
+    line(d, [(280, 350), (450, 512), (280, 674)], 72)
+    line(d, [(540, 680), (750, 680)], 72)
+
+
+def mountains(d):
+    d.ellipse((610, 270, 760, 420), fill=WHITE)
+    d.polygon([(200, 740), (440, 380), (680, 740)], fill=WHITE)
+    d.polygon([(520, 740), (660, 530), (824, 740)], fill=(255, 255, 255, 200))
+
+
+def wrench(d):
+    line(d, [(330, 700), (600, 430)], 110)
+    d.ellipse((520, 250, 780, 510), fill=WHITE)
+    d.polygon([(640, 390), (700, 190), (840, 320)], fill=(0, 0, 0, 0))
+    d.ellipse((595, 325, 705, 435), fill=(0, 0, 0, 0))
+    d.polygon([(620, 350), (760, 180), (860, 270), (690, 420)], fill=(0, 0, 0, 0))
+
+
+def clock(d):
+    d.ellipse((230, 230, 794, 794), outline=WHITE, width=62)
+    line(d, [(512, 360), (512, 512), (630, 590)], 56)
+
+
+def lines(d):
+    # A sheet of paper with writing on it.
+    rr(d, (270, 220, 754, 804), 56, fill=WHITE)
+    for i, right in enumerate((670, 670, 590, 670, 530)):
+        y = 330 + 92 * i
+        rr(d, (354, y - 22, right, y + 22), 22, fill=(60, 120, 180, 255))
+
+
+def keys(d):
+    rr(d, (270, 210, 754, 814), 66, fill=WHITE)
+    rr(d, (336, 276, 688, 396), 34, fill=(40, 60, 96, 255))
+    for row in range(3):
+        for col in range(3):
+            x, y = 336 + 124 * col, 450 + 108 * row
+            last = row == 2 and col == 2
+            color = (255, 140, 40, 255) if last else (140, 150, 172, 255)
+            rr(d, (x, y, x + 104, y + 82), 26, fill=color)
+
+
+def brush(d):
+    line(d, [(770, 250), (560, 510)], 84)
+    d.polygon([(500, 470), (620, 570), (560, 640), (440, 550)], fill=(255, 255, 255, 215))
+    d.polygon(
+        [(450, 570), (548, 648), (500, 730), (400, 780), (250, 790), (330, 700), (360, 620)],
+        fill=WHITE,
+    )
+
+
+def cards(d):
+    rr(d, (250, 250, 590, 730), 56, fill=(255, 255, 255, 190))
+    rr(d, (400, 300, 780, 820), 60, fill=WHITE)
+    pts = []
+    for i in range(0, 361, 6):
+        a = math.radians(i)
+        x = 16 * math.sin(a) ** 3
+        y = 13 * math.cos(a) - 5 * math.cos(2 * a) - 2 * math.cos(3 * a) - math.cos(4 * a)
+        pts.append((590 + x * 9.2, 560 - y * 9.2))
+    d.polygon(pts, fill=(222, 48, 62, 255))
+
+
+def stopwatch(d):
+    rr(d, (462, 180, 562, 290), 24, fill=WHITE)
+    line(d, [(740, 300), (782, 342)], 64)
+    d.ellipse((240, 262, 784, 806), outline=WHITE, width=66)
+    line(d, [(512, 534), (620, 420)], 58)
+
+
+def crow(d):
+    # A bird in flight, seen from the side.
+    d.polygon(
+        [(190, 560), (330, 500), (430, 300), (520, 250), (560, 420), (640, 400), (720, 420),
+         (850, 480), (740, 510), (700, 600), (560, 690), (380, 690), (190, 780), (300, 640)],
+        fill=WHITE,
+    )
+    d.ellipse((668, 440, 704, 476), fill=(20, 24, 34, 255))
+
+
+ICONS = {
+    "crowshell": ((58, 70, 96), (18, 22, 34), crow),
+    "files": ((255, 205, 92), (240, 150, 32), files),
+    "settings": ((132, 144, 164), (70, 80, 100), gear),
+    "tasks": ((72, 205, 152), (14, 138, 98), pulse),
+    "terminal": ((64, 70, 84), (22, 24, 32), prompt),
+    "photos": ((86, 190, 255), (26, 108, 226), mountains),
+    "manage": ((170, 132, 255), (98, 66, 205), wrench),
+    "gadgets": ((255, 134, 150), (214, 52, 92), clock),
+    "notepad": ((104, 196, 255), (34, 118, 214), lines),
+    "calc": ((92, 108, 146), (36, 46, 74), keys),
+    "paint": ((255, 150, 94), (222, 62, 122), brush),
+    "games": ((66, 190, 112), (12, 112, 66), cards),
+    "clock": ((255, 188, 72), (232, 112, 26), stopwatch),
+}
+
+
+def main():
+    os.makedirs("assets/icons", exist_ok=True)
+    for name, (top, bottom, paint) in ICONS.items():
+        layer = sign(paint)
+        frames = []
+        for size in SIZES:
+            img = put(tile(top, bottom), layer, 1.22 if size <= 24 else 1.08)
+            frames.append(img.resize((size, size), Image.LANCZOS))
+        frames[-1].save(
+            f"assets/icons/{name}.ico", sizes=[(s, s) for s in SIZES], append_images=frames[:-1]
+        )
+        frames[-1].save(os.path.join(os.environ.get("ICON_PREVIEW", "."), f"{name}.png")) if (
+            "ICON_PREVIEW" in os.environ
+        ) else None
+
+
+main()

@@ -8,7 +8,9 @@ use crow_render::{Align, Canvas, Color, Image, Pixels, Rect, Renderer, TextStyle
 use crow_theme::window::{CARD, CARD_HOVER};
 use crow_theme::{ACCENT, FONT, FONT_ICONS, MUTED, TEXT};
 use crow_win32::Win;
-use crow_win32::personalize::{self, Switch, Theme};
+use crow_win32::personalize::{self, Switch, Theme, ThemeFile};
+
+use crate::page::Act;
 
 const GAP: f32 = 10.0;
 const HEAD: f32 = 34.0;
@@ -33,10 +35,10 @@ const OFTEN: [(&str, u32); 7] = [
 const TILE_W: f32 = 170.0;
 const TILE_H: f32 = 100.0;
 
-pub const LINKS: [(&str, &str); 3] = [
-    ("Personalization in Windows", "ms-settings:personalization"),
-    ("Colors", "ms-settings:colors"),
-    ("Themes", "ms-settings:themes"),
+pub const LINKS: [(&str, Act); 3] = [
+    ("Aero-glass", Act::Go(crate::SEC_GLASS)),
+    ("Night light", Act::Go(crate::SEC_NIGHT)),
+    ("Fonts", Act::Go(crate::SEC_FONTS)),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,6 +47,8 @@ pub enum Hit {
     Mode(Switch, bool),
     Transparency,
     Wallpaper(usize),
+    /// One of the themes.
+    Use(usize),
     /// Take a folder off the list.
     Folder(usize),
     AddFolder,
@@ -80,6 +84,7 @@ pub struct PersonalPage {
     current: Option<String>,
     current_img: Option<Image>,
     choices: Vec<(String, Option<Image>)>,
+    themes: Vec<ThemeFile>,
     st: Styles,
 }
 
@@ -119,6 +124,7 @@ impl PersonalPage {
             current_img: current.as_deref().and_then(|p| thumb(r, p, big)),
             current,
             choices,
+            themes: personalize::themes(),
             st: Styles {
                 head: r.text_style(FONT, 13.0, S, Align::Leading)?,
                 title: r.text_style(FONT, 13.0, S, Align::Leading)?,
@@ -128,6 +134,12 @@ impl PersonalPage {
                 glyph: r.text_style(FONT_ICONS, 14.0, N, Align::Center)?,
             },
         })
+    }
+
+    /// Lets go of what its pictures keep to be drawn with (the window is minimized).
+    pub fn release(&self) {
+        let pictures = self.choices.iter().filter_map(|c| c.1.as_ref());
+        pictures.chain(&self.current_img).for_each(Image::release);
     }
 
     fn load_choices(
@@ -317,20 +329,37 @@ impl PersonalPage {
             .collect()
     }
 
-    fn links(&self, area: Rect) -> Vec<Rect> {
-        let y = self
-            .tiles(area)
+    /// Where the heading of the themes is.
+    fn themes_y(&self, area: Rect) -> f32 {
+        self.tiles(area)
             .last()
             .map_or(self.grid_y(area), |r| r.bottom())
-            + 2.0 * GAP;
+            + GAP
+    }
+
+    /// Buttons, three to a line, under `y`.
+    fn lines(area: Rect, y: f32, n: usize) -> Vec<Rect> {
         let w = (area.w - 16.0) / 3.0;
-        (0..LINKS.len())
-            .map(|i| Rect::new(area.x + i as f32 * (w + 8.0), y, w, 40.0))
+        (0..n)
+            .map(|i| {
+                let (row, col) = ((i / 3) as f32, (i % 3) as f32);
+                Rect::new(area.x + col * (w + 8.0), y + row * 48.0, w, 40.0)
+            })
             .collect()
     }
 
+    fn theme_buttons(&self, area: Rect) -> Vec<Rect> {
+        Self::lines(area, self.themes_y(area) + HEAD, self.themes.len())
+    }
+
+    fn links(&self, area: Rect) -> Vec<Rect> {
+        let themes = self.theme_buttons(area);
+        let y = themes.last().map_or(self.themes_y(area), |r| r.bottom()) + HEAD;
+        Self::lines(area, y, LINKS.len())
+    }
+
     pub fn content_height(&self, area: Rect) -> f32 {
-        self.links(area).first().map_or(0.0, |r| r.bottom()) + 16.0 - area.y
+        self.links(area).last().map_or(0.0, |r| r.bottom()) + 16.0 - area.y
     }
 
     pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
@@ -375,10 +404,22 @@ impl PersonalPage {
         if let Some(i) = self.tiles(area).iter().position(|r| r.contains(x, y)) {
             return Some(Hit::Wallpaper(i));
         }
+        let themes = self.theme_buttons(area);
+        if let Some(i) = themes.iter().position(|r| r.contains(x, y)) {
+            return Some(Hit::Use(i));
+        }
         self.links(area)
             .iter()
             .position(|r| r.contains(x, y))
             .map(Hit::Link)
+    }
+
+    /// The wallpaper is `path` now.
+    fn show(&mut self, r: &Renderer, path: String) {
+        let dpi = crow_win32::dpi::system_dpi();
+        let big = crow_win32::dpi::to_px(PREVIEW_H * 1.8, dpi) as u32;
+        self.current_img = thumb(r, &path, big);
+        self.current = Some(path);
     }
 
     /// Applies a click; returns (message, is error).
@@ -393,10 +434,15 @@ impl PersonalPage {
                 let p = self.choices.get(i)?.0.clone();
                 let res = crow_win32::wallpaper::set_all(&p);
                 if res.is_ok() {
-                    let big = crow_win32::dpi::to_px(PREVIEW_H * 1.8, crow_win32::dpi::system_dpi())
-                        as u32;
-                    self.current_img = thumb(r, &p, big);
-                    self.current = Some(p);
+                    self.show(r, p);
+                }
+                res
+            }
+            Hit::Use(i) => {
+                let t = self.themes.get(i)?.clone();
+                let res = personalize::apply(&t);
+                if let (Ok(()), Some(w)) = (&res, t.wallpaper) {
+                    self.show(r, w);
                 }
                 res
             }
@@ -608,6 +654,19 @@ impl PersonalPage {
             } else if hover == Some(Hit::Wallpaper(i)) {
                 c.stroke_round_rect(r.inset(1.0, 1.0), 9.0, TEXT, 2.0);
             }
+        }
+        let y = self.themes_y(area);
+        let head = Rect::new(area.x + 4.0, y, area.w, HEAD);
+        c.text(&utf16("Themes"), &self.st.head, head, TEXT);
+        for (i, (r, t)) in self
+            .theme_buttons(area)
+            .iter()
+            .zip(&self.themes)
+            .enumerate()
+        {
+            let over = hover == Some(Hit::Use(i));
+            c.fill_round_rect(*r, 10.0, if over { CARD_HOVER } else { CARD });
+            c.text(&utf16(&t.name), &self.st.button, *r, TEXT);
         }
         for (i, r) in self.links(area).iter().enumerate() {
             let bg = if hover == Some(Hit::Link(i)) {

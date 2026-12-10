@@ -42,6 +42,35 @@ pub fn send_paste() {
     }
 }
 
+/// The shapes of the mouse pointer CrowShell's own windows use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pointer {
+    Arrow,
+    /// Over text.
+    Text,
+    /// Over a corner that resizes.
+    Corner,
+}
+
+/// Shows a pointer shape; call on `WM_SETCURSOR` in the client area and answer it with 1.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setcursor>
+pub fn set_pointer(p: Pointer) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDC_ARROW, IDC_IBEAM, IDC_SIZENWSE, LoadCursorW, SetCursor,
+    };
+    let id = match p {
+        Pointer::Arrow => IDC_ARROW,
+        Pointer::Text => IDC_IBEAM,
+        Pointer::Corner => IDC_SIZENWSE,
+    };
+    // SAFETY: predefined system cursors, which are shared and never destroyed.
+    unsafe {
+        if let Ok(c) = LoadCursorW(None, id) {
+            SetCursor(Some(c));
+        }
+    }
+}
+
 /// Types `text` into the foreground window as Unicode characters (`KEYEVENTF_UNICODE`, one
 /// press and release per UTF-16 unit), for the emoji picker.
 pub fn send_text(text: &str) {

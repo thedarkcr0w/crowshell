@@ -113,6 +113,10 @@ pub struct Settings {
     pub glass_grain: u8,
     /// The tint's color; `None` is the effect's own.
     pub glass_color: Option<(u8, u8, u8)>,
+    /// Do not disturb: no notification banners.
+    pub quiet: bool,
+    /// Apps (their AppUserModelIDs) that show no banners.
+    pub quiet_apps: Vec<String>,
     /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
     pub files_show_hidden: bool,
     /// The page Tasks opens on: one of [`TASKS_PAGES`].
@@ -153,6 +157,8 @@ impl Default for Settings {
             glass_shine: 50,
             glass_grain: 50,
             glass_color: None,
+            quiet: false,
+            quiet_apps: Vec::new(),
             files_show_hidden: false,
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
@@ -276,6 +282,12 @@ impl Settings {
                     true
                 }
                 "glass.color" => parse_color(v).map(|c| s.glass_color = Some(c)).is_some(),
+                "notify.quiet" => parse_bool(v).map(|b| s.quiet = b).is_some(),
+                "notify.quiet_apps" => {
+                    let ids = v.split(';').map(str::trim).filter(|a| !a.is_empty());
+                    s.quiet_apps = ids.map(String::from).collect();
+                    true
+                }
                 "files.show_hidden" => parse_bool(v).map(|b| s.files_show_hidden = b).is_some(),
                 "tasks.start_page" => TASKS_PAGES
                     .contains(&v)
@@ -374,6 +386,11 @@ impl Settings {
             self.tasks_start_page,
             self.tasks_update_ms
         );
+        out.push_str(&format!("notify.quiet = {}\n", self.quiet));
+        if !self.quiet_apps.is_empty() {
+            let ids = self.quiet_apps.join("; ");
+            out.push_str(&format!("notify.quiet_apps = {ids}\n"));
+        }
         if !self.tasks_details_columns.is_empty() {
             out.push_str(&format!(
                 "tasks.details_columns = {}\n",
@@ -385,6 +402,11 @@ impl Settings {
             out.push('\n');
         }
         out
+    }
+
+    /// Whether a notification of the app with this id shows a banner.
+    pub fn banner_from(&self, app_id: &str) -> bool {
+        !self.quiet && !self.quiet_apps.iter().any(|a| a == app_id)
     }
 
     pub fn path() -> Option<PathBuf> {
@@ -441,6 +463,11 @@ mod tests {
         assert_eq!(Settings::parse(&s.to_text()).0, s);
         let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
         assert!(s.aero_glass);
+        let (s, problems) = Settings::parse("notify.quiet_apps = A.b!App; C\n");
+        assert_eq!(s.quiet_apps, ["A.b!App", "C"]);
+        assert!(!s.banner_from("C") && s.banner_from("D"));
+        assert_eq!(Settings::parse(&s.to_text()), (s, problems));
+        let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
         assert_eq!((s.glass_effect, s.glass_tint), (GlassEffect::Frosted, 50));
     }
 

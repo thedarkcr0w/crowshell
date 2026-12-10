@@ -204,6 +204,13 @@ pub fn empty(owner: Option<crate::Hwnd>) -> crate::Result<()> {
     unsafe { SHEmptyRecycleBinW(owner.map(|h| h.raw()), PCWSTR::null(), 0) }
 }
 
+/// Empties the Recycle Bin of every drive without asking: for when the caller has asked.
+pub fn empty_confirmed(owner: Option<crate::Hwnd>) -> crate::Result<()> {
+    use windows::Win32::UI::Shell::SHERB_NOCONFIRMATION;
+    // SAFETY: as in `empty`.
+    unsafe { SHEmptyRecycleBinW(owner.map(|h| h.raw()), PCWSTR::null(), SHERB_NOCONFIRMATION) }
+}
+
 #[cfg(test)]
 mod tests {
     /// Lists the real Recycle Bin (machine dependent, changes nothing).

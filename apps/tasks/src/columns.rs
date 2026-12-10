@@ -586,7 +586,7 @@ impl Model {
                 ),
                 None => denied(),
             },
-            Extra::Path => match row.and_then(|r| r.path.clone()) {
+            Extra::Path => match row.and_then(|r| r.info.path.clone()) {
                 Some(t) => (t, MUTED),
                 None => denied(),
             },
@@ -598,10 +598,7 @@ impl Model {
                             x.pid == r.parent && (x.created == 0 || x.created <= r.created)
                         });
                     match parent {
-                        Some(x) => (
-                            format!("{} ({})", String::from_utf16_lossy(&x.name), x.pid),
-                            MUTED,
-                        ),
+                        Some(x) => (format!("{} ({})", x.info.name, x.pid), MUTED),
                         None => (format!("ended ({})", r.parent), FAINT),
                     }
                 }

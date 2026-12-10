@@ -56,6 +56,10 @@ fn rects(hmon: HMONITOR) -> Option<(MonitorRects, bool)> {
 
 /// Every display, with whether it is the primary one.
 pub fn all() -> Vec<(MonitorRects, bool)> {
+    handles().into_iter().filter_map(rects).collect()
+}
+
+fn handles() -> Vec<HMONITOR> {
     unsafe extern "system" fn push(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the `&mut Vec` passed below, valid for the whole enumeration.
         let v = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
@@ -72,7 +76,66 @@ pub fn all() -> Vec<(MonitorRects, bool)> {
             LPARAM(&mut handles as *mut Vec<HMONITOR> as isize),
         )
     };
-    handles.into_iter().filter_map(rects).collect()
+    handles
+}
+
+/// A display, with a name that stays the same when displays come and go.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Named {
+    pub name: String,
+    pub rects: MonitorRects,
+    pub primary: bool,
+}
+
+/// Every display with its name, the primary one first.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumdisplaydevicesw>
+/// (with `EDD_GET_DEVICE_INTERFACE_NAME` the monitor's `DeviceID` is its device interface
+/// name: "DISPLAY", model, port and a GUID, between number signs)
+pub fn named() -> Vec<Named> {
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW, MONITORINFOEXW};
+    use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
+    use windows::core::PCWSTR;
+    let text = |b: &[u16]| {
+        let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        String::from_utf16_lossy(&b[..n])
+    };
+    let mut v: Vec<Named> = handles()
+        .into_iter()
+        .filter_map(|h| {
+            let (rects, primary) = rects(h)?;
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            let mut dd = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: both structures have their size set and outlive the calls; a
+            // MONITORINFOEXW starts with the MONITORINFO the first one takes.
+            let found = unsafe {
+                GetMonitorInfoW(h, (&mut mi as *mut MONITORINFOEXW).cast()).as_bool()
+                    && EnumDisplayDevicesW(
+                        PCWSTR(mi.szDevice.as_ptr()),
+                        0,
+                        &mut dd,
+                        EDD_GET_DEVICE_INTERFACE_NAME,
+                    )
+                    .as_bool()
+            };
+            let id = text(&dd.DeviceID);
+            let part: Vec<&str> = id.split('#').collect();
+            let name = match part[..] {
+                [_, model, port, _] if found => format!("{model}#{port}"),
+                _ => text(&mi.szDevice),
+            };
+            Some(Named {
+                name,
+                rects,
+                primary,
+            })
+        })
+        .collect();
+    v.sort_by_key(|m| (!m.primary, m.rects.monitor.left, m.rects.monitor.top));
+    v
 }
 
 /// The display a window is on (or nearest to).
@@ -98,10 +161,13 @@ pub fn secondary() -> Option<MonitorRects> {
 /// Where an app window goes for an automated check. With `CROWSHELL_TEST_MONITOR=secondary`
 /// it is the work area of a non-primary display (`Ok(Some(area))`: show it there without
 /// activation); with no such display it is `Err`, and the app must not open at all, since
-/// falling back to the main display is exactly what the check must avoid. `Ok(None)` when
+/// falling back to the main display is exactly what the check must avoid. With
+/// `CROWSHELL_TEST_MONITOR=hidden` it is an empty area: the window is made but not shown at
+/// all (a posted `WM_PAINT` still draws it), for measuring without one. `Ok(None)` when
 /// the variable is not set: open normally.
 pub fn test_area() -> Result<Option<PxRect>, &'static str> {
     match std::env::var("CROWSHELL_TEST_MONITOR").as_deref() {
+        Ok("hidden") => Ok(Some(PxRect::default())),
         Ok("secondary") => secondary()
             .map(|m| Some(m.work))
             .ok_or("CROWSHELL_TEST_MONITOR=secondary: no second display, not opening"),

@@ -69,6 +69,8 @@ struct Slot {
     /// Decoded size, and the size of the whole picture.
     px: (u32, u32),
     full: (u32, u32),
+    /// The most it was decoded for.
+    max: (u32, u32),
     sharp: Option<Rc<Image>>,
     /// The frames of an animation and how long each shows.
     frames: Vec<(Rc<Image>, u32)>,
@@ -140,8 +142,10 @@ pub struct Model {
     pub note: Option<(String, bool)>,
     /// Device pixels per DIP.
     pub dpr: f32,
-    /// Pictures are decoded to fit the display.
+    /// Size of the largest display. Pictures are decoded to fit the window, in steps of a
+    /// quarter of it ([`Model::quarters`]): a small window does not keep large pictures.
     pub screen: (u32, u32),
+    quarters: u32,
     /// Motion is on (Windows' "Animation effects").
     pub smooth: bool,
 }
@@ -191,6 +195,7 @@ impl Model {
             note: None,
             dpr: 1.0,
             screen: (2560, 1440),
+            quarters: 4,
             smooth: true,
         })
     }
@@ -305,27 +310,50 @@ impl Model {
             .collect()
     }
 
+    /// How many quarters of the display pictures need to be decoded for, to fill the window.
+    fn quarters(&self, size: (f32, f32)) -> u32 {
+        let stage = self.layout(size).stage;
+        let part = |dips: f32, px: u32| dips * self.dpr / px.max(1) as f32;
+        let most = part(stage.w, self.screen.0).max(part(stage.h, self.screen.1));
+        ((most * 4.0).ceil() as u32).clamp(1, 4)
+    }
+
     /// What to decode now, most wanted first.
     pub fn jobs(&self) -> Vec<Job> {
-        let job = |path: PathBuf, sharp| Job {
+        let part = |px: u32| (px * self.quarters).div_ceil(4);
+        let fits = (part(self.screen.0), part(self.screen.1));
+        let job = |path: PathBuf, max| Job {
             turns: self.turns_of(&path),
             path,
-            max: if sharp { SHARPEST } else { self.screen },
-            sharp,
+            max,
+            sharp: max == SHARPEST,
         };
         let mut v = Vec::new();
         for p in self.neighbours() {
             if !self.slots.contains_key(&p) && !self.failed.contains_key(&p) {
-                v.push(job(p, false));
+                v.push(job(p, fits));
             }
         }
+        // A sharper copy of the open picture, when it is shown larger than it was decoded: as
+        // large as the window when that has grown, all there is when zoomed in.
         if let (Some(p), Some(s)) = (self.current(), self.slot())
             && s.sharp.is_none()
             && s.frames.is_empty()
             && s.full.0 > s.px.0
-            && self.motion.target().scale * self.dpr * s.full.0 as f32 > s.px.0 as f32 * 1.02
         {
-            v.insert(0, job(p.clone(), true));
+            let wide = self.motion.target().scale * self.dpr * s.full.0 as f32;
+            if wide > s.px.0 as f32 * 1.02 {
+                let k = wide / s.full.0 as f32;
+                let tall = k * s.full.1 as f32;
+                let enough = |m: (u32, u32)| {
+                    s.max.0 < m.0 && wide <= m.0 as f32 * 1.02 && tall <= m.1 as f32 * 1.02
+                };
+                let max = [fits, self.screen]
+                    .into_iter()
+                    .find(|m| self.fitted && enough(*m))
+                    .unwrap_or(SHARPEST);
+                v.insert(0, job(p.clone(), max));
+            }
         }
         v
     }
@@ -355,7 +383,9 @@ impl Model {
         let d = match result {
             Ok(d) => d,
             Err(e) => {
-                if !job.sharp {
+                if let Some(s) = self.slots.get_mut(&job.path) {
+                    s.sharp = Some(s.image.clone()); // what there is will do
+                } else {
                     self.failed.insert(job.path.clone(), e);
                     if open {
                         self.leaving = None;
@@ -379,20 +409,40 @@ impl Model {
             .iter()
             .filter_map(|f| Some((self.image(&f.pixels)?, f.ms)))
             .collect();
-        self.slots.insert(
-            job.path.clone(),
-            Slot {
-                image,
-                px,
-                full: d.photo.full,
-                sharp: None,
-                frames,
-            },
-        );
-        if open && self.smooth {
+        let slot = Slot {
+            image,
+            px,
+            full: d.photo.full,
+            max: job.max,
+            sharp: None,
+            frames,
+        };
+        let first = self.slots.insert(job.path.clone(), slot).is_none();
+        if open && first && self.smooth {
             self.arrived = Some(Instant::now());
         }
         open
+    }
+
+    /// Lets go of what is only needed while zoomed in, once the picture is whole again.
+    pub fn rest(&mut self) {
+        let Some(path) = self.current().filter(|_| self.fitted).cloned() else {
+            return;
+        };
+        if let Some(s) = self.slots.get_mut(&path) {
+            s.sharp = None;
+        }
+    }
+
+    /// Lets go of the copies of pictures the GPU has (the window is minimized).
+    pub fn release(&mut self) {
+        self.leaving = None;
+        for s in self.slots.values() {
+            s.image.release();
+            s.sharp.iter().for_each(|i| i.release());
+            s.frames.iter().for_each(|f| f.0.release());
+        }
+        self.thumbs.values().flatten().for_each(|i| i.release());
     }
 
     fn image(&self, p: &Pixels) -> Option<Rc<Image>> {
@@ -468,8 +518,16 @@ impl Model {
         1.0 / self.dpr
     }
 
-    /// Before painting: the picture follows the window.
-    pub fn settle(&mut self, size: (f32, f32)) {
+    /// Before painting: the picture follows the window. Returns whether the window has become
+    /// so much larger that pictures may have to be decoded again ([`Model::jobs`]).
+    pub fn settle(&mut self, size: (f32, f32)) -> bool {
+        let quarters = self.quarters(size);
+        let grown = quarters > std::mem::replace(&mut self.quarters, quarters);
+        self.follow(size);
+        grown
+    }
+
+    fn follow(&mut self, size: (f32, f32)) {
         let (Some(pic), Some(fit)) = (self.pic(), self.fit(size)) else {
             return;
         };

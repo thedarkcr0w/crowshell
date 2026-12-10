@@ -6,8 +6,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 pub use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_INSERT, VK_LEFT,
+    VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 
 /// Whether a key (for example [`VK_CONTROL`]) is down for the message being handled
@@ -25,7 +25,8 @@ pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP,
 };
 pub use windows::Win32::UI::WindowsAndMessaging::{
-    WM_CAPTURECHANGED, WM_DROPFILES, WM_ENDSESSION, WM_GETMINMAXINFO, WM_MBUTTONDOWN, WM_SETCURSOR,
+    WM_CAPTURECHANGED, WM_DEVICECHANGE, WM_DROPFILES, WM_ENDSESSION, WM_GETMINMAXINFO,
+    WM_MBUTTONDOWN, WM_SETCURSOR,
 };
 pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_KILLFOCUS, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
@@ -41,6 +42,9 @@ pub const HTTOP: isize = 12;
 pub const HTTOPLEFT: isize = 13;
 pub const HTTOPRIGHT: isize = 14;
 pub const HTCLOSE: isize = 20;
+/// `wparam` of `WM_SIZE` when the window was minimized.
+/// <https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-size>
+pub const SIZE_MINIMIZED: usize = 1;
 /// `WM_SYSCOMMAND` commands.
 pub const SC_MINIMIZE: usize = 0xF020;
 pub const SC_MAXIMIZE: usize = 0xF030;

@@ -357,6 +357,11 @@ impl Raster {
         self.touch(touched);
     }
 
+    /// Lets go of its copy for the window it was shown in ([`crate::Surface::release`]).
+    pub fn release(&self) {
+        *self.shown.borrow_mut() = None;
+    }
+
     /// The pixels of a part.
     pub fn read(&self, r: PxRect) -> Pixels {
         let r = self.within(r);
@@ -445,6 +450,7 @@ pub struct Pen {
 impl Canvas<'_> {
     /// Shows a picture in `dst` (DIPs), with its pixels as squares, or blended.
     pub fn raster(&mut self, img: &Raster, dst: Rect, squares: bool) {
+        self.queue(16);
         let Some(b) = self.upload(img) else { return };
         let mode = if squares {
             D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR

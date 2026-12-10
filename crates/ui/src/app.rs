@@ -80,6 +80,8 @@ pub enum Ev {
     Dropped(Vec<PathBuf>),
     /// A worker is done.
     Ready,
+    /// It was minimized: nothing needs to be at hand for drawing.
+    Hidden,
     /// A message of the app's own.
     Posted(Msg),
     /// The window is asked to close; wanted means it stays.
@@ -728,6 +730,12 @@ impl<A: App> WindowHandler for Host<A> {
             }
             WM_ERASEBKGND => return Some(1),
             WM_PAINT => self.paint(win),
+            WM_SIZE if m.wparam == SIZE_MINIMIZED => {
+                if let Some(s) = &mut self.surface {
+                    s.release();
+                }
+                self.tell(win, Ev::Hidden);
+            }
             WM_SIZE | WM_DISPLAYCHANGE => win.invalidate(),
             WM_DPICHANGED => {
                 if let Some((l, t, r, b)) = m.dpi_changed_rect() {

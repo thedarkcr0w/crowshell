@@ -65,6 +65,25 @@ pub fn snapshot() -> crate::Result<Vec<Entry>> {
     Ok(out)
 }
 
+/// The PIDs of all processes: far cheaper than [`snapshot`], to see whether anything started
+/// or ended since.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-enumprocesses>
+pub fn ids() -> crate::Result<Vec<u32>> {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    let mut v = vec![0u32; 1024];
+    loop {
+        let size = (v.len() * 4) as u32;
+        let mut used = 0u32;
+        // SAFETY: the buffer holds `size` bytes; the out-pointer outlives the call.
+        unsafe { EnumProcesses(v.as_mut_ptr(), size, &mut used)? };
+        if used < size {
+            v.truncate(used as usize / 4);
+            return Ok(v);
+        }
+        v.resize(v.len() * 2, 0); // full: there may be more
+    }
+}
+
 fn ft(f: FILETIME) -> u64 {
     (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
 }
@@ -223,6 +242,19 @@ impl Proc {
         };
         p.created = p.times().map_or(0, |(c, _)| c);
         Some(p)
+    }
+
+    /// Full path of its program.
+    pub fn image_path(&self) -> Option<String> {
+        use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let out = windows::core::PWSTR(buf.as_mut_ptr());
+        // SAFETY: owned live handle; `buf` has `len` elements, and on success `len` is the
+        // number written.
+        unsafe { QueryFullProcessImageNameW(self.handle, PROCESS_NAME_WIN32, out, &mut len) }
+            .ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 
     /// (creation time, kernel + user CPU time), file time units.
@@ -496,8 +528,10 @@ mod tests {
         let me = crate::process::current_pid();
         let all = snapshot().unwrap();
         assert!(all.iter().any(|e| e.pid == me));
+        assert!(ids().unwrap().contains(&me));
         let s = stats(me).unwrap();
         let p = Proc::open(me).unwrap();
+        assert!(p.image_path().is_some_and(|i| i.ends_with(".exe")));
         assert!(p.created > 0 && p.handle_count().unwrap() > 0 && p.io().is_some());
         assert_eq!(p.priority(), Some(Priority::Normal));
         assert!(p.user().is_some_and(|u| !u.is_empty()));

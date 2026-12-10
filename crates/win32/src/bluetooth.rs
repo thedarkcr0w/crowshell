@@ -4,7 +4,7 @@
 //!
 //! Every call here waits for an asynchronous WinRT operation, so call them on a worker thread
 //! with a multithreaded apartment ([`crate::com::init_mta`]), never on a window's thread.
-//! Pairing a new device needs Windows' own pairing UI; open `ms-settings:bluetooth` for it.
+//! Pairing a new device is in [`crate::pairing`].
 //!
 //! Microsoft Learn:
 //! - <https://learn.microsoft.com/en-us/uwp/api/windows.devices.radios.radio>

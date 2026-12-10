@@ -15,6 +15,10 @@
 //! `crowshell-terminal --snapshot out.png [command line]` renders the window offscreen after
 //! the command has run for a moment (`CROWSHELL_SNAPSHOT_MS`, default 2500).
 //!
+//! The window is drawn in software: a terminal is open all day, and the GPU's driver alone would
+//! take more memory than everything else in it. What a program writes is drawn line by line,
+//! so typing costs next to nothing.
+//!
 //! Known gaps: no mouse reporting to programs, no IME composition window of our own, lines are
 //! not re-wrapped on resize (ConPTY repaints the screen), no ligatures.
 
@@ -25,17 +29,19 @@ mod vt;
 mod widths;
 
 use std::process::ExitCode;
+use std::time::Instant;
 
 use crow_render::{
-    Align, Backend, Canvas, Color, Frame, Rect, Renderer, Surface, TextStyle, WEIGHT_BOLD,
-    WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+    Align, Backend, Canvas, Color, Frame, MonoFont, Rect, Renderer, Surface, TextStyle,
+    WEIGHT_BOLD, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
 };
 use crow_theme::{window as wt, *};
 use crow_ui::menu;
 use crow_win32::dwm;
 use crow_win32::msg::{self, *};
 use crow_win32::pty::{Command, Pty};
-use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
+use crow_win32::{Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowOptions};
+use crow_win32::{console, dpi};
 
 use vt::{BOLD, Cell, Color as VtColor, DIM, HIDDEN, INVERSE, STRIKE, Term, UNDERLINE};
 
@@ -46,6 +52,10 @@ const TIMER_SNAPSHOT: usize = 1;
 const TIMER_RESIZE: usize = 2;
 const TIMER_FIT: usize = 3;
 const FIT_MS: u32 = 40;
+/// Output waiting for the next frame.
+const TIMER_OUTPUT: usize = 4;
+/// Output is shown at once, but a program that keeps writing is not read more often than this.
+const FRAME_MS: u32 = 10;
 
 const TAB_H: f32 = 46.0;
 const PAD: f32 = 14.0;
@@ -218,9 +228,22 @@ enum Hit {
     CloseWindow,
 }
 
+/// What a program's output changed on the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Change {
+    Nothing,
+    /// Only these lines of the screen (first, last).
+    Rows(usize, usize),
+    All,
+}
+
 struct Model {
     renderer: Renderer,
     font_size: f32,
+    /// The fonts of `mono` and `mono_bold`, for characters that need no laying out; `None`
+    /// when the font could not be opened.
+    runs: Option<MonoFont>,
+    runs_bold: Option<MonoFont>,
     mono: TextStyle,
     mono_bold: TextStyle,
     /// For symbols wider than the one column they get.
@@ -321,6 +344,21 @@ fn block_parts(ch: char) -> Option<(&'static [Part], f32)> {
     })
 }
 
+/// Characters drawn with the terminal's own font when it has them, one column each: letters,
+/// punctuation, lines and Braille. (Others may need another font, or be emoji.)
+fn needs_no_layout(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x20..=0x7E
+            | 0xA1..=0x24F
+            | 0x370..=0x52F
+            | 0x2010..=0x2027
+            | 0x2030..=0x203B
+            | 0x2500..=0x257F
+            | 0x2800..=0x28FF
+    )
+}
+
 impl Model {
     fn new(snapshot: Option<String>, cwd: Option<String>) -> crow_render::Result<Self> {
         let r = Renderer::new()?;
@@ -338,6 +376,8 @@ impl Model {
                 .text_style("Cascadia Mono", DEFAULT_FONT, WEIGHT_BOLD, Align::Leading)?
                 .untrimmed()?,
             renderer: r,
+            runs: None,
+            runs_bold: None,
             font_size: DEFAULT_FONT,
             cell_w: 8.0,
             cell_h: 17.0,
@@ -384,6 +424,9 @@ impl Model {
         let sample = utf16(&"M".repeat(40));
         self.cell_w = (r.measure(&sample, &self.mono) / 40.0).max(1.0);
         self.cell_h = r.measure_height(&utf16("Mg"), &self.mono, 1000.0).max(size) + 2.0;
+        let font = |weight, style| r.mono_font(family, size, weight, style, self.cell_w).ok();
+        self.runs = font(WEIGHT_NORMAL, &self.mono);
+        self.runs_bold = font(WEIGHT_BOLD, &self.mono_bold);
         Ok(())
     }
 
@@ -571,16 +614,17 @@ impl Model {
         }
     }
 
-    fn on_output(&mut self, id: usize) -> bool {
+    fn on_output(&mut self, id: usize) -> Change {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
-            return false;
+            return Change::Nothing;
         };
         let active = idx == self.active;
-        let profiles_name = self.profiles[self.tabs[idx].profile].name.clone();
+        let selected = self.selection.is_some();
         let tab = &mut self.tabs[idx];
         let Some(pty) = tab.pty.as_ref() else {
-            return false;
+            return Change::Nothing;
         };
+        let mut change = Change::Nothing;
         let out = pty.take_output();
         if !out.is_empty() {
             // For finding out why a program looks wrong: everything it sent, as it was sent.
@@ -594,27 +638,55 @@ impl Model {
                     let _ = f.write_all(&out);
                 }
             }
+            let cursor = (tab.term.cursor, tab.term.cursor_visible);
             tab.term.feed(&out);
             let replies = tab.term.take_responses();
             if !replies.is_empty() {
                 let _ = pty.write(&replies);
             }
             let scrolled = tab.term.take_scrolled();
-            if tab.offset > 0 {
+            let back = tab.offset > 0;
+            if back {
                 tab.offset = (tab.offset + scrolled).min(tab.term.scrollback.len());
             }
-            if !active {
-                tab.activity = true;
+            let mut rows = tab.term.take_changed();
+            if cursor != (tab.term.cursor, tab.term.cursor_visible) {
+                for r in [cursor.0.0, tab.term.cursor.0] {
+                    let (a, b) = rows.unwrap_or((r, r));
+                    rows = Some((a.min(r), b.max(r)));
+                }
             }
+            change = match rows {
+                _ if !active => {
+                    // The tab strip's activity dot.
+                    if std::mem::replace(&mut tab.activity, true) {
+                        Change::Nothing
+                    } else {
+                        Change::All
+                    }
+                }
+                _ if back || selected => Change::All,
+                Some((a, b)) => Change::Rows(a, b),
+                None => Change::Nothing,
+            };
         }
         if pty.exited() && !tab.exited {
             tab.exited = true;
             let code = pty.exit_code();
+            let name = &self.profiles[tab.profile].name;
             tab.term.notice(&format!(
-                "{profiles_name} ended (exit code {code}). Press Enter to close this tab."
+                "{name} ended (exit code {code}). Press Enter to close this tab."
             ));
+            change = Change::All;
         }
-        active
+        change
+    }
+
+    /// The part of the window lines `a` to `b` of the screen are in, in DIPs.
+    fn rows_area(&self, size: (f32, f32), a: usize, b: usize) -> Rect {
+        let p = self.panel(size);
+        let y = self.grid_origin(size).1 + a as f32 * self.cell_h;
+        Rect::new(p.x, y, p.w, (b + 1 - a) as f32 * self.cell_h)
     }
 
     fn resize_grid(&mut self, size: (f32, f32)) {
@@ -634,16 +706,19 @@ impl Model {
         self.selection = None;
     }
 
-    fn send(&mut self, bytes: &[u8]) {
+    /// Sends input to the program; returns whether that changes what is shown (the view was
+    /// scrolled back, or something was selected).
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        let mut shown = self.selection.take().is_some();
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.offset = 0;
+            shown |= std::mem::take(&mut t.offset) > 0;
             if let Some(p) = &t.pty
                 && !t.exited
             {
                 let _ = p.write(bytes);
             }
         }
-        self.selection = None;
+        shown
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -704,19 +779,22 @@ impl Model {
         self.selection = Some(((at.0, a), (at.0, b)));
     }
 
-    fn draw(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+    /// Draws what is in `area` (the rest is clipped away).
+    fn draw(&self, c: &mut Canvas<'_>, size: (f32, f32), area: Rect) {
         c.clear(if self.opaque {
             wt::BASE_OPAQUE
         } else {
             wt::base()
         });
         crow_ui::glass::sheen(c);
-        self.draw_tabs(c, size);
+        if area.y < TAB_H {
+            self.draw_tabs(c, size);
+        }
         let p = self.panel(size);
-        c.fill_round_rect(p, 12.0, Color::rgba(8, 8, 12, 0.55));
+        c.fill_round_rect_on_base(p, 12.0, Color::rgba(8, 8, 12, 0.55));
         c.stroke_round_rect(p.inset(0.5, 0.5), 11.5, wt::BORDER, 1.0);
         if let Some(t) = self.tabs.get(self.active) {
-            c.clip(p.inset(1.0, 1.0), |c| self.draw_grid(c, size, t));
+            c.clip(p.inset(1.0, 1.0), |c| self.draw_grid(c, size, area, t));
             if t.offset > 0 {
                 self.draw_scroll_hint(c, p, t);
             }
@@ -816,7 +894,7 @@ impl Model {
         }
     }
 
-    fn draw_grid(&self, c: &mut Canvas<'_>, size: (f32, f32), t: &Tab) {
+    fn draw_grid(&self, c: &mut Canvas<'_>, size: (f32, f32), area: Rect, t: &Tab) {
         let (ox, oy) = self.grid_origin(size);
         let (cw, ch) = (self.cell_w, self.cell_h);
         let sel = self
@@ -824,8 +902,13 @@ impl Model {
             .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
         let sb = t.term.scrollback.len();
         let first_abs = sb - t.offset.min(sb);
-        for y in 0..self.rows {
+        // Lines are drawn over each other's edges: the ones next to the area, too.
+        let row = |y: f32| ((y - oy) / ch).floor() as isize;
+        let first = (row(area.y) - 1).clamp(0, self.rows as isize) as usize;
+        let last = (row(area.bottom()) + 2).clamp(0, self.rows as isize) as usize;
+        for y in first..last {
             let line = t.term.view_line(y, t.offset);
+            let line = &*line;
             let ry = oy + y as f32 * ch;
             // Backgrounds, merged per run of the same color.
             let mut x = 0;
@@ -894,11 +977,44 @@ impl Model {
                 x += 1;
                 continue;
             }
-            let style = if cell.attr.flags & BOLD != 0 {
-                &self.mono_bold
+            let (style, font) = if cell.attr.flags & BOLD != 0 {
+                (&self.mono_bold, &self.runs_bold)
             } else {
-                &self.mono
+                (&self.mono, &self.runs)
             };
+            if let Some(font) = font {
+                let plain = |x: usize| {
+                    line.get(x).is_some_and(|n| {
+                        n.attr == cell.attr
+                            && n.wide == 0
+                            && needs_no_layout(n.ch)
+                            && font.has(n.ch)
+                            && (n.ch.is_ascii()
+                                || line.get(x + 1).is_none_or(|m| !widths::joins(m.ch)))
+                    })
+                };
+                let start = x;
+                while plain(x) {
+                    x += 1;
+                }
+                let run = &line[start..x];
+                if !run.is_empty() {
+                    let w = run.len() as f32 * cw;
+                    if run.iter().any(|n| n.ch != ' ') {
+                        let chars = run.iter().map(|n| n.ch);
+                        if run.iter().all(|n| n.ch.is_ascii()) {
+                            c.mono_text(chars, font, cx, (ry, ch), color);
+                        } else {
+                            // Lines are taller than a row; they end at its edge.
+                            c.clip(Rect::new(cx, ry, w + cw, ch), |c| {
+                                c.mono_text(chars, font, cx, (ry, ch), color)
+                            });
+                        }
+                    }
+                    self.decorate(c, cell.attr.flags, cx, ry, w, color);
+                    continue;
+                }
+            }
             if !cell.ch.is_ascii() || cell.wide == 1 {
                 let w = if cell.wide == 1 { 2 } else { 1 };
                 // Marks that follow are drawn onto it (they have cells of their own).
@@ -1066,6 +1182,9 @@ struct App {
     start_command: Option<String>,
     /// Size of a snapshot, in DIPs.
     snap_size: (f32, f32),
+    /// When output was last read, and whether what came since waits for the next frame.
+    read_at: Option<Instant>,
+    waiting: bool,
 }
 
 impl App {
@@ -1091,6 +1210,28 @@ impl App {
             self.model.last_title = title;
         }
         win.invalidate();
+    }
+
+    /// Reads what the program in a tab wrote, and has what it changed drawn.
+    fn output(&mut self, win: Win, id: usize) {
+        let change = self.model.on_output(id);
+        if change == Change::Nothing {
+            return;
+        }
+        let title = self.model.window_title();
+        match change {
+            Change::Rows(a, b) if title == self.model.last_title => {
+                let r = self.model.rows_area(self.size(win), a, b);
+                let d = win.dpi();
+                win.invalidate_rect(PxRect {
+                    left: dpi::to_px(r.x, d),
+                    top: dpi::to_px(r.y, d) - 1,
+                    right: dpi::to_px(r.right(), d),
+                    bottom: dpi::to_px(r.bottom(), d) + 1,
+                });
+            }
+            _ => self.refresh(win),
+        }
     }
 
     /// Where the window's frame is: resize edges at the top, the caption buttons, the tabs
@@ -1135,7 +1276,20 @@ impl App {
             win.paint(|| ());
             return;
         };
-        let r = win.paint(|| surface.draw(&model.renderer, |c| model.draw(c, size)));
+        let d = win.dpi();
+        let r = win.paint_part(|px| {
+            let part = Rect::new(
+                dpi::to_dips(px.left, d),
+                dpi::to_dips(px.top, d),
+                dpi::to_dips(px.width(), d),
+                dpi::to_dips(px.height(), d),
+            );
+            surface.draw_part(
+                &model.renderer,
+                (part.w > 0.0).then_some(part),
+                |c, area| model.draw(c, size, area),
+            )
+        });
         match r {
             Ok(Frame::DeviceLost) => win.invalidate(),
             Ok(_) => {}
@@ -1278,8 +1432,9 @@ impl App {
         match bytes {
             Some(b) => {
                 self.skip_char = matches!(vk, 0x08 | 0x1B | 0x09 | 0x0D | 0x20);
-                self.model.send(&b);
-                win.invalidate();
+                if self.model.send(&b) {
+                    win.invalidate();
+                }
                 true
             }
             None => false,
@@ -1308,8 +1463,9 @@ impl App {
             bytes.push(0x1b);
         }
         bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-        self.model.send(&bytes);
-        win.invalidate();
+        if self.model.send(&bytes) {
+            win.invalidate();
+        }
     }
 }
 
@@ -1328,7 +1484,7 @@ impl WindowHandler for App {
                 if self.model.snapshot.is_none() && !crow_ui::glass::dress(win) {
                     self.model.opaque = true;
                 }
-                self.surface = Some(Surface::new(win, Backend::Hardware));
+                self.surface = Some(Surface::new(win, Backend::Software));
                 // The title bar is ours: tabs and caption buttons in one row.
                 if self.model.snapshot.is_none() {
                     win.set_custom_caption();
@@ -1351,10 +1507,27 @@ impl WindowHandler for App {
                 Some(0)
             }
             MSG_PTY => {
-                if self.model.on_output(m.wparam) {
-                    self.refresh(win);
-                } else {
-                    win.invalidate(); // the tab strip's activity dot
+                // Read later, it is not announced again until then.
+                if self.waiting {
+                    return Some(0);
+                }
+                let frame = std::time::Duration::from_millis(u64::from(FRAME_MS));
+                if self.read_at.is_some_and(|t| t.elapsed() < frame) {
+                    self.waiting = true;
+                    win.set_timer(TIMER_OUTPUT, FRAME_MS);
+                    return Some(0);
+                }
+                self.read_at = Some(Instant::now());
+                self.output(win, m.wparam);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_OUTPUT => {
+                win.kill_timer(TIMER_OUTPUT);
+                self.waiting = false;
+                self.read_at = Some(Instant::now());
+                let tabs: Vec<usize> = self.model.tabs.iter().map(|t| t.id).collect();
+                for id in tabs {
+                    self.output(win, id);
                 }
                 Some(0)
             }
@@ -1383,10 +1556,9 @@ impl WindowHandler for App {
                     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
                     self.model.scale = d as f32 / 96.0;
                     let model = &self.model;
-                    match model
-                        .renderer
-                        .snapshot(w, h, d, &path, |c| model.draw(c, size))
-                    {
+                    match model.renderer.snapshot(w, h, d, &path, |c| {
+                        model.draw(c, size, Rect::new(0.0, 0.0, size.0, size.1))
+                    }) {
                         Ok(()) => println!("terminal snapshot {path}"),
                         Err(e) => eprintln!("snapshot failed: {e}"),
                     }
@@ -1440,6 +1612,12 @@ impl WindowHandler for App {
             WM_ERASEBKGND => Some(1),
             WM_PAINT => {
                 self.paint(win);
+                Some(0)
+            }
+            WM_SIZE if m.wparam == SIZE_MINIMIZED => {
+                if let Some(s) = &mut self.surface {
+                    s.release();
+                }
                 Some(0)
             }
             WM_SIZE => {
@@ -1604,6 +1782,7 @@ impl WindowHandler for App {
                 let Some(t) = self.model.tabs.get_mut(active) else {
                     return Some(0);
                 };
+                let before = t.offset;
                 if t.term.alt_screen() {
                     // Full-screen programs scroll with the arrow keys.
                     let seq: &[u8] = match (up, t.term.app_cursor) {
@@ -1613,13 +1792,18 @@ impl WindowHandler for App {
                         (false, false) => b"\x1b[B",
                     };
                     let bytes = seq.repeat(lines);
-                    self.model.send(&bytes);
+                    if self.model.send(&bytes) {
+                        win.invalidate();
+                    }
+                    return Some(0);
                 } else if up {
                     t.offset = (t.offset + lines).min(t.term.scrollback.len());
                 } else {
                     t.offset = t.offset.saturating_sub(lines);
                 }
-                win.invalidate();
+                if self.model.tabs.get(active).map(|t| t.offset) != Some(before) {
+                    win.invalidate();
+                }
                 Some(0)
             }
             menu::PICKED => {
@@ -1705,6 +1889,8 @@ fn run(
         start_profile,
         start_command: snap_cmd,
         snap_size: SNAPSHOT_SIZE,
+        read_at: None,
+        waiting: false,
     };
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
     // automated checks never pull the user out of what they are doing; without one, not at all.

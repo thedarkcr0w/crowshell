@@ -47,11 +47,14 @@ const T_FRAME: usize = 2;
 const T_CHROME: usize = 3;
 const T_NOTE: usize = 4;
 const T_SLIDES: usize = 5;
+/// Nothing was drawn for a while.
+const T_REST: usize = 6;
 
 const SLIDE_MS: u32 = 4000;
 /// How long the bars stay over a fullscreen picture after the mouse moved.
 const CHROME_MS: u32 = 2200;
 const NOTE_MS: u32 = 2600;
+const REST_MS: u32 = 700;
 /// One wheel notch, or one press of + or -.
 const ZOOM_STEP: f32 = 1.25;
 const SNAPSHOT_SIZE: (f32, f32) = (1180.0, 760.0);
@@ -473,7 +476,11 @@ impl App {
         let size = self.size(win);
         self.model.maximized = win.hwnd().is_maximized();
         self.model.dpr = win.dpi() as f32 / 96.0;
-        self.model.settle(size);
+        if self.model.settle(size)
+            && let Some(l) = &self.loader
+        {
+            l.want(self.model.jobs());
+        }
         let App { model, surface, .. } = self;
         let Some(surface) = surface.as_mut() else {
             win.paint(|| ());
@@ -481,7 +488,7 @@ impl App {
         };
         match win.paint(|| surface.draw(&model.renderer, |c| model.draw(c, size))) {
             Ok(Frame::DeviceLost) => win.invalidate(),
-            Ok(_) => {}
+            Ok(_) => win.set_timer(T_REST, REST_MS),
             Err(e) => eprintln!("draw failed: {e}"),
         }
     }
@@ -541,6 +548,13 @@ impl App {
                 win.kill_timer(T_NOTE);
                 self.model.note = None;
                 win.invalidate();
+            }
+            T_REST => {
+                win.kill_timer(T_REST);
+                self.model.rest();
+                if let Some(s) = &mut self.surface {
+                    s.trim();
+                }
             }
             T_SLIDES => {
                 let last = self.model.index + 1 >= self.model.pics.len();
@@ -623,6 +637,12 @@ impl WindowHandler for App {
             },
             WM_ERASEBKGND => return Some(1),
             WM_PAINT => self.paint(win),
+            WM_SIZE if m.wparam == SIZE_MINIMIZED => {
+                if let Some(s) = &mut self.surface {
+                    s.release();
+                }
+                self.model.release();
+            }
             WM_SIZE => win.invalidate(),
             WM_DPICHANGED => {
                 if let Some((l, t, r, b)) = m.dpi_changed_rect() {
@@ -797,7 +817,6 @@ fn run(path: &Path, quick: bool) -> crow_win32::Result<()> {
     };
     let mut model = Model::new()?;
     model.smooth = crow_win32::access::animations();
-    // Decoded for the largest display, so a picture stays sharp on any of them.
     model.screen = crow_win32::monitor::all()
         .iter()
         .map(|(m, _)| (m.monitor.width() as u32, m.monitor.height() as u32))
@@ -839,6 +858,7 @@ fn snapshot(out: &str, path: &Path) -> crow_win32::Result<()> {
     (m.smooth, m.opaque) = (false, true);
     m.dpr = d as f32 / 96.0;
     m.open(path);
+    m.settle(size);
     for job in m.jobs() {
         let started = std::time::Instant::now();
         let r = loader::decode(&m.renderer, &job);
@@ -856,6 +876,10 @@ fn snapshot(out: &str, path: &Path) -> crow_win32::Result<()> {
     m.settle(size);
     if let Some(z) = var("CROWSHELL_SNAPSHOT_ZOOM").and_then(|z| z.parse::<f32>().ok()) {
         m.zoom_to(z, None, size);
+        for job in m.jobs() {
+            let r = loader::decode(&m.renderer, &job);
+            m.loaded(&job, r);
+        }
     }
     m.hover = Some(Hit::Stage);
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);

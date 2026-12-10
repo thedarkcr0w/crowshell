@@ -18,6 +18,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 
 use crate::Win;
 
@@ -28,6 +29,8 @@ pub struct NowPlaying {
     pub playing: bool,
     /// App user model ID of the app playing.
     pub source: String,
+    /// The cover as the app gives it (a picture file's bytes), when asked for.
+    pub cover: Option<Arc<Vec<u8>>>,
 }
 
 enum Cmd {
@@ -35,9 +38,10 @@ enum Cmd {
     Toggle,
     Next,
     Previous,
+    Quit,
 }
 
-/// Handle to the media worker. The worker lives as long as the process.
+/// Handle to the media worker, which ends when this is dropped.
 pub struct Media {
     tx: Sender<Cmd>,
     state: Arc<Mutex<Option<NowPlaying>>>,
@@ -46,12 +50,21 @@ pub struct Media {
 impl Media {
     /// Starts the worker; `msg` is posted to `win` whenever what is playing changes.
     pub fn start(win: Win, msg: u32) -> Self {
+        Self::run(win, msg, false)
+    }
+
+    /// [`Media::start`], reading covers too.
+    pub fn start_with_covers(win: Win, msg: u32) -> Self {
+        Self::run(win, msg, true)
+    }
+
+    fn run(win: Win, msg: u32, covers: bool) -> Self {
         let (tx, rx) = channel();
         let state = Arc::new(Mutex::new(None));
         let (wtx, wstate) = (tx.clone(), state.clone());
         let spawned = std::thread::Builder::new()
             .name("media".into())
-            .spawn(move || worker(win, msg, rx, wtx, wstate));
+            .spawn(move || worker(win, msg, covers, rx, wtx, wstate));
         if let Err(e) = spawned {
             eprintln!("media worker not started: {e}");
         }
@@ -78,6 +91,12 @@ impl Media {
     }
 }
 
+impl Drop for Media {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Quit);
+    }
+}
+
 fn refresher(tx: &Sender<Cmd>) -> impl Fn() -> windows::core::Result<()> + Send + Sync + 'static {
     let tx = tx.clone();
     move || {
@@ -89,6 +108,7 @@ fn refresher(tx: &Sender<Cmd>) -> impl Fn() -> windows::core::Result<()> + Send 
 fn worker(
     win: Win,
     msg: u32,
+    covers: bool,
     rx: Receiver<Cmd>,
     tx: Sender<Cmd>,
     state: Arc<Mutex<Option<NowPlaying>>>,
@@ -102,17 +122,20 @@ fn worker(
         }
     };
     let on_change = refresher(&tx);
-    let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| on_change()));
+    let changed = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| on_change()));
     let mut session: Option<(Session, i64, i64)> = None;
     let _ = tx.send(Cmd::Refresh);
 
     while let Ok(cmd) = rx.recv() {
+        if matches!(cmd, Cmd::Quit) {
+            break;
+        }
         if let Some((s, ..)) = &session {
             let op = match cmd {
                 Cmd::Toggle => s.TryTogglePlayPauseAsync().ok(),
                 Cmd::Next => s.TrySkipNextAsync().ok(),
                 Cmd::Previous => s.TrySkipPreviousAsync().ok(),
-                _ => None,
+                Cmd::Refresh | Cmd::Quit => None,
             };
             if let Some(op) = op {
                 let _ = op.join();
@@ -140,7 +163,7 @@ fn worker(
                 session = Some((s, t1, t2));
             }
         }
-        let now = session.as_ref().and_then(|(s, ..)| read(s));
+        let now = session.as_ref().and_then(|(s, ..)| read(s, covers));
         if let Ok(mut st) = state.lock()
             && *st != now
         {
@@ -148,9 +171,30 @@ fn worker(
             win.post(msg, 0, 0);
         }
     }
+    if let Some((s, t1, t2)) = session {
+        let _ = s.RemoveMediaPropertiesChanged(t1);
+        let _ = s.RemovePlaybackInfoChanged(t2);
+    }
+    if let Ok(t) = changed {
+        let _ = manager.RemoveCurrentSessionChanged(t);
+    }
 }
 
-fn read(s: &Session) -> Option<NowPlaying> {
+/// The bytes of a cover picture.
+/// <https://learn.microsoft.com/en-us/uwp/api/windows.storage.streams.irandomaccessstreamreference.openreadasync>
+fn cover(r: &IRandomAccessStreamReference) -> windows::core::Result<Vec<u8>> {
+    /// Larger than any cover should be.
+    const MAX: u64 = 16 * 1024 * 1024;
+    let stream = r.OpenReadAsync()?.join()?;
+    let n = stream.Size()?.min(MAX) as u32;
+    let reader = DataReader::CreateDataReader(&stream)?;
+    let n = reader.LoadAsync(n)?.join()?;
+    let mut bytes = vec![0u8; n as usize];
+    reader.ReadBytes(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read(s: &Session, covers: bool) -> Option<NowPlaying> {
     let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
     let title = props.Title().ok()?.to_string_lossy();
     if title.is_empty() {
@@ -170,11 +214,16 @@ fn read(s: &Session) -> Option<NowPlaying> {
             .SourceAppUserModelId()
             .map(|a| a.to_string_lossy())
             .unwrap_or_default(),
+        cover: covers
+            .then(|| props.Thumbnail().and_then(|t| cover(&t)).ok())
+            .flatten()
+            .filter(|b| !b.is_empty())
+            .map(Arc::new),
     })
 }
 
 /// Reads what is playing once, blocking (for snapshots).
 pub fn peek() -> Option<NowPlaying> {
     let manager = Manager::RequestAsync().ok()?.join().ok()?;
-    read(&manager.GetCurrentSession().ok()?)
+    read(&manager.GetCurrentSession().ok()?, true)
 }

@@ -10,15 +10,17 @@ use crow_theme::window::{CARD, CARD_HOVER};
 use crow_theme::{ACCENT, FAINT, FONT, MUTED, TEXT};
 use crow_win32::inputprefs::{self, PAGE_SCROLL, Prefs};
 
+use crate::page::Act;
+
 const ROW_H: f32 = 64.0;
 const GAP: f32 = 8.0;
 const HEAD: f32 = 36.0;
 const SLIDER_W: f32 = 260.0;
 
-pub const LINKS: [(&str, &str); 3] = [
-    ("Mouse properties", "main.cpl"),
-    ("Keyboard properties", "control.exe keyboard"),
-    ("Typing in Windows Settings", "ms-settings:typing"),
+pub const LINKS: [(&str, Act); 3] = [
+    ("More about the mouse", Act::Panel("main.cpl")),
+    ("Cursor blinking", Act::Panel("main.cpl,@1")),
+    ("Keyboard layouts", Act::Go(crate::SEC_REGION)),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -309,17 +311,7 @@ impl InputPage {
             Hit::Switch(Switch::ScrollInactive) => {
                 inputprefs::set_scroll_inactive(!self.prefs.scroll_inactive.unwrap_or(false))
             }
-            Hit::Link(i) => {
-                let (program, args) = match LINKS[i].1.split_once(' ') {
-                    Some((p, a)) => (p, a),
-                    None => (LINKS[i].1, ""),
-                };
-                if program.starts_with("ms-settings:") {
-                    crow_win32::shell::open(program)
-                } else {
-                    crow_win32::shell::run(program, args)
-                }
-            }
+            Hit::Link(_) => Ok(()), // `main` goes there
         };
         self.refresh();
         r.err()
