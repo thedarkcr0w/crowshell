@@ -1,5 +1,8 @@
 //! Device-independent images (icons, backdrops), decoding, and offscreen snapshots.
 
+use core::cell::RefCell;
+use std::sync::Arc;
+
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -15,26 +18,61 @@ use windows::Win32::Graphics::Imaging::{
 use windows::core::{Interface, PCWSTR};
 
 use crate::copies::Copy;
+use crate::kept::Sheet;
 use crate::target::Target;
 use crate::{Canvas, Color, Renderer, Result, next_target_id, premultiplied_bgra};
 
 /// A device-independent bitmap, such as a window icon. Not `Send` (COM objects of the UI
 /// thread's apartment).
 pub struct Image {
-    pub(crate) wic: IWICBitmap,
+    pub(crate) source: Source,
+    size: (u32, u32),
     /// Pixels per inch the image is meant for: 96 for icons (one pixel per DIP), the surface
     /// DPI for backdrops made to match a window pixel for pixel.
     pub(crate) dpi: f32,
     pub(crate) copy: Copy,
 }
 
+/// Where an image's pixels are.
+pub(crate) enum Source {
+    Wic(IWICBitmap),
+    /// In a file, until it is drawn.
+    Kept(Arc<Sheet>, usize),
+    /// Only with Direct2D, once it was drawn.
+    Once(RefCell<Option<Pixels>>),
+}
+
 impl Image {
     pub(crate) fn new(wic: IWICBitmap, dpi: f32) -> Self {
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: live bitmap; out-pointers outlive the call.
+        let _ = unsafe { wic.GetSize(&mut w, &mut h) };
+        Self::of(Source::Wic(wic), (w, h), dpi)
+    }
+
+    fn of(source: Source, size: (u32, u32), dpi: f32) -> Self {
         Self {
-            wic,
+            source,
+            size,
             dpi,
             copy: Copy::default(),
         }
+    }
+
+    /// One of the pictures of a file, which takes no memory while it isn't drawn.
+    pub fn from_kept(sheet: &Arc<Sheet>, i: usize, dpi: f32) -> Option<Self> {
+        let held = sheet.items().get(i)?;
+        let size = (held.width, held.height);
+        let there = size.0 > 0 && size.1 > 0;
+        there.then(|| Self::of(Source::Kept(sheet.clone(), i), size, dpi))
+    }
+
+    /// A picture that is handed on to Direct2D when it is drawn, so that there is one copy of
+    /// it and not two (what is behind a panel: large, and made again in a moment). It can't be
+    /// drawn any more once the device it was drawn with is lost, or after [`Image::release`].
+    pub fn once(p: Pixels, dpi: f32) -> Self {
+        let size = (p.width, p.height);
+        Self::of(Source::Once(RefCell::new(Some(p))), size, dpi)
     }
 
     /// Lets go of the copy made for drawing it; the next time it is drawn makes another.
@@ -44,13 +82,17 @@ impl Image {
 
     /// A copy of its pixels.
     pub fn pixels(&self) -> Option<Pixels> {
-        let (width, height) = self.size();
+        let wic = match &self.source {
+            Source::Wic(b) => b,
+            Source::Kept(sheet, i) => return sheet.pixels(*i),
+            Source::Once(p) => return p.borrow().clone(),
+        };
+        let (width, height) = self.size;
         let mut data = vec![0u8; width as usize * height as usize * 4];
         // SAFETY: a live bitmap of premultiplied BGRA (all images are); `data` has room for
         // all of its rows of `width * 4` bytes.
         unsafe {
-            self.wic
-                .CopyPixels(core::ptr::null(), width * 4, &mut data)
+            wic.CopyPixels(core::ptr::null(), width * 4, &mut data)
                 .ok()?
         };
         Some(Pixels {
@@ -62,10 +104,7 @@ impl Image {
 
     /// Size in pixels.
     pub fn size(&self) -> (u32, u32) {
-        let (mut w, mut h) = (0, 0);
-        // SAFETY: live bitmap; out-pointers outlive the call.
-        let _ = unsafe { self.wic.GetSize(&mut w, &mut h) };
-        (w, h)
+        self.size
     }
 }
 

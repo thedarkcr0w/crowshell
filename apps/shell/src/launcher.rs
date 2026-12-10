@@ -21,10 +21,14 @@
 //! Known gaps: no IME composition UI of our own (the default IME window is used), no pinned
 //! apps, no recent items; the app list is read once at startup.
 
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use crow_config::Edge;
-use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Pixels, Rect, Renderer, TextStyle};
+use crow_render::kept::Sheet;
+use crow_render::{
+    Align, Canvas, Color, Frame, Image, LayeredSurface, Pixels, Rect, Renderer, TextStyle,
+};
 use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::*;
 use crow_win32::session;
@@ -42,9 +46,10 @@ use crate::theme::*;
 enum Load {
     App(AppEntry),
     /// All that were there the last time: the list can be used.
-    Known,
-    /// All there are now.
-    All(Vec<AppEntry>),
+    Known(Arc<Sheet>),
+    /// All there are now, from their file (or not, should there be none).
+    All(Arc<Sheet>),
+    Read(Vec<AppEntry>),
 }
 
 /// How long after the start the apps are read again, where those of the last time are known:
@@ -103,12 +108,11 @@ const PANEL_BLUR: f32 = 30.0;
 
 /// Document-like files in the Applications folder that the Start menu also lists but that are
 /// not apps (help files, read-me files, folders of examples).
-fn is_clutter(a: &AppEntry) -> bool {
-    let name = a.name.to_lowercase();
-    if name.starts_with("uninstall") {
+fn is_clutter(name: &str, parsing: &str) -> bool {
+    if name.to_lowercase().starts_with("uninstall") {
         return true;
     }
-    let p = a.parsing.to_lowercase();
+    let p = parsing.to_lowercase();
     if !p.contains(":\\") {
         return false; // app user model ID or known-folder path: a real app
     }
@@ -755,50 +759,67 @@ impl Model {
     }
 
     /// These are all the apps there are: others are gone, and some may look different.
-    fn replace(&mut self, all: Vec<AppEntry>) {
-        let there: std::collections::HashSet<&str> =
-            all.iter().map(|a| a.parsing.as_str()).collect();
+    fn replace(&mut self, all: Vec<(String, String, Option<Image>)>) {
+        let there: std::collections::HashSet<&str> = all.iter().map(|a| a.1.as_str()).collect();
         self.apps
             .retain(|x| x.glyph.is_some() || there.contains(x.parsing.as_str()));
-        for a in all {
-            let name = a.name.to_lowercase();
-            let known = |x: &LApp| x.glyph.is_none() && x.parsing == a.parsing;
+        for (name, parsing, icon) in all {
+            let known = |x: &LApp| x.glyph.is_none() && x.parsing == parsing;
             if let Some(i) = self.apps.iter().position(known) {
-                if self.apps[i].search_name != name || a.icon.is_some() {
+                if self.apps[i].search_name != name.to_lowercase() || icon.is_some() {
                     self.apps.remove(i);
                 } else {
                     continue;
                 }
             }
-            self.add(a);
+            self.insert(name, parsing, icon);
         }
     }
 
+    /// The apps of a file: their icons stay in it until they are drawn.
+    fn of_sheet(sheet: &Arc<Sheet>) -> Vec<(String, String, Option<Image>)> {
+        let app = |(i, held): (usize, &crow_render::kept::Held)| {
+            let icon = Image::from_kept(sheet, i, Self::icon_dpi(held.width));
+            (held.note.clone(), held.name.clone(), icon)
+        };
+        sheet.items().iter().enumerate().map(app).collect()
+    }
+
+    fn icon_dpi(width: u32) -> f32 {
+        dpi::BASE_DPI as f32 * width as f32 / APP_ICON
+    }
+
+    /// An app that was read just now.
+    fn read(&self, a: AppEntry) -> (String, String, Option<Image>) {
+        let icon = a.icon.and_then(|b| {
+            let pixels = Pixels {
+                width: b.width,
+                height: b.height,
+                data: b.data,
+            };
+            let d = Self::icon_dpi(b.width);
+            self.renderer.image_from_pixels(&pixels, d).ok()
+        });
+        (a.name, a.parsing, icon)
+    }
+
     pub fn add(&mut self, a: AppEntry) {
-        if is_clutter(&a) || self.apps.iter().any(|x| x.parsing == a.parsing) {
+        let (name, parsing, icon) = self.read(a);
+        self.insert(name, parsing, icon);
+    }
+
+    fn insert(&mut self, name: String, parsing: String, icon: Option<Image>) {
+        if is_clutter(&name, &parsing) || self.apps.iter().any(|x| x.parsing == parsing) {
             return;
         }
-        let icon = a.icon.and_then(|b| {
-            self.renderer
-                .image_from_pixels(
-                    &Pixels {
-                        width: b.width,
-                        height: b.height,
-                        data: b.data,
-                    },
-                    dpi::BASE_DPI as f32 * b.width as f32 / APP_ICON,
-                )
-                .ok()
-        });
-        let pos = self
-            .apps
-            .partition_point(|x| x.search_name < a.name.to_lowercase());
+        let search_name = name.to_lowercase();
+        let pos = self.apps.partition_point(|x| x.search_name < search_name);
         self.apps.insert(
             pos,
             LApp {
-                name: utf16(&a.name),
-                search_name: a.name.to_lowercase(),
-                parsing: a.parsing,
+                name: utf16(&name),
+                search_name,
+                parsing,
                 icon,
                 glyph: None,
                 folder: None,
@@ -1211,7 +1232,7 @@ pub struct Launcher {
     appear: crate::appear::Appear,
     visible: bool,
     rect: Option<PxRect>,
-    glass: Option<(PxRect, Image)>,
+    glass: Option<Image>,
     frame_pending: bool,
     tracking_leave: bool,
     pressed: Option<usize>,
@@ -1289,8 +1310,17 @@ impl Launcher {
                 Ok(l) => {
                     match l {
                         Load::App(a) => self.model.add(a),
-                        Load::Known => self.model.loading = false,
-                        Load::All(all) => self.model.replace(all),
+                        Load::Known(sheet) => {
+                            for (name, parsing, icon) in Model::of_sheet(&sheet) {
+                                self.model.insert(name, parsing, icon);
+                            }
+                            self.model.loading = false;
+                        }
+                        Load::All(sheet) => self.model.replace(Model::of_sheet(&sheet)),
+                        Load::Read(all) => {
+                            let all = all.into_iter().map(|a| self.model.read(a)).collect();
+                            self.model.replace(all);
+                        }
                     }
                     changed = true;
                 }
@@ -1312,6 +1342,23 @@ impl Launcher {
         changed
     }
 
+    /// The wallpaper behind it, blurred, while it is shown without Aero-glass.
+    fn take_glass(&mut self, rect: PxRect, d: u32) {
+        self.glass = None;
+        if crow_render::glass::get().is_some() {
+            return;
+        }
+        let middle = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+        let mon = monitor::containing(middle.0, middle.1).or_else(monitor::primary);
+        let renderer = &self.model.renderer;
+        self.glass = mon.and_then(|mon: MonitorRects| {
+            let sigma = PANEL_BLUR * d as f32 / dpi::BASE_DPI as f32;
+            let whose = Some("-launcher");
+            let g = Glass::build(renderer, whose, mon, rect, sigma, GLASS_SATURATION)?;
+            g.image(renderer, rect, d)
+        });
+    }
+
     fn show(&mut self, win: Win, spot: Spot) {
         let d = win.dpi();
         let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);
@@ -1331,21 +1378,7 @@ impl Launcher {
             right: rect.right + dx,
             bottom: rect.bottom + dy,
         };
-        if crow_render::glass::get().is_some() {
-            self.glass = None;
-        } else if self.glass.as_ref().map(|(r, _)| *r) != Some(rect) {
-            let mon = monitor::containing(spot.at.0, spot.at.1).or_else(monitor::primary);
-            self.glass = mon.and_then(|mon: MonitorRects| {
-                let sigma = PANEL_BLUR * d as f32 / dpi::BASE_DPI as f32;
-                let g = Glass::build(&self.model.renderer, mon, rect, sigma, GLASS_SATURATION)?;
-                let img = self
-                    .model
-                    .renderer
-                    .image_from_pixels(&g.crop(rect), d as f32)
-                    .ok()?;
-                Some((rect, img))
-            });
-        }
+        self.take_glass(rect, d);
         self.rect = Some(rect);
         self.drain();
         let _ = self.files_tx.send(file_search::Request::Refresh);
@@ -1369,6 +1402,12 @@ impl Launcher {
             if let Some(s) = self.surface.take() {
                 s.put_away();
             }
+            self.glass = None;
+            // The pictures stay in their file until they are drawn again.
+            for icon in self.model.apps.iter().filter_map(|a| a.icon.as_ref()) {
+                icon.release();
+            }
+            self.model.files = Vec::new();
         }
     }
 
@@ -1381,12 +1420,18 @@ impl Launcher {
         let (alpha, dy) = self.appear.state(win.dpi());
         surface.set_presentation(alpha, dy);
         let model = &self.model;
-        let glass = self.glass.as_ref().map(|(_, i)| i);
+        let glass = self.glass.as_ref();
         let r = surface.draw(&model.renderer, rect, win.dpi(), |c| {
             model.draw(c, (M_SIDE, M_SIDE), glass);
         });
-        if let Err(e) = r {
-            eprintln!("launcher draw failed: {e}");
+        match r {
+            // The glass went with the device.
+            Ok(Frame::DeviceLost) => {
+                self.take_glass(rect, win.dpi());
+                self.request_frame(win);
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("launcher draw failed: {e}"),
         }
     }
 
@@ -1573,26 +1618,30 @@ impl StartLoad {
             .spawn(move || {
                 let _com = crow_win32::com::init_sta();
                 let before = app_list::kept(px);
-                if !before.is_empty() {
-                    for a in &before {
-                        let _ = tx.send(Load::App(a.clone()));
-                    }
-                    let _ = tx.send(Load::Known);
+                if let Some(sheet) = &before {
+                    let _ = tx.send(Load::Known(sheet.clone()));
                     win.post(APPS_READY, 0, 0);
                     std::thread::sleep(AGAIN);
                 }
-                let mut all = Vec::new();
+                let mut news = app_list::News::since(before.as_deref());
+                let mut n = 0;
                 let r = app_list::installed(px, |a| {
-                    all.push(a.clone());
-                    if before.is_empty() && tx.send(Load::App(a)).is_ok() && all.len() % 24 == 1 {
+                    n += 1;
+                    let show = before.is_none() && tx.send(Load::App(a.clone())).is_ok();
+                    if show && n % 24 == 1 {
                         win.post(APPS_READY, 0, 0);
                     }
+                    news.add(a);
                 });
-                match r {
-                    Ok(()) if app_list::same(&before, &all) => {}
-                    Ok(()) => {
+                match r.map(|()| news.end()) {
+                    Ok(None) => {}
+                    Ok(Some(all)) => {
                         app_list::keep(px, &all);
-                        let _ = tx.send(Load::All(all));
+                        let kept = app_list::kept(px);
+                        let _ = tx.send(match kept.filter(|s| s.items().len() == all.len()) {
+                            Some(sheet) => Load::All(sheet),
+                            None => Load::Read(all),
+                        });
                     }
                     Err(e) => eprintln!("app list unavailable: {e}"),
                 }
@@ -1873,18 +1922,14 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
         bottom: mon.work.bottom - dpi::to_px(BAR_H + 2.0 * EDGE, d),
     };
     let sigma = PANEL_BLUR * d as f32 / dpi::BASE_DPI as f32;
-    let glass = Glass::build(&model.renderer, mon, rect, sigma, GLASS_SATURATION).and_then(|g| {
-        model
-            .renderer
-            .image_from_pixels(&g.crop(rect), d as f32)
-            .ok()
-    });
-    let bg = Glass::build(&model.renderer, mon, rect, 0.0, 1.0).and_then(|g| {
-        model
-            .renderer
-            .image_from_pixels(&g.crop(rect), d as f32)
-            .ok()
-    });
+    let glass = |sigma, saturation| {
+        Glass::build(&model.renderer, None, mon, rect, sigma, saturation)?.image(
+            &model.renderer,
+            rect,
+            d,
+        )
+    };
+    let (glass, bg) = (glass(sigma, GLASS_SATURATION), glass(0.0, 1.0));
     model
         .renderer
         .snapshot(rect.width() as u32, rect.height() as u32, d, path, |c| {

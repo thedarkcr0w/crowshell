@@ -1,9 +1,9 @@
 //! The copies of pictures that Direct2D draws from: one of each [`crate::Image`], made when it
-//! is first drawn, and let go of when it wasn't for a while ([`crate::rest`]).
+//! is first drawn, and let go of when it wasn't for a while ([`crate::rest`]): scrolled away, on another page.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
@@ -21,6 +21,20 @@ pub(crate) struct Copy(Rc<RefCell<Option<Made>>>);
 thread_local! {
     /// This thread's.
     static ALL: RefCell<Vec<Weak<RefCell<Option<Made>>>>> = const { RefCell::new(Vec::new()) };
+    /// When this thread last drew a frame.
+    static FRAMED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// A frame was drawn.
+pub(crate) fn framed() {
+    FRAMED.set(Some(Instant::now()));
+}
+
+/// Lets go of the copies that were in no frame of the last two seconds before the last one.
+pub(crate) fn release_unseen() {
+    if let Some(last) = FRAMED.get() {
+        release(|drawn| drawn + Duration::from_secs(2) < last);
+    }
 }
 
 impl Copy {
@@ -32,14 +46,15 @@ impl Copy {
         Some(m.bitmap.clone())
     }
 
-    pub fn set(&self, target: u64, bitmap: ID2D1Bitmap) {
+    /// `goes`: it may be let go of when it isn't seen.
+    pub fn set(&self, target: u64, bitmap: ID2D1Bitmap, goes: bool) {
         let made = Made {
             target,
             bitmap,
             drawn: Instant::now(),
         };
-        if self.0.replace(Some(made)).is_some() {
-            return; // noted already
+        if self.0.replace(Some(made)).is_some() || !goes {
+            return; // noted already, or not to be
         }
         ALL.with_borrow_mut(|all| {
             if all.len() == all.capacity() {

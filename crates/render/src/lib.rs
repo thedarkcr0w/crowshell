@@ -18,6 +18,7 @@ mod composed;
 mod copies;
 mod display;
 mod edited;
+mod ellipsis;
 mod fontfile;
 mod fonts;
 mod gauge;
@@ -32,7 +33,6 @@ mod outline;
 mod photo;
 mod print;
 mod raster;
-mod rest;
 mod rich;
 pub mod stage;
 mod surface;
@@ -90,6 +90,7 @@ pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use raster::{Pen, Raster, TextLook};
 pub use rich::{RichAlign, RichText, Run};
 pub use surface::Surface;
+pub use target::rest;
 pub use text::TextBlock;
 pub use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD as WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL as WEIGHT_NORMAL,
@@ -309,37 +310,24 @@ impl Renderer {
         ),
         align: Align,
     ) -> Result<TextStyle> {
-        let family = crow_win32::wide(family);
-        let locale = crow_win32::wide("");
-        // SAFETY: both strings are NUL-terminated and outlive the call.
-        let format = unsafe {
-            self.dwrite.CreateTextFormat(
-                windows::core::PCWSTR(family.as_ptr()),
-                fonts,
-                weight,
-                style,
-                stretch,
-                size_dips,
-                windows::core::PCWSTR(locale.as_ptr()),
-            )?
+        let font = Font {
+            family: crow_win32::wide(family),
+            size: size_dips,
+            weight,
+            style,
+            stretch,
+            fonts: fonts.cloned(),
+            align,
         };
+        let format = font.format(&self.dwrite)?;
         let trimming = DWRITE_TRIMMING {
             granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
             delimiter: 0,
             delimiterCount: 0,
         };
+        let sign = ellipsis::Ellipsis::sign(&self.dwrite, font);
         // SAFETY: `format` is a live text format; `trimming` outlives the call.
-        unsafe {
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format.SetTextAlignment(match align {
-                Align::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
-                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            })?;
-            let sign = self.dwrite.CreateEllipsisTrimmingSign(&format).ok();
-            format.SetTrimming(&trimming, sign.as_ref())?;
-        }
+        unsafe { format.SetTrimming(&trimming, &sign)? };
         Ok(TextStyle { format })
     }
 
@@ -402,6 +390,49 @@ impl Renderer {
             Ok(()) => m.widthIncludingTrailingWhitespace,
             Err(_) => 0.0,
         }
+    }
+}
+
+/// What a [`TextStyle`] is made from.
+struct Font {
+    /// NUL-terminated.
+    family: Vec<u16>,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    style: DWRITE_FONT_STYLE,
+    stretch: DWRITE_FONT_STRETCH,
+    /// Where it is, if not among the system's.
+    fonts: Option<IDWriteFontCollection>,
+    align: Align,
+}
+
+impl Font {
+    /// For a single line, centered from top to bottom, not trimmed.
+    fn format(&self, dwrite: &IDWriteFactory) -> Result<IDWriteTextFormat> {
+        let locale = crow_win32::wide("");
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        let format = unsafe {
+            dwrite.CreateTextFormat(
+                windows::core::PCWSTR(self.family.as_ptr()),
+                self.fonts.as_ref(),
+                self.weight,
+                self.style,
+                self.stretch,
+                self.size,
+                windows::core::PCWSTR(locale.as_ptr()),
+            )?
+        };
+        // SAFETY: `format` is a live text format.
+        unsafe {
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetTextAlignment(match self.align {
+                Align::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+        }
+        Ok(format)
     }
 }
 
@@ -470,7 +501,7 @@ pub struct Canvas<'a> {
 }
 
 /// The most that waits, in shapes (8 each) and characters. Every shape that waits is up to
-/// 80 KB; done so often, a frame is drawn no slower (docs/measurements/2026-12-10-ram-apps.md).
+/// 80 KB; done so often, a frame is drawn no slower.
 const MAX_QUEUED: usize = 400;
 
 impl<'a> Canvas<'a> {
@@ -925,6 +956,21 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn copied(&self, p: &Pixels, props: &D2D1_BITMAP_PROPERTIES) -> Option<ID2D1Bitmap> {
+        let size = D2D_SIZE_U {
+            width: p.width,
+            height: p.height,
+        };
+        let pitch = p.width * 4;
+        if p.data.len() != pitch as usize * p.height as usize {
+            return None;
+        }
+        let data = Some(p.data.as_ptr().cast());
+        // SAFETY: live target; `data` is `height` rows of `pitch` bytes (checked above) and,
+        // like the properties, outlives the call, which copies it.
+        unsafe { self.rt.CreateBitmap(size, data, pitch, props) }.ok()
+    }
+
     fn bitmap(&mut self, img: &Image) -> Option<ID2D1Bitmap> {
         self.queue(16);
         if let Some(b) = img.copy.get(self.target_id) {
@@ -935,9 +981,18 @@ impl<'a> Canvas<'a> {
             dpiX: img.dpi,
             dpiY: img.dpi,
         };
-        // SAFETY: live target and WIC bitmap (premultiplied BGRA); `props` outlives the call.
-        let b = unsafe { self.rt.CreateBitmapFromWicBitmap(&img.wic, Some(&props)) }.ok()?;
-        img.copy.set(self.target_id, b.clone());
+        let b = match &img.source {
+            // SAFETY: live target and WIC bitmap (premultiplied BGRA); `props` outlives the
+            // call.
+            image::Source::Wic(wic) => unsafe {
+                self.rt.CreateBitmapFromWicBitmap(wic, Some(&props)).ok()?
+            },
+            image::Source::Kept(sheet, i) => self.copied(&sheet.pixels(*i)?, &props)?,
+            image::Source::Once(p) => self.copied(&p.take()?, &props)?,
+        };
+        // One that can't be made again isn't let go of by itself.
+        let once = matches!(img.source, image::Source::Once(_));
+        img.copy.set(self.target_id, b.clone(), !once);
         Some(b)
     }
 

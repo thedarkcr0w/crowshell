@@ -14,8 +14,9 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgisurface1-getdc>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd>
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use crow_win32::Win;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HMODULE};
@@ -224,18 +225,39 @@ fn device(r: &Renderer, backend: Backend) -> Result<Rc<Device>> {
     Ok(d)
 }
 
-/// Has this thread's devices give back what they keep for the next frame. The GPU's only when
-/// `resting`: while it draws, that would cost it frames.
-pub(crate) fn trim(resting: bool) {
-    let all = DEVICES.with(|d| d.borrow().each_ref().map(Weak::upgrade));
-    for d in all.into_iter().flatten() {
-        if (resting || d.backend == Backend::Software)
-            && let Ok(dxgi) = d.d3d.cast::<IDXGIDevice3>()
-        {
-            // SAFETY: live device of this thread's, between frames.
-            unsafe { dxgi.Trim() };
+/// After this long without a frame, the thread's software device gives back what it only
+/// keeps to draw the next one sooner.
+const REST_MS: u32 = 1500;
+/// A window that is drawn all the time gives it back this often.
+const AT_MOST: Duration = Duration::from_secs(30);
+
+thread_local! {
+    /// When memory was last given back; at first, the first frame.
+    static RESTED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Has the software device of this thread give back the memory it keeps for later, as it does
+/// by itself when nothing was drawn for a moment: 2 MB after a small frame, 5 or more after a
+/// window full of things. The next frame takes a fraction of a millisecond longer.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgidevice3-trim>
+pub fn rest() {
+    RESTED.set(Some(Instant::now()));
+    crate::copies::release_unseen();
+    let Some(d) = DEVICES.with(|d| d.borrow()[slot(Backend::Software)].upgrade()) else {
+        return;
+    };
+    // SAFETY: a live device, used only on this thread, between frames.
+    unsafe {
+        // What was let go of is only freed by this.
+        if let Ok(c) = d.d3d.GetImmediateContext() {
+            c.Flush();
+        }
+        if let Ok(d) = d.d3d.cast::<IDXGIDevice3>() {
+            d.Trim();
         }
     }
+    crow_win32::msg::not_when_quiet();
+    crow_win32::trace::mark("at rest");
 }
 
 /// Whether drawing failed because the device is gone (the driver was updated or reset). The
@@ -439,8 +461,17 @@ impl Target {
             }
             self.rt.EndDraw(None, None)?;
         }
-        crate::rest::later();
         self.kept = matches!(self.output, Output::Copy(..));
+        crate::copies::framed();
+        if self.device.backend == Backend::Software {
+            let rested = RESTED.get().unwrap_or_else(Instant::now);
+            RESTED.set(Some(rested));
+            if rested.elapsed() > AT_MOST {
+                rest();
+            } else {
+                crow_win32::msg::when_quiet(REST_MS, rest);
+            }
+        }
         Ok(())
     }
 
