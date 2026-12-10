@@ -796,7 +796,7 @@ impl State {
     pub fn summary(&self) -> String {
         let n: usize = self.sections.iter().map(|s| s.rows.len()).sum();
         let mut t = format!(
-            "{n} sensors · read in {:.0} ms on a worker · minimum, maximum and average since {}",
+            "{n} sensors · read in {:.0} ms · minimum, maximum and average since {}",
             self.fast_ms, self.since
         );
         if let Some(l) = &self.log {

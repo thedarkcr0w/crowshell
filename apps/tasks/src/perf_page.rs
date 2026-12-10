@@ -37,7 +37,7 @@ pub enum Device {
 }
 
 impl Device {
-    const ALL: [Device; 5] = [
+    pub const ALL: [Device; 5] = [
         Device::Cpu,
         Device::Memory,
         Device::Disk,
@@ -436,7 +436,7 @@ impl Model {
                             big.push((
                                 "Committed",
                                 format!(
-                                    "{:.1} / {}",
+                                    "{:.1}/{}",
                                     x.commit_total as f64 / 1_073_741_824.0,
                                     gb(x.commit_limit)
                                 ),
@@ -554,10 +554,10 @@ impl Model {
                     big.push(("Fan", format!("{f}%")));
                 }
                 if let Some(c) = sn.core_mhz {
-                    big.push(("Core clock", format!("{c} MHz")));
+                    big.push(("Core clock", format!("{} MHz", fmt_int(c.into()))));
                 }
                 if let Some(c) = sn.mem_mhz {
-                    big.push(("Memory clock", format!("{c} MHz")));
+                    big.push(("Memory clock", format!("{} MHz", fmt_int(c.into()))));
                 }
                 let mut small = Vec::new();
                 if let Some(g) = p.gpu_info.first() {
@@ -768,7 +768,10 @@ impl Model {
             Rect::new(x + w * 0.3, body.y + 4.0, w * 0.7, 30.0),
             TEXT,
         );
-        let rows = f.big.len().div_ceil(3).max(1) as f32;
+        // Three figures beside each other, where there is room for them.
+        let half = w * 0.56;
+        let cols = if half / 3.0 < 100.0 { 2 } else { 3 };
+        let rows = f.big.len().div_ceil(cols).max(1) as f32;
         let figures_h = (rows * 52.0).max(f.small.len() as f32 * 22.0) + 8.0;
         let gtop = body.y + 64.0;
         let details_h = self.details_height(d, body.bottom() - gtop - figures_h - 44.0);
@@ -958,22 +961,22 @@ impl Model {
 
         // Figures: large ones in rows of three on the left, the small list on the right.
         let sy = full.bottom() + 30.0;
-        let half = w * 0.56;
-        let colw = half / 3.0;
+        let colw = half / cols as f32;
         for (i, (k, v)) in f.big.iter().enumerate() {
             let r = Rect::new(
-                x + (i % 3) as f32 * colw,
-                sy + (i / 3) as f32 * 52.0,
+                x + (i % cols) as f32 * colw,
+                sy + (i / cols) as f32 * 52.0,
                 colw - 8.0,
                 52.0,
             );
             c.text(&utf16(k), &st.small, Rect::new(r.x, r.y, r.w, 18.0), MUTED);
-            c.text(
-                &utf16(v),
-                &st.stat_value,
-                Rect::new(r.x, r.y + 18.0, r.w, 28.0),
-                TEXT,
-            );
+            let v = utf16(v);
+            // Smaller rather than cut off.
+            let style = match self.renderer.measure(&v, &st.stat_value) > r.w {
+                true => &st.stat_small,
+                false => &st.stat_value,
+            };
+            c.text(&v, style, Rect::new(r.x, r.y + 18.0, r.w, 28.0), TEXT);
         }
         if details_h > 0.0 {
             self.draw_details(c, d, Rect::new(x, sy + figures_h, w, details_h));
@@ -981,11 +984,18 @@ impl Model {
         let sx = x + half + 16.0;
         for (i, (k, v)) in f.small.iter().enumerate() {
             let y = sy + i as f32 * 22.0;
-            c.text(&utf16(k), &st.small, Rect::new(sx, y, 150.0, 22.0), MUTED);
+            let room = x + w - sx;
+            let first = (room - 70.0).clamp(80.0, 150.0);
+            c.text(
+                &utf16(k),
+                &st.small,
+                Rect::new(sx, y, first - 4.0, 22.0),
+                MUTED,
+            );
             c.text(
                 &utf16(v),
                 &st.small,
-                Rect::new(sx + 150.0, y, (x + w - sx - 150.0).max(0.0), 22.0),
+                Rect::new(sx + first, y, (room - first).max(0.0), 22.0),
                 TEXT,
             );
         }
@@ -1034,8 +1044,11 @@ pub fn graph(
         let mut area = line.clone();
         area.push((r.right(), r.bottom()));
         area.push((x0, r.bottom()));
-        c.fill_polygon(&area, color.with_alpha(0.18));
-        c.polyline(&line, *color, 1.4);
+        // The corners of a line that goes up and down stick out.
+        c.clip(r, |c| {
+            c.fill_polygon(&area, color.with_alpha(0.18));
+            c.polyline(&line, *color, 1.4);
+        });
     }
     c.stroke_round_rect(r.inset(0.5, 0.5), 0.0, d.line().with_alpha(0.7), 1.0);
 }

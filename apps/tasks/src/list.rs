@@ -8,7 +8,7 @@ use crow_theme::{ACCENT, FAINT, GREEN, MUTED, RED, TEXT};
 use crate::chrome::{FIELD, HOVER, LAYER_BORDER, PRESSED_BG};
 use crate::sampler::bytes;
 use crate::view::{Item, Line, Page, Sort};
-use crate::{COLS_H, Hit, ICON, Model, NAME_MIN, PANE_W, ROW_H, procs, utf16};
+use crate::{COLS_H, Hit, ICON, LIST_MIN, Model, NAME_MIN, PANE_W, ROW_H, procs, utf16};
 
 /// A column after Name.
 #[derive(Clone, Copy)]
@@ -133,8 +133,10 @@ fn cpu_time(t: u64) -> String {
 
 impl Model {
     /// The pane beside the list, when something is selected.
-    pub fn pane_open(&self) -> bool {
-        self.page.is_list() && self.selected_item().is_some()
+    pub fn pane_open(&self, size: (f32, f32)) -> bool {
+        // The list comes first where there is no room for both.
+        let room = self.body(size).w - PANE_W - 12.0;
+        self.page.is_list() && room >= LIST_MIN && self.selected_item().is_some()
     }
 
     pub fn pane_rect(&self, size: (f32, f32)) -> Rect {
@@ -145,7 +147,7 @@ impl Model {
     /// The list area (headers and rows).
     fn list_rect(&self, size: (f32, f32)) -> Rect {
         let b = self.body(size);
-        let w = if self.pane_open() {
+        let w = if self.pane_open(size) {
             b.w - PANE_W - 12.0
         } else {
             b.w
@@ -248,7 +250,7 @@ impl Model {
     }
 
     pub fn hit_list(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
-        if self.pane_open() {
+        if self.pane_open(size) {
             if let Some((h, _)) = self
                 .pane_controls(size)
                 .into_iter()
@@ -388,7 +390,7 @@ impl Model {
                 MUTED,
             );
         }
-        if self.pane_open() {
+        if self.pane_open(size) {
             self.draw_pane(c, size);
         }
     }
@@ -587,7 +589,7 @@ impl Model {
         let na = |o: Option<String>| o.unwrap_or_else(|| "denied".into());
         let mut facts: Vec<(&str, String)> = Vec::new();
         if single && let Some(r) = row {
-            facts.push(("PID", format!("{}   (parent {})", r.pid, r.parent)));
+            facts.push(("PID", format!("{} (parent {})", r.pid, r.parent)));
             if let Some((pid, user)) = &self.selected_user
                 && *pid == r.pid
             {
@@ -630,8 +632,9 @@ impl Model {
         ));
         facts.push(("Disk now", na(item.io_rate.map(disk))));
         facts.push(("GPU", na(item.gpu.map(pct))));
-        facts.push(("Threads", item.threads.to_string()));
-        facts.push(("Handles", na(item.handles.map(|h| h.to_string()))));
+        let count = |n: u32| crate::chrome::fmt_int(u64::from(n));
+        facts.push(("Threads", count(item.threads)));
+        facts.push(("Handles", na(item.handles.map(count))));
         let controls = self.pane_controls(size);
         let facts_end = controls
             .first()
