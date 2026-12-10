@@ -133,8 +133,8 @@ enum Fix {
     SignIn,
     Unmute(String),
     Louder(String),
-    /// Restarts the services of a case.
-    Services(&'static str),
+    /// Restarts the services of a case, or turns them on.
+    Services(&'static str, bool),
     ClearPrinting,
     RadioOn,
     ClearUpdates,
@@ -167,7 +167,8 @@ impl Fix {
             Fix::SignIn => "Sign in",
             Fix::Unmute(_) => "Unmute",
             Fix::Louder(_) => "Turn up",
-            Fix::Services(_) => "Restart it",
+            Fix::Services(_, false) => "Restart it",
+            Fix::Services(_, true) => "Turn it on",
             Fix::ClearPrinting => "Clear the queue",
             Fix::RadioOn => "Turn on",
             Fix::ClearUpdates => "Clear downloads",
@@ -267,10 +268,23 @@ impl TroublePage {
             found: Vec::new(),
             stop: Arc::default(),
         };
-        Self {
+        let mut p = Self {
             cases: Case::ALL.iter().map(|_| open()).collect(),
             armed: Armed::default(),
+        };
+        // CROWSHELL_SNAPSHOT_TROUBLE=0,1: a snapshot with what these find.
+        let shown = std::env::var("CROWSHELL_SNAPSHOT_TROUBLE").unwrap_or_default();
+        if win.is_none() {
+            for c in shown.split(',').filter_map(|c| c.parse::<usize>().ok()) {
+                if let Some(&case) = Case::ALL.get(c) {
+                    p.start(c, move |r, stop| {
+                        check(case, r, stop);
+                        r.send(Msg::Done(None));
+                    });
+                }
+            }
         }
+        p
     }
 
     /// Starts something of a case's, if nothing of it runs.
@@ -369,14 +383,15 @@ impl Source for TroublePage {
                     }
                     id += 1;
                 }
+                // Set in from the one it is of.
+                let sub = match f.sub.as_str() {
+                    "" => String::new(),
+                    t => format!("      {t}"),
+                };
                 rows.push(
-                    Row::new(
-                        glyph,
-                        format!("     {}", f.title),
-                        format!("      {}", f.sub),
-                    )
-                    .tone(f.tone)
-                    .with(buttons),
+                    Row::new(glyph, format!("     {}", f.title), sub)
+                        .tone(f.tone)
+                        .with(buttons),
                 );
             }
         }
@@ -444,7 +459,6 @@ fn check(c: Case, r: Tell<'_>, stop: &AtomicBool) {
 /// What is wrong with a service, if something is. `runs`: it should be running.
 fn service(name: &str, is: &str, runs: bool, group: &'static str) -> Option<Finding> {
     let all = services::list().unwrap_or_default();
-    let fix = [Fix::Services(group)];
     let Some(s) = all.iter().find(|s| s.name.eq_ignore_ascii_case(name)) else {
         return Some(bad(
             &format!("{is} is missing"),
@@ -457,11 +471,15 @@ fn service(name: &str, is: &str, runs: bool, group: &'static str) -> Option<Find
         return Some(bad(
             &format!("{is} is turned off"),
             "It may never start",
-            &fix,
+            &[Fix::Services(group, true)],
         ));
     }
     if runs && s.state != State::Running {
-        return Some(bad(&format!("{is} is not running"), s.state.label(), &fix));
+        return Some(bad(
+            &format!("{is} is not running"),
+            s.state.label(),
+            &[Fix::Services(group, false)],
+        ));
     }
     None
 }
@@ -701,7 +719,7 @@ fn no_sound(r: Tell<'_>) {
     }
     if fine {
         let sub = "Stops for a moment what plays. Helps when all seems right";
-        let fix = [Fix::Services("sound")];
+        let fix = [Fix::Services("sound", false)];
         found(r, also("Windows' sound service runs", sub, &fix));
     }
 }
@@ -717,7 +735,7 @@ fn printing(r: Tell<'_>) {
             bad(
                 "The printers can't be read",
                 e.message(),
-                &[Fix::Services("print")],
+                &[Fix::Services("print", false)],
             ),
         ),
         Ok(v) if v.is_empty() => {
@@ -779,7 +797,7 @@ fn bluetooth(r: Tell<'_>) {
         Some(f) => found(r, f),
         None => {
             let sub = "Helps when a device doesn't connect any more";
-            let fix = [Fix::Services("bluetooth"), Fix::Go(SEC_BLUETOOTH)];
+            let fix = [Fix::Services("bluetooth", false), Fix::Go(SEC_BLUETOOTH)];
             found(r, also("Windows' Bluetooth service runs", sub, &fix));
         }
     }
@@ -875,12 +893,13 @@ fn store(r: Tell<'_>) {
 fn search(r: Tell<'_>) {
     match service("WSearch", "Windows' search service", true, "search") {
         Some(mut f) => {
+            f.tone = Tone::Warning; // many do without it
             f.sub = "CrowShell's own search works without it, by name only".into();
             found(r, f);
         }
         None => {
             let sub = "It goes on where it was. Helps when new files aren't found";
-            let fix = [Fix::Services("search")];
+            let fix = [Fix::Services("search", false)];
             found(r, also("Windows' search service runs", sub, &fix));
         }
     }
@@ -1146,7 +1165,7 @@ fn mend(fix: &Fix, r: Tell<'_>, stop: &AtomicBool) -> Note {
         ),
         Fix::Unmute(id) => said(sound::set_mute(id, false), "It is not muted any more"),
         Fix::Louder(id) => said(sound::set_level(id, 0.3), "It is louder"),
-        Fix::Services(group) => admin("services", &[group], "It was restarted"),
+        Fix::Services(group, _) => admin("services", &[group], "It runs"),
         Fix::ClearPrinting => admin("clear-printing", &[], "The queue is empty"),
         Fix::RadioOn => said(bluetooth::set_radio(true), "Bluetooth is on"),
         Fix::ClearUpdates => admin("clear-updates", &[], "They were cleared"),

@@ -678,6 +678,7 @@ impl ComputerPage {
             _ => text(CRASH, "DumpFile").unwrap_or_default(),
         };
         let dumps = DUMPS.iter().enumerate();
+        let place = crow_win32::startup::expand_env(&place);
         rows.push(
             Row::new('\u{E7BA}', "What is kept of a crash", place).with(
                 dumps
@@ -1065,7 +1066,11 @@ pub fn job(what: &str, args: &[&str], t: &mut Teller) -> Option<u32> {
         ("workgroup", [n]) if computer::name_fits(n).is_ok() => code(computer::set_workgroup(n)),
         ("describe", [d]) if d.chars().count() <= 48 => code(computer::set_description(d)),
         ("scheduling", [to]) => {
-            let v = if *to == "programs" { 0x26 } else { 0x18 };
+            let v = match *to {
+                "programs" => 0x26,
+                "background" => 0x18,
+                _ => return wrong,
+            };
             code(set_number(PRIORITY, "Win32PrioritySeparation", v))
         }
         ("crash", [name, v]) => {

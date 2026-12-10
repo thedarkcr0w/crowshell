@@ -122,6 +122,7 @@ fn read() -> Option<Known> {
     let mut k = Known::default();
     let r = job::run("restore-list", &[], &AtomicBool::new(false), |l| k.hear(l));
     k.points.reverse(); // the newest first
+    k.drives.sort_by_key(|d| d.letter);
     r.ok().map(|()| k)
 }
 

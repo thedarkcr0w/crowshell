@@ -90,6 +90,15 @@ impl BackupPage {
             view: None,
             history: None,
         };
+        // CROWSHELL_SNAPSHOT_BACKUP=folder: a snapshot with the backup in that place.
+        if let (None, Some(to)) = (win, std::env::var_os("CROWSHELL_SNAPSHOT_BACKUP")) {
+            p.plan.to = Some(to.into());
+            let store = Store::read(&p.plan.root().unwrap_or_default());
+            let date = store.dates.len().saturating_sub(1);
+            let folder = first_fork(&store, date);
+            p.view = Some(View { date, folder });
+            p.store = Some(Arc::new(store));
+        }
         p.look();
         p.side.run(|r| r.send(Msg::History(filehistory::state())));
         p
@@ -391,7 +400,11 @@ impl BackupPage {
             let row = match item.folder {
                 true => {
                     buttons.insert(0, button("Look", id));
-                    let sub = format!("{} files, {}", item.files, size_text(item.size));
+                    let files = match item.files {
+                        1 => "1 file".to_string(),
+                        n => format!("{n} files"),
+                    };
+                    let sub = format!("{files}, {}", size_text(item.size));
                     Row::new('\u{E8B7}', item.name, sub)
                 }
                 false => Row::new('\u{E8A5}', item.name, size_text(item.size)),

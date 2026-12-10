@@ -192,7 +192,9 @@ fn hardware() -> Part {
 
 fn memory() -> Part {
     let mut v: Vec<(String, String)> = Vec::new();
-    for m in smbios::read().map(|b| b.modules).unwrap_or_default() {
+    let modules = smbios::read().map(|b| b.modules).unwrap_or_default();
+    // Slots with nothing in them are left out.
+    for m in modules.into_iter().filter(|m| m.size > 0) {
         let speed = m.configured.or(m.speed);
         let speed = speed.map_or(String::new(), |s| format!(", {s} MT/s"));
         v.push((
