@@ -600,6 +600,12 @@ pub const PAGES: &[(&str, &str, char, &str)] = &[
         "crowshell:crowshell-manage.exe registry",
     ),
     (
+        "Color picker",
+        "color colour pick eyedropper hex rgb screen powertoys win+shift+c crowshell",
+        '\u{EF3C}',
+        "crowshell:crowshell-colors.exe --pick",
+    ),
+    (
         "Control Panel",
         "control panel classic",
         '\u{E713}',

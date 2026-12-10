@@ -355,6 +355,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Start at sign-in", "startup crowshell boot", SEC_DOCK),
     ("Taskbar", "dock replace stock hide", SEC_DOCK),
     ("Run without Explorer", "shell windows desktop", SEC_DOCK),
+    ("Color picker", "eyedropper colour hex rgb pick from screen win shift c powertoys", SEC_DOCK),
     ("Dock display", "which monitor all displays", SEC_DOCK),
     ("Dock position", "taskbar edge top left right bottom side move", SEC_DOCK),
     ("Dock size", "small large icons bigger taskbar", SEC_DOCK),
@@ -557,6 +558,9 @@ mod tests {
             ("view event logs", SEC_TOOLS),
             ("fan speed", SEC_FANS),
             ("intake", SEC_FANS),
+            ("power plan maker", SEC_PLANS),
+            ("core parking", SEC_PLANS),
+            ("color picker", SEC_DOCK),
         ] {
             assert!(find(q).iter().any(|f| f.section == section), "{q}");
             assert_eq!(first(q).map(|f| f.1), Some(section), "{q}: {:?}", first(q));

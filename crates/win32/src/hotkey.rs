@@ -26,7 +26,19 @@ impl HotKey {
     /// Registers `mods` + virtual key `vk` (for example `b'R' as u32`) for `win` with `id`.
     /// Fails if another program already owns the combination.
     pub fn register(win: Win, id: i32, mods: Mods, vk: u32) -> crate::Result<Self> {
-        let mut m = MOD_NOREPEAT;
+        Self::register_as(win, id, mods, vk, false)
+    }
+
+    /// The same for a key that counts again and again while it is held.
+    pub fn register_repeating(win: Win, id: i32, vk: u32) -> crate::Result<Self> {
+        Self::register_as(win, id, Mods::default(), vk, true)
+    }
+
+    fn register_as(win: Win, id: i32, mods: Mods, vk: u32, repeats: bool) -> crate::Result<Self> {
+        let mut m = match repeats {
+            true => HOT_KEY_MODIFIERS(0),
+            false => MOD_NOREPEAT,
+        };
         if mods.ctrl {
             m |= MOD_CONTROL;
         }

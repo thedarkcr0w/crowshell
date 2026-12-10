@@ -2,6 +2,7 @@
 //! shortcuts do with windows, and whether CrowShell starts at sign-in. Saved at once; the
 //! running dock is told ([`crate::tell_dock`]).
 
+use crow_config::colors::{Click, Colors};
 use crow_config::{Combine, DockAlign, DockDisplay, DockSize, DockStyle, Edge, Settings};
 use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::timezone::{self, Zone};
@@ -22,6 +23,11 @@ const COMBINE: usize = 55;
 /// Switches: `SWITCH + index` into [`SWITCHES`].
 const SWITCH: usize = 100;
 const ADD_CLOCK: usize = 200;
+/// What a click of the color picker does, and what it copies.
+const COLOR_CLICK: usize = 60;
+const COLOR_FORMATS: usize = 70;
+const COLORS: usize = 71;
+const COLOR_FORMAT: usize = 500;
 /// Remove a clock.
 const CLOCK: usize = 210;
 /// Add the clock of one of Windows' time zones.
@@ -58,8 +64,9 @@ const TASKBAR: usize = 15;
 const NO_EXPLORER: usize = 16;
 const CLASSIC: usize = 17;
 const END_TASK: usize = 18;
+const COLOR_PICKER: usize = 19;
 
-const SWITCHES: [Switch; 19] = [
+const SWITCHES: [Switch; 20] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -175,6 +182,13 @@ const SWITCHES: [Switch; 19] = [
         sub: "In the menu of an app on the dock, for one that doesn't answer",
         flag: |s| &mut s.end_task,
     },
+    Switch {
+        glyph: '\u{EF3C}',
+        title: "Color picker",
+        sub: "Win+Shift+C picks a color from the screen: click to copy it, Esc to leave, the \
+              wheel to look closer",
+        flag: |s| &mut s.color_picker,
+    },
 ];
 
 pub struct DockPage {
@@ -184,6 +198,8 @@ pub struct DockPage {
     zones: Vec<Zone>,
     adding: bool,
     search: TextBox,
+    /// The formats of colors are shown to choose from.
+    formats: bool,
 }
 
 fn switch(s: &Settings, i: usize) -> Row {
@@ -211,7 +227,42 @@ impl DockPage {
             zones: Vec::new(),
             adding: false,
             search: TextBox::default(),
+            formats: false,
         }
+    }
+
+    fn color_rows(&self, s: &Settings) -> Vec<Row> {
+        let c = Colors::load();
+        let clicks = Click::ALL.iter().enumerate();
+        let clicks =
+            clicks.map(|(i, (v, _, label))| choice(*label, c.click == *v, COLOR_CLICK + i));
+        let mut rows = vec![
+            switch(s, COLOR_PICKER),
+            Row::new(
+                '\u{E8B0}',
+                "A click",
+                "The middle button always keeps picking",
+            )
+            .with(clicks.collect()),
+            Row::new('\u{E8C8}', "It is copied as", "").with(vec![
+                button("All formats and colors", COLORS),
+                choice(&c.format, self.formats, COLOR_FORMATS),
+            ]),
+        ];
+        if self.formats {
+            let all = c.formats().enumerate();
+            rows.extend(all.map(|(i, f)| Row::pick(f.0, f.0 == c.format, COLOR_FORMAT + i)));
+        }
+        rows
+    }
+
+    /// The color picker's own settings, which it reads each time.
+    fn change_colors(f: impl FnOnce(&mut Colors)) -> Note {
+        let mut c = Colors::load();
+        f(&mut c);
+        let r = c.save();
+        r.err()
+            .map(|e| (format!("Couldn't save the settings: {e}"), true))
     }
 
     /// Adds or removes this user's sign-in entry, which runs the dock's supervisor
@@ -403,6 +454,7 @@ impl Source for DockPage {
                     switch(&s, END_TASK),
                 ],
             ),
+            Group::new("Colors", self.color_rows(&s)),
             Group::new(
                 "CrowShell",
                 vec![sign_in, switch(&s, TASKBAR), switch(&s, NO_EXPLORER)],
@@ -422,6 +474,22 @@ impl Source for DockPage {
                     self.zones = timezone::zones();
                 }
                 return None;
+            }
+            COLORS => return crate::open_ours("crowshell-colors.exe"),
+            COLOR_FORMATS => {
+                self.formats = !self.formats;
+                return None;
+            }
+            id if (COLOR_FORMAT..ZONE).contains(&id) => {
+                self.formats = false;
+                return Self::change_colors(|c| {
+                    let name = c.formats().nth(id - COLOR_FORMAT).map(|f| f.0.to_string());
+                    c.format = name.unwrap_or_default();
+                });
+            }
+            id if (COLOR_CLICK..COLOR_FORMATS).contains(&id) => {
+                let click = Click::ALL.get(id - COLOR_CLICK)?.0;
+                return Self::change_colors(|c| c.click = click);
             }
             id if id >= ZONE => {
                 let z = self.zones.get(id - ZONE)?;

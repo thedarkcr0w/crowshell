@@ -205,6 +205,8 @@ fn watch(asked: &Receiver<()>, reply: &Reply<Readout>) {
 
 enum Found {
     Read(GUID, Vec<Section>, String),
+    /// Values were written.
+    Wrote,
     /// What was written didn't take: read it again.
     Again(GUID),
     /// The plans may be others now.
@@ -232,6 +234,8 @@ pub struct Maker {
     read: HashMap<GUID, (Vec<Section>, String)>,
     /// Being read.
     reading: HashSet<GUID>,
+    /// What is still to be written is shown already: what is read meanwhile is old.
+    writes: usize,
     /// Kept as they were before they were changed.
     kept: HashSet<GUID>,
     /// The plan that is shown.
@@ -333,6 +337,7 @@ impl Maker {
             plans: Vec::new(),
             read: HashMap::new(),
             reading: HashSet::new(),
+            writes: 0,
             kept: HashSet::new(),
             plan: None,
             tab: Tab::Settings,
@@ -593,6 +598,7 @@ impl Maker {
     /// Writes values to Windows, after what there was is kept.
     fn send(&mut self, plan: GUID, values: Vec<Value>, keep: Option<String>) {
         let p = self.power.clone();
+        self.writes += 1;
         self.job(move |r| {
             if let Some(t) = keep {
                 p.keep(&plan, &t);
@@ -601,6 +607,7 @@ impl Maker {
                 r.send(Found::Again(plan));
                 r.send(Found::Done(failed("Not changed", &e)));
             }
+            r.send(Found::Wrote);
         });
     }
 
@@ -1178,11 +1185,11 @@ impl Source for Maker {
             match f {
                 Found::Read(plan, sections, about) => {
                     self.reading.remove(&plan);
-                    // What is still to be written is already shown.
-                    if self.jobs.is_empty() || !self.read.contains_key(&plan) {
+                    if self.writes == 0 || !self.read.contains_key(&plan) {
                         self.read.insert(plan, (sections, about));
                     }
                 }
+                Found::Wrote => self.writes -= 1,
                 Found::Again(plan) => self.read_again(plan),
                 Found::Plans => self.look(),
                 Found::Made(plan) => {
@@ -1293,7 +1300,7 @@ impl Maker {
             }),
             HOURS => self.hours.focus = Some(0),
             SET_HOURS => return self.set_hours(),
-            id if id >= RULE && id < RULE + 4 => {
+            id if (RULE..RULE + 4).contains(&id) => {
                 let i = id - RULE;
                 self.rule = (self.rule != Some(i)).then_some(i);
             }

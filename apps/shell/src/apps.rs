@@ -72,6 +72,11 @@ fn current(path: String) -> String {
 }
 
 impl Apps {
+    /// The programs that have windows, on every desktop.
+    pub fn programs(&self) -> impl Iterator<Item = &str> {
+        self.paths.values().flatten().map(String::as_str)
+    }
+
     /// Regroups after the window list changed.
     pub fn rebuild(&mut self, list: &WindowList) {
         let all = || {

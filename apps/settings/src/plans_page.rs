@@ -6,7 +6,7 @@
 //! at once; making a plan and the rules are rows. What is drawn is a list of [`Shape`]s, which
 //! clicks look things up in too.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER, SELECTED};
@@ -238,6 +238,8 @@ pub struct PlansPage {
     pane_far: Cell<f32>,
     /// Where the mouse was last.
     mouse: Cell<(f32, f32)>,
+    /// The last frame and where it was: what is clicked is what was seen.
+    seen: RefCell<Option<(Rect, Vec<Shape>)>>,
 }
 
 /// Where things are.
@@ -263,6 +265,7 @@ impl PlansPage {
             pane_scroll: 0.0,
             pane_far: Cell::new(0.0),
             mouse: Cell::new((0.0, 0.0)),
+            seen: RefCell::new(None),
         })
     }
 
@@ -1214,7 +1217,10 @@ impl Page for PlansPage {
 
     fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
         self.mouse.set((x, y));
-        let found = at(&self.all(area, None), x, y);
+        let found = match &*self.seen.borrow() {
+            Some((of, shapes)) if *of == area => at(shapes, x, y),
+            _ => at(&self.all(area, None), x, y),
+        };
         match (found, self.drawn()) {
             (None, false) => self.list.hit(self.list_area(area), x, y),
             (found, _) => found,
@@ -1283,7 +1289,9 @@ impl Page for PlansPage {
     }
 
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {
-        paint(c, &self.st, &self.all(area, hover));
+        let shapes = self.all(area, hover);
+        paint(c, &self.st, &shapes);
+        *self.seen.borrow_mut() = Some((area, shapes));
         if !self.drawn() {
             ListPage::draw(&self.list, c, r, self.list_area(area), view, hover);
         }

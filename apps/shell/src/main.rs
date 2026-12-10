@@ -36,6 +36,7 @@ mod appear;
 mod apps;
 mod arrange;
 mod autohide;
+mod autoplan;
 mod banner;
 mod batteries;
 mod calc;
@@ -505,6 +506,7 @@ struct App {
     /// Drives and phones that are in, and what is done about new ones.
     plugged: plugged::Plugged,
     batteries: batteries::Watch,
+    auto_plan: autoplan::AutoPlan,
     /// Night light's strength now, 0 to 1.
     night: f32,
     /// Whether Night light's hours were on at the last look; `None` before the first.
@@ -630,6 +632,7 @@ impl App {
             banner: None,
             plugged: Default::default(),
             batteries: Default::default(),
+            auto_plan: Default::default(),
             night: 0.0,
             night_hours: None,
             window_drag: None,
@@ -689,6 +692,9 @@ impl App {
             .map(|b| (self.shape.room(b, self.d(win)), self.hdr_on(self.mon)));
         self.dock.refresh_apps(self.d(win), room);
         self.count_starts();
+        if !self.settings.power.apps.is_empty() {
+            self.check_plan();
+        }
     }
 
     /// Counts the programs that were started since the last look, for the list of the classic
@@ -936,6 +942,7 @@ impl App {
         self.apply_desktop();
         self.correct_colors();
         self.check_night(win);
+        self.start_plans();
         if self.explorer && self.settings.without_explorer {
             let since = crow_win32::session::signed_in_for().unwrap_or(CLOSE_AFTER_SIGN_IN);
             let wait = CLOSE_AFTER_SIGN_IN.saturating_sub(since).as_millis() as u32;
@@ -1144,6 +1151,7 @@ impl App {
     fn apply_win_key(&mut self, win: Win) {
         let want = self.settings.win_key && self.launcher.is_some();
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
+        crow_win32::winkey::set_color_picker(self.settings.color_picker);
         match (&self.win_key, want) {
             (None, true) => match crow_win32::winkey::WinKey::start(win, NOTIFY_WINKEY) {
                 Ok(k) => {
@@ -2547,9 +2555,11 @@ impl App {
         self.apply_pc_info(win);
         self.apply_tray_host(win);
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
+        crow_win32::winkey::set_color_picker(self.settings.color_picker);
         self.apply_tricks(win);
         self.apply_multitask(win);
         self.apply_snapping(win);
+        self.check_plan();
         if old.dock_display != self.settings.dock_display
             || old.all_displays != self.settings.all_displays
             || old.replace_taskbar != self.settings.replace_taskbar
@@ -2968,6 +2978,7 @@ impl App {
         }
         self.fullscreen = now;
         self.apply_fullscreen(win);
+        self.check_plan();
     }
 
     /// Follows the window in front, to hear that it goes fullscreen while it stays there
@@ -4341,6 +4352,7 @@ impl WindowHandler for App {
                     Some(Action::Run) => self.toggle_run(win),
                     Some(Action::Screenshot) => self.screenshot(win),
                     Some(Action::Emoji) => self.toggle_emoji(win),
+                    Some(Action::ColorPicker) => companion("crowshell-colors.exe --pick", ""),
                     Some(Action::ShowDesktop) => self.show_desktop(),
                     Some(Action::MinimizeAll) => {
                         self.desktop_shown = None;
@@ -4567,6 +4579,7 @@ impl WindowHandler for App {
             WM_TIMER if m.wparam == TIMER_CLOCK => {
                 self.update_clock(win);
                 self.note_places();
+                self.check_plan();
                 // A desktop that crashed comes back. Without one, the next Explorer window
                 // another app opens would make Explorer the shell.
                 if !self.explorer && !self.calling_explorer {
@@ -4606,9 +4619,13 @@ impl WindowHandler for App {
                     }
                     self.update_clock(win);
                 }
+                if m.wparam == PBT_APMPOWERSTATUSCHANGE as usize {
+                    self.check_plan();
+                }
                 None
             }
             WM_DESTROY => {
+                self.end_plans();
                 if self.night > 0.0 {
                     crow_win32::nightlight::set(0.0);
                 }

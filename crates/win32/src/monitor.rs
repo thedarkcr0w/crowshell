@@ -207,6 +207,13 @@ pub fn containing(x: i32, y: i32) -> Option<MonitorRects> {
     rects(h).map(|(m, _)| m)
 }
 
+/// Moves the mouse pointer.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setcursorpos>
+pub fn set_cursor(x: i32, y: i32) {
+    // SAFETY: plain values.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) };
+}
+
 /// The cursor's position on the virtual screen, physical pixels.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcursorpos>
 pub fn cursor() -> Option<(i32, i32)> {
