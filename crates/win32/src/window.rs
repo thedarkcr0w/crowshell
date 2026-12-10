@@ -122,7 +122,11 @@ impl WindowClass {
         // SAFETY: `wc` and the class name buffer are valid for the call; the name is copied.
         let atom = unsafe { RegisterClassExW(&wc) };
         if atom == 0 {
-            return Err(crate::Error::from_thread());
+            let e = crate::Error::from_thread();
+            // Registered before in this process, with this same window procedure.
+            if e.code() != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                return Err(e);
+            }
         }
         Ok(Self { name, hinstance })
     }

@@ -1,0 +1,284 @@
+//! How folders are shown: the view, the columns, groups and habits. Kept in
+//! `%LOCALAPPDATA%\CrowShell\files-options` (key = value; what can't be read is left at its
+//! default).
+
+use std::path::PathBuf;
+
+use crate::listing::Sort;
+
+/// How a folder's contents are drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewMode {
+    ExtraLarge,
+    Large,
+    Medium,
+    List,
+    Tiles,
+    Details,
+    Content,
+}
+
+impl ViewMode {
+    /// From the biggest to the smallest, as Ctrl+wheel goes through them.
+    pub const ALL: [ViewMode; 7] = [
+        ViewMode::ExtraLarge,
+        ViewMode::Large,
+        ViewMode::Medium,
+        ViewMode::Tiles,
+        ViewMode::Content,
+        ViewMode::Details,
+        ViewMode::List,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ViewMode::ExtraLarge => "Extra large icons",
+            ViewMode::Large => "Large icons",
+            ViewMode::Medium => "Medium icons",
+            ViewMode::List => "List",
+            ViewMode::Tiles => "Tiles",
+            ViewMode::Details => "Details",
+            ViewMode::Content => "Content",
+        }
+    }
+
+    /// One thing a line, all across.
+    pub fn rows(self) -> bool {
+        matches!(self, ViewMode::Details | ViewMode::Content)
+    }
+
+    pub fn row_h(self) -> f32 {
+        match self {
+            ViewMode::Content => 60.0,
+            _ => 32.0,
+        }
+    }
+
+    /// How big a tile is.
+    pub fn tile(self) -> (f32, f32) {
+        match self {
+            ViewMode::ExtraLarge => (264.0, 264.0),
+            ViewMode::Large => (184.0, 188.0),
+            ViewMode::List => (252.0, 30.0),
+            ViewMode::Tiles => (272.0, 68.0),
+            _ => (132.0, 132.0),
+        }
+    }
+
+    /// How big the picture in it is.
+    pub fn thumb(self) -> f32 {
+        match self {
+            ViewMode::ExtraLarge => 216.0,
+            ViewMode::Large => 144.0,
+            ViewMode::Medium => 88.0,
+            ViewMode::Tiles => 48.0,
+            ViewMode::Content => 44.0,
+            ViewMode::List | ViewMode::Details => 20.0,
+        }
+    }
+
+    /// Pictures of what is in the files, instead of their type's icon.
+    pub fn pictures(self) -> bool {
+        !matches!(self, ViewMode::List | ViewMode::Details)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    Off,
+    Name,
+    Type,
+    Changed,
+    Size,
+}
+
+impl Group {
+    pub const ALL: [(Group, &'static str); 5] = [
+        (Group::Off, "None"),
+        (Group::Name, "Name"),
+        (Group::Type, "Type"),
+        (Group::Changed, "Date modified"),
+        (Group::Size, "Size"),
+    ];
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Options {
+    /// For folders opened from now on.
+    pub view: ViewMode,
+    /// The columns after the name.
+    pub columns: Vec<Sort>,
+    pub group: Group,
+    pub folders_first: bool,
+    /// Names with their extensions.
+    pub extensions: bool,
+    /// Typing goes to the file of that name, instead of filtering.
+    pub jump: bool,
+    pub checkboxes: bool,
+    /// A strip at the bottom says more about what is selected.
+    pub strip: bool,
+    /// How big folders are, in the Size column.
+    pub folder_sizes: bool,
+    /// One click opens.
+    pub single_click: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            view: ViewMode::Details,
+            columns: vec![Sort::Modified, Sort::Type, Sort::Size],
+            group: Group::Off,
+            folders_first: true,
+            extensions: true,
+            jump: false,
+            checkboxes: false,
+            strip: false,
+            folder_sizes: false,
+            single_click: false,
+        }
+    }
+}
+
+/// The switches: what each says, and more about it.
+pub const SWITCHES: [(&str, &str); 7] = [
+    (
+        "Folders first",
+        "Folders come before files, however they are sorted.",
+    ),
+    (
+        "File name extensions",
+        "\u{201C}Letter.docx\u{201D} instead of \u{201C}Letter\u{201D}.",
+    ),
+    (
+        "Details strip",
+        "At the bottom: a picture of what is selected, and what there is to know about it.",
+    ),
+    (
+        "Folder sizes",
+        "The Size column says how big folders are, too. It takes a moment.",
+    ),
+    (
+        "Check boxes",
+        "Tick files to select them, without holding Ctrl.",
+    ),
+    (
+        "Open with one click",
+        "Instead of two. Ctrl+click and the check boxes select.",
+    ),
+    (
+        "Typing finds a file",
+        "It selects the one whose name begins so. Otherwise it filters the folder.",
+    ),
+];
+
+impl Options {
+    pub fn switch(&mut self, i: usize) -> Option<&mut bool> {
+        Some(match i {
+            0 => &mut self.folders_first,
+            1 => &mut self.extensions,
+            2 => &mut self.strip,
+            3 => &mut self.folder_sizes,
+            4 => &mut self.checkboxes,
+            5 => &mut self.single_click,
+            6 => &mut self.jump,
+            _ => return None,
+        })
+    }
+
+    pub fn is_on(&self, i: usize) -> bool {
+        self.clone().switch(i).is_some_and(|b| *b)
+    }
+
+    fn file() -> Option<PathBuf> {
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("CrowShell");
+        Some(dir.join("files-options"))
+    }
+
+    pub fn load() -> Self {
+        let text = Self::file().and_then(|f| std::fs::read_to_string(f).ok());
+        Self::parse(&text.unwrap_or_default())
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let f = Self::file().ok_or_else(|| std::io::Error::other("no folder for it"))?;
+        if let Some(dir) = f.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = f.with_extension("tmp");
+        std::fs::write(&tmp, self.text())?;
+        std::fs::rename(tmp, f)
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut o = Self::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            match k {
+                "view" => {
+                    let mut all = ViewMode::ALL.into_iter();
+                    o.view = all.find(|m| m.title() == v).unwrap_or(o.view);
+                }
+                "group" => {
+                    let mut all = Group::ALL.into_iter();
+                    o.group = all.find(|g| g.1 == v).map_or(o.group, |g| g.0);
+                }
+                "columns" => {
+                    let names = v.split(',').map(str::trim);
+                    o.columns = names.filter_map(Sort::named).collect();
+                    o.columns.retain(|c| *c != Sort::Name);
+                }
+                _ => {
+                    let i = SWITCHES.iter().position(|(name, _)| *name == k);
+                    if let Some(b) = i.and_then(|i| o.switch(i)) {
+                        *b = v == "yes";
+                    }
+                }
+            }
+        }
+        o
+    }
+
+    fn text(&self) -> String {
+        let group = Group::ALL.iter().find(|g| g.0 == self.group);
+        let columns: Vec<&str> = self.columns.iter().map(|c| c.title()).collect();
+        let mut t = format!(
+            "view = {}\ngroup = {}\ncolumns = {}\n",
+            self.view.title(),
+            group.map_or("", |g| g.1),
+            columns.join(", ")
+        );
+        for (i, (name, _)) in SWITCHES.iter().enumerate() {
+            let on = if self.is_on(i) { "yes" } else { "no" };
+            t.push_str(&format!("{name} = {on}\n"));
+        }
+        t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_there_and_back() {
+        let mut o = Options::default();
+        assert_eq!(Options::parse(&o.text()), o);
+        o.view = ViewMode::Large;
+        o.group = Group::Changed;
+        o.columns = vec![Sort::Size, Sort::Owner];
+        for i in 0..SWITCHES.len() {
+            let b = o.switch(i).unwrap();
+            *b = !*b;
+        }
+        assert_eq!(Options::parse(&o.text()), o);
+        let odd = "view = Nonsense\ncolumns = Name, Bogus, Size\njunk\nFolders first = no\n";
+        let o = Options::parse(odd);
+        assert_eq!(o.view, ViewMode::Details);
+        assert_eq!(o.columns, [Sort::Size]);
+        assert!(!o.folders_first && o.extensions);
+    }
+}

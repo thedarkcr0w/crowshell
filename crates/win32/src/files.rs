@@ -195,14 +195,23 @@ pub fn link_target(lnk: &std::path::Path) -> Option<std::path::PathBuf> {
     (n > 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])))
 }
 
-/// Lets the user choose a folder. Blocks, and runs a message loop of its own: call it on a
-/// worker thread with a COM apartment. `None` when nothing was chosen.
+/// Lets the user choose a folder, in a window of CrowShell's Files ([`crate::filesapp::pick`]
+/// can do more), or where that is missing, in Windows' own. Blocks, and may run a message loop
+/// of its own: call it on a worker thread with a COM apartment. `None` when nothing was chosen.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileopendialog>
 pub fn pick_folder(title: &str) -> Option<String> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Shell::{
         FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
     };
+    let ours = crate::filesapp::Picker {
+        title: title.into(),
+        ..Default::default()
+    };
+    if let Ok(chosen) = crate::filesapp::pick(&ours) {
+        let first = chosen.into_iter().next();
+        return first.map(|p| p.to_string_lossy().into_owned());
+    }
     let title = crate::wide(title);
     // SAFETY: COM is initialized on this thread; the title is NUL-terminated and outlives the
     // call; the returned string is CoTaskMemAlloc'd, read once and freed once.
@@ -451,6 +460,8 @@ pub struct DirEntry<'a> {
     pub name: &'a [u16],
     /// End of file in bytes (0 for folders).
     pub size: u64,
+    /// Bytes it takes up on the disk.
+    pub allocated: u64,
     /// `FILE_ATTRIBUTE_*` bits.
     pub attributes: u32,
     /// Last write time, in 100 ns units since 1601 (FILETIME), UTC.
@@ -560,6 +571,7 @@ impl DirReader {
                     f(DirEntry {
                         name,
                         size: info.EndOfFile.max(0) as u64,
+                        allocated: info.AllocationSize.max(0) as u64,
                         attributes: info.FileAttributes,
                         modified: info.LastWriteTime,
                     });

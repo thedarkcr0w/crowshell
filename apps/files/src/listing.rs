@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 
 pub use crow_win32::files::natural;
 
+use crate::options::Group;
+
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 /// 100 ns intervals between 1601-01-01 (file time epoch) and 1970-01-01.
 const UNIX_TO_FILETIME: u64 = 116_444_736_000_000_000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Entry {
     pub name: String,
     pub name_lower: String,
@@ -20,6 +22,10 @@ pub struct Entry {
     pub size: Option<u64>,
     /// Last write as a file time (100 ns since 1601, UTC).
     pub modified: Option<u64>,
+    pub created: Option<u64>,
+    pub opened: Option<u64>,
+    /// `FILE_ATTRIBUTE_*`.
+    pub attrs: u32,
     pub hidden: bool,
 }
 
@@ -36,12 +42,68 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// What is in a column, and what the list can be sorted by.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Sort {
     Name,
     Modified,
     Type,
     Size,
+    Created,
+    Opened,
+    Attributes,
+    Dimensions,
+    Length,
+    Owner,
+}
+
+impl Sort {
+    /// All of them but the name, which is always there.
+    pub const COLUMNS: [Sort; 9] = [
+        Sort::Modified,
+        Sort::Type,
+        Sort::Size,
+        Sort::Created,
+        Sort::Opened,
+        Sort::Attributes,
+        Sort::Dimensions,
+        Sort::Length,
+        Sort::Owner,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Sort::Name => "Name",
+            Sort::Modified => "Date modified",
+            Sort::Type => "Type",
+            Sort::Size => "Size",
+            Sort::Created => "Date created",
+            Sort::Opened => "Last opened",
+            Sort::Attributes => "Attributes",
+            Sort::Dimensions => "Dimensions",
+            Sort::Length => "Length",
+            Sort::Owner => "Owner",
+        }
+    }
+
+    pub fn named(title: &str) -> Option<Self> {
+        let mut all = Self::COLUMNS.into_iter();
+        all.find(|c| c.title() == title)
+    }
+
+    /// It takes a moment to find out ([`crate::facts`]).
+    pub fn slow(self) -> bool {
+        matches!(self, Sort::Dimensions | Sort::Length | Sort::Owner)
+    }
+
+    pub fn width(self) -> f32 {
+        match self {
+            Sort::Modified | Sort::Created | Sort::Opened | Sort::Type => 170.0,
+            Sort::Attributes | Sort::Length => 90.0,
+            Sort::Dimensions | Sort::Owner => 120.0,
+            Sort::Name | Sort::Size => 100.0,
+        }
+    }
 }
 
 /// Reads a folder. Entries that cannot be read (permissions) are skipped; hidden and system
@@ -57,6 +119,10 @@ pub fn read(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             continue;
         }
         let name = e.file_name().to_string_lossy().into_owned();
+        // A file that is still being copied.
+        if name.ends_with(crate::transfer::PART) && !show_hidden {
+            continue;
+        }
         let is_dir = meta.is_dir();
         out.push(Entry {
             name_lower: name.to_lowercase(),
@@ -68,40 +134,143 @@ pub fn read(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
                 let since = t.duration_since(std::time::UNIX_EPOCH).ok()?;
                 Some(since.as_nanos() as u64 / 100 + UNIX_TO_FILETIME)
             }),
+            created: Some(meta.creation_time()).filter(|t| *t > 0),
+            opened: Some(meta.last_access_time()).filter(|t| *t > 0),
+            attrs,
             hidden,
         });
     }
     Ok(out)
 }
 
-/// Indices of `entries` matching `query` (substring of the name), sorted with folders first.
-/// `type_of` gives the type text used by [`Sort::Type`].
+/// How a list is put in order.
+pub struct Order {
+    pub sort: Sort,
+    pub descending: bool,
+    pub folders_first: bool,
+    pub group: Group,
+}
+
+/// The group an entry is in: which comes first, and what it is called.
+pub fn group_of(e: &Entry, group: Group, kind: &str, now: u64) -> (i64, String) {
+    const DAY: u64 = 864_000_000_000;
+    match group {
+        Group::Off => (0, String::new()),
+        Group::Name => {
+            let c = e.name.chars().next().unwrap_or(' ');
+            match c.to_uppercase().next() {
+                Some(c) if c.is_alphabetic() => (c as i64, c.to_string()),
+                Some(c) if c.is_ascii_digit() => (1, "0 to 9".into()),
+                _ => (2, "Other".into()),
+            }
+        }
+        Group::Type => (i64::from(!e.is_dir), kind.to_string()),
+        Group::Changed => {
+            let Some(t) = e.modified else {
+                return (9, "Unknown".into());
+            };
+            // Days that begin at midnight here.
+            let day = |t: u64| {
+                let l = crow_win32::clock::from_file_time(t)?;
+                let minutes = u64::from(l.hour()) * 60 + u64::from(l.minute());
+                Some(t.saturating_sub(minutes * 600_000_000))
+            };
+            let (Some(today), Some(then)) = (day(now), day(t)) else {
+                return (9, "Unknown".into());
+            };
+            // Half a day for the hour that summer time adds or takes.
+            let ago = (today + DAY / 2).saturating_sub(then) / DAY;
+            let names = [
+                (0, "Today"),
+                (1, "Yesterday"),
+                (6, "Earlier this week"),
+                (13, "Last week"),
+                (31, "This month or last"),
+                (365, "This year or last"),
+            ];
+            match names.iter().enumerate().find(|(_, (n, _))| ago <= *n) {
+                Some((i, (_, name))) => (i as i64, (*name).into()),
+                None => (8, "A long time ago".into()),
+            }
+        }
+        Group::Size => {
+            if e.is_dir {
+                return (-1, "Folders".into());
+            }
+            let sizes = [
+                (0, "Empty"),
+                (16 << 10, "Tiny (up to 16 KB)"),
+                (1 << 20, "Small (up to 1 MB)"),
+                (128 << 20, "Medium (up to 128 MB)"),
+                (1 << 30, "Large (up to 1 GB)"),
+            ];
+            let n = e.size.unwrap_or(0);
+            match sizes.iter().enumerate().find(|(_, (m, _))| n <= *m) {
+                Some((i, (_, name))) => (i as i64, (*name).into()),
+                None => (6, "Huge (over 1 GB)".into()),
+            }
+        }
+    }
+}
+
+/// Indices of `entries` matching `query` (substring of the name), in order. `text_of` gives
+/// what a column says of an entry, for those that are sorted by that.
 pub fn view(
     entries: &[Entry],
     query: &str,
-    sort: Sort,
-    descending: bool,
-    type_of: impl Fn(&Entry) -> String,
+    order: &Order,
+    text_of: impl Fn(&Entry, Sort) -> String,
 ) -> Vec<usize> {
     let q = query.trim().to_lowercase();
     let mut v: Vec<usize> = (0..entries.len())
         .filter(|&i| q.is_empty() || entries[i].name_lower.contains(&q))
         .collect();
+    let now = now();
+    let groups: Vec<(i64, String)> = match order.group {
+        Group::Off => Vec::new(),
+        g => entries
+            .iter()
+            .map(|e| group_of(e, g, &text_of(e, Sort::Type), now))
+            .collect(),
+    };
     v.sort_by(|&a, &b| {
         let (ea, eb) = (&entries[a], &entries[b]);
-        let folders_first = eb.is_dir.cmp(&ea.is_dir);
-        let o = match sort {
+        let grouped = match groups.as_slice() {
+            [] => std::cmp::Ordering::Equal,
+            g => g[a].cmp(&g[b]),
+        };
+        let folders_first = match order.folders_first {
+            true => eb.is_dir.cmp(&ea.is_dir),
+            false => std::cmp::Ordering::Equal,
+        };
+        let o = match order.sort {
             Sort::Name => natural(&ea.name_lower, &eb.name_lower),
             Sort::Modified => ea.modified.cmp(&eb.modified),
-            Sort::Type => type_of(ea).cmp(&type_of(eb)),
-            Sort::Size => ea.size.cmp(&eb.size),
+            Sort::Created => ea.created.cmp(&eb.created),
+            Sort::Opened => ea.opened.cmp(&eb.opened),
+            Sort::Size => {
+                let size = |e: &Entry| match e.size {
+                    Some(n) => Some(n),
+                    // A folder whose size is known.
+                    None => text_of(e, Sort::Size).parse().ok(),
+                };
+                size(ea).cmp(&size(eb))
+            }
+            by => natural(&text_of(ea, by), &text_of(eb, by)),
         };
-        let o = if descending { o.reverse() } else { o };
-        folders_first
+        let o = if order.descending { o.reverse() } else { o };
+        grouped
+            .then(folders_first)
             .then(o)
             .then_with(|| natural(&ea.name_lower, &eb.name_lower))
     });
     v
+}
+
+/// Now, as a file time.
+pub fn now() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_nanos() as u64 / 100 + UNIX_TO_FILETIME)
 }
 
 /// Explorer-style size: whole kilobytes, rounded up ("1 KB" for 1 byte), then MB and GB.
@@ -116,7 +285,8 @@ pub fn size_text(bytes: u64) -> String {
     }
 }
 
-fn group(n: u64) -> String {
+/// A number with separators ("1,234").
+pub fn group(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -140,8 +310,43 @@ mod tests {
             is_dir: dir,
             size: (!dir).then_some(size),
             modified: Some(modified),
-            hidden: false,
+            ..Default::default()
         }
+    }
+
+    fn by(sort: Sort, descending: bool) -> Order {
+        Order {
+            sort,
+            descending,
+            folders_first: true,
+            group: Group::Off,
+        }
+    }
+
+    #[test]
+    fn groups_and_folders_among_files() {
+        let v = vec![
+            e("b.txt", false, 5, 1),
+            e("a", true, 0, 1),
+            e("c.bin", false, 5 << 20, 1),
+        ];
+        let mut o = by(Sort::Name, true);
+        o.folders_first = false;
+        let names = |o: &Order| -> Vec<&str> {
+            let all = view(&v, "", o, |_, _| String::new());
+            all.into_iter().map(|i| v[i].name.as_str()).collect()
+        };
+        assert_eq!(names(&o), ["c.bin", "b.txt", "a"]);
+        o.group = Group::Size;
+        o.descending = false;
+        assert_eq!(names(&o), ["a", "b.txt", "c.bin"]);
+        let t = now();
+        let of = |t2: u64| group_of(&e("x", false, 1, t2), Group::Changed, "", t).1;
+        assert_eq!(of(t), "Today");
+        const DAY: u64 = 864_000_000_000;
+        assert_eq!(of(t - DAY), "Yesterday");
+        assert_eq!(of(t - 1000 * DAY), "A long time ago");
+        assert_eq!(group_of(&v[0], Group::Name, "", t).1, "B");
     }
 
     #[test]
@@ -152,7 +357,7 @@ mod tests {
             e("Zeta", true, 0, 1),
             e("alpha", true, 0, 1),
         ];
-        let order = view(&v, "", Sort::Name, false, |_| String::new());
+        let order = view(&v, "", &by(Sort::Name, false), |_, _| String::new());
         let names: Vec<&str> = order.iter().map(|&i| v[i].name.as_str()).collect();
         assert_eq!(names, ["alpha", "Zeta", "file2.txt", "file10.txt"]);
     }
@@ -164,11 +369,11 @@ mod tests {
             e("big.bin", false, 9000, 1),
             e("dir", true, 0, 1),
         ];
-        let order = view(&v, "", Sort::Size, true, |_| String::new());
+        let order = view(&v, "", &by(Sort::Size, true), |_, _| String::new());
         assert_eq!(v[order[0]].name, "dir");
         assert_eq!(v[order[1]].name, "big.bin");
         assert_eq!(
-            view(&v, "BIG", Sort::Name, false, |_| String::new()).len(),
+            view(&v, "BIG", &by(Sort::Name, false), |_, _| String::new()).len(),
             1
         );
     }

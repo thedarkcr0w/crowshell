@@ -29,6 +29,14 @@ impl Icon {
         }
     }
 
+    /// Takes over an icon Windows made for us.
+    pub(crate) fn owned(handle: HICON) -> Self {
+        Self {
+            handle,
+            owned: true,
+        }
+    }
+
     /// The raw handle, for `crow-render`'s reviewed FFI.
     pub fn raw(&self) -> HICON {
         self.handle
