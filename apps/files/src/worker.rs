@@ -18,6 +18,8 @@ struct Shared<J> {
     more: Condvar,
     linger: Duration,
     run: Box<dyn Fn(J) + Send + Sync>,
+    /// Called when the thread ends.
+    ended: Box<dyn Fn() + Send + Sync>,
 }
 
 struct State<J> {
@@ -46,6 +48,7 @@ impl<J> Shared<J> {
             if timeout.timed_out() && state.jobs.is_empty() {
                 // Under the lock: a job pushed from now on starts another thread.
                 state.running = false;
+                (self.ended)();
                 return;
             }
         }
@@ -54,13 +57,23 @@ impl<J> Shared<J> {
 
 impl<J: Send + 'static> Worker<J> {
     pub fn new(name: &'static str, run: impl Fn(J) + Send + Sync + 'static) -> Self {
-        Self::lingering(name, LINGER, run)
+        Self::ending(name, run, || ())
+    }
+
+    /// The same, and `ended` is called when there has been nothing to do for a moment.
+    pub fn ending(
+        name: &'static str,
+        run: impl Fn(J) + Send + Sync + 'static,
+        ended: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::lingering(name, LINGER, run, ended)
     }
 
     fn lingering(
         name: &'static str,
         linger: Duration,
         run: impl Fn(J) + Send + Sync + 'static,
+        ended: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let state = Mutex::new(State {
             jobs: VecDeque::new(),
@@ -71,6 +84,7 @@ impl<J: Send + 'static> Worker<J> {
             more: Condvar::new(),
             linger,
             run: Box::new(run),
+            ended: Box::new(ended),
         });
         Self { name, shared }
     }
@@ -125,9 +139,10 @@ mod tests {
     fn works_again_after_it_ended() {
         let (tx, rx) = channel();
         let linger = Duration::from_millis(5);
-        let w = Worker::lingering("test", linger, move |n: u32| {
+        let run = move |n: u32| {
             let _ = tx.send((n, std::thread::current().id()));
-        });
+        };
+        let w = Worker::lingering("test", linger, run, || ());
         let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(w.push(1) && w.push(2));
         let (first, second) = (next(), next());

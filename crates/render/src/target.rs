@@ -14,9 +14,9 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgisurface1-getdc>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd>
 
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
+use core::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
-use std::time::{Duration, Instant};
 
 use crow_win32::Win;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HMODULE};
@@ -206,6 +206,9 @@ thread_local! {
     /// This thread's devices while anything draws with them, hardware and software: all its
     /// windows share one.
     static DEVICES: RefCell<[Weak<Device>; 2]> = Default::default();
+    /// The software device, where what is drawn with it comes and goes. (Not let go of when the
+    /// thread ends: Direct3D may be gone by then.)
+    static KEPT: RefCell<Option<ManuallyDrop<Rc<Device>>>> = const { RefCell::new(None) };
 }
 
 fn slot(backend: Backend) -> usize {
@@ -227,30 +230,27 @@ fn device(r: &Renderer, backend: Backend) -> Result<Rc<Device>> {
 
 /// After this long without a frame, the thread's software device gives back what it only
 /// keeps to draw the next one sooner.
-const REST_MS: u32 = 1500;
-/// A window that is drawn all the time gives it back this often.
-const AT_MOST: Duration = Duration::from_secs(30);
-
-thread_local! {
-    /// When memory was last given back; at first, the first frame.
-    static RESTED: Cell<Option<Instant>> = const { Cell::new(None) };
-}
+const REST_MS: u32 = 300;
 
 /// Has the software device of this thread give back the memory it keeps for later, as it does
 /// by itself when nothing was drawn for a moment: 2 MB after a small frame, 5 or more after a
 /// window full of things. The next frame takes a fraction of a millisecond longer.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgidevice3-trim>
 pub fn rest() {
-    RESTED.set(Some(Instant::now()));
     crate::copies::release_unseen();
     let Some(d) = DEVICES.with(|d| d.borrow()[slot(Backend::Software)].upgrade()) else {
         return;
     };
+    let again = crate::layered::put_by();
+    if again.is_some() && KEPT.with_borrow(Option::is_none) {
+        // Making another for the next frame would take longer than drawing it.
+        KEPT.set(Some(ManuallyDrop::new(d.clone())));
+    }
     // SAFETY: a live device, used only on this thread, between frames.
     unsafe {
         // What Direct2D made for things that aren't drawn any more (pictures made smaller
-        // well take 2 MB): not what the last frame, 1.5 s ago, needed.
-        d.d2d.ClearResources(2 * REST_MS);
+        // well take 2 MB): not what the last frame needed.
+        d.d2d.ClearResources(3000);
         // What was let go of is only freed by this.
         if let Ok(c) = d.d3d.GetImmediateContext() {
             c.Flush();
@@ -259,7 +259,10 @@ pub fn rest() {
             d.Trim();
         }
     }
-    crow_win32::msg::not_when_quiet();
+    match again {
+        Some(ms) => crow_win32::msg::when_quiet(ms, rest),
+        None => crow_win32::msg::not_when_quiet(),
+    }
     crow_win32::trace::mark("at rest");
 }
 
@@ -273,6 +276,7 @@ pub(crate) fn lost(e: &crow_win32::Error) -> bool {
     ]
     .contains(&e.code());
     if lost {
+        KEPT.set(None);
         DEVICES.with(|d| *d.borrow_mut() = Default::default());
     }
     lost
@@ -467,13 +471,7 @@ impl Target {
         self.kept = matches!(self.output, Output::Copy(..));
         crate::copies::framed();
         if self.device.backend == Backend::Software {
-            let rested = RESTED.get().unwrap_or_else(Instant::now);
-            RESTED.set(Some(rested));
-            if rested.elapsed() > AT_MOST {
-                rest();
-            } else {
-                crow_win32::msg::when_quiet(REST_MS, rest);
-            }
+            crow_win32::msg::when_quiet(REST_MS, rest);
         }
         Ok(())
     }

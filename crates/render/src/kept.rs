@@ -345,6 +345,11 @@ pub struct Held {
 impl Sheet {
     /// What was kept together as `name`, if it was made for what `key` says.
     pub fn open(name: &str, key: &str) -> Option<Arc<Self>> {
+        Self::open_with(name, key, |_| ())
+    }
+
+    /// The same; `each` gets the pixels of one after the other.
+    pub fn open_with(name: &str, key: &str, mut each: impl FnMut(&[u8])) -> Option<Arc<Self>> {
         let file = open(name)?;
         let mut b = Vec::new();
         (&file).read_to_end(&mut b).ok()?;
@@ -353,12 +358,15 @@ impl Sheet {
             return None;
         }
         let whole = (MAGIC.len() + b.len()) as u64;
-        let items = read_each(&mut from, |i, data, rest| Held {
-            name: i.name,
-            note: i.note,
-            width: i.width,
-            height: i.height,
-            at: whole - (rest + data.len()) as u64,
+        let items = read_each(&mut from, |i, data, rest| {
+            each(data);
+            Held {
+                name: i.name,
+                note: i.note,
+                width: i.width,
+                height: i.height,
+                at: whole - (rest + data.len()) as u64,
+            }
         });
         let items = items.ok()?;
         Some(Arc::new(Self { file, items }))

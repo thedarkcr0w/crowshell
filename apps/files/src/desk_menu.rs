@@ -14,6 +14,8 @@ use crow_ui::menu::{Entry, Picture};
 use crow_win32::shellmenu::{self, Node};
 use crow_win32::{Hwnd, Win};
 
+use crate::aside::Aside;
+
 /// Ids of the shell's entries start here.
 pub const FIRST: usize = 5000;
 
@@ -73,7 +75,8 @@ pub struct Ids {
     pub gadgets: usize,
 }
 
-fn read() -> Vec<Node> {
+/// In this process: only its helper does ([`crate::aside`]).
+pub fn read() -> Vec<Node> {
     let _com = crow_win32::com::init_sta();
     let mut v = shellmenu::background()
         .inspect_err(|e| eprintln!("the desktop's menu: {e}"))
@@ -107,7 +110,7 @@ impl DeskMenu {
         let spawned = std::thread::Builder::new()
             .name("desktop-menu".into())
             .spawn(move || {
-                if tx.send(read()).is_ok() {
+                if tx.send(Aside::default().menu(read)).is_ok() {
                     win.post(msg, 0, 0);
                 }
             });

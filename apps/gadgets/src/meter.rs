@@ -1,20 +1,16 @@
 //! The dials of Windows 7's CPU meter: the processor's load and how full the memory is, and
-//! the graphics card's load where its driver tells (NVIDIA). Read every two seconds, only
-//! while they can be seen.
+//! the graphics card's load (NVIDIA's). Read every two seconds, only while they can be seen
+//! ([`crate::live`]).
 
 use crow_render::{Canvas, Color, Rect};
 use crow_theme::{AMBER, GREEN, RED};
 use crow_ui::menu::Entry;
-use crow_win32::nvidia::Nvml;
-use crow_win32::procs;
 
-use crate::gadget::{Cx, FIRST_ID, Gadget, Kit, Look, Seen, Type, black, choice, white};
+use crate::gadget::{Cx, FIRST_ID, Gadget, Kit, Look, Type, black, choice, white};
+use crate::live::{Now, Want, bits};
 use crate::store::Opts;
 
-const T_READ: usize = 1;
 const READ_MS: u32 = 2000;
-/// How often it looks whether it can be seen again, while it cannot.
-const COVERED_MS: u32 = 10_000;
 const M_GPU: usize = FIRST_ID;
 
 /// A reading, in percent.
@@ -28,19 +24,20 @@ struct Reading {
 #[derive(Default)]
 pub struct Meter {
     now: Reading,
-    /// Idle and busy processor time at the last reading.
-    times: Option<(u64, u64)>,
-    nvml: Option<Nvml>,
     wants_gpu: bool,
 }
 
-/// Busy time between two readings, in percent.
-fn load(before: (u64, u64), now: (u64, u64)) -> u32 {
-    let idle = now.0.saturating_sub(before.0);
-    let busy = now.1.saturating_sub(before.1);
-    match idle + busy {
-        0 => 0,
-        all => (busy * 100 + all / 2).checked_div(all).unwrap_or(0) as u32,
+/// What the dials say of a reading.
+fn reading(now: &Now, gpu: bool) -> Reading {
+    let percent = |v: f32| v.round().clamp(0.0, 100.0) as u32;
+    let card = now.gpu.as_ref();
+    let card = card.filter(|c| gpu && c.name.to_uppercase().contains("NVIDIA"));
+    Reading {
+        cpu: now.cpu.map_or(0, percent),
+        memory: now.memory.map_or(0, |m| {
+            (m.used * 100).checked_div(m.total).unwrap_or(0) as u32
+        }),
+        gpu: card.and_then(|c| c.load).map(percent),
     }
 }
 
@@ -52,48 +49,24 @@ impl Meter {
         }
     }
 
-    fn read(&mut self) -> Reading {
-        let times = procs::system_times();
-        let cpu = match (self.times, times) {
-            (Some(a), Some(b)) => load(a, b),
-            _ => 0,
+    fn subscribe(&self, cx: &Cx<'_>) {
+        // Of the card its load is all that is wanted: that is read for programs, too.
+        let gpu = if self.wants_gpu {
+            bits::PROGRAMS_GPU
+        } else {
+            0
         };
-        self.times = times;
-        let memory = procs::memory().map_or(0, |m| {
-            let used = m.total.saturating_sub(m.available);
-            (used * 100).checked_div(m.total).unwrap_or(0) as u32
-        });
-        Reading {
-            cpu,
-            memory,
-            gpu: self.nvml.as_ref().and_then(|n| n.sample().load_pct),
-        }
+        let want = Want {
+            bits: bits::CPU | bits::MEMORY | gpu,
+            every_ms: READ_MS,
+        };
+        cx.shared.live.want(cx.shared, cx.id, cx.win, want);
     }
 
-    fn set_gpu(&mut self) {
-        if !self.wants_gpu {
-            self.nvml = None;
-        } else if self.nvml.is_none() {
-            self.nvml = Nvml::open();
-        }
-    }
-
-    fn tick(&mut self, cx: &mut Cx<'_>) {
-        let seen = cx.seen();
-        cx.set_paused(seen != Seen::Yes);
-        match seen {
-            Seen::Yes => {
-                cx.win.set_timer(T_READ, READ_MS);
-                let now = self.read();
-                cx.redraw = now != self.now;
-                self.now = now;
-            }
-            Seen::Covered => {
-                cx.win.set_timer(T_READ, COVERED_MS);
-                self.times = None;
-            }
-            Seen::Off => cx.win.kill_timer(T_READ),
-        }
+    fn show(&mut self, cx: &mut Cx<'_>, now: &Now) {
+        let now = reading(now, self.wants_gpu);
+        cx.redraw |= now != self.now;
+        self.now = now;
     }
 }
 
@@ -195,18 +168,14 @@ impl Gadget for Meter {
     }
 
     fn start(&mut self, cx: &mut Cx<'_>) {
-        self.set_gpu();
-        self.tick(cx);
+        // What others know already.
+        let now = cx.shared.live.now();
+        self.show(cx, &now);
+        self.subscribe(cx);
     }
 
-    fn timer(&mut self, cx: &mut Cx<'_>, _id: usize) {
-        self.tick(cx);
-    }
-
-    fn wake(&mut self, cx: &mut Cx<'_>) {
-        if cx.is_paused() {
-            self.tick(cx);
-        }
+    fn fresh(&mut self, cx: &mut Cx<'_>, now: &Now) {
+        self.show(cx, now);
     }
 
     fn double_click(&mut self, _cx: &mut Cx<'_>, _hit: Option<u32>) {
@@ -230,8 +199,8 @@ impl Gadget for Meter {
         self.wants_gpu = !self.wants_gpu;
         cx.opts.set_on("gpu", self.wants_gpu);
         cx.save = true;
-        self.set_gpu();
-        self.tick(cx);
+        self.start(cx);
+        cx.redraw = true;
     }
 
     fn show_sample(&mut self, _kit: &Kit) {
@@ -245,12 +214,34 @@ impl Gadget for Meter {
 
 #[cfg(test)]
 mod tests {
-    use super::load;
+    use super::*;
+    use crate::live::{Card, Memory};
 
     #[test]
-    fn loads() {
-        assert_eq!(load((0, 0), (75, 25)), 25);
-        assert_eq!(load((10, 10), (10, 10)), 0);
-        assert_eq!(load((10, 10), (10, 30)), 100);
+    fn what_the_dials_say() {
+        let mut now = Now {
+            cpu: Some(24.6),
+            memory: Some(Memory {
+                used: 3,
+                total: 4,
+                ..Default::default()
+            }),
+            gpu: Some(Card {
+                name: "NVIDIA GeForce RTX 4090".into(),
+                load: Some(100.4),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let all = Reading {
+            cpu: 25,
+            memory: 75,
+            gpu: Some(100),
+        };
+        assert_eq!(reading(&now, true), all);
+        assert_eq!(reading(&now, false), Reading { gpu: None, ..all });
+        now.gpu = None;
+        assert_eq!(reading(&now, true), Reading { gpu: None, ..all });
+        assert_eq!(reading(&Now::default(), true), Reading::default());
     }
 }

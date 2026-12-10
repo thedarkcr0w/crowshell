@@ -70,6 +70,7 @@
 mod analyze;
 mod analyze_view;
 mod archive;
+mod aside;
 mod deep;
 mod desk;
 mod desk_menu;
@@ -158,7 +159,6 @@ const ARCHIVE_READY: u32 = WM_APP + 15;
 const PHONE_READY: u32 = WM_APP + 16;
 /// Posted when the first frame was drawn: what can wait is started.
 const SETTLE: u32 = WM_APP + 17;
-const NAMES_READY: u32 = WM_APP + 18;
 /// There are icons still to be read ([`Model::ensure_icons`]).
 const MORE_ICONS: u32 = WM_APP + 19;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
@@ -174,6 +174,9 @@ const MI_SHELL: usize = 1000;
 const DRAG_START_DIPS: f32 = 5.0;
 /// Coalesces bursts of change notifications into one reload.
 const TIMER_RELOAD: usize = 1;
+/// One-shot, desktop mode: the pointer has come to rest.
+const TIMER_PUT_AWAY: usize = 74;
+const PUT_AWAY_MS: u32 = 1000;
 const TIMER_SETTLE: usize = 4;
 const RELOAD_DELAY_MS: u32 = 150;
 const TIMER_DEVICES: usize = 3;
@@ -1548,25 +1551,32 @@ impl Model {
         self.thumbs.clear();
         self.pending.clear();
         self.thumb_px = px;
-        for i in kept::items(KEPT_ICONS, &px.to_string()) {
-            let look = look_of(Some(&i.data));
-            let pixels = Pixels {
-                width: i.width,
-                height: i.height,
-                data: i.data,
+        let mut looks = Vec::new();
+        let sheet = kept::Sheet::open_with(KEPT_ICONS, &px.to_string(), |data| {
+            looks.push(look_of(Some(data)));
+        });
+        let Some(sheet) = sheet else { return };
+        for (n, (i, look)) in sheet.items().iter().zip(looks).enumerate() {
+            let Some(img) = Image::from_kept(&sheet, n, dpi::BASE_DPI as f32) else {
+                continue;
             };
-            let img = self
-                .renderer
-                .image_from_pixels(&pixels, dpi::BASE_DPI as f32);
-            let Ok(img) = img else { continue };
             if i.name == KEPT_ARROW {
                 self.desk.arrow = Some(img);
                 continue;
             }
             let path = PathBuf::from(&i.name);
-            self.desk.names.entry(path).or_insert(i.note);
+            self.desk.names.entry(path).or_insert(i.note.clone());
             self.thumb_looks.insert(i.name.clone(), look);
-            self.thumbs.insert(i.name, Some(img));
+            self.thumbs.insert(i.name.clone(), Some(img));
+        }
+    }
+
+    /// Desktop mode: the icons were drawn. Windows keeps what was, so that the next time one
+    /// or two of them are, and the others need not be ready for it.
+    fn put_icons_away(&self) {
+        let icons = self.thumbs.values().flatten();
+        for img in icons.chain(self.desk.arrow.as_ref()) {
+            img.release();
         }
     }
 
@@ -2132,6 +2142,17 @@ impl Model {
             self.content_right(size) - x,
             (size.1 - top - self.foot()).max(0.0),
         )
+    }
+
+    /// Desktop mode: what Windows calls a file.
+    fn named(&mut self, path: &str, name: String) {
+        match self.desk.names.get_mut(Path::new(path)) {
+            Some(n) if *n != name => {
+                *n = name;
+                self.unkept = true;
+            }
+            _ => {}
+        }
     }
 
     fn add_thumb(&mut self, path: String, px: Option<crow_win32::shell::Bgra>) {
@@ -3194,7 +3215,6 @@ struct App {
     /// The drives, being read again on a thread.
     drives_rx: Option<std::sync::mpsc::Receiver<Drives>>,
     /// Desktop mode: the names of the icons, being read again.
-    names_rx: Option<std::sync::mpsc::Receiver<Vec<(String, PathBuf)>>>,
     /// What can wait until the window is seen has been started.
     settled: bool,
     ops: Option<fileops::Ops>,
@@ -3278,7 +3298,6 @@ impl App {
             menu_target: None,
             thumbs: None,
             drives_rx: None,
-            names_rx: None,
             settled: false,
             ops: None,
             drop_state: Default::default(),
@@ -3952,6 +3971,11 @@ impl App {
             match drawn {
                 Ok(Frame::DeviceLost) => win.invalidate(),
                 Ok(_) => {
+                    if parts.len() > 8 {
+                        model.put_icons_away();
+                    } else if !parts.is_empty() {
+                        win.set_timer(TIMER_PUT_AWAY, PUT_AWAY_MS);
+                    }
                     self.shown = now;
                     static ICONS: trace::Once = trace::Once::new();
                     ICONS.mark("icons drawn");
@@ -4152,27 +4176,12 @@ impl App {
     fn look_again(&mut self, win: Win) {
         let Some(t) = &self.thumbs else { return };
         let px = dpi::to_px(self.model.desk.icon, win.dpi()).max(32) as u32;
-        let mut paths = Vec::new();
         for e in &self.model.entries {
             let path = e.path.to_string_lossy().into_owned();
             if self.model.thumbs.contains_key(&path) && self.model.pending.insert(path.clone()) {
                 t.request(path, px, false);
-                paths.push(e.path.clone());
             }
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.names_rx = Some(rx);
-        let read = move || {
-            let _com = crow_win32::com::init_sta();
-            let named = |p: PathBuf| Some((files::display_name(&p.to_string_lossy())?, p));
-            if tx
-                .send(paths.into_iter().filter_map(named).collect())
-                .is_ok()
-            {
-                win.post(NAMES_READY, 0, 0);
-            }
-        };
-        let _ = std::thread::Builder::new().name("names".into()).spawn(read);
     }
 
     /// Reads the drives on a thread, after connecting one again.
@@ -5621,12 +5630,20 @@ impl WindowHandler for App {
                 }
                 win.set_title(&self.window_title());
                 self.rewatch(win);
-                self.thumbs = Some(thumbs::Thumbs::start(win, THUMB_READY));
+                self.thumbs = Some(match self.model.desktop {
+                    true => thumbs::Thumbs::start_aside(win, THUMB_READY),
+                    false => thumbs::Thumbs::start(win, THUMB_READY),
+                });
                 if self.model.desktop {
                     self.place_desktop(win);
                 }
                 // The rest once there is something to see.
                 win.set_timer(TIMER_SETTLE, 1000);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_PUT_AWAY => {
+                win.kill_timer(TIMER_PUT_AWAY);
+                self.model.put_icons_away();
                 Some(0)
             }
             SETTLE | WM_TIMER if m.id == SETTLE || m.wparam == TIMER_SETTLE => {
@@ -5641,16 +5658,19 @@ impl WindowHandler for App {
                     self.keep_files(false);
                 }
                 self.model.facts.start(win, FACTS_READY);
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.templates_rx = Some(rx);
-                let _ = std::thread::Builder::new()
-                    .name("files-new".into())
-                    .spawn(move || {
-                        let _com = crow_win32::com::init_sta();
-                        if tx.send(sendto::templates()).is_ok() {
-                            win.post(TEMPLATES, 0, 0);
-                        }
-                    });
+                // The desktop's own menu has Windows' list of these.
+                if !self.model.desktop {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.templates_rx = Some(rx);
+                    let _ = std::thread::Builder::new()
+                        .name("files-new".into())
+                        .spawn(move || {
+                            let _com = crow_win32::com::init_sta();
+                            if tx.send(sendto::templates()).is_ok() {
+                                win.post(TEMPLATES, 0, 0);
+                            }
+                        });
+                }
                 self.ops = Some(fileops::Ops::start(win, FILEOP_DONE));
                 if !self.model.desktop {
                     self.read_drives(win, None);
@@ -5699,7 +5719,10 @@ impl WindowHandler for App {
             }
             THUMB_READY => {
                 if let Some(t) = &self.thumbs {
-                    for (key, px) in t.take() {
+                    for (key, px, name) in t.take() {
+                        if let Some(name) = name {
+                            self.model.named(&key, name);
+                        }
                         if let Some(key) = key.strip_prefix(thumbs::ICON) {
                             self.model.rechecked(key, px);
                         } else if key.starts_with(preview::KEY) {
@@ -5710,23 +5733,6 @@ impl WindowHandler for App {
                     }
                 }
                 if self.model.desktop && self.model.unkept && self.model.pending.is_empty() {
-                    self.model.keep_icons();
-                }
-                win.invalidate();
-                Some(0)
-            }
-            NAMES_READY => {
-                let names = self.names_rx.take().and_then(|r| r.try_recv().ok());
-                for (name, path) in names.unwrap_or_default() {
-                    match self.model.desk.names.get_mut(&path) {
-                        Some(n) if *n != name => {
-                            *n = name;
-                            self.model.unkept = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if self.model.unkept && self.model.pending.is_empty() {
                     self.model.keep_icons();
                 }
                 win.invalidate();
@@ -6793,6 +6799,15 @@ fn start_folder(arg: Option<&String>) -> PathBuf {
 
 fn main() -> ExitCode {
     trace::mark("main");
+    // Before anything touches the standard output this writes to.
+    if std::env::args().skip(1).eq([aside::HELPER]) {
+        let _ = dpi::enable_per_monitor_v2();
+        let _com = crow_win32::com::init_ole().ok();
+        return match aside::help() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     console::attach_parent();
     if let Err(e) = dpi::enable_per_monitor_v2() {
         eprintln!("per-monitor DPI awareness not set: {e}");
