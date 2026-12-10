@@ -7,6 +7,8 @@
 //! ```text
 //! crowshell-charmap
 //! crowshell-charmap --snapshot out.png [search | --fonts]
+//! crowshell-charmap font.ttf                     # a font's file: how it looks, and Install
+//! crowshell-charmap --snapshot out.png font.ttf [chars]
 //! ```
 //!
 //! Known gaps: names are Unicode's English ones; the characters a font only has as ligatures
@@ -16,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 mod model;
+mod viewer;
 
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -916,6 +919,28 @@ impl Window {
     }
 }
 
+/// The page of a font's file, in a window of its own.
+fn show_font(shot: Option<&str>, font: &str, args: &[String]) -> crow_win32::Result<()> {
+    let r = Renderer::new()?;
+    let mut v = viewer::Viewer::new(&r, &viewer::find(font))?;
+    if let Some(out) = shot {
+        return app::snapshot(out, viewer::SIZE, &r, &mut v, |d| {
+            if !args.is_empty() {
+                d.click((2, 1));
+            }
+        });
+    }
+    let o = app::Options {
+        class: "CrowShell.FontViewer",
+        title: v.title(),
+        size: viewer::SIZE,
+        min: (560.0, 420.0),
+        caption: TITLE_H,
+        backend: Backend::Software,
+    };
+    app::run(o, r, v)
+}
+
 fn main() -> ExitCode {
     console::attach_parent();
     if let Err(e) = dpi::enable_per_monitor_v2() {
@@ -925,6 +950,9 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let shot = app::snapshot_arg(&mut args);
     let go = || -> crow_win32::Result<()> {
+        if let Some(font) = args.first().filter(|a| viewer::is_font(a)) {
+            return show_font(shot.as_deref(), font, &args[1..]);
+        }
         if shot.is_none()
             && let Some(h) = Hwnd::find_by_class(CLASS)
         {

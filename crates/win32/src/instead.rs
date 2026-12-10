@@ -179,6 +179,7 @@ const NAMES: &[(&str, Place)] = &[
     ("magnify", ("crowshell-magnifier.exe", "")),
     ("osk", ("crowshell-osk.exe", "")),
     ("charmap", ("crowshell-charmap.exe", "")),
+    ("fontview", ("crowshell-charmap.exe", "")),
 ];
 
 /// Control Panel's canonical names (after `/name microsoft.`), what `control.exe` is told
@@ -403,7 +404,12 @@ fn by_name(name: &str, told: &str) -> Option<(&'static str, String)> {
     }
     let (exe, page) = exact(NAMES, name)?;
     // What they are told matters to those that open files; the registry's editor imports.
-    let opens = ["crowshell-notepad.exe", "crowshell-paint.exe"].contains(&exe);
+    let opens = [
+        "crowshell-notepad.exe",
+        "crowshell-paint.exe",
+        "crowshell-charmap.exe",
+    ];
+    let opens = opens.contains(&exe);
     match told {
         "" => place((exe, page)),
         _ if opens && !told.starts_with('/') => Some((exe, told.to_string())),
