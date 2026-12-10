@@ -45,6 +45,8 @@ pub struct Gpu {
     pub vram: u64,
     pub shared: u64,
     pub vendor: u32,
+    /// Identifies the adapter until the next restart (its `LUID`).
+    pub luid: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -247,6 +249,7 @@ pub fn gpus() -> Vec<Gpu> {
             vram: d.DedicatedVideoMemory as u64,
             shared: d.SharedSystemMemory as u64,
             vendor: d.VendorId,
+            luid: (d.AdapterLuid.HighPart as i64) << 32 | d.AdapterLuid.LowPart as i64,
         });
     }
     out

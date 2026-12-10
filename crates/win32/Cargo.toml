@@ -22,6 +22,7 @@ features = [
     "Networking_Connectivity",
     "UI_Notifications",
     "UI_Notifications_Management",
+    "Wdk_Graphics_Direct3D",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Media_Audio",

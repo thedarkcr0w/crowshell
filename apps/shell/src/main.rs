@@ -43,6 +43,7 @@ mod emoji_data;
 mod emoji_panel;
 mod file_search;
 mod glass;
+mod gpu;
 mod launcher;
 mod layout;
 mod measure;
@@ -162,6 +163,9 @@ const NOTIFY_NETWORK: u32 = WM_APP + 7;
 const NOTIFY_TRAY: u32 = WM_APP + 8;
 /// The Windows key was pressed alone (`crow_win32::winkey`).
 const NOTIFY_WINKEY: u32 = WM_APP + 9;
+
+/// The GPU's sensors were read (`gpu::Watch`).
+const NOTIFY_SENSORS: u32 = WM_APP + 13;
 
 const HOTKEY_RESTORE: i32 = 1;
 
@@ -297,9 +301,10 @@ struct App {
     /// Previous (idle, busy) system CPU times, and the GPU counters, for the PC info card.
     pc_prev: Option<(u64, u64)>,
     pc_counters: Option<crow_win32::perf::Counters>,
-    /// NVIDIA sensors (temperature, power, fan, clock, VRAM); opened with the PC card.
-    nvml: Option<crow_win32::nvidia::Nvml>,
-    nvml_tried: bool,
+    /// The graphics card (its temperature); opened with the PC card.
+    gpu: Option<gpu::Gpu>,
+    /// Its other readings, while the system monitor is open.
+    gpu_watch: Option<gpu::Watch>,
     pc_hist: PcHistory,
     monitor: Option<(Window, WindowClass, monitor_panel::Mailbox)>,
     monitor_open: bool,
@@ -430,8 +435,8 @@ impl App {
         Ok(Self {
             pc_prev: None,
             pc_counters: None,
-            nvml: None,
-            nvml_tried: false,
+            gpu: None,
+            gpu_watch: None,
             pc_hist: PcHistory::default(),
             monitor: None,
             monitor_open: false,
@@ -1363,8 +1368,8 @@ impl App {
             self.dock.pc_temp = None;
             self.pc_counters = None;
             self.pc_prev = None;
-            self.nvml = None;
-            self.nvml_tried = false;
+            self.gpu = None;
+            self.gpu_watch = None;
             self.pc_hist = PcHistory::default();
             if let Some((w, _, _)) = &self.monitor {
                 w.win().post(monitor_panel::HIDE, 0, 0);
@@ -1924,7 +1929,19 @@ impl App {
         {
             return;
         }
+        self.gpu_watch = self.gpu.as_ref().and_then(|g| g.watch(win, NOTIFY_SENSORS));
+        if self.gpu_watch.is_some() {
+            // Until its first answer, in a moment: what is known.
+            self.pc_hist.sensors.get_or_insert_default().temp_c = self
+                .gpu
+                .as_ref()
+                .and_then(|g| g.celsius())
+                .map(|t| t.round() as u32);
+        }
         self.monitor_open = self.push_monitor(win, monitor_panel::SHOW);
+        if !self.monitor_open {
+            self.gpu_watch = None;
+        }
         if let Some(t) = self.tooltip.as_mut() {
             t.hide();
         }
@@ -1989,28 +2006,28 @@ impl App {
         if self.pc_counters.is_none() {
             self.pc_counters = crow_win32::perf::Counters::open().ok();
         }
-        if !self.nvml_tried {
-            self.nvml_tried = true;
-            self.nvml = crow_win32::nvidia::Nvml::open();
+        let gpu_card = self.gpu.get_or_insert_with(|| {
+            let card = gpu::Gpu::open();
             self.pc_hist.cpu_name = crow_win32::sysinfo::cpu().name;
-            self.pc_hist.gpu_name = match &self.nvml {
-                Some(n) => n.name.clone(),
-                None => crow_win32::sysinfo::gpus()
-                    .first()
-                    .map(|g| g.name.clone())
-                    .unwrap_or_default(),
-            };
-        }
+            self.pc_hist.gpu_name = card.name.clone();
+            card
+        });
         let sample = self.pc_counters.as_ref().map(|c| c.sample());
-        let sensors = self.nvml.as_ref().map(|n| n.sample());
+        let sensors = gpu_card.sensors();
+        let gpu_temp = match sensors {
+            Some(s) => s.temp_c.map(|t| t as f32),
+            None => gpu_card.celsius(),
+        };
         let gpu = sample.as_ref().and_then(|s| s.gpu).map(|g| g as f32);
         let h = &mut self.pc_hist;
         h.push(cpu, ram, gpu, sample.as_ref());
-        h.sensors = sensors;
+        if sensors.is_some() {
+            h.sensors = sensors;
+        }
         h.cpu_temp = sample.as_ref().and_then(|s| s.thermal_c).map(|t| t as f32);
-        let temp = match (h.cpu_temp, sensors.and_then(|s| s.temp_c)) {
+        let temp = match (h.cpu_temp, gpu_temp) {
             (Some(t), _) => Some((t, "CPU °C")),
-            (None, Some(g)) => Some((g as f32, "GPU °C")),
+            (None, Some(g)) => Some((g, "GPU °C")),
             _ => None,
         };
         let temp_changed = temp.map(|t| t.0.round() as i32)
@@ -2018,7 +2035,8 @@ impl App {
             || temp.is_some() != self.dock.pc_temp.is_some();
         let width_changed = temp.is_some() != self.dock.pc_temp.is_some();
         self.dock.pc_temp = temp;
-        if self.monitor_open {
+        // With a helper reading the sensors, the panel is updated when it answers.
+        if self.monitor_open && !self.gpu_watch.as_ref().is_some_and(gpu::Watch::ask) {
             self.push_monitor(win, monitor_panel::UPDATE);
         }
         if width_changed {
@@ -3522,8 +3540,18 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            NOTIFY_SENSORS => {
+                if let Some(w) = &self.gpu_watch {
+                    self.pc_hist.sensors = w.latest();
+                    if self.monitor_open {
+                        self.push_monitor(win, monitor_panel::UPDATE);
+                    }
+                }
+                Some(0)
+            }
             monitor_panel::CLOSED => {
                 self.monitor_open = false;
+                self.gpu_watch = None;
                 self.monitor_closed_at = Some(std::time::Instant::now());
                 Some(0)
             }
@@ -3952,6 +3980,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    if helper == [gpu::HELPER] {
+        return ExitCode::from(gpu::helper() as u8);
     }
     console::attach_parent();
     let mode = match parse_args() {
