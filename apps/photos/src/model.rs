@@ -705,6 +705,7 @@ impl Model {
             } else {
                 wt::base()
             });
+            crow_ui::glass::sheen(c);
             c.fill_round_rect(l.stage, 10.0, Color::rgba(0, 0, 0, 0.28));
         }
         self.draw_picture(c, &l);

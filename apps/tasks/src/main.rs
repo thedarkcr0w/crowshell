@@ -473,6 +473,7 @@ impl Model {
                 crow_theme::window::base()
             },
         );
+        crow_ui::glass::sheen(c);
         self.draw_chrome(c, size);
         let body = self.body(size);
         match self.page {

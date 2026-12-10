@@ -88,6 +88,7 @@ use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, LayeredSurface, Pixels, Rect, Renderer, Surface,
     TextStyle,
 };
+use crow_ui::caption::Caption;
 use crow_ui::menu;
 use crow_win32::dwm;
 use crow_win32::files::{self, Known};
@@ -1258,7 +1259,8 @@ impl Model {
     /// Tab rectangles and the "+" button.
     fn tab_rects(&self, size: (f32, f32)) -> (Vec<Rect>, Rect) {
         let x0 = self.main_x();
-        let avail = size.0 - M - x0 - 40.0;
+        // Left of the "+" button, room to drag the window by, and the caption buttons.
+        let avail = size.0 - x0 - 40.0 - 48.0 - crow_ui::caption::WIDTH;
         let n = self.tabs.len().max(1) as f32;
         let w = (avail / n).clamp(96.0, TAB_W);
         let rects: Vec<Rect> = (0..self.tabs.len())
@@ -1761,6 +1763,7 @@ impl Model {
             },
         );
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
+        crow_ui::glass::sheen(c);
         let side = self.side_area(size);
         c.clip(side, |c| self.draw_sidebar(c));
         self.draw_disk_toggle(c, size);
@@ -2477,6 +2480,8 @@ impl Model {
 struct App {
     model: Model,
     surface: Option<Surface>,
+    /// The title bar; none on the desktop.
+    caption: Option<Caption>,
     /// The desktop's icons without Explorer ([`Model::over_wallpaper`]).
     layered: Option<LayeredSurface>,
     tracking: bool,
@@ -2575,12 +2580,24 @@ impl App {
             }
             return;
         }
-        let App { model, surface, .. } = self;
+        let App {
+            model,
+            surface,
+            caption,
+            ..
+        } = self;
         let Some(surface) = surface.as_mut() else {
             win.paint(|| ());
             return;
         };
-        let r = win.paint(|| surface.draw(&model.renderer, |c| model.draw(c)));
+        let r = win.paint(|| {
+            surface.draw(&model.renderer, |c| {
+                model.draw(c);
+                if let Some(t) = caption {
+                    t.draw(c, win);
+                }
+            })
+        });
         match r {
             Ok(Frame::DeviceLost) => win.invalidate(),
             Ok(_) => {}
@@ -3718,6 +3735,13 @@ impl App {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let App { caption, model, .. } = self;
+        let control = |x, y| model.hit(Self::size(win), x, y).is_some();
+        if let Some(t) = caption
+            && let Some(r) = t.on_message(win, &m, control)
+        {
+            return Some(r);
+        }
         match m.id {
             id if id == crow_ui::glass::changed() && id != 0 => {
                 if self.model.desktop {
@@ -4701,6 +4725,7 @@ fn run_desktop() -> crow_win32::Result<()> {
     let app = App {
         model,
         surface: None,
+        caption: None,
         layered: None,
         tracking: false,
         status_note: None,
@@ -4750,8 +4775,10 @@ fn run(start: PathBuf) -> crow_win32::Result<()> {
         height_dips: 700.0,
         no_redirection_bitmap: false,
     };
+    let model = Model::new(start)?;
     let app = App {
-        model: Model::new(start)?,
+        caption: Some(Caption::new(&model.renderer, BAR_Y)?),
+        model,
         surface: None,
         layered: None,
         tracking: false,

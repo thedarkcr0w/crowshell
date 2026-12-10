@@ -1109,6 +1109,7 @@ impl Model {
             },
         );
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
+        crow_ui::glass::sheen(c);
 
         // Sidebar.
         c.text(
@@ -1537,6 +1538,7 @@ struct App {
     model: Model,
     surface: Option<Surface>,
     tracking: bool,
+    caption: crow_ui::caption::Caption,
     /// The registered [`SHOW_SECTION`] message.
     show_section: u32,
 }
@@ -1551,6 +1553,11 @@ impl App {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let App { caption, model, .. } = self;
+        let control = |x, y| model.hit(Self::size(win), x, y).is_some();
+        if let Some(r) = caption.on_message(win, &m, control) {
+            return Some(r);
+        }
         match m.id {
             id if id == crow_ui::glass::changed() && id != 0 => {
                 self.model.opaque = !crow_ui::glass::dress(win);
@@ -1620,10 +1627,20 @@ impl WindowHandler for App {
             WM_PAINT => {
                 let size = Self::size(win);
                 self.model.ensure_icons(size, win.dpi());
-                let App { model, surface, .. } = self;
+                let App {
+                    model,
+                    surface,
+                    caption,
+                    ..
+                } = self;
                 match surface.as_mut() {
                     Some(s) => {
-                        let r = win.paint(|| s.draw(&model.renderer, |c| model.draw(c)));
+                        let r = win.paint(|| {
+                            s.draw(&model.renderer, |c| {
+                                model.draw(c);
+                                caption.draw(c, win);
+                            })
+                        });
                         if let Ok(Frame::DeviceLost) = r {
                             win.invalidate();
                         }
@@ -1989,6 +2006,7 @@ fn run(section: usize) -> crow_win32::Result<()> {
         model.open_section(section);
     }
     let app = App {
+        caption: crow_ui::caption::Caption::new(&model.renderer, NAV_Y)?,
         model,
         surface: None,
         tracking: false,

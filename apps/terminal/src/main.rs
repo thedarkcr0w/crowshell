@@ -710,6 +710,7 @@ impl Model {
         } else {
             wt::base()
         });
+        crow_ui::glass::sheen(c);
         self.draw_tabs(c, size);
         let p = self.panel(size);
         c.fill_round_rect(p, 12.0, Color::rgba(8, 8, 12, 0.55));

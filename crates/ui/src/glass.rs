@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use crow_config::{GlassEffect, Settings};
 use crow_render::glass::{self, Effect, Glass};
+use crow_render::{Canvas, Color, Rect};
 use crow_win32::Win;
 use crow_win32::dwm::{self, Backdrop};
 
@@ -47,4 +48,14 @@ pub fn changed() -> u32 {
 /// Tells every window of CrowShell's that the settings changed.
 pub fn tell() {
     crow_win32::toplevel::tell_crowshell(changed());
+}
+
+/// The light along the top of a window of Aero-glass.
+pub fn sheen(c: &mut Canvas<'_>) {
+    const H: f32 = 44.0;
+    if glass::get().is_some() {
+        let r = Rect::new(0.0, 0.0, c.size().0, H);
+        let white = |a| Color::rgba(255, 255, 255, a);
+        c.fill_round_rect_vgradient(r, 0.0, white(0.12), white(0.0));
+    }
 }
