@@ -2,6 +2,8 @@
 //!
 //! - **Devices** (Device Manager): the devices by class, what is wrong with those that have a
 //!   problem, the driver, turning off and on, uninstalling, scanning for new ones.
+//! - **Events** (Event Viewer, Reliability Monitor): what went wrong in the last two weeks,
+//!   day by day, and the logs by level, time, source and text.
 //!
 //! Every tool reads on worker threads, when it is opened and not before. Whatever changes
 //! something asks for a second click; whatever needs administrator rights says so, and the
@@ -16,6 +18,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod devices;
+mod events;
 mod kit;
 
 use std::process::ExitCode;
@@ -53,12 +56,20 @@ const TIMER_DISARM: usize = 1;
 const TIMER_DEVICES: usize = 2;
 
 /// Glyph, title, other names for the command line.
-const TOOLS: [(char, &str, &[&str]); 1] = [(
-    '\u{E950}',
-    "Devices",
-    &["devmgmt", "devmgmt.msc", "device-manager"],
-)];
+const TOOLS: [(char, &str, &[&str]); 2] = [
+    (
+        '\u{E950}',
+        "Devices",
+        &["devmgmt", "devmgmt.msc", "device-manager"],
+    ),
+    (
+        '\u{E9D9}',
+        "Events",
+        &["eventvwr", "eventvwr.msc", "event-viewer", "reliability"],
+    ),
+];
 const DEVICES: usize = 0;
+const EVENTS: usize = 1;
 
 /// Where a tool draws.
 #[derive(Clone, Copy)]
@@ -106,6 +117,8 @@ pub trait Tool {
     }
     /// Sets up something to look at, for `--snapshot`.
     fn demo(&mut self) {}
+    /// After what `demo` asked for was read.
+    fn settle(&mut self) {}
 }
 
 struct Model {
@@ -126,9 +139,9 @@ impl Model {
         if self.tools[i].is_none() {
             let made: crow_render::Result<Box<dyn Tool>> = match i {
                 DEVICES => Ok(Box::new(devices::Devices::new())),
+                EVENTS => events::Events::new(r).map(|t| Box::new(t) as _),
                 _ => unreachable!(),
             };
-            let _ = r;
             match made {
                 Ok(mut t) => {
                     t.refresh(self.win);
@@ -691,6 +704,10 @@ fn snapshot(path: &str, tool: usize) -> crow_win32::Result<()> {
             t.demo();
         }
         wait(&mut m);
+        if let Some(t) = m.current() {
+            t.settle();
+        }
+        wait(&mut m);
     }
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()
@@ -724,6 +741,7 @@ mod tests {
         assert_eq!(tool_by_name("devices"), Some(DEVICES));
         assert_eq!(tool_by_name("devmgmt.msc"), Some(DEVICES));
         assert_eq!(tool_by_name("Dev"), Some(DEVICES));
+        assert_eq!(tool_by_name("eventvwr.msc"), Some(EVENTS));
         assert_eq!(tool_by_name("nope"), None);
         assert_eq!(tool_by_name(""), None);
     }

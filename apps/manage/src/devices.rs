@@ -211,13 +211,10 @@ impl Devices {
 
     /// Fills the pane for what is selected.
     fn show_selected(&mut self) {
-        let mut p = Pane::default();
         let Some(d) = self.selected().cloned() else {
-            self.pane = p;
             return;
         };
-        p.title = d.name.clone();
-        p.sub = d.class.name.clone();
+        let mut p = Pane::new(d.name.clone(), d.class.name.clone());
         p.status = Some(match d.state {
             State::Working => (GREEN, "This device is working.".into()),
             State::Idle => (MUTED, "No driver runs it, and none is missing.".into()),
@@ -415,16 +412,6 @@ impl Devices {
             send(Reply::List(devices::list(hidden).map_err(|e| e.message())));
         });
     }
-
-    fn copy(&mut self, cx: &Cx<'_>) {
-        if let Some(win) = cx.win {
-            let text = self.pane.as_text();
-            self.note = Some(match crow_win32::clipboard::set_text(win, &text) {
-                Ok(()) => Note::Info("Copied".into()),
-                Err(e) => Note::failed("Can't copy", &e),
-            });
-        }
-    }
 }
 
 impl Tool for Devices {
@@ -509,11 +496,7 @@ impl Tool for Devices {
         if self.selected().is_some() {
             self.pane.draw(ui, pane);
         } else {
-            ui.c.fill_round_rect(pane, 12.0, crow_theme::window::CARD);
-            let y = pane.y + pane.h / 2.0 - 70.0;
-            let at = |dy, h| Rect::new(pane.x + 40.0, y + dy, pane.w - 80.0, h);
-            ui.glyph('\u{E772}', &ui.st.glyph_big, at(0.0, 44.0), MUTED);
-            ui.text("Nothing selected", &ui.st.body_c, at(52.0, 22.0), MUTED);
+            Pane::draw_empty(ui, pane, "Select a device.");
         }
     }
 
@@ -528,7 +511,7 @@ impl Tool for Devices {
             Id::Ctl(CTL, C_SCAN) => self.scan(cx.win),
             Id::Ctl(CTL, C_POWER) => self.power(cx.win),
             Id::Ctl(CTL, C_UNINSTALL) => self.uninstall(cx.win),
-            Id::Ctl(CTL, C_COPY) => self.copy(cx),
+            Id::Ctl(CTL, C_COPY) => self.note = self.pane.copy(cx),
             Id::Ctl(CTL, C_OLD) => {
                 if let Err(e) = crow_win32::shell::open("devmgmt.msc") {
                     self.note = Some(Note::failed("Can't open Device Manager", &e));

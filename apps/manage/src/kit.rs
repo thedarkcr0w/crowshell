@@ -339,7 +339,7 @@ pub struct Pane {
     /// A line that stands out, and its color.
     pub status: Option<(Color, String)>,
     pub facts: Vec<(String, String)>,
-    /// Plain text below the facts.
+    /// Plain text above the facts.
     pub body: String,
     pub buttons: Vec<Button>,
     scroll: f32,
@@ -348,6 +348,30 @@ pub struct Pane {
 }
 
 impl Pane {
+    pub fn new(title: impl Into<String>, sub: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            sub: sub.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Puts everything it says on the clipboard.
+    pub fn copy(&self, cx: &Cx<'_>) -> Option<Note> {
+        let r = crow_win32::clipboard::set_text(cx.win?, &self.as_text());
+        Some(match r {
+            Ok(()) => Note::Info("Copied".into()),
+            Err(e) => Note::failed("Can't copy", &e),
+        })
+    }
+
+    /// The pane while nothing is selected.
+    pub fn draw_empty(ui: &mut Ui<'_, '_>, area: Rect, hint: &str) {
+        ui.c.fill_round_rect(area, 12.0, CARD);
+        ui.c.stroke_round_rect(area.inset(0.5, 0.5), 11.5, BORDER, 1.0);
+        ui.empty(area, hint);
+    }
+
     /// Shows `p` in place of this one, keeping the scroll when it is the same thing.
     pub fn show(&mut self, mut p: Pane) {
         if self.title == p.title && self.sub == p.sub {
@@ -458,17 +482,19 @@ impl Pane {
             if let Some((color, s)) = &self.status {
                 para(ui, s, &st.wrap, *color, 12.0);
             }
+            if !self.body.is_empty() {
+                let body = para(ui, &self.body, &st.wrap, TEXT, 13.0);
+                if !self.facts.is_empty() {
+                    let line = Rect::new(x, body.bottom() + 4.0, w, 1.0);
+                    ui.c.fill_rect(line, BORDER);
+                }
+            }
             for (i, (label, value)) in self.facts.iter().enumerate() {
                 let a = para(ui, label, &st.wrap_small, FAINT, 1.0);
                 let id = Id::Fact(i);
                 let color = if ui.hot(id) { ACCENT } else { TEXT };
                 let b = para(ui, value, &st.wrap, color, 10.0);
                 ui.hit(Rect::new(x, a.y, w, b.bottom() - a.y), id);
-            }
-            if !self.body.is_empty() {
-                let line = para(ui, " ", &st.wrap_small, MUTED, -6.0);
-                ui.c.fill_rect(Rect::new(x, line.y + 2.0, w, 1.0), BORDER);
-                para(ui, &self.body, &st.wrap, TEXT, 6.0);
             }
         });
         self.content = y - top + 12.0;

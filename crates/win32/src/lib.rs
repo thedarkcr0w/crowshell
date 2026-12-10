@@ -26,6 +26,7 @@ pub mod dpi;
 pub mod dragdrop;
 pub mod dwm;
 pub mod elevation;
+pub mod events;
 pub mod files;
 pub mod glass;
 pub mod hotkey;
