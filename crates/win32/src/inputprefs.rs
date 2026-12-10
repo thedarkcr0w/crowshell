@@ -74,6 +74,12 @@ fn get_u32(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<u32> {
         .map(|()| v)
 }
 
+/// How far apart the two clicks of a double click may be, in milliseconds.
+pub fn double_click_ms() -> u32 {
+    // SAFETY: a plain query.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }
+}
+
 /// Reads the current preferences.
 pub fn read() -> Prefs {
     let mut mouse = [0i32; 3];

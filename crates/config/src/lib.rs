@@ -11,6 +11,7 @@
 
 pub mod magnifier;
 pub mod saver;
+pub mod trayapps;
 
 use std::path::PathBuf;
 
@@ -336,6 +337,21 @@ pub struct Settings {
     pub dock_size: DockSize,
     /// The dock hides until the pointer comes to its edge.
     pub autohide: bool,
+    /// What apps put on their taskbar button (progress, a badge, buttons in the preview)
+    /// shows on the dock, where Explorer is not there to show it.
+    pub marks: bool,
+    /// Apps that want attention flash on the dock. Without Explorer it takes a function
+    /// Microsoft does not document, so it is off.
+    pub flash: bool,
+    /// A dock that hides comes out for them.
+    pub flash_shows: bool,
+    /// Programs (their file names in lower case) whose icon in the notification area always
+    /// stands on the dock.
+    pub tray_apps: Vec<String>,
+    /// The keyboard's language is on the dock, where there is more than one.
+    pub language: bool,
+    /// The tiles of quick settings in their order; empty: the usual ones.
+    pub quick_tiles: Vec<String>,
     /// Window titles beside the icons.
     pub labels: bool,
     pub combine: Combine,
@@ -428,6 +444,12 @@ impl Default for Settings {
             dock_align: DockAlign::default(),
             dock_size: DockSize::default(),
             autohide: false,
+            marks: true,
+            flash: false,
+            flash_shows: false,
+            tray_apps: Vec::new(),
+            language: true,
+            quick_tiles: Vec::new(),
             labels: false,
             combine: Combine::default(),
             classic_start: false,
@@ -623,6 +645,18 @@ impl Settings {
                 "dock.align" => DockAlign::parse(v).map(|x| s.dock_align = x).is_some(),
                 "dock.size" => DockSize::parse(v).map(|x| s.dock_size = x).is_some(),
                 "dock.autohide" => parse_bool(v).map(|b| s.autohide = b).is_some(),
+                "dock.marks" => parse_bool(v).map(|b| s.marks = b).is_some(),
+                "dock.flash" => parse_bool(v).map(|b| s.flash = b).is_some(),
+                "dock.flash_shows" => parse_bool(v).map(|b| s.flash_shows = b).is_some(),
+                "dock.tray_apps" => {
+                    s.tray_apps = ids(v);
+                    true
+                }
+                "dock.language" => parse_bool(v).map(|b| s.language = b).is_some(),
+                "quick.tiles" => {
+                    s.quick_tiles = ids(v);
+                    true
+                }
                 "dock.labels" => parse_bool(v).map(|b| s.labels = b).is_some(),
                 "dock.combine" => Combine::parse(v).map(|x| s.combine = x).is_some(),
                 "start.classic" => parse_bool(v).map(|b| s.classic_start = b).is_some(),
@@ -757,6 +791,8 @@ impl Settings {
             ("notify.quiet_apps", &self.quiet_apps),
             ("notify.loud_apps", &self.loud_apps),
             ("notify.silent_apps", &self.silent_apps),
+            ("dock.tray_apps", &self.tray_apps),
+            ("quick.tiles", &self.quick_tiles),
         ] {
             if !apps.is_empty() {
                 out.push_str(&format!("{k} = {}\n", apps.join("; ")));
@@ -788,6 +824,10 @@ impl Settings {
             ("dock.flip3d", self.flip3d),
             ("dock.autohide", self.autohide),
             ("dock.labels", self.labels),
+            ("dock.marks", self.marks),
+            ("dock.flash", self.flash),
+            ("dock.flash_shows", self.flash_shows),
+            ("dock.language", self.language),
             ("start.classic", self.classic_start),
             ("run.box", self.run_box),
             ("clock.seconds", self.seconds),

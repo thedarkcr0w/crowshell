@@ -14,7 +14,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crow_render::{Align, Canvas, Color, LayeredSurface, Rect, Renderer, TextStyle};
+use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Rect, Renderer, TextStyle};
 use crow_win32::dwm::Thumbnail;
 use crow_win32::msg::*;
 use crow_win32::{Hwnd, Msg, PxRect, Win, WindowHandler, dpi};
@@ -33,6 +33,9 @@ pub const PEEK: u32 = WM_APP + 45;
 pub const MEDIA_BUTTON: u32 = WM_APP + 46;
 /// Posted to the dock: a card was clicked with the right button (its window in `wparam`).
 pub const CONTEXT: u32 = WM_APP + 47;
+/// Posted to the dock: an app's own button was clicked (its window in `wparam`, the button's
+/// id in `lparam`).
+pub const THUMB_BUTTON: u32 = WM_APP + 48;
 
 /// Resting on a card this long peeks at its window.
 const T_PEEK: usize = 1;
@@ -42,6 +45,11 @@ const PEEK_MS: u32 = 600;
 pub const MEDIA: [&str; 3] = ["previous", "play", "next"];
 const MEDIA_H: f32 = 40.0;
 const MEDIA_BTN: (f32, f32) = (44.0, 32.0);
+
+/// The apps' own buttons, under the pictures.
+const BUTTONS_H: f32 = 34.0;
+const BUTTON: f32 = 30.0;
+const BUTTON_ICON: f32 = 16.0;
 
 const CARD_W: f32 = 220.0;
 const CARD_H: f32 = 168.0;
@@ -55,8 +63,19 @@ const CLOSE: f32 = 24.0;
 /// At most this many cards; more windows than that are listed by count only.
 pub const MAX_CARDS: usize = 5;
 
+/// A button an app put in the preview of its window.
+pub struct ThumbButton {
+    pub id: u32,
+    pub enabled: bool,
+    /// Drawn as one that cannot be clicked now.
+    pub dim: bool,
+    /// The preview goes when it is clicked.
+    pub dismisses: bool,
+    pub image: Option<Image>,
+}
+
 pub struct Request {
-    pub windows: Vec<(Hwnd, Vec<u16>)>,
+    pub windows: Vec<(Hwnd, Vec<u16>, Vec<ThumbButton>)>,
     /// Where it opens.
     pub spot: crate::place::Spot,
     /// The app plays something: whether it is playing now (and not paused).
@@ -70,6 +89,7 @@ struct Card {
     hwnd: Hwnd,
     title: Vec<u16>,
     thumb: Option<Thumbnail>,
+    buttons: Vec<ThumbButton>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,6 +97,8 @@ enum Over {
     Card(usize),
     Close(usize),
     Media(usize),
+    /// Of a card, the app's own button.
+    Button(usize, usize),
 }
 
 pub struct Preview {
@@ -127,8 +149,24 @@ impl Preview {
             MARGIN,
             MARGIN,
             2.0 * PAD + n * CARD_W + (n - 1.0) * GAP,
-            2.0 * PAD + CARD_H + if self.media.is_some() { MEDIA_H } else { 0.0 },
+            2.0 * PAD + self.card_h() + if self.media.is_some() { MEDIA_H } else { 0.0 },
         )
+    }
+
+    fn card_h(&self) -> f32 {
+        let any = self.cards.iter().any(|c| !c.buttons.is_empty());
+        CARD_H + if any { BUTTONS_H } else { 0.0 }
+    }
+
+    /// The app's own buttons of card `i`.
+    fn buttons(&self, i: usize) -> Vec<Rect> {
+        let n = self.cards.get(i).map_or(0, |c| c.buttons.len());
+        let c = self.card(i);
+        let left = c.x + (c.w - n as f32 * BUTTON) / 2.0;
+        let y = c.bottom() - BUTTONS_H + (BUTTONS_H - BUTTON) / 2.0 - 2.0;
+        (0..n)
+            .map(|k| Rect::new(left + k as f32 * BUTTON, y, BUTTON, BUTTON))
+            .collect()
     }
 
     /// The media buttons, under the cards.
@@ -150,7 +188,7 @@ impl Preview {
             MARGIN + PAD + i as f32 * (CARD_W + GAP),
             MARGIN + PAD,
             CARD_W,
-            CARD_H,
+            self.card_h(),
         )
     }
 
@@ -171,7 +209,7 @@ impl Preview {
             c.x + THUMB_PAD,
             c.y + TITLE_H,
             c.w - 2.0 * THUMB_PAD,
-            c.h - TITLE_H - THUMB_PAD,
+            CARD_H - TITLE_H - THUMB_PAD,
         )
     }
 
@@ -180,6 +218,9 @@ impl Preview {
             return Some(Over::Media(i));
         }
         (0..self.cards.len()).find_map(|i| {
+            if let Some(k) = self.buttons(i).iter().position(|r| r.contains(x, y)) {
+                return Some(Over::Button(i, k));
+            }
             if self.close_rect(i).contains(x, y) {
                 Some(Over::Close(i))
             } else if self.card(i).contains(x, y) {
@@ -206,14 +247,17 @@ impl Preview {
             .windows
             .into_iter()
             .take(MAX_CARDS)
-            .map(|(hwnd, title)| Card {
+            .map(|(hwnd, title, buttons)| Card {
                 hwnd,
                 title,
                 thumb: Thumbnail::register(win.hwnd(), hwnd).ok(),
+                buttons,
             })
             .collect();
         self.reply_to = Some(req.reply_to);
-        self.media = req.media;
+        // An app that has buttons of its own has the better ones.
+        let own = self.cards.iter().any(|c| !c.buttons.is_empty());
+        self.media = req.media.filter(|_| !own);
         self.over = None;
         win.kill_timer(T_PEEK);
         let d = win.dpi();
@@ -318,7 +362,10 @@ impl Preview {
         c.stroke_round_rect(p.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
         for (i, card) in self.cards.iter().enumerate() {
             let r = self.card(i);
-            let hovered = matches!(self.over, Some(Over::Card(j) | Over::Close(j)) if j == i);
+            let hovered = matches!(
+                self.over,
+                Some(Over::Card(j) | Over::Close(j) | Over::Button(j, _)) if j == i
+            );
             if hovered {
                 c.fill_round_rect(r, 12.0, CARD_HOVER);
             }
@@ -330,6 +377,16 @@ impl Preview {
             );
             if card.thumb.is_none() {
                 c.fill_round_rect(self.thumb_area(i), 8.0, CARD);
+            }
+            for (k, (b, at)) in card.buttons.iter().zip(self.buttons(i)).enumerate() {
+                if b.enabled && self.over == Some(Over::Button(i, k)) {
+                    c.fill_round_rect(at.inset(1.0, 1.0), 8.0, CARD_HOVER);
+                }
+                let inset = (BUTTON - BUTTON_ICON) / 2.0;
+                if let Some(img) = &b.image {
+                    let opacity = if b.dim { 0.4 } else { 1.0 };
+                    c.photo(img, at.inset(inset, inset), opacity, false);
+                }
             }
             if hovered {
                 let cr = self.close_rect(i);
@@ -428,6 +485,20 @@ impl WindowHandler for Preview {
                         }
                         self.hide(win);
                     }
+                    Some(Over::Button(i, k)) => {
+                        let clicked = self.cards.get(i).and_then(|c| {
+                            let b = c.buttons.get(k).filter(|b| b.enabled)?;
+                            Some((c.hwnd, b.id, b.dismisses))
+                        });
+                        if let Some((h, id, dismisses)) = clicked {
+                            if let Some(to) = self.reply_to {
+                                to.post(THUMB_BUTTON, h.to_param(), id as isize);
+                            }
+                            if dismisses {
+                                self.hide(win);
+                            }
+                        }
+                    }
                     Some(Over::Media(i)) => {
                         // The click pauses what plays; the dock tells when it has.
                         if let (1, Some(p)) = (i, &mut self.media) {
@@ -467,4 +538,41 @@ impl WindowHandler for Preview {
             _ => None,
         }
     }
+}
+
+/// Renders the previews of two made-up windows with an app's own buttons, for design review.
+pub fn snapshot(path: &str) -> crow_win32::Result<()> {
+    let mut p = Preview::new(Mailbox::default())?;
+    for (title, n) in [("Song of the sea", 3), ("Player", 0)] {
+        let buttons = (0..n)
+            .map(|i| ThumbButton {
+                id: i as u32,
+                enabled: i != 2,
+                dim: i == 2,
+                dismisses: false,
+                image: crow_win32::icon::resource("shell32.dll", [246, 137, 138][i], 32)
+                    .and_then(|icon| p.renderer.image_from_icon(&icon).ok()),
+            })
+            .collect();
+        p.cards.push(Card {
+            hwnd: Hwnd::from_isize(0),
+            title: title.encode_utf16().collect(),
+            thumb: None,
+            buttons,
+        });
+    }
+    p.over = Some(Over::Button(0, 1));
+    let d = dpi::system_dpi();
+    let r = p.panel();
+    let (w, h) = (
+        dpi::to_px(r.w + 2.0 * MARGIN, d) as u32,
+        dpi::to_px(r.h + 2.0 * MARGIN, d) as u32,
+    );
+    p.renderer.snapshot(w, h, d, path, |c| {
+        let (cw, ch) = c.size();
+        c.fill_rect(Rect::new(0.0, 0.0, cw, ch), Color::rgba(70, 90, 120, 1.0));
+        p.draw(c);
+    })?;
+    println!("preview snapshot {path}");
+    Ok(())
 }

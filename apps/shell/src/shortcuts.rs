@@ -1,0 +1,312 @@
+//! Shortcuts of Windows that nobody answers without Explorer. Those with the Windows key and
+//! one other come from the keyboard hook (`crow_win32::winkey`); those with Ctrl or Alt as
+//! well are registered with Windows here, as any program may. What another program has
+//! already is left to it.
+
+use crow_ui::menu::Entry;
+use crow_win32::display::{self, Project};
+use crow_win32::hotkey::{HotKey, Mods};
+use crow_win32::{Hwnd, PxRect, Win, dwm, monitor};
+
+use crate::{App, companion_path, osd, snap};
+
+/// Hotkey ids: `… + n` for the app at place n.
+const LAST_WINDOW: i32 = 3000;
+const JUMP: i32 = 3010;
+const AS_ADMIN: i32 = 3020;
+const CALENDAR: i32 = 3030;
+const MIC: i32 = 3031;
+const HDR: i32 = 3032;
+const KEYBOARD: i32 = 3033;
+const COLORS: i32 = 3034;
+const ACCESS: i32 = 3035;
+const MAGNIFIER: i32 = 3036;
+const SOUND: i32 = 3037;
+const ALL: i32 = 3040;
+
+/// Menu items: how to use the displays.
+const PROJECT: usize = 6000;
+
+#[derive(Default)]
+pub struct Shortcuts {
+    keys: Vec<HotKey>,
+    /// What Win+M minimized.
+    minimized: Vec<Hwnd>,
+}
+
+fn projects() -> [(Project, char, &'static str); 4] {
+    [
+        (Project::First, '\u{E7F8}', "This screen only"),
+        (Project::Duplicate, '\u{E8C8}', "Duplicate"),
+        (Project::Extend, '\u{E740}', "Extend"),
+        (Project::Second, '\u{E7F4}', "Second screen only"),
+    ]
+}
+
+impl App {
+    /// Registers the shortcuts where Explorer is not there for them, or gives them up.
+    pub(crate) fn apply_shortcuts(&mut self, win: Win) {
+        let want = !self.explorer && self.settings.win_key && self.measure.is_none();
+        if !want {
+            self.shortcuts.keys.clear();
+            return;
+        }
+        if !self.shortcuts.keys.is_empty() {
+            return;
+        }
+        let (c, a, s) = (
+            Mods {
+                ctrl: true,
+                win: true,
+                ..Default::default()
+            },
+            Mods {
+                alt: true,
+                win: true,
+                ..Default::default()
+            },
+            Mods {
+                ctrl: true,
+                shift: true,
+                win: true,
+                ..Default::default()
+            },
+        );
+        let mut all = vec![
+            (CALENDAR, a, b'D'),
+            (MIC, a, b'K'),
+            (HDR, a, b'B'),
+            (KEYBOARD, c, b'O'),
+            (COLORS, c, b'C'),
+            (ACCESS, c, b'N'),
+            (MAGNIFIER, c, b'M'),
+            (SOUND, c, b'V'),
+        ];
+        for n in 0..10u8 {
+            let key = b'0' + (n + 1) % 10;
+            let n = i32::from(n);
+            all.extend([
+                (LAST_WINDOW + n, c, key),
+                (JUMP + n, a, key),
+                (AS_ADMIN + n, s, key),
+            ]);
+        }
+        for (id, mods, key) in all {
+            match HotKey::register(win, id, mods, u32::from(key)) {
+                Ok(k) => self.shortcuts.keys.push(k),
+                Err(e) if crate::debug() => eprintln!("shortcut {id}: {e}"),
+                Err(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn drop_shortcuts(&mut self) {
+        self.shortcuts = Shortcuts::default();
+    }
+
+    /// Whether a hotkey was one of these; then does it.
+    pub(crate) fn shortcut(&mut self, win: Win, id: usize) -> bool {
+        let id = id as i32;
+        if !(LAST_WINDOW..ALL).contains(&id) {
+            return false;
+        }
+        let open = |target: &str| {
+            if let Err(e) = crate::open_companion_args(target, "") {
+                crate::failed(target, &e);
+            }
+        };
+        match id {
+            CALENDAR => self.toggle_calendar(win),
+            MIC => self.toggle_microphone(win),
+            HDR => self.toggle_hdr(win),
+            KEYBOARD => match Hwnd::find_by_class("CrowShell.Osk") {
+                Some(h) => h.request_close(),
+                None => open("crowshell-osk.exe"),
+            },
+            COLORS => self.toggle_colors(win),
+            ACCESS => open("crowshell-settings.exe accessibility"),
+            MAGNIFIER => open("crowshell-magnifier.exe"),
+            SOUND => self.toggle_quick(win),
+            id if id >= AS_ADMIN => {
+                let app = self.dock.apps.items.get((id - AS_ADMIN) as usize);
+                if let Some(p) = app.and_then(|a| a.path.clone())
+                    && let Err(e) = crow_win32::shell::run_as(&p, "")
+                {
+                    crate::failed(&p, &e);
+                }
+            }
+            id if id >= JUMP => {
+                let i = (id - JUMP) as usize;
+                if i < self.layout(win).apps.len() {
+                    self.reveal(win, 0);
+                    self.jump_list(win, i);
+                }
+            }
+            id => {
+                // The window of it that was in front last.
+                let app = self.dock.apps.items.get((id - LAST_WINDOW) as usize);
+                if let Some(h) = app.and_then(|a| self.dock.apps.by_recency(a).first().copied()) {
+                    h.activate();
+                }
+            }
+        }
+        true
+    }
+
+    /// Silences the microphone, or listens again.
+    fn toggle_microphone(&mut self, win: Win) {
+        let devices = crow_win32::sound::devices().unwrap_or_default();
+        let mic = devices.iter().find(|d| !d.output && d.default);
+        let Some((m, muted)) = mic.and_then(|m| Some((m, m.volume?.1))) else {
+            return;
+        };
+        if let Err(e) = crow_win32::sound::set_mute(&m.id, !muted) {
+            eprintln!("microphone: {e}");
+            return;
+        }
+        let (glyph, title) = if muted {
+            ('\u{E720}', "Microphone on")
+        } else {
+            ('\u{F781}', "Microphone muted")
+        };
+        let what = osd::Content::Notice(glyph, title.into(), m.name.clone());
+        self.show_osd(win, what);
+    }
+
+    /// Turns the color filter chosen in Settings on or off.
+    pub(crate) fn toggle_colors(&mut self, win: Win) {
+        use crow_config::magnifier::{Filter, Magnifier};
+        use crow_win32::magnify::{Command, tell};
+        let mut m = Magnifier::load();
+        m.filter_on = !m.filter_on;
+        if let Err(e) = m.save() {
+            eprintln!("color filter: {e}");
+            return;
+        }
+        if !tell(Command::Reload)
+            && m.filter_on
+            && let Err(e) = crate::open_companion_args("crowshell-magnifier.exe --colors", "")
+        {
+            eprintln!("color filter: {e}");
+        }
+        let filter = Filter::ALL.iter().find(|f| f.0 == m.filter);
+        let title = if m.filter_on {
+            "Color filter on"
+        } else {
+            "Color filter off"
+        };
+        let name = filter.map_or("", |f| f.2).to_string();
+        self.show_osd(win, osd::Content::Notice('\u{E790}', title.into(), name));
+    }
+
+    /// Win+P: how to use more than one display, in a menu.
+    pub(crate) fn project_menu(&mut self, win: Win) {
+        let now = display::project();
+        let mut entries = vec![Entry::Header("Project".into())];
+        for (i, (p, glyph, label)) in projects().into_iter().enumerate() {
+            entries.push(Entry::Rich {
+                id: PROJECT + i,
+                glyph,
+                picture: None,
+                label: label.into(),
+                checked: now == Some(p),
+                enabled: true,
+            });
+        }
+        let (w, h) = self.layout(win).size();
+        self.reveal(win, 0);
+        self.open_menu(win, crow_render::Rect::new(0.0, 0.0, w, h), entries);
+    }
+
+    pub(crate) fn project_pick(&mut self, id: usize) -> bool {
+        let Some((p, _, _)) = id.checked_sub(PROJECT).and_then(|i| {
+            let all = projects();
+            all.get(i).copied()
+        }) else {
+            return false;
+        };
+        // It takes a while.
+        let started = std::thread::Builder::new()
+            .name("project".into())
+            .spawn(move || {
+                if let Err(e) = display::set_project(p) {
+                    eprintln!("displays stay as they are: {e}");
+                }
+            });
+        if let Err(e) = started {
+            eprintln!("displays: {e}");
+        }
+        true
+    }
+
+    /// Win+M.
+    pub(crate) fn minimize_for_later(&mut self) {
+        let all = self.minimize_all();
+        if !all.is_empty() {
+            self.shortcuts.minimized = all;
+        }
+    }
+
+    /// Win+Shift+M: what Win+M minimized comes back.
+    pub(crate) fn bring_all_back(&mut self) {
+        let all = core::mem::take(&mut self.shortcuts.minimized);
+        let mut back = all
+            .into_iter()
+            .filter(|h| h.is_window() && h.is_minimized())
+            .rev()
+            .peekable();
+        while let Some(h) = back.next() {
+            if back.peek().is_some() {
+                h.restore_behind();
+            } else {
+                h.activate();
+            }
+        }
+    }
+
+    /// Win+Shift+Up and Down without Explorer: the window in front as tall as the screen, or
+    /// as it was.
+    pub(crate) fn taller(&mut self, up: bool) {
+        let Some(h) = self.dock.list.foreground else {
+            return;
+        };
+        let listed = self.dock.list.entries.iter().any(|e| e.hwnd == h);
+        if !listed || h.is_minimized() || h.is_maximized() || h.is_hung() {
+            return;
+        }
+        let (Some(mon), Some(window)) = (monitor::of_window(h), h.rect()) else {
+            return;
+        };
+        let frame = dwm::frame_bounds(h).unwrap_or(window);
+        let tall = PxRect {
+            top: mon.work.top,
+            bottom: mon.work.bottom,
+            ..frame
+        };
+        if up {
+            self.snap_restore.entry(h).or_insert(window);
+            h.move_to(snap::outer(tall, window, frame));
+        } else if let Some(r) = self.snap_restore.remove(&h) {
+            h.move_to(r);
+        }
+    }
+
+    /// Win+W: the gadgets come to the front, as Windows 7's with Win+G.
+    pub(crate) fn gadgets_to_front(&self) {
+        if let Some(exe) = companion_path("crowshell-gadgets.exe")
+            && let Err(e) = crow_win32::shell::run(&exe, "--front")
+        {
+            eprintln!("gadgets: {e}");
+        }
+    }
+
+    /// Win+G: how the PC is doing.
+    pub(crate) fn numbers(&mut self, win: Win) {
+        if self.settings.pc_info {
+            self.reveal(win, 0);
+            self.toggle_monitor(win);
+        } else if let Err(e) = crate::open_companion("crowshell-tasks.exe", "taskmgr.exe") {
+            crate::failed("Tasks", &e);
+        }
+    }
+}

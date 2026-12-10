@@ -520,7 +520,7 @@ fn parse_images(b: &[u8]) -> Option<Vec<Bgra>> {
                 // The rows are from the bottom up.
                 let row = h.checked_sub(y + 1)?;
                 let at = pixels + (row * w + left) * 4;
-                for p in b.get(at..at + cx * 4)?.chunks_exact(4) {
+                for p in b.get(at..at + cx * 4)?.as_chunks::<4>().0 {
                     let a = u16::from(p[3]);
                     let times = |v: u8| (u16::from(v) * a / 255) as u8;
                     data.extend([times(p[0]), times(p[1]), times(p[2]), p[3]]);
@@ -554,11 +554,7 @@ fn read_shared(handle: isize, pid: u32) -> Option<Vec<u8>> {
             return None;
         }
         let mut info = MEMORY_BASIC_INFORMATION::default();
-        let got = VirtualQuery(
-            Some(p),
-            &mut info,
-            size_of::<MEMORY_BASIC_INFORMATION>(),
-        );
+        let got = VirtualQuery(Some(p), &mut info, size_of::<MEMORY_BASIC_INFORMATION>());
         let end = info.BaseAddress as usize + info.RegionSize;
         let len = end.saturating_sub(p as usize).min(MAX_SHARED);
         let mut data = vec![0u8; if got == 0 { 0 } else { len }];
