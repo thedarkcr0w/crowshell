@@ -2208,8 +2208,11 @@ impl WindowHandler for App {
                 self.keep_tabs();
                 Some(0)
             }
-            WM_DESTROY => {
+            WM_CLOSE => {
                 self.keep_place(win);
+                None
+            }
+            WM_DESTROY => {
                 self.keep_tabs();
                 self.server = None;
                 self.model.tabs.clear();

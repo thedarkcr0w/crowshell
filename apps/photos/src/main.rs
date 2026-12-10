@@ -1033,8 +1033,11 @@ impl WindowHandler for App {
             WM_ENDSESSION if m.wparam != 0 => {
                 crow_ui::place::keep(win, CLASS);
             }
-            WM_DESTROY => {
+            WM_CLOSE => {
                 crow_ui::place::keep(win, CLASS);
+                return None;
+            }
+            WM_DESTROY => {
                 self.loader = None;
                 self.menu = None;
                 msg::post_quit(0);

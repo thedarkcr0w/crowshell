@@ -1729,8 +1729,11 @@ impl WindowHandler for App {
                 crow_ui::place::keep(win, CLASS);
                 Some(0)
             }
-            WM_DESTROY => {
+            WM_CLOSE => {
                 crow_ui::place::keep(win, CLASS);
+                None
+            }
+            WM_DESTROY => {
                 win.kill_timer(TIMER_SAMPLE);
                 win.kill_timer(TIMER_DISARM);
                 msg::post_quit(0);

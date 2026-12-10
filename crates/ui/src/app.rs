@@ -976,13 +976,18 @@ impl<A: App> WindowHandler for Host<A> {
             READY => {
                 self.tell(win, Ev::Ready);
             }
-            WM_CLOSE => return self.tell(win, Ev::Close).then_some(0),
+            WM_CLOSE => {
+                if self.tell(win, Ev::Close) {
+                    return Some(0);
+                }
+                self.keep_place(win);
+                return None;
+            }
             WM_ENDSESSION if m.wparam != 0 => {
                 self.keep_place(win);
                 self.tell(win, Ev::End);
             }
             WM_DESTROY => {
-                self.keep_place(win);
                 self.tell(win, Ev::End);
                 self.menu = None;
                 msg::post_quit(0);

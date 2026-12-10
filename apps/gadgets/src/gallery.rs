@@ -691,8 +691,11 @@ impl WindowHandler for Gallery {
                     self.select(win, 0);
                 }
             }
-            WM_DESTROY => {
+            WM_CLOSE => {
                 crow_ui::place::keep(win, CLASS);
+                return None;
+            }
+            WM_DESTROY => {
                 host::touch(false);
                 post_quit(0);
             }

@@ -126,7 +126,8 @@ pub fn show(window: &Window, class: &str) {
     }
 }
 
-/// Keeps where a window is that is about to go.
+/// Keeps where a window is that is about to go: at `WM_CLOSE`, for at `WM_DESTROY` it is hidden
+/// already.
 pub fn keep(win: Win, class: &str) {
     let h = win.hwnd();
     // One that fills the screen for a while is not how it usually is.
