@@ -1,7 +1,7 @@
 //! CrowShell Clock: stopwatch, timers, alarms, the time elsewhere, and focus sessions.
 //!
 //! Space starts and pauses, L takes a lap, R starts over; digits set the timer, Enter starts
-//! it. Alarms and timers ring though Clock is closed: the dock starts it again in time (what
+//! it, and set the alarm that is open (A and P: in the morning, after noon). Alarms and timers ring though Clock is closed: the dock starts it again in time (what
 //! is to come is in `clock-next`, see `due.rs`). Without the dock, closing it asks.
 //!
 //! ```text
@@ -730,6 +730,41 @@ impl Clock {
         self.timer().set = (n / 10_000 * 3600 + n / 100 % 100 * 60 + n % 100).min(359_999);
     }
 
+    /// The open alarm's time as it is typed: 745 is a quarter to eight, 7 seven o'clock.
+    fn type_alarm(&mut self, c: char) -> bool {
+        let Some(a) = self.open.and_then(|i| self.alarms.get_mut(i)) else {
+            return false;
+        };
+        match c {
+            'a' | 'A' => a.at %= 720,
+            'p' | 'P' => a.at = a.at % 720 + 720,
+            '\u{8}' => {
+                self.typed.pop();
+            }
+            c if c.is_ascii_digit() => {
+                if self.typed.len() >= 4 {
+                    self.typed.clear();
+                }
+                self.typed.push(c);
+            }
+            _ => return false,
+        }
+        if let Ok(n) = self.typed.parse::<u16>()
+            && (c.is_ascii_digit() || c == '\u{8}')
+        {
+            let (h, m) = match self.typed.len() {
+                1 => (n, 0),
+                2 if n < 24 => (n, 0),
+                2 => (n / 10, n % 10),
+                _ => (n / 100, n % 100),
+            };
+            a.at = h % 24 * 60 + m.min(59);
+        }
+        a.on = true;
+        self.save();
+        true
+    }
+
     /// The wheel over hours, minutes or seconds.
     fn turn(&mut self, part: usize, by: i32) {
         if self.page == Page::Timer {
@@ -1000,6 +1035,8 @@ impl Clock {
                     let c = ui.plate(p, 8.0, (PART, 20 + k), Kind::Flat(false));
                     ui.glyph('\u{E710}', &st.glyph_small, p, c);
                 }
+                let t = Rect::new(r.x + 284.0, r.y + 74.0, w - 300.0, 32.0);
+                ui.text("or type it: 745", &st.small, t, FAINT);
                 for k in 0..7 {
                     let d = (k + 1) % 7; // from Monday on
                     let b = Rect::new(r.x + 18.0 + k as f32 * 40.0, r.y + 116.0, 36.0, 30.0);
@@ -1164,7 +1201,10 @@ impl App for Clock {
                 self.due(cx);
                 return true;
             }
-            Ev::Click((TAB, i)) => self.page = Page::ALL[i].0,
+            Ev::Click((TAB, i)) => {
+                self.page = Page::ALL[i].0;
+                self.typed.clear();
+            }
             Ev::Click((DO, c)) => self.act(c, cx),
             Ev::Click((PRESET, i)) => {
                 self.typed.clear();
@@ -1206,7 +1246,10 @@ impl App for Clock {
                     self.save();
                 }
             }
-            Ev::Click((ALARM, i)) => self.open = (self.open != Some(i)).then_some(i),
+            Ev::Click((ALARM, i)) => {
+                self.open = (self.open != Some(i)).then_some(i);
+                self.typed.clear();
+            }
             Ev::Click((SWITCH, i)) => {
                 if let Some(a) = self.alarms.get_mut(i) {
                     a.on = !a.on;
@@ -1318,6 +1361,7 @@ impl App for Clock {
             }
             Ev::Char(c) if self.page == Page::World => return self.world.char(c, cx),
             Ev::Char(c) if c.is_ascii_digit() && self.page == Page::Timer => self.type_time(c),
+            Ev::Char(c) if self.page == Page::Alarm => return self.type_alarm(c),
             Ev::Hidden => self.hidden = true,
             Ev::Focus(on) => self.hidden &= !on,
             Ev::Close => {
@@ -1493,6 +1537,39 @@ mod tests {
         assert_eq!(c.came_since(now, 2, seven + 1800), slept);
         c.alarms[0].on = false;
         assert!(c.came_since(now, 4, seven + 1800).len() == 1);
+    }
+
+    #[test]
+    fn typing_an_alarm() {
+        let mut c = new();
+        c.alarms = vec![Alarm {
+            at: 0,
+            days: 0,
+            on: false,
+        }];
+        assert!(!c.type_alarm('7')); // none is open
+        c.open = Some(0);
+        let mut at = |keys: &str| {
+            c.typed.clear();
+            for k in keys.chars() {
+                c.type_alarm(k);
+            }
+            hhmm24(c.alarms[0].at)
+        };
+        assert_eq!(at("7"), "7:00");
+        assert_eq!(at("745"), "7:45");
+        assert_eq!(at("745p"), "19:45");
+        assert_eq!(at("1230a"), "0:30");
+        assert_eq!(at("0630"), "6:30");
+        assert_eq!(at("23"), "23:00");
+        assert_eq!(at("27"), "2:07");
+        assert_eq!(at("745\u{8}"), "7:04");
+        assert_eq!(at("9999"), "3:59");
+        assert!(c.alarms[0].on);
+    }
+
+    fn hhmm24(at: u16) -> String {
+        format!("{}:{:02}", at / 60, at % 60)
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub struct Session {
     pub wrap: bool,
     pub numbers: bool,
     pub size: f32,
+    /// The font, if not the usual one.
+    pub font: Option<String>,
     /// The language words are looked up in (empty: the user's own), if they are at all.
     pub spell: Option<String>,
     pub active: usize,
@@ -45,6 +47,7 @@ impl Default for Session {
             wrap: true,
             numbers: false,
             size: crate::view::DEFAULT_SIZE,
+            font: None,
             spell: None,
             active: 0,
             recent: Vec::new(),
@@ -88,6 +91,7 @@ impl Session {
                         .filter(|s| crate::view::SIZES.contains(s))
                         .unwrap_or(out.size)
                 }
+                ("font", None) => out.font = Some(v.into()),
                 ("spell", None) => out.spell = Some(v.into()),
                 ("active", None) => out.active = v.parse().unwrap_or(0),
                 ("recent", None) => out.recent.push(PathBuf::from(v)),
@@ -118,6 +122,9 @@ impl Session {
             self.size,
             self.active
         );
+        if let Some(f) = &self.font {
+            s.push_str(&format!("font={f}\n"));
+        }
         if let Some(l) = &self.spell {
             s.push_str(&format!("spell={l}\n"));
         }
@@ -265,6 +272,7 @@ mod tests {
             spell: Some("en-US".into()),
             numbers: true,
             size: 18.0,
+            font: Some("Courier New".into()),
             active: 1,
             recent: vec![r"C:\a=b.txt".into()],
             tabs: vec![

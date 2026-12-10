@@ -170,7 +170,7 @@ fn read_bitmap(hbm: HBITMAP) -> Option<Bgra> {
         },
         ..Default::default()
     };
-    let mut data = vec![0u8; (w * h * 4) as usize];
+    let mut data = vec![0u8; w as usize * h as usize * 4];
     // SAFETY: a memory DC is created and deleted here; `data` holds `h` rows of `w * 4` bytes,
     // matching the 32-bit top-down format requested in `bmi`.
     let rows = unsafe {
@@ -267,8 +267,34 @@ pub fn run(program: &str, args: &str) -> crate::Result<()> {
                 None => execute(w!("open"), program, args, QUIET),
             }
         }
-        None => execute(w!("open"), program, args, QUIET),
+        None => execute_in(
+            w!("open"),
+            program,
+            args,
+            QUIET,
+            own_folder(program, args).as_deref(),
+        ),
     }
+}
+
+/// The folder a program or script that is opened by itself starts in: the one it is in, as when
+/// Explorer opens it. Without that it would start wherever this process is, where a script
+/// doesn't find what lies beside it. `None` for all else, and for CrowShell's own. (Pure but
+/// for where this program is; unit tested.)
+fn own_folder(program: &str, args: &str) -> Option<String> {
+    const START: &[&str] = &[
+        "exe", "com", "bat", "cmd", "scr", "msi", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta",
+        "py", "pyw", "jar", "ahk",
+    ];
+    let p = std::path::Path::new(program);
+    let ext = p.extension()?.to_string_lossy().to_lowercase();
+    if !args.is_empty() || !p.is_absolute() || !START.contains(&ext.as_str()) {
+        return None;
+    }
+    let dir = p.parent()?;
+    let me = std::env::current_exe().ok();
+    let ours = me.as_ref().and_then(|m| m.parent()) == Some(dir);
+    (!ours).then(|| dir.to_string_lossy().into_owned())
 }
 
 /// Whether what is opened is one of the user's files: a full path, no program or shortcut, and
@@ -335,7 +361,13 @@ pub fn run_and_wait(program: &str, args: &str, limit: std::time::Duration) -> cr
 pub fn run_as(program: &str, args: &str) -> crate::Result<()> {
     match crate::explorerless::instead(program, args)? {
         Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
-        None => execute(w!("runas"), program, args, SEE_MASK_NOASYNC),
+        None => execute_in(
+            w!("runas"),
+            program,
+            args,
+            SEE_MASK_NOASYNC,
+            own_folder(program, args).as_deref(),
+        ),
     }
 }
 
@@ -344,14 +376,16 @@ pub fn run_as(program: &str, args: &str) -> crate::Result<()> {
 /// <https://learn.microsoft.com/en-us/windows/win32/shell/executing-control-panel-items>
 pub fn control_panel(page: &str) -> crate::Result<()> {
     let args = format!("shell32.dll,Control_RunDLL {page}");
-    execute(w!("open"), "rundll32.exe", &args, QUIET)
+    let program = crate::elevated::system32("rundll32.exe");
+    execute(w!("open"), &program, &args, QUIET)
 }
 
 /// Opens one of Windows' own consoles, such as "devmgmt.msc": [`open`] shows CrowShell's window
 /// in place of those it has one for.
 pub fn console(file: &str) -> crate::Result<()> {
     let file = crate::elevated::system32(file);
-    execute(w!("open"), "mmc.exe", &format!("\"{file}\""), QUIET)
+    let program = crate::elevated::system32("mmc.exe");
+    execute(w!("open"), &program, &format!("\"{file}\""), QUIET)
 }
 
 /// Starts Explorer, which becomes the shell when there is no other desktop. Only for a user who
@@ -381,8 +415,19 @@ pub fn message(title: &str, text: &str) {
 const QUIET: u32 = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
 
 fn execute(verb: PCWSTR, program: &str, args: &str, mask: u32) -> crate::Result<()> {
+    execute_in(verb, program, args, mask, None)
+}
+
+fn execute_in(
+    verb: PCWSTR,
+    program: &str,
+    args: &str,
+    mask: u32,
+    dir: Option<&str>,
+) -> crate::Result<()> {
     let program = crate::wide(program);
     let params = crate::wide(args);
+    let dir = dir.map(crate::wide);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: mask,
@@ -393,6 +438,7 @@ fn execute(verb: PCWSTR, program: &str, args: &str, mask: u32) -> crate::Result<
         } else {
             PCWSTR(params.as_ptr())
         },
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
@@ -435,6 +481,40 @@ mod tests {
         for t in ["", "Some.App_x!App", "::{26EE}", r"\\pc\a\b.exe", r"C:\x"] {
             assert!(!gone(t), "{t}");
         }
+    }
+
+    #[test]
+    fn programs_start_in_their_own_folder() {
+        let at = |p: &str| super::own_folder(p, "");
+        assert_eq!(at(r"C:\Games\x\run.BAT").as_deref(), Some(r"C:\Games\x"));
+        assert_eq!(at(r"\\pc\a\b.exe").as_deref(), Some(r"\\pc\a\"));
+        assert_eq!(super::own_folder(r"C:\a\b.exe", "-x"), None);
+        let me = std::env::current_exe().unwrap();
+        // What has one of its own, what is no program, and one of ours.
+        for p in ["cmd.exe", r"C:\a\b.lnk", r"C:\a\b.txt", r"C:\a", "x:\\"] {
+            assert_eq!(at(p), None, "{p}");
+        }
+        assert_eq!(at(&me.to_string_lossy()), None);
+    }
+
+    /// Really starts a script (without a window), which says where it is.
+    #[test]
+    #[ignore = "starts Windows Script Host"]
+    fn a_script_finds_what_lies_beside_it() {
+        let _com = crate::com::init_sta().unwrap();
+        let d = std::env::temp_dir().join(format!("crow-start-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let script = d.join("where.vbs");
+        let text = "Set f = CreateObject(\"Scripting.FileSystemObject\")\r\n\
+            f.CreateTextFile(\"here.txt\").Close\r\n";
+        std::fs::write(&script, text).unwrap();
+        super::open(&script.to_string_lossy()).unwrap();
+        let there = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            d.join("here.txt").is_file()
+        });
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(there);
     }
 
     #[test]

@@ -32,6 +32,9 @@ fn to() -> Option<&'static To> {
         if v == "1" {
             return Some(To::Console);
         }
+        if crate::taskmanager::standing_in() {
+            return None;
+        }
         let exe = std::env::current_exe().ok()?;
         let name = exe.file_stem()?.to_string_lossy().into_owned();
         let file = format!("start-{name}-{}.txt", std::process::id());

@@ -435,6 +435,12 @@ impl Index {
         self.wanted(want).any(|i| i.locked)
     }
 
+    /// Where the archive is from, when that isn't trusted (the internet): what is unpacked is
+    /// from there as well, so that Windows asks before it runs any of it.
+    fn zone(&self) -> Option<u32> {
+        crow_win32::fileinfo::zone(&long(&self.file))
+    }
+
     /// Unpacks `want` (see [`wanted`](Self::wanted)) into the folder `to`, which is ours and
     /// empty; `base` is the folder in the archive they are in, which is left out. Says what
     /// was left behind: links, and names that are none.
@@ -469,6 +475,7 @@ impl Index {
         let mut f = File::open(long(&self.file))?;
         let mut left = 0;
         let mut names = Names::default();
+        let zone = self.zone();
         for i in self.wanted(want) {
             let Some(rest) = below(&i.path, base) else {
                 continue;
@@ -483,7 +490,7 @@ impl Index {
                 continue;
             }
             let shown = Path::new(&i.path);
-            let mut out = Out::new(&to.join(names.take(rest)), i.modified)?;
+            let mut out = Out::new(&to.join(names.take(rest)), i.modified, zone)?;
             let went = zip::unpack(&mut f, d, r, password, &mut |p| {
                 out.write_all(p)?;
                 match on(p.len() as u64, shown) {
@@ -504,7 +511,7 @@ impl Index {
         let mut f = File::open(long(&self.file))?;
         let damaged = || Fail::Other("The archive is damaged".into());
         let i = self.items.first().ok_or_else(damaged)?;
-        let mut out = Out::new(&to.join(&i.path), i.modified)?;
+        let mut out = Out::new(&to.join(&i.path), i.modified, self.zone())?;
         gunzip(&mut f, &mut |p| {
             out.write_all(p)?;
             match on(p.len() as u64, Path::new(&i.path)) {
@@ -527,6 +534,7 @@ impl Index {
         let mut left = 0;
         let mut found = want.is_empty();
         let mut names = Names::default();
+        let zone = self.zone();
         // What is the same as a file before it is copied from there, at the end.
         let mut same = Vec::new();
         let mut each = |h: &tar::Head| -> Result<tar::Go<'static>, Fail> {
@@ -554,7 +562,7 @@ impl Index {
                         place.set_file_name(format!("({n}) {name}"));
                         n += 1;
                     }
-                    let out = Out::new(&place, h.modified)?;
+                    let out = Out::new(&place, h.modified, zone)?;
                     return Ok(tar::Go::To(Box::new(out)));
                 }
                 tar::What::Same => match clean(&h.same).as_deref().and_then(|s| below(s, base)) {
@@ -754,12 +762,17 @@ struct Out {
 }
 
 impl Out {
-    fn new(path: &Path, modified: Option<u64>) -> std::io::Result<Self> {
+    fn new(path: &Path, modified: Option<u64>, zone: Option<u32>) -> std::io::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        let f = File::create(path)?;
+        if let Some(zone) = zone {
+            // (Some drives have no place for it.)
+            let _ = crow_win32::fileinfo::mark(path, zone);
+        }
         Ok(Self {
-            f: BufWriter::with_capacity(256 << 10, File::create(path)?),
+            f: BufWriter::with_capacity(256 << 10, f),
             modified,
         })
     }
@@ -965,6 +978,17 @@ mod tests {
         // Stopping it stops it.
         let r = i.unpack(&[], "", &out, None, &mut |_, _| false);
         assert!(matches!(r, Err(Fail::Stopped)));
+        // What comes from the internet comes from there unpacked, too (and is as old).
+        use crow_win32::fileinfo::{from_internet, mark, unblock};
+        let all = [r"src\ä.txt", r"src\sub\deep\c.txt"].map(|f| out.join(f));
+        assert!(all.iter().all(|f| !from_internet(f)));
+        mark(&i.file, 3).unwrap();
+        std::fs::remove_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        i.unpack(&[], "", &out, None, &mut |_, _| true).unwrap();
+        assert!(all.iter().all(|f| from_internet(f)));
+        assert!(when(&all[0]) == a && std::fs::read(&all[0]).unwrap() == b"alpha");
+        unblock(&i.file).unwrap();
         std::fs::remove_dir_all(&out).unwrap();
     }
 

@@ -420,7 +420,8 @@ fn listed(said: &str) -> Vec<Quarantined> {
 
 /// Defender's command line tool, where it is.
 pub fn tool() -> Option<PathBuf> {
-    let p = PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"Windows Defender\MpCmdRun.exe");
+    let dir = crate::files::known_folder(crate::files::Known::ProgramFiles)?;
+    let p = PathBuf::from(dir).join(r"Windows Defender\MpCmdRun.exe");
     p.is_file().then_some(p)
 }
 

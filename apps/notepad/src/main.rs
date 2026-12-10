@@ -6,7 +6,8 @@
 //! Keys: Ctrl+N/T new tab, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+W close the
 //! tab, Ctrl+Tab the next one, Ctrl+F find, Ctrl+H replace, F3 next, Ctrl+G go to a line,
 //! Ctrl+Z/Y undo and redo, F5 the time and date, Ctrl+wheel or Ctrl+plus and minus the size
-//! of the text, Alt+Z wrap.
+//! of the text, Alt+Z wrap, Ctrl+Shift+T the tab closed last, Alt+F, E and V the menus. A file
+//! that begins with .LOG gets the time and date at its end when it is opened.
 //!
 //! ```text
 //! crowshell-notepad [file ...]                     # in the window that is open, if one is
@@ -16,8 +17,8 @@
 //! line numbers, `CROWSHELL_SNAPSHOT_LINE=n` goes to a line, `CROWSHELL_SNAPSHOT_SPELL=1` checks
 //! the spelling.
 //!
-//! Known gaps: no printing, no dragging of selected text; a line longer than 4 KB is shown in
-//! stretches of that length.
+//! Known gaps: no dragging of selected text; a line longer than 4 KB is shown in stretches of
+//! that length.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -119,6 +120,8 @@ const M_ADD: usize = 36;
 const M_IGNORE: usize = 37;
 const M_LANGUAGE: usize = 40;
 const M_INSTEAD: usize = 60;
+const M_REOPEN: usize = 38;
+const M_FONT: usize = 80;
 const M_RECENT: usize = 100;
 const M_ENCODING: usize = 200;
 const M_EOL: usize = 220;
@@ -205,6 +208,10 @@ struct Notepad {
     active: usize,
     next_id: u64,
     recent: Vec<PathBuf>,
+    /// The files of tabs that were closed, the last one last.
+    closed: Vec<PathBuf>,
+    /// Tabs of files that were just opened, and were not open the last time.
+    opened: Vec<u64>,
     dir: Option<PathBuf>,
     seq: u64,
     opening: Vec<PathBuf>,
@@ -247,6 +254,46 @@ struct Notepad {
     title: String,
     /// It was closed, and everything was kept.
     kept: bool,
+}
+
+/// The fonts to choose from: those that are there.
+const FONTS: [&str; 14] = [
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Consolas",
+    "Courier New",
+    "Lucida Console",
+    "Segoe UI",
+    "Arial",
+    "Calibri",
+    "Cambria",
+    "Comic Sans MS",
+    "Georgia",
+    "Tahoma",
+    "Times New Roman",
+    "Verdana",
+];
+
+fn now() -> String {
+    let t = crow_win32::clock::now();
+    let [time, date] = [t.time_short(), t.date_short()].map(|v| String::from_utf16_lossy(&v));
+    format!("{time} {date}")
+}
+
+/// A diary, as Notepad always kept them: a file that begins with ".LOG" goes on with the time
+/// and date, and the caret after that.
+fn log_entry(d: &mut Doc) {
+    let n = d.text.len();
+    let first = d.text.slice(0..d.text.floor(n.min(6)));
+    if first.lines().next() != Some(".LOG") {
+        return;
+    }
+    let eol = d.eol.typed();
+    let last = d.text.slice(d.text.floor(n - n.min(2))..n);
+    let gap = if last.ends_with('\n') { "" } else { eol };
+    d.edit(n..n, &format!("{gap}{}{eol}", now()), How::Other);
+    let n = d.text.len();
+    d.select(n..n);
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -309,12 +356,17 @@ impl Notepad {
         if s.size != view.size {
             view.set_size(r, s.size);
         }
+        if let Some(f) = s.font.as_deref().filter(|f| r.has_font(f)) {
+            view.set_font(r, f);
+        }
         let mut n = Self {
             view,
             docs: Vec::new(),
             active: 0,
             next_id: s.tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1,
             recent: s.recent,
+            closed: Vec::new(),
+            opened: Vec::new(),
             dir,
             seq: 1,
             opening,
@@ -389,7 +441,14 @@ impl Notepad {
     // --- Files ---
 
     fn open(&mut self, cx: &mut Cx<'_>, path: &Path) {
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        // "notepad shopping" is the shopping.txt there is.
+        if path.extension().is_none() && path.try_exists().is_ok_and(|there| !there) {
+            let txt = path.with_extension("txt");
+            if txt.is_file() {
+                path = txt;
+            }
+        }
         let same = |d: &Doc| {
             d.path
                 .as_ref()
@@ -407,6 +466,8 @@ impl Notepad {
         if path.try_exists().unwrap_or(true) {
             d.state = State::Asleep;
         }
+        let id = d.id;
+        self.opened.push(id);
         self.remember(path);
         self.activate(cx, self.active);
     }
@@ -574,7 +635,7 @@ impl Notepad {
         let Some(i) = self.docs.iter().position(|d| d.id == id) else {
             return;
         };
-        self.docs.remove(i);
+        self.closed.extend(self.docs.remove(i).path);
         self.ask = None;
         if self.docs.is_empty() {
             self.blank();
@@ -640,6 +701,7 @@ impl Notepad {
                 wrap: self.view.wrap,
                 numbers: self.view.numbers,
                 size: self.view.size,
+                font: self.view.font().map(String::from),
                 spell: self.speller.as_ref().map(|s| s.language.clone()),
                 active,
                 recent: self.recent.clone(),
@@ -703,11 +765,16 @@ impl Notepad {
             match done {
                 Done::Loaded(id, r, stored) => {
                     let active = self.docs[self.active].id == id;
+                    let fresh = self.opened.contains(&id);
+                    self.opened.retain(|o| *o != id);
                     let Some(d) = self.by_id(id) else { continue };
                     match r {
                         Ok(l) => {
                             let known = d.stamp.filter(|_| stored);
                             d.loaded(l, stored);
+                            if fresh {
+                                log_entry(d);
+                            }
                             if stored {
                                 let now = || d.path.as_deref().and_then(file::stamp);
                                 d.stamp = known.or_else(now);
@@ -972,8 +1039,19 @@ impl Notepad {
     fn command_key(&mut self, cx: &mut Cx<'_>, vk: u16) -> bool {
         let (ctrl, shift, alt) = (cx.mods.ctrl, cx.mods.shift, cx.mods.alt);
         let n = self.docs.len();
+        // The menus, by the letters they always had.
+        let menu = match vk as u8 as char {
+            'F' => Some(0),
+            'E' => Some(1),
+            'V' => Some(2),
+            _ => None,
+        };
+        if let Some(i) = menu.filter(|_| alt && !ctrl && !shift) {
+            return self.open_menu(cx, (MENU, i));
+        }
         let c = match (vk as u8 as char, ctrl, shift, alt) {
-            ('N' | 'T', true, false, false) => M_NEW,
+            ('N' | 'T', true, false, false) | ('N', true, true, false) => M_NEW,
+            ('T', true, true, false) => M_REOPEN,
             ('O', true, false, false) => M_OPEN,
             ('S', true, false, false) => M_SAVE,
             ('S', true, true, false) => M_SAVE_AS,
@@ -1031,6 +1109,11 @@ impl Notepad {
                 self.activate(cx, self.active);
             }
             M_OPEN => self.ask_open(cx),
+            M_REOPEN => {
+                if let Some(p) = self.closed.pop() {
+                    self.open(cx, &p);
+                }
+            }
             M_SAVE => self.save(cx, id, false),
             M_SAVE_AS => {
                 if self.docs[self.active].state == State::Ready {
@@ -1061,9 +1144,9 @@ impl Notepad {
             }
             M_SHOW => {
                 if let Some(p) = &self.docs[self.active].path
-                    && let Err(e) = show_in_files(p)
+                    && let Err(e) = crow_win32::filesapp::show(p)
                 {
-                    self.say(cx, format!("Can't open Files: {}", e.message()), true);
+                    self.say(cx, format!("Can't open Files: {e}"), true);
                 }
             }
             M_CLOSE => self.close_tab(cx, id),
@@ -1088,9 +1171,7 @@ impl Notepad {
                 self.wake_caret(cx);
             }
             M_DATE => {
-                let t = crow_win32::clock::now();
-                let s = [t.time_short(), t.date_short()].map(|v| String::from_utf16_lossy(&v));
-                self.type_text(cx, &format!("{} {}", s[0], s[1]), How::Other);
+                self.type_text(cx, &now(), How::Other);
             }
             M_FIND | M_REPLACE => {
                 let d = self.doc();
@@ -1168,6 +1249,10 @@ impl Notepad {
             M_BIGGER => self.zoom(cx, self.view.size + 1.0),
             M_SMALLER => self.zoom(cx, self.view.size - 1.0),
             M_NORMAL => self.zoom(cx, view::DEFAULT_SIZE),
+            c if (M_FONT..M_FONT + FONTS.len()).contains(&c) => {
+                self.view.set_font(cx.r, FONTS[c - M_FONT]);
+                self.keep_soon(cx);
+            }
             c if (M_RECENT..M_RECENT + 50).contains(&c) => {
                 if let Some(p) = self.recent.get(c - M_RECENT).cloned() {
                     if p.is_file() {
@@ -1755,6 +1840,12 @@ impl Notepad {
                     item(M_PRINT, '\u{E749}', "Print…\tCtrl+P"),
                     maybe(M_SHOW, '\u{E838}', "Show in Files", d.path.is_some()),
                     Entry::Separator,
+                    maybe(
+                        M_REOPEN,
+                        '\u{E7A7}',
+                        "Open the closed tab again\tCtrl+Shift+T",
+                        !self.closed.is_empty(),
+                    ),
                     item(M_CLOSE, '\u{E711}', "Close tab\tCtrl+W"),
                     item(M_EXIT, '\u{E7E8}', "Exit"),
                 ]);
@@ -1801,6 +1892,17 @@ impl Notepad {
                     item(M_BIGGER, '\u{E8A3}', "Larger\tCtrl+Plus"),
                     item(M_SMALLER, '\u{E71F}', "Smaller\tCtrl+Minus"),
                     item(M_NORMAL, '\u{E7A7}', "Normal size\tCtrl+0"),
+                    Entry::Sub {
+                        glyph: '\u{E8D2}',
+                        picture: None,
+                        label: "Font".into(),
+                        entries: FONTS
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| cx.r.has_font(f))
+                            .map(|(i, f)| choice(M_FONT + i, f, *f == self.view.family()))
+                            .collect(),
+                    },
                 ]);
                 (v, 106.0)
             }
@@ -2275,6 +2377,15 @@ impl Notepad {
             return true;
         }
         match vk {
+            // The menu key, or Shift+F10.
+            0x5D | 0x79 if vk == 0x5D || shift => {
+                let Self {
+                    view, docs, active, ..
+                } = self;
+                let c = view.caret_rect(cx.r, &mut docs[*active]);
+                let at = c.map_or((view.area.x, view.area.y), |c| (c.x, c.bottom()));
+                cx.menu(self.edit_menu(), at);
+            }
             k if k == VK_ESCAPE.0 && self.find.open => self.close_find(),
             k if k == VK_BACK.0 && !cx.mods.alt => self.delete(cx, false, ctrl),
             0x2E if shift => self.copy(cx, true),
@@ -2338,18 +2449,6 @@ impl Notepad {
             crow_win32::ime::place(win, dpi::to_px(c.x, d), dpi::to_px(c.y, d));
         }
     }
-}
-
-/// Files in the file's folder.
-fn show_in_files(p: &Path) -> crow_win32::Result<()> {
-    let files = std::env::current_exe()
-        .unwrap_or_default()
-        .with_file_name("crowshell-files.exe");
-    let mut dir = p.parent().unwrap_or(p).display().to_string();
-    if dir.ends_with('\\') {
-        dir.push('\\'); // it would escape the quote
-    }
-    crow_win32::shell::run(&files.to_string_lossy(), &format!("\"{dir}\""))
 }
 
 fn run(files: Vec<PathBuf>) -> crow_win32::Result<()> {
@@ -2536,6 +2635,40 @@ mod tests {
         })
         .unwrap();
         let _ = std::fs::remove_file(out);
+    }
+
+    #[test]
+    fn a_diary_goes_on() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let name = format!("crow-notepad-log-{}", std::process::id());
+        let file = std::env::temp_dir().join(&name).with_extension("txt");
+        std::fs::write(&file, ".LOG\r\nfirst").unwrap();
+        // By its name without the ending.
+        let mut n = Notepad::new(&r, None, vec![file.with_extension("")]).unwrap();
+        let out = file.with_extension("png");
+        app::snapshot(&out.to_string_lossy(), (700.0, 400.0), &r, &mut n, |d| {
+            d.tell(Ev::Start);
+            let doc = &d.app.docs[0];
+            assert_eq!(doc.path.as_ref(), Some(&file));
+            let text = doc.text.slice(0..doc.text.len());
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines[..2], [".LOG", "first"]);
+            assert_eq!(lines.len(), 3);
+            assert!(text.ends_with("\r\n") && doc.dirty() && doc.caret == text.len());
+            // It is closed, and there again.
+            d.mods.ctrl = true;
+            d.tell(Ev::Key(b'W'.into()));
+            let _ = d.draw();
+            d.click((ASK, 1));
+            assert!(d.app.docs[0].path.is_none());
+            d.mods.shift = true;
+            d.tell(Ev::Key(b'T'.into()));
+            assert_eq!(d.app.docs[0].path.as_ref(), Some(&file));
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(out);
+        let _ = std::fs::remove_file(file);
     }
 
     /// Nothing is lost: not what another program wrote, not what can't be kept.

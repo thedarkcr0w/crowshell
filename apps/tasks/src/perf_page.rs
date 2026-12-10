@@ -37,7 +37,7 @@ pub enum Device {
 }
 
 impl Device {
-    const ALL: [Device; 5] = [
+    pub const ALL: [Device; 5] = [
         Device::Cpu,
         Device::Memory,
         Device::Disk,

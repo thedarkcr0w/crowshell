@@ -1599,6 +1599,13 @@ impl App {
     // --- Sliding down -------------------------------------------------------------------------
 
     /// Where it is when it is down: the upper part of the display the mouse is on.
+    /// The next window is where this one is, and as large.
+    fn keep_place(&self, win: Win) {
+        if !self.model.quake && self.model.snapshot.is_none() {
+            crow_ui::place::keep(win, crate::CLASS);
+        }
+    }
+
     fn quake_place() -> Option<PxRect> {
         let (x, y) = monitor::cursor().unwrap_or((0, 0));
         let work = monitor::containing(x, y)?.work;
@@ -2197,8 +2204,13 @@ impl WindowHandler for App {
             }
             // Windows goes: it destroys no windows before.
             WM_ENDSESSION if m.wparam != 0 => {
+                self.keep_place(win);
                 self.keep_tabs();
                 Some(0)
+            }
+            WM_CLOSE => {
+                self.keep_place(win);
+                None
             }
             WM_DESTROY => {
                 self.keep_tabs();

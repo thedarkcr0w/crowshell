@@ -326,6 +326,17 @@ impl Editor {
         });
     }
 
+    fn print(&mut self, cx: &Cx<'_>) {
+        self.stop_typing();
+        let name = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        let printed = self
+            .result(cx.r)
+            .and_then(|p| crow_ui::print::picture(cx.r, &p, &name));
+        if let Err(e) = printed {
+            self.say(format!("Can't print: {}", e.message().trim()), true);
+        }
+    }
+
     fn in_paint(&mut self, cx: &Cx<'_>) {
         self.stop_typing();
         let mut path = self.path.clone();
@@ -849,6 +860,15 @@ impl Editor {
                     let path = self.new_name();
                     self.save_to(cx.r, &path);
                 }
+                0x50 => self.print(cx),
+                0x45 => self.in_paint(cx),
+                0x56 if self.typing.is_some() => {
+                    let t = cx.win.and_then(crow_win32::clipboard::get_text);
+                    if let (Some((_, s)), Some(t)) = (&mut self.typing, t) {
+                        s.push_str(&t.replace("\r\n", "\n").replace('\r', "\n"));
+                    }
+                }
+                0x57 => cx.close(),
                 0x30 => self.zoom = None,
                 0xBB | 0x6B | 0xBD | 0x6D => {
                     let a = self.area;

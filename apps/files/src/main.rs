@@ -430,8 +430,11 @@ struct Styles {
     desk_edit: TextStyle,
 }
 
+/// Text to be drawn. What turns the letters after it around is left out: with it, a program
+/// called "cod\u{202E}fdp.exe" would read "codexe.pdf".
 fn utf16(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+    let turns = |u: &u16| matches!(u, 0x202D | 0x202E);
+    s.encode_utf16().filter(|u| !turns(u)).collect()
 }
 
 struct Model {
@@ -5320,7 +5323,7 @@ impl App {
         }
         if id >= MI_FILTER {
             if let Some(p) = &mut self.model.pick {
-                p.filter = id - MI_FILTER;
+                p.choose_kind(id - MI_FILTER);
                 self.model.refresh_view();
                 self.model.selected = None;
                 win.invalidate();
@@ -7398,6 +7401,16 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_read_as_they_are() {
+        let read = |s: &str| String::from_utf16(&utf16(s)).unwrap();
+        assert_eq!(read("cod\u{202E}fdp.exe"), "codfdp.exe");
+        assert_eq!(
+            read("\u{5D0}\u{5D1} \u{1F600}.txt"),
+            "\u{5D0}\u{5D1} \u{1F600}.txt"
+        );
+    }
 
     #[test]
     fn the_folder_shown_is_never_deleted_by_its_own_menu() {

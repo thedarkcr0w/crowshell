@@ -3,7 +3,8 @@
 //! What is typed is a whole sum, shown as it is typed and worked out along the way; Enter
 //! keeps it in the history. The keys on the screen type the same things.
 //!
-//! Keys: Enter or = the answer, Esc clear, Ctrl+C copies the answer, Ctrl+1 to 6 what kind of
+//! Keys: Enter or = the answer (once more: the last step again), Esc clear, Del only the number
+//! that was typed last, Ctrl+C copies the answer, Ctrl+1 to 6 what kind of
 //! calculator, Ctrl+H the history, Ctrl+M/R/P/Q/L memory (store, recall, add, subtract,
 //! clear), F9 the sign. Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
 //!
@@ -186,6 +187,8 @@ struct Calc {
     carry: Option<(String, Num)>,
     /// The next digit starts a new sum.
     fresh: bool,
+    /// The last step of the sum that is worked out, to be done again.
+    again: Option<String>,
     /// The sum the answer is of.
     above: String,
     /// The answer so far, or what is wrong.
@@ -220,6 +223,39 @@ fn today() -> Date {
 }
 
 /// How it is written here: with real minus signs.
+/// The last step of a sum: "+3" of "5+3", which another = does again.
+fn last_step(sum: &str) -> Option<&str> {
+    let (mut depth, mut step, mut before) = (0i32, None, None);
+    for (i, c) in sum.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            // Not a sign, nor the one of an exponent.
+            '+' | '−' | '×' | '÷' | '^'
+                if depth == 0
+                    && before.is_some_and(|b: char| {
+                        !"+−×÷^(".contains(b) && !matches!(b, 'e' | 'E')
+                    }) =>
+            {
+                step = Some(i);
+            }
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            before = Some(c);
+        }
+    }
+    let step = &sum[step?..];
+    let some = step.chars().nth(1).is_some();
+    (depth == 0 && some).then_some(step)
+}
+
+/// A sum without the number at its end.
+fn without_number(sum: &str) -> &str {
+    sum.trim_end()
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+}
+
 fn pretty(s: &str) -> String {
     s.replace('-', "−")
 }
@@ -240,6 +276,7 @@ impl Calc {
             ans: Num::ZERO,
             carry: None,
             fresh: false,
+            again: None,
             above: String::new(),
             below: Ok(String::new()),
             memory: None,
@@ -365,6 +402,14 @@ impl Calc {
         if self.field.text.trim().is_empty() {
             return;
         }
+        if !self.fresh {
+            self.again = None;
+        } else if self.mode != Mode::Programmer
+            && let Some(step) = &self.again
+        {
+            let text = format!("{}{step}", self.field.text);
+            self.field.set(&text);
+        }
         let sum = self.field.text.clone();
         let answer = if self.mode == Mode::Programmer {
             eval::bits(&sum, self.base, self.word, self.value).map(|(v, s)| {
@@ -382,6 +427,7 @@ impl Calc {
         match answer {
             Ok((t, sum_there)) => {
                 if sum_there {
+                    self.again = last_step(&sum).map(String::from);
                     self.above = format!("{sum} =");
                     self.history.push((sum, t.clone()));
                     if self.history.len() > 200 {
@@ -406,6 +452,7 @@ impl Calc {
     fn clear(&mut self) {
         self.field.clear();
         self.carry = None;
+        self.again = None;
         self.fresh = false;
         self.above.clear();
         self.value = 0;
@@ -1376,11 +1423,25 @@ impl Calc {
                 let Some(f) = self.current() else {
                     return false;
                 };
-                let before = f.text.len();
+                let (before, selected) = (f.text.len(), f.has_selection());
                 if !f.key(k, cx) {
                     return false;
                 }
                 let changed = f.text.len() != before;
+                // There was nothing to delete: what was typed last goes (CE).
+                if k == VK_DELETE.0 && !changed && !selected && self.mode.sums() {
+                    if self.fresh {
+                        self.clear();
+                        return true;
+                    }
+                    if self.mode != Mode::Programmer {
+                        let left = without_number(&self.field.text).to_string();
+                        self.field.set(&left);
+                        self.field.to_end();
+                        self.update();
+                        return true;
+                    }
+                }
                 self.fresh = false;
                 if changed && self.mode.sums() {
                     self.update();
@@ -1774,6 +1835,28 @@ mod tests {
         assert_eq!(c.field.text, "4"); // of the answer, sign included
         assert_eq!(c.history.len(), 5);
         assert_eq!(c.history[4], ("−2²".into(), "4".into()));
+    }
+
+    #[test]
+    fn the_last_step_again() {
+        let mut c = calc();
+        type_in(&mut c, "5+3===");
+        assert_eq!(c.field.text, "14");
+        type_in(&mut c, "*2==");
+        assert_eq!(c.field.text, "56");
+        // A number alone has no step, nor is there one of a sum before it.
+        type_in(&mut c, "7==");
+        assert_eq!(c.field.text, "7");
+        assert_eq!(last_step("2×(1+3)"), Some("×(1+3)"));
+        assert_eq!(last_step("2×−3"), Some("×−3"));
+        assert_eq!(
+            (last_step("−3"), last_step("1E−5"), last_step("(1+2")),
+            (None, None, None)
+        );
+        assert_eq!(without_number("12×3.5"), "12×");
+        c.clear();
+        type_in(&mut c, "9=");
+        assert_eq!(c.field.text, "9");
     }
 
     #[test]

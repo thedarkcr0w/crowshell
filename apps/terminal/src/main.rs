@@ -261,7 +261,7 @@ fn run(s: Start) -> crow_win32::Result<()> {
                 window.win().post(msg::register(TOGGLE_MESSAGE), 0, 0);
             }
             None => {
-                window.show();
+                crow_ui::place::show(&window, class_name);
                 if s.embedding {
                     window.win().hwnd().activate();
                 }
