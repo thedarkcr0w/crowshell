@@ -508,6 +508,8 @@ struct App {
     calendar_closed_at: Option<std::time::Instant>,
     /// Clipboard history (Win+V): the items, shared with its panel.
     clip: clip_panel::Shared,
+    /// Reads what is copied, while that is kept.
+    clip_reader: Option<crow_win32::clipboard::Reader>,
     clip_panel: Option<(Window, WindowClass, clip_panel::Mailbox)>,
     clip_open: bool,
     taskview: Option<(Window, WindowClass, taskview::Mailbox)>,
@@ -691,6 +693,7 @@ impl App {
             calendar_open: false,
             calendar_closed_at: None,
             clip: std::rc::Rc::new(std::cell::RefCell::new(load_clip_history())),
+            clip_reader: None,
             clip_panel: None,
             clip_open: false,
             taskview: None,
@@ -4942,10 +4945,24 @@ impl WindowHandler for App {
                 Some(0)
             }
             crow_win32::clipboard::WM_CLIPBOARDUPDATE => {
-                if self.settings.clip_history
-                    && let Some(c) = crow_win32::clipboard::read(win)
-                {
-                    self.clip.borrow_mut().add(c);
+                if self.settings.clip_history {
+                    if self.clip_reader.is_none() {
+                        use crow_win32::clipboard::Reader;
+                        self.clip_reader = Reader::start(win, clip_panel::COPIED)
+                            .inspect_err(|e| eprintln!("the clipboard is not read: {e}"))
+                            .ok();
+                    }
+                    if let Some(r) = &self.clip_reader {
+                        r.ask();
+                    }
+                }
+                Some(0)
+            }
+            clip_panel::COPIED => {
+                while let Some(c) = self.clip_reader.as_ref().and_then(|r| r.take()) {
+                    if self.settings.clip_history {
+                        self.clip.borrow_mut().add(c);
+                    }
                 }
                 Some(0)
             }

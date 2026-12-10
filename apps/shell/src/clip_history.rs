@@ -19,8 +19,10 @@ use crow_win32::compress;
 
 /// Unpinned items kept, unless the user says how many.
 const MAX: usize = 30;
-/// How much memory the unpinned pictures may take, compressed.
+/// How much memory the unpinned pictures (compressed) and long texts may take.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// A text that counts as long: thirty of those that are shorter don't matter.
+const LONG: usize = 64 * 1024;
 const THUMB_W: u32 = 340;
 const THUMB_H: u32 = 180;
 
@@ -205,26 +207,37 @@ impl History {
     }
 
     /// Keeps so many unpinned items at most, and drops the oldest beyond that; and the oldest
-    /// pictures beyond [`MAX_BYTES`].
+    /// pictures, and long texts, beyond [`MAX_BYTES`].
     pub fn keep(&mut self, most: usize) {
         self.most = most;
         self.keep_within(MAX_BYTES);
     }
 
     fn keep_within(&mut self, bytes: usize) {
-        let (most, mut unpinned, mut pictures, mut taken) = (self.most, 0, 0, 0);
+        let (most, mut unpinned, mut taken) = (self.most, 0, 0);
+        let (mut pictures, mut texts) = (0, 0);
         self.items.retain(|i| {
             if i.pinned {
                 return true;
             }
             unpinned += 1;
-            if let Content::Image { dib, .. } = &i.content {
-                pictures += 1;
-                taken += dib.takes();
-                // The newest stays, however large it is.
-                if pictures > 1 && taken > bytes {
-                    return false;
+            match &i.content {
+                Content::Image { dib, .. } => {
+                    pictures += 1;
+                    taken += dib.takes();
+                    // The newest stays, however large it is.
+                    if pictures > 1 && taken > bytes {
+                        return false;
+                    }
                 }
+                Content::Text(t) if t.len() >= LONG => {
+                    texts += 1;
+                    taken += t.len();
+                    if texts > 1 && taken > bytes {
+                        return false;
+                    }
+                }
+                Content::Text(_) => {}
             }
             unpinned <= most
         });
@@ -359,7 +372,8 @@ pub fn decode_dib(dib: &[u8], max_w: u32, max_h: u32) -> Option<Pixels> {
     };
     let start = header + masks + colors * 4;
     let stride = (w as usize * bpp).div_ceil(32) * 4;
-    if dib.len() < start + stride * h as usize {
+    let end = stride.checked_mul(h as usize)?.checked_add(start)?;
+    if dib.len() < end {
         return None;
     }
     let s = (max_w as f32 / w as f32)
@@ -487,6 +501,39 @@ mod tests {
         };
         assert_eq!(last.bytes().unwrap().as_slice(), dib(100, 10, [3, 0, 0]));
         assert_eq!(h.view("text").len(), 4, "texts are not pictures");
+    }
+
+    #[test]
+    fn long_texts_make_room_too() {
+        let mut h = History::new();
+        for n in 0..30 {
+            h.add(Clip::Text(format!("{n}").repeat(8 << 20)));
+            h.add(Clip::Text(format!("short {n}")));
+        }
+        let all: usize = h
+            .items
+            .iter()
+            .map(|i| match &i.content {
+                Content::Text(t) => t.len(),
+                Content::Image { .. } => 0,
+            })
+            .sum();
+        assert!(all <= MAX_BYTES + LONG, "{all}");
+        assert!(h.view("29").len() >= 2, "the newest stays");
+    }
+
+    /// As large as its header can say, and a header that is cut short.
+    #[test]
+    fn pictures_that_lie_are_not_read() {
+        let mut d = dib(2, 2, [1, 2, 3]);
+        assert!(decode_dib(&d, 100, 100).is_some());
+        for at in [4, 8] {
+            d[at..at + 4].copy_from_slice(&i32::MIN.to_le_bytes());
+        }
+        assert!(decode_dib(&d, 100, 100).is_none());
+        for n in 0..56 {
+            assert!(decode_dib(&d[..n], 100, 100).is_none());
+        }
     }
 
     #[test]

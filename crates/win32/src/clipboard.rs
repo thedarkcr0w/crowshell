@@ -42,28 +42,25 @@ pub fn set_text(win: Win, text: &str) -> crate::Result<()> {
 /// The clipboard's text, if it holds any.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboarddata>
 pub fn get_text(win: Win) -> Option<String> {
-    // SAFETY: the clipboard is closed on every path; the data block is locked only while read
-    // and stays owned by the clipboard.
+    // SAFETY: the clipboard is open while it is read, and closed on every path.
     unsafe {
         OpenClipboard(Some(win.hwnd().raw())).ok()?;
-        let text = (|| {
-            let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
-            let mem = HGLOBAL(h.0);
-            let p = GlobalLock(mem) as *const u16;
-            if p.is_null() {
-                return None;
-            }
-            let mut n = 0usize;
-            while *p.add(n) != 0 {
-                n += 1;
-            }
-            let s = String::from_utf16_lossy(core::slice::from_raw_parts(p, n));
-            let _ = GlobalUnlock(mem);
-            Some(s)
-        })();
+        let data = data_bytes(CF_UNICODETEXT.0 as u32, usize::MAX);
         let _ = CloseClipboard();
-        text
+        Some(text_of(&data?))
     }
+}
+
+/// Text as the clipboard has it: up to its NUL, or all of it where a program forgot that.
+fn text_of(data: &[u8]) -> String {
+    let units: Vec<u16> = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// What programs call formatted text on the clipboard.
@@ -186,7 +183,56 @@ unsafe fn data_bytes(format: u32, max: usize) -> Option<Vec<u8>> {
 /// is busy, or the app that copied marked it private: password managers set
 /// "ExcludeClipboardContentFromMonitorProcessing", or "CanIncludeInClipboardHistory" to 0.
 /// <https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats#cloud-clipboard-and-clipboard-history-formats>
+///
+/// Waits for the program that copied: many only make what they copied when it is asked for,
+/// and Remote Desktop fetches it from the other PC first. See [`Reader`].
 pub fn read(win: Win) -> Option<Clip> {
+    read_for(Some(win.hwnd().raw()))
+}
+
+/// Reads the clipboard on a thread of its own, for a window that can't wait until the program
+/// that copied answers ([`read`]).
+pub struct Reader {
+    ask: std::sync::mpsc::Sender<()>,
+    read: std::sync::mpsc::Receiver<Clip>,
+}
+
+impl Reader {
+    /// `msg` is posted to `win` when there is something to [`Reader::take`]. The thread ends
+    /// with this, once the last program it waits for has answered.
+    pub fn start(win: Win, msg: u32) -> std::io::Result<Self> {
+        let (ask, asked) = std::sync::mpsc::channel();
+        let (tx, read) = std::sync::mpsc::channel();
+        let work = move || {
+            while asked.recv().is_ok() {
+                while asked.try_recv().is_ok() {} // what was copied meanwhile is there now
+                if let Some(clip) = read_for(None) {
+                    if tx.send(clip).is_err() {
+                        break;
+                    }
+                    win.post(msg, 0, 0);
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("clipboard".into())
+            .spawn(work)?;
+        Ok(Self { ask, read })
+    }
+
+    /// There is something new on the clipboard.
+    pub fn ask(&self) {
+        let _ = self.ask.send(());
+    }
+
+    /// What was read, the oldest first.
+    pub fn take(&self) -> Option<Clip> {
+        self.read.try_recv().ok()
+    }
+}
+
+/// [`read`]; with no window, the thread has the clipboard open.
+fn read_for(hwnd: Option<windows::Win32::Foundation::HWND>) -> Option<Clip> {
     use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
     use windows::Win32::System::Ole::CF_DIB;
     let exclude = format_id("ExcludeClipboardContentFromMonitorProcessing");
@@ -194,8 +240,8 @@ pub fn read(win: Win) -> Option<Clip> {
     // The app that just copied may still hold the clipboard open for a moment.
     let mut opened = false;
     for _ in 0..3 {
-        // SAFETY: a plain call on our own window.
-        if unsafe { OpenClipboard(Some(win.hwnd().raw())) }.is_ok() {
+        // SAFETY: a window of ours, or none.
+        if unsafe { OpenClipboard(hwnd) }.is_ok() {
             opened = true;
             break;
         }
@@ -218,15 +264,7 @@ pub fn read(win: Win) -> Option<Clip> {
                 return None;
             }
             if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
-                let b = data_bytes(CF_UNICODETEXT.0 as u32, 16 << 20)?;
-                let units: Vec<u16> = b
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .take_while(|&u| u != 0)
-                    .collect();
-                let s = String::from_utf16_lossy(&units);
+                let s = text_of(&data_bytes(CF_UNICODETEXT.0 as u32, 16 << 20)?);
                 return (!s.trim().is_empty()).then_some(Clip::Text(s));
             }
             if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() {
@@ -406,8 +444,22 @@ pub fn get_files(win: Win) -> Option<(Vec<std::path::PathBuf>, bool)> {
 
 #[cfg(test)]
 mod file_tests {
-    use super::{hdrop_bytes, parse_hdrop};
+    use super::{hdrop_bytes, parse_hdrop, text_of};
     use std::path::PathBuf;
+
+    #[test]
+    fn text_ends_at_its_nul_or_with_the_data() {
+        let b = |t: &str| {
+            t.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>()
+        };
+        assert_eq!(text_of(&b("Ümlaut 🙂\0rest")), "Ümlaut 🙂");
+        assert_eq!(text_of(&b("no end")), "no end");
+        assert_eq!(text_of(&[0x61, 0, 0x62]), "a");
+        assert_eq!(text_of(&[0x00, 0xD8]), "\u{FFFD}");
+        assert_eq!(text_of(&[]), "");
+    }
 
     #[test]
     fn hdrop_round_trips() {
