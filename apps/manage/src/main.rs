@@ -544,6 +544,7 @@ impl WindowHandler for App {
             }
             // What is being done is done to its end.
             WM_CLOSE => {
+                crow_ui::place::keep(win, CLASS);
                 let hidden = self.closing.close(win);
                 if hidden {
                     // Only what comes from now on is left for the next window to say.
@@ -553,6 +554,10 @@ impl WindowHandler for App {
                 hidden.then_some(0)
             }
             WM_QUERYENDSESSION if doing::any() => Some(0),
+            WM_ENDSESSION if m.wparam != 0 => {
+                crow_ui::place::keep(win, CLASS);
+                Some(0)
+            }
             WM_CREATE => {
                 if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
                     eprintln!("dark mode: {e}");
@@ -845,7 +850,7 @@ fn run(tool: usize, elevated: bool) -> crow_win32::Result<()> {
     let window = Window::create(&class, &opts, Box::new(app))?;
     match test_area {
         Some(area) => window.show_inactive_in(area),
-        None => window.show(),
+        None => crow_ui::place::show(&window, CLASS),
     }
     msg::run_message_loop();
     drop(window);

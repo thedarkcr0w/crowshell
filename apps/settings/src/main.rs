@@ -1519,7 +1519,14 @@ impl WindowHandler for App {
                 Some(0)
             }
             // What was asked for is done to its end.
-            WM_CLOSE => self.model.closing.close(win).then_some(0),
+            WM_CLOSE => {
+                crow_ui::place::keep(win, CLASS);
+                self.model.closing.close(win).then_some(0)
+            }
+            WM_ENDSESSION if m.wparam != 0 => {
+                crow_ui::place::keep(win, CLASS);
+                Some(0)
+            }
             WM_LBUTTONDOWN if self.model.page.is_some() => {
                 let size = Self::size(win);
                 let (x, y) = m.point();
@@ -2174,7 +2181,7 @@ fn run(section: usize) -> crow_win32::Result<()> {
     let window = Window::create(&class, &opts, Box::new(app))?;
     match test_area {
         Some(area) => window.show_inactive_in(area),
-        None => window.show(),
+        None => crow_ui::place::show(&window, CLASS),
     }
     let code = msg::run_message_loop();
     drop(window);
