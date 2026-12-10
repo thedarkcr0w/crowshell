@@ -104,6 +104,7 @@ mod network_page;
 mod notes_page;
 mod page;
 mod passwords_page;
+mod peripherals_page;
 mod permissions_page;
 mod personal_page;
 mod pointer_art;
@@ -285,7 +286,6 @@ enum Hit {
     Nav(usize),
     System(system::Hit),
     Table(table::Hit),
-    Input(input_page::Hit),
     Storage(storage_page::Hit),
     Personal(personal_page::Hit),
     /// The search box, its clear button, and one of what was found.
@@ -323,7 +323,6 @@ struct Model {
     copied: bool,
     icons: HashMap<String, Option<Image>>,
     personal: Option<personal_page::PersonalPage>,
-    input: Option<input_page::InputPage>,
     storage: Option<storage_page::StoragePage>,
     /// The open section, when it is one of the simpler pages.
     page: Option<(usize, Box<dyn page::Page>)>,
@@ -370,7 +369,6 @@ impl Model {
             copied: false,
             icons: HashMap::new(),
             personal: None,
-            input: None,
             storage: None,
             page: None,
             kept: Vec::new(),
@@ -433,12 +431,6 @@ impl Model {
                 }
             }
         }
-        if i == SEC_INPUT {
-            match &mut self.input {
-                Some(p) => p.refresh(),
-                None => self.input = input_page::InputPage::new(&self.renderer).ok(),
-            }
-        }
         if i == SEC_SYSTEM && self.system.is_none() {
             self.system = system::SystemPage::new(&self.renderer, self.win).ok();
         }
@@ -496,6 +488,7 @@ impl Model {
             SEC_DISPLAY => Some(Box::new(display_page::DisplayPage::new(r, win).ok()?)),
             SEC_SOUND => Some(Box::new(sound_page::SoundPage::new(r, win).ok()?)),
             SEC_SOUNDS => list(r, sounds_page::SoundsPage::new(win)),
+            SEC_INPUT => Some(Box::new(peripherals_page::MousePage::new(r, win).ok()?)),
             SEC_NOTES => list(r, notes_page::NotesPage::new(win)),
             SEC_BLUETOOTH => list(r, bluetooth_page::BluetoothPage::new(win)),
             SEC_PRINTERS => Some(Box::new(printers_page::DevicesPage::new(r, win).ok()?)),
@@ -558,7 +551,6 @@ impl Model {
         }
         match self.section {
             SEC_SYSTEM => self.system.as_ref().map_or(0.0, |p| p.content_height(area)),
-            SEC_INPUT => self.input.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_STORAGE => self
                 .storage
                 .as_ref()
@@ -759,10 +751,7 @@ impl Model {
         }
         match self.section {
             _ if !self.page_area(size).contains(x, y)
-                && matches!(
-                    self.section,
-                    SEC_SYSTEM | SEC_INPUT | SEC_STORAGE | SEC_PERSONAL
-                ) =>
+                && matches!(self.section, SEC_SYSTEM | SEC_STORAGE | SEC_PERSONAL) =>
             {
                 None
             }
@@ -781,11 +770,6 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Storage),
-            SEC_INPUT => self
-                .input
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Input),
             SEC_APPS => self.apps.as_ref().and_then(|a| {
                 a.table
                     .hit(self.page_area(size), self.apps_pane().as_ref(), x, y)
@@ -811,6 +795,9 @@ impl Model {
             Hit::Page(h) => {
                 if let Some((_, p)) = &mut self.page {
                     self.note = p.click(h, win);
+                    if p.turned() {
+                        self.scroll = 0.0;
+                    }
                 }
                 let size = App::size(win);
                 self.scroll_by(0.0, size);
@@ -833,10 +820,6 @@ impl Model {
                 self.note = storage_page::LINKS[i].1.run(win);
                 true
             }
-            Hit::Input(input_page::Hit::Link(i)) => {
-                self.note = input_page::LINKS[i].1.run(win);
-                true
-            }
             Hit::Storage(h) => {
                 if let Some(p) = &mut self.storage {
                     let (note, armed) = p.apply(h);
@@ -845,12 +828,6 @@ impl Model {
                         win.kill_timer(TIMER_DISARM);
                         win.set_timer(TIMER_DISARM, 4000);
                     }
-                }
-                true
-            }
-            Hit::Input(h) => {
-                if let Some(p) = &mut self.input {
-                    self.note = p.apply(h);
                 }
                 true
             }
@@ -1053,16 +1030,6 @@ impl Model {
                 if let Some(p) = &self.storage {
                     let hover = match self.hover {
                         Some(Hit::Storage(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_INPUT => {
-                if let Some(p) = &self.input {
-                    let hover = match self.hover {
-                        Some(Hit::Input(h)) => Some(h),
                         _ => None,
                     };
                     let area = self.scrolled_area(size);
@@ -1330,7 +1297,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             // Something was plugged in, or taken out.
-            WM_DEVICECHANGE if matches!(self.model.section, SEC_PRINTERS | SEC_AUTOPLAY) => {
+            WM_DEVICECHANGE
+                if matches!(self.model.section, SEC_PRINTERS | SEC_AUTOPLAY | SEC_INPUT) =>
+            {
                 if let Some((_, p)) = &mut self.model.page {
                     p.refresh();
                 }
@@ -1354,13 +1323,6 @@ impl WindowHandler for App {
                 let hit = self
                     .model
                     .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d));
-                if m.wparam & 0x1 != 0
-                    && let Some(Hit::Input(h @ input_page::Hit::Slider(..))) = hit
-                    && let Some(p) = &mut self.model.input
-                {
-                    p.preview(h);
-                    win.invalidate();
-                }
                 if hit != self.model.hover {
                     self.model.hover = hit;
                     if let Some(a) = &mut self.model.apps {
@@ -1383,19 +1345,6 @@ impl WindowHandler for App {
             WM_LBUTTONUP => {
                 let (x, y) = m.point();
                 let d = win.dpi();
-                // A slider let go outside its row still applies the value shown.
-                let dragged = self.model.input.as_ref().and_then(|p| p.dragged());
-                if let Some(h) = dragged
-                    && !matches!(
-                        self.model
-                            .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d)),
-                        Some(Hit::Input(input_page::Hit::Slider(..)))
-                    )
-                {
-                    self.model.apply(win, Hit::Input(h));
-                    win.invalidate();
-                    return Some(0);
-                }
                 if let Some(hit) =
                     self.model
                         .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d))
@@ -1442,11 +1391,6 @@ impl WindowHandler for App {
                         }
                         SEC_PERSONAL => {
                             if let Some(p) = &mut self.model.personal {
-                                p.refresh();
-                            }
-                        }
-                        SEC_INPUT => {
-                            if let Some(p) = &mut self.model.input {
                                 p.refresh();
                             }
                         }

@@ -137,6 +137,8 @@ pub struct Sheet {
     /// What the user should know first: that the maker's program will change it back.
     pub notes: Vec<String>,
     pub sections: Vec<Section>,
+    /// Whether it has lights that can be colored; `None` when that isn't known.
+    pub lights: Option<bool>,
 }
 
 /// A connected device. Every function but [`Peripheral::info`] talks to it: it opens it, asks

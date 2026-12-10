@@ -33,6 +33,7 @@ impl Peripheral for Plain {
                 settings: about,
                 ..Default::default()
             }],
+            lights: None,
         })
     }
 }

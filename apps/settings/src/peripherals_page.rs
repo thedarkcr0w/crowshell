@@ -532,12 +532,8 @@ impl Source for Devices {
             Some(Err(e)) => groups.push(Group::new(
                 "",
                 vec![
-                    Row::new(
-                        '\u{E7BA}',
-                        "What it is set to can't be read",
-                        sentence(e),
-                    )
-                    .with(vec![button("Try again", AGAIN)]),
+                    Row::new('\u{E7BA}', "What it is set to can't be read", sentence(e))
+                        .with(vec![button("Try again", AGAIN)]),
                 ],
             )),
             Some(Ok(s)) => {
@@ -904,7 +900,12 @@ fn demo() -> Opened {
                         "0 leaves the stage out",
                         number(0, 44_000, 50, 1600, "DPI"),
                     ),
-                    setting("p.lift", "Lift-off distance", "", choice(&["Low", "Medium"], 0)),
+                    setting(
+                        "p.lift",
+                        "Lift-off distance",
+                        "",
+                        choice(&["Low", "Medium"], 0),
+                    ),
                 ],
             ),
             section(
@@ -1014,7 +1015,10 @@ mod tests {
                 .any(|i| set(*i) == Some(("p.dpi.0".into(), Value::Number(1650))))
         );
         // A slider that is dragged shows where it is.
-        let slider = g.iter().flat_map(|g| &g.rows).find_map(|r| r.slider.as_ref());
+        let slider = g
+            .iter()
+            .flat_map(|g| &g.rows)
+            .find_map(|r| r.slider.as_ref());
         let id = slider.unwrap().id;
         let _ = d.slide(id, 1.0, false);
         let c = control(d.open.as_ref().unwrap(), "act.0");

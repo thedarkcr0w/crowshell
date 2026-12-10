@@ -79,6 +79,33 @@ pub enum Hit {
     Link(usize),
 }
 
+impl Hit {
+    /// As a number, for [`crate::page::Page::hit`].
+    pub fn code(self) -> usize {
+        match self {
+            Hit::Primary(right) => usize::from(right),
+            Hit::ScrollPage(page) => 2 + usize::from(page),
+            Hit::Switch(s) => 4 + s as usize,
+            Hit::Slider(s, _) => 10 + s as usize,
+            Hit::Link(i) => 30 + i,
+        }
+    }
+
+    /// The other way round; a slider without where it was clicked.
+    pub fn from_code(c: usize) -> Option<Self> {
+        Some(match c {
+            0 | 1 => Hit::Primary(c == 1),
+            2 | 3 => Hit::ScrollPage(c == 3),
+            4 => Hit::Switch(Switch::Precision),
+            5 => Hit::Switch(Switch::ScrollInactive),
+            6 => Hit::Switch(Switch::ClickLock),
+            7 => Hit::Switch(Switch::Snap),
+            10..30 => Hit::Slider(Slider::PointerSpeed, 0),
+            _ => Hit::Link(c.checked_sub(30).filter(|i| *i < LINKS.len())?),
+        })
+    }
+}
+
 enum Row {
     Pills(&'static str, &'static str, [(&'static str, Hit); 2]),
     Slider(Slider, &'static str),
@@ -319,15 +346,20 @@ impl InputPage {
                     if *s == Slider::ScrollLines && self.prefs.scroll_lines == Some(PAGE_SCROLL) {
                         return None; // off while the wheel scrolls a screen at a time
                     }
-                    let (lo, hi) = s.range();
-                    let f = ((x - t.x) / t.w).clamp(0.0, 1.0);
-                    let v = lo + (f * (hi - lo) as f32).round() as u32;
-                    return Some(Hit::Slider(*s, v));
+                    return Some(Self::slider_at(r, *s, x));
                 }
                 Row::Switch(s, _, _) => return Some(Hit::Switch(*s)),
             }
         }
         links.iter().position(|r| r.contains(x, y)).map(Hit::Link)
+    }
+
+    /// Slider `s` dragged to `x`.
+    pub fn slider_at(area: Rect, s: Slider, x: f32) -> Hit {
+        let t = Self::track(Rect::new(area.x, area.y, area.w, ROW_H));
+        let (lo, hi) = s.range();
+        let f = ((x - t.x) / t.w).clamp(0.0, 1.0);
+        Hit::Slider(s, lo + (f * (hi - lo) as f32).round() as u32)
     }
 
     /// The slider being dragged, as the click that would apply its shown value.
@@ -513,7 +545,23 @@ impl InputPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputPage, Slider};
+    use super::{Hit, InputPage, Slider, Switch};
+
+    #[test]
+    fn clicks_as_numbers() {
+        for h in [
+            Hit::Primary(true),
+            Hit::ScrollPage(false),
+            Hit::Switch(Switch::Precision),
+            Hit::Switch(Switch::Snap),
+            Hit::Link(2),
+        ] {
+            assert_eq!(Hit::from_code(h.code()), Some(h));
+        }
+        let slider = Hit::from_code(Hit::Slider(Slider::CaretWidth, 3).code());
+        assert!(matches!(slider, Some(Hit::Slider(..))));
+        assert_eq!(Hit::from_code(33), None);
+    }
 
     #[test]
     fn value_texts() {

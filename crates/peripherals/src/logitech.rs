@@ -43,6 +43,8 @@ const NO_KEYS: u16 = 0x4521;
 const RATE: u16 = 0x8060;
 const RATE_2: u16 = 0x8061;
 const SIDETONE: u16 = 0x8300;
+/// Any of these.
+const LIGHTS: [u16; 5] = [0x1300, 0x8070, 0x8071, 0x8080, 0x8081];
 
 const RATES: [&str; 7] = [
     "125 Hz", "250 Hz", "500 Hz", "1000 Hz", "2000 Hz", "4000 Hz", "8000 Hz",
@@ -580,6 +582,7 @@ fn sheet(t: &mut Talk, kind: Kind, hub: bool) -> Answer<Sheet> {
         let own = own_memory(t, m, mode, profile.as_ref())?;
         s.sections.push(section("Memory", "", own));
     }
+    s.lights = Some(LIGHTS.iter().any(|f| t.has(*f)));
     let facts = lenient(facts(t))?;
     if !facts.is_empty() {
         s.sections.push(section("About", "", facts));
