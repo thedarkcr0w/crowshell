@@ -13,6 +13,7 @@ const NEVER: usize = 4;
 const BOX: usize = 5;
 const SET: usize = 6;
 const BATTERIES: usize = 7;
+const SPACE: usize = 8;
 const TIME: usize = 10;
 const HOURS_ID: usize = 20;
 /// App `i`: whether it shows banners, makes a sound, comes through.
@@ -166,7 +167,14 @@ impl Source for NotesPage {
             "Of a mouse, keyboard, headset or controller: at 15 % and at 5 %",
         )
         .switched(s.battery_banners, BATTERIES);
-        let mut groups = vec![Group::new("", vec![quiet, time.with(times), batteries])];
+        let space = Row::new(
+            '\u{EDA2}',
+            "When a drive is almost full",
+            "Once a day: less than 3 % free, or 1 GB where Windows is",
+        )
+        .switched(s.space_banners, SPACE);
+        let first = vec![quiet, time.with(times), batteries, space];
+        let mut groups = vec![Group::new("", first)];
 
         let mut rows = Vec::new();
         match &self.apps {
@@ -255,6 +263,7 @@ impl Source for NotesPage {
                 return None;
             }
             FULLSCREEN => s.quiet_fullscreen = !s.quiet_fullscreen,
+            SPACE => s.space_banners = !s.space_banners,
             BATTERIES => s.battery_banners = !s.battery_banners,
             NEVER => s.quiet_schedule = None,
             BOX => {

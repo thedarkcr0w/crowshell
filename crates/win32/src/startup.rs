@@ -246,7 +246,7 @@ fn is_off(data: &[u8]) -> bool {
 }
 
 /// The `REG_SZ` and `REG_EXPAND_SZ` values of a key (expanded), in registry order.
-fn string_values(root: HKEY, sub: &str) -> Vec<(String, String)> {
+pub(crate) fn string_values(root: HKEY, sub: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     values(root, sub, |name, kind, data| {
         if kind != REG_SZ.0 && kind != REG_EXPAND_SZ.0 {

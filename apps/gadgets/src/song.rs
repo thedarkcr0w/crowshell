@@ -421,7 +421,7 @@ impl Gadget for Song {
                     own = (!turns).then(|| f32::from_bits(t.angle.load(SeqCst)));
                 }
                 if let Some(a) = own {
-                    c.moved((p, p), |c| {
+                    c.moved(p, p, |c| {
                         draw_record(c, RECORD.0, RECORD.1, self.cover.as_ref(), a);
                     });
                 }

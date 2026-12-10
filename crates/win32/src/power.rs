@@ -164,6 +164,70 @@ pub fn status() -> Status {
     }
 }
 
+/// The power mode: what a plan's processor is told on top, when the plan is "Balanced".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Saving,
+    Balanced,
+    Fast,
+}
+
+impl Mode {
+    pub const ALL: [(Mode, &'static str); 3] = [
+        (Mode::Saving, "Best efficiency"),
+        (Mode::Balanced, "Balanced"),
+        (Mode::Fast, "Best performance"),
+    ];
+
+    fn guid(self) -> GUID {
+        GUID::from_u128(match self {
+            Mode::Saving => 0x961cc777_2547_4f9d_8174_7d86181b8a7a,
+            Mode::Balanced => 0,
+            Mode::Fast => 0xded574b5_45a0_4f42_8737_46345c09c238,
+        })
+    }
+}
+
+/// The power mode, plugged in or on battery; `None` when Windows doesn't say.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powergetuserconfiguredacpowermode>
+pub fn mode(battery: bool) -> Option<Mode> {
+    windows_core::link!("powrprof.dll" "system" fn PowerGetUserConfiguredACPowerMode(mode: *mut GUID) -> u32);
+    windows_core::link!("powrprof.dll" "system" fn PowerGetUserConfiguredDCPowerMode(mode: *mut GUID) -> u32);
+    let mut id = GUID::zeroed();
+    // SAFETY: an out-pointer to a local, as documented.
+    let e = unsafe {
+        match battery {
+            false => PowerGetUserConfiguredACPowerMode(&mut id),
+            true => PowerGetUserConfiguredDCPowerMode(&mut id),
+        }
+    };
+    if e != 0 {
+        return None;
+    }
+    Mode::ALL.iter().map(|m| m.0).find(|m| m.guid() == id)
+}
+
+/// <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powersetuserconfiguredacpowermode>
+pub fn set_mode(battery: bool, mode: Mode) -> crate::Result<()> {
+    windows_core::link!("powrprof.dll" "system" fn PowerSetUserConfiguredACPowerMode(mode: *const GUID) -> u32);
+    windows_core::link!("powrprof.dll" "system" fn PowerSetUserConfiguredDCPowerMode(mode: *const GUID) -> u32);
+    let id = mode.guid();
+    // SAFETY: a pointer to a local that outlives the call, as documented.
+    let e = unsafe {
+        match battery {
+            false => PowerSetUserConfiguredACPowerMode(&id),
+            true => PowerSetUserConfiguredDCPowerMode(&id),
+        }
+    };
+    match WIN32_ERROR(e) {
+        ERROR_SUCCESS => Ok(()),
+        e => Err(e.to_hresult().into()),
+    }
+}
+
+/// Windows' "Balanced" plan, the only one with power modes.
+pub const BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+
 /// Keeps the display on while this thread shows something (a film), or not any more.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate>
 pub fn keep_display_on(on: bool) {

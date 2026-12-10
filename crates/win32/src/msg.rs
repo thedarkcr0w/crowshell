@@ -7,8 +7,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 pub use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_INSERT, VK_LEFT,
-    VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_INSERT,
+    VK_LBUTTON, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 
 /// Whether a key (for example [`VK_CONTROL`]) is down for the message being handled
@@ -18,6 +18,22 @@ pub fn key_down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) ->
     // SAFETY: a plain query with no pointers.
     unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(vk.0 as i32) < 0 }
 }
+/// Whether a key is down now, whatever window has the keyboard.
+pub fn key_held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    // SAFETY: a plain query with no pointers.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk.0 as i32) < 0 }
+}
+
+/// Whether a key that stays on ([`CAPS_LOCK`], [`NUM_LOCK`]) is on.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeystate>
+pub fn key_on(vk: u16) -> bool {
+    // SAFETY: a plain query with no pointers.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(i32::from(vk)) & 1 != 0 }
+}
+
+pub const CAPS_LOCK: u16 = 0x14;
+pub const NUM_LOCK: u16 = 0x90;
+
 pub use windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMEAUTOMATIC, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,

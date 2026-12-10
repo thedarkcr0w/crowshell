@@ -30,6 +30,33 @@ pub fn elevated() -> bool {
     }
 }
 
+/// This process has no administrator rights, but its user can have them by saying yes to
+/// Windows' prompt.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winnt/ne-winnt-token_elevation_type>
+pub fn could() -> bool {
+    use windows::Win32::Security::{
+        TOKEN_ELEVATION_TYPE, TokenElevationType, TokenElevationTypeLimited,
+    };
+    let mut token = HANDLE::default();
+    let mut kind = TOKEN_ELEVATION_TYPE::default();
+    let mut len = 0u32;
+    // SAFETY: as above.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let r = GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some((&raw mut kind).cast()),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        r.is_ok() && kind == TokenElevationTypeLimited
+    }
+}
+
 /// The error says that administrator rights are missing.
 pub fn denied(e: &crate::Error) -> bool {
     [

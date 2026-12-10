@@ -1,12 +1,8 @@
 //! File operations, and undoing them.
 //!
-//! Copying, moving and deleting is [`crate::transfer`]'s. The others (putting back what is in
-//! the Recycle Bin, zip files) queue on one worker with its own COM apartment, in order. Each
-//! one posts the window when it finishes, with what there is at the destination that wasn't,
-//! which is what an undo has to take back.
+//! What they do is [`crate::transfer`]'s. Each one posts the window when it finishes, with what
+//! there is at the destination that wasn't, which is what an undo has to take back.
 
-use std::collections::HashSet;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -15,7 +11,6 @@ use crow_win32::files::FileOp;
 use crow_win32::recycle;
 
 use crate::transfer::{self, Task, What};
-use crate::worker::Worker;
 
 /// What a job does: a file operation, or one on Recycle Bin items (their `items` are the
 /// shell parsing names from `recycle::list`).
@@ -28,10 +23,16 @@ pub enum Op {
     Purge,
     /// Empty the whole Recycle Bin (`items` is empty).
     Empty,
-    /// Extract a .zip (`items[0]`) into a new folder named after it in `dest`.
+    /// Extract an archive, or things in it, into `dest` (made when it isn't there).
     Extract,
     /// Compress the items (from one folder) into a new .zip in `dest`.
     Compress,
+    /// Into the .zip `dest` (or a folder in it).
+    AddTo,
+    /// Delete things in a .zip.
+    TakeOut,
+    /// Something in a .zip (`items[0]`) gets another path (`dest`).
+    RenameIn,
 }
 
 impl From<FileOp> for Op {
@@ -61,7 +62,6 @@ pub struct Done {
 }
 
 pub struct Ops {
-    jobs: Worker<Job>,
     win: Win,
     msg: u32,
     tx: Sender<Done>,
@@ -70,56 +70,11 @@ pub struct Ops {
     pub busy: usize,
 }
 
-fn names(dir: &Path) -> HashSet<OsString> {
-    std::fs::read_dir(dir)
-        .map(|r| r.flatten().map(|e| e.file_name()).collect())
-        .unwrap_or_default()
-}
-
 impl Ops {
     /// `msg` is posted to `win` after each job.
     pub fn start(win: Win, msg: u32) -> Self {
         let (tx, rx) = channel();
-        let done = tx.clone();
-        let owner = win.hwnd();
-        let jobs = Worker::new("files-ops", move |job: Job| {
-            let before = job.dest.as_deref().map(names);
-            let parsing = || -> Vec<String> {
-                job.items
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect()
-            };
-            let result = match job.op {
-                Op::Restore => recycle::restore(Some(owner), &parsing())
-                    .map(|()| true)
-                    .map_err(|e| e.message()),
-                Op::File(_) | Op::Purge | Op::Empty => return, // `transfer`'s
-                Op::Extract | Op::Compress => {
-                    return_zip(job.op, &job.items, job.dest.as_deref()).map(|()| true)
-                }
-            };
-            let created = match (&job.dest, before) {
-                (Some(d), Some(before)) => {
-                    let mut v: Vec<PathBuf> =
-                        names(d).difference(&before).map(|n| d.join(n)).collect();
-                    v.sort();
-                    v
-                }
-                _ => Vec::new(),
-            };
-            let reported = done.send(Done {
-                job,
-                result,
-                created,
-                skipped: 0,
-            });
-            if reported.is_ok() {
-                win.post(msg, 0, 0);
-            }
-        });
         Self {
-            jobs,
             win,
             msg,
             tx,
@@ -140,16 +95,21 @@ impl Ops {
             Op::File(FileOp::Delete) => What::Delete,
             Op::Purge => What::Purge,
             Op::Empty => What::Empty,
-            Op::Restore | Op::Extract | Op::Compress => {
-                self.busy += usize::from(self.jobs.push(job));
-                return;
-            }
+            Op::Extract => What::Unpack,
+            Op::Compress => What::Pack,
+            Op::AddTo => What::Add,
+            Op::TakeOut => What::TakeOut,
+            Op::RenameIn => What::RenameIn,
+            Op::Restore => What::Restore,
         };
         self.busy += 1;
         let task = Task {
             what,
             items: job.items.clone(),
-            dest: job.dest.clone(),
+            dest: match (job.op, &job.dest) {
+                (Op::Compress, Some(dir)) => Some(zip_name(&job.items, dir)),
+                (_, dest) => dest.clone(),
+            },
         };
         let (tx, win, msg) = (self.tx.clone(), self.win, self.msg);
         transfer::submit(task, label, move |o| {
@@ -297,71 +257,33 @@ pub fn unique(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         .unwrap_or_else(|| dir.join(stem))
 }
 
-/// Extracts or makes a .zip with Windows' own `tar.exe` (bsdtar, in System32 since Windows 10
-/// 1803): no window, no UI, so it is safe on the worker. `tar -a` picks zip from the ".zip"
-/// name.
-/// <https://learn.microsoft.com/en-us/virtualization/community/team-blog/2017/20171219-tar-and-curl-come-to-windows>
-fn return_zip(op: Op, items: &[PathBuf], dest: Option<&Path>) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let dest = dest.ok_or("no destination folder")?;
-    let tar = std::env::var_os("SystemRoot")
-        .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
-        .filter(|p| p.is_file())
-        .ok_or("Windows' tar.exe is missing")?;
-    let mut cmd = std::process::Command::new(tar);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    match op {
-        Op::Extract => {
-            let zip = items.first().ok_or("nothing to extract")?;
-            let stem = zip
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Extracted".into());
-            let folder = unique(dest, &stem, "");
-            std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
-            cmd.arg("-x").arg("-f").arg(zip).arg("-C").arg(&folder);
-        }
-        _ => {
-            let first = items.first().ok_or("nothing to compress")?;
-            let parent = first.parent().ok_or("no folder")?;
-            let stem = if items.len() == 1 {
-                match first.is_dir() {
-                    true => file_name(first),
-                    false => first
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| file_name(first)),
-                }
-            } else {
-                "Archive".into()
-            };
-            let zip = unique(dest, &stem, "zip");
-            cmd.arg("-a")
-                .arg("-c")
-                .arg("-f")
-                .arg(&zip)
-                .arg("-C")
-                .arg(parent);
-            for p in items {
-                cmd.arg(p.file_name().ok_or("an item has no name")?);
-            }
-        }
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("couldn't run tar.exe: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        Err(err
-            .lines()
-            .next()
-            .unwrap_or("tar.exe failed")
-            .trim()
-            .to_string())
-    }
+/// What a ZIP file of these things is called.
+fn zip_name(items: &[PathBuf], dir: &Path) -> PathBuf {
+    let stem = match items {
+        [one] if one.is_dir() => file_name(one),
+        [one] => one
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_name(one)),
+        _ => "Archive".into(),
+    };
+    unique(dir, &stem, "zip")
+}
+
+/// The folder an archive is extracted to: named after it, next to it.
+pub fn folder_for(archive: &Path) -> PathBuf {
+    let name = file_name(archive);
+    let stem = name
+        .rfind('.')
+        .filter(|i| *i > 0)
+        .map_or(&*name, |i| &name[..i]);
+    // "a.tar.gz"
+    let lower = stem.to_lowercase();
+    let stem = match lower.strip_suffix(".tar") {
+        Some(s) if !s.is_empty() => &stem[..s.len()],
+        _ => stem,
+    };
+    unique(archive.parent().unwrap_or(archive), stem, "")
 }
 
 pub fn file_name(p: &Path) -> String {
@@ -440,31 +362,22 @@ mod tests {
         assert_eq!(Undo::for_done(&u), None);
     }
 
-    /// Compresses and extracts real files in a temp folder with tar.exe (no UI at all).
     #[test]
-    fn zip_round_trip() {
-        let root = std::env::temp_dir().join(format!("crow-zip-{}", std::process::id()));
-        let src = root.join("src");
-        std::fs::create_dir_all(src.join("sub")).unwrap();
-        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
-        std::fs::write(src.join("sub").join("b.txt"), b"beta").unwrap();
-        let items = vec![src.join("a.txt"), src.join("sub")];
-        super::return_zip(super::Op::Compress, &items, Some(&root)).unwrap();
-        let zip = root.join("Archive.zip");
-        assert!(zip.is_file());
-        super::return_zip(super::Op::Extract, std::slice::from_ref(&zip), Some(&root)).unwrap();
+    fn archives_get_folders_and_names() {
+        use super::{folder_for, zip_name};
+        use std::path::Path;
+        let d = std::env::temp_dir().join(format!("crow-zip-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        assert_eq!(folder_for(&d.join("b.tar.gz")), d.join("b"));
+        assert_eq!(folder_for(&d.join("a.zip")), d.join("a (2)"));
+        assert_eq!(folder_for(Path::new(r"C:\x\.zip")), Path::new(r"C:\x\.zip"));
+        assert_eq!(zip_name(&[d.join("a")], &d), d.join("a.zip"));
+        assert_eq!(zip_name(&[d.join("x.txt")], &d), d.join("x.zip"));
         assert_eq!(
-            std::fs::read(root.join("Archive").join("a.txt")).unwrap(),
-            b"alpha"
+            zip_name(&[d.join("x"), d.join("y")], &d),
+            d.join("Archive.zip")
         );
-        assert_eq!(
-            std::fs::read(root.join("Archive").join("sub").join("b.txt")).unwrap(),
-            b"beta"
-        );
-        // A second extract gets its own folder.
-        super::return_zip(super::Op::Extract, std::slice::from_ref(&zip), Some(&root)).unwrap();
-        assert!(root.join("Archive (2)").join("a.txt").is_file());
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

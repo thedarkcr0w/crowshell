@@ -306,6 +306,58 @@ fn query(h: &Handle, property: STORAGE_PROPERTY_ID, room: usize) -> crate::Resul
     ask(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, room)
 }
 
+/// How busy the disks are, read every now and then.
+#[derive(Default)]
+pub struct Load {
+    /// The disks' numbers, and of each how long it had nothing to do until the last reading,
+    /// and when that was (100 ns).
+    disks: Vec<(u32, i64, i64)>,
+    readings: u32,
+}
+
+impl Load {
+    /// Disks are looked for at every so many readings.
+    const LOOK: u32 = 30;
+
+    /// What share of the time since the last reading the busiest disk was busy, percent;
+    /// `None` at the first one, and when Windows doesn't count.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_disk_performance>
+    pub fn sample(&mut self) -> Option<f32> {
+        use windows::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
+        let look = self.readings.is_multiple_of(Self::LOOK);
+        self.readings = self.readings.wrapping_add(1);
+        let numbers: Vec<u32> = match look {
+            true => (0..32).collect(),
+            false => self.disks.iter().map(|d| d.0).collect(),
+        };
+        let mut most: Option<f32> = None;
+        let mut now = Vec::with_capacity(numbers.len());
+        for n in numbers {
+            // Opened anew each time: a handle that stays would keep a disk from being ejected.
+            let answer = open(&format!(r"\\.\PhysicalDrive{n}"))
+                .and_then(|h| ask(&h, IOCTL_DISK_PERFORMANCE, &[], 128));
+            let Ok(b) = answer else { continue };
+            let (Some(idle), Some(at)) = (
+                u64_at(&b, offset_of!(DISK_PERFORMANCE, IdleTime)),
+                u64_at(&b, offset_of!(DISK_PERFORMANCE, QueryTime)),
+            ) else {
+                continue;
+            };
+            let (idle, at) = (idle as i64, at as i64);
+            if let Some(last) = self.disks.iter().find(|d| d.0 == n)
+                && at > last.2
+            {
+                let share = (idle - last.1) as f32 / (at - last.2) as f32;
+                let busy = (100.0 * (1.0 - share)).clamp(0.0, 100.0);
+                most = Some(most.map_or(busy, |m| m.max(busy)));
+            }
+            now.push((n, idle, at));
+        }
+        self.disks = now;
+        most
+    }
+}
+
 /// Every disk.
 pub fn list() -> Vec<Disk> {
     let volumes = volumes();
@@ -703,6 +755,17 @@ mod tests {
         };
         assert_eq!(h.trouble().len(), 1);
         assert!(nvme_health(&b[..100]).is_none());
+    }
+
+    /// Reads only.
+    #[test]
+    fn disks_are_busy_or_not() {
+        let mut l = Load::default();
+        assert_eq!(l.sample(), None);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let busy = l.sample();
+        println!("{busy:?}");
+        assert!(busy.is_none_or(|b| (0.0..=100.0).contains(&b)));
     }
 
     /// Reading changes nothing; the disk Windows runs from is there.

@@ -39,6 +39,8 @@ pub struct Apps {
     pub combine: crow_config::Combine,
     /// and the apps (their keys) whose windows do although others' don't.
     pub together: Vec<String>,
+    /// Windows on other desktops are shown as well.
+    pub everywhere: bool,
     /// Keys in first-seen order, so tiles do not jump around.
     order: Vec<String>,
     paths: HashMap<Hwnd, Option<String>>,
@@ -72,12 +74,16 @@ fn current(path: String) -> String {
 impl Apps {
     /// Regroups after the window list changed.
     pub fn rebuild(&mut self, list: &WindowList) {
-        let live: std::collections::HashSet<Hwnd> = list.entries.iter().map(|e| e.hwnd).collect();
+        let all = || {
+            let there = list.elsewhere.iter().map(|e| (e, self.everywhere));
+            list.entries.iter().map(|e| (e, true)).chain(there)
+        };
+        let live: std::collections::HashSet<Hwnd> = all().map(|(e, _)| e.hwnd).collect();
         self.paths.retain(|h, _| live.contains(h));
         self.recency.retain(|h, _| live.contains(h));
 
         let mut groups: HashMap<String, App> = HashMap::new();
-        for e in &list.entries {
+        for (e, shown) in all() {
             let path = self
                 .paths
                 .entry(e.hwnd)
@@ -110,7 +116,7 @@ impl Apps {
                         })
                         .clone()
                 };
-            groups
+            let windows = &mut groups
                 .entry(key.clone())
                 .or_insert_with(|| App {
                     key,
@@ -120,11 +126,15 @@ impl Apps {
                     pinned: false,
                     alone: None,
                 })
-                .windows
-                .push(e.hwnd);
+                .windows;
+            if shown {
+                windows.push(e.hwnd);
+            }
         }
 
+        // Apps that only have windows on other desktops keep their place in the order.
         self.order.retain(|k| groups.contains_key(k));
+        groups.retain(|_, a| !a.windows.is_empty());
         for e in &list.entries {
             if let Some(k) = groups.keys().find(|k| groups[*k].windows.contains(&e.hwnd))
                 && !self.order.contains(k)

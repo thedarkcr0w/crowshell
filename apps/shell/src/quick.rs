@@ -359,7 +359,7 @@ impl App {
             && let Some(h) = self.dock.apps.by_recency(app).first()
             && !self.dock.is_active(app)
         {
-            h.activate();
+            crate::multitask::bring(*h);
         }
     }
 

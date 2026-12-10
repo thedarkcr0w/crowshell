@@ -434,7 +434,7 @@ impl Sheet {
                 let around = if lum > 0.4 { black(0.8) } else { white(0.85) };
                 for i in 0..12 {
                     let a = i as f32 / 12.0 * core::f32::consts::TAU;
-                    c.moved((a.cos() * 1.3, a.sin() * 1.3), |c| {
+                    c.moved(a.cos() * 1.3, a.sin() * 1.3, |c| {
                         self.paint(c, |t| {
                             let a = match t {
                                 Tone::Main(a) | Tone::Mark(a) => a,

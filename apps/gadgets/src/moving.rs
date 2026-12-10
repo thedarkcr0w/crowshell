@@ -136,7 +136,7 @@ impl Brush {
         for _ in 0..2 {
             let kit = &m.0;
             let r = m.1.draw(&kit.r, size, at.dpi.round() as u32, |c| {
-                c.moved(at.origin, |c| f(c, kit));
+                c.moved(at.origin.0, at.origin.1, |c| f(c, kit));
             })?;
             if r != Frame::DeviceLost {
                 break;

@@ -790,22 +790,6 @@ impl Win {
         self.frame_changed();
     }
 
-    /// Whether clicks go through a layered window to what is below.
-    /// <https://learn.microsoft.com/en-us/windows/win32/winmsg/extended-window-styles>
-    pub fn set_click_through(self, on: bool) {
-        use windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE;
-        // SAFETY: our own live window; one style bit is changed.
-        unsafe {
-            let ex = GetWindowLongPtrW(self.0.raw(), GWL_EXSTYLE);
-            let bit = WS_EX_TRANSPARENT.0 as isize;
-            SetWindowLongPtrW(
-                self.0.raw(),
-                GWL_EXSTYLE,
-                if on { ex | bit } else { ex & !bit },
-            );
-        }
-    }
-
     /// Keeps the window right above another one (of any process) in the z-order from now on.
     pub fn keep_above(self, below: Hwnd) {
         // SAFETY: GWLP_USERDATA holds 0 or the live `State` of this window; only a `Cell` is
@@ -899,6 +883,32 @@ impl Win {
     pub fn set_timer(self, id: usize, ms: u32) {
         // SAFETY: no callback; WM_TIMER is posted to this window.
         unsafe { SetTimer(Some(self.0.raw()), id, ms, None) };
+    }
+
+    /// [`Win::set_timer`], up to `late` milliseconds late, so that Windows can have it go off
+    /// with others and wake the processor once for all of them.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setcoalescabletimer>
+    pub fn set_loose_timer(self, id: usize, ms: u32, late: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::SetCoalescableTimer;
+        // SAFETY: no callback; WM_TIMER is posted to this window.
+        unsafe { SetCoalescableTimer(Some(self.0.raw()), id, ms, None, late) };
+    }
+
+    /// Lets the mouse through a layered window, to what is behind it, or not.
+    /// <https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#layered-windows>
+    pub fn set_click_through(self, on: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, SetWindowLongPtrW, WS_EX_TRANSPARENT,
+        };
+        // SAFETY: a valid owned window; only one extended style bit is changed.
+        unsafe {
+            let now = GetWindowLongPtrW(self.0.raw(), GWL_EXSTYLE);
+            let bit = WS_EX_TRANSPARENT.0 as isize;
+            let want = if on { now | bit } else { now & !bit };
+            if want != now {
+                SetWindowLongPtrW(self.0.raw(), GWL_EXSTYLE, want);
+            }
+        }
     }
 
     pub fn kill_timer(self, id: usize) {

@@ -15,6 +15,7 @@ use crate::designs::{self, Group};
 use crate::gadget::{Gadget, Kit, Look, Type, white};
 use crate::host;
 use crate::shelf::{self, Shelf};
+use crate::sidebar;
 
 const CLASS: &str = "CrowShell.Gallery";
 const GHOST_CLASS: &str = "CrowShell.GalleryDrag";
@@ -35,8 +36,8 @@ pub struct Gallery {
     caption: Caption,
     surface: Option<Surface>,
     opaque: bool,
-    /// Those there are, by their place in [`designs::all`].
-    samples: Vec<Box<dyn Gadget>>,
+    /// Those there are.
+    samples: Vec<(Offer, Box<dyn Gadget>)>,
     tab: Tab,
     shelf: Shelf,
     query: String,
@@ -61,6 +62,45 @@ enum Hit {
     /// Edit the layout.
     Edit,
     Shelf(shelf::Hit),
+}
+
+/// What can be added.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Offer {
+    /// By its place in [`designs::all`].
+    One(usize),
+    /// Several at once, at the edge of the display.
+    Sidebar,
+}
+
+impl Offer {
+    fn name(self) -> &'static str {
+        match self {
+            Offer::One(i) => designs::all()[i].name(),
+            Offer::Sidebar => "Sidebar",
+        }
+    }
+
+    fn group(self) -> Group {
+        match self {
+            Offer::One(i) => designs::all()[i].group,
+            Offer::Sidebar => Group::System,
+        }
+    }
+
+    fn about(self) -> &'static str {
+        match self {
+            Offer::One(i) => designs::all()[i].about(),
+            Offer::Sidebar => "The PC's meters, one below the other at the edge of the display.",
+        }
+    }
+
+    fn add(self, at: Option<(i32, i32)>) {
+        match self {
+            Offer::One(i) => host::add(i, at),
+            Offer::Sidebar => host::add_sidebar(at),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,7 +185,16 @@ impl Ghost {
 impl Gallery {
     pub fn new() -> crow_render::Result<Self> {
         let kit = Kit::new()?;
-        let samples = designs::all().iter().map(|d| d.sample(&kit)).collect();
+        let all = designs::all().iter().enumerate();
+        let mut samples: Vec<(Offer, Box<dyn Gadget>)> =
+            all.map(|(i, d)| (Offer::One(i), d.sample(&kit))).collect();
+        // After the last of its group.
+        let at = samples
+            .iter()
+            .rposition(|(o, _)| o.group() == Group::System)
+            .map_or(samples.len(), |i| i + 1);
+        let sidebar = Box::new(sidebar::Preview::new(&kit));
+        samples.insert(at, (Offer::Sidebar, sidebar));
         Ok(Self {
             caption: Caption::new(&kit.r, BAR)?,
             kit,
@@ -171,15 +220,15 @@ impl Gallery {
         let q = self.query.trim().to_lowercase();
         (0..self.samples.len())
             .filter(|i| {
-                let d = &designs::all()[*i];
+                let d = self.samples[*i].0;
                 let here = match self.tab {
-                    Tab::Of(g) => d.group == g,
+                    Tab::Of(g) => d.group() == g,
                     _ => true,
                 };
                 here && (q.is_empty()
                     || d.name().to_lowercase().contains(&q)
                     || d.about().to_lowercase().contains(&q)
-                    || d.group.name().to_lowercase().contains(&q))
+                    || d.group().name().to_lowercase().contains(&q))
             })
             .collect()
     }
@@ -352,7 +401,7 @@ impl Gallery {
     }
 
     fn draw_tile(&self, c: &mut Canvas<'_>, at: usize, i: usize, r: Rect) {
-        let g = &self.samples[i];
+        let (offer, g) = &self.samples[i];
         let back = if at == self.selected {
             SELECTED
         } else if self.hover == Some(Hit::Tile(at)) {
@@ -373,7 +422,7 @@ impl Gallery {
         c.set_origin(0.0, 0.0);
         let at = Rect::new(r.x + 6.0, r.bottom() - NAME_H, r.w - 12.0, NAME_H - 6.0);
         let t = Type::text(12.5).semibold().center();
-        self.kit.text(c, designs::all()[i].name(), t, at, TEXT);
+        self.kit.text(c, offer.name(), t, at, TEXT);
     }
 
     fn draw_foot(&self, c: &mut Canvas<'_>, size: (f32, f32), i: Option<usize>) {
@@ -382,7 +431,7 @@ impl Gallery {
         c.fill_rect(foot, Color::rgba(0, 0, 0, 0.14));
         c.fill_rect(Rect::new(0.0, foot.y, w, 1.0), BORDER);
         let Some(i) = i else { return };
-        let kind = &designs::all()[i];
+        let kind = self.samples[i].0;
         let t = Type::text(14.0).semibold();
         let room = w - 2.0 * PAD - 130.0;
         let at = Rect::new(PAD, foot.y + 12.0, room, 22.0);
@@ -439,10 +488,10 @@ impl Gallery {
     }
 
     fn add(&mut self, win: Win, at: usize, place: Option<(i32, i32)>) {
-        let Some(design) = self.shown().get(at).copied() else {
+        let Some(i) = self.shown().get(at).copied() else {
             return;
         };
-        host::add(design, place);
+        self.samples[i].0.add(place);
         self.said = Some("It is on the desktop.".into());
         win.invalidate();
     }
@@ -461,7 +510,7 @@ impl Gallery {
                 let Some(class) = &self.ghost_class else {
                     return;
                 };
-                self.ghost = Ghost::new(&self.kit, class, &*self.samples[*i], win)
+                self.ghost = Ghost::new(&self.kit, class, &*self.samples[*i].1, win)
                     .inspect_err(|e| eprintln!("drag picture: {e}"))
                     .ok();
             }
@@ -642,7 +691,10 @@ impl WindowHandler for Gallery {
                     self.select(win, 0);
                 }
             }
-            WM_DESTROY => post_quit(0),
+            WM_DESTROY => {
+                host::touch(false);
+                post_quit(0);
+            }
             _ => return None,
         }
         Some(0)
@@ -681,6 +733,7 @@ pub fn run() -> crow_win32::Result<()> {
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(Gallery::new()?))?;
+    host::touch(true);
     match test_area {
         Some(area) => window.show_inactive_in(area),
         None => window.show(),

@@ -45,6 +45,13 @@ impl HotKey {
     }
 }
 
+impl HotKey {
+    /// What it arrives as (`WM_HOTKEY`).
+    pub fn id(&self) -> i32 {
+        self.id
+    }
+}
+
 impl Drop for HotKey {
     fn drop(&mut self) {
         // SAFETY: unregisters what `register` registered; harmless if already gone.

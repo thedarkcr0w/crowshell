@@ -9,6 +9,7 @@ use crow_ui::menu::{Mailbox, Menu};
 use crow_win32::msg::*;
 use crow_win32::power::{DisplayWatch, display_on};
 use crow_win32::process::Only;
+use crow_win32::session::{self, LockWatch};
 use crow_win32::winevent::{self, WinEventHook};
 use crow_win32::{
     Hwnd, Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions,
@@ -18,6 +19,7 @@ use crate::designs;
 use crate::frame::{self, Frame};
 use crate::gadget::{Kind, Kit};
 use crate::layout::{Bar, Guides};
+use crate::live::{self, Live};
 use crate::place::{self, Edge, Place};
 use crate::store::{Item, Store};
 
@@ -46,13 +48,22 @@ pub const PAUSED: u32 = WM_APP + 5;
 /// (Windows 7's Win+G); once more puts them back.
 const FRONT: u32 = WM_APP + 7;
 const EVENTS: u32 = WM_APP + 6;
+/// What the gadgets show of the PC is there.
+pub const LIVE: u32 = WM_APP + 8;
+/// Add the sidebar: `lparam` is where ([`pack`]), or nowhere in particular.
+const SIDEBAR: u32 = WM_APP + 10;
+/// Gadgets that let clicks through don't (`wparam` 1), or do again: the gallery is open, where
+/// one may want to change that.
+const TOUCH: u32 = WM_APP + 11;
+/// A gadget wants to know of the PC, or may be seen again.
+pub const LIVE_LOOK: u32 = WM_APP + 9;
 /// Edit the layout, and stop it.
-pub const EDIT: u32 = WM_APP + 8;
-pub const EDIT_END: u32 = WM_APP + 9;
+pub const EDIT: u32 = WM_APP + 12;
+pub const EDIT_END: u32 = WM_APP + 13;
 /// Show other gadgets ([`crate::themes::swap`]); `wparam` 1: keep those there are.
-const LOAD: u32 = WM_APP + 10;
+const LOAD: u32 = WM_APP + 14;
 /// The wallpapers were looked at.
-const BEHIND: u32 = WM_APP + 11;
+const BEHIND: u32 = WM_APP + 15;
 
 /// A point of the screens in a message.
 fn pack(at: Option<(i32, i32)>) -> isize {
@@ -78,6 +89,8 @@ pub struct Shared {
     /// Gadgets that wait until they can be seen again.
     pub paused: RefCell<BTreeSet<u32>>,
     pub display_on: Cell<bool>,
+    /// What they show of the PC.
+    pub live: Live,
     /// A check (`CROWSHELL_TEST_MONITOR=none`): the windows are made, but never shown.
     pub hidden: bool,
     /// `CROWSHELL_DEBUG`: frames are traced to stderr.
@@ -97,6 +110,7 @@ impl Shared {
             bodies: Default::default(),
             paused: Default::default(),
             display_on: Cell::new(true),
+            live: Live::default(),
             hidden: std::env::var("CROWSHELL_TEST_MONITOR").is_ok_and(|v| v == "none"),
             trace: std::env::var_os("CROWSHELL_DEBUG").is_some(),
             editing: Cell::new(false),
@@ -172,7 +186,10 @@ struct Host {
     first: Option<Added>,
     /// The bar that says that the layout is edited.
     bar: Option<(Window, WindowClass)>,
+    /// And the sidebar.
+    sidebar: bool,
     _display: Option<DisplayWatch>,
+    _lock: Option<LockWatch>,
     /// Windows coming to the front, closing or moving may uncover a paused gadget.
     hooks: Vec<WinEventHook>,
     /// The gadgets are in front of the windows.
@@ -245,6 +262,32 @@ impl Host {
         }
     }
 
+    /// Adds the sidebar, at the edge of a display that is nearest to a point.
+    fn add_sidebar(&mut self, at: Option<(i32, i32)>) {
+        let screens = place::screens();
+        let screen = match at {
+            Some((x, y)) => place::screen_at(&screens, x, y),
+            None => screens.first(),
+        };
+        let Some(screen) = screen else { return };
+        let middle = (screen.whole.left + screen.whole.right) / 2;
+        let left = at.is_some_and(|(x, _)| x < middle);
+        for (kind, opts, size) in crate::sidebar::items() {
+            let mut item = Item::new(kind);
+            (item.opts, item.size) = (opts, size);
+            let id = self.shared.store.borrow_mut().add(item.clone());
+            let mut frame = Frame::new(id, self.shared.clone(), item, None, false);
+            frame.column = Some((screen.clone(), left));
+            let opts = window_options(kind.name(), WindowKind::Gadget { focus: false });
+            match Window::create(&self.class, &opts, Box::new(frame)) {
+                Ok(w) => {
+                    self.windows.insert(id, w);
+                }
+                Err(e) => eprintln!("{} not opened: {e}", kind.name()),
+            }
+        }
+    }
+
     fn add(&mut self, item: Item, at: Option<(i32, i32)>) {
         let id = self.shared.store.borrow_mut().add(item);
         self.open(id, Arrival { at, asked: true });
@@ -261,9 +304,13 @@ impl Host {
         if let Some((design, at)) = self.first.take() {
             self.add_design(design, at);
         }
+        if self.sidebar {
+            self.add_sidebar(None);
+        }
     }
 
     fn wake(&self, only_paused: bool) {
+        self.shared.live.look_again(&self.shared);
         let paused = self.shared.paused.borrow();
         for (id, w) in &self.windows {
             if !only_paused || paused.contains(id) {
@@ -310,7 +357,17 @@ impl WindowHandler for Host {
                 self._display = DisplayWatch::start(win)
                     .inspect_err(|e| eprintln!("display state unknown: {e}"))
                     .ok();
+                self._lock = LockWatch::start(win)
+                    .inspect_err(|e| eprintln!("locking unknown: {e}"))
+                    .ok();
                 win.post(START, 0, 0);
+            }
+            WM_TIMER if m.wparam == live::TIMER => self.shared.live.tick(&self.shared, win),
+            LIVE => self.shared.live.answered(win),
+            LIVE_LOOK => self.shared.live.tick(&self.shared, win),
+            _ if let Some(locked) = session::locked(&m) => {
+                self.shared.live.locked.set(locked);
+                self.shared.live.look_again(&self.shared);
             }
             START => {
                 self.start();
@@ -349,6 +406,12 @@ impl WindowHandler for Host {
             }
             EDIT => self.set_editing(true),
             EDIT_END => self.set_editing(false),
+            TOUCH => {
+                for w in self.windows.values() {
+                    w.win().post(frame::TOUCH, m.wparam, 0);
+                }
+            }
+            SIDEBAR => self.add_sidebar(unpack(m.lparam)),
             CLOSE => {
                 let id = m.wparam as u32;
                 self.windows.remove(&id);
@@ -410,9 +473,23 @@ impl WindowHandler for Host {
 
 /// Shows the gadgets, and one more if asked; a process that already does is told instead.
 pub fn run(add: Option<Added>, load: Option<bool>) -> crow_win32::Result<()> {
+    run_with(add, load, false)
+}
+
+/// [`run`], and adds the sidebar.
+pub fn run_sidebar() -> crow_win32::Result<()> {
+    run_with(None, None, true)
+}
+
+fn run_with(add: Option<Added>, load: Option<bool>, sidebar: bool) -> crow_win32::Result<()> {
     if tell(add) {
-        if let (Some(keep), Some(h)) = (load, Hwnd::find_by_class(class())) {
-            h.post(LOAD, usize::from(keep), 0);
+        if let Some(h) = Hwnd::find_by_class(class()) {
+            if let Some(keep) = load {
+                h.post(LOAD, usize::from(keep), 0);
+            }
+            if sidebar {
+                h.post(SIDEBAR, 0, pack(None));
+            }
         }
         return Ok(());
     }
@@ -424,7 +501,7 @@ pub fn run(add: Option<Added>, load: Option<bool>) -> crow_win32::Result<()> {
     if let Some(keep) = load {
         crate::themes::swap(&mut store, keep);
     }
-    if store.items.is_empty() && add.is_none() {
+    if store.items.is_empty() && add.is_none() && !sidebar {
         return Ok(());
     }
     if let Err(e) = crow_win32::monitor::test_area() {
@@ -439,7 +516,9 @@ pub fn run(add: Option<Added>, load: Option<bool>) -> crow_win32::Result<()> {
         windows: HashMap::new(),
         first: add,
         bar: None,
+        sidebar,
         _display: None,
+        _lock: None,
         hooks: Vec::new(),
         front: false,
     };
@@ -503,6 +582,28 @@ pub fn add(design: usize, at: Option<(i32, i32)>) {
     }
     if let Err(e) = crow_win32::shell::run(&exe.to_string_lossy(), &args) {
         eprintln!("{} not added: {e}", d.name());
+    }
+}
+
+/// Adds the sidebar, at the edge nearest to a point.
+pub fn add_sidebar(at: Option<(i32, i32)>) {
+    if let Some(h) = Hwnd::find_by_class(class()) {
+        h.post(SIDEBAR, 0, pack(at));
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let args = format!("--add {}", crate::sidebar::KEY);
+    if let Err(e) = crow_win32::shell::run(&exe.to_string_lossy(), &args) {
+        eprintln!("the sidebar not added: {e}");
+    }
+}
+
+/// Has every gadget take clicks, or only those that otherwise do.
+pub fn touch(on: bool) {
+    if let Some(h) = Hwnd::find_by_class(class()) {
+        h.post(TOUCH, usize::from(on), 0);
     }
 }
 

@@ -1,17 +1,18 @@
 //! Jump lists: what an app's menu on the dock offers besides the app itself. Files the user
-//! pinned to it, files it opened lately, and for CrowShell's own apps places to start at.
+//! pinned to it, files it opened lately, for CrowShell's own apps places to start at, and what
+//! other apps put on theirs ("New private window"; `crow_win32::jumplist`).
 //!
 //! The files come from Windows' list of the app's documents (`crow_win32::appid`) or, for an
 //! app Windows has none of, from the shortcuts in the Recent folder to files it opens. That
 //! reads the disk, so a worker does, and the menu opens when it is done (or without them,
-//! after a moment). Tasks other apps put on Windows' own jump lists are in files whose format
-//! is not documented, so they are not here.
+//! after a moment).
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
 use crow_render::{Pixels, Renderer};
 use crow_ui::menu::{Entry, Picture};
+use crow_win32::jumplist::{self, Group, Link};
 use crow_win32::shell::Bgra;
 use crow_win32::{Hwnd, Win, appid, files};
 
@@ -24,7 +25,9 @@ pub const READY: u32 = crow_win32::msg::WM_APP + 170;
 pub const OPEN: usize = 2000;
 pub const PIN: usize = 2200;
 pub const TASK: usize = 2400;
-const END: usize = 2600;
+/// What another app put on its list.
+pub const LINK: usize = 2600;
+const END: usize = 2800;
 
 /// How long the menu may wait for the files.
 pub const WAIT_MS: u32 = 350;
@@ -33,6 +36,8 @@ const PINS: usize = 10;
 /// How many shortcuts of the Recent folder are looked at.
 const LOOK: usize = 60;
 const ICON: u32 = 16;
+/// A longer title ends in dots.
+const TITLE: usize = 48;
 
 /// What there is to start at in CrowShell's apps: label, icon, command line.
 type Tasks = &'static [(&'static str, char, &'static str)];
@@ -89,9 +94,16 @@ pub struct Doc {
     pinned: bool,
 }
 
+/// What goes on a menu.
+#[derive(Default)]
+pub struct List {
+    docs: Vec<Doc>,
+    groups: Vec<Group>,
+}
+
 /// The menu about to open.
 pub struct Pending {
-    rx: Receiver<Vec<Doc>>,
+    rx: Receiver<List>,
     item: String,
     /// The dock it was asked for on, if not the main one.
     mirror: Option<usize>,
@@ -102,6 +114,7 @@ pub struct Jump {
     pending: Option<Pending>,
     /// What the open menu offers.
     docs: Vec<(PathBuf, bool)>,
+    links: Vec<Link>,
     program: Option<String>,
 }
 
@@ -201,9 +214,9 @@ fn recent_of(program: &str) -> Vec<PathBuf> {
 }
 
 /// Everything for one app's menu. Blocks: on the worker.
-fn read(program: Option<&str>, window: Option<Hwnd>) -> Vec<Doc> {
+fn read(program: Option<&str>, window: Option<Hwnd>) -> List {
     let Some(program) = program else {
-        return Vec::new();
+        return List::default();
     };
     let id = window
         .and_then(|h| appid::of_window(h).or_else(|| appid::of_process(h.process_id()?)))
@@ -228,7 +241,23 @@ fn read(program: Option<&str>, window: Option<Hwnd>) -> Vec<Doc> {
     };
     let pinned = pinned.into_iter().map(|p| doc(p, true));
     let recent = recent.into_iter().map(|p| doc(p, false));
-    pinned.chain(recent).collect()
+    List {
+        docs: pinned.chain(recent).collect(),
+        // Ours are known without reading.
+        groups: match tasks_of(Some(program)).is_empty() {
+            true => jumplist::of_app(&id),
+            false => Vec::new(),
+        },
+    }
+}
+
+/// A title that fits in a menu.
+fn short(title: &str) -> String {
+    let line = title.split(['\r', '\n']).next().unwrap_or_default().trim();
+    match line.char_indices().nth(TITLE) {
+        Some((at, _)) => format!("{}\u{2026}", line[..at].trim_end()),
+        None => line.to_string(),
+    }
 }
 
 fn tasks_of(program: Option<&str>) -> Tasks {
@@ -242,7 +271,8 @@ fn tasks_of(program: Option<&str>) -> Tasks {
 }
 
 /// The menu's entries for files and tasks.
-fn entries(r: &Renderer, docs: &[Doc], program: Option<&str>) -> Vec<Entry> {
+fn entries(r: &Renderer, list: &List, program: Option<&str>) -> Vec<Entry> {
+    let docs = &list.docs;
     let mut v = Vec::new();
     let mut last = None;
     for (i, d) in docs.iter().enumerate() {
@@ -282,6 +312,25 @@ fn entries(r: &Renderer, docs: &[Doc], program: Option<&str>) -> Vec<Entry> {
             danger: false,
         });
     }
+    let mut id = LINK;
+    for g in &list.groups {
+        let name = if g.name.is_empty() { "Tasks" } else { &g.name };
+        v.push(Entry::Header(short(name)));
+        for l in g.links.iter().take(END - LINK) {
+            let picture = jumplist::picture(l, ICON)
+                .and_then(|i| r.image_from_icon(&i).ok())
+                .map(|img| Picture(std::rc::Rc::new(img)));
+            v.push(Entry::Rich {
+                id,
+                glyph: '\u{E8A7}',
+                picture,
+                label: short(&l.title),
+                checked: false,
+                enabled: id < END,
+            });
+            id += 1;
+        }
+    }
     v
 }
 
@@ -318,14 +367,16 @@ impl App {
         let Some(p) = self.jump.pending.take() else {
             return;
         };
-        let docs = p.rx.try_recv().unwrap_or_default();
+        let list = p.rx.try_recv().unwrap_or_default();
         let found = self.dock.apps.items.iter().position(|a| a.id() == p.item);
         let Some(i) = found else {
             return;
         };
         let program = self.dock.apps.items[i].path.clone();
-        let files = entries(&self.dock.renderer, &docs, program.as_deref());
-        self.jump.docs = docs.into_iter().map(|d| (d.path, d.pinned)).collect();
+        let files = entries(&self.dock.renderer, &list, program.as_deref());
+        let links = list.groups.into_iter().flat_map(|g| g.links);
+        self.jump.links = links.collect();
+        self.jump.docs = list.docs.into_iter().map(|d| (d.path, d.pinned)).collect();
         self.jump.program = program;
         self.on_dock(p.mirror, |app| app.app_menu(win, i, files));
     }
@@ -336,7 +387,13 @@ impl App {
             return false;
         }
         let program = self.jump.program.clone().unwrap_or_default();
-        if id >= TASK {
+        if id >= LINK {
+            if let Some(l) = self.jump.links.get(id - LINK)
+                && let Err(e) = crow_win32::shell::run(&l.program, &l.args)
+            {
+                crate::failed(&l.program, &e);
+            }
+        } else if id >= TASK {
             if let Some((_, _, args)) = tasks_of(Some(&program)).get(id - TASK)
                 && let Err(e) = crow_win32::shell::run(&program, &place(args))
             {
@@ -396,9 +453,9 @@ pub(crate) fn open_with(program: &str, file: &Path) -> crow_win32::Result<()> {
 pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     let r = Renderer::new()?;
     let program = crate::companion_path("crowshell-files.exe");
-    let mut docs = read(program.as_deref(), None);
-    if docs.is_empty() {
-        docs = ["Holiday.docx", "Budget.xlsx"]
+    let mut list = read(program.as_deref(), None);
+    if list.docs.is_empty() {
+        list.docs = ["Holiday.docx", "Budget.xlsx"]
             .iter()
             .map(|n| Doc {
                 path: PathBuf::from(n),
@@ -408,7 +465,11 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
             .collect();
     }
     let mut v = vec![Entry::Header("Files".into())];
-    v.extend(entries(&r, &docs, Some("crowshell-files.exe")));
+    // CROWSHELL_SNAPSHOT_JUMP: the list of the app with this id.
+    if let Ok(id) = std::env::var("CROWSHELL_SNAPSHOT_JUMP") {
+        list.groups = jumplist::of_app(&id);
+    }
+    v.extend(entries(&r, &list, Some("crowshell-files.exe")));
     v.push(Entry::Separator);
     v.push(Entry::Item {
         id: 1,
@@ -428,6 +489,14 @@ mod tests {
         let p = parse_pins("C:\\App.exe\tD:\\a b.txt\nnonsense\nC:\\B.exe\tE:\\c\n");
         assert_eq!(p.len(), 2);
         assert_eq!(p[0], ("c:\\app.exe".into(), PathBuf::from("D:\\a b.txt")));
+    }
+
+    #[test]
+    fn long_titles_end_in_dots() {
+        assert_eq!(short("New window"), "New window");
+        assert_eq!(short(" One\r\nTwo"), "One");
+        let long = short(&"\u{E9}".repeat(100));
+        assert_eq!(long.chars().count(), TITLE + 1);
     }
 
     #[test]

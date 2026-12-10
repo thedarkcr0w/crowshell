@@ -48,6 +48,46 @@ pub fn run(root: &str) -> crow_win32::Result<()> {
         // Nothing to copy: what is there instead.
         return crow_win32::shell::open(&root.to_string_lossy());
     };
+    let label = format!("Pictures from {}", root.display());
+    copy(transfer::What::Copy, items, &pictures, label)
+}
+
+/// `--import-phone`: the pictures of the phones and cameras that are plugged in.
+pub fn phones() -> crow_win32::Result<()> {
+    let pictures = files::known_folder(Known::Pictures).map(PathBuf::from);
+    let Some(pictures) = pictures else {
+        return Err(crow_win32::Error::empty());
+    };
+    for (name, _) in crate::phone::all() {
+        // One that was just plugged in may have to be unlocked first.
+        let mut found = Vec::new();
+        for _ in 0..30 {
+            found = crate::phone::pictures(&name).unwrap_or_default();
+            if !found.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        if found.is_empty() {
+            crow_win32::shell::run(
+                &crow_win32::elevated::this()?,
+                &format!("\"{}\"", crate::phone::ROOT),
+            )?;
+            continue;
+        }
+        let label = format!("Pictures from {name}");
+        copy(transfer::What::Unpack, found, &pictures, label)?;
+    }
+    Ok(())
+}
+
+/// Copies them into a folder of today's, and shows that.
+fn copy(
+    what: transfer::What,
+    items: Vec<PathBuf>,
+    pictures: &Path,
+    label: String,
+) -> crow_win32::Result<()> {
     let t = crow_win32::clock::now();
     let day = format!("{:04}-{:02}-{:02}", t.year(), t.month(), t.day());
     let dest = pictures.join("Imported").join(day);
@@ -55,10 +95,9 @@ pub fn run(root: &str) -> crow_win32::Result<()> {
         eprintln!("{}: {e}", dest.display());
         return Err(crow_win32::Error::empty());
     }
-    let label = format!("Pictures from {}", root.display());
     let (tx, rx) = std::sync::mpsc::channel();
     let task = transfer::Task {
-        what: transfer::What::Copy,
+        what,
         items,
         dest: Some(dest.clone()),
     };

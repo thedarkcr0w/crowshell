@@ -456,6 +456,54 @@ pub const PAGES: &[(&str, &str, char, &str)] = &[
         "crowshell:crowshell-settings.exe windows-features",
     ),
     (
+        "Lock screen",
+        "lock picture spotlight sign-in",
+        '\u{EE3F}',
+        "crowshell:crowshell-settings.exe lock-screen",
+    ),
+    (
+        "Desktop settings",
+        "wallpaper fit icons color display",
+        '\u{E91B}',
+        "crowshell:crowshell-settings.exe desktop",
+    ),
+    (
+        "Typing & clipboard",
+        "spelling suggestions num lock copy history",
+        '\u{E765}',
+        "crowshell:crowshell-settings.exe typing",
+    ),
+    (
+        "For developers",
+        "developer mode sudo long paths terminal powershell",
+        '\u{E943}',
+        "crowshell:crowshell-settings.exe for-developers",
+    ),
+    (
+        "Cameras & USB",
+        "webcam usb",
+        '\u{E722}',
+        "crowshell:crowshell-settings.exe cameras",
+    ),
+    (
+        "Search index",
+        "indexing options windows search",
+        '\u{E721}',
+        "crowshell:crowshell-settings.exe search-index",
+    ),
+    (
+        "Windows tools",
+        "administrative control panel odbc policy",
+        '\u{EC7A}',
+        "crowshell:crowshell-settings.exe windows-tools",
+    ),
+    (
+        "Older programs",
+        "compatibility previous windows administrator dpi",
+        '\u{E81C}',
+        "crowshell:crowshell-settings.exe older-programs",
+    ),
+    (
         "Gaming & graphics",
         "game mode gpu preference",
         '\u{E7FC}',
@@ -1369,6 +1417,29 @@ impl Launcher {
         }
     }
 
+    /// Ctrl+Shift+Enter: starts a program as an administrator (Windows asks). Anything else
+    /// opens as usual.
+    fn launch_as_admin(&mut self, win: Win, result: usize) {
+        let what = match self.model.parsing(result) {
+            Some(p) if p.starts_with("file:") && p.to_lowercase().ends_with(".exe") => {
+                p["file:".len()..].to_string()
+            }
+            Some(p)
+                if ["file:", "uri:", "calc:", "crowshell:"]
+                    .iter()
+                    .any(|k| p.starts_with(k)) =>
+            {
+                return self.launch(win, result);
+            }
+            Some(p) => format!("shell:AppsFolder\\{p}"),
+            None => return,
+        };
+        self.hide(win);
+        if let Err(e) = shell::run_as(&what, "") {
+            crate::failed(&what, &e);
+        }
+    }
+
     /// Ctrl+Enter on a file: opens its folder in Files (or File Explorer).
     fn reveal(&mut self, win: Win, result: usize) {
         let Some(path) = self
@@ -1608,7 +1679,9 @@ impl WindowHandler for Launcher {
                         return Some(0);
                     }
                     let sel = self.model.selected;
-                    if key_down(VK_CONTROL) {
+                    if key_down(VK_CONTROL) && key_down(VK_SHIFT) {
+                        self.launch_as_admin(win, sel);
+                    } else if key_down(VK_CONTROL) {
                         self.reveal(win, sel);
                     } else {
                         self.launch(win, sel);

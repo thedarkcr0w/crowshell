@@ -416,11 +416,6 @@ impl Canvas<'_> {
         }
     }
 
-    /// Runs `f` with everything it draws moved.
-    pub fn moved(&mut self, (dx, dy): (f32, f32), f: impl FnOnce(&mut Self)) {
-        self.transformed(Matrix3x2::translation(dx, dy), f);
-    }
-
     /// Runs `f` with everything it draws turned about a point, clockwise, by `turns`.
     /// [`Canvas::set_origin`] must not be called in it.
     pub fn turned(&mut self, about: (f32, f32), turns: f32, f: impl FnOnce(&mut Self)) {

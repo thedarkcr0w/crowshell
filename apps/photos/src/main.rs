@@ -280,8 +280,15 @@ impl App {
         };
         let owner = win.hwnd();
         self.work(win, move || {
-            let r = files::perform(Some(owner), FileOp::Recycle, std::slice::from_ref(&p), None);
-            Some(Event::Deleted(p, r.map_err(|e| e.message())))
+            let one = std::slice::from_ref(&p);
+            // In Files' windows, or Windows' where Files is missing.
+            let r = match crow_win32::filesapp::recycle(one) {
+                Ok(all) => Ok(all || !p.exists()),
+                Err(_) => {
+                    files::perform(Some(owner), FileOp::Recycle, one, None).map_err(|e| e.message())
+                }
+            };
+            Some(Event::Deleted(p, r))
         });
     }
 

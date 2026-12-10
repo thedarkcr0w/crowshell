@@ -99,6 +99,13 @@ fn of_viruses(words: &[&str]) -> Done {
                 .flat_map(|e| [e.kind.name().to_string(), e.what])
                 .collect())
         }
+        ["guarded"] => {
+            let all = defender::guarded().map_err(|e| format!("Can't be read: {}", e.message()))?;
+            Ok(all
+                .into_iter()
+                .flat_map(|e| [e.kind.name().to_string(), e.what])
+                .collect())
+        }
         ["exclude", kind, what, yes] => {
             let kind = Left::named(kind).ok_or("That isn't known here")?;
             let e = Exclusion {

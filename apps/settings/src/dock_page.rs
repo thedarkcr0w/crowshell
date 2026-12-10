@@ -7,6 +7,7 @@ use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::timezone::{self, Zone};
 use crow_win32::{Hwnd, Win};
 
+use crate::dock_items::Items;
 use crate::page::{Group, Note, Row, Source, TextBox, button, choice};
 
 /// The name of this user's sign-in (Run) entry for CrowShell.
@@ -24,6 +25,13 @@ const SWITCH: usize = 100;
 const ADD_CLOCK: usize = 200;
 /// Remove a clock.
 const CLOCK: usize = 210;
+/// An app whose icon always stands on the dock: `TRAY + index` into what is known.
+const TRAY: usize = 600;
+const MOST_TRAY: usize = 200;
+/// Choose the tiles of quick settings; one is there or not, or goes before the one before.
+const TILES: usize = 500;
+const TILE: usize = 510;
+const EARLIER: usize = 540;
 /// Add the clock of one of Windows' time zones.
 const ZONE: usize = 1000;
 
@@ -41,24 +49,27 @@ struct Switch {
 
 const ALL_DISPLAYS: usize = 0;
 const AUTOHIDE: usize = 1;
-const LABELS: usize = 2;
-const PREVIEWS: usize = 3;
-const PEEK: usize = 4;
-const TOOLTIPS: usize = 5;
-const PC_INFO: usize = 6;
-const SHOW_DESKTOP: usize = 7;
-const SECONDS: usize = 8;
-const WEEKS: usize = 9;
-const WIN_KEY: usize = 10;
-const RUN_BOX: usize = 11;
-const SHAKE: usize = 12;
-const FLIP: usize = 13;
-const EXTRAS: usize = 14;
-const TASKBAR: usize = 15;
-const NO_EXPLORER: usize = 16;
-const CLASSIC: usize = 17;
+const PREVIEWS: usize = 2;
+const PEEK: usize = 3;
+const TOOLTIPS: usize = 4;
+const SHOW_DESKTOP: usize = 5;
+const SECONDS: usize = 6;
+const WEEKS: usize = 7;
+const WIN_KEY: usize = 8;
+const RUN_BOX: usize = 9;
+const SHAKE: usize = 10;
+const FLIP: usize = 11;
+const EXTRAS: usize = 12;
+const TASKBAR: usize = 13;
+const NO_EXPLORER: usize = 14;
+const CLASSIC: usize = 15;
+const MARKS: usize = 16;
+const FLASH: usize = 17;
+const FLASH_SHOWS: usize = 18;
+const END_TASK: usize = 19;
+const FOLDERS: usize = 20;
 
-const SWITCHES: [Switch; 18] = [
+const SWITCHES: [Switch; 21] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -70,12 +81,6 @@ const SWITCHES: [Switch; 18] = [
         title: "Hide the dock",
         sub: "It comes when the pointer is at its edge, and takes no room",
         flag: |s| &mut s.autohide,
-    },
-    Switch {
-        glyph: '\u{E8D2}',
-        title: "Window titles",
-        sub: "Beside the icons of open apps (not where the dock stands upright)",
-        flag: |s| &mut s.labels,
     },
     Switch {
         glyph: '\u{E737}',
@@ -94,12 +99,6 @@ const SWITCHES: [Switch; 18] = [
         title: "Tooltips",
         sub: "The name of the app under the pointer",
         flag: |s| &mut s.tooltips,
-    },
-    Switch {
-        glyph: '\u{E9D9}',
-        title: "PC info",
-        sub: "CPU, RAM and GPU load, updated every 2 seconds",
-        flag: |s| &mut s.pc_info,
     },
     Switch {
         glyph: '\u{E75B}',
@@ -168,6 +167,38 @@ const SWITCHES: [Switch; 18] = [
         sub: "Start opens Windows 7's two columns in place of the launcher",
         flag: |s| &mut s.classic_start,
     },
+    Switch {
+        glyph: '\u{E896}',
+        title: "Progress and badges on icons",
+        sub: "Downloads and copying, unread messages, and an app's buttons in its preview. \
+              Only without Explorer",
+        flag: |s| &mut s.marks,
+    },
+    Switch {
+        glyph: '\u{EA8F}',
+        title: "Apps that want attention flash",
+        sub: "Without Explorer it takes something Microsoft doesn't document, so it is off at first",
+        flag: |s| &mut s.flash,
+    },
+    Switch {
+        glyph: '\u{ED1A}',
+        title: "A hidden dock comes out for them",
+        sub: "While an app asks for you",
+        flag: |s| &mut s.flash_shows,
+    },
+    Switch {
+        glyph: '\u{EA39}',
+        title: "End task",
+        sub: "In the menu of an app on the dock, for one that doesn't answer",
+        flag: |s| &mut s.end_task,
+    },
+    Switch {
+        glyph: '\u{E8B7}',
+        title: "Folders of other programs open in Files",
+        sub: "While Explorer is off: its window for \u{201C}Show in folder\u{201D} is closed, \
+              and Files shows the folder",
+        flag: |s| &mut s.folder_windows,
+    },
 ];
 
 pub struct DockPage {
@@ -177,6 +208,25 @@ pub struct DockPage {
     zones: Vec<Zone>,
     adding: bool,
     search: TextBox,
+    /// Apps that have an icon in the notification area: the program's file name, the app's.
+    tray: Vec<(String, String)>,
+    /// The tiles of quick settings are being chosen.
+    tiles: bool,
+    /// What is beside the apps.
+    items: Items,
+}
+
+/// The apps whose icons can be on the dock: those the dock has seen, and those chosen.
+fn tray_apps(s: &Settings) -> Vec<(String, String)> {
+    let mut v = crow_config::trayapps::load();
+    for exe in &s.tray_apps {
+        if !v.iter().any(|(e, _)| e == exe) {
+            v.push((exe.clone(), exe.trim_end_matches(".exe").to_string()));
+        }
+    }
+    v.sort_by_key(|(_, name)| name.to_lowercase());
+    v.truncate(MOST_TRAY);
+    v
 }
 
 fn switch(s: &Settings, i: usize) -> Row {
@@ -204,7 +254,55 @@ impl DockPage {
             zones: Vec::new(),
             adding: false,
             search: TextBox::default(),
+            tray: tray_apps(&Settings::load()),
+            tiles: false,
+            items: Items::new(),
         }
+    }
+
+    /// The icons that always stand on the dock.
+    fn icons(&self, s: &Settings) -> Vec<Row> {
+        let mut rows: Vec<Row> = self
+            .tray
+            .iter()
+            .enumerate()
+            .map(|(i, (exe, name))| {
+                let on = s.tray_apps.contains(exe);
+                let sub = if on {
+                    "Always on the dock"
+                } else {
+                    "Among the background apps"
+                };
+                Row::new('\u{E7C4}', name.clone(), sub).switched(on, TRAY + i)
+            })
+            .collect();
+        if rows.is_empty() {
+            let sub = "They are listed here once the dock has seen one";
+            rows.push(Row::new('\u{E7C4}', "No app has an icon yet", sub));
+        }
+        rows
+    }
+
+    /// The tiles of quick settings.
+    fn tile_rows(&self, s: &Settings) -> Vec<Row> {
+        let chosen = s.quick_tiles();
+        let label = |i: &usize| crow_config::QUICK_TILES.get(*i).map_or("", |t| t.1);
+        let label_of = if self.tiles { "Close" } else { "Choose" };
+        let sub: Vec<&str> = chosen.iter().map(label).collect();
+        let mut rows =
+            vec![Row::new('\u{E8A9}', "Tiles", sub.join(", ")).with(vec![button(label_of, TILES)])];
+        if self.tiles {
+            let others = (0..crow_config::QUICK_TILES.len()).filter(|i| !chosen.contains(i));
+            for (at, i) in chosen.iter().copied().chain(others).enumerate() {
+                let on = at < chosen.len();
+                let mut row = Row::new(' ', label(&i), "");
+                if on && at > 0 {
+                    row = row.with(vec![button("Earlier", EARLIER + i)]);
+                }
+                rows.push(row.switched(on, TILE + i));
+            }
+        }
+        rows
     }
 
     /// Adds or removes this user's sign-in entry, which runs the dock's supervisor
@@ -250,7 +348,8 @@ impl DockPage {
     }
 
     fn clocks(&self, s: &Settings) -> Vec<Row> {
-        let mut rows = vec![switch(s, SECONDS), switch(s, WEEKS)];
+        let mut rows = self.items.clock(s);
+        rows.extend([switch(s, SECONDS), switch(s, WEEKS)]);
         for (i, (name, zone)) in s.zones.iter().enumerate() {
             let now = timezone::ZoneClock::new(zone).map_or_else(
                 || "Windows doesn't know this time zone".into(),
@@ -286,9 +385,20 @@ impl DockPage {
 }
 
 impl Source for DockPage {
+    fn window(&mut self, win: Win) {
+        self.items.window(win);
+    }
+
+    fn woke(&mut self) -> Note {
+        self.items.woke();
+        None
+    }
+
     fn refresh(&mut self) {
+        self.items.refresh();
         self.monitors = monitor::all();
         self.at_sign_in = crow_win32::startup::user_run(RUN_NAME).is_some();
+        self.tray = tray_apps(&Settings::load());
     }
 
     fn groups(&mut self) -> Vec<Group> {
@@ -346,7 +456,30 @@ impl Source for DockPage {
         )
         .switched(self.at_sign_in, SIGN_IN);
 
-        vec![
+        let mut apps = self.items.apps(&s);
+        apps.extend([
+            Row::new(
+                '\u{E8F4}',
+                "Windows of an app share a button",
+                "Off with titles, it is as Windows XP did it",
+            )
+            .with(combines.collect()),
+            switch(&s, PREVIEWS),
+            switch(&s, PEEK),
+            switch(&s, TOOLTIPS),
+            switch(&s, MARKS),
+            switch(&s, FLASH),
+            switch(&s, FLASH_SHOWS),
+        ]);
+        apps.extend(self.items.more_apps(&s));
+        let mut start = vec![
+            switch(&s, CLASSIC),
+            switch(&s, WIN_KEY),
+            switch(&s, RUN_BOX),
+        ];
+        start.extend(self.items.start(&s));
+
+        let mut groups = vec![
             Group::new(
                 "",
                 vec![
@@ -359,49 +492,46 @@ impl Source for DockPage {
                     switch(&s, AUTOHIDE),
                 ],
             ),
-            Group::new(
-                "Apps",
-                vec![
-                    switch(&s, LABELS),
-                    Row::new(
-                        '\u{E8F4}',
-                        "Windows of an app share a button",
-                        "Off with titles, it is as Windows XP did it",
-                    )
-                    .with(combines.collect()),
-                    switch(&s, PREVIEWS),
-                    switch(&s, PEEK),
-                    switch(&s, TOOLTIPS),
-                ],
-            ),
-            Group::new(
-                "Beside them",
-                vec![switch(&s, PC_INFO), switch(&s, SHOW_DESKTOP)],
-            ),
+            Group::new("Apps", apps),
+            self.items.cards(&s, switch(&s, SHOW_DESKTOP)),
+        ];
+        groups.extend(self.items.details(&s));
+        groups.extend([
+            Group::new("Icons of background apps", self.icons(&s)),
+            Group::new("Quick settings", self.tile_rows(&s)),
             Group::new("Clock", self.clocks(&s)),
-            Group::new(
-                "Start",
-                vec![
-                    switch(&s, CLASSIC),
-                    switch(&s, WIN_KEY),
-                    switch(&s, RUN_BOX),
-                ],
-            ),
+            Group::new("Start", start),
             Group::new(
                 "Windows",
-                vec![switch(&s, SHAKE), switch(&s, FLIP), switch(&s, EXTRAS)],
+                vec![
+                    switch(&s, SHAKE),
+                    switch(&s, FLIP),
+                    switch(&s, EXTRAS),
+                    switch(&s, END_TASK),
+                ],
             ),
             Group::new(
                 "CrowShell",
-                vec![sign_in, switch(&s, TASKBAR), switch(&s, NO_EXPLORER)],
+                vec![
+                    sign_in,
+                    switch(&s, TASKBAR),
+                    switch(&s, NO_EXPLORER),
+                    switch(&s, FOLDERS),
+                ],
             ),
-        ]
+        ]);
+        groups
     }
 
     fn click(&mut self, id: usize, _: Win) -> Note {
         // The dock and other pages save settings too.
         let mut s = Settings::load();
         match id {
+            id if Items::mine(id) => {
+                if !self.items.click(id, &mut s) {
+                    return None;
+                }
+            }
             SIGN_IN => return self.toggle_sign_in(),
             ADD_CLOCK => {
                 self.adding = !self.adding;
@@ -415,6 +545,37 @@ impl Source for DockPage {
                 let z = self.zones.get(id - ZONE)?;
                 s.zones.push((short_name(&z.display), z.key.clone()));
                 self.adding = false;
+            }
+            id if id >= TRAY => {
+                let (exe, _) = self.tray.get(id - TRAY)?.clone();
+                match s.tray_apps.iter().position(|a| *a == exe) {
+                    Some(at) => {
+                        s.tray_apps.remove(at);
+                    }
+                    None => s.tray_apps.push(exe),
+                }
+            }
+            TILES => {
+                self.tiles = !self.tiles;
+                return None;
+            }
+            id if id >= EARLIER => {
+                let mut tiles = s.quick_tiles();
+                let at = tiles.iter().position(|t| *t == id - EARLIER)?;
+                tiles.swap(at.checked_sub(1)?, at);
+                s.set_quick_tiles(&tiles);
+            }
+            id if id >= TILE => {
+                let mut tiles = s.quick_tiles();
+                match tiles.iter().position(|t| *t == id - TILE) {
+                    // One stays.
+                    Some(_) if tiles.len() == 1 => return None,
+                    Some(at) => {
+                        tiles.remove(at);
+                    }
+                    None => tiles.push(id - TILE),
+                }
+                s.set_quick_tiles(&tiles);
             }
             id if id >= CLOCK => {
                 let i = id - CLOCK;
@@ -433,22 +594,14 @@ impl Source for DockPage {
             id if id >= EDGE => s.dock_edge = *Edge::ALL.get(id - EDGE)?,
             id => s.dock_display = self.displays().get(id.checked_sub(DISPLAY)?)?.0,
         }
-        if let Err(e) = s.save() {
-            return Some((format!("Couldn't save the settings: {e}"), true));
-        }
-        let running = Hwnd::find_by_class(crate::DOCK_CLASS).is_some();
-        if running {
-            crate::tell_dock();
-        }
-        let said = if running {
-            "Saved. The dock has been updated."
-        } else {
-            "Saved. The dock will use it the next time it starts."
-        };
-        Some((said.into(), false))
+        save(&s)
     }
 
     fn typed(&mut self, c: char) -> Option<Note> {
+        let mut s = Settings::load();
+        if let Some(changed) = self.items.typed(c, &mut s) {
+            return Some(if changed { save(&s) } else { None });
+        }
         if !self.adding {
             return None;
         }
@@ -461,10 +614,28 @@ impl Source for DockPage {
     }
 
     fn pasted(&mut self, text: &str) {
+        self.items.pasted(text);
         if self.adding {
             self.search.paste(text);
         }
     }
+}
+
+/// Saves the settings and tells the dock.
+fn save(s: &Settings) -> Note {
+    if let Err(e) = s.save() {
+        return Some((format!("Couldn't save the settings: {e}"), true));
+    }
+    let running = Hwnd::find_by_class(crate::DOCK_CLASS).is_some();
+    if running {
+        crate::tell_dock();
+    }
+    let said = if running {
+        "Saved. The dock has been updated."
+    } else {
+        "Saved. The dock will use it the next time it starts."
+    };
+    Some((said.into(), false))
 }
 
 #[cfg(test)]

@@ -20,6 +20,8 @@ use super::{le_u16, le_u32};
 /// Counters of one hardware interface that is connected.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Interface {
+    /// Which one it is, for [`traffic`].
+    pub luid: u64,
     /// "Ethernet".
     pub alias: String,
     pub description: String,
@@ -66,6 +68,8 @@ pub fn interfaces() -> Vec<Interface> {
             f & 1 != 0 && f & 2 == 0 && r.OperStatus.0 == 1
         })
         .map(|r| Interface {
+            // SAFETY: both views of an NET_LUID are the same 64 bits.
+            luid: unsafe { r.InterfaceLuid.Value },
             alias: text(&r.Alias),
             description: text(&r.Description),
             wireless: r.Type == 71,
@@ -84,6 +88,21 @@ pub fn interfaces() -> Vec<Interface> {
     // SAFETY: the table the call above made, freed once.
     unsafe { FreeMibTable(table.cast()) };
     out
+}
+
+/// Bytes received and sent by one interface so far: a thirtieth of what asking for all of
+/// them takes.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getifentry2>
+pub fn traffic(luid: u64) -> Option<(u64, u64)> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    let mut row = MIB_IF_ROW2 {
+        InterfaceLuid: NET_LUID_LH { Value: luid },
+        ..Default::default()
+    };
+    // SAFETY: the row names the interface by its LUID and outlives the call.
+    unsafe { GetIfEntry2(&mut row) }.ok().ok()?;
+    Some((row.InOctets, row.OutOctets))
 }
 
 /// The round trip to `to` in milliseconds; `None` when it does not answer in time. Blocks.

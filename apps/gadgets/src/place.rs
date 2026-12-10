@@ -291,7 +291,28 @@ fn overlap(a: PxRect, b: PxRect) -> bool {
 
 /// A free place for a new gadget: down from the top right corner, then in the next column to
 /// the left, as Windows 7's sidebar.
-pub fn free((w, h): (i32, i32), s: &Screen, others: &[PxRect]) -> (i32, i32) {
+pub fn free(size: (i32, i32), s: &Screen, others: &[PxRect]) -> (i32, i32) {
+    column(size, s, others, false)
+}
+
+/// [`free`], at the display's left edge or its right one.
+pub fn column((w, h): (i32, i32), s: &Screen, others: &[PxRect], left: bool) -> (i32, i32) {
+    if left {
+        // The same, seen in a mirror.
+        let mirror = |r: PxRect| PxRect {
+            left: -r.right,
+            right: -r.left,
+            ..r
+        };
+        let there = Screen {
+            name: String::new(),
+            whole: mirror(s.whole),
+            work: mirror(s.work),
+        };
+        let others: Vec<PxRect> = others.iter().map(|o| mirror(*o)).collect();
+        let (x, y) = column((w, h), &there, &others, false);
+        return (-x - w, y);
+    }
     let mut right = s.work.right - 2 * GAP;
     while right - w >= s.work.left {
         let mut y = s.work.top + 2 * GAP;
@@ -386,5 +407,8 @@ mod tests {
         assert_eq!((all[0].left, all[0].top), (876, 24));
         assert_eq!((all[1].left, all[1].top), (876, 24 + 120 + GAP));
         assert_eq!((all[2].left, all[2].top), (764, 24));
+        assert_eq!(column((100, 120), &s, &all, true), (24, 24));
+        let there = [rect_at((24, 24), (100, 120))];
+        assert_eq!(column((100, 120), &s, &there, true), (24, 24 + 120 + GAP));
     }
 }

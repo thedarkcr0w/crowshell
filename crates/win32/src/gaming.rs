@@ -24,17 +24,18 @@ use crate::registry::{self, Key, Kind, Root, Value};
 
 const GPU: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
 const GLOBAL: &str = "DirectXUserGlobalSettings";
-const LAYERS: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+pub(crate) const LAYERS: &str =
+    r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
 const NO_FULLSCREEN: &str = "DISABLEDXMAXIMIZEDWINDOWEDMODE";
 const GAME_BAR: &str = r"Software\Microsoft\GameBar";
 const DVR: &str = r"Software\Microsoft\Windows\CurrentVersion\GameDVR";
 const STORE: &str = r"System\GameConfigStore";
 
-fn key(path: &str) -> Key {
+pub(crate) fn key(path: &str) -> Key {
     Key::new(Root::CurrentUser, path)
 }
 
-fn text(path: &str, name: &str) -> String {
+pub(crate) fn text(path: &str, name: &str) -> String {
     registry::value(&key(path), name)
         .ok()
         .flatten()
@@ -55,7 +56,7 @@ fn make(path: &str) -> crate::Result<()> {
 }
 
 /// Writes a text; an empty one goes.
-fn set_text(path: &str, name: &str, text: &str) -> crate::Result<()> {
+pub(crate) fn set_text(path: &str, name: &str, text: &str) -> crate::Result<()> {
     if text.is_empty() {
         return match registry::value(&key(path), name) {
             Ok(Some(_)) => registry::delete_value(&key(path), name),

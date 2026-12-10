@@ -35,7 +35,9 @@ const OFTEN: [(&str, u32); 7] = [
 const TILE_W: f32 = 170.0;
 const TILE_H: f32 = 100.0;
 
-pub const LINKS: [(&str, Act); 4] = [
+pub const LINKS: [(&str, Act); 6] = [
+    ("Desktop", Act::Go(crate::SEC_DESKTOP)),
+    ("Lock screen", Act::Go(crate::SEC_LOCK)),
     ("Themes", Act::Go(crate::SEC_THEMES)),
     ("Aero-glass", Act::Go(crate::SEC_GLASS)),
     ("Night light", Act::Go(crate::SEC_NIGHT)),

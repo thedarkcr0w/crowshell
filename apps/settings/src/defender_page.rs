@@ -27,9 +27,14 @@ const EXCLUSIONS: usize = 10;
 const EXCLUDE_FOLDER: usize = 11;
 const EXCLUDE_FILE: usize = 12;
 const EXCLUDE_PROGRAM: usize = 13;
+const GUARDED: usize = 14;
+const GUARD_FOLDER: usize = 15;
+const TRUST_PROGRAM: usize = 16;
 /// What was found number `i` is not a button; put away `i`, left out `i`.
 const RESTORE: usize = 1000;
 const INCLUDE: usize = 2000;
+/// Take it off the lists of ransomware protection.
+const UNGUARD: usize = 3000;
 
 /// What is shown of what was found.
 const MOST: usize = 12;
@@ -44,6 +49,8 @@ enum Msg {
     Found(Vec<Finding>),
     Quarantine(Vec<Quarantined>),
     Exclusions(Vec<Exclusion>),
+    /// The lists of ransomware protection.
+    Guarded(Vec<Exclusion>),
     /// What an administrator told is not so any more.
     Stale,
     Note(Note),
@@ -55,6 +62,7 @@ pub struct DefenderPage {
     found: Option<Vec<Finding>>,
     quarantine: Option<Vec<Quarantined>>,
     exclusions: Option<Vec<Exclusion>>,
+    guarded: Option<Vec<Exclusion>>,
     worker: Worker<Msg>,
     /// The scan (or update), which takes its time.
     scan: Worker<Note>,
@@ -92,14 +100,28 @@ fn quarantine() -> Result<Msg, Note> {
 
 fn exclusions() -> Result<Msg, Note> {
     let v = errands::ask(&["virus", "exclusions"]).map_err(|e| Some(e.note()))?;
-    let pairs = v.as_chunks::<2>().0.iter();
+    Ok(Msg::Exclusions(pairs(&v)))
+}
+
+fn guarded() -> Result<Msg, Note> {
+    // Often everybody may see them.
+    if let Ok(all) = defender::guarded() {
+        return Ok(Msg::Guarded(all));
+    }
+    let v = errands::ask(&["virus", "guarded"]).map_err(|e| Some(e.note()))?;
+    Ok(Msg::Guarded(pairs(&v)))
+}
+
+/// What an errand told, two lines for each.
+fn pairs(told: &[String]) -> Vec<Exclusion> {
+    let pairs = told.as_chunks::<2>().0.iter();
     let all = pairs.filter_map(|[kind, what]| {
         Some(Exclusion {
             kind: Left::named(kind)?,
             what: what.clone(),
         })
     });
-    Ok(Msg::Exclusions(all.collect()))
+    all.collect()
 }
 
 /// Reads again after something was changed: without asking an administrator once more.
@@ -244,6 +266,7 @@ impl DefenderPage {
             found: None,
             quarantine: None,
             exclusions: None,
+            guarded: None,
             worker: Worker::new(win),
             scan: Worker::new(win),
             doing: None,
@@ -268,8 +291,10 @@ impl DefenderPage {
                 Msg::Found(v) => self.found = Some(v),
                 Msg::Quarantine(v) => self.quarantine = Some(v),
                 Msg::Exclusions(v) => self.exclusions = Some(v),
+                Msg::Guarded(v) => self.guarded = Some(v),
                 Msg::Stale => {
                     (self.found, self.quarantine, self.exclusions) = (None, None, None);
+                    self.guarded = None;
                 }
                 Msg::Note(n) => note = n,
             }
@@ -332,9 +357,14 @@ impl DefenderPage {
         self.worker.then(move |r| {
             let picker = Picker {
                 what: pick,
-                title: "Leave out of scans".into(),
+                title: match kind {
+                    Left::Guarded => "A folder to guard",
+                    Left::Trusted => "A program to trust",
+                    _ => "Leave out of scans",
+                }
+                .into(),
                 filters: match kind {
-                    Left::Program => vec![("Programs".into(), "*.exe".into())],
+                    Left::Program | Left::Trusted => vec![("Programs".into(), "*.exe".into())],
                     _ => Vec::new(),
                 },
                 ..Default::default()
@@ -347,9 +377,17 @@ impl DefenderPage {
             };
             let what = chosen.to_string_lossy().into_owned();
             let words = ["virus", "exclude", kind.name(), &what, "1"];
-            let note = errands::have_done(&words, "It is left out of scans now");
+            let (good, then) = match kind {
+                Left::Guarded => ("It is guarded now", Some(guarded as fn() -> _)),
+                Left::Trusted => (
+                    "It may change guarded folders now",
+                    Some(guarded as fn() -> _),
+                ),
+                _ => ("It is left out of scans now", None),
+            };
+            let note = errands::have_done(&words, good);
             if note.as_ref().is_some_and(|n| !n.1) {
-                again(r, None);
+                again(r, then);
             }
             r.send(Msg::Note(note));
         });
@@ -459,6 +497,46 @@ impl DefenderPage {
         rows
     }
 
+    /// The lists of ransomware protection (controlled folder access).
+    fn guarded_rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        match &self.guarded {
+            None => rows.push(
+                Row::new(
+                    '\u{E8B7}',
+                    "Guarded folders and trusted programs",
+                    "Besides the ones Windows knows by itself",
+                )
+                .with(vec![button("Show", GUARDED)]),
+            ),
+            Some(v) if v.is_empty() => rows.push(Row::new(
+                '\u{E8B7}',
+                "Only Windows' usual folders are guarded",
+                "Documents, Pictures, Desktop and the like",
+            )),
+            Some(v) => rows.extend(v.iter().enumerate().map(|(i, e)| {
+                let (glyph, sub) = match e.kind {
+                    Left::Guarded => ('\u{E8B7}', "Guarded"),
+                    _ => ('\u{E71D}', "Trusted: it may change guarded folders"),
+                };
+                let row = Row::new(glyph, &e.what, sub);
+                row.with(vec![self.armed.button("Take off", UNGUARD + i)])
+            })),
+        }
+        rows.push(
+            Row::new(
+                '\u{E710}',
+                "Guard a folder, or trust a program",
+                "A program that was kept from saving, for one",
+            )
+            .with(vec![
+                button("Folder", GUARD_FOLDER),
+                self.armed.button("Program", TRUST_PROGRAM),
+            ]),
+        );
+        rows
+    }
+
     fn exclusion_rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         match &self.exclusions {
@@ -483,6 +561,7 @@ impl DefenderPage {
                     Left::Program => ('\u{E71D}', "What this program opens is not looked at"),
                     Left::Extension => ('\u{E7C3}', "Files of this kind are not looked at"),
                     Left::Address => ('\u{E774}', "What comes from this address is not looked at"),
+                    Left::Guarded | Left::Trusted => ('\u{E8B7}', ""),
                 };
                 let tone = if e.is_wide() {
                     Tone::Warning
@@ -603,6 +682,13 @@ impl Source for DefenderPage {
              that is good: harmful ones would. They are switched in Windows Security, which \
              runs only with Explorer (Win+X, \"Bring Windows' desktop back\").",
         ));
+        let on = s.folders == Some(1);
+        groups.push(
+            Group::new("Ransomware protection", self.guarded_rows()).about(match on {
+                true => "Programs that aren't known can't change what is in these folders.",
+                false => "It is off: this counts when it is on.",
+            }),
+        );
         groups.push(Group::new("Left out of scans", self.exclusion_rows()));
         groups
     }
@@ -663,6 +749,17 @@ impl Source for DefenderPage {
             FOUND => self.ask(found),
             QUARANTINE => self.ask(quarantine),
             EXCLUSIONS => self.ask(exclusions),
+            GUARDED => self.ask(guarded),
+            GUARD_FOLDER => self.exclude(Left::Guarded, Pick::Folder),
+            TRUST_PROGRAM => {
+                if !self.armed.click(id, win) {
+                    return warn(
+                        "The program you choose may change every guarded folder. Click again to \
+                         choose it.",
+                    );
+                }
+                self.exclude(Left::Trusted, Pick::File);
+            }
             CLEAN => {
                 if !self.armed.click(id, win) {
                     return warn("The files are removed for good. Click again to do it.");
@@ -685,6 +782,15 @@ impl Source for DefenderPage {
                     EXCLUDE_FILE => self.exclude(Left::Path, Pick::File),
                     _ => self.exclude(Left::Program, Pick::File),
                 }
+            }
+            id if id >= UNGUARD => {
+                let e = self.guarded.as_ref()?.get(id - UNGUARD)?.clone();
+                if !self.armed.click(id, win) {
+                    return None;
+                }
+                let words = ["virus", "exclude", e.kind.name(), &e.what, "0"];
+                let words = words.map(String::from).to_vec();
+                self.have_done(words, "It is off the list", guarded);
             }
             id if id >= INCLUDE => {
                 let e = self.exclusions.as_ref()?.get(id - INCLUDE)?.clone();

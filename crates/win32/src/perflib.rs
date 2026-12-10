@@ -37,6 +37,9 @@ const LARGE_RAW_COUNT: u32 = 0x0001_0100;
 const BUSY_TIMER: u32 = 0x2051_0500;
 /// 100 ns spent idle.
 const IDLE_TIMER: u32 = 0x2151_0500;
+/// A sum, to be divided by its base counter's.
+const AVERAGE: u32 = 0x4002_0500;
+const AVERAGE_BASE: u32 = 0x4003_0402;
 
 /// Reads a structure at `at`, if all of it is inside `b`.
 fn get<T: Copy>(b: &[u8], at: usize) -> Option<T> {
@@ -106,6 +109,15 @@ struct Query {
 impl Query {
     /// `name` is the counter's English name.
     fn open(set: &GUID, name: &str) -> Option<Self> {
+        let c = Self::about(set, name)?;
+        matches!(
+            c.Type,
+            RAW_COUNT | LARGE_RAW_COUNT | BUSY_TIMER | IDLE_TIMER
+        )
+        .then(|| Self::any(set, c.CounterId, c.Type))?
+    }
+
+    fn about(set: &GUID, name: &str) -> Option<PERF_COUNTER_REG_INFO> {
         let names = registered(set, PERF_REG_COUNTER_ENGLISH_NAMES)?;
         let header: PERF_STRING_BUFFER_HEADER = get(&names, 0)?;
         let id = (0..header.dwCounters as usize).find_map(|i| {
@@ -116,15 +128,14 @@ impl Query {
         })?;
         let about = registered(set, PERF_REG_COUNTERSET_STRUCT)?;
         let header: PERF_COUNTERSET_REG_INFO = get(&about, 0)?;
-        let kind = (0..header.NumCounters as usize).find_map(|i| {
+        (0..header.NumCounters as usize).find_map(|i| {
             let at = size_of::<PERF_COUNTERSET_REG_INFO>() + i * size_of::<PERF_COUNTER_REG_INFO>();
-            let c: PERF_COUNTER_REG_INFO = get(&about, at)?;
-            (c.CounterId == id).then_some(c.Type)
-        })?;
-        if !matches!(kind, RAW_COUNT | LARGE_RAW_COUNT | BUSY_TIMER | IDLE_TIMER) {
-            return None;
-        }
+            get(&about, at).filter(|c: &PERF_COUNTER_REG_INFO| c.CounterId == id)
+        })
+    }
 
+    /// Counter `id`, whatever kind it is.
+    fn any(set: &GUID, id: u32, kind: u32) -> Option<Self> {
         let mut handle = HANDLE::default();
         // SAFETY: this computer; `handle` outlives the call and is closed in Drop.
         if unsafe { PerfOpenQueryHandle(PCWSTR::null(), &mut handle) } != SUCCESS {
@@ -360,6 +371,17 @@ impl Network {
     }
 }
 
+/// How fast the network is, for who wants to know nothing else.
+#[derive(Default)]
+pub struct NetLoad(Network);
+
+impl NetLoad {
+    /// Bytes per second since the last reading, received and sent.
+    pub fn sample(&mut self) -> (f64, f64) {
+        self.0.read()
+    }
+}
+
 /// What the dock's PC card and the system monitor show.
 pub struct PcLoad(Source);
 
@@ -370,6 +392,8 @@ enum Source {
 }
 
 struct Light {
+    /// Video memory in use, once it was asked for.
+    vram: Option<Option<Query>>,
     cores: Busy,
     gpu: Option<Busy>,
     zone_tenths: Option<Query>,
@@ -393,6 +417,14 @@ impl PcLoad {
             Source::Pdh(c) => c.sample(),
         }
     }
+
+    /// Dedicated video memory in use on the busiest adapter, bytes.
+    pub fn vram(&mut self) -> Option<u64> {
+        match &mut self.0 {
+            Source::Light(l) => l.vram(),
+            Source::Pdh(c) => c.sample().vram_used,
+        }
+    }
 }
 
 impl Light {
@@ -403,6 +435,7 @@ impl Light {
             "Thermal Zone Information",
         ]);
         let mut l = Self {
+            vram: None,
             cores: Busy::open(&cpu?, "% Processor Time")?,
             gpu: match &gpu {
                 // A set without the counter as it is known: PDH may know better.
@@ -417,6 +450,18 @@ impl Light {
         };
         l.sample();
         l.cores.at.is_some().then_some(l)
+    }
+
+    fn vram(&mut self) -> Option<u64> {
+        let query = self.vram.get_or_insert_with(|| {
+            let [set] = find_sets(["GPU Adapter Memory"]);
+            Query::open(&set?, "Dedicated Usage")
+        });
+        let mut most = None;
+        query
+            .as_mut()?
+            .read(|_, used| most = most.max(Some(used)))?;
+        most
     }
 
     fn sample(&mut self) -> Sample {
@@ -456,6 +501,97 @@ impl Light {
     }
 }
 
+/// One counter of every instance of a set, for whoever needs no more than that: amounts as
+/// they are, timers as the percentage of the time since the last reading, averages as theirs
+/// since then.
+pub struct Counter(How);
+
+enum How {
+    Amount(Query),
+    Busy(Busy),
+    Average(Average),
+}
+
+/// An average since the last reading: what one counter grew by, for each the other did.
+struct Average {
+    sum: Query,
+    base: Query,
+    last: HashMap<Box<[u8]>, (u64, u64)>,
+}
+
+impl Average {
+    fn open(set: &GUID, name: &str) -> Option<Self> {
+        let sum = Query::about(set, name).filter(|c| c.Type == AVERAGE)?;
+        Some(Self {
+            sum: Query::any(set, sum.CounterId, AVERAGE)?,
+            base: Query::any(set, sum.BaseCounterId, AVERAGE_BASE)?,
+            last: HashMap::new(),
+        })
+    }
+
+    fn read(&mut self, wanted: impl Fn(&[u8]) -> bool, mut each: impl FnMut(&[u8], f64)) -> bool {
+        let mut now: HashMap<Box<[u8]>, (u64, u64)> = HashMap::new();
+        let sums = self.sum.read(|name, v| {
+            if wanted(name) {
+                now.insert(name.into(), (v, 0));
+            }
+        });
+        let bases = self.base.read(|name, v| {
+            if let Some(n) = now.get_mut(name) {
+                n.1 = v;
+            }
+        });
+        for (name, (sum, base)) in &now {
+            let Some((s, b)) = self.last.get(name) else {
+                continue;
+            };
+            // The base has 32 bits.
+            let base = u64::from((*base as u32).wrapping_sub(*b as u32));
+            if let (Some(sum), true) = (sum.checked_sub(*s), base > 0) {
+                each(name, sum as f64 / base as f64);
+            }
+        }
+        self.last = now;
+        sums.and(bases).is_some()
+    }
+}
+
+impl Counter {
+    /// The counters (set and counter, by their English names) this PC has.
+    pub fn open<const N: usize>(wanted: [(&str, &str); N]) -> [Option<Self>; N] {
+        let sets = find_sets(wanted.map(|w| w.0));
+        core::array::from_fn(|i| {
+            // A set named twice is found the first time.
+            let name = wanted[i].0;
+            let set = (0..N).find_map(|k| sets[k].as_ref().filter(|_| wanted[k].0 == name))?;
+            let name = wanted[i].1;
+            let how = Busy::open(set, name).map(How::Busy);
+            let how = how.or_else(|| Average::open(set, name).map(How::Average));
+            how.or_else(|| Query::open(set, name).map(How::Amount))
+                .map(Self)
+        })
+    }
+
+    /// Reads it: `each` gets the name and value of every instance whose name ends in one of
+    /// `wanted` (in "": all of them).
+    pub fn read(&mut self, wanted: &[&str], mut each: impl FnMut(&str, f64)) -> bool {
+        let ends: Vec<Vec<u8>> = wanted.iter().map(|w| utf16_bytes(w)).collect();
+        let wanted = |n: &[u8]| ends.iter().any(|e| n.ends_with(e));
+        let name_of = |b: &[u8]| text(b, 0).unwrap_or_default();
+        match &mut self.0 {
+            How::Busy(b) => b.read(wanted, |n, v| each(&name_of(n), v)),
+            How::Average(a) => a.read(wanted, |n, v| each(&name_of(n), v)),
+            How::Amount(q) => q
+                .read(|n, v| {
+                    if wanted(n) {
+                        each(&name_of(n), v as f64);
+                    }
+                })
+                .is_some(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,6 +625,7 @@ mod tests {
         let (a, b) = (light.sample(), pdh.sample());
         println!("{a:?}\n{b:?}");
         assert_eq!(a.cores.len(), b.cores.len());
+        println!("video memory: {:?} {:?}", light.vram(), b.vram_used);
         let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
         assert!((mean(&a.cores) - mean(&b.cores)).abs() < 50.0);
         assert_eq!(a.gpu.is_some(), b.gpu.is_some());

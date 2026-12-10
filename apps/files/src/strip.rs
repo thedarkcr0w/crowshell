@@ -10,6 +10,8 @@ use crate::listing::{self, Sort};
 use crate::options::SWITCHES;
 use crate::{COLS_Y, Hit, M, Model, STATUS_H, utf16};
 
+/// How high one of the Folder options is, with the space below it.
+const OPTION: f32 = 58.0;
 /// How high the strip is.
 pub const HEIGHT: f32 = 96.0;
 
@@ -121,7 +123,8 @@ impl Model {
             .chain([hidden])
             .enumerate()
             .map(|(i, (title, sub))| {
-                let r = Rect::new(x, COLS_Y + i as f32 * 58.0, w, 52.0);
+                let y = COLS_Y + i as f32 * OPTION - self.scroll;
+                let r = Rect::new(x, y, w, OPTION - 6.0);
                 let on = match i {
                     i if i == SWITCHES.len() => self.show_hidden,
                     i => self.options.is_on(i),
@@ -132,12 +135,25 @@ impl Model {
     }
 
     pub(crate) fn options_hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
+        if y < COLS_Y {
+            return None;
+        }
         let all = self.switches(size);
         let i = all.iter().position(|(r, ..)| r.contains(x, y))?;
         (y < size.1 - STATUS_H).then_some(Hit::Switch(i))
     }
 
+    /// How high all of them are.
+    pub(crate) fn options_height(&self) -> f32 {
+        (SWITCHES.len() + 1) as f32 * OPTION
+    }
+
     pub(crate) fn draw_options(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let page = self.table(size);
+        c.clip(page, |c| self.draw_switches(c, size));
+    }
+
+    fn draw_switches(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         for (i, (r, title, sub, on)) in self.switches(size).into_iter().enumerate() {
             let hot = self.hover == Some(Hit::Switch(i));
             c.fill_round_rect(r, 12.0, if hot { CARD_HOVER } else { CARD });
