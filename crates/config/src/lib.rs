@@ -94,6 +94,13 @@ pub struct Settings {
     pub night_warmth: u8,
     /// The hours Night light turns itself on for.
     pub night_schedule: Option<NightSchedule>,
+    /// Where wallpapers are picked from; empty: Windows' own.
+    pub wallpaper_folders: Vec<String>,
+    /// Change the wallpaper by itself every so many seconds.
+    pub wallpaper_rotate: bool,
+    pub wallpaper_seconds: u32,
+    /// In no order.
+    pub wallpaper_shuffle: bool,
     /// See-through windows, dock and panels, as Windows 7's Aero. Off by default.
     pub aero_glass: bool,
     pub glass_effect: GlassEffect,
@@ -126,6 +133,10 @@ impl Default for Settings {
             night_on: false,
             night_warmth: 50,
             night_schedule: None,
+            wallpaper_folders: Vec::new(),
+            wallpaper_rotate: false,
+            wallpaper_seconds: 600,
+            wallpaper_shuffle: false,
             aero_glass: false,
             glass_effect: GlassEffect::Blurry,
             glass_tint: 50,
@@ -136,6 +147,9 @@ impl Default for Settings {
         }
     }
 }
+
+/// How often a wallpaper may change: every 3 seconds to once a week.
+pub const WALLPAPER_SECONDS: std::ops::RangeInclusive<u32> = 3..=604_800;
 
 /// Pages Tasks can open on (`tasks.start_page`).
 pub const TASKS_PAGES: [&str; 7] = [
@@ -204,6 +218,23 @@ impl Settings {
                 "night.schedule" => NightSchedule::parse(v)
                     .map(|n| s.night_schedule = Some(n))
                     .is_some(),
+                "wallpaper.folders" => {
+                    // No Windows path has a "|" in it.
+                    s.wallpaper_folders = v
+                        .split('|')
+                        .map(|f| f.trim().to_string())
+                        .filter(|f| !f.is_empty())
+                        .collect();
+                    true
+                }
+                "wallpaper.rotate" => parse_bool(v).map(|b| s.wallpaper_rotate = b).is_some(),
+                "wallpaper.seconds" => v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| WALLPAPER_SECONDS.contains(n))
+                    .map(|n| s.wallpaper_seconds = n)
+                    .is_some(),
+                "wallpaper.shuffle" => parse_bool(v).map(|b| s.wallpaper_shuffle = b).is_some(),
                 "glass.on" => parse_bool(v).map(|b| s.aero_glass = b).is_some(),
                 "glass.effect" => GlassEffect::ALL
                     .iter()
@@ -261,6 +292,10 @@ impl Settings {
              night.on = {}\n\
              night.warmth = {}\n\
              night.schedule = {}\n\
+             wallpaper.folders = {}\n\
+             wallpaper.rotate = {}\n\
+             wallpaper.seconds = {}\n\
+             wallpaper.shuffle = {}\n\
              glass.on = {}\n\
              glass.effect = {}\n\
              glass.tint = {}\n\
@@ -281,6 +316,10 @@ impl Settings {
             self.night_warmth,
             self.night_schedule
                 .map_or("never".to_string(), NightSchedule::to_text),
+            self.wallpaper_folders.join("|"),
+            self.wallpaper_rotate,
+            self.wallpaper_seconds,
+            self.wallpaper_shuffle,
             self.aero_glass,
             GlassEffect::ALL
                 .iter()
@@ -350,6 +389,18 @@ mod tests {
         let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
         assert!(s.aero_glass);
         assert_eq!((s.glass_effect, s.glass_tint), (GlassEffect::Frosted, 50));
+    }
+
+    #[test]
+    fn wallpaper_folders_are_a_list() {
+        let (s, problems) =
+            Settings::parse("wallpaper.folders = C:\\a b | D:\\c=d |\nwallpaper.seconds = 1\n");
+        assert_eq!(s.wallpaper_folders, ["C:\\a b", "D:\\c=d"]);
+        assert_eq!(s.wallpaper_seconds, 600);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
+        let none = Settings::default();
+        assert_eq!(Settings::parse(&none.to_text()).0, none);
     }
 
     #[test]

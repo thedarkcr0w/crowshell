@@ -63,6 +63,7 @@ mod network_page;
 mod page;
 mod personal_page;
 mod power_page;
+mod search;
 mod sound_page;
 mod storage_page;
 mod system;
@@ -95,8 +96,11 @@ const PAD: f32 = 28.0;
 const ROW_H: f32 = 68.0;
 const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 34.0;
-/// Where the list of sections starts.
-const NAV_Y: f32 = 52.0;
+/// Where the list of sections starts, under the search box.
+const NAV_Y: f32 = 94.0;
+/// The part of the window's top it is dragged by.
+const TITLE_H: f32 = 44.0;
+const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
 const SECTIONS: [(char, &str); 23] = [
@@ -194,6 +198,7 @@ const SEC_TIME: usize = 18;
 const SEC_UPDATE: usize = 19;
 const SEC_DOCK: usize = 20;
 const SEC_LINKS: usize = 21;
+const SEC_ABOUT: usize = 22;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -219,6 +224,10 @@ enum Hit {
     Time(time_page::Hit),
     Access(access_page::Hit),
     Personal(personal_page::Hit),
+    /// The search box, its clear button, and one of what was found.
+    Find,
+    FindClear,
+    Found(usize),
     /// Something on a [`page::Page`].
     Page(usize),
     Display(DockDisplay),
@@ -230,6 +239,7 @@ struct Styles {
     nav: TextStyle,
     glyph: TextStyle,
     glyph_big: TextStyle,
+    clear: TextStyle,
     title: TextStyle,
     row_title: TextStyle,
     row_sub: TextStyle,
@@ -272,6 +282,12 @@ struct Model {
     time: Option<time_page::TimePage>,
     /// The open section, when it is one of the simpler pages.
     page: Option<(usize, Box<dyn page::Page>)>,
+    /// What is searched for; typing goes there while `finding`.
+    find: String,
+    finding: bool,
+    found: Vec<search::Found>,
+    /// The one Enter opens.
+    found_at: usize,
     /// How far the list of sections is scrolled.
     nav_scroll: f32,
     access: Option<access_page::AccessPage>,
@@ -289,6 +305,7 @@ impl Model {
             nav: r.text_style(FONT, 13.0, N, Align::Leading)?,
             glyph: r.text_style(FONT_ICONS, 15.0, N, Align::Center)?,
             glyph_big: r.text_style(FONT_ICONS, 20.0, N, Align::Center)?,
+            clear: r.text_style(FONT_ICONS, 10.0, N, Align::Center)?,
             title: r.text_style(FONT_DISPLAY, 26.0, S, Align::Leading)?,
             row_title: r.text_style(FONT, 13.5, S, Align::Leading)?,
             row_sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
@@ -324,6 +341,10 @@ impl Model {
             update: None,
             time: None,
             page: None,
+            find: String::new(),
+            finding: false,
+            found: Vec::new(),
+            found_at: 0,
             nav_scroll: 0.0,
             access: None,
             win: None,
@@ -506,9 +527,87 @@ impl Model {
         }
     }
 
+    fn find_rect() -> Rect {
+        Rect::new(10.0, 48.0, SIDEBAR_W - 20.0, 34.0)
+    }
+
+    fn find_clear_rect() -> Rect {
+        let r = Self::find_rect();
+        Rect::new(r.right() - 32.0, r.y + 3.0, 28.0, r.h - 6.0)
+    }
+
+    /// What was found, in place of the sections while something is searched for.
+    fn found_rows(&self) -> Vec<Rect> {
+        (0..self.found.len())
+            .map(|i| {
+                let y = NAV_Y + i as f32 * FOUND_ROW - self.nav_scroll;
+                Rect::new(10.0, y, SIDEBAR_W - 20.0, FOUND_ROW - 4.0)
+            })
+            .collect()
+    }
+
+    fn set_find(&mut self, text: String) {
+        self.found = search::find(&text);
+        self.find = text;
+        self.found_at = 0;
+        self.nav_scroll = 0.0;
+    }
+
+    /// Opens what was found and goes back to the list of sections.
+    fn open_found(&mut self, i: usize) {
+        if let Some(f) = self.found.get(i).copied() {
+            self.set_find(String::new());
+            self.finding = false;
+            self.open_section(f.section);
+        }
+    }
+
+    /// A key for the search box; returns whether it used it.
+    fn find_key(&mut self, k: u16, size: (f32, f32)) -> bool {
+        let last = self.found.len().saturating_sub(1);
+        match k {
+            _ if k == VK_DOWN.0 => self.found_at = (self.found_at + 1).min(last),
+            _ if k == VK_UP.0 => self.found_at = self.found_at.saturating_sub(1),
+            _ if k == VK_RETURN.0 => {
+                self.open_found(self.found_at);
+                return true;
+            }
+            _ if k == VK_ESCAPE.0 => {
+                self.finding = !self.find.is_empty();
+                self.set_find(String::new());
+                return true;
+            }
+            _ => return false,
+        }
+        // Keep the one picked in view.
+        let (top, room) = (self.found_at as f32 * FOUND_ROW, size.1 - NAV_Y);
+        self.nav_scroll = self
+            .nav_scroll
+            .clamp((top + FOUND_ROW - room).max(0.0), top);
+        true
+    }
+
+    fn find_char(&mut self, c: char) {
+        let mut t = self.find.clone();
+        match c {
+            '\u{8}' => {
+                t.pop();
+            }
+            '\u{7f}' => t.clear(), // Ctrl+Backspace
+            c if !c.is_control() => t.push(c),
+            _ => return,
+        }
+        self.set_find(t);
+    }
+
     /// Scrolls the list of sections, where it is longer than the window.
     fn scroll_nav(&mut self, notches: f32, size: (f32, f32)) {
-        let max = (NAV_Y + SECTIONS.len() as f32 * NAV_ROW + 8.0 - size.1).max(0.0);
+        let list = if self.find.is_empty() {
+            SECTIONS.len() as f32 * NAV_ROW
+        } else {
+            self.found.len() as f32 * FOUND_ROW
+        };
+        let max = (NAV_Y + list + 8.0 - size.1).max(0.0);
         self.nav_scroll = (self.nav_scroll - notches * 64.0).clamp(0.0, max);
     }
 
@@ -688,6 +787,19 @@ impl Model {
     }
 
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
+        if !self.find.is_empty() && Self::find_clear_rect().contains(x, y) {
+            return Some(Hit::FindClear);
+        }
+        if Self::find_rect().contains(x, y) {
+            return Some(Hit::Find);
+        }
+        if x < SIDEBAR_W && !self.find.is_empty() {
+            return self
+                .found_rows()
+                .iter()
+                .position(|r| y >= NAV_Y && r.contains(x, y))
+                .map(Hit::Found);
+        }
         if x < SIDEBAR_W && y >= NAV_Y {
             return self
                 .nav_rows()
@@ -836,7 +948,17 @@ impl Model {
     fn apply(&mut self, win: Win, hit: Hit) -> bool {
         // The dock and other pages save settings too.
         self.settings = Settings::load();
+        self.finding = matches!(hit, Hit::Find | Hit::FindClear);
         match hit {
+            Hit::Find => return true,
+            Hit::FindClear => {
+                self.set_find(String::new());
+                return true;
+            }
+            Hit::Found(i) => {
+                self.open_found(i);
+                return true;
+            }
             Hit::Page(h) => {
                 if let Some((_, p)) = &mut self.page {
                     self.note = p.click(h, win);
@@ -969,8 +1091,9 @@ impl Model {
             }
             Hit::Personal(h) => {
                 if let Some(p) = &mut self.personal {
-                    self.note = p.apply(h, &self.renderer);
+                    self.note = p.apply(h, &self.renderer, win);
                 }
+                self.scroll_by(0.0, App::size(win));
                 return true;
             }
             Hit::Net(network_page::Hit::Link(i)) => {
@@ -1096,6 +1219,57 @@ impl Model {
         });
     }
 
+    fn draw_find(&self, c: &mut Canvas<'_>) {
+        let r = Self::find_rect();
+        let lit = self.finding || self.hover == Some(Hit::Find);
+        c.fill_round_rect(r, 8.0, if lit { CARD_HOVER } else { CARD });
+        if self.finding {
+            c.stroke_round_rect(r.inset(0.5, 0.5), 7.5, ACCENT, 1.0);
+        }
+        let glyph = Rect::new(r.x + 8.0, r.y, 20.0, r.h);
+        c.text(&[0xE721], &self.st.glyph, glyph, MUTED);
+        let room = Rect::new(r.x + 34.0, r.y, r.w - 68.0, r.h);
+        if self.find.is_empty() {
+            c.text(&utf16("Find a setting"), &self.st.nav, room, MUTED);
+        } else {
+            c.text(&utf16(&self.find), &self.st.nav, room, TEXT);
+            let x = Self::find_clear_rect();
+            if self.hover == Some(Hit::FindClear) {
+                c.fill_round_rect(x, 6.0, CARD_HOVER);
+            }
+            c.text(&[0xE711], &self.st.clear, x, MUTED);
+        }
+        if self.finding {
+            let w = self.renderer.measure(&utf16(&self.find), &self.st.nav);
+            let x = room.x + w.min(room.w) + 1.0;
+            c.fill_rect(Rect::new(x, r.y + 9.0, 1.0, r.h - 18.0), TEXT);
+        }
+    }
+
+    fn draw_found(&self, c: &mut Canvas<'_>) {
+        if self.found.is_empty() {
+            let r = Rect::new(22.0, NAV_Y + 4.0, SIDEBAR_W - 44.0, 24.0);
+            c.text(&utf16("Nothing found"), &self.st.nav, r, MUTED);
+        }
+        for (i, (f, r)) in self.found.iter().zip(self.found_rows()).enumerate() {
+            if i == self.found_at {
+                c.fill_round_rect(r, 8.0, CARD_HOVER);
+            } else if self.hover == Some(Hit::Found(i)) {
+                c.fill_round_rect(r, 8.0, CARD);
+            }
+            let (glyph, section) = SECTIONS[f.section];
+            let at = Rect::new(r.x + 8.0, r.y, 24.0, r.h);
+            c.text(&utf16(&glyph.to_string()), &self.st.glyph, at, TEXT);
+            let line = |y: f32, h: f32| Rect::new(r.x + 40.0, r.y + y, r.w - 44.0, h);
+            if f.title == section {
+                c.text(&utf16(f.title), &self.st.nav, line(0.0, r.h), TEXT);
+            } else {
+                c.text(&utf16(f.title), &self.st.nav, line(3.0, 20.0), TEXT);
+                c.text(&utf16(section), &self.st.row_sub, line(22.0, 16.0), MUTED);
+            }
+        }
+    }
+
     fn draw(&self, c: &mut Canvas<'_>) {
         let size = c.size();
         let (w, h) = size;
@@ -1118,8 +1292,12 @@ impl Model {
             Rect::new(22.0, 12.0, 180.0, 32.0),
             TEXT,
         );
+        self.draw_find(c);
         let list = Rect::new(0.0, NAV_Y - 4.0, SIDEBAR_W, h - NAV_Y + 4.0);
         c.clip(list, |c| {
+            if !self.find.is_empty() {
+                return self.draw_found(c);
+            }
             for (i, r) in self.nav_rows().into_iter().enumerate() {
                 let active = i == self.section;
                 if active {
@@ -1730,8 +1908,15 @@ impl WindowHandler for App {
                 if let Some(hit) =
                     self.model
                         .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d))
-                    && self.model.apply(win, hit)
                 {
+                    if self.model.apply(win, hit) {
+                        win.invalidate();
+                    }
+                } else {
+                    self.model.finding = false;
+                    if let Some(p) = &mut self.model.personal {
+                        p.done_typing();
+                    }
                     win.invalidate();
                 }
                 Some(0)
@@ -1821,6 +2006,51 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            personal_page::PICKED => {
+                let Model {
+                    personal, renderer, ..
+                } = &mut self.model;
+                if let Some(p) = personal {
+                    p.picked(renderer);
+                }
+                win.invalidate();
+                Some(0)
+            }
+            WM_KEYDOWN if m.vkey() == u16::from(b'F') && msg::key_down(VK_CONTROL) => {
+                self.model.finding = true;
+                win.invalidate();
+                Some(0)
+            }
+            WM_KEYDOWN if self.model.finding => {
+                if !self.model.find_key(m.vkey(), Self::size(win)) {
+                    return None;
+                }
+                win.invalidate();
+                Some(0)
+            }
+            WM_CHAR if self.model.finding => {
+                if m.wparam == 0x16 {
+                    // Ctrl+V
+                    let text = crow_win32::clipboard::get_text(win).unwrap_or_default();
+                    text.chars().for_each(|c| self.model.find_char(c));
+                } else if let Some(c) = char::from_u32(m.wparam as u32) {
+                    self.model.find_char(c);
+                }
+                win.invalidate();
+                Some(0)
+            }
+            WM_CHAR
+                if self.model.section == SEC_PERSONAL
+                    && self.model.personal.as_ref().is_some_and(|p| p.typing()) =>
+            {
+                if let (Some(p), Some(c)) =
+                    (&mut self.model.personal, char::from_u32(m.wparam as u32))
+                {
+                    p.type_char(c);
+                }
+                win.invalidate();
+                Some(0)
+            }
             WM_KEYDOWN
                 if self.model.section == SEC_WIFI
                     && self.model.wifi.as_ref().is_some_and(|p| p.typing()) =>
@@ -1882,10 +2112,13 @@ impl WindowHandler for App {
             }
             WM_CHAR if self.model.page.is_some() => {
                 let c = char::from_u32(m.wparam as u32);
-                if let (Some(c), Some((_, p))) = (c, &mut self.model.page)
-                    && p.typed(c)
-                {
-                    self.model.scroll = 0.0;
+                if let (Some(c), Some((_, p))) = (c, &mut self.model.page) {
+                    if p.typed(c) {
+                        self.model.scroll = 0.0;
+                    } else if !c.is_control() {
+                        self.model.finding = true;
+                        self.model.find_char(c);
+                    }
                     win.invalidate();
                 }
                 Some(0)
@@ -1904,6 +2137,17 @@ impl WindowHandler for App {
                 }
                 self.model.set_query();
                 win.invalidate();
+                Some(0)
+            }
+            // Typing on a page with nothing to type into searches.
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(m.wparam as u32)
+                    && !c.is_control()
+                {
+                    self.model.finding = true;
+                    self.model.find_char(c);
+                    win.invalidate();
+                }
                 Some(0)
             }
             WM_DESTROY => {
@@ -2006,7 +2250,7 @@ fn run(section: usize) -> crow_win32::Result<()> {
         model.open_section(section);
     }
     let app = App {
-        caption: crow_ui::caption::Caption::new(&model.renderer, NAV_Y)?,
+        caption: crow_ui::caption::Caption::new(&model.renderer, TITLE_H)?,
         model,
         surface: None,
         tracking: false,
@@ -2026,9 +2270,9 @@ fn run(section: usize) -> crow_win32::Result<()> {
         Some(area) => window.show_inactive_in(area),
         None => window.show(),
     }
-    msg::run_message_loop();
+    let code = msg::run_message_loop();
     drop(window);
-    Ok(())
+    crow_win32::process::exit_now(code as u32)
 }
 
 /// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=0 to 9) for design review.

@@ -49,6 +49,7 @@ mod osd;
 mod pins;
 mod preview;
 mod quick_panel;
+mod rotate;
 mod search;
 mod snap;
 mod snip;
@@ -200,6 +201,8 @@ const EXPLORER_MS: u32 = 250;
 /// Explorer is closed, when the dock runs without it (`dock.without_explorer`): soon after
 /// the dock starts, but not before Explorer had time to start the sign-in's startup apps.
 const TIMER_CLOSE: usize = 13;
+/// The next wallpaper, while the user lets it change by itself.
+const TIMER_WALLPAPER: usize = 14;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -522,6 +525,7 @@ impl App {
     }
 
     fn on_create(&mut self, win: Win) {
+        self.arm_wallpaper(win);
         self.surface = Some(LayeredSurface::new(win));
         if self.hide_taskbar {
             // Before the appbar registers, so its first position already sees the space the
@@ -2023,6 +2027,15 @@ impl App {
     }
 
     /// Settings saved by CrowShell Settings: re-read and apply what changed.
+    /// Starts or stops the wallpaper changing by itself.
+    fn arm_wallpaper(&self, win: Win) {
+        win.kill_timer(TIMER_WALLPAPER);
+        if self.settings.wallpaper_rotate {
+            let ms = self.settings.wallpaper_seconds.saturating_mul(1000);
+            win.set_timer(TIMER_WALLPAPER, ms);
+        }
+    }
+
     fn on_settings_changed(&mut self, win: Win) {
         let new = Settings::load();
         let old = core::mem::replace(&mut self.settings, new);
@@ -2030,6 +2043,10 @@ impl App {
             self.night_hours = None;
         }
         self.check_night(win);
+        let rotation = |s: &Settings| (s.wallpaper_rotate, s.wallpaper_seconds);
+        if rotation(&old) != rotation(&self.settings) {
+            self.arm_wallpaper(win);
+        }
         let look = crow_render::glass::get();
         if crow_ui::glass::load() != look {
             for m in &mut self.mirrors {
@@ -3085,6 +3102,12 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_EXPLORER);
                 if let Err(e) = crow_win32::shell::run("explorer.exe", "") {
                     eprintln!("could not start Explorer: {e}");
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_WALLPAPER => {
+                if self.topmost {
+                    rotate::step(&self.settings); // not under a fullscreen app
                 }
                 Some(0)
             }
