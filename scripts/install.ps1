@@ -46,7 +46,7 @@ $shortcuts = @(
     @{ Name = 'Magnifier'; Exe = 'crowshell-magnifier.exe'; Info = 'CrowShell Magnifier: a larger screen, a lens, color filters' },
     @{ Name = 'On-screen keyboard'; Exe = 'crowshell-osk.exe'; Info = 'CrowShell On-screen keyboard: types with the mouse or a finger' },
     @{ Name = 'Character map'; Exe = 'crowshell-charmap.exe'; Info = 'CrowShell Character map: every character of every font' },
-    @{ Name = 'Colors'; Exe = 'crowshell-colors.exe'; Info = 'CrowShell Colors: picks colors from the screen (Win+Shift+C)' },
+    @{ Name = 'Color editor'; Exe = 'crowshell-colors.exe'; Info = 'CrowShell Colors: the colors picked with Win+Shift+C, in every format' },
     @{ Name = 'PC helper'; Exe = 'crowshell-agent.exe'; Info = 'CrowShell PC helper: ask what is wrong with this PC' },
     @{ Name = 'Tasks'; Exe = 'crowshell-tasks.exe'; Info = 'CrowShell Tasks' },
     @{ Name = 'Manage'; Exe = 'crowshell-manage.exe'; Info = 'CrowShell Manage: devices, events, tasks, disks, environment, registry' },
