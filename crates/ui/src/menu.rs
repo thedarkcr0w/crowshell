@@ -656,6 +656,7 @@ impl WindowHandler for Menu {
                         (Some(p), false) => live.get((p + live.len() - 1) % live.len()).copied(),
                     };
                     self.levels[l].hover = next;
+                    self.on_pin = false;
                     self.request_frame(win);
                 } else {
                     return None;

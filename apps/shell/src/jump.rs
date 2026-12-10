@@ -92,6 +92,8 @@ pub struct Doc {
 pub struct Pending {
     rx: Receiver<Vec<Doc>>,
     item: String,
+    /// The dock it was asked for on, if not the main one.
+    mirror: Option<usize>,
 }
 
 #[derive(Default)]
@@ -291,7 +293,11 @@ impl App {
         let (tx, rx) = channel();
         let program = app.path.clone();
         let window = app.windows.first().copied();
-        self.jump.pending = Some(Pending { rx, item: app.id() });
+        self.jump.pending = Some(Pending {
+            rx,
+            item: app.id(),
+            mirror: self.input_from,
+        });
         let started = std::thread::Builder::new()
             .name("jump-list".into())
             .spawn(move || {
@@ -320,7 +326,7 @@ impl App {
         let files = entries(&self.dock.renderer, &docs, program.as_deref());
         self.jump.docs = docs.into_iter().map(|d| (d.path, d.pinned)).collect();
         self.jump.program = program;
-        self.app_menu(win, i, files);
+        self.on_dock(p.mirror, |app| app.app_menu(win, i, files));
     }
 
     /// Whether a picked item was the jump list's, and then does it.

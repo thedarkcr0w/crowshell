@@ -334,8 +334,8 @@ impl App {
         }
         if pinned {
             pins::save(&self.dock.apps.pins);
-            self.refresh_apps(win);
-            self.place(win);
+            // Not here: this may be handled for a dock on another display.
+            win.post(crate::PINS_CHANGED, 0, 0);
         }
     }
 

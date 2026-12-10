@@ -1002,7 +1002,7 @@ impl App {
         if !self.settings.classic_start {
             return self.toggle_launcher(win);
         }
-        self.reveal(win, 0);
+        self.reveal(win, self.input_from.map_or(0, |i| i + 1));
         if self.classic.is_none() {
             match create_classic(win) {
                 Ok(c) => self.classic = Some(c),
@@ -1045,7 +1045,7 @@ impl App {
     /// Opens or closes the launcher above the bar. Without a launcher (creation failed), the
     /// Start tile opens the Windows Start menu (`DefWindowProc` handles `SC_TASKLIST`).
     fn toggle_launcher(&mut self, win: Win) {
-        self.reveal(win, 0);
+        self.reveal(win, self.input_from.map_or(0, |i| i + 1));
         match (&self.launcher, self.middle(win)) {
             (Some((w, _)), Some(spot)) => {
                 let (wparam, lparam) = launcher::spot_params(spot);
@@ -2912,13 +2912,28 @@ impl App {
             }
             _ => {}
         }
+        self.on_dock(Some(i), |app| {
+            let _ = app.on_message(win, m);
+        });
+    }
+
+    /// Does something for the dock of this number on another display (`None`: the main one),
+    /// so what opens opens there. `f` must not place the docks: `rect` and `band` are the
+    /// other dock's meanwhile.
+    pub(crate) fn on_dock(&mut self, mirror: Option<usize>, f: impl FnOnce(&mut Self)) {
+        let Some(i) = mirror.filter(|i| *i < self.mirrors.len() && self.input_from.is_none())
+        else {
+            return f(self);
+        };
         std::mem::swap(&mut self.rect, &mut self.mirrors[i].rect);
         std::mem::swap(&mut self.band, &mut self.mirrors[i].band);
         self.input_from = Some(i);
-        let _ = self.on_message(win, m);
+        f(self);
         self.input_from = None;
-        std::mem::swap(&mut self.rect, &mut self.mirrors[i].rect);
-        std::mem::swap(&mut self.band, &mut self.mirrors[i].band);
+        if i < self.mirrors.len() {
+            std::mem::swap(&mut self.rect, &mut self.mirrors[i].rect);
+            std::mem::swap(&mut self.band, &mut self.mirrors[i].band);
+        }
     }
 
     fn rebuild_glass(&mut self, mon: MonitorRects, band: PxRect, d: u32) {
@@ -3951,7 +3966,10 @@ impl WindowHandler for App {
                             .position(|a| Some(a.id()) == key && !a.windows.is_empty());
                         self.stop_peek(win);
                         match i {
-                            Some(i) => self.show_preview(win, i),
+                            Some(i) => {
+                                let there = self.hover_on;
+                                self.on_dock(there, |app| app.show_preview(win, i));
+                            }
                             None => self.hide_preview(win),
                         }
                     }
@@ -4294,7 +4312,8 @@ impl WindowHandler for App {
                 if let Some(i) = self.hovered_app_with_windows()
                     && self.dock.pressed.is_none()
                 {
-                    self.show_preview(win, i);
+                    let there = self.hover_on;
+                    self.on_dock(there, |app| app.show_preview(win, i));
                 }
                 Some(0)
             }
