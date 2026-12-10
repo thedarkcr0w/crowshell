@@ -315,12 +315,16 @@ impl Source for BluetoothPage {
         }
     }
 
+    // A device that is being paired asks here.
+    fn busy(&self) -> bool {
+        self.pairing.is_some()
+    }
+
     fn woke(&mut self) -> Note {
         self.take()
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let (sub, tone) = match self.state.as_ref().map(|s| &s.radio) {
             None => ("Reading\u{2026}".to_string(), Tone::Plain),
             Some(Ok(Some(true))) => ("On: devices can connect".into(), Tone::Plain),

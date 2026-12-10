@@ -810,7 +810,6 @@ impl Source for NetworkPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let up = self.list.iter().filter(|a| a.up).count();
         let about = format!("{up} of {} adapters are connected.", self.list.len());
         let look = Row::new(

@@ -6,6 +6,7 @@
 //! chosen: nothing is written to a device's flash.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::rc::Rc;
@@ -25,6 +26,7 @@ const CONTROLLER_COUNT: u32 = 0;
 const CONTROLLER_DATA: u32 = 1;
 const PROTOCOL_VERSION: u32 = 40;
 const CLIENT_NAME: u32 = 50;
+const DEVICES_CHANGED: u32 = 100;
 const UPDATE_LEDS: u32 = 1050;
 const CUSTOM_MODE: u32 = 1100;
 const UPDATE_MODE: u32 = 1101;
@@ -42,6 +44,8 @@ const RANDOM: u32 = 3;
 struct Server {
     stream: TcpStream,
     version: u32,
+    /// Its devices changed since they were read.
+    stale: bool,
 }
 
 fn header(device: u32, id: u32, len: usize) -> [u8; 16] {
@@ -56,7 +60,11 @@ fn header(device: u32, id: u32, len: usize) -> [u8; 16] {
 impl Server {
     fn connect() -> Result<Self> {
         let stream = http::connect(PORT).map_err(|e| e.to_string())?;
-        let mut s = Self { stream, version: 0 };
+        let mut s = Self {
+            stream,
+            version: 0,
+            stale: false,
+        };
         // A server of the first version doesn't answer this; the read times out then.
         s.send(0, PROTOCOL_VERSION, &VERSION.to_le_bytes())?;
         if let Ok(b) = s.answer(PROTOCOL_VERSION) {
@@ -70,6 +78,30 @@ impl Server {
         let mut b = header(device, id, body.len()).to_vec();
         b.extend_from_slice(body);
         self.stream.write_all(&b).map_err(|e| e.to_string())
+    }
+
+    /// Whether the server said by itself that its devices changed. Waits for nothing.
+    fn devices_changed(&mut self) -> bool {
+        let mut h = [0u8; 16];
+        for _ in 0..16 {
+            let there = self.stream.set_nonblocking(true).is_ok()
+                && self.stream.peek(&mut h).is_ok_and(|n| n == h.len());
+            let _ = self.stream.set_nonblocking(false);
+            if !there {
+                break;
+            }
+            let mut r = Reader(&h[8..]);
+            let (got, len) = (r.u32().unwrap_or(0), r.u32().unwrap_or(0) as usize);
+            if got == DEVICES_CHANGED || &h[..4] != MAGIC || len > LIMIT {
+                return true;
+            }
+            // Something else: past it.
+            let mut b = vec![0u8; h.len() + len];
+            if self.stream.read_exact(&mut b).is_err() {
+                return true;
+            }
+        }
+        false
     }
 
     /// The answer to `id`; anything else the server says meanwhile is skipped.
@@ -317,8 +349,25 @@ fn kind(t: u32) -> Kind {
     }
 }
 
+thread_local! {
+    /// The modes devices were in before they were taken over, by [`key`]: they are found again
+    /// each time something is plugged in, showing our colors then.
+    static BEFORE: RefCell<HashMap<String, usize>> = RefCell::default();
+}
+
+/// Names a device for as long as OpenRGB runs.
+fn key(c: &Controller) -> String {
+    format!("{}|{}", c.name, c.location)
+}
+
+/// The mode to go back to: the one a device was in when it was first taken over, or is in.
+fn mode_before(key: &str, now: usize) -> usize {
+    BEFORE.with_borrow(|b| b.get(key).copied().unwrap_or(now))
+}
+
 struct Device {
     info: Info,
+    key: String,
     server: Rc<RefCell<Server>>,
     index: u32,
     modes: Vec<Mode>,
@@ -368,10 +417,11 @@ fn read_all(have: &[(u16, u16)]) -> Result<Vec<Box<dyn Lights>>> {
                     windows_too: false,
                     consent: false,
                 },
+                before: mode_before(&key(&c), c.active),
+                key: key(&c),
                 server: server.clone(),
                 index,
                 modes: c.modes,
-                before: c.active,
                 direct: false,
             }) as Box<dyn Lights>
         })
@@ -413,7 +463,21 @@ fn mode_body(index: usize, m: &Mode, version: u32) -> Vec<u8> {
 
 impl Device {
     fn send(&self, id: u32, body: &[u8]) -> Result<()> {
-        self.server.borrow_mut().send(self.index, id, body)
+        let mut s = self.server.borrow_mut();
+        // The numbers of the devices may mean others now.
+        if s.stale || s.devices_changed() {
+            // (A test says nothing to the worker of whoever runs it.)
+            if !std::mem::replace(&mut s.stale, true) && cfg!(not(test)) {
+                crate::worker::rescan();
+            }
+            return Err("OpenRGB's devices changed".into());
+        }
+        s.send(self.index, id, body)
+    }
+
+    /// It is ours from now on.
+    fn take(&self) {
+        BEFORE.with_borrow_mut(|b| _ = b.entry(self.key.clone()).or_insert(self.before));
     }
 
     fn send_mode(&self, index: usize, m: &Mode) -> Result<()> {
@@ -436,12 +500,14 @@ impl Lights for Device {
             return Ok(false);
         };
         self.direct = false;
+        self.take();
         self.send_mode(i, &m)?;
         Ok(true)
     }
 
     fn show(&mut self, colors: &[Rgb]) -> Result<()> {
         if !self.direct {
+            self.take();
             self.send(CUSTOM_MODE, &[])?;
             self.direct = true;
         }
@@ -450,10 +516,13 @@ impl Lights for Device {
 
     fn release(&mut self) -> Result<()> {
         self.direct = false;
-        match self.modes.get(self.before) {
-            Some(m) if m.flags & AUTOMATIC_SAVE == 0 => self.send_mode(self.before, m),
-            _ => Ok(()),
+        if let Some(m) = self.modes.get(self.before)
+            && m.flags & AUTOMATIC_SAVE == 0
+        {
+            self.send_mode(self.before, m)?;
         }
+        BEFORE.with_borrow_mut(|b| _ = b.remove(&self.key));
+        Ok(())
     }
 }
 
@@ -559,6 +628,61 @@ mod tests {
                 assert!(Controller::read(&b[..n], v).is_none());
             }
         }
+    }
+
+    /// A made-up server on this PC, what it hears, and a connection to it.
+    fn server() -> (Server, TcpStream) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = http::connect(l.local_addr().unwrap().port()).unwrap();
+        let s = Server {
+            stream,
+            version: 4,
+            stale: false,
+        };
+        (s, l.accept().unwrap().0)
+    }
+
+    #[test]
+    fn no_color_goes_to_another_device() {
+        let (s, mut there) = server();
+        let mut d = Device {
+            info: Info {
+                id: "x".into(),
+                name: "X".into(),
+                kind: Kind::Other,
+                lights: vec![0.0],
+                via: "",
+                note: String::new(),
+                windows_too: false,
+                consent: false,
+            },
+            key: "X|there".into(),
+            server: Rc::new(RefCell::new(s)),
+            index: 1,
+            modes: vec![mode("Own", 0), mode("Direct", 0)],
+            before: 0,
+            direct: false,
+        };
+        d.show(&[Rgb(1, 2, 3)]).unwrap();
+        // Found again, it still goes back to what it showed before us.
+        assert_eq!(mode_before("X|there", 1), 0);
+        // Something else it says changes nothing; that its devices changed does.
+        there.write_all(&header(0, PROTOCOL_VERSION, 4)).unwrap();
+        there.write_all(&[4, 0, 0, 0]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        d.show(&[Rgb(1, 2, 4)]).unwrap();
+        there.write_all(&header(0, DEVICES_CHANGED, 0)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        for _ in 0..2 {
+            assert!(d.show(&[Rgb(1, 2, 5)]).is_err());
+        }
+        // It was not given back.
+        assert!(d.release().is_err());
+        assert_eq!(mode_before("X|there", 1), 0);
+        let (s, _there) = server();
+        d.server = Rc::new(RefCell::new(s));
+        d.release().unwrap();
+        assert_eq!(mode_before("X|there", 1), 1);
     }
 
     #[test]

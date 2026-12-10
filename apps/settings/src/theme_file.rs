@@ -200,6 +200,7 @@ pub fn import(from: &Path) -> std::io::Result<Theme> {
         return Err(std::io::Error::other("it is not a theme"));
     }
     let mut t = parse(&text, &dir, &|p| p.exists());
+    t.saver = t.saver.filter(|s| themes::may_bring(s));
     let name = personalize::resolve_name(&t.name);
     t.name = name.unwrap_or_default().chars().take(60).collect();
     if t.name.is_empty() {

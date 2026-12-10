@@ -133,7 +133,6 @@ impl Source for IndexPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let service = Row::new(
             '\u{E9F5}',
             "The Windows Search service",

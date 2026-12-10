@@ -271,7 +271,6 @@ impl Source for PasswordsPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let mut groups = vec![Group::default().about(
             "What Windows remembers to sign in with. The passwords themselves are not shown: \
              CrowShell doesn't read them. Browsers keep passwords of their own.",

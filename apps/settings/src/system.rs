@@ -56,7 +56,9 @@ fn utf16(s: &str) -> Vec<u16> {
 
 fn gb(b: u64) -> String {
     let g = b as f64 / 1_073_741_824.0;
-    if g >= 100.0 {
+    if g >= 1024.0 {
+        format!("{:.1} TB", g / 1024.0)
+    } else if g >= 100.0 {
         format!("{g:.0} GB")
     } else {
         format!("{g:.1} GB")

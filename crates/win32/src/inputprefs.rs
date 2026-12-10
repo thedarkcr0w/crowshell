@@ -74,6 +74,12 @@ fn get_u32(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<u32> {
         .map(|()| v)
 }
 
+/// Whether a click that comes now, when another one came at `before`, is only the rest of a
+/// double click. A question that takes a second click doesn't take that for an answer.
+pub fn rest_of_double_click(before: std::time::Instant) -> bool {
+    before.elapsed().as_millis() < u128::from(double_click_ms())
+}
+
 /// How far apart the two clicks of a double click may be, in milliseconds.
 pub fn double_click_ms() -> u32 {
     // SAFETY: a plain query.

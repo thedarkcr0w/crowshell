@@ -3,13 +3,14 @@
 //! uninstaller, or by Windows itself for a Store app. A program can be changed or repaired,
 //! as far as its publisher allows it; a Store app closed, repaired or reset.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crow_render::Renderer;
 use crow_ui::table::{Col, Key, Pane, Row, Table};
 use crow_win32::Win;
+use crow_win32::inputprefs::rest_of_double_click;
 use crow_win32::installed::{self, Program};
 use crow_win32::packages::{self, App};
 
@@ -20,7 +21,6 @@ use crate::storage_page::folder_size;
 const CONFIRM: Duration = Duration::from_secs(4);
 
 pub enum Action {
-    Uninstall(Box<Program>),
     OpenLocation(String),
     /// The page of Windows' features.
     Features,
@@ -30,9 +30,12 @@ pub enum Action {
     Did(Note),
 }
 
+/// What the Store's apps are called in a terminal, by family.
+type Commands = HashMap<String, Vec<String>>;
+
 enum Msg {
-    Programs(Vec<Program>),
-    Read(Vec<App>),
+    Programs(Vec<Program>, HashSet<String>),
+    Read(Vec<App>, Commands),
     /// How large Store apps are, with what they saved.
     Sizes(Vec<(String, u64)>),
     /// What was done, to say so.
@@ -63,18 +66,34 @@ pub struct AppsPage {
     list: Vec<Program>,
     store: Vec<App>,
     worker: Worker<Msg>,
+    /// Starts what the user clicks, which doesn't wait for what is being read.
+    starter: Worker<Msg>,
     /// Sizes of Store apps, by their full names.
     sizes: HashMap<String, u64>,
     armed: Option<(Do, String, Instant)>,
+    commands: Commands,
+    /// The folders of programs that are there.
+    folders: HashSet<String>,
 }
 
-/// The programs, with the icons that are there.
-fn programs() -> Vec<Program> {
+/// The programs, with the icons that are there, and which of their folders are. Worker
+/// threads only: they may be on another PC, which may not answer.
+fn programs() -> (Vec<Program>, HashSet<String>) {
     let mut v = installed::list();
     for p in &mut v {
         p.icon = p.icon.take().filter(|i| Path::new(i).exists());
     }
-    v
+    let folders = v.iter().filter_map(|p| p.location.clone());
+    let folders = folders.filter(|l| Path::new(l).is_dir()).collect();
+    (v, folders)
+}
+
+/// The Store's apps, with their commands.
+fn store() -> (Vec<App>, Commands) {
+    let apps = packages::list().unwrap_or_default();
+    let all = apps.iter().map(|a| a.family.clone());
+    let commands = all.map(|f| (f.clone(), packages::commands(&f))).collect();
+    (apps, commands)
 }
 
 fn row_key(p: &Program) -> String {
@@ -127,8 +146,11 @@ impl AppsPage {
             list: Vec::new(),
             store: Vec::new(),
             worker: Worker::new(win),
+            starter: Worker::new(win),
             sizes: HashMap::new(),
             armed: None,
+            commands: HashMap::new(),
+            folders: HashSet::new(),
         };
         p.refresh();
         p.woke(); // without a window it is there already
@@ -139,9 +161,10 @@ impl AppsPage {
         // Measured once: it takes a moment.
         let known: Vec<String> = self.sizes.keys().cloned().collect();
         self.worker.run(move |r| {
-            r.send(Msg::Programs(programs()));
-            let apps = packages::list().unwrap_or_default();
-            r.send(Msg::Read(apps.clone()));
+            let (list, folders) = programs();
+            r.send(Msg::Programs(list, folders));
+            let (apps, commands) = store();
+            r.send(Msg::Read(apps.clone(), commands));
             let new = apps.iter().filter(|a| !known.contains(&a.full_name));
             let sizes: Vec<(String, u64)> = new
                 .map(|a| {
@@ -157,10 +180,12 @@ impl AppsPage {
     /// The worker has something.
     pub fn woke(&mut self) -> Note {
         let mut note = None;
-        for m in self.worker.take() {
+        let mut all = self.worker.take();
+        all.extend(self.starter.take());
+        for m in all {
             match m {
-                Msg::Programs(v) => self.list = v,
-                Msg::Read(v) => self.store = v,
+                Msg::Programs(v, f) => (self.list, self.folders) = (v, f),
+                Msg::Read(v, c) => (self.store, self.commands) = (v, c),
                 Msg::Sizes(v) => self.sizes.extend(v),
                 Msg::Done(n) => note = n,
             }
@@ -240,7 +265,8 @@ impl AppsPage {
 
     /// Whether this is the second click on the app's button.
     fn arm(&mut self, what: Do, key: String) -> bool {
-        if self.armed_for(what, &key) {
+        let second = |a: &(Do, String, Instant)| !rest_of_double_click(a.2);
+        if self.armed_for(what, &key) && self.armed.as_ref().is_some_and(second) {
             self.armed = None;
             return true;
         }
@@ -249,7 +275,7 @@ impl AppsPage {
     }
 
     /// The buttons of an app's pane.
-    fn buttons(item: &Item) -> Vec<Do> {
+    fn buttons(&self, item: &Item) -> Vec<Do> {
         let mut v = Vec::new();
         match item {
             Item::Program(p) => {
@@ -262,7 +288,10 @@ impl AppsPage {
                 if p.repair.is_some() {
                     v.push(Do::Repair);
                 }
-                if p.location.as_ref().is_some_and(|l| Path::new(l).is_dir()) {
+                if p.location
+                    .as_ref()
+                    .is_some_and(|l| self.folders.contains(l))
+                {
                     v.push(Do::Open);
                 }
                 v.push(Do::Features);
@@ -288,7 +317,7 @@ impl AppsPage {
             Do::Reset if self.armed_for(*d, &key) => "Click again: all it saved goes",
             Do::Reset => "Reset",
         };
-        let all = Self::buttons(item);
+        let all = self.buttons(item);
         all.iter().map(|d| label(d).to_string()).collect()
     }
 
@@ -308,9 +337,8 @@ impl AppsPage {
             facts.push(("Size, with what it saved", size(*s)));
         }
         facts.push(("Installed for", "This user".into()));
-        let commands = packages::commands(&a.family);
-        if !commands.is_empty() {
-            facts.push(("In a terminal", commands.join(", ")));
+        if let Some(c) = self.commands.get(&a.family).filter(|c| !c.is_empty()) {
+            facts.push(("In a terminal", c.join(", ")));
         }
         if let Some(l) = &a.location {
             facts.push(("Location", l.clone()));
@@ -369,27 +397,46 @@ impl AppsPage {
         }
     }
 
+    /// Starts a program's own installer: it may be on another PC, and Windows may ask the
+    /// user first.
+    fn start(
+        &mut self,
+        p: Program,
+        f: fn(&Program) -> crow_win32::Result<()>,
+        good: Option<String>,
+        bad: String,
+    ) -> Option<Action> {
+        self.starter.then(move |r| {
+            // What it starts with wants an apartment of its own.
+            let done = std::thread::spawn(move || {
+                let _com = crow_win32::com::init_sta();
+                f(&p)
+            });
+            let Ok(done) = done.join() else { return };
+            r.send(Msg::Done(match done {
+                Ok(()) => good.map(|t| (t, false)),
+                Err(e) => Some((format!("{bad}: {}", e.message()), true)),
+            }));
+        });
+        Some(Action::Did(None))
+    }
+
     /// The pane's button `i`. What can't be taken back needs a second click within
     /// [`CONFIRM`].
     pub fn action(&mut self, i: usize) -> Option<Action> {
         let item = self.selected()?;
-        let what = *Self::buttons(&item).get(i)?;
+        let what = *self.buttons(&item).get(i)?;
         match item {
             Item::Program(p) => match what {
                 Do::Uninstall if self.arm(what, row_key(&p)) => {
-                    Some(Action::Uninstall(Box::new(p)))
+                    let good = format!("Started the uninstaller of {}", p.name);
+                    let bad = format!("Can't uninstall {}", p.name);
+                    self.start(p, installed::uninstall, Some(good), bad)
                 }
                 Do::Uninstall => Some(Action::Armed),
                 Do::Open => p.location.map(Action::OpenLocation),
-                Do::Change | Do::Repair => {
-                    let r = match what {
-                        Do::Change => installed::modify(&p),
-                        _ => installed::repair(&p),
-                    };
-                    let bad =
-                        |e: crow_win32::Error| (format!("Can't do it: {}", e.message()), true);
-                    Some(Action::Did(r.err().map(bad)))
-                }
+                Do::Change => self.start(p, installed::modify, None, "Can't do it".into()),
+                Do::Repair => self.start(p, installed::repair, None, "Can't do it".into()),
                 _ => Some(Action::Features),
             },
             Item::Store(a) => {
@@ -414,7 +461,8 @@ impl AppsPage {
                             .map_err(text),
                         _ => packages::repair(&a.full_name),
                     };
-                    r.send(Msg::Read(packages::list().unwrap_or_default()));
+                    let (apps, commands) = store();
+                    r.send(Msg::Read(apps, commands));
                     r.send(Msg::Done(Some(match end {
                         Ok(()) => (format!("{} {done}", a.name), false),
                         Err(e) => (format!("{}: it didn't work: {e}", a.name), true),

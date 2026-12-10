@@ -354,7 +354,6 @@ impl Source for VpnPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let mut rows = Vec::new();
         for (i, v) in self.list.iter().flatten().enumerate() {
             let doing = self.doing.as_ref().filter(|d| d.0 == v.name);

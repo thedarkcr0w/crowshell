@@ -363,11 +363,7 @@ impl Theme {
 
     /// The file a theme of this name is kept in.
     fn place(name: &str) -> Option<PathBuf> {
-        let plain: String = name
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '-' })
-            .collect();
-        Some(folder()?.join(format!("{}.{EXTENSION}", plain.to_lowercase())))
+        Some(folder()?.join(file_name(name)))
     }
 
     /// Keeps it among the user's themes.
@@ -408,14 +404,13 @@ impl Theme {
         if crate::theme_file::is_windows(from) {
             return crate::theme_file::import(from);
         }
-        let text = std::fs::read_to_string(from)?;
+        let text = tamed(&std::fs::read_to_string(from)?);
         let (t, _) = Self::parse(&text);
-        let to = Self::place(&t.name)
+        let dir = folder()
             .filter(|_| !t.name.is_empty())
             .ok_or_else(|| std::io::Error::other("it is not a theme of CrowShell's"))?;
-        if let Some(dir) = to.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        std::fs::create_dir_all(&dir)?;
+        let to = place_for(&dir, &t.name, &text);
         std::fs::write(&to, text)?;
         Self::read(&to)
     }
@@ -525,6 +520,61 @@ impl Theme {
         }
         self.apply()
     }
+}
+
+/// The name of the file a theme is kept in (pure; unit tested).
+fn file_name(name: &str) -> String {
+    let plain: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let f = format!("{}.{EXTENSION}", plain.to_lowercase());
+    match f == BEFORE {
+        true => format!("-{f}"), // that one is for going back
+        false => f,
+    }
+}
+
+/// Where a theme that came from somewhere goes: not in the place of another one.
+fn place_for(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let f = file_name(name);
+    let stem = f.trim_end_matches(EXTENSION).trim_end_matches('.');
+    let mut all = (1..).map(|n| match n {
+        1 => dir.join(&f),
+        n => dir.join(format!("{stem}-{n}.{EXTENSION}")),
+    });
+    let free = |p: &PathBuf| match std::fs::read_to_string(p) {
+        Ok(t) => t == text,
+        Err(_) => !p.exists(),
+    };
+    all.find(free).unwrap_or_default()
+}
+
+/// Whether a theme that came from somewhere may bring this screen saver: Windows runs it when
+/// nobody is there, so only one of ours, or one of Windows' own (pure but for where Windows
+/// is; unit tested).
+pub fn may_bring(saver: &str) -> bool {
+    if saver == "none" || STYLES.iter().any(|(id, _)| *id == saver) {
+        return true;
+    }
+    let saver = saver.to_lowercase();
+    ["system32", "syswow64"].iter().any(|d| {
+        let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let rest = saver.strip_prefix(&format!("{windows}\\{d}\\").to_lowercase());
+        rest.is_some_and(|f| f.ends_with(".scr") && !f.contains(['\\', '/']))
+    })
+}
+
+/// The text of a theme that came from somewhere, without a screen saver it may not bring.
+fn tamed(text: &str) -> String {
+    let keep = |l: &&str| match l.split_once('=') {
+        Some((k, v)) if k.trim() == "theme.saver" => may_bring(v.trim()),
+        _ => true,
+    };
+    text.lines()
+        .filter(keep)
+        .map(|l| format!("{l}\n"))
+        .collect()
 }
 
 /// How it was before the last theme, if that is known.
@@ -692,6 +742,46 @@ mod tests {
         };
         assert_eq!(Theme::parse(&t.to_text()).0, t);
         assert!(Theme::parse("nonsense").0.name.is_empty());
+    }
+
+    #[test]
+    fn what_comes_from_somewhere_runs_nothing() {
+        for good in ["none", "pipes", r"C:\Windows\System32\scrnsave.scr"] {
+            assert!(may_bring(good), "{good}");
+        }
+        for bad in [
+            r"\\server\share\x.scr",
+            r"C:\Users\x\Downloads\x.scr",
+            r"C:\Windows\Temp\x.scr",
+            r"C:\Windows\System32\..\Temp\x.scr",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\x\crowshell-saver.scr",
+            "",
+        ] {
+            assert!(!may_bring(bad), "{bad}");
+        }
+        let t = tamed("theme.name = A\ntheme.saver=C:\\x.scr\ntheme.light = true");
+        assert_eq!(t, "theme.name = A\ntheme.light = true\n");
+        assert_eq!(tamed("theme.saver = pipes\n"), "theme.saver = pipes\n");
+    }
+
+    #[test]
+    fn a_theme_takes_no_other_ones_place() {
+        assert_eq!(file_name("My Theme!"), "my-theme-.crowtheme");
+        assert_ne!(file_name("Before"), BEFORE);
+        let dir = std::env::temp_dir().join(format!("crow-themes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |text: &str| {
+            let p = place_for(&dir, "Lake", text);
+            std::fs::write(&p, text).unwrap();
+            p.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        let names = [put("mine"), put("another"), put("mine")];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            names,
+            ["lake.crowtheme", "lake-2.crowtheme", "lake.crowtheme"]
+        );
     }
 
     #[test]

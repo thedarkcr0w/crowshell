@@ -68,11 +68,11 @@ impl Keyboard {
             .ok_or_else(|| r.err().unwrap_or_else(not_kept))
     }
 
-    /// Makes the profile that is on what it was when it left the factory.
+    /// Makes the profile that is on what it was when it left the factory. `profile` is the one
+    /// the user saw: the Fn keys change it too.
     pub fn reset(&self, profile: usize) -> Result<Settings> {
         let mut l = self.open()?;
-        // Once, and without waiting for its answer: it starts anew.
-        l.send(Put::Reset, 0, &[profile as u8])?;
+        reset(&mut l, profile)?;
         drop(l);
         self.back(|_| true)
             .ok_or_else(|| refused("the keyboard did not come back yet"))
@@ -94,6 +94,17 @@ fn not_kept() -> crate::Error {
 fn firmware<W: Wire>(l: &mut Link<W>) -> Result<u16> {
     let b = l.get(Get::Info, 0, MOST)?;
     Ok(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn reset<W: Wire>(l: &mut Link<W>, profile: usize) -> Result<()> {
+    let now = load(l)?;
+    if !now.known() || now.profile() != Some(profile) {
+        return Err(refused(
+            "another profile was chosen on the keyboard; look again",
+        ));
+    }
+    // Once, and without waiting for its answer: it starts anew.
+    l.send(Put::Reset, 0, &[profile as u8])
 }
 
 fn load<W: Wire>(l: &mut Link<W>) -> Result<Settings> {
@@ -270,6 +281,10 @@ mod tests {
                 165 => 164,
                 167 => 166,
                 3 | 4 | 5 | 7 | 8 | 10 | 160 | 162 | 164 | 166 => command,
+                238 => {
+                    self.written.push((238, report[9].into(), len));
+                    return Ok(());
+                }
                 _ => panic!("command {command}"),
             };
             let area = self.areas.get_mut(&get).unwrap();
@@ -336,6 +351,15 @@ mod tests {
         l.0.areas.get_mut(&3).unwrap()[1] = 2;
         assert!(load(&mut l).is_err());
         assert_eq!(version(0x0122), "1.22");
+    }
+
+    #[test]
+    fn resets_only_the_profile_the_user_saw() {
+        let mut l = pretend();
+        assert!(reset(&mut l, 1).is_err());
+        assert!(l.0.written.is_empty());
+        reset(&mut l, 2).unwrap();
+        assert_eq!(l.0.written, [(238, 2, 1)]);
     }
 
     #[test]

@@ -62,7 +62,6 @@ impl Source for CamerasPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.woke();
         let manage = || vec![button("Open in Manage", MANAGE)];
         let mut cameras = Vec::new();
         let mut usb = Vec::new();

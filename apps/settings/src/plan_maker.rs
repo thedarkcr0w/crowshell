@@ -404,7 +404,7 @@ impl Maker {
         if !self.worker.busy()
             && let Some(f) = self.jobs.pop_front()
         {
-            self.worker.run(f);
+            self.worker.then(f);
         }
     }
 
@@ -699,11 +699,10 @@ impl Maker {
         let p = self.power.clone();
         self.job(move |r| {
             // In case it is missed.
-            let file = model::folder().map(|f| f.join(model::file_name(&plan.name)));
-            let kept = file.filter(|f| {
-                let _ = std::fs::create_dir_all(f.with_file_name(""));
-                let _ = std::fs::remove_file(f);
-                p.export(&plan.guid, f).is_ok()
+            let kept = model::folder().and_then(|dir| {
+                let _ = std::fs::create_dir_all(&dir);
+                let f = model::free_file(&dir, &model::file_name(&plan.name));
+                p.export(&plan.guid, &f).is_ok().then_some(f)
             });
             let done = p.delete(&plan.guid);
             p.forget(&plan.guid);

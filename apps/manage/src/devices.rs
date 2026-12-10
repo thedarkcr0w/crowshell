@@ -370,7 +370,7 @@ impl Devices {
         let Some(d) = self.selected() else { return };
         let (id, name, hidden) = (d.id.clone(), d.name.clone(), self.hidden);
         self.note = Some(Note::Info(format!("Working on {name}…")));
-        self.worker.run(win, move |send| {
+        self.worker.act(win, move |send| {
             send(Reply::Done(match f(&id) {
                 Ok(Done::Now) => Note::Info(format!("{did} {name}.")),
                 Ok(Done::AfterRestart) => {
@@ -435,7 +435,7 @@ impl Devices {
             false => "Choose the folder with the driver…".into(),
         }));
         self.details.remove(&id);
-        self.worker.run(win, move |send| {
+        self.worker.act(win, move |send| {
             let done = if back {
                 devices::roll_back(&id)
             } else {

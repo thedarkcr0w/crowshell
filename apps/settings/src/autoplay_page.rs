@@ -114,7 +114,6 @@ impl Source for AutoplayPage {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let mut s = Settings::load();
         let on = Row::new(
             '\u{E88E}',

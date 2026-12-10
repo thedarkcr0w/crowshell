@@ -214,15 +214,16 @@ impl Action {
                 Ok(format!("{} is at 50 %", d.name))
             }
             Action::RestartSound => {
-                let _ = services::stop("Audiosrv");
-                let _ = services::stop("AudioEndpointBuilder");
-                services::start("AudioEndpointBuilder").map_err(words)?;
+                // The other one stops and starts with it, or alone.
+                let both = services::restart("AudioEndpointBuilder");
+                if both.is_err() {
+                    services::restart("Audiosrv").map_err(words)?;
+                }
                 services::start("Audiosrv").map_err(words)?;
                 Ok("The sound service runs again".into())
             }
             Action::RestartPrinting => {
-                let _ = services::stop("Spooler");
-                services::start("Spooler").map_err(words)?;
+                services::restart("Spooler").map_err(words)?;
                 Ok("The print service runs again".into())
             }
             Action::ForgetAddresses => quiet("/flushdns").map(|()| "They were forgotten".into()),
@@ -231,7 +232,7 @@ impl Action {
                 let all = startup::list();
                 let e = all
                     .iter()
-                    .find(|e| e.name == *name)
+                    .find(|e| e.name == *name && e.enabled)
                     .ok_or("it is not in the list any more")?;
                 startup::set_enabled(e, false).map_err(words)?;
                 Ok(format!("{name} does not start by itself any more"))

@@ -548,10 +548,11 @@ impl More {
         if s.light {
             ways.push("light sleep (S1)");
         }
-        if self.can.hibernates {
+        if self.can.hibernate {
             ways.push("hibernation (S4)");
         }
         let ways = match ways.is_empty() {
+            true if self.can.hibernates => "It can only hibernate, and that is off".into(),
             true => "It can't sleep, by what its firmware says".to_string(),
             false => ways.join(", "),
         };
@@ -699,7 +700,6 @@ impl Source for More {
 
     /// The numbers of what is clicked are [`crate::power_page::MORE`] more.
     fn groups(&mut self) -> Vec<Group> {
-        self.take();
         let mut out = vec![Group::new("Sleeping and waking", self.sleep_rows())];
         if self.battery {
             out.push(Group::new("Battery", self.battery_rows()));

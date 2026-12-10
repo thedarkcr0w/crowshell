@@ -50,6 +50,8 @@ const POINT: usize = 1000;
 
 /// How much of a drive restore points may take, in percent.
 const SPACE: [u32; 4] = [3, 5, 10, 15];
+/// What less room means.
+const OLDER_GO: &str = "The oldest restore points that don't fit in any more are deleted";
 /// Restore points that show before "Show all".
 const FEW: usize = 6;
 
@@ -72,6 +74,14 @@ struct Protected {
     size: u64,
     /// At most, and now, for restore points; `None`: nothing is set aside.
     room: Option<(u64, u64)>,
+}
+
+impl Protected {
+    /// How much of it restore points may take, in percent.
+    fn percent(&self) -> u32 {
+        let most = self.room.map_or(0, |r| r.0);
+        (most as f64 / self.size.max(1) as f64 * 100.0).round() as u32
+    }
 }
 
 /// What only an administrator may read.
@@ -390,10 +400,13 @@ impl RecoveryPage {
             let mut buttons = Vec::new();
             match d.room {
                 None => buttons.push(button("Turn on", id)),
-                Some((most, _)) => {
+                Some(_) => {
                     for (n, p) in SPACE.iter().enumerate() {
-                        let now = (most as f64 / d.size.max(1) as f64 * 100.0).round() as u32;
-                        buttons.push(choice(format!("{p}%"), now == *p, id + 2 + n));
+                        let id = id + 2 + n;
+                        buttons.push(match self.armed.is(id) {
+                            true => self.armed.button("", id),
+                            false => choice(format!("{p}%"), d.percent() == *p, id),
+                        });
                     }
                     // Its restore points go with it.
                     buttons.push(self.armed.button("Turn off", id + 1));
@@ -404,6 +417,24 @@ impl RecoveryPage {
         });
         let about = "Turning it off for a drive also deletes the drive's restore points.";
         Some(Group::new("Protected drives", rows.collect()).about(about))
+    }
+
+    /// The drive whose button this is, and which of them.
+    fn protect(&self, id: usize) -> Option<(&Protected, usize)> {
+        if !(PROTECT..POINT).contains(&id) {
+            return None;
+        }
+        let drive = self.known.as_ref()?.drives.get((id - PROTECT) / 10)?;
+        Some((drive, (id - PROTECT) % 10))
+    }
+
+    /// What such a button does is asked twice: it can't be undone.
+    fn asks(&self, id: usize) -> bool {
+        match self.protect(id) {
+            Some((_, 0)) => false,
+            Some((d, n @ 2..)) => SPACE.get(n - 2).is_some_and(|p| *p < d.percent()),
+            _ => true,
+        }
     }
 
     fn start_group(&self) -> Group {
@@ -587,7 +618,9 @@ impl Source for RecoveryPage {
             }
             MEMORY => self.admin("", "memory", Vec::new(), "Restart when it suits you"),
             // The rest is clicked twice.
-            id if !self.armed.click(id, win) => {}
+            id if self.asks(id) && !self.armed.click(id, win) => {
+                return matches!(self.protect(id), Some((_, 2..))).then(|| (OLDER_GO.into(), true));
+            }
             RESTART => return restart(),
             OPTIONS => {
                 self.worker.then(|r| {
@@ -620,8 +653,8 @@ impl Source for RecoveryPage {
                 );
             }
             id => {
-                let (i, what) = ((id.checked_sub(PROTECT)?) / 10, (id - PROTECT) % 10);
-                let drive = self.known.as_ref()?.drives.get(i)?.letter.to_string();
+                let (drive, what) = self.protect(id)?;
+                let drive = drive.letter.to_string();
                 let (what, args) = match what {
                     0 => ("restore-on", vec![drive]),
                     1 => ("restore-off", vec![drive]),
@@ -885,6 +918,32 @@ mod tests {
         assert_eq!(k.drives[0].room, Some((100, 50)));
         assert_eq!((k.drives[1].letter, k.drives[1].room), ('D', None));
         assert!(k.safe && k.tools == Some(false));
+    }
+
+    #[test]
+    fn what_deletes_restore_points_is_asked_twice() {
+        let mut k = Known::default();
+        k.hear("drive C: 1000 100 50"); // 10 %
+        k.hear("drive D: 2000");
+        let p = RecoveryPage {
+            worker: Worker::new(None),
+            known: Some(k),
+            doing: None,
+            next: None,
+            going: false,
+            all: false,
+            form: Form::default(),
+            armed: Armed::default(),
+        };
+        let asks = |id: usize| p.asks(PROTECT + id);
+        assert!(!asks(0) && asks(1));
+        assert_eq!([2, 3, 4, 5].map(asks), [true, true, false, false]);
+        assert!(!asks(10)); // turning D on
+        assert!(p.asks(RESTART) && p.asks(POINT));
+        assert_eq!(
+            p.protect(PROTECT + 13).map(|x| (x.0.letter, x.1)),
+            Some(('D', 3))
+        );
     }
 
     #[test]
