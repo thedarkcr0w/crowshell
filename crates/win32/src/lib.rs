@@ -27,6 +27,7 @@ pub mod dwm;
 pub mod files;
 pub mod glass;
 pub mod hotkey;
+pub mod hw;
 pub mod hwnd;
 pub mod icon;
 pub mod index;
