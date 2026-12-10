@@ -1135,6 +1135,7 @@ mod tests {
     #[test]
     fn a_folder_that_changes() {
         let pics = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let _com = crow_win32::com::init_sta();
         let mut m = Model::new().unwrap();
         m.folder = Some("d".into());
         m.pics = pics(&["d/a.png", "d/c.png"]);
