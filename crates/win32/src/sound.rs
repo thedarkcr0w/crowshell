@@ -1,6 +1,6 @@
 //! Audio devices and per-app volume (Settings > Sound): every active output and input device
 //! with its name, whether it is the default, its level and mute; and the apps playing on the
-//! default output (audio sessions) with their own level and mute.
+//! outputs (audio sessions) with their own level and mute.
 //!
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdeviceenumerator-enumaudioendpoints>
 //! - <https://learn.microsoft.com/en-us/windows/win32/coreaudio/pkey-device-friendlyname>
@@ -52,12 +52,12 @@ pub struct AppSession {
     pub system_sounds: bool,
 }
 
-fn enumerator() -> crate::Result<IMMDeviceEnumerator> {
+pub(crate) fn enumerator() -> crate::Result<IMMDeviceEnumerator> {
     // SAFETY: COM is initialized on this thread (documented requirement).
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
-fn id_of(d: &IMMDevice) -> Option<String> {
+pub(crate) fn id_of(d: &IMMDevice) -> Option<String> {
     // SAFETY: the id string is CoTaskMemAlloc'd, read once and freed once.
     unsafe {
         let p = d.GetId().ok()?;
@@ -67,7 +67,7 @@ fn id_of(d: &IMMDevice) -> Option<String> {
     }
 }
 
-fn name_of(d: &IMMDevice) -> Option<String> {
+pub(crate) fn name_of(d: &IMMDevice) -> Option<String> {
     // SAFETY: read-only property store; the PROPVARIANT and the string are freed once.
     unsafe {
         let store = d.OpenPropertyStore(STGM_READ).ok()?;
@@ -82,7 +82,7 @@ fn name_of(d: &IMMDevice) -> Option<String> {
     }
 }
 
-fn endpoint_volume(d: &IMMDevice) -> Option<IAudioEndpointVolume> {
+pub(crate) fn endpoint_volume(d: &IMMDevice) -> Option<IAudioEndpointVolume> {
     // SAFETY: a live device; the interface is released on drop.
     unsafe { d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok() }
 }
@@ -157,13 +157,13 @@ pub fn devices() -> crate::Result<Vec<Device>> {
     Ok(out)
 }
 
-fn default_id(en: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
+pub(crate) fn default_id(en: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
     // SAFETY: a live enumerator; no default device returns an error.
     let d = unsafe { en.GetDefaultAudioEndpoint(flow, role) }.ok()?;
     id_of(&d)
 }
 
-fn format_text(bits: u16, rate: u32, channels: u16) -> String {
+pub fn format_text(bits: u16, rate: u32, channels: u16) -> String {
     let khz = rate as f32 / 1000.0;
     let channels = match channels {
         1 => "mono".to_string(),
@@ -173,7 +173,7 @@ fn format_text(bits: u16, rate: u32, channels: u16) -> String {
     format!("{bits} bit, {khz} kHz, {channels}")
 }
 
-fn device(id: &str) -> crate::Result<IMMDevice> {
+pub(crate) fn device(id: &str) -> crate::Result<IMMDevice> {
     let w = crate::wide(id);
     // SAFETY: NUL-terminated endpoint id.
     unsafe { enumerator()?.GetDevice(windows::core::PCWSTR(w.as_ptr())) }
@@ -240,14 +240,34 @@ fn set_roles(id: &str, roles: &[i32]) -> crate::Result<()> {
     Ok(())
 }
 
-/// Visits each audio session on the default output with its controls.
+/// Visits each audio session on every output with its controls, those of the default output
+/// first.
 fn for_sessions(
     mut f: impl FnMut(&IAudioSessionControl2, &ISimpleAudioVolume),
 ) -> crate::Result<()> {
     let en = enumerator()?;
     // SAFETY: live COM objects on this thread; each is released when dropped.
     unsafe {
-        let dev = en.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        let first = en.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        sessions_of(&first, &mut f)?;
+        let id = id_of(&first);
+        let all = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..all.GetCount()? {
+            let d = all.Item(i)?;
+            if id_of(&d) != id {
+                let _ = sessions_of(&d, &mut f);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sessions_of(
+    dev: &IMMDevice,
+    f: &mut impl FnMut(&IAudioSessionControl2, &ISimpleAudioVolume),
+) -> crate::Result<()> {
+    // SAFETY: as in `for_sessions`.
+    unsafe {
         let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None)?;
         let list = mgr.GetSessionEnumerator()?;
         for i in 0..list.GetCount()? {
@@ -264,7 +284,18 @@ fn for_sessions(
     Ok(())
 }
 
-/// The apps with an audio session on the default output, playing ones first.
+/// Every app at full level again, and none muted.
+pub fn reset_sessions() -> crate::Result<()> {
+    for_sessions(|_, vol| {
+        // SAFETY: live session interfaces; a null event context is allowed.
+        unsafe {
+            let _ = vol.SetMasterVolume(1.0, core::ptr::null());
+            let _ = vol.SetMute(false, core::ptr::null());
+        }
+    })
+}
+
+/// The apps with an audio session on an output, playing ones first.
 pub fn sessions() -> crate::Result<Vec<AppSession>> {
     let mut out: Vec<AppSession> = Vec::new();
     for_sessions(|c2, vol| {
@@ -299,7 +330,8 @@ pub fn sessions() -> crate::Result<Vec<AppSession>> {
             let level = vol.GetMasterVolume().unwrap_or(1.0);
             let muted = vol.GetMute().is_ok_and(|m| m.as_bool());
             // One row per process (apps may open several sessions).
-            if let Some(e) = out.iter_mut().find(|e| e.pid == pid && !system_sounds) {
+            let same = |e: &&mut AppSession| e.pid == pid && e.system_sounds == system_sounds;
+            if let Some(e) = out.iter_mut().find(same) {
                 e.active |= active;
                 return;
             }
@@ -318,7 +350,7 @@ pub fn sessions() -> crate::Result<Vec<AppSession>> {
     Ok(out)
 }
 
-/// Sets the level of every session of `pid` (0 for system sounds) on the default output.
+/// Sets the level of every session of `pid` (0 for system sounds).
 pub fn set_session_level(pid: u32, system_sounds: bool, level: f32) -> crate::Result<()> {
     for_sessions(|c2, vol| {
         // SAFETY: live session interfaces; a null event context is allowed.

@@ -1,11 +1,13 @@
 //! Settings > Power: power status, the power plan, when the screen turns off and the PC
 //! sleeps, what the power buttons do, what else saves power, and the session's power actions
-//! (signing out, restarting and shutting down need a second click).
+//! (signing out, restarting and shutting down need a second click). Below, the rest of Windows'
+//! Power Options ([`crate::power_more`]).
 
 use crow_win32::power::{self, Plan, Setting, Status};
 use crow_win32::{Win, session};
 
 use crate::page::{Armed, Group, Note, Row, Source, choice};
+use crate::power_more::More;
 
 /// Choices for timeouts, seconds (0: never).
 const TIMES: [(u32, &str); 7] = [
@@ -161,6 +163,9 @@ const PLAN: usize = 50;
 /// Choice `c` of line `l`, plugged in or on battery: `CHOICE + (2 * l + battery) * 20 + c`.
 const CHOICE: usize = 100;
 
+/// What is below.
+pub const MORE: usize = 100_000;
+
 /// A line as it is shown.
 struct Shown {
     line: &'static Line,
@@ -176,6 +181,7 @@ pub struct PowerPage {
     can: power::Can,
     shown: Vec<Shown>,
     armed: Armed,
+    more: More,
 }
 
 fn duration_text(s: u32) -> String {
@@ -206,16 +212,42 @@ fn choices(l: &Line, now: u32) -> Vec<(u32, String)> {
 }
 
 impl PowerPage {
-    pub fn new() -> Self {
+    pub fn new(win: Option<Win>) -> Self {
         let mut p = Self {
             status: Status::default(),
             plans: Vec::new(),
             can: power::can(),
             shown: Vec::new(),
             armed: Armed::default(),
+            more: More::new(win),
         };
-        p.refresh();
+        p.read();
         p
+    }
+
+    fn read(&mut self) {
+        self.status = power::status();
+        self.plans = power::plans();
+        self.can = power::can();
+        let sides = if self.status.has_battery { 2 } else { 1 };
+        let mut shown = Vec::new();
+        for line in self.lines() {
+            let Some((ac, dc)) = power::read(line.setting) else {
+                continue;
+            };
+            // What is the same for both sides is one line, except the times.
+            let sides = if line.sub.is_empty() { sides } else { 1 };
+            for battery in [false, true].into_iter().take(sides) {
+                let now = if battery { dc } else { ac };
+                shown.push(Shown {
+                    line,
+                    battery,
+                    now,
+                    choices: choices(line, now),
+                });
+            }
+        }
+        self.shown = shown;
     }
 
     fn lines(&self) -> Vec<&'static Line> {
@@ -295,27 +327,22 @@ fn status_row(s: &Status) -> Row {
 
 impl Source for PowerPage {
     fn refresh(&mut self) {
-        self.status = power::status();
-        self.plans = power::plans();
-        let sides = if self.status.has_battery { 2 } else { 1 };
-        let mut shown = Vec::new();
-        for line in self.lines() {
-            let Some((ac, dc)) = power::read(line.setting) else {
-                continue;
-            };
-            // What is the same for both sides is one line, except the times.
-            let sides = if line.sub.is_empty() { sides } else { 1 };
-            for battery in [false, true].into_iter().take(sides) {
-                let now = if battery { dc } else { ac };
-                shown.push(Shown {
-                    line,
-                    battery,
-                    now,
-                    choices: choices(line, now),
-                });
-            }
-        }
-        self.shown = shown;
+        self.read();
+        self.more.refresh();
+    }
+
+    fn woke(&mut self) -> Note {
+        let note = self.more.woke();
+        self.read(); // the plans may have changed
+        note
+    }
+
+    fn typed(&mut self, c: char) -> Option<Note> {
+        self.more.typed(c)
+    }
+
+    fn pasted(&mut self, text: &str) {
+        self.more.pasted(text);
     }
 
     fn groups(&mut self) -> Vec<Group> {
@@ -338,16 +365,23 @@ impl Source for PowerPage {
                 Setting::PowerButton | Setting::SleepButton | Setting::Lid
             )
         };
-        vec![
+        let mut out = vec![
             Group::new("", vec![status_row(&self.status).with(actions)]),
             Group::new("Power plan", plans),
             Group::new("Screen and sleep", self.rows(sleeps)),
             Group::new("Buttons", self.rows(presses)),
             Group::new("Saving power", self.rows(|s| !sleeps(s) && !presses(s))),
-        ]
+        ];
+        out.extend(self.more.groups());
+        out
     }
 
     fn click(&mut self, id: usize, win: Win) -> Note {
+        if let Some(id) = id.checked_sub(MORE) {
+            let note = self.more.click(id, win);
+            self.read();
+            return note;
+        }
         let r = if id >= CHOICE {
             let (i, c) = ((id - CHOICE) / 20, (id - CHOICE) % 20);
             let s = self.shown.get(i)?;
@@ -359,7 +393,9 @@ impl Source for PowerPage {
                     .and_then(|()| power::write(s.line.setting, true, value))
             }
         } else if id >= PLAN {
-            power::set_plan(&self.plans.get(id - PLAN)?.guid)
+            let r = power::set_plan(&self.plans.get(id - PLAN)?.guid);
+            self.more.plan_changed();
+            r
         } else {
             let a = ACTIONS.get(id.checked_sub(ACTION)?)?.0;
             let twice = matches!(
@@ -378,7 +414,7 @@ impl Source for PowerPage {
                 Action::ShutDown => session::shut_down(),
             }
         };
-        self.refresh();
+        self.read();
         r.err()
             .map(|e| (format!("Can't do that: {}", e.message()), true))
     }

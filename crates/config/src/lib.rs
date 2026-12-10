@@ -35,7 +35,7 @@ pub struct NightSchedule(pub (u16, u16));
 
 impl NightSchedule {
     /// "21:00-07:00".
-    fn parse(v: &str) -> Option<Self> {
+    pub fn parse(v: &str) -> Option<Self> {
         let time = |t: &str| {
             let (h, m) = t.trim().split_once(':')?;
             let (h, m) = (h.parse::<u16>().ok()?, m.parse::<u16>().ok()?);
@@ -48,6 +48,76 @@ impl NightSchedule {
     fn to_text(self) -> String {
         let (f, t) = self.0;
         format!("{:02}:{:02}-{:02}:{:02}", f / 60, f % 60, t / 60, t % 60)
+    }
+}
+
+/// How the user calibrated a display's colors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenColors {
+    /// The display's name that stays the same.
+    pub display: String,
+    /// Percent: 100 is as it is, for each but the brightness, which 0 leaves.
+    pub gamma: u8,
+    pub brightness: i8,
+    pub contrast: u8,
+    /// Red, green, blue.
+    pub gains: [u8; 3],
+}
+
+impl ScreenColors {
+    pub const GAMMA: std::ops::RangeInclusive<u8> = 60..=160;
+    pub const BRIGHTNESS: std::ops::RangeInclusive<i8> = -20..=20;
+    pub const CONTRAST: std::ops::RangeInclusive<u8> = 70..=130;
+    pub const GAIN: std::ops::RangeInclusive<u8> = 60..=100;
+
+    /// As the display is by itself.
+    pub fn of(display: &str) -> Self {
+        Self {
+            display: display.into(),
+            gamma: 100,
+            brightness: 0,
+            contrast: 100,
+            gains: [100; 3],
+        }
+    }
+
+    pub fn plain(&self) -> bool {
+        *self == Self::of(&self.display)
+    }
+
+    /// "name|100|0|100|100|100|100".
+    fn parse(v: &str) -> Option<Self> {
+        let mut it = v.split('|').map(str::trim);
+        let display = it.next().filter(|n| !n.is_empty())?.to_string();
+        let mut n = || it.next()?.parse::<i16>().ok();
+        let c = Self {
+            display,
+            gamma: u8::try_from(n()?).ok()?,
+            brightness: i8::try_from(n()?).ok()?,
+            contrast: u8::try_from(n()?).ok()?,
+            gains: [
+                u8::try_from(n()?).ok()?,
+                u8::try_from(n()?).ok()?,
+                u8::try_from(n()?).ok()?,
+            ],
+        };
+        let fits = Self::GAMMA.contains(&c.gamma)
+            && Self::BRIGHTNESS.contains(&c.brightness)
+            && Self::CONTRAST.contains(&c.contrast)
+            && c.gains.iter().all(|g| Self::GAIN.contains(g));
+        fits.then_some(c)
+    }
+
+    fn to_text(&self) -> String {
+        let [r, g, b] = self.gains;
+        let Self {
+            display,
+            gamma,
+            brightness,
+            contrast,
+            ..
+        } = self;
+        format!("{display}|{gamma}|{brightness}|{contrast}|{r}|{g}|{b}")
     }
 }
 
@@ -207,6 +277,16 @@ pub struct Settings {
     pub night_warmth: u8,
     /// The hours Night light turns itself on for.
     pub night_schedule: Option<NightSchedule>,
+    /// The displays whose colors are corrected.
+    pub screen_colors: Vec<ScreenColors>,
+    /// The hours "Do not disturb" turns itself on for.
+    pub quiet_schedule: Option<NightSchedule>,
+    /// "Do not disturb" also while an app fills the screen.
+    pub quiet_fullscreen: bool,
+    /// Apps that show banners even then.
+    pub loud_apps: Vec<String>,
+    /// Apps whose banners make no sound.
+    pub silent_apps: Vec<String>,
     /// Where wallpapers are picked from; empty: Windows' own.
     pub wallpaper_folders: Vec<String>,
     /// Change the wallpaper by itself every so many seconds.
@@ -312,6 +392,11 @@ impl Default for Settings {
             night_on: false,
             night_warmth: 50,
             night_schedule: None,
+            screen_colors: Vec::new(),
+            quiet_schedule: None,
+            quiet_fullscreen: false,
+            loud_apps: Vec::new(),
+            silent_apps: Vec::new(),
             wallpaper_folders: Vec::new(),
             wallpaper_rotate: false,
             wallpaper_seconds: 600,
@@ -389,6 +474,12 @@ fn parse_bool(v: &str) -> Option<bool> {
 
 fn percent(v: &str) -> Option<u8> {
     v.parse::<u8>().ok().filter(|n| *n <= 100)
+}
+
+/// "one; two".
+fn ids(v: &str) -> Vec<String> {
+    let ids = v.split(';').map(str::trim).filter(|a| !a.is_empty());
+    ids.map(String::from).collect()
 }
 
 /// "#1A2B3C", with or without the "#".
@@ -480,8 +571,30 @@ impl Settings {
                 "glass.color" => parse_color(v).map(|c| s.glass_color = Some(c)).is_some(),
                 "notify.quiet" => parse_bool(v).map(|b| s.quiet = b).is_some(),
                 "notify.quiet_apps" => {
-                    let ids = v.split(';').map(str::trim).filter(|a| !a.is_empty());
-                    s.quiet_apps = ids.map(String::from).collect();
+                    s.quiet_apps = ids(v);
+                    true
+                }
+                "notify.quiet_hours" if v == "never" => {
+                    s.quiet_schedule = None;
+                    true
+                }
+                "notify.quiet_hours" => NightSchedule::parse(v)
+                    .map(|n| s.quiet_schedule = Some(n))
+                    .is_some(),
+                "notify.quiet_fullscreen" => {
+                    parse_bool(v).map(|b| s.quiet_fullscreen = b).is_some()
+                }
+                "notify.loud_apps" => {
+                    s.loud_apps = ids(v);
+                    true
+                }
+                "notify.silent_apps" => {
+                    s.silent_apps = ids(v);
+                    true
+                }
+                "display.colors" => {
+                    let all = v.split(';').map(str::trim).filter(|c| !c.is_empty());
+                    s.screen_colors = all.filter_map(ScreenColors::parse).collect();
                     true
                 }
                 "files.show_hidden" => parse_bool(v).map(|b| s.files_show_hidden = b).is_some(),
@@ -627,9 +740,25 @@ impl Settings {
             self.tasks_update_ms
         );
         out.push_str(&format!("notify.quiet = {}\n", self.quiet));
-        if !self.quiet_apps.is_empty() {
-            let ids = self.quiet_apps.join("; ");
-            out.push_str(&format!("notify.quiet_apps = {ids}\n"));
+        for (k, apps) in [
+            ("notify.quiet_apps", &self.quiet_apps),
+            ("notify.loud_apps", &self.loud_apps),
+            ("notify.silent_apps", &self.silent_apps),
+        ] {
+            if !apps.is_empty() {
+                out.push_str(&format!("{k} = {}\n", apps.join("; ")));
+            }
+        }
+        if self.quiet_fullscreen {
+            out.push_str("notify.quiet_fullscreen = true\n");
+        }
+        if let Some(h) = self.quiet_schedule {
+            out.push_str(&format!("notify.quiet_hours = {}\n", h.to_text()));
+        }
+        if !self.screen_colors.is_empty() {
+            let all = self.screen_colors.iter().map(ScreenColors::to_text);
+            let all: Vec<String> = all.collect();
+            out.push_str(&format!("display.colors = {}\n", all.join("; ")));
         }
         if !self.tasks_details_columns.is_empty() {
             out.push_str(&format!(
@@ -697,9 +826,23 @@ impl Settings {
         out
     }
 
-    /// Whether a notification of the app with this id shows a banner.
-    pub fn banner_from(&self, app_id: &str) -> bool {
-        !self.quiet && !self.quiet_apps.iter().any(|a| a == app_id)
+    /// "Do not disturb" is on at this minute of the day.
+    pub fn quiet_at(&self, minute: u16) -> bool {
+        let hours = self
+            .quiet_schedule
+            .is_some_and(|NightSchedule((from, to))| match from <= to {
+                true => (from..to).contains(&minute),
+                false => minute >= from || minute < to,
+            });
+        self.quiet || hours
+    }
+
+    /// Whether a notification of the app with this id shows a banner, at this minute of the
+    /// day, and where an app may fill the screen.
+    pub fn banner_from(&self, app_id: &str, minute: u16, fullscreen: bool) -> bool {
+        let among = |apps: &[String]| apps.iter().any(|a| a == app_id);
+        let quiet = self.quiet_at(minute) || (fullscreen && self.quiet_fullscreen);
+        !among(&self.quiet_apps) && (among(&self.loud_apps) || !quiet)
     }
 
     pub fn path() -> Option<PathBuf> {
@@ -758,10 +901,38 @@ mod tests {
         assert!(s.aero_glass);
         let (s, problems) = Settings::parse("notify.quiet_apps = A.b!App; C\n");
         assert_eq!(s.quiet_apps, ["A.b!App", "C"]);
-        assert!(!s.banner_from("C") && s.banner_from("D"));
+        assert!(!s.banner_from("C", 0, false) && s.banner_from("D", 0, true));
         assert_eq!(Settings::parse(&s.to_text()), (s, problems));
         let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
         assert_eq!((s.glass_effect, s.glass_tint), (GlassEffect::Frosted, 50));
+    }
+
+    #[test]
+    fn quiet_hours_let_some_apps_through() {
+        let (s, problems) = Settings::parse(
+            "notify.quiet_hours = 22:00-07:00\nnotify.loud_apps = Alarm; Mom\n\
+             notify.silent_apps = Chat\n",
+        );
+        assert!(problems.is_empty());
+        assert!(s.quiet_at(23 * 60) && s.quiet_at(0) && !s.quiet_at(7 * 60));
+        assert!(!s.banner_from("Chat", 0, false) && s.banner_from("Alarm", 0, true));
+        assert!(s.banner_from("Chat", 12 * 60, false));
+        assert!(s.banner_from("Chat", 12 * 60, true));
+        let s = Settings {
+            quiet_fullscreen: true,
+            ..s
+        };
+        assert!(!s.banner_from("Chat", 12 * 60, true) && s.banner_from("Alarm", 0, true));
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
+    }
+
+    #[test]
+    fn displays_keep_their_colors() {
+        let (s, _) = Settings::parse("display.colors = A#1&2|120|-5|90|100|95|80; bad|1\n");
+        assert_eq!(s.screen_colors.len(), 1);
+        assert_eq!(s.screen_colors[0].gains, [100, 95, 80]);
+        assert!(!s.screen_colors[0].plain() && ScreenColors::of("x").plain());
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
     }
 
     #[test]

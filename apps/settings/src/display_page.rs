@@ -2,22 +2,28 @@
 //! resolution, refresh rate, orientation, scale (read only), main display and HDR.
 //!
 //! A change of mode, orientation or main display takes effect at once and must be confirmed:
-//! a banner counts down from [`KEEP_SECONDS`] and the old setting comes back unless the user
+//! a banner counts down from 15 seconds and the old setting comes back unless the user
 //! clicks "Keep changes", as in Windows, so a mode the monitor cannot show never leaves the
 //! user with a black screen. HDR needs no countdown (the picture stays visible either way).
 //!
-//! PARTIAL: scale cannot be changed here (Windows has no documented API for it); the row
-//! opens Windows Settings. Night light and color profiles are links too.
+//! PARTIAL: scale cannot be changed here (Windows has no documented API for it). Below, what
+//! else there is to a display ([`crate::display_more`]); colors that are tried out there are
+//! counted down for in the same way.
 
-use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextLook, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER};
 use crow_theme::{ACCENT, AMBER, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, TEXT};
+use crow_win32::Win;
 use crow_win32::display::{self, Mode, Orientation, Output, Project};
 
-use crate::page::Act;
+use crate::display_more::{CONTRASTS, More, Open};
+use crate::page::{Act, ListPage, Note, Page};
 
 /// Seconds before an unconfirmed change is undone.
-pub const KEEP_SECONDS: u32 = 15;
+const KEEP: Duration = Duration::from_secs(15);
 
 const ROW_H: f32 = 64.0;
 const GAP: f32 = 8.0;
@@ -26,20 +32,20 @@ const PICTURE_H: f32 = 190.0;
 const PILL_H: f32 = 32.0;
 const BANNER_H: f32 = 72.0;
 
-pub const LINKS: [(&str, Act); 3] = [
+const LINKS: [(&str, Act); 3] = [
     ("Night light", Act::Go(crate::SEC_NIGHT)),
-    ("Sharper text (ClearType)", Act::Run("cttune.exe")),
-    ("Color profiles", Act::Run("colorcpl.exe")),
+    ("Text size", Act::Go(crate::SEC_ACCESS)),
+    ("Gaming & graphics", Act::Go(crate::SEC_GAMING)),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum List {
+enum List {
     Sizes,
     Rates,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Hit {
+enum Hit {
     Select(usize),
     Expand(List),
     Size(usize),
@@ -52,6 +58,65 @@ pub enum Hit {
     Link(usize),
     Keep,
     Revert,
+    /// A text sample.
+    Sample(usize),
+    /// Something below.
+    More(usize),
+}
+
+const MORE: usize = 1_000_000;
+
+impl Hit {
+    /// As a page's number of it.
+    fn code(self) -> usize {
+        let place = |all: &[Orientation], o| all.iter().position(|x| *x == o).unwrap_or(0);
+        match self {
+            Hit::Expand(List::Sizes) => 1,
+            Hit::Expand(List::Rates) => 2,
+            Hit::Scale => 3,
+            Hit::MakePrimary => 4,
+            Hit::Hdr => 5,
+            Hit::Keep => 6,
+            Hit::Revert => 7,
+            Hit::Select(i) => 1000 + i,
+            Hit::Size(i) => 2000 + i,
+            Hit::Orient(o) => 3000 + place(&Orientation::ALL, o),
+            Hit::Project(p) => 4000 + Project::ALL.iter().position(|x| *x == p).unwrap_or(0),
+            Hit::Link(i) => 5000 + i,
+            Hit::Sample(i) => 6000 + i,
+            Hit::Rate(hz) => 100_000 + hz as usize,
+            Hit::More(i) => MORE + i,
+        }
+    }
+
+    fn of(code: usize) -> Option<Self> {
+        if let Some(i) = code.checked_sub(MORE) {
+            return Some(Hit::More(i));
+        }
+        if let Some(hz) = code.checked_sub(100_000) {
+            return Some(Hit::Rate(hz as u32));
+        }
+        let i = code % 1000;
+        Some(match code / 1000 {
+            0 => match i {
+                1 => Hit::Expand(List::Sizes),
+                2 => Hit::Expand(List::Rates),
+                3 => Hit::Scale,
+                4 => Hit::MakePrimary,
+                5 => Hit::Hdr,
+                6 => Hit::Keep,
+                7 => Hit::Revert,
+                _ => return None,
+            },
+            1 => Hit::Select(i),
+            2 => Hit::Size(i),
+            3 => Hit::Orient(*Orientation::ALL.get(i)?),
+            4 => Hit::Project(*Project::ALL.get(i)?),
+            5 => Hit::Link(i),
+            6 => Hit::Sample(i),
+            _ => return None,
+        })
+    }
 }
 
 /// How to put things back if the user does not keep a change.
@@ -69,8 +134,24 @@ enum Undo {
 }
 
 struct Pending {
-    undo: Undo,
-    left: u32,
+    /// Besides the colors that are tried out, if they are.
+    undo: Option<Undo>,
+    until: Instant,
+}
+
+impl Pending {
+    fn of(undo: Undo) -> Self {
+        Self {
+            undo: Some(undo),
+            until: Instant::now() + KEEP,
+        }
+    }
+
+    /// Seconds left.
+    fn left(&self) -> u64 {
+        let left = self.until.saturating_duration_since(Instant::now());
+        left.as_secs_f32().ceil() as u64
+    }
 }
 
 struct Styles {
@@ -82,6 +163,7 @@ struct Styles {
     number: TextStyle,
     glyph: TextStyle,
     button: TextStyle,
+    sample: TextStyle,
 }
 
 pub struct DisplayPage {
@@ -92,7 +174,14 @@ pub struct DisplayPage {
     /// How more than one display is used.
     project: Option<Project>,
     st: Styles,
+    more: ListPage<More>,
+    win: Option<Win>,
+    /// The text samples, and what they were made for.
+    samples: RefCell<Option<(SampleKey, Vec<Image>)>>,
 }
+
+/// ClearType, its order, the size in hundredths and the scale in percent.
+type SampleKey = (bool, bool, (i32, i32), u32);
 
 /// Rectangles of everything on the page, from one layout pass.
 struct Layout {
@@ -109,6 +198,9 @@ struct Layout {
     project_pills: Vec<(Project, Rect)>,
     primary_row: Rect,
     hdr_row: Rect,
+    /// The card with pictures, when something needs one.
+    card: Option<Rect>,
+    more: Rect,
     links: Vec<Rect>,
     heads: Vec<(f32, &'static str)>,
     bottom: f32,
@@ -118,7 +210,7 @@ fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-pub fn orientation_label(o: Orientation) -> &'static str {
+fn orientation_label(o: Orientation) -> &'static str {
     match o {
         Orientation::Landscape => "Landscape",
         Orientation::Portrait => "Portrait",
@@ -165,7 +257,7 @@ fn aspect(w: u32, h: u32) -> Option<&'static str> {
 }
 
 impl DisplayPage {
-    pub fn new(r: &Renderer) -> crow_render::Result<Self> {
+    pub fn new(r: &Renderer, win: Option<Win>) -> crow_render::Result<Self> {
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         let mut p = Self {
             outputs: Vec::new(),
@@ -182,29 +274,51 @@ impl DisplayPage {
                 number: r.text_style(FONT_DISPLAY, 28.0, S, Align::Center)?,
                 glyph: r.text_style(FONT_ICONS, 12.0, N, Align::Center)?,
                 button: r.text_style(FONT, 12.0, S, Align::Center)?,
+                sample: r.text_style(FONT, 12.0, N, Align::Leading)?.wrapped()?,
             },
+            more: ListPage::new(r, More::new(win))?,
+            win,
+            samples: RefCell::new(None),
         };
-        p.refresh();
+        p.read();
         Ok(p)
     }
 
     /// Reads the displays again, keeping the chosen one when it is still there.
-    pub fn refresh(&mut self) {
+    fn read(&mut self) {
         let keep = self.outputs.get(self.selected).map(|o| o.device.clone());
         self.outputs = display::outputs();
         self.project = display::project();
         self.selected = keep
             .and_then(|d| self.outputs.iter().position(|o| o.device == d))
             .unwrap_or(0);
+        self.chosen();
+    }
+
+    /// Tells what is below which display it is about.
+    fn chosen(&mut self) {
+        if let Some(o) = self.outputs.get(self.selected) {
+            self.more.source.choose(&o.device);
+        }
+        self.more.reload();
     }
 
     fn output(&self) -> Option<&Output> {
         self.outputs.get(self.selected)
     }
 
-    /// Whether a change is waiting to be kept (the window runs a one-second timer meanwhile).
-    pub fn counting(&self) -> bool {
-        self.pending.is_some()
+    /// After anything: colors may be tried out now, and a change that waits to be kept is
+    /// counted down for.
+    fn count(&mut self) {
+        if self.more.source.tried && self.pending.is_none() {
+            self.pending = Some(Pending {
+                undo: None,
+                until: Instant::now() + KEEP,
+            });
+        }
+        if let (Some(_), Some(win)) = (&self.pending, self.win) {
+            win.set_timer(crate::TIMER_PAGE, 1000);
+        }
     }
 
     fn sizes(&self) -> Vec<(u32, u32)> {
@@ -308,6 +422,9 @@ impl DisplayPage {
         y += ROW_H + GAP;
         let hdr_row = Rect::new(area.x, y, area.w, ROW_H);
         y += ROW_H + GAP;
+        let more = Rect::new(area.x, y, area.w, area.h);
+        let card = self.more.room(more);
+        y += self.more.height(more);
         heads.push((y, "Related settings"));
         y += HEAD;
         let lw = (area.w - 2.0 * 8.0) / 3.0;
@@ -329,6 +446,8 @@ impl DisplayPage {
             project_pills,
             primary_row,
             hdr_row,
+            card,
+            more,
             links,
             heads,
             bottom: y,
@@ -406,13 +525,29 @@ impl DisplayPage {
         )
     }
 
-    pub fn content_height(&self, area: Rect) -> f32 {
-        self.layout(area).bottom - area.y
+    /// The text samples in their card.
+    fn sample_rects(card: Rect) -> Vec<Rect> {
+        let (w, h) = ((card.w - 4.0 * 10.0) / 3.0, (card.h - 3.0 * 10.0) / 2.0);
+        (0..CONTRASTS.len())
+            .map(|i| {
+                let (row, col) = ((i / 3) as f32, (i % 3) as f32);
+                let x = card.x + 10.0 + col * (w + 10.0);
+                // On whole pixels of most displays: what blurs a sample is no sample.
+                Rect::new(
+                    x.round(),
+                    (card.y + 10.0 + row * (h + 10.0)).round(),
+                    w.floor(),
+                    h.floor(),
+                )
+            })
+            .collect()
     }
 
-    /// `area` is the scrolled page area; `fixed` the unscrolled one (the banner stays put).
-    pub fn hit(&self, area: Rect, fixed: Rect, x: f32, y: f32) -> Option<Hit> {
+    /// `area` is the scrolled page area; the banner stays at the top of the page's part of
+    /// the window, however it is scrolled.
+    fn find(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
         if self.pending.is_some() {
+            let fixed = Rect::new(area.x, crate::PAGE_Y, area.w, area.h);
             let (b, keep, revert) = Self::banner(fixed);
             if keep.contains(x, y) {
                 return Some(Hit::Keep);
@@ -455,11 +590,20 @@ impl DisplayPage {
         if l.hdr_row.contains(x, y) {
             return Some(Hit::Hdr);
         }
-        l.links.iter().position(|r| r.contains(x, y)).map(Hit::Link)
+        if let (Open::Text, Some(card)) = (self.more.source.open, l.card) {
+            let all = Self::sample_rects(card);
+            if let Some(i) = all.iter().position(|r| r.contains(x, y)) {
+                return Some(Hit::Sample(i));
+            }
+        }
+        if let Some(i) = l.links.iter().position(|r| r.contains(x, y)) {
+            return Some(Hit::Link(i));
+        }
+        self.more.hit(l.more, x, y).map(Hit::More)
     }
 
     /// Applies a click; returns a message to show (text, is error), if any.
-    pub fn apply(&mut self, hit: Hit) -> Option<(String, bool)> {
+    fn apply(&mut self, hit: Hit) -> Option<(String, bool)> {
         let err =
             |what: &str, e: crow_win32::Error| Some((format!("{what}: {}", e.message()), true));
         match hit {
@@ -467,6 +611,7 @@ impl DisplayPage {
                 if i < self.outputs.len() && i != self.selected {
                     self.selected = i;
                     self.expanded = None;
+                    self.chosen();
                 }
                 None
             }
@@ -521,13 +666,10 @@ impl DisplayPage {
                 }
                 let before = self.project;
                 let r = display::set_project(p);
-                self.refresh();
+                self.read();
                 match (r, before) {
                     (Ok(()), Some(before)) => {
-                        self.pending = Some(Pending {
-                            undo: Undo::Project(before),
-                            left: KEEP_SECONDS,
-                        });
+                        self.pending = Some(Pending::of(Undo::Project(before)));
                         None
                     }
                     (Ok(()), None) => None,
@@ -541,13 +683,10 @@ impl DisplayPage {
                 }
                 let old = self.outputs.iter().find(|x| x.primary)?.device.clone();
                 let r = display::set_primary(&o.device);
-                self.refresh();
+                self.read();
                 match r {
                     Ok(()) => {
-                        self.pending = Some(Pending {
-                            undo: Undo::Primary { device: old },
-                            left: KEEP_SECONDS,
-                        });
+                        self.pending = Some(Pending::of(Undo::Primary { device: old }));
                         None
                     }
                     Err(e) => err("Can't change the main display", e),
@@ -560,13 +699,18 @@ impl DisplayPage {
                     return Some(("This display does not support HDR.".into(), true));
                 }
                 let r = display::set_hdr(&hdr, !hdr.enabled);
-                self.refresh();
+                self.read();
                 r.err().and_then(|e| err("Can't change HDR", e))
             }
-            Hit::Scale | Hit::Link(_) => None, // `main` goes there
+            Hit::Scale | Hit::Link(_) | Hit::More(_) => None, // [`Page::click`] does it
+            Hit::Sample(i) => self.more.source.sample(i),
             Hit::Keep => {
                 self.pending = None;
-                Some(("Kept the new display settings.".into(), false))
+                let note = match self.more.source.tried {
+                    true => self.more.source.keep_colors(),
+                    false => None,
+                };
+                note.or(Some(("Kept the new display settings.".into(), false)))
             }
             Hit::Revert => self.revert(),
         }
@@ -584,22 +728,17 @@ impl DisplayPage {
         // A second change while one is pending keeps the first undo: "Revert" goes back to
         // what was there before any of them.
         let prev = self.pending.take();
-        let undo = match &prev {
-            Some(p) => p.undo.clone(),
-            None => Undo::Mode {
-                device: o.device.clone(),
-                mode: o.current,
-                orientation: o.orientation,
-            },
-        };
+        let undo = prev.as_ref().and_then(|p| p.undo.clone());
+        let undo = undo.unwrap_or_else(|| Undo::Mode {
+            device: o.device.clone(),
+            mode: o.current,
+            orientation: o.orientation,
+        });
         let r = display::set_mode(&o.device, mode, orientation);
-        self.refresh();
+        self.read();
         match r {
             Ok(()) => {
-                self.pending = Some(Pending {
-                    undo,
-                    left: KEEP_SECONDS,
-                });
+                self.pending = Some(Pending::of(undo));
                 None
             }
             Err(e) => {
@@ -611,16 +750,20 @@ impl DisplayPage {
 
     fn revert(&mut self) -> Option<(String, bool)> {
         let p = self.pending.take()?;
+        if self.more.source.tried {
+            self.more.source.revert_colors();
+        }
         let r = match &p.undo {
-            Undo::Mode {
+            None => Ok(()),
+            Some(Undo::Mode {
                 device,
                 mode,
                 orientation,
-            } => display::set_mode(device, *mode, *orientation),
-            Undo::Primary { device } => display::set_primary(device),
-            Undo::Project(p) => display::set_project(*p),
+            }) => display::set_mode(device, *mode, *orientation),
+            Some(Undo::Primary { device }) => display::set_primary(device),
+            Some(Undo::Project(p)) => display::set_project(*p),
         };
-        self.refresh();
+        self.read();
         Some(match r {
             Ok(()) => ("Went back to the previous display settings.".into(), false),
             Err(e) => (
@@ -630,24 +773,14 @@ impl DisplayPage {
         })
     }
 
-    /// One second of the countdown; at zero the change is undone.
-    pub fn tick(&mut self) -> Option<(String, bool)> {
-        let p = self.pending.as_mut()?;
-        p.left = p.left.saturating_sub(1);
-        if p.left == 0 { self.revert() } else { None }
-    }
-
     /// For `--snapshot`: a countdown and the rate list open, without changing anything.
-    pub fn demo(&mut self) {
+    fn demo(&mut self) {
         if let Some(o) = self.output() {
-            self.pending = Some(Pending {
-                undo: Undo::Mode {
-                    device: o.device.clone(),
-                    mode: o.current,
-                    orientation: o.orientation,
-                },
-                left: 12,
-            });
+            self.pending = Some(Pending::of(Undo::Mode {
+                device: o.device.clone(),
+                mode: o.current,
+                orientation: o.orientation,
+            }));
         }
         self.expanded = Some(List::Rates);
     }
@@ -702,7 +835,93 @@ impl DisplayPage {
         );
     }
 
-    pub fn draw(&self, c: &mut Canvas<'_>, area: Rect, fixed: Rect, hover: Option<Hit>) {
+    /// What to set the colors by: grays that should look alike, and ones that should not.
+    fn draw_pattern(c: &mut Canvas<'_>, card: Rect) {
+        let gray = |v: u8| Color::rgba(v, v, v, 1.0);
+        c.fill_round_rect(card, 12.0, Color::rgba(0, 0, 0, 1.0));
+        let r = card.inset(12.0, 12.0);
+        // Lines of black and white, and the gray they make together at a gamma of 2.2.
+        let big = Rect::new(r.x, r.y, r.h, r.h);
+        let mut y = big.y.round();
+        while y < big.bottom() {
+            c.fill_rect(Rect::new(big.x, y, big.w, 1.0), gray(255));
+            y += 2.0;
+        }
+        c.fill_rect(big.inset(big.w / 4.0, big.h / 4.0), gray(186));
+        // Every step from black to white, then the darkest, then the lightest.
+        let x = big.right() + 16.0;
+        let w = r.right() - x;
+        let h = (r.h - 16.0) / 3.0;
+        let row = |c: &mut Canvas<'_>, k: usize, all: &[u8]| {
+            let one = w / all.len() as f32;
+            for (i, v) in all.iter().enumerate() {
+                let y = r.y + k as f32 * (h + 8.0);
+                let (left, right) = (x + i as f32 * one, x + (i + 1) as f32 * one);
+                let (left, right) = (left.round(), right.round());
+                c.fill_rect(Rect::new(left, y, right - left, h), gray(*v));
+            }
+        };
+        let steps: Vec<u8> = (0..16).map(|i| i * 17).collect();
+        row(c, 0, &steps);
+        row(c, 1, &[0, 4, 8, 12, 16, 20, 24, 32]);
+        row(c, 2, &[255, 252, 249, 246, 242, 238, 232, 224]);
+    }
+
+    /// The text samples, drawn as Windows would draw them.
+    fn draw_samples(&self, c: &mut Canvas<'_>, r: &Renderer, card: Rect, hover: Option<Hit>) {
+        c.fill_round_rect(card, 12.0, CARD);
+        let rects = Self::sample_rects(card);
+        let Some(first) = rects.first() else { return };
+        let look = self.more.source.look;
+        let dpi = self.win.map_or(96, |w| w.dpi());
+        let scale = dpi as f32 / 96.0;
+        let key = (
+            look.cleartype,
+            look.bgr,
+            (first.w as i32, first.h as i32),
+            dpi,
+        );
+        let mut kept = self.samples.borrow_mut();
+        if kept.as_ref().is_none_or(|(k, _)| *k != key) {
+            let text = utf16(
+                "The crow sat on the fence and looked at the 24 letters below, lit by a grey morning.",
+            );
+            let ink = Color::rgba(0, 0, 0, 1.0);
+            let paper = Color::rgba(255, 255, 255, 1.0);
+            let all = CONTRASTS.iter().filter_map(|contrast| {
+                let how = TextLook {
+                    cleartype: look.cleartype,
+                    bgr: look.bgr,
+                    gamma: *contrast as f32 / 1000.0,
+                    contrast: 1.0 - (*contrast as f32 - 1000.0) / 1200.0,
+                };
+                r.text_sample((first.w, first.h), scale, paper, how, |c| {
+                    let at = Rect::new(10.0, 12.0, first.w - 20.0, first.h);
+                    c.text(&text, &self.st.sample, at, ink);
+                })
+                .ok()
+            });
+            *kept = Some((key, all.collect()));
+        }
+        let now = self.more.source.sample_now();
+        for (i, (at, img)) in rects.iter().zip(kept.iter().flat_map(|k| &k.1)).enumerate() {
+            c.image(img, *at, 1.0);
+            if i == now {
+                c.stroke_round_rect(at.inset(-2.0, -2.0), 3.0, ACCENT, 3.0);
+            } else if hover == Some(Hit::Sample(i)) {
+                c.stroke_round_rect(at.inset(-2.0, -2.0), 3.0, TEXT.with_alpha(0.6), 2.0);
+            }
+        }
+    }
+
+    fn draw_all(
+        &self,
+        c: &mut Canvas<'_>,
+        r: &Renderer,
+        area: Rect,
+        fixed: Rect,
+        hover: Option<Hit>,
+    ) {
         let l = self.layout(area);
         let Some(o) = self.output() else {
             c.text(
@@ -960,6 +1179,17 @@ impl DisplayPage {
             c.fill_ellipse(kx, sw.y + 11.0, 8.0, 8.0, TEXT);
         }
 
+        let below = match hover {
+            Some(Hit::More(h)) => Some(h),
+            _ => None,
+        };
+        self.more.draw(c, r, l.more, fixed, below);
+        match (self.more.source.open, l.card) {
+            (Open::Colors, Some(card)) => Self::draw_pattern(c, card),
+            (Open::Text, Some(card)) => self.draw_samples(c, r, card, hover),
+            _ => {}
+        }
+
         for (i, r) in l.links.iter().enumerate() {
             let bg = if hover == Some(Hit::Link(i)) {
                 CARD_HOVER
@@ -981,8 +1211,8 @@ impl DisplayPage {
                 "Keep these display settings?",
                 &format!(
                     "Going back to the previous settings in {} second{}",
-                    p.left,
-                    if p.left == 1 { "" } else { "s" }
+                    p.left(),
+                    if p.left() == 1 { "" } else { "s" }
                 ),
                 keep.x,
             );
@@ -1010,9 +1240,139 @@ impl DisplayPage {
     }
 }
 
+impl Page for DisplayPage {
+    fn refresh(&mut self) {
+        self.read();
+        self.more.refresh();
+    }
+
+    fn woke(&mut self) -> Note {
+        self.more.woke()
+    }
+
+    /// A change that waits to be kept goes on waiting on another page.
+    fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn height(&self, area: Rect) -> f32 {
+        self.layout(area).bottom - area.y
+    }
+
+    fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
+        self.find(area, x, y).map(Hit::code)
+    }
+
+    fn click(&mut self, hit: usize, win: Win) -> Note {
+        let note = match Hit::of(hit)? {
+            Hit::Link(i) => LINKS[i].1.run(win),
+            Hit::Scale => Act::Go(crate::SEC_ACCESS).run(win),
+            Hit::More(h) => self.more.click(h, win),
+            h => self.apply(h),
+        };
+        self.more.reload();
+        self.count();
+        note
+    }
+
+    fn window(&mut self, win: Win) {
+        self.win = Some(win);
+        self.more.window(win);
+    }
+
+    fn settle(&mut self) {
+        self.more.settle();
+        // CROWSHELL_SNAPSHOT_DISPLAY_DEMO: the countdown and the list of rates;
+        // CROWSHELL_SNAPSHOT_OPEN=colors, text or profiles: that part opened. Nothing changes.
+        if std::env::var_os("CROWSHELL_SNAPSHOT_DISPLAY_DEMO").is_some() {
+            self.demo();
+        }
+        self.more.source.open = match std::env::var("CROWSHELL_SNAPSHOT_OPEN").as_deref() {
+            Ok("colors") => Open::Colors,
+            Ok("text") => Open::Text,
+            Ok("profiles") => Open::Profiles,
+            _ => Open::Nothing,
+        };
+        self.more.reload();
+    }
+
+    /// The countdown; at its end the change is undone.
+    fn tick(&mut self) -> Note {
+        match &self.pending {
+            Some(p) if p.left() == 0 => {
+                let note = self.revert();
+                self.more.reload();
+                note
+            }
+            _ => None,
+        }
+    }
+
+    fn ticking(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Closing with a change still waiting counts as "Revert", as in Windows.
+    fn closing(&mut self) {
+        let _ = self.revert();
+    }
+
+    fn press(&mut self, area: Rect, x: f32, y: f32) -> bool {
+        match self.find(area, x, y) {
+            Some(Hit::More(_)) => {
+                let below = self.layout(area).more;
+                let drags = self.more.press(below, x, y);
+                self.count();
+                drags
+            }
+            _ => false,
+        }
+    }
+
+    fn drag(&mut self, area: Rect, x: f32, y: f32) {
+        self.more.drag(area, x, y);
+        self.count();
+    }
+
+    fn release(&mut self) -> Note {
+        let note = self.more.release();
+        self.count();
+        note
+    }
+
+    fn minimized(&self) {
+        self.more.minimized();
+        *self.samples.borrow_mut() = None;
+    }
+
+    fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {
+        self.draw_all(c, r, area, view, hover.and_then(Hit::of));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::aspect;
+    use super::*;
+
+    #[test]
+    fn hits_have_numbers() {
+        for h in [
+            Hit::Select(2),
+            Hit::Expand(List::Rates),
+            Hit::Size(30),
+            Hit::Rate(144),
+            Hit::Orient(Orientation::PortraitFlipped),
+            Hit::Project(Project::Extend),
+            Hit::Hdr,
+            Hit::Link(2),
+            Hit::Revert,
+            Hit::Sample(5),
+            Hit::More(0),
+        ] {
+            assert_eq!(Hit::of(h.code()), Some(h));
+        }
+        assert_eq!(Hit::of(999), None);
+    }
 
     #[test]
     fn common_aspect_ratios() {

@@ -96,6 +96,22 @@ pub struct Can {
     pub hibernate: bool,
     pub lid: bool,
     pub sleep_button: bool,
+    /// It can hibernate, whether that is on or not.
+    pub hibernates: bool,
+    /// The ways it can sleep, in words.
+    pub sleeps: Sleeps,
+}
+
+/// The ways a PC can sleep.
+/// <https://learn.microsoft.com/en-us/windows/win32/power/system-power-states>
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sleeps {
+    /// Modern Standby (S0).
+    pub modern: bool,
+    /// S1 or S2: shallow.
+    pub light: bool,
+    /// S3.
+    pub deep: bool,
 }
 
 pub fn can() -> Can {
@@ -108,6 +124,12 @@ pub fn can() -> Can {
         hibernate: c.SystemS4 != 0 && c.HiberFilePresent != 0,
         lid: c.LidPresent != 0,
         sleep_button: c.SleepButtonPresent != 0,
+        hibernates: c.SystemS4 != 0,
+        sleeps: Sleeps {
+            modern: c.AoAc != 0,
+            light: c.SystemS1 != 0 || c.SystemS2 != 0,
+            deep: c.SystemS3 != 0,
+        },
     }
 }
 
@@ -197,7 +219,7 @@ pub fn display_on(m: &crate::Msg) -> Option<bool> {
     (s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE).then_some(s.Data[0] != 0)
 }
 
-fn active_guid() -> Option<GUID> {
+pub(crate) fn active_guid() -> Option<GUID> {
     let mut p: *mut GUID = core::ptr::null_mut();
     // SAFETY: on success `p` is a LocalAlloc'd GUID, read once and freed once.
     unsafe {

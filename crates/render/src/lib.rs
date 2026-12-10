@@ -70,7 +70,7 @@ pub use layout::TextLayout;
 pub use mono::MonoFont;
 pub use outline::Shape;
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
-pub use raster::{Pen, Raster};
+pub use raster::{Pen, Raster, TextLook};
 pub use surface::Surface;
 pub use text::TextBlock;
 pub use windows::Win32::Graphics::DirectWrite::{

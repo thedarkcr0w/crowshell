@@ -16,8 +16,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINE_JOIN_MITER,
     D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory,
-    ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_PIXEL_GEOMETRY_BGR, DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_DEFAULT,
 };
 use windows::Win32::Graphics::Imaging::{
     GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
@@ -47,6 +50,19 @@ pub struct Raster {
     /// Goes up with every change.
     changes: Cell<u64>,
     shown: RefCell<Option<(u64, ID2D1Bitmap)>>,
+}
+
+/// How text is smoothed in [`Renderer::text_sample`].
+#[derive(Clone, Copy, Debug)]
+pub struct TextLook {
+    /// With the colored parts of each dot.
+    pub cleartype: bool,
+    /// They are blue, green, red instead of the other way round.
+    pub bgr: bool,
+    /// 1 (darker) to 2.2 (lighter).
+    pub gamma: f32,
+    /// 0 to 1: how much stronger thin strokes get.
+    pub contrast: f32,
 }
 
 fn join(a: PxRect, b: PxRect) -> PxRect {
@@ -135,6 +151,64 @@ impl Renderer {
             let mut canvas = Canvas::new(&rt, &brush, next_target_id(), (w, h));
             rt.BeginDraw();
             canvas.clear(Color::TRANSPARENT);
+            f(&mut canvas);
+            rt.EndDraw(None, None)?;
+            Ok(Image::new(bitmap, dpi))
+        }
+    }
+
+    /// As [`Renderer::picture`], on a plain color, with text smoothed as `look` says: to show
+    /// what a choice would look like.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritefactory-createcustomrenderingparams>
+    pub fn text_sample(
+        &self,
+        (w, h): (f32, f32),
+        scale: f32,
+        back: Color,
+        look: TextLook,
+        f: impl FnOnce(&mut Canvas<'_>),
+    ) -> Result<Image> {
+        let wic = self.wic()?;
+        let px = |v: f32| ((v * scale).ceil() as u32).max(1);
+        // SAFETY: as in `picture`; the rendering parameters outlive the drawing.
+        unsafe {
+            let bitmap = wic.CreateBitmap(
+                px(w),
+                px(h),
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?;
+            let dpi = 96.0 * scale;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: premultiplied_bgra(),
+                dpiX: dpi,
+                dpiY: dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let rt = self.d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
+            let (mode, level) = match look.cleartype {
+                true => (D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, 1.0),
+                false => (D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, 0.0),
+            };
+            let order = match look.bgr {
+                true => DWRITE_PIXEL_GEOMETRY_BGR,
+                false => DWRITE_PIXEL_GEOMETRY_RGB,
+            };
+            let params = self.dwrite.CreateCustomRenderingParams(
+                look.gamma,
+                look.contrast,
+                level,
+                order,
+                DWRITE_RENDERING_MODE_DEFAULT,
+            )?;
+            rt.SetTextAntialiasMode(mode);
+            rt.SetTextRenderingParams(&params);
+            let brush = rt.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?;
+            let mut canvas = Canvas::new(&rt, &brush, next_target_id(), (w, h));
+            rt.BeginDraw();
+            canvas.clear(back);
             f(&mut canvas);
             rt.EndDraw(None, None)?;
             Ok(Image::new(bitmap, dpi))

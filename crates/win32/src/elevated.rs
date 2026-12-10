@@ -107,6 +107,28 @@ pub(crate) fn start(program: &str, args: &str) -> crate::Result<Started> {
     }
 }
 
+/// `arg` as one argument of a command line, whatever is in it.
+/// <https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments>
+pub fn quoted(arg: &str) -> String {
+    let mut out = String::from('"');
+    let mut slashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                // The backslashes before a quote count, and the quote needs one.
+                out.extend(std::iter::repeat_n('\\', slashes + 1));
+                slashes = 0;
+            }
+            _ => slashes = 0,
+        }
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n('\\', slashes));
+    out.push('"');
+    out
+}
+
 const PIPE: &str = r"\\.\pipe\crowshell-";
 
 /// Runs this program as an administrator to read something: `args` is given the name of a
@@ -257,6 +279,9 @@ mod tests {
         assert_eq!(code_of(&Ok(())), 0);
         let denied: crate::Result<()> = Err(WIN32_ERROR(5).to_hresult().into());
         assert_eq!(code_of(&denied), 5);
+        assert_eq!(quoted("a b"), r#""a b""#);
+        assert_eq!(quoted(r#"a"b\"#), r#""a\"b\\""#);
+        assert_eq!(quoted(r#"a\"b"#), r#""a\\\"b""#);
         assert_eq!(error_of(5).unwrap_err().code(), WIN32_ERROR(5).to_hresult());
         assert!(
             system32("netsh.exe")

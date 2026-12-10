@@ -309,6 +309,11 @@ pub fn details(id: &str) -> crate::Result<Details> {
     })
 }
 
+/// Whether there is a device of this id now.
+pub fn is_there(id: &str) -> bool {
+    locate(id, CM_LOCATE_DEVNODE_NORMAL).is_ok()
+}
+
 /// Looks for devices that were plugged in without Windows noticing.
 pub fn rescan() -> crate::Result<()> {
     let mut root = 0u32;

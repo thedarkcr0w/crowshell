@@ -79,6 +79,19 @@ fn handles() -> Vec<HMONITOR> {
     handles
 }
 
+/// Every display with its device's name (`\\.\DISPLAY1`).
+pub(crate) fn by_device() -> Vec<(HMONITOR, String)> {
+    let all = handles().into_iter();
+    all.filter_map(|h| Some((h, names(h)?.1))).collect()
+}
+
+/// The main display's device.
+pub(crate) fn primary_device() -> Option<String> {
+    // SAFETY: plain value arguments; DEFAULTTOPRIMARY always returns a monitor.
+    let h = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    Some(names(h)?.1)
+}
+
 /// A display, with a name that stays the same when displays come and go.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Named {
@@ -88,45 +101,12 @@ pub struct Named {
 }
 
 /// Every display with its name, the primary one first.
-/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumdisplaydevicesw>
-/// (with `EDD_GET_DEVICE_INTERFACE_NAME` the monitor's `DeviceID` is its device interface
-/// name: "DISPLAY", model, port and a GUID, between number signs)
 pub fn named() -> Vec<Named> {
-    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW, MONITORINFOEXW};
-    use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
-    use windows::core::PCWSTR;
-    let text = |b: &[u16]| {
-        let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-        String::from_utf16_lossy(&b[..n])
-    };
     let mut v: Vec<Named> = handles()
         .into_iter()
         .filter_map(|h| {
             let (rects, primary) = rects(h)?;
-            let mut mi = MONITORINFOEXW::default();
-            mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-            let mut dd = DISPLAY_DEVICEW {
-                cb: size_of::<DISPLAY_DEVICEW>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: both structures have their size set and outlive the calls; a
-            // MONITORINFOEXW starts with the MONITORINFO the first one takes.
-            let found = unsafe {
-                GetMonitorInfoW(h, (&mut mi as *mut MONITORINFOEXW).cast()).as_bool()
-                    && EnumDisplayDevicesW(
-                        PCWSTR(mi.szDevice.as_ptr()),
-                        0,
-                        &mut dd,
-                        EDD_GET_DEVICE_INTERFACE_NAME,
-                    )
-                    .as_bool()
-            };
-            let id = text(&dd.DeviceID);
-            let part: Vec<&str> = id.split('#').collect();
-            let name = match part[..] {
-                [_, model, port, _] if found => format!("{model}#{port}"),
-                _ => text(&mi.szDevice),
-            };
+            let (name, _) = names(h)?;
             Some(Named {
                 name,
                 rects,
@@ -136,6 +116,50 @@ pub fn named() -> Vec<Named> {
         .collect();
     v.sort_by_key(|m| (!m.primary, m.rects.monitor.left, m.rects.monitor.top));
     v
+}
+
+/// Every display's name that stays the same, and its device's ("DISPLAY1", with Windows'
+/// prefix).
+pub fn devices() -> Vec<(String, String)> {
+    handles().into_iter().filter_map(names).collect()
+}
+
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumdisplaydevicesw>
+/// (with `EDD_GET_DEVICE_INTERFACE_NAME` the monitor's `DeviceID` is its device interface
+/// name: "DISPLAY", model, port and a GUID, between number signs)
+fn names(h: HMONITOR) -> Option<(String, String)> {
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW, MONITORINFOEXW};
+    use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
+    use windows::core::PCWSTR;
+    let text = |b: &[u16]| {
+        let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        String::from_utf16_lossy(&b[..n])
+    };
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut dd = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: both structures have their size set and outlive the calls; a
+    // MONITORINFOEXW starts with the MONITORINFO the first one takes.
+    let found = unsafe {
+        GetMonitorInfoW(h, (&mut mi as *mut MONITORINFOEXW).cast()).as_bool()
+            && EnumDisplayDevicesW(
+                PCWSTR(mi.szDevice.as_ptr()),
+                0,
+                &mut dd,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+            .as_bool()
+    };
+    let id = text(&dd.DeviceID);
+    let part: Vec<&str> = id.split('#').collect();
+    let name = match part[..] {
+        [_, model, port, _] if found => format!("{model}#{port}"),
+        _ => text(&mi.szDevice),
+    };
+    Some((name, text(&mi.szDevice)))
 }
 
 /// The display a window is on (or nearest to).

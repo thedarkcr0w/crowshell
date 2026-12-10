@@ -161,8 +161,60 @@ pub fn set(key: &str, auto_dst: bool) -> crate::Result<()> {
     unsafe { SetDynamicTimeZoneInformation(&z) }
 }
 
+// --- The internet's time ----------------------------------------------------------------------
+
+/// Where the clock is set from.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Source {
+    /// Not from anywhere.
+    Nowhere,
+    /// The domain the PC belongs to.
+    Domain,
+    /// A time server of the internet.
+    Server(String),
+}
+
+/// Where Windows' time service sets the clock from; `None` when it doesn't say.
+/// <https://learn.microsoft.com/en-us/windows-server/networking/windows-time-service/windows-time-service-tools-and-settings>
+/// (`Type` and `NtpServer` of the service's parameters)
+pub fn source() -> Option<Source> {
+    use crate::registry::{Key, Root, value};
+    let key = Key::new(
+        Root::LocalMachine,
+        r"SYSTEM\CurrentControlSet\Services\W32Time\Parameters",
+    );
+    let text = |name| Some(value(&key, name).ok()??.text());
+    Some(match text("Type")?.to_uppercase().as_str() {
+        "NOSYNC" => Source::Nowhere,
+        "NT5DS" => Source::Domain,
+        _ => Source::Server(first_server(&text("NtpServer")?).into()),
+    })
+}
+
+/// "time.windows.com" of "time.windows.com,0x9 other,0x1".
+fn first_server(list: &str) -> &str {
+    let first = list.split_whitespace().next().unwrap_or_default();
+    first.split(',').next().unwrap_or_default()
+}
+
+/// Whether this can be a server's name; nothing else goes into a command line.
+pub fn is_server(name: &str) -> bool {
+    let fits = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+    !name.is_empty() && name.len() <= 253 && name.chars().all(fits) && !name.starts_with(['-', '.'])
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_the_time_server() {
+        assert_eq!(first_server("time.windows.com,0x9"), "time.windows.com");
+        assert_eq!(first_server("a.org,0x1 b.org"), "a.org");
+        assert!(is_server("pool.ntp.org") && is_server("192.168.1.1"));
+        assert!(!is_server("a b") && !is_server("") && !is_server("x\"/y") && !is_server("-x"));
+        eprintln!("{:?}", source());
+    }
     /// Reads the zones and the current one (machine dependent, changes nothing).
     #[test]
     #[ignore]

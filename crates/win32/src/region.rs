@@ -6,14 +6,26 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumdateformatsexex>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumtimeformatsex>
 //! - <https://learn.microsoft.com/en-us/windows/win32/intl/locale-information-constants>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-setusergeoname>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumsystemlocalesex>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-enumuilanguagesw>
+//! - <https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/automate-regional-language-settings>
+//!   (the answer file that says which country's formats are used, which language Windows is
+//!   shown in, and copies them: no function does these)
 
 use windows::Win32::Foundation::{LPARAM, SYSTEMTIME};
 use windows::Win32::Globalization::{
-    DATE_LONGDATE, DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, EnumDateFormatsExEx, EnumTimeFormatsEx,
-    GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, GetUserPreferredUILanguages,
-    LOCALE_IFIRSTDAYOFWEEK, LOCALE_IMEASURE, LOCALE_SCURRENCY, LOCALE_SDECIMAL, LOCALE_SLIST,
-    LOCALE_SLOCALIZEDDISPLAYNAME, LOCALE_SLONGDATE, LOCALE_SSHORTDATE, LOCALE_SSHORTTIME,
-    LOCALE_STHOUSAND, LOCALE_STIMEFORMAT, LOCALE_USER_DEFAULT, MUI_LANGUAGE_NAME, SetLocaleInfoW,
+    DATE_LONGDATE, DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, EnumDateFormatsExEx,
+    EnumSystemGeoNames, EnumSystemLocalesEx, EnumTimeFormatsEx, EnumUILanguagesW, GEO_FRIENDLYNAME,
+    GEOCLASS_NATION, GetCurrencyFormatEx, GetDateFormatEx, GetGeoInfoEx, GetLocaleInfoEx,
+    GetNumberFormatEx, GetSystemDefaultLocaleName, GetTimeFormatEx, GetUserDefaultGeoName,
+    GetUserPreferredUILanguages, LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_IDEFAULTANSICODEPAGE,
+    LOCALE_IDIGITS, LOCALE_IFIRSTDAYOFWEEK, LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ILZERO,
+    LOCALE_IMEASURE, LOCALE_INEGCURR, LOCALE_INEGNUMBER, LOCALE_IPAPERSIZE, LOCALE_S1159,
+    LOCALE_S2359, LOCALE_SCURRENCY, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLIST,
+    LOCALE_SLOCALIZEDDISPLAYNAME, LOCALE_SLONGDATE, LOCALE_SMONDECIMALSEP, LOCALE_SMONTHOUSANDSEP,
+    LOCALE_SNAME, LOCALE_SSHORTDATE, LOCALE_SSHORTTIME, LOCALE_STHOUSAND, LOCALE_STIMEFORMAT,
+    LOCALE_USER_DEFAULT, LOCALE_WINDOWS, MUI_LANGUAGE_NAME, SetLocaleInfoW, SetUserGeoName,
     TIME_FORMAT_FLAGS, TIME_NOSECONDS,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
@@ -34,7 +46,34 @@ pub enum Format {
     Thousands,
     Currency,
     List,
+    /// "3;0" for threes, "0" for none, "3;2;0" as in India.
+    Grouping,
+    /// How many digits there are after the decimal point.
+    Digits,
+    /// "1": 0.7, "0": .7.
+    LeadingZero,
+    /// "0" to "4": (1.1), -1.1, - 1.1, 1.1-, 1.1 -.
+    Negative,
+    MoneyDigits,
+    /// "0" to "3": $1.1, 1.1$, $ 1.1, 1.1 $.
+    Money,
+    /// "0" to "15", as [`NEGATIVE_MONEY`].
+    NegativeMoney,
+    MoneyDecimal,
+    MoneyThousands,
+    Am,
+    Pm,
+    /// "1" Letter, "5" Legal, "8" A3, "9" A4.
+    Paper,
+    /// "0" the week of January 1, "1" the first whole one, "2" the first of four days.
+    FirstWeek,
 }
+
+/// How negative money can be written: `$` stands for the currency.
+pub const NEGATIVE_MONEY: [&str; 16] = [
+    "($1.1)", "-$1.1", "$-1.1", "$1.1-", "(1.1$)", "-1.1$", "1.1-$", "1.1$-", "-1.1 $", "-$ 1.1",
+    "1.1 $-", "$ 1.1-", "$ -1.1", "1.1- $", "($ 1.1)", "(1.1 $)",
+];
 
 impl Format {
     fn id(self) -> u32 {
@@ -49,6 +88,19 @@ impl Format {
             Format::Thousands => LOCALE_STHOUSAND,
             Format::Currency => LOCALE_SCURRENCY,
             Format::List => LOCALE_SLIST,
+            Format::Grouping => LOCALE_SGROUPING,
+            Format::Digits => LOCALE_IDIGITS,
+            Format::LeadingZero => LOCALE_ILZERO,
+            Format::Negative => LOCALE_INEGNUMBER,
+            Format::MoneyDigits => LOCALE_ICURRDIGITS,
+            Format::Money => LOCALE_ICURRENCY,
+            Format::NegativeMoney => LOCALE_INEGCURR,
+            Format::MoneyDecimal => LOCALE_SMONDECIMALSEP,
+            Format::MoneyThousands => LOCALE_SMONTHOUSANDSEP,
+            Format::Am => LOCALE_S1159,
+            Format::Pm => LOCALE_S2359,
+            Format::Paper => LOCALE_IPAPERSIZE,
+            Format::FirstWeek => LOCALE_IFIRSTWEEKOFYEAR,
         }
     }
 }
@@ -183,9 +235,256 @@ pub fn example(f: Format, picture: &str) -> String {
     }
 }
 
+/// A number as it is written now ("-123456.789").
+pub fn number(n: &str) -> String {
+    written(n, |v, buf| {
+        // SAFETY: a NUL-terminated number; a null locale is the user's own; the buffer's
+        // length travels with it.
+        unsafe { GetNumberFormatEx(PCWSTR::null(), 0, v, None, Some(buf)) }
+    })
+}
+
+/// Money as it is written now.
+pub fn money(n: &str) -> String {
+    written(n, |v, buf| {
+        // SAFETY: as in `number`.
+        unsafe { GetCurrencyFormatEx(PCWSTR::null(), 0, v, None, Some(buf)) }
+    })
+}
+
+fn written(n: &str, f: impl Fn(PCWSTR, &mut [u16]) -> i32) -> String {
+    let v = crate::wide(n);
+    let mut buf = [0u16; 128];
+    match f(PCWSTR(v.as_ptr()), &mut buf) {
+        n if n > 0 => String::from_utf16_lossy(&buf[..n as usize - 1]),
+        _ => n.to_string(),
+    }
+}
+
+// --- Countries and languages ------------------------------------------------------------------
+
+/// Pushes the names an enumeration gives.
+fn push(name: PCWSTR, list: LPARAM) -> BOOL {
+    // SAFETY: as `one_time`.
+    unsafe { one_time(name, list) }
+}
+
+unsafe extern "system" fn one_locale(name: PCWSTR, _: u32, list: LPARAM) -> BOOL {
+    push(name, list)
+}
+
+unsafe extern "system" fn one_place(name: PCWSTR, list: LPARAM) -> BOOL {
+    push(name, list)
+}
+
+unsafe extern "system" fn one_language(name: PCWSTR, list: isize) -> BOOL {
+    push(name, LPARAM(list))
+}
+
+fn sorted(mut v: Vec<(String, String)>) -> Vec<(String, String)> {
+    v.sort_by_cached_key(|(_, n)| n.to_lowercase());
+    v
+}
+
+/// Every way to write dates and numbers that Windows knows: its code ("de-CH") and its name.
+pub fn locales() -> Vec<(String, String)> {
+    let mut v: Vec<String> = Vec::new();
+    let list = LPARAM((&mut v as *mut Vec<String>) as isize);
+    // SAFETY: the callback runs during the call only, and gets the Vec it expects.
+    let _ = unsafe { EnumSystemLocalesEx(Some(one_locale), LOCALE_WINDOWS, list, None) };
+    let named = v.into_iter().filter(|c| c.contains('-')).map(|c| {
+        let name = language_name(&c);
+        (c, name)
+    });
+    sorted(named.collect())
+}
+
+/// The code of the way that is used.
+pub fn locale() -> String {
+    info(PCWSTR::null(), LOCALE_SNAME).unwrap_or_default()
+}
+
+/// Every country: its code ("CH") and its name.
+pub fn countries() -> Vec<(String, String)> {
+    let mut v: Vec<String> = Vec::new();
+    let list = LPARAM((&mut v as *mut Vec<String>) as isize);
+    // SAFETY: as in `locales`.
+    let _ = unsafe { EnumSystemGeoNames(GEOCLASS_NATION.0 as u32, Some(one_place), list) };
+    let named = v.into_iter().filter_map(|c| {
+        let name = country_name(&c)?;
+        Some((c, name))
+    });
+    sorted(named.collect())
+}
+
+/// The name of a country by its code.
+pub fn country_name(code: &str) -> Option<String> {
+    let w = crate::wide(code);
+    let mut buf = [0u16; 128];
+    // SAFETY: a NUL-terminated code; the buffer's length travels with it.
+    let n = unsafe { GetGeoInfoEx(PCWSTR(w.as_ptr()), GEO_FRIENDLYNAME, Some(&mut buf)) };
+    (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+}
+
+/// The code of the country the user is in.
+pub fn country() -> Option<String> {
+    let mut buf = [0u16; 16];
+    // SAFETY: the buffer's length travels with it.
+    let n = unsafe { GetUserDefaultGeoName(&mut buf) };
+    (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+}
+
+pub fn set_country(code: &str) -> crate::Result<()> {
+    let w = crate::wide(code);
+    // SAFETY: a NUL-terminated code.
+    unsafe { SetUserGeoName(PCWSTR(w.as_ptr())) }
+}
+
+/// The languages Windows can be shown in on this PC.
+pub fn installed_languages() -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    let list = (&mut v as *mut Vec<String>) as isize;
+    // SAFETY: as in `locales`.
+    let _ = unsafe { EnumUILanguagesW(Some(one_language), MUI_LANGUAGE_NAME, list) };
+    v
+}
+
+/// The languages the user likes, the best one first ("de-CH").
+/// <https://learn.microsoft.com/en-us/uwp/api/windows.system.userprofile.globalizationpreferences.languages>
+pub fn liked_languages() -> Vec<String> {
+    use windows::System::UserProfile::GlobalizationPreferences;
+    GlobalizationPreferences::Languages()
+        .map(|v| v.into_iter().map(|s| s.to_string_lossy()).collect())
+        .unwrap_or_default()
+}
+
+/// The language of programs that know nothing of Unicode: its code, and the code page.
+pub fn old_programs() -> (String, String) {
+    let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
+    // SAFETY: the buffer's length travels with it.
+    let n = unsafe { GetSystemDefaultLocaleName(&mut buf) };
+    let code = String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)]);
+    let w = crate::wide(&code);
+    let page = info(PCWSTR(w.as_ptr()), LOCALE_IDEFAULTANSICODEPAGE);
+    (code, page.unwrap_or_default())
+}
+
+// --- The answer file --------------------------------------------------------------------------
+
+/// What only Windows' Region window can do.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Answer {
+    /// Dates and numbers as they are written there.
+    Locale(String),
+    /// Windows is shown in this language, from the next sign-in on.
+    Language(String),
+    /// The language of programs that know nothing of Unicode. Administrators only.
+    OldPrograms(String),
+    /// What this user has is copied to the welcome screen and to new accounts.
+    /// Administrators only.
+    Copy,
+}
+
+/// The answer file; `None` when it would hold something that is no language's code.
+fn answer_file(a: &Answer) -> Option<String> {
+    let (copy, rest) = match a {
+        Answer::Copy => (true, String::new()),
+        Answer::Locale(c) => (
+            false,
+            format!(
+                "<gs:UserLocale><gs:Locale Name=\"{c}\" SetAsCurrent=\"true\" \
+                 ResetAllSettings=\"true\"/></gs:UserLocale>"
+            ),
+        ),
+        Answer::Language(c) => (
+            false,
+            format!(
+                "<gs:MUILanguagePreferences><gs:MUILanguage Value=\"{c}\"/>\
+                 </gs:MUILanguagePreferences>"
+            ),
+        ),
+        Answer::OldPrograms(c) => (false, format!("<gs:SystemLocale Name=\"{c}\"/>")),
+    };
+    if let Answer::Locale(c) | Answer::Language(c) | Answer::OldPrograms(c) = a {
+        let fits = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        if c.is_empty() || !c.chars().all(fits) {
+            return None;
+        }
+    }
+    let copy = match copy {
+        true => " CopySettingsToDefaultUserAcct=\"true\" CopySettingsToSystemAcct=\"true\"",
+        false => "",
+    };
+    Some(format!(
+        "<gs:GlobalizationServices xmlns:gs=\"urn:longhornGlobalizationUnattend\">\
+         <gs:UserList><gs:User UserID=\"Current\"{copy}/></gs:UserList>{rest}\
+         </gs:GlobalizationServices>"
+    ))
+}
+
+/// Gives Windows' Region window an answer file, which it follows without being seen. Waits
+/// for it: worker threads only.
+pub fn answer(a: &Answer) -> crate::Result<()> {
+    use crate::elevated::{quietly, system32};
+    let failed = || crate::Error::from(windows::Win32::Foundation::E_INVALIDARG);
+    let text = answer_file(a).ok_or_else(failed)?;
+    let file = std::env::temp_dir().join(format!("crowshell-region-{}.xml", std::process::id()));
+    std::fs::write(&file, text).map_err(|_| failed())?;
+    let args = format!(
+        "shell32.dll,Control_RunDLL intl.cpl,,/f:\"{}\"",
+        file.display()
+    );
+    let r = quietly(&system32("rundll32.exe"), &args);
+    let _ = std::fs::remove_file(&file);
+    r?;
+    crate::sysparam::broadcast(w!("intl"));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_answer_files() {
+        let f = answer_file(&Answer::Locale("de-CH".into())).unwrap();
+        assert!(
+            f.contains(r#"<gs:Locale Name="de-CH" SetAsCurrent="true""#),
+            "{f}"
+        );
+        assert!(!f.contains("CopySettings"));
+        let f = answer_file(&Answer::Copy).unwrap();
+        assert!(f.contains(r#"CopySettingsToSystemAcct="true""#), "{f}");
+        assert_eq!(answer_file(&Answer::Locale("\"/>".into())), None);
+        assert_eq!(answer_file(&Answer::Language(String::new())), None);
+    }
+
+    /// Only reads.
+    #[test]
+    fn knows_countries_and_languages() {
+        assert!(locales().iter().any(|l| l.0 == "de-CH"));
+        assert!(countries().len() > 150);
+        assert!(country_name("CH").is_some());
+        assert!(!locale().is_empty() && !installed_languages().is_empty());
+        eprintln!(
+            "{:?} {:?} {:?}",
+            country(),
+            liked_languages(),
+            old_programs()
+        );
+        eprintln!("{} {}", number("-123456.789"), money("-123456.789"));
+        for f in [
+            Format::Grouping,
+            Format::Digits,
+            Format::Negative,
+            Format::NegativeMoney,
+            Format::Paper,
+            Format::Am,
+        ] {
+            assert!(get(f).is_some(), "{f:?}");
+        }
+        assert_eq!(NEGATIVE_MONEY.len(), 16);
+    }
 
     #[test]
     fn reads_the_formats() {

@@ -19,15 +19,18 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_set_advanced_color_state>
 
 use windows::Win32::Devices::Display::{
-    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
     DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_CLONE, DISPLAYCONFIG_TOPOLOGY_EXTEND,
-    DISPLAYCONFIG_TOPOLOGY_EXTERNAL, DISPLAYCONFIG_TOPOLOGY_ID, DISPLAYCONFIG_TOPOLOGY_INTERNAL,
-    DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
-    QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_CLONE,
-    SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL, SetDisplayConfig,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DISPLAYCONFIG_TOPOLOGY_CLONE, DISPLAYCONFIG_TOPOLOGY_EXTEND, DISPLAYCONFIG_TOPOLOGY_EXTERNAL,
+    DISPLAYCONFIG_TOPOLOGY_ID, DISPLAYCONFIG_TOPOLOGY_INTERNAL,
+    DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL,
+    SDC_TOPOLOGY_INTERNAL, SDC_USE_DATABASE_CURRENT, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, LUID, POINTL};
 use windows::Win32::Graphics::Gdi::{
@@ -174,6 +177,17 @@ struct PathInfo {
 }
 
 fn active_paths() -> Vec<PathInfo> {
+    query_paths()
+        .iter()
+        .map(|p| PathInfo {
+            gdi: gdi_name(p),
+            friendly: target_name(p).0,
+            hdr: hdr_of(p),
+        })
+        .collect()
+}
+
+fn query_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
     let (mut np, mut nm) = (0u32, 0u32);
     // SAFETY: out-pointers are locals.
     if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) }
@@ -199,50 +213,159 @@ fn active_paths() -> Vec<PathInfo> {
     }
     paths.truncate(np as usize);
     paths
+}
+
+/// `\\.\DISPLAY1`.
+fn gdi_name(p: &DISPLAYCONFIG_PATH_INFO) -> String {
+    let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+    src.header.adapterId = p.sourceInfo.adapterId;
+    src.header.id = p.sourceInfo.id;
+    // SAFETY: a complete request packet of the size it states.
+    match unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } {
+        0 => utf16_until_nul(&src.viewGdiDeviceName),
+        _ => String::new(),
+    }
+}
+
+/// The monitor's own name, and how it is connected.
+fn target_name(p: &DISPLAYCONFIG_PATH_INFO) -> (String, DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) {
+    let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    name.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+    name.header.adapterId = p.targetInfo.adapterId;
+    name.header.id = p.targetInfo.id;
+    // SAFETY: a complete request packet of the size it states.
+    match unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } {
+        0 => (
+            utf16_until_nul(&name.monitorFriendlyDeviceName),
+            name.outputTechnology,
+        ),
+        _ => (String::new(), p.targetInfo.outputTechnology),
+    }
+}
+
+fn hdr_of(p: &DISPLAYCONFIG_PATH_INFO) -> Option<Hdr> {
+    let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+    color.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+    color.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+    color.header.adapterId = p.targetInfo.adapterId;
+    color.header.id = p.targetInfo.id;
+    // SAFETY: a complete request packet of the size it states.
+    if unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } != 0 {
+        return None;
+    }
+    // SAFETY: the union is plain bits read as its `value`; bit 0 is advancedColorSupported and
+    // bit 1 advancedColorEnabled (documented layout).
+    let v = unsafe { color.Anonymous.value };
+    Some(Hdr {
+        supported: v & 1 != 0,
+        enabled: v & 2 != 0,
+        adapter: p.targetInfo.adapterId,
+        target: p.targetInfo.id,
+    })
+}
+
+/// What else there is to know of a display.
+#[derive(Clone, Debug)]
+pub struct About {
+    /// `\\.\DISPLAY1`.
+    pub device: String,
+    /// "HDMI".
+    pub connection: &'static str,
+    /// A laptop's own.
+    pub built_in: bool,
+    /// The exact refresh rate.
+    pub hz: f64,
+    /// HDR is on.
+    pub hdr: bool,
+    /// How bright ordinary white is in HDR, in nits.
+    pub white_nits: Option<u32>,
+    pub(crate) adapter: LUID,
+    pub(crate) source: u32,
+}
+
+/// - <https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ne-wingdi-displayconfig_video_output_technology>
+/// - <https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level>
+pub fn about() -> Vec<About> {
+    query_paths()
         .iter()
         .map(|p| {
-            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-            src.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
-            src.header.adapterId = p.sourceInfo.adapterId;
-            src.header.id = p.sourceInfo.id;
+            let (connection, built_in) = connection(target_name(p).1.0);
+            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+            white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            white.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+            white.header.adapterId = p.targetInfo.adapterId;
+            white.header.id = p.targetInfo.id;
             // SAFETY: a complete request packet of the size it states.
-            let gdi = if unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } == 0 {
-                utf16_until_nul(&src.viewGdiDeviceName)
-            } else {
-                String::new()
-            };
-            let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
-            name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-            name.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
-            name.header.adapterId = p.targetInfo.adapterId;
-            name.header.id = p.targetInfo.id;
-            // SAFETY: as above.
-            let friendly = if unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0 {
-                utf16_until_nul(&name.monitorFriendlyDeviceName)
-            } else {
-                String::new()
-            };
-            let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
-            color.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
-            color.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
-            color.header.adapterId = p.targetInfo.adapterId;
-            color.header.id = p.targetInfo.id;
-            // SAFETY: as above.
-            let hdr = (unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } == 0).then(|| {
-                // SAFETY: the union is plain bits read as its `value`; bit 0 is
-                // advancedColorSupported and bit 1 advancedColorEnabled (documented layout).
-                let v = unsafe { color.Anonymous.value };
-                Hdr {
-                    supported: v & 1 != 0,
-                    enabled: v & 2 != 0,
-                    adapter: p.targetInfo.adapterId,
-                    target: p.targetInfo.id,
-                }
-            });
-            PathInfo { gdi, friendly, hdr }
+            let said = unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0;
+            let rate = p.targetInfo.refreshRate;
+            let hdr = hdr_of(p).is_some_and(|h| h.enabled);
+            About {
+                device: gdi_name(p),
+                connection,
+                built_in,
+                hz: f64::from(rate.Numerator) / f64::from(rate.Denominator.max(1)),
+                hdr,
+                // In thousandths of 80 nits.
+                white_nits: (said && hdr).then_some(white.SDRWhiteLevel * 80 / 1000),
+                adapter: p.sourceInfo.adapterId,
+                source: p.sourceInfo.id,
+            }
         })
         .collect()
+}
+
+/// What a connection is called, and whether it is inside a laptop.
+fn connection(technology: i32) -> (&'static str, bool) {
+    match technology {
+        0 => ("VGA", false),
+        1..=3 => ("Analog TV", false),
+        4 => ("DVI", false),
+        5 => ("HDMI", false),
+        6 => ("Built in (LVDS)", true),
+        9 => ("SDI", false),
+        10 => ("DisplayPort", false),
+        11 => ("Built in (DisplayPort)", true),
+        12 => ("UDI", false),
+        13 => ("Built in (UDI)", true),
+        15 => ("Wireless (Miracast)", false),
+        16 => ("USB or network", false),
+        17 => ("Virtual", false),
+        18 => ("USB-C (DisplayPort)", false),
+        i32::MIN => ("Built in", true),
+        _ => ("Unknown", false),
+    }
+}
+
+/// The registry key of a display's monitor, by which color profiles know it.
+pub(crate) fn device_key(device: &str) -> Option<String> {
+    let w = crate::wide(device);
+    let mut dd = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a NUL-terminated name; `dd` has its size set.
+    unsafe { EnumDisplayDevicesW(PCWSTR(w.as_ptr()), 0, &mut dd, 0) }
+        .as_bool()
+        .then(|| utf16_until_nul(&dd.DeviceKey))
+        .filter(|k| !k.is_empty())
+}
+
+/// Looks for displays again, as if one had just been plugged in, and uses those there are as
+/// they were used last.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setdisplayconfig>
+pub fn detect() -> crate::Result<()> {
+    crate::devices::rescan()?;
+    let flags = SDC_APPLY | SDC_USE_DATABASE_CURRENT;
+    // SAFETY: no paths or modes: those of the database are used, as documented.
+    match unsafe { SetDisplayConfig(None, None, flags) } {
+        0 => Ok(()),
+        e => Err(windows::Win32::Foundation::WIN32_ERROR(e as u32)
+            .to_hresult()
+            .into()),
+    }
 }
 
 /// Device names ("\\\\.\\DISPLAY1") of the displays attached to the desktop.
@@ -569,6 +692,14 @@ mod tests {
         assert_eq!(sizes(&modes), [(2560, 1440), (1920, 1080), (1280, 1024)]);
         assert_eq!(rates_at(&modes, 2560, 1440), [165, 60]);
         assert!(rates_at(&modes, 800, 600).is_empty());
+    }
+
+    #[test]
+    fn says_what_displays_are() {
+        assert_eq!(super::connection(5), ("HDMI", false));
+        assert!(super::connection(i32::MIN).1 && super::connection(11).1);
+        let all = super::about();
+        assert!(all.iter().all(|a| a.hz >= 0.0));
     }
 
     #[test]

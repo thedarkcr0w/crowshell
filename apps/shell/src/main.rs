@@ -901,6 +901,7 @@ impl App {
         tricks::clean_up();
         self.apply_tricks(win);
         self.apply_desktop();
+        self.correct_colors();
         self.check_night(win);
         if self.explorer && self.settings.without_explorer {
             let since = crow_win32::session::signed_in_for().unwrap_or(CLOSE_AFTER_SIGN_IN);
@@ -908,6 +909,14 @@ impl App {
             win.set_timer(TIMER_CLOSE, wait.max(CLOSE_MS));
         }
         win.post(RELAYOUT, 0, 0);
+    }
+
+    /// Gives the displays the colors the user calibrated (Settings > Display).
+    fn correct_colors(&self) {
+        let colors = crow_ui::screens::colors(&self.settings);
+        if self.measure.is_none() && crow_win32::nightlight::correct(colors) {
+            crow_win32::nightlight::set(self.night);
+        }
     }
 
     /// Turns Night light on or off at the hours set for it, and fades to the strength it
@@ -2408,6 +2417,7 @@ impl App {
         if old.night_schedule != self.settings.night_schedule {
             self.night_hours = None;
         }
+        self.correct_colors();
         self.check_night(win);
         let rotation = |s: &Settings| (s.wallpaper_rotate, s.wallpaper_seconds);
         if rotation(&old) != rotation(&self.settings) {
@@ -3584,8 +3594,10 @@ impl WindowHandler for App {
                 }
                 // Windows put the minimized windows back on the displays it has now.
                 win.set_timer(TIMER_PARK, 10 * PARK_MS);
-                // A display that changed mode forgot its tint.
-                if m.id == WM_DISPLAYCHANGE && self.night > 0.0 {
+                // A display that changed mode forgot its colors.
+                if m.id == WM_DISPLAYCHANGE
+                    && (self.night > 0.0 || crow_win32::nightlight::corrects())
+                {
                     crow_win32::nightlight::set(self.night);
                 }
                 self.reserve(win);
@@ -4463,7 +4475,7 @@ impl WindowHandler for App {
             }
             WM_POWERBROADCAST => {
                 if m.wparam == PBT_APMRESUMEAUTOMATIC as usize {
-                    if self.night > 0.0 {
+                    if self.night > 0.0 || crow_win32::nightlight::corrects() {
                         crow_win32::nightlight::set(self.night);
                     }
                     self.update_clock(win);

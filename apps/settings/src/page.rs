@@ -59,6 +59,16 @@ pub trait Page {
     fn release(&mut self) -> Note {
         None
     }
+    /// The window's page timer (`TIMER_PAGE`, which the page set) went off.
+    fn tick(&mut self) -> Note {
+        None
+    }
+    /// The page timer goes on.
+    fn ticking(&self) -> bool {
+        false
+    }
+    /// The window closes.
+    fn closing(&mut self) {}
     /// The wheel; `true`: something on the page scrolls by itself, and the page doesn't.
     fn wheel(&mut self, _notches: f32, _area: Rect) -> bool {
         false
@@ -78,8 +88,6 @@ pub enum Act {
     Go(usize),
     /// Starts a program of Windows' that needs no Explorer.
     Run(&'static str),
-    /// Opens a page of Control Panel that needs no Explorer.
-    Panel(&'static str),
 }
 
 impl Act {
@@ -90,7 +98,6 @@ impl Act {
                 return None;
             }
             Act::Run(p) => crow_win32::shell::run(p, ""),
-            Act::Panel(p) => crow_win32::shell::control_panel(p),
         };
         r.err()
             .map(|e| (format!("Can't open it: {}", e.message()), true))
@@ -217,6 +224,20 @@ impl<T: Send + 'static> Worker<T> {
         }
         v
     }
+}
+
+/// Runs this program as an administrator for one thing (`main` knows the arguments), waits for
+/// it and says what came of it: worker threads only.
+pub fn as_administrator(args: &str, good: &str) -> Note {
+    use crow_win32::elevated;
+    let r = elevated::this()
+        .and_then(|p| elevated::run(&p, args))
+        .and_then(elevated::error_of);
+    Some(match r {
+        Ok(()) => (good.into(), false),
+        Err(e) if elevated::cancelled(&e) => ("Nothing was changed".into(), false),
+        Err(e) => (format!("It didn't work: {}", e.message()), true),
+    })
 }
 
 // --- Rows -------------------------------------------------------------------------------------
@@ -435,6 +456,36 @@ impl Field {
     }
 }
 
+/// A value to drag in a row.
+pub struct Slider {
+    /// 0 to 1.
+    pub value: f32,
+    /// What it stands for, right of it.
+    pub text: String,
+    pub id: usize,
+    pub w: f32,
+    /// Dimmed: what it sets is off.
+    pub off: bool,
+    /// Only shows how much of something there is now, such as a microphone's level.
+    pub meter: bool,
+}
+
+impl Slider {
+    /// Room for `text`.
+    const TEXT_W: f32 = 64.0;
+
+    pub fn new(value: f32, text: impl Into<String>, id: usize) -> Self {
+        Self {
+            value: value.clamp(0.0, 1.0),
+            text: text.into(),
+            id,
+            w: 200.0,
+            off: false,
+            meter: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Row {
     pub glyph: char,
@@ -448,12 +499,15 @@ pub struct Row {
     /// On or off, and what a click on it is.
     pub switch: Option<(bool, usize)>,
     pub field: Option<Field>,
+    pub slider: Option<Slider>,
     /// A line of an open list of choices: chosen or not, and what a click on it is.
     pub pick: Option<(bool, usize)>,
     /// The title is what the page is about.
     pub large: bool,
     /// The file whose icon is shown instead of the glyph.
     pub icon: Option<String>,
+    /// Only room, so high, for a page to draw in ([`ListPage::room`]).
+    pub room: f32,
 }
 
 impl Row {
@@ -462,6 +516,14 @@ impl Row {
             glyph,
             title: title.into(),
             sub: sub.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Room to draw something of the page's own in.
+    pub fn room(h: f32) -> Self {
+        Self {
+            room: h,
             ..Default::default()
         }
     }
@@ -500,6 +562,11 @@ impl Row {
         self
     }
 
+    pub fn slider(mut self, s: Slider) -> Self {
+        self.slider = Some(s);
+        self
+    }
+
     pub fn icon(mut self, file: Option<String>) -> Self {
         self.icon = file;
         self
@@ -512,6 +579,7 @@ impl Row {
 
     fn height(&self) -> f32 {
         match (&self.pick, self.detail.is_empty()) {
+            _ if self.room > 0.0 => self.room,
             (Some(_), _) => PICK_H,
             _ if self.large => LARGE_H,
             (None, true) => ROW_H,
@@ -563,6 +631,18 @@ pub trait Source {
         None
     }
     fn pasted(&mut self, _text: &str) {}
+    /// Slider `id` was dragged to `value`; `done` when it was let go there.
+    fn slide(&mut self, _id: usize, _value: f32, _done: bool) -> Note {
+        None
+    }
+    /// As [`Page::tick`].
+    fn tick(&mut self) -> Note {
+        None
+    }
+    fn ticking(&self) -> bool {
+        false
+    }
+    fn window(&mut self, _win: Win) {}
 }
 
 const HEAD_H: f32 = 34.0;
@@ -589,9 +669,11 @@ pub struct ListPage<S> {
     measure: Renderer,
     /// Icons of files, read when they are first drawn.
     icons: RefCell<HashMap<String, Option<Image>>>,
+    /// The slider being dragged: its id, where it is and how far.
+    dragged: Option<(usize, Rect, f32)>,
 }
 
-fn icon(r: &Renderer, file: &str) -> Option<Image> {
+pub fn icon(r: &Renderer, file: &str) -> Option<Image> {
     let kind = file.to_lowercase();
     if kind.ends_with(".cur") || kind.ends_with(".ani") {
         let pointer = crow_win32::pointers::load(file, 32)?;
@@ -629,6 +711,7 @@ impl<S: Source> ListPage<S> {
             button: r.text_style(FONT, 12.0, B, Align::Center)?,
             measure: r.clone(),
             icons: Default::default(),
+            dragged: None,
         };
         p.reload();
         Ok(p)
@@ -686,7 +769,19 @@ impl<S: Source> ListPage<S> {
                     left -= 8.0;
                     (fl, at)
                 });
-                f(Part::Row(row, left - 4.0), card);
+                let slider = row.slider.as_ref().map(|s| {
+                    left -= s.w + Slider::TEXT_W;
+                    let at = Rect::new(left, y, s.w, h);
+                    left -= 12.0;
+                    (s, at)
+                });
+                match row.room > 0.0 {
+                    true => f(Part::Room, card),
+                    false => f(Part::Row(row, left - 4.0), card),
+                }
+                if let Some((s, at)) = slider {
+                    f(Part::Slider(s), at);
+                }
                 if let Some((fl, at)) = field {
                     f(Part::Field(fl), at);
                 }
@@ -735,7 +830,9 @@ impl<S: Source> ListPage<S> {
                         }
                     }
                 }
+                Part::Room => {}
                 Part::Field(f) => self.draw_field(c, f, r),
+                Part::Slider(s) => self.draw_slider(c, s, r, hover == Some(s.id)),
                 Part::Switch(on, id) => {
                     let a = if hover == Some(id) { 0.24 } else { 0.16 };
                     let off = Color::rgba(255, 255, 255, a);
@@ -810,6 +907,69 @@ impl<S: Source> ListPage<S> {
         c.text(&utf16(&row.detail), &self.sub, line(51.0, 18.0), MUTED);
     }
 
+    fn draw_slider(&self, c: &mut Canvas<'_>, s: &Slider, r: Rect, hover: bool) {
+        let dragged = self.dragged.filter(|d| d.0 == s.id).map(|d| d.2);
+        let value = dragged.unwrap_or(s.value);
+        let line = Rect::new(r.x, r.y + r.h / 2.0 - 3.0, r.w, 6.0);
+        c.fill_round_rect(line, 3.0, Color::rgba(255, 255, 255, 0.16));
+        let full = Rect::new(line.x, line.y, line.w * value, line.h);
+        let color = match (s.off, s.meter) {
+            (true, _) => FAINT,
+            (_, true) => GREEN,
+            _ => ACCENT,
+        };
+        c.fill_round_rect(full, 3.0, color);
+        if !s.meter {
+            let (x, y) = (full.right(), r.y + r.h / 2.0);
+            let big = if hover || dragged.is_some() { 9.0 } else { 8.0 };
+            c.fill_ellipse(x, y, big, big, TEXT);
+            c.fill_ellipse(x, y, 4.0, 4.0, color);
+        }
+        let text = Rect::new(r.right() + 14.0, r.y, Slider::TEXT_W - 14.0, r.h);
+        let color = if s.off { FAINT } else { TEXT };
+        c.text(&utf16(&s.text), &self.sub, text, color);
+    }
+
+    /// Where the room is that a row left ([`Row::room`]).
+    pub fn room(&self, area: Rect) -> Option<Rect> {
+        let mut found = None;
+        self.lay_out(area, |part, r| {
+            if let Part::Room = part {
+                found = Some(r);
+            }
+        });
+        found
+    }
+
+    /// The slider at a point and where it is.
+    fn slider_at(&self, area: Rect, x: f32, y: f32) -> Option<(usize, Rect)> {
+        let mut found = None;
+        self.lay_out(area, |part, r| {
+            if let Part::Slider(s) = part
+                && !s.meter
+                && r.inset(-10.0, 0.0).contains(x, y)
+            {
+                found = Some((s.id, r));
+            }
+        });
+        found
+    }
+
+    /// Drags to `x`, or ends the drag.
+    fn drag_to(&mut self, x: Option<f32>) -> Note {
+        let (id, r, value) = self.dragged.as_mut()?;
+        if let Some(x) = x {
+            *value = ((x - r.x) / r.w).clamp(0.0, 1.0);
+        }
+        let (id, value) = (*id, *value);
+        if x.is_none() {
+            self.dragged = None;
+        }
+        let note = self.source.slide(id, value, x.is_none());
+        self.reload();
+        note
+    }
+
     fn draw_field(&self, c: &mut Canvas<'_>, f: &Field, r: Rect) {
         c.fill_round_rect(r, 8.0, Color::rgba(0, 0, 0, 0.25));
         if f.focus {
@@ -850,10 +1010,46 @@ enum Part<'a> {
     Row(&'a Row, f32),
     Button(&'a Button),
     Field(&'a Field),
+    Slider(&'a Slider),
     Switch(bool, usize),
+    Room,
 }
 
 impl<S: Source> Page for ListPage<S> {
+    fn window(&mut self, win: Win) {
+        self.source.window(win);
+    }
+
+    fn tick(&mut self) -> Note {
+        if !self.source.ticking() {
+            return None;
+        }
+        let note = self.source.tick();
+        self.reload();
+        note
+    }
+
+    fn ticking(&self) -> bool {
+        self.source.ticking()
+    }
+
+    fn press(&mut self, area: Rect, x: f32, y: f32) -> bool {
+        let Some((id, r)) = self.slider_at(area, x, y) else {
+            return false;
+        };
+        self.dragged = Some((id, r, 0.0));
+        self.drag_to(Some(x));
+        true
+    }
+
+    fn drag(&mut self, _: Rect, x: f32, _: f32) {
+        self.drag_to(Some(x));
+    }
+
+    fn release(&mut self) -> Note {
+        self.drag_to(None)
+    }
+
     fn minimized(&self) {
         let icons = self.icons.borrow();
         icons.values().flatten().for_each(Image::release);
@@ -893,7 +1089,10 @@ impl<S: Source> Page for ListPage<S> {
                 Part::Field(f) => found = Some(f.id),
                 Part::Switch(_, id) => found = Some(id),
                 // A row with nothing else is all switch.
-                Part::Row(row, _) if row.buttons.is_empty() && row.field.is_none() => {
+                Part::Slider(s) if !s.meter => found = Some(s.id),
+                Part::Row(row, _)
+                    if row.buttons.is_empty() && row.field.is_none() && row.slider.is_none() =>
+                {
                     found = row.switch.or(row.pick).map(|s| s.1);
                 }
                 _ => {}
