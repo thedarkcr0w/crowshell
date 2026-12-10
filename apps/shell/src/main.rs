@@ -975,6 +975,8 @@ impl App {
                 trace::mark("launcher");
                 self.accept_drops(win);
                 if self.measure.is_none() {
+                    // Not before there is a launcher for it to open.
+                    self.apply_win_key(win);
                     self.start_workers(win);
                     self.check_wallpaper(win, false);
                     use crow_win32::procs::{Priority, set_priority};
@@ -994,7 +996,6 @@ impl App {
         self.apply_tray_host(win);
         self.apply_marks(win);
         self.apply_shortcuts(win);
-        self.apply_win_key(win);
         tricks::clean_up();
         multitask::rescue();
         self.apply_tricks(win);
@@ -1346,7 +1347,9 @@ impl App {
         match (&self.win_key, want) {
             (None, true) => match crow_win32::winkey::WinKey::start(win, NOTIFY_WINKEY) {
                 Ok(k) => {
-                    k.set_fullscreen(!self.topmost);
+                    let front = crow_win32::hwnd::foreground();
+                    let full = front.and_then(monitor::fullscreen_monitor).is_some();
+                    k.set_fullscreen(full);
                     self.win_key = Some(k);
                 }
                 Err(e) => eprintln!("Windows key hook not installed: {e}"),
@@ -2818,9 +2821,7 @@ impl App {
         self.apply_shortcuts(win);
         self.refresh_tray_icons(win);
         self.refresh_language(win, false);
-        crow_win32::winkey::set_print_screen(self.settings.print_screen);
-        crow_win32::winkey::set_color_picker(self.settings.color_picker);
-        crow_win32::winkey::set_terminal(crow_config::terminal::Terminal::load().quake);
+        self.apply_win_key(win);
         self.apply_tricks(win);
         self.apply_multitask(win);
         self.apply_snapping(win);
@@ -5088,11 +5089,21 @@ impl WindowHandler for App {
                         crow_win32::nightlight::set(self.night);
                     }
                     self.update_clock(win);
+                    // Windows takes a hook away, and doesn't say so, that was too slow for
+                    // it, as anything may be just now; nothing else answers these keys.
+                    if self.win_key.take().is_some() {
+                        self.apply_win_key(win);
+                    }
                 }
                 if m.wparam == PBT_APMPOWERSTATUSCHANGE as usize {
                     self.check_plan();
                 }
                 None
+            }
+            // The user signs out: Windows ends the dock now, and the supervisor is not to take
+            // it for a crash. (`WM_QUERYENDSESSION` asks nothing: the default says yes.)
+            WM_ENDSESSION if m.wparam != 0 && self.measure.is_none() => {
+                std::process::exit(SIGNED_OUT.into())
             }
             WM_DESTROY => {
                 self.end_plans();
@@ -5338,6 +5349,8 @@ const MAX_CRASHES: usize = 3;
 
 /// Exit code of a dock that could not run. Not 1, which says that another dock is there.
 const FAILED: u8 = 3;
+/// Exit code of a dock that Windows told that the user signs out.
+const SIGNED_OUT: u8 = 4;
 /// Between attempts to start a dock that keeps crashing, when there is nothing to fall back on.
 const LAST_RESORT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -5347,18 +5360,30 @@ enum AfterExit {
     /// The user quit (0), or another dock is already running (1): stop.
     Stop,
     Restart,
+    /// Windows ended it, as the user signs out, and will end the supervisor, too; should that
+    /// be called off, it is started again.
+    SignedOut,
     /// Too many crashes in a row: restore the stock taskbar and stop.
     GiveUp,
 }
 
-/// Decides from the dock's exit code and the recent crash times (pure; unit tested).
+/// Decides from the dock's exit code, whether the user signs out, and the recent crash times
+/// (pure; unit tested).
 fn after_exit(
     code: Option<i32>,
+    signs_out: bool,
     crashes: &mut std::collections::VecDeque<std::time::Instant>,
     now: std::time::Instant,
 ) -> AfterExit {
+    /// What programs end with that Windows ends then (`DBG_TERMINATE_PROCESS`), or that can't
+    /// begin any more (`STATUS_DLL_INIT_FAILED_LOGOFF`).
+    const BY_WINDOWS: [u32; 2] = [0x4001_0004, 0xC000_026B];
     if matches!(code, Some(0 | 1)) {
         return AfterExit::Stop;
+    }
+    let ended = |c: i32| c == i32::from(SIGNED_OUT) || BY_WINDOWS.contains(&(c as u32));
+    if signs_out || code.is_some_and(ended) {
+        return AfterExit::SignedOut;
     }
     crashes.push_back(now);
     while crashes
@@ -5578,7 +5603,15 @@ fn supervise(way: Way) -> crow_win32::Result<i32> {
             as_shell::wait_for_the_end();
         }
         as_shell::wait_for_dock();
+        // The user quit that dock, and has Windows' desktop now.
+        if crow_win32::taskbar::primary().is_some() {
+            as_shell::wait_for_the_end();
+        }
         as_shell::watch();
+    }
+    // The task is left over from before CrowShell was the shell: it would get in the way.
+    if way == Way::Early && signin::is_shell() {
+        return Ok(0);
     }
     let desktop = match way {
         Way::Beside => crow_win32::taskbar::primary().is_none(),
@@ -5598,6 +5631,10 @@ fn supervise(way: Way) -> crow_win32::Result<i32> {
     };
     let mut crashes = std::collections::VecDeque::new();
     loop {
+        // Given up while it waited to start the dock again.
+        if as_shell::given_up() {
+            as_shell::wait_for_the_end();
+        }
         let mut dock = std::process::Command::new(&exe);
         if way == Way::Early && seen.is_some() {
             dock.arg(AWAIT_EXPLORER);
@@ -5621,7 +5658,15 @@ fn supervise(way: Way) -> crow_win32::Result<i32> {
                 return Ok(1);
             }
         };
-        match after_exit(code, &mut crashes, std::time::Instant::now()) {
+        let signs_out = crow_win32::session::ending();
+        match after_exit(code, signs_out, &mut crashes, std::time::Instant::now()) {
+            // Counted as a crash, it would cost CrowShell its place as the shell.
+            AfterExit::SignedOut => loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if !crow_win32::session::ending() {
+                    break;
+                }
+            },
             // To Windows, a shell that ends with 1 means to.
             AfterExit::Stop => return Ok((way == Way::Shell).into()),
             AfterExit::GiveUp if way == Way::Shell => {
@@ -6567,10 +6612,23 @@ mod tests {
 
     #[test]
     fn supervisor_restarts_crashes_but_not_quits() {
-        use super::{AfterExit, MAX_CRASHES, after_exit};
+        use super::{AfterExit, MAX_CRASHES};
         use std::time::{Duration, Instant};
+        let after_exit = |code, crashes: &mut _, t| super::after_exit(code, false, crashes, t);
         let mut crashes = std::collections::VecDeque::new();
         let t0 = Instant::now();
+        // The user signs out: no crash, however often.
+        for code in [4, 0x4001_0004, 0xC000_026B_u32 as i32] {
+            let after = after_exit(Some(code), &mut crashes, t0);
+            assert_eq!(after, AfterExit::SignedOut);
+        }
+        for code in [Some(0xC000_0142_u32 as i32), Some(3), None] {
+            let after = super::after_exit(code, true, &mut crashes, t0);
+            assert_eq!(after, AfterExit::SignedOut);
+        }
+        let quit = super::after_exit(Some(0), true, &mut crashes, t0);
+        assert_eq!(quit, AfterExit::Stop);
+        assert!(crashes.is_empty());
         assert_eq!(after_exit(Some(0), &mut crashes, t0), AfterExit::Stop);
         assert_eq!(after_exit(Some(1), &mut crashes, t0), AfterExit::Stop);
         // 0xC0000409 (abort) reads as a negative code.
