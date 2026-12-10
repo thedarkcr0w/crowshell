@@ -363,6 +363,14 @@ impl Action {
         }
     }
 
+    /// What Win and a key (with Shift) is for, where the hook doesn't hear of it.
+    pub fn for_shortcut(vk: u32, shift: bool) -> Option<Self> {
+        match shift {
+            true => Self::for_shift_key(vk),
+            false => Self::for_key(vk),
+        }
+    }
+
     /// The Win+Shift+<key> shortcuts CrowShell takes over.
     fn for_shift_key(vk: u32) -> Option<Self> {
         match vk {

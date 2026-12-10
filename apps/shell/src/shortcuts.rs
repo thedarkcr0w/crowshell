@@ -2,6 +2,10 @@
 //! one other come from the keyboard hook (`crow_win32::winkey`); those with Ctrl or Alt as
 //! well are registered with Windows here, as any program may. What another program has
 //! already is left to it.
+//!
+//! The hook hears nothing while a program that runs as an administrator is in front, so those
+//! with the Windows key and one other are registered as well: where the hook takes one,
+//! Windows never sees it.
 
 use crow_ui::menu::Entry;
 use crow_win32::display::{self, Project};
@@ -29,6 +33,17 @@ const PLAYER: i32 = 3040;
 const FILES: i32 = 3041;
 const CALCULATOR: i32 = 3042;
 const ALL: i32 = 3050;
+/// Those that are the hook's: `… + the key`, and 256 with Shift.
+const HOOKS: i32 = 3100;
+const SHIFT: i32 = 256;
+/// Their keys; those of a window that is moved are left out, since none of an
+/// administrator's may be.
+const KEYS: &[u8] = b"EIANXVQSRDMUPKBTGWC0123456789\x09\xBE\xBA\x13\xBB\xBD\x6B\x6D";
+const SHIFT_KEYS: &[u8] = b"STRMVC\x09";
+/// VK_VOLUME_MUTE, _DOWN, _UP, by themselves.
+const VOLUME_KEYS: std::ops::RangeInclusive<i32> = 0xAD..=0xAF;
+/// Ctrl+Esc.
+const START: i32 = HOOKS + 2 * SHIFT;
 
 /// Menu items: how to use the displays.
 const PROJECT: usize = 8000;
@@ -129,6 +144,22 @@ impl App {
                 (AS_ADMIN + n, s, key),
             ]);
         }
+        let w = Mods {
+            win: true,
+            ..Default::default()
+        };
+        let ws = Mods { shift: true, ..w };
+        let hooks = KEYS.iter().map(|k| (HOOKS + i32::from(*k), w, *k));
+        all.extend(hooks);
+        let hooks = SHIFT_KEYS.iter();
+        all.extend(hooks.map(|k| (HOOKS + SHIFT + i32::from(*k), ws, *k)));
+        let ctrl = Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        all.push((START, ctrl, 0x1B));
+        let volume = VOLUME_KEYS.map(|k| HotKey::register_repeating(win, HOOKS + k, k as u32));
+        self.shortcuts.keys.extend(volume.flatten());
         for (id, mods, key) in all {
             match HotKey::register(win, id, mods, u32::from(key)) {
                 Ok(k) => self.shortcuts.keys.push(k),
@@ -145,6 +176,10 @@ impl App {
     /// Whether a hotkey was one of these; then does it.
     pub(crate) fn shortcut(&mut self, win: Win, id: usize) -> bool {
         let id = id as i32;
+        if (HOOKS..=START).contains(&id) {
+            self.unheard(win, id);
+            return true;
+        }
         if !(LAST_WINDOW..ALL).contains(&id) {
             return false;
         }
@@ -191,6 +226,33 @@ impl App {
             }
         }
         true
+    }
+
+    /// A shortcut that the hook did not hear: does what it would have said, but not over a
+    /// game, which has these keys for itself.
+    fn unheard(&self, win: Win, id: i32) {
+        use crow_win32::winkey::Action;
+        if VOLUME_KEYS.contains(&(id - HOOKS)) {
+            if let Some(a) = Action::for_media_key((id - HOOKS) as u32) {
+                win.post(crate::NOTIFY_WINKEY, a.to_wparam(), 0);
+            }
+            return;
+        }
+        let front = crow_win32::hwnd::foreground();
+        let game = front.filter(|h| self.fullscreen.iter().any(|(f, _)| f == h));
+        if game.is_some_and(may_be_game) {
+            return;
+        }
+        let action = match id {
+            START => Some(Action::Launcher),
+            _ => {
+                let key = id - HOOKS;
+                Action::for_shortcut((key % SHIFT) as u32, key >= SHIFT)
+            }
+        };
+        if let Some(a) = action {
+            win.post(crate::NOTIFY_WINKEY, a.to_wparam(), 0);
+        }
     }
 
     /// Starts another instance of app `i` as an administrator (Windows asks).
@@ -359,5 +421,23 @@ impl App {
         } else if let Err(e) = crate::open_companion("crowshell-tasks.exe", "taskmgr.exe") {
             crate::failed("Tasks", &e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_that_is_registered_is_for_something() {
+        use crow_win32::winkey::{Action, set_snap};
+        set_snap(true);
+        for k in KEYS {
+            assert!(Action::for_shortcut((*k).into(), false).is_some(), "{k:#x}");
+        }
+        for k in SHIFT_KEYS {
+            assert!(Action::for_shortcut((*k).into(), true).is_some(), "{k:#x}");
+        }
+        set_snap(false);
     }
 }
