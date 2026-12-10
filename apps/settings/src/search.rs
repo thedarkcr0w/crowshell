@@ -324,7 +324,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Registry", "regedit", SEC_TOOLS),
     ("Event viewer", "eventvwr logs crashes reliability history problem reports", SEC_TOOLS),
     ("Task scheduler", "taskschd scheduled", SEC_TOOLS),
-    ("Services", "services.msc", SEC_TOOLS),
+    ("All services", "services.msc", SEC_TOOLS),
     ("Disk management", "partitions diskmgmt volumes", SEC_TOOLS),
     ("Maintenance", "automatic idle mschedexe", SEC_TOOLS),
     ("Performance Monitor", "perfmon health report counters", SEC_TOOLS),
