@@ -339,7 +339,13 @@ fn choose(how: How, before: How) -> (String, bool) {
         How::Shell => signin::take_over(&dock).and_then(|()| run(false)),
     };
     let done = match (done, how, before) {
-        (Ok(()), How::Not | How::Run | How::Shell, How::Task) => task(false),
+        // The rest is done by now, also where the user says no to this.
+        (Ok(()), How::Not | How::Run | How::Shell, How::Task) => {
+            task(false).map_err(|e| match e.is_empty() {
+                true => "the task it started by until now is still there".into(),
+                false => e,
+            })
+        }
         (r, ..) => r,
     };
     match done {

@@ -4286,6 +4286,8 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_DRAG => {
                 match &mut self.window_drag {
+                    // It went while it was dragged: nobody tells of the drag's end.
+                    Some(d) if !d.hwnd.is_window() => self.window_drag = None,
                     Some(d) => {
                         let h = d.hwnd;
                         if d.follow() {
