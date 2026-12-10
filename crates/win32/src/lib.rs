@@ -36,6 +36,7 @@ pub mod glass;
 pub mod handlers;
 pub mod hid;
 pub mod hotkey;
+pub mod hw;
 pub mod hwnd;
 pub mod icon;
 pub mod index;

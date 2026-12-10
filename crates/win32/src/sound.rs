@@ -87,6 +87,33 @@ fn endpoint_volume(d: &IMMDevice) -> Option<IAudioEndpointVolume> {
     unsafe { d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok() }
 }
 
+/// How a device is driven: (samples per second, bits per sample, channels), the format the
+/// audio engine mixes to.
+pub fn format(id: &str) -> Option<(u32, u16, u16)> {
+    format_of(&device(id).ok()?)
+}
+
+/// <https://learn.microsoft.com/en-us/windows/win32/coreaudio/pkey-audioengine-deviceformat>
+fn format_of(d: &IMMDevice) -> Option<(u32, u16, u16)> {
+    // SAFETY: read-only property store; the PROPVARIANT is freed once. A blob holds its size
+    // and data; a WAVEFORMATEX is read from it only when it is large enough.
+    unsafe {
+        let store = d.OpenPropertyStore(STGM_READ).ok()?;
+        let mut v = store.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
+        let inner = &v.Anonymous.Anonymous;
+        let mut out = None;
+        if inner.vt == VT_BLOB {
+            let blob = inner.Anonymous.blob;
+            if blob.cbSize as usize >= size_of::<WAVEFORMATEX>() && !blob.pBlobData.is_null() {
+                let f = blob.pBlobData.cast::<WAVEFORMATEX>().read_unaligned();
+                out = Some((f.nSamplesPerSec, f.wBitsPerSample, f.nChannels));
+            }
+        }
+        let _ = PropVariantClear(&mut v);
+        out
+    }
+}
+
 /// Active output devices, then input devices; defaults first.
 pub fn devices() -> crate::Result<Vec<Device>> {
     let en = enumerator()?;
@@ -117,7 +144,7 @@ pub fn devices() -> crate::Result<Vec<Device>> {
             group.push(Device {
                 default: default.as_ref() == Some(&id),
                 calls: calls.as_ref() == Some(&id),
-                format: format_of(&d),
+                format: format_of(&d).map(|(rate, bits, n)| format_text(bits, rate, n)),
                 name: name_of(&d).unwrap_or_else(|| "Audio device".into()),
                 id,
                 output,
@@ -134,29 +161,6 @@ fn default_id(en: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<
     // SAFETY: a live enumerator; no default device returns an error.
     let d = unsafe { en.GetDefaultAudioEndpoint(flow, role) }.ok()?;
     id_of(&d)
-}
-
-/// What the device is set to play or record as.
-/// <https://learn.microsoft.com/en-us/windows/win32/coreaudio/pkey-audioengine-deviceformat>
-fn format_of(d: &IMMDevice) -> Option<String> {
-    // SAFETY: read-only property store; the PROPVARIANT is freed once. A blob holds its size
-    // and data; a WAVEFORMATEX is read from it only when it is large enough.
-    unsafe {
-        let store = d.OpenPropertyStore(STGM_READ).ok()?;
-        let mut v = store.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
-        let inner = &v.Anonymous.Anonymous;
-        let mut text = None;
-        if inner.vt == VT_BLOB {
-            let blob = inner.Anonymous.blob;
-            if blob.cbSize as usize >= size_of::<WAVEFORMATEX>() && !blob.pBlobData.is_null() {
-                let f = blob.pBlobData.cast::<WAVEFORMATEX>().read_unaligned();
-                let (bits, rate, n) = (f.wBitsPerSample, f.nSamplesPerSec, f.nChannels);
-                text = Some(format_text(bits, rate, n));
-            }
-        }
-        let _ = PropVariantClear(&mut v);
-        text
-    }
 }
 
 fn format_text(bits: u16, rate: u32, channels: u16) -> String {
