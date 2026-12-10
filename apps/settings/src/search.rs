@@ -57,6 +57,8 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Calibrate the colors", "gamma contrast red green blue dccw calibration", SEC_DISPLAY),
     ("Identify displays", "which monitor number detect find", SEC_DISPLAY),
     ("About the display", "edid size inches connection nits", SEC_DISPLAY),
+    ("When a display is unplugged", "monitor disconnected minimize windows remember location dock undock", SEC_DESKTOP),
+    ("Pointer between displays", "cursor corners edges ease movement monitors deadzone", SEC_DESKTOP),
     ("Night light", "blue warm eyes evening", SEC_NIGHT),
     ("Warmth", "color temperature", SEC_NIGHT),
     ("Uninstall a program", "remove installed apps software add", SEC_APPS),
@@ -70,7 +72,10 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Game Bar", "xbox dvr recording clips capture background", SEC_GAMING),
     ("Variable refresh rate", "vrr gsync freesync games", SEC_GAMING),
     ("Auto HDR", "games windowed optimizations", SEC_GAMING),
+    ("Older programs", "compatibility mode previous versions run as administrator xp vista windows 7 blurry dpi", SEC_OLD),
     ("Fullscreen optimizations", "borderless games compatibility", SEC_GAMING),
+    ("Game recordings", "captures clips 60 fps audio voice mouse", SEC_GAMING),
+    ("Video playback", "films enhance hdr stream lower resolution", SEC_GAMING),
     ("Add a startup program", "run sign-in delay", SEC_STARTUP),
     ("Startup apps", "sign-in boot login autostart start by itself", SEC_STARTUP),
     ("Default browser", "web http https link", SEC_DEFAULTS),
@@ -100,6 +105,15 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Notification duration", "how long banners stay", SEC_NOTES),
     ("Notifications of an app", "banners mute allow", SEC_NOTES),
     ("Mice and keyboards", "devices logitech mchose ajazz configure dpi polling report rate buttons battery actuation rapid trigger haptics superstrike profiles firmware", SEC_INPUT),
+    ("Reverse the wheel", "mouse scroll direction inverted natural", SEC_INPUT),
+    ("Touchpad", "gestures taps touch pen stylus screen precision", SEC_INPUT),
+    ("Spelling", "autocorrect misspelled words dictionary typing check", SEC_TYPING),
+    ("Text suggestions", "predict words multilingual hardware keyboard insights", SEC_TYPING),
+    ("Touch keyboard", "tablet sounds capital letter space", SEC_TYPING),
+    ("Num Lock", "numlock caps lock number pad start boot sign-in", SEC_TYPING),
+    ("Keys that change the keyboard", "alt+shift ctrl+shift hotkey input language switch advanced", SEC_TYPING),
+    ("Clipboard history", "copy paste win+v forget clear remember sync devices", SEC_TYPING),
+    ("Emoji", "win+. symbols kaomoji", SEC_TYPING),
     ("Pointer speed", "mouse sensitivity dpi cursor", SEC_INPUT),
     ("Rapid trigger", "keyboard mchose actuation snap tap socd dead zone hall magnetic", SEC_KEYBOARD),
     ("What keys do", "keyboard mchose remap rebind key fn layer", SEC_KEYBOARD),
@@ -124,6 +138,9 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Turn on printing", "print spooler service", SEC_PRINTERS),
     ("Scan", "scanner page picture pdf copy feeder", SEC_PRINTERS),
     ("Devices", "connected hardware not working monitor keyboard usb", SEC_PRINTERS),
+    ("Cameras", "webcam picture video device", SEC_CAMERAS),
+    ("USB trouble", "notify errors connection weak charger slow charging", SEC_CAMERAS),
+    ("Files by Bluetooth", "send receive fsquirt transfer phone", SEC_BLUETOOTH),
     ("Test a game controller", "gamepad joystick xbox vibration buttons joy.cpl", SEC_GAMEPADS),
     ("AutoPlay", "usb drive card disc plugged in insert banner", SEC_AUTOPLAY),
     ("Eject a drive", "safely remove hardware usb take out unplug", SEC_AUTOPLAY),
@@ -161,10 +178,12 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Proxy script", "pac automatic exceptions bypass", SEC_VPN),
     ("Broadband", "pppoe dial-up modem dsl isp phone book", SEC_VPN),
     ("Clear cookies", "internet options cache history web inetcpl", SEC_VPN),
+    ("Power mode", "best performance efficiency balanced overlay faster", SEC_POWER),
     ("Power plan", "balanced high performance ultimate", SEC_POWER),
     ("Sleep", "screen off timeout hibernate", SEC_POWER),
     ("Shut down or restart", "power off reboot sign out lock", SEC_POWER),
     ("Battery", "saver charge", SEC_POWER),
+    ("Energy saver", "battery saver eco low power", SEC_POWER),
     ("Power button", "sleep key lid closing press", SEC_POWER),
     ("USB sleep", "selective suspend idle saving", SEC_POWER),
     ("Processor at most", "cpu speed limit boost cooler", SEC_POWER),
@@ -190,6 +209,15 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Wallpaper", "background desktop picture image", SEC_PERSONAL),
     ("Wallpaper folders", "background pictures pick", SEC_PERSONAL),
     ("Change wallpaper automatically", "rotate slideshow seconds minutes shuffle", SEC_PERSONAL),
+    ("Wallpaper fit", "fill stretch tile center span picture placed background", SEC_DESKTOP),
+    ("A picture for each display", "wallpaper monitor different background", SEC_DESKTOP),
+    ("Solid color", "wallpaper background plain desktop", SEC_DESKTOP),
+    ("Desktop icons", "this pc computer recycle bin network control panel user files show hide", SEC_DESKTOP),
+    ("Title bars", "accent color borders windows colorprevalence", SEC_DESKTOP),
+    ("Windows' accent color", "theme colour other programs", SEC_DESKTOP),
+    ("Scroll bars", "always show hide", SEC_DESKTOP),
+    ("Lock screen picture", "background spotlight sign-in wallpaper", SEC_LOCK),
+    ("Notifications on the lock screen", "privacy hide tips fun facts widgets", SEC_LOCK),
     ("Dark mode", "light theme app color", SEC_PERSONAL),
     ("Accent color", "theme colour", SEC_THEMES),
     ("Transparency effects", "see-through acrylic mica", SEC_PERSONAL),
@@ -211,6 +239,11 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Narrator", "screen reader speak read aloud", SEC_ACCESS),
     ("On-screen keyboard", "touch type mouse osk", SEC_ACCESS),
     ("Mouse Keys", "number pad move pointer keyboard", SEC_ACCESS),
+    ("Live captions", "subtitles speech deaf transcribe", SEC_ACCESS),
+    ("Captions", "subtitles closed caption color size style", SEC_ACCESS),
+    ("Voice access", "speak control commands dictation hands free", SEC_ACCESS),
+    ("Narrator's voice and keys", "verbosity speed echo type hints cursor mouse ctrl+win+enter", SEC_ACCESS),
+    ("Text cursor indicator", "mark color caret", SEC_ACCESS),
     ("Contrast themes", "high contrast aquatic desert dusk", SEC_ACCESS),
     ("Color filter", "grayscale inverted color blind red green blue yellow daltonism", SEC_ACCESS),
     ("Text cursor", "caret thick width blink", SEC_ACCESS),
@@ -222,10 +255,17 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Speech recognition", "dictation voice typing languages", SEC_SPEECH),
     ("Your account", "user profile name picture", SEC_ACCOUNT),
     ("Change password", "sign-in options pin hello", SEC_ACCOUNT),
+    ("Account picture", "photo avatar user tile", SEC_ACCOUNT),
+    ("Restart apps after signing in", "open again reopen", SEC_ACCOUNT),
+    ("Dynamic lock", "walk away phone leave bluetooth", SEC_ACCOUNT),
+    ("Sign in automatically", "without a password autologon", SEC_ACCOUNT),
+    ("Windows Hello", "face fingerprint pin biometrics security key picture password", SEC_ACCOUNT),
+    ("Work or school", "azure entra mdm join organization", SEC_ACCOUNT),
     ("Lock, switch user or sign out", "log off logout wake password", SEC_ACCOUNT),
     ("Other people", "users add family groups netplwiz lusrmgr accounts", SEC_USERS),
     ("Add a user", "account new person standard administrator remove", SEC_USERS),
     ("Credential manager", "saved passwords keymgr server network drive", SEC_PASSWORDS),
+    ("Passkeys", "fido webauthn hello websites sign in without password", SEC_PASSWORDS),
     ("Certificates", "trusted root authorities certmgr", SEC_PASSWORDS),
     ("Time zone", "clock region", SEC_TIME),
     ("Daylight saving", "summer time clock", SEC_TIME),
@@ -246,6 +286,9 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Quarantine", "threats found virus history restore", SEC_DEFENDER),
     ("Virus exclusions", "leave out of scans defender allow", SEC_DEFENDER),
     ("Ransomware protection", "controlled folder access tamper real-time cloud", SEC_DEFENDER),
+    ("Guarded folders", "ransomware controlled folder access allow app program protected", SEC_DEFENDER),
+    ("Exploit protection", "aslr dep cfg mitigation attacks", SEC_PRIVACY),
+    ("SmartScreen", "reputation downloads unwanted apps phishing check", SEC_PRIVACY),
     ("Security at a glance", "action center secure boot tpm core isolation memory integrity smartscreen", SEC_PRIVACY),
     ("Firewall", "security rules block", SEC_FIREWALL),
     ("Allow an app through the firewall", "let in reach program blocked", SEC_FIREWALL),
@@ -253,6 +296,9 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Asking before changes", "uac user account control administrator", SEC_PRIVACY),
     ("Advertising ID", "ads tracking", SEC_PRIVACY),
     ("Speech and typing", "inking voice recognition microsoft", SEC_PRIVACY),
+    ("Tips and suggestions", "ads tailored experiences personalized offers welcome finish setup", SEC_PRIVACY),
+    ("Inking and typing", "improve recognition dictionary personalization", SEC_PRIVACY),
+    ("Nearby sharing", "cross device resume phone link continue send", SEC_PRIVACY),
     ("Recent files", "forget history opened", SEC_PRIVACY),
     ("Diagnostics", "reports telemetry activity history clipboard sync find my device", SEC_PRIVACY),
     ("Camera access", "webcam which apps may use permission", SEC_PERMISSIONS),
@@ -264,7 +310,38 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Optional updates", "drivers preview", SEC_UPDATE),
     ("Microsoft's other products", "office update", SEC_UPDATE),
     ("Pause updates", "active hours restart policy", SEC_UPDATE),
+    ("Point-in-time restore", "go back earlier copy three days 72 hours snapshot", SEC_RECOVERY),
+    ("Quick machine recovery", "cloud remediation startup repair doesn't start boot", SEC_RECOVERY),
     ("Background services", "turn off disable memory bloat", SEC_BACKGROUND),
+    ("Folders that are indexed", "indexing options exclude include rebuild search windows", SEC_INDEX),
+    ("Developer mode", "sideload unlock apps unsigned", SEC_DEVELOPER),
+    ("Long paths", "260 max_path characters", SEC_DEVELOPER),
+    ("sudo", "administrator elevate command", SEC_DEVELOPER),
+    ("Default terminal", "console host command prompt powershell windows terminal", SEC_DEVELOPER),
+    ("PowerShell scripts", "execution policy remotesigned ps1 unsigned", SEC_DEVELOPER),
+    ("File endings", "extensions hidden files show explorer open save", SEC_DEVELOPER),
+    ("End task", "kill app dock taskbar right-click not responding", SEC_DEVELOPER),
+    ("Control Panel", "administrative tools all tasks god mode", SEC_TOOLS),
+    ("Device Manager", "hardware drivers devmgmt", SEC_TOOLS),
+    ("Task Manager", "processes taskmgr", SEC_TOOLS),
+    ("Registry", "regedit", SEC_TOOLS),
+    ("Event viewer", "eventvwr logs crashes reliability history problem reports", SEC_TOOLS),
+    ("Task scheduler", "taskschd scheduled", SEC_TOOLS),
+    ("All services", "services.msc", SEC_TOOLS),
+    ("Disk management", "partitions diskmgmt volumes", SEC_TOOLS),
+    ("Maintenance", "automatic idle mschedexe", SEC_TOOLS),
+    ("Performance Monitor", "perfmon health report counters", SEC_TOOLS),
+    ("Group policy", "gpedit secpol local security policy", SEC_TOOLS),
+    ("ODBC", "data sources odbcad32 database", SEC_TOOLS),
+    ("iSCSI", "initiator storage network", SEC_TOOLS),
+    ("Phone and modem", "dialing rules telephon", SEC_TOOLS),
+    ("Password reset disk", "forgotten usb rescue", SEC_TOOLS),
+    ("Encrypted files", "efs certificate rekeywiz backup keys", SEC_TOOLS),
+    ("Offline files", "sync center work folders mobsync", SEC_TOOLS),
+    ("Steps recorder", "psr problem record", SEC_TOOLS),
+    ("Edition of Windows", "upgrade home pro changepk anytime", SEC_TOOLS),
+    ("Private characters", "eudcedit own", SEC_TOOLS),
+    ("DirectX", "dxdiag diagnostics", SEC_TOOLS),
     ("Windows Search", "wsearch indexing service", SEC_BACKGROUND),
     ("SysMain", "superfetch prefetch service", SEC_BACKGROUND),
     ("Delivery Optimization", "dosvc download service", SEC_BACKGROUND),
@@ -315,8 +392,19 @@ const THINGS: &[(&str, &str, usize)] = &[
         "input indicator language bar layout",
         SEC_DOCK,
     ),
+    ("Virtual desktops", "several desktops win+ctrl+d workspaces task view", SEC_MULTITASK),
+    ("Alt+Tab", "switcher windows of all desktops", SEC_MULTITASK),
+    ("Snap windows", "split half side by side win+arrows edges quarters tile", SEC_MULTITASK),
+    ("Snap layouts", "win+z arrange windows top bar", SEC_MULTITASK),
+    ("Snap assist", "offer other windows fill rest", SEC_MULTITASK),
+    ("Places for windows", "zones fancyzones powertoys shift drag custom layout", SEC_MULTITASK),
+    ("Remember window locations", "monitor unplugged back display positions", SEC_MULTITASK),
+    ("Title bar drag", "shake arrange windows maximize docking", SEC_MULTITASK),
     ("CrowShell version", "about", SEC_ABOUT),
 ];
+
+/// So many of Windows' names of things are shown at most.
+const MOST_OF_WINDOWS: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Found {
@@ -358,14 +446,32 @@ pub fn find(query: &str) -> Vec<Found> {
     let sections = SECTIONS
         .iter()
         .enumerate()
-        .filter_map(|(i, (_, name))| score(name, "", "").map(|n| (n, name, i)));
+        .filter_map(|(i, (_, name))| score(name, "", "").map(|n| (n, *name, i)));
     let things = THINGS
         .iter()
-        .filter_map(|(t, more, i)| score(t, more, SECTIONS[*i].1).map(|n| (n, t, *i)));
+        .filter_map(|(t, more, i)| score(t, more, SECTIONS[*i].1).map(|n| (n, *t, *i)));
     let mut all: Vec<_> = sections.chain(things).collect();
     all.sort_by_key(|(n, _, _)| *n); // stable: sections first among equals
+    // What Windows calls it comes last, the exact name first.
+    let tasks = windows_names::TASKS
+        .iter()
+        .flat_map(|(section, names)| names.iter().map(move |n| (*n, "", *section)));
+    let names = windows_names::names()
+        .iter()
+        .map(|n| (n.title.as_str(), n.words.as_str(), n.section));
+    let mut windows: Vec<_> = names
+        .chain(tasks)
+        .filter_map(|(title, more, i)| {
+            let same = title.to_lowercase() == query.trim();
+            let n = if same { 0 } else { 1 + score(title, more, "")? };
+            Some((n, title, i))
+        })
+        .collect();
+    windows.sort_by_key(|(n, title, _)| (*n, title.len()));
+    windows.dedup_by(|a, b| a.1.eq_ignore_ascii_case(b.1) && a.2 == b.2);
+    windows.truncate(MOST_OF_WINDOWS);
     let mut out: Vec<Found> = Vec::new();
-    for (_, title, section) in all {
+    for (_, title, section) in all.into_iter().chain(windows) {
         let f = Found { title, section };
         if !out
             .iter()
@@ -419,7 +525,8 @@ mod tests {
             ("credential", SEC_PASSWORDS),
             ("bitlocker", SEC_ENCRYPTION),
             ("quarantine", SEC_DEFENDER),
-            ("camera", SEC_PERMISSIONS),
+            ("camera", SEC_CAMERAS),
+            ("camera access", SEC_PERMISSIONS),
             ("uac", SEC_PRIVACY),
             ("privacy", SEC_PRIVACY),
             ("services", SEC_BACKGROUND),
@@ -455,6 +562,22 @@ mod tests {
             ("defrag", SEC_STORAGE),
             ("game mode", SEC_GAMING),
             ("uninstall an update", SEC_UPDATE),
+            ("lock screen", SEC_LOCK),
+            ("desktop icons", SEC_DESKTOP),
+            ("num lock", SEC_TYPING),
+            ("clipboard", SEC_TYPING),
+            ("developer mode", SEC_DEVELOPER),
+            ("sudo", SEC_DEVELOPER),
+            ("cameras", SEC_CAMERAS),
+            ("indexing options", SEC_INDEX),
+            ("odbc", SEC_TOOLS),
+            ("device manager", SEC_TOOLS),
+            ("power mode", SEC_POWER),
+            ("passkeys", SEC_PASSWORDS),
+            ("live captions", SEC_ACCESS),
+            ("reverse wheel", SEC_INPUT),
+            ("change when the computer sleeps", SEC_POWER),
+            ("view event logs", SEC_TOOLS),
             ("fan speed", SEC_FANS),
             ("intake", SEC_FANS),
         ] {

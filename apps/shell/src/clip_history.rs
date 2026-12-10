@@ -16,8 +16,8 @@ use crow_render::Pixels;
 use crow_win32::clipboard::Clip;
 use crow_win32::compress;
 
-/// Unpinned items kept.
-pub const MAX: usize = 30;
+/// Unpinned items kept, unless the user says how many.
+const MAX: usize = 30;
 const THUMB_W: u32 = 340;
 const THUMB_H: u32 = 180;
 
@@ -107,6 +107,8 @@ pub struct Item {
 #[derive(Default)]
 pub struct History {
     items: Vec<Item>,
+    /// Unpinned ones.
+    most: usize,
     next_id: u64,
 }
 
@@ -114,6 +116,7 @@ impl History {
     pub fn new() -> Self {
         Self {
             items: Vec::new(),
+            most: MAX,
             next_id: 1,
         }
     }
@@ -159,16 +162,21 @@ impl History {
                 at: Instant::now(),
             },
         );
-        // Drop the oldest unpinned items beyond the limit.
+        self.keep(self.most);
+        true
+    }
+
+    /// Keeps so many unpinned items at most, and drops the oldest beyond that.
+    pub fn keep(&mut self, most: usize) {
+        self.most = most;
         let mut unpinned = 0;
         self.items.retain(|i| {
             if i.pinned {
                 return true;
             }
             unpinned += 1;
-            unpinned <= MAX
+            unpinned <= most
         });
-        true
     }
 
     pub fn get(&self, id: u64) -> Option<&Item> {

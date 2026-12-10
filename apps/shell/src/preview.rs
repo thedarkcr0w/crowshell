@@ -479,7 +479,7 @@ impl WindowHandler for Preview {
                     }
                     Some(Over::Card(i)) => {
                         if let Some(c) = self.cards.get(i)
-                            && !c.hwnd.activate()
+                            && !crate::multitask::bring(c.hwnd)
                         {
                             eprintln!("activation refused for {:?}", c.hwnd);
                         }

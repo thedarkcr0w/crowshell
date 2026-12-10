@@ -4640,6 +4640,9 @@ impl WindowHandler for App {
             id if id == crow_ui::glass::changed() && id != 0 => {
                 if self.model.desktop {
                     crow_ui::glass::load();
+                    if self.model.desk.choose_special() {
+                        self.model.reload();
+                    }
                 } else {
                     self.model.opaque = !crow_ui::glass::dress(win);
                 }

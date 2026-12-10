@@ -26,6 +26,9 @@ pub struct Entry {
 pub struct WindowList {
     pub entries: Vec<Entry>,
     pub foreground: Option<Hwnd>,
+    /// Windows on another desktop, which are not among the `entries`.
+    pub elsewhere: Vec<Entry>,
+    away: HashSet<Hwnd>,
     /// Number of full rebuilds (initial one, plus one per event-queue overflow).
     pub resyncs: u64,
 }
@@ -54,7 +57,7 @@ impl WindowList {
         // EnumWindows returns z-order; list bottom-most first so that new windows, which
         // are appended, end up after older ones, approximating taskbar order.
         for h in toplevel::enumerate().into_iter().rev() {
-            if toplevel::eligibility(h) == Eligibility::Listed {
+            if !self.away.contains(&h) && toplevel::eligibility(h) == Eligibility::Listed {
                 // Keep the process label if we had it; it cannot change for a live HWND.
                 let process = previous
                     .iter()
@@ -71,13 +74,35 @@ impl WindowList {
         }
     }
 
+    /// Says which windows are on other desktops; the others are here, where they are listed at
+    /// all. Returns whether the list changed.
+    pub fn set_elsewhere(&mut self, away: HashSet<Hwnd>) -> bool {
+        if away == self.away {
+            return false;
+        }
+        self.away = away;
+        let (gone, here) = core::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|e| self.away.contains(&e.hwnd));
+        self.entries = here;
+        let (stay, back): (Vec<Entry>, Vec<Entry>) = core::mem::take(&mut self.elsewhere)
+            .into_iter()
+            .chain::<Vec<Entry>>(gone)
+            .partition(|e| self.away.contains(&e.hwnd));
+        self.elsewhere = stay;
+        // Not asked whether they are visible: they are being shown just now.
+        self.entries
+            .extend(back.into_iter().filter(|e| e.hwnd.is_window()));
+        true
+    }
+
     pub fn position(&self, h: Hwnd) -> Option<usize> {
         self.entries.iter().position(|e| e.hwnd == h)
     }
 
     /// Re-evaluates one window. Returns whether the list changed.
     fn refresh(&mut self, h: Hwnd) -> bool {
-        let listed = toplevel::eligibility(h) == Eligibility::Listed;
+        let listed = !self.away.contains(&h) && toplevel::eligibility(h) == Eligibility::Listed;
         match (self.position(h), listed) {
             (Some(i), true) => {
                 let e = &mut self.entries[i];
@@ -124,6 +149,10 @@ impl WindowList {
                     }
                     if self.foreground == Some(ev.hwnd) {
                         self.foreground = None;
+                    }
+                    if self.away.remove(&ev.hwnd) {
+                        self.elsewhere.retain(|e| e.hwnd != ev.hwnd);
+                        changed = true;
                     }
                     seen.remove(&ev.hwnd);
                     dirty.retain(|h| *h != ev.hwnd);

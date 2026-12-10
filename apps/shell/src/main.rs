@@ -19,6 +19,7 @@
 //! crowshell                    # run the dock in place of the taskbar
 //! crowshell --keep-taskbar     # run the dock above the stock taskbar
 //! crowshell --restore-taskbar  # put the stock taskbar back (after a crash) and exit
+//! crowshell --show-windows     # shows windows that a dock that crashed left hidden
 //! crowshell --supervise        # run the dock and start it again if it crashes (sign-in)
 //! crowshell --measure 30       # what the dock costs: hidden, beside the running one
 //! crowshell --list-apps 40     # (for the dock itself: see `app_list`)
@@ -33,6 +34,7 @@ mod aero;
 mod app_list;
 mod appear;
 mod apps;
+mod arrange;
 mod autohide;
 mod banner;
 mod batteries;
@@ -41,6 +43,7 @@ mod calendar_panel;
 mod classic;
 mod clip_history;
 mod clip_panel;
+mod desktops;
 mod dock;
 mod drag_snap;
 mod emoji_data;
@@ -59,11 +62,13 @@ mod marks;
 mod measure;
 mod mirror;
 mod monitor_panel;
+mod multitask;
 mod notes;
 mod osd;
 mod peek;
 mod pins;
 mod place;
+mod places;
 mod plugged;
 mod preview;
 mod programs;
@@ -74,6 +79,9 @@ mod run_box;
 mod search;
 mod shortcuts;
 mod snap;
+mod snap_assist;
+mod snap_layouts;
+mod snapping;
 mod snip;
 mod stock_taskbar;
 mod switcher;
@@ -133,6 +141,7 @@ const PC_HISTORY: usize = 30;
 const MI_NEW_WINDOW: usize = 1;
 const MI_PIN: usize = 2;
 const MI_CLOSE: usize = 3;
+const MI_END: usize = 4;
 const MI_DATE_SETTINGS: usize = 10;
 const MI_TASKS: usize = 12;
 const MI_FILES: usize = 13;
@@ -320,9 +329,9 @@ const TIMER_HOLD: usize = 22;
 /// The next second, while the clock shows seconds (`clock.seconds`).
 const TIMER_SECOND: usize = 23;
 /// While something on the apps' tiles moves.
-const TIMER_MARKS: usize = 24;
+const TIMER_MARKS: usize = 60;
 /// One-shot: keys that change the keyboard's language were pressed.
-const TIMER_LANGUAGE: usize = 25;
+const TIMER_LANGUAGE: usize = 61;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -422,6 +431,8 @@ struct App {
     shortcuts: shortcuts::Shortcuts,
     /// The window the open menu of keyboards is for.
     language_for: Option<Hwnd>,
+    multitask: multitask::Multitask,
+    snapping: snapping::Snapping,
     /// Win+D: the windows it minimized and the one that was in front, to bring them back on
     /// the next Win+D.
     desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
@@ -499,6 +510,8 @@ struct App {
     hotkey: Option<HotKey>,
     taskbar_created: u32,
     ping: u32,
+    /// Settings asks to forget what was copied.
+    forget_copies: u32,
     /// Explorer is running; its taskbar window.
     explorer: bool,
     explorer_tray: Option<Hwnd>,
@@ -581,6 +594,8 @@ impl App {
             keynav: Default::default(),
             shortcuts: Default::default(),
             language_for: None,
+            multitask: Default::default(),
+            snapping: Default::default(),
             desktop_shown: None,
             drag: None,
             snap_restore: std::collections::HashMap::new(),
@@ -634,6 +649,7 @@ impl App {
             hotkey: None,
             taskbar_created: crow_win32::taskbar::taskbar_created_message(),
             ping: msg::register(PING),
+            forget_copies: msg::register(crow_config::FORGET_COPIES_MESSAGE),
             explorer: true,
             explorer_tray: None,
             calling_explorer: false,
@@ -822,6 +838,12 @@ impl App {
         } else {
             self.look_for_explorer();
         }
+        self.clip
+            .borrow_mut()
+            .keep(match self.settings.clip_history {
+                true => self.settings.clip_most as usize,
+                false => 0,
+            });
         let shared = self.clip.clone();
         match create_panel(CLIP_CLASS, "CrowShell clipboard", |mb| {
             clip_panel::Panel::new(mb, shared)
@@ -940,7 +962,10 @@ impl App {
         self.apply_win_key(win);
         self.refresh_language(win, false);
         tricks::clean_up();
+        multitask::rescue();
         self.apply_tricks(win);
+        self.apply_multitask(win);
+        self.apply_snapping(win);
         self.apply_desktop();
         self.correct_colors();
         self.check_night(win);
@@ -1028,13 +1053,17 @@ impl App {
                     if !self.explorer
                         && self.dock.list.entries.iter().any(|w| w.hwnd == e.hwnd) =>
                 {
-                    self.window_drag = Some(drag_snap::Drag::begin(e.hwnd));
+                    self.window_drag = Some(drag_snap::Drag::begin(e.hwnd, self.drag_ways()));
                     win.set_timer(TIMER_DRAG, DRAG_STEP_MS);
                 }
                 winevent::EVENT_SYSTEM_MOVESIZEEND => {
                     win.kill_timer(TIMER_DRAG);
-                    let Some((h, zone, work)) = self.window_drag.take().and_then(|d| d.end())
-                    else {
+                    let drag = self.window_drag.take();
+                    if let Some(old) = drag.as_ref().and_then(|d| d.resized_from()) {
+                        self.resized(e.hwnd, old);
+                    }
+                    self.note_places();
+                    let Some((h, zone, work, rest)) = drag.and_then(|d| d.end()) else {
                         continue;
                     };
                     if zone == drag_snap::Zone::Full {
@@ -1043,6 +1072,7 @@ impl App {
                         let frame = crow_win32::dwm::frame_bounds(h).unwrap_or(now);
                         self.snap_restore.entry(h).or_insert(now);
                         h.move_to(snap::outer(zone.rect(work), now, frame));
+                        self.snapped_to(h, zone, work, rest);
                     }
                 }
                 _ => {}
@@ -1510,6 +1540,23 @@ impl App {
                 },
                 danger: true,
             });
+            // For an app that doesn't answer: behind a second click, since nothing is saved.
+            if self.settings.end_task {
+                entries.push(Sub {
+                    glyph: '\u{EA39}',
+                    picture: None,
+                    label: "End task".into(),
+                    entries: vec![
+                        Header("What isn't saved is lost".into()),
+                        Item {
+                            id: MI_END,
+                            glyph: '\u{EA39}',
+                            label: "End it".into(),
+                            danger: true,
+                        },
+                    ],
+                });
+            }
         }
         self.menu_for = Some(id);
         let Some(anchor) = self.layout(win).apps.get(i).copied() else {
@@ -1672,7 +1719,7 @@ impl App {
         if self.project_pick(id) || self.language_pick(win, id) {
             return;
         }
-        if self.eject_pick(win, id) {
+        if self.eject_pick(win, id) || self.desktop_pick(win, id) {
             return;
         }
         if id == MI_EXPLORER {
@@ -1723,7 +1770,7 @@ impl App {
                     eprintln!("date settings: {e}");
                 }
             }
-            MI_NEW_WINDOW | MI_PIN | MI_CLOSE => {
+            MI_NEW_WINDOW | MI_PIN | MI_CLOSE | MI_END => {
                 let Some(key) = self.menu_for.take() else {
                     return;
                 };
@@ -1741,6 +1788,20 @@ impl App {
                     MI_CLOSE => {
                         for h in &app.windows {
                             h.request_close();
+                        }
+                    }
+                    MI_END => {
+                        let mut pids: Vec<u32> =
+                            app.windows.iter().filter_map(|h| h.process_id()).collect();
+                        pids.sort_unstable();
+                        pids.dedup();
+                        // Never the dock itself.
+                        pids.retain(|p| *p != std::process::id());
+                        let name = String::from_utf16_lossy(&app.name);
+                        for pid in pids {
+                            if let Err(e) = crow_win32::procs::terminate(pid) {
+                                failed(&name, &e);
+                            }
                         }
                     }
                     _ => {
@@ -1890,6 +1951,7 @@ impl App {
             })
             .filter(|h| h.process_id() != Some(me))
             .collect();
+        self.of_desktops(&mut windows);
         apps::most_recent_first(&mut windows, crow_win32::hwnd::foreground(), |h| {
             self.dock.apps.last_used(h)
         });
@@ -2195,16 +2257,18 @@ impl App {
             .filter(|h| {
                 crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
             })
-            .filter(|h| h.process_id() != Some(me))
+            .filter(|h| h.process_id() != Some(me) && !self.multitask.is_away(*h))
             .collect();
-        let Some(work) = monitor::cursor()
+        let Some(MonitorRects { monitor, work }) = monitor::cursor()
             .and_then(|(x, y)| monitor::containing(x, y))
             .or_else(monitor::primary)
-            .map(|m| m.work)
         else {
             return;
         };
         *mailbox.borrow_mut() = Some(taskview::Request {
+            desktops: self.desktop_cards(),
+            everywhere: self.on_every_desktop(&windows),
+            display: monitor,
             windows,
             work,
             reply_to: win,
@@ -2541,6 +2605,11 @@ impl App {
         {
             t.hide();
         }
+        let most = match self.settings.clip_history {
+            true => self.settings.clip_most as usize,
+            false => 0,
+        };
+        self.clip.borrow_mut().keep(most);
         self.tip_for = None;
         self.apply_desktop();
         let pc_changed = old.pc_info != self.settings.pc_info;
@@ -2564,6 +2633,8 @@ impl App {
         self.refresh_language(win, false);
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
         self.apply_tricks(win);
+        self.apply_multitask(win);
+        self.apply_snapping(win);
         if old.dock_display != self.settings.dock_display
             || old.all_displays != self.settings.all_displays
             || old.replace_taskbar != self.settings.replace_taskbar
@@ -2639,6 +2710,8 @@ impl App {
         if debug() {
             eprintln!("shell: Explorer is running: {}", self.explorer);
         }
+        self.apply_multitask(win);
+        self.apply_snapping(win);
         if self.explorer {
             self.calling_explorer = false;
             self.own_work.clear();
@@ -3366,7 +3439,7 @@ impl App {
     fn snap(&mut self, a: crow_win32::winkey::Action) {
         use crow_win32::winkey::Action;
         use snap::Side;
-        let Some(h) = self.dock.list.foreground else {
+        let Some(h) = self.dock.list.foreground.filter(|_| self.settings.snap) else {
             return;
         };
         if !self.dock.list.entries.iter().any(|e| e.hwnd == h) || h.is_minimized() || h.is_hung() {
@@ -3375,6 +3448,9 @@ impl App {
         let (Some(mon), Some(window)) = (monitor::of_window(h), h.rect()) else {
             return;
         };
+        if self.snap_quarter(h, a, mon.work) {
+            return;
+        }
         let frame = crow_win32::dwm::frame_bounds(h).unwrap_or(window);
         let current = if h.is_maximized() {
             None
@@ -3414,6 +3490,11 @@ impl App {
                     h.restore();
                 }
                 h.move_to(snap::outer(snap::half(work, side), window, frame));
+                let zone = match side {
+                    Side::Left => drag_snap::Zone::Left,
+                    Side::Right => drag_snap::Zone::Right,
+                };
+                self.snapped_to(h, zone, work, Vec::new());
             }
             Action::SnapUp => h.maximize(),
             Action::SnapDown => {
@@ -3736,6 +3817,9 @@ impl WindowHandler for App {
                 }
                 // Windows put the minimized windows back on the displays it has now.
                 win.set_timer(TIMER_PARK, 10 * PARK_MS);
+                if m.id == WM_DISPLAYCHANGE {
+                    self.displays_changed(win);
+                }
                 // A display that changed mode forgot its colors.
                 if m.id == WM_DISPLAYCHANGE
                     && (self.night > 0.0 || crow_win32::nightlight::corrects())
@@ -3821,6 +3905,10 @@ impl WindowHandler for App {
                 Some(0)
             }
             id if id == self.ping && id != 0 => Some(ALIVE),
+            id if id == self.forget_copies && id != 0 => {
+                self.clip.borrow_mut().clear();
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_CLOSE => {
                 // Once: an Explorer that is started again later was wanted.
                 win.kill_timer(TIMER_CLOSE);
@@ -4024,6 +4112,17 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_HOTKEY if self.multitask_key(win, m.wparam) => Some(0),
+            WM_HOTKEY if self.snapping_key(win, m.wparam) => Some(0),
+            _ if self.multitask_message(win, &m) || self.snapping_message(win, &m) => Some(0),
+            WM_TIMER if m.wparam == snapping::TIMER_PLACES => {
+                self.displays_settled(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == multitask::TIMER_SETTLE => {
+                self.settle_desktops(win);
+                Some(0)
+            }
             WM_HOTKEY if m.wparam == HOTKEY_RESTORE as usize => {
                 // WM_DESTROY restores the stock taskbar. Without Explorer there is none: the
                 // dock would go and leave nothing.
@@ -4151,6 +4250,7 @@ impl WindowHandler for App {
                     self.explorer_tray = None;
                     win.set_timer(TIMER_SHELL, SHELL_MS);
                 }
+                self.follow_desktops(win, &events);
                 let changed = self.dock.list.apply(&events, overflowed);
                 if debug() && changed {
                     eprintln!("winevents: {} events changed the list", events.len());
@@ -4160,6 +4260,8 @@ impl WindowHandler for App {
                         && let Some(fg) = self.dock.list.foreground
                     {
                         self.dock.apps.touch(fg);
+                        self.group_comes(fg);
+                        self.note_places();
                     }
                     self.refresh_apps(win);
                     self.follow_marks(win);
@@ -4505,7 +4607,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             crow_win32::clipboard::WM_CLIPBOARDUPDATE => {
-                if let Some(c) = crow_win32::clipboard::read(win) {
+                if self.settings.clip_history
+                    && let Some(c) = crow_win32::clipboard::read(win)
+                {
                     self.clip.borrow_mut().add(c);
                 }
                 Some(0)
@@ -4624,6 +4728,7 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_CLOCK => {
                 self.update_clock(win);
+                self.note_places();
                 // A desktop that crashed comes back. Without one, the next Explorer window
                 // another app opens would make Explorer the shell.
                 if !self.explorer && !self.calling_explorer {
@@ -4687,6 +4792,8 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_PASTE);
                 self.clip_panel = None;
                 self.taskview = None;
+                self.end_multitask();
+                self.drop_snapping();
                 self.undo_tricks();
                 self.drop_marks();
                 self.drop_shortcuts();
@@ -4736,6 +4843,7 @@ enum Mode {
         hide_taskbar: bool,
     },
     RestoreTaskbar,
+    ShowWindows,
     Snapshot(String),
     SnapshotLauncher(String, String),
     SnapshotMenu(String),
@@ -4755,6 +4863,8 @@ enum Mode {
     SnapshotFolder(String, String),
     SnapshotClassic(String, String),
     SnapshotRun(String),
+    SnapshotLayouts(String),
+    SnapshotAssist(String),
     SnapshotFlip(String),
     Supervise,
     /// Seconds to idle, and how often to open and close every panel.
@@ -4773,6 +4883,7 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--restore-taskbar" => mode = Mode::RestoreTaskbar,
             "--supervise" => mode = Mode::Supervise,
+            "--show-windows" => mode = Mode::ShowWindows,
             "--measure" => {
                 let seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(30);
                 let rounds = it.next().and_then(|v| v.parse().ok()).unwrap_or(2);
@@ -4809,6 +4920,14 @@ fn parse_args() -> Result<Mode, String> {
             "--snapshot-classic" => {
                 let path = it.next().ok_or("--snapshot-classic needs a file path")?;
                 mode = Mode::SnapshotClassic(path, it.next().unwrap_or_default());
+            }
+            "--snapshot-layouts" => {
+                mode =
+                    Mode::SnapshotLayouts(it.next().ok_or("--snapshot-layouts needs a file path")?);
+            }
+            "--snapshot-assist" => {
+                mode =
+                    Mode::SnapshotAssist(it.next().ok_or("--snapshot-assist needs a file path")?);
             }
             "--snapshot-run" => {
                 mode = Mode::SnapshotRun(it.next().ok_or("--snapshot-run needs a file path")?);
@@ -5014,6 +5133,10 @@ fn watch_over(dock: &mut std::process::Child) -> std::io::Result<Option<i32>> {
     });
     let status = dock.wait();
     drop(ended);
+    // Windows of other desktops, that a dock which crashed left hidden.
+    if Hwnd::find_by_class(CLASS).is_none() {
+        multitask::rescue();
+    }
     let stuck = watch.join().unwrap_or(false);
     Ok(if stuck { None } else { status?.code() })
 }
@@ -5141,11 +5264,16 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("nothing to restore");
             }
+            multitask::rescue();
             // Tray icons sent to a dock that crashed come back to Explorer's tray.
             crow_win32::trayhost::broadcast_taskbar_created();
             Ok(0)
         }
         Mode::Supervise => supervise(),
+        Mode::ShowWindows => {
+            println!("{} windows shown", multitask::rescue());
+            Ok(0)
+        }
         Mode::Snapshot(path) => snapshot(&path),
         Mode::SnapshotLauncher(path, query) => launcher::snapshot(&path, &query),
         Mode::SnapshotMenu(path) => menu::snapshot(&path),
@@ -5162,6 +5290,8 @@ fn main() -> ExitCode {
         Mode::SnapshotJump(path) => jump::snapshot(&path).map(|()| 0),
         Mode::SnapshotFolder(path, dir) => quick::snapshot(&path, &dir).map(|()| 0),
         Mode::SnapshotClassic(path, q) => classic::snapshot(&path, &q).map(|()| 0),
+        Mode::SnapshotLayouts(path) => snap_layouts::snapshot(&path).map(|()| 0),
+        Mode::SnapshotAssist(path) => snap_assist::snapshot(&path).map(|()| 0),
         Mode::SnapshotRun(path) => run_box::snapshot(&path).map(|()| 0),
         Mode::SnapshotFlip(path) => flip::snapshot(&path).map(|()| 0),
         Mode::SnapshotOsd(path) => {

@@ -21,6 +21,8 @@ const YES: usize = 3;
 const NO: usize = 4;
 const PIN: usize = 5;
 const PRINTERS: usize = 6;
+const SEND: usize = 7;
+const RECEIVE: usize = 8;
 /// Device nearby `i` is `NEAR + i`, paired device `i` is `PAIRED + i`.
 const NEAR: usize = 100;
 const PAIRED: usize = 1000;
@@ -365,7 +367,15 @@ impl Source for BluetoothPage {
             Group::new("Paired devices", rows),
             Group::new(
                 "Other devices",
-                vec![printers.with(vec![button("Printers", PRINTERS)])],
+                vec![
+                    Row::new(
+                        '\u{E702}',
+                        "Files by Bluetooth",
+                        "To or from a phone, in Windows' own window",
+                    )
+                    .with(vec![button("Send", SEND), button("Receive", RECEIVE)]),
+                    printers.with(vec![button("Printers", PRINTERS)]),
+                ],
             ),
         ]
     }
@@ -386,6 +396,12 @@ impl Source for BluetoothPage {
             NO => self.answer(false),
             PIN => self.pin.focus = Some(0),
             PRINTERS => crate::go(win, crate::SEC_PRINTERS),
+            SEND | RECEIVE => {
+                let exe = crow_win32::elevated::system32("fsquirt.exe");
+                let args = if id == SEND { "-send" } else { "-receive" };
+                let e = crow_win32::shell::run(&exe, args).err()?;
+                return Some((format!("Can't open it: {}", e.message()), true));
+            }
             id if id >= PAIRED => {
                 let d = self.devices().get(id - PAIRED)?.clone();
                 if self.armed.click(id, win) {

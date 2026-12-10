@@ -211,6 +211,17 @@ pub fn set_all(path: &str) -> crate::Result<()> {
     for (_, w) in &mut all {
         w.path = Some(path.to_string());
     }
+    // Displays nothing was remembered of yet.
+    for (m, _) in crate::monitor::all() {
+        if !all.iter().any(|(r, _)| *r == m.monitor) {
+            let w = Wallpaper {
+                path: Some(path.to_string()),
+                fit: Fit::Fill,
+                background: (0, 0, 0),
+            };
+            all.push((m.monitor, w));
+        }
+    }
     write(&all);
     // SAFETY: SPI_SETDESKWALLPAPER takes a NUL-terminated path that outlives the call.
     unsafe {
@@ -220,6 +231,131 @@ pub fn set_all(path: &str) -> crate::Result<()> {
             Some(w.as_mut_ptr().cast()),
         )
     }
+}
+
+/// Asks Explorer, which has the wallpaper while it runs.
+fn explorer<T>(f: impl FnOnce(&IDesktopWallpaper) -> windows::core::Result<T>) -> crate::Result<T> {
+    // SAFETY: COM is initialized on this thread (documented); the interface goes on drop.
+    let dw: IDesktopWallpaper = unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)? };
+    f(&dw)
+}
+
+/// Changes what is remembered of every display that is there, and shows it: for without
+/// Explorer.
+fn change_each(change: impl Fn(PxRect, &mut Wallpaper)) {
+    for (m, _) in crate::monitor::all() {
+        let m = m.monitor;
+        let mut w = remembered(m).or_else(copy).unwrap_or(Wallpaper {
+            path: None,
+            fit: Fit::Fill,
+            background: (0, 0, 0),
+        });
+        change(m, &mut w);
+        remember(m, &w);
+    }
+    crate::sysparam::announce(windows::Win32::UI::WindowsAndMessaging::SPI_SETDESKWALLPAPER);
+}
+
+/// Shows `path` on the display whose rectangle is `monitor`.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-idesktopwallpaper-setwallpaper>
+pub fn set_on(monitor: PxRect, path: &str) -> crate::Result<()> {
+    let file = crate::wide(path);
+    let done = explorer(|dw| {
+        // SAFETY: as for `ask`; the strings are NUL-terminated and outlive the calls.
+        unsafe {
+            for i in 0..dw.GetMonitorDevicePathCount()? {
+                let id = crate::wide(&take(dw.GetMonitorDevicePathAt(i)?));
+                let here = dw.GetMonitorRECT(PCWSTR(id.as_ptr()));
+                if here.is_ok_and(|r| PxRect::from(r) == monitor) {
+                    return dw.SetWallpaper(PCWSTR(id.as_ptr()), PCWSTR(file.as_ptr()));
+                }
+            }
+        }
+        Err(crate::Error::empty())
+    });
+    if done.is_err() {
+        change_each(|m, w| {
+            if m == monitor {
+                w.path = Some(path.to_string());
+            }
+        });
+    }
+    Ok(())
+}
+
+impl Fit {
+    pub const ALL: [(Fit, &'static str); 6] = [
+        (Fit::Fill, "Fill"),
+        (Fit::Fit, "Fit"),
+        (Fit::Stretch, "Stretch"),
+        (Fit::Tile, "Tile"),
+        (Fit::Center, "Center"),
+        (Fit::Span, "Span"),
+    ];
+
+    /// `WallpaperStyle` and `TileWallpaper` of `HKCU\Control Panel\Desktop`.
+    /// <https://learn.microsoft.com/en-us/windows/win32/controls/themesfileformat-overview>
+    fn style(self) -> (&'static str, &'static str) {
+        match self {
+            Fit::Center => ("0", "0"),
+            Fit::Tile => ("0", "1"),
+            Fit::Stretch => ("2", "0"),
+            Fit::Fit => ("6", "0"),
+            Fit::Fill => ("10", "0"),
+            Fit::Span => ("22", "0"),
+        }
+    }
+}
+
+/// How pictures are placed, on every display.
+pub fn set_fit(fit: Fit) -> crate::Result<()> {
+    let position = match fit {
+        Fit::Center => DWPOS_CENTER,
+        Fit::Tile => DWPOS_TILE,
+        Fit::Stretch => DWPOS_STRETCH,
+        Fit::Fit => DWPOS_FIT,
+        Fit::Fill => DWPOS_FILL,
+        Fit::Span => DWPOS_SPAN,
+    };
+    // SAFETY: a plain method call.
+    if explorer(|dw| unsafe { dw.SetPosition(position) }).is_ok() {
+        return Ok(());
+    }
+    const DESKTOP: &str = r"Control Panel\Desktop";
+    let (style, tile) = fit.style();
+    crate::userreg::set_text(DESKTOP, "WallpaperStyle", style)?;
+    crate::userreg::set_text(DESKTOP, "TileWallpaper", tile)?;
+    change_each(|_, w| w.fit = fit);
+    Ok(())
+}
+
+/// The color around and behind pictures.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setsyscolors>
+pub fn set_background((r, g, b): (u8, u8, u8)) -> crate::Result<()> {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{COLOR_DESKTOP, SetSysColors};
+    let color = COLORREF(u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16);
+    // SAFETY: a plain method call.
+    if explorer(|dw| unsafe { dw.SetBackgroundColor(color) }).is_ok() {
+        return Ok(());
+    }
+    // SAFETY: one element each, as said.
+    unsafe { SetSysColors(1, &COLOR_DESKTOP.0, &color)? };
+    let text = format!("{r} {g} {b}");
+    crate::userreg::set_text(r"Control Panel\Colors", "Background", &text)?;
+    change_each(|_, w| w.background = (r, g, b));
+    Ok(())
+}
+
+/// No picture: the color alone.
+pub fn set_plain() -> crate::Result<()> {
+    // SAFETY: a plain method call.
+    if explorer(|dw| unsafe { dw.Enable(false) }).is_ok() {
+        return Ok(());
+    }
+    crate::userreg::set_text(r"Control Panel\Desktop", "WallPaper", "")?;
+    change_each(|_, w| w.path = None);
+    Ok(())
 }
 
 #[cfg(test)]

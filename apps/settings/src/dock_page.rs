@@ -67,8 +67,9 @@ const MARKS: usize = 18;
 const FLASH: usize = 19;
 const FLASH_SHOWS: usize = 20;
 const LANGUAGE: usize = 21;
+const END_TASK: usize = 22;
 
-const SWITCHES: [Switch; 22] = [
+const SWITCHES: [Switch; 23] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -202,6 +203,12 @@ const SWITCHES: [Switch; 22] = [
         title: "Keyboard language",
         sub: "Where there is more than one keyboard",
         flag: |s| &mut s.language,
+    },
+    Switch {
+        glyph: '\u{EA39}',
+        title: "End task",
+        sub: "In the menu of an app on the dock, for one that doesn't answer",
+        flag: |s| &mut s.end_task,
     },
 ];
 
@@ -498,7 +505,12 @@ impl Source for DockPage {
             ),
             Group::new(
                 "Windows",
-                vec![switch(&s, SHAKE), switch(&s, FLIP), switch(&s, EXTRAS)],
+                vec![
+                    switch(&s, SHAKE),
+                    switch(&s, FLIP),
+                    switch(&s, EXTRAS),
+                    switch(&s, END_TASK),
+                ],
             ),
             Group::new(
                 "CrowShell",

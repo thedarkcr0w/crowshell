@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crow_render::{Image, Rect};
 use crow_win32::desktop_icons::Layout;
+use crow_win32::ownpage::DesktopIcon;
 
 /// The Recycle Bin, as an item of the desktop.
 pub const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
@@ -38,6 +39,22 @@ pub fn is_this_pc(p: &Path) -> bool {
 /// The grid's cell for an icon size, as Windows spaces them.
 pub fn cell(icon: i32) -> (i32, i32) {
     ((icon + 27).max(75), icon + 50)
+}
+
+/// The items of Windows' own that the desktop shows: the ones chosen in Settings (as in
+/// Windows' "Desktop icon settings"), and others that were on it (`kept`).
+fn chosen(kept: Vec<PathBuf>) -> Vec<PathBuf> {
+    let same = |p: &Path, class: &str| {
+        let name = format!("::{class}");
+        p.to_string_lossy().eq_ignore_ascii_case(&name)
+    };
+    let known = |p: &Path| DesktopIcon::ALL.iter().any(|(i, _)| same(p, i.class()));
+    let mut v: Vec<PathBuf> = DesktopIcon::all_shown()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    v.extend(kept.into_iter().filter(|p| !known(p)));
+    v
 }
 
 fn key(p: &Path) -> String {
@@ -202,8 +219,7 @@ impl Desk {
             .and_then(|f| std::fs::read_to_string(f).ok())
             .unwrap_or_default();
         let Some(kept) = Kept::parse(&text) else {
-            // Nothing kept yet: the Recycle Bin, as on a new PC.
-            self.special = vec![PathBuf::from(RECYCLE_BIN)];
+            self.special = chosen(Vec::new());
             return;
         };
         self.set_icon(kept.icon);
@@ -212,12 +228,16 @@ impl Desk {
             .iter()
             .map(|(p, (x, y))| (p.to_lowercase(), (*x as f32 * scale, *y as f32 * scale)))
             .collect();
-        self.special = kept
-            .items
-            .iter()
-            .filter(|(p, _)| p.starts_with("::"))
-            .map(|(p, _)| PathBuf::from(p))
-            .collect();
+        let special = kept.items.iter().filter(|(p, _)| p.starts_with("::"));
+        self.special = chosen(special.map(|(p, _)| PathBuf::from(p)).collect());
+    }
+
+    /// The user may have chosen other icons of Windows' in Settings; whether that is so.
+    pub fn choose_special(&mut self) -> bool {
+        let new = chosen(self.special.clone());
+        let changed = new != self.special;
+        self.special = new;
+        changed
     }
 
     fn set_icon(&mut self, icon: i32) {
