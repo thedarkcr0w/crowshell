@@ -306,7 +306,6 @@ fn sheet(s: &Settings) -> Sheet {
         },
     );
     Sheet {
-        notes: Vec::new(),
         sections: vec![
             section("Keyboard", whole),
             section("Keys", depth),
@@ -314,6 +313,7 @@ fn sheet(s: &Settings) -> Sheet {
             section("Logo", light(&s.logo(), &LOGO_EFFECTS, "logo")),
             section("", vec![reset]),
         ],
+        ..Default::default()
     }
 }
 

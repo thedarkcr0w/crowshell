@@ -29,7 +29,7 @@ pub const TOGGLE_AREA: usize = 128;
 pub const RATES: [(u32, u8); 4] = [(1000, 4), (2000, 3), (4000, 2), (8000, 1)];
 
 /// The switches one can tell the keyboard it has, in its numbers' order.
-pub const SWITCHES: [&str; 5] = ["MCHOSE's own", "Flash", "KTEK Max", "Apollo", "Taishan GT"];
+pub const SWITCHES: [&str; 5] = ["As delivered", "Flash", "KTEK Max", "Apollo", "Taishan GT"];
 
 /// Depths are in thousandths of a millimeter everywhere here.
 pub type Micron = u32;

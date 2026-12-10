@@ -95,6 +95,7 @@ mod glass_page;
 mod identify;
 mod input_page;
 mod job;
+mod keyboard_page;
 mod lighting_page;
 mod lighting_pictures;
 mod lists;
@@ -168,7 +169,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 51] = [
+const SECTIONS: [(char, &str); 52] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -220,6 +221,7 @@ const SECTIONS: [(char, &str); 51] = [
     ('\u{E8D7}', "App permissions"),
     ('\u{E8A7}', "Drive encryption"),
     ('\u{E720}', "Speech"),
+    ('\u{E765}', "Your keyboard"), // not in the sidebar: from "Mouse & keyboard"
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -273,6 +275,7 @@ const SEC_FIREWALL: usize = 47;
 const SEC_PERMISSIONS: usize = 48;
 const SEC_ENCRYPTION: usize = 49;
 const SEC_SPEECH: usize = 50;
+const SEC_KEYBOARD: usize = 51;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -391,7 +394,7 @@ impl Model {
         if let Some(win) = self.win
             && self.find.is_empty()
         {
-            let at = NAV.iter().position(|&s| s == i).unwrap_or(0);
+            let at = NAV.iter().position(|&s| s == nav::shown(i)).unwrap_or(0);
             let top = at as f32 * NAV_ROW;
             let room = App::size(win).1 - NAV_Y;
             if room > NAV_ROW {
@@ -535,6 +538,9 @@ impl Model {
             SEC_PERMISSIONS => list(r, permissions_page::PermissionsPage::new(win)),
             SEC_ENCRYPTION => list(r, encryption_page::EncryptionPage::new(win)),
             SEC_SPEECH => list(r, speech_page::SpeechPage::new(win)),
+            SEC_KEYBOARD => Some(Box::new(
+                keyboard_page::KeyboardPage::new(r, win, None).ok()?,
+            )),
             _ => None,
         }
     }
@@ -984,7 +990,7 @@ impl Model {
                 return self.draw_found(c);
             }
             for (i, r) in self.nav_rows() {
-                let active = i == self.section;
+                let active = i == nav::shown(self.section);
                 if active {
                     c.fill_round_rect(r, 8.0, CARD_HOVER);
                     c.fill_round_rect(Rect::new(r.x, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
@@ -1894,6 +1900,13 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             SEC_BLUETOOTH,
             Box::new(page::ListPage::new(&m.renderer, source)?),
         ));
+    }
+    // CROWSHELL_SNAPSHOT_KEYBOARD_DEMO=1, does, hold, dynamic, snaptap, lights, colors or
+    // keyboard: a made-up keyboard.
+    if let Ok(tab) = std::env::var("CROWSHELL_SNAPSHOT_KEYBOARD_DEMO") {
+        let p = keyboard_page::KeyboardPage::demo(&m.renderer, &tab)?;
+        m.section = SEC_KEYBOARD;
+        m.page = Some((SEC_KEYBOARD, Box::new(p)));
     }
     // CROWSHELL_SNAPSHOT_PEOPLE_DEMO: the pages about people and security, with made-up things.
     if std::env::var_os("CROWSHELL_SNAPSHOT_PEOPLE_DEMO").is_some() {

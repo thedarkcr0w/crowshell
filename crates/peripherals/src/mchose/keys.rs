@@ -303,6 +303,7 @@ impl Action {
             "Right click" => "RMB",
             "Middle click" => "MMB",
             "Rappy snappy" => "Rappy",
+            "Snap tap" => "Snap",
             "Dynamic key" => "Dyn.",
             "Tap or hold" => "Tap/Hold",
             "Factory settings" => "Reset",
