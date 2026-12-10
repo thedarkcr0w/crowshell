@@ -61,7 +61,8 @@ pub struct Fan {
 /// The floor of a fan with this name.
 pub fn floor_of(name: &str) -> u8 {
     let n = name.to_lowercase();
-    if n.contains("pump") || n.contains("aio") {
+    // What is at the header for a second processor fan is often a water cooler's pump.
+    if n.contains("pump") || n.contains("aio") || n.contains("cpu opt") {
         PUMP_FLOOR
     } else if n.contains("cpu") {
         CPU_FLOOR
@@ -152,7 +153,8 @@ mod tests {
     #[test]
     fn floors_and_names() {
         assert_eq!(floor_of("System Fan #5 / Pump"), PUMP_FLOOR);
-        assert_eq!(floor_of("CPU Optional Fan"), CPU_FLOOR);
+        assert_eq!(floor_of("CPU Optional Fan"), PUMP_FLOOR);
+        assert_eq!(floor_of("CPU Fan"), CPU_FLOOR);
         assert_eq!(floor_of("System Fan #1"), FLOOR);
         assert_eq!(slug("/lpc/it8696e/0/fan/1"), "lpc-it8696e-0-fan-1");
         assert_eq!(plausible(54.0), Some(54.0));

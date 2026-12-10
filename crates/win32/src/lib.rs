@@ -64,6 +64,7 @@ pub mod folderverb;
 pub mod fonts;
 pub mod gamepad;
 pub mod gaming;
+pub mod gigabyte;
 pub mod glass;
 pub mod gputemp;
 pub mod handlers;

@@ -79,8 +79,8 @@ pub struct Own {
 pub struct Config {
     /// Off: everything is automatic, whatever else is set.
     pub on: bool,
-    /// The case's and the processor's fans too, through a driver the user installed. Off:
-    /// nothing looks for it.
+    /// The case's and the processor's fans too where the board's firmware doesn't give them,
+    /// through a driver the user installed. Off: nothing looks for it.
     pub board: bool,
     pub all: Plan,
     pub groups: Vec<Group>,

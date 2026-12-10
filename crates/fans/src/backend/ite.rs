@@ -1,4 +1,5 @@
-//! Case and processor fans on Gigabyte's boards: their ITE Super I/O chip, reached through
+//! Case and processor fans on Gigabyte's boards: their ITE Super I/O chip, reached through the
+//! board's own firmware ([`crow_win32::gigabyte`]), which needs nothing installed, or through
 //! PawnIO's `LpcIO` module, if the user has installed that driver. Nothing is tried on boards
 //! of other makers, whose chips are different ones.
 //!
@@ -17,13 +18,13 @@
 //! itself and overrules what is set from outside. It is found by the chip's logical device 15
 //! being on. Turning it off needs more than `LpcIO` can do, so those fans are only read.
 
+use crow_win32::gigabyte;
 use crow_win32::hw::smbios;
 use crow_win32::pawnio::{self, IsaBus, Module};
 
 use super::{Backend, Result, limit_of};
 use crate::{Can, FLOOR, Fan, Need, Now, Reading, Temp, floor_of, plausible};
 
-const VIA: &str = "PawnIO";
 /// How long the chip is waited for while another program has it.
 const TURN: u32 = 500;
 
@@ -83,6 +84,43 @@ impl Ports for Driver {
 
     fn find_parts(&mut self) -> Result<()> {
         self.none("ioctl_find_bars\0", &[])
+    }
+}
+
+/// One of the two slots, through the board's firmware.
+pub struct Firmware(gigabyte::Ports);
+
+/// The registers that fans are set with: the only ones that may be written.
+const SETTING: [u8; 13] = [
+    0x13, 0x15, 0x16, 0x17, 0x7F, 0xA7, 0xAF, 0x63, 0x6B, 0x73, 0x7B, 0xA3, 0xAB,
+];
+
+impl Firmware {
+    fn open(slot: u64) -> crow_win32::Result<Self> {
+        let config = if slot == 0 { 0x2E } else { 0x4E };
+        gigabyte::Ports::open(config, &SETTING).map(Self)
+    }
+}
+
+impl Ports for Firmware {
+    fn port_in(&mut self, port: u16) -> Result<u8> {
+        self.0.port_in(port).map_err(|e| e.message())
+    }
+
+    fn port_out(&mut self, port: u16, v: u8) -> Result<()> {
+        self.0.port_out(port, v).map_err(|e| e.message())
+    }
+
+    fn config_in(&mut self, reg: u8) -> Result<u8> {
+        self.0.config_in(reg).map_err(|e| e.message())
+    }
+
+    fn config_out(&mut self, reg: u8, v: u8) -> Result<()> {
+        self.0.config_out(reg, v).map_err(|e| e.message())
+    }
+
+    fn find_parts(&mut self) -> Result<()> {
+        self.0.find_parts().map_err(|e| e.message())
     }
 }
 
@@ -236,7 +274,7 @@ pub struct Chip<P> {
 }
 
 impl<P: Ports> Chip<P> {
-    fn new(mut ports: P, slot: u64, place: Place, board: &str) -> Result<Self> {
+    fn new(mut ports: P, slot: u64, place: Place, board: &str, via: &'static str) -> Result<Self> {
         let vendor = get(&mut ports, place.base, VENDOR)?;
         let configuration = get(&mut ports, place.base, CONFIGURATION)?;
         if !matches!(vendor, 0x90 | 0x7F) || configuration & 0x10 == 0 {
@@ -257,7 +295,7 @@ impl<P: Ports> Chip<P> {
                 },
                 floor: floor_of(&name).max(FLOOR),
                 name,
-                via: VIA,
+                via,
                 may_stop: false,
             })
             .collect();
@@ -419,18 +457,33 @@ fn headers(board: &str, id: u16, place: &Place) -> (Vec<String>, Vec<String>) {
     )
 }
 
-/// Looks for the board's chips. `Err`: what is missing.
-pub fn open() -> std::result::Result<Vec<Chip<Driver>>, Need> {
+/// The board's chips through its firmware: none where that can't be asked.
+pub fn firmware() -> Vec<Box<dyn Backend>> {
+    let bios = smbios::read().unwrap_or_default();
+    let mut out: Vec<Box<dyn Backend>> = Vec::new();
+    for slot in 0..2 {
+        let chip = Firmware::open(slot)
+            .map_err(|e| e.message())
+            .and_then(|p| open_slot(p, slot, &bios.board, "the board's firmware"));
+        if let Ok(Some(chip)) = chip {
+            out.push(Box::new(chip));
+        }
+    }
+    out
+}
+
+/// Looks for the board's chips through PawnIO. `Err`: what is missing.
+pub fn open() -> std::result::Result<Vec<Box<dyn Backend>>, Need> {
     let bios = smbios::read().unwrap_or_default();
     if !bios.board_maker.to_lowercase().contains("gigabyte") {
         return Err(Need {
             title: "Case and CPU fans".into(),
-            text: "CrowShell reads them on Gigabyte's boards. On this one, LibreHardwareMonitor \
-                   can, with Options > Remote web server > Run"
+            text: "CrowShell reads them on Gigabyte's boards. On this one, LibreHardwareMonitor                    can, with Options > Remote web server > Run"
                 .into(),
             help: Some(("Its website", MONITOR_PAGE)),
         });
     }
+    let mut out: Vec<Box<dyn Backend>> = Vec::new();
     if !pawnio::installed() {
         return Err(Need {
             title: "1. Install PawnIO".into(),
@@ -453,10 +506,12 @@ pub fn open() -> std::result::Result<Vec<Chip<Driver>>, Need> {
         });
     };
     let mut why = None;
-    let mut out = Vec::new();
     for slot in 0..2 {
-        match open_slot(&code, slot, &bios.board) {
-            Ok(chip) => out.extend(chip),
+        let chip = Driver::open(&code, slot)
+            .map_err(|e| e.message())
+            .and_then(|p| open_slot(p, slot, &bios.board, "PawnIO"));
+        match chip {
+            Ok(chip) => out.extend(chip.map(|c| Box::new(c) as Box<dyn Backend>)),
             Err(e) => why = Some(e),
         }
     }
@@ -475,13 +530,17 @@ pub fn open() -> std::result::Result<Vec<Chip<Driver>>, Need> {
 
 const MONITOR_PAGE: &str = "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor";
 
-fn open_slot(code: &[u8], slot: u64, board: &str) -> Result<Option<Chip<Driver>>> {
-    let mut p = Driver::open(code, slot).map_err(|e| e.message())?;
+fn open_slot<P: Ports>(
+    mut p: P,
+    slot: u64,
+    board: &str,
+    via: &'static str,
+) -> Result<Option<Chip<P>>> {
     let _bus = IsaBus::take(TURN).ok_or("another program has the chip")?;
     let Some(place) = detect(&mut p, slot)? else {
         return Ok(None);
     };
-    Chip::new(p, slot, place, board).map(Some)
+    Chip::new(p, slot, place, board, via).map(Some)
 }
 
 impl<P: Ports> Backend for Chip<P> {
@@ -666,7 +725,7 @@ mod tests {
     fn chip(mut f: Fake) -> Chip<Fake> {
         let slot = f.slot;
         let place = detect(&mut f, slot).unwrap().unwrap();
-        let mut c = Chip::new(f, slot, place, BOARD).unwrap();
+        let mut c = Chip::new(f, slot, place, BOARD, "a test").unwrap();
         c.turns = false;
         c
     }

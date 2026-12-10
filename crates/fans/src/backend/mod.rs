@@ -1,8 +1,8 @@
 //! What reads fans and sets them.
 //!
 //! - [`nvidia`]: the graphics card's own fans, through NVIDIA's driver.
-//! - [`ite`]: case and processor fans on Gigabyte's boards, through PawnIO, when the user has
-//!   installed that driver.
+//! - [`ite`]: case and processor fans on Gigabyte's boards, through the board's firmware, or
+//!   through PawnIO, when the user has installed that driver.
 //! - [`monitor`]: the same and more through LibreHardwareMonitor, when it runs with its web
 //!   server on.
 //! - [`shared`]: what HWiNFO and others publish; only read.
@@ -38,18 +38,24 @@ pub trait Backend {
 pub struct Found {
     pub backends: Vec<Box<dyn Backend>>,
     pub needs: Vec<Need>,
+    /// The board's firmware gives its fans: nothing has to be installed for them.
+    pub firmware: bool,
 }
 
-/// Looks for fans: reads only, sets nothing. Takes up to a few seconds. `with_board`: also for
-/// those on the board, with what the user installed for them ([`crate::Config::board`]).
+/// Looks for fans: reads only, sets nothing. Takes up to a few seconds. Those on the board are
+/// reached through its firmware, or, if not and `with_board`, with what the user installed
+/// for them ([`crate::Config::board`]).
 pub fn find(with_board: bool) -> Found {
     let mut f = Found::default();
     let nvidia = nvidia::Nvidia::open();
     let has_nvidia = nvidia.is_some();
     f.backends
         .extend(nvidia.map(|n| Box::new(n) as Box<dyn Backend>));
-    let mut board = false;
-    let monitor = match with_board {
+    let chips = ite::firmware();
+    let mut board = !chips.is_empty();
+    f.firmware = board;
+    f.backends.extend(chips);
+    let monitor = match with_board && !board {
         true => monitor::Monitor::open(has_nvidia),
         false => Ok(None),
     };
@@ -65,7 +71,6 @@ pub fn find(with_board: bool) -> Found {
         match ite::open() {
             Ok(chips) => {
                 board = !chips.is_empty();
-                let chips = chips.into_iter().map(|c| Box::new(c) as Box<dyn Backend>);
                 f.backends.extend(chips);
             }
             Err(need) => f.needs.push(need),
@@ -81,7 +86,8 @@ pub fn find(with_board: bool) -> Found {
 /// Only what is on the board, which is what other programs' sensors don't already show.
 pub fn board() -> Vec<Box<dyn Backend>> {
     let mut out: Vec<Box<dyn Backend>> = Vec::new();
-    if !crate::Config::load().board {
+    out.extend(ite::firmware());
+    if !out.is_empty() || !crate::Config::load().board {
         return out;
     }
     if let Ok(Some(m)) = monitor::Monitor::open(true)
@@ -89,7 +95,7 @@ pub fn board() -> Vec<Box<dyn Backend>> {
     {
         out.push(Box::new(m));
     } else if let Ok(chips) = ite::open() {
-        out.extend(chips.into_iter().map(|c| Box::new(c) as Box<dyn Backend>));
+        out.extend(chips);
     }
     out
 }
@@ -139,6 +145,7 @@ mod tests {
     #[test]
     #[ignore = "reads this PC's hardware"]
     fn reads_this_pc() {
+        let _com = crow_win32::com::init_mta();
         let f = find(true);
         for n in &f.needs {
             eprintln!("{n:?}");

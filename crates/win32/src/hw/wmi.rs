@@ -69,7 +69,45 @@ pub enum Arg<'a> {
     Text(&'a str),
     Texts(&'a [&'a str]),
     Number(i32),
+    Byte(u8),
     Yes(bool),
+}
+
+/// A method that is called often ([`Wmi::method`]).
+pub struct Method {
+    path: BSTR,
+    name: BSTR,
+    takes: Option<IWbemClassObject>,
+}
+
+impl Method {
+    /// Calls it and waits for it.
+    pub fn run(&self, on: &Wmi, args: &[(&str, Arg<'_>)]) -> crate::Result<Answer> {
+        // SAFETY: live services on their own thread; objects are released on drop; every
+        // string and VARIANT outlives its call.
+        unsafe {
+            let mut told = None;
+            if let Some(takes) = &self.takes {
+                let t = takes.SpawnInstance(0)?;
+                for (name, a) in args {
+                    let name = crate::wide(name);
+                    t.Put(PCWSTR(name.as_ptr()), 0, &variant(a)?, 0)?;
+                }
+                told = Some(t);
+            }
+            let mut out = None;
+            on.0.ExecMethod(
+                &self.path,
+                &self.name,
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                told.as_ref(),
+                Some(&mut out),
+                None,
+            )?;
+            Ok(Answer(out))
+        }
+    }
 }
 
 /// What a method answered.
@@ -173,6 +211,31 @@ impl Wmi {
         Ok(out)
     }
 
+    /// Looks up a method of `class` for calling it often on the object at `path`.
+    pub fn method(&self, class: &str, path: &str, method: &str) -> crate::Result<Method> {
+        let name = crate::wide(method);
+        // SAFETY: live services on their own thread; objects are released on drop; every
+        // string outlives its call.
+        unsafe {
+            let mut of = None;
+            self.0.GetObject(
+                &BSTR::from(class),
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                Some(&mut of),
+                None,
+            )?;
+            let of = of.ok_or_else(crate::Error::empty)?;
+            let (mut takes, mut gives) = (None, None);
+            of.GetMethod(PCWSTR(name.as_ptr()), 0, &mut takes, &mut gives)?;
+            Ok(Method {
+                path: BSTR::from(path),
+                name: BSTR::from(method),
+                takes,
+            })
+        }
+    }
+
     /// Calls a method of `class`, on the object at `path` (the class's name for a method of
     /// the class itself), and waits for it.
     /// <https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-execmethod>
@@ -241,6 +304,7 @@ fn variant(a: &Arg<'_>) -> crate::Result<VARIANT> {
     Ok(match a {
         Arg::Text(t) => VARIANT::from(BSTR::from(*t)),
         Arg::Number(n) => VARIANT::from(*n),
+        Arg::Byte(n) => VARIANT::from(*n),
         Arg::Yes(b) => VARIANT::from(*b),
         Arg::Texts(list) => {
             let mut v = VARIANT::default();

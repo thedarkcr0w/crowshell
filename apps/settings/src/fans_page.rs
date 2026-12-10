@@ -82,6 +82,8 @@ struct Seen {
     fans: Vec<(Fan, Now)>,
     temps: Vec<Temp>,
     needs: Vec<Need>,
+    /// Nothing has to be installed for the board's fans.
+    firmware: bool,
     /// Of a fan, what is wrong with it.
     troubles: Vec<(String, String)>,
     /// Another program that sets fans.
@@ -91,6 +93,7 @@ struct Seen {
 struct Found {
     backends: Vec<Box<dyn Backend>>,
     needs: Vec<Need>,
+    firmware: bool,
     rival: Option<&'static str>,
 }
 
@@ -101,6 +104,7 @@ fn find() -> Found {
     Found {
         backends: f.backends,
         needs: f.needs,
+        firmware: f.firmware,
         rival: RIVALS.iter().find(|r| runs(r.0)).map(|r| r.1),
     }
 }
@@ -108,6 +112,7 @@ fn find() -> Found {
 fn read(f: &mut Found) -> Seen {
     let mut seen = Seen {
         needs: f.needs.clone(),
+        firmware: f.firmware,
         rival: f.rival,
         troubles: worker::troubles(),
         ..Seen::default()
@@ -758,9 +763,12 @@ impl Fans {
         let Some(seen) = &self.seen else {
             return Vec::new();
         };
+        if seen.firmware {
+            return Vec::new();
+        }
         let board = self.config.board;
         let sub = match (board, seen.needs.is_empty()) {
-            (false, _) => "Windows can't; a driver that you install yourself can",
+            (false, _) => "This board needs a driver for them that you install yourself",
             (true, true) => "On: the ones that were found are in the list",
             (true, false) => "One more thing is needed for them",
         };
@@ -941,7 +949,7 @@ impl Source for Fans {
         out.push(Group::new("Fans", rows));
 
         let mut rows = self.needs();
-        if self.config.board {
+        if self.config.board || seen.firmware {
             rows.push(
                 Row::new(
                     '\u{E72C}',
