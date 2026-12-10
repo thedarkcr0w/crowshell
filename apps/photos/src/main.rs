@@ -473,7 +473,11 @@ impl App {
         let size = self.size(win);
         self.model.maximized = win.hwnd().is_maximized();
         self.model.dpr = win.dpi() as f32 / 96.0;
-        self.model.settle(size);
+        if self.model.settle(size)
+            && let Some(l) = &self.loader
+        {
+            l.want(self.model.jobs());
+        }
         let App { model, surface, .. } = self;
         let Some(surface) = surface.as_mut() else {
             win.paint(|| ());
@@ -792,7 +796,6 @@ fn run(path: &Path, quick: bool) -> crow_win32::Result<()> {
     };
     let mut model = Model::new()?;
     model.smooth = crow_win32::access::animations();
-    // Decoded for the largest display, so a picture stays sharp on any of them.
     model.screen = crow_win32::monitor::all()
         .iter()
         .map(|(m, _)| (m.monitor.width() as u32, m.monitor.height() as u32))
@@ -834,6 +837,7 @@ fn snapshot(out: &str, path: &Path) -> crow_win32::Result<()> {
     (m.smooth, m.opaque) = (false, true);
     m.dpr = d as f32 / 96.0;
     m.open(path);
+    m.settle(size);
     for job in m.jobs() {
         let started = std::time::Instant::now();
         let r = loader::decode(&m.renderer, &job);
