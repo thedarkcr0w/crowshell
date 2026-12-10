@@ -144,6 +144,25 @@ impl Model {
             .clamp(0.0, self.max_scroll(size));
     }
 
+    /// Whether a point is in the list (where one is shown), on an item or beside them.
+    pub(crate) fn lists(&self, size: (f32, f32), x: f32, y: f32) -> bool {
+        let list = !self.desktop && self.analysis.is_none() && !crate::is_options(&self.cwd);
+        list && self.table(size).contains(x, y)
+    }
+
+    /// Where the name of an item in a row ends.
+    pub(crate) fn name_right(&self, e: &Entry, size: (f32, f32)) -> f32 {
+        let icon = match self.mode {
+            ViewMode::Content => self.mode.thumb(),
+            _ => ICON,
+        };
+        let ticks = if self.options.checkboxes { BOX } else { 0.0 };
+        let x = self.main_x() + 10.0 + ticks + icon + 10.0;
+        let end = self.columns(size)[0].1.right() - 10.0;
+        let name = utf16(self.shown_name(e));
+        (x + self.renderer.measure(&name, &self.st.cell)).min(end)
+    }
+
     /// The box to tick of an item.
     fn tick(&self, r: Rect) -> Rect {
         if self.mode.rows() || self.mode == ViewMode::List {
@@ -319,6 +338,7 @@ impl Model {
                 }
             });
         }
+        self.draw_band(c, size);
         // A drag from elsewhere would drop into the folder shown: outline the list.
         if self.drop_hover.as_ref() == Some(&self.cwd) {
             c.stroke_round_rect(t.inset(1.0, 1.0), 10.0, ACCENT, 2.0);
@@ -357,6 +377,10 @@ impl Model {
             c.fill_round_rect(r, radius, SELECTED);
         } else if hover {
             c.fill_round_rect(r, radius, CARD_HOVER);
+        }
+        // Where the keys are, when that isn't selected itself (Ctrl and the arrow keys).
+        if self.selected == Some(k) && !self.is_sel(k) {
+            c.stroke_round_rect(r.inset(0.5, 0.5), radius - 0.5, MUTED, 1.0);
         }
     }
 

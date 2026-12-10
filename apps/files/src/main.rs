@@ -96,6 +96,7 @@ mod preview;
 mod props;
 mod rename;
 mod rows;
+mod select;
 mod sendto;
 mod shutdown;
 mod strip;
@@ -484,6 +485,8 @@ struct Model {
     marked: HashSet<PathBuf>,
     /// Where a Shift+click range starts.
     anchor: Option<usize>,
+    /// A box being drawn around items with the mouse, from the top of the list (scrolled).
+    band: Option<desk::Band>,
     /// Entries cut to the clipboard by this window, drawn dimmed until pasted.
     cut: HashSet<PathBuf>,
     /// An entry being renamed in place.
@@ -665,6 +668,7 @@ impl Model {
             pst,
             marked: HashSet::new(),
             anchor: None,
+            band: None,
             cut: HashSet::new(),
             rename: None,
             undo: Vec::new(),
@@ -1377,6 +1381,7 @@ impl Model {
             return; // it takes too long to do it unasked
         }
         let keep = self.selected_entry().map(|e| e.path.clone());
+        let anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
         let read = if self.in_recycle_bin() {
             self.read_recycle_bin()
         } else if self.in_recent() {
@@ -1399,6 +1404,8 @@ impl Model {
         self.refresh_view();
         self.selected =
             keep.and_then(|p| self.view.iter().position(|&i| self.entries[i].path == p));
+        self.anchor =
+            anchor.and_then(|p| self.view.iter().position(|&i| self.entries[i].path == p));
         let present: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
         self.marked.retain(|p| present.contains(p));
         self.cut.retain(|p| p.exists());
@@ -1436,6 +1443,8 @@ impl Model {
     }
 
     fn select_only(&mut self, k: usize) {
+        // The status bar is about what is selected again.
+        self.note = None;
         self.marked.clear();
         self.selected = Some(k);
         self.anchor = Some(k);
@@ -1465,6 +1474,8 @@ impl Model {
     /// Shift+click: everything from the anchor to `k`.
     fn extend_to(&mut self, k: usize) {
         let a = self.anchor.or(self.selected).unwrap_or(k);
+        self.anchor = Some(a);
+        self.note = None;
         let (lo, hi) = (a.min(k), a.max(k));
         self.marked = (lo..=hi).filter_map(|i| self.path_at(i).cloned()).collect();
         self.selected = Some(k);
@@ -3228,6 +3239,10 @@ struct App {
     drop_reg: Option<crow_win32::dragdrop::Registration>,
     /// Where the left button went down on an entry (client pixels, entry), for starting a drag.
     press: Option<(i32, i32, usize)>,
+    /// What was under the left button when it went down: only that is clicked when it goes up.
+    down: Option<Hit>,
+    /// Where the mouse is that draws a box.
+    band_at: (f32, f32),
     /// A drag out of this window is in progress on its thread.
     dragging: bool,
     /// Where the button went down for the drag, in client pixels.
@@ -3317,6 +3332,8 @@ impl App {
             )),
             drop_reg: None,
             press: None,
+            down: None,
+            band_at: (0.0, 0.0),
             dragging: false,
             drag_from: (0, 0),
             dragged: Vec::new(),
@@ -4040,19 +4057,6 @@ impl App {
         }
     }
 
-    fn select_step(&mut self, win: Win, delta: isize) {
-        let m = &mut self.model;
-        if m.view.is_empty() {
-            return;
-        }
-        let next = match m.selected {
-            Some(k) => (k as isize + delta).clamp(0, m.view.len() as isize - 1) as usize,
-            None => 0,
-        };
-        m.select_only(next);
-        m.scroll_to(next, Self::size(win));
-        win.invalidate();
-    }
 
     /// Analyzes the current folder (disk usage mode).
     fn start_analysis(&mut self, win: Win) {
@@ -5870,6 +5874,15 @@ impl WindowHandler for App {
                     Some(Hit::Row(k)) if self.model.rename.is_none() => Some((x, y, k)),
                     _ => None,
                 };
+                self.down = hit;
+                // Beside the files: a box to select them with.
+                let quiet = self.model.rename.is_none() && self.model.path_edit.is_none();
+                if quiet && hit.is_none() && self.model.lists(Self::size(win), dx, dy) {
+                    let keep = msg::key_down(VK_CONTROL);
+                    self.model.begin_band(Self::size(win), (dx, dy), keep);
+                    win.set_capture();
+                    win.invalidate();
+                }
                 // On the desktop itself: a box to select icons with.
                 if self.model.desktop && self.press.is_none() && self.model.rename.is_none() {
                     let kept = if msg::key_down(VK_CONTROL) {
@@ -6111,6 +6124,13 @@ impl WindowHandler for App {
                     win.invalidate();
                     return Some(0);
                 }
+                if self.model.band.is_some() {
+                    match m.wparam & 0x1 {
+                        0 => self.end_band(win),
+                        _ => self.drag_band(win, Self::point(win, &m)),
+                    }
+                    return Some(0);
+                }
                 // Left button held on an entry and moved far enough: drag the selection out.
                 if m.wparam & 0x1 != 0
                     && !self.dragging
@@ -6120,6 +6140,17 @@ impl WindowHandler for App {
                     let far = dpi::to_px(DRAG_START_DIPS, win.dpi());
                     if (x - px).abs() > far || (y - py).abs() > far {
                         self.press = None;
+                        self.down = None;
+                        let d = win.dpi();
+                        let from = (dpi::to_dips(px, d), dpi::to_dips(py, d));
+                        let size = Self::size(win);
+                        if self.model.beside_name(k, size, from.0) {
+                            let keep = msg::key_down(VK_CONTROL);
+                            self.model.begin_band(size, from, keep);
+                            win.set_capture();
+                            self.drag_band(win, Self::point(win, &m));
+                            return Some(0);
+                        }
                         self.drag_from = (px, py);
                         self.start_drag(win, k);
                         return Some(0);
@@ -6209,6 +6240,14 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            WM_LBUTTONUP if self.model.band.is_some() => {
+                self.end_band(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == select::TIMER => {
+                self.scroll_band(win);
+                Some(0)
+            }
             WM_LBUTTONUP if self.moving => {
                 self.moving = false;
                 win.release_capture();
@@ -6220,7 +6259,13 @@ impl WindowHandler for App {
                 self.press = None;
                 let (x, y) = Self::point(win, &m);
                 let size = Self::size(win);
-                let hit = self.model.hit(size, x, y);
+                let down = self.down.take();
+                // What has come under the mouse since (the folder that a double click opened)
+                // isn't clicked.
+                let hit = match self.model.hit(size, x, y) {
+                    Some(Hit::Row(_) | Hit::Tick(_)) if down.is_none() => return Some(0),
+                    hit => hit,
+                };
                 if hit != Some(Hit::PathField) && self.model.path_edit.take().is_some() {
                     win.invalidate();
                 }
@@ -6331,6 +6376,8 @@ impl WindowHandler for App {
                         self.model.sort_by(s);
                         win.invalidate();
                     }
+                    // Another than the one the button went down on.
+                    Some(Hit::Row(_)) if down != hit => {}
                     Some(Hit::Row(k)) => {
                         if msg::key_down(VK_SHIFT) {
                             self.model.extend_to(k);
@@ -6361,6 +6408,8 @@ impl WindowHandler for App {
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = Self::point(win, &m);
+                let hit = self.model.hit(Self::size(win), x, y);
+                self.down = hit.filter(|h| !matches!(h, Hit::Row(_)));
                 if let Some(b) = self.model.rename_box() {
                     if b.frame.contains(x, y) {
                         self.model.rename_caret((x, y), false);
@@ -6513,6 +6562,7 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_KEYDOWN if self.move_key(win, m.vkey()) => Some(0),
             WM_KEYDOWN if msg::key_down(VK_CONTROL) && m.vkey() == b'L' as u16 => {
                 self.start_path_edit();
                 win.invalidate();
@@ -6585,46 +6635,7 @@ impl WindowHandler for App {
             }
             WM_KEYDOWN => {
                 let k = m.vkey();
-                let grid = !self.model.mode.rows();
-                let cols = match grid {
-                    false => 1,
-                    true => self.model.grid_cols(Self::size(win)) as isize,
-                };
-                let way = match k {
-                    _ if k == VK_LEFT.0 => Some(desk::Way::Left),
-                    _ if k == VK_RIGHT.0 => Some(desk::Way::Right),
-                    _ if k == VK_UP.0 => Some(desk::Way::Up),
-                    _ if k == VK_DOWN.0 => Some(desk::Way::Down),
-                    _ => None,
-                };
-                if let (true, Some(way)) = (self.model.desktop, way) {
-                    let next = match self.model.selected {
-                        Some(i) => self.model.desk.step(i, way),
-                        None => Some(0),
-                    };
-                    if let Some(i) = next.filter(|&i| i < self.model.view.len()) {
-                        self.model.select_only(i);
-                        win.invalidate();
-                    }
-                    return Some(0);
-                }
-                if k == VK_DOWN.0 {
-                    self.select_step(win, cols);
-                } else if k == VK_UP.0 {
-                    self.select_step(win, -cols);
-                } else if k == VK_RIGHT.0 && grid {
-                    self.select_step(win, 1);
-                } else if k == VK_LEFT.0 && grid {
-                    self.select_step(win, -1);
-                } else if k == VK_NEXT.0 {
-                    self.select_step(win, 15);
-                } else if k == VK_PRIOR.0 {
-                    self.select_step(win, -15);
-                } else if k == VK_HOME.0 {
-                    self.select_step(win, isize::MIN / 2);
-                } else if k == VK_END.0 {
-                    self.select_step(win, isize::MAX / 2);
-                } else if k == VK_RETURN.0
+                if k == VK_RETURN.0
                     && self.model.selected.is_none()
                     && self.model.deep.is_none()
                     && !self.model.query.trim().is_empty()
