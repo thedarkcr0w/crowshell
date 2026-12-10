@@ -6,7 +6,9 @@ use crow_render::{Canvas, Color, Rect};
 use crow_win32::Win;
 use crow_win32::filesapp::{self, Pick, Picker};
 
-use crate::page::{Armed, Form, Group, Note, Row, Source, Typed, Worker, button, choice, primary};
+use crate::page::{
+    Armed, Form, Group, Note, Row, Source, Typed, Worker, button, choice, primary, spot,
+};
 use crate::themes::{self, EXTENSION, Theme, Wall};
 use crate::tiles::{Tile, Tiled, cache};
 
@@ -19,6 +21,22 @@ const IMPORT: usize = 6;
 const SOUNDS: usize = 7;
 const SAVER: usize = 8;
 const POINTERS: usize = 9;
+const ACCENT_OWN: usize = 10;
+const HEX: usize = 11;
+const HEX_USE: usize = 12;
+/// CrowShell's blue, then [`SPOTS`], then Windows' accent color.
+const ACCENTS: usize = 100;
+const SPOTS: [themes::Rgb; 9] = [
+    (94, 92, 230),
+    (175, 82, 222),
+    (226, 64, 140),
+    (232, 62, 62),
+    (226, 108, 28),
+    (196, 144, 16),
+    (52, 160, 80),
+    (18, 152, 152),
+    (116, 126, 146),
+];
 /// The user's theme `i`: `OWN + 10 * i` plus one of these.
 const OWN: usize = 1000;
 const EXPORT: usize = 0;
@@ -42,6 +60,8 @@ pub struct ThemesPage {
     before: Option<Theme>,
     settings: Settings,
     name: Option<Form<1>>,
+    /// A color being typed.
+    hex: Option<Form<1>>,
     armed: Armed,
     worker: Worker<Found>,
     /// What is being used now.
@@ -60,6 +80,7 @@ impl ThemesPage {
             before: None,
             settings: Settings::default(),
             name: None,
+            hex: None,
             armed: Armed::default(),
             worker: Worker::new(win),
             using: None,
@@ -127,6 +148,51 @@ impl ThemesPage {
         let r = s.save();
         self.settings = s;
         r.err().map(|e| (format!("Can't save it: {e}"), true))
+    }
+
+    fn use_accent(&mut self, color: Option<themes::Rgb>) -> Note {
+        let note = self.change(|s| s.accent = color);
+        crate::tell_dock();
+        note
+    }
+
+    fn use_hex(&mut self) -> Note {
+        let text = self.hex.as_ref()?.get(0);
+        let Some(c) = crow_config::parse_color(text) else {
+            return Some(("A color is six digits: #2E8BDE".into(), true));
+        };
+        self.hex = None;
+        self.use_accent(Some(c))
+    }
+
+    fn accent_group(&self) -> Group {
+        let now = self.settings.accent;
+        let color = |(r, g, b): themes::Rgb| Color::rgba(r, g, b, 1.0);
+        let blue = crow_render::accent::DEFAULT;
+        let mut spots = vec![spot(color(blue), now.is_none(), ACCENTS)];
+        spots.extend(
+            SPOTS
+                .iter()
+                .enumerate()
+                .map(|(i, c)| spot(color(*c), now == Some(*c), ACCENTS + 1 + i)),
+        );
+        if let Some(c) = now.filter(|c| !SPOTS.contains(c)) {
+            spots.push(spot(color(c), true, ACCENT_OWN));
+        }
+        spots.push(button("As Windows", ACCENTS + SPOTS.len() + 1));
+        spots.push(choice("Own\u{2026}", self.hex.is_some(), ACCENT_OWN));
+        let row = Row::new('\u{E771}', "Accent color", "In all of CrowShell");
+        let mut rows = vec![row.with(spots)];
+        if let Some(f) = &self.hex {
+            let field = f.field(0, "#2E8BDE", HEX, 140.0);
+            let row = Row::new(
+                '\u{E790}',
+                "Another color",
+                "Red, green and blue as six digits",
+            );
+            rows.push(row.field(field).with(vec![primary("Use", HEX_USE)]));
+        }
+        Group::new("", rows)
     }
 
     /// A button of one of the user's themes.
@@ -224,7 +290,7 @@ impl Source for ThemesPage {
             let buttons = vec![primary("Save", SAVE), button("Cancel", NOT)];
             rows.push(row.field(field).with(buttons));
         }
-        let mut out = vec![Group::new("", rows)];
+        let mut out = vec![Group::new("", rows), self.accent_group()];
 
         let own = self.list[self.own..].iter().enumerate();
         let own: Vec<Row> = own
@@ -302,12 +368,54 @@ impl Source for ThemesPage {
             SOUNDS => self.change(|s| s.theme_sounds = !s.theme_sounds),
             SAVER => self.change(|s| s.theme_saver = !s.theme_saver),
             POINTERS => self.change(|s| s.theme_pointers = !s.theme_pointers),
+            ACCENT_OWN => {
+                self.hex = match self.hex.take() {
+                    Some(_) => None,
+                    None => {
+                        let mut f = Form::<1> {
+                            focus: Some(0),
+                            ..Default::default()
+                        };
+                        if let Some((r, g, b)) = self.settings.accent {
+                            f.pasted(&format!("#{r:02X}{g:02X}{b:02X}"));
+                        }
+                        Some(f)
+                    }
+                };
+                None
+            }
+            HEX => {
+                if let Some(f) = &mut self.hex {
+                    f.focus = Some(0);
+                }
+                None
+            }
+            HEX_USE => self.use_hex(),
+            id if (ACCENTS..ACCENTS + SPOTS.len() + 2).contains(&id) => {
+                let color = match id - ACCENTS {
+                    0 => None,
+                    n if n <= SPOTS.len() => Some(SPOTS[n - 1]),
+                    _ => Some(crow_win32::personalize::theme().accent?),
+                };
+                self.use_accent(color)
+            }
             id if id >= OWN => self.own_button((id - OWN) / 10, (id - OWN) % 10, id, win),
             _ => None,
         }
     }
 
     fn typed(&mut self, c: char) -> Option<Note> {
+        if let Some(f) = &mut self.hex {
+            return match f.typed(c) {
+                Typed::Nothing => None,
+                Typed::Changed => Some(None),
+                Typed::Done => Some(self.use_hex()),
+                Typed::Left => {
+                    self.hex = None;
+                    Some(None)
+                }
+            };
+        }
         match self.name.as_mut()?.typed(c) {
             Typed::Done => Some(self.save()),
             Typed::Left => {
@@ -319,7 +427,9 @@ impl Source for ThemesPage {
     }
 
     fn pasted(&mut self, text: &str) {
-        if let Some(f) = &mut self.name {
+        if let Some(f) = &mut self.hex {
+            f.pasted(text);
+        } else if let Some(f) = &mut self.name {
             f.pasted(text);
         }
     }

@@ -9,10 +9,11 @@ use crow_render::{Canvas, Rect};
 use crow_win32::Win;
 use crow_win32::dwm::{self, Backdrop};
 
-/// Reads the setting for everything this process draws from now on. Battery saver turns the
-/// glass off, as it does Windows' own transparency.
+/// Reads the setting (and the accent color) for everything this process draws from now on.
+/// Battery saver turns the glass off, as it does Windows' own transparency.
 pub fn load() -> Option<Glass> {
     let s = Settings::load();
+    crow_render::accent::set(s.accent);
     let look = (s.aero_glass && !crow_win32::power::status().saver).then_some(Glass {
         effect: match s.glass_effect {
             GlassEffect::Clear => Effect::Clear,

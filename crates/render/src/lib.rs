@@ -13,6 +13,7 @@
 //!
 //! This is still the spike-level API. The retained-mode UI layer (review R3) will sit above it.
 
+pub mod accent;
 pub mod glass;
 mod image;
 mod layered;
@@ -95,31 +96,53 @@ impl Color {
         }
     }
 
+    /// The user's accent color, whatever it is when something is drawn ([`accent`]). Its
+    /// red, green and blue are not the color's until [`Color::resolved`].
+    pub const fn accent(a: f32) -> Self {
+        Self {
+            r: accent::MARK,
+            g: 0.0,
+            b: 0.0,
+            a,
+        }
+    }
+
+    /// The color itself, also if it is the accent color.
+    pub fn resolved(self) -> Self {
+        if self.r != accent::MARK {
+            return self;
+        }
+        let (r, g, b) = accent::get();
+        Self::rgba(r, g, b, self.a)
+    }
+
     pub const fn with_alpha(self, a: f32) -> Self {
         Self { a, ..self }
     }
 
     /// This color drawn on top of `below`.
     pub fn over(self, below: Color) -> Color {
+        let (this, below) = (self.resolved(), below.resolved());
         let a = self.a + below.a * (1.0 - self.a);
         if a <= 0.0 {
             return Color::TRANSPARENT;
         }
         let mix = |x: f32, y: f32| (x * self.a + y * below.a * (1.0 - self.a)) / a;
         Color {
-            r: mix(self.r, below.r),
-            g: mix(self.g, below.g),
-            b: mix(self.b, below.b),
+            r: mix(this.r, below.r),
+            g: mix(this.g, below.g),
+            b: mix(this.b, below.b),
             a,
         }
     }
 
     fn d2d(self) -> D2D1_COLOR_F {
+        let c = self.resolved();
         D2D1_COLOR_F {
-            r: self.r,
-            g: self.g,
-            b: self.b,
-            a: self.a,
+            r: c.r,
+            g: c.g,
+            b: c.b,
+            a: c.a,
         }
     }
 }

@@ -86,7 +86,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Wallpaper folders", "background pictures pick", SEC_PERSONAL),
     ("Change wallpaper automatically", "rotate slideshow seconds minutes shuffle", SEC_PERSONAL),
     ("Dark mode", "light theme app color", SEC_PERSONAL),
-    ("Accent color", "theme colour", SEC_PERSONAL),
+    ("Accent color", "theme colour", SEC_THEMES),
     ("Transparency effects", "see-through acrylic mica", SEC_PERSONAL),
     ("RGB lighting", "lights led color keyboard motherboard fans strip argb", SEC_LIGHTING),
     ("Lighting effect", "rgb breathing rainbow wave solid brightness", SEC_LIGHTING),

@@ -252,7 +252,7 @@ impl SystemPage {
         c.fill_round_rect(
             Rect::new(h.x + 18.0, h.y + 20.0, 52.0, 52.0),
             12.0,
-            Color::rgba(10, 132, 255, 0.18),
+            ACCENT.with_alpha(0.18),
         );
         c.text(
             &utf16("\u{E7F8}"),
