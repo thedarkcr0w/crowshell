@@ -728,7 +728,7 @@ impl Model {
         let (top, room) = (self.found_at as f32 * FOUND_ROW, size.1 - NAV_Y);
         self.nav_scroll = self
             .nav_scroll
-            .clamp((top + FOUND_ROW - room).max(0.0), top);
+            .clamp((top + FOUND_ROW - room).max(0.0).min(top), top);
         true
     }
 

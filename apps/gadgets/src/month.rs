@@ -84,13 +84,10 @@ fn parse_date(s: &str, today: Date) -> Option<(Date, String)> {
     };
     let when = match n[..] {
         [y, m, d] if (1900..3000).contains(&y) => ok((y, m, d))?,
-        [m, d] => {
-            let this = ok((today.0, m, d))?;
-            match number(this) < number(today) {
-                true => ok((today.0 + 1, m, d))?,
-                false => this,
-            }
-        }
+        // The next time there is such a day: 29 February is not in every year.
+        [m, d] => (0..9)
+            .filter_map(|n| ok((today.0 + n, m, d)))
+            .find(|d| number(*d) >= number(today))?,
         _ => return None,
     };
     Some((when, text.trim().to_string()))
@@ -634,6 +631,10 @@ mod tests {
         assert_eq!(names, ["Christmas Eve", "Trip", "Past"]);
         assert_eq!(v[2].0, (2027, 12, 1));
         assert_eq!(coming("2026-12-10", today).len(), 1);
+        // A day that isn't in every year.
+        assert_eq!(coming("02-29 Leap", today)[0].0, (2028, 2, 29));
+        assert_eq!(coming("02-29", (2028, 2, 29))[0].0, (2028, 2, 29));
+        assert!(coming("02-30", today).is_empty());
     }
 
     #[test]

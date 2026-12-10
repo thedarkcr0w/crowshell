@@ -716,4 +716,49 @@ mod tests {
         assert_eq!((d.width, d.height, d.data), (2, 1, p.data));
         assert!(r.decode_dib(&[1, 2, 3]).is_err());
     }
+
+    /// Pictures other programs made, damaged: an error at most.
+    #[test]
+    fn damaged_pictures_do_no_harm() {
+        use crate::fuzz::{Rng, rounds};
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut dib = Vec::new();
+        for n in [40u32, 4, 3, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+            dib.extend(n.to_le_bytes());
+        }
+        dib.extend([7; 48]);
+        let dir = std::env::temp_dir().join(format!("crow-odd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Pixels {
+            width: 5,
+            height: 4,
+            data: [9, 9, 9, 255].repeat(20),
+        };
+        let mut files = Vec::new();
+        for ext in ["png", "jpg", "bmp"] {
+            let f = dir.join(format!("whole.{ext}"));
+            r.save_picture(&f, &p).unwrap();
+            files.push((ext, std::fs::read(f).unwrap()));
+        }
+        let mut gif = b"GIF89a\x02\0\x02\0\x80\0\0\0\0\0\xFF\xFF\xFF".to_vec();
+        for _ in 0..2 {
+            gif.extend(b"\x21\xF9\x04\x0C\x05\0\0\0\x2C\0\0\0\0\x02\0\x02\0\0\x02\x02\x84\x51\0");
+        }
+        gif.push(0x3B);
+        files.push(("gif", gif));
+        for seed in 0..rounds(60) {
+            let mut g = Rng::new(seed);
+            let _ = r.decode_dib(&g.damaged(&dib));
+            let (ext, b) = g.pick(&files);
+            let f = dir.join(format!("x.{ext}"));
+            let b = if seed > 3 { g.damaged(b) } else { b.clone() };
+            std::fs::write(&f, &b).unwrap();
+            let f = f.to_string_lossy();
+            let _ = r.decode_photo(&f, (64, 64), 1);
+            let _ = r.decode_animation(&f);
+            let _ = r.decode_bytes(&b, 64);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
