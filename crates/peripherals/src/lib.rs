@@ -10,6 +10,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod hidpp;
+mod logitech;
+mod onboard;
+
 pub use crow_win32::hid::Device;
 pub use crow_win32::hidio::{Channel, refused};
 
@@ -160,7 +164,7 @@ pub trait Peripheral: Send {
 pub type Find = fn(&[Device]) -> Vec<Box<dyn Peripheral>>;
 
 /// One for each maker.
-const MAKERS: &[Find] = &[];
+const MAKERS: &[Find] = &[logitech::find];
 
 /// All devices we can say something about.
 pub fn connected() -> Vec<Box<dyn Peripheral>> {
