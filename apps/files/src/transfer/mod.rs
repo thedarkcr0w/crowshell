@@ -152,6 +152,7 @@ impl Hub {
                 loop {
                     if let Err(e) = window::run() {
                         eprintln!("no transfer window: {e}");
+                        std::thread::sleep(Duration::from_secs(1)); // it is tried again
                     }
                     let mut s = self.lock();
                     s.window = None;

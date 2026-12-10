@@ -296,7 +296,7 @@ mod tests {
         let p = Process::run(silent.arg("x"), Duration::from_millis(50)).unwrap();
         let mut a = Aside(Some(p));
         let t = std::time::Instant::now();
-        let got = a.ask(|to| put(to, MENU), |from| number(from));
+        let got = a.ask(|to| put(to, MENU), number);
         assert!(matches!(got, Ok(None)) && a.0.is_none());
         assert!(t.elapsed() < Duration::from_secs(10));
     }

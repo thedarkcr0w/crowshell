@@ -5308,6 +5308,10 @@ impl App {
         self.shell_menu = None;
         let target = self.menu_target.take();
         let path = target.clone().unwrap_or_else(|| self.model.cwd.clone());
+        // Picked twice, perhaps: never of the folder that is shown.
+        if target.is_none() && [MI_DELETE, MI_PURGE, MI_RESTORE, MI_FORGET].contains(&id) {
+            return;
+        }
         if self.model.desktop && [MI_NEW_FOLDER, MI_NEW_TEXT, MI_RENAME].contains(&id) {
             // The name is typed here, not in the window Windows turned to when the menu closed.
             win.hwnd().activate();

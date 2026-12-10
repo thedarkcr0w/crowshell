@@ -1041,12 +1041,8 @@ impl Engine<'_> {
         }
         if self.what == What::Move {
             // On the disk, before the other one is deleted.
-            let open = std::fs::OpenOptions::new().write(true).open(long(&part));
-            if let Ok(f) = open
-                && let Err(e) = f.sync_all()
-            {
+            if let Err(e) = copying::settle(&part) {
                 // The drive may have gone, or be failing: nothing is deleted.
-                drop(f);
                 throw_away(self);
                 self.p.bytes_done = before;
                 return match self.trouble(from, &fileinfo::error(e)) {
@@ -1708,19 +1704,21 @@ impl Engine<'_> {
                 Some(Choice::Both) => {
                     // The one there makes way for a moment.
                     let dir = b.to.parent().unwrap_or(&b.to).to_path_buf();
-                    let aside = self.part_name(&dir, 0);
+                    // (Under a name one would find it by, should this end in the middle.)
+                    let name = name_of(&b.to);
+                    let free = || free_name(&dir, &name, b.is_dir, false);
+                    let aside = free();
                     if copying::rename(&b.to, &aside, false).is_err() {
                         self.out.skipped += 1;
                         continue;
                     }
                     let went = self.put_back(&names);
-                    if there(&b.to).is_some() {
-                        let name = name_of(&b.to);
-                        let free = free_name(&dir, &name, b.is_dir, false);
-                        let _ = copying::rename(&b.to, &free, false);
-                    }
+                    let new = free();
+                    let moved = copying::rename(&b.to, &new, false).is_ok();
                     // Back, whatever happened.
-                    let _ = copying::rename(&aside, &b.to, false);
+                    if copying::rename(&aside, &b.to, false).is_ok() && moved {
+                        let _ = copying::rename(&new, &aside, false);
+                    }
                     went?;
                 }
             }

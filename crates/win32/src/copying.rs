@@ -190,6 +190,21 @@ fn copy_new(from: &Path, to: &Path, on: &mut dyn FnMut(u64) -> bool) -> crate::R
     }
 }
 
+/// Waits until all of a file is on its drive. Fails when the drive does; one that can't be
+/// opened for writing is taken to be there.
+pub fn settle(p: &Path) -> std::io::Result<()> {
+    use crate::fileinfo::{READ_ONLY, attributes, set_attributes};
+    let open = || std::fs::OpenOptions::new().write(true).open(long(p));
+    let mut f = open();
+    // One that is only to be read can't be opened so.
+    if f.is_err() && attributes(p).is_ok_and(|a| a & READ_ONLY != 0) {
+        let _ = set_attributes(p, 0, READ_ONLY);
+        f = open();
+        let _ = set_attributes(p, READ_ONLY, 0);
+    }
+    f.map_or(Ok(()), |f| f.sync_all())
+}
+
 /// Gives a file or folder another name on the same drive. Unless it is to `replace` a file
 /// there, it fails if the name is taken. Never copies.
 pub fn rename(from: &Path, to: &Path, replace: bool) -> crate::Result<()> {
@@ -839,6 +854,11 @@ mod tests {
         assert!(!copy(&a, &c, &mut |_| false).unwrap());
         assert!(!c.exists());
         assert!(same_file(&a, &d.join("A.BIN")) && !same_file(&a, &b));
+        use crate::fileinfo::{READ_ONLY, attributes, set_attributes};
+        set_attributes(&b, READ_ONLY, 0).unwrap();
+        settle(&b).unwrap();
+        assert!(attributes(&b).unwrap() & READ_ONLY != 0);
+        set_attributes(&b, 0, READ_ONLY).unwrap();
         rename(&a, &b, true).unwrap();
         assert!(!a.exists() && b.exists());
         assert_eq!(volume_of(&b), volume_of(&d));

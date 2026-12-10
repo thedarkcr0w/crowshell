@@ -162,8 +162,7 @@ impl Job {
         let mut whole = len.is_ok_and(|n| n == self.size);
         if whole && moving {
             // On the disk, before the other one is deleted.
-            let f = std::fs::OpenOptions::new().write(true).open(long(first));
-            whole = f.map_or(true, |f| f.sync_all().is_ok());
+            whole = copying::settle(first).is_ok();
         }
         if let Some(part) = &self.part
             && whole
