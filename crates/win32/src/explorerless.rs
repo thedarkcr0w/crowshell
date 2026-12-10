@@ -19,7 +19,7 @@ const FILES: &str = "crowshell-files.exe";
 const PAGES: [(&str, &str); 47] = [
     ("about", "system"),
     ("appsfeatures", "apps"),
-    ("optionalfeatures", "apps"),
+    ("optionalfeatures", "windows-features"),
     ("appsforwebsites", "default-apps"),
     ("apps-volume", "sound"),
     ("autoplay", "default-apps"),

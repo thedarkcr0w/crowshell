@@ -1,12 +1,12 @@
 //! Settings > Storage: the drives with how full they are, and cleanup of what can safely go:
 //! temporary files older than a day and crash dumps (two clicks, files in use are skipped),
-//! plus the Recycle Bin and Downloads sizes with buttons that open them in Files.
+//! plus the Recycle Bin and Downloads sizes with buttons that open them in Files. Below it,
+//! what Disk Cleanup and "Optimize drives" did (`crate::storage_more`).
 //!
-//! Measuring and cleaning walk folders, which can take seconds, so they run on a worker thread
-//! that posts the window when done ([`READY`]); the page never waits for the disk.
+//! Measuring and cleaning walk folders, which can take seconds, so a worker does it; the page
+//! never waits for the disk.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
@@ -15,10 +15,8 @@ use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_ICONS, MUTED, RED, TEXT};
 use crow_win32::Win;
 use crow_win32::files::{self, Drive, Known};
 
-use crate::page::Act;
-
-/// Posted by the worker when a measurement or cleanup finished.
-pub const READY: u32 = crow_win32::msg::WM_APP + 40;
+use crate::page::{Act, ListPage, Note, Page, Worker};
+use crate::storage_more::{self, More};
 
 const ROW_H: f32 = 64.0;
 const GAP: f32 = 8.0;
@@ -26,13 +24,15 @@ const HEAD: f32 = 36.0;
 const DRIVE_H: f32 = 74.0;
 /// A second click within this time confirms a cleanup.
 const CONFIRM: Duration = Duration::from_secs(4);
+/// What was measured is good for so long.
+const MEASURE_AGAIN: Duration = Duration::from_secs(60);
 /// Temporary files newer than this are left alone (an installer or app may still need them).
 const TEMP_MIN_AGE: Duration = Duration::from_secs(24 * 3600);
 
-pub const LINKS: [(&str, Act); 3] = [
+const LINKS: [(&str, Act); 3] = [
     ("Remove apps", Act::Go(crate::SEC_APPS)),
-    ("Disk Cleanup", Act::Run("cleanmgr.exe")),
-    ("Optimize drives", Act::Run("dfrgui.exe")),
+    ("Windows features", Act::Go(crate::SEC_FEATURES)),
+    ("Backup", Act::Go(crate::SEC_BACKUP)),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -71,7 +71,7 @@ const KINDS: [(Kind, char, &str, &str); 4] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Hit {
+enum Hit {
     Drive(usize),
     /// Clean (temp, dumps) or open (Recycle Bin, Downloads).
     Act(Kind),
@@ -105,9 +105,11 @@ pub struct StoragePage {
     sizes: [Option<Option<u64>>; 4],
     busy: Option<Kind>,
     armed: Option<(Kind, Instant)>,
-    rx: Option<Receiver<Msg>>,
-    win: Option<Win>,
+    worker: Worker<Msg>,
+    /// When the folders were measured.
+    measured: Instant,
     st: Styles,
+    more: ListPage<More>,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -193,18 +195,30 @@ fn measure(k: Kind) -> Option<u64> {
     }
 }
 
+/// Measures what can be cleaned up, or `one` of it.
+fn measure_all(one: Option<Kind>) -> impl FnOnce(&crate::page::Reply<Msg>) + Send + 'static {
+    move |r| {
+        let _com = crow_win32::com::init_sta();
+        for (k, ..) in KINDS {
+            if one.is_none_or(|o| o == k) {
+                r.send(Msg::Size(k, measure(k)));
+            }
+        }
+    }
+}
+
 impl StoragePage {
     /// Reads the drives and starts measuring (on a worker when `win` is given, otherwise
     /// right away, for snapshots).
     pub fn new(r: &Renderer, win: Option<Win>) -> crow_render::Result<Self> {
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         let mut p = Self {
-            drives: Vec::new(),
+            drives: files::drives(),
             sizes: [None; 4],
             busy: None,
             armed: None,
-            rx: None,
-            win,
+            worker: Worker::new(win),
+            measured: Instant::now(),
             st: Styles {
                 head: r.text_style(FONT, 13.0, S, Align::Leading)?,
                 title: r.text_style(FONT, 13.0, S, Align::Leading)?,
@@ -213,75 +227,31 @@ impl StoragePage {
                 glyph: r.text_style(FONT_ICONS, 18.0, N, Align::Center)?,
                 button: r.text_style(FONT, 12.0, S, Align::Center)?,
             },
+            more: ListPage::new(r, More::new(win))?,
         };
-        p.refresh();
+        p.worker.run(measure_all(None));
+        p.poll();
         Ok(p)
     }
 
-    pub fn refresh(&mut self) {
-        self.drives = files::drives();
-        match self.win {
-            Some(win) => {
-                let (tx, rx) = channel();
-                self.rx = Some(rx);
-                let _ = std::thread::Builder::new()
-                    .name("settings-storage".into())
-                    .spawn(move || {
-                        let _com = crow_win32::com::init_sta();
-                        for (k, ..) in KINDS {
-                            if tx.send(Msg::Size(k, measure(k))).is_err() {
-                                return;
-                            }
-                            win.post(READY, 0, 0);
-                        }
-                    });
-            }
-            None => {
-                for (k, ..) in KINDS {
-                    self.sizes[kind_index(k)] = Some(measure(k));
-                }
-            }
-        }
-    }
-
     /// Takes what the worker found. Returns a message to show, if a cleanup finished.
-    pub fn poll(&mut self) -> Option<(String, bool)> {
+    fn poll(&mut self) -> Note {
         let mut note = None;
-        let msgs: Vec<Msg> = self
-            .rx
-            .as_ref()
-            .map(|r| r.try_iter().collect())
-            .unwrap_or_default();
-        for m in msgs {
+        for m in self.worker.take() {
             match m {
                 Msg::Size(k, s) => self.sizes[kind_index(k)] = Some(s),
                 Msg::Cleaned(k, c) => {
                     self.busy = None;
                     self.sizes[kind_index(k)] = None;
-                    note = Some((
-                        format!(
-                            "Freed {} ({} file{}){}",
-                            size_text(c.bytes),
-                            c.files,
-                            if c.files == 1 { "" } else { "s" },
-                            if c.kept > 0 {
-                                format!("; {} in use or protected were kept", c.kept)
-                            } else {
-                                String::new()
-                            }
-                        ),
-                        false,
-                    ));
+                    let s = if c.files == 1 { "" } else { "s" };
+                    let mut text = format!("Freed {} ({} file{s})", size_text(c.bytes), c.files);
+                    if c.kept > 0 {
+                        text.push_str(&format!("; {} in use or protected were kept", c.kept));
+                    }
+                    note = Some((text, false));
                     self.drives = files::drives();
                     // Measure that one again.
-                    if let (Some(win), Some(rx_kind)) = (self.win, Some(k)) {
-                        let (tx, rx) = channel();
-                        self.rx = Some(rx);
-                        let _ = std::thread::Builder::new().spawn(move || {
-                            let _ = tx.send(Msg::Size(rx_kind, measure(rx_kind)));
-                            win.post(READY, 0, 0);
-                        });
-                    }
+                    self.worker.then(measure_all(Some(k)));
                 }
             }
         }
@@ -293,51 +263,38 @@ impl StoragePage {
             .is_some_and(|(a, t)| a == k && t.elapsed() < CONFIRM)
     }
 
-    /// Applies a click. Returns (message, whether a disarm timer is needed).
-    pub fn apply(&mut self, hit: Hit) -> (Option<(String, bool)>, bool) {
+    /// Applies a click.
+    fn apply(&mut self, hit: Hit, win: Win) -> Note {
         let open = |target: String| {
             open_in_files(&target)
                 .err()
                 .map(|e| (format!("Can't open it: {}", e.message()), true))
         };
         match hit {
-            Hit::Drive(i) => match self.drives.get(i) {
-                Some(d) => (open(d.root.clone()), false),
-                None => (None, false),
-            },
-            Hit::Act(Kind::RecycleBin) => (open("shell:RecycleBinFolder".into()), false),
-            Hit::Act(Kind::Downloads) => match folder(Kind::Downloads) {
-                Some(d) => (open(d.to_string_lossy().into_owned()), false),
-                None => (None, false),
-            },
+            Hit::Drive(i) => open(self.drives.get(i)?.root.clone()),
+            Hit::Act(Kind::RecycleBin) => open("shell:RecycleBinFolder".into()),
+            Hit::Act(Kind::Downloads) => {
+                open(folder(Kind::Downloads)?.to_string_lossy().into_owned())
+            }
             Hit::Act(k) => {
                 if self.busy.is_some() {
-                    return (None, false);
+                    return None;
                 }
                 if !self.armed(k) {
                     self.armed = Some((k, Instant::now()));
-                    return (None, true);
+                    win.kill_timer(crate::TIMER_DISARM);
+                    win.set_timer(crate::TIMER_DISARM, CONFIRM.as_millis() as u32 + 50);
+                    return None;
                 }
                 self.armed = None;
-                let (Some(dir), Some(win)) = (folder(k), self.win) else {
-                    return (None, false);
-                };
+                let dir = folder(k)?;
                 self.busy = Some(k);
                 let cutoff = (k == Kind::Temp).then(|| SystemTime::now() - TEMP_MIN_AGE);
-                let (tx, rx) = channel();
-                self.rx = Some(rx);
-                let _ = std::thread::Builder::new()
-                    .name("settings-clean".into())
-                    .spawn(move || {
-                        let c = clean(&dir, cutoff);
-                        let _ = tx.send(Msg::Cleaned(k, c));
-                        win.post(READY, 0, 0);
-                    });
-                (None, false)
+                self.worker
+                    .then(move |r| r.send(Msg::Cleaned(k, clean(&dir, cutoff))));
+                None
             }
-            Hit::Link(_) => {
-                (None, false) // `main` goes there
-            }
+            Hit::Link(i) => LINKS.get(i)?.1.run(win),
         }
     }
 
@@ -386,13 +343,19 @@ impl StoragePage {
             .collect()
     }
 
-    pub fn content_height(&self, area: Rect) -> f32 {
+    /// Where what the page itself draws ends, and the rest begins.
+    fn own_height(&self, area: Rect) -> f32 {
         self.link_rects(area)
             .first()
             .map_or(0.0, |r| r.bottom() + 16.0 - area.y)
     }
 
-    pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
+    fn below(&self, area: Rect) -> Rect {
+        let y = self.own_height(area);
+        Rect::new(area.x, area.y + y, area.w, area.h)
+    }
+
+    fn own_hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
         if let Some(i) = self.drive_rects(area).iter().position(|r| r.contains(x, y)) {
             return Some(Hit::Drive(i));
         }
@@ -407,7 +370,7 @@ impl StoragePage {
             .map(Hit::Link)
     }
 
-    pub fn draw(&self, c: &mut Canvas<'_>, area: Rect, hover: Option<Hit>) {
+    fn draw_own(&self, c: &mut Canvas<'_>, area: Rect, hover: Option<Hit>) {
         c.text(
             &utf16("Drives"),
             &self.st.head,
@@ -548,6 +511,80 @@ impl StoragePage {
     }
 }
 
+/// The ids of the page's own things; those of [`More`] begin at [`storage_more::FIRST`].
+const ACT: usize = 100;
+const LINK: usize = 200;
+
+impl Hit {
+    fn id(self) -> usize {
+        match self {
+            Hit::Drive(i) => i,
+            Hit::Act(k) => ACT + kind_index(k),
+            Hit::Link(i) => LINK + i,
+        }
+    }
+
+    fn of(id: usize) -> Option<Self> {
+        match id {
+            0..ACT => Some(Hit::Drive(id)),
+            ACT..LINK => Some(Hit::Act(KINDS.get(id - ACT)?.0)),
+            LINK..storage_more::FIRST => Some(Hit::Link(id - LINK)),
+            _ => None,
+        }
+    }
+}
+
+impl Page for StoragePage {
+    fn refresh(&mut self) {
+        self.drives = files::drives();
+        // Not each time Settings comes to the front.
+        if self.measured.elapsed() > MEASURE_AGAIN {
+            self.measured = Instant::now();
+            self.worker.run(measure_all(None));
+            self.more.refresh();
+        }
+    }
+
+    fn woke(&mut self) -> Note {
+        let note = self.more.woke();
+        self.poll().or(note)
+    }
+
+    fn busy(&self) -> bool {
+        self.busy.is_some() || self.more.busy()
+    }
+
+    fn height(&self, area: Rect) -> f32 {
+        self.own_height(area) + self.more.height(area)
+    }
+
+    fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
+        self.own_hit(area, x, y)
+            .map(Hit::id)
+            .or_else(|| self.more.hit(self.below(area), x, y))
+    }
+
+    fn click(&mut self, id: usize, win: Win) -> Note {
+        match Hit::of(id) {
+            Some(h) => self.apply(h, win),
+            None => self.more.click(id, win),
+        }
+    }
+
+    fn typed(&mut self, c: char) -> Option<Note> {
+        self.more.typed(c)
+    }
+
+    fn pasted(&mut self, text: &str) {
+        self.more.pasted(text);
+    }
+
+    fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {
+        self.draw_own(c, area, hover.and_then(Hit::of));
+        Page::draw(&self.more, c, r, self.below(area), view, hover);
+    }
+}
+
 /// Opens a folder (or `shell:RecycleBinFolder`) in CrowShell Files, next to this app, or in
 /// File Explorer when Files is not there.
 fn open_in_files(target: &str) -> crow_win32::Result<()> {
@@ -584,8 +621,18 @@ pub fn size_text(b: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean, folder_size, size_text};
+    use super::{Hit, KINDS, Kind, clean, folder_size, size_text};
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn hits_travel_as_numbers() {
+        let acts = KINDS.map(|k| Hit::Act(k.0));
+        for h in acts.into_iter().chain([Hit::Drive(3), Hit::Link(2)]) {
+            assert_eq!(Hit::of(h.id()), Some(h));
+        }
+        assert_eq!(Hit::Act(Kind::Temp).id(), 100);
+        assert_eq!(Hit::of(1000), None);
+    }
 
     #[test]
     fn sizes_read_well() {
