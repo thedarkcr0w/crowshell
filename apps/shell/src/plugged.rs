@@ -173,13 +173,13 @@ impl App {
             };
             if what != PlugIn::Ask {
                 open(&start);
-            } else if !self.settings.quiet {
+            } else if !self.settings.quiet_now() {
                 let text = "Click to open it. Win+X takes it out again safely.";
                 self.device_banner(win, "AutoPlay", d.title(), text.into(), Some(start));
             }
         }
         for p in &new.phones {
-            if self.settings.autoplay_phone != PlugIn::Nothing && !self.settings.quiet {
+            if self.settings.autoplay_phone != PlugIn::Nothing && !self.settings.quiet_now() {
                 let start = "crowshell-settings.exe devices".to_string();
                 let text = "It is connected".into();
                 self.device_banner(win, "AutoPlay", p.name.clone(), text, Some(start));

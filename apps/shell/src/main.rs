@@ -30,6 +30,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod aero;
+mod alarms;
 mod app_list;
 mod appear;
 mod apps;
@@ -2431,6 +2432,7 @@ impl App {
         }
         self.correct_colors();
         self.check_night(win);
+        self.look_at_alarms(win);
         let rotation = |s: &Settings| (s.wallpaper_rotate, s.wallpaper_seconds);
         if rotation(&old) != rotation(&self.settings) {
             self.arm_wallpaper(win);
@@ -3267,6 +3269,7 @@ impl App {
             }
         }
         self.check_night(win);
+        self.look_at_alarms(win);
         self.remember_desktop();
         // One-shot, re-armed each minute: the only periodic wake-up in the dock.
         win.kill_timer(TIMER_CLOCK);
@@ -4180,6 +4183,10 @@ impl WindowHandler for App {
             WM_DEVICECHANGE => {
                 self.devices_changed(win, m.wparam);
                 None
+            }
+            WM_TIMER if m.wparam == alarms::TIMER => {
+                self.look_at_alarms(win);
+                Some(0)
             }
             WM_TIMER if m.wparam == plugged::TIMER => {
                 self.look_what_is_plugged(win);

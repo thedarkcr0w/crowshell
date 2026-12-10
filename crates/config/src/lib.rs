@@ -310,6 +310,8 @@ pub struct Settings {
     pub glass_color: Option<(u8, u8, u8)>,
     /// Do not disturb: no notification banners.
     pub quiet: bool,
+    /// The same until then, in seconds since 1970 (a focus session of Clock's).
+    pub quiet_until: u64,
     /// Apps (their AppUserModelIDs) that show no banners.
     pub quiet_apps: Vec<String>,
     /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
@@ -414,6 +416,7 @@ impl Default for Settings {
             glass_grain: 50,
             glass_color: None,
             quiet: false,
+            quiet_until: 0,
             quiet_apps: Vec::new(),
             files_show_hidden: false,
             tasks_start_page: "processes".into(),
@@ -575,6 +578,7 @@ impl Settings {
                     true
                 }
                 "glass.color" => parse_color(v).map(|c| s.glass_color = Some(c)).is_some(),
+                "notify.quiet_until" => v.parse().map(|n| s.quiet_until = n).is_ok(),
                 "notify.quiet" => parse_bool(v).map(|b| s.quiet = b).is_some(),
                 "notify.quiet_apps" => {
                     s.quiet_apps = ids(v);
@@ -753,6 +757,9 @@ impl Settings {
             self.tasks_update_ms
         );
         out.push_str(&format!("notify.quiet = {}\n", self.quiet));
+        if self.quiet_until > 0 {
+            out.push_str(&format!("notify.quiet_until = {}\n", self.quiet_until));
+        }
         for (k, apps) in [
             ("notify.quiet_apps", &self.quiet_apps),
             ("notify.loud_apps", &self.loud_apps),
@@ -851,7 +858,13 @@ impl Settings {
                 true => (from..to).contains(&minute),
                 false => minute >= from || minute < to,
             });
-        self.quiet || hours
+        self.quiet_now() || hours
+    }
+
+    /// "Do not disturb" was turned on, or a focus session is going on.
+    pub fn quiet_now(&self) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        self.quiet || now.is_ok_and(|d| d.as_secs() < self.quiet_until)
     }
 
     /// Whether a notification of the app with this id shows a banner, at this minute of the
@@ -931,6 +944,17 @@ mod tests {
              notify.silent_apps = Chat\n",
         );
         assert!(problems.is_empty());
+        let focus = Settings {
+            quiet_until: u64::MAX,
+            ..Settings::default()
+        };
+        assert!(focus.quiet_now() && focus.quiet_at(600));
+        assert_eq!(Settings::parse(&focus.to_text()).0, focus);
+        let over = Settings {
+            quiet_until: 1000,
+            ..focus
+        };
+        assert!(!over.quiet_now());
         assert!(s.quiet_at(23 * 60) && s.quiet_at(0) && !s.quiet_at(7 * 60));
         assert!(!s.banner_from("Chat", 0, false) && s.banner_from("Alarm", 0, true));
         assert!(s.banner_from("Chat", 12 * 60, false));
