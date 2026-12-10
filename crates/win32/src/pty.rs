@@ -216,6 +216,32 @@ fn environment_block(extra: &[(&str, &str)]) -> Vec<u16> {
     block
 }
 
+/// Windows' own program that a command line begins with by its bare name ("cmd.exe /k x").
+/// Windows itself would look in the folder this process is in first, which may be one of
+/// downloads.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw>
+fn windows_own(line: &str) -> Option<std::path::PathBuf> {
+    let line = line.trim_start();
+    let name = match line.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => line.split([' ', '\t']).next()?,
+    };
+    if name.is_empty() || name.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let mut name = name.to_lowercase();
+    if !name.contains('.') {
+        name.push_str(".exe");
+    }
+    let dir = match name.as_str() {
+        "powershell.exe" => r"WindowsPowerShell\v1.0\",
+        n if n.ends_with(".exe") => "",
+        _ => return None,
+    };
+    let file = std::path::PathBuf::from(crate::elevated::system32(&format!("{dir}{name}")));
+    file.is_file().then_some(file)
+}
+
 /// How much output waits for the owner before the program has to.
 const WAITING: usize = 1 << 20;
 
@@ -404,6 +430,8 @@ impl Pty {
             // No standard handles of ours: the program uses the pseudoconsole's.
             si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
             si.lpAttributeList = list;
+            let program = windows_own(cmd.command_line);
+            let program = program.map(|p| crate::wide(&p.to_string_lossy()));
             let mut line = crate::wide(cmd.command_line);
             let cwd = cmd.cwd.map(crate::wide);
             let env = environment_block(cmd.env);
@@ -412,7 +440,9 @@ impl Pty {
             // buffer is writable as CreateProcessW requires.
             unsafe {
                 CreateProcessW(
-                    PCWSTR::null(),
+                    program
+                        .as_ref()
+                        .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
                     Some(PWSTR(line.as_mut_ptr())),
                     None,
                     None,
