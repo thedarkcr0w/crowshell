@@ -3,6 +3,8 @@
 //! buttons, switches and text boxes, which only needs to be told what to show ([`Source`]);
 //! and [`Worker`], for pages that wait on Windows (never on the window's thread).
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
@@ -147,7 +149,8 @@ type Job<T> = Box<dyn FnOnce(&Reply<T>) + Send>;
 pub struct Worker<T> {
     win: Option<Win>,
     rx: Option<Receiver<T>>,
-    queued: Option<Job<T>>,
+    /// What waits its turn, the first to start first.
+    queued: VecDeque<Job<T>>,
 }
 
 impl<T: Send + 'static> Worker<T> {
@@ -155,7 +158,7 @@ impl<T: Send + 'static> Worker<T> {
         Self {
             win,
             rx: None,
-            queued: None,
+            queued: VecDeque::new(),
         }
     }
 
@@ -177,13 +180,20 @@ impl<T: Send + 'static> Worker<T> {
         }
     }
 
-    /// Starts `f` now, or after what still runs: for what the user asked for.
+    /// Starts `f` now, or after what still runs and waits: for what the user asked for.
     pub fn then(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) {
         if self.busy() {
-            self.queued = Some(Box::new(f));
+            self.queued.push_back(Box::new(f));
         } else {
             self.start(f);
         }
+    }
+
+    /// As [`Worker::then`], in place of what waits: for a slider, of which only the last
+    /// place counts.
+    pub fn instead(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) {
+        self.queued.clear();
+        self.then(f);
     }
 
     fn start(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) {
@@ -219,7 +229,7 @@ impl<T: Send + 'static> Worker<T> {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.rx = None;
-                    if let Some(f) = self.queued.take() {
+                    if let Some(f) = self.queued.pop_front() {
                         self.start(f);
                     }
                 }
@@ -298,16 +308,31 @@ pub fn primary(label: impl Into<String>, id: usize) -> Button {
     }
 }
 
-/// "Click again": which button was clicked once, and when.
+/// Counts clicks in the window: odd while one does what it does.
+static CLICKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Does what a click does.
+pub fn clicked<R>(f: impl FnOnce() -> R) -> R {
+    CLICKS.fetch_add(1, Ordering::Relaxed);
+    let r = f();
+    CLICKS.fetch_add(1, Ordering::Relaxed);
+    r
+}
+
+/// "Click again": which button was clicked once, when, and as which of the window's clicks.
+/// Only the very next click counts as the second: after one on another account, rule or
+/// device, the same button means something else.
 #[derive(Default)]
-pub struct Armed(Option<(usize, std::time::Instant)>);
+pub struct Armed(Option<(usize, std::time::Instant, usize)>);
 
 impl Armed {
     const TIME: std::time::Duration = std::time::Duration::from_secs(4);
 
     pub fn is(&self, id: usize) -> bool {
-        self.0
-            .is_some_and(|(i, t)| i == id && t.elapsed() < Self::TIME)
+        let clicks = CLICKS.load(Ordering::Relaxed);
+        self.0.is_some_and(|(i, t, n)| {
+            i == id && t.elapsed() < Self::TIME && clicks.wrapping_sub(n) <= 2
+        })
     }
 
     /// The button, which says so after its first click.
@@ -329,13 +354,18 @@ impl Armed {
             self.0 = None;
             return true;
         }
-        self.0 = Some((id, std::time::Instant::now()));
+        self.arm(id);
         win.kill_timer(crate::TIMER_DISARM);
         win.set_timer(
             crate::TIMER_DISARM,
             Self::TIME.as_millis() as u32 + 50, // not drawn while it still counts
         );
         false
+    }
+
+    fn arm(&mut self, id: usize) {
+        let clicks = CLICKS.load(Ordering::Relaxed);
+        self.0 = Some((id, std::time::Instant::now(), clicks));
     }
 }
 
@@ -1177,6 +1207,17 @@ mod tests {
     }
 
     #[test]
+    fn only_the_next_click_is_the_second() {
+        let mut a = Armed::default();
+        clicked(|| a.arm(7));
+        assert!(a.is(7) && !a.is(8), "the button says \"Click again\"");
+        clicked(|| assert!(a.is(7), "the next click does it"));
+        // It went to another thing: this button starts anew.
+        assert!(!a.is(7));
+        clicked(|| assert!(!a.is(7)));
+    }
+
+    #[test]
     fn workers_report() {
         let mut w = Worker::new(None);
         w.run(|r| {
@@ -1186,7 +1227,13 @@ mod tests {
         assert!(w.busy());
         w.run(|r| r.send(3)); // reading again is not worth a wait
         w.then(|r| r.send(4));
-        assert_eq!(w.take(), [1, 2, 4]);
+        w.then(|r| r.send(5)); // nothing that was asked for is forgotten
+        assert_eq!(w.take(), [1, 2, 4, 5]);
         assert!(!w.busy());
+        // Of a slider, only where it was let go.
+        w.run(|r| r.send(1));
+        w.instead(|r| r.send(2));
+        w.instead(|r| r.send(3));
+        assert_eq!(w.take(), [1, 3]);
     }
 }
