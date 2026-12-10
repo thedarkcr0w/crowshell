@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, Wanted};
 use crate::config::{Config, Plan};
 use crate::curve::Ramp;
 use crate::ledger::Ledger;
@@ -73,8 +73,9 @@ impl Keeper {
         let mut report = Report::default();
         let mut temps: Vec<Temp> = Vec::new();
         let mut nows: Vec<Option<Vec<Now>>> = Vec::new();
+        let wanted = wanted(config, backends);
         for b in backends.iter_mut() {
-            match b.read() {
+            match b.read_wanted(&wanted) {
                 Ok(r) => {
                     temps.extend(r.temps);
                     nows.push(Some(r.fans));
@@ -224,6 +225,24 @@ impl Keeper {
     }
 }
 
+/// What has to be read for the fans that are kept.
+fn wanted(config: &Config, backends: &[Box<dyn Backend>]) -> Wanted {
+    let mut w = Wanted::default();
+    for fan in backends.iter().flat_map(|b| b.fans()) {
+        let plan = config.plan(&fan.id);
+        if fan.can != Can::Yes || plan == Plan::Automatic {
+            continue;
+        }
+        w.fans.push(fan.id.clone());
+        if let Plan::Curve(c) = plan
+            && !w.temp(&c.source)
+        {
+            w.temps.push(c.source);
+        }
+    }
+    w
+}
+
 /// Has the fans of `ledger` adopted by `backends`: another process set them.
 pub fn adopt(backends: &mut [Box<dyn Backend>], ledger: &Ledger) {
     for b in backends {
@@ -235,8 +254,8 @@ pub fn adopt(backends: &mut [Box<dyn Backend>], ledger: &Ledger) {
     }
 }
 
-/// Gives back every fan of `ledger`; whether none is left.
-pub fn give_back(backends: &mut [Box<dyn Backend>], ledger: &mut Ledger) -> bool {
+/// Gives back the fans of `ledger` that are theirs.
+pub fn give_back_of(backends: &mut [Box<dyn Backend>], ledger: &mut Ledger) {
     for b in backends {
         for i in 0..b.fans().len() {
             let id = b.fans()[i].id.clone();
@@ -249,6 +268,11 @@ pub fn give_back(backends: &mut [Box<dyn Backend>], ledger: &mut Ledger) -> bool
             }
         }
     }
+}
+
+/// Gives back every fan of `ledger`; whether none is left.
+pub fn give_back(backends: &mut [Box<dyn Backend>], ledger: &mut Ledger) -> bool {
+    give_back_of(backends, ledger);
     // LibreHardwareMonitor gives its fans back when it ends, and is not there.
     for id in ledger.ids() {
         if id.starts_with("lhm-") {
@@ -516,6 +540,133 @@ mod tests {
         assert_eq!(r.troubles[0].1, LOST_TEXT);
         assert_eq!(b.speeds()[0], None);
         assert_eq!(b.world.borrow().sets, 5);
+    }
+
+    #[test]
+    fn only_what_is_kept_has_to_be_read() {
+        let mut b = Bench::new();
+        assert_eq!(wanted(&b.config, &b.backends), Wanted::default());
+        b.curve("a");
+        // One that can't be set anyway.
+        b.curve("c");
+        let w = wanted(&b.config, &b.backends);
+        assert_eq!((w.fans, w.temps), (vec!["a".into()], vec!["cpu".into()]));
+    }
+
+    #[test]
+    fn somebody_elses_are_left_for_them() {
+        let mut b = Bench::new();
+        b.config.all = Plan::Fixed(50);
+        b.step();
+        b.ledger.note("lhm-x", "").unwrap();
+        give_back_of(&mut b.backends, &mut b.ledger);
+        assert_eq!(b.speeds(), [None; 3]);
+        assert_eq!(b.ledger.ids(), ["lhm-x"], "not theirs");
+    }
+
+    /// This PC's fans and temperatures, read for real; what would be set is not passed on.
+    struct Pretend {
+        real: Box<dyn Backend>,
+        everything: bool,
+    }
+
+    impl Backend for Pretend {
+        fn fans(&self) -> &[Fan] {
+            self.real.fans()
+        }
+        fn read(&mut self) -> Result<Reading> {
+            let mut r = self.real.read()?;
+            r.fans.iter_mut().for_each(|f| f.manual = Some(true));
+            Ok(r)
+        }
+        fn read_wanted(&mut self, w: &Wanted) -> Result<Reading> {
+            if self.everything {
+                return self.read();
+            }
+            let mut r = self.real.read_wanted(w)?;
+            r.fans.iter_mut().for_each(|f| f.manual = Some(true));
+            Ok(r)
+        }
+        fn set(&mut self, _: usize, _: u8) -> Result<()> {
+            Ok(())
+        }
+        fn give_back(&mut self, _: usize) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What keeping every fan of this PC costs, were they set. `CROWSHELL_STEPS`: how many.
+    #[test]
+    #[ignore = "reads this PC's hardware for minutes; sets nothing"]
+    fn what_a_step_costs() {
+        use std::time::{Duration, Instant};
+        let _com = crow_win32::com::init_mta();
+        let steps = std::env::var("CROWSHELL_STEPS");
+        let steps: u32 = steps.ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+        // Processor time in ms: ours, WMI's, that of all services, and of the kernel's threads.
+        let cpu = || {
+            let mut t = [0.0f64; 4];
+            for p in crow_win32::procs::snapshot().unwrap() {
+                let Some(s) = crow_win32::procs::stats(p.pid) else {
+                    continue;
+                };
+                let ms = s.cpu_time as f64 / 10_000.0;
+                match p.exe.to_lowercase().as_str() {
+                    _ if p.pid == std::process::id() => t[0] += ms,
+                    "wmiprvse.exe" => t[1] += ms,
+                    "svchost.exe" => t[2] += ms,
+                    "system" => t[3] += ms,
+                    _ => {}
+                }
+            }
+            t
+        };
+        for (what, reads, everything) in [
+            ("nothing", false, false),
+            ("everything read", true, true),
+            ("only what is wanted", true, false),
+        ] {
+            let found = crate::backend::find(false).backends.into_iter();
+            let mut backends: Vec<Box<dyn Backend>> = found
+                .map(|real| Box::new(Pretend { real, everything }) as Box<dyn Backend>)
+                .collect();
+            let mut config = Config::parse("on = true");
+            for id in backends.iter().flat_map(|b| b.fans()).map(|f| &f.id) {
+                let source = match id.starts_with("gpu") {
+                    true => "gpu0-core",
+                    false => "ite-8696-temp2",
+                };
+                let c = Curve::new(source, Preset::Balanced);
+                config.change(id, |f| f.plan = Some(Plan::Curve(c)));
+            }
+            let mut keeper = Keeper::default();
+            let mut ledger = Ledger::in_memory();
+            let (start, was) = (Instant::now(), cpu());
+            let mut times = Vec::new();
+            let mut last = Report::default();
+            for _ in 0..steps {
+                let t = Instant::now();
+                if reads {
+                    last = keeper.step(&config, &mut backends, &mut ledger);
+                }
+                times.push(t.elapsed());
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let secs = start.elapsed().as_secs_f64();
+            let now = cpu();
+            times.sort();
+            let percent = |i: usize| (now[i] - was[i]) / secs / 10.0;
+            eprintln!(
+                "{what}: a step {:?} (at most {:?}); of one processor {:.2} % us, {:.2} % WMI, \
+                 {:.2} % services, {:.2} % kernel; {last:?}",
+                times[times.len() / 2],
+                times.last().unwrap(),
+                percent(0),
+                percent(1),
+                percent(2),
+                percent(3),
+            );
+        }
     }
 
     #[test]

@@ -14,6 +14,24 @@ pub mod shared;
 
 use crate::{Fan, Need, Reading};
 
+/// What has to be read to keep the fans: which of them are kept, and the temperatures that
+/// curves follow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wanted {
+    pub fans: Vec<String>,
+    pub temps: Vec<String>,
+}
+
+impl Wanted {
+    pub fn fan(&self, id: &str) -> bool {
+        self.fans.iter().any(|f| f == id)
+    }
+
+    pub fn temp(&self, id: &str) -> bool {
+        self.temps.iter().any(|t| t == id)
+    }
+}
+
 pub type Result<T> = std::result::Result<T, String>;
 
 /// One way to fans. Everything may take a while: worker threads only.
@@ -21,6 +39,12 @@ pub trait Backend {
     /// The fans it has; always the same ones.
     fn fans(&self) -> &[Fan];
     fn read(&mut self) -> Result<Reading>;
+    /// Reads what is wanted, for the keeper, who does it all day: whether the fans are still
+    /// set by hand (now and then), and temperatures (those that have a limit always). What
+    /// else there is may be left out where it costs something.
+    fn read_wanted(&mut self, _: &Wanted) -> Result<Reading> {
+        self.read()
+    }
     /// Has fan `i` run at `percent`; the caller keeps to its floor.
     fn set(&mut self, i: usize, percent: u8) -> Result<()>;
     /// Gives fan `i` back to the BIOS or driver.
@@ -42,15 +66,23 @@ pub struct Found {
     pub firmware: bool,
 }
 
+/// The graphics cards', which nothing else has to be asked for.
+pub fn graphics() -> Vec<Box<dyn Backend>> {
+    nvidia::Nvidia::open()
+        .map(|n| Box::new(n) as Box<dyn Backend>)
+        .into_iter()
+        .collect()
+}
+
 /// Looks for fans: reads only, sets nothing. Takes up to a few seconds. Those on the board are
 /// reached through its firmware, or, if not and `with_board`, with what the user installed
 /// for them ([`crate::Config::board`]).
 pub fn find(with_board: bool) -> Found {
-    let mut f = Found::default();
-    let nvidia = nvidia::Nvidia::open();
-    let has_nvidia = nvidia.is_some();
-    f.backends
-        .extend(nvidia.map(|n| Box::new(n) as Box<dyn Backend>));
+    let mut f = Found {
+        backends: graphics(),
+        ..Found::default()
+    };
+    let has_nvidia = !f.backends.is_empty();
     let chips = ite::firmware();
     let mut board = !chips.is_empty();
     f.firmware = board;

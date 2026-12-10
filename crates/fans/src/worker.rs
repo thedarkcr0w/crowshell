@@ -9,7 +9,9 @@
 //! - the PC goes to sleep, or the user signs out: everything is given back first (a hidden
 //!   window hears of it); after waking it is set again;
 //! - the keeper crashes or hangs: the watchdog notices within [`SILENCE`], ends it, gives
-//!   everything back and starts it again, three times at most;
+//!   everything back and starts it again, three times at most. What hangs may be the board's
+//!   firmware, which would hang the watchdog as well: it only has another process give the fans
+//!   back (`--fans-back`, [`BACK`]), and ends that after [`GIVING`];
 //! - the watchdog is killed: the keeper notices at its next step, gives everything back and
 //!   ends;
 //! - both are killed: the fans stay at the speed they had, until the dock's supervisor, which
@@ -18,7 +20,8 @@
 //!   is run ([`off`]). A curve's fans can't follow the heat meanwhile; the hardware's own
 //!   protection (clocks, then power off) is what is left, as with every program of its kind.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -36,6 +39,8 @@ pub const ARGUMENT: &str = "--fans";
 pub const KEEP: &str = "--fans-keep";
 /// Gives every fan back, now.
 pub const OFF: &str = "--fans-off";
+/// Gives every fan back for the watchdog.
+pub const BACK: &str = "--fans-back";
 /// Prints the fans; only reads.
 pub const LIST: &str = "--fans-list";
 
@@ -53,6 +58,8 @@ const TICK: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_secs(60);
 /// A keeper that says nothing for so long hangs. Looking for fans takes a few seconds.
 const SILENCE: Duration = Duration::from_secs(20);
+/// How long giving the fans back may take: looking for them, and a busy chip.
+const GIVING: Duration = Duration::from_secs(30);
 /// How often the watchdog looks whether the keeper still runs, when it hears nothing.
 const LISTEN: Duration = Duration::from_secs(5);
 /// How often fans and temperatures that are missing are looked for.
@@ -122,16 +129,49 @@ fn say(troubles: &[(String, String)]) {
     let _ = crate::write(&file, &lines.collect::<String>());
 }
 
-/// Gives back what the note says is set, whoever set it; whether nothing is left.
-fn give_back_all() -> bool {
+/// Gives back what the note says is set, whoever set it; whether nothing is left. It may hang
+/// when the hardware does: the watchdog has [`BACK`] do it.
+pub fn give_back_all() -> bool {
     let mut ledger = Ledger::open();
     if ledger.is_empty() {
         return true;
     }
     let _com = crow_win32::com::init_mta();
+    // Those of the graphics card before anything on the board is asked, which may hang.
+    let mut graphics = backend::graphics();
+    keeper::adopt(&mut graphics, &ledger);
+    keeper::give_back_of(&mut graphics, &mut ledger);
+    drop(graphics);
+    if ledger.is_empty() {
+        return true;
+    }
     let mut found = backend::find(Config::load().board);
     keeper::adopt(&mut found.backends, &ledger);
     keeper::give_back(&mut found.backends, &mut ledger)
+}
+
+/// Has another process give everything back, and doesn't wait for it for ever.
+fn have_given_back(program: &Path) -> bool {
+    if Ledger::open().is_empty() {
+        return true;
+    }
+    let child = Command::new(program).arg(BACK).spawn();
+    child.is_ok_and(|mut child| done(&mut child, GIVING))
+}
+
+/// Waits until a process ends, or else ends it; whether it did what it should.
+fn done(child: &mut Child, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                end(child);
+                return false;
+            }
+        }
+    }
 }
 
 /// `--fans-off`: gives everything back and ends the worker; whether it worked.
@@ -148,18 +188,21 @@ pub fn run() -> crow_win32::Result<()> {
     let Some(_one) = Only::one(ONE, 8000) else {
         return Ok(());
     };
+    let Ok(program) = std::env::current_exe() else {
+        return Err(crow_win32::Error::empty());
+    };
     // One that is ending got its moment above. Left by one that was killed:
     if !wanted() {
-        give_back_all();
+        have_given_back(&program);
         say(&[]);
         return Ok(());
     }
     let beat = Signal::named(BEAT)?;
-    let Ok(program) = std::env::current_exe() else {
-        return Err(crow_win32::Error::empty());
-    };
+    // Held here too, so that one raised while the keeper hangs is not forgotten with it.
+    let quit = Signal::named(QUIT)?;
+    let mut kept = Vec::new();
     for crash in 1..=CRASHES {
-        let child = std::process::Command::new(&program).arg(KEEP).spawn();
+        let child = Command::new(&program).arg(KEEP).spawn();
         match child {
             Ok(mut child) => {
                 if watch(&mut child, &beat) {
@@ -168,26 +211,45 @@ pub fn run() -> crow_win32::Result<()> {
             }
             Err(e) => eprintln!("fans: {e}"),
         }
-        give_back_all();
-        eprintln!("fans: the keeper ended, everything was given back ({crash})");
-        if !wanted() {
+        kept.extend(Ledger::open().ids());
+        let given = have_given_back(&program);
+        eprintln!("fans: the keeper ended ({crash}); everything was given back: {given}");
+        if !wanted() || wait_any(&[&quit], Some(Duration::ZERO)).is_some() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_secs(2));
     }
     // Every fan on its own, rather than nothing said at all.
     let text = "The fans' keeper keeps failing: automatic until the next sign-in";
-    let all = backend::find(Config::load().board).backends;
-    let fans = all.iter().flat_map(|b| b.fans());
+    let config = Config::load();
+    let mut fans = fans_there(config.board).unwrap_or(kept);
+    fans.sort();
+    fans.dedup();
     say(&fans
-        .filter(|f| Config::load().plan(&f.id) != crate::Plan::Automatic)
-        .map(|f| (f.id.clone(), text.to_string()))
+        .into_iter()
+        .filter(|id| config.plan(id) != crate::Plan::Automatic)
+        .map(|id| (id, text.to_string()))
         .collect::<Vec<_>>());
     Ok(())
 }
 
+/// The ids of all fans; `None` when looking for them hangs.
+fn fans_there(with_board: bool) -> Option<Vec<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Left behind when it hangs; the process ends soon after.
+    let look = move || {
+        let _com = crow_win32::com::init_mta();
+        let all = backend::find(with_board).backends;
+        let fans = all.iter().flat_map(|b| b.fans());
+        let _ = tx.send(fans.map(|f| f.id.clone()).collect());
+    };
+    let named = std::thread::Builder::new().name("fans-there".into());
+    named.spawn(look).ok()?;
+    rx.recv_timeout(SILENCE).ok()
+}
+
 /// Waits until the keeper ends; whether it did so by itself, and properly.
-fn watch(child: &mut std::process::Child, beat: &Signal) -> bool {
+fn watch(child: &mut Child, beat: &Signal) -> bool {
     let mut heard = Instant::now();
     loop {
         if wait_any(&[beat], Some(LISTEN)).is_some() {
@@ -197,11 +259,22 @@ fn watch(child: &mut std::process::Child, beat: &Signal) -> bool {
             Ok(Some(status)) => return status.success(),
             Ok(None) if heard.elapsed() < SILENCE => {}
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                end(child);
                 return false;
             }
         }
+    }
+}
+
+/// Ends a process that hangs. One that can't end at once, because a driver has not let go of
+/// it, is not waited for.
+fn end(child: &mut Child) {
+    let _ = child.kill();
+    for _ in 0..20 {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -380,5 +453,31 @@ impl Parting {
                 }
             });
         Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn system(program: &str, args: &[&str]) -> Child {
+        let root = std::env::var("SystemRoot").unwrap();
+        Command::new(format!(r"{root}\System32\{program}"))
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn what_hangs_is_ended() {
+        let start = Instant::now();
+        let mut hangs = system("ping.exe", &["-n", "60", "127.0.0.1"]);
+        assert!(!done(&mut hangs, Duration::from_millis(200)));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(hangs.try_wait().unwrap().is_some(), "gone");
+        let long = Duration::from_secs(20);
+        assert!(done(&mut system("cmd.exe", &["/c", "exit 0"]), long));
+        assert!(!done(&mut system("cmd.exe", &["/c", "exit 3"]), long));
     }
 }
