@@ -90,6 +90,7 @@ mod props;
 mod rename;
 mod rows;
 mod sendto;
+mod shutdown;
 mod strip;
 mod thumbs;
 mod transfer;
@@ -5864,7 +5865,15 @@ impl WindowHandler for App {
             }
             // The desktop has no path bar, tabs or filter, and isn't closed by keys (the dock
             // closes it with a posted WM_CLOSE).
-            WM_SYSCOMMAND if self.model.desktop && (m.wparam & 0xFFF0) == 0xF060 => Some(0),
+            WM_SYSCOMMAND if self.model.desktop && (m.wparam & 0xFFF0) == 0xF060 => {
+                // Alt+F4: the PC is meant.
+                if let Ok(exe) = std::env::current_exe()
+                    && let Err(e) = std::process::Command::new(exe).arg("--shut-down").spawn()
+                {
+                    eprintln!("what to do isn't asked: {e}");
+                }
+                Some(0)
+            }
             // Another scale may come without the other message.
             WM_DISPLAYCHANGE | WM_DPICHANGED if self.model.desktop => {
                 if let Some(Err(e)) = self.walls.as_mut().map(desktop::Walls::fit) {
@@ -6302,6 +6311,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        Some("--shut-down") => shutdown::run(),
+        Some("--snapshot-shut-down") if args.len() == 2 => shutdown::snapshot(&args[1]),
         // Run by the dock when a card with pictures was put in.
         Some("--import") if args.len() == 2 => import::run(&args[1]),
         Some("--pick") => run_pick(&args[1..]),

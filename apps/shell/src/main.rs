@@ -287,6 +287,7 @@ const EXPLORER_MS: u32 = 250;
 /// Explorer is closed, when the dock runs without it (`dock.without_explorer`): soon after
 /// the dock starts, but not before Explorer had time to start the sign-in's startup apps.
 const TIMER_CLOSE: usize = 13;
+const SC_CLOSE: usize = 0xF060;
 /// The next wallpaper, while the user lets it change by itself.
 const TIMER_WALLPAPER: usize = 14;
 /// One-shot: windows were minimized, and have arrived where Windows puts them.
@@ -3708,6 +3709,13 @@ impl WindowHandler for App {
                 Some(0)
             }
             id if id == self.ping && id != 0 => Some(ALIVE),
+            // Alt+F4 on the dock is no way to quit it: the PC is meant, as on the desktop.
+            WM_SYSCOMMAND if m.wparam & 0xFFF0 == SC_CLOSE => {
+                if let Err(e) = open_companion_args("crowshell-files.exe --shut-down", "") {
+                    eprintln!("what to do isn't asked: {e}");
+                }
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_CLOSE => {
                 // Once; `explorer_came` says when it is closed again.
                 win.kill_timer(TIMER_CLOSE);

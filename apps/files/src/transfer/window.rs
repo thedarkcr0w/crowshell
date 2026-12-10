@@ -399,7 +399,7 @@ impl Transfers {
         let y = y + 134.0;
         let can = |yes, look| if yes { look } else { Look::Off };
         let replace = match c.what {
-            What::Move | What::Copy | What::Unpack | What::Add => {
+            What::Move | What::Copy | What::Unpack | What::Add | What::Restore => {
                 can(clash.can_replace(), Look::Primary)
             }
             _ => Look::Off,
@@ -464,6 +464,7 @@ impl Transfers {
             "extract" => "extracted",
             "compress" => "compressed",
             "change" => "changed",
+            "restore" => "restored",
             _ => "deleted",
         };
         let head = format!("\u{201C}{name}\u{201D} can't be {verb}");
@@ -623,6 +624,7 @@ fn heading(c: &Card) -> String {
         What::Pack | What::Add => "Compressing",
         What::TakeOut => "Deleting",
         What::RenameIn => "Renaming",
+        What::Restore => "Restoring",
     };
     format!("{verb} {}", c.label)
 }

@@ -42,6 +42,8 @@ pub enum What {
     TakeOut,
     /// Gives something in a ZIP file another path in it.
     RenameIn,
+    /// Items in the Recycle Bin, back to where they were.
+    Restore,
 }
 
 #[derive(Clone, Debug)]
@@ -213,6 +215,14 @@ struct Node {
     to: Option<PathBuf>,
 }
 
+/// Something in the Recycle Bin that goes back.
+struct Back {
+    to: PathBuf,
+    is_dir: bool,
+    /// Where its name is taken.
+    choice: Option<Choice>,
+}
+
 /// What became of one step.
 enum Did {
     Yes,
@@ -272,6 +282,7 @@ fn start(task: &Task, judge: &mut dyn Judge, by_copy: bool) -> Outcome {
         What::Pack => e.pack(&task.items, task.dest.as_deref().unwrap_or(Path::new(""))),
         What::Add => e.add(&task.items, task.dest.as_deref().unwrap_or(Path::new(""))),
         What::TakeOut => e.take_out(&task.items),
+        What::Restore => e.restore(&task.items),
         What::RenameIn => e.rename_in(&task.items, task.dest.as_deref().unwrap_or(Path::new(""))),
     };
     e.out.stopped = went.is_none();
@@ -374,6 +385,7 @@ impl Engine<'_> {
             What::Unpack => "extract",
             What::Pack | What::Add => "compress",
             What::TakeOut | What::RenameIn => "change",
+            What::Restore => "restore",
             _ => "delete",
         }
     }
@@ -1411,6 +1423,118 @@ impl Engine<'_> {
         };
         self.change(&file, &index, &[], Some((&from, &to)), &[])?;
         Some(())
+    }
+
+    /// Puts items in the Recycle Bin back where they were. (Windows does it, and would ask in
+    /// a window of its own about names that are taken by now: that is asked here first.)
+    fn restore(&mut self, items: &[PathBuf]) -> Option<()> {
+        self.p.phase = Phase::Waiting;
+        self.p.items = items.len() as u64;
+        self.p.now = items.first().cloned().unwrap_or_default();
+        self.tell(true)?;
+        let bin = crow_win32::recycle::list().unwrap_or_default();
+        // What each one is, and where it goes.
+        let mut all: Vec<(String, Option<Back>)> = Vec::new();
+        let mut clashes = Vec::new();
+        let mut at = Vec::new();
+        for p in items {
+            let parsing = p.to_string_lossy().into_owned();
+            let r = bin.iter().find(|r| r.parsing == parsing);
+            let back = r.and_then(|r| {
+                Some(Back {
+                    to: Path::new(r.from.as_ref()?).join(&r.name),
+                    is_dir: r.is_dir,
+                    choice: None,
+                })
+            });
+            if let (Some(r), Some(b)) = (r, &back)
+                && there(&b.to).is_some()
+            {
+                at.push(all.len());
+                clashes.push(Clash {
+                    new: Item {
+                        path: p.clone(),
+                        is_dir: r.is_dir,
+                        size: r.size.unwrap_or(0),
+                        changed: Item::of(p).changed,
+                    },
+                    there: Item::of(&b.to),
+                });
+            }
+            all.push((parsing, back));
+        }
+        if !clashes.is_empty() {
+            let choices = self.ask_clashes(clashes)?;
+            for (i, c) in at.into_iter().zip(choices) {
+                if let Some(b) = &mut all[i].1 {
+                    b.choice = Some(c);
+                }
+            }
+        }
+        for (parsing, back) in all {
+            if !self.tell_item(&parsing) {
+                return None;
+            }
+            let names = [parsing.clone()];
+            let Some(b) = back.filter(|b| b.choice.is_some()) else {
+                // Nothing is in its way.
+                self.put_back(&names)?;
+                continue;
+            };
+            match b.choice {
+                Some(Choice::Skip) | None => self.out.skipped += 1,
+                Some(Choice::Replace) => {
+                    // The one there goes to the Recycle Bin in its place.
+                    let went = copying::recycle(std::slice::from_ref(&b.to), false);
+                    if went.is_ok() && there(&b.to).is_none() {
+                        self.put_back(&names)?;
+                    } else {
+                        self.out.skipped += 1;
+                    }
+                }
+                Some(Choice::Both) => {
+                    // The one there makes way for a moment.
+                    let dir = b.to.parent().unwrap_or(&b.to).to_path_buf();
+                    let aside = self.part_name(&dir, 0);
+                    if copying::rename(&b.to, &aside, false).is_err() {
+                        self.out.skipped += 1;
+                        continue;
+                    }
+                    let went = self.put_back(&names);
+                    if there(&b.to).is_some() {
+                        let name = name_of(&b.to);
+                        let free = free_name(&dir, &name, b.is_dir, false);
+                        let _ = copying::rename(&b.to, &free, false);
+                    }
+                    // Back, whatever happened.
+                    let _ = copying::rename(&aside, &b.to, false);
+                    went?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// The next one's turn: whether to go on.
+    fn tell_item(&mut self, name: &str) -> bool {
+        self.p.now = PathBuf::from(name);
+        self.p.items_done += 1;
+        self.tell(false).is_some()
+    }
+
+    /// Has Windows restore something.
+    fn put_back(&mut self, parsing: &[String]) -> Option<()> {
+        loop {
+            match crow_win32::recycle::restore(None, parsing) {
+                Ok(()) => return Some(()),
+                Err(e) => {
+                    let first = PathBuf::from(parsing.first().cloned().unwrap_or_default());
+                    if !self.trouble(&first, &e)? {
+                        return Some(());
+                    }
+                }
+            }
+        }
     }
 
     fn purge(&mut self, items: &[PathBuf]) -> Option<()> {

@@ -1,12 +1,8 @@
 //! File operations, and undoing them.
 //!
-//! Copying, moving, deleting and archives are [`crate::transfer`]'s. Putting back what is in
-//! the Recycle Bin queues on one worker with its own COM apartment, in order. Each
-//! one posts the window when it finishes, with what there is at the destination that wasn't,
-//! which is what an undo has to take back.
+//! What they do is [`crate::transfer`]'s. Each one posts the window when it finishes, with what
+//! there is at the destination that wasn't, which is what an undo has to take back.
 
-use std::collections::HashSet;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -15,7 +11,6 @@ use crow_win32::files::FileOp;
 use crow_win32::recycle;
 
 use crate::transfer::{self, Task, What};
-use crate::worker::Worker;
 
 /// What a job does: a file operation, or one on Recycle Bin items (their `items` are the
 /// shell parsing names from `recycle::list`).
@@ -67,7 +62,6 @@ pub struct Done {
 }
 
 pub struct Ops {
-    jobs: Worker<Job>,
     win: Win,
     msg: u32,
     tx: Sender<Done>,
@@ -76,53 +70,11 @@ pub struct Ops {
     pub busy: usize,
 }
 
-fn names(dir: &Path) -> HashSet<OsString> {
-    std::fs::read_dir(dir)
-        .map(|r| r.flatten().map(|e| e.file_name()).collect())
-        .unwrap_or_default()
-}
-
 impl Ops {
     /// `msg` is posted to `win` after each job.
     pub fn start(win: Win, msg: u32) -> Self {
         let (tx, rx) = channel();
-        let done = tx.clone();
-        let owner = win.hwnd();
-        let jobs = Worker::new("files-ops", move |job: Job| {
-            let before = job.dest.as_deref().map(names);
-            let parsing = || -> Vec<String> {
-                job.items
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect()
-            };
-            let result = match job.op {
-                Op::Restore => recycle::restore(Some(owner), &parsing())
-                    .map(|()| true)
-                    .map_err(|e| e.message()),
-                _ => return, // `transfer`'s
-            };
-            let created = match (&job.dest, before) {
-                (Some(d), Some(before)) => {
-                    let mut v: Vec<PathBuf> =
-                        names(d).difference(&before).map(|n| d.join(n)).collect();
-                    v.sort();
-                    v
-                }
-                _ => Vec::new(),
-            };
-            let reported = done.send(Done {
-                job,
-                result,
-                created,
-                skipped: 0,
-            });
-            if reported.is_ok() {
-                win.post(msg, 0, 0);
-            }
-        });
         Self {
-            jobs,
             win,
             msg,
             tx,
@@ -148,10 +100,7 @@ impl Ops {
             Op::AddTo => What::Add,
             Op::TakeOut => What::TakeOut,
             Op::RenameIn => What::RenameIn,
-            Op::Restore => {
-                self.busy += usize::from(self.jobs.push(job));
-                return;
-            }
+            Op::Restore => What::Restore,
         };
         self.busy += 1;
         let task = Task {
