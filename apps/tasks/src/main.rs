@@ -918,6 +918,15 @@ impl App {
             .iter()
             .any(|e| expanded.eq_ignore_ascii_case(e));
         if explorer && Hwnd::find_by_class("CrowShell.Dock").is_none() {
+            // Beside CrowShell's desktop, Explorer would only show a folder.
+            let desktop = || Hwnd::find_by_class("CrowShell.Desktop");
+            if let Some(h) = desktop() {
+                h.post(msg::WM_CLOSE, 0, 0);
+                let since = std::time::Instant::now();
+                while desktop().is_some() && since.elapsed().as_secs() < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
             self.model.status = Some(match crow_win32::shell::start_explorer() {
                 Ok(()) => "Windows' desktop comes back".into(),
                 Err(e) => format!("Windows' desktop can't be started: {}", e.message()),

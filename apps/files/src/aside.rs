@@ -12,6 +12,8 @@
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 use crow_win32::files;
 use crow_win32::shell::Bgra;
@@ -35,6 +37,24 @@ const MAX_DEPTH: u32 = 16;
 
 /// What is known of a file: its picture, and its name as Windows shows it.
 pub type Look = (Option<Bgra>, Option<String>);
+
+/// How long one answer may take. An app's part of the shell can wait for something that never
+/// comes, a file on a PC that is off, and all the other icons with it.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Ends the process `pid` after that time, unless what this returns is dropped before.
+fn wait_no_longer(pid: u32, time: Duration) -> Sender<()> {
+    let (waits, over) = channel::<()>();
+    let watch = move || {
+        if over.recv_timeout(time) == Err(RecvTimeoutError::Timeout) {
+            eprintln!("the shell's process doesn't answer");
+            let _ = crow_win32::procs::terminate(pid);
+        }
+    };
+    // Without a thread it is waited for as long as it takes.
+    let _ = std::thread::Builder::new().spawn(watch);
+    waits
+}
 
 /// The process, while it is wanted.
 #[derive(Default)]
@@ -83,9 +103,11 @@ impl Aside {
             Some(p) => p,
             none => none.insert(Process::start()?),
         };
+        let waits = wait_no_longer(p.child.id(), PATIENCE);
         let answered = ask(&mut p.to)
             .and_then(|()| p.to.flush())
             .and_then(|()| answer(&mut p.from));
+        drop(waits);
         match answered {
             Ok(a) => Ok(Some(a)),
             Err(e) => {
@@ -265,6 +287,30 @@ fn put_nodes(to: &mut impl Write, all: &[Node]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process that never answers: one that waits for what is typed into it.
+    #[test]
+    fn one_that_does_not_answer_is_ended() {
+        let start = || {
+            Command::new(crow_win32::elevated::system32("cmd.exe"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .creation_flags(NO_WINDOW)
+                .spawn()
+                .unwrap()
+        };
+        let mut silent = start();
+        let waits = wait_no_longer(silent.id(), Duration::from_millis(50));
+        let _open = silent.stdin.take(); // waiting for it would close this
+        assert!(!silent.wait().unwrap().success());
+        drop(waits);
+        let mut quick = start();
+        drop(wait_no_longer(quick.id(), Duration::from_millis(300)));
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(quick.try_wait().unwrap().is_none());
+        quick.kill().unwrap();
+        quick.wait().unwrap();
+    }
 
     #[test]
     fn menus_arrive_as_they_were_sent() {
