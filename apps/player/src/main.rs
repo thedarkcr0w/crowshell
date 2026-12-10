@@ -39,6 +39,7 @@ mod subtitles;
 mod visual;
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
@@ -479,7 +480,7 @@ impl Player {
         self.songs = songs.into_iter().map(Rc::new).collect();
         let music = || self.songs.iter().filter(|s| !s.film());
         let mut albums: Vec<Album> = Vec::new();
-        let mut places = std::collections::HashMap::new();
+        let mut places = HashMap::new();
         for s in music().filter(|s| !s.album.is_empty()) {
             let by = match s.album_artist.is_empty() {
                 // Albums of several are one when they are in one folder.
@@ -550,8 +551,13 @@ impl Player {
             View::Artist(i) => self.artists.get(*i).map(|a| a.songs.clone()),
             View::Films => Some(self.songs.iter().filter(|s| s.film()).cloned().collect()),
             View::List(i) => self.lists.get(*i).map(|f| {
-                let known = library::read_list(f).into_iter();
-                known.map(|p| self.song(&p)).collect()
+                let known = self.by_file();
+                let files = library::read_list(f).into_iter();
+                let song = |p: PathBuf| match known.get(p.as_path()) {
+                    Some(s) => Rc::clone(s),
+                    None => Rc::new(Song::plain(&p)),
+                };
+                files.map(song).collect()
             }),
             View::Songs => {
                 let mut v: Vec<Rc<Song>> =
@@ -572,26 +578,32 @@ impl Player {
             });
         }
         if let Some((c, down)) = self.sort {
-            let text = |a: &str, b: &str| a.to_lowercase().cmp(&b.to_lowercase());
-            rows.sort_by(|a, b| {
+            // What is compared, made once for each song.
+            let text = |s: &Song| match c {
+                Column::Title => (s.title.to_lowercase(), String::new()),
+                Column::Artist => (s.by().to_lowercase(), s.album.to_lowercase()),
+                Column::Album => (s.album.to_lowercase(), String::new()),
+                Column::Number | Column::Time => Default::default(),
+            };
+            let mut keyed: Vec<_> = rows.into_iter().map(|s| (text(&s), s)).collect();
+            keyed.sort_by(|(ta, a), (tb, b)| {
                 let o = match c {
                     Column::Number => library::in_album(a, b),
-                    Column::Title => text(&a.title, &b.title),
-                    Column::Artist => text(a.by(), b.by()).then_with(|| text(&a.album, &b.album)),
-                    Column::Album => text(&a.album, &b.album).then_with(|| library::in_album(a, b)),
+                    Column::Title | Column::Artist => ta.cmp(tb),
+                    Column::Album => ta.cmp(tb).then_with(|| library::in_album(a, b)),
                     Column::Time => a.seconds.partial_cmp(&b.seconds).unwrap_or(Ordering::Equal),
                 };
                 if down { o.reverse() } else { o }
             });
+            rows = keyed.into_iter().map(|(_, s)| s).collect();
         }
         self.rows = rows;
         self.selected = None;
     }
 
-    /// What is known of a file.
-    fn song(&self, path: &Path) -> Rc<Song> {
-        let known = self.songs.iter().find(|s| s.path == path);
-        known.cloned().unwrap_or_else(|| Rc::new(Song::plain(path)))
+    /// The library by its files, to find many of them in it.
+    fn by_file(&self) -> HashMap<&Path, &Rc<Song>> {
+        self.songs.iter().map(|s| (s.path.as_path(), s)).collect()
     }
 
     fn go(&mut self, view: View) {
@@ -669,15 +681,14 @@ impl Player {
             }
         }
         let few = all.len() < 30;
+        let known = self.by_file();
         let songs = all
             .iter()
-            .map(|p| {
-                let known = self.songs.iter().find(|s| s.path == *p).cloned();
+            .map(|p| match (known.get(p.as_path()), few) {
+                (Some(s), _) => Rc::clone(s),
+                (None, true) => Rc::new(Song::read(p)),
                 // Reading many would take a while.
-                known.unwrap_or_else(|| match few {
-                    true => Rc::new(Song::read(p)),
-                    false => Rc::new(Song::plain(p)),
-                })
+                (None, false) => Rc::new(Song::plain(p)),
             })
             .collect();
         self.play_all(songs, 0, cx);
@@ -1355,13 +1366,16 @@ impl Player {
             _ => {}
         }
         let queue = std::mem::take(&mut self.queue);
-        self.queue = queue
+        let known = self.by_file();
+        let queue = queue
             .into_iter()
             .map(|q| {
-                let known = self.songs.iter().find(|s| s.path == q.path);
-                known.cloned().unwrap_or(q)
+                known
+                    .get(q.path.as_path())
+                    .map_or(q.clone(), |s| Rc::clone(s))
             })
             .collect();
+        self.queue = queue;
     }
 
     // --- The window ---
