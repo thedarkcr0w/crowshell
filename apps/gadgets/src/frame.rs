@@ -28,6 +28,9 @@ pub const WAKE: u32 = WM_APP + 51;
 /// Come in front of other windows (`wparam` 1), or go back; from the host.
 pub const RAISE: u32 = WM_APP + 52;
 
+/// What the gadget asked of the PC is there ([`Gadget::fresh`]); from the host.
+pub const FRESH: u32 = WM_APP + 53;
+
 const MARGIN: f32 = 36.0;
 /// How far the mouse moves before a press is a drag, in pixels.
 const SLACK: i32 = 4;
@@ -151,6 +154,8 @@ pub struct Frame {
     surface: Option<LayeredSurface>,
     /// Where to appear, for a gadget that was dragged here (its center) or just added.
     drop_at: Option<(i32, i32)>,
+    /// To stand in a column at the left or right edge of a display.
+    pub column: Option<(place::Screen, bool)>,
     /// Take the keyboard when it appears.
     take_focus: bool,
     /// The gadget's top left corner on the screens.
@@ -181,6 +186,7 @@ impl Frame {
             gadget,
             surface: None,
             drop_at,
+            column: None,
             take_focus,
             at: (0, 0),
             size: (0.0, 0.0),
@@ -248,10 +254,11 @@ impl Frame {
             body,
             scale,
             redraw: false,
+            redraw_part: false,
             save: false,
         };
         let r = f(&mut *self.gadget, &mut cx);
-        let (redraw, save) = (cx.redraw, cx.save);
+        let (redraw, part, save) = (cx.redraw, cx.redraw_part, cx.save);
         if save {
             self.save();
         }
@@ -264,10 +271,39 @@ impl Frame {
             }
             self.settle(win);
             self.render(win);
-        } else if redraw {
+        } else if redraw || (part && !self.render_part(win)) {
             self.render(win);
         }
         r
+    }
+
+    /// Draws only the part of the gadget that changes, over the last frame. `false`: all of
+    /// it has to be drawn.
+    fn render_part(&mut self, win: Win) -> bool {
+        let Some(part) = self.gadget.part().filter(|_| !self.look.over) else {
+            return false;
+        };
+        let (rect, d) = (self.window_rect(win), self.dpi(win));
+        let off = dpi::to_dips(Self::margin(win), d);
+        let Some(mut surface) = self.surface.take() else {
+            return false;
+        };
+        let look = Look {
+            part: true,
+            ..self.look
+        };
+        let started = std::time::Instant::now();
+        let r = surface.draw_part(rect, d, part.offset(off, off), |c| {
+            c.set_origin(off, off);
+            self.gadget.draw(c, &self.shared.kit, look);
+            c.set_origin(0.0, 0.0);
+        });
+        if self.shared.trace {
+            let name = self.item.kind.name();
+            eprintln!("{name}: part of a frame in {:?}", started.elapsed());
+        }
+        self.surface = Some(surface);
+        matches!(r, Ok(Drawn::Presented | Drawn::Empty))
     }
 
     fn save(&self) {
@@ -282,6 +318,7 @@ impl Frame {
         };
         // On its display first, so that the window knows that display's DPI.
         let near = match (self.drop_at, &self.item.place) {
+            _ if let Some((s, _)) = &self.column => (s.work.left, s.work.top),
             (Some(p), _) => p,
             (None, Some(p)) => p.resolve((0, 0), &screens).unwrap_or((0, 0)),
             (None, None) => (main.work.left, main.work.top),
@@ -290,6 +327,9 @@ impl Frame {
         let size = self.size_px(win);
         let fresh = self.item.place.is_none();
         self.at = match (self.drop_at, &self.item.place) {
+            _ if let Some((s, left)) = &self.column => {
+                place::column(size, s, &self.others(), *left)
+            }
             (Some((x, y)), _) => {
                 let at = place::rect_at((x - size.0 / 2, y - size.1 / 2), size);
                 place::snap(at, &screens, &self.others())
@@ -715,6 +755,10 @@ impl WindowHandler for Frame {
             WM_CREATE => win.post(START, 0, 0),
             START => self.start(win),
             WAKE => self.with(win, |g, cx| g.wake(cx)),
+            FRESH => self.with(win, |g, cx| {
+                let now = cx.shared.live.now();
+                g.fresh(cx, &now);
+            }),
             RAISE => {
                 if !self.look.focus {
                     self.raise(win, m.wparam != 0);
@@ -827,6 +871,7 @@ impl WindowHandler for Frame {
                 self.with(win, |g, cx| g.focus(cx, false));
                 self.shared.bodies.borrow_mut().remove(&self.id);
                 self.shared.paused.borrow_mut().remove(&self.id);
+                self.shared.live.forget(self.id);
                 self.surface = None;
             }
             id if (TOLD..TOLD_END).contains(&id) => self.with(win, |g, cx| g.told(cx, id)),

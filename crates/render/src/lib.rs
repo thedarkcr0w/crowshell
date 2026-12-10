@@ -15,6 +15,7 @@
 
 pub mod accent;
 mod fonts;
+mod gauge;
 pub mod glass;
 mod image;
 mod layered;
@@ -64,6 +65,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
+pub use gauge::Arc;
 pub use image::{Image, Pixels};
 pub use layered::{LayeredParts, LayeredSurface};
 pub use layout::TextLayout;
