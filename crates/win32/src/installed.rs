@@ -51,6 +51,21 @@ pub struct Program {
     pub uninstall: Option<String>,
     /// The publisher allows no removal from Settings (`NoRemove`).
     pub no_remove: bool,
+    /// What changes it: its own command, or Windows Installer's.
+    pub modify: Option<String>,
+    /// Windows Installer put it there, and can repair it.
+    pub repair: Option<String>,
+}
+
+/// What Windows Installer is told to change or repair the product `key`, which names it:
+/// the commands, as far as the publisher allows them.
+/// <https://learn.microsoft.com/en-us/windows/win32/msi/command-line-options>
+fn installer(key: &str, msi: bool, no_modify: bool, no_repair: bool) -> [Option<String>; 2] {
+    let product = key.len() == 38 && key.starts_with('{') && key.ends_with('}');
+    let exe = crate::elevated::system32("msiexec.exe");
+    let command =
+        |not: bool, what: &str| (msi && product && !not).then(|| format!("\"{exe}\" {what}{key}"));
+    [command(no_modify, "/I"), command(no_repair, "/f")]
 }
 
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -152,7 +167,14 @@ pub fn list() -> Vec<Program> {
             if out.iter().any(|p| p.name == name && p.version == version) {
                 continue;
             }
+            let msi = d("WindowsInstaller") == Some(1);
+            let no_modify = d("NoModify") == Some(1);
+            let [change, repair] = installer(&k, msi, no_modify, d("NoRepair") == Some(1));
             out.push(Program {
+                modify: s("ModifyPath")
+                    .filter(|m| !no_modify && !m.trim().is_empty())
+                    .or(change),
+                repair,
                 key: k.clone(),
                 scope,
                 name,
@@ -173,10 +195,21 @@ pub fn list() -> Vec<Program> {
 
 /// Starts the program's own uninstaller (it asks for confirmation and elevation itself).
 pub fn uninstall(p: &Program) -> crate::Result<()> {
-    let cmd = p
-        .uninstall
-        .as_deref()
-        .ok_or_else(|| crate::Error::new(windows::Win32::Foundation::E_FAIL, "no uninstaller"))?;
+    start(p.uninstall.as_deref())
+}
+
+/// Starts what changes the program: which parts of it are installed.
+pub fn modify(p: &Program) -> crate::Result<()> {
+    start(p.modify.as_deref())
+}
+
+pub fn repair(p: &Program) -> crate::Result<()> {
+    start(p.repair.as_deref())
+}
+
+fn start(cmd: Option<&str>) -> crate::Result<()> {
+    let cmd =
+        cmd.ok_or_else(|| crate::Error::new(windows::Win32::Foundation::E_FAIL, "no uninstaller"))?;
     let cmd = crate::startup::expand_env(cmd.trim());
     let (program, args) = split_command(&cmd);
     crate::shell::run(&program, &args)
@@ -219,6 +252,16 @@ mod tests {
             Some(r"C:\a\b.exe")
         );
         assert_eq!(icon_file(r"C:\a\b.ico").as_deref(), Some(r"C:\a\b.ico"));
+    }
+
+    #[test]
+    fn installer_products_can_be_repaired() {
+        let key = "{26A24AE4-039D-4CA4-87B4-2F83218025F0}";
+        let [change, repair] = installer(key, true, true, false);
+        assert_eq!(change, None);
+        assert!(repair.unwrap().ends_with(&format!("msiexec.exe\" /f{key}")));
+        assert_eq!(installer("7-Zip", true, false, false), [None, None]);
+        assert_eq!(installer(key, false, false, false), [None, None]);
     }
 
     #[test]

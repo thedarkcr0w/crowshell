@@ -78,12 +78,14 @@ mod backup_page;
 mod bcd;
 mod bluetooth_page;
 mod chimes;
+mod cleanup;
 mod computer_page;
 mod defaults_page;
 mod defender_page;
 mod display_more;
 mod display_page;
 mod dock_page;
+mod elevate;
 mod encryption_page;
 mod errands;
 mod features_page;
@@ -126,6 +128,7 @@ mod sound_page;
 mod sounds_page;
 mod speech_page;
 mod startup_page;
+mod storage_more;
 mod storage_page;
 mod system;
 mod themes;
@@ -286,7 +289,6 @@ enum Hit {
     System(system::Hit),
     Table(table::Hit),
     Input(input_page::Hit),
-    Storage(storage_page::Hit),
     Personal(personal_page::Hit),
     /// The search box, its clear button, and one of what was found.
     Find,
@@ -324,7 +326,6 @@ struct Model {
     icons: HashMap<String, Option<Image>>,
     personal: Option<personal_page::PersonalPage>,
     input: Option<input_page::InputPage>,
-    storage: Option<storage_page::StoragePage>,
     /// The open section, when it is one of the simpler pages.
     page: Option<(usize, Box<dyn page::Page>)>,
     /// Pages left while they were in the middle of something.
@@ -371,7 +372,6 @@ impl Model {
             icons: HashMap::new(),
             personal: None,
             input: None,
-            storage: None,
             page: None,
             kept: Vec::new(),
             find: String::new(),
@@ -423,14 +423,6 @@ impl Model {
             };
             if let (Some((_, p)), Some(win)) = (&mut self.page, self.win) {
                 p.window(win);
-            }
-        }
-        if i == SEC_STORAGE {
-            match &mut self.storage {
-                Some(p) => p.refresh(),
-                None => {
-                    self.storage = storage_page::StoragePage::new(&self.renderer, self.win).ok()
-                }
             }
         }
         if i == SEC_INPUT {
@@ -506,6 +498,7 @@ impl Model {
             SEC_POINTERS => tiled(r, pointers_page::PointersPage::new(r, win)),
             SEC_THEMES => tiled(r, themes_page::ThemesPage::new(win)),
             SEC_SAVER => tiled(r, saver_page::SaverPage::new(win)),
+            SEC_STORAGE => Some(Box::new(storage_page::StoragePage::new(r, win).ok()?)),
             SEC_GLASS => Some(Box::new(glass_page::GlassPage::new(r).ok()?)),
             SEC_LIGHTING => Some(Box::new(lighting_page::LightingPage::new(r).ok()?)),
             SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r, win).ok()?)),
@@ -559,10 +552,6 @@ impl Model {
         match self.section {
             SEC_SYSTEM => self.system.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_INPUT => self.input.as_ref().map_or(0.0, |p| p.content_height(area)),
-            SEC_STORAGE => self
-                .storage
-                .as_ref()
-                .map_or(0.0, |p| p.content_height(area)),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -759,10 +748,7 @@ impl Model {
         }
         match self.section {
             _ if !self.page_area(size).contains(x, y)
-                && matches!(
-                    self.section,
-                    SEC_SYSTEM | SEC_INPUT | SEC_STORAGE | SEC_PERSONAL
-                ) =>
+                && matches!(self.section, SEC_SYSTEM | SEC_INPUT | SEC_PERSONAL) =>
             {
                 None
             }
@@ -776,11 +762,6 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Personal),
-            SEC_STORAGE => self
-                .storage
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Storage),
             SEC_INPUT => self
                 .input
                 .as_ref()
@@ -829,23 +810,8 @@ impl Model {
                 }
                 true
             }
-            Hit::Storage(storage_page::Hit::Link(i)) => {
-                self.note = storage_page::LINKS[i].1.run(win);
-                true
-            }
             Hit::Input(input_page::Hit::Link(i)) => {
                 self.note = input_page::LINKS[i].1.run(win);
-                true
-            }
-            Hit::Storage(h) => {
-                if let Some(p) = &mut self.storage {
-                    let (note, armed) = p.apply(h);
-                    self.note = note;
-                    if armed {
-                        win.kill_timer(TIMER_DISARM);
-                        win.set_timer(TIMER_DISARM, 4000);
-                    }
-                }
                 true
             }
             Hit::Input(h) => {
@@ -888,8 +854,11 @@ impl Model {
                         })
                     }
                     Some(Action::OpenLocation(l)) => open("the folder", &l),
-                    Some(Action::Features) => open("it", "optionalfeatures.exe"),
-                    Some(Action::Removing(name)) => Some((format!("Removing {name}…"), false)),
+                    Some(Action::Features) => {
+                        go(win, SEC_FEATURES);
+                        None
+                    }
+                    Some(Action::Did(note)) => note,
                     None => None,
                 };
                 true
@@ -1043,16 +1012,6 @@ impl Model {
                 if let Some(p) = &self.personal {
                     let hover = match self.hover {
                         Some(Hit::Personal(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_STORAGE => {
-                if let Some(p) = &self.storage {
-                    let hover = match self.hover {
-                        Some(Hit::Storage(h)) => Some(h),
                         _ => None,
                     };
                     let area = self.scrolled_area(size);
@@ -1261,17 +1220,14 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
-            page::READY => {
-                self.model.woke();
+            page::SCROLL_TO => {
+                self.model.scroll = m.wparam as f32;
+                self.model.scroll_by(0.0, App::size(win));
                 win.invalidate();
                 Some(0)
             }
-            storage_page::READY => {
-                if let Some(p) = &mut self.model.storage
-                    && let Some(note) = p.poll()
-                {
-                    self.model.note = Some(note);
-                }
+            page::READY => {
+                self.model.woke();
                 win.invalidate();
                 Some(0)
             }
@@ -1667,6 +1623,14 @@ fn main() -> ExitCode {
         }
         [flag, what, rest @ ..] if flag == "--printer" => {
             std::process::exit(printers_page::command(what, rest) as i32);
+        }
+        [flag, args @ ..] if flag == elevate::FLAG => {
+            std::process::exit(elevate::command(args) as i32);
+        }
+        // What the scheduled task runs.
+        [flag] if flag == cleanup::FLAG => {
+            cleanup::run();
+            Ok(())
         }
         [flag, location, name, to] if flag == "--startup" => {
             std::process::exit(startup_page::command(location, name, to) as i32);

@@ -15,6 +15,9 @@ use crow_win32::Win;
 /// Posted to the window when a page's [`Worker`] has something.
 pub const READY: u32 = crow_win32::msg::WM_APP + 45;
 
+/// Posted to the window to scroll the page down to `wparam`, from the page's top.
+pub const SCROLL_TO: u32 = crow_win32::msg::WM_APP + 46;
+
 /// A message for the bottom of the window, and whether it is bad news.
 pub type Note = Option<(String, bool)>;
 
@@ -86,8 +89,6 @@ pub trait Page {
 pub enum Act {
     /// Shows another section.
     Go(usize),
-    /// Starts a program of Windows' that needs no Explorer.
-    Run(&'static str),
 }
 
 impl Act {
@@ -97,7 +98,6 @@ impl Act {
                 crate::go(win, s);
                 return None;
             }
-            Act::Run(p) => crow_win32::shell::run(p, ""),
         };
         r.err()
             .map(|e| (format!("Can't open it: {}", e.message()), true))
@@ -728,6 +728,18 @@ impl<S: Source> ListPage<S> {
                 None => (self.measure.measure(&utf16(&b.label), &self.button) + 28.0).ceil(),
             })
             .collect();
+    }
+
+    /// How far down group `i` begins.
+    pub fn group_top(&self, area: Rect, i: usize) -> f32 {
+        let title = self.groups.get(i).map_or("", |g| &g.title);
+        let mut at = 0.0;
+        self.lay_out(area, |part, r| {
+            if matches!(part, Part::Head(t) if t == title) {
+                at = r.y - area.y;
+            }
+        });
+        at
     }
 
     /// Calls `f` with each part and where it goes.

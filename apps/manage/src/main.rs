@@ -26,6 +26,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod devices;
+mod disk_forms;
 mod disks;
 mod environment;
 mod events;

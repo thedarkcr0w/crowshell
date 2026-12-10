@@ -1,5 +1,6 @@
-//! Settings > Windows Update: the updates waiting, installing them with their progress, and
-//! the update history, through the Windows Update Agent (`crow_win32::updates`).
+//! Settings > Windows Update: the updates waiting (with the optional ones and drivers),
+//! installing them with their progress, how Windows Update is set up and what stops it, the
+//! installed updates (taking one off again), and the update history, through the Windows Update Agent (`crow_win32::updates`).
 //!
 //! The history comes first (it is local and quick); the search for updates asks Windows Update
 //! and can take a minute. Installing needs an administrator: this program runs itself elevated
@@ -9,9 +10,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-use crow_win32::updates::{self, Done, Outcome, Past, Pending, Step};
+use crow_win32::updates::{self, Done, Installed, Kind, Outcome, Past, Pending, Status, Step};
 use crow_win32::{Win, elevated, session};
 
+use crate::elevate;
 use crate::page::{Armed, Group, Note, Row, Source, Tone, Worker, button, primary};
 
 const HISTORY_MAX: i32 = 300;
@@ -19,10 +21,17 @@ const HISTORY_MAX: i32 = 300;
 const CHECK: usize = 1;
 const INSTALL_ALL: usize = 2;
 const RESTART: usize = 3;
+const OTHERS: usize = 4;
+const SHARED: usize = 5;
+const SERVICES: usize = 6;
 /// Update `i`'s button.
 const INSTALL: usize = 100;
+/// Installed update `i`'s.
+const TAKE_OFF: usize = 1000;
 
 enum Msg {
+    Status(Status, Vec<Installed>),
+    Others(Note),
     History(Result<Vec<Past>, String>),
     Pending(Result<Vec<Pending>, String>),
     Progress(String),
@@ -32,6 +41,9 @@ enum Msg {
 pub struct UpdatePage {
     history: Option<Result<Vec<Past>, String>>,
     pending: Option<Result<Vec<Pending>, String>>,
+    status: Option<Status>,
+    /// Windows' updates that can be taken off again.
+    installed: Vec<Installed>,
     /// What is being installed, as it goes.
     progress: Option<String>,
     /// Windows has to restart for what was installed.
@@ -76,6 +88,8 @@ impl UpdatePage {
         let mut p = Self {
             history: None,
             pending: None,
+            status: None,
+            installed: Vec::new(),
             progress: None,
             restart: false,
             armed: Armed::default(),
@@ -92,6 +106,7 @@ impl UpdatePage {
         self.worker.then(move |r| {
             let h = updates::history(HISTORY_MAX);
             r.send(Msg::History(h.map(collapse).map_err(|e| e.message())));
+            r.send(read_status());
             if search {
                 let p = updates::pending().map_err(|e| e.message());
                 r.send(Msg::Pending(p));
@@ -163,6 +178,12 @@ impl UpdatePage {
             match m {
                 Msg::History(h) => self.history = Some(h),
                 Msg::Pending(p) => self.pending = Some(p),
+                Msg::Status(s, v) => {
+                    self.restart |= s.restart;
+                    self.status = Some(s);
+                    self.installed = v;
+                }
+                Msg::Others(n) => note = n,
                 Msg::Progress(t) => self.progress = Some(t),
                 Msg::Installed(d, n) => {
                     self.progress = None;
@@ -210,15 +231,163 @@ impl UpdatePage {
                     .with(vec![again])
             }
             Some(Ok(v)) => {
-                let s = if v.len() == 1 { "" } else { "s" };
+                let n = v.iter().filter(|p| p.kind == Kind::Usual).count();
+                if n == 0 {
+                    let sub = "Only optional updates and drivers are waiting";
+                    return Row::new('\u{E930}', "You're up to date", sub)
+                        .tone(Tone::Good)
+                        .with(vec![again]);
+                }
+                let s = if n == 1 { "" } else { "s" };
                 Row::new(
                     '\u{E7BA}',
-                    format!("{} update{s} waiting", v.len()),
+                    format!("{n} update{s} waiting"),
                     "Installing accepts Microsoft's terms for them",
                 )
                 .with(vec![again, primary("Install all", INSTALL_ALL)])
             }
         }
+    }
+
+    /// The updates of a kind that wait.
+    fn waiting(&self, kind: Kind) -> Vec<Row> {
+        let all = self.list().iter().enumerate();
+        all.filter(|(_, p)| p.kind == kind)
+            .map(|(i, p)| {
+                let mut sub: Vec<String> = p.kb.iter().cloned().collect();
+                sub.extend(p.size.map(size_text));
+                if p.downloaded {
+                    sub.push("downloaded".into());
+                }
+                let glyph = match kind {
+                    Kind::Driver => '\u{E950}',
+                    _ => '\u{E896}',
+                };
+                let row = Row::new(glyph, &p.title, sub.join(" \u{B7} "));
+                match self.progress {
+                    None => row.with(vec![button("Install", INSTALL + i)]),
+                    Some(_) => row,
+                }
+            })
+            .collect()
+    }
+
+    /// What stops Windows from updating by itself, and how it is set up.
+    fn setup(&self) -> Vec<Row> {
+        let Some(s) = &self.status else {
+            return vec![Row::new('\u{E895}', "Reading\u{2026}", "")];
+        };
+        let mut rows = Vec::new();
+        if !s.disabled.is_empty() {
+            rows.push(
+                Row::new(
+                    '\u{E7BA}',
+                    "Updates can't come",
+                    format!("Turned off here: the service {}", s.disabled.join(", ")),
+                )
+                .tone(Tone::Warning)
+                .with(vec![button("Open Tasks", SERVICES)]),
+            );
+        }
+        for p in &s.policies {
+            rows.push(
+                Row::new(
+                    '\u{E72E}',
+                    p,
+                    "An administrator's policy on this PC says so",
+                )
+                .tone(Tone::Warning),
+            );
+        }
+        if let Some(until) = s.paused.as_deref().and_then(put_off) {
+            rows.push(
+                Row::new(
+                    '\u{E769}',
+                    format!("Updates are put off until {until}"),
+                    "Windows doesn't install any by itself. Installing them here works.",
+                )
+                .tone(Tone::Warning)
+                .detail("Only Windows' own page puts updates off, and takes it back"),
+            );
+        }
+        let when = |t: Option<u64>| t.map_or("Windows doesn't say".into(), day);
+        rows.push(Row::new(
+            '\u{E81C}',
+            format!("Windows last looked: {}", when(s.checked)),
+            format!("It last installed something: {}", when(s.installed)),
+        ));
+        if let Some(on) = s.others {
+            rows.push(
+                Row::new(
+                    '\u{E8F1}',
+                    "Microsoft's other products",
+                    "Updates of Office and others come with Windows'",
+                )
+                .switched(on, OTHERS),
+            );
+        }
+        if let Some((from, to)) = s.active {
+            rows.push(Row::new(
+                '\u{E823}',
+                format!("No restart from {from}:00 to {to}:00"),
+                "Windows doesn't restart by itself then. Only its own page changes the hours.",
+            ));
+        }
+        rows.push(
+            Row::new(
+                '\u{E8F2}',
+                "Sharing updates with other PCs",
+                "Delivery Optimization, a service",
+            )
+            .with(vec![button("Background", SHARED)]),
+        );
+        rows
+    }
+
+    fn installed_rows(&self) -> Vec<Row> {
+        let all = self.installed.iter().enumerate();
+        all.map(|(i, u)| {
+            let kind = match u.kind.as_str() {
+                "Security Update" => "For security",
+                "Hotfix" => "A fix",
+                _ => "An update",
+            };
+            let sub = match u.date.is_empty() {
+                true => kind.to_string(),
+                false => format!("{kind} \u{B7} {}", u.date),
+            };
+            Row::new('\u{E73E}', &u.kb, sub)
+                .with(vec![self.armed.button("Uninstall", TAKE_OFF + i)])
+        })
+        .collect()
+    }
+}
+
+/// How Windows Update is set up, and what is installed.
+fn read_status() -> Msg {
+    Msg::Status(updates::status(), updates::installed().unwrap_or_default())
+}
+
+fn day(t: u64) -> String {
+    crow_win32::clock::from_file_time(t)
+        .map(|t| String::from_utf16_lossy(&t.date_short()))
+        .unwrap_or_default()
+}
+
+/// The day of "2077-01-01T10:38:56Z", when it has not come yet.
+fn put_off(until: &str) -> Option<String> {
+    let mut parts = until.get(..10)?.split('-').map(|p| p.parse::<u16>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    let now = crow_win32::clock::now();
+    let today = (now.year(), now.month(), now.day());
+    ((y, m, d) > (today.0, today.1, today.2)).then(|| format!("{y}-{m:02}-{d:02}"))
+}
+
+/// What `--elevated other-products on|off` does.
+pub fn other_products(args: &[&str]) -> Result<(), String> {
+    match args {
+        [to @ ("on" | "off")] => updates::set_others(*to == "on").map_err(|e| e.message()),
+        _ => Err("Settings doesn't know how to do that".into()),
     }
 }
 
@@ -251,31 +420,67 @@ impl Source for UpdatePage {
     fn groups(&mut self) -> Vec<Group> {
         self.take();
         let mut top = vec![self.top()];
-        for (i, p) in self.list().iter().enumerate() {
-            let mut sub: Vec<String> = p.kb.iter().cloned().collect();
-            sub.extend(p.size.map(size_text));
-            if p.downloaded {
-                sub.push("downloaded".into());
-            }
-            let mut row = Row::new('\u{E896}', &p.title, sub.join(" \u{B7} "));
-            if self.progress.is_none() {
-                row = row.with(vec![button("Install", INSTALL + i)]);
-            }
-            top.push(row);
-        }
+        top.extend(self.waiting(Kind::Usual));
         let history = match &self.history {
             None => vec![Row::new('\u{E81C}', "Reading\u{2026}", "")],
             Some(Err(e)) => vec![Row::new('\u{E783}', "It can't be read", e.clone())],
             Some(Ok(v)) if v.is_empty() => vec![Row::new('\u{E81C}', "Nothing yet", "")],
             Some(Ok(v)) => v.iter().map(history_row).collect(),
         };
-        vec![Group::new("", top), Group::new("History", history)]
+        let mut groups = vec![Group::new("", top)];
+        for (title, about, rows) in [
+            (
+                "Optional updates",
+                "Windows leaves them until you want them.",
+                self.waiting(Kind::Optional),
+            ),
+            (
+                "Drivers",
+                "From Windows Update. The maker's own page may have newer ones.",
+                self.waiting(Kind::Driver),
+            ),
+        ] {
+            if !rows.is_empty() {
+                groups.push(Group::new(title, rows).about(about));
+            }
+        }
+        groups.push(Group::new("How it is set up", self.setup()));
+        let installed = self.installed_rows();
+        if !installed.is_empty() {
+            groups.push(Group::new("Installed updates", installed).about(
+                "Taking one off brings back what it fixed. Windows asks once more, and \
+                 installs it again in time.",
+            ));
+        }
+        groups.push(Group::new("History", history));
+        groups
     }
 
     fn click(&mut self, id: usize, win: Win) -> Note {
         match id {
             CHECK => self.check(true),
-            INSTALL_ALL => self.install(self.list().iter().map(|p| p.id.clone()).collect()),
+            INSTALL_ALL => {
+                let usual = self.list().iter().filter(|p| p.kind == Kind::Usual);
+                self.install(usual.map(|p| p.id.clone()).collect());
+            }
+            OTHERS => {
+                let on = self.status.as_ref()?.others?;
+                self.worker.then(move |r| {
+                    let args = format!("other-products {}", if on { "off" } else { "on" });
+                    let end = elevate::ask(&args, |_| ());
+                    r.send(Msg::Others(end.err().flatten()));
+                    r.send(read_status());
+                });
+            }
+            SHARED => crate::go(win, crate::SEC_BACKGROUND),
+            SERVICES => return crate::open_ours("crowshell-tasks.exe"),
+            id if id >= TAKE_OFF => {
+                let kb = self.installed.get(id - TAKE_OFF)?.kb.clone();
+                if self.armed.click(id, win) {
+                    let e = updates::uninstall(&kb).err()?;
+                    return Some((format!("Can't take it off: {}", e.message()), true));
+                }
+            }
             RESTART => {
                 if self.armed.click(id, win) {
                     let e = session::restart().err()?;
@@ -387,6 +592,17 @@ mod tests {
         let c = collapse(h);
         assert_eq!(c.len(), 3);
         assert!(c[0].title.ends_with("1.2)"));
+    }
+
+    #[test]
+    fn put_off_until_when() {
+        assert_eq!(
+            put_off("2999-03-01T10:38:56Z").as_deref(),
+            Some("2999-03-01")
+        );
+        assert_eq!(put_off("2019-03-01T10:38:56Z"), None);
+        assert_eq!(put_off("soon"), None);
+        assert!(other_products(&["maybe"]).is_err());
     }
 
     #[test]

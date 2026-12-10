@@ -74,6 +74,8 @@ const TIMER_SAMPLE: usize = 1;
 const TIMER_DISARM: usize = 2;
 /// The performance counters were read.
 const MSG_METER: u32 = WM_APP + 1;
+/// A service was started, stopped or changed, or not.
+const MSG_SERVICE: u32 = WM_APP + 2;
 
 // Layout, DIPs.
 /// Title bar: app name, search box, caption buttons.
@@ -932,7 +934,8 @@ impl App {
     /// A button in the Services or Startup pane.
     fn sys_action(&mut self, win: Win, i: usize) {
         use sysviews::{ServiceAction, StartupAction};
-        let svc = self.model.services.as_ref().and_then(|v| v.action(i));
+        let services = self.model.services.as_mut();
+        let svc = services.and_then(|v| v.action(i, win, MSG_SERVICE));
         let st = self.model.startup.as_ref().and_then(|v| v.action(i));
         let open = |what: &str, target: &str| {
             crow_win32::shell::open(target)
@@ -941,11 +944,7 @@ impl App {
         };
         match (svc, st) {
             (Some(ServiceAction::GoToProcess(pid)), _) => self.go_to_process(win, pid),
-            (Some(ServiceAction::OpenConsole), _) => {
-                self.model.status = crow_win32::shell::console("services.msc")
-                    .err()
-                    .map(|e| format!("Can't open the Services console: {}", e.message()));
-            }
+            (Some(ServiceAction::Said(what)), _) => self.model.status = what,
             (_, Some(StartupAction::OpenLocation(dir))) => {
                 self.model.status = open("the folder", &dir);
             }
@@ -1209,6 +1208,13 @@ impl WindowHandler for App {
                 if !win.hwnd().is_minimized() {
                     self.sample(win);
                 }
+                Some(0)
+            }
+            MSG_SERVICE => {
+                if let Some(said) = self.model.services.as_mut().and_then(|v| v.done()) {
+                    self.model.status = Some(said);
+                }
+                win.invalidate();
                 Some(0)
             }
             WM_NCHITTEST => self.hit_test(win, &m),
@@ -1574,6 +1580,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [flag, path] if flag == "--snapshot" => snapshot(path),
+        // Run elevated by the Services page, for one change.
+        [flag, name, what] if flag == "--service" => {
+            std::process::exit(sysviews::command(name, what) as i32);
+        }
         [] => run(None),
         [page] if Page::from_key(page).is_some() => run(Page::from_key(page)),
         _ => {

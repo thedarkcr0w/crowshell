@@ -3,13 +3,14 @@
 //!
 //! Windows lets only its own window change its defaults, and that needs Explorer. So what is
 //! chosen here is for what CrowShell opens (Files, the desktop, the launcher), and Windows'
-//! own default, which other programs go by, is shown beside it.
+//! own default, which other programs go by, is shown beside it. Any other kind of file is
+//! found by its ending; and folders that other programs open can open in Files
+//! (`crow_win32::folderverb`).
 
-use crow_win32::Win;
-use crow_win32::defaults;
 use crow_win32::handlers::{self, Handler};
+use crow_win32::{Win, defaults, files, folderverb};
 
-use crate::page::{Group, Note, Row, Source, button};
+use crate::page::{Form, Group, Note, Row, Source, Typed, button};
 
 /// (association, what it is, glyph when there is no icon).
 const TYPES: [(&str, &str, char); 13] = [
@@ -33,8 +34,17 @@ const TYPES: [(&str, &str, char); 13] = [
 const OPEN: usize = 100;
 const PICK: usize = 1000;
 const WINDOWS: usize = 99;
+const FIND: usize = 1;
+const FOLDERS: usize = 2;
+const CLEAR: usize = 3;
+/// So many are shown of what is found.
+const MOST: usize = 12;
 
 struct Kind {
+    /// ".jpg", "http".
+    assoc: String,
+    title: String,
+    glyph: char,
     /// The one CrowShell uses.
     chosen: Option<Handler>,
     /// Windows' default: its name and program.
@@ -42,7 +52,13 @@ struct Kind {
 }
 
 pub struct DefaultsPage {
+    /// [`TYPES`], and what was found after them.
     kinds: Vec<Kind>,
+    find: Form<1>,
+    /// Every kind of file, once one is looked for.
+    all: Option<Vec<String>>,
+    /// Folders other programs open do in Files.
+    folders: bool,
     /// The type whose programs are listed, and they.
     open: Option<(usize, Vec<Handler>)>,
 }
@@ -51,76 +67,167 @@ impl DefaultsPage {
     pub fn new() -> Self {
         let mut p = Self {
             kinds: Vec::new(),
+            find: Form::default(),
+            all: None,
+            folders: false,
             open: None,
         };
         p.refresh();
         p
     }
+
+    /// Shows the kinds of files whose ending starts with what was typed.
+    fn look(&mut self) {
+        self.open = None;
+        self.kinds.truncate(TYPES.len());
+        let what = self.find.get(0).trim().trim_start_matches(['*', '.']);
+        if what.is_empty() {
+            return;
+        }
+        let what = format!(".{}", what.to_lowercase());
+        let all = self.all.get_or_insert_with(handlers::known);
+        let new: Vec<Kind> = all
+            .iter()
+            .filter(|k| k.starts_with(&what))
+            .take(MOST)
+            .map(|k| {
+                let title = files::type_name(k, false).unwrap_or_else(|| "Files".into());
+                kind(k, format!("{title} ({k})"), '\u{E8A5}')
+            })
+            .collect();
+        self.kinds.extend(new);
+    }
+}
+
+fn kind(assoc: &str, title: String, glyph: char) -> Kind {
+    let chosen = handlers::chosen(assoc).map(|id| {
+        let found = handlers::list(assoc).into_iter().find(|h| h.id == id);
+        found.unwrap_or(Handler {
+            name: "An app that is gone".into(),
+            id,
+        })
+    });
+    Kind {
+        assoc: assoc.into(),
+        title,
+        glyph,
+        chosen,
+        windows: defaults::default_app(assoc),
+    }
+}
+
+impl DefaultsPage {
+    /// A kind's row, and its programs when they are shown.
+    fn rows(&self, t: usize) -> Vec<Row> {
+        let k = &self.kinds[t];
+        let windows = k.windows.as_ref().map_or("No app", |w| &w.0);
+        let sub = match &k.chosen {
+            Some(h) if h.name != windows => {
+                format!("{} \u{B7} other programs use {windows}", h.name)
+            }
+            _ => windows.to_string(),
+        };
+        let icon = match &k.chosen {
+            Some(h) => h.program().map(String::from),
+            None => k.windows.as_ref().and_then(|w| w.1.clone()),
+        };
+        let open = self.open.as_ref().filter(|o| o.0 == t);
+        let label = if open.is_some() { "Close" } else { "Change" };
+        let mut rows = vec![
+            Row::new(k.glyph, &k.title, sub)
+                .icon(icon)
+                .with(vec![button(label, OPEN + t)]),
+        ];
+        let Some((_, programs)) = open else {
+            return rows;
+        };
+        let id = k.chosen.as_ref().map(|h| h.id.as_str());
+        let first = PICK + 100 * t;
+        for (p, h) in programs.iter().enumerate().take(WINDOWS) {
+            rows.push(Row::pick(&h.name, id == Some(h.id.as_str()), first + p));
+        }
+        let text = format!("As Windows does ({windows})");
+        rows.push(Row::pick(text, id.is_none(), first + WINDOWS));
+        rows
+    }
 }
 
 impl Source for DefaultsPage {
     fn refresh(&mut self) {
-        let kind = |assoc: &str| {
-            let chosen = handlers::chosen(assoc).map(|id| {
-                let found = handlers::list(assoc).into_iter().find(|h| h.id == id);
-                found.unwrap_or(Handler {
-                    name: "An app that is gone".into(),
-                    id,
-                })
-            });
-            Kind {
-                chosen,
-                windows: defaults::default_app(assoc),
-            }
-        };
-        self.kinds = TYPES.iter().map(|t| kind(t.0)).collect();
+        self.folders = folderverb::is_on();
+        self.kinds = TYPES
+            .iter()
+            .map(|(assoc, title, glyph)| {
+                let title = match assoc.starts_with('.') {
+                    true => title.to_string(),
+                    false => format!("{title} ({assoc})"),
+                };
+                kind(assoc, title, *glyph)
+            })
+            .collect();
+        let open = self.open.take();
+        self.look();
+        self.open = open.filter(|o| o.0 < self.kinds.len());
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        let mut rows = Vec::new();
-        for (t, ((assoc, title, glyph), k)) in TYPES.into_iter().zip(&self.kinds).enumerate() {
-            let windows = k.windows.as_ref().map_or("No app", |w| &w.0);
-            let sub = match &k.chosen {
-                Some(h) if h.name != windows => {
-                    format!("{} \u{B7} other programs use {windows}", h.name)
-                }
-                _ => windows.to_string(),
-            };
-            let icon = match &k.chosen {
-                Some(h) => h.program().map(String::from),
-                None => k.windows.as_ref().and_then(|w| w.1.clone()),
-            };
-            let open = self.open.as_ref().filter(|o| o.0 == t);
-            let label = if open.is_some() { "Close" } else { "Change" };
-            let title = match assoc.starts_with('.') {
-                true => title.to_string(),
-                false => format!("{title} ({assoc})"),
-            };
-            rows.push(
-                Row::new(glyph, title, sub)
-                    .icon(icon)
-                    .with(vec![button(label, OPEN + t)]),
-            );
-            let Some((_, programs)) = open else { continue };
-            let id = k.chosen.as_ref().map(|h| h.id.as_str());
-            rows.extend(
-                programs.iter().enumerate().map(|(p, h)| {
-                    Row::pick(&h.name, id == Some(h.id.as_str()), PICK + 100 * t + p)
-                }),
-            );
-            let text = format!("As Windows does ({windows})");
-            rows.push(Row::pick(text, id.is_none(), PICK + 100 * t + WINDOWS));
-        }
+        let rows = (0..TYPES.len()).flat_map(|t| self.rows(t)).collect();
         let about = "What Files, the desktop and the launcher open things with. Other programs \
                      go by Windows' own defaults, which only Windows can change, in a window \
                      that needs Explorer.";
-        vec![Group::new("", rows).about(about)]
+        let mut find = Row::new(
+            '\u{E721}',
+            "Find a kind of file",
+            "By its ending, like \"svg\" or \"psd\"",
+        )
+        .field(self.find.field(0, "Its ending", FIND, 180.0));
+        let typed = self.find.get(0).trim();
+        if !typed.is_empty() {
+            find = find.with(vec![button("Clear", CLEAR)]);
+        }
+        let mut others = vec![find];
+        others.extend((TYPES.len()..self.kinds.len()).flat_map(|t| self.rows(t)));
+        if !typed.is_empty() && self.kinds.len() == TYPES.len() {
+            others.push(Row::new('\u{E8A5}', "Nothing ends like that here", ""));
+        }
+        let folders = Row::new(
+            '\u{E8B7}',
+            "Open folders from other programs in Files",
+            "\"Show in folder\" in a browser, for example. Turning it off puts back what was there.",
+        )
+        .detail("In Explorer too, when it runs. A program that asks for Explorer by its name still starts it")
+        .switched(self.folders, FOLDERS);
+        vec![
+            Group::new("", rows).about(about),
+            Group::new("Other kinds of files", others),
+            Group::new("Folders", vec![folders]),
+        ]
     }
 
     fn click(&mut self, id: usize, _: Win) -> Note {
+        self.find.focus = (id == FIND).then_some(0);
+        match id {
+            FIND => return None,
+            CLEAR => {
+                self.find.clear();
+                self.look();
+                return None;
+            }
+            FOLDERS => {
+                let r = match self.folders {
+                    true => folderverb::turn_off(),
+                    false => folderverb::turn_on(),
+                };
+                self.folders = folderverb::is_on();
+                return r
+                    .err()
+                    .map(|e| (format!("Not changed: {}", e.message()), true));
+            }
+            _ => {}
+        }
         if id < PICK {
             let t = id.checked_sub(OPEN)?;
-            let assoc = TYPES.get(t)?.0;
+            let assoc = &self.kinds.get(t)?.assoc;
             self.open = match &self.open {
                 Some((o, _)) if *o == t => None,
                 _ => Some((t, handlers::list(assoc))),
@@ -128,11 +235,26 @@ impl Source for DefaultsPage {
             return None;
         }
         let (t, p) = ((id - PICK) / 100, (id - PICK) % 100);
-        let assoc = TYPES.get(t)?.0;
+        let k = self.kinds.get_mut(t)?;
         let (_, programs) = self.open.take()?;
         let id = programs.get(p).map(|h| h.id.as_str());
-        let r = handlers::choose(assoc, id.filter(|_| p != WINDOWS));
-        self.refresh();
+        let r = handlers::choose(&k.assoc, id.filter(|_| p != WINDOWS));
+        *k = kind(&k.assoc, k.title.clone(), k.glyph);
         r.err().map(|e| (format!("Not changed: {e}"), true))
+    }
+
+    fn typed(&mut self, c: char) -> Option<Note> {
+        match self.find.typed(c) {
+            Typed::Nothing => None,
+            _ => {
+                self.look();
+                Some(None)
+            }
+        }
+    }
+
+    fn pasted(&mut self, text: &str) {
+        self.find.pasted(text);
+        self.look();
     }
 }

@@ -357,6 +357,8 @@ pub struct Settings {
     /// Print Screen opens CrowShell's screenshot tool; otherwise it is Windows' (the whole
     /// screen to the clipboard).
     pub print_screen: bool,
+    /// Startup apps that the dock starts (without Explorer) wait so many seconds.
+    pub startup_delay: u32,
     /// The color of what is chosen, switched on or to be clicked; `None` is CrowShell's blue.
     pub accent: Option<(u8, u8, u8)>,
     /// The theme used last; empty for none.
@@ -434,6 +436,7 @@ impl Default for Settings {
             sound_sign_in: false,
             sound_notify: true,
             print_screen: true,
+            startup_delay: 0,
             accent: None,
             theme: String::new(),
             theme_sounds: true,
@@ -648,6 +651,12 @@ impl Settings {
                     s.theme = v.to_string();
                     true
                 }
+                "startup.delay" => v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n <= 600)
+                    .map(|n| s.startup_delay = n)
+                    .is_some(),
                 "theme.change_sounds" => parse_bool(v).map(|b| s.theme_sounds = b).is_some(),
                 "theme.change_saver" => parse_bool(v).map(|b| s.theme_saver = b).is_some(),
                 "theme.change_pointers" => parse_bool(v).map(|b| s.theme_pointers = b).is_some(),
@@ -797,6 +806,7 @@ impl Settings {
         out.push_str(&format!("sound.sign_in = {}\n", self.sound_sign_in));
         out.push_str(&format!("sound.notify = {}\n", self.sound_notify));
         out.push_str(&format!("keys.print_screen = {}\n", self.print_screen));
+        out.push_str(&format!("startup.delay = {}\n", self.startup_delay));
         let accent = self.accent.map_or("default".to_string(), |(r, g, b)| {
             format!("#{r:02X}{g:02X}{b:02X}")
         });

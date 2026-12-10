@@ -182,6 +182,53 @@ pub fn set_enabled(e: &Entry, on: bool) -> crate::Result<()> {
     crate::userreg::set_binary(root, &format!(r"{APPROVED}\{key}"), &name, &data)
 }
 
+/// Where Windows keeps whether Store apps start at sign-in. Not documented; Windows' own page
+/// reads and writes it. The numbers are those of `StartupTaskState`:
+/// <https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.startuptaskstate>
+const STORE: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
+
+/// Something a Store app may start at sign-in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreTask {
+    /// The app ([`crate::packages::App::family`]).
+    pub family: String,
+    pub task: String,
+    pub enabled: bool,
+    /// An administrator's policy decides.
+    pub fixed: bool,
+}
+
+pub fn store_tasks() -> Vec<StoreTask> {
+    use crate::registry::{Key, Root, keys, value};
+    let root = Key::new(Root::CurrentUser, STORE);
+    let mut out = Vec::new();
+    for family in keys(&root).unwrap_or_default().iter().filter(|k| k.keys) {
+        let app = root.child(&family.name);
+        for task in keys(&app).unwrap_or_default() {
+            let state = value(&app.child(&task.name), "State").ok().flatten();
+            if let Some(n) = state.and_then(|v| v.number()) {
+                out.push(StoreTask {
+                    family: family.name.clone(),
+                    task: task.name,
+                    enabled: n == 2 || n == 4,
+                    fixed: n >= 3,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Turns one on or off, as Windows' own page does.
+pub fn set_store_task(t: &StoreTask, on: bool) -> crate::Result<()> {
+    let key = format!(r"{STORE}\{}\{}", t.family, t.task);
+    crate::userreg::set_dword(&key, "State", if on { 2 } else { 1 })?;
+    match on {
+        true => crate::userreg::set_dword(&key, "UserEnabledStartupOnce", 1),
+        false => Ok(()),
+    }
+}
+
 /// The value Task Manager writes.
 fn approval(on: bool, now: [u32; 2]) -> [u8; 12] {
     let mut v = [0u8; 12];

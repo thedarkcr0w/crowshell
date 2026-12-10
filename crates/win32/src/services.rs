@@ -303,6 +303,13 @@ pub fn start(name: &str) -> crate::Result<()> {
     }
 }
 
+/// The running services that need this one: they would stop with it.
+pub fn needed_by(name: &str) -> Vec<String> {
+    open(name, SERVICE_ENUMERATE_DEPENDENTS)
+        .and_then(|s| dependents(&s))
+        .unwrap_or_default()
+}
+
 /// How long [`stop`] waits for a service.
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 

@@ -8,6 +8,7 @@ use crow_theme::{ACCENT, AMBER, GREEN, MUTED};
 use crow_ui::menu::Entry;
 use crow_win32::Win;
 use crow_win32::devices::{self, Details, Device, Done, State};
+use crow_win32::filesapp::{self, Pick, Picker};
 use crow_win32::msg::{VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP};
 
 use crate::kit::{
@@ -25,6 +26,8 @@ const C_POWER: usize = 3;
 const C_UNINSTALL: usize = 4;
 const C_COPY: usize = 5;
 const C_OLD: usize = 6;
+const C_DRIVER: usize = 7;
+const C_BACK: usize = 8;
 
 /// Key of the group of devices with problems.
 const TROUBLE: &str = "!trouble";
@@ -289,6 +292,21 @@ impl Devices {
             &format!("uninstall {}", d.id),
             Id::Ctl(CTL, C_UNINSTALL),
         ));
+        if d.state != State::Absent {
+            p.buttons.push(button(
+                Some(shield('\u{E896}')),
+                "Install a driver",
+                Id::Ctl(CTL, C_DRIVER),
+                Kind::Normal,
+            ));
+            p.buttons.push(self.armed.button(
+                shield('\u{E7A7}'),
+                "Previous driver",
+                &["Really go back?"],
+                &format!("back {}", d.id),
+                Id::Ctl(CTL, C_BACK),
+            ));
+        }
         p.buttons.push(button(
             Some('\u{E8C8}'),
             "Copy",
@@ -398,6 +416,48 @@ impl Devices {
         if self.allowed("Uninstalling") && self.armed.press(&what, 2) {
             self.change(win, "Uninstalled", "Can't uninstall", devices::uninstall);
         }
+        self.show_selected();
+    }
+
+    /// Installs the driver for the selected device from a folder the user chooses, or goes
+    /// back to the one before.
+    fn driver(&mut self, win: Option<Win>, back: bool) {
+        let Some(d) = self.selected() else { return };
+        let (id, name) = (d.id.clone(), d.name.clone());
+        let what = format!("back {id}");
+        if !self.allowed("Changing the driver of") || back && !self.armed.press(&what, 2) {
+            self.show_selected();
+            return;
+        }
+        let hidden = self.hidden;
+        self.note = Some(Note::Info(match back {
+            true => format!("Going back to the previous driver of {name}…"),
+            false => "Choose the folder with the driver…".into(),
+        }));
+        self.details.remove(&id);
+        self.worker.run(win, move |send| {
+            let done = if back {
+                devices::roll_back(&id)
+            } else {
+                let chosen = filesapp::pick(&Picker {
+                    what: Pick::Folder,
+                    title: format!("Driver of {name}"),
+                    ..Default::default()
+                });
+                match chosen.ok().and_then(|v| v.into_iter().next()) {
+                    Some(dir) => devices::install_driver(&id, &dir),
+                    None => return send(Reply::Done(Note::Info("Nothing was changed.".into()))),
+                }
+            };
+            send(Reply::Done(match done {
+                Ok(Done::Now) => Note::Info(format!("{name} has another driver now.")),
+                Ok(Done::AfterRestart) => {
+                    Note::Info(format!("{name} has another driver after a restart."))
+                }
+                Err(e) => Note::Bad(format!("The driver stays: {e}")),
+            }));
+            send(Reply::List(devices::list(hidden).map_err(|e| e.message())));
+        });
         self.show_selected();
     }
 
@@ -511,6 +571,8 @@ impl Tool for Devices {
             Id::Ctl(CTL, C_SCAN) => self.scan(cx.win),
             Id::Ctl(CTL, C_POWER) => self.power(cx.win),
             Id::Ctl(CTL, C_UNINSTALL) => self.uninstall(cx.win),
+            Id::Ctl(CTL, C_DRIVER) => self.driver(cx.win, false),
+            Id::Ctl(CTL, C_BACK) => self.driver(cx.win, true),
             Id::Ctl(CTL, C_COPY) => self.note = self.pane.copy(cx),
             Id::Ctl(CTL, C_OLD) => {
                 if let Err(e) = crow_win32::shell::console("devmgmt.msc") {

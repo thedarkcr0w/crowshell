@@ -193,7 +193,7 @@ fn task_xml(program: &str, when: When) -> Option<String> {
 pub fn schedule(when: When) -> crow_win32::Result<()> {
     let program = crow_win32::elevated::this()?;
     match task_xml(&program, when) {
-        Some(xml) => tasksched::register(TASK, &xml),
+        Some(xml) => tasksched::register_xml(TASK, &xml),
         None => match tasksched::delete(TASK) {
             // There was none.
             Err(e) if copying::missing(&e) => Ok(()),

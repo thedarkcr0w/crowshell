@@ -41,9 +41,8 @@ pub enum Known {
     CommonPrograms,
 }
 
-/// The path of a known folder (it may have been moved, for example into OneDrive).
-pub fn known_folder(k: Known) -> Option<String> {
-    let id = match k {
+fn folder_id(k: Known) -> &'static windows::core::GUID {
+    match k {
         Known::Profile => &FOLDERID_Profile,
         Known::Desktop => &FOLDERID_Desktop,
         Known::Documents => &FOLDERID_Documents,
@@ -56,7 +55,22 @@ pub fn known_folder(k: Known) -> Option<String> {
         Known::Recent => &windows::Win32::UI::Shell::FOLDERID_Recent,
         Known::Programs => &windows::Win32::UI::Shell::FOLDERID_Programs,
         Known::CommonPrograms => &windows::Win32::UI::Shell::FOLDERID_CommonPrograms,
-    };
+    }
+}
+
+/// Makes another folder this user's Documents, Pictures and so on. The files in the old one
+/// stay where they are.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shsetknownfolderpath>
+pub fn set_known_folder(k: Known, path: &str) -> crate::Result<()> {
+    use windows::Win32::UI::Shell::SHSetKnownFolderPath;
+    let w = crate::wide(path);
+    // SAFETY: a known id and a NUL-terminated path; no token is this user.
+    unsafe { SHSetKnownFolderPath(folder_id(k), 0, None, PCWSTR(w.as_ptr())) }
+}
+
+/// The path of a known folder (it may have been moved, for example into OneDrive).
+pub fn known_folder(k: Known) -> Option<String> {
+    let id = folder_id(k);
     // SAFETY: the returned string is CoTaskMemAlloc'd, read once and freed once.
     unsafe {
         let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
