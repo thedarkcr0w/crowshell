@@ -5,10 +5,10 @@
 //!   `FOLDERID_CommonStartup`)
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regenumvaluew>
 //!
-//! Read-only: the Settings page (`ms-settings:startupapps`) is the place to turn entries on or
-//! off. Whether one is off is kept under `Explorer\StartupApproved`, in values Microsoft does
-//! not document; they are only read, and only their first byte, whose lowest bit set means
-//! "off" (as Task Manager and Autoruns show it). Anything else counts as on.
+//! Whether an entry is off is kept under `Explorer\StartupApproved`, in values Microsoft does
+//! not document. Their first byte's lowest bit set means "off" (as Task Manager and Autoruns
+//! show it); anything else counts as on. Turning one on or off writes what Task Manager does:
+//! 2 or 3, and the time it was turned off. The entries themselves are never changed.
 
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
@@ -149,7 +149,7 @@ pub fn list() -> Vec<Entry> {
 
 /// The entries (lowercase value names) of a `StartupApproved` key that are turned off.
 fn turned_off(root: HKEY, sub: &str) -> Vec<String> {
-    let path = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{sub}");
+    let path = format!(r"{APPROVED}\{sub}");
     let mut off = Vec::new();
     values(root, &path, |name, _, data| {
         if is_off(data) {
@@ -157,6 +157,40 @@ fn turned_off(root: HKEY, sub: &str) -> Vec<String> {
         }
     });
     off
+}
+
+const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
+
+/// Turns an entry on or off. Those for all users need an administrator.
+pub fn set_enabled(e: &Entry, on: bool) -> crate::Result<()> {
+    let root = match e.location.all_users() {
+        true => HKEY_LOCAL_MACHINE,
+        false => HKEY_CURRENT_USER,
+    };
+    let (key, name) = match e.location {
+        Location::UserRun | Location::MachineRun => ("Run", e.name.clone()),
+        Location::MachineRun32 => ("Run32", e.name.clone()),
+        Location::UserFolder | Location::CommonFolder => {
+            let file = std::path::Path::new(&e.command).file_name();
+            let file = file.ok_or_else(crate::Error::empty)?;
+            ("StartupFolder", file.to_string_lossy().into_owned())
+        }
+    };
+    // SAFETY: a plain query.
+    let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+    let data = approval(on, [now.dwLowDateTime, now.dwHighDateTime]);
+    crate::userreg::set_binary(root, &format!(r"{APPROVED}\{key}"), &name, &data)
+}
+
+/// The value Task Manager writes.
+fn approval(on: bool, now: [u32; 2]) -> [u8; 12] {
+    let mut v = [0u8; 12];
+    v[0] = if on { 2 } else { 3 };
+    if !on {
+        v[4..8].copy_from_slice(&now[0].to_le_bytes());
+        v[8..].copy_from_slice(&now[1].to_le_bytes());
+    }
+    v
 }
 
 /// Whether a `StartupApproved` value means "off".
@@ -356,6 +390,7 @@ mod tests {
         assert!(!is_off(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(!is_off(&[6, 0, 0, 0]));
         assert!(!is_off(&[]));
+        assert!(is_off(&approval(false, [1, 2])) && !is_off(&approval(true, [1, 2])));
     }
 
     #[test]

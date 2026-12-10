@@ -16,10 +16,7 @@ use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, MUTED, TEXT};
 use crow_win32::{Win, lamparray};
 
 use crate::lighting_pictures::{bulb, picture};
-use crate::page::{Note, Page};
-
-/// Posted by the worker when devices were found.
-pub const READY: u32 = crow_win32::msg::WM_APP + 45;
+use crate::page::{Note, Page, READY};
 
 const PAD: f32 = 18.0;
 const GAP: f32 = 8.0;
@@ -644,16 +641,15 @@ impl Page for LightingPage {
         }
     }
 
-    fn poll(&mut self) {
-        let Some(s) = self.looking.as_ref().and_then(|rx| rx.try_recv().ok()) else {
-            return;
-        };
+    fn woke(&mut self) -> Note {
+        let s = self.looking.as_ref()?.try_recv().ok()?;
         self.looking = None;
         // The lighting process should know of a device that wasn't there before, too.
         if self.survey.as_ref().is_some_and(|o| o.devices != s.devices) {
             worker::rescan();
         }
         self.survey = Some(s);
+        None
     }
 
     fn height(&self, area: Rect) -> f32 {
@@ -795,10 +791,14 @@ impl Page for LightingPage {
         }
     }
 
-    fn typed(&mut self, c: char) -> bool {
-        let Some((scope, text)) = &mut self.typing else {
-            return false;
-        };
+    fn pasted(&mut self, text: &str) {
+        if let (Some((scope, _)), Some(c)) = (&self.typing, Rgb::parse(text.trim())) {
+            self.choose(*scope, c);
+        }
+    }
+
+    fn typed(&mut self, c: char) -> Option<Note> {
+        let (scope, text) = self.typing.as_mut()?;
         let scope = *scope;
         let whole = match c {
             '\u{8}' => {
@@ -808,11 +808,6 @@ impl Page for LightingPage {
             '\u{1b}' => {
                 self.typing = None;
                 None
-            }
-            // Ctrl+V
-            '\u{16}' => {
-                let pasted = self.win.and_then(crow_win32::clipboard::get_text);
-                pasted.as_deref().and_then(Rgb::parse)
             }
             '\r' => Rgb::parse(&self.typing.take().map_or(String::new(), |t| t.1)),
             c if c.is_ascii_hexdigit() => {
@@ -826,13 +821,9 @@ impl Page for LightingPage {
             _ => None,
         };
         if let Some(c) = whole {
-            self.choose(scope, c);
+            return Some(self.choose(scope, c));
         }
-        true
-    }
-
-    fn typing_scrolls_up(&self) -> bool {
-        false
+        Some(None)
     }
 
     fn draw(&self, c: &mut Canvas<'_>, _: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {
@@ -1027,7 +1018,7 @@ mod tests {
     #[test]
     fn typing_a_color() {
         let mut p = page();
-        assert!(!p.typed('a'));
+        assert!(p.typed('a').is_none());
         p.typing = Some((0, "ff3c8c".into()));
         for c in "12Zab".chars() {
             p.typed(c);

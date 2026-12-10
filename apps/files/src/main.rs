@@ -168,6 +168,7 @@ const MI_NEW_TEXT: usize = 24;
 const MI_PIN: usize = 25;
 const MI_UNPIN: usize = 26;
 const MI_DISPLAY: usize = 27;
+const MI_GADGETS: usize = 31;
 const MI_PERSONALIZE: usize = 28;
 const MI_HIDDEN: usize = 29;
 const MI_VIEW: usize = 30;
@@ -3041,6 +3042,7 @@ impl App {
             terminal: MI_TERMINAL,
             display: MI_DISPLAY,
             personalize: MI_PERSONALIZE,
+            gadgets: MI_GADGETS,
         };
         let entries = self.desk_menu.entries(
             &self.model.renderer,
@@ -3915,6 +3917,13 @@ impl App {
             MI_EMPTY => self.submit(win, fileops::Op::Empty, Vec::new(), None, false),
             MI_PIN | MI_UNPIN => self.model.set_pinned(&path, id == MI_PIN),
             MI_HIDDEN => self.model.toggle_hidden(),
+            MI_GADGETS => {
+                let exe = std::env::current_exe().unwrap_or_default();
+                let gadgets = exe.with_file_name("crowshell-gadgets.exe");
+                if let Err(e) = crow_win32::shell::run(&gadgets.to_string_lossy(), "--gallery") {
+                    self.model.note = Some((format!("Can't open Gadgets: {}", e.message()), true));
+                }
+            }
             MI_DISPLAY | MI_PERSONALIZE => {
                 let page = if id == MI_DISPLAY {
                     "display"
@@ -5097,6 +5106,7 @@ fn snapshot_desk_menu(path: &str) -> crow_win32::Result<()> {
         terminal: MI_TERMINAL,
         display: MI_DISPLAY,
         personalize: MI_PERSONALIZE,
+        gadgets: MI_GADGETS,
     };
     let entries = m.entries(&r, &ids, 48, true, false);
     let open = entries

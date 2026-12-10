@@ -579,10 +579,8 @@ impl Page for GlassPage {
         self.save()
     }
 
-    fn typed(&mut self, ch: char) -> bool {
-        let Some((at, text)) = &mut self.typing else {
-            return false;
-        };
+    fn typed(&mut self, ch: char) -> Option<Note> {
+        let (at, text) = self.typing.as_mut()?;
         let hex = *at == Hit::Hex;
         match ch {
             '\r' => self.done_typing(),
@@ -594,7 +592,7 @@ impl Page for GlassPage {
             'a'..='f' | 'A'..='F' if hex && text.len() < 6 => text.push(ch.to_ascii_uppercase()),
             _ => {}
         }
-        true
+        Some(None)
     }
 
     fn click_away(&mut self) {

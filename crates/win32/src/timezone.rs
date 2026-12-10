@@ -93,6 +93,23 @@ pub fn zones() -> Vec<Zone> {
     v
 }
 
+/// The time in one of Windows' time zones, daylight saving included.
+pub struct ZoneClock(DYNAMIC_TIME_ZONE_INFORMATION);
+
+impl ZoneClock {
+    /// A zone by its key (from [`zones`]); `None` when Windows does not know it.
+    pub fn new(key: &str) -> Option<Self> {
+        all()
+            .into_iter()
+            .find(|z| text(&z.TimeZoneKeyName) == key)
+            .map(Self)
+    }
+
+    pub fn now(&self) -> crate::clock::LocalTime {
+        crate::clock::now_in(&self.0).unwrap_or_else(crate::clock::now)
+    }
+}
+
 /// The current zone's key, and whether daylight saving is adjusted automatically.
 pub fn current() -> Option<(String, bool)> {
     let mut z = DYNAMIC_TIME_ZONE_INFORMATION::default();

@@ -83,6 +83,45 @@ impl Renderer {
         Ok(Image::new(bitmap, dpi))
     }
 
+    /// Decodes a picture file's bytes (a cover an app gives), no larger than `max` pixels
+    /// either way.
+    pub fn decode_bytes(&self, bytes: &[u8], max: u32) -> Result<Pixels> {
+        let wic = self.wic()?;
+        // SAFETY: `bytes` outlives the stream made over it and everything that reads from it
+        // (all released in this block); the pixel buffer holds `h` rows of `w * 4` bytes.
+        unsafe {
+            let stream = wic.CreateStream()?;
+            stream.InitializeFromMemory(bytes)?;
+            let decoder = wic.CreateDecoderFromStream(
+                &stream,
+                core::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let frame = decoder.GetFrame(0)?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h)?;
+            let (w, h) = crate::fit_within((w, h), (max, max));
+            let scaler = wic.CreateBitmapScaler()?;
+            scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant)?;
+            let converter = wic.CreateFormatConverter()?;
+            converter.Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )?;
+            let mut data = vec![0u8; (w * h * 4) as usize];
+            converter.CopyPixels(core::ptr::null(), w * 4, &mut data)?;
+            Ok(Pixels {
+                width: w,
+                height: h,
+                data,
+            })
+        }
+    }
+
     /// Pixel size of an image file.
     pub fn file_image_size(&self, path: &str) -> Result<(u32, u32)> {
         let wic = self.wic()?;

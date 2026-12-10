@@ -3,9 +3,9 @@
 //!
 //! Reading is `AssocQueryStringW` (the friendly app name and its program). Changing a default
 //! is only possible through Windows' own "How do you want to open" chooser
-//! (`SHOpenWithDialog`), where the user picks and confirms; CrowShell never writes
-//! associations itself. The chooser is modal, so call [`choose`] on a worker thread with a COM
-//! apartment.
+//! (`SHOpenWithDialog`), where the user picks and confirms, and which needs Explorer; CrowShell
+//! never writes associations itself ([`crate::handlers`] has its own choices). The chooser is
+//! modal, so call [`choose`] on a worker thread with a COM apartment.
 //!
 //! Microsoft Learn:
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shlwapi/nf-shlwapi-assocquerystringw>

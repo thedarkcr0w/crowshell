@@ -1,20 +1,30 @@
-//! Read-only view of Windows services through the Service Control Manager.
+//! Windows services through the Service Control Manager: listing them, and, for an
+//! administrator, changing how one starts, stopping and starting it.
 //!
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-openscmanagerw>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-enumservicesstatusexw>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-queryserviceconfigw>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-queryserviceconfig2w>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-changeserviceconfigw>
+//! - <https://learn.microsoft.com/en-us/windows/win32/services/stopping-a-service>
 //!
-//! Only the rights to enumerate and read configuration are requested; nothing here changes a
-//! service.
+//! Each call asks for no more rights than it needs. Nothing here decides to change a service:
+//! that is the user's click (Settings, Background).
 
+use windows::Win32::Foundation::{
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NOT_ACTIVE,
+};
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
-    OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW,
-    SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
-    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_DELAYED_AUTO_START_INFO, SERVICE_DESCRIPTIONW, SERVICE_QUERY_CONFIG, SERVICE_STATE_ALL,
-    SERVICE_WIN32,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    ENUM_SERVICE_STATUS_PROCESSW, ENUM_SERVICE_STATUSW, ENUM_SERVICE_TYPE, EnumDependentServicesW,
+    EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
+    QueryServiceConfig2W, QueryServiceConfigW, QueryServiceStatus, SC_ENUM_PROCESS_INFO, SC_HANDLE,
+    SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_AUTO_START,
+    SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO, SERVICE_DEMAND_START,
+    SERVICE_DESCRIPTIONW, SERVICE_DISABLED, SERVICE_ENUMERATE_DEPENDENTS, SERVICE_ERROR,
+    SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_START,
+    SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32, StartServiceW,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -228,6 +238,132 @@ pub fn config(name: &str) -> crate::Result<Config> {
     Ok(cfg)
 }
 
+fn open(name: &str, rights: u32) -> crate::Result<Handle> {
+    let scm = manager()?;
+    let w = crate::wide(name);
+    // SAFETY: a NUL-terminated name; the handle is owned by the returned value.
+    let h = unsafe { OpenServiceW(scm.0, PCWSTR(w.as_ptr()), rights)? };
+    Ok(Handle(h))
+}
+
+/// Changes how a service starts ([`StartType::Automatic`], [`StartType::AutomaticDelayed`],
+/// [`StartType::Manual`] or [`StartType::Disabled`]).
+pub fn set_start(name: &str, start: StartType) -> crate::Result<()> {
+    let kind = match start {
+        StartType::Automatic | StartType::AutomaticDelayed => SERVICE_AUTO_START,
+        StartType::Manual => SERVICE_DEMAND_START,
+        StartType::Disabled => SERVICE_DISABLED,
+        _ => return Err(windows::Win32::Foundation::E_INVALIDARG.into()),
+    };
+    // Changing the configuration to automatic may ask for the right to start it.
+    let svc = open(name, SERVICE_CHANGE_CONFIG | SERVICE_START).or_else(|e| match start {
+        StartType::Disabled => open(name, SERVICE_CHANGE_CONFIG),
+        _ => Err(e),
+    })?;
+    let null = PCWSTR::null;
+    // SAFETY: everything but the start type is "no change" (SERVICE_NO_CHANGE, null).
+    unsafe {
+        ChangeServiceConfigW(
+            svc.0,
+            ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+            kind,
+            SERVICE_ERROR(SERVICE_NO_CHANGE),
+            null(),
+            null(),
+            None,
+            null(),
+            null(),
+            null(),
+            null(),
+        )?;
+    }
+    if kind == SERVICE_AUTO_START {
+        let info = SERVICE_DELAYED_AUTO_START_INFO {
+            fDelayedAutostart: (start == StartType::AutomaticDelayed).into(),
+        };
+        // SAFETY: the structure this level takes; it outlives the call.
+        unsafe {
+            ChangeServiceConfig2W(
+                svc.0,
+                SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                Some((&info as *const SERVICE_DELAYED_AUTO_START_INFO).cast()),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Starts a service that is not running. Returns before it is up.
+pub fn start(name: &str) -> crate::Result<()> {
+    let svc = open(name, SERVICE_START)?;
+    // SAFETY: a live handle with the right to start; no arguments.
+    match unsafe { StartServiceW(svc.0, None) } {
+        Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Ok(()),
+        r => r,
+    }
+}
+
+/// How long [`stop`] waits for a service.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Stops a service, and the running ones that need it first, and waits until they have
+/// (worker threads only).
+pub fn stop(name: &str) -> crate::Result<()> {
+    let svc = open(
+        name,
+        SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS,
+    )?;
+    for d in dependents(&svc)? {
+        stop_one(&open(&d, SERVICE_STOP | SERVICE_QUERY_STATUS)?)?;
+    }
+    stop_one(&svc)
+}
+
+fn stop_one(svc: &Handle) -> crate::Result<()> {
+    let mut st = SERVICE_STATUS::default();
+    // SAFETY: a live handle with the right to stop; `st` outlives the calls.
+    match unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st) } {
+        Err(e) if e.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => return Ok(()),
+        // Already on its way.
+        Err(e) if e.code() != ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult() => return Err(e),
+        _ => {}
+    }
+    let began = std::time::Instant::now();
+    loop {
+        // SAFETY: as above, with the right to query.
+        unsafe { QueryServiceStatus(svc.0, &mut st)? };
+        if st.dwCurrentState == SERVICE_STOPPED {
+            return Ok(());
+        }
+        if began.elapsed() > STOP_WAIT {
+            return Err(windows::Win32::Foundation::ERROR_TIMEOUT
+                .to_hresult()
+                .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// The running services that need this one, in the order they can be stopped.
+fn dependents(svc: &Handle) -> crate::Result<Vec<String>> {
+    let (mut need, mut n) = (0u32, 0u32);
+    // SAFETY: a size query with no buffer.
+    let r = unsafe { EnumDependentServicesW(svc.0, SERVICE_ACTIVE, None, 0, &mut need, &mut n) };
+    if need == 0 {
+        return r.map(|()| Vec::new());
+    }
+    let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+    let p = buf.as_mut_ptr().cast::<ENUM_SERVICE_STATUSW>();
+    let bytes = (buf.len() * 8) as u32;
+    // SAFETY: the buffer is as large as asked for and aligned for the records; their strings
+    // are inside it.
+    unsafe {
+        EnumDependentServicesW(svc.0, SERVICE_ACTIVE, Some(p), bytes, &mut need, &mut n)?;
+        let list = core::slice::from_raw_parts(p, n as usize);
+        Ok(list.iter().filter_map(|s| pwstr(s.lpServiceName)).collect())
+    }
+}
+
 fn delayed_auto_start(svc: &Handle) -> bool {
     config2(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO.0).is_some_and(|b| {
         // SAFETY: the buffer holds a SERVICE_DELAYED_AUTO_START_INFO.
@@ -305,5 +441,8 @@ mod tests {
         let c = config("RpcSs").unwrap();
         assert_eq!(c.start, Some(StartType::Automatic));
         assert!(c.binary.unwrap().to_lowercase().contains("svchost"));
+        // What needs RPC, which is nearly everything; only read.
+        let svc = open("RpcSs", SERVICE_ENUMERATE_DEPENDENTS).unwrap();
+        assert!(dependents(&svc).unwrap().len() > 10);
     }
 }

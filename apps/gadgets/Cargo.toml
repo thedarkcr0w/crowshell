@@ -1,0 +1,20 @@
+[package]
+name = "crowshell-gadgets"
+description = "CrowShell Gadgets: Windows 7's desktop gadgets (clock, meter, calendar, notes...), done again."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crowshell-gadgets"
+path = "src/main.rs"
+
+[dependencies]
+crow-win32.workspace = true
+crow-render.workspace = true
+crow-theme.workspace = true
+crow-ui.workspace = true
+
+[lints]
+workspace = true

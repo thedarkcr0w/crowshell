@@ -155,15 +155,20 @@ const WINX: [(char, &str, &str, bool); 18] = [
     ),
     (
         '\u{E839}',
-        "Network Connections",
+        "Network",
         "crowshell:crowshell-settings.exe network",
         false,
     ),
-    ('\u{E945}', "Power Options", "ms-settings:powersleep", false),
+    (
+        '\u{E945}',
+        "Power",
+        "crowshell:crowshell-settings.exe power",
+        false,
+    ),
     (
         '\u{E7EE}',
         "Installed apps",
-        "ms-settings:appsfeatures",
+        "crowshell:crowshell-settings.exe apps",
         false,
     ),
     ('\u{E72E}', "Lock", "session:lock", true),
@@ -233,6 +238,9 @@ const TIMER_WALLPAPER: usize = 14;
 /// One-shot: windows were minimized, and have arrived where Windows puts them.
 const TIMER_PARK: usize = 15;
 const PARK_MS: u32 = 60;
+/// One-shot: the desktop is up, the user's gadgets go on it.
+const TIMER_GADGETS: usize = 16;
+const GADGETS_MS: u32 = 4000;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -565,6 +573,7 @@ impl App {
             eprintln!("lighting not started: {e}");
         }
         self.arm_wallpaper(win);
+        win.set_timer(TIMER_GADGETS, GADGETS_MS);
         self.surface = Some(LayeredSurface::new(win));
         if self.hide_taskbar {
             // Before the appbar registers, so its first position already sees the space the
@@ -1361,7 +1370,7 @@ impl App {
                 }
             }
             MI_DATE_SETTINGS => {
-                if let Err(e) = crow_win32::shell::open("ms-settings:dateandtime") {
+                if let Err(e) = open_companion_args("crowshell-settings.exe date", "ms-settings:") {
                     eprintln!("date settings: {e}");
                 }
             }
@@ -1670,7 +1679,7 @@ impl App {
                     && let Err(e) = crow_win32::sound::set_default(&id)
                 {
                     eprintln!("default output not changed ({e}); opening Sound settings");
-                    let _ = crow_win32::shell::open("ms-settings:sound");
+                    let _ = open_companion_args("crowshell-settings.exe sound", "ms-settings:");
                 }
             }
             Pick::Mute => {
@@ -3250,6 +3259,22 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_TIMER if m.wparam == TIMER_GADGETS => {
+                win.kill_timer(TIMER_GADGETS);
+                // It ends by itself when there are none, or when it runs already.
+                let any = std::env::var_os("LOCALAPPDATA").is_some_and(|d| {
+                    std::path::Path::new(&d)
+                        .join(r"CrowShell\gadgets.ini")
+                        .is_file()
+                });
+                if any
+                    && let Some(exe) = companion_path("crowshell-gadgets.exe")
+                    && let Err(e) = crow_win32::shell::run(&exe, "")
+                {
+                    eprintln!("gadgets not started: {e}");
+                }
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_PARK => {
                 win.kill_timer(TIMER_PARK);
                 if !self.explorer {
@@ -3654,7 +3679,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             calendar_panel::PICKED => {
-                if let Err(e) = crow_win32::shell::open("ms-settings:dateandtime") {
+                if let Err(e) = open_companion_args("crowshell-settings.exe date", "ms-settings:") {
                     eprintln!("date settings: {e}");
                 }
                 Some(0)
