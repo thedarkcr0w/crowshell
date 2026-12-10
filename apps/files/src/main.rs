@@ -4714,6 +4714,9 @@ fn run_desktop() -> crow_win32::Result<()> {
         window.win().keep_above(h.window());
     }
     window.show();
+    if let (Some(_), Some(r)) = (&host, window.win().hwnd().rect()) {
+        window.win().place(r, false);
+    }
     if alone {
         crow_win32::desktop_host::announce();
     }

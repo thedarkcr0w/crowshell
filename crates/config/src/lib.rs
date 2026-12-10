@@ -67,6 +67,8 @@ pub struct Settings {
     /// CrowShell draws the desktop (wallpaper and icons, `crowshell-files --desktop`) on the
     /// main display. Off by default: Explorer's desktop is shown.
     pub desktop: bool,
+    /// Close Explorer when the dock starts: CrowShell is the whole shell.
+    pub without_explorer: bool,
     /// Show CrowShell's notification banners also while Explorer runs (which shows Windows').
     pub banners: bool,
     /// Night light (warmer colors) is on now.
@@ -97,6 +99,7 @@ impl Default for Settings {
             win_key: true,
             all_displays: true,
             desktop: false,
+            without_explorer: false,
             banners: false,
             night_on: false,
             night_warmth: 50,
@@ -160,6 +163,7 @@ impl Settings {
                 "dock.win_key" => parse_bool(v).map(|b| s.win_key = b).is_some(),
                 "dock.all_displays" => parse_bool(v).map(|b| s.all_displays = b).is_some(),
                 "dock.desktop" => parse_bool(v).map(|b| s.desktop = b).is_some(),
+                "dock.without_explorer" => parse_bool(v).map(|b| s.without_explorer = b).is_some(),
                 "dock.banners" => parse_bool(v).map(|b| s.banners = b).is_some(),
                 "night.on" => parse_bool(v).map(|b| s.night_on = b).is_some(),
                 "night.warmth" => v
@@ -215,6 +219,7 @@ impl Settings {
              dock.win_key = {}\n\
              dock.all_displays = {}\n\
              dock.desktop = {}\n\
+             dock.without_explorer = {}\n\
              dock.banners = {}\n\
              night.on = {}\n\
              night.warmth = {}\n\
@@ -230,6 +235,7 @@ impl Settings {
             self.win_key,
             self.all_displays,
             self.desktop,
+            self.without_explorer,
             self.banners,
             self.night_on,
             self.night_warmth,

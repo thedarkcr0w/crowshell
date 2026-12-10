@@ -197,6 +197,13 @@ const SHELL_MS: u32 = 2500;
 /// CrowShell's desktop is closing; then Explorer is started.
 const TIMER_EXPLORER: usize = 12;
 const EXPLORER_MS: u32 = 250;
+/// Explorer is closed, when the dock runs without it (`dock.without_explorer`): soon after
+/// the dock starts, but not before Explorer had time to start the sign-in's startup apps.
+const TIMER_CLOSE: usize = 13;
+const CLOSE_MS: u32 = 1500;
+const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
+/// The user chose Quit: something must be left on the screen.
+static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The supervisor asks whether the dock still works (a registered message): a dock whose
 /// handler is running normally answers [`ALIVE`]; one that is stuck inside a handler does not.
 const PING: &str = "CrowShell.Ping";
@@ -665,6 +672,11 @@ impl App {
         self.apply_win_key(win);
         self.apply_desktop();
         self.check_night(win);
+        if self.explorer && self.settings.without_explorer {
+            let since = crow_win32::session::signed_in_for().unwrap_or(CLOSE_AFTER_SIGN_IN);
+            let wait = CLOSE_AFTER_SIGN_IN.saturating_sub(since).as_millis() as u32;
+            win.set_timer(TIMER_CLOSE, wait.max(CLOSE_MS));
+        }
         win.post(RELAYOUT, 0, 0);
     }
 
@@ -1129,7 +1141,7 @@ impl App {
         let first = self.remembered.is_none();
         self.remembered = Some(hour);
         if first && !self.settled {
-            // Explorer may still be starting: at the next minute.
+            // Explorer may still be starting: at the next minute (well before it is closed).
             self.settled = true;
             self.remembered = None;
             return;
@@ -1230,7 +1242,10 @@ impl App {
             return;
         }
         match id {
-            MI_QUIT => win.close(),
+            MI_QUIT => {
+                QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
+                win.close();
+            }
             MI_TRAY_OPEN | MI_TRAY_QUIT => {
                 let exe = self.tray_menu_for.take();
                 if let Some(app) = self
@@ -3035,6 +3050,17 @@ impl WindowHandler for App {
                 Some(0)
             }
             id if id == self.ping && id != 0 => Some(ALIVE),
+            WM_TIMER if m.wparam == TIMER_CLOSE => {
+                // Once: an Explorer that is started again later was wanted.
+                win.kill_timer(TIMER_CLOSE);
+                if self.settings.without_explorer
+                    && crow_win32::taskbar::primary().is_some()
+                    && let Err(e) = crow_win32::taskbar::close_explorer()
+                {
+                    eprintln!("Explorer stays: {e}");
+                }
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_EXPLORER => {
                 if own_desktop() {
                     return Some(0); // not yet
@@ -3553,8 +3579,12 @@ impl WindowHandler for App {
                 for work in mine.into_iter().chain(self.own_mirror_work.drain(..)) {
                     let _ = crow_win32::workarea::set(work);
                 }
-                // Quitting CrowShell gives Explorer's desktop back.
-                if let Some(h) = crow_win32::Hwnd::find_by_class("CrowShell.Desktop") {
+                // Quitting CrowShell gives Explorer's desktop back. A dock that only starts
+                // again (an update) leaves CrowShell's where it is.
+                let quit = QUIT.load(std::sync::atomic::Ordering::SeqCst);
+                if (quit || self.explorer)
+                    && let Some(h) = crow_win32::Hwnd::find_by_class("CrowShell.Desktop")
+                {
                     h.post(WM_CLOSE, 0, 0);
                 }
                 crow_win32::clipboard::stop_listening(win);
@@ -4039,10 +4069,11 @@ fn own_desktop() -> bool {
         .any(|c| Hwnd::find_by_class(c).is_some())
 }
 
-/// The dock was quit: without Explorer nothing would be left on the screen, so Explorer is
+/// The user quit the dock: without Explorer nothing would be left on the screen, so Explorer is
 /// started, once CrowShell's desktop is gone (it does not become the shell beside another).
 fn leave_a_desktop() {
-    if crow_win32::taskbar::primary().is_some() {
+    let quit = QUIT.load(std::sync::atomic::Ordering::SeqCst);
+    if !quit || crow_win32::taskbar::primary().is_some() {
         return;
     }
     for _ in 0..30 {

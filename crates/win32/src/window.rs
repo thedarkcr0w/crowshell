@@ -383,7 +383,10 @@ fn outer_size(w: f32, h: f32, style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, dpi: u32
 
 /// Where a window was before it went fullscreen.
 #[derive(Clone, Copy, Debug)]
-pub struct Placement(windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT);
+pub struct Placement {
+    at: windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT,
+    style: isize,
+}
 
 /// A handle to one of our own windows, passed to handlers. Copyable; operations on a
 /// destroyed window fail harmlessly.
@@ -518,6 +521,11 @@ impl Win {
             if let Some(st) = st.as_ref() {
                 st.custom_caption.set(true);
             }
+            // Without a system menu Windows draws no caption buttons of its own; under a
+            // translucent client area they would show through, doubled with the window's.
+            use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, WS_SYSMENU};
+            let style = GetWindowLongPtrW(self.0.raw(), GWL_STYLE);
+            SetWindowLongPtrW(self.0.raw(), GWL_STYLE, style & !(WS_SYSMENU.0 as isize));
         }
         self.frame_changed();
     }
@@ -536,9 +544,11 @@ impl Win {
         };
         // SAFETY: our own live window; `wp` is initialized with its length and outlives the
         // call; only the style, position and size change.
+        let style;
+        // SAFETY: as above.
         unsafe {
             GetWindowPlacement(self.0.raw(), &mut wp).ok()?;
-            let style = GetWindowLongPtrW(self.0.raw(), GWL_STYLE);
+            style = GetWindowLongPtrW(self.0.raw(), GWL_STYLE);
             SetWindowLongPtrW(
                 self.0.raw(),
                 GWL_STYLE,
@@ -554,21 +564,17 @@ impl Win {
                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
             );
         }
-        Some(Placement(wp))
+        Some(Placement { at: wp, style })
     }
 
     /// Puts the window back as it was before [`Win::enter_fullscreen`].
     pub fn leave_fullscreen(self, p: &Placement) {
         use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, SetWindowPlacement};
-        // SAFETY: our own live window; the placement was read from it.
+        // SAFETY: our own live window; style and placement were read from it.
         unsafe {
-            let style = GetWindowLongPtrW(self.0.raw(), GWL_STYLE);
-            SetWindowLongPtrW(
-                self.0.raw(),
-                GWL_STYLE,
-                style | WS_OVERLAPPEDWINDOW.0 as isize,
-            );
-            let _ = SetWindowPlacement(self.0.raw(), &p.0);
+            let visible = windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0 as isize;
+            SetWindowLongPtrW(self.0.raw(), GWL_STYLE, p.style | visible);
+            let _ = SetWindowPlacement(self.0.raw(), &p.at);
         }
         self.frame_changed();
     }

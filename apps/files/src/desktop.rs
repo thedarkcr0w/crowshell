@@ -143,8 +143,7 @@ impl Wall {
         };
         let r = m.monitor;
         win.set_rect_px(r.left, r.top, r.right, r.bottom);
-        // One image pixel per window pixel: the wallpaper is made for this display.
-        self.image = wallpaper_image(&self.renderer, r, win.dpi());
+        self.image = None;
         win.invalidate();
     }
 }
@@ -153,31 +152,38 @@ impl WindowHandler for Wall {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
             crow_win32::msg::WM_CREATE => {
-                self.surface = Some(Surface::new(win, Backend::Software));
                 self.place(win);
             }
             WM_ERASEBKGND => return Some(1),
             WM_PAINT => {
-                let Wall {
-                    renderer,
-                    surface,
-                    image,
-                    ..
-                } = self;
+                if self.image.is_none()
+                    && let Some((m, _)) = crow_win32::monitor::all().get(self.index)
+                {
+                    // One image pixel per window pixel: it is made for this display.
+                    self.image = wallpaper_image(&self.renderer, m.monitor, win.dpi());
+                }
+                let surface = self
+                    .surface
+                    .get_or_insert_with(|| Surface::new(win, Backend::Software));
+                let (renderer, image) = (&self.renderer, &self.image);
                 let drawn = win.paint(|| {
-                    surface.as_mut().map(|s| {
-                        s.draw(renderer, |c| {
-                            let (w, h) = c.size();
-                            c.clear(crow_render::Color::rgba(0, 0, 0, 1.0));
-                            if let Some(img) = image {
-                                c.image(img, Rect::new(0.0, 0.0, w, h), 1.0);
-                            }
-                        })
+                    surface.draw(renderer, |c| {
+                        let (w, h) = c.size();
+                        c.clear(crow_render::Color::rgba(0, 0, 0, 1.0));
+                        if let Some(img) = image {
+                            c.image(img, Rect::new(0.0, 0.0, w, h), 1.0);
+                        }
                     })
                 });
-                if let Some(Ok(crow_render::Frame::DeviceLost)) = drawn {
-                    win.invalidate();
+                match drawn {
+                    Ok(crow_render::Frame::DeviceLost) => win.invalidate(),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("wallpaper not drawn: {e}"),
                 }
+                // Windows keeps what was drawn; the next paint is for another wallpaper or
+                // display, so the pictures (some 45 MB a display) need not stay.
+                self.image = None;
+                self.surface = None;
             }
             WM_DISPLAYCHANGE => self.place(win),
             // SPI_SETDESKWALLPAPER (20): the wallpaper changed.

@@ -82,6 +82,9 @@ if ($Uninstall) {
         Get-ChildItem $dest -File | ForEach-Object { Remove-OrSetAside $_.FullName }
         Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue
     }
+    $d = [CrowInstall]::FindWindowW('CrowShell.Desktop', [NullString]::Value)
+    if ($d -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($d, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 2 }
+    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
     Write-Host 'CrowShell is uninstalled. The stock taskbar is back.'
     return
 }
@@ -113,6 +116,13 @@ foreach ($a in $apps) {
 Stop-Dock
 
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
+# The desktop (crowshell-files --desktop) outlives a dock that restarts; a new version of it
+# has to be started, which the dock does.
+$files = Join-Path $dest 'crowshell-files.exe'
+if ((Test-Path $files) -and (Get-FileHash $files).Hash -ne (Get-FileHash (Join-Path $release 'crowshell-files.exe')).Hash) {
+    $d = [CrowInstall]::FindWindowW('CrowShell.Desktop', [NullString]::Value)
+    if ($d -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($d, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+}
 # Copies set aside by an earlier install, if nothing uses them any more.
 Get-ChildItem $dest -Filter '*.old-*' -File -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }

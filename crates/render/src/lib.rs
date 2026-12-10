@@ -41,8 +41,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_TRIMMING_GRANULARITY_NONE,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
@@ -308,6 +309,19 @@ pub struct TextStyle {
 }
 
 impl TextStyle {
+    /// The same style without cutting text short with an ellipsis where it does not fit
+    /// (terminals: a symbol wider than its cell still shows).
+    pub fn untrimmed(self) -> Result<Self> {
+        let none = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_NONE,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        // SAFETY: a live text format owned by this style; `none` outlives the call.
+        unsafe { self.format.SetTrimming(&none, None)? };
+        Ok(self)
+    }
+
     /// The same style wrapping onto several lines, top-aligned in its rectangle (body text).
     /// Text that still does not fit is cut at the rectangle.
     pub fn wrapped(self) -> Result<Self> {

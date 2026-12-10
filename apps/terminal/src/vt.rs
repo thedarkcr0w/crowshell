@@ -9,6 +9,8 @@
 
 use std::collections::VecDeque;
 
+use crate::widths::columns;
+
 pub const SCROLLBACK: usize = 10_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -40,6 +42,15 @@ pub struct Cell {
     pub attr: Attr,
     /// 0: an ordinary cell; 1: the first half of a wide character; 2: its second half.
     pub wide: u8,
+    /// In a line's last cell: the line goes on in the next one (it was wrapped, not ended).
+    pub soft: bool,
+}
+
+impl Cell {
+    /// Nothing to see.
+    fn empty(&self) -> bool {
+        self.ch == ' ' && self.attr == Attr::default()
+    }
 }
 
 impl Default for Cell {
@@ -48,37 +59,8 @@ impl Default for Cell {
             ch: ' ',
             attr: Attr::default(),
             wide: 0,
+            soft: false,
         }
-    }
-}
-
-/// Columns a character takes: 0 (combining marks, zero-width), 2 (East Asian wide, emoji)
-/// or 1.
-pub fn char_width(c: char) -> usize {
-    let u = c as u32;
-    if matches!(u, 0x0300..=0x036F | 0x200B..=0x200F | 0x20D0..=0x20FF | 0xFE00..=0xFE0F) {
-        return 0;
-    }
-    if matches!(
-        u,
-        0x1100..=0x115F
-            | 0x2E80..=0x303E
-            | 0x3041..=0x33FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xA000..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE30..=0xFE4F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1F64F
-            | 0x1F900..=0x1F9FF
-            | 0x20000..=0x3FFFD
-    ) {
-        2
-    } else {
-        1
     }
 }
 
@@ -95,6 +77,62 @@ enum State {
     /// DCS, SOS, PM, APC: ignored until ST.
     Ignore,
     IgnoreEsc,
+}
+
+/// Lines wrapped to a new width: the pieces of one wrapped line are put together and cut
+/// again. `cursor` (line, column) is followed to where it ends up.
+fn reflow(
+    lines: &[Vec<Cell>],
+    cols: usize,
+    cursor: Option<(usize, usize)>,
+) -> (Vec<Vec<Cell>>, Option<(usize, usize)>) {
+    let mut out: Vec<Vec<Cell>> = Vec::with_capacity(lines.len());
+    let mut at = None;
+    let mut whole: Vec<Cell> = Vec::new();
+    // The cursor's place in the line being put together.
+    let mut mark = None;
+    for (i, line) in lines.iter().enumerate() {
+        let goes_on = line.last().is_some_and(|c| c.soft) && i + 1 < lines.len();
+        let here = cursor.filter(|c| c.0 == i).map(|c| c.1);
+        let mut end = line.len();
+        if !goes_on {
+            end = line.iter().rposition(|c| !c.empty()).map_or(0, |e| e + 1);
+        }
+        if let Some(col) = here {
+            mark = Some(whole.len() + col);
+        }
+        whole.extend(line[..end].iter().map(|c| Cell { soft: false, ..*c }));
+        if goes_on {
+            continue;
+        }
+        let mut start = 0;
+        loop {
+            let mut stop = (start + cols).min(whole.len());
+            // A wide character is not cut in two.
+            if stop < whole.len() && whole[stop - 1].wide == 1 && stop - start > 1 {
+                stop -= 1;
+            }
+            let last = stop >= whole.len();
+            if let Some(m) = mark
+                && at.is_none()
+                && m >= start
+                && (m < stop || last)
+            {
+                at = Some((out.len(), (m - start).min(cols - 1)));
+            }
+            let mut piece = whole[start..stop].to_vec();
+            piece.resize(cols, Cell::default());
+            piece[cols - 1].soft = !last;
+            out.push(piece);
+            if last {
+                break;
+            }
+            start = stop;
+        }
+        whole.clear();
+        mark = None;
+    }
+    (out, at)
 }
 
 pub struct Term {
@@ -230,37 +268,42 @@ impl Term {
         out
     }
 
+    /// Fits the model to a new size the way ConPTY fits its own screen, which it paints again
+    /// right after: what is on the screen (not the scrollback) is wrapped to the new width;
+    /// lines that no longer fit go off the top, and new room is at the bottom.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.max(2), rows.max(1));
         if cols == self.cols && rows == self.rows {
             return;
         }
-        let blank = Cell::default();
-        let fit = |lines: &mut Vec<Vec<Cell>>| {
-            for l in lines.iter_mut() {
-                l.resize(cols, blank);
+        let blank = vec![Cell::default(); cols];
+        if let Some(main) = self.saved_main.take() {
+            // The alternate screen belongs to a program that draws it again; only the main
+            // one behind it is worth wrapping.
+            for l in &mut self.screen {
+                l.resize(cols, Cell::default());
             }
-        };
-        fit(&mut self.screen);
-        if let Some(m) = self.saved_main.as_mut() {
-            fit(m);
-            m.resize(rows, vec![blank; cols]);
-        }
-        // Fewer rows: lines above the cursor go to the scrollback first, then blank lines
-        // from the bottom.
-        while self.screen.len() > rows {
-            if self.cursor.0 > 0 {
-                let line = self.screen.remove(0);
-                if self.saved_main.is_none() {
-                    self.push_scrollback(line);
-                }
-                self.cursor.0 -= 1;
-            } else {
-                self.screen.pop();
+            let gone = self.screen.len().saturating_sub(rows).min(self.cursor.0);
+            self.screen.drain(..gone);
+            self.cursor.0 -= gone;
+            self.screen.resize(rows, blank.clone());
+            let at = self.saved_cursor.map_or((0, 0), |c| c.0);
+            let (main, at) = self.refit(main, at, cols, rows);
+            if let Some(c) = &mut self.saved_cursor {
+                c.0 = at;
             }
+            self.saved_main = Some(main);
+        } else {
+            let screen = std::mem::take(&mut self.screen);
+            let (screen, cursor) = self.refit(screen, self.cursor, cols, rows);
+            (self.screen, self.cursor) = (screen, cursor);
         }
-        while self.screen.len() < rows {
-            self.screen.push(vec![blank; cols]);
+        if cols != self.cols {
+            let old: Vec<Vec<Cell>> = std::mem::take(&mut self.scrollback).into();
+            let mut lines = reflow(&old, cols, None).0;
+            let extra = lines.len().saturating_sub(SCROLLBACK);
+            lines.drain(..extra);
+            self.scrollback = lines.into();
         }
         self.cols = cols;
         self.rows = rows;
@@ -269,6 +312,32 @@ impl Term {
         self.cursor.0 = self.cursor.0.min(rows - 1);
         self.cursor.1 = self.cursor.1.min(cols - 1);
         self.wrap_pending = false;
+    }
+
+    /// A screen wrapped to a new size, and where the cursor is then. Lines off the top go to
+    /// the scrollback.
+    fn refit(
+        &mut self,
+        screen: Vec<Vec<Cell>>,
+        cursor: (usize, usize),
+        cols: usize,
+        rows: usize,
+    ) -> (Vec<Vec<Cell>>, (usize, usize)) {
+        let used = screen
+            .iter()
+            .rposition(|l| !l.iter().all(Cell::empty))
+            .map_or(0, |r| r + 1)
+            .max(cursor.0 + 1)
+            .min(screen.len());
+        let (mut lines, at) = reflow(&screen[..used], cols, Some(cursor));
+        let mut at = at.unwrap_or((0, 0));
+        let over = lines.len().saturating_sub(rows);
+        for line in lines.drain(..over) {
+            self.push_scrollback(line);
+        }
+        at.0 = at.0.saturating_sub(over);
+        lines.resize(rows, vec![Cell::default(); cols]);
+        (lines, at)
     }
 
     fn push_scrollback(&mut self, line: Vec<Cell>) {
@@ -289,6 +358,7 @@ impl Term {
                 flags: 0,
             },
             wide: 0,
+            soft: false,
         }
     }
 
@@ -334,40 +404,38 @@ impl Term {
     }
 
     fn print(&mut self, c: char) {
-        let w = char_width(c);
-        if w == 0 {
-            return;
-        }
+        let w = columns(c);
         if self.wrap_pending {
+            if let Some(last) = self.screen[self.cursor.0].last_mut() {
+                last.soft = true;
+            }
             self.cursor.1 = 0;
             self.linefeed();
         }
         if w == 2 && self.cursor.1 + 1 >= self.cols {
             // A wide character does not fit in the last column: wrap first.
             let (r, col) = self.cursor;
-            self.screen[r][col] = self.blank();
+            self.screen[r][col] = Cell {
+                soft: true,
+                ..self.blank()
+            };
             self.cursor.1 = 0;
             self.linefeed();
         }
         let (r, col) = self.cursor;
-        // Overwriting half of a wide character clears the other half.
-        if self.screen[r][col].wide == 2 && col > 0 {
-            self.screen[r][col - 1] = self.blank();
+        for k in col..(col + w).min(self.cols) {
+            self.unjoin(r, k);
         }
-        if self.screen[r][col].wide == 1 && col + 1 < self.cols {
-            self.screen[r][col + 1] = self.blank();
-        }
-        self.screen[r][col] = Cell {
-            ch: c,
+        let cell = |ch, wide| Cell {
+            ch,
             attr: self.attr,
-            wide: if w == 2 { 1 } else { 0 },
+            wide,
+            soft: false,
         };
-        if w == 2 {
-            self.screen[r][col + 1] = Cell {
-                ch: ' ',
-                attr: self.attr,
-                wide: 2,
-            };
+        if w == 2 && col + 1 < self.cols {
+            (self.screen[r][col], self.screen[r][col + 1]) = (cell(c, 1), cell(' ', 2));
+        } else {
+            self.screen[r][col] = cell(c, 0);
         }
         self.last_char = c;
         if col + w >= self.cols {
@@ -375,6 +443,16 @@ impl Term {
             self.wrap_pending = true;
         } else {
             self.cursor.1 = col + w;
+        }
+    }
+
+    /// The cell is about to change: when it is half of a wide character, the other half goes.
+    fn unjoin(&mut self, r: usize, col: usize) {
+        let blank = self.blank();
+        match self.screen[r][col].wide {
+            1 if col + 1 < self.cols => self.screen[r][col + 1] = blank,
+            2 if col > 0 => self.screen[r][col - 1] = blank,
+            _ => {}
         }
     }
 

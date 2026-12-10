@@ -168,7 +168,7 @@ enum Toggle {
     PcInfo,
     WinKey,
     AllDisplays,
-    Desktop,
+    WithoutExplorer,
 }
 
 const SEC_SYSTEM: usize = 0;
@@ -654,10 +654,10 @@ impl Model {
                 s.all_displays,
             ),
             (
-                Toggle::Desktop,
-                "CrowShell desktop",
-                "CrowShell draws the wallpaper and desktop icons on the main display (preview).",
-                s.desktop,
+                Toggle::WithoutExplorer,
+                "Run without Explorer",
+                "Closes Windows' taskbar and desktop after sign-in; CrowShell is all there is.",
+                s.without_explorer,
             ),
         ]
     }
@@ -1035,7 +1035,9 @@ impl Model {
             Hit::Toggle(Toggle::AllDisplays) => {
                 self.settings.all_displays = !self.settings.all_displays
             }
-            Hit::Toggle(Toggle::Desktop) => self.settings.desktop = !self.settings.desktop,
+            Hit::Toggle(Toggle::WithoutExplorer) => {
+                self.settings.without_explorer = !self.settings.without_explorer;
+            }
             Hit::Link(i) => {
                 if let Err(e) = crow_win32::shell::open(LINKS[i].3) {
                     self.note = Some((format!("Can't open {}: {}", LINKS[i].1, e.message()), true));

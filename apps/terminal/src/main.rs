@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod vt;
+mod widths;
 
 use std::process::ExitCode;
 
@@ -42,6 +43,9 @@ const CLASS: &str = "CrowShell.Terminal";
 const MENU_CLASS: &str = "CrowShell.Terminal.Menu";
 const MSG_PTY: u32 = WM_APP + 1;
 const TIMER_SNAPSHOT: usize = 1;
+const TIMER_RESIZE: usize = 2;
+const TIMER_FIT: usize = 3;
+const FIT_MS: u32 = 40;
 
 const TAB_H: f32 = 46.0;
 const PAD: f32 = 14.0;
@@ -321,8 +325,12 @@ impl Model {
             ui_bold: r.text_style(FONT, 12.5, WEIGHT_SEMIBOLD, Align::Leading)?,
             glyph: r.text_style(FONT_ICONS, 13.0, WEIGHT_NORMAL, Align::Center)?,
             glyph_small: r.text_style(FONT_ICONS, 9.5, WEIGHT_NORMAL, Align::Center)?,
-            mono: r.text_style("Cascadia Mono", DEFAULT_FONT, WEIGHT_NORMAL, Align::Leading)?,
-            mono_bold: r.text_style("Cascadia Mono", DEFAULT_FONT, WEIGHT_BOLD, Align::Leading)?,
+            mono: r
+                .text_style("Cascadia Mono", DEFAULT_FONT, WEIGHT_NORMAL, Align::Leading)?
+                .untrimmed()?,
+            mono_bold: r
+                .text_style("Cascadia Mono", DEFAULT_FONT, WEIGHT_BOLD, Align::Leading)?
+                .untrimmed()?,
             renderer: r,
             font_size: DEFAULT_FONT,
             cell_w: 8.0,
@@ -561,6 +569,17 @@ impl Model {
         };
         let out = pty.take_output();
         if !out.is_empty() {
+            // For finding out why a program looks wrong: everything it sent, as it was sent.
+            if let Some(log) = std::env::var_os("CROWSHELL_TERMINAL_LOG") {
+                use std::io::Write;
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log);
+                if let Ok(mut f) = file {
+                    let _ = f.write_all(&out);
+                }
+            }
             tab.term.feed(&out);
             let replies = tab.term.take_responses();
             if !replies.is_empty() {
@@ -866,15 +885,23 @@ impl Model {
                 &self.mono
             };
             if !cell.ch.is_ascii() || cell.wide == 1 {
-                let w = if cell.wide == 1 { 2.0 } else { 1.0 };
+                let w = if cell.wide == 1 { 2 } else { 1 };
+                // Marks that follow are drawn onto it (they have cells of their own).
+                let mut text = cell.ch.to_string();
+                let mut next = x + w;
+                while let Some(n) = line.get(next).filter(|n| widths::joins(n.ch)) {
+                    text.push(n.ch);
+                    next += n.wide.max(1) as usize;
+                }
+                let room = (next - x) as f32 * cw;
                 c.text(
-                    &utf16(&cell.ch.to_string()),
+                    &utf16(&text),
                     style,
-                    Rect::new(cx, ry, cw * w + cw, ch),
+                    Rect::new(cx, ry, room + cw, ch),
                     color,
                 );
-                self.decorate(c, cell.attr.flags, cx, ry, cw * w, color);
-                x += 1;
+                self.decorate(c, cell.attr.flags, cx, ry, room, color);
+                x = next;
                 continue;
             }
             // A run of ASCII cells with the same look.
@@ -1013,12 +1040,14 @@ struct App {
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     start_profile: usize,
     start_command: Option<String>,
+    /// Size of a snapshot, in DIPs.
+    snap_size: (f32, f32),
 }
 
 impl App {
     fn size(&self, win: Win) -> (f32, f32) {
         if self.model.snapshot.is_some() {
-            return SNAPSHOT_SIZE;
+            return self.snap_size;
         }
         let (w, h) = win.client_size_px();
         let d = win.dpi();
@@ -1288,6 +1317,9 @@ impl WindowHandler for App {
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(2500);
                     win.set_timer(TIMER_SNAPSHOT, ms);
+                    if std::env::var_os("CROWSHELL_SNAPSHOT_RESIZE").is_some() {
+                        win.set_timer(TIMER_RESIZE, ms * 2 / 3);
+                    }
                 }
                 Some(0)
             }
@@ -1299,6 +1331,20 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            // CROWSHELL_SNAPSHOT_RESIZE=700x420: the window changes size while the program
+            // runs.
+            WM_TIMER if m.wparam == TIMER_RESIZE => {
+                win.kill_timer(TIMER_RESIZE);
+                let to = std::env::var("CROWSHELL_SNAPSHOT_RESIZE").ok();
+                let to = to.as_deref().and_then(|t| t.split_once('x'));
+                if let Some((w, h)) = to
+                    && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
+                {
+                    self.model.resize_grid((w, h));
+                    self.snap_size = (w, h);
+                }
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_SNAPSHOT => {
                 win.kill_timer(TIMER_SNAPSHOT);
                 if let Some(path) = self.model.snapshot.clone() {
@@ -1306,7 +1352,7 @@ impl WindowHandler for App {
                         .ok()
                         .and_then(|v| v.parse().ok())
                         .unwrap_or_else(dpi::system_dpi);
-                    let size = SNAPSHOT_SIZE;
+                    let size = self.snap_size;
                     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
                     self.model.scale = d as f32 / 96.0;
                     let model = &self.model;
@@ -1370,6 +1416,14 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_SIZE => {
+                // Told to the program once the size settles: each size makes it paint its
+                // whole screen again, and what is on its way for the last one is wrong.
+                win.set_timer(TIMER_FIT, FIT_MS);
+                win.invalidate();
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_FIT => {
+                win.kill_timer(TIMER_FIT);
                 let size = self.size(win);
                 self.model.resize_grid(size);
                 win.invalidate();
@@ -1623,6 +1677,7 @@ fn run(
         menu: None,
         start_profile,
         start_command: snap_cmd,
+        snap_size: SNAPSHOT_SIZE,
     };
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
     // automated checks never pull the user out of what they are doing; without one, not at all.

@@ -25,10 +25,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, HWND_BOTTOM, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassExW,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowPos, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WM_SYSCOMMAND,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    SWP_NOZORDER, SetWindowPos, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPOS, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT,
+    WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -36,6 +37,11 @@ use crate::Hwnd;
 
 /// Ends the host (from [`Host`]'s drop).
 const QUIT: u32 = WM_APP + 1;
+
+/// `Progman`, once it is in its place at the bottom: from then on its place in the z-order
+/// is fixed. Activating it (its thread shares input with the wallpaper app's) would otherwise
+/// bring it up over the icons.
+static PLACED: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
 
 /// Running desktop windows. Dropping it removes them.
 pub struct Host {
@@ -179,6 +185,7 @@ fn create() -> crate::Result<HWND> {
             SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW,
         );
     }
+    PLACED.store(progman.0 as isize, core::sync::atomic::Ordering::SeqCst);
     Ok(progman)
 }
 
@@ -205,6 +212,18 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = EndPaint(h, &ps);
             }
             LRESULT(0)
+        }
+        WM_WINDOWPOSCHANGING
+            if h.0 as isize == PLACED.load(core::sync::atomic::Ordering::SeqCst) =>
+        {
+            // SAFETY: for this message lparam points to the WINDOWPOS of the change, which
+            // the window may modify before it happens (documented).
+            unsafe {
+                if let Some(p) = (lp.0 as *mut WINDOWPOS).as_mut() {
+                    p.flags |= SWP_NOZORDER;
+                }
+                DefWindowProcW(h, msg, wp, lp)
+            }
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),

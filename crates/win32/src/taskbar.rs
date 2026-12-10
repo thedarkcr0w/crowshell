@@ -34,6 +34,15 @@ pub fn primary() -> Option<Hwnd> {
     })
 }
 
+/// Ends the Explorer that is the shell (the owner of the taskbar). With the exit code 1
+/// Windows takes it as meant and does not start it again.
+pub fn close_explorer() -> crate::Result<()> {
+    let pid = primary()
+        .and_then(Hwnd::process_id)
+        .ok_or_else(crate::Error::empty)?;
+    crate::procs::terminate(pid)
+}
+
 /// Explorer's taskbar button thumbnail popup. It can be left on screen when the taskbar is
 /// hidden while the popup is open.
 pub const THUMBNAIL_CLASS: &str = "TaskListThumbnailWnd";
