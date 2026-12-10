@@ -17,6 +17,8 @@
 //! - Profile schema: <https://learn.microsoft.com/en-us/windows/win32/nativewifi/wlan-profileschema-elements>
 //! - Windows.Devices.Radios: <https://learn.microsoft.com/en-us/uwp/api/windows.devices.radios.radio>
 
+pub mod saved;
+
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Win32::Foundation::{HANDLE, WIN32_ERROR};
 use windows::Win32::NetworkManagement::WiFi::{

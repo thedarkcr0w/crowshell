@@ -97,6 +97,7 @@ mod lighting_page;
 mod lighting_pictures;
 mod lists;
 mod nav;
+mod net_admin;
 mod network_page;
 mod notes_page;
 mod page;
@@ -530,7 +531,7 @@ impl Model {
             SEC_USERS => list(r, users_page::UsersPage::new(win)),
             SEC_PASSWORDS => list(r, passwords_page::PasswordsPage::new(win)),
             SEC_DEFENDER => list(r, defender_page::DefenderPage::new(win)),
-            SEC_FIREWALL => list(r, firewall_page::FirewallPage::new(win)),
+            SEC_FIREWALL => Some(Box::new(firewall_page::FirewallPage::new(r, win).ok()?)),
             SEC_PERMISSIONS => list(r, permissions_page::PermissionsPage::new(win)),
             SEC_ENCRYPTION => list(r, encryption_page::EncryptionPage::new(win)),
             SEC_SPEECH => list(r, speech_page::SpeechPage::new(win)),
@@ -1569,6 +1570,9 @@ impl WindowHandler for App {
                     if let Some(a) = &mut self.model.apps {
                         a.table.wheel(notches, area);
                     }
+                } else if let Some((_, p)) = &mut self.model.page
+                    && p.wheel(notches, area)
+                {
                 } else {
                     let before = self.model.scroll;
                     self.model.scroll_by(notches, size);
@@ -1737,8 +1741,8 @@ fn main() -> ExitCode {
         [flag, date, time] if flag == "--set-clock" => {
             std::process::exit(time_page::set_command(date, time) as i32);
         }
-        [flag, index, to] if flag == "--dns" => {
-            std::process::exit(network_page::dns_command(index, to) as i32);
+        [flag, what @ ..] if flag == "--net" => {
+            std::process::exit(net_admin::command(what) as i32);
         }
         [flag, file, rest @ ..] if flag == job::ARGUMENT => {
             std::process::exit(job::command(file, rest) as i32);

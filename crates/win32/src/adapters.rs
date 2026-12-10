@@ -1,20 +1,24 @@
 //! Network adapters with their addresses (Settings > Network): name, kind, status, link speed,
-//! MAC, IPv4/IPv6 addresses, gateways and DNS servers. Read-only.
+//! MAC, IPv4/IPv6 addresses, gateways and DNS servers. Read-only: [`crate::netconfig`] changes them.
 //!
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getadaptersaddresses>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/iptypes/ns-iptypes-ip_adapter_addresses_lh>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_if_row2>
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    FreeMibTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+    GetAdaptersAddresses, GetIfTable2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
-use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKET_ADDRESS};
+use windows::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, AF_UNSPEC, IpPrefixOriginManual, SOCKET_ADDRESS,
+};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Kind {
+    #[default]
     Ethernet,
     WiFi,
     Loopback,
@@ -36,7 +40,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Adapter {
     /// Its interface index, 0 without IPv4.
     pub index: u32,
@@ -56,6 +60,19 @@ pub struct Adapter {
     pub dns: Vec<IpAddr>,
     pub dns_suffix: String,
     pub mtu: u32,
+    /// "{...}".
+    pub guid: String,
+    /// A piece of hardware with a plug or an antenna, rather than something programs made.
+    pub real: bool,
+    /// It asks the router for its IPv4 address.
+    pub dhcp: bool,
+    /// Every address, the bits of its network, and whether it was typed in by somebody.
+    pub addresses: Vec<(IpAddr, u8, bool)>,
+    /// Bytes since it came up.
+    pub sent: u64,
+    pub received: u64,
+    /// The interface index for IPv6, 0 without it.
+    pub index6: u32,
 }
 
 /// Reads a SOCKET_ADDRESS as an IP address.
@@ -93,10 +110,51 @@ fn kind(if_type: u32) -> Kind {
     }
 }
 
+impl Adapter {
+    /// The addresses somebody typed in, with the bits of their network.
+    pub fn typed(&self, v6: bool) -> Vec<(IpAddr, u8)> {
+        // Windows calls the address that only holds on the cable typed in, too.
+        let own = |ip: &IpAddr| matches!(ip, IpAddr::V6(x) if x.segments()[0] == 0xfe80);
+        let all = self.addresses.iter();
+        all.filter(|a| a.2 && a.0.is_ipv6() == v6 && !own(&a.0))
+            .map(|a| (a.0, a.1))
+            .collect()
+    }
+}
+
+/// Of every interface: its GUID, whether it is hardware, and bytes sent and received.
+fn counters() -> Vec<(String, bool, u64, u64)> {
+    let mut table: *mut MIB_IF_TABLE2 = core::ptr::null_mut();
+    // SAFETY: on success `table` is the system's, freed below.
+    if unsafe { GetIfTable2(&mut table) } != ERROR_SUCCESS || table.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the table holds `NumEntries` rows from `Table` on.
+    let rows = unsafe {
+        core::slice::from_raw_parts(
+            (&raw const (*table).Table).cast::<MIB_IF_ROW2>(),
+            (*table).NumEntries as usize,
+        )
+    };
+    let out = rows
+        .iter()
+        .map(|r| {
+            // HardwareInterface is bit 0, ConnectorPresent bit 2.
+            let hardware = r.InterfaceAndOperStatusFlags._bitfield & 0b101 == 0b101;
+            let guid = crate::netlist::guid_text(&r.InterfaceGuid);
+            (guid, hardware, r.OutOctets, r.InOctets)
+        })
+        .collect();
+    // SAFETY: the table the call above made, freed once.
+    unsafe { FreeMibTable(table.cast()) };
+    out
+}
+
 /// All adapters, connected ones first. Loopback and tunnels are left out.
 pub fn list() -> Vec<Adapter> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_GATEWAYS;
     let mut size: u32 = 32 * 1024;
+    let counters = counters();
     for _ in 0..3 {
         // u64 storage keeps the buffer aligned for IP_ADAPTER_ADDRESSES_LH.
         let mut buf = vec![0u64; (size as usize).div_ceil(8)];
@@ -128,10 +186,15 @@ pub fn list() -> Vec<Adapter> {
                 .collect::<Vec<_>>()
                 .join("-");
             let (mut ipv4, mut ipv6) = (Vec::new(), Vec::new());
+            let mut addresses = Vec::new();
             let mut u = a.FirstUnicastAddress;
             while !u.is_null() {
                 // SAFETY: as above.
                 let x = unsafe { &*u };
+                if let Some(i) = ip(&x.Address) {
+                    let typed = x.PrefixOrigin == IpPrefixOriginManual;
+                    addresses.push((i, x.OnLinkPrefixLength, typed));
+                }
                 match ip(&x.Address) {
                     Some(IpAddr::V4(v)) => ipv4.push(v),
                     Some(IpAddr::V6(v)) => ipv6.push(v),
@@ -156,6 +219,9 @@ pub fn list() -> Vec<Adapter> {
                 d = x.Next;
             }
             let up = a.OperStatus.0 == 1; // IfOperStatusUp
+            // SAFETY: a NUL-terminated string inside `buf`.
+            let guid = unsafe { a.AdapterName.to_string() }.unwrap_or_default();
+            let count = counters.iter().find(|c| c.0.eq_ignore_ascii_case(&guid));
             out.push(Adapter {
                 // SAFETY: the union holds the length and the index in every variant.
                 index: unsafe { a.Anonymous1.Anonymous.IfIndex },
@@ -172,6 +238,14 @@ pub fn list() -> Vec<Adapter> {
                 dns,
                 dns_suffix: s(a.DnsSuffix),
                 mtu: a.Mtu,
+                real: count.is_some_and(|c| c.1),
+                // SAFETY: every variant is these flags; Dhcpv4Enabled is 4.
+                dhcp: unsafe { a.Anonymous2.Flags } & 4 != 0,
+                addresses,
+                sent: count.map_or(0, |c| c.2),
+                received: count.map_or(0, |c| c.3),
+                index6: a.Ipv6IfIndex,
+                guid,
             });
         }
         out.sort_by_key(|a| (!a.up, a.gateways.is_empty(), a.name.to_lowercase()));
