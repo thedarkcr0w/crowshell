@@ -8,10 +8,9 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/seccng/cng-algorithm-pseudo-handles>
 
 use windows::Win32::Security::Cryptography::{
-    BCRYPT_AES_ECB_ALG_HANDLE, BCRYPT_FLAGS, BCRYPT_HASH_HANDLE,
-    BCRYPT_HMAC_SHA1_ALG_HANDLE, BCRYPT_KEY_HANDLE, BCryptCreateHash, BCryptDeriveKeyPBKDF2,
-    BCryptDestroyHash, BCryptDestroyKey, BCryptEncrypt, BCryptFinishHash,
-    BCryptGenerateSymmetricKey, BCryptHashData,
+    BCRYPT_AES_ECB_ALG_HANDLE, BCRYPT_FLAGS, BCRYPT_HASH_HANDLE, BCRYPT_HMAC_SHA1_ALG_HANDLE,
+    BCRYPT_KEY_HANDLE, BCryptCreateHash, BCryptDeriveKeyPBKDF2, BCryptDestroyHash,
+    BCryptDestroyKey, BCryptEncrypt, BCryptFinishHash, BCryptGenerateSymmetricKey, BCryptHashData,
 };
 
 /// Fills `out` with what a password makes (PBKDF2, HMAC-SHA1).

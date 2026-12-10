@@ -57,7 +57,8 @@ fn damaged() -> Error {
 }
 
 fn u16_at(b: &[u8], i: usize) -> u16 {
-    b.get(i..i + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
+    b.get(i..i + 2)
+        .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn u32_at(b: &[u8], i: usize) -> u32 {
@@ -453,9 +454,7 @@ pub fn unpack(
                 let c = Counter::new(&all[..key]).map_err(bad)?;
                 let s = Seal::new(&all[key..2 * key]).map_err(bad)?;
                 how = How::Aes(c, s);
-                left = left
-                    .checked_sub(key as u64 / 2 + 12)
-                    .ok_or_else(damaged)?;
+                left = left.checked_sub(key as u64 / 2 + 12).ok_or_else(damaged)?;
                 (method, check) = (inner, version != 2);
             }
             None if r.method != 99 => {
@@ -924,7 +923,8 @@ mod tests {
         let mut w = Writer::new(File::create(&new).unwrap());
         let mut f = File::open(&zip).unwrap();
         let mut on = |_: u64, _: &Path| true;
-        w.keep(&mut f, &d, &d.all[1], Some("b.txt"), &mut on).unwrap();
+        w.keep(&mut f, &d, &d.all[1], Some("b.txt"), &mut on)
+            .unwrap();
         w.keep(&mut f, &d, &d.all[3], None, &mut on).unwrap();
         w.finish(Some(&d)).unwrap();
         let d = Directory::read(&mut File::open(&new).unwrap()).unwrap();
@@ -982,7 +982,12 @@ mod tests {
     #[test]
     fn what_is_no_archive_is_an_error() {
         let p = std::env::temp_dir().join(format!("crow-nozip-{}", std::process::id()));
-        for text in [&b""[..], b"hello", &[0; 100], b"PK\x05\x06 and so on, and on, and on"] {
+        for text in [
+            &b""[..],
+            b"hello",
+            &[0; 100],
+            b"PK\x05\x06 and so on, and on, and on",
+        ] {
             std::fs::write(&p, text).unwrap();
             let _ = Directory::read(&mut File::open(&p).unwrap());
         }

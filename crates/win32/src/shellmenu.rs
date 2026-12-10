@@ -560,7 +560,15 @@ pub fn invoke(
     if let Some(m2) = built.menu.cast::<IContextMenu2>().ok().as_ref() {
         // Let handlers that fill submenus lazily do so, so the ids exist again.
         let mut ignored = Vec::new();
-        read_menu(&built.menu, false, Some(m2), built.hmenu, "", &mut ignored, 0);
+        read_menu(
+            &built.menu,
+            false,
+            Some(m2),
+            built.hmenu,
+            "",
+            &mut ignored,
+            0,
+        );
     }
     run(&built, owner, id)
 }

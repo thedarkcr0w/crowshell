@@ -22,8 +22,8 @@ use crate::listing::Entry;
 /// The kinds that are shown as folders. `iso` becomes a drive instead, unless asked.
 const KINDS: &[&str] = &[
     "zip", "7z", "rar", "tar", "gz", "tgz", "taz", "bz2", "tbz", "tbz2", "xz", "txz", "zst",
-    "tzst", "cab", "cpio", "nupkg", "jar", "cbz", "cbr", "lzh", "lha", "xar", "iso", "vsix",
-    "apk", "deb", "rpm",
+    "tzst", "cab", "cpio", "nupkg", "jar", "cbz", "cbr", "lzh", "lha", "xar", "iso", "vsix", "apk",
+    "deb", "rpm",
 ];
 
 /// Why something could not be done.
@@ -392,9 +392,7 @@ impl Index {
     /// What is asked for: the things themselves and all that is in them. Nothing asked for:
     /// everything.
     fn wanted<'a>(&'a self, want: &'a [String]) -> impl Iterator<Item = &'a Item> {
-        self.items
-            .iter()
-            .filter(move |i| is_wanted(&i.path, want))
+        self.items.iter().filter(move |i| is_wanted(&i.path, want))
     }
 
     /// How many files there are in what is asked for, and how big they are.
@@ -603,11 +601,7 @@ pub fn pack(to: File, add: &[(PathBuf, String)], on: &mut On<'_>) -> Result<(), 
     Ok(())
 }
 
-fn pack_into(
-    w: &mut zip::Writer,
-    add: &[(PathBuf, String)],
-    on: &mut On<'_>,
-) -> Result<(), Fail> {
+fn pack_into(w: &mut zip::Writer, add: &[(PathBuf, String)], on: &mut On<'_>) -> Result<(), Fail> {
     for (path, name) in add {
         pack_one(w, path, &name.replace('\\', "/"), on)?;
     }
@@ -680,8 +674,13 @@ pub fn below<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
     (same(head, folder) && !rest.is_empty()).then_some(rest)
 }
 
+/// Whether a path is `of`, or in it.
+pub fn is_in(path: &str, of: &str) -> bool {
+    same(path, of) || below(path, of).is_some()
+}
+
 fn is_wanted(path: &str, want: &[String]) -> bool {
-    want.is_empty() || want.iter().any(|w| same(path, w) || below(path, w).is_some())
+    want.is_empty() || want.iter().any(|w| is_in(path, w))
 }
 
 /// A file being unpacked: it has its time when it is closed.
@@ -720,7 +719,9 @@ impl Write for Out {
 impl Drop for Out {
     fn drop(&mut self) {
         let _ = self.f.flush();
-        let unix = self.modified.and_then(|t| t.checked_sub(116_444_736_000_000_000));
+        let unix = self
+            .modified
+            .and_then(|t| t.checked_sub(116_444_736_000_000_000));
         if let Some(t) = unix {
             let t = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(t.saturating_mul(100));
             let _ = self.f.get_ref().set_modified(t);
@@ -849,7 +850,11 @@ mod tests {
         std::fs::write(src.join("ä.txt"), b"alpha").unwrap();
         std::fs::write(src.join("中文.txt"), b"two").unwrap();
         std::fs::write(src.join("sub").join("b [1].txt"), b"beta").unwrap();
-        std::fs::write(src.join("sub").join("deep").join("c.txt"), vec![7u8; 100_000]).unwrap();
+        std::fs::write(
+            src.join("sub").join("deep").join("c.txt"),
+            vec![7u8; 100_000],
+        )
+        .unwrap();
         src
     }
 
@@ -875,7 +880,8 @@ mod tests {
             true
         };
         std::fs::create_dir_all(&out).unwrap();
-        i.unpack(&[r"src\sub".into()], "src", &out, None, &mut on).unwrap();
+        i.unpack(&[r"src\sub".into()], "src", &out, None, &mut on)
+            .unwrap();
         assert_eq!(std::fs::read(out.join(r"sub\b [1].txt")).unwrap(), b"beta");
         assert!(out.join(r"sub\deep\c.txt").is_file() && !out.join("ä.txt").exists());
         assert!(bytes >= 100_004);
@@ -960,6 +966,39 @@ mod tests {
         }
         std::fs::write(t.0.join("junk.7z"), b"this is no archive").unwrap();
         assert!(Index::read(&t.0.join("junk.7z")).is_err());
+    }
+
+    /// Reads an archive of one's own: `CROW_ARCHIVE` (and `CROW_PASSWORD`).
+    #[test]
+    #[ignore = "needs an archive"]
+    fn reads_an_archive() {
+        let file = PathBuf::from(std::env::var("CROW_ARCHIVE").unwrap());
+        let password = std::env::var("CROW_PASSWORD").ok();
+        let t = Temp::new("own");
+        let now = std::time::Instant::now();
+        let i = Index::read(&file).unwrap();
+        println!("{} things in {:?}", i.items.len(), now.elapsed());
+        let now = std::time::Instant::now();
+        let r = i.unpack(&[], "", &t.0, password.as_deref(), &mut |_, _| true);
+        println!("{r:?} in {:?}", now.elapsed());
+        fn show(d: &Path) {
+            for e in std::fs::read_dir(d).unwrap().flatten().take(20) {
+                println!("{} {}", e.path().display(), e.metadata().unwrap().len());
+                if e.path().is_dir() {
+                    show(&e.path());
+                }
+            }
+        }
+        show(&t.0);
+        let now = std::time::Instant::now();
+        let f = File::create(t.0.join("again.zip")).unwrap();
+        let mut n = 0;
+        pack(f, &[(file.clone(), "x".into())], &mut |b, _| {
+            n += b;
+            true
+        })
+        .unwrap();
+        println!("packed {n} bytes in {:?}", now.elapsed());
     }
 
     #[test]

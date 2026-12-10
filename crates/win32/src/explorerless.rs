@@ -39,7 +39,8 @@ fn find(program: &str, args: &str, ask: &Ask<'_>) -> Option<Instead> {
     }
     // A shortcut to one of them.
     if program.to_ascii_lowercase().ends_with(".lnk")
-        && let Some((exe, args)) = (ask.resolve)(program).and_then(|to| crate::instead::ours(&to, args))
+        && let Some((exe, args)) =
+            (ask.resolve)(program).and_then(|to| crate::instead::ours(&to, args))
     {
         return Some(Instead { exe, args });
     }
@@ -238,7 +239,10 @@ fn explorers(program: &str, args: &str, ask: &Ask<'_>) -> Option<String> {
             _ => resolve(t).filter(|p| is_dir(p)),
         };
     }
-    if ["search:", "search-ms:"].iter().any(|s| lower.starts_with(s)) {
+    if ["search:", "search-ms:"]
+        .iter()
+        .any(|s| lower.starts_with(s))
+    {
         let folder = search_folder(t).filter(|p| is_dir(p));
         return Some(folder.unwrap_or_default());
     }

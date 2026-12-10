@@ -273,9 +273,8 @@ pub fn walk<'a>(
             let (tx, from) = std::sync::mpsc::sync_channel(8);
             std::thread::spawn(move || {
                 let gone = |_| std::io::Error::other("nobody reads it");
-                let r = super::inflate::inflate(&mut f, &mut |p| {
-                    tx.send(Ok(p.to_vec())).map_err(gone)
-                });
+                let r =
+                    super::inflate::inflate(&mut f, &mut |p| tx.send(Ok(p.to_vec())).map_err(gone));
                 if let Err(e) = r {
                     let _ = tx.send(Err(e));
                 }
@@ -398,7 +397,9 @@ fn read<'a>(
         }
         let secs = of("mtime").and_then(|s| s.split('.').next()?.parse::<i64>().ok());
         let secs = secs.unwrap_or_else(|| octal(&h[136..148]) as i64);
-        let modified = u64::try_from(secs + UNIX as i64).ok().map(|s| s * 10_000_000);
+        let modified = u64::try_from(secs + UNIX as i64)
+            .ok()
+            .map(|s| s * 10_000_000);
         let what = match h[156] {
             _ if more.iter().any(|r| r.0.starts_with("GNU.sparse")) => What::Other,
             b'0' | 0 | b'7' if name.ends_with('/') => What::Folder,
@@ -458,9 +459,15 @@ mod tests {
     fn lines_of_the_list() {
         let of = |l| line(l, (2026, 12)).unwrap();
         let h = of("-rw-rw-rw-  0 0      0           6 Dec 10 11:14 t/my  file.txt");
-        assert_eq!((h.name.as_str(), h.size, h.what), ("t/my  file.txt", 6, What::File));
+        assert_eq!(
+            (h.name.as_str(), h.size, h.what),
+            ("t/my  file.txt", 6, What::File)
+        );
         let t = crow_win32::clock::from_file_time(h.modified.unwrap()).unwrap();
-        assert_eq!((t.year(), t.month(), t.hour(), t.minute()), (2026, 12, 11, 14));
+        assert_eq!(
+            (t.year(), t.month(), t.hour(), t.minute()),
+            (2026, 12, 11, 14)
+        );
         let h = of("drwxrwxrwx  0 Domain Users staff 0 Feb  3  2021 t/");
         assert_eq!((h.name.as_str(), h.what), ("t/", What::Folder));
         let h = of("lrwxrwxrwx  0 me me 0 Feb  3  2021 a -> b/c");

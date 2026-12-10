@@ -25,6 +25,8 @@ pub struct Field {
     caret: usize,
     anchor: usize,
     scroll: f32,
+    /// A password: dots are shown.
+    pub hidden: bool,
     /// Where its text is, after it was drawn.
     area: Rect,
 }
@@ -38,6 +40,14 @@ impl Field {
         let mut f = Self::default();
         f.set(text);
         f
+    }
+
+    /// One that shows dots.
+    pub fn password() -> Self {
+        Self {
+            hidden: true,
+            ..Default::default()
+        }
     }
 
     pub fn set(&mut self, text: &str) {
@@ -68,6 +78,14 @@ impl Field {
             .char_indices()
             .nth(at)
             .map_or(self.text.len(), |(i, _)| i)
+    }
+
+    /// What is shown of its first `n` characters.
+    fn shown(&self, n: usize) -> String {
+        match self.hidden {
+            true => "\u{2022}".repeat(n),
+            false => self.text[..self.byte(n)].to_string(),
+        }
     }
 
     fn selection(&self) -> (usize, usize) {
@@ -117,6 +135,7 @@ impl Field {
                 self.select_all();
                 Typed::Yes
             }
+            '\u{3}' | '\u{18}' if self.hidden => Typed::No,
             '\u{3}' | '\u{18}' => {
                 if self.caret == self.anchor {
                     self.select_all();
@@ -187,7 +206,7 @@ impl Field {
         let x = cx.at.0 - self.area.x + self.scroll;
         let mut best = (f32::MAX, 0);
         for i in 0..=self.len() {
-            let t = utf16(&self.text[..self.byte(i)]);
+            let t = utf16(&self.shown(i));
             let w = cx.r.measure(&t, &cx.st.body);
             if (w - x).abs() >= best.0 {
                 break;
@@ -250,7 +269,7 @@ impl Field {
         let area = Rect::new(x, r.y, r.right() - x - 10.0, r.h);
         self.area = area;
         let at = |n: usize| {
-            let t = utf16(&self.text[..self.byte(n)]);
+            let t = utf16(&self.shown(n));
             ui.r.measure(&t, &ui.st.body)
         };
         let (a, b) = self.selection();
@@ -276,7 +295,7 @@ impl Field {
             } else {
                 area
             };
-            ui.text(&self.text, &ui.st.body, wide, TEXT);
+            ui.text(&self.shown(self.len()), &ui.st.body, wide, TEXT);
             if focused && a == b {
                 let line = Rect::new(left + caret, r.y + (r.h - 16.0) / 2.0, 1.5, 16.0);
                 ui.c.fill_rect(line, ACCENT);

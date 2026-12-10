@@ -209,8 +209,7 @@ fn block(b: &mut Bits, tokens: &[u32], raw: &[u8]) {
         })
         .collect();
     let head: u64 = 14 + 3 * n_len as u64 + said.iter().map(|s| u64::from(s.2)).sum::<u64>();
-    let own =
-        head + cost(&freq, &len_len) + cost(&lit, &lit_len) + cost(&dist, &dist_len) + extra;
+    let own = head + cost(&freq, &len_len) + cost(&lit, &lit_len) + cost(&dist, &dist_len) + extra;
     let fixed = cost(&lit, &fixed_len) + cost(&dist, &[5; 30]) + extra;
     if raw.len() as u64 * 8 + 80 < own.min(fixed) {
         for piece in raw.chunks(0xFFFF) {

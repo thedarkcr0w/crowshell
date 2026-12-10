@@ -98,6 +98,7 @@ mod worker;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, LayeredParts, Pixels, Rect, Renderer, Surface,
@@ -145,6 +146,8 @@ const FACTS_READY: u32 = WM_APP + 11;
 const DRIVES_READY: u32 = WM_APP + 10;
 /// A drive was ejected, or not: what [`EJECTED_NOTE`] says.
 const EJECTED: u32 = WM_APP + 14;
+/// An archive was read.
+const ARCHIVE_READY: u32 = WM_APP + 15;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 /// Sent to every window when devices come and go.
 /// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
@@ -196,6 +199,10 @@ const MI_PERSONALIZE: usize = 28;
 const MI_HIDDEN: usize = 29;
 const MI_VIEW: usize = 30;
 const MI_EJECT: usize = 32;
+/// An archive into the folder it is in, and into one that is chosen; showing what is in it.
+const MI_EXTRACT_HERE: usize = 33;
+const MI_EXTRACT_TO: usize = 34;
+const MI_INSIDE: usize = 35;
 
 // "Send to", "New" and the folders of the path, by number.
 const MI_COPY_TO: usize = 598;
@@ -239,7 +246,11 @@ fn is_recent(p: &Path) -> bool {
 
 /// A view that is not a real folder (nothing can be pasted, made or renamed in it).
 fn is_virtual(p: &Path) -> bool {
-    is_recycle_bin(p) || is_recent(p) || is_options(p) || groups::name_of(p).is_some()
+    is_recycle_bin(p)
+        || is_recent(p)
+        || is_options(p)
+        || groups::name_of(p).is_some()
+        || archive::inside(p)
 }
 
 /// A system time as a FILETIME (100 ns since 1601).
@@ -490,6 +501,14 @@ struct Model {
     into_view: bool,
     /// What was typed to find a file, and when.
     jump: Option<(String, std::time::Instant)>,
+    /// What is in the archive that is shown.
+    archive: Option<archive::Index>,
+    /// An archive that takes a moment to read, and whether a thread is at it.
+    reading: Option<(PathBuf, bool)>,
+    /// One that can't be read, and why.
+    unreadable: Option<(PathBuf, String)>,
+    /// Something in an archive is to be opened.
+    look_inside: Option<PathBuf>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -592,6 +611,10 @@ impl Model {
             height: 0.0,
             into_view: false,
             jump: None,
+            archive: None,
+            reading: None,
+            unreadable: None,
+            look_inside: None,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -792,6 +815,61 @@ impl Model {
         Ok(g.folders.iter().flat_map(read).collect())
     }
 
+    /// The archive that is shown, as a folder.
+    fn archive_shown(&self) -> Option<&Path> {
+        let here = |f: &&Path| self.cwd.starts_with(f);
+        let read = self.archive.as_ref().map(|a| a.file.as_path());
+        let reading = self.reading.as_ref().map(|r| r.0.as_path());
+        read.filter(here).or(reading.filter(here))
+    }
+
+    /// The one things can be added to and taken out of.
+    fn archive_changes(&self) -> bool {
+        self.archive_shown().is_some_and(archive::can_change)
+    }
+
+    /// What is in a folder of an archive.
+    fn read_archive(&mut self, file: PathBuf, inner: &str) -> std::io::Result<Vec<Entry>> {
+        if let Some((f, why)) = &self.unreadable
+            && *f == file
+        {
+            return Err(std::io::Error::other(why.clone()));
+        }
+        let known = |a: &archive::Index| a.file == file && a.current();
+        if !self.archive.as_ref().is_some_and(known) {
+            self.archive = None;
+            // Also when nobody is there to wait for it.
+            if !archive::Index::quick(&file) && WINDOW.load(Relaxed) {
+                if self.reading.as_ref().is_none_or(|r| r.0 != file) {
+                    self.reading = Some((file, false));
+                }
+                return Ok(Vec::new());
+            }
+            let index = archive::Index::read(&file);
+            self.archive = Some(index.map_err(|e| std::io::Error::other(e.words()))?);
+        }
+        self.reading = None;
+        let list = self.archive.as_ref().and_then(|a| a.list(inner));
+        list.ok_or_else(|| std::io::Error::other("The archive has no such folder"))
+    }
+
+    /// Looks for names in the archive that is shown.
+    fn search_archive(&mut self) {
+        let Some((_, inner)) = archive::split(&self.cwd) else {
+            return;
+        };
+        let Some(a) = &self.archive else { return };
+        let query = self.query.trim().to_string();
+        let found = a.find(&inner, &deep::words(&query), deep::MAX_RESULTS);
+        let mut d = deep::Search::finished(self.cwd.clone(), query, std::sync::mpsc::channel().1);
+        d.capped = found.len() >= deep::MAX_RESULTS;
+        self.entries = found;
+        self.deep = Some(d);
+        self.scroll = 0.0;
+        self.marked.clear();
+        self.refresh_view();
+    }
+
     /// Reads `dir` and shows it; `record` pushes the current folder on the back stack.
     fn open_dir(&mut self, dir: PathBuf, record: bool) {
         self.deep = None; // stops a search of the previous folder
@@ -811,7 +889,10 @@ impl Model {
             self.sort = Sort::Modified;
             self.descending = true;
             self.read_recent()
+        } else if let Some((file, inner)) = archive::split(&dir) {
+            self.read_archive(file, &inner)
         } else {
+            (self.archive, self.reading) = (None, None);
             listing::read(&dir, self.show_hidden)
         };
         match read {
@@ -833,7 +914,11 @@ impl Model {
                     self.cwd = dir;
                     self.entries.clear();
                 }
-                self.error = Some(format!("Can't open this folder: {e}"));
+                let what = match archive::inside(&self.cwd) || opens_here(&self.cwd) {
+                    true => "archive",
+                    false => "folder",
+                };
+                self.error = Some(format!("Can't open this {what}: {e}"));
             }
         }
         self.query.clear();
@@ -1114,6 +1199,8 @@ impl Model {
             self.read_group(name)
         } else if self.desktop {
             desktop::read(&self.cwd, self.desk.special())
+        } else if let Some((file, inner)) = archive::split(&self.cwd) {
+            self.read_archive(file, &inner)
         } else {
             listing::read(&self.cwd, self.show_hidden)
         };
@@ -1475,8 +1562,15 @@ impl Model {
         if e.is_dir {
             self.open_dir(e.path, true);
             None
+        } else if self.archive_shown().is_some() {
+            self.look_inside = Some(e.path);
+            None
         } else if self.pick.is_some() {
             self.take_pick();
+            None
+        } else if opens_here(&e.path) && !self.desktop {
+            self.unreadable = None;
+            self.open_dir(e.path, true);
             None
         } else if nothing_opens(&e.path) {
             crow_win32::filesapp::open_with(&e.path)
@@ -1722,7 +1816,8 @@ impl Model {
             &self.renderer,
             icon,
         );
-        let want = (!e.is_dir).then(|| (info.key(), e.path.to_string_lossy().into_owned()));
+        let on_disk = !e.is_dir && self.archive_shown().is_none();
+        let want = on_disk.then(|| (info.key(), e.path.to_string_lossy().into_owned()));
         info.thumb_pending = want.is_some();
         self.preview = Some(info);
         want
@@ -1838,7 +1933,7 @@ impl Model {
         let field = self.path_field(size);
         let mut parts: Vec<(String, PathBuf)> = Vec::new();
         let mut acc = PathBuf::new();
-        let virt = is_virtual(&self.cwd);
+        let virt = self.archive_shown().is_none() && is_virtual(&self.cwd);
         if virt {
             parts.push((folder_label(&self.cwd), self.cwd.clone()));
         }
@@ -2021,8 +2116,19 @@ impl Model {
             .map(|k| &self.entries[self.view[k]])
             .map(|e| (icon_key(e), e.path.to_string_lossy().into_owned()))
             .collect();
+        let inside = self.archive_shown().is_some();
         for (key, path) in wanted {
-            if !self.icons.contains_key(&key) {
+            if !self.icons.contains_key(&key) && inside {
+                // It is not on the disk: the icon of its kind.
+                let is_dir = !key.starts_with('.')
+                    && self
+                        .entries
+                        .iter()
+                        .any(|e| e.is_dir && e.path.to_string_lossy() == *path);
+                let icon = crow_win32::icon::of_kind(&path, is_dir);
+                let img = icon.and_then(|i| self.renderer.image_from_icon(&i).ok());
+                self.icons.insert(key, img);
+            } else if !self.icons.contains_key(&key) {
                 let img = files::icon(&path, px).and_then(|b| {
                     self.renderer
                         .image_from_pixels(
@@ -2591,10 +2697,11 @@ impl Model {
             return z;
         }
         let t = self.table(size);
-        if !is_virtual(&self.cwd) {
+        let takes = self.archive_changes() || !is_virtual(&self.cwd);
+        if takes {
             z.push(zone(t, &self.cwd));
         }
-        for k in self.visible(size).filter(|_| !is_virtual(&self.cwd)) {
+        for k in self.visible(size).filter(|_| takes) {
             let e = &self.entries[self.view[k]];
             if !e.is_dir {
                 continue;
@@ -2650,6 +2757,15 @@ impl Model {
         if is_options(&self.cwd) {
             return;
         }
+        if self.reading.is_some() {
+            c.text(
+                &utf16("Reading the archive…"),
+                &self.st.status,
+                Rect::new(x + 4.0, y, w - x - M, STATUS_H),
+                MUTED,
+            );
+            return;
+        }
         let mut parts = vec![match (&self.deep, self.view.len()) {
             (Some(d), n) if !d.done => format!(
                 "Searching subfolders of {}… {n} found",
@@ -2664,7 +2780,8 @@ impl Model {
             (None, 1) => "1 item".to_string(),
             (None, n) => format!("{n} items"),
         }];
-        if self.deep.is_none() && !self.query.trim().is_empty() && !is_virtual(&self.cwd) {
+        let searched = self.archive_shown().is_some() || !is_virtual(&self.cwd);
+        if self.deep.is_none() && !self.query.trim().is_empty() && searched {
             parts.push("Enter searches subfolders".into());
         }
         if self.marked.len() > 1 {
@@ -2686,7 +2803,10 @@ impl Model {
                 None => format!("{} selected", e.name),
             });
         }
-        if self.in_recent() || groups::name_of(&self.cwd).is_some() {
+        if self.in_recent()
+            || groups::name_of(&self.cwd).is_some()
+            || self.archive_shown().is_some()
+        {
             // No drive to show free space for.
         } else if self.in_recycle_bin() {
             let bytes = self
@@ -2772,6 +2892,9 @@ struct App {
         std::sync::mpsc::Sender<Sent>,
         std::sync::mpsc::Receiver<Sent>,
     ),
+    /// Things being taken out of an archive, where to, and what for.
+    after: Vec<(PathBuf, After)>,
+    archive_rx: Option<std::sync::mpsc::Receiver<Result<archive::Index, (PathBuf, String)>>>,
     /// Where the last context menu opened (screen pixels).
     menu_at: (i32, i32),
     /// "More options": the paths and the shell commands being read or shown.
@@ -2779,8 +2902,18 @@ struct App {
     shell_rx: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<crow_win32::shellmenu::Item>)>>,
 }
 
-/// Files to be copied or moved, and where to.
-type Sent = (files::FileOp, Vec<PathBuf>, PathBuf);
+/// A window shows all this (or is about to), which can wait for what takes a moment.
+static WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Files to be copied, moved or extracted, and where to.
+type Sent = (fileops::Op, Vec<PathBuf>, PathBuf);
+
+/// What happens to files that were taken out of an archive into a folder of ours.
+enum After {
+    Open,
+    Copy,
+    Drag,
+}
 
 impl App {
     fn new(model: Model, caption: Option<Caption>) -> Self {
@@ -2811,6 +2944,8 @@ impl App {
             moving: false,
             desk_menu: Default::default(),
             desk_menu_wanted: false,
+            after: Vec::new(),
+            archive_rx: None,
             menu_at: (0, 0),
             templates: Vec::new(),
             templates_rx: None,
@@ -2985,30 +3120,7 @@ impl App {
                     MI_COPY_TO => files::FileOp::Copy,
                     _ => files::FileOp::Move,
                 };
-                let start = items.first().and_then(|p| p.parent());
-                let picker = crow_win32::filesapp::Picker {
-                    title: match op {
-                        files::FileOp::Copy => "Copy to this folder".into(),
-                        _ => "Move to this folder".into(),
-                    },
-                    start: start.map(Path::to_path_buf),
-                    ..Default::default()
-                };
-                let tx = self.sent.0.clone();
-                let spawned =
-                    std::thread::Builder::new()
-                        .name("files-send".into())
-                        .spawn(move || {
-                            let chosen = crow_win32::filesapp::pick(&picker).unwrap_or_default();
-                            if let Some(dir) = chosen.into_iter().next()
-                                && tx.send((op, items, dir)).is_ok()
-                            {
-                                win.post(SEND, 0, 0);
-                            }
-                        });
-                if let Err(e) = spawned {
-                    eprintln!("not sent: {e}");
-                }
+                self.send_somewhere(win, op.into(), items);
             }
             _ if (MI_SEND..MI_SEND + 30).contains(&id) => {
                 let items = self.menu_items();
@@ -3021,6 +3133,186 @@ impl App {
         }
         win.invalidate();
         true
+    }
+
+    /// Asks for a folder, and does something with files and that.
+    fn send_somewhere(&mut self, win: Win, op: fileops::Op, items: Vec<PathBuf>) {
+        let start = match items.first().and_then(|p| Some((p, archive::split(p)?))) {
+            Some((_, (file, _))) => file.parent().map(Path::to_path_buf),
+            None => items
+                .first()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf),
+        };
+        let picker = crow_win32::filesapp::Picker {
+            title: match op {
+                fileops::Op::File(files::FileOp::Copy) => "Copy to this folder".into(),
+                fileops::Op::Extract => "Extract to this folder".into(),
+                _ => "Move to this folder".into(),
+            },
+            start,
+            ..Default::default()
+        };
+        let tx = self.sent.0.clone();
+        let spawned = std::thread::Builder::new()
+            .name("files-send".into())
+            .spawn(move || {
+                let chosen = crow_win32::filesapp::pick(&picker).unwrap_or_default();
+                if let Some(dir) = chosen.into_iter().next()
+                    && tx.send((op, items, dir)).is_ok()
+                {
+                    win.post(SEND, 0, 0);
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("not sent: {e}");
+        }
+    }
+
+    /// An archive that takes a moment to read is read on a thread.
+    fn read_archive(&mut self, win: Win) {
+        let Some((file, started)) = &mut self.model.reading else {
+            return;
+        };
+        if std::mem::replace(started, true) {
+            return;
+        }
+        let file = file.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.archive_rx = Some(rx);
+        let spawned = std::thread::Builder::new()
+            .name("files-archive".into())
+            .spawn(move || {
+                let r = archive::Index::read(&file).map_err(|e| (file, e.words()));
+                if tx.send(r).is_ok() {
+                    win.post(ARCHIVE_READY, 0, 0);
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("archive not read: {e}");
+        }
+    }
+
+    fn archive_ready(&mut self, win: Win) {
+        let Some(r) = self.archive_rx.as_ref().and_then(|r| r.try_recv().ok()) else {
+            return; // another one is being read now
+        };
+        self.archive_rx = None;
+        self.model.reading = None;
+        match r {
+            Ok(i) => {
+                let name = i.file.clone();
+                self.model.archive = Some(i);
+                if self.model.cwd.starts_with(&name) {
+                    self.model.error = None;
+                    self.model.reload();
+                }
+            }
+            Err((file, why)) => {
+                if self.model.cwd.starts_with(&file) {
+                    self.model.error = Some(format!("Can't open this archive: {why}"));
+                }
+                self.model.unreadable = Some((file, why));
+            }
+        }
+        win.invalidate();
+    }
+
+    /// Takes things out of the archive shown, into a folder of ours.
+    fn take_out(&mut self, win: Win, items: Vec<PathBuf>, what: After) {
+        let dir = match archive::place_to_look() {
+            Ok(d) => d,
+            Err(e) => {
+                self.model.note = Some((format!("No place to extract it to: {e}"), true));
+                win.invalidate();
+                return;
+            }
+        };
+        self.after.push((dir.clone(), what));
+        self.submit(win, fileops::Op::Extract, items, Some(dir), false);
+    }
+
+    /// What was taken out of an archive is there.
+    fn taken_out(&mut self, win: Win, what: After, made: Vec<PathBuf>) {
+        self.model.note = None;
+        match what {
+            After::Open => {
+                let Some(p) = made.into_iter().next() else {
+                    return;
+                };
+                if opens_here(&p) {
+                    self.navigate(win, |m| m.open_dir(p, true));
+                    return;
+                }
+                // What is changed in it would be lost.
+                archive::set_read_only(&p, true);
+                let opened = match nothing_opens(&p) {
+                    true => crow_win32::filesapp::open_with(&p).map_err(|e| e.to_string()),
+                    false => crow_win32::shell::open(&p.to_string_lossy())
+                        .map_err(|e| e.message().to_string()),
+                };
+                if let Err(e) = opened {
+                    let name = fileops::file_name(&p);
+                    self.model.note = Some((format!("Can't open {name}: {e}"), true));
+                }
+            }
+            After::Copy => {
+                self.model.note = Some(match crow_win32::clipboard::set_files(win, &made, false) {
+                    Ok(()) => ("Copied: paste with Ctrl+V".into(), false),
+                    Err(e) => (format!("Can't use the clipboard: {}", e.message()), true),
+                });
+            }
+            After::Drag => {
+                if msg::key_down(VK_LBUTTON) {
+                    self.drag_out(win, made);
+                } else {
+                    self.model.note = Some((
+                        "It took a moment to get ready: drag it again, or copy it".into(),
+                        false,
+                    ));
+                }
+            }
+        }
+        win.invalidate();
+    }
+
+    /// The menu of something in an archive, or of the archive itself.
+    fn archive_menu(&self, win: Win, file: &Path, target: Option<&Path>) -> Vec<menu::Entry> {
+        use menu::Entry::Separator;
+        let item = |id, glyph, label: &str, danger| menu::Entry::Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger,
+        };
+        let can = archive::can_change(file);
+        let mut v = Vec::new();
+        if target.is_some() {
+            v.push(item(MI_OPEN, '\u{E8E5}', "Open", false));
+            v.push(item(
+                MI_EXTRACT_TO,
+                '\u{E8B7}',
+                "Extract to a folder…",
+                false,
+            ));
+            v.push(item(MI_COPY, '\u{E8C8}', "Copy", false));
+            v.push(Separator);
+        }
+        v.push(item(MI_EXTRACT, '\u{E8B7}', "Extract all", false));
+        if target.is_none() {
+            v.push(item(MI_EXTRACT_TO, '\u{E8DE}', "Extract all to…", false));
+            if can && crow_win32::clipboard::get_files(win).is_some() {
+                v.push(item(MI_PASTE, '\u{E77F}', "Paste", false));
+            }
+            v.push(item(MI_REFRESH, '\u{E72C}', "Refresh", false));
+        }
+        v.push(item(MI_COPY_PATH, '\u{E71B}', "Copy path", false));
+        if target.is_some() && can {
+            v.push(Separator);
+            v.push(item(MI_RENAME, '\u{E8AC}', "Rename", false));
+            v.push(item(MI_DELETE, '\u{E74D}', "Delete from the archive", true));
+        }
+        v
     }
 
     fn keep_groups(&mut self, all: &[groups::Group]) {
@@ -3185,6 +3477,7 @@ impl App {
     }
 
     fn paint(&mut self, win: Win) {
+        self.read_archive(win);
         if let Some(p) = &self.model.pick
             && p.seen.as_deref() != self.model.selected_entry().map(|e| e.path.as_path())
         {
@@ -3215,7 +3508,7 @@ impl App {
                 dpi::to_px(preview::THUMB, win.dpi()).max(64) as u32,
             );
         }
-        if let Some(t) = &self.thumbs {
+        if let (Some(t), None) = (&self.thumbs, self.model.archive_shown()) {
             let size_dips = if self.model.desktop {
                 self.model.desk.icon
             } else {
@@ -3326,8 +3619,12 @@ impl App {
     fn navigate(&mut self, win: Win, f: impl FnOnce(&mut Model)) {
         self.model.path_edit = None;
         f(&mut self.model);
+        if let Some(p) = self.model.look_inside.take() {
+            self.take_out(win, vec![p], After::Open);
+        }
+        let inside = self.model.archive_shown().is_some();
         // In disk usage mode every folder opened is analyzed.
-        if self.model.disk_mode && self.model.analysis.is_none() {
+        if self.model.disk_mode && self.model.analysis.is_none() && !inside {
             self.start_analysis(win);
         }
         win.set_title(&self.window_title());
@@ -3353,7 +3650,9 @@ impl App {
                     return;
                 }
                 let p = PathBuf::from(&target);
-                if p.is_dir() {
+                let inside = archive::split(&p);
+                if p.is_dir() || inside.is_some_and(|i| !i.1.is_empty()) || opens_here(&p) {
+                    self.model.unreadable = None;
                     self.navigate(win, |m| m.open_dir(p, true));
                 } else if p.is_file() || target.contains("://") || target.starts_with("shell:") {
                     self.model.path_edit = None;
@@ -3503,7 +3802,9 @@ impl App {
         };
         let in_bin = self.model.in_recycle_bin();
         let in_recent = self.model.in_recent();
+        let archive = self.model.archive_shown().map(Path::to_path_buf);
         let entries = match &target {
+            t if let Some(file) = &archive => self.archive_menu(win, file, t.as_deref()),
             Some(p) if in_recent => vec![
                 item(
                     MI_OPEN,
@@ -3567,7 +3868,7 @@ impl App {
                     item(MI_CUT, '\u{E8C6}', "Cut", false),
                     item(MI_COPY, '\u{E8C8}', "Copy", false),
                     item(MI_RENAME, '\u{E8AC}', "Rename", false),
-                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                    if !is_dir && archive::is_archive(p) {
                         item(MI_EXTRACT, '\u{E8B7}', "Extract all", false)
                     } else {
                         item(MI_COMPRESS, '\u{E7B8}', "Compress to ZIP file", false)
@@ -3600,6 +3901,24 @@ impl App {
                         entries: some,
                     };
                     v.insert(4, group);
+                } else if archive::is_archive(p) {
+                    let at = v.iter().position(
+                        |e| matches!(e, menu::Entry::Item { id, .. } if *id == MI_EXTRACT),
+                    );
+                    let mut more = vec![
+                        item(MI_EXTRACT_HERE, '\u{E8B7}', "Into this folder", false),
+                        item(MI_EXTRACT_TO, '\u{E8DE}', "Into another folder…", false),
+                    ];
+                    if !opens_here(p) {
+                        more.push(item(MI_INSIDE, '\u{E838}', "Show what is in it", false));
+                    }
+                    let more = menu::Entry::Sub {
+                        glyph: '\u{E8B7}',
+                        picture: None,
+                        label: "Extract".into(),
+                        entries: more,
+                    };
+                    v.insert(at.map_or(0, |i| i + 1), more);
                 } else if preview::is_image(p) {
                     v.insert(1, item(MI_VIEW, '\u{E91B}', "View in Photos", false));
                 }
@@ -3720,6 +4039,16 @@ impl App {
             self.forget(win, &items);
             return;
         }
+        if self.model.archive_shown().is_some() {
+            if self.model.archive_changes() {
+                self.submit(win, fileops::Op::TakeOut, items, None, false);
+            } else {
+                let t = "Things can only be deleted from ZIP files";
+                self.model.note = Some((t.into(), false));
+                win.invalidate();
+            }
+            return;
+        }
         let op = if permanently {
             files::FileOp::Delete
         } else {
@@ -3760,7 +4089,9 @@ impl App {
             fileops::Op::Restore => "Restoring",
             fileops::Op::Empty => "Emptying the Recycle Bin:",
             fileops::Op::Extract => "Extracting",
-            fileops::Op::Compress => "Compressing",
+            fileops::Op::Compress | fileops::Op::AddTo => "Compressing",
+            fileops::Op::TakeOut => "Deleting",
+            fileops::Op::RenameIn => "Renaming",
         };
         let job = fileops::Job {
             op,
@@ -3795,6 +4126,30 @@ impl App {
             }
             self.drop_state.borrow_mut().rearranging = Some(self.model.cwd.clone());
         }
+        if items.is_empty() {
+            return;
+        }
+        if let (Some(a), true) = (&self.model.archive, self.model.archive_shown().is_some()) {
+            // They have to be files first.
+            const MOST: u64 = 512 << 20;
+            let want: Vec<String> = items
+                .iter()
+                .filter_map(|p| Some(archive::split(p)?.1))
+                .collect();
+            if a.amount(&want).1 > MOST {
+                let t = "That is a lot: extract it, or copy it, instead of dragging it";
+                self.model.note = Some((t.into(), false));
+                win.invalidate();
+            } else {
+                self.take_out(win, items, After::Drag);
+            }
+            return;
+        }
+        self.drag_out(win, items);
+    }
+
+    /// Drags files out of the window.
+    fn drag_out(&mut self, win: Win, items: Vec<PathBuf>) {
         if items.is_empty() {
             return;
         }
@@ -4030,6 +4385,10 @@ impl App {
         if items.is_empty() {
             return;
         }
+        if self.model.archive_shown().is_some() {
+            self.take_out(win, items, After::Copy);
+            return;
+        }
         let n = items.len();
         self.model.note = Some(match crow_win32::clipboard::set_files(win, &items, cut) {
             Ok(()) => {
@@ -4058,6 +4417,22 @@ impl App {
 
     /// Ctrl+V: files from the clipboard into the current folder (moved when they were cut).
     fn paste(&mut self, win: Win) {
+        if self.model.archive_shown().is_some() {
+            let files = crow_win32::clipboard::get_files(win);
+            match files {
+                Some((items, _)) if self.model.archive_changes() => {
+                    let dest = self.model.cwd.clone();
+                    self.submit(win, fileops::Op::AddTo, items, Some(dest), false);
+                }
+                Some(_) => {
+                    let t = "Things can only be added to ZIP files";
+                    self.model.note = Some((t.into(), false));
+                }
+                None => {}
+            }
+            win.invalidate();
+            return;
+        }
         if is_virtual(&self.model.cwd) {
             return;
         }
@@ -4085,7 +4460,7 @@ impl App {
     }
 
     fn start_rename(&mut self, win: Win) {
-        if is_virtual(&self.model.cwd) {
+        if is_virtual(&self.model.cwd) && !self.model.archive_changes() {
             return;
         }
         let Some(e) = self.model.selected_entry().cloned() else {
@@ -4112,9 +4487,18 @@ impl App {
         let from = edited.path;
         // A typed name without an extension keeps the file's (Explorer selects only the part
         // before it, so typing never drops it there either).
+        let inside = self.model.archive_shown().is_some();
+        let dir = match inside {
+            true => self
+                .model
+                .entries
+                .iter()
+                .any(|e| e.path == from && e.is_dir),
+            false => from.is_dir(),
+        };
         if !name.is_empty()
             && !name.contains('.')
-            && !from.is_dir()
+            && !dir
             && let Some(ext) = from.extension()
         {
             name = format!("{name}.{}", ext.to_string_lossy());
@@ -4127,6 +4511,16 @@ impl App {
             return;
         }
         let to = from.with_file_name(&name);
+        if self.model.archive_shown().is_some() {
+            let taken = |e: &Entry| e.path != from && e.name.eq_ignore_ascii_case(&name);
+            if self.model.entries.iter().any(taken) {
+                let t = format!("\u{201C}{name}\u{201D} already exists here");
+                self.model.note = Some((t, true));
+            } else {
+                self.submit(win, fileops::Op::RenameIn, vec![from], Some(to), false);
+            }
+            return;
+        }
         // A different name that only differs in case is the same file to Windows.
         if to.exists() && !name.eq_ignore_ascii_case(&fileops::file_name(&from)) {
             self.model.note = Some((format!("\u{201C}{name}\u{201D} already exists here"), true));
@@ -4245,6 +4639,19 @@ impl App {
     fn on_ops_done(&mut self, win: Win) {
         let Some(ops) = self.ops.as_mut() else { return };
         for d in ops.take() {
+            let after = self
+                .after
+                .iter()
+                .position(|a| Some(&a.0) == d.job.dest.as_ref());
+            if let Some(i) = after {
+                let (_, what) = self.after.remove(i);
+                match d.result {
+                    Ok(true) => self.taken_out(win, what, d.created),
+                    Ok(false) => self.model.note = None,
+                    Err(e) => self.model.note = Some((format!("Couldn't extract it: {e}"), true)),
+                }
+                continue;
+            }
             if let Some(u) = fileops::Undo::for_done(&d) {
                 self.model.undo.push(u);
             }
@@ -4258,6 +4665,9 @@ impl App {
             self.model.note = Some(match (&d.result, d.job.op) {
                 (Err(e), _) => (format!("Couldn't finish: {e}"), true),
                 (Ok(false), _) => ("Cancelled; some items may have been done".into(), false),
+                (Ok(true), Op::AddTo) => (format!("Added {what} to the archive"), false),
+                (Ok(true), Op::TakeOut) => ("Deleted from the archive".into(), false),
+                (Ok(true), Op::RenameIn) => ("Renamed".into(), false),
                 (Ok(true), _) if !d.job.record => ("Undone".into(), false),
                 (Ok(true), Op::File(files::FileOp::Copy)) => (format!("Copied {what}"), false),
                 (Ok(true), Op::File(files::FileOp::Move)) => (format!("Moved {what}"), false),
@@ -4279,7 +4689,8 @@ impl App {
                 });
             }
             // Select what a copy or move made here.
-            if d.job.dest.as_deref() == Some(self.model.cwd.as_path()) && !d.created.is_empty() {
+            let here = |p: &PathBuf| p.parent() == Some(self.model.cwd.as_path());
+            if d.created.first().is_some_and(here) {
                 self.model.reload();
                 self.model.marked = d.created.iter().cloned().collect();
                 self.model.selected = self
@@ -4503,8 +4914,32 @@ impl App {
                 self.forget(win, &items);
             }
             MI_EXTRACT => {
+                let file = self.model.archive_shown().map_or(path, Path::to_path_buf);
+                let dest = fileops::folder_for(&file);
+                self.submit(win, fileops::Op::Extract, vec![file], Some(dest), true);
+            }
+            MI_EXTRACT_HERE => {
                 let dest = path.parent().map(Path::to_path_buf);
                 self.submit(win, fileops::Op::Extract, vec![path], dest, true);
+            }
+            MI_EXTRACT_TO => {
+                let file = self.model.archive_shown().map(Path::to_path_buf);
+                let items = match (file, &target) {
+                    // All of it.
+                    (Some(f), None) => vec![f],
+                    _ => {
+                        let items = self.model.selection();
+                        match items.contains(&path) {
+                            true => items,
+                            false => vec![path],
+                        }
+                    }
+                };
+                self.send_somewhere(win, fileops::Op::Extract, items);
+            }
+            MI_INSIDE => {
+                self.model.unreadable = None;
+                self.navigate(win, |m| m.open_dir(path, true));
             }
             MI_COMPRESS => {
                 let items = self.model.selection();
@@ -4738,6 +5173,12 @@ impl WindowHandler for App {
                 }
                 let dropped = std::mem::take(&mut self.drop_state.borrow_mut().dropped);
                 for d in dropped {
+                    if archive::inside(&d.folder) {
+                        // What is dropped stays where it was.
+                        let dest = Some(d.folder);
+                        self.submit(win, fileops::Op::AddTo, d.paths, dest, false);
+                        continue;
+                    }
                     if is_recycle_bin(&d.folder) {
                         self.submit(win, files::FileOp::Recycle, d.paths, None, true);
                         continue;
@@ -4774,6 +5215,10 @@ impl WindowHandler for App {
                     });
                     win.invalidate();
                 }
+                Some(0)
+            }
+            ARCHIVE_READY => {
+                self.archive_ready(win);
                 Some(0)
             }
             SHELL_MENU_READY => {
@@ -5529,6 +5974,14 @@ impl WindowHandler for App {
                     && self.model.selected.is_none()
                     && self.model.deep.is_none()
                     && !self.model.query.trim().is_empty()
+                    && self.model.archive_shown().is_some()
+                {
+                    self.model.search_archive();
+                    win.invalidate();
+                } else if k == VK_RETURN.0
+                    && self.model.selected.is_none()
+                    && self.model.deep.is_none()
+                    && !self.model.query.trim().is_empty()
                     && !is_virtual(&self.model.cwd)
                 {
                     // Enter after typing a filter: search the subfolders too.
@@ -5679,6 +6132,11 @@ fn nothing_opens(p: &Path) -> bool {
         && (assoc.is_empty()
             || crow_win32::handlers::chosen(&assoc).is_none()
                 && crow_win32::defaults::default_app(&assoc).is_none())
+}
+
+/// An archive that is shown as a folder.
+fn opens_here(p: &Path) -> bool {
+    archive::is_archive(p) && crow_win32::shell::opens_in_files(&p.to_string_lossy())
 }
 
 /// Opens a Files window on `dir` with an item in it selected.
@@ -5912,6 +6370,11 @@ fn run_desktop() -> crow_win32::Result<()> {
     } else {
         None
     };
+    if measure.is_none() {
+        let _ = std::thread::Builder::new()
+            .name("tidy".into())
+            .spawn(archive::tidy);
+    }
     let start = files::known_folder(Known::Desktop)
         .map(PathBuf::from)
         .ok_or_else(crow_win32::Error::empty)?;
@@ -5976,6 +6439,7 @@ fn run_desktop() -> crow_win32::Result<()> {
 }
 
 fn run(start: PathBuf, select: Option<PathBuf>) -> crow_win32::Result<()> {
+    WINDOW.store(true, Relaxed);
     let mut model = Model::new(start)?;
     if let Some(item) = select {
         model.select_path(&item);
