@@ -10,7 +10,7 @@
 use crow_win32::handlers::{self, Handler};
 use crow_win32::{Win, defaults, files, folderverb};
 
-use crate::page::{Form, Group, Note, Row, Source, Typed, button};
+use crate::page::{Form, Group, Note, Row, Source, Typed, Worker, button};
 use crate::terminal_page::Consoles;
 
 /// (association, what it is, glyph when there is no icon).
@@ -48,6 +48,15 @@ struct Kind {
     assoc: String,
     title: String,
     glyph: char,
+    /// `None` until it was read.
+    opens: Option<Opens>,
+    /// It may be something else by now.
+    stale: bool,
+}
+
+/// What opens a kind of file. The first time Windows takes half a second to say so for all of
+/// [`TYPES`]: read by the worker.
+struct Opens {
     /// The one CrowShell uses.
     chosen: Option<Handler>,
     /// Windows' default: its name and program.
@@ -65,6 +74,7 @@ pub struct DefaultsPage {
     consoles: Consoles,
     /// The type whose programs are listed, and they.
     open: Option<(usize, Vec<Handler>)>,
+    reader: Worker<(String, Opens)>,
 }
 
 impl DefaultsPage {
@@ -76,15 +86,41 @@ impl DefaultsPage {
             folders: false,
             consoles: Consoles::new(win),
             open: None,
+            reader: Worker::new(win),
         };
+        p.kinds = TYPES
+            .iter()
+            .map(|(assoc, title, glyph)| {
+                let title = match assoc.starts_with('.') {
+                    true => title.to_string(),
+                    false => format!("{title} ({assoc})"),
+                };
+                kind(assoc, title, *glyph)
+            })
+            .collect();
         p.refresh();
         p
+    }
+
+    /// Has what isn't known yet read.
+    fn read(&mut self) {
+        let stale = self.kinds.iter().filter(|k| k.stale);
+        let wanted: Vec<String> = stale.map(|k| k.assoc.clone()).collect();
+        if wanted.is_empty() {
+            return;
+        }
+        self.reader.run(move |r| {
+            for assoc in wanted {
+                let o = opens(&assoc);
+                r.send((assoc, o));
+            }
+        });
     }
 
     /// Shows the kinds of files whose ending starts with what was typed.
     fn look(&mut self) {
         self.open = None;
-        self.kinds.truncate(TYPES.len());
+        let mut before = self.kinds.split_off(TYPES.len());
         let what = self.find.get(0).trim().trim_start_matches(['*', '.']);
         if what.is_empty() {
             return;
@@ -96,15 +132,29 @@ impl DefaultsPage {
             .filter(|k| k.starts_with(&what))
             .take(MOST)
             .map(|k| {
+                if let Some(i) = before.iter().position(|b| b.assoc == *k) {
+                    return before.swap_remove(i);
+                }
                 let title = files::type_name(k, false).unwrap_or_else(|| "Files".into());
                 kind(k, format!("{title} ({k})"), '\u{E8A5}')
             })
             .collect();
         self.kinds.extend(new);
+        self.read();
     }
 }
 
 fn kind(assoc: &str, title: String, glyph: char) -> Kind {
+    Kind {
+        assoc: assoc.into(),
+        title,
+        glyph,
+        opens: None,
+        stale: true,
+    }
+}
+
+fn opens(assoc: &str) -> Opens {
     let chosen = handlers::chosen(assoc).map(|id| {
         let found = handlers::list(assoc).into_iter().find(|h| h.id == id);
         found.unwrap_or(Handler {
@@ -112,10 +162,7 @@ fn kind(assoc: &str, title: String, glyph: char) -> Kind {
             id,
         })
     });
-    Kind {
-        assoc: assoc.into(),
-        title,
-        glyph,
+    Opens {
         chosen,
         windows: defaults::default_app(assoc),
     }
@@ -125,16 +172,22 @@ impl DefaultsPage {
     /// A kind's row, and its programs when they are shown.
     fn rows(&self, t: usize) -> Vec<Row> {
         let k = &self.kinds[t];
-        let windows = k.windows.as_ref().map_or("No app", |w| &w.0);
-        let sub = match &k.chosen {
+        let o = k.opens.as_ref();
+        let chosen = o.and_then(|o| o.chosen.as_ref());
+        let default = o.and_then(|o| o.windows.as_ref());
+        let windows = match o {
+            Some(_) => default.map_or("No app", |w| &w.0),
+            None => "\u{2026}",
+        };
+        let sub = match chosen {
             Some(h) if h.name != windows => {
                 format!("{} \u{B7} other programs use {windows}", h.name)
             }
             _ => windows.to_string(),
         };
-        let icon = match &k.chosen {
+        let icon = match chosen {
             Some(h) => h.program().map(String::from),
-            None => k.windows.as_ref().and_then(|w| w.1.clone()),
+            None => default.and_then(|w| w.1.clone()),
         };
         let open = self.open.as_ref().filter(|o| o.0 == t);
         let label = if open.is_some() { "Close" } else { "Change" };
@@ -146,7 +199,7 @@ impl DefaultsPage {
         let Some((_, programs)) = open else {
             return rows;
         };
-        let id = k.chosen.as_ref().map(|h| h.id.as_str());
+        let id = chosen.map(|h| h.id.as_str());
         let first = PICK + 100 * t;
         for (p, h) in programs.iter().enumerate().take(WINDOWS) {
             rows.push(Row::pick(&h.name, id == Some(h.id.as_str()), first + p));
@@ -159,6 +212,14 @@ impl DefaultsPage {
 
 impl Source for DefaultsPage {
     fn woke(&mut self) -> Note {
+        for (assoc, o) in self.reader.take() {
+            // What was chosen meanwhile is newer.
+            let wanted = |k: &&mut Kind| k.assoc == assoc && k.stale;
+            if let Some(k) = self.kinds.iter_mut().find(wanted) {
+                (k.opens, k.stale) = (Some(o), false);
+            }
+        }
+        self.read(); // what was looked for meanwhile
         self.consoles.woke()
     }
 
@@ -169,16 +230,10 @@ impl Source for DefaultsPage {
     fn refresh(&mut self) {
         self.folders = folderverb::is_on();
         self.consoles.refresh();
-        self.kinds = TYPES
-            .iter()
-            .map(|(assoc, title, glyph)| {
-                let title = match assoc.starts_with('.') {
-                    true => title.to_string(),
-                    false => format!("{title} ({assoc})"),
-                };
-                kind(assoc, title, *glyph)
-            })
-            .collect();
+        for k in &mut self.kinds {
+            k.stale = true;
+        }
+        self.read();
         let open = self.open.take();
         self.look();
         self.open = open.filter(|o| o.0 < self.kinds.len());
@@ -270,7 +325,7 @@ impl Source for DefaultsPage {
         let (_, programs) = self.open.take()?;
         let id = programs.get(p).map(|h| h.id.as_str());
         let r = handlers::choose(&k.assoc, id.filter(|_| p != WINDOWS));
-        *k = kind(&k.assoc, k.title.clone(), k.glyph);
+        (k.opens, k.stale) = (Some(opens(&k.assoc)), false);
         r.err().map(|e| (format!("Not changed: {e}"), true))
     }
 

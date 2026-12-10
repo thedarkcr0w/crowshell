@@ -347,7 +347,7 @@ mod tests {
         m.options = Default::default();
         m.mode = crate::ViewMode::Details;
         m.cwd = "Z:\\x".into();
-        m.entries = (0..60)
+        *m.entries = (0..60)
             .map(|i| crate::Entry {
                 name: format!("{i:02}"),
                 path: format!("Z:\\x\\{i:02}").into(),

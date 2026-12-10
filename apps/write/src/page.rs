@@ -258,7 +258,7 @@ impl Page {
         let mut marks = std::mem::take(&mut self.marks);
         ui.clip(area, |ui| {
             let shade = Color::rgba(0, 0, 0, 0.4);
-            ui.c.shadow(sheet, 2.0, 2.0, 14.0, shade);
+            ui.c.shadow_around(sheet, 2.0, 2.0, 14.0, shade);
             ui.c.fill_rect(sheet, Color::rgba(255, 255, 255, 1.0));
             let first = self.tops.partition_point(|t| *t + top < area.y - 3000.0);
             let mut number = 0;

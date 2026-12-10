@@ -507,10 +507,11 @@ fn received(shared: &Shared, msg: u32, hwnd: isize, l: isize) {
             shown(e) != before
         }
         OVERLAY => {
-            let icon = copy_icon(l);
-            drop_icon(core::mem::replace(&mut e.overlay, icon));
+            let old = core::mem::replace(&mut e.overlay, copy_icon(l));
+            drop_icon(old);
             e.overlay_no = stamp;
-            true
+            // Some say again and again that there is none.
+            old != 0 || e.overlay != 0
         }
         ADD_BUTTONS | UPDATE_BUTTONS => {
             for (mask, b) in parse_buttons(&data) {

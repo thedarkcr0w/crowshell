@@ -616,7 +616,8 @@ impl Model {
 
     /// Something was found out about files.
     pub(crate) fn hear_facts(&mut self) {
-        if !self.facts.take() || !(self.sort.slow() || self.sort == Sort::Size) {
+        let by_them = self.sort.slow() || self.sort == Sort::Size;
+        if !self.facts.take() || !by_them || !self.facts.worth_sorting() {
             return;
         }
         let keep = self.selected_entry().map(|e| e.path.clone());

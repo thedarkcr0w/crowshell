@@ -45,3 +45,7 @@ debug = "line-tables-only"
 
 [profile.dev]
 panic = "abort"
+
+# Sixty pages of what is drawn once for each click: a fifth smaller, and as fast.
+[profile.release.package.crowshell-settings]
+opt-level = "s"

@@ -2,6 +2,7 @@
 //! can be taken back. Paragraphs are shared, so a copy of them all (a step to go back to) is
 //! only a list of pointers.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -314,6 +315,8 @@ pub struct Doc {
     version: u64,
     newest: u64,
     saved: u64,
+    /// Its words and characters, and of which version that is: every frame asks.
+    counted: Cell<(u64, (usize, usize))>,
 }
 
 impl Default for Doc {
@@ -339,6 +342,7 @@ impl Doc {
             version: 0,
             newest: 0,
             saved: 0,
+            counted: Cell::new((u64::MAX, (0, 0))),
         }
     }
 
@@ -813,12 +817,18 @@ impl Doc {
 
     /// Words and characters.
     pub fn count(&self) -> (usize, usize) {
-        self.paras.iter().fold((0, 0), |(w, c), p| {
+        let (version, known) = self.counted.get();
+        if version == self.version {
+            return known;
+        }
+        let all = self.paras.iter().fold((0, 0), |(w, c), p| {
             (
                 w + p.text.split_whitespace().count(),
                 c + p.text.chars().count(),
             )
-        })
+        });
+        self.counted.set((self.version, all));
+        all
     }
 }
 
@@ -862,7 +872,9 @@ mod tests {
         d.insert("two", How::Type);
         assert_eq!(all(&d), "one|two");
         assert!(d.dirty());
+        assert_eq!(d.count(), (2, 6));
         d.undo();
+        assert_eq!(d.count(), (1, 3));
         assert_eq!(all(&d), "one|");
         d.undo();
         d.undo();

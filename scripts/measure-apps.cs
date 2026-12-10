@@ -174,7 +174,8 @@ namespace CrowMeasure
         public void Key(int vk) { Post(0x0100, vk, 1); Post(0x0101, vk, 0xC0000001L); }
         public void Char(char c) { Post(0x0102, c, 1); }
 
-        /// Keys held down, as this app alone sees it.
+        /// Keys held down, as this app alone sees it. Until they are let go, the two share what
+        /// keys are down: the app would otherwise forget it with the next message.
         public void Hold(int[] vks, bool down)
         {
             uint pid, me = GetCurrentThreadId(), it = GetWindowThreadProcessId(Window, out pid);
@@ -183,7 +184,7 @@ namespace CrowMeasure
             GetKeyboardState(s);
             foreach (var k in vks) s[k] = (byte)(down ? 0x80 : 0);
             SetKeyboardState(s);
-            AttachThreadInput(me, it, false);
+            if (!down) AttachThreadInput(me, it, false);
         }
 
         /// Until the window has dealt with everything posted so far.

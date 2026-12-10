@@ -28,7 +28,8 @@ impl Model {
             // There, what comes between two icons is not what lies between them.
             let both: Vec<usize> = [self.focus(), Some(k)].into_iter().flatten().collect();
             for i in both {
-                self.marked.extend(self.path_at(i).cloned());
+                let p = self.path_at(i).cloned();
+                self.marked.extend(p);
             }
             self.selected = Some(k);
         } else if shift {
@@ -36,7 +37,7 @@ impl Model {
         } else if ctrl {
             if self.marked.is_empty() {
                 let now = self.selected.and_then(|k| self.path_at(k));
-                self.marked = now.cloned().into_iter().collect();
+                *self.marked = now.cloned().into_iter().collect();
             }
             self.selected = Some(k);
         } else {
@@ -135,7 +136,7 @@ impl Model {
                 }
             }
         }
-        self.marked = marked;
+        *self.marked = marked;
         self.selected = last;
         self.anchor = last;
     }
@@ -230,7 +231,7 @@ mod tests {
         let mut m = Model::empty().unwrap();
         m.mode = ViewMode::Details;
         m.options = Default::default();
-        m.entries = (0..40)
+        *m.entries = (0..40)
             .map(|i| Entry {
                 name: format!("{i:02}"),
                 path: format!("Z:\\x\\{i:02}").into(),

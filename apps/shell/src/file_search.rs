@@ -208,10 +208,14 @@ impl LocalList {
                 (rank(self.name(e), query, e.folder, Some(age), e.depth), i)
             })
             .collect();
-        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let best = |a: &(i64, usize), b: &(i64, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+        if scored.len() > MAX_RESULTS {
+            scored.select_nth_unstable_by(MAX_RESULTS, best);
+            scored.truncate(MAX_RESULTS);
+        }
+        scored.sort_unstable_by(best);
         scored
             .into_iter()
-            .take(MAX_RESULTS)
             .map(|(_, i)| {
                 let e = &self.entries[i];
                 let dir = &self.dirs[e.dir as usize];

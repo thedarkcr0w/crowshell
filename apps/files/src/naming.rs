@@ -248,7 +248,7 @@ impl App {
             self.model.desk.renamed(from, to);
         }
         self.model.reload();
-        self.model.marked = done.iter().map(|d| d.1.clone()).collect();
+        *self.model.marked = done.iter().map(|d| d.1.clone()).collect();
         if let Some((_, first)) = done.first().cloned() {
             self.model.select_path(&first);
         }

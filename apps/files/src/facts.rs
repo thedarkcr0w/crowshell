@@ -20,6 +20,8 @@ type Finder = (Worker<Key>, Receiver<(Key, String)>);
 pub struct Facts {
     known: HashMap<Key, String>,
     asked: HashSet<Key>,
+    /// So many were found out since the list was put in order by them.
+    unsorted: usize,
     worker: Option<Finder>,
 }
 
@@ -47,6 +49,7 @@ impl Facts {
         Self {
             known: HashMap::new(),
             asked: HashSet::new(),
+            unsorted: 0,
             worker: None,
         }
     }
@@ -95,12 +98,25 @@ impl Facts {
         };
         let before = self.known.len();
         self.known.extend(rx.try_iter());
+        self.unsorted += self.known.len() - before;
         self.known.len() != before
+    }
+
+    /// Whether to put the list in order again by what was found out: not for each of thousands
+    /// of files, which takes longer than finding it out.
+    pub fn worth_sorting(&mut self) -> bool {
+        let all = self.known.len() >= self.asked.len();
+        let sort = all || self.unsorted * 8 >= self.known.len();
+        if sort {
+            self.unsorted = 0;
+        }
+        sort
     }
 
     /// Other files are shown, or these changed.
     pub fn forget(&mut self) {
         self.known.clear();
         self.asked.clear();
+        self.unsorted = 0;
     }
 }

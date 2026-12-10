@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
+use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextStyle};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER, SELECTED};
 use crow_theme::{ACCENT, FONT, FONT_ICONS, MUTED, TEXT};
 use crow_win32::Win;
@@ -40,6 +40,10 @@ const FOLDER: Color = Color::rgba(72, 72, 78, 1.0);
 /// Cached treemap: zoom node, size in whole DIPs, and the leaf rectangles.
 type Leaves = (u32, (i32, i32), Vec<(u32, Rect)>);
 
+/// The treemap as it was drawn, for a zoom node and a size in pixels: it has thousands of tiles,
+/// and the window is drawn again for each move of the pointer.
+type Picture = (u32, (u32, u32), Image);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
     Row(usize),
@@ -67,6 +71,8 @@ pub struct Analysis {
     scroll: f32,
     /// Treemap leaves for (zoom, size in whole DIPs).
     cache: RefCell<Option<Leaves>>,
+    /// The treemap as it was drawn.
+    picture: RefCell<Option<Picture>>,
     st: Styles,
 }
 
@@ -111,6 +117,7 @@ impl Analysis {
             hover: None,
             scroll: 0.0,
             cache: RefCell::new(None),
+            picture: RefCell::new(None),
             st,
         })
     }
@@ -341,7 +348,34 @@ impl Analysis {
         s
     }
 
-    pub fn draw(&self, c: &mut Canvas<'_>, area: Rect) {
+    /// The treemap's tiles, from the top left.
+    fn draw_tiles(&self, c: &mut Canvas<'_>, tree: &Tree, m: Rect) {
+        let leaves = self.leaves(tree, Rect::new(0.0, 0.0, m.w, m.h));
+        for (id, r) in leaves.iter() {
+            if r.w < 0.5 || r.h < 0.5 {
+                continue;
+            }
+            let color = self.color_of(tree, *id);
+            c.fill_rect(*r, color.with_alpha(0.85));
+            if r.w > 3.0 && r.h > 3.0 {
+                // A lighter top-left edge gives each tile a little depth (cushion-like).
+                c.fill_rect(
+                    Rect::new(r.x, r.y, r.w, 1.0),
+                    Color::rgba(255, 255, 255, 0.18),
+                );
+                c.fill_rect(
+                    Rect::new(r.x, r.y, 1.0, r.h),
+                    Color::rgba(255, 255, 255, 0.10),
+                );
+                c.fill_rect(
+                    Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0),
+                    Color::rgba(0, 0, 0, 0.35),
+                );
+            }
+        }
+    }
+
+    pub fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect) {
         let (list, legend, map) = self.split(area);
         let Some(tree) = &self.tree else {
             // Scanning: live counters in a card.
@@ -540,31 +574,36 @@ impl Analysis {
         );
         let m = Self::map_rect(map);
         c.fill_round_rect(m, 8.0, Color::rgba(0, 0, 0, 0.25));
-        c.set_origin(m.x, m.y);
-        let leaves = self.leaves(tree, Rect::new(0.0, 0.0, m.w, m.h));
-        let sel = self.selected;
-        for (id, r) in leaves.iter() {
-            if r.w < 0.5 || r.h < 0.5 {
-                continue;
+        let dpi = c.dpi();
+        let k = dpi / 96.0;
+        let px = |v: f32| (v * k).round().max(1.0);
+        let size = (px(m.w) as u32, px(m.h) as u32);
+        let mut picture = self.picture.borrow_mut();
+        if picture
+            .as_ref()
+            .is_none_or(|p| (p.0, p.1) != (self.zoom, size))
+        {
+            *picture = r
+                .pixels(size.0, size.1, dpi as u32, |c| self.draw_tiles(c, tree, m))
+                .and_then(|p| r.image_from_pixels(&p, 96.0))
+                .ok()
+                .map(|i| (self.zoom, size, i));
+        }
+        match &*picture {
+            Some((_, _, i)) => {
+                // From pixel to pixel.
+                let (x, y) = (px(m.x) / k, px(m.y) / k);
+                let at = Rect::new(x, y, size.0 as f32 / k, size.1 as f32 / k);
+                c.image(i, at, 1.0);
+                c.set_origin(m.x, m.y);
             }
-            let color = self.color_of(tree, *id);
-            c.fill_rect(*r, color.with_alpha(0.85));
-            if r.w > 3.0 && r.h > 3.0 {
-                // A lighter top-left edge gives each tile a little depth (cushion-like).
-                c.fill_rect(
-                    Rect::new(r.x, r.y, r.w, 1.0),
-                    Color::rgba(255, 255, 255, 0.18),
-                );
-                c.fill_rect(
-                    Rect::new(r.x, r.y, 1.0, r.h),
-                    Color::rgba(255, 255, 255, 0.10),
-                );
-                c.fill_rect(
-                    Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0),
-                    Color::rgba(0, 0, 0, 0.35),
-                );
+            None => {
+                c.set_origin(m.x, m.y);
+                self.draw_tiles(c, tree, m);
             }
         }
+        let leaves = self.leaves(tree, Rect::new(0.0, 0.0, m.w, m.h));
+        let sel = self.selected;
         if let Some(s) = sel
             && let Some((_, r)) = leaves.iter().find(|(id, _)| *id == s)
         {

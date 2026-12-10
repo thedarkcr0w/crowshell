@@ -107,10 +107,10 @@ mod tests {
             };
             (0..n).map(one).collect()
         };
-        m.entries = many(5);
+        *m.entries = many(5);
         m.refresh_view();
         assert!(m.scrollbar(SIZE).is_none());
-        m.entries = many(5000);
+        *m.entries = many(5000);
         m.refresh_view();
         let (track, thumb) = m.scrollbar(SIZE).unwrap();
         assert!(thumb.h >= 36.0 && thumb.y == track.y);

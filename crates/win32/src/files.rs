@@ -650,36 +650,35 @@ impl DirReader {
 
 /// Compares names so that "file2" sorts before "file10", as Explorer does.
 pub fn natural(a: &str, b: &str) -> core::cmp::Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    use core::cmp::Ordering;
+    /// A number, without the zeros it begins with, and what comes after it.
+    fn number(s: &[u8]) -> (&[u8], &[u8]) {
+        let end = s.iter().position(|c| !c.is_ascii_digit());
+        let (n, rest) = s.split_at(end.unwrap_or(s.len()));
+        let zeros = n.iter().take_while(|c| **c == b'0').count();
+        (&n[zeros..], rest)
+    }
+    // UTF-8 is in the order of its characters. What both begin with is skipped, but not half
+    // a number.
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    let mut same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    while same > 0 && a[same - 1].is_ascii_digit() {
+        same -= 1;
+    }
+    (a, b) = (&a[same..], &b[same..]);
     loop {
-        match (a.peek(), b.peek()) {
-            (None, None) => return core::cmp::Ordering::Equal,
-            (None, Some(_)) => return core::cmp::Ordering::Less,
-            (Some(_), None) => return core::cmp::Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let take = |it: &mut core::iter::Peekable<core::str::Chars<'_>>| {
-                    let mut n = String::new();
-                    while let Some(c) = it.peek().filter(|c| c.is_ascii_digit()) {
-                        n.push(*c);
-                        it.next();
-                    }
-                    n
-                };
-                let (na, nb) = (take(&mut a), take(&mut b));
-                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
-                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                if o != core::cmp::Ordering::Equal {
+        match (a, b) {
+            ([x, ..], [y, ..]) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let ((na, ra), (nb, rb)) = (number(a), number(b));
+                let o = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+                if o != Ordering::Equal {
                     return o;
                 }
+                (a, b) = (ra, rb);
             }
-            (Some(x), Some(y)) => {
-                let o = x.cmp(y);
-                if o != core::cmp::Ordering::Equal {
-                    return o;
-                }
-                a.next();
-                b.next();
-            }
+            ([x, ra @ ..], [y, rb @ ..]) if x == y => (a, b) = (ra, rb),
+            // The end of one comes first.
+            _ => return a.first().cmp(&b.first()),
         }
     }
 }
@@ -763,6 +762,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn names_are_compared_as_explorer_does() {
+        use core::cmp::Ordering::*;
+        let cases = [
+            ("file2", "file10", Less),
+            ("file10", "file9", Greater),
+            ("12x", "1y", Greater),
+            ("a007", "a7", Equal),
+            ("a007b", "a7a", Greater),
+            ("a", "a1", Less),
+            ("a1", "a1", Equal),
+            ("", "", Equal),
+            ("1", "a", Less),
+            ("x99z", "x99", Greater),
+            ("x100", "x1000", Less),
+            ("\u{e9}2", "\u{e9}10", Less),
+            ("\u{e8}", "\u{1F600}", Less),
+            ("10 20", "10 3", Greater),
+        ];
+        for (a, b, o) in cases {
+            let both = (natural(a, b), natural(b, a));
+            assert_eq!(both, (o, o.reverse()), "{a} {b}");
+        }
+    }
 
     #[test]
     fn known_folders_and_system_drive_exist() {
