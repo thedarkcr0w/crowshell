@@ -69,7 +69,13 @@ pub struct Dropped {
     pub paths: Vec<PathBuf>,
     pub folder: PathBuf,
     pub effect: Effect,
+    /// Where the files were, when they are held elsewhere ([`DropState::hold`]).
+    pub held: Vec<PathBuf>,
 }
+
+/// Gives files that were dropped on a folder other paths, under which they stay when the
+/// program they were dragged from deletes its own.
+pub type Hold = fn(&[PathBuf], &Path, Effect) -> Option<Vec<PathBuf>>;
 
 /// Shared between the window and its drop target (same thread).
 #[derive(Default, Debug)]
@@ -84,6 +90,10 @@ pub struct DropState {
     pub rearranging: Option<PathBuf>,
     /// Where they were dropped, in client pixels.
     pub rearranged: Option<(i32, i32)>,
+    /// For windows that begin to copy after the drop: by then the program that is dragged
+    /// from may have deleted what it offered. Asked before the drop ends, about files that
+    /// are not the shell's own.
+    pub hold: Option<Hold>,
 }
 
 /// Whether two paths are on the same volume (same drive letter or UNC share).
@@ -153,6 +163,25 @@ fn hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
         };
         ReleaseStgMedium(&mut medium);
         paths
+    }
+}
+
+/// Whether a data object is of files as the shell has them (Explorer's, Files'): those are
+/// there to stay. Programs that make files only to be dragged offer their paths, no more.
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/clipboard#cfstr_shellidlist>
+fn of_the_shell(data: &IDataObject) -> bool {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    // SAFETY: a NUL-terminated name; a valid FORMATETC that outlives its call.
+    unsafe {
+        let format = RegisterClipboardFormatW(windows::Win32::UI::Shell::CFSTR_SHELLIDLIST);
+        let fmt = FORMATETC {
+            cfFormat: format as u16,
+            ptd: core::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        data.QueryGetData(&fmt).0 == 0
     }
 }
 
@@ -324,7 +353,18 @@ impl IDropTarget_Impl for Target_Impl {
             }
         }
         if let Some((folder, eff)) = done {
-            let paths = std::mem::take(&mut *self.paths.borrow_mut());
+            let mut paths = std::mem::take(&mut *self.paths.borrow_mut());
+            let mut held = Vec::new();
+            let (hold, own) = {
+                let st = self.state.borrow();
+                (st.hold, st.rearranging.as_ref() == Some(&folder))
+            };
+            if let Some(hold) = hold.filter(|_| !own)
+                && data.as_ref().is_some_and(|d| !of_the_shell(d))
+                && let Some(new) = hold(&paths, &folder, eff)
+            {
+                held = std::mem::replace(&mut paths, new);
+            }
             let mut st = self.state.borrow_mut();
             st.hover = None;
             if eff == Effect::Move && st.rearranging.as_ref() == Some(&folder) {
@@ -334,6 +374,7 @@ impl IDropTarget_Impl for Target_Impl {
                     paths,
                     folder,
                     effect: eff,
+                    held,
                 });
             }
             // We do the move ourselves (an optimized move): tell the source nothing is left
@@ -441,6 +482,29 @@ pub fn drag_files(owner: crate::Hwnd, paths: &[PathBuf]) -> crate::Result<Option
 #[cfg(test)]
 mod tests {
     use super::{Effect, choose};
+
+    /// What tells the shell's files from others.
+    #[test]
+    fn the_shells_files_are_known() {
+        use super::*;
+        use windows::core::PCWSTR;
+        let _com = crate::com::init_sta().unwrap();
+        let w = crate::wide(r"C:\Windows\notepad.exe");
+        let mut pidl: *mut ITEMIDLIST = core::ptr::null_mut();
+        // SAFETY: as in `drag_files`.
+        unsafe {
+            SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).unwrap();
+            let items = SHCreateShellItemArrayFromIDLists(&[pidl as *const _]).unwrap();
+            let data: IDataObject = items.BindToHandler(None, &BHID_DataObject).unwrap();
+            assert!(of_the_shell(&data));
+            assert_eq!(
+                hdrop_paths(&data),
+                [PathBuf::from(r"C:\Windows\notepad.exe")]
+            );
+            CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+        }
+    }
+
     use std::path::{Path, PathBuf};
 
     fn p(s: &str) -> PathBuf {

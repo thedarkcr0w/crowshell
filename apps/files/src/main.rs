@@ -74,6 +74,7 @@ mod analyze;
 mod analyze_view;
 mod archive;
 mod aside;
+mod changes;
 mod deep;
 mod desk;
 mod desk_menu;
@@ -81,6 +82,7 @@ mod desktop;
 mod facts;
 mod fileops;
 mod groups;
+mod held;
 mod import;
 mod listing;
 mod measure;
@@ -3255,6 +3257,10 @@ struct App {
     ),
     /// Things being taken out of an archive, where to, and what for.
     after: Vec<(PathBuf, After)>,
+    /// Files dropped here that their programs may have deleted by now.
+    held: Vec<held::Held>,
+    /// Changes in the folder that is shown.
+    changes: changes::Changes,
     archive_rx: Option<std::sync::mpsc::Receiver<Result<archive::Index, (PathBuf, String)>>>,
     /// Where the last context menu opened (screen pixels).
     menu_at: (i32, i32),
@@ -3303,7 +3309,12 @@ impl App {
             drives_rx: None,
             settled: false,
             ops: None,
-            drop_state: Default::default(),
+            drop_state: std::rc::Rc::new(std::cell::RefCell::new(
+                crow_win32::dragdrop::DropState {
+                    hold: Some(held::hold),
+                    ..Default::default()
+                },
+            )),
             drop_reg: None,
             press: None,
             dragging: false,
@@ -3316,6 +3327,8 @@ impl App {
             desk_menu: Default::default(),
             desk_menu_wanted: false,
             after: Vec::new(),
+            held: Vec::new(),
+            changes: Default::default(),
             archive_rx: None,
             menu_at: (0, 0),
             templates: Vec::new(),
@@ -5161,6 +5174,9 @@ impl App {
         let mut added = false;
         for d in ops.take() {
             added |= d.job.op == fileops::Op::AddTo;
+            if let Some(i) = self.held.iter().position(|h| h.has(&d.job.items)) {
+                self.held.remove(i).let_go();
+            }
             let after = self
                 .after
                 .iter()
@@ -5764,6 +5780,8 @@ impl WindowHandler for App {
                 }
                 let dropped = std::mem::take(&mut self.drop_state.borrow_mut().dropped);
                 for d in dropped {
+                    let moved = held::moves(&d.folder, d.effect);
+                    self.held.extend(held::Held::of(&d.paths, d.held, moved));
                     if phone::is_phone(&d.folder) || archive::inside(&d.folder) {
                         // What is dropped stays where it was.
                         let dest = Some(d.folder);
@@ -5879,8 +5897,10 @@ impl WindowHandler for App {
                 Some(0)
             }
             FOLDER_CHANGED => {
-                win.kill_timer(TIMER_RELOAD);
-                win.set_timer(TIMER_RELOAD, RELOAD_DELAY_MS);
+                if self.changes.wait(std::time::Instant::now()) {
+                    win.kill_timer(TIMER_RELOAD);
+                    win.set_timer(TIMER_RELOAD, RELOAD_DELAY_MS);
+                }
                 Some(0)
             }
             measure::PAINT if self.model.desktop => {
@@ -5954,7 +5974,9 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_RELOAD => {
                 win.kill_timer(TIMER_RELOAD);
+                let began = std::time::Instant::now();
                 self.model.reload();
+                self.changes.looked(began.elapsed());
                 win.invalidate();
                 Some(0)
             }

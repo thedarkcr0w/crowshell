@@ -171,6 +171,10 @@ impl Undo {
             Op::File(FileOp::Copy) | Op::Extract | Op::Compress => {
                 Some(Undo::Copied(d.created.clone()))
             }
+            // They were held for a moment only, and are nowhere else ([`crate::held`]).
+            Op::File(FileOp::Move) if d.job.items.iter().all(|p| crate::archive::is_ours(p)) => {
+                Some(Undo::Copied(d.created.clone()))
+            }
             Op::File(FileOp::Move) => {
                 let mut parents = d.job.items.iter().filter_map(|p| p.parent());
                 let first = parents.next()?.to_path_buf();

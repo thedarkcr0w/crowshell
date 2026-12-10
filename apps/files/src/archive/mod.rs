@@ -800,6 +800,11 @@ fn looking() -> PathBuf {
     std::env::temp_dir().join("CrowShell-archive")
 }
 
+/// Whether something is there.
+pub fn is_ours(p: &Path) -> bool {
+    p.starts_with(looking())
+}
+
 /// A new folder there.
 pub fn place_to_look() -> std::io::Result<PathBuf> {
     let t = std::time::SystemTime::now()

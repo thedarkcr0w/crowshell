@@ -317,6 +317,26 @@ fn end() {
     HUB.changed.notify_all();
 }
 
+/// Whether the program that gave a file its name while it isn't whole ([`PART`]) is still
+/// there: it may be working on it.
+pub fn is_at_work(name: &str) -> bool {
+    let pid = name.strip_prefix('~').and_then(|n| n.split('-').next());
+    let Some(pid) = pid.and_then(|p| u32::from_str_radix(p, 16).ok()) else {
+        return false;
+    };
+    if pid == std::process::id() {
+        return true;
+    }
+    // Another program may have its number by now.
+    let own = std::env::current_exe().ok();
+    let own = own.as_deref().and_then(std::path::Path::file_name);
+    match crow_win32::process::image_path(pid) {
+        Ok(p) => std::path::Path::new(&p).file_name() == own,
+        // There is one, and it doesn't say which.
+        Err(e) => crow_win32::elevation::denied(&e),
+    }
+}
+
 /// Waits until everything that was begun is done.
 pub fn finish() {
     let mut s = HUB.lock();
