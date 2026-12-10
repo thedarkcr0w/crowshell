@@ -144,6 +144,13 @@ impl App {
     pub(crate) fn toggle_preview(&mut self, win: Win) {
         self.model.preview_on = !self.model.preview_on;
         self.model.preview = None;
+        // For the next window, too.
+        self.model.options.preview = self.model.preview_on;
+        if self.remembers
+            && let Err(e) = self.model.options.save()
+        {
+            eprintln!("the preview pane isn't kept: {e}");
+        }
         win.invalidate();
     }
 

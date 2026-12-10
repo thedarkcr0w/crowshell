@@ -473,8 +473,11 @@ struct Styles {
     desk_edit: TextStyle,
 }
 
+/// Text to be drawn. What turns the letters after it around is left out: with it, a program
+/// called "cod\u{202E}fdp.exe" would read "codexe.pdf".
 fn utf16(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+    let turns = |u: &u16| matches!(u, 0x202D | 0x202E);
+    s.encode_utf16().filter(|u| !turns(u)).collect()
 }
 
 struct Model {
@@ -5559,7 +5562,7 @@ impl App {
         }
         if id >= MI_FILTER {
             if let Some(p) = &mut self.model.pick {
-                p.filter = id - MI_FILTER;
+                p.choose_kind(id - MI_FILTER);
                 self.model.refresh_view();
                 self.model.selected = None;
                 win.invalidate();
@@ -7196,12 +7199,17 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            WM_CLOSE if self.remembers => {
+                crow_ui::place::keep(win, CLASS);
+                None
+            }
+            WM_ENDSESSION if self.remembers && m.wparam != 0 => {
+                crow_ui::place::keep(win, CLASS);
+                Some(0)
+            }
             WM_DESTROY => {
                 if !self.model.desktop {
                     self.keep_files(true);
-                }
-                if self.remembers && self.full.is_none() {
-                    spot::Spot::keep(win, self.model.preview_on);
                 }
                 self.drop_reg = None; // revokes the drop target while the window exists
                 win.kill_timer(TIMER_RELOAD);
@@ -7697,24 +7705,14 @@ fn show(class: &str, model: Model, size: (f32, f32)) -> crow_win32::Result<()> {
         }
     };
     // As the last one was, where it was.
-    let spot = match test_area {
-        None if app.model.pick.is_none() => spot::Spot::load(),
-        _ => None,
-    };
-    app.remembers = test_area.is_none() && app.model.pick.is_none();
-    app.model.preview_on = spot.is_some_and(|s| s.preview);
-    let spot = spot.and_then(spot::Spot::now);
+    let remembers = app.model.pick.is_none();
+    app.remembers = remembers;
+    app.model.preview_on = remembers && app.model.options.preview;
     let window = Window::create(&class, &opts, Box::new(app))?;
-    if let Some(r) = spot.map(|s| s.rect) {
-        let win = window.win();
-        win.set_rect_px(r.left, r.top, r.right, r.bottom);
-    }
     match test_area {
         Some(area) => window.show_inactive_in(area),
+        None if remembers => crow_ui::place::show(&window, CLASS),
         None => window.show(),
-    }
-    if spot.is_some_and(|s| s.maximized) {
-        window.win().hwnd().maximize();
     }
     msg::run_message_loop();
     drop(window);
@@ -7887,6 +7885,16 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_read_as_they_are() {
+        let read = |s: &str| String::from_utf16(&utf16(s)).unwrap();
+        assert_eq!(read("cod\u{202E}fdp.exe"), "codfdp.exe");
+        assert_eq!(
+            read("\u{5D0}\u{5D1} \u{1F600}.txt"),
+            "\u{5D0}\u{5D1} \u{1F600}.txt"
+        );
+    }
 
     #[test]
     fn the_folder_shown_is_never_deleted_by_its_own_menu() {

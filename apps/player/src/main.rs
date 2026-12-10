@@ -14,9 +14,10 @@
 //!                                      details|subtitles|small]
 //! ```
 //!
-//! Space plays and pauses, Ctrl+Left and Ctrl+Right change the song, the arrows move in it,
-//! Ctrl+Up and Ctrl+Down the volume, Ctrl+F searches, Ctrl+O opens files. Ctrl+Shift+F, S and N:
-//! faster, slower, normal speed. The button with three dots: speed, sleep timer, subtitles
+//! Space (or Ctrl+P) plays and pauses, Ctrl+S stops, Ctrl+Left (or Ctrl+B) and Ctrl+Right
+//! change the song, the arrows move in it, Ctrl+Up and Ctrl+Down, F8 and F9, or the wheel over
+//! what is playing the volume, F7 mutes, Ctrl+F searches, Ctrl+O opens files. While a film is
+//! seen: F full screen, M mutes. Ctrl+Shift+F, S and N: faster, slower, normal speed. The button with three dots: speed, sleep timer, subtitles
 //! (`.srt` and `.vtt` beside the film, `subtitles.rs`), the film's sound tracks.
 //!
 //! Known gaps: subtitles inside a film's file; covers cannot be changed; the library looks in
@@ -54,6 +55,7 @@ use crow_ui::app::field::Field;
 use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, READY, Ui};
 use crow_ui::menu::Entry;
 use crow_win32::msg::*;
+use crow_win32::process::Only;
 use crow_win32::tags::{self, Tags};
 use crow_win32::transport::{self, Press, Transport};
 use crow_win32::video::{self, Video};
@@ -349,6 +351,10 @@ struct Player {
     /// It stops by itself then, or when this song ends.
     sleep: Option<Instant>,
     stop_after: bool,
+    /// So many in a row could not be played.
+    failures: usize,
+    /// When files were opened last, from elsewhere.
+    opened: Option<Instant>,
     details: Option<Details>,
     /// The song whose details were changed.
     follow: Option<PathBuf>,
@@ -430,6 +436,8 @@ impl Player {
             resume_at: None,
             sleep: None,
             stop_after: false,
+            failures: 0,
+            opened: None,
             details: None,
             follow: None,
         })
@@ -461,6 +469,7 @@ impl Player {
         self.look(cx);
         let files = std::mem::take(&mut self.files);
         if !files.is_empty() {
+            self.opened = Some(Instant::now());
             self.open(&files, cx);
         }
     }
@@ -649,6 +658,7 @@ impl Player {
             return;
         }
         self.queue = songs;
+        self.failures = 0;
         self.arrange(first);
         self.begin(cx);
     }
@@ -659,10 +669,7 @@ impl Player {
         for f in files {
             if f.is_dir() {
                 all.extend(library::files_in(std::slice::from_ref(f)));
-            } else if matches!(
-                f.extension().map(|e| e.to_string_lossy().to_lowercase()),
-                Some(e) if e == "m3u" || e == "m3u8"
-            ) {
+            } else if library::is_list(f) {
                 all.extend(library::read_list(f));
             } else {
                 all.push(f.clone());
@@ -681,6 +688,36 @@ impl Player {
             })
             .collect();
         self.play_all(songs, 0, cx);
+    }
+
+    /// Plays what another start of the Player was asked to. Of several files that were opened
+    /// at once, each comes by itself: they are played one after the other.
+    fn left(&mut self, files: &[PathBuf], cx: &Cx<'_>) {
+        let soon = |t: Instant| t.elapsed() < Duration::from_millis(1500);
+        let more = self.opened.replace(Instant::now()).is_some_and(soon);
+        let plain = |f: &PathBuf| f.is_file() && !library::is_list(f);
+        if !more || self.at.is_none() || !files.iter().all(plain) {
+            return self.open(files, cx);
+        }
+        for f in files {
+            let known = self.songs.iter().find(|s| s.path == *f).cloned();
+            let song = known.unwrap_or_else(|| Rc::new(Song::read(f)));
+            self.add(song, false, cx);
+        }
+    }
+
+    /// What is playing can't be played: on to the next, unless none of them can.
+    fn failed(&mut self, why: String, cx: &Cx<'_>) {
+        self.failures += 1;
+        let next = self.following().filter(|n| Some(*n) != self.at);
+        match next.filter(|_| self.failures < self.order.len()) {
+            Some(n) => {
+                self.at = Some(n);
+                self.begin(cx);
+            }
+            None => self.stop(cx),
+        }
+        self.note = Some(why);
     }
 
     /// Plays the one that is its turn.
@@ -1878,6 +1915,12 @@ impl Player {
             _ if speed(b'F') => self.change_speed(true, cx),
             _ if speed(b'S') => self.change_speed(false, cx),
             _ if speed(b'N') => self.set_speed(1.0, cx),
+            _ if letter(b'P') => self.toggle(cx),
+            _ if letter(b'S') => self.stop(cx),
+            _ if letter(b'B') => self.previous(cx),
+            0x76 => self.clicked(MUTE, cx),                    // F7
+            0x77 => self.set_volume(self.store.volume - 0.05), // F8
+            0x78 => self.set_volume(self.store.volume + 0.05), // F9
             _ if letter(b'O') => self.choose_files(false, cx),
             _ if letter(b'M') => self.set_small(cx),
             _ if letter(b'E') => self.show_panel(Panel::Equalizer),
@@ -1891,6 +1934,38 @@ impl Player {
             k if k == VK_RIGHT.0 && m.ctrl => self.next(false, cx),
             k if k == VK_UP.0 && m.ctrl => self.set_volume(self.store.volume + 0.05),
             k if k == VK_DOWN.0 && m.ctrl => self.set_volume(self.store.volume - 0.05),
+            k if !self.searching
+                && [VK_HOME.0, VK_END.0, VK_PRIOR.0, VK_NEXT.0].contains(&k)
+                && self.view != View::Now =>
+            {
+                let page = (self.list.h / ROW_H).floor().max(1.0);
+                let (last, most) = (
+                    self.rows.len().saturating_sub(1),
+                    (self.tall - self.list.h).max(0.0),
+                );
+                let at = self.selected.unwrap_or(0);
+                let (row, y) = match k {
+                    k if k == VK_HOME.0 => (0, 0.0),
+                    k if k == VK_END.0 => (last, most),
+                    k if k == VK_PRIOR.0 => (
+                        at.saturating_sub(page as usize),
+                        self.scroll - self.list.h * 0.9,
+                    ),
+                    _ => (
+                        (at + page as usize).min(last),
+                        self.scroll + self.list.h * 0.9,
+                    ),
+                };
+                if self.rows.is_empty() {
+                    self.scroll = y.clamp(0.0, most);
+                } else {
+                    self.selected = Some(row);
+                    self.show_selected();
+                    if k == VK_HOME.0 {
+                        self.scroll = 0.0;
+                    }
+                }
+            }
             k if k == VK_RETURN.0 && !self.rows.is_empty() => {
                 let i = self.selected.unwrap_or(0);
                 self.play_all(self.rows.clone(), i, cx);
@@ -2654,6 +2729,10 @@ impl Player {
 }
 
 impl App for Player {
+    fn keeps_place(&self) -> bool {
+        self.small.is_none()
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let size = ui.size();
@@ -2778,6 +2857,11 @@ impl App for Player {
                 let v = self.volume_r;
                 if Rect::new(v.x - 50.0, v.y - 20.0, v.w + 70.0, v.h + 40.0).contains(x, y) {
                     self.set_volume(self.store.volume + notches * 0.03);
+                } else if (self.full.is_some() || self.view == View::Now)
+                    && self.content(cx.size).contains(x, y)
+                {
+                    // Over what is playing.
+                    self.set_volume(self.store.volume + notches * 0.05);
                 } else {
                     let most = (self.tall - self.list.h).max(0.0);
                     self.scroll = (self.scroll - notches * 96.0).clamp(0.0, most);
@@ -2790,6 +2874,18 @@ impl App for Player {
                 }
                 if let Some(f) = &mut self.naming {
                     return f.char(c, cx.win);
+                }
+                // A film is watched: typing is not for finding another.
+                if !self.searching
+                    && self.video.is_some()
+                    && (self.full.is_some() || self.view == View::Now)
+                {
+                    match c {
+                        'f' | 'F' => self.set_full(self.full.is_none(), cx),
+                        'm' | 'M' => self.clicked(MUTE, cx),
+                        _ => return false,
+                    }
+                    return true;
                 }
                 // Typing searches.
                 if !self.searching && !c.is_control() && c != ' ' && !cx.mods.ctrl {
@@ -2906,6 +3002,7 @@ impl Player {
         match m.id {
             M_ENGINE => match engine::Event::of(m.wparam) {
                 Some(engine::Event::WentOn) => {
+                    self.failures = 0;
                     if self.store.repeat != Repeat::One {
                         self.at = self.following();
                     }
@@ -2918,17 +3015,20 @@ impl Player {
                         }
                     }
                 }
-                Some(engine::Event::Ended) => self.next(true, cx),
+                Some(engine::Event::Ended) => {
+                    self.failures = 0;
+                    self.next(true, cx);
+                }
                 Some(engine::Event::Failed) => {
                     let t = self.engine.shared.trouble();
                     let name = self.now().map_or(String::new(), |s| s.title.clone());
-                    self.stop(cx);
-                    self.note = Some(format!("Can't play {name}: {t}"));
+                    self.failed(format!("Can't play {name}: {t}"), cx);
                 }
                 None => return false,
             },
             M_VIDEO => match video::Event::of(m.wparam) {
                 Some(video::Event::Known) => {
+                    self.failures = 0;
                     self.placed = None;
                     if let Some(v) = &self.video {
                         if let Some(at) = self.resume_at.take() {
@@ -2941,8 +3041,7 @@ impl Player {
                 Some(video::Event::Ended) => self.next(true, cx),
                 Some(video::Event::Failed) => {
                     let name = self.now().map_or(String::new(), |s| s.title.clone());
-                    self.stop(cx);
-                    self.note = Some(format!("Windows can't play {name}"));
+                    self.failed(format!("Windows can't play {name}"), cx);
                 }
                 _ => return false,
             },
@@ -2977,7 +3076,7 @@ impl Player {
                 if files.is_empty() {
                     return false;
                 }
-                self.open(&files, cx);
+                self.left(&files, cx);
             }
             _ => return false,
         }
@@ -3130,13 +3229,22 @@ fn main() -> ExitCode {
             .map(|a| std::path::absolute(a).unwrap_or_else(|_| a.into()))
             .collect();
         let checking = std::env::var_os("CROWSHELL_TEST_MONITOR").is_some();
-        if let Some(open) = Hwnd::find_by_class(CLASS).filter(|_| !checking) {
-            if !files.is_empty() && leave(&files).is_ok() {
-                open.post(register(OPEN), 0, 0);
+        // Of several that start at once, the others wait until the first has its window.
+        let mut only = None;
+        for _ in 0..if checking { 0 } else { 100 } {
+            if let Some(open) = Hwnd::find_by_class(CLASS) {
+                if !files.is_empty() && leave(&files).is_ok() {
+                    open.post(register(OPEN), 0, 0);
+                }
+                open.activate();
+                return Ok(());
             }
-            open.activate();
-            return Ok(());
+            only = Only::one("Local\\CrowShell.Player", 100);
+            if only.is_some() {
+                break;
+            }
         }
+        let _only = only;
         let mut p = Player::new(&r)?;
         p.files = files;
         let o = app::Options {

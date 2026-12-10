@@ -193,6 +193,7 @@ pub fn of_keys(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             0xBB | 0x6B => Cmd::Bigger,
             0xBD | 0x6D => Cmd::Smaller,
             0x30 | 0x60 => Cmd::UsualSize,
+            0x2D => Cmd::Copy, // Ctrl+Insert
             0xBC => Cmd::Settings,
             _ => return None,
         },
@@ -208,6 +209,7 @@ pub fn of_keys(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             0xBD | 0x6D => Cmd::SplitDown,
             _ => Cmd::Push(side()?),
         },
+        (false, false, true) if vk == 0x0D => Cmd::Fullscreen,
         (false, false, true) => Cmd::Focus(side()?),
         (true, false, true) => match vk {
             UP => Cmd::PromptUp,

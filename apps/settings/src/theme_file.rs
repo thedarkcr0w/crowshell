@@ -63,8 +63,25 @@ fn text_of(b: &[u8]) -> String {
     }
 }
 
-/// A file or folder named in a theme that is in `dir`.
+/// Whether a path, or where a name is from ("@\\\\pc\\x.dll,-1"), is on another PC. Only to ask
+/// whether something is there signs this user in on that PC, whosever it is: a theme from the
+/// internet must not make that happen.
+fn far(name: &str) -> bool {
+    let n = name.trim_start_matches(['@', '"', ' ']).replace('/', "\\");
+    n.starts_with("\\\\")
+}
+
+/// A file or folder named in a theme that is in `dir`; nothing (a name no file has) for one on
+/// another PC than the theme.
 fn place(name: &str, dir: &Path) -> PathBuf {
+    let p = placed(name, dir);
+    match far(&p.to_string_lossy()) && !p.starts_with(dir) {
+        true => PathBuf::from("?"),
+        false => p,
+    }
+}
+
+fn placed(name: &str, dir: &Path) -> PathBuf {
     let n = name.trim().trim_matches('"');
     let lower = n.to_lowercase();
     let n = if lower.starts_with("%resourcedir%") {
@@ -125,8 +142,10 @@ fn parse(text: &str, dir: &Path, there: &dyn Fn(&Path) -> bool) -> Theme {
         .iter()
         .map(
             |(id, _)| match get("control panel\\cursors", &id.to_lowercase()) {
-                Some(f) => place(f, dir).to_string_lossy().into_owned(),
-                None => String::new(),
+                Some(f) if place(f, dir) != Path::new("?") => {
+                    place(f, dir).to_string_lossy().into_owned()
+                }
+                _ => String::new(),
             },
         )
         .collect();
@@ -201,7 +220,11 @@ pub fn import(from: &Path) -> std::io::Result<Theme> {
     }
     let mut t = parse(&text, &dir, &|p| p.exists());
     t.saver = t.saver.filter(|s| themes::may_bring(s));
-    let name = personalize::resolve_name(&t.name);
+    let resolved = |n: &str| match far(&expand_env(n)) {
+        true => None,
+        false => personalize::resolve_name(n),
+    };
+    let name = resolved(&t.name);
     t.name = name.unwrap_or_default().chars().take(60).collect();
     if t.name.is_empty() {
         t.name = stem.chars().take(60).collect();
@@ -213,7 +236,7 @@ pub fn import(from: &Path) -> std::io::Result<Theme> {
     let store = soundscheme::user();
     let mine = sounds(&text, &dir);
     let scheme = t.sounds.take();
-    let scheme = scheme.and_then(|s| personalize::resolve_name(&s));
+    let scheme = scheme.and_then(|s| resolved(&s));
     t.sounds = match store
         .schemes()
         .into_iter()
@@ -273,6 +296,29 @@ mod tests {
         assert_eq!((t.wall, t.rotation), (Wall::Keep, None));
         let t = parse("nonsense", dir, &|_| true);
         assert!(t.name.is_empty());
+    }
+
+    #[test]
+    fn nothing_is_asked_of_another_pc() {
+        let dir = Path::new(r"C:\themes\x");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let there = |p: &Path| {
+            asked.borrow_mut().push(p.to_path_buf());
+            true
+        };
+        let text = "[Theme]\nDisplayName=@\\\\pc\\x\\y.dll,-1\n\
+            [Control Panel\\Desktop]\nWallpaper=\\\\pc\\x\\a.jpg\n\
+            [Control Panel\\Cursors]\nArrow=//pc/x/a.cur\n\
+            [Slideshow]\nImagesRootPath=%ThemeDir%\\..\\y\n\
+            [boot]\nSCRNSAVE.EXE=\\\\?\\UNC\\pc\\x\\a.scr\n";
+        let t = parse(text, dir, &there);
+        assert!(asked.borrow().iter().all(|p| !far(&p.to_string_lossy())));
+        assert!(far(&t.name));
+        assert!(t.pointers.is_none(), "{:?}", t.pointers);
+        // One that is there itself brings its own.
+        let dir = Path::new(r"\\pc\themes\x");
+        assert_eq!(place(r"%ThemeDir%\a.jpg", dir), dir.join("a.jpg"));
+        assert_eq!(place(r"\\other\a.jpg", dir), Path::new("?"));
     }
 
     #[test]

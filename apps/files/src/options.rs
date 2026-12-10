@@ -133,6 +133,8 @@ pub struct Options {
     pub colored: bool,
     /// Each folder remembers its own view and order.
     pub own_views: bool,
+    /// The preview pane is open.
+    pub preview: bool,
     /// Columns of other widths than they begin with.
     pub widths: Vec<(Sort, f32)>,
 }
@@ -156,6 +158,7 @@ impl Default for Options {
             hide_empty: false,
             colored: false,
             own_views: false,
+            preview: false,
             widths: Vec::new(),
         }
     }
@@ -291,6 +294,7 @@ impl Options {
                     o.columns = names.filter_map(Sort::named).collect();
                     o.columns.retain(|c| *c != Sort::Name);
                 }
+                "preview" => o.preview = v == "yes",
                 "widths" => {
                     for w in v.split(',') {
                         let Some((name, w)) = w.split_once(':') else {
@@ -323,6 +327,9 @@ impl Options {
             group.map_or("", |g| g.1),
             columns.join(", ")
         );
+        if self.preview {
+            t.push_str("preview = yes\n");
+        }
         if !self.widths.is_empty() {
             let all = self.widths.iter();
             let all = all.map(|(c, w)| format!("{}: {w}", c.title()));
@@ -348,6 +355,7 @@ mod tests {
         o.view = ViewMode::Large;
         o.group = Group::Changed;
         o.columns = vec![Sort::Size, Sort::Owner];
+        o.preview = true;
         o.set_width(Sort::Modified, 210.5);
         o.set_width(Sort::Size, 1.0);
         for i in 0..SWITCHES.len() {

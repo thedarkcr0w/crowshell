@@ -21,16 +21,33 @@ use windows::core::{PCWSTR, PWSTR};
 
 /// CrowShell's picture viewer, and what it opens.
 const PHOTOS: &str = "crowshell-photos.exe";
-const PICTURES: [&str; 10] = [
-    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".heic", ".avif",
+const PICTURES: [&str; 26] = [
+    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".heic", ".avif", ".jpe",
+    ".jfif", ".dib", ".ico", ".heif", ".jxr", ".wdp", ".dds", ".jxl", ".cr2", ".cr3", ".nef",
+    ".arw", ".dng", ".orf", ".rw2",
+];
+/// CrowShell's Paint, and what it opens and writes.
+const PAINT: &str = "crowshell-paint.exe";
+const PAINTED: [&str; 9] = [
+    ".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".bmp", ".dib", ".gif", ".tif",
 ];
 
 /// CrowShell's player of music and films.
 const PLAYER: &str = "crowshell-player.exe";
-const SOUNDS: [&str; 16] = [
+const SOUNDS: [&str; 25] = [
     ".mp3", ".m4a", ".aac", ".flac", ".wma", ".wav", ".ogg", ".opus", ".mp4", ".m4v", ".mkv",
-    ".avi", ".wmv", ".mov", ".webm", ".mpg",
+    ".avi", ".wmv", ".mov", ".webm", ".mpg", ".oga", ".mka", ".mpeg", ".m2ts", ".3gp", ".asf",
+    ".m3u", ".m3u8", ".wpl",
 ];
+
+/// CrowShell's Notepad and Write.
+const NOTEPAD: &str = "crowshell-notepad.exe";
+const TEXTS: [&str; 14] = [
+    ".txt", ".log", ".ini", ".cfg", ".conf", ".inf", ".md", ".csv", ".json", ".xml", ".yml",
+    ".yaml", ".nfo", ".srt",
+];
+const WRITE: &str = "crowshell-write.exe";
+const WRITTEN: [&str; 2] = [".rtf", ".txt"];
 
 /// CrowShell's Files shows archives as folders; Windows' own program for them is Explorer.
 const FILES: &str = "crowshell-files.exe";
@@ -94,25 +111,37 @@ fn id_of(h: &IAssocHandler) -> Option<String> {
     take(unsafe { h.GetName() })
 }
 
-/// CrowShell's own program for it, when it is next to this one.
-fn ours(assoc: &str) -> Option<Handler> {
-    let (exe, name) = match assoc {
-        a if PICTURES.contains(&a) => (PHOTOS, "Photos (CrowShell)"),
-        a if SOUNDS.contains(&a) => (PLAYER, "Player (CrowShell)"),
-        a if crate::explorerless::ARCHIVES.contains(&a) => (FILES, "Files (CrowShell)"),
-        a if FONT_FILES.contains(&a) => (FONTS, "Font viewer (CrowShell)"),
-        _ => return None,
-    };
-    let exe = std::env::current_exe().ok()?.parent()?.join(exe);
-    exe.is_file().then(|| Handler {
-        id: exe.to_string_lossy().into_owned(),
-        name: name.into(),
-    })
+/// CrowShell's own programs for it, the one to look at it first.
+fn own(assoc: &str) -> impl Iterator<Item = (&'static str, &'static str)> + use<> {
+    let all: [(&[&str], _, _); 7] = [
+        (&PICTURES, PHOTOS, "Photos (CrowShell)"),
+        (&PAINTED, PAINT, "Paint (CrowShell)"),
+        (&SOUNDS, PLAYER, "Player (CrowShell)"),
+        (&TEXTS, NOTEPAD, "Notepad (CrowShell)"),
+        (&WRITTEN, WRITE, "Write (CrowShell)"),
+        (crate::explorerless::ARCHIVES, FILES, "Files (CrowShell)"),
+        (&FONT_FILES, FONTS, "Font viewer (CrowShell)"),
+    ];
+    let fits = all.map(|(kinds, exe, name)| (kinds.contains(&assoc), exe, name));
+    fits.into_iter().filter(|f| f.0).map(|f| (f.1, f.2))
+}
+
+/// The same, those that are next to this program.
+fn ours(assoc: &str) -> Vec<Handler> {
+    let here = std::env::current_exe().unwrap_or_default();
+    own(assoc)
+        .map(|(exe, name)| (here.with_file_name(exe), name))
+        .filter(|(exe, _)| exe.is_file())
+        .map(|(exe, name)| Handler {
+            id: exe.to_string_lossy().into_owned(),
+            name: name.into(),
+        })
+        .collect()
 }
 
 /// The programs that open `assoc`, CrowShell's first.
 pub fn list(assoc: &str) -> Vec<Handler> {
-    let mut v: Vec<Handler> = ours(assoc).into_iter().collect();
+    let mut v: Vec<Handler> = ours(assoc);
     for h in windows(assoc) {
         // SAFETY: a live interface.
         let (Some(id), Some(name)) = (id_of(&h), take(unsafe { h.GetUIName() })) else {
@@ -148,7 +177,7 @@ pub fn open(target: &str, id: &str) -> crate::Result<()> {
     let is_file = assoc.starts_with('.');
     let program = Path::new(id).is_file();
     // A link, or CrowShell's own program: just told what to open.
-    if program && (!is_file || ours(&assoc).is_some_and(|o| o.id == id)) {
+    if program && (!is_file || ours(&assoc).iter().any(|o| o.id == id)) {
         return crate::shell::run(id, &format!("\"{}\"", target.replace('"', "%22")));
     }
     let h = windows(&assoc)
@@ -231,7 +260,10 @@ pub fn choose(assoc: &str, id: Option<&str>) -> std::io::Result<()> {
 /// didn't work, and Windows is to open it.
 pub(crate) fn open_chosen(target: &str) -> bool {
     // Fonts open in CrowShell's page for them, if nothing else was chosen.
-    let font = |a: &str| ours(a).filter(|_| FONT_FILES.contains(&a)).map(|h| h.id);
+    let font = |a: &str| {
+        let h = ours(a).into_iter().find(|_| FONT_FILES.contains(&a))?;
+        Some(h.id)
+    };
     let id = assoc_of(target).and_then(|a| chosen(&a).or_else(|| font(&a)));
     let Some(id) = id else {
         return false;
@@ -257,6 +289,15 @@ mod tests {
         assert_eq!(of("notepad.exe"), None);
         assert_eq!(of("shell:AppsFolder\\x.y"), None);
         assert_eq!(of(r"C:\folder"), None);
+    }
+
+    #[test]
+    fn our_own_programs() {
+        let of = |a: &str| own(a).map(|(exe, _)| exe).collect::<Vec<_>>();
+        assert_eq!(of(".png"), [PHOTOS, PAINT]);
+        assert_eq!(of(".txt"), [NOTEPAD, WRITE]);
+        assert_eq!(of(".wpl"), [PLAYER]);
+        assert!(of(".docx").is_empty());
     }
 
     #[test]

@@ -224,7 +224,7 @@ impl Styles {
 }
 
 fn utf16(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+    crate::utf16(s)
 }
 
 fn date(ft: Option<u64>) -> Option<Vec<u16>> {

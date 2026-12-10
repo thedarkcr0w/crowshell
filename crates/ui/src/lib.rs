@@ -17,6 +17,7 @@ pub mod field;
 pub mod glass;
 pub mod kit;
 pub mod menu;
+pub mod place;
 pub mod print;
 pub mod screens;
 pub mod table;

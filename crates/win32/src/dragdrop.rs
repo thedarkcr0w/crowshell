@@ -171,6 +171,11 @@ fn hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
         let Ok(mut medium) = data.GetData(&fmt) else {
             return Vec::new();
         };
+        // What was asked for; a program may give another kind all the same.
+        if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+            ReleaseStgMedium(&mut medium);
+            return Vec::new();
+        }
         let mem = medium.u.hGlobal;
         let n = GlobalSize(mem);
         let p = GlobalLock(mem) as *const u8;

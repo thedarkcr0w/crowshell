@@ -680,10 +680,7 @@ pub const HELPER: &str = "--admin-helper";
 impl Helper {
     /// Windows asks the user. Fails when they say no.
     pub fn start() -> crate::Result<Self> {
-        use std::hash::{BuildHasher, Hasher};
-        // Nobody else knows the name.
-        let random = std::hash::RandomState::new().build_hasher().finish();
-        let name = format!(r"\\.\pipe\crowshell-{}-{random:x}", std::process::id());
+        let name = new_name();
         let pipe = make_pipe(&name)?;
         let exe = crate::elevated::this()?;
         let process = run_as_admin(&exe, &format!("{HELPER} {name}"))?;
@@ -709,16 +706,38 @@ impl Helper {
     }
 }
 
+/// A pipe's name that nobody else knows, which says whose it is.
+fn new_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::hash::RandomState::new().build_hasher().finish();
+    format!(r"\\.\pipe\crowshell-{}-{random:x}", std::process::id())
+}
+
+/// The process whose pipe has such a name.
+fn maker(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(r"\\.\pipe\crowshell-")?;
+    let (pid, random) = rest.split_once('-')?;
+    let fits = !random.is_empty() && random.bytes().all(|b| b.is_ascii_hexdigit());
+    pid.parse().ok().filter(|_| fits)
+}
+
 /// The helper itself: does the steps that arrive, until the pipe closes.
 pub fn help(name: &str) -> std::io::Result<()> {
     use std::io::{BufRead, BufReader, Write};
-    if !name.starts_with(r"\\.\pipe\crowshell-") {
-        return Err(std::io::Error::other("not one of ours"));
-    }
+    use std::os::windows::fs::OpenOptionsExt;
+    let not_ours = || std::io::Error::other("not one of ours");
+    let pid = maker(name).ok_or_else(not_ours)?;
     let pipe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        // The other end may know who we are, but not act as us.
+        .security_qos_flags(windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION.0)
         .open(name)?;
+    // What another program made of the same name, when that of the one that started us was
+    // gone, has nothing to say here.
+    if !crate::elevated::made_by(&pipe, pid) {
+        return Err(not_ours());
+    }
     let mut out = pipe.try_clone()?;
     for line in BufReader::new(pipe).lines() {
         let code = match Step::parse(&line?) {
@@ -1051,8 +1070,23 @@ mod tests {
     #[test]
     fn helper_does_steps() {
         let d = temp("helper");
-        let name = format!(r"\\.\pipe\crowshell-test-{}", std::process::id());
+        let name = new_name();
         let pipe = make_pipe(&name).unwrap();
+        // It doesn't listen to another's.
+        let me = std::process::id();
+        assert_eq!(maker(&name), Some(me));
+        for odd in [
+            "",
+            r"C:\a-1-2",
+            r"\\.\pipe\crowshell-x-1",
+            r"\\.\pipe\crowshell-1-\..\x",
+        ] {
+            assert_eq!(maker(odd), None, "{odd}");
+        }
+        let another = format!(r"\\.\pipe\crowshell-{}-{me:x}", me + 4);
+        let theirs = make_pipe(&another).unwrap();
+        assert!(help(&another).is_err());
+        drop(theirs);
         let helper = std::thread::spawn(move || help(&name));
         use std::os::windows::io::AsRawHandle;
         // SAFETY: a live pipe.

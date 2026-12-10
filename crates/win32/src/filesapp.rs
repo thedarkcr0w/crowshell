@@ -80,6 +80,11 @@ pub fn properties(paths: &[PathBuf]) -> std::io::Result<()> {
     c.spawn().map(drop)
 }
 
+/// Shows a file in its folder, selected.
+pub fn show(file: &Path) -> std::io::Result<()> {
+    files()?.arg("--select").arg(file).spawn().map(drop)
+}
+
 /// Asks what to open a file with.
 pub fn open_with(file: &Path) -> std::io::Result<()> {
     files()?.arg("--open-with").arg(file).spawn().map(drop)

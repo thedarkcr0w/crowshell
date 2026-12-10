@@ -132,7 +132,21 @@ pub fn resolve(text: &str, here: &Path) -> Option<To> {
     if args.is_empty() && ["cmd", "powershell", "pwsh", "bash", "wsl"].contains(&name) {
         return Some(To::Terminal(name.into()));
     }
-    Some(To::Run(program, args))
+    Some(To::Run(windows_own(&program).unwrap_or(program), args))
+}
+
+/// Windows' program of a name, by its full path: not one of that name in the folder that is
+/// shown.
+fn windows_own(name: &str) -> Option<String> {
+    if name.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let file = match name.contains('.') {
+        true => name.to_string(),
+        false => format!("{name}.exe"),
+    };
+    let p = crow_win32::elevated::system32(&file);
+    Path::new(&p).is_file().then_some(p)
 }
 
 /// The rest of the folder's name whose beginning was typed: "ndows" for "C:\Wi". Only of
@@ -195,10 +209,14 @@ mod tests {
             to("PowerShell.exe"),
             Some(To::Terminal("powershell".into()))
         );
-        assert_eq!(
-            to("cmd /k dir"),
-            Some(To::Run("cmd".into(), "/k dir".into()))
-        );
+        assert_eq!(to("no-such-program /x y"), {
+            Some(To::Run("no-such-program".into(), "/x y".into()))
+        });
+        // Windows' own, whatever else is in the folder.
+        let Some(To::Run(p, args)) = to("cmd /k dir") else {
+            panic!("it is a program");
+        };
+        assert!(p.to_lowercase().ends_with(r"\system32\cmd.exe") && args == "/k dir");
         assert_eq!(to("www.x.org"), Some(To::Open("https://www.x.org".into())));
         assert_eq!(
             to("https://x.org/a b"),

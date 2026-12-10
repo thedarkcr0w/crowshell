@@ -71,7 +71,7 @@ pub struct Analysis {
 }
 
 fn utf16(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+    crate::utf16(s)
 }
 
 impl Analysis {
