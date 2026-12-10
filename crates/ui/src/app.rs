@@ -735,12 +735,7 @@ impl<A: App> WindowHandler for Host<A> {
                 self.tell(win, Ev::Start);
             }
             WM_GETMINMAXINFO => {
-                let d = win.dpi();
-                let (w, h) = (dpi::to_px(self.min.0, d), dpi::to_px(self.min.1, d));
-                // On a small display, what there is of it.
-                let room = crow_win32::monitor::of_window(win.hwnd());
-                let (mw, mh) = room.map_or((w, h), |m| (m.work.width(), m.work.height()));
-                m.set_min_size(w.min(mw), h.min(mh));
+                crate::caption::least(win, &m, self.min);
                 return None;
             }
             WM_ERASEBKGND => return Some(1),

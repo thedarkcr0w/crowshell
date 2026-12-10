@@ -40,6 +40,16 @@ impl Button {
     }
 }
 
+/// Answers a `WM_GETMINMAXINFO`: the window gets no smaller than this (DIPs), or than its
+/// display.
+pub fn least(win: Win, m: &Msg, (w, h): (f32, f32)) {
+    let d = win.dpi();
+    let (w, h) = (dpi::to_px(w, d), dpi::to_px(h, d));
+    let room = crow_win32::monitor::of_window(win.hwnd());
+    let (mw, mh) = room.map_or((w, h), |m| (m.work.width(), m.work.height()));
+    m.set_min_size(w.min(mw), h.min(mh));
+}
+
 pub struct Caption {
     glyph: TextStyle,
     hover: Option<Button>,

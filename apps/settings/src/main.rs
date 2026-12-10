@@ -197,6 +197,8 @@ const CHECK_CLASS: &str = "CrowShell.Check.Settings";
 const WORD: &str = "settings";
 const DOCK_CLASS: &str = "CrowShell.Dock";
 
+/// The window is no smaller.
+const LEAST: (f32, f32) = (800.0, 460.0);
 const SIDEBAR_W: f32 = 220.0;
 const PAD: f32 = 28.0;
 const ROW_H: f32 = 68.0;
@@ -1603,6 +1605,10 @@ impl WindowHandler for App {
                     None => win.paint(|| ()),
                 }
                 Some(0)
+            }
+            WM_GETMINMAXINFO => {
+                crow_ui::caption::least(win, &m, LEAST);
+                None
             }
             WM_SIZE if m.wparam == SIZE_MINIMIZED => {
                 if let Some(s) = &mut self.surface {

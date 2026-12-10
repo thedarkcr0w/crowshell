@@ -389,7 +389,11 @@ impl DisplayPage {
         y = after + GAP;
 
         let orient_row = Rect::new(area.x, y, area.w, ROW_H);
-        let widths = [92.0, 82.0, 142.0, 128.0];
+        // In a small window the text of the row gets its share.
+        let widths = match area.w < 620.0 {
+            true => [78.0, 62.0, 124.0, 108.0],
+            false => [92.0, 82.0, 142.0, 128.0],
+        };
         let total: f32 = widths.iter().sum::<f32>() + 3.0 * 4.0;
         let mut x = orient_row.right() - 14.0 - total;
         let orient_pills = Orientation::ALL

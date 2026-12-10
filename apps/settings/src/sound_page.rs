@@ -187,12 +187,10 @@ impl SoundPage {
     }
 
     fn slider(row: Rect) -> Rect {
-        Rect::new(
-            row.right() - 64.0 - 52.0 - 220.0,
-            row.y + ROW_H / 2.0 - 3.0,
-            220.0,
-            6.0,
-        )
+        // In a small window the name gets its share.
+        let w = (row.w - 384.0).clamp(80.0, 220.0);
+        let x = row.right() - 64.0 - 52.0 - w;
+        Rect::new(x, row.y + ROW_H / 2.0 - 3.0, w, 6.0)
     }
 
     fn make_default(row: Rect) -> Rect {

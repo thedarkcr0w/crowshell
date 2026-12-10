@@ -74,7 +74,10 @@ pub fn next<T: Copy + PartialEq>(
         let i = if back { i.checked_sub(1)? } else { i + 1 };
         return stops.get(i).copied();
     }
-    let after = |r: &Rect| (r.y, r.x) >= (at.y - 1.0, at.x);
+    let after = |r: &Rect| match (r.y - at.y).abs() < 1.0 {
+        true => r.x >= at.x, // in the same row
+        false => r.y > at.y,
+    };
     match back {
         true => stops.iter().rev().find(|s| !after(&s.1)).copied(),
         false => stops.iter().find(|s| after(&s.1)).copied(),
