@@ -54,9 +54,9 @@ const LINES: usize = 5;
 enum Reply {
     Kids(Key, Result<Vec<Child>, Note>),
     Values(Key, Result<Vec<Value>, Note>),
-    /// Something changed: say so and read the key (and the keys in it) again. `then` is the
-    /// key to go to.
-    Done(Note, Option<Key>),
+    /// Something changed: say so and read the key (and the keys in it) again. Then the key it
+    /// was asked for in, and the one to go to.
+    Done(Note, Option<(Key, Key)>),
     Size(Key, usize, usize),
     /// Of search number `.0`.
     Found(u64, Vec<Found>),
@@ -99,7 +99,7 @@ pub struct Registry {
     table: Table,
     area: Rect,
     /// Select this value when the values arrive.
-    wanted: Option<String>,
+    wanted: Option<(Key, String)>,
     /// Scroll to the selected value.
     reveal: bool,
     address: Field,
@@ -132,6 +132,19 @@ fn value_name(v: &Value) -> &str {
     } else {
         &v.name
     }
+}
+
+/// Whether `key` is `up`, or somewhere in it.
+fn within(key: &Key, up: &Key) -> bool {
+    key == up
+        || key.root == up.root
+            && (up.path.is_empty() || key.path.starts_with(&format!("{}\\", up.path)))
+}
+
+/// Whether what was asked for in `from`, and is in `to` now, is shown: not when the user is
+/// somewhere else meanwhile, unless that went with it.
+fn follows(current: &Key, from: &Key, to: &Key) -> bool {
+    current == from || within(current, from) && !within(to, from)
 }
 
 /// A name that can be a file's.
@@ -366,14 +379,14 @@ impl Registry {
             Some(key) => {
                 self.focus = Focus::Search;
                 // Whether it is there, before everything closes for it.
-                let k = key.clone();
+                let (k, from) = (key.clone(), self.current.clone());
                 self.worker.run(win, move |send| {
                     let k = registry::spelled(&k);
                     send(match registry::values(&k) {
                         Err(e) if !crow_win32::elevation::denied(&e) => {
                             Reply::Missing(format!("There is no key {k}."))
                         }
-                        _ => Reply::Done(Note::Info(String::new()), Some(k)),
+                        _ => Reply::Done(Note::Info(String::new()), Some((from, k))),
                     });
                 });
             }
@@ -505,6 +518,8 @@ impl Registry {
         go: Option<Key>,
         f: impl FnOnce(&dyn Fn(Reply)) -> crow_win32::Result<()> + Send + 'static,
     ) {
+        let from = self.current.clone();
+        let go = go.map(|to| (from, to));
         self.worker.act(win, move |send| match f(send) {
             Ok(()) => send(Reply::Done(Note::Info(did), go)),
             Err(e) => send(Reply::Done(Note::failed(could_not, &e), None)),
@@ -515,7 +530,7 @@ impl Registry {
     fn write(&mut self, win: Option<Win>, v: Value) {
         let key = self.current.clone();
         let shown = value_name(&v).to_string();
-        self.wanted = Some(v.name.clone());
+        self.wanted = Some((key.clone(), v.name.clone()));
         let did = format!("Saved {shown}.");
         self.change(
             win,
@@ -601,7 +616,7 @@ impl Registry {
                 if name == from || name.is_empty() {
                     return;
                 }
-                self.wanted = Some(name.clone());
+                self.wanted = Some((key.clone(), name.clone()));
                 self.card = None;
                 self.focus = Focus::Search;
                 let did = format!("It is called {name} now.");
@@ -671,7 +686,7 @@ impl Registry {
             match registry::delete_key(&key) {
                 Ok(()) => {
                     let m = format!("Deleted {}. A copy is in {}", key.name(), kept.display());
-                    send(Reply::Done(Note::Info(m), parent));
+                    send(Reply::Done(Note::Info(m), parent.map(|p| (key, p))));
                 }
                 Err(e) => {
                     // Parts of it may be gone, so the copy stays.
@@ -707,7 +722,7 @@ impl Registry {
             return;
         };
         self.card = None;
-        self.wanted = was.as_ref().map(|v| v.name.clone());
+        self.wanted = was.as_ref().map(|v| (key.clone(), v.name.clone()));
         let did = "The value is as it was.".to_string();
         let go = Some(key.clone());
         self.change(win, did, "Can't take it back", go, move |_| match was {
@@ -780,7 +795,7 @@ impl Registry {
         if leave {
             self.close_results();
         }
-        self.wanted = f.value.map(|v| v.name);
+        self.wanted = f.value.map(|v| (f.key.clone(), v.name));
         self.go(f.key, win);
     }
 
@@ -976,7 +991,7 @@ impl Tool for Registry {
                 Reply::Values(_, Ok(values)) => {
                     self.values = values;
                     self.fill();
-                    if let Some(w) = self.wanted.take() {
+                    if let Some((_, w)) = self.wanted.take_if(|w| w.0 == self.current) {
                         let there = self.values.iter().find(|v| v.name.eq_ignore_ascii_case(&w));
                         self.table.selected = there.map(|v| format!("v:{}", v.name));
                         self.reveal = true;
@@ -995,17 +1010,21 @@ impl Tool for Registry {
                     if note != Note::Info(String::new()) {
                         self.note = Some(note);
                     }
-                    if let Some(key) = go {
+                    if let Some((from, key)) = go {
                         // What is in the keys above may be different now.
                         let mut k = Some(key.clone());
                         while let Some(up) = k {
                             self.asked.remove(&up);
+                            if self.open.contains(&up) {
+                                self.read_kids(&up, win);
+                            }
                             k = up.parent();
                         }
-                        if self.open.contains(&key) {
-                            self.read_kids(&key, win);
+                        if follows(&self.current, &from, &key) {
+                            self.go(key, win);
+                        } else if self.current == key {
+                            self.read_values(win);
                         }
-                        self.go(key, win);
                     }
                 }
                 Reply::Size(key, keys, values) => self.size = Some((key, keys, values)),
@@ -1455,7 +1474,7 @@ impl Tool for Registry {
                 self.start_search(None);
             }
             Err(_) => {
-                self.wanted = Some("UserPreferencesMask".into());
+                self.wanted = Some((self.current.clone(), "UserPreferencesMask".into()));
                 let key = Key::new(Root::CurrentUser, r"Control Panel\Desktop");
                 self.go(key, None);
             }
@@ -1597,6 +1616,20 @@ mod tests {
     }
 
     /// Everything that changes something, in a key of its own that is deleted.
+    #[test]
+    fn what_changed_is_shown_where_the_user_still_is() {
+        let key = |p| Key::new(Root::CurrentUser, p);
+        let (a, b, ab, c) = (key("A"), key(r"A\B"), key(r"A\B\C"), key("Ab"));
+        // A value was saved in A.
+        assert!(follows(&a, &a, &a));
+        assert!(!follows(&b, &a, &a) && !follows(&c, &a, &a));
+        // A\B was made in A.
+        assert!(follows(&a, &a, &b) && !follows(&c, &a, &b));
+        // A\B was deleted, and with it what is in it.
+        assert!(follows(&b, &b, &a) && follows(&ab, &b, &a));
+        assert!(!follows(&a, &b, &a) && !follows(&c, &b, &a));
+    }
+
     #[test]
     fn a_key_from_beginning_to_end() {
         let _com = crow_win32::com::init_sta();

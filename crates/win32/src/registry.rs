@@ -15,10 +15,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
     HKEY_USERS, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_BINARY, REG_DWORD, REG_DWORD_BIG_ENDIAN,
-    REG_EXPAND_SZ, REG_LINK, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SAM_FLAGS,
-    REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
-    RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegRenameKey,
-    RegSetValueExW,
+    REG_EXPAND_SZ, REG_LINK, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_OPTION_OPEN_LINK,
+    REG_QWORD, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+    RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+    RegQueryValueExW, RegRenameKey, RegSetValueExW,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -89,12 +89,17 @@ impl Key {
     /// Reads "HKLM\Software", "Computer\HKEY_CURRENT_USER\..." and the like, also with
     /// quotes, brackets and slashes around and in it.
     pub fn parse(s: &str) -> Option<Self> {
-        let s = s.trim().trim_matches(['"', '[', ']']).replace('/', "\\");
+        let s = s.trim().trim_matches(['"', '[', ']']);
+        // A slash may be in a key's name: it only parts them where nothing else does.
+        Self::parted(s).or_else(|| Self::parted(&s.replace('/', "\\")))
+    }
+
+    fn parted(s: &str) -> Option<Self> {
         let s = s.trim_matches('\\');
         let first = s.split('\\').next()?;
         let rest = s[first.len()..].trim_matches('\\');
         if first.eq_ignore_ascii_case("computer") {
-            return Self::parse(rest);
+            return Self::parted(rest);
         }
         let first = first.trim_end_matches(':'); // PowerShell's HKLM:\
         let root = Root::ALL.into_iter().find(|r| {
@@ -391,6 +396,46 @@ fn open(root: HKEY, path: &str, rights: REG_SAM_FLAGS) -> crate::Result<Open> {
     Ok(Open(h))
 }
 
+/// A key in an open one, or `None` when it is only a link to another key.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regopenkeyexw>
+fn open_own(h: &Open, name: &str, rights: REG_SAM_FLAGS) -> crate::Result<Option<Open>> {
+    let w = crate::wide(name);
+    let mut k = HKEY::default();
+    // SAFETY: an open key, a NUL-terminated name and an out-pointer that outlive the call.
+    check(unsafe {
+        RegOpenKeyExW(
+            h.0,
+            PCWSTR(w.as_ptr()),
+            Some(REG_OPTION_OPEN_LINK.0),
+            rights,
+            &mut k,
+        )
+    })?;
+    let k = Open(k);
+    let mut kind = REG_VALUE_TYPE::default();
+    // SAFETY: an open key, a NUL-terminated name and an out-pointer that outlive the call.
+    let r = unsafe {
+        RegQueryValueExW(
+            k.0,
+            windows::core::w!("SymbolicLinkValue"),
+            None,
+            Some(&mut kind),
+            None,
+            None,
+        )
+    };
+    Ok((r != ERROR_SUCCESS || kind != REG_LINK).then_some(k))
+}
+
+/// Whether there is a link to another key below one.
+fn holds_link(h: &Open, depth: usize) -> bool {
+    h.keys().iter().any(|n| match open_own(h, n, KEY_READ) {
+        Ok(Some(k)) => depth < 100 && holds_link(&k, depth + 1),
+        Ok(None) => true,
+        Err(_) => false, // it can't be deleted either
+    })
+}
+
 impl Open {
     /// How many keys, how many values, the longest value name (characters) and data (bytes).
     fn counts(&self) -> crate::Result<(u32, u32, u32, u32)> {
@@ -651,6 +696,13 @@ pub fn delete_key(key: &Key) -> crate::Result<()> {
     let parent = key.parent().ok_or_else(|| not_found().unwrap_err())?;
     let rights = KEY_READ | KEY_WRITE;
     let h = open(parent.root.raw(), &parent.path, rights)?;
+    // Windows doesn't say whether it stops at a link, or empties the key it leads to.
+    if open_own(&h, key.name(), KEY_READ)?.is_none_or(|k| holds_link(&k, 0)) {
+        return Err(crate::Error::new(
+            E_INVALIDARG,
+            "There is a link to another key in it, which could be emptied too.",
+        ));
+    }
     let w = crate::wide(key.name());
     // SAFETY: an open key and a NUL-terminated name.
     check(unsafe { RegDeleteTreeW(h.0, PCWSTR(w.as_ptr())) })
@@ -818,10 +870,11 @@ pub fn export(key: &Key) -> crate::Result<String> {
         }
         out.push_str("\r\n");
         for name in h.keys() {
-            if depth < 100
-                && let Ok(k) = open(h.0, &name, KEY_READ)
-            {
-                walk(&k, &key.child(&name), out, depth + 1);
+            // What a link leads to is another key's; a file that had it would write it there.
+            match open_own(h, &name, KEY_READ) {
+                Ok(Some(k)) if depth < 100 => walk(&k, &key.child(&name), out, depth + 1),
+                Ok(None) => out.push_str(&format!("; {name} is a link to another key\r\n\r\n")),
+                _ => {}
             }
         }
     }
@@ -850,6 +903,14 @@ mod tests {
         assert_eq!(k(r"hklm:\SOFTWARE\\Microsoft\"), hklm);
         assert_eq!(k(r"Computer\HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft"), hklm);
         assert_eq!(k(r"[HKEY_LOCAL_MACHINE/SOFTWARE/Microsoft]"), hklm);
+        assert_eq!(k("Computer/HKLM/SOFTWARE/Microsoft"), hklm);
+        // As the address bar itself writes it.
+        for slash in [
+            r"HKEY_CLASSES_ROOT\MIME\Database\Content Type\text/html",
+            r"HKEY_CLASSES_ROOT\a/b",
+        ] {
+            assert_eq!(k(slash).as_deref(), Some(slash));
+        }
         assert_eq!(k("HKCU").as_deref(), Some("HKEY_CURRENT_USER"));
         assert_eq!(k("nonsense"), None);
         assert_eq!(k(""), None);
@@ -858,6 +919,20 @@ mod tests {
         assert_eq!(key.parent().unwrap().path, "A");
         assert!(!key.essential());
         assert!(key.parent().unwrap().essential());
+    }
+
+    #[test]
+    fn links_are_told_from_keys() {
+        // Only reads: CurrentControlSet is a link to one of the sets beside it.
+        let h = open(HKEY_LOCAL_MACHINE, "SYSTEM", KEY_READ).unwrap();
+        assert!(
+            open_own(&h, "CurrentControlSet", KEY_READ)
+                .unwrap()
+                .is_none()
+        );
+        let set = open_own(&h, "ControlSet001", KEY_READ).unwrap();
+        assert!(set.is_some_and(|k| !k.keys().is_empty()));
+        assert!(open_own(&h, "No such key", KEY_READ).is_err());
     }
 
     #[test]
