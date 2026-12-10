@@ -3319,7 +3319,9 @@ impl WindowHandler for App {
                 };
                 let preview_before = previewed(&self.dock, &self.preview_for);
                 let fg_before = self.dock.list.foreground;
-                self.follow_window_drag(win, &events);
+                if self.measure.is_none() {
+                    self.follow_window_drag(win, &events);
+                }
                 if self.explorer && self.explorer_tray.is_some_and(|h| !h.is_window()) {
                     self.explorer_tray = None;
                     win.set_timer(TIMER_SHELL, SHELL_MS);
