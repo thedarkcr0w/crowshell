@@ -235,17 +235,20 @@ fn clean_kind(k: Kind) -> Cleaned {
 
 /// Bytes of the files under `dir` (links and junctions are not followed).
 pub fn folder_size(dir: &Path) -> u64 {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    read.flatten()
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_symlink() => 0,
-            Ok(t) if t.is_dir() => folder_size(&e.path()),
-            Ok(_) => e.metadata().map(|m| m.len()).unwrap_or(0),
-            Err(_) => 0,
-        })
-        .sum()
+    let mut size = 0;
+    // Not by calling itself: folders can be nested deeper than a thread has room for.
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(d) = left.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_symlink() => {}
+                Ok(t) if t.is_dir() => left.push(e.path()),
+                Ok(_) => size += e.metadata().map(|m| m.len()).unwrap_or(0),
+                Err(_) => {}
+            }
+        }
+    }
+    size
 }
 
 /// Deletes the files under `dir` made and last written before `cutoff` (all of them with `None`),
@@ -253,20 +256,26 @@ pub fn folder_size(dir: &Path) -> u64 {
 /// itself stays. Never follows links or junctions.
 pub fn clean(dir: &Path, cutoff: Option<SystemTime>) -> Cleaned {
     let mut c = Cleaned::default();
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return c;
-    };
-    for e in read.flatten() {
+    let mut left = vec![dir.to_path_buf()];
+    // Every folder after the one it is in.
+    let mut folders = Vec::new();
+    while let Some(d) = left.pop() {
+        clean_one(&d, cutoff, &mut c, &mut left);
+        folders.push(d);
+    }
+    for d in folders.iter().skip(1).rev() {
+        let _ = std::fs::remove_dir(d); // only succeeds when empty
+    }
+    c
+}
+
+/// Deletes the files right in `dir`; the folders in it are noted in `left`.
+fn clean_one(dir: &Path, cutoff: Option<SystemTime>, c: &mut Cleaned, left: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = e.path();
         match e.file_type() {
             Ok(t) if t.is_symlink() => {}
-            Ok(t) if t.is_dir() => {
-                let sub = clean(&path, cutoff);
-                c.files += sub.files;
-                c.bytes += sub.bytes;
-                c.kept += sub.kept;
-                let _ = std::fs::remove_dir(&path); // only succeeds when empty
-            }
+            Ok(t) if t.is_dir() => left.push(path),
             Ok(_) => {
                 let Ok(meta) = e.metadata() else {
                     c.kept += 1;
@@ -290,7 +299,6 @@ pub fn clean(dir: &Path, cutoff: Option<SystemTime>) -> Cleaned {
             Err(_) => c.kept += 1,
         }
     }
-    c
 }
 
 fn measure(k: Kind) -> Option<u64> {
@@ -816,6 +824,21 @@ mod tests {
         let gone = clean(&root, Some(SystemTime::now() + Duration::from_secs(60)));
         assert_eq!((gone.files, gone.bytes, gone.kept), (2, 8, 0));
         assert!(!root.join("sub").exists() && root.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folders_may_be_nested_deeply() {
+        let root = std::env::temp_dir().join(format!("crow-deep-{}", std::process::id()));
+        let deep = (0..200).fold(root.clone(), |d, _| d.join("d"));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("a.tmp"), b"12345").unwrap();
+        // With little room on the stack, as if there were many more.
+        let dir = root.clone();
+        let t = std::thread::Builder::new().stack_size(128 * 1024);
+        let t = t.spawn(move || (folder_size(&dir), clean(&dir, None).files));
+        assert_eq!(t.unwrap().join().unwrap(), (5, 1));
+        assert!(root.exists() && !root.join("d").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
