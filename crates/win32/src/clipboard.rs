@@ -10,6 +10,49 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 
 use crate::Win;
 
+/// Opens the clipboard. Another program may have it for a moment (the one that copied last,
+/// or one that reads along what is copied), so that is not the end of it right away.
+fn open(owner: Option<windows::Win32::Foundation::HWND>) -> crate::Result<()> {
+    let mut tries = 0;
+    loop {
+        // SAFETY: a window of ours, or none.
+        match unsafe { OpenClipboard(owner) } {
+            Err(_) if tries < 12 => tries += 1,
+            r => return r,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+}
+
+/// Puts the same thing on the clipboard in several formats, owned by `win`.
+fn set_all(win: Win, blocks: &[(u32, &[u8])]) -> crate::Result<()> {
+    open(Some(win.hwnd().raw()))?;
+    // SAFETY: the clipboard is closed on every path; each block is handed to the clipboard
+    // (which then owns it) or freed here.
+    unsafe {
+        let result = (|| {
+            EmptyClipboard()?;
+            for (format, bytes) in blocks {
+                let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+                let p = GlobalLock(mem) as *mut u8;
+                if p.is_null() {
+                    let _ = GlobalFree(Some(mem));
+                    return Err(crate::Error::from_thread());
+                }
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                let _ = GlobalUnlock(mem);
+                if let Err(e) = SetClipboardData(*format, Some(HANDLE(mem.0))) {
+                    let _ = GlobalFree(Some(mem));
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
 /// Replaces the clipboard contents with `text`, owned by `win`.
 pub fn set_text(win: Win, text: &str) -> crate::Result<()> {
     let units: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
@@ -17,7 +60,7 @@ pub fn set_text(win: Win, text: &str) -> crate::Result<()> {
     // SAFETY: the clipboard is opened and closed on every path below; the global block is either
     // handed to the clipboard (which then owns it) or freed here.
     unsafe {
-        OpenClipboard(Some(win.hwnd().raw()))?;
+        open(Some(win.hwnd().raw()))?;
         let result = (|| {
             EmptyClipboard()?;
             let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
@@ -44,7 +87,7 @@ pub fn set_text(win: Win, text: &str) -> crate::Result<()> {
 pub fn get_text(win: Win) -> Option<String> {
     // SAFETY: the clipboard is open while it is read, and closed on every path.
     unsafe {
-        OpenClipboard(Some(win.hwnd().raw())).ok()?;
+        open(Some(win.hwnd().raw())).ok()?;
         let data = data_bytes(CF_UNICODETEXT.0 as u32, usize::MAX);
         let _ = CloseClipboard();
         Some(text_of(&data?))
@@ -76,32 +119,10 @@ pub fn set_rich(win: Win, text: &str, rtf: &str) -> crate::Result<()> {
         .collect();
     let mut rtf = rtf.as_bytes().to_vec();
     rtf.push(0);
-    let format = format_id(RTF);
-    // SAFETY: as in `set_text`: the clipboard is closed on every path, and each block goes to
-    // it or is freed.
-    unsafe {
-        OpenClipboard(Some(win.hwnd().raw()))?;
-        let result = (|| {
-            EmptyClipboard()?;
-            for (format, data) in [(CF_UNICODETEXT.0 as u32, &units), (format, &rtf)] {
-                let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
-                let p = GlobalLock(mem) as *mut u8;
-                if p.is_null() {
-                    let _ = GlobalFree(Some(mem));
-                    return Err(crate::Error::from_thread());
-                }
-                core::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
-                let _ = GlobalUnlock(mem);
-                if let Err(e) = SetClipboardData(format, Some(HANDLE(mem.0))) {
-                    let _ = GlobalFree(Some(mem));
-                    return Err(e);
-                }
-            }
-            Ok(())
-        })();
-        let _ = CloseClipboard();
-        result
-    }
+    set_all(
+        win,
+        &[(CF_UNICODETEXT.0 as u32, &units), (format_id(RTF), &rtf)],
+    )
 }
 
 /// The formatted text on the clipboard (RTF), if there is any.
@@ -109,7 +130,7 @@ pub fn get_rich(win: Win) -> Option<Vec<u8>> {
     let format = format_id(RTF);
     // SAFETY: the clipboard is closed again on every path.
     unsafe {
-        OpenClipboard(Some(win.hwnd().raw())).ok()?;
+        open(Some(win.hwnd().raw())).ok()?;
         let data = data_bytes(format, 64 << 20);
         let _ = CloseClipboard();
         let mut data = data?;
@@ -281,28 +302,22 @@ fn read_for(hwnd: Option<windows::Win32::Foundation::HWND>) -> Option<Clip> {
 /// Replaces the clipboard contents with a device-independent bitmap (`CF_DIB` bytes).
 pub fn set_dib(win: Win, dib: &[u8]) -> crate::Result<()> {
     use windows::Win32::System::Ole::CF_DIB;
-    // SAFETY: as in `set_text`: the clipboard is closed on every path; the block is handed to
-    // the clipboard or freed.
+    set_all(win, &[(CF_DIB.0 as u32, dib)])
+}
+
+/// The picture on the clipboard (`CF_DIB` bytes), if it holds one: also beside a text, and
+/// when it is nothing for a history ([`read`]).
+pub fn get_dib(win: Win) -> Option<Vec<u8>> {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    use windows::Win32::System::Ole::CF_DIB;
+    // SAFETY: a plain query.
+    unsafe { IsClipboardFormatAvailable(CF_DIB.0 as u32) }.ok()?;
+    open(Some(win.hwnd().raw())).ok()?;
+    // SAFETY: the clipboard is open while it is read, and closed after.
     unsafe {
-        OpenClipboard(Some(win.hwnd().raw()))?;
-        let result = (|| {
-            EmptyClipboard()?;
-            let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, dib.len())?;
-            let p = GlobalLock(mem) as *mut u8;
-            if p.is_null() {
-                let _ = GlobalFree(Some(mem));
-                return Err(crate::Error::from_thread());
-            }
-            core::ptr::copy_nonoverlapping(dib.as_ptr(), p, dib.len());
-            let _ = GlobalUnlock(mem);
-            if let Err(e) = SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(mem.0))) {
-                let _ = GlobalFree(Some(mem));
-                return Err(e);
-            }
-            Ok(())
-        })();
+        let data = data_bytes(CF_DIB.0 as u32, 1 << 30);
         let _ = CloseClipboard();
-        result
+        data
     }
 }
 
@@ -374,38 +389,29 @@ pub(crate) fn parse_hdrop(b: &[u8]) -> Vec<std::path::PathBuf> {
 /// <https://learn.microsoft.com/en-us/windows/win32/shell/clipboard#cf_hdrop>
 pub fn set_files(win: Win, paths: &[std::path::PathBuf], cut: bool) -> crate::Result<()> {
     use windows::Win32::System::Ole::CF_HDROP;
-    let blocks: [(u32, Vec<u8>); 2] = [
-        (CF_HDROP.0 as u32, hdrop_bytes(paths)),
-        (
-            drop_effect_format(),
-            (if cut { 2u32 } else { 5u32 }).to_le_bytes().to_vec(), // MOVE, or COPY | LINK
-        ),
-    ];
-    // SAFETY: as in `set_text`: the clipboard is closed on every path; each block is handed to
-    // the clipboard (which then owns it) or freed here.
-    unsafe {
-        OpenClipboard(Some(win.hwnd().raw()))?;
-        let result = (|| {
-            EmptyClipboard()?;
-            for (format, bytes) in &blocks {
-                let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
-                let p = GlobalLock(mem) as *mut u8;
-                if p.is_null() {
-                    let _ = GlobalFree(Some(mem));
-                    return Err(crate::Error::from_thread());
-                }
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-                let _ = GlobalUnlock(mem);
-                if let Err(e) = SetClipboardData(*format, Some(HANDLE(mem.0))) {
-                    let _ = GlobalFree(Some(mem));
-                    return Err(e);
-                }
-            }
-            Ok(())
-        })();
-        let _ = CloseClipboard();
-        result
-    }
+    // MOVE, or COPY | LINK
+    let effect = (if cut { 2u32 } else { 5u32 }).to_le_bytes();
+    set_all(
+        win,
+        &[
+            (CF_HDROP.0 as u32, &hdrop_bytes(paths)),
+            (drop_effect_format(), &effect),
+        ],
+    )
+}
+
+/// Puts a picture's file on the clipboard, and the picture itself (`CF_DIB` bytes) for what
+/// does not take files: a painting program, a text with pictures in it.
+pub fn set_picture(win: Win, file: &std::path::Path, dib: &[u8]) -> crate::Result<()> {
+    use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
+    set_all(
+        win,
+        &[
+            (CF_HDROP.0 as u32, &hdrop_bytes(&[file.to_path_buf()])),
+            (drop_effect_format(), &5u32.to_le_bytes()),
+            (CF_DIB.0 as u32, dib),
+        ],
+    )
 }
 
 /// Files on the clipboard (from Files, File Explorer or any app that copies files), and
@@ -416,7 +422,7 @@ pub fn get_files(win: Win) -> Option<(Vec<std::path::PathBuf>, bool)> {
     // SAFETY: the clipboard is closed on every path; data blocks stay owned by the clipboard and
     // are read only while locked, within the size the system reports.
     unsafe {
-        OpenClipboard(Some(win.hwnd().raw())).ok()?;
+        open(Some(win.hwnd().raw())).ok()?;
         let read = |format: u32| -> Option<Vec<u8>> {
             let h = GetClipboardData(format).ok()?;
             let mem = HGLOBAL(h.0);

@@ -10,6 +10,9 @@ use crow_win32::msg::{VK_END, VK_HOME, VK_LEFT, VK_RIGHT};
 use crate::app::{Cx, Id, Ui, utf16};
 
 const VK_DELETE: u16 = 0x2E;
+const VK_INSERT: u16 = 0x2D;
+/// How many changes can be taken back.
+const PAST: usize = 100;
 const PAD: f32 = 10.0;
 
 /// Where the byte at `at` of `s` is in UTF-16 units.
@@ -89,6 +92,10 @@ pub struct Field {
     /// Where the text starts, after it was drawn.
     origin: f32,
     dragging: bool,
+    /// What the text was, and where the caret, for Ctrl+Z.
+    past: Vec<(String, usize)>,
+    /// The last change was typing.
+    typing: bool,
 }
 
 impl Field {
@@ -103,6 +110,8 @@ impl Field {
         self.text = text.to_string();
         self.select_all();
         self.scroll = 0.0;
+        self.past.clear();
+        self.typing = false;
     }
 
     pub fn select_all(&mut self) {
@@ -135,9 +144,31 @@ impl Field {
 
     pub fn insert(&mut self, with: &str) {
         let (a, b) = self.selection();
+        if a == b && with.is_empty() {
+            return;
+        }
+        // What is typed in one go is taken back in one go.
+        let typing = a == b && with.chars().count() == 1;
+        if !(typing && self.typing) {
+            if self.past.len() == PAST {
+                self.past.remove(0);
+            }
+            self.past.push((self.text.clone(), self.caret));
+        }
+        self.typing = typing;
         self.text.replace_range(a..b, with);
         self.caret = a + with.len();
         self.anchor = self.caret;
+    }
+
+    /// Takes the last change back.
+    fn undo(&mut self) {
+        if let Some((text, caret)) = self.past.pop() {
+            self.text = text;
+            self.caret = caret;
+            self.anchor = caret;
+        }
+        self.typing = false;
     }
 
     fn before(&self) -> usize {
@@ -207,6 +238,24 @@ impl Field {
     pub fn key(&mut self, vk: u16, cx: &Cx<'_>) -> bool {
         let (ctrl, shift) = (cx.mods.ctrl, cx.mods.shift);
         let selected = self.caret != self.anchor;
+        // As they were before Ctrl+C, X and V, and still are.
+        match vk {
+            VK_INSERT if shift && !ctrl => return self.char('\u{16}', cx.win),
+            VK_INSERT if ctrl && !shift => {
+                self.char('\u{3}', cx.win);
+                return true;
+            }
+            VK_DELETE if shift && !ctrl => {
+                self.char('\u{18}', cx.win);
+                return true;
+            }
+            0x5A if ctrl && !shift => {
+                self.undo();
+                return true;
+            }
+            _ => {}
+        }
+        self.typing = false;
         let to = match vk {
             k if k == VK_LEFT.0 => match (ctrl, shift || !selected) {
                 (true, _) => word_before(&self.text, self.caret),
@@ -386,5 +435,15 @@ mod tests {
         f.char('\u{8}', None);
         f.char('y', None);
         assert_eq!(f.text, "xy");
+        // Taken back: what was typed last, what was deleted, and so on.
+        let mut back = || {
+            f.undo();
+            f.text.clone()
+        };
+        assert_eq!(back(), "x");
+        assert_eq!(back(), "xé");
+        assert_eq!(back(), "x");
+        assert_eq!(back(), "abc");
+        assert_eq!(back(), "abc");
     }
 }

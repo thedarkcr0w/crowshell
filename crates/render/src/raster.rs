@@ -24,13 +24,15 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteRenderingParams,
 };
 use windows::Win32::Graphics::Imaging::{
-    GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+    GUID_ContainerFormatBmp, GUID_ContainerFormatGif, GUID_ContainerFormatJpeg,
+    GUID_ContainerFormatPng, GUID_ContainerFormatTiff, GUID_WICPixelFormat8bppIndexed,
     GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
     IWICBitmap, IWICBitmapFrameEncode, IWICBitmapSource, WICBitmapCacheOnLoad,
-    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
-    WICBitmapInterpolationModeHighQualityCubic, WICBitmapInterpolationModeNearestNeighbor,
-    WICBitmapLockRead, WICBitmapLockWrite, WICBitmapPaletteTypeMedianCut,
-    WICDecodeMetadataCacheOnDemand, WICRect,
+    WICBitmapDitherTypeErrorDiffusion, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+    WICBitmapInterpolationModeFant, WICBitmapInterpolationModeHighQualityCubic,
+    WICBitmapInterpolationModeNearestNeighbor, WICBitmapLockRead, WICBitmapLockWrite,
+    WICBitmapPaletteTypeCustom, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
+    WICRect,
 };
 use windows::core::{Interface, PCWSTR};
 
@@ -261,8 +263,9 @@ impl Renderer {
         }
     }
 
-    /// Writes a picture as PNG, JPEG or BMP, going by the file's name. Only PNG keeps what is
-    /// see-through; elsewhere it becomes white. The file is there whole or not at all.
+    /// Writes a picture as PNG, JPEG, BMP, TIFF or GIF (256 colors), going by the file's name.
+    /// Only PNG and TIFF keep what is see-through; elsewhere it becomes white. The file is
+    /// there whole or not at all.
     pub fn save_picture(&self, path: &std::path::Path, p: &Pixels) -> Result<()> {
         let wic = self.wic()?;
         let ext = path
@@ -274,10 +277,12 @@ impl Renderer {
                 (GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR)
             }
             "bmp" | "dib" => (GUID_ContainerFormatBmp, GUID_WICPixelFormat24bppBGR),
+            "tif" | "tiff" => (GUID_ContainerFormatTiff, GUID_WICPixelFormat32bppBGRA),
+            "gif" => (GUID_ContainerFormatGif, GUID_WICPixelFormat8bppIndexed),
             _ => (GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA),
         };
         let opaque;
-        let data = if container == GUID_ContainerFormatPng {
+        let data = if [GUID_ContainerFormatPng, GUID_ContainerFormatTiff].contains(&container) {
             &p.data
         } else {
             opaque = on_white(&p.data);
@@ -306,14 +311,16 @@ impl Renderer {
             frame.SetSize(p.width, p.height)?;
             frame.SetPixelFormat(&mut format)?;
             let c = wic.CreateFormatConverter()?;
-            c.Initialize(
-                &src,
-                &format,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeMedianCut,
-            )?;
+            let mut dither = WICBitmapDitherTypeNone;
+            let (mut palette, mut kind) = (None, WICBitmapPaletteTypeMedianCut);
+            if container == GUID_ContainerFormatGif {
+                let p = wic.CreatePalette()?;
+                p.InitializeFromBitmap(&src, 256, false)?;
+                frame.SetPalette(&p)?;
+                dither = WICBitmapDitherTypeErrorDiffusion;
+                (palette, kind) = (Some(p), WICBitmapPaletteTypeCustom);
+            }
+            c.Initialize(&src, &format, dither, palette.as_ref(), 0.0, kind)?;
             let source: IWICBitmapSource = c.cast()?;
             frame.WriteSource(&source, core::ptr::null())?;
             frame.Commit()?;
@@ -695,7 +702,13 @@ mod tests {
         let jpg = path.with_extension("jpg");
         r.save_picture(&jpg, &all).unwrap();
         assert_eq!(r.file_image_size(&jpg.to_string_lossy()).unwrap(), (4, 3));
-        for f in [path, jpg] {
+        let (tif, gif) = (path.with_extension("tif"), path.with_extension("gif"));
+        for f in [&tif, &gif] {
+            r.save_picture(f, &all).unwrap();
+            let back = r.decode_photo(&f.to_string_lossy(), (100, 100), 0).unwrap();
+            assert_eq!(back.pixels.data, all.data, "{}", f.display());
+        }
+        for f in [path, jpg, tif, gif] {
             let _ = std::fs::remove_file(f);
         }
         let big = r.resized(&all, 8, 6, false).unwrap();

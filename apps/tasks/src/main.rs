@@ -1659,7 +1659,10 @@ impl WindowHandler for App {
                 } else if k == VK_TAB.0 && msg::key_down(VK_CONTROL) {
                     let pages: Vec<Page> = Page::NAV.into_iter().chain([Page::Settings]).collect();
                     let n = pages.len();
-                    let at = pages.iter().position(|p| *p == self.model.page).unwrap_or(0);
+                    let at = pages
+                        .iter()
+                        .position(|p| *p == self.model.page)
+                        .unwrap_or(0);
                     let by = if msg::key_down(VK_SHIFT) { n - 1 } else { 1 };
                     self.set_page(win, pages[(at + by) % n]);
                 } else if k == 0x2E {
