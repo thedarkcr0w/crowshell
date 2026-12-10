@@ -6,7 +6,7 @@
 use crow_win32::power::{self, Mode, Plan, Setting, Status};
 use crow_win32::{Win, session};
 
-use crate::page::{Armed, Group, Note, Row, Source, choice};
+use crate::page::{Armed, Group, Note, Row, Source, button, choice};
 use crate::power_more::More;
 
 /// Choices for timeouts, seconds (0: never).
@@ -162,6 +162,8 @@ const ACTION: usize = 1;
 const PLAN: usize = 50;
 /// Choice `c` of line `l`, plugged in or on battery: `CHOICE + (2 * l + battery) * 20 + c`.
 const CHOICE: usize = 100;
+
+const MAKER: usize = 89_999;
 
 /// Power mode `i`, plugged in, then on battery.
 const MODE: usize = 90_000;
@@ -386,12 +388,18 @@ impl Source for PowerPage {
             .filter(|(_, a)| !matches!(a.0, Action::Hibernate) || self.can.hibernate)
             .map(|(i, (_, label))| self.armed.button(label, ACTION + i))
             .collect();
-        let plans = self
-            .plans
-            .iter()
-            .enumerate()
+        let plans = self.plans.iter().enumerate();
+        let mut plans: Vec<Row> = plans
             .map(|(i, p)| Row::pick(&p.name, p.active, PLAN + i))
             .collect();
+        plans.push(
+            Row::new(
+                '\u{E9E9}',
+                "Power plan maker",
+                "Every setting of every plan, plans of your own, and when to use which",
+            )
+            .with(vec![button("Open", MAKER)]),
+        );
         let sleeps = |s| matches!(s, Setting::Screen | Setting::Sleep | Setting::Hibernate);
         let presses = |s| {
             matches!(
@@ -416,6 +424,10 @@ impl Source for PowerPage {
             let note = self.more.click(id, win);
             self.read();
             return note;
+        }
+        if id == MAKER {
+            crate::go(win, crate::SEC_PLANS);
+            return None;
         }
         let r = if id >= MODE {
             let m = Mode::ALL.get((id - MODE) % 10)?.0;

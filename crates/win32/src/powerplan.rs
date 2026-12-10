@@ -5,6 +5,8 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powerenumerate>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powerreadpossiblefriendlyname>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powerreadsettingattributes>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powerwritesettingattributes>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powerreadacdefaultindex>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powerduplicatescheme>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powerrestoreindividualdefaultpowerscheme>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powerimportpowerscheme>
@@ -25,13 +27,15 @@ use windows::Win32::System::Power::{
     IOCTL_BATTERY_QUERY_TAG, PDCAP_WAKE_FROM_S1_SUPPORTED, PDCAP_WAKE_FROM_S2_SUPPORTED,
     PDCAP_WAKE_FROM_S3_SUPPORTED, POWER_DATA_ACCESSOR, PowerCanRestoreIndividualDefaultPowerScheme,
     PowerDeleteScheme, PowerDuplicateScheme, PowerEnumerate, PowerImportPowerScheme,
-    PowerIsSettingRangeDefined, PowerReadACValueIndex, PowerReadDCValueIndex, PowerReadDescription,
-    PowerReadFriendlyName, PowerReadPossibleFriendlyName, PowerReadSettingAttributes,
-    PowerReadValueIncrement, PowerReadValueMax, PowerReadValueMin, PowerReadValueUnitsSpecifier,
+    PowerIsSettingRangeDefined, PowerReadACDefaultIndex, PowerReadACValueIndex,
+    PowerReadDCDefaultIndex, PowerReadDCValueIndex, PowerReadDescription, PowerReadFriendlyName,
+    PowerReadPossibleFriendlyName, PowerReadSettingAttributes, PowerReadValueIncrement,
+    PowerReadValueMax, PowerReadValueMin, PowerReadValueUnitsSpecifier,
     PowerRestoreIndividualDefaultPowerScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex,
-    PowerWriteFriendlyName,
+    PowerWriteDescription, PowerWriteFriendlyName, PowerWriteSettingAttributes,
 };
-use windows::core::{GUID, PCWSTR};
+pub use windows::core::GUID;
+use windows::core::PCWSTR;
 
 use crate::hw::dev;
 
@@ -40,7 +44,17 @@ const NO_GROUP: GUID = GUID::from_u128(0xfea3413e_7e05_4911_9a71_700331f1c294);
 /// Windows hides it (`POWER_ATTRIBUTE_HIDE`, powrprof.h).
 const HIDDEN: u32 = 1;
 /// "Ultimate Performance", which every Windows has but shows only on workstations.
-const ULTIMATE: GUID = GUID::from_u128(0xe9a42b02_d5df_448d_aa00_03f14749eb61);
+pub const ULTIMATE: GUID = GUID::from_u128(0xe9a42b02_d5df_448d_aa00_03f14749eb61);
+/// Which of Windows' three kinds a plan is (`GUID_POWERSCHEME_PERSONALITY`, winnt.h): its
+/// values are the places in [`KINDS`].
+const PERSONALITY: GUID = GUID::from_u128(0x245d8541_3943_4422_b025_13a784f679b7);
+/// "Power saver", "High performance" and "Balanced" (`GUID_MAX_POWER_SAVINGS`,
+/// `GUID_MIN_POWER_SAVINGS`, `GUID_TYPICAL_POWER_SAVINGS`, winnt.h).
+const KINDS: [GUID; 3] = [
+    GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a),
+    GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c),
+    crate::power::BALANCED,
+];
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Kind {
@@ -67,6 +81,8 @@ pub struct Item {
     /// Plugged in, and on battery.
     pub ac: u32,
     pub dc: u32,
+    /// What Windows has for a plan of this kind, the same two.
+    pub usual: Option<(u32, u32)>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -123,7 +139,32 @@ fn ids(plan: &GUID, group: Option<&GUID>, what: POWER_DATA_ACCESSOR) -> Vec<GUID
     out
 }
 
-fn item(plan: &GUID, group: &GUID, id: &GUID) -> Option<Item> {
+/// Which of [`KINDS`] a plan is, plugged in and on battery.
+fn kinds_of(plan: &GUID) -> (GUID, GUID) {
+    let (mut ac, mut dc) = (2u32, 2u32);
+    // SAFETY: GUIDs outlive the calls; the out-pointers are locals.
+    unsafe {
+        let g = Some(&NO_GROUP as *const GUID);
+        let s = Some(&PERSONALITY as *const GUID);
+        let _ = PowerReadACValueIndex(None, Some(plan), g, s, &mut ac);
+        let _ = PowerReadDCValueIndex(None, Some(plan), g, s, &mut dc);
+    }
+    let of = |n: u32| *KINDS.get(n as usize).unwrap_or(&crate::power::BALANCED);
+    (of(ac), of(dc))
+}
+
+/// What Windows has for a setting in plans of these kinds.
+fn usual(kinds: &(GUID, GUID), group: &GUID, id: &GUID) -> Option<(u32, u32)> {
+    let (mut ac, mut dc) = (0, 0);
+    // SAFETY: GUIDs outlive the calls; the out-pointers are locals.
+    let ok = unsafe {
+        PowerReadACDefaultIndex(None, &kinds.0, Some(group), id, &mut ac) == ERROR_SUCCESS.0
+            && PowerReadDCDefaultIndex(None, &kinds.1, Some(group), id, &mut dc) == ERROR_SUCCESS.0
+    };
+    ok.then_some((ac, dc))
+}
+
+fn item(plan: &GUID, kinds: &(GUID, GUID), group: &GUID, id: &GUID) -> Option<Item> {
     let (g, s) = (Some(group as *const GUID), Some(id as *const GUID));
     // SAFETY: in all of these the GUIDs outlive the call; buffers are as `text` passes them;
     // out-pointers are locals.
@@ -164,6 +205,7 @@ fn item(plan: &GUID, group: &GUID, id: &GUID) -> Option<Item> {
             kind,
             ac,
             dc,
+            usual: usual(kinds, group, id),
         })
     }
 }
@@ -173,13 +215,14 @@ fn item(plan: &GUID, group: &GUID, id: &GUID) -> Option<Item> {
 pub fn settings(plan: &GUID) -> Vec<Section> {
     let mut out = Vec::new();
     let groups = ids(plan, None, ACCESS_SUBGROUP);
+    let kinds = kinds_of(plan);
     for group in core::iter::once(&NO_GROUP).chain(&groups) {
         let g = Some(group as *const GUID);
         // SAFETY: as in `item`.
         let name = text(|b, n| unsafe { PowerReadFriendlyName(None, Some(plan), g, None, b, n) });
         let items: Vec<Item> = ids(plan, Some(group), ACCESS_INDIVIDUAL_SETTING)
             .iter()
-            .filter_map(|id| item(plan, group, id))
+            .filter_map(|id| item(plan, &kinds, group, id))
             .collect();
         if items.is_empty() || out.iter().any(|s: &Section| s.items[0].group == *group) {
             continue;
@@ -193,23 +236,66 @@ pub fn settings(plan: &GUID) -> Vec<Section> {
     out
 }
 
+/// A value of a setting: its group and itself, whether on battery, and the value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Value {
+    pub group: GUID,
+    pub id: GUID,
+    pub battery: bool,
+    pub value: u32,
+}
+
 /// Sets a setting of a plan, for when it is plugged in or on battery.
 pub fn set(plan: &GUID, i: &Item, battery: bool, value: u32) -> crate::Result<()> {
+    let (group, id) = (i.group, i.id);
+    set_all(
+        plan,
+        &[Value {
+            group,
+            id,
+            battery,
+            value,
+        }],
+    )
+}
+
+/// Sets several. What can't be set is passed over, and the first reason why is returned in
+/// the end.
+pub fn set_all(plan: &GUID, values: &[Value]) -> crate::Result<()> {
+    let mut wrong = Ok(());
+    for v in values {
+        let (g, s) = (Some(&v.group as *const GUID), Some(&v.id as *const GUID));
+        // SAFETY: GUIDs outlive the calls.
+        let r = unsafe {
+            match v.battery {
+                true => WIN32_ERROR(PowerWriteDCValueIndex(None, plan, g, s, v.value)),
+                false => PowerWriteACValueIndex(None, plan, g, s, v.value),
+            }
+        };
+        wrong = wrong.and(check(r));
+    }
+    apply(plan).and(wrong)
+}
+
+/// Windows' own window (and `powercfg`) shows a setting, or hides it. For all plans at once;
+/// administrators only.
+pub fn set_hidden(group: &GUID, id: &GUID, hidden: bool) -> crate::Result<()> {
     // SAFETY: GUIDs outlive the calls.
-    let r = unsafe {
-        match battery {
-            true => WIN32_ERROR(PowerWriteDCValueIndex(
-                None,
-                plan,
-                Some(&i.group),
-                Some(&i.id),
-                value,
-            )),
-            false => PowerWriteACValueIndex(None, plan, Some(&i.group), Some(&i.id), value),
-        }
-    };
-    check(r)?;
-    apply(plan)
+    check(unsafe {
+        let now = PowerReadSettingAttributes(Some(group), Some(id));
+        let to = if hidden { now | HIDDEN } else { now & !HIDDEN };
+        PowerWriteSettingAttributes(Some(group), Some(id), to)
+    })
+}
+
+/// "0e796bdb-100d-47d6-a2d5-f7d2daa51f51".
+pub fn id_text(id: &GUID) -> String {
+    format!("{id:?}").to_lowercase()
+}
+
+pub fn parse_id(text: &str) -> Option<GUID> {
+    let t = text.trim().trim_start_matches('{').trim_end_matches('}');
+    GUID::try_from(t).ok()
 }
 
 /// What was written to the plan in use counts once it is made the one in use again.
@@ -252,13 +338,32 @@ pub fn ultimate() -> crate::Result<GUID> {
     taken(r, p)
 }
 
+/// A NUL-terminated UTF-16 text in bytes.
+fn bytes(text: &str) -> Vec<u8> {
+    let w = crate::wide(text);
+    w.iter().flat_map(|c| c.to_le_bytes()).collect()
+}
+
 pub fn rename(plan: &GUID, name: &str) -> crate::Result<()> {
-    let b: Vec<u8> = crate::wide(name)
-        .iter()
-        .flat_map(|c| c.to_le_bytes())
-        .collect();
     // SAFETY: the GUID outlives the call; the buffer is a NUL-terminated UTF-16 text.
-    check(unsafe { PowerWriteFriendlyName(None, plan, None, None, &b) })
+    check(unsafe { PowerWriteFriendlyName(None, plan, None, None, &bytes(name)) })
+}
+
+/// What a plan says about itself.
+pub fn about(plan: &GUID) -> String {
+    // SAFETY: the GUID outlives the call; buffers are as `text` passes them.
+    let about = text(|b, n| unsafe { PowerReadDescription(None, Some(plan), None, None, b, n) });
+    about.unwrap_or_default()
+}
+
+pub fn set_about(plan: &GUID, about: &str) -> crate::Result<()> {
+    // SAFETY: as in `rename`.
+    check(unsafe { PowerWriteDescription(None, plan, None, None, &bytes(about)) })
+}
+
+/// It came with Windows: "Balanced", "High performance", "Power saver".
+pub fn of_windows(plan: &GUID) -> bool {
+    KINDS.contains(plan)
 }
 
 /// Deletes a plan, which must not be the one in use.
@@ -527,6 +632,18 @@ mod tests {
         let items: Vec<&Item> = all.iter().flat_map(|s| &s.items).collect();
         assert!(items.iter().any(|i| matches!(i.kind, Kind::Choices(_))));
         assert!(items.iter().any(|i| matches!(i.kind, Kind::Range { .. })));
+        assert!(items.iter().any(|i| i.usual.is_some()));
+        assert_eq!(parse_id(&id_text(&plan)), Some(plan));
+        assert_eq!(parse_id("{nope}"), None);
+        eprintln!(
+            "{:?}, {} of {} not as usual",
+            about(&plan),
+            items
+                .iter()
+                .filter(|i| i.usual.is_some_and(|u| u.0 != i.ac))
+                .count(),
+            items.len()
+        );
         for s in &all {
             eprintln!("{}: {}", s.name, s.items.len());
             for i in s.items.iter().filter(|i| !i.hidden) {

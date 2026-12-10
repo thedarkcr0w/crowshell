@@ -126,6 +126,8 @@ pub enum Action {
     MagnifyIn,
     MagnifyOut,
     MagnifyOff,
+    /// Win+Shift+C: the color picker (unless [`set_color_picker`] is off).
+    ColorPicker,
     /// Win+P: how to use the displays. (This and the next ones are taken without Explorer.)
     Project,
     /// Win+K: wireless displays.
@@ -214,6 +216,7 @@ impl Action {
             40 => Action::MagnifyIn,
             41 => Action::MagnifyOut,
             42 => Action::MagnifyOff,
+            50 => Action::ColorPicker,
             60 => Action::Project,
             61 => Action::Cast,
             62 => Action::Tray,
@@ -285,6 +288,7 @@ impl Action {
             Action::MagnifyIn => 40,
             Action::MagnifyOut => 41,
             Action::MagnifyOff => 42,
+            Action::ColorPicker => 50,
             Action::Project => 60,
             Action::Cast => 61,
             Action::Tray => 62,
@@ -329,6 +333,7 @@ impl Action {
             0x54 => Some(Action::ReadText),   // T
             0x52 => Some(Action::Film),       // R
             0x09 => Some(Action::Flip),       // Tab
+            0x43 if COLORS.load(Ordering::SeqCst) => Some(Action::ColorPicker), // C
             0x25 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveLeft),
             0x27 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveRight),
             _ if !SNAP.load(Ordering::SeqCst) => None, // Explorer's
@@ -663,6 +668,13 @@ static EXTRAS: AtomicBool = AtomicBool::new(false);
 static MOUSE: AtomicBool = AtomicBool::new(false);
 /// To the hook thread: install the mouse hook (`wparam` 1) or remove it.
 const MSG_MOUSE: u32 = WM_APP + 6;
+
+static COLORS: AtomicBool = AtomicBool::new(true);
+
+/// Win+Shift+C is the color picker's, or Windows'.
+pub fn set_color_picker(on: bool) {
+    COLORS.store(on, Ordering::SeqCst);
+}
 
 static PRINT_SCREEN: AtomicBool = AtomicBool::new(true);
 
@@ -1359,6 +1371,9 @@ mod tests {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
+        assert_eq!(Action::from_wparam(50), Some(Action::ColorPicker));
+        assert_eq!(Action::ColorPicker.to_wparam(), 50);
+        assert_eq!(Action::for_shift_key(0x43), Some(Action::ColorPicker));
         assert_eq!(Action::from_wparam(48), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));

@@ -42,7 +42,11 @@ const TITLE: usize = 48;
 /// What there is to start at in CrowShell's apps: label, icon, command line.
 type Tasks = &'static [(&'static str, char, &'static str)];
 
-const TASKS: [(&str, Tasks); 6] = [
+const TASKS: [(&str, Tasks); 7] = [
+    (
+        "crowshell-colors.exe",
+        &[("Pick a color", '\u{EF3C}', "--pick")],
+    ),
     (
         "crowshell-files.exe",
         &[

@@ -242,6 +242,15 @@ def speech(d):
     d.ellipse((562, 400, 654, 520), fill=ink)
 
 
+def dropper(d):
+    # An eyedropper, its drop, and what it draws up.
+    line(d, [(640, 384), (340, 684)], 150)
+    line(d, [(600, 424), (345, 679)], 66, (214, 64, 148, 255))
+    line(d, [(566, 320), (704, 458)], 92)
+    line(d, [(660, 364), (756, 268)], 178)
+    d.polygon([(287, 631), (393, 737), (236, 788)], fill=WHITE)
+
+
 def snip(d):
     # The corners of a frame around a lens: a part of the screen that is taken.
     w = 74
@@ -294,6 +303,7 @@ ICONS = {
     "magnifier": ((92, 178, 255), (32, 92, 214), glass),
     "osk": ((150, 164, 196), (72, 86, 122), keyboard),
     "charmap": ((178, 130, 250), (106, 58, 200), omega),
+    "colors": ((255, 120, 190), (112, 74, 226), dropper),
     "recorder": ((255, 112, 104), (200, 34, 54), microphone),
     "snip": ((120, 220, 130), (24, 138, 110), snip),
     "print": ((138, 168, 226), (58, 84, 158), printer),

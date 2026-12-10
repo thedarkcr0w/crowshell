@@ -129,6 +129,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-colors"
+version = "0.0.1"
+dependencies = [
+ "crow-config",
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-files"
 version = "0.0.1"
 dependencies = [

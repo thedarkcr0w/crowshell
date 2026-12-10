@@ -1,0 +1,21 @@
+[package]
+name = "crowshell-colors"
+description = "CrowShell Colors: picks colors from the screen."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crowshell-colors"
+path = "src/main.rs"
+
+[dependencies]
+crow-win32.workspace = true
+crow-render.workspace = true
+crow-config.workspace = true
+crow-theme.workspace = true
+crow-ui.workspace = true
+
+[lints]
+workspace = true
