@@ -173,7 +173,7 @@ impl App {
         self.hide.out = Some(number);
         self.present(0, 0); // what it last showed stays unseen until it is drawn anew
         self.stale = false;
-        self.render(win, false);
+        self.render(win, crate::Part::All);
         self.slide(win, true);
         self.show_docks(win);
         win.set_timer(TIMER_HIDE, LINGER_MS * 2);

@@ -121,6 +121,79 @@ pub fn days_in_month(year: u16, month: u16) -> u16 {
     }
 }
 
+/// Days since 1970-01-01 of a date of the Gregorian calendar (Hinnant's method).
+pub fn day_number(year: u16, month: u16, day: u16) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// The year, month and day of a day number.
+pub fn date_of(day: i64) -> (u16, u16, u16) {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y as u16, m as u16, d as u16)
+}
+
+/// Which week is a year's first, as the user's language has it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FirstWeek {
+    /// The one January 1 is in.
+    NewYear,
+    /// The first that is all in the year.
+    Whole,
+    /// The first with at least four days in the year (ISO 8601).
+    Most,
+}
+
+/// `LOCALE_IFIRSTWEEKOFYEAR`.
+pub fn first_week() -> FirstWeek {
+    use windows::Win32::Globalization::LOCALE_IFIRSTWEEKOFYEAR;
+    let mut buf = [0u16; 4];
+    // SAFETY: null locale = user default; `buf` holds the answer.
+    unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_IFIRSTWEEKOFYEAR, Some(&mut buf)) };
+    match buf[0] {
+        0x31 => FirstWeek::Whole,
+        0x32 => FirstWeek::Most,
+        _ => FirstWeek::NewYear,
+    }
+}
+
+/// The number of the week a date is in, where weeks begin on `first_day` (0 = Sunday).
+pub fn week_number(date: (u16, u16, u16), first_day: u32, rule: FirstWeek) -> u32 {
+    let into_week = |n: i64| (n + 4 - i64::from(first_day)).rem_euclid(7); // 1970-01-01: Thursday
+    let begins = |year: u16| {
+        let jan1 = day_number(year, 1, 1);
+        let start = jan1 - into_week(jan1);
+        let of_year = 7 - into_week(jan1); // days of that week in the year
+        match rule {
+            FirstWeek::NewYear => start,
+            FirstWeek::Whole if of_year == 7 => start,
+            FirstWeek::Most if of_year >= 4 => start,
+            _ => start + 7,
+        }
+    };
+    let n = day_number(date.0, date.1, date.2);
+    let year = if n >= begins(date.0 + 1) {
+        date.0 + 1
+    } else if n >= begins(date.0) {
+        date.0
+    } else {
+        date.0 - 1
+    };
+    ((n - begins(year)) / 7 + 1) as u32
+}
+
 /// The user's first day of the week, 0 = Sunday ... 6 = Saturday (`LOCALE_IFIRSTDAYOFWEEK`,
 /// which counts from Monday).
 pub fn first_day_of_week() -> u32 {
@@ -167,6 +240,27 @@ impl LocalTime {
     pub fn ms_until_next_minute(&self) -> u32 {
         let into = self.0.wSecond as u32 * 1000 + self.0.wMilliseconds as u32;
         60_000u32.saturating_sub(into).max(1)
+    }
+
+    /// Milliseconds until the next second.
+    pub fn ms_until_next_second(&self) -> u32 {
+        (1000 - u32::from(self.0.wMilliseconds).min(999)).max(1)
+    }
+
+    /// Time with seconds, for example "14:05:09". UTF-16, no terminator.
+    pub fn time_long(&self) -> Vec<u16> {
+        format(|buf| {
+            // SAFETY: as in `time_short`.
+            unsafe {
+                GetTimeFormatEx(
+                    PCWSTR::null(),
+                    Default::default(),
+                    Some(&self.0),
+                    PCWSTR::null(),
+                    buf,
+                )
+            }
+        })
     }
 
     /// Short time without seconds, for example "14:05" or "2:05 PM". UTF-16, no terminator.
@@ -259,6 +353,32 @@ fn format(mut f: impl FnMut(Option<&mut [u16]>) -> i32) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn day_numbers_go_both_ways() {
+        assert_eq!(day_number(1970, 1, 1), 0);
+        assert_eq!(day_number(2000, 3, 1), 11_017);
+        for n in (-30_000..60_000).step_by(37) {
+            let (y, m, d) = date_of(n);
+            assert_eq!(day_number(y, m, d), n);
+        }
+    }
+
+    #[test]
+    fn weeks_are_numbered_as_the_language_has_it() {
+        use FirstWeek::*;
+        // ISO: 2026-12-10 is in week 50, 2027-01-01 still in 2026's week 53.
+        assert_eq!(week_number((2026, 12, 10), 1, Most), 50);
+        assert_eq!(week_number((2027, 1, 1), 1, Most), 53);
+        assert_eq!(week_number((2027, 1, 4), 1, Most), 1);
+        // United States: January 1 is in week 1, whatever day it is.
+        assert_eq!(week_number((2027, 1, 1), 0, NewYear), 1);
+        assert_eq!(week_number((2026, 12, 31), 0, NewYear), 1);
+        assert_eq!(week_number((2027, 1, 3), 0, NewYear), 2);
+        // The first whole week.
+        assert_eq!(week_number((2027, 1, 4), 1, Whole), 1);
+        assert_eq!(week_number((2026, 1, 1), 1, Whole), 52);
+    }
 
     #[test]
     fn weekdays_and_month_lengths() {

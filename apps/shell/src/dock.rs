@@ -65,7 +65,8 @@ pub struct Calendar {
 }
 
 impl Calendar {
-    pub fn now() -> (Self, u32) {
+    /// The time now, with seconds or without, and how long until it changes.
+    pub fn now(seconds: bool) -> (Self, u32) {
         let t = clock::now();
         let upper = |v: Vec<u16>| -> Vec<u16> {
             String::from_utf16_lossy(&v)
@@ -76,14 +77,22 @@ impl Calendar {
         };
         (
             Self {
-                time: t.time_short(),
+                time: if seconds {
+                    t.time_long()
+                } else {
+                    t.time_short()
+                },
                 date: t.date_short(),
                 weekday: capitalize(t.date_picture("dddd")),
                 weekday_abbr: upper(t.date_picture("ddd")),
                 day: t.date_picture("d"),
                 month_day: t.month_day(),
             },
-            t.ms_until_next_minute(),
+            if seconds {
+                t.ms_until_next_second()
+            } else {
+                t.ms_until_next_minute()
+            },
         )
     }
 }
@@ -115,6 +124,8 @@ const LABEL_MAX: f32 = 176.0;
 /// Where the title starts in it, and how far from its end it stops.
 const LABEL_X: f32 = 38.0;
 const LABEL_END: f32 = 10.0;
+/// A line of a tooltip with several.
+const TIP_LINE: f32 = 20.0;
 /// A line of the PC card where the dock stands upright.
 const MINI_H: f32 = 15.0;
 
@@ -158,6 +169,8 @@ pub struct Dock {
     pub desktop_strip: bool,
     /// The clock shows seconds.
     pub seconds: bool,
+    /// Other places' clocks: a name, and Windows' time zone.
+    pub zones: Vec<(String, String)>,
 }
 
 impl Dock {
@@ -184,6 +197,7 @@ impl Dock {
             labels: false,
             desktop_strip: false,
             seconds: false,
+            zones: Vec::new(),
         })
     }
 
@@ -469,8 +483,31 @@ impl Dock {
             })),
             Hit::Desktop => Some(utf16("Show desktop")),
             Hit::Hdr => None, // depends on the monitor: see `hdr_tooltip`
+            Hit::Clock if !self.zones.is_empty() => Some(utf16(&self.clocks())),
             Hit::Date | Hit::Clock => None,
         }
+    }
+
+    /// The time here and in the places the user chose, a line each.
+    fn clocks(&self) -> String {
+        let now = clock::now();
+        let date = String::from_utf16_lossy(&now.date_picture("dddd, MMMM d"));
+        let here = clock::day_number(now.year(), now.month(), now.day());
+        let mut s = date;
+        for (name, zone) in &self.zones {
+            let Some(z) = crow_win32::timezone::ZoneClock::new(zone) else {
+                continue;
+            };
+            let t = z.now();
+            let day = match clock::day_number(t.year(), t.month(), t.day()) - here {
+                0 => "",
+                d if d > 0 => "  tomorrow",
+                _ => "  yesterday",
+            };
+            let time = String::from_utf16_lossy(&t.time_short());
+            s.push_str(&format!("\n{name}  {time}{day}"));
+        }
+        s
     }
 
     /// Tooltip of the HDR switch in its state `on`.
@@ -952,17 +989,30 @@ impl Dock {
         }
     }
 
-    /// Tooltip box size for `text`, in DIPs.
+    /// Tooltip box size for `text` (lines parted by line feeds), in DIPs.
     pub fn tooltip_size(&self, text: &[u16]) -> (f32, f32) {
-        let w = (self.renderer.measure(text, &self.styles.tooltip) + 24.0).clamp(48.0, 360.0);
-        (w.ceil(), 30.0)
+        let lines = text.split(|c| *c == u16::from(b'\n'));
+        let w = lines
+            .clone()
+            .map(|l| self.renderer.measure(l, &self.styles.tooltip))
+            .fold(0.0, f32::max);
+        let more = lines.count().saturating_sub(1) as f32 * TIP_LINE;
+        ((w + 24.0).clamp(48.0, 360.0).ceil(), 30.0 + more)
     }
 
     pub fn draw_tooltip(&self, c: &mut Canvas<'_>, text: &[u16], r: Rect) {
         c.shadow(r, 10.0, 3.0, 12.0, Color::rgba(0, 0, 0, 0.35));
         c.panel(r, 10.0, MENU);
         c.stroke_round_rect(r.inset(0.5, 0.5), 9.5, BORDER, 1.0);
-        c.text(text, &self.styles.tooltip, r.inset(10.0, 0.0), TEXT);
+        let lines: Vec<&[u16]> = text.split(|c| *c == u16::from(b'\n')).collect();
+        if let [one] = lines.as_slice() {
+            return c.text(one, &self.styles.tooltip, r.inset(10.0, 0.0), TEXT);
+        }
+        for (i, l) in lines.into_iter().enumerate() {
+            let y = r.y + 5.0 + i as f32 * TIP_LINE;
+            let at = Rect::new(r.x + 12.0, y, r.w - 20.0, 20.0);
+            c.text(l, &self.styles.label, at, if i == 0 { MUTED } else { TEXT });
+        }
     }
 }
 

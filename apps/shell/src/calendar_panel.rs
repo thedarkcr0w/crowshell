@@ -75,6 +75,7 @@ struct Styles {
     month: TextStyle,
     head: TextStyle,
     day: TextStyle,
+    week: TextStyle,
     glyph: TextStyle,
     link: TextStyle,
 }
@@ -89,6 +90,10 @@ pub struct Panel {
     rect: Option<PxRect>,
     visible: bool,
     hover: Option<Hit>,
+    /// The day the arrow keys went to.
+    cursor: Option<(u16, u16, u16)>,
+    /// Week numbers are shown.
+    weeks: bool,
     /// The month shown.
     year: u16,
     month: u16,
@@ -123,6 +128,7 @@ impl Panel {
                 month: r.text_style(FONT, 13.5, S, Align::Leading)?,
                 head: r.text_style(FONT, 11.0, S, Align::Center)?,
                 day: r.text_style(FONT, 12.5, N, Align::Center)?,
+                week: r.text_style(FONT, 9.0, N, Align::Center)?,
                 glyph: r.text_style(FONT_ICONS, 12.0, N, Align::Center)?,
                 link: r.text_style(FONT, 12.0, S, Align::Center)?,
             },
@@ -145,6 +151,8 @@ impl Panel {
             rect: None,
             visible: false,
             hover: None,
+            cursor: None,
+            weeks: crow_config::Settings::load().weeks,
             year: now.year(),
             month: now.month(),
             frame_pending: false,
@@ -201,7 +209,41 @@ impl Panel {
         .map(|(_, h)| h)
     }
 
+    /// The arrow keys: to another day, which may be in another month.
+    fn walk(&mut self, days: i64) {
+        let now = clock::now();
+        let from = match self.cursor {
+            Some(c) => c,
+            None if (now.year(), now.month()) == (self.year, self.month) => {
+                (now.year(), now.month(), now.day())
+            }
+            None => (self.year, self.month, 1),
+        };
+        let to = clock::date_of(clock::day_number(from.0, from.1, from.2) + days);
+        if (1602..=9998).contains(&to.0) {
+            self.cursor = Some(to);
+            (self.year, self.month) = (to.0, to.1);
+        }
+    }
+
+    /// The chosen day, and how far from today it is.
+    fn cursor_text(&self, (y, m, d): (u16, u16, u16)) -> Vec<u16> {
+        let now = clock::now();
+        let here = clock::day_number(now.year(), now.month(), now.day());
+        let far = match clock::day_number(y, m, d) - here {
+            0 => "today".to_string(),
+            1 => "tomorrow".to_string(),
+            -1 => "yesterday".to_string(),
+            n if n > 0 => format!("in {n} days"),
+            n => format!("{} days ago", -n),
+        };
+        let mut t = clock::date(y, m, d).date_picture("ddd, MMMM d, yyyy");
+        t.extend(utf16(&format!("  ·  {far}")));
+        t
+    }
+
     fn step(&mut self, delta: i32) {
+        self.cursor = None;
         let m = self.month as i32 - 1 + delta;
         self.year = (self.year as i32 + m.div_euclid(12)) as u16;
         self.month = (m.rem_euclid(12) + 1) as u16;
@@ -219,6 +261,8 @@ impl Panel {
             return;
         };
         self.reply_to = Some(req.reply_to);
+        self.cursor = None;
+        self.weeks = crow_config::Settings::load().weeks;
         let now = clock::now();
         self.year = now.year();
         self.month = now.month();
@@ -393,12 +437,11 @@ impl Panel {
             Rect::new(x, p.y + 14.0, w, 30.0),
             TEXT,
         );
-        c.text(
-            &now.date_picture("dddd, MMMM d, yyyy"),
-            &self.st.sub,
-            Rect::new(x, p.y + 46.0, w, 20.0),
-            MUTED,
-        );
+        let day = match self.cursor {
+            Some(at) => self.cursor_text(at),
+            None => now.date_picture("dddd, MMMM d, yyyy"),
+        };
+        c.text(&day, &self.st.sub, Rect::new(x, p.y + 46.0, w, 20.0), MUTED);
         c.fill_rect(Rect::new(x, p.y + 72.0, w, 1.0), BORDER);
 
         // Month and navigation.
@@ -447,6 +490,17 @@ impl Panel {
                 CELL - 4.0,
             );
             let today = this_month && d == now.day();
+            if self.weeks && (col == 0 || d == 1) {
+                let n =
+                    clock::week_number((self.year, self.month, d), first_dow, clock::first_week());
+                let at = Rect::new(x - PAD, cell.y, PAD + 4.0, cell.h);
+                c.text(&utf16(&n.to_string()), &self.st.week, at, FAINT);
+            }
+            if self.cursor == Some((self.year, self.month, d)) {
+                let r = (CELL - 8.0).min(cell.h - 4.0) / 2.0;
+                let (cx, cy) = (cell.x + cell.w / 2.0, cell.y + cell.h / 2.0);
+                c.stroke_ellipse(cx, cy, r, r, ACCENT, 1.5);
+            }
             if today {
                 let r = (CELL - 8.0).min(cell.h - 4.0) / 2.0;
                 c.fill_ellipse(cell.x + cell.w / 2.0, cell.y + cell.h / 2.0, r, r, ACCENT);
@@ -552,13 +606,24 @@ impl WindowHandler for Panel {
                 let k = m.vkey();
                 if k == VK_ESCAPE.0 {
                     self.hide(win);
-                } else if k == VK_LEFT.0 || k == VK_UP.0 {
+                } else if k == VK_LEFT.0 {
+                    self.walk(-1);
+                } else if k == VK_RIGHT.0 {
+                    self.walk(1);
+                } else if k == VK_UP.0 {
+                    self.walk(-7);
+                } else if k == VK_DOWN.0 {
+                    self.walk(7);
+                } else if k == VK_PRIOR.0 {
                     self.step(-1);
-                    self.request_frame(win);
-                } else if k == VK_RIGHT.0 || k == VK_DOWN.0 {
+                } else if k == VK_NEXT.0 {
                     self.step(1);
-                    self.request_frame(win);
+                } else if k == VK_HOME.0 {
+                    let now = clock::now();
+                    self.cursor = None;
+                    (self.year, self.month) = (now.year(), now.month());
                 }
+                self.request_frame(win);
                 Some(0)
             }
             WM_MOUSEWHEEL => {
@@ -594,6 +659,7 @@ impl WindowHandler for Panel {
                     Some(Hit::Next) => self.step(1),
                     Some(Hit::Today) => {
                         let now = clock::now();
+                        self.cursor = None;
                         self.year = now.year();
                         self.month = now.month();
                     }
@@ -627,6 +693,10 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     if std::env::var_os("CROWSHELL_SNAPSHOT_EMPTY").is_none() {
         p.notes.demo(&p.renderer, W);
         p.notes.hover = Some(notes::Hit::Open(2));
+    }
+    if std::env::var_os("CROWSHELL_SNAPSHOT_WEEKS").is_some() {
+        p.weeks = true;
+        p.walk(12);
     }
     p.notes_h = p.notes.height(600.0);
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")

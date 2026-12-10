@@ -229,6 +229,25 @@ const PC_FIRST_MS: u32 = 300;
 const TIMER_PREVIEW_HIDE: usize = 4;
 /// One-shot: a background app asked to quit has had time to exit.
 const TIMER_TRAY_QUIT: usize = 6;
+/// What of the dock is drawn anew.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Part {
+    All,
+    Pc,
+    Clock,
+}
+
+impl Part {
+    /// Where it is; `None` is everywhere.
+    fn of(self, l: &Layout) -> Option<Rect> {
+        match self {
+            Part::All => None,
+            Part::Pc => Some(l.pc),
+            Part::Clock => Some(l.clock),
+        }
+    }
+}
+
 /// An app tile pressed on the dock; dragging it reorders the apps.
 struct Drag {
     /// Where the press was, in bar DIPs; and along the dock.
@@ -280,6 +299,8 @@ const TIMER_SLIDE: usize = 20;
 const TIMER_JUMP: usize = 21;
 /// Something is held over an app on the dock.
 const TIMER_HOLD: usize = 22;
+/// The next second, while the clock shows seconds (`clock.seconds`).
+const TIMER_SECOND: usize = 23;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -488,6 +509,7 @@ struct App {
     frame_pending: bool,
     /// A frame of only the PC card.
     pc_frame_pending: bool,
+    clock_frame_pending: bool,
     /// The dock was not drawn while a fullscreen app hid it.
     stale: bool,
     tracking_leave: bool,
@@ -597,6 +619,7 @@ impl App {
             topmost: true,
             frame_pending: false,
             pc_frame_pending: false,
+            clock_frame_pending: false,
             stale: false,
             tracking_leave: false,
             measure: None,
@@ -844,6 +867,7 @@ impl App {
         }
         self.refresh_apps(win);
         self.update_clock(win);
+        self.apply_seconds(win);
         self.apply_pc_info(win);
         if let Some(m) = &mut self.measure {
             m.begin(win);
@@ -2351,6 +2375,10 @@ impl App {
         if moved {
             self.mirrors.clear(); // their bands are on the old edge
         }
+        if old.seconds != self.settings.seconds {
+            self.apply_seconds(win);
+            self.update_clock(win);
+        }
         self.refresh_apps(win);
         self.apply_pc_info(win);
         self.apply_tray_host(win);
@@ -2375,6 +2403,8 @@ impl App {
         self.dock.labels = self.settings.labels;
         self.dock.desktop_strip = self.settings.show_desktop;
         self.dock.apps.combine = self.settings.combine;
+        self.dock.seconds = self.settings.seconds;
+        self.dock.zones = self.settings.zones.clone();
     }
 
     /// Starts CrowShell's desktop (`crowshell-files --desktop`) when the setting is on and it
@@ -2789,7 +2819,7 @@ impl App {
         let main_hidden = self.is_away(0);
         if !main_hidden && self.stale {
             self.stale = false;
-            self.render(win, false); // it shows as it is now, not as it was
+            self.render(win, Part::All); // it shows as it is now, not as it was
         }
         self.show_docks(win);
         if main_hidden {
@@ -2926,7 +2956,7 @@ impl App {
 
     /// Draws the docks: all of them, or only their PC cards (`pc`), but not one that a
     /// fullscreen app hides.
-    fn render(&mut self, win: Win, pc: bool) {
+    fn render(&mut self, win: Win, part: Part) {
         let Some(rect) = self.rect else { return };
         let d = self.d(win);
         let shape = self.shape;
@@ -2953,7 +2983,11 @@ impl App {
             .map(|m| self.hdr_on(Some(m.mon)))
             .collect();
         // A dragged tile's shadow reaches over the others.
-        let pc = pc && self.dock.lifted.is_none();
+        let part = if self.dock.lifted.is_some() {
+            Part::All
+        } else {
+            part
+        };
         let App {
             dock,
             surface,
@@ -2970,7 +3004,7 @@ impl App {
             dock.hover = None;
             dock.pressed = None;
         }
-        let result = match pc.then_some(l.pc) {
+        let result = match part.of(&l) {
             _ if hidden => Ok(Frame::Empty),
             None => surface.draw(&dock.renderer, rect, d, |c| {
                 dock.draw(c, shape, &l, glass, None);
@@ -3004,7 +3038,7 @@ impl App {
                 mirror_hdr.get(i).copied().flatten(),
             );
             let g = m.glass_image.as_ref().map(|(_, img)| img);
-            let drawn = match pc.then_some(ml.pc) {
+            let drawn = match part.of(&ml) {
                 None => m.surface.draw(&dock.renderer, mrect, md, |c| {
                     dock.draw(c, shape, &ml, g, None);
                 }),
@@ -3078,8 +3112,37 @@ impl App {
         }
     }
 
+    /// The next second, when the clock shows them.
+    fn tick(&mut self, win: Win) {
+        let (cal, ms) = Calendar::now(true);
+        win.set_timer(TIMER_SECOND, ms + 5);
+        let same_width = cal.time.len() == self.dock.cal.time.len();
+        if cal.month_day == self.dock.cal.month_day && same_width {
+            self.dock.cal = cal;
+            if !self.frame_pending && !self.clock_frame_pending {
+                self.clock_frame_pending = true;
+                win.post(FRAME, 2, 0);
+            }
+        } else {
+            self.update_clock(win);
+        }
+    }
+
+    /// Starts or stops the seconds.
+    fn apply_seconds(&mut self, win: Win) {
+        self.dock.seconds = self.settings.seconds;
+        if self.settings.seconds {
+            self.tick(win);
+        } else {
+            win.kill_timer(TIMER_SECOND);
+        }
+    }
+
     fn update_clock(&mut self, win: Win) {
-        let (cal, ms) = Calendar::now();
+        let (cal, mut ms) = Calendar::now(self.settings.seconds);
+        if self.settings.seconds {
+            ms = crow_win32::clock::now().ms_until_next_minute();
+        }
         if cal != self.dock.cal {
             let width_may_change = cal.weekday != self.dock.cal.weekday
                 || cal.month_day != self.dock.cal.month_day
@@ -3448,17 +3511,24 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            FRAME if m.wparam == 2 => {
+                self.clock_frame_pending = false;
+                if !self.frame_pending {
+                    self.render(win, Part::Clock);
+                }
+                Some(0)
+            }
             FRAME if m.wparam == 1 => {
                 self.pc_frame_pending = false;
                 // A whole frame that was asked for since will follow.
                 if !self.frame_pending {
-                    self.render(win, true);
+                    self.render(win, Part::Pc);
                 }
                 Some(0)
             }
             FRAME => {
                 self.frame_pending = false;
-                self.render(win, false);
+                self.render(win, Part::All);
                 Some(0)
             }
             WM_PAINT => {
@@ -3596,6 +3666,11 @@ impl WindowHandler for App {
             }
             quick::DROP => {
                 self.on_drop(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_SECOND => {
+                win.kill_timer(TIMER_SECOND);
+                self.tick(win);
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_HOLD => {
@@ -4888,11 +4963,11 @@ fn leave_a_desktop() {
     }
 }
 
-/// The user's settings, with lines of `CROWSHELL_SNAPSHOT_SETTINGS` ("dock.edge = left|...")
+/// The user's settings, with lines of `CROWSHELL_SNAPSHOT_SETTINGS` ("dock.edge = left&...")
 /// in place of theirs.
 fn snapshot_settings() -> Settings {
     let more = std::env::var("CROWSHELL_SNAPSHOT_SETTINGS").unwrap_or_default();
-    let text = Settings::load().to_text() + &more.replace('|', "\n");
+    let text = Settings::load().to_text() + &more.replace('&', "\n");
     Settings::parse(&text).0
 }
 
@@ -4920,7 +4995,9 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
         dock.apps.touch(fg);
     }
     dock.refresh_apps(d, None);
-    dock.cal = Calendar::now().0;
+    dock.seconds = settings.seconds;
+    dock.zones = settings.zones.clone();
+    dock.cal = Calendar::now(settings.seconds).0;
     dock.volume = crow_win32::audio::peek();
     dock.media = crow_win32::media::peek();
     dock.network = crow_win32::network::current();
@@ -4988,7 +5065,11 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
             .ok()
     });
 
-    let hover = if l.apps.is_empty() {
+    // CROWSHELL_SNAPSHOT_HOVER=clock: the pointer is on the clock.
+    let on_clock = std::env::var("CROWSHELL_SNAPSHOT_HOVER").is_ok_and(|v| v == "clock");
+    let hover = if on_clock {
+        Hit::Clock
+    } else if l.apps.is_empty() {
         Hit::Start
     } else {
         Hit::App(0)
@@ -5010,10 +5091,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
             c.set_origin(at.0, at.1);
             dock.draw(c, shape, &l, glass_img.as_ref(), None);
             if let Some(text) = &tip {
-                let anchor = match hover {
-                    Hit::App(i) => l.apps[i],
-                    _ => l.start,
-                };
+                let anchor = l.rect_of(hover).unwrap_or(l.start);
                 let (tw, th) = dock.tooltip_size(text);
                 let spot = shape.spot(rect, anchor, d);
                 let (x, y) = (
