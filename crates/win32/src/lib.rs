@@ -84,6 +84,7 @@ pub mod input;
 pub mod inputprefs;
 pub mod installed;
 mod instead;
+pub mod jumplist;
 pub mod keyboards;
 pub mod lamparray;
 pub mod magnify;
