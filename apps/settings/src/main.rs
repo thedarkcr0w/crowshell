@@ -1468,9 +1468,12 @@ impl App {
                 model.tab(msg::key_down(VK_SHIFT), win);
                 true
             }
-            // Held down, it would confirm what it asks.
-            '\r' | ' ' if !model.finding && m.repeated() => model.spot.is_some(),
-            '\r' | ' ' if !model.finding => model.press_spot(win),
+            '\r' | ' ' if !model.finding => match model.spot {
+                Some(Spot::On(hit, _)) if model.is_field(hit) => false,
+                // Held down, it would confirm what it asks.
+                Some(_) if m.repeated() => true,
+                _ => model.press_spot(win),
+            },
             '\u{1b}' if !model.finding && model.typing().is_none() => model.spot.take().is_some(),
             _ => false,
         }
@@ -1822,6 +1825,8 @@ impl WindowHandler for App {
                     _ if k == VK_UP.0 => -1,
                     _ if k == VK_NEXT.0 => 12,
                     _ if k == VK_PRIOR.0 => -12,
+                    _ if k == VK_HOME.0 => -100_000,
+                    _ if k == VK_END.0 => 100_000,
                     _ => 0,
                 };
                 if step != 0 {
