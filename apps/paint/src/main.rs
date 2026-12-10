@@ -37,6 +37,7 @@ use crow_theme::window::BORDER;
 use crow_theme::{ACCENT, AMBER, FAINT, MUTED, TEXT};
 use crow_ui::app::field::{Field, to_byte, to_unit};
 use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, SCRIM, Ui, utf16};
+use crow_ui::draft::Draft;
 use crow_ui::menu::Entry;
 use crow_win32::cursor::Cursor;
 use crow_win32::msg::*;
@@ -106,6 +107,9 @@ const C_FONT: usize = 50;
 
 const T_SPRAY: usize = 1;
 const T_NOTE: usize = 2;
+/// Keeping what is not saved, a while after it changed.
+const T_KEEP: usize = 3;
+const KEEP_MS: u32 = 15_000;
 
 const FONTS: [&str; 10] = [
     "Segoe UI",
@@ -400,7 +404,8 @@ enum Then {
 }
 
 enum Done {
-    Opened(PathBuf, Result<Pixels, String>),
+    /// And whether it was made smaller.
+    Opened(PathBuf, Result<Pixels, String>, bool),
     Chosen(PathBuf),
     SaveTo(Option<PathBuf>),
     Saved(PathBuf, usize, Result<(), String>),
@@ -456,6 +461,17 @@ struct Paint {
     note: Option<(String, bool)>,
     done: (Sender<Done>, Receiver<Done>),
     opening: Option<PathBuf>,
+    /// The file is of a picture so large that only a smaller one is here.
+    shrunk: bool,
+    /// It was not saved the last time.
+    recovered: bool,
+    /// Where what is not saved is kept, how often it was, what of it ([`Raster::changes`]),
+    /// and whether it will be soon.
+    dir: Option<PathBuf>,
+    draft: Option<Draft>,
+    drafts: u64,
+    drafted: Option<u64>,
+    drafting: bool,
     chance: u32,
     /// The picture as small as it is seen: of which state, and how large.
     small: Option<((u64, u32, u32), Image)>,
@@ -569,6 +585,13 @@ impl Paint {
             note: None,
             done: channel(),
             opening,
+            shrunk: false,
+            recovered: false,
+            dir: None,
+            draft: None,
+            drafts: 0,
+            drafted: None,
+            drafting: false,
             chance: 0x9E37_79B9,
             small: None,
             sizer: Rect::default(),
@@ -1328,6 +1351,53 @@ impl Paint {
             cx.title(&t);
             self.title = t;
         }
+        if !self.dirty() || self.blank() {
+            self.forget();
+        } else if !self.drafting && self.drafted != Some(self.img.changes()) {
+            self.drafting = true;
+            cx.timer(T_KEEP, KEEP_MS);
+        }
+    }
+
+    // --- What is kept ---
+
+    /// Keeps what is not saved, on a worker or (`now`) at once.
+    fn keep_draft(&mut self, cx: &Cx<'_>, now: bool) {
+        cx.stop(T_KEEP);
+        self.drafting = false;
+        if !self.dirty() || self.blank() {
+            return;
+        }
+        let Some(d) = self.draft.clone() else { return };
+        self.drafts += 1;
+        self.drafted = Some(self.img.changes());
+        let (n, p) = (self.drafts, self.img.read(self.img.area()));
+        let keep = move |r: &Renderer| {
+            d.keep_with(n, |to| {
+                if let Err(e) = r.save_picture(to, &p) {
+                    eprintln!("not kept: {e}");
+                }
+            });
+        };
+        if now {
+            keep(cx.r);
+        } else {
+            cx.work(&self.done.0, move || {
+                keep(&Renderer::new().ok()?);
+                None
+            });
+        }
+    }
+
+    /// Nothing is unsaved any more.
+    fn forget(&mut self) {
+        if self.drafted.take().is_none() {
+            return;
+        }
+        if let Some(d) = &self.draft {
+            d.clear(self.drafts);
+        }
+        self.drafts += 1;
     }
 
     /// Does something that loses the picture, once it is saved or not wanted.
@@ -1363,6 +1433,7 @@ impl Paint {
         self.img = img;
         self.small = None;
         self.path = path;
+        (self.shrunk, self.recovered) = (false, false);
         (self.undo, self.redo) = (Vec::new(), Vec::new());
         (self.saved, self.forgotten) = (Some(0), 0);
         (self.float, self.sel, self.stroke) = (None, None, None);
@@ -1375,9 +1446,9 @@ impl Paint {
         cx.work(&self.done.0, move || {
             let r = Renderer::new()
                 .and_then(|r| r.decode_photo(&path.to_string_lossy(), (MAX_SIDE, MAX_SIDE), 0))
-                .map(|p| p.pixels)
                 .map_err(|e| e.message());
-            Some(Done::Opened(path, r))
+            let shrunk = r.as_ref().is_ok_and(|p| p.full.0.max(p.full.1) > MAX_SIDE);
+            Some(Done::Opened(path, r.map(|p| p.pixels), shrunk))
         });
         if cx.win.is_none() {
             self.ready(cx);
@@ -1409,7 +1480,8 @@ impl Paint {
     }
 
     fn save(&mut self, cx: &mut Cx<'_>) {
-        match self.path.clone().filter(|p| is_writable(p)) {
+        let fits = !self.shrunk;
+        match self.path.clone().filter(|p| fits && is_writable(p)) {
             Some(p) => self.save_to(cx, p),
             None => self.ask_where(cx),
         }
@@ -1457,10 +1529,19 @@ impl Paint {
     fn ready(&mut self, cx: &mut Cx<'_>) {
         while let Ok(d) = self.done.1.try_recv() {
             match d {
-                Done::Opened(path, r) => {
+                Done::Opened(path, r, shrunk) => {
                     self.busy = None;
                     match r.and_then(|p| cx.r.raster_from(&p).map_err(|e| e.message())) {
-                        Ok(i) => self.fresh(i, Some(path)),
+                        Ok(i) => {
+                            self.fresh(i, Some(path));
+                            self.shrunk = shrunk;
+                            if shrunk {
+                                let text = format!(
+                                    "The picture is larger than {MAX_SIDE} pixels: it was made smaller"
+                                );
+                                self.say(cx, text, true);
+                            }
+                        }
                         Err(e) => {
                             let n = path.file_name().unwrap_or_default().to_string_lossy();
                             self.say(cx, format!("Can't open {n}: {e}"), true);
@@ -1482,8 +1563,11 @@ impl Paint {
                         Ok(()) => {
                             self.path = Some(path);
                             self.saved = Some(step);
+                            (self.shrunk, self.recovered) = (false, false);
                             self.say(cx, "Saved", false);
-                            if let Some(t) = self.then.take() {
+                            // Not when more was drawn meanwhile.
+                            let done = !self.dirty();
+                            if let Some(t) = self.then.take().filter(|_| done) {
                                 self.do_then(cx, t);
                             }
                         }
@@ -3369,10 +3453,37 @@ impl App for Paint {
         }
         match ev {
             Ev::Start => {
+                self.draft = self.dir.as_deref().and_then(|d| Draft::new(d, "png"));
                 if let Some(p) = self.opening.take() {
                     self.open(cx, p);
+                } else if let Some(d) = &self.draft {
+                    let most = (MAX_SIDE, MAX_SIDE);
+                    let read = |p: &Path| cx.r.decode_photo(&p.to_string_lossy(), most, 0).ok();
+                    let left = d.take(read);
+                    if let Some(i) = left.and_then(|p| cx.r.raster_from(&p.pixels).ok()) {
+                        // Windows went off before it was saved.
+                        self.fresh(i, None);
+                        (self.saved, self.recovered) = (None, true);
+                        self.drafted = Some(self.img.changes());
+                    }
                 }
                 self.retitle(cx);
+            }
+            Ev::Timer(T_KEEP) => {
+                if self.stroke.is_some() {
+                    return false; // in the middle of it
+                }
+                self.keep_draft(cx, false);
+                return false;
+            }
+            Ev::End => {
+                // Windows goes; when it was closed, there is nothing left to keep.
+                self.settle(cx.r);
+                match self.dirty() {
+                    true => self.keep_draft(cx, true),
+                    false => self.forget(),
+                }
+                return false;
             }
             Ev::Ready => self.ready(cx),
             Ev::Picked(c) => self.command(cx, c),
@@ -3539,7 +3650,7 @@ impl App for Paint {
 impl Paint {
     /// Nothing worth saving was ever there.
     fn blank(&self) -> bool {
-        self.path.is_none() && self.undo.is_empty() && self.float.is_none()
+        self.path.is_none() && self.undo.is_empty() && self.float.is_none() && !self.recovered
     }
 }
 
@@ -3626,7 +3737,9 @@ fn main() -> ExitCode {
             let file = args
                 .first()
                 .map(|a| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a)));
-            let p = Paint::new(&r, file)?;
+            let mut p = Paint::new(&r, file)?;
+            p.dir = std::env::var_os("LOCALAPPDATA")
+                .map(|d| PathBuf::from(d).join("CrowShell").join("paint"));
             let o = app::Options {
                 class: CLASS,
                 title: "Paint".into(),
@@ -3660,6 +3773,49 @@ mod tests {
         let out = std::env::temp_dir().join(format!("crow-paint-{}-{n}.png", std::process::id()));
         app::snapshot(&out.to_string_lossy(), SIZE, &r, &mut p, f).unwrap();
         let _ = std::fs::remove_file(out);
+    }
+
+    /// Windows goes while something is not saved.
+    #[test]
+    fn what_is_not_saved_comes_back() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("crow-paint-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("x.png");
+        let out = out.to_string_lossy();
+        for round in 0..3 {
+            let mut p = Paint::new(&r, None).unwrap();
+            p.dir = Some(dir.join("kept"));
+            app::snapshot(&out, SIZE, &r, &mut p, |d| {
+                d.tell(Ev::Start);
+                match round {
+                    0 => {
+                        assert!(d.app.blank());
+                        let a = d.app.area;
+                        d.app.tool = Tool::Pencil;
+                        d.app.colors[0] = Color::rgba(255, 0, 0, 1.0);
+                        let (x, y) = (a.x + a.w / 2.0, a.y + a.h / 2.0);
+                        d.drag(&[(x, y), (x + 40.0, y)]);
+                        assert!(d.app.dirty() && !d.app.blank());
+                        d.tell(Ev::End);
+                    }
+                    1 => {
+                        assert!(d.app.dirty() && !d.app.blank());
+                        let p = all(d);
+                        let reds = p.data.as_chunks::<4>().0.iter();
+                        assert!(reds.filter(|c| c[2] == 255 && c[1] == 0).count() >= 20);
+                        assert!(d.tell(Ev::Close));
+                        let _ = d.draw();
+                        d.click((ASK, 1)); // not wanted
+                        d.tell(Ev::End);
+                    }
+                    _ => assert!(d.app.blank() && !d.app.dirty()),
+                }
+            })
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn all(d: &app::Driver<'_, Paint>) -> Pixels {

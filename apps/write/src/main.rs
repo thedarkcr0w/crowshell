@@ -212,7 +212,7 @@ struct Write {
     /// The user knows.
     told: bool,
     dir: Option<PathBuf>,
-    draft: Option<file::Draft>,
+    draft: Option<crow_ui::draft::Draft>,
     /// How often it was kept, of which version it is, and whether another is on its way.
     drafts: u64,
     drafted: Option<u64>,
@@ -1473,10 +1473,13 @@ impl App for Write {
     fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool {
         match ev {
             Ev::Start => {
-                self.draft = self.dir.as_deref().and_then(file::Draft::new);
+                self.draft = self
+                    .dir
+                    .as_deref()
+                    .and_then(|d| crow_ui::draft::Draft::new(d, "rtf"));
                 if let Some(p) = self.opening.take() {
                     self.open(cx, p);
-                } else if let Some(p) = self.draft.as_ref().and_then(file::Draft::take) {
+                } else if let Some(p) = self.draft.as_ref().and_then(file::take_unsaved) {
                     // Windows went off before it was saved.
                     let mut d = Doc::of(p);
                     d.saved(u64::MAX);
