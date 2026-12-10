@@ -2871,6 +2871,10 @@ impl App {
         // Explorer is the shell when it has a taskbar; its process alone may be a window of
         // files.
         self.explorer_tray = crow_win32::taskbar::primary();
+        if self.explorer_tray.is_some() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(startup_apps_ran);
+        }
         self.awaiting &= self.explorer_tray.is_none();
         self.explorer = self.explorer_tray.is_some() || self.awaiting;
         if !self.explorer
@@ -5441,26 +5445,40 @@ fn start_startup_apps() {
 /// `crowshell --start-apps`: does that, and ends.
 const START_APPS: &str = "--start-apps";
 
+/// Where the sign-in is kept that startup apps were started at last.
+fn startup_marker() -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(dir.join("CrowShell").join("startup-ran"))
+}
+
+/// They have been started at this sign-in: by CrowShell, or by Explorer, which is the shell.
+/// (It is closed soon after, perhaps; a supervisor that is started then isn't to do it again.)
+fn startup_apps_ran() {
+    let Some((m, id)) = startup_marker().zip(crow_win32::session::logon_id()) else {
+        return;
+    };
+    if let Some(dir) = m.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&m, id.to_string()) {
+        eprintln!("{}: {e}", m.display());
+    }
+}
+
 fn start_apps() {
-    let marker = std::env::var_os("LOCALAPPDATA").map(|l| {
-        std::path::PathBuf::from(l)
-            .join("CrowShell")
-            .join("startup-ran")
-    });
-    let last = marker
-        .as_ref()
+    let last = startup_marker()
         .and_then(|m| std::fs::read_to_string(m).ok())
         .and_then(|t| t.trim().parse::<u64>().ok());
     let now = crow_win32::session::logon_id();
-    if !should_start_apps(crow_win32::session::explorer_running(), last, now) {
+    // Where CrowShell is the shell, an Explorer some program started only shows a folder.
+    let explorer = match signin::is_shell() {
+        true => crow_win32::taskbar::primary().is_some(),
+        false => crow_win32::session::explorer_running(),
+    };
+    if !should_start_apps(explorer, last, now) {
         return;
     }
-    if let (Some(m), Some(id)) = (&marker, now) {
-        if let Some(dir) = m.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(m, id.to_string());
-    }
+    startup_apps_ran();
     let drives = std::thread::Builder::new()
         .name("network-drives".into())
         .spawn(|| {
@@ -6062,6 +6080,7 @@ fn leave_a_desktop() {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+    stock_taskbar::repair();
 }
 
 /// The user's settings, with lines of `CROWSHELL_SNAPSHOT_SETTINGS` ("dock.edge = left&...")

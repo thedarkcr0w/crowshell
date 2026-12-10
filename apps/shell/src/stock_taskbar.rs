@@ -19,21 +19,26 @@ fn state_file() -> Option<PathBuf> {
     )
 }
 
-/// Restores the taskbar if a previous run hid it and did not restore it (crash, kill).
-/// Returns whether a repair happened.
+/// What the taskbar was like, as a run kept it that did not restore it.
+fn kept() -> Option<u32> {
+    let text = std::fs::read_to_string(state_file()?).ok()?;
+    text.trim().parse().ok()
+}
+
+/// Restores the taskbar if a previous run hid it and did not restore it (crash, kill, or
+/// Explorer was gone by then). Returns whether a repair happened.
 pub fn repair() -> bool {
-    let Some(path) = state_file() else {
+    let Some(path) = state_file().filter(|p| p.is_file()) else {
         return false;
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    // Without Explorer there is nobody to tell: it stays kept until there is.
+    let Some(p) = taskbar::primary() else {
         return false;
     };
-    if let Ok(original) = text.trim().parse::<u32>() {
+    if let Some(original) = kept() {
         taskbar::set_state(original);
     }
-    if let Some(p) = taskbar::primary() {
-        taskbar::set_visible(p, true);
-    }
+    taskbar::set_visible(p, true);
     for s in taskbar::secondaries() {
         taskbar::set_visible(s, true);
     }
@@ -54,7 +59,8 @@ impl StockTaskbar {
     /// be undone after a crash.
     pub fn hide() -> Result<Self, String> {
         let primary = taskbar::primary().ok_or("no stock taskbar (Explorer not running?)")?;
-        let original = taskbar::state();
+        // One from a run that could not restore it: it auto-hides since then.
+        let original = kept().unwrap_or_else(taskbar::state);
         let path = state_file().ok_or("LOCALAPPDATA is not set")?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -118,10 +124,11 @@ impl StockTaskbar {
 
 impl Drop for StockTaskbar {
     fn drop(&mut self) {
+        // Explorer remembers that its taskbar hides. Where it was closed meanwhile, it is told
+        // when it is there again (`repair`).
+        let Some(p) = taskbar::primary() else { return };
         taskbar::set_state(self.original);
-        if let Some(p) = taskbar::primary() {
-            taskbar::set_visible(p, true);
-        }
+        taskbar::set_visible(p, true);
         for s in taskbar::secondaries() {
             taskbar::set_visible(s, true);
         }
