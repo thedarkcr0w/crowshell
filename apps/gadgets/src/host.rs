@@ -125,7 +125,7 @@ impl Shared {
     /// The grid gadgets keep to while the layout is edited, in pixels; 0: none.
     pub fn grid(&self) -> i32 {
         let n = self.store.borrow().desktop.number("grid");
-        n.map_or(crate::layout::GRID, |n| n as i32)
+        n.map_or(crate::layout::GRID, |n| (n as i32).clamp(0, 400))
     }
 
     /// Changes a setting that goes for all gadgets.

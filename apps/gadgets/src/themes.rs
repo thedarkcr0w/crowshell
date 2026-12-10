@@ -560,7 +560,7 @@ pub fn apply(text: &str, keep_before: bool) -> Result<(), String> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    crow_win32::saving::whole_with(&path, text.as_bytes()).map_err(|e| e.to_string())?;
     crate::host::load(keep_before);
     Ok(())
 }
@@ -583,6 +583,11 @@ pub fn swap(s: &mut Store, keep_before: bool) -> bool {
         return false;
     };
     let next = Store::parse(&text);
+    // Nothing is an arrangement too (what there was before the first theme), but a file that
+    // is damaged says nothing at all: the gadgets there are stay.
+    if next.items.is_empty() && !text.starts_with(Store::HEAD) {
+        return false;
+    }
     let now = text_of(s.items.iter().map(|(_, i)| i.clone()));
     // A theme nobody changed is not worth keeping: trying one after the other leads back to
     // what was there before the first.
@@ -631,7 +636,7 @@ fn keep(text: &str) {
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    if let Err(e) = std::fs::write(&p, text) {
+    if let Err(e) = crow_win32::saving::whole_with(&p, text.as_bytes()) {
         eprintln!("the gadgets there were are not kept: {e}");
     }
 }
@@ -679,7 +684,19 @@ fn write_own(name: &str, text: &str) -> Result<(), String> {
     let name = file_name(name).ok_or("it needs a name")?;
     let d = dir().ok_or("no folder for settings")?.join("themes");
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-    std::fs::write(d.join(format!("{name}.{ENDING}")), text).map_err(|e| e.to_string())
+    let file = free_name(&d, &name, text);
+    crow_win32::saving::whole_with(&file, text.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// The file of a theme of that name. One there is already stays: the other gets a number.
+fn free_name(dir: &std::path::Path, name: &str, text: &str) -> PathBuf {
+    let file = |n: u32| match n {
+        1 => dir.join(format!("{name}.{ENDING}")),
+        n => dir.join(format!("{name} {n}.{ENDING}")),
+    };
+    let same = |p: &PathBuf| std::fs::read_to_string(p).is_ok_and(|t| t == text);
+    let mut all = (1..).map(file);
+    all.find(|p| !p.exists() || same(p)).unwrap_or_default()
 }
 
 /// What of a file from elsewhere is taken: gadgets and how they look; nothing that opens
@@ -715,8 +732,8 @@ pub fn import(path: &std::path::Path) -> Result<String, String> {
     if size > LARGEST {
         return Err("it is no theme".into());
     }
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let text = cleaned(&text);
+    let text = std::fs::read(path).map_err(|e| e.to_string())?;
+    let text = cleaned(&String::from_utf8_lossy(&text));
     if Store::parse(&text).items.is_empty() {
         return Err("there are no gadgets in it".into());
     }
@@ -788,6 +805,185 @@ mod tests {
         assert_eq!(s.items[0].1.opts.get("icon"), Some("40"));
         assert_eq!(s.items[1].1.opts.get("path"), None);
         assert_eq!(s.items[1].1.opts.get("round"), Some("4"));
+    }
+
+    /// Every gadget with every option set to whatever a damaged or a stranger's file may say.
+    #[test]
+    fn odd_options_do_no_harm() {
+        let _com = crow_win32::com::init_sta();
+        let kit = Kit::new().unwrap();
+        let mut x = 0x2545_F491u32;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        let keys = [
+            "design",
+            "color",
+            "text",
+            "align",
+            "way",
+            "seconds",
+            "look",
+            "back",
+            "zone",
+            "w",
+            "h",
+            "round",
+            "name",
+            "icon",
+            "fade",
+            "face",
+            "every",
+            "date",
+            "zero",
+            "weight",
+            "weeks",
+            "weekend",
+            "title",
+            "thick",
+            "style",
+            "slant",
+            "show",
+            "shade",
+            "names",
+            "most",
+            "month",
+            "line",
+            "hours",
+            "hide",
+            "frame",
+            "fps",
+            "font",
+            "first",
+            "digits",
+            "colors",
+            "city",
+            "by",
+            "count",
+            "low",
+            "high",
+            "gain",
+            "smooth",
+            "weight_of",
+            "cpu",
+            "gpu",
+            "memory",
+            "network",
+            "parts",
+            "size",
+        ];
+        let values = [
+            "",
+            "0",
+            "-1",
+            "1",
+            "7",
+            "999999999999",
+            "1e30",
+            "-1e30",
+            "NaN",
+            "inf",
+            "0.0001",
+            "yes",
+            "no",
+            "#ff9f43",
+            "#",
+            "#zzzzzz",
+            "#ff",
+            "glass",
+            "none",
+            "white",
+            "circle",
+            "words",
+            "neon",
+            "ring",
+            "down",
+            "left",
+            "Tokyo Standard Time",
+            "Nowhere",
+            "é😀\u{301}",
+            "1/2/3",
+            "2026-13-45",
+            "a|b,c;d",
+            "Segoe UI",
+            "No Such Font",
+        ];
+        for kind in Kind::ALL {
+            for round in 0..14 {
+                let mut o = Opts::default();
+                if round > 0 {
+                    for key in keys {
+                        if next(3) == 0 {
+                            o.set(key, values[next(values.len())]);
+                        }
+                    }
+                }
+                let g = kind.sample(&kit, &o);
+                let (w, h) = g.size();
+                let fine = |v: f32| v > 0.0 && v < 20_000.0;
+                assert!(fine(w) && fine(h), "{} {w}x{h} {o:?}", kind.key());
+                let (pw, ph) = (w.min(600.0) as u32, h.min(600.0) as u32);
+                kit.r
+                    .pixels(pw.max(1), ph.max(1), 96, |c| {
+                        g.draw(c, &kit, Look::default());
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_themes_do_no_harm() {
+        let s = usual_screen();
+        let whole = text_of(ALL.iter().take(3).flat_map(|t| t.items(&s, 96)));
+        let mut x = 0x9E37_79B9u32;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        for _ in 0..500 {
+            let mut b = whole.clone().into_bytes();
+            for _ in 0..1 + next(6) {
+                let at = next(b.len());
+                match next(4) {
+                    0 => b[at] = next(256) as u8,
+                    1 => b.truncate(at.max(1)),
+                    2 => drop(b.remove(at)),
+                    _ => b[at] = b"[]=\\\n|"[next(6)],
+                }
+            }
+            let t = cleaned(&String::from_utf8_lossy(&b));
+            // What was read is written so that it is read as the same.
+            assert_eq!(cleaned(&t), t);
+            for (_, i) in Store::parse(&t).items {
+                assert!((50..=400).contains(&i.size) && (10..=100).contains(&i.opacity));
+                if let Some(p) = &i.place {
+                    let _ = p.resolve((300, 200), std::slice::from_ref(&s));
+                }
+            }
+        }
+        // Nothing at all, or something else, is not taken for an empty desktop.
+        assert!(Store::default().to_text().starts_with(Store::HEAD));
+        assert!(!"\0\0\0".starts_with(Store::HEAD));
+    }
+
+    #[test]
+    fn themes_of_one_name_stay() {
+        let d = std::env::temp_dir().join(format!("crow-themes-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let one = free_name(&d, "Mine", "a");
+        std::fs::write(&one, "a").unwrap();
+        assert_eq!(free_name(&d, "Mine", "a"), one);
+        assert_eq!(
+            free_name(&d, "Mine", "b"),
+            d.join(format!("Mine 2.{ENDING}"))
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

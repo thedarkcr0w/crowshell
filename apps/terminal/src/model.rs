@@ -1014,6 +1014,8 @@ impl Model {
             Some(pty) if pty.exited() && !p.exited => pty.exit_code(),
             _ => return change,
         };
+        // Its last words may have come after it was read.
+        p.read();
         p.exited = true;
         p.sync = None;
         if p.passing || (close && code == 0) {

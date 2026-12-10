@@ -197,7 +197,25 @@ fn run(saver: &Saver) -> crow_win32::Result<()> {
         w.show_and_activate();
         DisplayWatch::start(w).ok()
     });
-    animate(saver, &shared, &mut screens)
+    animate(saver, &shared, &mut screens, true)
+}
+
+/// Somebody is back, whether the windows hear of it or not: they don't hear keys when another
+/// window has the keyboard (Windows may not let the saver have it), nor the mouse over one
+/// that is above all others. From where the mouse was and is, whether a window of ours is in
+/// front, how long ago the last input was, and how long the saver runs.
+fn is_back(
+    (was, now): (Option<(i32, i32)>, Option<(i32, i32)>),
+    in_front: bool,
+    idle: Option<Duration>,
+    runs: Duration,
+) -> bool {
+    let far = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs().max((a.1 - b.1).abs()) > SHAKE;
+    // What started it may have been a key.
+    let start = Duration::from_secs(1);
+    let moved = was.zip(now).is_some_and(|(a, b)| far(a, b));
+    let typed = idle.is_some_and(|i| i + start < runs);
+    moved || (!in_front && typed)
 }
 
 /// In a window of another program's.
@@ -231,11 +249,17 @@ fn preview(saver: &Saver, parent: isize) -> crow_win32::Result<()> {
         stage,
         style,
     }];
-    animate(saver, &shared, &mut one)
+    animate(saver, &shared, &mut one, false)
 }
 
-/// Draws one frame after the other until the program is told to quit.
-fn animate(saver: &Saver, shared: &Shared, screens: &mut [Screen]) -> crow_win32::Result<()> {
+/// Draws one frame after the other until the program is told to quit, or (`covers`: it is
+/// over everything) somebody is back.
+fn animate(
+    saver: &Saver,
+    shared: &Shared,
+    screens: &mut [Screen],
+    covers: bool,
+) -> crow_win32::Result<()> {
     let limit = Duration::from_secs_f32(1.0 / saver.frames.max(1) as f32);
     // Every how many-th refresh of the display.
     let rate = monitor::refresh_rate();
@@ -246,8 +270,21 @@ fn animate(saver: &Saver, shared: &Shared, screens: &mut [Screen]) -> crow_win32
         if msg::handle_waiting().is_some() {
             return Ok(());
         }
+        let mut in_front = true;
+        if covers {
+            let owner = crow_win32::hwnd::foreground().and_then(Hwnd::process_id);
+            in_front = owner == Some(std::process::id());
+            let mouse = (shared.mouse.get(), monitor::cursor());
+            if is_back(mouse, in_front, input::idle(), started.elapsed()) {
+                return Ok(());
+            }
+        }
         if shared.dark.get() || (saver.style == "blank" && last != started) {
-            msg::wait();
+            match in_front {
+                true => msg::wait(),
+                // Nobody tells when there is something to hear.
+                false => std::thread::sleep(Duration::from_millis(200)),
+            }
             last = Instant::now();
             continue;
         }
@@ -371,6 +408,29 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_ends_when_somebody_is_back() {
+        let s = Duration::from_secs;
+        let at = |x| Some((x, 500));
+        let still = (at(100), at(104));
+        // Nothing happens, or a table shakes.
+        assert!(!is_back(still, true, Some(s(60)), s(50)));
+        assert!(!is_back(still, true, Some(s(0)), s(50)));
+        assert!(!is_back((None, at(1)), true, None, s(50)));
+        // The mouse, also over another's window.
+        assert!(is_back((at(100), at(130)), true, Some(s(0)), s(1)));
+        // A key, when another window hears it; not the one that started it.
+        assert!(is_back(still, false, Some(s(2)), s(50)));
+        assert!(!is_back(still, false, Some(s(50)), s(50)));
+        assert!(!is_back(still, false, Some(s(300)), s(50)));
+        assert!(!is_back(
+            still,
+            false,
+            Some(s(0)),
+            Duration::from_millis(700)
+        ));
+    }
 
     #[test]
     fn reads_thewindow() {
