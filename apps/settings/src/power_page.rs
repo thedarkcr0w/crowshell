@@ -3,7 +3,7 @@
 //! (signing out, restarting and shutting down need a second click). Below, the rest of Windows'
 //! Power Options ([`crate::power_more`]).
 
-use crow_win32::power::{self, Plan, Setting, Status};
+use crow_win32::power::{self, Mode, Plan, Setting, Status};
 use crow_win32::{Win, session};
 
 use crate::page::{Armed, Group, Note, Row, Source, choice};
@@ -163,6 +163,9 @@ const PLAN: usize = 50;
 /// Choice `c` of line `l`, plugged in or on battery: `CHOICE + (2 * l + battery) * 20 + c`.
 const CHOICE: usize = 100;
 
+/// Power mode `i`, plugged in, then on battery.
+const MODE: usize = 90_000;
+
 /// What is below.
 pub const MORE: usize = 100_000;
 
@@ -264,6 +267,37 @@ impl PowerPage {
         v
     }
 
+    /// Windows' power mode, which its "Balanced" plan goes by.
+    fn mode_group(&self) -> Group {
+        let sides = if self.status.has_battery { 2 } else { 1 };
+        let balanced = self
+            .plans
+            .iter()
+            .any(|p| p.active && p.guid == power::BALANCED);
+        let rows = [false, true]
+            .into_iter()
+            .take(sides)
+            .map(|battery| {
+                let sub = match (balanced, sides, battery) {
+                    (false, ..) => "Counts only with the plan \u{201C}Balanced\u{201D}",
+                    (_, 2, true) => "On battery",
+                    (_, 2, false) => "Plugged in",
+                    _ => "How fast the processor is, and how much it uses",
+                };
+                let now = power::mode(battery);
+                let modes = Mode::ALL.iter().enumerate();
+                let buttons = modes
+                    .map(|(i, (m, label))| {
+                        let id = MODE + usize::from(battery) * 10 + i;
+                        choice(*label, now == Some(*m), id)
+                    })
+                    .collect();
+                Row::new('\u{EC49}', "Power mode", sub).with(buttons)
+            })
+            .collect();
+        Group::new("Power mode", rows)
+    }
+
     fn rows(&self, wanted: impl Fn(Setting) -> bool) -> Vec<Row> {
         let rows = self.shown.iter().enumerate();
         rows.filter(|(_, s)| wanted(s.line.setting))
@@ -318,7 +352,7 @@ fn status_row(s: &Status) -> Row {
         ),
     };
     let saver = if s.saver {
-        " \u{B7} battery saver on"
+        " \u{B7} energy saver on"
     } else {
         ""
     };
@@ -368,6 +402,7 @@ impl Source for PowerPage {
         let mut out = vec![
             Group::new("", vec![status_row(&self.status).with(actions)]),
             Group::new("Power plan", plans),
+            self.mode_group(),
             Group::new("Screen and sleep", self.rows(sleeps)),
             Group::new("Buttons", self.rows(presses)),
             Group::new("Saving power", self.rows(|s| !sleeps(s) && !presses(s))),
@@ -382,7 +417,10 @@ impl Source for PowerPage {
             self.read();
             return note;
         }
-        let r = if id >= CHOICE {
+        let r = if id >= MODE {
+            let m = Mode::ALL.get((id - MODE) % 10)?.0;
+            power::set_mode((id - MODE) / 10 == 1, m)
+        } else if id >= CHOICE {
             let (i, c) = ((id - CHOICE) / 20, (id - CHOICE) % 20);
             let s = self.shown.get(i)?;
             let value = s.choices.get(c)?.0;

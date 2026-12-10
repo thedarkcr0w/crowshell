@@ -135,6 +135,7 @@ const PC_HISTORY: usize = 30;
 const MI_NEW_WINDOW: usize = 1;
 const MI_PIN: usize = 2;
 const MI_CLOSE: usize = 3;
+const MI_END: usize = 4;
 const MI_DATE_SETTINGS: usize = 10;
 const MI_TASKS: usize = 12;
 const MI_FILES: usize = 13;
@@ -486,6 +487,8 @@ struct App {
     hotkey: Option<HotKey>,
     taskbar_created: u32,
     ping: u32,
+    /// Settings asks to forget what was copied.
+    forget_copies: u32,
     /// Explorer is running; its taskbar window.
     explorer: bool,
     explorer_tray: Option<Hwnd>,
@@ -617,6 +620,7 @@ impl App {
             hotkey: None,
             taskbar_created: crow_win32::taskbar::taskbar_created_message(),
             ping: msg::register(PING),
+            forget_copies: msg::register(crow_config::FORGET_COPIES_MESSAGE),
             explorer: true,
             explorer_tray: None,
             calling_explorer: false,
@@ -804,6 +808,12 @@ impl App {
         } else {
             self.look_for_explorer();
         }
+        self.clip
+            .borrow_mut()
+            .keep(match self.settings.clip_history {
+                true => self.settings.clip_most as usize,
+                false => 0,
+            });
         let shared = self.clip.clone();
         match create_panel(CLIP_CLASS, "CrowShell clipboard", |mb| {
             clip_panel::Panel::new(mb, shared)
@@ -1478,6 +1488,23 @@ impl App {
                 },
                 danger: true,
             });
+            // For an app that doesn't answer: behind a second click, since nothing is saved.
+            if self.settings.end_task {
+                entries.push(Sub {
+                    glyph: '\u{EA39}',
+                    picture: None,
+                    label: "End task".into(),
+                    entries: vec![
+                        Header("What isn't saved is lost".into()),
+                        Item {
+                            id: MI_END,
+                            glyph: '\u{EA39}',
+                            label: "End it".into(),
+                            danger: true,
+                        },
+                    ],
+                });
+            }
         }
         self.menu_for = Some(id);
         let Some(anchor) = self.layout(win).apps.get(i).copied() else {
@@ -1687,7 +1714,7 @@ impl App {
                     eprintln!("date settings: {e}");
                 }
             }
-            MI_NEW_WINDOW | MI_PIN | MI_CLOSE => {
+            MI_NEW_WINDOW | MI_PIN | MI_CLOSE | MI_END => {
                 let Some(key) = self.menu_for.take() else {
                     return;
                 };
@@ -1705,6 +1732,20 @@ impl App {
                     MI_CLOSE => {
                         for h in &app.windows {
                             h.request_close();
+                        }
+                    }
+                    MI_END => {
+                        let mut pids: Vec<u32> =
+                            app.windows.iter().filter_map(|h| h.process_id()).collect();
+                        pids.sort_unstable();
+                        pids.dedup();
+                        // Never the dock itself.
+                        pids.retain(|p| *p != std::process::id());
+                        let name = String::from_utf16_lossy(&app.name);
+                        for pid in pids {
+                            if let Err(e) = crow_win32::procs::terminate(pid) {
+                                failed(&name, &e);
+                            }
                         }
                     }
                     _ => {
@@ -2483,6 +2524,11 @@ impl App {
         {
             t.hide();
         }
+        let most = match self.settings.clip_history {
+            true => self.settings.clip_most as usize,
+            false => 0,
+        };
+        self.clip.borrow_mut().keep(most);
         self.tip_for = None;
         self.apply_desktop();
         let pc_changed = old.pc_info != self.settings.pc_info;
@@ -3722,6 +3768,10 @@ impl WindowHandler for App {
                 Some(0)
             }
             id if id == self.ping && id != 0 => Some(ALIVE),
+            id if id == self.forget_copies && id != 0 => {
+                self.clip.borrow_mut().clear();
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_CLOSE => {
                 // Once: an Explorer that is started again later was wanted.
                 win.kill_timer(TIMER_CLOSE);
@@ -4395,7 +4445,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             crow_win32::clipboard::WM_CLIPBOARDUPDATE => {
-                if let Some(c) = crow_win32::clipboard::read(win) {
+                if self.settings.clip_history
+                    && let Some(c) = crow_win32::clipboard::read(win)
+                {
                     self.clip.borrow_mut().add(c);
                 }
                 Some(0)

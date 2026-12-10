@@ -17,6 +17,8 @@ use std::path::PathBuf;
 
 /// Name of the registered window message that tells the shell the settings file changed.
 pub const CHANGED_MESSAGE: &str = "CrowShell.SettingsChanged";
+/// The registered message that has the dock forget what was copied.
+pub const FORGET_COPIES_MESSAGE: &str = "CrowShell.ForgetCopies";
 
 /// Which display the dock lives on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -388,6 +390,12 @@ pub struct Settings {
     /// Print Screen opens CrowShell's screenshot tool; otherwise it is Windows' (the whole
     /// screen to the clipboard).
     pub print_screen: bool,
+    /// The dock remembers what was copied (Win+V), and so many things at most besides the
+    /// pinned ones.
+    pub clip_history: bool,
+    pub clip_most: u32,
+    /// The menu of an app on the dock can end it, too.
+    pub end_task: bool,
     /// Startup apps that the dock starts (without Explorer) wait so many seconds.
     pub startup_delay: u32,
     /// The color of what is chosen, switched on or to be clicked; `None` is CrowShell's blue.
@@ -482,6 +490,9 @@ impl Default for Settings {
             sound_sign_in: false,
             sound_notify: true,
             print_screen: true,
+            clip_history: true,
+            clip_most: 30,
+            end_task: false,
             startup_delay: 0,
             accent: None,
             theme: String::new(),
@@ -710,6 +721,14 @@ impl Settings {
                 "sound.sign_in" => parse_bool(v).map(|b| s.sound_sign_in = b).is_some(),
                 "sound.notify" => parse_bool(v).map(|b| s.sound_notify = b).is_some(),
                 "keys.print_screen" => parse_bool(v).map(|b| s.print_screen = b).is_some(),
+                "clip.history" => parse_bool(v).map(|b| s.clip_history = b).is_some(),
+                "clip.most" => v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=200).contains(n))
+                    .map(|n| s.clip_most = n)
+                    .is_some(),
+                "dock.end_task" => parse_bool(v).map(|b| s.end_task = b).is_some(),
                 "accent" if v == "default" => {
                     s.accent = None;
                     true
@@ -894,6 +913,9 @@ impl Settings {
         out.push_str(&format!("sound.sign_in = {}\n", self.sound_sign_in));
         out.push_str(&format!("sound.notify = {}\n", self.sound_notify));
         out.push_str(&format!("keys.print_screen = {}\n", self.print_screen));
+        out.push_str(&format!("clip.history = {}\n", self.clip_history));
+        out.push_str(&format!("clip.most = {}\n", self.clip_most));
+        out.push_str(&format!("dock.end_task = {}\n", self.end_task));
         out.push_str(&format!("startup.delay = {}\n", self.startup_delay));
         let accent = self.accent.map_or("default".to_string(), |(r, g, b)| {
             format!("#{r:02X}{g:02X}{b:02X}")

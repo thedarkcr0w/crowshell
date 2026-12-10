@@ -122,6 +122,10 @@ pub enum Left {
     /// A kind of file.
     Extension,
     Address,
+    /// Not of scans: a folder that ransomware protection guards.
+    Guarded,
+    /// A program it lets change the guarded folders.
+    Trusted,
 }
 
 impl Left {
@@ -134,11 +138,15 @@ impl Left {
             Left::Program => "ExclusionProcess",
             Left::Extension => "ExclusionExtension",
             Left::Address => "ExclusionIpAddress",
+            Left::Guarded => "ControlledFolderAccessProtectedFolders",
+            Left::Trusted => "ControlledFolderAccessAllowedApplications",
         }
     }
 
     pub fn named(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|l| l.name() == name)
+        let more = [Left::Guarded, Left::Trusted];
+        let mut all = Self::ALL.into_iter().chain(more);
+        all.find(|l| l.name() == name)
     }
 }
 
@@ -507,6 +515,29 @@ pub fn scan_offline() -> crate::Result<()> {
         .call("MSFT_MpWDOScan", "MSFT_MpWDOScan", "Start", &[])
         .and_then(Answer::ok)
         .map(drop)
+}
+
+/// The folders ransomware protection guards besides Windows' usual ones, and the programs it
+/// lets change them; an error when only an administrator may know. Blocks, with COM.
+/// <https://learn.microsoft.com/en-us/defender-endpoint/customize-controlled-folders>
+pub fn guarded() -> crate::Result<Vec<Exclusion>> {
+    let kinds = [Left::Guarded, Left::Trusted];
+    let names = kinds.map(Left::name);
+    let rows = Wmi::connect(NAMESPACE)?.query("SELECT * FROM MSFT_MpPreference", &names)?;
+    let row = rows.first().ok_or_else(crate::Error::empty)?;
+    let mut out = Vec::new();
+    for (kind, v) in kinds.into_iter().zip(row) {
+        for what in v.list() {
+            if what.starts_with("N/A:") {
+                return Err(crate::Error::empty());
+            }
+            out.push(Exclusion {
+                kind,
+                what: what.clone(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Leaves something out of scans, or no longer. Needs an administrator.

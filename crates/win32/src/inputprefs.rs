@@ -107,6 +107,83 @@ pub fn read() -> Prefs {
     }
 }
 
+/// What is connected besides a mouse and a keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Others {
+    pub touchpad: bool,
+    pub touch: bool,
+    pub pen: bool,
+}
+
+/// What the devices say they are: "Digitizers" of the HID usage tables.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdevicelist>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rid_device_info_hid>
+pub fn others() -> Others {
+    use windows::Win32::UI::Input::{
+        GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO,
+        RIDI_DEVICEINFO, RIM_TYPEHID,
+    };
+    let mut all = [RAWINPUTDEVICELIST::default(); 128];
+    let mut n = all.len() as u32;
+    let size = size_of::<RAWINPUTDEVICELIST>() as u32;
+    // SAFETY: the array has room for as many as said.
+    let got = unsafe { GetRawInputDeviceList(Some(all.as_mut_ptr()), &mut n, size) };
+    let mut out = Others::default();
+    for d in all
+        .iter()
+        .take(if got == u32::MAX { 0 } else { got as usize })
+    {
+        if d.dwType != RIM_TYPEHID {
+            continue;
+        }
+        let mut info = RID_DEVICE_INFO {
+            cbSize: size_of::<RID_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        let mut size = info.cbSize;
+        // SAFETY: room for one of these, as said.
+        let got = unsafe {
+            GetRawInputDeviceInfoW(
+                Some(d.hDevice),
+                RIDI_DEVICEINFO,
+                Some((&raw mut info).cast()),
+                &mut size,
+            )
+        };
+        if got == u32::MAX || got == 0 {
+            continue;
+        }
+        // SAFETY: it is a HID device, for which Windows fills in this part.
+        let (page, usage) = unsafe { (info.Anonymous.hid.usUsagePage, info.Anonymous.hid.usUsage) };
+        match (page, usage) {
+            (0x0D, 0x01 | 0x02) => out.pen = true,
+            (0x0D, 0x04) => out.touch = true,
+            (0x0D, 0x05) => out.touchpad = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+impl Others {
+    /// Which, in words. (Pure; unit tested.)
+    pub fn text(self) -> String {
+        let all = [
+            (self.touchpad, "a touchpad"),
+            (self.touch, "a touch screen"),
+            (self.pen, "a pen"),
+        ];
+        let there: Vec<&str> = all.iter().filter(|a| a.0).map(|a| a.1).collect();
+        match there.is_empty() {
+            true => "None is connected".into(),
+            false => format!(
+                "Connected: {}. Windows sets up its gestures by itself",
+                there.join(", ")
+            ),
+        }
+    }
+}
+
 /// A "set" action that takes its value in uiParam.
 fn set_ui(action: SYSTEM_PARAMETERS_INFO_ACTION, v: u32) -> crate::Result<()> {
     // SAFETY: the actions passed here read only uiParam (pvParam is NULL, as documented).
@@ -259,6 +336,18 @@ pub fn set_repeat_rate(v: u32) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     /// Reads this user's preferences (machine dependent, changes nothing).
+    #[test]
+    fn says_what_is_connected() {
+        let none = super::Others::default();
+        assert_eq!(none.text(), "None is connected");
+        let some = super::Others {
+            touch: true,
+            pen: true,
+            ..none
+        };
+        assert!(some.text().starts_with("Connected: a touch screen, a pen."));
+    }
+
     #[test]
     #[ignore]
     fn reads_preferences() {

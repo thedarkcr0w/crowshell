@@ -70,6 +70,54 @@ pub fn set(s: Switch, on: bool) -> crate::Result<()> {
     Ok(())
 }
 
+/// The shades Windows makes of an accent color, lightest first: three lighter ones, itself,
+/// three darker ones. (Pure; unit tested.)
+fn shades((r, g, b): (u8, u8, u8)) -> [(u8, u8, u8); 7] {
+    let mix = |c: u8, to: f32, by: f32| (f32::from(c) + (to - f32::from(c)) * by).round() as u8;
+    let all = |to: f32, by: f32| (mix(r, to, by), mix(g, to, by), mix(b, to, by));
+    [
+        all(255.0, 0.65),
+        all(255.0, 0.4),
+        all(255.0, 0.15),
+        (r, g, b),
+        all(0.0, 0.15),
+        all(0.0, 0.4),
+        all(0.0, 0.6),
+    ]
+}
+
+/// Makes `c` the accent color of Windows and other programs: what its own page writes for
+/// this user (it has no function for others; `uxtheme`'s is not documented). Programs that
+/// look when they are told follow at once, the rest after the next sign-in.
+pub fn set_windows_accent(c: (u8, u8, u8)) -> crate::Result<()> {
+    const DWM: &str = r"Software\Microsoft\Windows\DWM";
+    const ACCENT: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent";
+    let abgr = |(r, g, b): (u8, u8, u8)| u32::from_be_bytes([0xFF, b, g, r]);
+    let argb = u32::from_be_bytes([0xC4, c.0, c.1, c.2]);
+    let shades = shades(c);
+    let mut palette: Vec<u8> = shades.iter().flat_map(|s| [s.0, s.1, s.2, 0]).collect();
+    palette.extend([0xF7, 0x63, 0x0C, 0]); // the color of warnings, always the same
+    crate::userreg::set_binary(HKEY_CURRENT_USER, ACCENT, "AccentPalette", &palette)?;
+    crate::userreg::set_dword(ACCENT, "AccentColorMenu", abgr(c))?;
+    crate::userreg::set_dword(ACCENT, "StartColorMenu", abgr(shades[5]))?;
+    crate::userreg::set_dword(DWM, "AccentColor", abgr(c))?;
+    crate::userreg::set_dword(DWM, "ColorizationColor", argb)?;
+    crate::userreg::set_dword(DWM, "ColorizationAfterglow", argb)?;
+    crate::sysparam::broadcast(w!("ImmersiveColorSet"));
+    Ok(())
+}
+
+/// The accent color of Windows as it is set, (r, g, b).
+pub fn windows_accent() -> Option<(u8, u8, u8)> {
+    let n = reg_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\DWM",
+        "AccentColor",
+    )?;
+    let [_, b, g, r] = n.to_be_bytes();
+    Some((r, g, b))
+}
+
 /// A theme: a wallpaper and light or dark, by a name.
 /// <https://learn.microsoft.com/en-us/windows/win32/controls/themesfileformat-overview>
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -292,6 +340,14 @@ mod tests {
         let c = wallpaper_choices(None, 12);
         assert!(c.len() <= 12);
         println!("{:?}", themes());
+    }
+
+    #[test]
+    fn shades_go_from_light_to_dark() {
+        let s = shades((0, 120, 212));
+        assert_eq!(s[3], (0, 120, 212));
+        let light = |c: &(u8, u8, u8)| u32::from(c.0) + u32::from(c.1) + u32::from(c.2);
+        assert!(s.windows(2).all(|w| light(&w[0]) > light(&w[1])));
     }
 
     #[test]

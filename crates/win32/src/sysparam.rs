@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 /// Tells every window that system parameter `action` changed; returns at once.
-fn announce(action: SYSTEM_PARAMETERS_INFO_ACTION) {
+pub(crate) fn announce(action: SYSTEM_PARAMETERS_INFO_ACTION) {
     // SAFETY: no pointers are passed.
     let _ = unsafe {
         SendNotifyMessageW(
