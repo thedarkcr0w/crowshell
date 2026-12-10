@@ -59,6 +59,14 @@ impl Thumbs {
         self.requests.push((path.clone(), path, px, icon));
     }
 
+    /// Grid thumbnails of what is seen now, before any that were asked for earlier: those may
+    /// have been scrolled past.
+    pub fn request_first(&self, paths: Vec<String>, px: u32, icon: bool) {
+        for p in paths.into_iter().rev() {
+            self.requests.push_first((p.clone(), p, px, icon));
+        }
+    }
+
     /// The icon of a file in the list; the result's key begins with [`ICON`].
     pub fn request_icon(&self, key: String, path: String, px: u32) {
         self.requests.push((format!("{ICON}{key}"), path, px, true));

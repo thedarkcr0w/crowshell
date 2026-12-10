@@ -15,6 +15,7 @@
 
 pub mod accent;
 mod composed;
+mod copies;
 mod display;
 mod edited;
 mod ellipsis;
@@ -38,7 +39,7 @@ mod surface;
 mod target;
 mod text;
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::E_NOINTERFACE;
@@ -480,9 +481,6 @@ fn premultiplied_bgra() -> D2D1_PIXEL_FORMAT {
     }
 }
 
-/// The per-image cache of the Direct2D copy, keyed by render target id.
-type BitmapCache = RefCell<Option<(u64, ID2D1Bitmap)>>;
-
 /// Drawing operations for one frame. Coordinates are DIPs.
 pub struct Canvas<'a> {
     rt: &'a ID2D1RenderTarget,
@@ -502,8 +500,9 @@ pub struct Canvas<'a> {
     panels: Vec<(Rect, f32)>,
 }
 
-/// The most that waits, in shapes and characters (a screen of text is several thousand).
-const MAX_QUEUED: usize = 1600;
+/// The most that waits, in shapes (8 each) and characters. Every shape that waits is up to
+/// 80 KB; done so often, a frame is drawn no slower.
+const MAX_QUEUED: usize = 400;
 
 impl<'a> Canvas<'a> {
     fn new(
@@ -1007,11 +1006,8 @@ impl<'a> Canvas<'a> {
 
     fn bitmap(&mut self, img: &Image) -> Option<ID2D1Bitmap> {
         self.queue(16);
-        let mut cache = img.cache.borrow_mut();
-        if let Some((id, b)) = cache.as_ref()
-            && *id == self.target_id
-        {
-            return Some(b.clone());
+        if let Some(b) = img.copy.get(self.target_id) {
+            return Some(b);
         }
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: premultiplied_bgra(),
@@ -1027,7 +1023,9 @@ impl<'a> Canvas<'a> {
             image::Source::Kept(sheet, i) => self.copied(&sheet.pixels(*i)?, &props)?,
             image::Source::Once(p) => self.copied(&p.take()?, &props)?,
         };
-        *cache = Some((self.target_id, b.clone()));
+        // One that can't be made again isn't let go of by itself.
+        let once = matches!(img.source, image::Source::Once(_));
+        img.copy.set(self.target_id, b.clone(), !once);
         Some(b)
     }
 

@@ -15,7 +15,6 @@ const UNIX_TO_FILETIME: u64 = 116_444_736_000_000_000;
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Entry {
     pub name: String,
-    pub name_lower: String,
     pub path: PathBuf,
     pub is_dir: bool,
     /// Bytes; `None` for folders.
@@ -30,6 +29,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The name in lowercase, which lists are sorted and searched by.
+    pub fn lower(&self) -> String {
+        self.name.to_lowercase()
+    }
+
     /// Lowercase extension without the dot, or empty.
     pub fn ext(&self) -> String {
         if self.is_dir {
@@ -124,10 +128,11 @@ pub fn read(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             continue;
         }
         let is_dir = meta.is_dir();
+        let mut path = e.path();
+        path.shrink_to_fit();
         out.push(Entry {
-            name_lower: name.to_lowercase(),
             name,
-            path: e.path(),
+            path,
             is_dir,
             size: (!is_dir).then_some(meta.len()),
             modified: meta.modified().ok().and_then(|t| {
@@ -140,6 +145,8 @@ pub fn read(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             hidden,
         });
     }
+    // There may be very many.
+    out.shrink_to_fit();
     Ok(out)
 }
 
@@ -222,8 +229,9 @@ pub fn view(
     text_of: impl Fn(&Entry, Sort) -> String,
 ) -> Vec<usize> {
     let q = query.trim().to_lowercase();
+    let lower: Vec<String> = entries.iter().map(Entry::lower).collect();
     let mut v: Vec<usize> = (0..entries.len())
-        .filter(|&i| q.is_empty() || entries[i].name_lower.contains(&q))
+        .filter(|&i| q.is_empty() || lower[i].contains(&q))
         .collect();
     let now = now();
     let groups: Vec<(i64, String)> = match order.group {
@@ -244,7 +252,7 @@ pub fn view(
             false => std::cmp::Ordering::Equal,
         };
         let o = match order.sort {
-            Sort::Name => natural(&ea.name_lower, &eb.name_lower),
+            Sort::Name => natural(&lower[a], &lower[b]),
             Sort::Modified => ea.modified.cmp(&eb.modified),
             Sort::Created => ea.created.cmp(&eb.created),
             Sort::Opened => ea.opened.cmp(&eb.opened),
@@ -262,7 +270,7 @@ pub fn view(
         grouped
             .then(folders_first)
             .then(o)
-            .then_with(|| natural(&ea.name_lower, &eb.name_lower))
+            .then_with(|| natural(&lower[a], &lower[b]))
     });
     v
 }
@@ -305,7 +313,6 @@ mod tests {
     fn e(name: &str, dir: bool, size: u64, modified: u64) -> Entry {
         Entry {
             name: name.into(),
-            name_lower: name.to_lowercase(),
             path: PathBuf::from(name),
             is_dir: dir,
             size: (!dir).then_some(size),

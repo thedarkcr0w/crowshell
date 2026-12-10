@@ -12,13 +12,12 @@ use core::ffi::c_void;
 
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTER_PERFDATACAPS, D3DKMT_CLOSEADAPTER,
-    D3DKMT_NODE_PERFDATA, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, D3DKMTCloseAdapter,
-    D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERPERFDATA,
-    KMTQAITYPE_ADAPTERPERFDATA_CAPS, KMTQAITYPE_NODEPERFDATA, KMTQUERYADAPTERINFOTYPE,
+    D3DKMT_NODE_PERFDATA, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO,
+    D3DKMT_UMDFILENAMEINFO, D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo,
+    KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_ADAPTERPERFDATA_CAPS, KMTQAITYPE_NODEPERFDATA,
+    KMTQAITYPE_UMDRIVERNAME, KMTQUERYADAPTERINFOTYPE, KMTUMDVERSION_DX11,
 };
 use windows::Win32::Foundation::{FreeLibrary, HMODULE, LUID};
-use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-use windows::core::w;
 
 use crate::nvidia::sym;
 
@@ -353,9 +352,7 @@ impl Nvml {
 impl Nvml {
     /// `None` on a PC without an NVIDIA driver.
     pub fn open() -> Option<Self> {
-        // SAFETY: loads only System32\nvml.dll (the driver's), never from the app's folder.
-        let lib =
-            unsafe { LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
+        let lib = crate::nvidia::library()?;
         let close = || {
             // SAFETY: the module loaded above, released once.
             let _ = unsafe { FreeLibrary(lib) };
@@ -572,6 +569,19 @@ impl Adapter {
         // SAFETY: an open adapter; `v` is the documented struct for `kind` (every caller
         // below pairs them) and outlives the call.
         unsafe { D3DKMTQueryAdapterInfo(&mut q) }.is_ok()
+    }
+
+    /// The file of its driver that programs load.
+    pub fn driver(&self) -> Option<std::path::PathBuf> {
+        let mut v = D3DKMT_UMDFILENAMEINFO {
+            Version: KMTUMDVERSION_DX11,
+            ..Default::default()
+        };
+        if !self.query(KMTQAITYPE_UMDRIVERNAME, &mut v) {
+            return None;
+        }
+        let n = v.UmdFileName.iter().position(|&c| c == 0)?;
+        Some(String::from_utf16_lossy(&v.UmdFileName[..n]).into())
     }
 
     pub fn read(&self) -> Wddm {

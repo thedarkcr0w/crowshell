@@ -504,6 +504,12 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_SIZE if m.wparam == SIZE_MINIMIZED => {
+                if let Some(s) = &mut self.surface {
+                    s.release();
+                }
+                Some(0)
+            }
             WM_SIZE | WM_DISPLAYCHANGE => {
                 win.invalidate();
                 Some(0)

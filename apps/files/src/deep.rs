@@ -162,7 +162,6 @@ fn walk(
             if found < MAX_RESULTS && matches(&name, &w) {
                 found += 1;
                 batch.push(Entry {
-                    name_lower: name.to_lowercase(),
                     name,
                     path,
                     is_dir,

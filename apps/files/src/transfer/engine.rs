@@ -1497,7 +1497,7 @@ impl Engine<'_> {
             return Some(());
         };
         let there: Vec<listing::Entry> = index.list(&inner).unwrap_or_default();
-        let taken = |name: &str| there.iter().find(|e| e.name_lower == name.to_lowercase());
+        let taken = |name: &str| there.iter().find(|e| e.lower() == name.to_lowercase());
         let mut names: Vec<(PathBuf, String)> = items
             .iter()
             // Not itself.

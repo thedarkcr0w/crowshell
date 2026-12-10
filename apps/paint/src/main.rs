@@ -192,12 +192,60 @@ impl Tool {
     }
 }
 
+/// Pixels that are kept to go back to, compressed when that is worth it and quick: pictures
+/// that are drawn become a tenth or less.
+struct Held {
+    packed: bool,
+    data: Vec<u8>,
+    /// How many bytes it was.
+    len: usize,
+}
+
+impl Held {
+    /// Three milliseconds for the largest that is compressed.
+    const QUICK: std::ops::Range<usize> = 16 << 10..4 << 20;
+
+    fn new(data: Vec<u8>) -> Self {
+        let len = data.len();
+        let packed = Some(&data).filter(|d| Self::QUICK.contains(&d.len()));
+        match packed.and_then(|d| crow_win32::compress::pack(d)) {
+            Some(p) => Self {
+                packed: true,
+                data: p,
+                len,
+            },
+            None => Self {
+                packed: false,
+                data,
+                len,
+            },
+        }
+    }
+
+    fn whole(self) -> Option<Vec<u8>> {
+        match self.packed {
+            true => crow_win32::compress::unpack(&self.data, self.len),
+            false => Some(self.data),
+        }
+    }
+}
+
 /// What takes a step back (or forward again).
 enum Step {
     /// What was there before.
-    Patch(PxRect, Vec<u8>),
-    /// The whole picture, which had another size.
-    Whole(Pixels),
+    Patch(PxRect, Held),
+    /// The whole picture, which had another size: its width and height.
+    Whole((u32, u32), Held),
+}
+
+impl Step {
+    fn patch(at: PxRect, data: Vec<u8>) -> Self {
+        Step::Patch(at, Held::new(data))
+    }
+
+    fn all(p: Pixels) -> Self {
+        Step::Whole((p.width, p.height), Held::new(p.data))
+    }
 }
 
 struct Undo {
@@ -209,8 +257,7 @@ struct Undo {
 impl Undo {
     fn bytes(&self) -> usize {
         match &self.step {
-            Step::Patch(_, d) => d.len(),
-            Step::Whole(p) => p.data.len(),
+            Step::Patch(_, d) | Step::Whole(_, d) => d.data.len(),
         }
     }
 }
@@ -646,7 +693,7 @@ impl Paint {
     fn push_patch(&mut self, r: PxRect, before: &Pixels, joined: bool) {
         let r = self.img.within(r);
         if r.width() > 0 && r.height() > 0 {
-            self.push(Step::Patch(r, part(before, r)), joined);
+            self.push(Step::patch(r, part(before, r)), joined);
         }
     }
 
@@ -655,16 +702,23 @@ impl Paint {
         let step = match u.step {
             Step::Patch(at, data) => {
                 let now = self.img.read(at).data;
-                self.img.write(at, &data);
-                Step::Patch(at, now)
+                if let Some(data) = data.whole() {
+                    self.img.write(at, &data);
+                }
+                Step::patch(at, now)
             }
-            Step::Whole(p) => {
+            Step::Whole((width, height), data) => {
                 let now = self.img.read(self.img.area());
-                if let Ok(i) = r.raster_from(&p) {
+                let p = data.whole().map(|data| Pixels {
+                    width,
+                    height,
+                    data,
+                });
+                if let Some(i) = p.and_then(|p| r.raster_from(&p).ok()) {
                     self.img = i;
                     self.small = None;
                 }
-                Step::Whole(now)
+                Step::all(now)
             }
         };
         Undo {
@@ -711,7 +765,7 @@ impl Paint {
             Ok(i) => {
                 self.img = i;
                 self.small = None;
-                self.push(Step::Whole(before), false);
+                self.push(Step::all(before), false);
             }
             Err(e) => self.note = Some((e.message(), true)),
         }
@@ -756,7 +810,7 @@ impl Paint {
             if let Ok(i) = r.raster_from(&p) {
                 self.img = i;
                 self.small = None;
-                self.push(Step::Whole(before), false);
+                self.push(Step::all(before), false);
             }
         }
         let before = self.img.read(self.img.area());
@@ -868,7 +922,7 @@ impl Paint {
             }
         });
         if self.img.read(s).data != before.data {
-            self.push(Step::Patch(s, before.data), false);
+            self.push(Step::patch(s, before.data), false);
         }
     }
 
@@ -881,7 +935,7 @@ impl Paint {
                 *p = px;
             }
         });
-        self.push(Step::Patch(self.img.within(s), before.data), false);
+        self.push(Step::patch(self.img.within(s), before.data), false);
     }
 
     /// Puts pixels over the picture, where one is looking.
@@ -1015,7 +1069,7 @@ impl Paint {
                 }
             }
         });
-        self.push(Step::Patch(s, before.data), false);
+        self.push(Step::patch(s, before.data), false);
     }
 
     // --- Strokes ---
@@ -1764,7 +1818,7 @@ impl Paint {
                 {
                     let before = self.img.read(r);
                     self.img.write(r, &part(&px, r));
-                    self.push(Step::Patch(r, before.data), false);
+                    self.push(Step::patch(r, before.data), false);
                 }
             }
             Tool::Pick => {

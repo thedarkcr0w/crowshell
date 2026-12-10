@@ -91,8 +91,20 @@ impl<J: Send + 'static> Worker<J> {
 
     /// Does `job` after the ones before it; false when no thread could be started for it.
     pub fn push(&self, job: J) -> bool {
+        self.add(job, false)
+    }
+
+    /// Does `job` before all others that wait.
+    pub fn push_first(&self, job: J) -> bool {
+        self.add(job, true)
+    }
+
+    fn add(&self, job: J, first: bool) -> bool {
         let mut state = self.shared.lock();
-        state.jobs.push_back(job);
+        match first {
+            true => state.jobs.push_front(job),
+            false => state.jobs.push_back(job),
+        }
         if state.running {
             self.shared.more.notify_one();
             return true;
@@ -107,7 +119,10 @@ impl<J: Send + 'static> Worker<J> {
         match spawned {
             Ok(_) => state.running = true,
             Err(e) => {
-                state.jobs.pop_back();
+                match first {
+                    true => state.jobs.pop_front(),
+                    false => state.jobs.pop_back(),
+                };
                 eprintln!("{} not started: {e}", self.name);
             }
         }

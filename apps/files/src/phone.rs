@@ -136,7 +136,6 @@ pub enum Msg {
 fn entry(dir: &Path, o: &Object) -> Option<Entry> {
     let name = name_of(o)?;
     Some(Entry {
-        name_lower: name.to_lowercase(),
         path: dir.join(&name),
         is_dir: o.is_dir,
         size: (!o.is_dir).then_some(o.size),
@@ -197,7 +196,6 @@ pub fn devices() -> Vec<Entry> {
     all()
         .into_iter()
         .map(|(name, _)| Entry {
-            name_lower: name.to_lowercase(),
             path: place(&name),
             is_dir: true,
             name,

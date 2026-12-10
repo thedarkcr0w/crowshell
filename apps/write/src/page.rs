@@ -1,5 +1,6 @@
 //! The document as it is seen: a white sheet, paragraphs on it, what is at a point.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -17,11 +18,12 @@ const MARGIN: f32 = 76.0;
 const TOP: f32 = 56.0;
 pub const BLACK: Color = Color::rgba(20, 20, 24, 1.0);
 
-pub struct Laid {
+struct Laid {
     /// Keeps it, so that nothing else gets its address.
     _para: Rc<Para>,
-    pub text: RichText,
-    pub h: f32,
+    /// Only near what is seen: it takes 20 KB a paragraph. Made again when it is wanted.
+    text: Option<Rc<RichText>>,
+    h: f32,
 }
 
 pub struct Page {
@@ -30,7 +32,11 @@ pub struct Page {
     /// Where the document is in the window, and the sheet in it.
     pub area: Rect,
     sheet: Rect,
-    laid: HashMap<*const Para, Laid>,
+    laid: RefCell<HashMap<*const Para, Laid>>,
+    /// What lays them out.
+    renderer: Option<Renderer>,
+    /// The part of the document whose paragraphs stay laid out, from the top of the sheet.
+    near: (f32, f32),
     /// Of which width and zoom they are.
     key: (u32, u32),
     /// Where each paragraph's text begins, from the top of the sheet, and the end.
@@ -55,7 +61,9 @@ impl Page {
             scroll: 0.0,
             area: Rect::new(0.0, 0.0, 800.0, 600.0),
             sheet: Rect::new(0.0, 0.0, SHEET, 600.0),
-            laid: HashMap::new(),
+            laid: Default::default(),
+            renderer: None,
+            near: (0.0, 0.0),
             key: (0, 0),
             tops: Vec::new(),
             height: 0.0,
@@ -80,14 +88,25 @@ impl Page {
         let w = (SHEET * self.zoom).min(self.area.w - 40.0).max(200.0);
         let x = self.area.x + ((self.area.w - w) / 2.0).max(12.0);
         self.sheet = Rect::new(x, 0.0, w, 0.0);
+        self.renderer.get_or_insert_with(|| r.clone());
         let key = (w.to_bits(), self.zoom.to_bits());
+        let laid = self.laid.get_mut();
         if key != self.key {
             self.key = key;
-            self.laid.clear();
+            laid.clear();
         }
-        if self.laid.len() > 2 * d.paras.len() + 64 {
+        if laid.len() > d.paras.len() + 32 {
             let there: std::collections::HashSet<_> = d.paras.iter().map(Rc::as_ptr).collect();
-            self.laid.retain(|k, _| there.contains(k));
+            laid.retain(|k, _| there.contains(k));
+        }
+        let near = (
+            self.scroll - 2.0 * self.area.h,
+            self.scroll + 3.0 * self.area.h,
+        );
+        // Scrolled on by a window: what was passed goes.
+        let moved = (near.0 - self.near.0).abs() > self.area.h;
+        if moved {
+            self.near = near;
         }
         self.tops.clear();
         let mut y = TOP * self.zoom;
@@ -95,16 +114,25 @@ impl Page {
             y += dips(p.look.before) * self.zoom;
             self.tops.push(y);
             let key = Rc::as_ptr(p);
-            if !self.laid.contains_key(&key) {
-                let (_, w) = self.across(p);
-                match lay(r, p, w, self.zoom) {
-                    Ok(l) => {
-                        self.laid.insert(key, l);
+            let (_, w) = self.across(p);
+            let laid = self.laid.get_mut();
+            let is_near = |h: f32| y + h > near.0 && y < near.1;
+            match laid.get_mut(&key) {
+                Some(l) if moved && l.text.is_some() && !is_near(l.h) => l.text = None,
+                Some(_) => {}
+                None => match lay(r, p, w, self.zoom) {
+                    Ok((text, h)) => {
+                        let l = Laid {
+                            _para: p.clone(),
+                            text: is_near(h).then(|| Rc::new(text)),
+                            h,
+                        };
+                        laid.insert(key, l);
                     }
                     Err(e) => eprintln!("layout: {e}"),
-                }
+                },
             }
-            y += self.laid.get(&key).map_or(20.0, |l| l.h);
+            y += laid.get(&key).map_or(20.0, |l| l.h);
             y += dips(p.look.after) * self.zoom;
         }
         self.height = (y + TOP * self.zoom).max(self.area.h - 24.0);
@@ -135,8 +163,22 @@ impl Page {
         self.area.y + 12.0 - self.scroll
     }
 
-    fn get(&self, d: &Doc, p: usize) -> Option<&Laid> {
-        self.laid.get(&Rc::as_ptr(&d.paras[p]))
+    /// A paragraph's text as it is laid out, and how tall it is.
+    fn get(&self, d: &Doc, p: usize) -> Option<(Rc<RichText>, f32)> {
+        let para = &d.paras[p];
+        let mut laid = self.laid.borrow_mut();
+        let l = laid.get_mut(&Rc::as_ptr(para))?;
+        if l.text.is_none() {
+            let (_, w) = self.across(para);
+            let (text, _) = lay(self.renderer.as_ref()?, para, w, self.zoom).ok()?;
+            l.text = Some(Rc::new(text));
+        }
+        Some((l.text.clone()?, l.h))
+    }
+
+    /// How tall a paragraph is.
+    fn tall(&self, d: &Doc, p: usize) -> Option<f32> {
+        Some(self.laid.borrow().get(&Rc::as_ptr(&d.paras[p]))?.h)
     }
 
     /// The place at a point of the window.
@@ -144,21 +186,21 @@ impl Page {
         let y = y - self.top();
         let after = self.tops.partition_point(|t| *t <= y);
         let p = after.saturating_sub(1).min(d.paras.len() - 1);
-        let (Some(l), Some(top)) = (self.get(d, p), self.tops.get(p)) else {
+        let (Some((text, h)), Some(top)) = (self.get(d, p), self.tops.get(p)) else {
             return Pos::new(p, 0);
         };
         let para = &d.paras[p];
         let (left, _) = self.across(para);
-        let u = l.text.layout.at(x - left, (y - top).clamp(0.0, l.h - 1.0));
+        let u = text.layout.at(x - left, (y - top).clamp(0.0, h - 1.0));
         Pos::new(p, to_byte(&para.text, u))
     }
 
     /// Where the caret before a place is, in the window.
     pub fn caret(&self, d: &Doc, at: Pos) -> Option<Rect> {
-        let l = self.get(d, at.p)?;
+        let (text, _) = self.get(d, at.p)?;
         let para = &d.paras[at.p];
         let (left, _) = self.across(para);
-        let c = l.text.layout.caret(to_unit(&para.text, at.o));
+        let c = text.layout.caret(to_unit(&para.text, at.o));
         let y = self.top() + self.tops.get(at.p)? + c.y;
         Some(Rect::new(left + c.x, y, 1.5, c.h))
     }
@@ -225,36 +267,37 @@ impl Page {
                 if p + 1 < first {
                     continue;
                 }
-                let (Some(l), y) = (self.get(d, p), top + self.tops[p]) else {
-                    continue;
-                };
+                let y = top + self.tops[p];
                 if y > area.bottom() {
                     break;
                 }
-                if y + l.h < area.y {
+                if self.tall(d, p).is_none_or(|h| y + h < area.y) {
                     continue;
                 }
+                let Some((text, _)) = self.get(d, p) else {
+                    continue;
+                };
                 let (x, _) = self.across(para);
-                ui.c.rich_back(&l.text, x, y);
+                ui.c.rich_back(&text, x, y);
                 if a < b && a.p <= p && p <= b.p {
                     let from = if a.p == p { a.o } else { 0 };
                     let to = if b.p == p { b.o } else { para.text.len() };
                     let u = |o| to_unit(&para.text, o);
                     let color = ACCENT.with_alpha(0.35);
-                    for k in l.text.layout.range(u(from), u(to)) {
+                    for k in text.layout.range(u(from), u(to)) {
                         ui.c.fill_rect(Rect::new(x + k.x, y + k.y, k.w, k.h), color);
                     }
                     if b.p > p {
                         // The end of the paragraph too.
-                        let k = l.text.layout.caret(u(para.text.len()));
+                        let k = text.layout.caret(u(para.text.len()));
                         ui.c.fill_rect(Rect::new(x + k.x, y + k.y, 5.0, k.h), color);
                     }
                 }
-                ui.c.rich_text(&l.text, x, y);
+                ui.c.rich_text(&text, x, y);
                 if para.look.list != List::None {
                     let st = para.style_at(0);
                     let size = points(st.size) * self.zoom;
-                    let row = l.text.layout.caret(0);
+                    let row = text.layout.caret(0);
                     let mark = match para.look.list {
                         List::Number => format!("{number}."),
                         _ => "•".into(),
@@ -304,7 +347,8 @@ fn run<'a>(s: &'a Style, range: Range<usize>, zoom: f32) -> Run<'a> {
     }
 }
 
-pub fn lay(r: &Renderer, p: &Rc<Para>, w: f32, zoom: f32) -> crow_render::Result<Laid> {
+/// A paragraph laid out, and how tall it is.
+pub fn lay(r: &Renderer, p: &Para, w: f32, zoom: f32) -> crow_render::Result<(RichText, f32)> {
     let mut at = 0;
     let mut unit = 0;
     let runs: Vec<Run<'_>> = p
@@ -326,11 +370,7 @@ pub fn lay(r: &Renderer, p: &Rc<Para>, w: f32, zoom: f32) -> crow_render::Result
     let spacing = f32::from(p.look.spacing) / 100.0;
     let text = r.rich_text(&utf16(&p.text), &runs, w, align, spacing)?;
     let (_, h) = text.layout.size();
-    Ok(Laid {
-        _para: p.clone(),
-        text,
-        h,
-    })
+    Ok((text, h))
 }
 
 #[cfg(test)]
@@ -363,7 +403,9 @@ mod tests {
             let c = p.caret(&d, at).unwrap();
             assert_eq!(p.at(&d, c.x + 0.1, c.y + c.h / 2.0), at);
         }
-        let wide = p.laid.values().map(|l| l.text.layout.size().0);
+        let laid = p.laid.borrow();
+        let texts = laid.values().filter_map(|l| l.text.as_ref());
+        let wide = texts.map(|t| t.layout.size().0);
         assert!(wide.fold(0.0, f32::max) <= SHEET - 2.0 * MARGIN + 1.0);
     }
 
@@ -378,6 +420,20 @@ mod tests {
         assert_eq!(p.row(&d, b, x, false, 0.0), Pos::new(1, 0));
         let ends = p.row_ends(&d, Pos::new(2, 2));
         assert_eq!(ends, (Pos::new(2, 0), Pos::new(2, 5)));
+    }
+
+    #[test]
+    fn only_what_is_near_stays_laid_out() {
+        let text = "A line of text.\n".repeat(3000);
+        let (_r, p, d) = page(&text);
+        let kept = |p: &Page| {
+            let laid = p.laid.borrow();
+            laid.values().filter(|l| l.text.is_some()).count()
+        };
+        assert!(kept(&p) < 300, "{}", kept(&p));
+        // And is there when it is asked for.
+        let c = p.caret(&d, Pos::new(2900, 3)).unwrap();
+        assert_eq!(p.at(&d, c.x + 0.1, c.y + c.h / 2.0), Pos::new(2900, 3));
     }
 
     #[test]

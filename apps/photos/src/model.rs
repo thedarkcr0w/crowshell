@@ -438,9 +438,12 @@ impl Model {
         }
     }
 
-    /// Lets go of the copies of pictures the GPU has (the window is minimized).
+    /// Lets go of the copies of pictures the GPU has (the window is minimized), and of the
+    /// pictures before and after the open one.
     pub fn release(&mut self) {
         self.leaving = None;
+        let open = self.current().cloned();
+        self.slots.retain(|p, _| Some(p) == open.as_ref());
         for s in self.slots.values() {
             s.image.release();
             s.sharp.iter().for_each(|i| i.release());

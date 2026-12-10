@@ -316,7 +316,6 @@ impl Index {
     fn entry(&self, path: &str, name: &str, is_dir: bool, item: Option<&Item>) -> Entry {
         Entry {
             name: name.into(),
-            name_lower: name.to_lowercase(),
             path: self.file.join(path),
             is_dir,
             size: item.filter(|_| !is_dir).map(|i| i.size),

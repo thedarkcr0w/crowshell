@@ -188,20 +188,34 @@ pub struct RegionPage {
     lines: Vec<(String, String)>,
     text: Form<4>,
     worker: Worker<Note>,
+    /// The languages the user likes, by name; Windows takes a moment to say.
+    liked: Vec<String>,
+    reader: Worker<Vec<String>>,
 }
 
 impl RegionPage {
     pub fn new(win: Option<Win>) -> Self {
-        Self {
+        let mut p = Self {
             lines: Vec::new(),
             text: Self::texts(),
             worker: Worker::new(win),
+            liked: Vec::new(),
+            reader: Worker::new(win),
             mine: keyboards::list(),
             all: Vec::new(),
             open: Open::Nothing,
             search: TextBox::default(),
             armed: Armed::default(),
-        }
+        };
+        p.read_liked();
+        p
+    }
+
+    fn read_liked(&mut self) {
+        self.reader.run(|r| {
+            let all = region::liked_languages();
+            r.send(all.iter().map(|l| region::language_name(l)).collect());
+        });
     }
 
     fn toggle(&mut self, what: Open) {
@@ -337,15 +351,11 @@ impl RegionPage {
                 rows
             }
         };
-        let liked: Vec<String> = region::liked_languages()
-            .iter()
-            .map(|l| region::language_name(l))
-            .collect();
         rows.push(
             Row::new(
                 '\u{E8C1}',
                 "Languages you like, the best first",
-                liked.join(", "),
+                self.liked.join(", "),
             )
             .detail("Apps and web pages go by it. Windows lets no program change the list"),
         );
@@ -523,12 +533,16 @@ impl RegionPage {
 impl Source for RegionPage {
     fn refresh(&mut self) {
         self.mine = keyboards::list();
+        self.read_liked();
         if self.text.focus.is_none() && !matches!(self.open, Open::Pictures(_)) {
             self.text = Self::texts();
         }
     }
 
     fn woke(&mut self) -> Note {
+        if let Some(l) = self.reader.take().pop() {
+            self.liked = l;
+        }
         self.worker.take().pop()?
     }
 
