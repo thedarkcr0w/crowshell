@@ -117,6 +117,7 @@ pub mod power;
 pub mod powerplan;
 pub mod printers;
 pub mod printfind;
+pub mod printing;
 pub mod privacy;
 pub mod process;
 pub mod procs;

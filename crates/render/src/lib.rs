@@ -24,6 +24,7 @@ mod layout;
 mod mono;
 mod outline;
 mod photo;
+mod print;
 mod raster;
 mod rich;
 pub mod stage;
