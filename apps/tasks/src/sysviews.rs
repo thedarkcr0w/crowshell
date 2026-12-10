@@ -1,13 +1,15 @@
 //! The Services and Startup views: rows and detail panes on top of [`Table`].
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 use crow_render::{Color, Renderer};
 use crow_theme::{AMBER, FAINT, GREEN, PURPLE, RED};
 use crow_win32::services::{self, StartType, State};
-use crow_win32::startup;
+use crow_win32::{Win, elevated, elevation, startup};
 
 use crow_ui::table::{Col, Key, Pane, Row, Table};
 
@@ -24,7 +26,112 @@ fn col(title: &'static str, width: f32, right: bool, desc_first: bool) -> Col {
 
 pub enum ServiceAction {
     GoToProcess(u32),
-    OpenConsole,
+    /// Something is being done, or asked: what to say, if anything.
+    Said(Option<String>),
+}
+
+/// A button of a service's pane.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Do {
+    Go,
+    Start,
+    Stop,
+    Restart,
+    /// Shows the ways it can start instead of the other buttons.
+    Types,
+    Type(StartType),
+    Back,
+}
+
+/// The ways a service can start.
+const TYPES: [StartType; 4] = [
+    StartType::Automatic,
+    StartType::AutomaticDelayed,
+    StartType::Manual,
+    StartType::Disabled,
+];
+
+/// What the PC does not run without: these stay as they are.
+const NEEDED: [&str; 14] = [
+    "rpcss",
+    "dcomlaunch",
+    "rpceptmapper",
+    "lsm",
+    "samss",
+    "plugplay",
+    "power",
+    "brokerinfrastructure",
+    "coremessagingregistrar",
+    "systemeventsbroker",
+    "profsvc",
+    "gpsvc",
+    "schedule",
+    "eventlog",
+];
+
+/// A second click within this time does it.
+const CONFIRM: Duration = Duration::from_secs(4);
+
+/// Words for what [`command`] can do.
+fn word(d: Do) -> Option<&'static str> {
+    Some(match d {
+        Do::Start => "start",
+        Do::Stop => "stop",
+        Do::Restart => "restart",
+        Do::Type(StartType::Automatic) => "automatic",
+        Do::Type(StartType::AutomaticDelayed) => "delayed",
+        Do::Type(StartType::Manual) => "manual",
+        Do::Type(StartType::Disabled) => "disabled",
+        _ => return None,
+    })
+}
+
+/// Does `what` to the service `name`: blocks until it has stopped or begun to start.
+fn change(name: &str, what: &str) -> crow_win32::Result<()> {
+    if NEEDED.contains(&name.to_lowercase().as_str()) && what != "start" {
+        return Err(crow_win32::Error::empty());
+    }
+    match what {
+        "start" => services::start(name),
+        "stop" => services::stop(name),
+        "restart" => {
+            // Those that stopped with it come back with it.
+            let others = services::needed_by(name);
+            services::stop(name)?;
+            services::start(name)?;
+            for o in others.iter().rev() {
+                let _ = services::start(o);
+            }
+            Ok(())
+        }
+        "automatic" => services::set_start(name, StartType::Automatic),
+        "delayed" => services::set_start(name, StartType::AutomaticDelayed),
+        "manual" => services::set_start(name, StartType::Manual),
+        "disabled" => services::set_start(name, StartType::Disabled),
+        _ => Err(crow_win32::Error::empty()),
+    }
+}
+
+/// `--service NAME WHAT`, run elevated: the exit code. Only services there are.
+pub fn command(name: &str, what: &str) -> u32 {
+    let there = services::list().is_ok_and(|l| l.iter().any(|s| s.name == name));
+    if !there || name.contains('"') {
+        return 1060; // ERROR_SERVICE_DOES_NOT_EXIST
+    }
+    elevated::code_of(&change(name, what))
+}
+
+/// Does it from a worker, with administrator rights when it needs them.
+fn change_as_needed(name: &str, what: &str) -> crow_win32::Result<()> {
+    match change(name, what) {
+        Err(e) if elevation::denied(&e) && !elevation::elevated() => {
+            let args = format!("--service \"{name}\" {what}");
+            elevated::this()
+                .and_then(|p| elevated::run(&p, &args))
+                .and_then(elevated::error_of)
+        }
+        r => r,
+    }
 }
 
 pub struct ServicesView {
@@ -32,6 +139,13 @@ pub struct ServicesView {
     list: Vec<services::Service>,
     /// Configuration by service name; `None` when it could not be read.
     configs: HashMap<String, Option<services::Config>>,
+    /// The running services that need the one that is selected.
+    needed_by: RefCell<(String, Vec<String>)>,
+    /// The ways to start are shown for this one.
+    types: Option<String>,
+    armed: Option<(Do, String, Instant)>,
+    /// The service being changed, and how that went.
+    changing: Option<(String, Receiver<String>)>,
     pub error: Option<String>,
     /// Time to read the list (and configurations the first time), for the footer.
     pub cost_ms: f32,
@@ -85,11 +199,28 @@ impl ServicesView {
             table,
             list: Vec::new(),
             configs: HashMap::new(),
+            needed_by: Default::default(),
+            types: None,
+            armed: None,
+            changing: None,
             error: None,
             cost_ms: 0.0,
         };
         v.refresh();
         Ok(v)
+    }
+
+    /// What was asked for is done: what to say.
+    pub fn done(&mut self) -> Option<String> {
+        let (name, rx) = self.changing.as_ref()?;
+        let said = rx.try_recv().ok()?;
+        // Its configuration is read again, with everything else.
+        self.configs.remove(name);
+        self.changing = None;
+        self.needed_by.replace(Default::default());
+        self.list.clear();
+        self.refresh();
+        Some(said)
     }
 
     /// Re-reads states (cheap: one call); configurations are read once per service.
@@ -214,11 +345,16 @@ impl ServicesView {
         {
             facts.push(("Depends on", c.dependencies.join(", ")));
         }
-        let mut actions = Vec::new();
-        if s.pid != 0 {
-            actions.push("Go to process".to_string());
+        let needed = self.needed_by(&s.name);
+        if !needed.is_empty() {
+            facts.push(("Needed by", needed.join(", ")));
         }
-        actions.push("Open Services console".to_string());
+        let start = cfg.and_then(|c| c.start);
+        let actions = self
+            .buttons(s)
+            .iter()
+            .map(|d| self.label(*d, s, start))
+            .collect();
         Some(Pane {
             title: s.display.clone(),
             subtitle: s.name.clone(),
@@ -228,13 +364,125 @@ impl ServicesView {
         })
     }
 
-    pub fn action(&self, i: usize) -> Option<ServiceAction> {
-        let s = self.selected()?;
-        match (s.pid != 0, i) {
-            (true, 0) => Some(ServiceAction::GoToProcess(s.pid)),
-            (true, 1) | (false, 0) => Some(ServiceAction::OpenConsole),
-            _ => None,
+    /// The running services that would stop with this one.
+    fn needed_by(&self, name: &str) -> Vec<String> {
+        let mut known = self.needed_by.borrow_mut();
+        if known.0 != name {
+            let mut by = services::needed_by(name);
+            for b in &mut by {
+                if let Some(s) = self.list.iter().find(|s| s.name == *b) {
+                    b.clone_from(&s.display);
+                }
+            }
+            *known = (name.to_string(), by);
         }
+        known.1.clone()
+    }
+
+    fn buttons(&self, s: &services::Service) -> Vec<Do> {
+        let mut v = Vec::new();
+        if self.changing.is_some() {
+            return v;
+        }
+        if self.types.as_ref() == Some(&s.name) {
+            v.extend(TYPES.map(Do::Type));
+            v.push(Do::Back);
+            return v;
+        }
+        let needed = NEEDED.contains(&s.name.to_lowercase().as_str());
+        match s.state {
+            State::Stopped => v.push(Do::Start),
+            State::Running | State::Paused if !needed => v.extend([Do::Stop, Do::Restart]),
+            _ => {}
+        }
+        if !needed {
+            v.push(Do::Types);
+        }
+        if s.pid != 0 {
+            v.push(Do::Go);
+        }
+        v
+    }
+
+    fn label(&self, d: Do, s: &services::Service, start: Option<StartType>) -> String {
+        let armed = self
+            .armed
+            .as_ref()
+            .is_some_and(|(a, n, t)| *a == d && *n == s.name && t.elapsed() < CONFIRM);
+        let others = match d {
+            Do::Stop | Do::Restart => self.needed_by(&s.name).len(),
+            _ => 0,
+        };
+        match d {
+            _ if armed && others > 0 => format!("Click again: {others} others stop too"),
+            _ if armed => "Click again".into(),
+            Do::Go => "Go to process".into(),
+            Do::Start => "Start".into(),
+            Do::Stop => "Stop".into(),
+            Do::Restart => "Restart".into(),
+            Do::Types => "Change the startup type".into(),
+            Do::Type(t) if start == Some(t) => format!("\u{2713}  {}", t.label()),
+            Do::Type(t) => t.label().into(),
+            Do::Back => "Back".into(),
+        }
+    }
+
+    /// Button `i` of the pane was clicked. Changes happen on a thread, which posts `message`
+    /// to the window when [`Self::done`] has something.
+    pub fn action(&mut self, i: usize, win: Win, message: u32) -> Option<ServiceAction> {
+        let s = self.selected()?.clone();
+        let d = *self.buttons(&s).get(i)?;
+        match d {
+            Do::Go => return Some(ServiceAction::GoToProcess(s.pid)),
+            Do::Types => {
+                self.types = Some(s.name);
+                return Some(ServiceAction::Said(None));
+            }
+            Do::Back => {
+                self.types = None;
+                return Some(ServiceAction::Said(None));
+            }
+            // What other things may miss is asked for twice.
+            Do::Stop | Do::Restart | Do::Type(StartType::Disabled) => {
+                let again = self
+                    .armed
+                    .take()
+                    .is_some_and(|(a, n, t)| a == d && n == s.name && t.elapsed() < CONFIRM);
+                if !again {
+                    self.armed = Some((d, s.name, Instant::now()));
+                    return Some(ServiceAction::Said(None));
+                }
+            }
+            _ => {}
+        }
+        let what = word(d)?;
+        let (tx, rx) = channel();
+        let (name, display) = (s.name.clone(), s.display.clone());
+        let thread = std::thread::Builder::new()
+            .name("tasks-service".into())
+            .spawn(move || {
+                let _com = crow_win32::com::init_sta();
+                let said = match change_as_needed(&name, what) {
+                    Ok(()) => match d {
+                        Do::Type(t) => format!("{display} starts: {}", t.label()),
+                        Do::Stop => format!("{display} was stopped"),
+                        _ => format!("{display} was started"),
+                    },
+                    Err(e) if elevated::cancelled(&e) => "Nothing was changed".into(),
+                    Err(e) => format!("{display}: it didn't work: {}", e.message().trim_end()),
+                };
+                let _ = tx.send(said);
+                win.post(message, 0, 0);
+            });
+        if thread.is_err() {
+            return None;
+        }
+        self.types = None;
+        self.changing = Some((s.name, rx));
+        Some(ServiceAction::Said(Some(format!(
+            "Changing {}\u{2026}",
+            s.display
+        ))))
     }
 
     pub fn footer(&self) -> String {
@@ -242,7 +490,7 @@ impl ServicesView {
             return e.clone();
         }
         format!(
-            "{} services · {} running · read in {:.1} ms · read-only: start and stop services in the Services console",
+            "{} services · {} running · read in {:.1} ms",
             self.table.total(),
             self.running(),
             self.cost_ms
@@ -457,5 +705,23 @@ impl StartupView {
             s.push_str(&format!(" · {missing} point to a missing program"));
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_pc_needs_stays() {
+        // Refused before Windows is asked.
+        for name in ["RpcSs", "rpcss", "PlugPlay"] {
+            for what in ["stop", "disabled", "restart"] {
+                assert!(change(name, what).is_err());
+            }
+        }
+        assert!(change("NoSuchServiceOfOurs", "nonsense").is_err());
+        assert_eq!(command("NoSuchServiceOfOurs", "start"), 1060);
+        assert!(TYPES.iter().all(|t| word(Do::Type(*t)).is_some()));
     }
 }

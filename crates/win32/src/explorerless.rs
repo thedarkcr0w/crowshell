@@ -177,9 +177,34 @@ fn ours(exe: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// A disk image (ISO, VHD) that would open in Explorer: the user chose nothing else for it.
+fn is_explorers_image(path: &str) -> bool {
+    if !crate::diskimage::is_image(path) || !Path::new(path).is_file() {
+        return false;
+    }
+    let Some(ext) = Path::new(path).extension() else {
+        return false;
+    };
+    let ext = format!(".{}", ext.to_string_lossy().to_lowercase());
+    if crate::handlers::chosen(&ext).is_some() {
+        return false;
+    }
+    match crate::defaults::default_app(&ext) {
+        None => true,
+        Some((_, exe)) => exe.is_some_and(|e| e.to_lowercase().ends_with(r"\explorer.exe")),
+    }
+}
+
 /// The program and command line to run in place of `program` with `args`: `None` is "as it
 /// is"; an error, that only Explorer could, which does not run.
 pub(crate) fn instead(program: &str, args: &str) -> crate::Result<Option<(String, String)>> {
+    if args.trim().is_empty()
+        && is_explorers_image(program)
+        && let Some(p) = ours(FILES)
+    {
+        let args = format!("--mount {}", quoted(program));
+        return Ok(Some((p.to_string_lossy().into_owned(), args)));
+    }
     let resolve = |p: &str| {
         if p.to_ascii_lowercase().ends_with(".lnk") {
             let to = crate::files::link_target(Path::new(p))?;

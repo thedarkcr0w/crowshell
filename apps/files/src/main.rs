@@ -141,6 +141,9 @@ const TEMPLATES: u32 = WM_APP + 13;
 const FACTS_READY: u32 = WM_APP + 11;
 /// Posted when the drives have been read again.
 const DRIVES_READY: u32 = WM_APP + 10;
+/// A drive was ejected, or not: what [`EJECTED_NOTE`] says.
+const EJECTED: u32 = WM_APP + 14;
+static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 /// Sent to every window when devices come and go.
 /// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
 const WM_DEVICECHANGE: u32 = 0x0219;
@@ -190,6 +193,7 @@ const MI_GADGETS: usize = 31;
 const MI_PERSONALIZE: usize = 28;
 const MI_HIDDEN: usize = 29;
 const MI_VIEW: usize = 30;
+const MI_EJECT: usize = 32;
 
 // "Send to", "New" and the folders of the path, by number.
 const MI_COPY_TO: usize = 598;
@@ -3668,7 +3672,8 @@ impl App {
             danger: false,
         };
         let pinned = self.model.is_pinned(&path);
-        let entries = vec![
+        let eject = drive_letter(&path).filter(|c| crow_win32::diskimage::can_eject(*c));
+        let mut entries = vec![
             item(MI_OPEN, '\u{E8E5}', "Open"),
             item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab"),
             item(MI_TERMINAL, '\u{E756}', "Open in Terminal"),
@@ -3680,6 +3685,9 @@ impl App {
             },
             item(MI_PROPERTIES, '\u{E946}', "Properties"),
         ];
+        if eject.is_some() {
+            entries.insert(3, item(MI_EJECT, '\u{F847}', "Eject"));
+        }
         let (x, y) = m.point();
         self.menu_at = win.client_to_screen(x, y);
         *mailbox.borrow_mut() = Some(menu::Request {
@@ -4306,6 +4314,36 @@ impl App {
         }
     }
 
+    /// Ejects a drive, off this thread; a window that shows it goes home first.
+    fn eject(&mut self, win: Win, drive: &Path) {
+        let Some(letter) = drive_letter(drive) else {
+            return;
+        };
+        if self.model.cwd.starts_with(drive)
+            && let Some(home) = files::known_folder(Known::Profile)
+        {
+            self.navigate(win, |m| m.open_dir(home.into(), false));
+        }
+        self.model.note = Some((format!("Ejecting {letter}:"), false));
+        let _ = std::thread::Builder::new()
+            .name("files-eject".into())
+            .spawn(move || {
+                // What this window had open there is closed by now.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let note = match crow_win32::diskimage::eject(letter) {
+                    Ok(()) => (format!("{letter}: can be taken out"), false),
+                    Err(e) => (
+                        format!("{letter}: is still in use: {}", e.message().trim_end()),
+                        true,
+                    ),
+                };
+                if let Ok(mut n) = EJECTED_NOTE.lock() {
+                    *n = Some(note);
+                }
+                win.post(EJECTED, 0, 0);
+            });
+    }
+
     fn on_menu_pick(&mut self, win: Win, id: usize) {
         if id >= desk_menu::FIRST {
             self.desk_menu.run(win.hwnd(), id);
@@ -4401,6 +4439,7 @@ impl App {
                 self.keep_groups(&all);
             }
             MI_PIN | MI_UNPIN => self.model.set_pinned(&path, id == MI_PIN),
+            MI_EJECT => self.eject(win, &path),
             MI_HIDDEN => self.model.toggle_hidden(),
             MI_GADGETS => {
                 let exe = std::env::current_exe().unwrap_or_default();
@@ -4841,6 +4880,15 @@ impl WindowHandler for App {
                     self.model.disk_mode = false;
                     self.navigate(win, |m| m.open_dir(home.into(), false));
                     self.model.note = Some(("The drive was removed".into(), false));
+                }
+                win.invalidate();
+                Some(0)
+            }
+            EJECTED => {
+                if let Ok(mut n) = EJECTED_NOTE.lock()
+                    && n.is_some()
+                {
+                    self.model.note = n.take();
                 }
                 win.invalidate();
                 Some(0)
@@ -5729,6 +5777,14 @@ fn main() -> ExitCode {
         Some("--snapshot-open-with") => openwith::snapshot(&args[1..]),
         Some("--properties") => props::run(&args[1..]),
         Some("--snapshot-properties") => props::snapshot(&args[1..]),
+        // A disk image becomes a drive, which opens.
+        Some("--mount") => mount(args.get(1).map(String::as_str).unwrap_or_default()),
+        // The part of it that needs an administrator (a VHD).
+        Some("--attach") => {
+            let path = args.get(1).map(String::as_str).unwrap_or_default();
+            let done = crow_win32::diskimage::attach(path, false);
+            std::process::exit(crow_win32::elevated::code_of(&done) as i32);
+        }
         // A folder with something in it selected.
         Some("--select") => {
             let item = args.get(1).map(PathBuf::from);
@@ -5920,6 +5976,53 @@ fn run(start: PathBuf, select: Option<PathBuf>) -> crow_win32::Result<()> {
     if let Some(item) = select {
         model.select_path(&item);
     }
+    show(CLASS, model, (1120.0, 700.0))
+}
+
+/// The letter of a drive's root: "E:\\".
+fn drive_letter(p: &Path) -> Option<char> {
+    let s = p.to_string_lossy();
+    let mut c = s.chars();
+    match (c.next(), c.next(), c.next(), c.next()) {
+        (Some(l), Some(':'), None | Some('\\'), None) if l.is_ascii_alphabetic() => {
+            Some(l.to_ascii_uppercase())
+        }
+        _ => None,
+    }
+}
+
+/// Makes a disk image a drive (unless it is one already), and shows that; or the image,
+/// with why it can't be.
+fn mount(path: &str) -> crow_win32::Result<()> {
+    use crow_win32::{diskimage, elevated, elevation};
+    use std::time::Duration;
+    let drive = || -> crow_win32::Result<Option<char>> {
+        if let Some(c) = diskimage::letters(path, Duration::ZERO).first() {
+            return Ok(Some(*c));
+        }
+        let done = diskimage::attach(path, false).or_else(|e| {
+            // A VHD is for administrators.
+            if diskimage::is_disc(path) || !elevation::denied(&e) {
+                return Err(e);
+            }
+            let program = elevated::this()?;
+            elevated::run(&program, &format!("--attach \"{path}\"")).and_then(elevated::error_of)
+        });
+        done?;
+        let letters = diskimage::letters(path, Duration::from_secs(8));
+        Ok(letters.first().copied())
+    };
+    let image = PathBuf::from(path);
+    let note = match drive() {
+        Ok(Some(c)) => return run(PathBuf::from(format!("{c}:\\")), None),
+        Ok(None) => "It is there, but Windows gave it no letter: Manage > Disks shows it".into(),
+        Err(e) if elevated::cancelled(&e) => return Ok(()),
+        Err(e) => format!("It can't be opened: {}", e.message().trim_end()),
+    };
+    let folder = image.parent().map(Path::to_path_buf);
+    let mut model = Model::new(folder.unwrap_or_else(|| start_folder(None)))?;
+    model.select_path(&image);
+    model.note = Some((note, true));
     show(CLASS, model, (1120.0, 700.0))
 }
 
