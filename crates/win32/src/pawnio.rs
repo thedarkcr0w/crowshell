@@ -168,7 +168,11 @@ impl IsaBus {
         let h = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.ok()?;
         // SAFETY: a live handle.
         let r = unsafe { WaitForSingleObject(h, ms) };
-        // Abandoned: the one that had it ended; it is ours now.
+        if r == WAIT_ABANDONED {
+            // The one that had it ended; it is ours now. What it last told the board's
+            // firmware to do may not be over yet, and would get between what we do.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
             return Some(Self(h, core::marker::PhantomData));
         }

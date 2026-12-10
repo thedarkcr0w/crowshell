@@ -1603,6 +1603,9 @@ fn main() -> ExitCode {
         [flag] if flag == crow_fans::worker::OFF => {
             std::process::exit(i32::from(!crow_fans::worker::off()));
         }
+        [flag] if flag == crow_fans::worker::BACK => {
+            std::process::exit(i32::from(!crow_fans::worker::give_back_all()));
+        }
         [flag] if flag == crow_fans::worker::LIST => {
             fans_page::print();
             Ok(())

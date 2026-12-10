@@ -16,17 +16,30 @@
 //!
 //! Gigabyte's boards with two chips have a controller in the second one that drives its fans
 //! itself and overrules what is set from outside. It is found by the chip's logical device 15
-//! being on. Turning it off needs more than `LpcIO` can do, so those fans are only read.
+//! being on, and then its switch (0x947 of the chip's own memory) is reached only through the
+//! PC's memory, where that device says (with its registers 0xF5, 0xF6 and 0xFC): the ports
+//! 0x3F0 and 0x3F4 that other programs use instead are there on boards with an IT8792E whose
+//! device 15 is off. Writing memory is nothing this program does, so those fans are only
+//! read. Two sources agree:
+//! - LibreHardwareMonitor: `FindGigabyteEC` in `LpcIO.cs` asks for the ports only on an
+//!   IT8792E, and goes by memory when device 15 is on, as it is on X870E boards,
+//!   <https://github.com/LibreHardwareMonitor/LibreHardwareMonitor>
+//! - the kernel's `it87` as Frank Crawford keeps it: `FEAT_ECIO_H2RAM` is the IT8792E's only,
+//!   the IT87952E has `FEAT_MMIO_H2RAM`, <https://github.com/frankcrawford/it87>
 
 use crow_win32::gigabyte;
 use crow_win32::hw::smbios;
 use crow_win32::pawnio::{self, IsaBus, Module};
 
-use super::{Backend, Result, limit_of};
+use super::{Backend, Result, Wanted, limit_of};
 use crate::{Can, FLOOR, Fan, Need, Now, Reading, Temp, floor_of, plausible};
 
 /// How long the chip is waited for while another program has it.
 const TURN: u32 = 500;
+
+/// How often the keeper's reading also looks whether the fans are still set by hand: every so
+/// many times. Nobody but the BIOS after a sleep, or another program, changes that.
+const CHECK: u32 = 5;
 
 /// The ports of a Super I/O chip, as `LpcIO` gives them: one of two slots.
 pub trait Ports {
@@ -269,6 +282,8 @@ pub struct Chip<P> {
     fans: Vec<Fan>,
     temps: Vec<String>,
     before: Vec<Option<Before>>,
+    /// Glances so far.
+    glances: u32,
     /// The ISA bus is taken in turns with other programs; not in tests.
     turns: bool,
 }
@@ -305,6 +320,7 @@ impl<P: Ports> Chip<P> {
             before: vec![None; fans.len()],
             fans,
             temps,
+            glances: 0,
             turns: true,
         })
     }
@@ -356,6 +372,37 @@ impl<P: Ports> Chip<P> {
         }
     }
 
+    /// What [`temps`](Self::temps) are called in the settings.
+    fn temp_id(&self, i: usize) -> String {
+        format!("ite-{:x}-temp{i}", self.place.id)
+    }
+
+    fn temp(&mut self, i: usize) -> Result<Temp> {
+        let t = self.get(TEMPERATURE + i as u8)? as i8;
+        let name = &self.temps[i];
+        Ok(Temp {
+            id: self.temp_id(i),
+            value: plausible(f32::from(t)),
+            limit: limit_of(name),
+            name: format!("{name} (board)"),
+        })
+    }
+
+    /// Only what is wanted: every register takes some milliseconds through the firmware.
+    fn glance(&mut self, fans: &[usize], temps: &[usize]) -> Result<Reading> {
+        let mut out = Reading {
+            fans: vec![Now::default(); self.fans.len()],
+            ..Reading::default()
+        };
+        for &i in fans {
+            out.fans[i].manual = Some(self.get(PWM[i])? & SMART == 0);
+        }
+        for &i in temps {
+            out.temps.push(self.temp(i)?);
+        }
+        Ok(out)
+    }
+
     fn look(&mut self) -> Result<Reading> {
         let pins = self.get(TACHOMETERS)?;
         let mut out = Reading::default();
@@ -376,14 +423,8 @@ impl<P: Ports> Chip<P> {
                 manual: Some(!smart),
             });
         }
-        for (i, name) in self.temps.clone().into_iter().enumerate() {
-            let t = self.get(TEMPERATURE + i as u8)? as i8;
-            out.temps.push(Temp {
-                id: format!("ite-{:x}-temp{i}", self.place.id),
-                value: plausible(f32::from(t)),
-                limit: limit_of(&name),
-                name: format!("{name} (board)"),
-            });
+        for i in 0..self.temps.len() {
+            out.temps.push(self.temp(i)?);
         }
         Ok(out)
     }
@@ -552,6 +593,24 @@ impl<P: Ports> Backend for Chip<P> {
         self.turn(Self::look)
     }
 
+    fn read_wanted(&mut self, w: &Wanted) -> Result<Reading> {
+        let fans: Vec<usize> = (0..self.fans.len())
+            .filter(|&i| self.glances.is_multiple_of(CHECK) && w.fan(&self.fans[i].id))
+            .collect();
+        self.glances = self.glances.wrapping_add(1);
+        let temps: Vec<usize> = (0..self.temps.len())
+            .filter(|&i| limit_of(&self.temps[i]).is_some() || w.temp(&self.temp_id(i)))
+            .collect();
+        match fans.is_empty() && temps.is_empty() {
+            // Nor does it have to be our turn then.
+            true => Ok(Reading {
+                fans: vec![Now::default(); self.fans.len()],
+                ..Reading::default()
+            }),
+            false => self.turn(|c| c.glance(&fans, &temps)),
+        }
+    }
+
     fn before(&mut self, i: usize) -> Result<String> {
         let known = *self.before.get(i).ok_or("no such fan")?;
         let b = match known {
@@ -630,6 +689,8 @@ mod tests {
         found: bool,
         /// Registers that were written.
         written: Vec<(u8, u8)>,
+        /// And read.
+        looked: Vec<u8>,
     }
 
     impl Fake {
@@ -673,6 +734,7 @@ mod tests {
     impl Ports for Fake {
         fn port_in(&mut self, port: u16) -> Result<u8> {
             assert!(self.found && port == self.base + 6, "a port it may not use");
+            self.looked.push(self.index);
             Ok(self.regs.get(&self.index).copied().unwrap_or(0))
         }
         fn port_out(&mut self, port: u16, v: u8) -> Result<()> {
@@ -775,6 +837,41 @@ mod tests {
     }
 
     #[test]
+    fn reads_only_what_is_wanted() {
+        let mut c = chip(Fake::board(0, 0x8696));
+        c.ports.looked.clear();
+        let r = c
+            .read_wanted(&Wanted {
+                fans: vec!["ite0-fan1".into()],
+                temps: vec!["ite-8696-temp0".into(), "gpu0-core".into()],
+            })
+            .unwrap();
+        assert_eq!(r.fans.len(), c.fans.len());
+        assert_eq!(r.fans[1].manual, Some(true));
+        assert_eq!(r.fans[0], Now::default());
+        // The one that is followed, and those with a limit: the processor and the VRM.
+        let ids: Vec<&str> = r.temps.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["ite-8696-temp0", "ite-8696-temp2", "ite-8696-temp4"]);
+        assert_eq!(r.temps[1].value, Some(61.0));
+        assert_eq!(c.ports.looked, [BANK, 0x16, 0x29, 0x2B, 0x2D]);
+        // The fan itself only now and then.
+        let w = Wanted {
+            fans: vec!["ite0-fan1".into()],
+            ..Wanted::default()
+        };
+        for i in 1..=CHECK {
+            let r = c.read_wanted(&w).unwrap();
+            assert_eq!(r.fans[1].manual, (i == CHECK).then_some(true));
+        }
+        // Nothing of the second chip.
+        let mut c = chip(Fake::board(1, 0x8695));
+        c.ports.looked.clear();
+        let r = c.read_wanted(&Wanted::default()).unwrap();
+        assert_eq!((r.fans.len(), r.temps.len()), (3, 0));
+        assert!(c.ports.looked.is_empty());
+    }
+
+    #[test]
     fn sets_and_gives_back() {
         let mut c = chip(Fake::board(0, 0x8696));
         let was = c.ports.regs.clone();
@@ -837,6 +934,32 @@ mod tests {
         c.ports.regs.insert(BANK, 0x20);
         assert!(c.read().is_err() && c.set(0, 50).is_err());
         assert!(c.ports.written.is_empty());
+    }
+
+    /// What the parts of the second chip are set to: what way there is to its controller. On
+    /// an X870E AORUS PRO ICE, part 15 is on, at 0xFE010000, and no part has 0x3F0 or 0x3F4.
+    #[test]
+    #[ignore = "asks this PC's firmware; only reads"]
+    fn parts_of_the_second_chip() {
+        let _com = crow_win32::com::init_mta();
+        let mut p = Firmware::open(1).unwrap();
+        let _bus = IsaBus::take(TURN).unwrap();
+        let place = detect(&mut p, 1).unwrap().unwrap();
+        eprintln!("{place:?}");
+        for part in 0..=0x1F {
+            p.config_out(CONFIG_DEVICE, part).unwrap();
+            let mut r = [0; 5];
+            for (r, reg) in r.iter_mut().zip([CONFIG_ON, 0x60, 0x61, 0x62, 0x63]) {
+                *r = p.config_in(reg).unwrap();
+            }
+            eprintln!("{part:02X}: {r:02X?}");
+            if part == DEVICE_CONTROLLER {
+                for reg in [0xF4, 0xF5, 0xF6, 0xFC] {
+                    eprintln!("    {reg:02X} = {:02X}", p.config_in(reg).unwrap());
+                }
+            }
+        }
+        p.config_out(CONFIG_DEVICE, DEVICE_ENVIRONMENT).unwrap();
     }
 
     #[test]
