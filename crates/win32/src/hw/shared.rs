@@ -15,8 +15,8 @@
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::Memory::{
-    FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
-    VirtualQuery,
+    FILE_MAP_READ, MEM_COMMIT, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW,
+    UnmapViewOfFile, VirtualQuery,
 };
 use windows::Win32::System::Threading::{
     OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
@@ -59,7 +59,8 @@ fn copy(name: &str) -> Option<Vec<u8>> {
                 size_of::<MEMORY_BASIC_INFORMATION>(),
             )
         };
-        if got > 0 {
+        // (A program may have made one without memory behind it.)
+        if got > 0 && info.State == MEM_COMMIT {
             let len = info.RegionSize.min(MAX);
             let mut buf = vec![0u8; len];
             // SAFETY: the view is `RegionSize` readable bytes. Its owner may write while this

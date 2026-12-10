@@ -235,7 +235,11 @@ impl Reader {
 fn read_for(hwnd: Option<windows::Win32::Foundation::HWND>) -> Option<Clip> {
     use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
     use windows::Win32::System::Ole::CF_DIB;
-    let exclude = format_id("ExcludeClipboardContentFromMonitorProcessing");
+    let exclude = [
+        format_id("ExcludeClipboardContentFromMonitorProcessing"),
+        // What password managers said before Windows had that.
+        format_id("Clipboard Viewer Ignore"),
+    ];
     let history = format_id("CanIncludeInClipboardHistory");
     // The app that just copied may still hold the clipboard open for a moment.
     let mut opened = false;
@@ -253,7 +257,10 @@ fn read_for(hwnd: Option<windows::Win32::Foundation::HWND>) -> Option<Clip> {
     // SAFETY: the clipboard is open until CloseClipboard below, on every path.
     let clip = unsafe {
         (|| {
-            if IsClipboardFormatAvailable(exclude).is_ok() {
+            if exclude
+                .iter()
+                .any(|f| IsClipboardFormatAvailable(*f).is_ok())
+            {
                 return None;
             }
             if IsClipboardFormatAvailable(history).is_ok()
