@@ -1281,6 +1281,9 @@ impl Source for Keys {
                 if !self.armed.click(RESET, win) {
                     return None;
                 }
+                if self.sent.is_some() {
+                    return Some(("It is being set: try again in a moment".into(), true));
+                }
                 let k = self.keyboard.clone()?;
                 let p = self.on.as_ref()?.profile()?;
                 self.sent = self.shown.clone();
