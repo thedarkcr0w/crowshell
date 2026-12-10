@@ -389,12 +389,14 @@ struct App {
     /// Explorer is running; its taskbar window.
     explorer: bool,
     explorer_tray: Option<Hwnd>,
+    /// The user asked for Explorer, which is starting.
+    calling_explorer: bool,
     /// The hour the desktop's icons were last remembered in, and whether the dock has run
     /// for a minute.
     remembered: Option<u16>,
     settled: bool,
-    /// Work areas of other displays as they were before the dock set them itself.
-    own_mirror_work: Vec<PxRect>,
+    /// Monitors whose work area the dock sets itself (only when nothing manages appbars).
+    own_work: Vec<PxRect>,
     /// Notification banners, where Windows does not show them.
     banner: Option<(Window, WindowClass)>,
     /// Night light's strength now, 0 to 1.
@@ -411,9 +413,6 @@ struct App {
     tip_for: Option<Hit>,
     hooks: Vec<WinEventHook>,
     appbar: Option<AppBar>,
-    /// The work area as it was before the dock set it itself (only when nothing manages
-    /// appbars); restored on exit.
-    own_work_area: Option<PxRect>,
     /// HDR state of each display that reports one, by its top-left corner; read again on
     /// display changes and after the dock's switch is used.
     hdr: Vec<((i32, i32), crow_win32::display::Hdr)>,
@@ -495,9 +494,10 @@ impl App {
             ping: msg::register(PING),
             explorer: true,
             explorer_tray: None,
+            calling_explorer: false,
             remembered: None,
             settled: false,
-            own_mirror_work: Vec::new(),
+            own_work: Vec::new(),
             banner: None,
             night: 0.0,
             night_hours: None,
@@ -509,7 +509,6 @@ impl App {
             tip_for: None,
             hooks: Vec::new(),
             appbar: None,
-            own_work_area: None,
             hdr: Vec::new(),
             mon: None,
             band: None,
@@ -1134,7 +1133,8 @@ impl App {
 
     /// Starts Explorer as the shell again. It only becomes the shell when there is no other
     /// desktop, so CrowShell's goes first.
-    fn bring_explorer_back(&self, win: Win) {
+    fn bring_explorer_back(&mut self, win: Win) {
+        self.calling_explorer = true;
         if let Some(h) = Hwnd::find_by_class("CrowShell.Desktop") {
             h.post(WM_CLOSE, 0, 0);
         }
@@ -2129,8 +2129,8 @@ impl App {
             eprintln!("shell: Explorer is running: {}", self.explorer);
         }
         if self.explorer {
-            self.own_mirror_work.clear();
-            self.own_work_area = None;
+            self.calling_explorer = false;
+            self.own_work.clear();
         }
         match &self.stock {
             Some(s) => s.reapply(),
@@ -2183,11 +2183,11 @@ impl App {
             }
             None => {
                 // Nothing manages appbars (Explorer isn't running): keep the work area
-                // ourselves, so maximized windows stop above the dock; the original comes back
-                // on exit. With Explorer the appbar above does this.
+                // ourselves, so maximized windows stop above the dock; the whole monitor comes
+                // back on exit. With Explorer the appbar above does this.
                 let work = crow_win32::workarea::above_bottom_band(mon.monitor, thickness);
-                if self.own_work_area.is_none() {
-                    self.own_work_area = Some(mon.work);
+                if !self.own_work.contains(&mon.monitor) {
+                    self.own_work.push(mon.monitor);
                 }
                 if mon.work != work
                     && let Err(e) = crow_win32::workarea::set(work)
@@ -2207,6 +2207,28 @@ impl App {
         self.band = Some(band);
         self.place(win);
         self.sync_mirrors(win);
+        let docks: Vec<PxRect> = core::iter::once(mon.monitor)
+            .chain(self.mirrors.iter().map(|m| m.mon.monitor))
+            .collect();
+        self.give_work_back(|m| docks.contains(&m));
+    }
+
+    /// Gives the whole monitor back to windows where the dock took its band off the work area
+    /// itself and no longer is (`keep`: where it still is).
+    fn give_work_back(&mut self, keep: impl Fn(PxRect) -> bool) {
+        let now = monitor::all();
+        self.own_work.retain(|&m| {
+            if keep(m) {
+                return true;
+            }
+            // A monitor that went, or changed its resolution, has its work area anew.
+            if now.iter().any(|(x, _)| x.monitor == m)
+                && let Err(e) = crow_win32::workarea::set(m)
+            {
+                eprintln!("work area left as it is: {e}");
+            }
+            false
+        });
     }
 
     /// Explorer was asked for the dock's band a moment ago: when the work area still reaches
@@ -2335,11 +2357,13 @@ impl App {
                         .map(|(x, _)| x)
                         .find(|x| x.monitor == full)
                         .map_or(m.mon.work, |x| x.work);
-                    if now.bottom > work.bottom {
-                        self.own_mirror_work.push(now);
-                        if let Err(e) = crow_win32::workarea::set(work) {
-                            eprintln!("work area left as it is: {e}");
-                        }
+                    if now.bottom > work.bottom
+                        && let Err(e) = crow_win32::workarea::set(work)
+                    {
+                        eprintln!("work area left as it is: {e}");
+                    }
+                    if !self.own_work.contains(&full) {
+                        self.own_work.push(full);
                     }
                     PxRect {
                         top: work.bottom,
@@ -3116,6 +3140,7 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_EXPLORER);
                 if let Err(e) = crow_win32::shell::start_explorer() {
                     eprintln!("could not start Explorer: {e}");
+                    self.calling_explorer = false;
                 }
                 Some(0)
             }
@@ -3611,6 +3636,11 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_CLOCK => {
                 self.update_clock(win);
+                // A desktop that crashed comes back. Without one, the next Explorer window
+                // another app opens would make Explorer the shell.
+                if !self.explorer && !self.calling_explorer {
+                    self.apply_desktop();
+                }
                 Some(0)
             }
             WM_SETTINGCHANGE => {
@@ -3618,6 +3648,12 @@ impl WindowHandler for App {
                     && let (Some(mon), Some(band)) = (self.mon, self.band)
                 {
                     self.rebuild_glass(mon, band, win.dpi());
+                    for m in &mut self.mirrors {
+                        m.glass = None;
+                    }
+                    for i in 0..self.mirrors.len() {
+                        self.reserve_mirror(i);
+                    }
                     self.request_frame(win);
                 }
                 self.update_clock(win);
@@ -3641,11 +3677,7 @@ impl WindowHandler for App {
                     crow_win32::nightlight::set(0.0);
                 }
                 self.banner = None;
-                // A work area we set ourselves (no appbar manager) goes back as it was.
-                let mine = self.own_work_area.take();
-                for work in mine.into_iter().chain(self.own_mirror_work.drain(..)) {
-                    let _ = crow_win32::workarea::set(work);
-                }
+                self.give_work_back(|_| false);
                 // Quitting CrowShell gives Explorer's desktop back. A dock that only starts
                 // again (an update) leaves CrowShell's where it is.
                 let quit = QUIT.load(std::sync::atomic::Ordering::SeqCst);
