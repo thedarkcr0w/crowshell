@@ -98,10 +98,11 @@ enum Switch {
     ShowSounds,
     Descriptions,
     PrintScreen,
+    ShotCard,
     Hover,
 }
 
-const ALL: [Switch; 9] = [
+const ALL: [Switch; 10] = [
     Switch::Colors,
     Switch::Animations,
     Switch::Backgrounds,
@@ -110,6 +111,7 @@ const ALL: [Switch; 9] = [
     Switch::ShowSounds,
     Switch::Descriptions,
     Switch::PrintScreen,
+    Switch::ShotCard,
     Switch::Hover,
 ];
 
@@ -292,6 +294,7 @@ impl AccessPage {
             Switch::ShowSounds => self.prefs.show_sounds,
             Switch::Descriptions => self.prefs.audio_description,
             Switch::PrintScreen => Some(Settings::load().print_screen),
+            Switch::ShotCard => Some(Settings::load().shot_card),
             Switch::Hover => self.prefs.hover_activates,
         }
     }
@@ -302,9 +305,14 @@ impl AccessPage {
             Switch::Colors => {
                 return Some(change_colors(|m| m.filter_on = on));
             }
-            Switch::PrintScreen => {
+            Switch::PrintScreen | Switch::ShotCard => {
+                let card = s == Switch::ShotCard;
                 let mut s = Settings::load();
-                s.print_screen = on;
+                if card {
+                    s.shot_card = on;
+                } else {
+                    s.print_screen = on;
+                }
                 let saved = s.save();
                 crate::tell_dock();
                 return Some(saved.err().map(|e| (format!("Can't save: {e}"), true)));
@@ -640,6 +648,12 @@ impl AccessPage {
             '\u{E722}',
             "Print Screen takes a screenshot",
             "Opens the screenshot tool. Off: Windows copies the whole screen",
+        ));
+        rows.push(self.switch(
+            Switch::ShotCard,
+            '\u{E70F}',
+            "Show the screenshot afterwards",
+            "A card in the corner: click it to crop it, draw and write on it",
         ));
         Group::new("Keyboard", rows)
     }

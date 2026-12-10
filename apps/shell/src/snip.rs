@@ -947,10 +947,50 @@ impl WindowHandler for Snip {
     }
 }
 
+/// The overlay in one of its modes over a made-up screen (nothing of the real one is seen).
+fn snapshot_mode(path: &str, mode: &str) -> crow_win32::Result<()> {
+    let (w, h) = (1280u32, 720u32);
+    let mut s = Snip::new(Default::default())?;
+    let px = s.renderer.pixels(w, h, 96, |c| {
+        c.clear(Color::rgba(52, 84, 120, 1.0));
+        let page = Rect::new(240.0, 160.0, 700.0, 440.0);
+        c.fill_rect(page, Color::rgba(240, 240, 244, 1.0));
+        c.fill_rect(
+            Rect::new(300.0, 220.0, 260.0, 120.0),
+            Color::rgba(255, 159, 10, 1.0),
+        );
+    })?;
+    let px = Bgra {
+        width: px.width,
+        height: px.height,
+        data: px.data,
+    };
+    s.shot = Some(shot(&s.renderer, px, 96)?);
+    s.monitor = PxRect {
+        left: 0,
+        top: 0,
+        right: w as i32,
+        bottom: h as i32,
+    };
+    s.cursor = (400.0, 300.0);
+    s.mode = match mode {
+        "ruler" => Mode::Ruler,
+        "film" => Mode::Film,
+        "free" => Mode::Free,
+        "text" => Mode::Text,
+        _ => Mode::Region,
+    };
+    let size = (w as f32, h as f32);
+    s.renderer.snapshot(w, h, 96, path, |c| s.draw(c, size))
+}
+
 /// Captures a monitor (the secondary one when there is one, so a check never covers the
 /// user's main screen), draws the overlay with a region selected, and also writes that
 /// region as `<path>-region.png` through the same save code as a real capture.
 pub fn snapshot(path: &str) -> crow_win32::Result<()> {
+    if let Ok(mode) = std::env::var("CROWSHELL_SNAPSHOT_MODE") {
+        return snapshot_mode(path, &mode);
+    }
     let m = crow_win32::monitor::secondary()
         .or_else(crow_win32::monitor::primary)
         .ok_or_else(crow_win32::Error::empty)?;
@@ -967,17 +1007,6 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
         dpi::to_dips(m.monitor.width(), d),
         dpi::to_dips(m.monitor.height(), d),
     );
-    match std::env::var("CROWSHELL_SNAPSHOT_MODE").as_deref() {
-        Ok("ruler") => s.mode = Mode::Ruler,
-        Ok("film") => s.mode = Mode::Film,
-        Ok("free") => s.mode = Mode::Free,
-        _ => {}
-    }
-    if s.mode != Mode::Region || std::env::var("CROWSHELL_SNAPSHOT_MODE").is_ok() {
-        s.cursor = (size.0 * 0.3, size.1 * 0.4);
-        let (w, h) = (m.monitor.width() as u32, m.monitor.height() as u32);
-        return s.renderer.snapshot(w, h, d, path, |c| s.draw(c, size));
-    }
     let sel = Rect::new(size.0 * 0.25, size.1 * 0.25, size.0 * 0.4, size.1 * 0.35);
     s.drag = Some(((sel.x, sel.y), (sel.right(), sel.bottom())));
     let (w, h) = (m.monitor.width() as u32, m.monitor.height() as u32);

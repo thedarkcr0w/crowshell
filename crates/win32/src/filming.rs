@@ -877,4 +877,52 @@ mod tests {
             let _ = std::fs::remove_file(&path);
         }
     }
+
+    /// Films a window of our own that is on no display, without sound.
+    #[test]
+    #[ignore]
+    fn films_a_window() {
+        use crate::{Msg, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
+        struct Nothing;
+        impl WindowHandler for Nothing {
+            fn on_message(&mut self, _: Win, _: Msg) -> Option<isize> {
+                None
+            }
+        }
+        let _com = crate::com::init_sta().unwrap();
+        let class = WindowClass::register("CrowShell.Test.Filming").unwrap();
+        let o = WindowOptions {
+            title: "test".into(),
+            kind: WindowKind::Dock,
+            width_dips: 1.0,
+            height_dips: 1.0,
+            no_redirection_bitmap: false,
+        };
+        let w = Window::create(&class, &o, Box::new(Nothing)).unwrap();
+        let at = PxRect {
+            left: -20_000,
+            top: -20_000,
+            right: -19_600,
+            bottom: -19_700,
+        };
+        w.win().place(at, false);
+        w.win().set_visible(true);
+        let path = std::env::temp_dir().join(format!("crow-window-{}.mp4", std::process::id()));
+        let options = Options {
+            rate: 30,
+            sound: false,
+            microphone: false,
+            pointer: false,
+        };
+        let f = Filming::start(What::Window(w.win().hwnd()), options, &path).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let long = f.seconds();
+        let what = f.note();
+        f.stop().unwrap();
+        drop(w);
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        let _ = std::fs::remove_file(&path);
+        println!("{long} s, {bytes} bytes, without {what:?}");
+        assert!(long > 0.3 && bytes > 500);
+    }
 }
