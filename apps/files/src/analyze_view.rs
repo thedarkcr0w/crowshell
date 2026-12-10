@@ -40,6 +40,10 @@ const FOLDER: Color = Color::rgba(72, 72, 78, 1.0);
 /// Cached treemap: zoom node, size in whole DIPs, and the leaf rectangles.
 type Leaves = (u32, (i32, i32), Vec<(u32, Rect)>);
 
+/// The treemap as it was drawn, for a zoom node and a size in pixels: it has thousands of tiles,
+/// and the window is drawn again for each move of the pointer.
+type Picture = (u32, (u32, u32), Image);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
     Row(usize),
@@ -67,9 +71,8 @@ pub struct Analysis {
     scroll: f32,
     /// Treemap leaves for (zoom, size in whole DIPs).
     cache: RefCell<Option<Leaves>>,
-    /// The treemap as it was drawn, for (zoom, size in pixels): it has thousands of tiles, and
-    /// the window is drawn again for each move of the pointer.
-    picture: RefCell<Option<(u32, (u32, u32), Image)>>,
+    /// The treemap as it was drawn.
+    picture: RefCell<Option<Picture>>,
     st: Styles,
 }
 
