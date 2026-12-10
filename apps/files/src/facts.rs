@@ -14,10 +14,13 @@ use crate::worker::Worker;
 /// About which file, and what.
 pub type Key = (PathBuf, Sort);
 
+/// The worker, and what it found out.
+type Finder = (Worker<Key>, Receiver<(Key, String)>);
+
 pub struct Facts {
     known: HashMap<Key, String>,
     asked: HashSet<Key>,
-    worker: Option<(Worker<Key>, Receiver<(Key, String)>)>,
+    worker: Option<Finder>,
 }
 
 /// Finds it out.

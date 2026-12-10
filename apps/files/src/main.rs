@@ -86,6 +86,7 @@ mod preview;
 mod props;
 mod rename;
 mod rows;
+mod sendto;
 mod strip;
 mod thumbs;
 mod transfer;
@@ -131,6 +132,10 @@ const DESK_MENU: u32 = WM_APP + 9;
 const SEARCH_PROGRESS: u32 = WM_APP + 7;
 /// The shell menu for "More options" was read.
 const SHELL_MENU_READY: u32 = WM_APP + 8;
+/// A folder was chosen to copy or move files to.
+const SEND: u32 = WM_APP + 12;
+/// The kinds of new documents were read.
+const TEMPLATES: u32 = WM_APP + 13;
 /// Something was found out about files ([`facts`]).
 const FACTS_READY: u32 = WM_APP + 11;
 /// Posted when the drives have been read again.
@@ -185,6 +190,12 @@ const MI_PERSONALIZE: usize = 28;
 const MI_HIDDEN: usize = 29;
 const MI_VIEW: usize = 30;
 
+// "Send to", "New" and the folders of the path, by number.
+const MI_COPY_TO: usize = 598;
+const MI_MOVE_TO: usize = 599;
+const MI_SEND: usize = 600;
+const MI_TEMPLATE: usize = 640;
+const MI_BESIDE: usize = 680;
 // Menus of how a folder is shown: a view, an order, a group or a column, by number.
 const MI_OPTIONS: usize = 799;
 const MI_MODE: usize = 800;
@@ -284,6 +295,8 @@ enum Hit {
     Side(usize),
     Nav(Nav),
     Crumb(usize),
+    /// The folders beside the next one of the path.
+    CrumbMore(usize),
     Column(Sort),
     Row(usize),
     /// The box to tick of a row.
@@ -829,6 +842,23 @@ impl Model {
                 self.rename = Some(self.renaming(path, true));
             }
             Err(e) => self.note = Some((format!("Can't create a folder here: {e}"), true)),
+        }
+    }
+
+    /// Makes a document of a kind here, ready to be named.
+    fn new_document(&mut self, t: &sendto::Template) {
+        if is_virtual(&self.cwd) {
+            return;
+        }
+        match t.make(&self.cwd) {
+            Ok(path) => {
+                self.reload();
+                self.marked.clear();
+                self.select_path(&path);
+                self.undo.push(fileops::Undo::Created(path.clone()));
+                self.rename = Some(self.renaming(path, false));
+            }
+            Err(e) => self.note = Some((format!("Can't create a file here: {e}"), true)),
         }
     }
 
@@ -1569,6 +1599,11 @@ impl Model {
         for (i, r) in rects.iter().enumerate() {
             let active = i == self.active;
             let hover = matches!(self.hover, Some(Hit::Tab(k) | Hit::TabClose(k)) if k == i);
+            let folder = if active { &self.cwd } else { &self.tabs[i].cwd };
+            if self.drop_hover.as_ref() == Some(folder) && !active {
+                c.fill_round_rect(*r, 9.0, ACCENT.with_alpha(0.25));
+                c.stroke_round_rect(r.inset(0.75, 0.75), 8.25, ACCENT, 1.5);
+            }
             if active {
                 c.fill_round_rect(*r, 9.0, CARD_HOVER);
                 c.fill_round_rect(
@@ -1902,6 +1937,16 @@ impl Model {
         {
             return Some(Hit::Crumb(i));
         }
+        if self.path_edit.is_none() {
+            let crumbs = self.crumbs(size);
+            let last = crumbs.len().saturating_sub(1);
+            let i = crumbs[..last]
+                .iter()
+                .position(|(_, _, r)| Rect::new(r.right(), r.y, 18.0, r.h).contains(x, y));
+            if let Some(i) = i {
+                return Some(Hit::CrumbMore(i));
+            }
+        }
         if self.path_field(size).contains(x, y) {
             return Some(Hit::PathField);
         }
@@ -2153,6 +2198,10 @@ impl Model {
             self.crumbs(size)
         };
         for (i, (label, _, r)) in crumbs.iter().enumerate() {
+            if self.hover == Some(Hit::CrumbMore(i)) {
+                let at = Rect::new(r.right(), r.y, 18.0, r.h);
+                c.fill_round_rect(at, 7.0, CARD_HOVER);
+            }
             if self.hover == Some(Hit::Crumb(i)) {
                 c.fill_round_rect(*r, 7.0, CARD_HOVER);
             }
@@ -2482,6 +2531,19 @@ impl Model {
             folder: folder.to_path_buf(),
         };
         let mut z = Vec::new();
+        // The tabs: into the folder of each.
+        if !self.desktop {
+            let (rects, _) = self.tab_rects(size);
+            for (i, r) in rects.into_iter().enumerate() {
+                let folder = match i == self.active {
+                    true => &self.cwd,
+                    false => &self.tabs[i].cwd,
+                };
+                if !is_virtual(folder) {
+                    z.push(zone(r, folder));
+                }
+            }
+        }
         if self.analysis.is_some() || self.error.is_some() {
             return z;
         }
@@ -2540,6 +2602,9 @@ impl Model {
                 Rect::new(x + 4.0, y, w - x - M, STATUS_H),
                 if *error { RED } else { MUTED },
             );
+            return;
+        }
+        if is_options(&self.cwd) {
             return;
         }
         let mut parts = vec![match (&self.deep, self.view.len()) {
@@ -2654,12 +2719,25 @@ struct App {
     selecting_text: bool,
     /// They can only be moved around (the Recycle Bin): the mouse is captured.
     moving: bool,
+    /// The kinds of documents "New" makes.
+    templates: Vec<sendto::Template>,
+    templates_rx: Option<std::sync::mpsc::Receiver<Vec<sendto::Template>>>,
+    /// The folders in the menu of a part of the path.
+    beside: Vec<PathBuf>,
+    /// Folders that are being chosen to copy or move files to.
+    sent: (
+        std::sync::mpsc::Sender<Sent>,
+        std::sync::mpsc::Receiver<Sent>,
+    ),
     /// Where the last context menu opened (screen pixels).
     menu_at: (i32, i32),
     /// "More options": the paths and the shell commands being read or shown.
     shell_menu: Option<(Vec<PathBuf>, Vec<crow_win32::shellmenu::Item>)>,
     shell_rx: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<crow_win32::shellmenu::Item>)>>,
 }
+
+/// Files to be copied or moved, and where to.
+type Sent = (files::FileOp, Vec<PathBuf>, PathBuf);
 
 impl App {
     fn new(model: Model, caption: Option<Caption>) -> Self {
@@ -2691,6 +2769,10 @@ impl App {
             desk_menu: Default::default(),
             desk_menu_wanted: false,
             menu_at: (0, 0),
+            templates: Vec::new(),
+            templates_rx: None,
+            beside: Vec::new(),
+            sent: std::sync::mpsc::channel(),
             shell_menu: None,
             shell_rx: None,
         }
@@ -2777,6 +2859,160 @@ impl App {
         }
         self.pick_done(win);
         true
+    }
+
+    /// Where the selection can be sent.
+    fn send_menu(&self) -> Vec<menu::Entry> {
+        let plain = |id, glyph, label: &str| menu::Entry::Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger: false,
+        };
+        let mut out = vec![
+            plain(MI_COPY_TO, '\u{E8C8}', "Copy to a folder…"),
+            plain(MI_MOVE_TO, '\u{E8DE}', "Move to a folder…"),
+            menu::Entry::Separator,
+        ];
+        let targets = sendto::targets(&self.model.drives).into_iter();
+        out.extend(targets.take(30).enumerate().map(|(i, (name, t))| {
+            let glyph = match t {
+                sendto::Target::Desktop => '\u{E8FC}',
+                sendto::Target::Zip => '\u{E7B8}',
+                sendto::Target::Folder(p) if p.parent().is_none() => '\u{EDA2}',
+                sendto::Target::Folder(_) => '\u{E8B7}',
+                sendto::Target::Program(_) => '\u{E7AC}',
+            };
+            plain(MI_SEND + i, glyph, &name)
+        }));
+        out
+    }
+
+    /// What can be made in a folder.
+    fn new_menu(&self) -> Vec<menu::Entry> {
+        let plain = |id, glyph, label: &str| menu::Entry::Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger: false,
+        };
+        let mut out = vec![
+            plain(MI_NEW_FOLDER, '\u{E8F4}', "Folder"),
+            plain(MI_NEW_TEXT, '\u{E8A5}', "Text document"),
+        ];
+        let some = self.templates.iter().take(30).enumerate();
+        out.extend(some.map(|(i, t)| plain(MI_TEMPLATE + i, '\u{E7C3}', &t.name)));
+        out
+    }
+
+    /// The folders in `dir`; `next` is the one the path goes on with.
+    fn beside_menu(&mut self, dir: &Path, next: &Path) -> Vec<menu::Entry> {
+        let mut some: Vec<PathBuf> = listing::read(dir, self.model.show_hidden)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.path)
+            .collect();
+        some.sort_by(|a, b| {
+            let name = |p: &PathBuf| folder_label(p).to_lowercase();
+            files::natural(&name(a), &name(b))
+        });
+        some.truncate(30);
+        self.beside = some;
+        let one = |(i, p): (usize, &PathBuf)| tick(MI_BESIDE + i, &folder_label(p), p == next);
+        self.beside.iter().enumerate().map(one).collect()
+    }
+
+    /// Picks from those menus: whether it was one. `path` is what was right-clicked.
+    fn on_send_pick(&mut self, win: Win, id: usize) -> bool {
+        match id {
+            _ if (MI_BESIDE..MI_BESIDE + 30).contains(&id) => {
+                if let Some(p) = self.beside.get(id - MI_BESIDE).cloned() {
+                    self.navigate(win, |m| m.open_dir(p, true));
+                }
+            }
+            _ if (MI_TEMPLATE..MI_TEMPLATE + 30).contains(&id) => {
+                if let Some(t) = self.templates.get(id - MI_TEMPLATE).cloned() {
+                    self.model.new_document(&t);
+                }
+            }
+            MI_COPY_TO | MI_MOVE_TO => {
+                let items = self.menu_items();
+                let op = match id {
+                    MI_COPY_TO => files::FileOp::Copy,
+                    _ => files::FileOp::Move,
+                };
+                let start = items.first().and_then(|p| p.parent());
+                let picker = crow_win32::filesapp::Picker {
+                    title: match op {
+                        files::FileOp::Copy => "Copy to this folder".into(),
+                        _ => "Move to this folder".into(),
+                    },
+                    start: start.map(Path::to_path_buf),
+                    ..Default::default()
+                };
+                let tx = self.sent.0.clone();
+                let spawned =
+                    std::thread::Builder::new()
+                        .name("files-send".into())
+                        .spawn(move || {
+                            let chosen = crow_win32::filesapp::pick(&picker).unwrap_or_default();
+                            if let Some(dir) = chosen.into_iter().next()
+                                && tx.send((op, items, dir)).is_ok()
+                            {
+                                win.post(SEND, 0, 0);
+                            }
+                        });
+                if let Err(e) = spawned {
+                    eprintln!("not sent: {e}");
+                }
+            }
+            _ if (MI_SEND..MI_SEND + 30).contains(&id) => {
+                let items = self.menu_items();
+                let t = sendto::targets(&self.model.drives)
+                    .into_iter()
+                    .nth(id - MI_SEND);
+                self.send(win, items, t.map(|t| t.1));
+            }
+            _ => return false,
+        }
+        win.invalidate();
+        true
+    }
+
+    /// What a menu was about: the selection, if what was right-clicked is in it.
+    fn menu_items(&self) -> Vec<PathBuf> {
+        let items = self.model.selection();
+        match &self.menu_target {
+            Some(p) if !items.contains(p) => vec![p.clone()],
+            _ => items,
+        }
+    }
+
+    fn send(&mut self, win: Win, items: Vec<PathBuf>, to: Option<sendto::Target>) {
+        match to {
+            Some(sendto::Target::Desktop) => {
+                self.model.note = Some(match sendto::to_desktop(&items) {
+                    Ok(1) => ("There is a shortcut on the desktop".into(), false),
+                    Ok(n) => (format!("There are {n} shortcuts on the desktop"), false),
+                    Err(e) => (format!("Can't make a shortcut: {e}"), true),
+                });
+            }
+            Some(sendto::Target::Zip) => {
+                let dest = self.model.cwd.clone();
+                self.submit(win, fileops::Op::Compress, items, Some(dest), true);
+            }
+            Some(sendto::Target::Folder(dir)) => {
+                self.submit(win, files::FileOp::Copy, items, Some(dir), true);
+            }
+            Some(sendto::Target::Program(exe)) => {
+                let r = std::process::Command::new(&exe).args(&items).spawn();
+                if let Err(e) = r {
+                    self.model.note = Some((format!("Can't open {}: {e}", exe.display()), true));
+                }
+            }
+            None => {}
+        }
     }
 
     /// The menu of ways to show a folder.
@@ -3282,6 +3518,12 @@ impl App {
                     } else {
                         item(MI_COMPRESS, '\u{E7B8}', "Compress to ZIP file", false)
                     },
+                    menu::Entry::Sub {
+                        glyph: '\u{E724}',
+                        picture: None,
+                        label: "Send to".into(),
+                        entries: self.send_menu(),
+                    },
                     item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
                     item(MI_PROPERTIES, '\u{E946}', "Properties", false),
                     item(MI_MORE, '\u{E712}', "More options", false),
@@ -3313,10 +3555,24 @@ impl App {
                     },
                     false,
                 ),
-                item(MI_NEW_FOLDER, '\u{E8F4}', "New folder", false),
-                item(MI_NEW_TEXT, '\u{E8A5}', "New text document", false),
+                menu::Entry::Sub {
+                    glyph: '\u{E710}',
+                    picture: None,
+                    label: "New".into(),
+                    entries: self.new_menu(),
+                },
                 item(MI_PASTE, '\u{E77F}', "Paste", false),
-                item(MI_UNDO, '\u{E7A7}', "Undo", false),
+                match self.model.undo.last() {
+                    Some(u) => item(MI_UNDO, '\u{E7A7}', &u.name(), false),
+                    None => menu::Entry::Rich {
+                        id: MI_UNDO,
+                        glyph: '\u{E7A7}',
+                        picture: None,
+                        label: "Undo".into(),
+                        checked: false,
+                        enabled: false,
+                    },
+                },
                 item(MI_REFRESH, '\u{E72C}', "Refresh", false),
                 item(MI_TERMINAL, '\u{E756}', "Open in Terminal", false),
                 Separator,
@@ -3999,7 +4255,7 @@ impl App {
             self.run_shell_command(win, id - MI_SHELL);
             return;
         }
-        if self.on_view_pick(win, id) {
+        if self.on_view_pick(win, id) || self.on_send_pick(win, id) {
             return;
         }
         if id >= MI_FILTER {
@@ -4294,6 +4550,16 @@ impl WindowHandler for App {
                 self.rewatch(win);
                 self.thumbs = Some(thumbs::Thumbs::start(win, THUMB_READY));
                 self.model.facts.start(win, FACTS_READY);
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.templates_rx = Some(rx);
+                let _ = std::thread::Builder::new()
+                    .name("files-new".into())
+                    .spawn(move || {
+                        let _com = crow_win32::com::init_sta();
+                        if tx.send(sendto::templates()).is_ok() {
+                            win.post(TEMPLATES, 0, 0);
+                        }
+                    });
                 self.ops = Some(fileops::Ops::start(win, FILEOP_DONE));
                 if self.model.desktop {
                     self.place_desktop(win);
@@ -4313,6 +4579,19 @@ impl WindowHandler for App {
                 self.desk_menu.take();
                 if std::mem::take(&mut self.desk_menu_wanted) {
                     self.show_desk_menu(win);
+                }
+                Some(0)
+            }
+            SEND => {
+                let sent: Vec<Sent> = self.sent.1.try_iter().collect();
+                for (op, items, dir) in sent {
+                    self.submit(win, op, items, Some(dir), true);
+                }
+                Some(0)
+            }
+            TEMPLATES => {
+                if let Some(t) = self.templates_rx.take().and_then(|r| r.try_recv().ok()) {
+                    self.templates = t;
                 }
                 Some(0)
             }
@@ -4798,6 +5077,18 @@ impl WindowHandler for App {
                     Some(Hit::Tick(k)) => {
                         self.model.toggle(k);
                         win.invalidate();
+                    }
+                    Some(Hit::CrumbMore(i)) => {
+                        let crumbs = self.model.crumbs(size);
+                        if let (Some((_, p, r)), Some((_, next, _))) =
+                            (crumbs.get(i), crumbs.get(i + 1))
+                        {
+                            let d = win.dpi();
+                            let at = (dpi::to_px(r.right(), d), dpi::to_px(r.bottom() + 6.0, d));
+                            let at = win.client_to_screen(at.0, at.1);
+                            let entries = self.beside_menu(p, next);
+                            self.show_menu(win, entries, at, menu::Placement::AtCursor);
+                        }
                     }
                     Some(Hit::Crumb(i)) => {
                         if let Some((_, p, _)) = self.model.crumbs(size).get(i) {

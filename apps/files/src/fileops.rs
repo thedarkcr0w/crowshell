@@ -219,6 +219,21 @@ impl Undo {
         }
     }
 
+    /// What undoing it is called.
+    pub fn name(&self) -> String {
+        let n = |v: &[PathBuf]| match v {
+            [one] => file_name(one),
+            all => format!("{} items", all.len()),
+        };
+        match self {
+            Undo::Rename { to, .. } => format!("Undo renaming {}", file_name(to)),
+            Undo::Created(p) => format!("Undo making {}", file_name(p)),
+            Undo::Copied(v) => format!("Undo copying {}", n(v)),
+            Undo::Recycled(v) => format!("Undo deleting {}", n(v)),
+            Undo::Moved { items, .. } => format!("Undo moving {}", n(items)),
+        }
+    }
+
     /// What the status bar says before undoing it.
     pub fn describe(&self) -> String {
         let n = |v: &[PathBuf]| match v.len() {
