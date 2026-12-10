@@ -12,8 +12,15 @@
 //! dimmed; the choice is saved (`files.show_hidden` in CrowShell's settings) for every window.
 //!
 //! Keys as in Explorer: Ctrl+N new window, Alt+Enter Properties, Ctrl+Shift+C copy as path,
-//! Ctrl+D delete, F2 rename, Ctrl+Z undo (deletes included: the items come back from the
-//! Recycle Bin).
+//! Ctrl+D delete, F2 rename (Tab goes on to the next file; `naming`), Ctrl+Z undo (deletes
+//! included: the items come back from the Recycle Bin), Ctrl+Y redo, Shift and Ctrl with the
+//! arrow keys (`select`), Ctrl+F the filter, Ctrl+1 to 9 tabs, F11 (`keys`).
+//!
+//! What is typed into the path bar may be a folder, a program ("cmd") or an address (`goto`);
+//! into the filter, "*.jpg", `kind:music`, `size:>10mb` and the like (`query`).
+//!
+//! This PC and other computers ("\\server") are places with drives and shared folders
+//! (`pc`).
 //!
 //! Selection and file operations work as in Explorer: Ctrl+click and Shift+click select
 //! several, Ctrl+A selects all; Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files (the same
@@ -27,7 +34,9 @@
 //! folder shown or onto a folder row or sidebar place (highlighted while over it; move on the
 //! same drive, copy across drives, Ctrl copies, Shift moves, as in Explorer). Selected items
 //! drag out to other apps and to Explorer; the drag runs on its own thread (`SHDoDragDrop`
-//! has a modal loop, which must not run in this window's handler).
+//! has a modal loop, which must not run in this window's handler). With the right button it
+//! is asked what to do; tabs and folders open while something is held over them (`drag`);
+//! dropped on a program, files open with it (`acts`).
 //!
 //! Recycle Bin (sidebar): what was deleted, from where and when; Restore, Delete permanently,
 //! Restore all and Empty Recycle Bin (the items' own shell verbs and `SHEmptyRecycleBinW`, on
@@ -58,8 +67,9 @@
 //! ```
 //!
 //! Tabs: "+", Ctrl+T, a middle click on a folder (opens behind) or "Open in new tab"; Ctrl+W or
-//! the tab's close button closes, Ctrl+Tab / Ctrl+Shift+Tab switch. Each tab keeps its folder,
-//! history, sort, view and Disk usage mode. The preview pane (toolbar) shows the selection.
+//! the tab's close button closes, Ctrl+Tab / Ctrl+Shift+Tab switch. They can be dragged to
+//! another place, or out of the window. Each tab keeps its folder, history, sort, view and
+//! Disk usage mode. The preview pane (toolbar) shows the selection.
 //!
 //! The Disk usage switch at the bottom of the sidebar (off at start) shows each folder opened
 //! as a WinDirStat-style analysis instead of a file list.

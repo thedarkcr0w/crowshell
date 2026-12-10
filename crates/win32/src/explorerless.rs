@@ -45,6 +45,12 @@ fn find(program: &str, args: &str, ask: &Ask<'_>) -> Option<Instead> {
         return Some(Instead { exe, args });
     }
     let to = explorers(program, args, ask)?;
+    // Something in the folder is to be selected.
+    let item = selected(args).filter(|_| is_explorer(program.trim()) && !to.is_empty());
+    if let Some(item) = item {
+        let args = format!("--select {}", quoted(item));
+        return Some(Instead { exe: FILES, args });
+    }
     let args = match image(&to) {
         // A disk image becomes a drive.
         true => format!("--mount {}", quoted(&to)),
@@ -339,6 +345,18 @@ fn explorers(program: &str, args: &str, ask: &Ask<'_>) -> Option<String> {
     by_explorer(&ext).then(|| t.to_string())
 }
 
+/// What Explorer is told to select: "C:\a\b.txt" of `/select,"C:\a\b.txt"`. (Pure; unit
+/// tested.)
+fn selected(args: &str) -> Option<&str> {
+    let args = args.trim();
+    let word = args
+        .get(..7)
+        .filter(|w| w.eq_ignore_ascii_case("/select"))?;
+    let p = args[word.len()..].trim_start_matches([',', ' ']);
+    let p = p.trim().trim_matches('"');
+    (!p.is_empty()).then_some(p)
+}
+
 /// The folder in Explorer's command line (`/select,"C:\a\b.txt"`, `/e,C:\`, `shell:Downloads`).
 fn explorer_folder(args: &str, ask: &Ask<'_>) -> String {
     let mut rest = args.trim();
@@ -394,6 +412,32 @@ mod tests {
             by_explorer: &by_explorer,
         };
         explorers(program, args, &ask)
+    }
+
+    #[test]
+    fn explorer_selects() {
+        for (args, item) in [
+            (r#"/select,"C:\a b\c.txt""#, Some(r"C:\a b\c.txt")),
+            (r"/SELECT, C:\x.txt", Some(r"C:\x.txt")),
+            ("/select,", None),
+            (r"C:\x", None),
+            ("", None),
+        ] {
+            assert_eq!(selected(args), item, "{args}");
+        }
+        let ask = Ask {
+            is_dir: &|p| p == r"C:\a",
+            resolve: &|_| None,
+            by_explorer: &|_| false,
+        };
+        let args = |a: &str| find("explorer.exe", a, &ask).map(|i| i.args);
+        assert_eq!(
+            args(r"/select,C:\a\b.txt").as_deref(),
+            Some(r#"--select "C:\a\b.txt""#)
+        );
+        // Not in a folder that is there.
+        assert_eq!(args(r"/select,C:\gone\b.txt").as_deref(), Some(""));
+        assert_eq!(args(r"C:\a").as_deref(), Some(r#""C:\a""#));
     }
 
     #[test]
