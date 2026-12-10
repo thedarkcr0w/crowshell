@@ -7,6 +7,8 @@
 //! points up in the notes of the last frame. [`run`] opens the window, [`snapshot`] draws it
 //! into a PNG.
 
+pub mod field;
+
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -499,6 +501,8 @@ struct Host<A: App> {
     half: Option<u16>,
     /// The last key was one with Alt that the app wanted.
     with_alt: bool,
+    /// The same with Ctrl.
+    with_ctrl: bool,
 }
 
 fn client_size(win: Win) -> (f32, f32) {
@@ -803,6 +807,8 @@ impl<A: App> WindowHandler for Host<A> {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let wanted = self.tell(win, Ev::Key(m.vkey()));
                 self.with_alt = wanted && m.id == WM_SYSKEYDOWN;
+                // Ctrl+H is a backspace too, Ctrl+M an Enter: not when it was wanted already.
+                self.with_ctrl = wanted && key_down(VK_CONTROL);
                 return wanted.then_some(0);
             }
             // Windows would beep: there is no menu with that letter.
@@ -812,7 +818,8 @@ impl<A: App> WindowHandler for Host<A> {
                 return None;
             }
             WM_CHAR => {
-                if let Some(c) = self.char(m.wparam as u16) {
+                let done = self.with_ctrl && m.wparam < 0x20;
+                if let Some(c) = self.char(m.wparam as u16).filter(|_| !done) {
                     self.tell(win, Ev::Char(c));
                 }
             }
@@ -881,6 +888,7 @@ pub fn run<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
         clicks: (None, (0.0, 0.0), 0),
         half: None,
         with_alt: false,
+        with_ctrl: false,
     };
     let class = WindowClass::register(o.class)?;
     let opts = WindowOptions {

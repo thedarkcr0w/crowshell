@@ -363,8 +363,17 @@ impl Dock {
     }
 
     /// Draws the bar with its top-left corner at `origin` (DIPs). `glass` is the blurred
-    /// backdrop for the whole surface, drawn at the canvas origin.
-    pub fn draw(&self, c: &mut Canvas<'_>, origin: (f32, f32), l: &Layout, glass: Option<&Image>) {
+    /// backdrop for the whole surface, drawn at the canvas origin. With `only`, what is
+    /// outside of it (in bar DIPs) may be left out.
+    pub fn draw(
+        &self,
+        c: &mut Canvas<'_>,
+        origin: (f32, f32),
+        l: &Layout,
+        glass: Option<&Image>,
+        only: Option<Rect>,
+    ) {
+        let shows = |r: &Rect| only.is_none_or(|o| o.overlaps(r));
         let bar = Rect::new(origin.0, origin.1, l.width, BAR_H);
         c.shadow(bar, RADIUS, 4.0, 16.0, SHADOW);
         match glass.filter(|_| c.glass().is_none()) {
@@ -410,18 +419,23 @@ impl Dock {
             Rect::new(lx, ly + q + g, q, q),
             Rect::new(lx + q + g, ly + q + g, q, q),
         ];
-        c.fill_round_rects_linear(
-            &squares,
-            1.0,
-            (lx, ly),
-            (lx + size, ly + size),
-            START_LOGO_LIGHT,
-            START_LOGO_DARK,
-        );
+        if shows(&l.start) {
+            c.fill_round_rects_linear(
+                &squares,
+                1.0,
+                (lx, ly),
+                (lx + size, ly + size),
+                START_LOGO_LIGHT,
+                START_LOGO_DARK,
+            );
+        }
 
         // Apps.
         for (i, (app, r)) in self.apps.items.iter().zip(&l.apps).enumerate() {
             let lifted = self.lifted == Some(i);
+            if !lifted && !shows(r) {
+                continue;
+            }
             let r = if lifted {
                 at(*r).offset(0.0, -3.0)
             } else {
@@ -472,7 +486,7 @@ impl Dock {
         c.fill_rect(at(l.sep), BORDER);
 
         // Media card (only while something plays): play state glyph, title and artist.
-        if l.media.w > 0.0 {
+        if l.media.w > 0.0 && shows(&l.media) {
             let md = at(l.media);
             c.fill_round_rect(md, CARD_RADIUS, tile_bg(Hit::Media, false).unwrap_or(CARD));
             let mt = Rect::new(md.x + 4.0, md.y + 4.0, 30.0, 30.0);
@@ -515,7 +529,9 @@ impl Dock {
         if let Some(bg) = tile_bg(Hit::Tray, false) {
             c.fill_round_rect(tr, TILE_RADIUS, bg);
         }
-        c.text(&utf16("\u{E70E}"), &self.styles.glyph, tr, MUTED);
+        if shows(&l.tray) {
+            c.text(&utf16("\u{E70E}"), &self.styles.glyph, tr, MUTED);
+        }
 
         // PC info card: three gauges (value, label, thin bar).
         if let Some((cpu, ram, gpu)) = self.pc {
@@ -566,6 +582,11 @@ impl Dock {
                     );
                 }
             }
+        }
+
+        let right = [&l.volume, &l.network, &l.hdr, &l.date, &l.clock];
+        if !right.into_iter().any(&shows) {
+            return;
         }
 
         // Volume card: Segoe Fluent Icons speaker glyph and level.

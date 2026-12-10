@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect,
+    ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect,
 };
 
 use crate::glass;
@@ -146,7 +146,7 @@ impl LayeredSurface {
         {
             return Ok(false);
         }
-        self.update(rect)?;
+        self.update(rect, None)?;
         self.place_glass();
         Ok(true)
     }
@@ -169,10 +169,18 @@ impl LayeredSurface {
         }
     }
 
-    fn update(&self, rect: PxRect) -> Result<()> {
+    /// Hands the last frame to the window manager; `dirty` is the part of it that changed
+    /// since the last time (all of it if `None`).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatelayeredwindowindirect>
+    fn update(&self, rect: PxRect, dirty: Option<RECT>) -> Result<()> {
         let Some(target) = self.target.as_ref() else {
             return Ok(());
         };
+        target.with_dc(|dc| self.hand_over(dc, rect, dirty))
+    }
+
+    /// Makes the window the pixels of `dc`, at `rect`.
+    fn hand_over(&self, dc: HDC, rect: PxRect, dirty: Option<RECT>) -> Result<()> {
         let dst = POINT {
             x: rect.left,
             y: rect.top + self.dy,
@@ -188,24 +196,44 @@ impl LayeredSurface {
             SourceConstantAlpha: self.alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        // SAFETY: the screen DC is released below on every path; all structs outlive the call;
-        // the window is our own layered window.
-        target.with_dc(|dc| unsafe {
+        // SAFETY: the screen DC is released below on every path; all structs `info` points to
+        // outlive the call; the window is our own layered window.
+        unsafe {
             let screen = GetDC(None);
-            let r = UpdateLayeredWindow(
-                self.win.hwnd().raw(),
-                Some(screen),
-                Some(&dst),
-                Some(&sz),
-                Some(dc),
-                Some(&src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                hdcDst: screen,
+                pptDst: &dst,
+                psize: &sz,
+                hdcSrc: dc,
+                pptSrc: &src,
+                crKey: COLORREF(0),
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: dirty.as_ref().map_or(core::ptr::null(), |d| d),
+            };
+            let r = UpdateLayeredWindowIndirect(self.win.hwnd().raw(), &info).ok();
             ReleaseDC(None, screen);
             r
-        })
+        }
+    }
+
+    /// Gives back what a window that was just hidden holds: the glass behind it, the picture
+    /// here, and its copy inside Windows, which is as large as the window, so the window
+    /// becomes one transparent pixel. Make a new surface when it shows again.
+    pub fn put_away(mut self) {
+        self.pane = None;
+        self.target = None;
+        if let Some(at) = self.last
+            && let Ok(dib) = Dib::new(1, 1)
+        {
+            let pixel = PxRect {
+                right: at.left + 1,
+                bottom: at.top + 1,
+                ..at
+            };
+            let _ = self.hand_over(dib.dc, pixel, None); // only the memory is at stake
+        }
     }
 
     pub fn frames(&self) -> u64 {
@@ -260,8 +288,61 @@ impl LayeredSurface {
             })
             .collect();
         self.last = Some(rect);
-        self.update(rect)?;
+        self.update(rect, None)?;
         self.place_glass();
+        self.frames += 1;
+        Ok(Frame::Presented)
+    }
+
+    /// Draws only `part` (DIPs) of the frame again: `f` draws as for [`LayeredSurface::draw`]
+    /// (but may leave out what is elsewhere), and nothing outside of `part` changes.
+    /// [`Frame::DeviceLost`], without drawing, when there is no whole frame at `rect` yet.
+    pub fn draw_part(
+        &mut self,
+        rect: PxRect,
+        dpi: u32,
+        part: Rect,
+        f: impl FnOnce(&mut Canvas<'_>),
+    ) -> Result<Frame> {
+        let (w, h) = (rect.width(), rect.height());
+        let there = self.last == Some(rect)
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kept && t.dpi == dpi && t.size == (w as u32, h as u32));
+        let Some(mut t) = self.target.take().filter(|_| there) else {
+            return Ok(Frame::DeviceLost);
+        };
+        // Out to whole pixels.
+        let k = dpi as f32 / 96.0;
+        let dirty = RECT {
+            left: ((part.x * k).floor() as i32).clamp(0, w),
+            top: ((part.y * k).floor() as i32).clamp(0, h),
+            right: ((part.right() * k).ceil() as i32).clamp(0, w),
+            bottom: ((part.bottom() * k).ceil() as i32).clamp(0, h),
+        };
+        let dips = |px: i32| crow_win32::dpi::to_dips(px, dpi);
+        let clip = Rect::new(
+            dips(dirty.left),
+            dips(dirty.top),
+            dips(dirty.right - dirty.left),
+            dips(dirty.bottom - dirty.top),
+        );
+        if clip.w <= 0.0 || clip.h <= 0.0 {
+            self.target = Some(t);
+            return Ok(Frame::Empty);
+        }
+        let drawn = t.frame(None, Some(clip), |c| {
+            c.glass = glass::get();
+            c.clear(Color::TRANSPARENT);
+            f(c);
+        });
+        match drawn {
+            Ok(()) => self.target = Some(t),
+            Err(e) if target::lost(&e) => return Ok(Frame::DeviceLost),
+            Err(e) => return Err(e),
+        }
+        self.update(rect, Some(dirty))?;
         self.frames += 1;
         Ok(Frame::Presented)
     }
@@ -568,6 +649,87 @@ mod tests {
             assert_eq!(drawn.unwrap(), Frame::Presented);
             assert_eq!(n, tiles);
             assert!(p.shows(rect, 96));
+        }
+    }
+
+    fn pixels(s: &LayeredSurface) -> Vec<u32> {
+        let t = s.target.as_ref().expect("drawn");
+        let (w, h) = (t.size.0 as i32, t.size.1 as i32);
+        let dib = Dib::new(w, h).unwrap();
+        // SAFETY: two live DCs of at least that size; afterwards the section's `w` x `h`
+        // pixels are only read.
+        unsafe {
+            t.with_dc(|dc| BitBlt(dib.dc, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY))
+                .unwrap();
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+            core::slice::from_raw_parts(dib.bits, (w * h) as usize).to_vec()
+        }
+    }
+
+    /// Something like the dock: a shadow, a gradient, translucent cards and text.
+    fn scene(c: &mut Canvas<'_>, font: &crate::TextStyle, middle: &str) {
+        let bar = Rect::new(20.0, 8.0, 360.0, 48.0);
+        c.shadow(bar, 22.0, 4.0, 16.0, Color::rgba(0, 0, 0, 0.5));
+        c.fill_round_rect(bar, 22.0, Color::rgba(30, 30, 34, 0.7));
+        c.fill_round_rect_vgradient(
+            bar,
+            22.0,
+            Color::rgba(255, 255, 255, 0.2),
+            Color::rgba(255, 255, 255, 0.0),
+        );
+        for (i, text) in ["left", middle, "right"].into_iter().enumerate() {
+            let card = Rect::new(30.0 + 115.0 * i as f32, 13.0, 108.0, 38.0);
+            c.fill_round_rect(card, 15.0, Color::rgba(255, 255, 255, 0.08));
+            let text: Vec<u16> = text.encode_utf16().collect();
+            c.text(&text, font, card, Color::rgba(255, 255, 255, 1.0));
+        }
+    }
+
+    #[test]
+    fn a_part_drawn_again_is_what_drawing_all_would_make() {
+        use crow_win32::{Window, WindowClass, WindowKind, WindowOptions};
+        let r = Renderer::new().unwrap();
+        let class = WindowClass::register("CrowShell.LayeredPartTest").unwrap();
+        let options = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredPopup, // created hidden, and stays so
+            width_dips: 1.0,
+            height_dips: 1.0,
+            no_redirection_bitmap: false,
+        };
+        let window = Window::create(&class, &options, Box::new(Nothing)).unwrap();
+        let font = r
+            .text_style("Segoe UI", 13.0, crate::WEIGHT_NORMAL, crate::Align::Center)
+            .unwrap();
+        for dpi in [96u32, 120, 144] {
+            let at = px(0, 0, 400 * dpi as i32 / 96, 64 * dpi as i32 / 96);
+            let card = Rect::new(144.0, 12.0, 110.0, 40.0);
+            let mut part = LayeredSurface::new(window.win());
+            let early = part.draw_part(at, dpi, card, |_| ()).unwrap();
+            assert_eq!(early, Frame::DeviceLost, "nothing to draw a part of");
+            part.draw(&r, at, dpi, |c| scene(c, &font, "before"))
+                .unwrap();
+            let before = pixels(&part);
+            part.draw_part(at, dpi, card, |c| scene(c, &font, "after"))
+                .unwrap();
+            let mut all = LayeredSurface::new(window.win());
+            all.draw(&r, at, dpi, |c| scene(c, &font, "after")).unwrap();
+            let (got, wanted) = (pixels(&part), pixels(&all));
+            assert_ne!(before, wanted);
+            let w = at.width() as usize;
+            for (i, (g, n)) in got.iter().zip(&wanted).enumerate() {
+                let off = (0..4).any(|k| {
+                    let c = |v: u32| (v >> (k * 8) & 0xFF) as i32;
+                    (c(*g) - c(*n)).abs() > 1
+                });
+                assert!(
+                    !off,
+                    "at {dpi} DPI, pixel {}, {}: {g:08x} {n:08x}",
+                    i % w,
+                    i / w
+                );
+            }
+            all.put_away();
         }
     }
 }

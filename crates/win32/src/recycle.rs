@@ -22,9 +22,10 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, FOLDERID_RecycleBinFolder,
     IContextMenu, IEnumShellItems, IShellItem, IShellItem2, KF_FLAG_DEFAULT, PID_DISPLACED_DATE,
-    PID_DISPLACED_FROM, PSGUID_DISPLACED, SHCreateShellItemArrayFromIDLists, SHEmptyRecycleBinW,
-    SHGetKnownFolderItem, SHParseDisplayName, SHQUERYRBINFO, SHQueryRecycleBinW,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+    PID_DISPLACED_FROM, PSGUID_DISPLACED, SEE_MASK_FLAG_NO_UI, SHCreateShellItemArrayFromIDLists,
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHEmptyRecycleBinW, SHGetKnownFolderItem,
+    SHParseDisplayName, SHQUERYRBINFO, SHQueryRecycleBinW, SIGDN_DESKTOPABSOLUTEPARSING,
+    SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 use windows::core::{Interface, PCSTR, PCWSTR};
@@ -139,6 +140,7 @@ fn invoke(
     owner: Option<crate::Hwnd>,
     parsing: &[String],
     verb: &'static [u8],
+    quiet: bool,
 ) -> crate::Result<()> {
     debug_assert_eq!(verb.last(), Some(&0));
     let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
@@ -169,6 +171,8 @@ fn invoke(
                     .ok()?;
                 let info = CMINVOKECOMMANDINFO {
                     cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+                    // CMIC_MASK_FLAG_NO_UI, which is this one.
+                    fMask: if quiet { SEE_MASK_FLAG_NO_UI } else { 0 },
                     hwnd: owner.map(|h| h.raw()).unwrap_or_default(),
                     lpVerb: PCSTR(verb.as_ptr()),
                     nShow: SW_SHOWNORMAL.0,
@@ -189,12 +193,24 @@ fn invoke(
 
 /// Puts items back where they were deleted from (Windows asks if a name is taken there).
 pub fn restore(owner: Option<crate::Hwnd>, parsing: &[String]) -> crate::Result<()> {
-    invoke(owner, parsing, b"undelete\0")
+    invoke(owner, parsing, b"undelete\0", false)
 }
 
 /// Deletes items for good, after Windows' own confirmation.
 pub fn delete(owner: Option<crate::Hwnd>, parsing: &[String]) -> crate::Result<()> {
-    invoke(owner, parsing, b"delete\0")
+    invoke(owner, parsing, b"delete\0", false)
+}
+
+/// The same without asking: for who has asked already.
+pub fn delete_quietly(parsing: &[String]) -> crate::Result<()> {
+    invoke(None, parsing, b"delete\0", true)
+}
+
+/// Empties the Recycle Bin of every drive without asking: for who has asked already.
+pub fn empty_quietly() -> crate::Result<()> {
+    let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI;
+    // SAFETY: a null root empties every drive's Recycle Bin.
+    unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), flags) }
 }
 
 /// Empties the Recycle Bin of every drive, after Windows' own confirmation.

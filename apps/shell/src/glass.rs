@@ -10,7 +10,7 @@ use crow_win32::PxRect;
 use crow_win32::monitor::MonitorRects;
 use crow_win32::wallpaper::{self, Fit};
 
-/// Blurred wallpaper for a horizontal strip of the screen, in virtual-screen pixels.
+/// Blurred wallpaper for a part of the screen, in virtual-screen pixels.
 pub struct Glass {
     strip: Pixels,
     left: i32,
@@ -33,9 +33,9 @@ impl Glass {
         let m = mon.monitor;
         let margin = (3.0 * sigma).ceil() as i32;
         let region = PxRect {
-            left: m.left,
+            left: (band.left - margin).max(m.left),
             top: (band.top - margin).max(m.top),
-            right: m.right,
+            right: (band.right + margin).min(m.right),
             bottom: (band.bottom + margin).min(m.bottom),
         };
         let (w, h) = (region.width().max(1) as u32, region.height().max(1) as u32);
@@ -92,10 +92,25 @@ impl Glass {
             blur(&mut strip, sigma);
             saturate(&mut strip, saturation);
         }
-        Some(Glass {
+        // The margin was only there to be blurred in.
+        let keep = PxRect {
+            left: band.left.max(region.left),
+            top: band.top.max(region.top),
+            right: band.right.min(region.right),
+            bottom: band.bottom.min(region.bottom),
+        };
+        let all = Glass {
             strip,
             left: region.left,
             top: region.top,
+        };
+        if keep.width() <= 0 || keep.height() <= 0 {
+            return Some(all);
+        }
+        Some(Glass {
+            strip: all.crop(keep),
+            left: keep.left,
+            top: keep.top,
         })
     }
 
@@ -235,6 +250,41 @@ mod tests {
         let mut p = solid(2, 1, [90, 90, 90, 255]);
         saturate(&mut p, 1.8);
         assert_eq!(&p.data[..4], &[90, 90, 90, 255]);
+    }
+
+    /// The glass of a part of the screen is the same whether more of the screen around it was
+    /// blurred or only the margin.
+    #[test]
+    fn three_sigma_around_is_enough_to_blur() {
+        for sigma in [4.0f32, 20.0, 25.0, 30.0, 37.5] {
+            let margin = (3.0 * sigma).ceil() as u32;
+            let (w, h) = (4 * margin + 40, 3);
+            let mut wide = Pixels {
+                width: w,
+                height: h,
+                data: (0..w * h * 4)
+                    .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+                    .collect(),
+            };
+            let cut = |p: &Pixels, from: u32, n: u32| Pixels {
+                width: n,
+                height: p.height,
+                data: (0..p.height)
+                    .flat_map(|y| {
+                        let at = ((y * p.width + from) * 4) as usize;
+                        p.data[at..at + n as usize * 4].to_vec()
+                    })
+                    .collect(),
+            };
+            let mut narrow = cut(&wide, margin, 2 * margin + 40);
+            blur(&mut wide, sigma);
+            blur(&mut narrow, sigma);
+            assert_eq!(
+                cut(&wide, 2 * margin, 40).data,
+                cut(&narrow, margin, 40).data,
+                "{sigma}"
+            );
+        }
     }
 
     #[test]

@@ -1,21 +1,20 @@
-//! Copy, move, recycle and delete on a worker thread.
+//! File operations, and undoing them.
 //!
-//! The shell's copy engine (`crow_win32::files::perform`) shows Windows' own progress, conflict
-//! and confirmation windows and runs its own message loop until it is done, so it must never
-//! run inside a window handler (AGENTS: no modal loops in handlers). Jobs queue on one worker
-//! with its own COM apartment, in order; each one posts the window when it finishes, with what
-//! it created in the destination (the names there afterwards that were not there before), which
-//! is what an undo has to take back.
+//! Copying, moving and deleting is [`crate::transfer`]'s. The others (putting back what is in
+//! the Recycle Bin, zip files) queue on one worker with its own COM apartment, in order. Each
+//! one posts the window when it finishes, with what there is at the destination that wasn't,
+//! which is what an undo has to take back.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crow_win32::Win;
-use crow_win32::files::{self, FileOp};
+use crow_win32::files::FileOp;
 use crow_win32::recycle;
 
+use crate::transfer::{self, Task, What};
 use crate::worker::Worker;
 
 /// What a job does: a file operation, or one on Recycle Bin items (their `items` are the
@@ -25,9 +24,9 @@ pub enum Op {
     File(FileOp),
     /// Put recycled items back where they came from.
     Restore,
-    /// Delete recycled items for good (Windows asks first).
+    /// Delete recycled items for good.
     Purge,
-    /// Empty the whole Recycle Bin (Windows asks first; `items` is empty).
+    /// Empty the whole Recycle Bin (`items` is empty).
     Empty,
     /// Extract a .zip (`items[0]`) into a new folder named after it in `dest`.
     Extract,
@@ -57,10 +56,15 @@ pub struct Done {
     pub result: Result<bool, String>,
     /// Entries that appeared in the destination.
     pub created: Vec<PathBuf>,
+    /// How many things were left as they were.
+    pub skipped: u64,
 }
 
 pub struct Ops {
     jobs: Worker<Job>,
+    win: Win,
+    msg: u32,
+    tx: Sender<Done>,
     rx: Receiver<Done>,
     /// Jobs submitted and not yet reported.
     pub busy: usize,
@@ -75,7 +79,8 @@ fn names(dir: &Path) -> HashSet<OsString> {
 impl Ops {
     /// `msg` is posted to `win` after each job.
     pub fn start(win: Win, msg: u32) -> Self {
-        let (done, rx) = channel();
+        let (tx, rx) = channel();
+        let done = tx.clone();
         let owner = win.hwnd();
         let jobs = Worker::new("files-ops", move |job: Job| {
             let before = job.dest.as_deref().map(names);
@@ -86,17 +91,10 @@ impl Ops {
                     .collect()
             };
             let result = match job.op {
-                Op::File(f) => files::perform(Some(owner), f, &job.items, job.dest.as_deref())
-                    .map_err(|e| e.message()),
                 Op::Restore => recycle::restore(Some(owner), &parsing())
                     .map(|()| true)
                     .map_err(|e| e.message()),
-                Op::Purge => recycle::delete(Some(owner), &parsing())
-                    .map(|()| true)
-                    .map_err(|e| e.message()),
-                Op::Empty => recycle::empty(Some(owner))
-                    .map(|()| true)
-                    .map_err(|e| e.message()),
+                Op::File(_) | Op::Purge | Op::Empty => return, // `transfer`'s
                 Op::Extract | Op::Compress => {
                     return_zip(job.op, &job.items, job.dest.as_deref()).map(|()| true)
                 }
@@ -114,18 +112,57 @@ impl Ops {
                 job,
                 result,
                 created,
+                skipped: 0,
             });
             if reported.is_ok() {
                 win.post(msg, 0, 0);
             }
         });
-        Self { jobs, rx, busy: 0 }
+        Self {
+            jobs,
+            win,
+            msg,
+            tx,
+            rx,
+            busy: 0,
+        }
     }
 
-    pub fn submit(&mut self, job: Job) {
-        if (!job.items.is_empty() || job.op == Op::Empty) && self.jobs.push(job) {
-            self.busy += 1;
+    /// `label` is what it is about: "Beach.jpg", "3 items".
+    pub fn submit(&mut self, job: Job, label: String) {
+        if job.items.is_empty() && job.op != Op::Empty {
+            return;
         }
+        let what = match job.op {
+            Op::File(FileOp::Copy) => What::Copy,
+            Op::File(FileOp::Move) => What::Move,
+            Op::File(FileOp::Recycle) => What::Recycle,
+            Op::File(FileOp::Delete) => What::Delete,
+            Op::Purge => What::Purge,
+            Op::Empty => What::Empty,
+            Op::Restore | Op::Extract | Op::Compress => {
+                self.busy += usize::from(self.jobs.push(job));
+                return;
+            }
+        };
+        self.busy += 1;
+        let task = Task {
+            what,
+            items: job.items.clone(),
+            dest: job.dest.clone(),
+        };
+        let (tx, win, msg) = (self.tx.clone(), self.win, self.msg);
+        transfer::submit(task, label, move |o| {
+            let done = Done {
+                job,
+                result: Ok(!o.stopped),
+                created: o.created,
+                skipped: o.skipped + o.links,
+            };
+            if tx.send(done).is_ok() {
+                win.post(msg, 0, 0);
+            }
+        });
     }
 
     /// Finished jobs, oldest first.
@@ -179,6 +216,21 @@ impl Undo {
                 })
             }
             _ => None,
+        }
+    }
+
+    /// What undoing it is called.
+    pub fn name(&self) -> String {
+        let n = |v: &[PathBuf]| match v {
+            [one] => file_name(one),
+            all => format!("{} items", all.len()),
+        };
+        match self {
+            Undo::Rename { to, .. } => format!("Undo renaming {}", file_name(to)),
+            Undo::Created(p) => format!("Undo making {}", file_name(p)),
+            Undo::Copied(v) => format!("Undo copying {}", n(v)),
+            Undo::Recycled(v) => format!("Undo deleting {}", n(v)),
+            Undo::Moved { items, .. } => format!("Undo moving {}", n(items)),
         }
     }
 
@@ -354,6 +406,7 @@ mod tests {
             },
             result: Ok(true),
             created: created.iter().map(PathBuf::from).collect(),
+            skipped: 0,
         }
     }
 

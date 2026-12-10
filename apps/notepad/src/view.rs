@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use crow_render::{Align, Rect, Renderer, TextLayout, TextStyle, WEIGHT_NORMAL};
 use crow_theme::{ACCENT, AMBER, FAINT, MUTED, TEXT};
+use crow_ui::app::field::{to_byte, to_unit};
 use crow_ui::app::{Ui, utf16};
-use crow_ui::field::{to_byte, to_unit};
 
 use crate::doc::Doc;
 use crate::find::Finder;

@@ -147,6 +147,11 @@ impl Rect {
         self.y + self.h
     }
 
+    /// Whether they share any area.
+    pub fn overlaps(&self, o: &Rect) -> bool {
+        self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
+    }
+
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
@@ -193,7 +198,8 @@ pub enum Align {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Frame {
     Presented,
-    /// The device was lost; resources were dropped. Draw again.
+    /// The device was lost and resources were dropped, or there is no frame to draw a part
+    /// of. Draw again, all of it.
     DeviceLost,
     /// The surface has no area (minimized); nothing was drawn.
     Empty,

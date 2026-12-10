@@ -21,8 +21,8 @@ use std::time::{Instant, SystemTime};
 use crow_render::{Align, Backend, Color, Rect, Renderer, TextStyle, WEIGHT_SEMIBOLD};
 use crow_theme::window::SELECTED;
 use crow_theme::{ACCENT, AMBER, FAINT, FONT_DISPLAY, MUTED, RED, TEXT};
+use crow_ui::app::field::Field;
 use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, Ui};
-use crow_ui::field::Field;
 use crow_ui::menu::Entry;
 use crow_win32::files::{self, FileOp, Known};
 use crow_win32::msg::*;
@@ -224,7 +224,10 @@ impl Window {
         }
         let owner = cx.win.map(|w| w.hwnd());
         cx.work(&self.done.0, move || {
-            let _ = files::perform(owner, FileOp::Recycle, &[path], None);
+            let one = [path];
+            if crow_win32::filesapp::recycle(&one).is_err() {
+                let _ = files::perform(owner, FileOp::Recycle, &one, None);
+            }
             Some(())
         });
     }

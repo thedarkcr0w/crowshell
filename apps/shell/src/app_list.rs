@@ -1,0 +1,238 @@
+//! Reading the installed apps and their icons in a process of its own.
+//!
+//! The shell's Applications folder brings half of the Start menu into the process that reads it
+//! (Windows.UI.Xaml, StartTileData, the state repository: 33 MB of memory and 60 modules that
+//! are never unloaded), for a list that is read once. So the dock starts itself as
+//! `crowshell --list-apps <px>` or `--app-icons <px> <app id>...`, which write what they find to
+//! their standard output and end, and Windows takes all of it back.
+//!
+//! The format, per app, little endian: name and parsing name (each a `u32` length and UTF-8),
+//! the icon's width and height (`u32`; zero without one) and its premultiplied BGRA pixels.
+
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+
+use crow_win32::shell::{self, AppEntry, Bgra};
+
+/// `CREATE_NO_WINDOW`: no console of its own (debug builds are console programs).
+/// <https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags>
+const NO_WINDOW: u32 = 0x0800_0000;
+/// More than any name or icon is; a length above this means the output is not ours.
+const MAX_TEXT: u32 = 64 * 1024;
+const MAX_SIDE: u32 = 1024;
+
+pub const LIST: &str = "--list-apps";
+pub const ICONS: &str = "--app-icons";
+
+/// Calls `each` for every installed app, icons at `px` pixels. Reads them here if the other
+/// process cannot be started. Slow: for worker threads with a COM apartment.
+pub fn installed(px: u32, mut each: impl FnMut(AppEntry)) -> crow_win32::Result<()> {
+    let mut n = 0;
+    let r = from_helper(&[LIST.to_string(), px.to_string()], |a| {
+        n += 1;
+        each(a);
+    });
+    match r {
+        Ok(()) if n > 0 => Ok(()),
+        r => {
+            eprintln!("app list: {r:?} after {n} apps; reading it in this process");
+            // Apps already listed are skipped by whoever lists them.
+            shell::installed_apps(px, each)
+        }
+    }
+}
+
+/// The icons of apps by their app user model id, `px` pixels, in no particular order; apps
+/// without one are left out. Slow: for worker threads.
+pub fn icons(px: u32, ids: &[String]) -> io::Result<Vec<(String, Bgra)>> {
+    let mut args = vec![ICONS.to_string(), px.to_string()];
+    args.extend(ids.iter().cloned());
+    let mut found = Vec::new();
+    from_helper(&args, |a| found.extend(a.icon.map(|i| (a.parsing, i))))?;
+    Ok(found)
+}
+
+/// The icon of one app by its app user model id, read in this process.
+pub fn icon(px: u32, id: &str) -> Option<Bgra> {
+    crow_win32::files::thumbnail(&format!("shell:AppsFolder\\{id}"), px)
+}
+
+/// Runs this program with `args` and calls `each` for everything it writes.
+pub fn from_helper(args: &[String], mut each: impl FnMut(AppEntry)) -> io::Result<()> {
+    let mut helper = Command::new(std::env::current_exe()?)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .creation_flags(NO_WINDOW)
+        .spawn()?;
+    let mut r = Ok(());
+    if let Some(out) = helper.stdout.take() {
+        let mut out = BufReader::new(out);
+        loop {
+            match read(&mut out) {
+                Ok(Some(a)) => each(a),
+                Ok(None) => break,
+                Err(e) => {
+                    r = Err(e);
+                    break;
+                }
+            }
+        }
+    }
+    // Its output is closed (dropped above) or at its end: it is about to end, too.
+    let status = helper.wait()?;
+    r?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("ended with {status}")))
+    }
+}
+
+/// `--list-apps <px>`: writes the installed apps.
+pub fn write_list(px: u32) -> crow_win32::Result<i32> {
+    let mut out = BufWriter::new(io::stdout().lock());
+    let mut r = Ok(());
+    shell::installed_apps(px, |a| {
+        if r.is_ok() {
+            r = write(&mut out, &a);
+        }
+    })?;
+    Ok(finish(r.and_then(|()| out.flush())))
+}
+
+/// `--app-icons <px> <app id>...`: writes those apps, without names.
+pub fn write_icons(px: u32, ids: &[String]) -> crow_win32::Result<i32> {
+    let mut out = BufWriter::new(io::stdout().lock());
+    let mut r = Ok(());
+    for id in ids {
+        let a = AppEntry {
+            name: String::new(),
+            parsing: id.clone(),
+            icon: icon(px, id),
+        };
+        r = r.and_then(|()| write(&mut out, &a));
+    }
+    Ok(finish(r.and_then(|()| out.flush())))
+}
+
+/// The exit code. The dock that asked may be gone, and its end of the pipe with it.
+fn finish(r: io::Result<()>) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("app list not written: {e}");
+            1
+        }
+    }
+}
+
+/// Writes one app (or any picture) the way [`from_helper`] reads it.
+pub fn write(out: &mut impl Write, a: &AppEntry) -> io::Result<()> {
+    for text in [&a.name, &a.parsing] {
+        out.write_all(&(text.len() as u32).to_le_bytes())?;
+        out.write_all(text.as_bytes())?;
+    }
+    let none = Bgra::default();
+    let icon = a.icon.as_ref().unwrap_or(&none);
+    out.write_all(&icon.width.to_le_bytes())?;
+    out.write_all(&icon.height.to_le_bytes())?;
+    out.write_all(&icon.data)
+}
+
+/// The next app; `None` at the end.
+fn read(from: &mut impl Read) -> io::Result<Option<AppEntry>> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+    let mut first = [0u8; 4];
+    // The end is only the end between two apps.
+    let mut got = 0;
+    while got < 4 {
+        match from.read(&mut first[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let name = text(from, u32::from_le_bytes(first))?;
+    let len = number(from)?;
+    let parsing = text(from, len)?;
+    let (width, height) = (number(from)?, number(from)?);
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(bad("icon size"));
+    }
+    let mut data = vec![0u8; (width * height * 4) as usize];
+    from.read_exact(&mut data)?;
+    let icon = (width > 0 && height > 0).then_some(Bgra {
+        width,
+        height,
+        data,
+    });
+    return Ok(Some(AppEntry {
+        name,
+        parsing,
+        icon,
+    }));
+
+    fn number(from: &mut impl Read) -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        from.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn text(from: &mut impl Read, len: u32) -> io::Result<String> {
+        if len > MAX_TEXT {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "text length"));
+        }
+        let mut b = vec![0u8; len as usize];
+        from.read_exact(&mut b)?;
+        String::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str, icon: Option<Bgra>) -> AppEntry {
+        AppEntry {
+            name: name.into(),
+            parsing: format!("id of {name}"),
+            icon,
+        }
+    }
+
+    #[test]
+    fn apps_arrive_as_they_were_sent() {
+        let icon = Bgra {
+            width: 2,
+            height: 1,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let mut pipe = Vec::new();
+        write(&mut pipe, &app("Nötes ☃", Some(icon.clone()))).unwrap();
+        write(&mut pipe, &app("", None)).unwrap();
+        let mut from = pipe.as_slice();
+        let a = read(&mut from).unwrap().unwrap();
+        assert_eq!(
+            (a.name.as_str(), a.parsing.as_str()),
+            ("Nötes ☃", "id of Nötes ☃")
+        );
+        assert_eq!(a.icon.unwrap().data, icon.data);
+        let b = read(&mut from).unwrap().unwrap();
+        assert!(b.name.is_empty() && b.icon.is_none());
+        assert!(read(&mut from).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_cut_or_foreign_stream_is_an_error() {
+        let mut pipe = Vec::new();
+        write(&mut pipe, &app("Calculator", None)).unwrap();
+        for n in 1..pipe.len() {
+            assert!(read(&mut &pipe[..n]).is_err(), "{n} bytes");
+        }
+        assert!(read(&mut &b"this is not a list of apps"[..]).is_err());
+    }
+}

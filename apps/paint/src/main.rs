@@ -32,8 +32,8 @@ use crow_render::{
 };
 use crow_theme::window::BORDER;
 use crow_theme::{ACCENT, AMBER, FAINT, MUTED, TEXT};
+use crow_ui::app::field::{Field, to_byte, to_unit};
 use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, SCRIM, Ui, utf16};
-use crow_ui::field::{Field, to_byte, to_unit};
 use crow_ui::menu::Entry;
 use crow_win32::cursor::Cursor;
 use crow_win32::msg::*;
@@ -2643,6 +2643,11 @@ impl Paint {
         }
         let typing = self.text_box().is_some();
         let letter = vk as u8 as char;
+        let in_field = matches!(self.over, Over::Resize { .. })
+            || matches!(self.over, Over::Colors(..)) && self.focus == 1;
+        if ctrl && in_field && b"ACVX".contains(&(vk as u8)) {
+            return false; // the field's
+        }
         if ctrl {
             let c = match (letter, shift) {
                 ('N', _) => C_NEW,
@@ -2791,6 +2796,7 @@ impl Paint {
                 return;
             }
             (Over::Resize { w, h, .. }, i) => {
+                // Typed or pasted: digits.
                 if c.is_ascii_digit() || c.is_control() {
                     let f = if i == 0 { w } else { h };
                     if f.char(c, cx.win) {

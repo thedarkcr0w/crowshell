@@ -20,6 +20,8 @@
 //! crowshell --keep-taskbar     # run the dock above the stock taskbar
 //! crowshell --restore-taskbar  # put the stock taskbar back (after a crash) and exit
 //! crowshell --supervise        # run the dock and start it again if it crashes (sign-in)
+//! crowshell --measure 30       # what the dock costs: hidden, beside the running one
+//! crowshell --list-apps 40     # (for the dock itself: see `app_list`)
 //! crowshell --snapshot out.png # render the dock over the wallpaper to a PNG and exit
 //! crowshell --snapshot-launcher out.png [query]  # the same for the launcher
 //! ```
@@ -27,6 +29,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_list;
 mod appear;
 mod apps;
 mod banner;
@@ -38,10 +41,13 @@ mod dock;
 mod drag_snap;
 mod emoji_data;
 mod emoji_panel;
+mod emoji_pictures;
 mod file_search;
 mod glass;
+mod gpu;
 mod launcher;
 mod layout;
+mod measure;
 mod mirror;
 mod monitor_panel;
 mod notes;
@@ -192,6 +198,9 @@ const NOTIFY_WINKEY: u32 = WM_APP + 9;
 /// The window in front started or stopped covering its monitor (`winevent::CoverWatch`).
 const COVERED: u32 = WM_APP + 12;
 
+/// The GPU's sensors were read (`gpu::Watch`).
+const NOTIFY_SENSORS: u32 = WM_APP + 13;
+
 const HOTKEY_RESTORE: i32 = 1;
 
 const TIMER_CLOCK: usize = 1;
@@ -199,6 +208,8 @@ const TIMER_PREVIEW_SHOW: usize = 3;
 /// PC info sampling (only while the PC info card is on).
 const TIMER_PC: usize = 5;
 const PC_MS: u32 = 2000;
+/// The first time, to have the first numbers soon.
+const PC_FIRST_MS: u32 = 300;
 const TIMER_PREVIEW_HIDE: usize = 4;
 /// One-shot: a background app asked to quit has had time to exit.
 const TIMER_TRAY_QUIT: usize = 6;
@@ -282,6 +293,11 @@ fn window_rect(band: PxRect, bar_w: f32, d: u32) -> PxRect {
     }
 }
 
+/// Where the card at `card` (bar DIPs) is on a dock window.
+fn on_window(card: Rect) -> Rect {
+    card.offset(SHADOW_X, EDGE)
+}
+
 fn max_bar_w(band: PxRect, d: u32) -> f32 {
     dpi::to_dips(band.width(), d) - 2.0 * SHADOW_X
 }
@@ -333,10 +349,11 @@ impl Tooltip {
 struct App {
     /// Previous (idle, busy) system CPU times, and the GPU counters, for the PC info card.
     pc_prev: Option<(u64, u64)>,
-    pc_counters: Option<crow_win32::perf::Counters>,
-    /// NVIDIA sensors (temperature, power, fan, clock, VRAM); opened with the PC card.
-    nvml: Option<crow_win32::nvidia::Nvml>,
-    nvml_tried: bool,
+    pc_counters: Option<crow_win32::perflib::PcLoad>,
+    /// The graphics card (its temperature); opened with the PC card.
+    gpu: Option<gpu::Gpu>,
+    /// Its other readings, while the system monitor is open.
+    gpu_watch: Option<gpu::Watch>,
     pc_hist: PcHistory,
     monitor: Option<(Window, WindowClass, monitor_panel::Mailbox)>,
     monitor_open: bool,
@@ -457,7 +474,13 @@ struct App {
     glass_image: Option<(PxRect, Image)>,
     topmost: bool,
     frame_pending: bool,
+    /// A frame of only the PC card.
+    pc_frame_pending: bool,
+    /// The dock was not drawn while a fullscreen app hid it.
+    stale: bool,
     tracking_leave: bool,
+    /// `--measure`: hidden, and nothing outside this process is touched.
+    measure: Option<measure::Run>,
 }
 
 impl App {
@@ -467,8 +490,8 @@ impl App {
         Ok(Self {
             pc_prev: None,
             pc_counters: None,
-            nvml: None,
-            nvml_tried: false,
+            gpu: None,
+            gpu_watch: None,
             pc_hist: PcHistory::default(),
             monitor: None,
             monitor_open: false,
@@ -552,7 +575,10 @@ impl App {
             glass_image: None,
             topmost: true,
             frame_pending: false,
+            pc_frame_pending: false,
+            stale: false,
             tracking_leave: false,
+            measure: None,
         })
     }
 
@@ -564,16 +590,27 @@ impl App {
         }
     }
 
+    /// Schedules a frame that only draws the PC card again: what changes every two seconds.
+    fn request_pc_frame(&mut self, win: Win) {
+        if !self.frame_pending && !self.pc_frame_pending {
+            self.pc_frame_pending = true;
+            win.post(FRAME, 1, 0);
+        }
+    }
+
     fn on_create(&mut self, win: Win) {
         // The PC's RGB lights, as the user set them in Settings: a process of its own.
-        if crow_lighting::worker::wanted()
+        if self.measure.is_none()
+            && crow_lighting::worker::wanted()
             && let Some(exe) = companion_path("crowshell-settings.exe")
             && let Err(e) = crow_lighting::worker::start(&exe)
         {
             eprintln!("lighting not started: {e}");
         }
-        self.arm_wallpaper(win);
-        win.set_timer(TIMER_GADGETS, GADGETS_MS);
+        if self.measure.is_none() {
+            self.arm_wallpaper(win);
+            win.set_timer(TIMER_GADGETS, GADGETS_MS);
+        }
         self.surface = Some(LayeredSurface::new(win));
         if self.hide_taskbar {
             // Before the appbar registers, so its first position already sees the space the
@@ -588,11 +625,13 @@ impl App {
             alt: true,
             shift: true,
         };
-        match HotKey::register(win, HOTKEY_RESTORE, restore, b'R' as u32) {
-            Ok(h) => self.hotkey = Some(h),
-            Err(e) => eprintln!("Ctrl+Alt+Shift+R unavailable: {e}"),
+        if self.measure.is_none() {
+            match HotKey::register(win, HOTKEY_RESTORE, restore, b'R' as u32) {
+                Ok(h) => self.hotkey = Some(h),
+                Err(e) => eprintln!("Ctrl+Alt+Shift+R unavailable: {e}"),
+            }
+            self.register_appbar(win);
         }
-        self.register_appbar(win);
         match crow_win32::audio::Volume::open(win, NOTIFY_AUDIO) {
             Ok(v) => {
                 self.dock.volume = v.get();
@@ -618,7 +657,11 @@ impl App {
             Ok(p) => self.calendar = Some(p),
             Err(e) => eprintln!("calendar unavailable: {e}"),
         }
-        self.look_for_explorer();
+        if self.measure.is_some() {
+            self.explorer = false; // Explorer's and CrowShell's desktops are left alone
+        } else {
+            self.look_for_explorer();
+        }
         let shared = self.clip.clone();
         match create_panel(CLIP_CLASS, "CrowShell clipboard", |mb| {
             clip_panel::Panel::new(mb, shared)
@@ -642,7 +685,9 @@ impl App {
             Ok(p) => self.emoji = Some(p),
             Err(e) => eprintln!("emoji picker unavailable: {e}"),
         }
-        if let Err(e) = crow_win32::clipboard::listen(win) {
+        if self.measure.is_none()
+            && let Err(e) = crow_win32::clipboard::listen(win)
+        {
             eprintln!("clipboard history not listening: {e}");
         }
         match create_osd() {
@@ -721,6 +766,11 @@ impl App {
         self.dock.refresh_apps(win.dpi());
         self.update_clock(win);
         self.apply_pc_info(win);
+        if let Some(m) = &mut self.measure {
+            m.begin(win);
+            win.post(RELAYOUT, 0, 0);
+            return;
+        }
         self.apply_tray_host(win);
         self.apply_win_key(win);
         self.apply_desktop();
@@ -736,6 +786,9 @@ impl App {
     /// Turns Night light on or off at the hours set for it, and fades to the strength it
     /// should have now.
     fn check_night(&mut self, win: Win) {
+        if self.measure.is_some() {
+            return;
+        }
         if let Some(crow_config::NightSchedule(span)) = self.settings.night_schedule {
             let t = crow_win32::clock::now();
             let inside = crow_win32::nightlight::in_span(t.hour() * 60 + t.minute(), span);
@@ -1425,7 +1478,7 @@ impl App {
             if self.dock.pc.is_none() {
                 self.dock.pc = Some((0.0, 0.0, None));
                 self.sample_pc(win);
-                win.set_timer(TIMER_PC, PC_MS);
+                win.set_timer(TIMER_PC, PC_FIRST_MS);
             }
         } else {
             win.kill_timer(TIMER_PC);
@@ -1433,8 +1486,8 @@ impl App {
             self.dock.pc_temp = None;
             self.pc_counters = None;
             self.pc_prev = None;
-            self.nvml = None;
-            self.nvml_tried = false;
+            self.gpu = None;
+            self.gpu_watch = None;
             self.pc_hist = PcHistory::default();
             if let Some((w, _, _)) = &self.monitor {
                 w.win().post(monitor_panel::HIDE, 0, 0);
@@ -1933,9 +1986,10 @@ impl App {
         let content = self.clip.borrow().get(id).map(|i| i.content.clone());
         let r = match content {
             Some(clip_history::Content::Text(t)) => crow_win32::clipboard::set_text(win, &t),
-            Some(clip_history::Content::Image { dib, .. }) => {
-                crow_win32::clipboard::set_dib(win, &dib)
-            }
+            Some(clip_history::Content::Image { dib, .. }) => match dib.bytes() {
+                Some(dib) => crow_win32::clipboard::set_dib(win, &dib),
+                None => return,
+            },
             None => return,
         };
         if let Err(e) = r {
@@ -1997,7 +2051,19 @@ impl App {
         {
             return;
         }
+        self.gpu_watch = self.gpu.as_ref().and_then(|g| g.watch(win, NOTIFY_SENSORS));
+        if self.gpu_watch.is_some() {
+            // Until its first answer, in a moment: what is known.
+            self.pc_hist.sensors.get_or_insert_default().temp_c = self
+                .gpu
+                .as_ref()
+                .and_then(|g| g.celsius())
+                .map(|t| t.round() as u32);
+        }
         self.monitor_open = self.push_monitor(win, monitor_panel::SHOW);
+        if !self.monitor_open {
+            self.gpu_watch = None;
+        }
         if let Some(t) = self.tooltip.as_mut() {
             t.hide();
         }
@@ -2044,6 +2110,7 @@ impl App {
 
     fn sample_pc(&mut self, win: Win) {
         let mut cpu = self.dock.pc.map_or(0.0, |p| p.0);
+        let first = self.pc_prev.is_none();
         if let Some((idle, busy)) = crow_win32::procs::system_times() {
             if let Some((pi, pb)) = self.pc_prev {
                 let (di, db) = (
@@ -2059,31 +2126,32 @@ impl App {
         let ram = crow_win32::procs::memory().map_or(0.0, |m| {
             (m.total - m.available) as f32 / m.total.max(1) as f32 * 100.0
         });
-        if self.pc_counters.is_none() {
-            self.pc_counters = crow_win32::perf::Counters::open().ok();
+        // Not the first time, when the dock is about to appear: opening them takes a while.
+        if self.pc_counters.is_none() && !first {
+            self.pc_counters = crow_win32::perflib::PcLoad::open().ok();
         }
-        if !self.nvml_tried {
-            self.nvml_tried = true;
-            self.nvml = crow_win32::nvidia::Nvml::open();
+        let gpu_card = self.gpu.get_or_insert_with(|| {
+            let card = gpu::Gpu::open();
             self.pc_hist.cpu_name = crow_win32::sysinfo::cpu().name;
-            self.pc_hist.gpu_name = match &self.nvml {
-                Some(n) => n.name.clone(),
-                None => crow_win32::sysinfo::gpus()
-                    .first()
-                    .map(|g| g.name.clone())
-                    .unwrap_or_default(),
-            };
-        }
-        let sample = self.pc_counters.as_ref().map(|c| c.sample());
-        let sensors = self.nvml.as_ref().map(|n| n.sample());
+            self.pc_hist.gpu_name = card.name.clone();
+            card
+        });
+        let sample = self.pc_counters.as_mut().map(|c| c.sample());
+        let sensors = gpu_card.sensors();
+        let gpu_temp = match sensors {
+            Some(s) => s.temp_c.map(|t| t as f32),
+            None => gpu_card.celsius(),
+        };
         let gpu = sample.as_ref().and_then(|s| s.gpu).map(|g| g as f32);
         let h = &mut self.pc_hist;
         h.push(cpu, ram, gpu, sample.as_ref());
-        h.sensors = sensors;
+        if sensors.is_some() {
+            h.sensors = sensors;
+        }
         h.cpu_temp = sample.as_ref().and_then(|s| s.thermal_c).map(|t| t as f32);
-        let temp = match (h.cpu_temp, sensors.and_then(|s| s.temp_c)) {
+        let temp = match (h.cpu_temp, gpu_temp) {
             (Some(t), _) => Some((t, "CPU °C")),
-            (None, Some(g)) => Some((g as f32, "GPU °C")),
+            (None, Some(g)) => Some((g, "GPU °C")),
             _ => None,
         };
         let temp_changed = temp.map(|t| t.0.round() as i32)
@@ -2091,13 +2159,14 @@ impl App {
             || temp.is_some() != self.dock.pc_temp.is_some();
         let width_changed = temp.is_some() != self.dock.pc_temp.is_some();
         self.dock.pc_temp = temp;
-        if self.monitor_open {
+        // With a helper reading the sensors, the panel is updated when it answers.
+        if self.monitor_open && !self.gpu_watch.as_ref().is_some_and(gpu::Watch::ask) {
             self.push_monitor(win, monitor_panel::UPDATE);
         }
         if width_changed {
             win.post(RELAYOUT, 0, 0);
         } else if temp_changed {
-            self.request_frame(win);
+            self.request_pc_frame(win);
         }
         let new = Some((cpu, ram, gpu));
         let rounded = |p: Option<(f32, f32, Option<f32>)>| {
@@ -2111,7 +2180,7 @@ impl App {
         };
         if rounded(new) != rounded(self.dock.pc) {
             self.dock.pc = new;
-            self.request_frame(win);
+            self.request_pc_frame(win);
         } else {
             self.dock.pc = new;
         }
@@ -2268,6 +2337,10 @@ impl App {
         let d = win.dpi();
         let thickness = dpi::to_px(band_h(), d);
         let band = match &self.appbar {
+            None if self.measure.is_some() => PxRect {
+                top: mon.monitor.bottom - thickness,
+                ..mon.monitor
+            },
             Some(ab) => {
                 // A notification can follow our own SETPOS; set again only if the answer
                 // changed, so two appbars cannot ping-pong.
@@ -2568,11 +2641,15 @@ impl App {
     }
 
     fn apply_fullscreen(&mut self, win: Win) {
-        let hidden = |m: Option<PxRect>| self.fullscreen.iter().any(|(_, r)| Some(*r) == m);
-        let main_hidden = hidden(self.mon.map(|m| m.monitor));
+        let main_hidden = self.is_covered(self.mon.map(|m| m.monitor));
+        if !main_hidden && self.stale {
+            self.stale = false;
+            self.render(win, false); // it shows as it is now, not as it was
+        }
         win.set_visible(!main_hidden);
         for m in &self.mirrors {
-            m.window.win().set_visible(!hidden(Some(m.mon.monitor)));
+            let covered = self.is_covered(Some(m.mon.monitor));
+            m.window.win().set_visible(!covered);
         }
         if main_hidden {
             self.hide_preview(win);
@@ -2696,10 +2773,18 @@ impl App {
         self.request_frame(win);
     }
 
-    fn render(&mut self, win: Win) {
-        self.frame_pending = false;
+    /// A fullscreen app covers the monitor, which hides the dock there.
+    fn is_covered(&self, monitor: Option<PxRect>) -> bool {
+        self.fullscreen.iter().any(|(_, r)| Some(*r) == monitor)
+    }
+
+    /// Draws the docks: all of them, or only their PC cards (`pc`), but not one that a
+    /// fullscreen app hides.
+    fn render(&mut self, win: Win, pc: bool) {
         let Some(rect) = self.rect else { return };
         let d = win.dpi();
+        let hidden = self.is_covered(self.mon.map(|m| m.monitor));
+        self.stale |= hidden;
         if self.glass_image.as_ref().map(|(r, _)| *r) != Some(rect)
             && let Some(g) = &self.glass
         {
@@ -2716,10 +2801,13 @@ impl App {
             .iter()
             .map(|m| self.hdr_on(Some(m.mon)))
             .collect();
+        // A dragged tile's shadow reaches over the others.
+        let pc = pc && self.dock.lifted.is_none();
         let App {
             dock,
             surface,
             glass_image,
+            fullscreen,
             ..
         } = self;
         let Some(surface) = surface.as_mut() else {
@@ -2732,11 +2820,21 @@ impl App {
             dock.hover = None;
             dock.pressed = None;
         }
-        let result = surface.draw(&dock.renderer, rect, d, |c| {
-            dock.draw(c, (SHADOW_X, EDGE), &l, glass);
-        });
+        let result = match pc.then_some(l.pc) {
+            _ if hidden => Ok(Frame::Empty),
+            None => surface.draw(&dock.renderer, rect, d, |c| {
+                dock.draw(c, (SHADOW_X, EDGE), &l, glass, None);
+            }),
+            Some(card) => surface.draw_part(rect, d, on_window(card), |c| {
+                dock.draw(c, (SHADOW_X, EDGE), &l, glass, Some(card.inset(-1.0, -1.0)));
+            }),
+        };
+        let mut mirror_lost = false;
         for (i, m) in self.mirrors.iter_mut().enumerate() {
             let Some(mrect) = m.rect else { continue };
+            if fullscreen.iter().any(|(_, r)| *r == m.mon.monitor) {
+                continue;
+            }
             let md = m.window.win().dpi();
             if m.glass_image.as_ref().map(|(r, _)| *r) != Some(mrect)
                 && let Some(g) = &m.glass
@@ -2755,10 +2853,18 @@ impl App {
                 mirror_hdr.get(i).copied().flatten(),
             );
             let g = m.glass_image.as_ref().map(|(_, img)| img);
-            if let Err(e) = m.surface.draw(&dock.renderer, mrect, md, |c| {
-                dock.draw(c, (SHADOW_X, EDGE), &ml, g);
-            }) {
-                eprintln!("mirror draw failed: {e}");
+            let drawn = match pc.then_some(ml.pc) {
+                None => m.surface.draw(&dock.renderer, mrect, md, |c| {
+                    dock.draw(c, (SHADOW_X, EDGE), &ml, g, None);
+                }),
+                Some(card) => m.surface.draw_part(mrect, md, on_window(card), |c| {
+                    dock.draw(c, (SHADOW_X, EDGE), &ml, g, Some(card.inset(-1.0, -1.0)));
+                }),
+            };
+            match drawn {
+                Ok(Frame::DeviceLost) => mirror_lost = true,
+                Ok(_) => {}
+                Err(e) => eprintln!("mirror draw failed: {e}"),
             }
         }
         dock.hover = hover;
@@ -2766,8 +2872,12 @@ impl App {
         if debug() {
             eprintln!("frame: {result:?} {rect:?} dpi {d}");
         }
+        if let Some(m) = &mut self.measure {
+            m.frame();
+        }
         match result {
             Ok(Frame::DeviceLost) => self.request_frame(win),
+            Ok(_) if mirror_lost => self.request_frame(win),
             Ok(_) => {}
             Err(e) => eprintln!("draw failed: {e}"),
         }
@@ -3196,8 +3306,17 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            FRAME if m.wparam == 1 => {
+                self.pc_frame_pending = false;
+                // A whole frame that was asked for since will follow.
+                if !self.frame_pending {
+                    self.render(win, true);
+                }
+                Some(0)
+            }
             FRAME => {
-                self.render(win);
+                self.frame_pending = false;
+                self.render(win, false);
                 Some(0)
             }
             WM_PAINT => {
@@ -3232,7 +3351,7 @@ impl WindowHandler for App {
                 }
                 None
             }
-            id if id == self.settings_msg && id != 0 => {
+            id if id == self.settings_msg && id != 0 && self.measure.is_none() => {
                 self.on_settings_changed(win);
                 Some(0)
             }
@@ -3246,6 +3365,10 @@ impl WindowHandler for App {
                 {
                     eprintln!("Explorer stays: {e}");
                 }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == measure::TIMER => {
+                measure::step(self, win);
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_EXPLORER => {
@@ -3277,7 +3400,7 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_PARK => {
                 win.kill_timer(TIMER_PARK);
-                if !self.explorer {
+                if !self.explorer && self.measure.is_none() {
                     crow_win32::taskbar::park_minimized_windows();
                 }
                 Some(0)
@@ -3308,7 +3431,7 @@ impl WindowHandler for App {
                 self.check_band(win);
                 Some(0)
             }
-            id if id == self.taskbar_created && id != 0 => {
+            id if id == self.taskbar_created && id != 0 && self.measure.is_none() => {
                 self.on_shell_changed(win);
                 Some(0)
             }
@@ -3431,7 +3554,9 @@ impl WindowHandler for App {
                 };
                 let preview_before = previewed(&self.dock, &self.preview_for);
                 let fg_before = self.dock.list.foreground;
-                self.follow_window_drag(win, &events);
+                if self.measure.is_none() {
+                    self.follow_window_drag(win, &events);
+                }
                 if self.explorer && self.explorer_tray.is_some_and(|h| !h.is_window()) {
                     self.explorer_tray = None;
                     win.set_timer(TIMER_SHELL, SHELL_MS);
@@ -3752,8 +3877,18 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            NOTIFY_SENSORS => {
+                if let Some(w) = &self.gpu_watch {
+                    self.pc_hist.sensors = w.latest();
+                    if self.monitor_open {
+                        self.push_monitor(win, monitor_panel::UPDATE);
+                    }
+                }
+                Some(0)
+            }
             monitor_panel::CLOSED => {
                 self.monitor_open = false;
+                self.gpu_watch = None;
                 self.monitor_closed_at = Some(std::time::Instant::now());
                 Some(0)
             }
@@ -3803,6 +3938,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_PC => {
+                if self.pc_counters.is_none() {
+                    win.set_timer(TIMER_PC, PC_MS); // from now on
+                }
                 self.sample_pc(win);
                 Some(0)
             }
@@ -3903,7 +4041,9 @@ impl WindowHandler for App {
 }
 
 enum Mode {
-    Run { hide_taskbar: bool },
+    Run {
+        hide_taskbar: bool,
+    },
     RestoreTaskbar,
     Snapshot(String),
     SnapshotLauncher(String, String),
@@ -3919,6 +4059,8 @@ enum Mode {
     SnapshotEmoji(String),
     SnapshotOsd(String),
     Supervise,
+    /// Seconds to idle, and how often to open and close every panel.
+    Measure(u32, usize),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -3933,6 +4075,11 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--restore-taskbar" => mode = Mode::RestoreTaskbar,
             "--supervise" => mode = Mode::Supervise,
+            "--measure" => {
+                let seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(30);
+                let rounds = it.next().and_then(|v| v.parse().ok()).unwrap_or(2);
+                mode = Mode::Measure(seconds, rounds);
+            }
             "--snapshot" => {
                 mode = Mode::Snapshot(it.next().ok_or("--snapshot needs a file path")?);
             }
@@ -4175,6 +4322,37 @@ fn supervise() -> crow_win32::Result<i32> {
 }
 
 fn main() -> ExitCode {
+    // Before anything touches the standard output these write to.
+    let helper: Vec<String> = std::env::args().skip(1).collect();
+    if let [what, px, ids @ ..] = helper.as_slice()
+        && (what == app_list::LIST || what == app_list::ICONS)
+    {
+        let _com = crow_win32::com::init_sta();
+        let px = px.parse().unwrap_or(40);
+        let r = if what == app_list::LIST {
+            app_list::write_list(px)
+        } else {
+            app_list::write_icons(px, ids)
+        };
+        return match r {
+            Ok(code) => ExitCode::from(code as u8),
+            Err(e) => {
+                eprintln!("{what}: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let [what, d, first @ ..] = helper.as_slice()
+        && what == emoji_pictures::HELPER
+    {
+        let _com = crow_win32::com::init_sta();
+        let first: Vec<usize> = first.iter().filter_map(|i| i.parse().ok()).collect();
+        let code = emoji_pictures::write(d.parse().unwrap_or(dpi::BASE_DPI), &first);
+        return ExitCode::from(code.unwrap_or(1) as u8);
+    }
+    if helper == [gpu::HELPER] {
+        return ExitCode::from(gpu::helper() as u8);
+    }
     console::attach_parent();
     let mode = match parse_args() {
         Ok(m) => m,
@@ -4202,8 +4380,9 @@ fn main() -> ExitCode {
             if stock_taskbar::repair() {
                 eprintln!("restored the stock taskbar left hidden by a previous run");
             }
-            run(hide_taskbar)
+            run(hide_taskbar, None)
         }
+        Mode::Measure(seconds, rounds) => run(false, Some(measure::Run::new(seconds, rounds))),
         Mode::RestoreTaskbar => {
             if Hwnd::find_by_class(CLASS).is_some() {
                 eprintln!("the dock is running: quit it to restore the taskbar");
@@ -4325,8 +4504,14 @@ fn create_launcher(dpi_now: u32) -> crow_win32::Result<(Window, WindowClass)> {
     Ok((window, class))
 }
 
-fn run(hide_taskbar: bool) -> crow_win32::Result<i32> {
-    let class = WindowClass::register(CLASS)?;
+fn run(hide_taskbar: bool, measure: Option<measure::Run>) -> crow_win32::Result<i32> {
+    if measure.is_some() {
+        crow_win32::window::keep_hidden();
+    }
+    let class = WindowClass::register(match measure {
+        Some(_) => measure::CLASS,
+        None => CLASS,
+    })?;
     let opts = WindowOptions {
         title: "CrowShell dock".into(),
         kind: WindowKind::LayeredDock,
@@ -4334,7 +4519,9 @@ fn run(hide_taskbar: bool) -> crow_win32::Result<i32> {
         height_dips: band_h(),
         no_redirection_bitmap: false,
     };
-    let window = Window::create(&class, &opts, Box::new(App::new(hide_taskbar)?))?;
+    let mut app = App::new(hide_taskbar)?;
+    app.measure = measure;
+    let window = Window::create(&class, &opts, Box::new(app))?;
     if let Err(e) = console::close_on_ctrl(window.win()) {
         eprintln!("Ctrl+C handler not installed: {e}");
     }
@@ -4471,7 +4658,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
                 None => c.clear(crow_render::Color::rgba(40, 60, 90, 1.0)),
             }
             c.set_origin(0.0, above_dips);
-            dock.draw(c, (SHADOW_X, EDGE), &l, glass_img.as_ref());
+            dock.draw(c, (SHADOW_X, EDGE), &l, glass_img.as_ref(), None);
             if let Some(text) = &tip {
                 let anchor = match hover {
                     Hit::App(i) => l.apps[i],

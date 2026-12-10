@@ -116,8 +116,13 @@ pub fn open(target: &str, id: &str) -> crate::Result<()> {
     }
     let h = windows(&assoc)
         .into_iter()
-        .find(|h| id_of(h).is_some_and(|i| i.eq_ignore_ascii_case(id)))
-        .ok_or_else(crate::Error::empty)?;
+        .find(|h| id_of(h).is_some_and(|i| i.eq_ignore_ascii_case(id)));
+    let h = match h {
+        Some(h) => h,
+        // Any program may be chosen, also one that doesn't say it can.
+        None if program => return crate::shell::run(id, &format!("\"{target}\"")),
+        None => return Err(crate::Error::empty()),
+    };
     let w = crate::wide(target);
     // SAFETY: as in `windows`; a NUL-terminated path.
     unsafe {

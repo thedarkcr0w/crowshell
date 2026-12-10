@@ -30,6 +30,7 @@ use crow_win32::session;
 use crow_win32::shell::{self, AppEntry};
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
 
+use crate::app_list;
 use crate::file_search;
 use crate::glass::Glass;
 use crate::search;
@@ -1106,6 +1107,9 @@ impl Launcher {
             self.visible = false;
             self.pressed = None;
             win.set_visible(false);
+            if let Some(s) = self.surface.take() {
+                s.put_away();
+            }
         }
     }
 
@@ -1287,7 +1291,7 @@ impl StartLoad {
             .spawn(move || {
                 let _com = crow_win32::com::init_sta();
                 let mut n = 0u32;
-                let r = shell::installed_apps(px, |a| {
+                let r = app_list::installed(px, |a| {
                     if tx.send(a).is_ok() {
                         n += 1;
                         if n % 24 == 1 {

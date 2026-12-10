@@ -1,5 +1,6 @@
-//! Windows' dialogs for opening and saving files. They block and run a message loop of their
-//! own: call them on a worker thread with a COM apartment ([`crate::com::init_sta`]).
+//! Choosing files to open and where to save: in a window of CrowShell's Files
+//! ([`crate::filesapp`]), or in Windows' own dialogs when Files is not there. Both block: call
+//! them on a worker thread with a COM apartment ([`crate::com::init_sta`]).
 //!
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileopendialog>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifilesavedialog>
@@ -16,6 +17,7 @@ use windows::Win32::UI::Shell::{
 use windows::core::{Interface, PCWSTR};
 
 use crate::Hwnd;
+use crate::filesapp::{self, Pick, Picker};
 
 /// Kinds of files to choose from: what it is called, and patterns such as `*.png;*.jpg`.
 pub type Kinds<'a> = &'a [(&'a str, &'a str)];
@@ -84,6 +86,25 @@ fn open_dialog(
     }
 }
 
+fn in_files(
+    what: Pick,
+    kinds: Kinds<'_>,
+    folder: Option<&Path>,
+    name: &str,
+) -> std::io::Result<Vec<PathBuf>> {
+    let filters = kinds
+        .iter()
+        .map(|(n, p)| (n.to_string(), p.to_string()))
+        .collect();
+    filesapp::pick(&Picker {
+        what,
+        start: folder.map(Path::to_path_buf),
+        filters,
+        name: name.to_string(),
+        ..Default::default()
+    })
+}
+
 /// Files to open; none when the user did not choose.
 pub fn open(
     owner: Option<Hwnd>,
@@ -91,7 +112,10 @@ pub fn open(
     folder: Option<&Path>,
     several: bool,
 ) -> Vec<PathBuf> {
-    open_dialog(owner, kinds, folder, several).unwrap_or_default()
+    let what = if several { Pick::Files } else { Pick::File };
+    in_files(what, kinds, folder, "")
+        .or_else(|_| open_dialog(owner, kinds, folder, several))
+        .unwrap_or_default()
 }
 
 /// Where to save, suggesting `name`; `ext` (without the dot) is added to names without one.
@@ -102,6 +126,13 @@ pub fn save(
     name: &str,
     ext: &str,
 ) -> Option<PathBuf> {
+    if let Ok(v) = in_files(Pick::Save, kinds, folder, name) {
+        let mut p = v.into_iter().next()?;
+        if p.extension().is_none() && !ext.is_empty() {
+            p.set_extension(ext);
+        }
+        return Some(p);
+    }
     let (name, ext) = (crate::wide(name), crate::wide(ext));
     // SAFETY: as above; the strings outlive the calls.
     unsafe {

@@ -343,6 +343,9 @@ impl Menu {
             self.visible = false;
             win.kill_timer(T_SUB);
             win.set_visible(false);
+            if let Some(s) = self.surface.take() {
+                s.put_away();
+            }
         }
     }
 

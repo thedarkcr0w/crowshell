@@ -391,7 +391,7 @@ impl Doc {
                 return t.line_start(line + 1);
             }
             let s = t.slice(at..t.floor(at + 4000).min(end));
-            at + crow_ui::field::word_after(&s, 0)
+            at + crow_ui::app::field::word_after(&s, 0)
         } else {
             let start = t.line_start(line);
             if at <= start {
@@ -399,7 +399,7 @@ impl Doc {
             }
             let a = t.floor(at.saturating_sub(4000)).max(start);
             let s = t.slice(a..at);
-            a + crow_ui::field::word_before(&s, s.len())
+            a + crow_ui::app::field::word_before(&s, s.len())
         }
     }
 

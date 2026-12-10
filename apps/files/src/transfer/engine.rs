@@ -1,0 +1,1652 @@
+//! Copying, moving and deleting. Everything is looked at before anything is done: how much
+//! there is, and which names are taken at the other end, which is asked about first.
+//!
+//! What never happens: a file there is never written over unless the user said so for that
+//! file; a file is copied under a name of its own and only gets its real one when it is whole
+//! (its size is checked); what is moved to another drive is only deleted once its copy is
+//! whole and on the disk; a link to a folder is never followed when something is deleted.
+//!
+//! Nothing here shows anything: a [`Judge`] hears how it goes and answers questions.
+
+use std::ffi::OsString;
+use std::os::windows::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crow_win32::copying::{self, Helper, Step};
+use crow_win32::fileinfo::{self, long, plain};
+use crow_win32::{Error, files};
+
+/// What is to be done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    Copy,
+    Move,
+    Recycle,
+    Delete,
+    /// Items in the Recycle Bin, for good.
+    Purge,
+    /// All of the Recycle Bin.
+    Empty,
+}
+
+#[derive(Clone, Debug)]
+pub struct Task {
+    pub what: What,
+    pub items: Vec<PathBuf>,
+    pub dest: Option<PathBuf>,
+}
+
+/// A file or folder, for a question about it.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Item {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    /// File time.
+    pub changed: u64,
+}
+
+impl Item {
+    fn of(p: &Path) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(long(p)).ok();
+        Self {
+            path: plain(p),
+            is_dir: m.as_ref().is_some_and(|m| m.is_dir()),
+            size: m.as_ref().map_or(0, |m| m.len()),
+            changed: m.as_ref().map_or(0, |m| m.last_write_time()),
+        }
+    }
+}
+
+/// Two files for one name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clash {
+    pub new: Item,
+    pub there: Item,
+}
+
+impl Clash {
+    /// A folder can't take the place of a file, or the other way around.
+    pub fn can_replace(&self) -> bool {
+        !self.new.is_dir && !self.there.is_dir
+    }
+}
+
+/// What becomes of the new file of a [`Clash`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Replace,
+    Skip,
+    /// It gets another name.
+    Both,
+}
+
+/// Why files would be deleted for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The user wants to.
+    Asked,
+    /// They don't fit into the Recycle Bin, or their drive has none.
+    NoBin,
+    /// All of the Recycle Bin.
+    All,
+}
+
+/// Something that didn't work.
+#[derive(Clone, Debug)]
+pub struct Trouble {
+    /// "copy", "delete": what the user wanted.
+    pub verb: &'static str,
+    pub path: PathBuf,
+    /// Why not, in Windows' words.
+    pub reason: String,
+    /// A program has it open.
+    pub in_use: bool,
+    /// Administrator rights might help.
+    pub admin: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Question {
+    /// Names that are taken.
+    Clashes(Vec<Clash>),
+    Trouble(Trouble),
+    /// Deleting for good.
+    Nuke(Why, Vec<PathBuf>),
+    /// How many bytes are missing, and where.
+    Space(u64, PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// One for each clash.
+    Choices(Vec<Choice>),
+    /// Go on, or try again.
+    Yes,
+    Skip,
+    /// This one, and everything else that fails.
+    SkipAll,
+    Admin,
+    /// Nothing more is to be done.
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Phase {
+    /// Looking at what there is.
+    #[default]
+    Counting,
+    Working,
+    /// Windows does it, and doesn't say how far it is.
+    Waiting,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub phase: Phase,
+    /// Files and folders, and their bytes.
+    pub items: u64,
+    pub bytes: u64,
+    pub items_done: u64,
+    pub bytes_done: u64,
+    /// The file being worked on.
+    pub now: PathBuf,
+}
+
+pub trait Judge {
+    fn ask(&mut self, q: Question) -> Answer;
+    /// How it goes; waits while the user has it paused. False: stop.
+    fn heard(&mut self, p: &Progress) -> bool;
+}
+
+#[derive(Debug, Default)]
+pub struct Outcome {
+    /// What is there now that wasn't (the things asked for, not what is in them).
+    pub created: Vec<PathBuf>,
+    /// The user stopped it.
+    pub stopped: bool,
+    /// How many things were left as they were, because the user said so or they failed.
+    pub skipped: u64,
+    /// Links to folders that were left alone.
+    pub links: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Folder,
+    File,
+    /// Something that goes as a whole, by getting another name on the same drive.
+    Whole,
+}
+
+/// One thing to be copied or moved.
+struct Node {
+    /// The folder it is in, among the nodes.
+    parent: Option<usize>,
+    from: PathBuf,
+    name: OsString,
+    kind: Kind,
+    size: u64,
+    choice: Option<Choice>,
+    /// What to call it beside another of its name.
+    copy_of_itself: bool,
+    /// Where it went.
+    to: Option<PathBuf>,
+}
+
+/// What became of one step.
+enum Did {
+    Yes,
+    Skipped,
+    /// The name is taken.
+    Taken,
+    Stop,
+}
+
+/// How copied files are called while they are not whole.
+pub const PART: &str = ".crowpart";
+
+/// How often the judge hears of it.
+const EVERY: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 80 });
+
+pub struct Engine<'a> {
+    judge: &'a mut dyn Judge,
+    what: What,
+    dest: PathBuf,
+    nodes: Vec<Node>,
+    p: Progress,
+    out: Outcome,
+    skip_all: bool,
+    /// Does what needs administrator rights, once the user agreed.
+    helper: Option<Helper>,
+    told: Option<Instant>,
+    /// Move by copying, also on the same drive (tests).
+    by_copy: bool,
+}
+
+/// Does it.
+pub fn run(task: &Task, judge: &mut dyn Judge) -> Outcome {
+    start(task, judge, false)
+}
+
+fn start(task: &Task, judge: &mut dyn Judge, by_copy: bool) -> Outcome {
+    let mut e = Engine {
+        judge,
+        what: task.what,
+        // In the form that takes every name there is.
+        dest: task.dest.as_deref().map(long).unwrap_or_default(),
+        nodes: Vec::new(),
+        p: Progress::default(),
+        out: Outcome::default(),
+        skip_all: false,
+        helper: None,
+        told: None,
+        by_copy,
+    };
+    let went = match task.what {
+        What::Copy | What::Move => e.transfer(&task.items),
+        What::Recycle => e.recycle(&task.items),
+        What::Delete => e.delete(&task.items, Why::Asked),
+        What::Purge => e.purge(&task.items),
+        What::Empty => e.empty(),
+    };
+    e.out.stopped = went.is_none();
+    e.out
+}
+
+fn name_of(p: &Path) -> OsString {
+    match p.file_name() {
+        Some(n) => n.to_os_string(),
+        // A drive: "C:\" becomes "C".
+        None => OsString::from(p.to_string_lossy().trim_matches([':', '\\', '?', '.'])),
+    }
+}
+
+fn there(p: &Path) -> Option<std::fs::Metadata> {
+    std::fs::symlink_metadata(long(p)).ok()
+}
+
+/// A name for a file or folder in `dir` that isn't taken: "name (2).ext", or "name -
+/// Copy.ext" beside the one it is a copy of.
+fn free_name(dir: &Path, name: &OsString, is_dir: bool, copy_of_itself: bool) -> PathBuf {
+    let name = name.to_string_lossy();
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && !is_dir => name.split_at(i),
+        _ => (&*name, ""),
+    };
+    (1u64..)
+        .map(|n| {
+            dir.join(match (copy_of_itself, n) {
+                (true, 1) => format!("{stem} - Copy{ext}"),
+                (true, n) => format!("{stem} - Copy ({n}){ext}"),
+                (false, n) => format!("{stem} ({}){ext}", n + 1),
+            })
+        })
+        .find(|p| there(p).is_none())
+        .unwrap_or_else(|| dir.join(&*name))
+}
+
+/// Gives a folder the dates of the one it was moved from.
+fn keep_dates(m: &std::fs::Metadata, to: &Path) {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // to open a folder
+    let mut t = std::fs::FileTimes::new();
+    if let Ok(x) = m.modified() {
+        t = t.set_modified(x);
+    }
+    if let Ok(x) = m.created() {
+        t = t.set_created(x);
+    }
+    let open = std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(long(to));
+    if let Ok(f) = open {
+        let _ = f.set_times(t);
+    }
+}
+
+impl Engine<'_> {
+    /// Tells the judge how it goes, now and then. `None`: stop.
+    fn tell(&mut self, now: bool) -> Option<()> {
+        if !now && self.told.is_some_and(|t| t.elapsed() < EVERY) {
+            return Some(());
+        }
+        self.told = Some(Instant::now());
+        self.judge.heard(&self.p).then_some(())
+    }
+
+    fn verb(&self) -> &'static str {
+        match self.what {
+            What::Copy => "copy",
+            What::Move => "move",
+            _ => "delete",
+        }
+    }
+
+    /// Asks what to do about something that didn't work: whether to try again (`Some(true)`)
+    /// or leave it (`Some(false)`). `None`: stop.
+    fn trouble(&mut self, path: &Path, e: &Error) -> Option<bool> {
+        let t = Trouble {
+            verb: self.verb(),
+            path: plain(path),
+            reason: copying::words(e),
+            in_use: copying::in_use(e),
+            admin: copying::denied(e)
+                && !crow_win32::elevation::elevated()
+                && self.helper.is_none(),
+        };
+        self.trouble_is(t)
+    }
+
+    /// Windows says a name is taken, and it isn't.
+    fn riddle(&mut self, path: &Path) -> Option<bool> {
+        let e = std::io::Error::other("Windows says that there is a file of that name already.");
+        self.trouble(path, &fileinfo::error(e))
+    }
+
+    fn trouble_is(&mut self, t: Trouble) -> Option<bool> {
+        if self.skip_all {
+            self.out.skipped += 1;
+            return Some(false);
+        }
+        loop {
+            match self.judge.ask(Question::Trouble(t.clone())) {
+                Answer::Stop => return None,
+                Answer::Admin => match Helper::start() {
+                    Ok(h) => {
+                        self.helper = Some(h);
+                        return Some(true);
+                    }
+                    // The user said no to Windows: the same question again.
+                    Err(e) => eprintln!("no administrator rights: {e}"),
+                },
+                Answer::SkipAll => {
+                    self.skip_all = true;
+                    self.out.skipped += 1;
+                    return Some(false);
+                }
+                Answer::Skip => {
+                    self.out.skipped += 1;
+                    return Some(false);
+                }
+                _ => return Some(true),
+            }
+        }
+    }
+
+    /// Does one step, and asks when it fails. `path` is what the question is about.
+    fn step(&mut self, step: &Step, path: &Path) -> Did {
+        let before = self.p.bytes_done;
+        loop {
+            self.p.bytes_done = before;
+            let r = {
+                let (judge, p, told) = (&mut *self.judge, &mut self.p, &mut self.told);
+                step.run(&mut |n| {
+                    p.bytes_done = before + n;
+                    if told.is_some_and(|t| t.elapsed() < EVERY) {
+                        return true;
+                    }
+                    *told = Some(Instant::now());
+                    judge.heard(p)
+                })
+            };
+            let r = match (r, &mut self.helper) {
+                (Err(e), Some(h)) if copying::denied(&e) => h.run(step).map(|()| true),
+                (r, _) => r,
+            };
+            match r {
+                Ok(true) => return Did::Yes,
+                Ok(false) => return Did::Stop,
+                Err(e) if copying::exists(&e) => return Did::Taken,
+                Err(e) => match self.trouble(path, &e) {
+                    None => return Did::Stop,
+                    Some(false) => {
+                        self.p.bytes_done = before;
+                        return Did::Skipped;
+                    }
+                    Some(true) => {}
+                },
+            }
+        }
+    }
+
+    // --- Copying and moving -----------------------------------------------------------------
+
+    fn transfer(&mut self, items: &[PathBuf]) -> Option<()> {
+        let dest = self.dest.clone();
+        self.tell(true)?;
+        for from in items {
+            if !self.fits(from, &dest)? {
+                continue;
+            }
+            let beside = copying::same_file(from.parent().unwrap_or(from), &dest);
+            if beside && self.what == What::Move {
+                continue; // it is there already
+            }
+            let whole = self.what == What::Move
+                && !self.by_copy
+                && copying::volume_of(from).is_some_and(|v| Some(v) == copying::volume_of(&dest));
+            self.look(long(from), name_of(from), None, whole, &dest, beside)?;
+        }
+        self.clashes()?;
+        self.room()?;
+        self.p.phase = Phase::Working;
+        self.tell(true)?;
+        let mut i = 0;
+        let r = loop {
+            if i >= self.nodes.len() {
+                break Some(());
+            }
+            if self.put(i).is_none() {
+                break None;
+            }
+            i += 1;
+        };
+        self.finish();
+        r
+    }
+
+    /// Whether an item can go into `dest` at all; `Some(false)` leaves it out.
+    fn fits(&mut self, from: &Path, dest: &Path) -> Option<bool> {
+        let inside = dest.ancestors().any(|a| copying::same_file(a, from));
+        if !inside || !from.is_dir() {
+            return Some(true);
+        }
+        let t = Trouble {
+            verb: self.verb(),
+            path: from.to_path_buf(),
+            reason: "The folder it is to go to is inside it.".into(),
+            in_use: false,
+            admin: false,
+        };
+        loop {
+            // Trying again changes nothing.
+            if !self.trouble_is(t.clone())? {
+                return Some(false);
+            }
+        }
+    }
+
+    /// Adds a file or folder, and what is in it, to what is to be done. `target` is the folder
+    /// it goes to, as far as that is known now.
+    fn look(
+        &mut self,
+        from: PathBuf,
+        name: OsString,
+        parent: Option<usize>,
+        whole: bool,
+        target: &Path,
+        beside: bool,
+    ) -> Option<()> {
+        let m = loop {
+            match std::fs::symlink_metadata(&from) {
+                Ok(m) => break m,
+                Err(e) => {
+                    if !self.trouble(&from, &fileinfo::error(e))? {
+                        return Some(());
+                    }
+                }
+            }
+        };
+        // Not followed, whatever is to be done.
+        if m.file_type().is_symlink_dir() && !whole {
+            self.out.links += 1;
+            return Some(());
+        }
+        let to = target.join(&name);
+        let taken = there(&to);
+        let is_dir = m.is_dir();
+        // Its own name in another case is not taken.
+        let taken = taken.filter(|_| beside || !copying::same_file(&from, &to));
+        let (kind, choice) = match &taken {
+            _ if beside => (Kind::File, Some(Choice::Both)),
+            // Folders of the same name become one.
+            Some(t) if t.is_dir() && is_dir => (Kind::Folder, None),
+            _ => (Kind::File, None),
+        };
+        let kind = match kind {
+            Kind::Folder => Kind::Folder,
+            _ if whole => Kind::Whole,
+            _ if is_dir => Kind::Folder,
+            _ => Kind::File,
+        };
+        let size = if is_dir || kind == Kind::Whole {
+            0
+        } else {
+            m.len()
+        };
+        let at = self.nodes.len();
+        self.nodes.push(Node {
+            parent,
+            from: from.clone(),
+            name,
+            kind,
+            size,
+            choice,
+            copy_of_itself: beside,
+            to: None,
+        });
+        self.p.items += 1;
+        self.p.bytes += size;
+        self.p.now = plain(&from);
+        self.tell(false)?;
+        if kind != Kind::Folder {
+            return Some(());
+        }
+        let list = loop {
+            let read = std::fs::read_dir(&from).and_then(|d| d.collect::<Result<Vec<_>, _>>());
+            match read {
+                Ok(list) => break list,
+                Err(e) => {
+                    if !self.trouble(&from, &fileinfo::error(e))? {
+                        return Some(());
+                    }
+                }
+            }
+        };
+        for e in list {
+            self.look(e.path(), e.file_name(), Some(at), whole, &to, false)?;
+        }
+        Some(())
+    }
+
+    /// The names that are taken at the other end: asks about them before anything is done.
+    fn clashes(&mut self) -> Option<()> {
+        let mut at: Vec<usize> = Vec::new();
+        let mut list = Vec::new();
+        let mut places: Vec<PathBuf> = Vec::with_capacity(self.nodes.len());
+        for (i, n) in self.nodes.iter().enumerate() {
+            let base = n.parent.map_or(&self.dest, |p| &places[p]);
+            let to = base.join(&n.name);
+            if n.choice.is_none()
+                && let Some(t) = there(&to)
+                && !(n.kind == Kind::Folder && t.is_dir())
+                && !copying::same_file(&n.from, &to)
+            {
+                at.push(i);
+                list.push(Clash {
+                    new: Item::of(&n.from),
+                    there: Item::of(&to),
+                });
+            }
+            places.push(to);
+        }
+        if list.is_empty() {
+            return Some(());
+        }
+        let choices = self.ask_clashes(list)?;
+        for (i, c) in at.into_iter().zip(choices) {
+            self.nodes[i].choice = Some(c);
+        }
+        Some(())
+    }
+
+    fn ask_clashes(&mut self, list: Vec<Clash>) -> Option<Vec<Choice>> {
+        let n = list.len();
+        match self.judge.ask(Question::Clashes(list)) {
+            Answer::Choices(c) if c.len() == n => Some(c),
+            Answer::Skip | Answer::SkipAll => Some(vec![Choice::Skip; n]),
+            _ => None,
+        }
+    }
+
+    /// Whether there is enough room for it.
+    fn room(&mut self) -> Option<()> {
+        // What it takes the place of makes none: it stays until the new one is whole.
+        let need = self.p.bytes;
+        while need > 0
+            && let Some((free, _)) = files::free_space(&plain(&self.dest).to_string_lossy())
+            && free < need
+        {
+            let q = Question::Space(need - free, plain(&self.dest));
+            match self.judge.ask(q) {
+                Answer::Skip => break, // go on anyway
+                Answer::Yes => {}
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// Copies or moves one thing to where it goes.
+    fn put(&mut self, i: usize) -> Option<()> {
+        let n = &self.nodes[i];
+        let base = match n.parent {
+            None => self.dest.clone(),
+            Some(p) => match &self.nodes[p].to {
+                Some(to) => to.clone(),
+                None => return Some(()), // its folder was left out
+            },
+        };
+        let (top, kind) = (n.parent.is_none(), n.kind);
+        self.p.now = plain(&n.from);
+        self.tell(false)?;
+        let done = match kind {
+            Kind::Folder => self.put_folder(i, &base)?,
+            _ => self.put_file(i, &base)?,
+        };
+        self.p.items_done += 1;
+        match done {
+            Some((to, new)) => {
+                if top && new {
+                    self.out.created.push(plain(&to));
+                }
+                self.nodes[i].to = Some(to);
+            }
+            // What was not done is done with.
+            None => self.p.bytes_done += self.nodes[i].size,
+        }
+        Some(())
+    }
+
+    /// Makes a folder: where it is, and whether it is new. `Some(None)` when it is left out.
+    fn put_folder(&mut self, i: usize, base: &Path) -> Option<Option<(PathBuf, bool)>> {
+        loop {
+            let n = &self.nodes[i];
+            let to = match n.choice {
+                Some(Choice::Skip) => return Some(None),
+                Some(Choice::Both) => free_name(base, &n.name, true, n.copy_of_itself),
+                _ => base.join(&n.name),
+            };
+            let from = n.from.clone();
+            match there(&to) {
+                Some(t) if t.is_dir() => return Some(Some((to, false))),
+                Some(_) => self.clash_now(i, &to)?,
+                None => match self.step(&Step::MakeFolder(to.clone()), &from) {
+                    Did::Yes => return Some(Some((to, true))),
+                    Did::Taken if there(&to).is_none() && !self.riddle(&from)? => {
+                        return Some(None);
+                    }
+                    Did::Taken => {}
+                    Did::Skipped => return Some(None),
+                    Did::Stop => return None,
+                },
+            }
+        }
+    }
+
+    /// A name was taken while we were at it.
+    fn clash_now(&mut self, i: usize, to: &Path) -> Option<()> {
+        let clash = Clash {
+            new: Item::of(&self.nodes[i].from),
+            there: Item::of(to),
+        };
+        let c = self.ask_clashes(vec![clash])?;
+        self.nodes[i].choice = c.first().copied();
+        if self.nodes[i].choice == Some(Choice::Skip) {
+            self.out.skipped += 1;
+        }
+        Some(())
+    }
+
+    fn put_file(&mut self, i: usize, base: &Path) -> Option<Option<(PathBuf, bool)>> {
+        loop {
+            let n = &self.nodes[i];
+            let from = n.from.clone();
+            let whole = n.kind == Kind::Whole;
+            let is_dir = whole && there(&from).is_some_and(|m| m.is_dir());
+            let to = match n.choice {
+                Some(Choice::Skip) => return Some(None),
+                Some(Choice::Both) => free_name(base, &n.name, is_dir, n.copy_of_itself),
+                _ => base.join(&n.name),
+            };
+            let replace = n.choice == Some(Choice::Replace);
+            let was = there(&to);
+            if let Some(t) = &was
+                && copying::same_file(&from, &to)
+            {
+                // The same file by another way: copying or moving it onto itself would
+                // only be a chance to lose it.
+                return Some(t.is_file().then_some((to, false)));
+            }
+            if was.is_some() && !replace {
+                self.clash_now(i, &to)?;
+                continue;
+            }
+            if replace && was.as_ref().is_some_and(|m| m.is_dir()) {
+                // A file never takes the place of a folder.
+                self.clash_now(i, &to)?;
+                continue;
+            }
+            let did = if whole {
+                match copying::rename(&from, &to, replace) {
+                    Ok(()) => Did::Yes,
+                    Err(e) if copying::other_drive(&e) => {
+                        return self.expand(i, base);
+                    }
+                    Err(e) if copying::exists(&e) => Did::Taken,
+                    Err(_) => {
+                        self.unlock(&to, replace);
+                        let step = Step::Rename {
+                            from: from.clone(),
+                            to: to.clone(),
+                            replace,
+                        };
+                        self.step(&step, &from)
+                    }
+                }
+            } else {
+                self.copy_file(i, &from, &to, replace)
+            };
+            match did {
+                Did::Yes => return Some(Some((to, was.is_none()))),
+                Did::Taken if there(&to).is_none() => {
+                    if !self.riddle(&from)? {
+                        return Some(None);
+                    }
+                }
+                Did::Taken => {
+                    // Taken just now; another free name is tried without asking.
+                    if self.nodes[i].choice != Some(Choice::Both) {
+                        self.clash_now(i, &to)?;
+                    }
+                }
+                Did::Skipped => return Some(None),
+                Did::Stop => return None,
+            }
+        }
+    }
+
+    /// A file that is only to be read can't be written over; it may be now.
+    fn unlock(&self, to: &Path, replace: bool) {
+        if replace {
+            let _ = fileinfo::set_attributes(to, 0, fileinfo::READ_ONLY);
+        }
+    }
+
+    /// Something that couldn't go as a whole after all: it is copied piece by piece.
+    fn expand(&mut self, i: usize, base: &Path) -> Option<Option<(PathBuf, bool)>> {
+        let (from, name) = (self.nodes[i].from.clone(), self.nodes[i].name.clone());
+        let (choice, parent) = (self.nodes[i].choice, self.nodes[i].parent);
+        let m = there(&from);
+        if !m.as_ref().is_some_and(|m| m.is_dir()) {
+            let n = &mut self.nodes[i];
+            n.kind = Kind::File;
+            n.size = m.map_or(0, |m| m.len());
+            self.p.bytes += n.size;
+            return self.put_file(i, base);
+        }
+        let at = self.nodes.len();
+        self.look(from, name, parent, false, base, false)?;
+        if let Some(n) = self.nodes.get_mut(at) {
+            n.choice = choice;
+        }
+        // Its turn comes at the end; this node is done.
+        Some(None)
+    }
+
+    /// Copies a file under another name, and gives it its own when it is whole.
+    fn copy_file(&mut self, i: usize, from: &Path, to: &Path, replace: bool) -> Did {
+        let size = self.nodes[i].size;
+        let before = self.p.bytes_done;
+        let part = self.part_name(to.parent().unwrap_or(to), i);
+        let copy = Step::Copy {
+            from: from.to_path_buf(),
+            to: part.clone(),
+        };
+        let throw_away = |e: &mut Self| {
+            let step = Step::DeleteFile(part.clone());
+            if step.run(&mut |_| true).is_err()
+                && let Some(h) = &mut e.helper
+            {
+                let _ = h.run(&step);
+            }
+        };
+        loop {
+            match self.step(&copy, from) {
+                Did::Yes => {}
+                Did::Taken => {
+                    // Left from another time: it is ours to delete.
+                    let left = there(&part).is_some();
+                    throw_away(self);
+                    if left && there(&part).is_none() {
+                        continue;
+                    }
+                    match self.riddle(from) {
+                        None => return Did::Stop,
+                        Some(false) => return Did::Skipped,
+                        Some(true) => continue,
+                    }
+                }
+                other => {
+                    throw_away(self);
+                    return other;
+                }
+            }
+            let (a, b) = (there(from), there(&part));
+            let same = match (&a, &b) {
+                (Some(a), Some(b)) => a.len() == b.len(),
+                _ => false,
+            };
+            if same {
+                break;
+            }
+            throw_away(self);
+            self.p.bytes_done = before;
+            let e = fileinfo::error(std::io::Error::other(
+                "The copy is not as big as the file it was made from.",
+            ));
+            match self.trouble(from, &e) {
+                None => return Did::Stop,
+                Some(false) => return Did::Skipped,
+                Some(true) => {}
+            }
+        }
+        if self.what == What::Move {
+            // On the disk, before the other one is deleted.
+            let open = std::fs::OpenOptions::new().write(true).open(long(&part));
+            if let Ok(f) = open
+                && let Err(e) = f.sync_all()
+            {
+                // The drive may have gone, or be failing: nothing is deleted.
+                drop(f);
+                throw_away(self);
+                self.p.bytes_done = before;
+                return match self.trouble(from, &fileinfo::error(e)) {
+                    None => Did::Stop,
+                    Some(_) => Did::Skipped,
+                };
+            }
+        }
+        self.unlock(to, replace);
+        let give = Step::Rename {
+            from: part.clone(),
+            to: to.to_path_buf(),
+            replace,
+        };
+        match self.step(&give, to) {
+            Did::Yes => {}
+            other => {
+                throw_away(self);
+                self.p.bytes_done = before;
+                return other;
+            }
+        }
+        self.p.bytes_done = before + size;
+        if self.what == What::Move {
+            // The copy is whole and has its name: the other one may go. If it can't, it
+            // stays, which loses nothing.
+            match self.step(&Step::DeleteFile(from.to_path_buf()), from) {
+                Did::Stop => return Did::Stop,
+                Did::Yes | Did::Taken | Did::Skipped => {}
+            }
+            self.p.bytes_done = before + size;
+        }
+        Did::Yes
+    }
+
+    fn part_name(&self, dir: &Path, i: usize) -> PathBuf {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        dir.join(format!("~{:x}-{i:x}-{t:x}{PART}", std::process::id()))
+    }
+
+    /// The folders: copies look like the ones they were made from, and moved ones go.
+    fn finish(&mut self) {
+        for n in self.nodes.iter().rev() {
+            let (Kind::Folder, Some(to)) = (n.kind, &n.to) else {
+                continue;
+            };
+            if let Ok(m) = std::fs::symlink_metadata(&n.from)
+                && !copying::same_file(&n.from, to)
+            {
+                use std::os::windows::fs::MetadataExt;
+                let keep = fileinfo::HIDDEN | fileinfo::SYSTEM | fileinfo::READ_ONLY;
+                let a = m.file_attributes() & keep;
+                if a != 0 {
+                    let _ = fileinfo::set_attributes(to, a, 0);
+                }
+                let empty = || std::fs::read_dir(&n.from).is_ok_and(|mut d| d.next().is_none());
+                if self.what == What::Move {
+                    keep_dates(&m, to);
+                }
+                if self.what == What::Move && empty() {
+                    let step = Step::DeleteFolder(n.from.clone());
+                    if step.run(&mut |_| true).is_err()
+                        && let Some(h) = &mut self.helper
+                    {
+                        let _ = h.run(&step);
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Deleting ---------------------------------------------------------------------------
+
+    fn recycle(&mut self, items: &[PathBuf]) -> Option<()> {
+        self.p.phase = Phase::Waiting;
+        self.p.items = items.len() as u64;
+        self.p.now = items.first().cloned().unwrap_or_default();
+        self.tell(true)?;
+        // Sticks and network drives have no Recycle Bin.
+        let has_bin = |p: &PathBuf| {
+            copying::volume_of(p).is_some_and(|v| {
+                let root: String = v.chars().take(3).collect();
+                fileinfo::has_recycle_bin(&root)
+            })
+        };
+        let (mut todo, mut nuke): (Vec<PathBuf>, Vec<PathBuf>) =
+            items.iter().cloned().partition(has_bin);
+        let mut admin = false;
+        while !todo.is_empty() {
+            let r = match copying::recycle(&todo, admin) {
+                Ok(r) => r,
+                Err(e) => {
+                    let first = todo[0].clone();
+                    if !self.trouble(&first, &e)? {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            nuke.extend(r.kept);
+            todo.clear();
+            for (p, e) in r.failed {
+                let t = Trouble {
+                    verb: self.verb(),
+                    path: p.clone(),
+                    reason: copying::words(&e),
+                    in_use: copying::in_use(&e),
+                    admin: copying::denied(&e) && !crow_win32::elevation::elevated(),
+                };
+                if self.skip_all {
+                    self.out.skipped += 1;
+                    continue;
+                }
+                match self.judge.ask(Question::Trouble(t)) {
+                    Answer::Stop => return None,
+                    Answer::Admin => {
+                        admin = true;
+                        todo.push(p);
+                    }
+                    Answer::Skip => self.out.skipped += 1,
+                    Answer::SkipAll => {
+                        self.skip_all = true;
+                        self.out.skipped += 1;
+                    }
+                    _ => todo.push(p),
+                }
+            }
+        }
+        if nuke.is_empty() {
+            return Some(());
+        }
+        self.delete(&nuke, Why::NoBin)
+    }
+
+    /// Deletes files and folders for good, after asking.
+    fn delete(&mut self, items: &[PathBuf], why: Why) -> Option<()> {
+        let q = Question::Nuke(why, items.to_vec());
+        if self.judge.ask(q) != Answer::Yes {
+            return None;
+        }
+        self.p = Progress {
+            items: items.len() as u64,
+            ..Default::default()
+        };
+        self.tell(true)?;
+        let mut all = Vec::new();
+        for p in items {
+            self.look_to_delete(long(p), &mut all)?;
+        }
+        self.p.phase = Phase::Working;
+        self.p.items = all.len() as u64;
+        self.tell(true)?;
+        // What is in a folder comes after it in the list.
+        for (p, is_dir, size) in all.into_iter().rev() {
+            self.p.now = plain(&p);
+            self.tell(false)?;
+            let step = if is_dir {
+                Step::DeleteFolder(p.clone())
+            } else {
+                Step::DeleteFile(p.clone())
+            };
+            // A folder that isn't empty because something in it was left.
+            let left = is_dir
+                && self.out.skipped > 0
+                && there(&p).is_some_and(|m| m.is_dir())
+                && std::fs::read_dir(&p).is_ok_and(|mut d| d.next().is_some());
+            if !left && there(&p).is_some() {
+                match self.step(&step, &p) {
+                    Did::Stop => return None,
+                    Did::Yes | Did::Taken | Did::Skipped => {}
+                }
+            }
+            self.p.items_done += 1;
+            self.p.bytes_done += size;
+        }
+        Some(())
+    }
+
+    /// Lists what is to be deleted: folders before what is in them. Links are not followed.
+    fn look_to_delete(&mut self, p: PathBuf, all: &mut Vec<(PathBuf, bool, u64)>) -> Option<()> {
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            return Some(()); // gone
+        };
+        let size = if m.is_dir() { 0 } else { m.len() };
+        // A link to a folder goes the way a folder does, and nothing else.
+        let link = m.file_type().is_symlink_dir();
+        all.push((p.clone(), m.is_dir() || link, size));
+        self.p.items = all.len() as u64;
+        self.p.bytes += size;
+        self.p.now = plain(&p);
+        self.tell(false)?;
+        if !m.is_dir() {
+            return Some(());
+        }
+        loop {
+            let read = std::fs::read_dir(&p).and_then(|d| d.collect::<Result<Vec<_>, _>>());
+            match read {
+                Ok(list) => {
+                    for e in list {
+                        self.look_to_delete(e.path(), all)?;
+                    }
+                    return Some(());
+                }
+                Err(e) => {
+                    if !self.trouble(&p, &fileinfo::error(e))? {
+                        return Some(());
+                    }
+                }
+            }
+        }
+    }
+
+    fn purge(&mut self, items: &[PathBuf]) -> Option<()> {
+        let q = Question::Nuke(Why::Asked, items.to_vec());
+        if self.judge.ask(q) != Answer::Yes {
+            return None;
+        }
+        self.p.phase = Phase::Waiting;
+        self.tell(true)?;
+        let names: Vec<String> = items
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        loop {
+            match crow_win32::recycle::delete_quietly(&names) {
+                Ok(()) => return Some(()),
+                Err(e) => {
+                    let first = items.first().cloned().unwrap_or_default();
+                    if !self.trouble(&first, &e)? {
+                        return Some(());
+                    }
+                }
+            }
+        }
+    }
+
+    fn empty(&mut self) -> Option<()> {
+        if self.judge.ask(Question::Nuke(Why::All, Vec::new())) != Answer::Yes {
+            return None;
+        }
+        self.p.phase = Phase::Waiting;
+        self.tell(true)?;
+        loop {
+            match crow_win32::recycle::empty_quietly() {
+                Ok(()) => return Some(()),
+                Err(e) => {
+                    if !self.trouble(Path::new("The Recycle Bin"), &e)? {
+                        return Some(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// Answers questions from a list, and stops after so many reports.
+    #[derive(Default)]
+    struct Script {
+        answers: VecDeque<Answer>,
+        asked: Vec<Question>,
+        heard: u64,
+        stop_at: Option<u64>,
+        last: Progress,
+    }
+
+    impl Judge for Script {
+        fn ask(&mut self, q: Question) -> Answer {
+            self.asked.push(q);
+            self.answers.pop_front().unwrap_or(Answer::Stop)
+        }
+
+        fn heard(&mut self, p: &Progress) -> bool {
+            self.heard += 1;
+            self.last = p.clone();
+            self.stop_at.is_none_or(|n| p.bytes_done < n)
+        }
+    }
+
+    fn script(answers: &[Answer]) -> Script {
+        Script {
+            answers: answers.iter().cloned().collect(),
+            ..Default::default()
+        }
+    }
+
+    fn all(c: Choice, n: usize) -> Answer {
+        Answer::Choices(vec![c; n])
+    }
+
+    /// An empty folder of the test's own, deleted afterwards.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("crow-tx-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            // Its real name, without "..\" and such.
+            Self(plain(&d.canonicalize().unwrap()))
+        }
+
+        fn dir(&self, p: &str) -> PathBuf {
+            let d = self.0.join(p);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        fn file(&self, p: &str, text: &str) -> PathBuf {
+            let f = self.0.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, text).unwrap();
+            f
+        }
+
+        fn read(&self, p: &str) -> String {
+            std::fs::read_to_string(self.0.join(p)).unwrap_or_else(|_| "(none)".into())
+        }
+
+        /// Everything in it, files with a slash for folders.
+        fn list(&self, p: &str) -> Vec<String> {
+            fn walk(d: &Path, root: &Path, out: &mut Vec<String>) {
+                for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                    let rel = e.path().strip_prefix(root).unwrap().display().to_string();
+                    if e.file_type().unwrap().is_dir() {
+                        out.push(format!("{rel}\\"));
+                        walk(&e.path(), root, out);
+                    } else {
+                        out.push(rel);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            let d = self.0.join(p);
+            walk(&d, &d, &mut out);
+            out.sort();
+            out
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(long(&self.0));
+        }
+    }
+
+    fn task(what: What, items: &[&Path], dest: Option<&Path>) -> Task {
+        Task {
+            what,
+            items: items.iter().map(|p| p.to_path_buf()).collect(),
+            dest: dest.map(Path::to_path_buf),
+        }
+    }
+
+    #[test]
+    fn copies_folders_and_files() {
+        let t = Temp::new("copy");
+        t.file("a\\one.txt", "1");
+        t.file("a\\sub\\two.txt", "22");
+        t.dir("a\\empty");
+        let b = t.dir("b");
+        let a = t.0.join("a");
+        fileinfo::set_attributes(&a.join("sub"), fileinfo::HIDDEN, 0).unwrap();
+        let mut j = script(&[]);
+        let out = run(&task(What::Copy, &[&a], Some(&b)), &mut j);
+        assert!(!out.stopped && out.skipped == 0);
+        assert_eq!(out.created, [b.join("a")]);
+        let want = [
+            "a\\",
+            "a\\empty\\",
+            "a\\one.txt",
+            "a\\sub\\",
+            "a\\sub\\two.txt",
+        ];
+        assert_eq!(t.list("b"), want);
+        assert_eq!(t.read("b\\a\\sub\\two.txt"), "22");
+        let hidden = fileinfo::attributes(&b.join("a").join("sub")).unwrap();
+        assert!(hidden & fileinfo::HIDDEN != 0);
+        assert!(j.asked.is_empty());
+        assert_eq!((j.last.items, j.last.bytes), (5, 3));
+        // The ones they were made from are as they were.
+        assert_eq!(t.list("a").len(), 4);
+    }
+
+    #[test]
+    fn copies_in_the_same_folder_get_names() {
+        let t = Temp::new("same");
+        let f = t.file("x.tar.gz", "x");
+        let d = t.dir("a.b");
+        t.file("a.b\\in.txt", "in");
+        for _ in 0..2 {
+            let mut j = script(&[]);
+            run(&task(What::Copy, &[&f, &d], Some(&t.0)), &mut j);
+            assert!(j.asked.is_empty());
+        }
+        let top: Vec<String> = t
+            .list("")
+            .into_iter()
+            .filter(|n| !n.contains("in.txt"))
+            .collect();
+        assert_eq!(
+            top,
+            [
+                "a.b - Copy (2)\\",
+                "a.b - Copy\\",
+                "a.b\\",
+                "x.tar - Copy (2).gz",
+                "x.tar - Copy.gz",
+                "x.tar.gz"
+            ]
+        );
+        assert_eq!(t.read("a.b - Copy\\in.txt"), "in");
+        // Moving something to where it is does nothing.
+        let mut j = script(&[]);
+        let out = run(&task(What::Move, &[&f], Some(&t.0)), &mut j);
+        assert!(out.created.is_empty() && f.exists() && j.asked.is_empty());
+    }
+
+    #[test]
+    fn taken_names_are_asked_about_first() {
+        let t = Temp::new("clash");
+        for n in ["1", "2", "3"] {
+            t.file(&format!("a\\{n}.txt"), &format!("new {n}"));
+            t.file(&format!("b\\a\\{n}.txt"), &format!("old {n}"));
+        }
+        t.file("a\\4.txt", "new 4");
+        let (a, b) = (t.0.join("a"), t.0.join("b"));
+        // Stopped at the question: nothing happened.
+        let mut j = script(&[Answer::Stop]);
+        let out = run(&task(What::Copy, &[&a], Some(&b)), &mut j);
+        assert!(out.stopped && !b.join("a\\4.txt").exists());
+        let Question::Clashes(c) = &j.asked[0] else {
+            panic!("{:?}", j.asked)
+        };
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0].there.path, b.join("a\\1.txt"));
+        // One of each.
+        let answers = [Choice::Replace, Choice::Skip, Choice::Both];
+        let mut j = script(&[Answer::Choices(answers.to_vec())]);
+        let out = run(&task(What::Copy, &[&a], Some(&b)), &mut j);
+        assert!(!out.stopped && out.created.is_empty());
+        assert_eq!(t.read("b\\a\\1.txt"), "new 1");
+        assert_eq!(t.read("b\\a\\2.txt"), "old 2");
+        assert_eq!(t.read("b\\a\\3.txt"), "old 3");
+        assert_eq!(t.read("b\\a\\3 (2).txt"), "new 3");
+        assert_eq!(t.read("b\\a\\4.txt"), "new 4");
+        assert_eq!(t.list("b").len(), 6);
+        assert_eq!(j.asked.len(), 1);
+    }
+
+    #[test]
+    fn replaces_files_that_are_only_to_be_read() {
+        let t = Temp::new("readonly");
+        let a = t.file("a.txt", "new");
+        let old = t.file("b\\a.txt", "old");
+        fileinfo::set_attributes(&old, fileinfo::READ_ONLY, 0).unwrap();
+        for by_copy in [true, false] {
+            let a = t.file("a.txt", "new");
+            let mut j = script(&[all(Choice::Replace, 1)]);
+            start(
+                &task(What::Move, &[&a], Some(&t.0.join("b"))),
+                &mut j,
+                by_copy,
+            );
+            assert_eq!(j.asked.len(), 1, "{:?}", j.asked);
+            assert_eq!(t.read("b\\a.txt"), "new");
+            assert!(!a.exists());
+        }
+        assert!(!a.exists());
+        assert_eq!(t.list("b"), ["a.txt"]);
+    }
+
+    #[test]
+    fn moves_on_the_same_drive_and_merges() {
+        let t = Temp::new("move");
+        t.file("a\\x\\1.txt", "1");
+        t.file("a\\x\\same.txt", "new");
+        t.file("a\\y.txt", "y");
+        t.file("b\\a\\x\\same.txt", "old");
+        let (a, b) = (t.0.join("a"), t.0.join("b"));
+        let mut j = script(&[all(Choice::Skip, 1)]);
+        let out = run(&task(What::Move, &[&a], Some(&b)), &mut j);
+        assert!(!out.stopped);
+        // What was skipped stays where it was, and so do its folders.
+        assert_eq!(t.list("a"), ["x\\", "x\\same.txt"]);
+        assert_eq!(
+            t.list("b"),
+            ["a\\", "a\\x\\", "a\\x\\1.txt", "a\\x\\same.txt", "a\\y.txt"]
+        );
+        assert_eq!(t.read("b\\a\\x\\same.txt"), "old");
+        // Once more with nothing in the way: the whole folder goes.
+        let c = t.dir("c");
+        let mut j = script(&[]);
+        let out = run(&task(What::Move, &[&a], Some(&c)), &mut j);
+        assert_eq!(out.created, [c.join("a")]);
+        assert!(!a.exists());
+        assert_eq!(t.read("c\\a\\x\\same.txt"), "new");
+    }
+
+    #[test]
+    fn moves_to_another_drive_delete_only_what_arrived() {
+        let t = Temp::new("drive");
+        t.file("a\\1.txt", "1");
+        t.file("a\\sub\\2.txt", "new");
+        t.file("b\\a\\sub\\2.txt", "old");
+        let (a, b) = (t.0.join("a"), t.0.join("b"));
+        let mut j = script(&[all(Choice::Skip, 1)]);
+        let out = start(&task(What::Move, &[&a], Some(&b)), &mut j, true);
+        assert!(!out.stopped);
+        assert_eq!(t.list("a"), ["sub\\", "sub\\2.txt"]);
+        assert_eq!(t.read("b\\a\\1.txt"), "1");
+        assert_eq!(t.read("b\\a\\sub\\2.txt"), "old");
+        let mut j = script(&[all(Choice::Replace, 1)]);
+        start(&task(What::Move, &[&a], Some(&b)), &mut j, true);
+        assert!(!a.exists());
+        assert_eq!(t.read("b\\a\\sub\\2.txt"), "new");
+    }
+
+    #[test]
+    fn stopping_leaves_no_half_files() {
+        let t = Temp::new("stop");
+        let big = t.0.join("big.bin");
+        std::fs::write(&big, vec![1u8; 40_000_000]).unwrap();
+        let old = t.file("b\\big.bin", "old");
+        let b = t.0.join("b");
+        for by_copy in [false, true] {
+            let what = if by_copy { What::Move } else { What::Copy };
+            let mut j = script(&[all(Choice::Replace, 1)]);
+            j.stop_at = Some(1);
+            let mut e = task(what, &[&big], Some(&b));
+            e.dest = Some(b.clone());
+            let out = start(&e, &mut j, by_copy);
+            if out.stopped {
+                assert_eq!(std::fs::read(&old).unwrap(), b"old");
+            }
+            assert!(big.exists() || std::fs::read(&old).unwrap().len() == 40_000_000);
+            assert_eq!(t.list("b"), ["big.bin"]);
+            if !big.exists() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_does_not_go_into_itself() {
+        let t = Temp::new("self");
+        t.file("a\\1.txt", "1");
+        let sub = t.dir("a\\sub");
+        let a = t.0.join("a");
+        for what in [What::Copy, What::Move] {
+            let mut j = script(&[Answer::Yes, Answer::Skip]);
+            let out = run(&task(what, &[&a], Some(&sub)), &mut j);
+            assert!(!out.stopped && out.skipped == 1);
+            assert_eq!(t.list("a"), ["1.txt", "sub\\"]);
+        }
+        // Nor does it onto itself.
+        let mut j = script(&[]);
+        run(&task(What::Move, &[&a], Some(&t.0)), &mut j);
+        assert_eq!(t.list("a"), ["1.txt", "sub\\"]);
+    }
+
+    fn junction(link: &Path, to: &Path) -> bool {
+        let r = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .stdout(std::process::Stdio::null())
+            .status();
+        r.is_ok_and(|s| s.success())
+    }
+
+    /// The same folder by two ways: a file copied or moved onto itself is still there.
+    #[test]
+    fn onto_itself_by_another_way() {
+        let t = Temp::new("alias");
+        let f = t.file("real\\x.txt", "precious");
+        let real = t.0.join("real");
+        let link = t.0.join("link");
+        assert!(junction(&link, &real));
+        for (what, by_copy) in [(What::Move, true), (What::Move, false)] {
+            let mut j = script(&[all(Choice::Replace, 1), all(Choice::Replace, 1)]);
+            start(&task(what, &[&f], Some(&link)), &mut j, by_copy);
+            assert_eq!(t.read("real\\x.txt"), "precious");
+        }
+        // Copying it there is copying it beside itself.
+        let mut j = script(&[]);
+        run(&task(What::Copy, &[&f], Some(&link)), &mut j);
+        assert_eq!(t.list("real"), ["x - Copy.txt", "x.txt"]);
+        // And a folder of one name: both are one.
+        t.file("real\\d\\in.txt", "in");
+        let d = real.join("d");
+        for by_copy in [true, false] {
+            let mut j = script(&[all(Choice::Replace, 1)]);
+            start(&task(What::Move, &[&d], Some(&link)), &mut j, by_copy);
+            assert_eq!(t.read("real\\d\\in.txt"), "in");
+        }
+        // Deleting the link leaves what it goes to.
+        let mut j = script(&[Answer::Yes]);
+        run(&task(What::Delete, &[&link], None), &mut j);
+        assert!(!link.exists() && f.exists());
+    }
+
+    #[test]
+    fn links_are_not_followed() {
+        let t = Temp::new("links");
+        t.file("outside\\keep.txt", "keep");
+        t.file("a\\1.txt", "1");
+        assert!(junction(&t.0.join("a\\link"), &t.0.join("outside")));
+        let b = t.dir("b");
+        let a = t.0.join("a");
+        let mut j = script(&[]);
+        let out = run(&task(What::Copy, &[&a], Some(&b)), &mut j);
+        assert_eq!((out.links, t.list("b").len()), (1, 2), "{:?}", j.asked);
+        // By copy, a move leaves the link (and so its folder) where it is.
+        let c = t.dir("c");
+        let mut j = script(&[]);
+        start(&task(What::Move, &[&a], Some(&c)), &mut j, true);
+        assert!(a.join("link").exists());
+        let mut j = script(&[Answer::Yes]);
+        let out = run(&task(What::Delete, &[&a], None), &mut j);
+        assert!(!out.stopped && !a.exists());
+        assert_eq!(t.read("outside\\keep.txt"), "keep");
+    }
+
+    #[test]
+    fn deleting_asks_first() {
+        let t = Temp::new("delete");
+        let ro = t.file("a\\sub\\ro.txt", "x");
+        fileinfo::set_attributes(&ro, fileinfo::READ_ONLY, 0).unwrap();
+        t.file("a\\2.txt", "x");
+        let a = t.0.join("a");
+        let mut j = script(&[Answer::Stop]);
+        let out = run(&task(What::Delete, &[&a], None), &mut j);
+        assert!(out.stopped && ro.exists());
+        assert!(matches!(j.asked[0], Question::Nuke(Why::Asked, _)));
+        let mut j = script(&[Answer::Yes]);
+        let out = run(&task(What::Delete, &[&a], None), &mut j);
+        assert!(!out.stopped && !a.exists());
+    }
+
+    /// A file that is open elsewhere: the question says so, and the rest is done.
+    #[test]
+    fn what_fails_is_asked_about() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Temp::new("busy");
+        let busy = t.file("a\\busy.txt", "busy");
+        t.file("a\\fine.txt", "fine");
+        t.file("a\\later.txt", "later");
+        let (a, b) = (t.0.join("a"), t.dir("b"));
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&busy)
+            .unwrap();
+        let mut j = script(&[Answer::Yes, Answer::Skip]);
+        let out = run(&task(What::Copy, &[&a], Some(&b)), &mut j);
+        assert_eq!((out.skipped, out.stopped), (1, false));
+        let Question::Trouble(tr) = &j.asked[0] else {
+            panic!()
+        };
+        assert!(tr.in_use && tr.path == busy && tr.verb == "copy", "{tr:?}");
+        assert_eq!(j.asked.len(), 2); // it was tried again
+        assert_eq!(t.list("b"), ["a\\", "a\\fine.txt", "a\\later.txt"]);
+        // Deleting: the folder stays with the file in it, without a second question.
+        let mut j = script(&[Answer::Yes, Answer::Skip]);
+        let out = run(&task(What::Delete, &[&a], None), &mut j);
+        assert!(!out.stopped);
+        assert_eq!(j.asked.len(), 2);
+        assert_eq!(t.list("a"), ["busy.txt"]);
+        drop(open);
+        // Moving it by copy while it can be read but not deleted: both stay.
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&busy)
+            .unwrap();
+        let c = t.dir("c");
+        let mut j = script(&[Answer::SkipAll]);
+        start(&task(What::Move, &[&busy], Some(&c)), &mut j, true);
+        assert_eq!(t.read("c\\busy.txt"), "busy");
+        assert!(busy.exists());
+        drop(open);
+    }
+
+    #[test]
+    fn long_paths_and_odd_names() {
+        let t = Temp::new("long");
+        let mut deep = long(&t.0).join("a");
+        for _ in 0..12 {
+            deep = deep.join("a folder with quite a long name");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("file.txt"), "deep").unwrap();
+        // A name that only exists in this form of path.
+        std::fs::write(long(&t.0).join("a").join("dot."), "dot").unwrap();
+        assert!(deep.to_string_lossy().len() > 300);
+        let (a, b) = (t.0.join("a"), t.dir("b"));
+        let mut j = script(&[]);
+        let out = run(&task(What::Copy, &[&a], Some(&b)), &mut j);
+        assert!(!out.stopped && out.skipped == 0, "{:?}", j.asked);
+        let mut want = long(&b).join("a");
+        for _ in 0..12 {
+            want = want.join("a folder with quite a long name");
+        }
+        assert_eq!(std::fs::read(want.join("file.txt")).unwrap(), b"deep");
+        let dot = long(&b).join("a").join("dot.");
+        assert_eq!(std::fs::read(dot).unwrap(), b"dot");
+        let mut j = script(&[Answer::Yes]);
+        let out = run(&task(What::Delete, &[&a], None), &mut j);
+        assert!(!out.stopped && !a.exists(), "{:?}", j.asked);
+    }
+
+    #[test]
+    fn a_folder_and_a_file_of_one_name() {
+        let t = Temp::new("kinds");
+        t.file("x\\in.txt", "in");
+        t.file("b\\x", "a file");
+        let (x, b) = (t.0.join("x"), t.0.join("b"));
+        for by_copy in [true, false] {
+            let mut j = script(&[all(Choice::Both, 1)]);
+            start(&task(What::Copy, &[&x], Some(&b)), &mut j, by_copy);
+            let Question::Clashes(c) = &j.asked[0] else {
+                panic!()
+            };
+            assert!(!c[0].can_replace());
+        }
+        assert_eq!(t.read("b\\x"), "a file");
+        assert_eq!(t.read("b\\x (2)\\in.txt"), "in");
+        // Even a wrong answer doesn't lose the file.
+        let mut j = script(&[all(Choice::Replace, 1), all(Choice::Skip, 1)]);
+        run(&task(What::Copy, &[&x], Some(&b)), &mut j);
+        assert_eq!(t.read("b\\x"), "a file");
+        // The other way around.
+        let f = t.file("y", "a file");
+        t.file("b\\y\\in.txt", "in");
+        let mut j = script(&[all(Choice::Replace, 1), all(Choice::Both, 1)]);
+        run(&task(What::Move, &[&f], Some(&b)), &mut j);
+        assert_eq!(t.read("b\\y\\in.txt"), "in");
+        assert_eq!(t.read("b\\y (2)"), "a file");
+    }
+
+    #[test]
+    fn names_in_another_case() {
+        let t = Temp::new("case");
+        let f = t.file("a\\File.TXT", "new");
+        t.file("b\\file.txt", "old");
+        let mut j = script(&[all(Choice::Replace, 1)]);
+        run(&task(What::Copy, &[&f], Some(&t.0.join("b"))), &mut j);
+        assert_eq!(j.asked.len(), 1);
+        assert_eq!(t.read("b\\file.txt"), "new");
+        assert_eq!(t.list("b").len(), 1);
+    }
+
+    /// How fast it is beside plain copies, with `CROWSHELL_MEASURE_COPY` set: 5,000 files of
+    /// 4 KB and one of 1 GB, in the temp folder.
+    #[test]
+    fn measure() {
+        if std::env::var_os("CROWSHELL_MEASURE_COPY").is_none() {
+            return;
+        }
+        let t = Temp::new("measure");
+        let (small, big) = (t.dir("small"), t.dir("big"));
+        for i in 0..5000 {
+            std::fs::write(small.join(format!("{i}.bin")), [7u8; 4096]).unwrap();
+        }
+        let chunk: Vec<u8> = (0..1 << 24).map(|i: u32| (i * 7) as u8).collect();
+        std::fs::write(big.join("big.bin"), chunk.repeat(64)).unwrap();
+        for from in [&small, &big] {
+            for round in 0..5 {
+                let ours = t.dir(&format!("ours{round}"));
+                let now = Instant::now();
+                run(&task(What::Copy, &[from], Some(&ours)), &mut script(&[]));
+                let ours_took = now.elapsed();
+                let plain = t.dir(&format!("plain{round}"));
+                let now = Instant::now();
+                for e in std::fs::read_dir(from).unwrap().flatten() {
+                    std::fs::copy(e.path(), plain.join(e.file_name())).unwrap();
+                }
+                println!("{from:?}: {ours_took:?}, plain copies {:?}", now.elapsed());
+                std::fs::remove_dir_all(&ours).unwrap();
+                std::fs::remove_dir_all(&plain).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn free_names() {
+        let t = Temp::new("names");
+        t.file("a.txt", "");
+        t.file("a (2).txt", "");
+        let n = |name: &str, dir, own| {
+            let p = free_name(&t.0, &OsString::from(name), dir, own);
+            p.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        assert_eq!(n("a.txt", false, false), "a (3).txt");
+        assert_eq!(n("a.txt", false, true), "a - Copy.txt");
+        assert_eq!(n("v1.2", true, false), "v1.2 (2)");
+        assert_eq!(n(".gitignore", false, false), ".gitignore (2)");
+    }
+}

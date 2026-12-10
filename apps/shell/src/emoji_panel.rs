@@ -16,11 +16,14 @@ use crow_win32::msg::*;
 use crow_win32::{Hwnd, Msg, PxRect, Win, WindowHandler, dpi};
 
 use crate::emoji_data::{CATEGORIES, EMOJI};
+use crate::emoji_pictures::{self, Drawn, Pictures, Size};
 
 pub const SHOW: u32 = WM_APP + 130;
 pub const CLOSED: u32 = WM_APP + 131;
 pub const HIDE: u32 = WM_APP + 132;
 const FRAME: u32 = WM_APP + 133;
+/// Some of the emoji's pictures are there.
+const PICTURES: u32 = WM_APP + 134;
 const TIMER_TYPE: usize = 1;
 const TYPE_DELAY_MS: u32 = 60;
 
@@ -68,6 +71,8 @@ pub struct Panel {
     foot: TextStyle,
     foot_emoji: TextStyle,
     glyph: TextStyle,
+    /// The emoji's pictures, from the first opening on.
+    pictures: Option<Pictures>,
     surface: Option<LayeredSurface>,
     appear: crate::appear::Appear,
     reply_to: Option<Win>,
@@ -117,14 +122,15 @@ impl Panel {
             })
             .unwrap_or_default();
         Ok(Self {
-            emoji: r.text_style("Segoe UI Emoji", 23.0, N, Align::Center)?,
+            emoji: r.text_style(emoji_pictures::FONT, Size::Cell.font(), N, Align::Center)?,
             search: r.text_style(FONT, 12.5, N, Align::Leading)?,
             header: r.text_style(FONT, 11.5, S, Align::Leading)?,
             foot: r.text_style(FONT, 12.0, N, Align::Leading)?,
-            foot_emoji: r.text_style("Segoe UI Emoji", 16.0, N, Align::Center)?,
+            foot_emoji: r.text_style(emoji_pictures::FONT, Size::Small.font(), N, Align::Center)?,
             glyph: r.text_style(FONT_ICONS, 13.0, N, Align::Center)?,
             renderer: r,
             mailbox,
+            pictures: None,
             surface: None,
             appear: Default::default(),
             reply_to: None,
@@ -276,6 +282,10 @@ impl Panel {
             right: cx - w / 2 + w,
             bottom,
         });
+        match &mut self.pictures {
+            Some(p) if p.dpi() == d => p.open(),
+            p => *p = Some(Pictures::start(win, PICTURES, d, &self.recent)),
+        }
         self.visible = true;
         self.appear.begin(win);
         self.render(win);
@@ -289,6 +299,12 @@ impl Panel {
         if self.visible {
             self.visible = false;
             win.set_visible(false);
+            if let Some(s) = self.surface.take() {
+                s.put_away();
+            }
+            if let Some(p) = &mut self.pictures {
+                p.close();
+            }
             if let Some(to) = self.reply_to {
                 to.post(CLOSED, 0, 0);
             }
@@ -341,6 +357,22 @@ impl Panel {
         }
     }
 
+    /// Draws the emoji `i` in the middle of `r`.
+    fn draw_emoji(&self, c: &mut Canvas<'_>, i: usize, size: Size, r: Rect) {
+        let middle = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let drawn = match &self.pictures {
+            Some(p) => p.draw(c, &self.renderer, (i, size), middle),
+            None => Drawn::No,
+        };
+        if drawn == Drawn::No {
+            let style = match size {
+                Size::Cell => &self.emoji,
+                Size::Small => &self.foot_emoji,
+            };
+            c.text(&utf16(EMOJI[i].1), style, r, TEXT);
+        }
+    }
+
     pub fn draw(&self, c: &mut Canvas<'_>) {
         let p = Rect::new(MARGIN, MARGIN, W, H);
         c.shadow(p, RADIUS, 8.0, 24.0, Color::rgba(0, 0, 0, 0.45));
@@ -387,7 +419,7 @@ impl Panel {
         } else {
             None
         };
-        for (i, (_, glyph)) in CATEGORIES.iter().enumerate() {
+        for i in 0..CATEGORIES.len() {
             let r = Self::tab_rect(i);
             if self.hover == Some(Hit::Tab(i)) {
                 c.fill_round_rect(r.inset(3.0, 0.0), 8.0, CARD_HOVER);
@@ -396,7 +428,9 @@ impl Panel {
             if on {
                 c.fill_round_rect(r.inset(3.0, 0.0), 8.0, ACCENT.with_alpha(0.18));
             }
-            c.text(&utf16(glyph), &self.foot_emoji, r, TEXT);
+            if let Some(emoji) = emoji_pictures::of_tab(i) {
+                self.draw_emoji(c, emoji, Size::Small, r);
+            }
             if on {
                 c.fill_round_rect(
                     Rect::new(r.x + r.w / 2.0 - 8.0, r.bottom() - 3.0, 16.0, 3.0),
@@ -425,7 +459,7 @@ impl Panel {
                         } else if self.hover == Some(Hit::Cell(*i)) {
                             c.fill_round_rect(r.inset(2.0, 2.0), 10.0, CARD_HOVER);
                         }
-                        c.text(&utf16(EMOJI[*i].1), &self.emoji, r, TEXT);
+                        self.draw_emoji(c, *i, Size::Cell, r);
                     }
                 }
             }
@@ -445,12 +479,7 @@ impl Panel {
         };
         if let Some(i) = shown {
             let f = Rect::new(p.x + PAD, p.bottom() - FOOT_H, W - 2.0 * PAD, FOOT_H - 6.0);
-            c.text(
-                &utf16(EMOJI[i].1),
-                &self.foot_emoji,
-                Rect::new(f.x, f.y, 28.0, f.h),
-                TEXT,
-            );
+            self.draw_emoji(c, i, Size::Small, Rect::new(f.x, f.y, 28.0, f.h));
             c.text(
                 &utf16(&name(EMOJI[i].2)),
                 &self.foot,
@@ -535,6 +564,12 @@ impl WindowHandler for Panel {
             }
             FRAME => {
                 self.render(win);
+                Some(0)
+            }
+            PICTURES => {
+                if self.pictures.as_mut().is_some_and(Pictures::take) {
+                    self.request_frame(win);
+                }
                 Some(0)
             }
             WM_TIMER if m.wparam == crate::appear::TIMER => {
@@ -647,7 +682,8 @@ impl WindowHandler for Panel {
     }
 }
 
-/// Renders the picker, for design review (`CROWSHELL_SNAPSHOT_QUERY` searches).
+/// Renders the picker, for design review (`CROWSHELL_SNAPSHOT_QUERY` searches;
+/// `CROWSHELL_SNAPSHOT_TEXT` draws the emoji as text, without their pictures).
 pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut p = Panel::new(Default::default())?;
     if p.recent.is_empty() {
@@ -669,6 +705,9 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
         dpi::to_px(W + 2.0 * MARGIN, d) as u32,
         dpi::to_px(H + 2.0 * MARGIN, d) as u32,
     );
+    if std::env::var_os("CROWSHELL_SNAPSHOT_TEXT").is_none() {
+        p.pictures = Some(Pictures::all(d));
+    }
     p.renderer.snapshot(w, h, d, path, |c| {
         let (cw, ch) = c.size();
         c.fill_rect(Rect::new(0.0, 0.0, cw, ch), Color::rgba(70, 90, 120, 1.0));

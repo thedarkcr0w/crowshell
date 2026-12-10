@@ -28,8 +28,8 @@ use crow_render::{
 };
 use crow_theme::window::{BORDER, CARD, CARD_HOVER};
 use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, MUTED, TEXT};
+use crow_ui::app::field::Field;
 use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, Ui};
-use crow_ui::field::Field;
 use crow_ui::menu::Entry;
 use crow_win32::cursor::Cursor;
 use crow_win32::msg::*;
