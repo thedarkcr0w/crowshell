@@ -66,6 +66,8 @@ const CLASS: &str = "CrowShell.Tasks";
 const MENU_CLASS: &str = "CrowShell.Tasks.Menu";
 const TIMER_SAMPLE: usize = 1;
 const TIMER_DISARM: usize = 2;
+/// The performance counters were read.
+const MSG_METER: u32 = WM_APP + 1;
 
 // Layout, DIPs.
 /// Title bar: app name, search box, caption buttons.
@@ -189,6 +191,7 @@ struct Model {
     opaque: bool,
     maximized: bool,
     perf: perf_page::PerfState,
+    meter: Option<perf_page::Meter>,
     services: Option<sysviews::ServicesView>,
     startup: Option<sysviews::StartupView>,
     settings: crow_config::Settings,
@@ -251,6 +254,7 @@ impl Model {
             opaque: false,
             maximized: false,
             perf: perf_page::PerfState::default(),
+            meter: None,
             services: None,
             startup: None,
             settings,
@@ -259,11 +263,25 @@ impl Model {
         Ok(m)
     }
 
+    /// Has the performance counters read; [`MSG_METER`] follows. False when they cannot be
+    /// (yet).
+    fn ask_meter(&mut self) -> bool {
+        let sensors = self.page == Page::Performance;
+        self.meter.as_mut().is_some_and(|m| m.ask(sensors))
+    }
+
+    /// What the counters said, if they were read.
+    fn take_meter(&mut self) {
+        if let Some(r) = self.meter.as_mut().and_then(|m| m.take()) {
+            self.sampler.gpu = self.perf.take(r);
+        }
+    }
+
     fn sample(&mut self) {
         self.sampler.want_users = matches!(self.page, Page::Users | Page::Details);
+        self.sampler.want_threads = self.page == Page::Details || self.selected.is_some();
         self.sampler.sample();
-        self.perf
-            .sample(&self.sampler, self.page == Page::Performance);
+        self.perf.sample(&self.sampler);
         if let Some(v) = &mut self.services {
             v.refresh();
         }
@@ -344,7 +362,7 @@ impl Model {
                         .rows
                         .iter()
                         .find(|r| r.pid == pid)
-                        .map(|r| String::from_utf16_lossy(&r.name))
+                        .map(|r| r.info.name.clone())
                 };
                 (&v.table, v.pane(&names))
             }),
@@ -573,6 +591,13 @@ impl App {
             Ok(_) => {}
             Err(e) => eprintln!("draw failed: {e}"),
         }
+    }
+
+    fn sample(&mut self, win: Win) {
+        self.model.sample();
+        let max = self.model.max_scroll(Self::size(win));
+        self.model.scroll = self.model.scroll.min(max);
+        win.invalidate();
     }
 
     /// Starts sampling at the chosen speed (nothing while paused or minimized).
@@ -900,6 +925,7 @@ impl App {
             // Owners are read only for the pages that show them: take a fresh sample.
             if matches!(page, Page::Users | Page::Details | Page::Performance) {
                 self.model.sample();
+                self.model.ask_meter();
             }
             win.invalidate();
         }
@@ -1080,8 +1106,18 @@ impl WindowHandler for App {
                 self.surface = Some(Surface::new(win, Backend::Software));
                 // The title bar is ours: the search box sits in it, as in Task Manager.
                 win.set_custom_caption();
+                let mut meter = perf_page::Meter::start(Some(win), MSG_METER);
+                meter.ask(self.model.page == Page::Performance);
+                self.model.meter = Some(meter);
                 self.model.sample();
                 self.arm_sampling(win);
+                Some(0)
+            }
+            MSG_METER => {
+                self.model.take_meter();
+                if !win.hwnd().is_minimized() {
+                    self.sample(win);
+                }
                 Some(0)
             }
             WM_NCHITTEST => self.hit_test(win, &m),
@@ -1152,10 +1188,10 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_SAMPLE => {
-                self.model.sample();
-                let max = self.model.max_scroll(Self::size(win));
-                self.model.scroll = self.model.scroll.min(max);
-                win.invalidate();
+                // The rest is read when the counters have been, to draw it all at once.
+                if !self.model.ask_meter() {
+                    self.sample(win);
+                }
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_DISARM => {
@@ -1327,8 +1363,9 @@ impl WindowHandler for App {
                     // Delete
                     self.end_task(win, false);
                 } else if k == VK_F5.0 {
-                    self.model.sample();
-                    win.invalidate();
+                    if !self.model.ask_meter() {
+                        self.sample(win);
+                    }
                 } else if k == VK_ESCAPE.0 {
                     if self.model.query.is_empty() {
                         self.model.selected = None;
@@ -1479,11 +1516,18 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         }
         Err(_) => {}
     }
-    m.sample();
-    let rounds = if m.page == Page::Performance { 12 } else { 1 };
-    for _ in 0..rounds {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut meter = perf_page::Meter::start(None, 0);
+    let sensors = m.page == Page::Performance;
+    let mut sample = || {
+        if let Some(r) = meter.read_now(sensors) {
+            m.sampler.gpu = m.perf.take(r);
+        }
         m.sample();
+    };
+    sample();
+    for _ in 0..if sensors { 12 } else { 1 } {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        sample();
     }
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()

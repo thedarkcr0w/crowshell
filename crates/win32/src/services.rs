@@ -84,7 +84,7 @@ impl StartType {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Service {
     /// The key name (`wuauserv`).
     pub name: String,

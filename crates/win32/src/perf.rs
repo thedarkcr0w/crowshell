@@ -2,6 +2,8 @@
 //! Consume Counter Data"): per-processor load, disk and network throughput, GPU 3D engine load.
 //! English counter names are used, so it works on any display language.
 
+use std::collections::HashMap;
+
 use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
     PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
@@ -33,6 +35,10 @@ pub struct Sample {
     /// Share of time the disks were busy, percent (Task Manager's "Active time"), the busiest
     /// physical disk; `None` without the counter.
     pub disk_active: Option<f64>,
+    /// GPU use of each process (by PID), percent, as Task Manager's GPU column: its busiest
+    /// engine type (3D, copy, video decode...), summed over that type's engines. Empty unless
+    /// the counters were opened with [`Counters::open_by_process`].
+    pub gpu_by_process: HashMap<u32, f64>,
 }
 
 /// An open PDH query with the counters CrowShell shows. Closed on drop.
@@ -50,6 +56,7 @@ pub struct Counters {
     vram: Option<PDH_HCOUNTER>,
     cpu_perf: Option<PDH_HCOUNTER>,
     disk_idle: Option<PDH_HCOUNTER>,
+    by_process: bool,
 }
 
 const SUCCESS: u32 = 0;
@@ -75,6 +82,15 @@ fn hottest_zone(tenths: &[(String, f64)], kelvin: &[(String, f64)]) -> Option<f6
 
 impl Counters {
     pub fn open() -> crate::Result<Self> {
+        Self::open_with(false)
+    }
+
+    /// [`Counters::open`], also reading each process's GPU use.
+    pub fn open_by_process() -> crate::Result<Self> {
+        Self::open_with(true)
+    }
+
+    fn open_with(by_process: bool) -> crate::Result<Self> {
         let mut query = PDH_HQUERY::default();
         // SAFETY: no data source (live data); `query` outlives the call and is closed in Drop.
         let r = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
@@ -100,7 +116,11 @@ impl Counters {
                 "performance counters unavailable",
             ));
         };
-        let gpu = add(w!(r"\GPU Engine(*engtype_3D)\Utilization Percentage"));
+        let gpu = add(if by_process {
+            w!(r"\GPU Engine(*)\Utilization Percentage")
+        } else {
+            w!(r"\GPU Engine(*engtype_3D)\Utilization Percentage")
+        });
         let net_down = add(w!(r"\Network Interface(*)\Bytes Received/sec"));
         let net_up = add(w!(r"\Network Interface(*)\Bytes Sent/sec"));
         let zone_tenths = add(w!(
@@ -128,6 +148,7 @@ impl Counters {
             vram,
             cpu_perf,
             disk_idle,
+            by_process,
         })
     }
 
@@ -160,14 +181,20 @@ impl Counters {
             .filter_map(|(n, v)| n.parse::<usize>().ok().map(|i| (i, v.clamp(0.0, 100.0))))
             .collect();
         cores.sort_by_key(|(i, _)| *i);
+        let engines = self.gpu.map(|g| self.array(g));
         Sample {
             cores: cores.into_iter().map(|(_, v)| v).collect(),
             disk_read: self.value(self.disk_read),
             disk_write: self.value(self.disk_write),
             network: self.array(self.network).iter().map(|(_, v)| v).sum(),
-            gpu: self
-                .gpu
-                .map(|g| self.array(g).iter().map(|(_, v)| v).sum::<f64>().min(100.0)),
+            gpu: engines.as_ref().map(|e| {
+                let of_3d = e.iter().filter(|(n, _)| n.ends_with("engtype_3D"));
+                of_3d.map(|(_, v)| v).sum::<f64>().min(100.0)
+            }),
+            gpu_by_process: match &engines {
+                Some(e) if self.by_process => gpu_by_process(e),
+                _ => HashMap::new(),
+            },
             net_down: self
                 .net_down
                 .map_or(0.0, |c| self.array(c).iter().map(|(_, v)| v).sum()),
@@ -238,73 +265,27 @@ fn counter_array(c: PDH_HCOUNTER) -> Vec<(String, f64)> {
     }
 }
 
-/// GPU use per process, like Task Manager's GPU column: for each process, the busiest GPU
-/// engine type (3D, copy, video decode...), summed over that type's engines.
-pub struct GpuByProcess {
-    query: PDH_HQUERY,
-    engines: PDH_HCOUNTER,
-}
-
-impl GpuByProcess {
-    pub fn open() -> crate::Result<Self> {
-        let mut query = PDH_HQUERY::default();
-        // SAFETY: live data; closed in Drop.
-        let r = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
-        if r != SUCCESS {
-            return Err(windows::core::HRESULT(r as i32).into());
-        }
-        let mut engines = PDH_HCOUNTER::default();
-        // SAFETY: live query, static path, out-pointer outlives the call.
-        let r = unsafe {
-            PdhAddEnglishCounterW(
-                query,
-                w!(r"\GPU Engine(*)\Utilization Percentage"),
-                0,
-                &mut engines,
-            )
+/// [`Sample::gpu_by_process`] from the readings of the GPU engines.
+fn gpu_by_process(engines: &[(String, f64)]) -> HashMap<u32, f64> {
+    let mut per: HashMap<(u32, &str), f64> = HashMap::new();
+    for (name, v) in engines {
+        // "pid_1234_luid_0x0_0x13fcd_phys_0_eng_0_engtype_3D"
+        let mut parts = name.split('_');
+        let pid = match (parts.next(), parts.next()) {
+            (Some("pid"), Some(p)) => p.parse::<u32>().ok(),
+            _ => None,
         };
-        if r != SUCCESS {
-            // SAFETY: closes the query opened above.
-            unsafe { PdhCloseQuery(query) };
-            return Err(windows::core::HRESULT(r as i32).into());
+        let ty = name.rsplit_once("engtype_").map(|(_, t)| t);
+        if let (Some(pid), Some(ty)) = (pid, ty) {
+            *per.entry((pid, ty)).or_default() += v;
         }
-        // SAFETY: primes the counter.
-        unsafe { PdhCollectQueryData(query) };
-        Ok(Self { query, engines })
     }
-
-    /// Percent per PID.
-    pub fn sample(&self) -> std::collections::HashMap<u32, f64> {
-        // SAFETY: live query.
-        unsafe { PdhCollectQueryData(self.query) };
-        let items = counter_array(self.engines);
-        let mut per: std::collections::HashMap<(u32, String), f64> = Default::default();
-        for (name, v) in items {
-            // "pid_1234_luid_0x0_0x13fcd_phys_0_eng_0_engtype_3D"
-            let mut parts = name.split('_');
-            let pid = match (parts.next(), parts.next()) {
-                (Some("pid"), Some(p)) => p.parse::<u32>().ok(),
-                _ => None,
-            };
-            let ty = name.rsplit_once("engtype_").map(|(_, t)| t.to_string());
-            if let (Some(pid), Some(ty)) = (pid, ty) {
-                *per.entry((pid, ty)).or_default() += v;
-            }
-        }
-        let mut out: std::collections::HashMap<u32, f64> = Default::default();
-        for ((pid, _), v) in per {
-            let e = out.entry(pid).or_default();
-            *e = e.max(v.min(100.0));
-        }
-        out
+    let mut out: HashMap<u32, f64> = HashMap::new();
+    for ((pid, _), v) in per {
+        let e = out.entry(pid).or_default();
+        *e = e.max(v.min(100.0));
     }
-}
-
-impl Drop for GpuByProcess {
-    fn drop(&mut self) {
-        // SAFETY: closes the query opened in `open`, once.
-        unsafe { PdhCloseQuery(self.query) };
-    }
+    out
 }
 
 #[cfg(test)]
@@ -322,6 +303,21 @@ mod tests {
         let t = hottest_zone(&tenths, &kelvin).unwrap();
         assert!((t - 56.85).abs() < 0.01, "{t}");
         assert_eq!(hottest_zone(&[], &[]), None);
+    }
+
+    #[test]
+    fn gpu_use_is_the_busiest_engine_type_of_a_process() {
+        let of = |pid: u32, eng: u32, ty: &str, v: f64| {
+            let name = format!("pid_{pid}_luid_0x0_0x13fcd_phys_0_eng_{eng}_engtype_{ty}");
+            (name, v)
+        };
+        let g = gpu_by_process(&[
+            of(7, 0, "3D", 20.0),
+            of(7, 1, "3D", 15.0),
+            of(7, 2, "Copy", 30.0),
+            of(9, 0, "VideoDecode", 140.0),
+        ]);
+        assert_eq!((g[&7], g[&9]), (35.0, 100.0));
     }
 
     #[test]

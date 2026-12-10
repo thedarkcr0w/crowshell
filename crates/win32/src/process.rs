@@ -105,17 +105,32 @@ pub fn age_ms() -> f64 {
 /// The "FileDescription" of an executable's version resource, which is the name apps are
 /// shown under (for example "Google Chrome"). `None` when the file has no version resource.
 pub fn file_description(path: &str) -> Option<String> {
-    version_string(path, "FileDescription")
+    let [d] = version_strings(path, ["FileDescription"]);
+    d
+}
+
+/// [`file_description`] and [`file_company`], reading the file once.
+pub fn file_names(path: &str) -> (Option<String>, Option<String>) {
+    let [d, c] = version_strings(path, ["FileDescription", "CompanyName"]);
+    (d, c)
 }
 
 /// The "CompanyName" of an executable's version resource (Task Manager's "Publisher").
 pub fn file_company(path: &str) -> Option<String> {
-    version_string(path, "CompanyName")
+    let [c] = version_strings(path, ["CompanyName"]);
+    c
 }
 
-/// A string from the first string table of a file's version resource (Microsoft Learn:
+/// Strings from the first string table of a file's version resource (Microsoft Learn:
 /// `GetFileVersionInfoW`, `VerQueryValueW`).
-fn version_string(path: &str, field: &str) -> Option<String> {
+fn version_strings<const N: usize>(path: &str, fields: [&str; N]) -> [Option<String>; N] {
+    read_version_strings(path, fields).unwrap_or([const { None }; N])
+}
+
+fn read_version_strings<const N: usize>(
+    path: &str,
+    fields: [&str; N],
+) -> Option<[Option<String>; N]> {
     use windows::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
     };
@@ -169,12 +184,14 @@ fn version_string(path: &str, field: &str) -> Option<String> {
             core::ptr::read_unaligned(ptr.add(2) as *const u16),
         )
     };
-    let (ptr, len) = query(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}"))?;
-    // SAFETY: string values are `len` UTF-16 units (including the terminator) inside `block`.
-    let units = unsafe { core::slice::from_raw_parts(ptr as *const u16, len as usize) };
-    let s = String::from_utf16_lossy(units);
-    let s = s.trim_end_matches('\0').trim();
-    (!s.is_empty()).then(|| s.to_string())
+    Some(fields.map(|field| {
+        let (ptr, len) = query(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}"))?;
+        // SAFETY: string values are `len` UTF-16 units (with the terminator) inside `block`.
+        let units = unsafe { core::slice::from_raw_parts(ptr as *const u16, len as usize) };
+        let s = String::from_utf16_lossy(units);
+        let s = s.trim_end_matches('\0').trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }))
 }
 
 /// Held by the one process that may do something; released when dropped (or when the process
