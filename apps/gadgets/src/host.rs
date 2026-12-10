@@ -368,6 +368,8 @@ impl WindowHandler for Host {
             _ if let Some(locked) = session::locked(&m) => {
                 self.shared.live.locked.set(locked);
                 self.shared.live.look_again(&self.shared);
+                // Those that move stop, or go on.
+                self.wake(false);
             }
             START => {
                 self.start();

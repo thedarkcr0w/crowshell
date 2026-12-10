@@ -399,13 +399,13 @@ pub enum Seen {
     Yes,
     /// Other windows cover it.
     Covered,
-    /// The display is off.
+    /// The display is off, or the PC is locked.
     Off,
 }
 
 impl Cx<'_> {
     pub fn seen(&self) -> Seen {
-        if !self.shared.display_on.get() {
+        if !self.shared.display_on.get() || self.shared.live.locked.get() {
             return Seen::Off;
         }
         // A window of Aero-glass hides nothing.

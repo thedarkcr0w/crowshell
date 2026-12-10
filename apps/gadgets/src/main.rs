@@ -9,6 +9,9 @@
 //!   `slides`, `drives`, `puzzle`, `bin`, `cpu`, `gpu`, `memory`, `disk`, `network`,
 //!   `system`, `sensors`, `programs`, `batteries`, `pc`, `mixer`), or with `sidebar`, the meters of
 //!   the PC one below the other.
+//! - `--add time:neon`: a design of one ([`designs`]).
+//! - `--edit`: edits the layout ([`layout`]); `--load`: shows the theme made ready
+//!   ([`themes`]).
 //! - `--front`: brings them in front of the windows, until another one comes to the front;
 //!   once more puts them back (Windows 7's Win+G).
 //! - `--quit`: closes them until the next start.
