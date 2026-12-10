@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, POINT, RECT, 
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1DCRenderTarget,
-    ID2D1SolidColorBrush,
+    ID2D1DeviceContext, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -22,8 +22,9 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HGDIOBJ, ReleaseDC, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+use windows::core::Interface;
 
-use crate::{Canvas, Color, Frame, Renderer, Result, next_target_id, premultiplied_bgra};
+use crate::{Bitmaps, Canvas, Color, Frame, Renderer, Result, premultiplied_bgra};
 
 /// A memory DC with a selected top-down 32-bit DIB section.
 struct Dib {
@@ -87,7 +88,7 @@ impl Drop for Dib {
 }
 
 struct Target {
-    id: u64,
+    bitmaps: Bitmaps,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
 }
@@ -177,6 +178,39 @@ impl LayeredSurface {
         }
     }
 
+    /// Gives back what a window that was just hidden holds: the picture here, its copy inside
+    /// Windows (as large as the window, so the window becomes one transparent pixel), and what
+    /// drawing it left in the Direct2D device, which all of a thread's surfaces share (the
+    /// emoji picker's glyphs alone are tens of megabytes; the others make again what they need
+    /// at their next frame). Make a new surface when the window shows again.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/d2d1_1/nf-d2d1_1-id2d1device-clearresources>
+    pub fn put_away(mut self) {
+        self.dib = None;
+        if let Some(at) = self.last
+            && let Ok(dib) = Dib::new(1, 1)
+        {
+            self.dib = Some(dib);
+            let pixel = PxRect {
+                right: at.left + 1,
+                bottom: at.top + 1,
+                ..at
+            };
+            let _ = self.update(pixel); // only the memory is at stake
+        }
+        let Some(t) = self.target.take() else { return };
+        // SAFETY: a live render target; the device is a counted reference that outlives it. A
+        // target that has no device context (none since Windows 8) is left as it is.
+        unsafe {
+            let device =
+                t.rt.cast::<ID2D1DeviceContext>()
+                    .and_then(|dc| dc.GetDevice());
+            drop(t); // the target's own resources first
+            if let Ok(device) = device {
+                device.ClearResources(0);
+            }
+        }
+    }
+
     pub fn frames(&self) -> u64 {
         self.frames
     }
@@ -196,14 +230,14 @@ impl LayeredSurface {
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
             // SAFETY: `props` outlives the call.
-            let rt = unsafe { r.d2d.CreateDCRenderTarget(&props)? };
+            let rt = unsafe { r.0.d2d.CreateDCRenderTarget(&props)? };
             // SAFETY: live target; grayscale text is required with per-pixel alpha.
             let brush = unsafe {
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 rt.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?
             };
             self.target = Some(Target {
-                id: next_target_id(),
+                bitmaps: Bitmaps::default(),
                 rt,
                 brush,
             });
@@ -243,7 +277,7 @@ impl LayeredSurface {
             crow_win32::dpi::to_dips(w, dpi),
             crow_win32::dpi::to_dips(h, dpi),
         );
-        let mut canvas = Canvas::new(&t.rt, &t.brush, t.id, size);
+        let mut canvas = Canvas::new(&t.rt, &t.brush, &t.bitmaps, size);
         // SAFETY: BeginDraw/EndDraw are paired because `f` cannot unwind.
         unsafe { t.rt.BeginDraw() };
         canvas.clear(Color::TRANSPARENT);

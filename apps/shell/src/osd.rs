@@ -224,6 +224,9 @@ impl WindowHandler for Osd {
                 win.kill_timer(TIMER_HIDE);
                 self.visible = false;
                 win.set_visible(false);
+                if let Some(s) = self.surface.take() {
+                    s.put_away();
+                }
                 Some(0)
             }
             WM_PAINT => {

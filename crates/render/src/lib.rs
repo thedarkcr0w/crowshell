@@ -7,9 +7,10 @@
 //!   [`LayeredSurface`] (a shaped, per-pixel translucent shell surface presented with
 //!   `UpdateLayeredWindow`), and [`Renderer::snapshot`] (offscreen, saved as PNG, so the UI can
 //!   be checked without a display).
-//! - Images are device-independent WIC bitmaps; each [`Image`] caches the Direct2D bitmap for
-//!   the target that last drew it and rebuilds it after device loss. WIC needs a COM apartment
-//!   on the thread (`crow_win32::com::init_sta`).
+//! - Images are device-independent WIC bitmaps; each target keeps the Direct2D copies of the
+//!   images it drew, for as long as both exist (dropping a hidden panel's surface frees them),
+//!   and makes them again after device loss. WIC needs a COM apartment on the thread
+//!   (`crow_win32::com::init_sta`).
 //!
 //! This is still the spike-level API. The retained-mode UI layer (review R3) will sit above it.
 
@@ -20,6 +21,8 @@ mod surface;
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 use windows::Win32::Foundation::E_NOINTERFACE;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -171,16 +174,23 @@ pub enum Frame {
     Empty,
 }
 
-/// Process-wide factories. Create one per UI thread and share it between surfaces.
-pub struct Renderer {
+/// The factories. All renderers of a thread share one set, kept as long as any of them lives:
+/// the software device behind each Direct2D factory costs several megabytes.
+pub struct Renderer(Rc<Factories>);
+
+struct Factories {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     /// `None` when COM is not initialized on this thread; images are then unavailable.
     wic: Option<IWICImagingFactory>,
 }
 
-impl Renderer {
-    pub fn new() -> Result<Self> {
+thread_local! {
+    static SHARED: RefCell<Weak<Factories>> = const { RefCell::new(Weak::new()) };
+}
+
+impl Factories {
+    fn new() -> Result<Self> {
         // SAFETY: plain factory creation with default options; the returned interfaces are
         // reference counted and released on drop.
         let d2d: ID2D1Factory =
@@ -192,9 +202,22 @@ impl Renderer {
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
         Ok(Self { d2d, dwrite, wic })
     }
+}
+
+impl Renderer {
+    pub fn new() -> Result<Self> {
+        let shared = SHARED.with(|s| s.borrow().upgrade());
+        // Made before COM was there: look for WIC again.
+        if let Some(f) = shared.filter(|f| f.wic.is_some()) {
+            return Ok(Self(f));
+        }
+        let f = Rc::new(Factories::new()?);
+        SHARED.with(|s| *s.borrow_mut() = Rc::downgrade(&f));
+        Ok(Self(f))
+    }
 
     fn wic(&self) -> Result<&IWICImagingFactory> {
-        self.wic.as_ref().ok_or_else(|| {
+        self.0.wic.as_ref().ok_or_else(|| {
             crow_win32::Error::new(E_NOINTERFACE, "WIC unavailable: no COM apartment")
         })
     }
@@ -212,7 +235,7 @@ impl Renderer {
         let locale = crow_win32::wide("");
         // SAFETY: both strings are NUL-terminated and outlive the call.
         let format = unsafe {
-            self.dwrite.CreateTextFormat(
+            self.0.dwrite.CreateTextFormat(
                 windows::core::PCWSTR(family.as_ptr()),
                 None,
                 weight,
@@ -236,7 +259,7 @@ impl Renderer {
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
-            let sign = self.dwrite.CreateEllipsisTrimmingSign(&format).ok();
+            let sign = self.0.dwrite.CreateEllipsisTrimmingSign(&format).ok();
             format.SetTrimming(&trimming, sign.as_ref())?;
         }
         Ok(TextStyle { format })
@@ -250,7 +273,7 @@ impl Renderer {
         // length asked for plus the terminator.
         unsafe {
             let mut fonts = None;
-            self.dwrite.GetSystemFontCollection(&mut fonts, false)?;
+            self.0.dwrite.GetSystemFontCollection(&mut fonts, false)?;
             let fonts = fonts.ok_or_else(crow_win32::Error::empty)?;
             for i in 0..fonts.GetFontFamilyCount() {
                 let family = fonts.GetFontFamily(i)?;
@@ -275,7 +298,8 @@ impl Renderer {
     pub fn measure_height(&self, text: &[u16], style: &TextStyle, width: f32) -> f32 {
         // SAFETY: `text` and the format are valid for the call; the layout is released on drop.
         let layout = unsafe {
-            self.dwrite
+            self.0
+                .dwrite
                 .CreateTextLayout(text, &style.format, width.max(1.0), 100_000.0)
         };
         let Ok(layout) = layout else { return 0.0 };
@@ -291,7 +315,8 @@ impl Renderer {
     pub fn measure(&self, text: &[u16], style: &TextStyle) -> f32 {
         // SAFETY: `text` and the format are valid for the call; the layout is released on drop.
         let layout = unsafe {
-            self.dwrite
+            self.0
+                .dwrite
                 .CreateTextLayout(text, &style.format, 100_000.0, 1_000.0)
         };
         let Ok(layout) = layout else { return 0.0 };
@@ -335,9 +360,8 @@ impl TextStyle {
     }
 }
 
-/// Unique id per render target, so images can tell whether their cached bitmap belongs to the
-/// target drawing them now.
-fn next_target_id() -> u64 {
+/// Unique id per image, for the targets' copies of it.
+fn next_image_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -349,14 +373,25 @@ fn premultiplied_bgra() -> D2D1_PIXEL_FORMAT {
     }
 }
 
-/// The per-image cache of the Direct2D copy, keyed by render target id.
-type BitmapCache = RefCell<Option<(u64, ID2D1Bitmap)>>;
+/// A render target's Direct2D copies of the images it drew, by image id, each with whether its
+/// image still exists.
+#[derive(Default)]
+struct Bitmaps(RefCell<HashMap<u64, (Weak<()>, ID2D1Bitmap)>>);
+
+impl Bitmaps {
+    /// Frees the copies of images that are gone. Called before each frame.
+    fn forget_dropped(&self) {
+        self.0
+            .borrow_mut()
+            .retain(|_, (image, _)| image.strong_count() > 0);
+    }
+}
 
 /// Drawing operations for one frame. Coordinates are DIPs.
 pub struct Canvas<'a> {
     rt: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
-    target_id: u64,
+    bitmaps: &'a Bitmaps,
     size: (f32, f32),
 }
 
@@ -364,13 +399,14 @@ impl<'a> Canvas<'a> {
     fn new(
         rt: &'a ID2D1RenderTarget,
         brush: &'a ID2D1SolidColorBrush,
-        target_id: u64,
+        bitmaps: &'a Bitmaps,
         size: (f32, f32),
     ) -> Self {
+        bitmaps.forget_dropped();
         Self {
             rt,
             brush,
-            target_id,
+            bitmaps,
             size,
         }
     }
@@ -598,10 +634,8 @@ impl<'a> Canvas<'a> {
     }
 
     fn bitmap(&self, img: &Image) -> Option<ID2D1Bitmap> {
-        let mut cache = img.cache.borrow_mut();
-        if let Some((id, b)) = cache.as_ref()
-            && *id == self.target_id
-        {
+        let mut bitmaps = self.bitmaps.0.borrow_mut();
+        if let Some((_, b)) = bitmaps.get(&img.id) {
             return Some(b.clone());
         }
         let props = D2D1_BITMAP_PROPERTIES {
@@ -611,7 +645,7 @@ impl<'a> Canvas<'a> {
         };
         // SAFETY: live target and WIC bitmap (premultiplied BGRA); `props` outlives the call.
         let b = unsafe { self.rt.CreateBitmapFromWicBitmap(&img.wic, Some(&props)) }.ok()?;
-        *cache = Some((self.target_id, b.clone()));
+        bitmaps.insert(img.id, (img.alive(), b.clone()));
         Some(b)
     }
 

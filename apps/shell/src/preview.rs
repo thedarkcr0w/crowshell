@@ -214,6 +214,9 @@ impl Preview {
         if self.visible {
             self.visible = false;
             win.set_visible(false);
+            if let Some(s) = self.surface.take() {
+                s.put_away();
+            }
             self.cards.clear();
             self.tracking = false;
         }

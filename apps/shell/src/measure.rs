@@ -114,6 +114,9 @@ pub fn step(app: &mut App, win: Win) {
         }
         // Each panel opens, then closes.
         s if s - 2 < PANELS.len() * 2 => {
+            if crate::debug() {
+                report(app, &format!("before panel step {}", s - 2));
+            }
             PANELS[(s - 2) / 2](app, win);
             STEP_MS
         }

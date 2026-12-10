@@ -114,6 +114,9 @@ impl Banner {
         self.shown = None;
         self.tracking = false;
         win.set_visible(false);
+        if let Some(s) = self.surface.take() {
+            s.put_away();
+        }
     }
 
     fn render(&mut self, win: Win) {

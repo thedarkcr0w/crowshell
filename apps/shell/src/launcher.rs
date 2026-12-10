@@ -1056,6 +1056,9 @@ impl Launcher {
             self.visible = false;
             self.pressed = None;
             win.set_visible(false);
+            if let Some(s) = self.surface.take() {
+                s.put_away();
+            }
         }
     }
 

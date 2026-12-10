@@ -265,6 +265,9 @@ impl Panel {
         if self.visible {
             self.visible = false;
             win.set_visible(false);
+            if let Some(s) = self.surface.take() {
+                s.put_away();
+            }
             // Thumbnails of items no longer in the history go.
             let history = self.history.borrow();
             self.thumbs.retain(|id, _| history.get(*id).is_some());

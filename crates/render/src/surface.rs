@@ -10,10 +10,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 
-use crate::{Backend, Canvas, Color, Frame, Renderer, Result, next_target_id, premultiplied_bgra};
+use crate::{Backend, Bitmaps, Canvas, Color, Frame, Renderer, Result, premultiplied_bgra};
 
 struct Target {
-    id: u64,
+    bitmaps: Bitmaps,
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     size: (u32, u32),
@@ -72,7 +72,7 @@ impl Surface {
             };
             // SAFETY: both property structs are initialized and outlive the call; the HWND
             // is our own live window.
-            let rt = unsafe { r.d2d.CreateHwndRenderTarget(&props, &hwnd_props)? };
+            let rt = unsafe { r.0.d2d.CreateHwndRenderTarget(&props, &hwnd_props)? };
             // SAFETY: `rt` is live. Grayscale text antialiasing is required on targets with
             // an alpha channel; ClearType assumes an opaque background.
             let brush = unsafe {
@@ -80,7 +80,7 @@ impl Surface {
                 rt.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?
             };
             self.target = Some(Target {
-                id: next_target_id(),
+                bitmaps: Bitmaps::default(),
                 rt,
                 brush,
                 size,
@@ -118,7 +118,7 @@ impl Surface {
             crow_win32::dpi::to_dips(w as i32, dpi),
             crow_win32::dpi::to_dips(h as i32, dpi),
         );
-        let mut canvas = Canvas::new(&t.rt, &t.brush, t.id, size);
+        let mut canvas = Canvas::new(&t.rt, &t.brush, &t.bitmaps, size);
         // SAFETY: live target; BeginDraw/EndDraw are paired because `f` cannot unwind.
         unsafe { t.rt.BeginDraw() };
         f(&mut canvas);

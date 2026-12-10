@@ -289,6 +289,9 @@ impl Panel {
         if self.visible {
             self.visible = false;
             win.set_visible(false);
+            if let Some(s) = self.surface.take() {
+                s.put_away();
+            }
             if let Some(to) = self.reply_to {
                 to.post(CLOSED, 0, 0);
             }
