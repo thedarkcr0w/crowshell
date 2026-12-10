@@ -42,6 +42,7 @@
 
 mod chrome;
 mod list;
+mod perf_details;
 mod perf_page;
 mod sampler;
 mod sensors;
@@ -99,6 +100,7 @@ enum Cmd {
     Efficiency,
     Tree,
     Logical,
+    Clocks,
     Copy,
     StartupSettings,
     OpenServices,
@@ -946,7 +948,12 @@ impl App {
                     self.model.status = Some(note);
                 }
             }
-            Cmd::Logical => self.model.perf.logical = !self.model.perf.logical,
+            Cmd::Logical => {
+                let p = &mut self.model.perf;
+                p.logical = p.clocks || !p.logical;
+                p.clocks = false;
+            }
+            Cmd::Clocks => self.model.perf.clocks = !self.model.perf.clocks,
             Cmd::Copy => {
                 let text = self.model.perf_summary();
                 self.model.status = Some(match crow_win32::clipboard::set_text(win, &text) {
@@ -1524,6 +1531,7 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
     }
     match std::env::var("CROWSHELL_SNAPSHOT_DEVICE").as_deref() {
         Ok("cores") => m.perf.logical = true,
+        Ok("clocks") => m.perf.clocks = true,
         Ok("latency") => m
             .sensors
             .click("", sensors::Hit::Tab(sensors::Tab::Latency)),

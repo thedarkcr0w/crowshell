@@ -77,6 +77,10 @@ struct Gpu {
     adapters: Vec<gpu::Adapter>,
     by_process: Option<Counter>,
     engines: Option<Counter>,
+    /// Readings so far, and what each card last sent and received over PCIe: the driver takes
+    /// 60 ms to measure it, so not at every reading.
+    n: u32,
+    pcie: HashMap<usize, (Option<u32>, Option<u32>)>,
     names: HashMap<u32, String>,
 }
 
@@ -156,6 +160,8 @@ impl Fast {
                     .flatten(),
                 nvml,
                 adapters,
+                n: 0,
+                pcie: HashMap::new(),
                 names: HashMap::new(),
             }
         });
@@ -522,11 +528,20 @@ impl Gpu {
             .into_iter();
         if let Some(n) = &self.nvml {
             for (i, card) in n.cards().enumerate() {
-                let Some(r) = n.read(i, true) else { continue };
+                let traffic = self.n.is_multiple_of(4);
+                let Some(mut r) = n.read(i, traffic) else {
+                    continue;
+                };
+                if traffic {
+                    self.pcie.insert(i, (r.pcie_tx, r.pcie_rx));
+                } else if let Some(p) = self.pcie.get(&i) {
+                    (r.pcie_tx, r.pcie_rx) = *p;
+                }
                 let k = nvidia_at.next().and_then(|k| wddm.get(k)).copied();
                 out.push(nvidia(i, card, &r, k.unwrap_or_default()));
             }
         }
+        self.n = self.n.wrapping_add(1);
         let engines: Vec<(String, f64)> = self.engines.map(|c| q.array(c)).unwrap_or_default();
         for (i, a) in self.adapters.iter().enumerate() {
             if a.vendor == NVIDIA && self.nvml.is_some() {

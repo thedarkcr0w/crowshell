@@ -160,7 +160,14 @@ impl Model {
                         glyph: '\u{E8A9}',
                         label: "Logical processors".into(),
                         enabled: !self.perf.cores.is_empty(),
-                        on: self.perf.logical,
+                        on: self.perf.logical && !self.perf.clocks,
+                    });
+                    v.push(Command {
+                        cmd: Cmd::Clocks,
+                        glyph: '\u{EC4A}',
+                        label: "Clocks".into(),
+                        enabled: true,
+                        on: self.perf.clocks,
                     });
                 }
                 v.push(Command {

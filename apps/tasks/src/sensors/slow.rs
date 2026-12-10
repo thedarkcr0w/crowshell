@@ -281,6 +281,14 @@ fn fixed(what: u32) -> Vec<Group> {
             };
             g.push(text(format!("L{} {kind}", c.level), cache_text(c)));
         }
+        let f = firmware::read();
+        g.push(text(
+            "Virtualization",
+            match &hypervisor {
+                Some(h) => format!("on, in use by {h}"),
+                None => if f.virtualization { "on" } else { "off" }.into(),
+            },
+        ));
         if let Some(m) = cpu::microcode() {
             g.push(text("Microcode", m));
         }
@@ -348,13 +356,6 @@ fn fixed(what: u32) -> Vec<Group> {
             Some(v) => text("TPM", v),
             None => text("TPM", "none found"),
         });
-        g.push(text(
-            "Virtualization",
-            match &hypervisor {
-                Some(h) => format!("on, in use by {h}"),
-                None => on(f.virtualization).into(),
-            },
-        ));
         if let Ok(w) = wmi::Wmi::connect(r"root\Microsoft\Windows\DeviceGuard")
             && let Ok(r) = w.query(
                 "SELECT VirtualizationBasedSecurityStatus FROM Win32_DeviceGuard",
