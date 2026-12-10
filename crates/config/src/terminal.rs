@@ -305,6 +305,12 @@ enum Section {
     Unknown,
 }
 
+/// Whether a line begins a section.
+fn begins(line: &str) -> bool {
+    let l = line.trim();
+    l.starts_with('[') && l.ends_with(']')
+}
+
 impl Terminal {
     pub const SIZE: u8 = 13;
     pub const SIZES: std::ops::RangeInclusive<u8> = 8..=32;
@@ -359,7 +365,7 @@ impl Terminal {
                 Section::Top => {
                     if !t.set(k, v) {
                         // Before the sections, where it was.
-                        let sections = t.unknown.iter().position(|u| u.starts_with('['));
+                        let sections = t.unknown.iter().position(|u| begins(u));
                         let at = sections.unwrap_or(t.unknown.len());
                         t.unknown.insert(at, line.into());
                     }
@@ -446,7 +452,7 @@ impl Terminal {
             self.handed.name(),
             self.marks,
         );
-        let top = self.unknown.iter().position(|l| l.starts_with('['));
+        let top = self.unknown.iter().position(|l| begins(l));
         let (top, sections) = self.unknown.split_at(top.unwrap_or(self.unknown.len()));
         for l in top {
             s.push_str(l);
