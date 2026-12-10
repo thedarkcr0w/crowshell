@@ -21,10 +21,11 @@
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
-    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+    DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TARGET_PREFERRED_MODE,
     DISPLAYCONFIG_TOPOLOGY_CLONE, DISPLAYCONFIG_TOPOLOGY_EXTEND, DISPLAYCONFIG_TOPOLOGY_EXTERNAL,
     DISPLAYCONFIG_TOPOLOGY_ID, DISPLAYCONFIG_TOPOLOGY_INTERNAL,
     DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
@@ -116,6 +117,9 @@ pub struct Output {
     pub current: Mode,
     pub orientation: Orientation,
     pub position: (i32, i32),
+    /// The size it is made for, as the desktop would see it: what there is may be larger, where
+    /// the graphics driver shrinks a bigger picture.
+    pub made_for: Option<(u32, u32)>,
     /// Every mode it offers at the current orientation, largest first, without duplicates.
     pub modes: Vec<Mode>,
     /// `None` when the display configuration does not answer for this display.
@@ -174,6 +178,7 @@ struct PathInfo {
     gdi: String,
     friendly: String,
     hdr: Option<Hdr>,
+    made_for: Option<(u32, u32)>,
 }
 
 fn active_paths() -> Vec<PathInfo> {
@@ -183,6 +188,7 @@ fn active_paths() -> Vec<PathInfo> {
             gdi: gdi_name(p),
             friendly: target_name(p).0,
             hdr: hdr_of(p),
+            made_for: made_for(p),
         })
         .collect()
 }
@@ -244,6 +250,19 @@ fn target_name(p: &DISPLAYCONFIG_PATH_INFO) -> (String, DISPLAYCONFIG_VIDEO_OUTP
         ),
         _ => (String::new(), p.targetInfo.outputTechnology),
     }
+}
+
+/// The mode a display asks for.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_target_preferred_mode>
+fn made_for(p: &DISPLAYCONFIG_PATH_INFO) -> Option<(u32, u32)> {
+    let mut mode = DISPLAYCONFIG_TARGET_PREFERRED_MODE::default();
+    mode.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
+    mode.header.size = size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>() as u32;
+    mode.header.adapterId = p.targetInfo.adapterId;
+    mode.header.id = p.targetInfo.id;
+    // SAFETY: a complete request packet of the size it states.
+    let said = unsafe { DisplayConfigGetDeviceInfo(&mut mode.header) } == 0;
+    (said && mode.width > 0 && mode.height > 0).then_some((mode.width, mode.height))
 }
 
 fn hdr_of(p: &DISPLAYCONFIG_PATH_INFO) -> Option<Hdr> {
@@ -465,6 +484,12 @@ pub fn outputs() -> Vec<Output> {
             position: (pos.x, pos.y),
             modes,
             hdr: path.and_then(|p| p.hdr),
+            made_for: path
+                .and_then(|p| p.made_for)
+                .map(|(w, h)| match orientation.rotated() {
+                    true => (h, w),
+                    false => (w, h),
+                }),
             scale: scale_at(pos.x, pos.y),
             device,
         });
@@ -661,6 +686,15 @@ pub fn rates_at(modes: &[Mode], width: u32, height: u32) -> Vec<u32> {
     v.sort_unstable_by(|a, b| b.cmp(a));
     v.dedup();
     v
+}
+
+impl Output {
+    /// The size to recommend: the one it is made for, or else the largest.
+    pub fn recommended(&self) -> Option<(u32, u32)> {
+        let all = sizes(&self.modes);
+        let own = self.made_for.filter(|s| all.contains(s));
+        own.or(all.first().copied())
+    }
 }
 
 /// Sizes offered, largest first.

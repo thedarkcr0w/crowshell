@@ -60,7 +60,7 @@ impl Slider {
     fn unit(self) -> &'static str {
         match self {
             Slider::Hue => "\u{B0}",
-            _ => " %",
+            _ => "%",
         }
     }
 
@@ -334,7 +334,8 @@ impl GlassPage {
 
     /// Buttons at the right of a row, from the right.
     fn buttons(card: Rect, n: usize) -> Vec<Rect> {
-        let w = 84.0;
+        // In a small window the text of the row gets its share.
+        let w = ((card.w - 58.0 - 16.0 - 120.0) / n as f32 - 8.0).clamp(60.0, 84.0);
         let x0 = card.right() - 16.0 - n as f32 * (w + 8.0) + 8.0;
         (0..n)
             .map(|i| Rect::new(x0 + i as f32 * (w + 8.0), card.y + 16.0, w, 32.0))
@@ -396,7 +397,8 @@ impl GlassPage {
 
     // --- drawing ----------------------------------------------------------------------------
 
-    fn row(&self, c: &mut Canvas<'_>, r: Rect, glyph: u16, title: &str, sub: &str) {
+    /// A row of `n` buttons.
+    fn row(&self, c: &mut Canvas<'_>, r: Rect, n: usize, glyph: u16, (title, sub): (&str, &str)) {
         c.fill_round_rect(r, 12.0, CARD);
         c.text(
             &[glyph],
@@ -404,7 +406,9 @@ impl GlassPage {
             Rect::new(r.x + 14.0, r.y, 32.0, r.h),
             TEXT,
         );
-        let line = |y: f32, h: f32| Rect::new(r.x + 58.0, r.y + y, r.w * 0.5, h);
+        let x = r.x + 58.0;
+        let w = (Self::buttons(r, n)[0].x - 10.0 - x).max(0.0);
+        let line = |y: f32, h: f32| Rect::new(x, r.y + y, w, h);
         c.text(&utf16(title), &self.title, line(12.0, 21.0), TEXT);
         c.text(&utf16(sub), &self.sub, line(33.0, 18.0), MUTED);
     }
@@ -542,6 +546,14 @@ impl Page for GlassPage {
         self.save()
     }
 
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        let Hit::Track(s) = self.places(area).get(hit)?.0 else {
+            return None;
+        };
+        self.set_value(s, self.value(s) + by * s.max());
+        Some(self.save())
+    }
+
     fn click(&mut self, hit: usize, _: Win) -> Note {
         // Where things are does not depend on the area, only which they are.
         let hit = self.places(Rect::new(0.0, 0.0, 800.0, 600.0)).get(hit)?.0;
@@ -610,11 +622,13 @@ impl Page for GlassPage {
         };
         let effect = EFFECTS.iter().find(|e| e.1 == self.s.glass_effect);
         let first = Self::card(area, 0.0, ROW_H);
-        self.row(c, first, 0xE81E, "Aero-glass", about);
+        self.row(c, first, 2, 0xE81E, ("Aero-glass", about));
         let second = Self::card(area, ROW_H + GAP, ROW_H);
-        self.row(c, second, 0xE790, "Effect", effect.map_or("", |e| e.2));
+        let about = effect.map_or("", |e| e.2);
+        self.row(c, second, EFFECTS.len(), 0xE790, ("Effect", about));
         let third = Self::card(area, 2.0 * (ROW_H + GAP), ROW_H);
-        self.row(c, third, 0xE7B3, "Tint", "Darker is easier to read");
+        let about = "Darker is easier to read";
+        self.row(c, third, TINTS.len(), 0xE7B3, ("Tint", about));
         for (h, r) in &places {
             let lit = hover == Some(*h);
             match *h {

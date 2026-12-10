@@ -9,11 +9,11 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Processor", "cpu cores threads", SEC_SYSTEM),
     ("Installed memory", "ram", SEC_SYSTEM),
     ("Graphics cards", "gpu video vram nvidia amd", SEC_SYSTEM),
-    ("PC specs", "specifications hardware copy dxdiag computer name", SEC_SYSTEM),
+    ("PC specs", "specifications hardware copy", SEC_SYSTEM),
     ("Motherboard and BIOS", "mainboard firmware", SEC_SYSTEM),
     ("Rename this PC", "computer name sysdm hostname description", SEC_COMPUTER),
     ("Workgroup or domain", "join network sysdm", SEC_COMPUTER),
-    ("Activation", "product key license id genuine slui", SEC_COMPUTER),
+    ("Activation", "product key license id genuine slui activate", SEC_COMPUTER),
     ("Visual effects", "performance options animations shadows best look speed", SEC_COMPUTER),
     ("Processor scheduling", "programs background services priority", SEC_COMPUTER),
     ("Virtual memory", "page file pagefile swap", SEC_COMPUTER),
@@ -26,59 +26,60 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Safe mode", "msconfig safe boot normal start", SEC_RECOVERY),
     ("Advanced startup", "recovery options winre repair usb", SEC_RECOVERY),
     ("UEFI firmware settings", "bios setup", SEC_RECOVERY),
-    ("Reset this PC", "reinstall fresh refresh", SEC_RECOVERY),
+    ("Reset this PC", "reinstall fresh refresh factory wipe", SEC_RECOVERY),
     ("Recovery drive", "usb stick rescue", SEC_RECOVERY),
     ("Memory test", "ram diagnostic mdsched", SEC_RECOVERY),
-    ("No internet", "network troubleshoot fix connection", SEC_TROUBLE),
+    ("No internet", "network troubleshoot fix connection connected", SEC_TROUBLE),
     ("No sound", "troubleshoot fix audio", SEC_TROUBLE),
-    ("Printer doesn't print", "troubleshoot fix queue spooler stuck", SEC_TROUBLE),
+    ("Nothing is printed", "printer doesn't print troubleshoot fix queue spooler stuck", SEC_TROUBLE),
     ("Damaged Windows files", "repair sfc scannow dism restorehealth", SEC_TROUBLE),
     ("Check a drive", "chkdsk scan errors disk", SEC_TROUBLE),
     ("Icon cache", "thumbnails wrong broken", SEC_TROUBLE),
-    ("Slow PC", "performance troubleshoot fast", SEC_TROUBLE),
-    ("PC helper", "ai assistant llama local chat help ask agent bot copilot question", SEC_AGENTS),
+    ("Slow PC", "performance troubleshoot fast speed up faster lag", SEC_TROUBLE),
+    ("PC helper", "ai assistant llama local chat help ask agent bot copilot question chatgpt", SEC_AGENTS),
     ("AI model", "llm llama qwen gemma download install language local gpu", SEC_AGENTS),
     ("AI on another PC", "ollama lm studio server network remote address find", SEC_AGENTS),
     ("Rate this PC", "wei winsat score benchmark performance windows experience index", SEC_RATING),
     ("Back up files", "copy save documents history versions sdclt", SEC_BACKUP),
     ("Restore files", "backup old version deleted get back", SEC_BACKUP),
     ("File History", "backup versions", SEC_BACKUP),
-    ("Resolution", "screen size pixels", SEC_DISPLAY),
-    ("Refresh rate", "hz hertz", SEC_DISPLAY),
+    ("Monitors", "displays screens", SEC_DISPLAY),
+    ("Resolution", "screen size pixels desk", SEC_DISPLAY),
+    ("Refresh rate", "hz hertz 60hz 120hz 144hz 165hz 240hz fps", SEC_DISPLAY),
     ("HDR", "high dynamic range auto", SEC_DISPLAY),
-    ("Main display", "primary monitor", SEC_DISPLAY),
-    ("Orientation", "rotate portrait landscape flip", SEC_DISPLAY),
-    ("Arrange displays", "monitors multiple second extend", SEC_DISPLAY),
-    ("Scale", "dpi text bigger zoom", SEC_DISPLAY),
-    ("Project", "duplicate mirror extend second screen tv win+p", SEC_DISPLAY),
+    ("Main display", "primary monitor screen", SEC_DISPLAY),
+    ("Orientation", "rotate portrait landscape flip screen", SEC_DISPLAY),
+    ("Arrange displays", "monitors multiple second extend screens", SEC_DISPLAY),
+    ("Scale", "dpi text bigger zoom scaling screen", SEC_DISPLAY),
+    ("Project", "duplicate mirror extend second screen tv win+p cast wireless", SEC_DISPLAY),
     ("Sharper text", "cleartype blurry", SEC_DISPLAY),
     ("Color profiles", "icc calibrate management", SEC_DISPLAY),
-    ("Brightness of the display", "dim monitor ddc contrast backlight darker lighter", SEC_DISPLAY),
+    ("Brightness of the display", "dim monitor ddc contrast backlight darker lighter screen monitor", SEC_DISPLAY),
     ("Calibrate the colors", "gamma contrast red green blue dccw calibration", SEC_DISPLAY),
     ("Identify displays", "which monitor number detect find", SEC_DISPLAY),
     ("About the display", "edid size inches connection nits", SEC_DISPLAY),
     ("When a display is unplugged", "monitor disconnected minimize windows remember location dock undock", SEC_DESKTOP),
     ("Pointer between displays", "cursor corners edges ease movement monitors deadzone", SEC_DESKTOP),
-    ("Night light", "blue warm eyes evening", SEC_NIGHT),
+    ("Night light", "blue warm eyes evening mode filter", SEC_NIGHT),
     ("Warmth", "color temperature", SEC_NIGHT),
-    ("Uninstall a program", "remove installed apps software add", SEC_APPS),
+    ("Uninstall a program", "remove installed apps software add appwiz delete programs", SEC_APPS),
     ("Store apps", "microsoft uwp packages remove", SEC_APPS),
     ("Modify or reset an app", "change repair msi store close end", SEC_APPS),
-    ("Turn Windows features on or off", "optional hyper-v sandbox wsl linux telnet smb net framework 3.5 iis", SEC_FEATURES),
+    ("Turn Windows features on or off", "optional hyper-v sandbox wsl linux telnet smb net framework 3.5 iis .net smb1 optionalfeatures", SEC_FEATURES),
     ("Optional features", "capabilities rsat openssh language pack add tools", SEC_FEATURES),
     ("Game Mode", "games fps xbox", SEC_GAMING),
     ("Graphics card of an app", "gpu preference high performance power saving", SEC_GAMING),
     ("Hardware-accelerated GPU scheduling", "hags graphics", SEC_GAMING),
     ("Game Bar", "xbox dvr recording clips capture background", SEC_GAMING),
-    ("Variable refresh rate", "vrr gsync freesync games", SEC_GAMING),
+    ("Variable refresh rate", "vrr gsync freesync games g-sync", SEC_GAMING),
     ("Auto HDR", "games windowed optimizations", SEC_GAMING),
     ("Older programs", "compatibility mode previous versions run as administrator xp vista windows 7 blurry dpi", SEC_OLD),
     ("Fullscreen optimizations", "borderless games compatibility", SEC_GAMING),
     ("Game recordings", "captures clips 60 fps audio voice mouse", SEC_GAMING),
     ("Video playback", "films enhance hdr stream lower resolution", SEC_GAMING),
     ("Add a startup program", "run sign-in delay", SEC_STARTUP),
-    ("Startup apps", "sign-in boot login autostart start by itself", SEC_STARTUP),
-    ("Default browser", "web http https link", SEC_DEFAULTS),
+    ("Startup apps", "sign-in boot login autostart start by itself programs", SEC_STARTUP),
+    ("Default browser", "web http https link chrome firefox edge brave", SEC_DEFAULTS),
     ("Default apps", "file type association open with pdf music photo", SEC_DEFAULTS),
     ("File types", "extension ending open with kind", SEC_DEFAULTS),
     ("Default terminal", "console programs open cmd powershell bat conhost windows", SEC_DEFAULTS),
@@ -91,7 +92,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Volume", "loud mute speakers headphones", SEC_SOUND),
     ("Output device", "speakers headphones audio", SEC_SOUND),
     ("Microphone", "input device recording mic", SEC_SOUND),
-    ("Volume mixer", "app volume", SEC_SOUND),
+    ("Volume mixer", "app volume mmsys", SEC_SOUND),
     ("Device for calls", "communications headset chat", SEC_SOUND),
     ("Sound format", "bit khz quality balance enhancements", SEC_SOUND),
     ("Balance", "left right speakers sound pan", SEC_SOUND),
@@ -101,9 +102,9 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Sounds during calls", "communications ducking lower other", SEC_SOUND),
     ("Spatial sound", "sonic atmos surround", SEC_SOUND),
     ("Themes", "aero luna glass look windows 7 xp save wallpaper sounds", SEC_THEMES),
-    ("Screen saver", "idle bubbles ribbons pipes aurora starfield password resume", SEC_SAVER),
+    ("Screen saver", "idle bubbles ribbons pipes aurora starfield password resume screensaver", SEC_SAVER),
     ("3D text", "clock flying time screen saver", SEC_SAVER),
-    ("Sound scheme", "windows sounds beep events chimes mute", SEC_SOUNDS),
+    ("Sound scheme", "windows sounds beep events chimes mute mmsys", SEC_SOUNDS),
     ("Sign-in sound", "startup logon welcome music", SEC_SOUNDS),
     ("Notification sound", "banner ding", SEC_SOUNDS),
     ("Do not disturb", "focus quiet silence banners", SEC_NOTES),
@@ -121,7 +122,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Keys that change the keyboard", "alt+shift ctrl+shift hotkey input language switch advanced", SEC_TYPING),
     ("Clipboard history", "copy paste win+v forget clear remember sync devices", SEC_TYPING),
     ("Emoji", "win+. symbols kaomoji", SEC_TYPING),
-    ("Pointer speed", "mouse sensitivity dpi cursor", SEC_INPUT),
+    ("Pointer speed", "mouse sensitivity dpi cursor main", SEC_INPUT),
     ("Rapid trigger", "keyboard mchose actuation snap tap socd dead zone hall magnetic", SEC_KEYBOARD),
     ("What keys do", "keyboard mchose remap rebind key fn layer", SEC_KEYBOARD),
     ("Mouse acceleration", "enhance pointer precision", SEC_INPUT),
@@ -137,7 +138,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Mouse pointer", "cursor size scheme inverted black color arrow hand", SEC_POINTERS),
     ("Pointer trail", "mouse tail shadow find ctrl hide typing", SEC_POINTERS),
     ("Bluetooth", "radio on off", SEC_BLUETOOTH),
-    ("Add a device", "pair pairing pin connect headset controller", SEC_BLUETOOTH),
+    ("Add a device", "pair pairing pin connect headset controller airpods earbuds headphones", SEC_BLUETOOTH),
     ("Remove a device", "unpair forget", SEC_BLUETOOTH),
     ("Printers", "print scanner queue default", SEC_PRINTERS),
     ("Add a printer", "network address shared driver install", SEC_PRINTERS),
@@ -149,8 +150,8 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("USB trouble", "notify errors connection weak charger slow charging", SEC_CAMERAS),
     ("Files by Bluetooth", "send receive fsquirt transfer phone", SEC_BLUETOOTH),
     ("Test a game controller", "gamepad joystick xbox vibration buttons joy.cpl", SEC_GAMEPADS),
-    ("AutoPlay", "usb drive card disc plugged in insert banner", SEC_AUTOPLAY),
-    ("Eject a drive", "safely remove hardware usb take out unplug", SEC_AUTOPLAY),
+    ("AutoPlay", "usb drive card disc plugged in insert banner cd dvd flash external stick", SEC_AUTOPLAY),
+    ("Eject a drive", "safely remove hardware usb take out unplug flash external stick", SEC_AUTOPLAY),
     ("Wi-Fi networks", "wireless internet connect wlan", SEC_WIFI),
     ("Forget a network", "wifi password saved known", SEC_WIFI),
     ("Hidden network", "wifi wireless name ssid join", SEC_WIFI),
@@ -172,7 +173,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Data usage", "traffic how much internet used", SEC_NETWORK),
     ("Find what is wrong", "network internet doesn't work troubleshoot diagnose", SEC_NETWORK),
     ("Reset the network", "winsock tcp ip stack", SEC_NETWORK),
-    ("Shared folders", "share smb nas files fsmgmt public folder", SEC_SHARING),
+    ("Shared folders", "share smb nas files fsmgmt public folder homegroup", SEC_SHARING),
     ("Network discovery", "found by other pcs visible file sharing", SEC_SHARING),
     ("Network drive", "map connect letter disconnect nas smb", SEC_SHARING),
     ("Other computers", "network neighborhood pcs lan", SEC_SHARING),
@@ -186,9 +187,9 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Broadband", "pppoe dial-up modem dsl isp phone book", SEC_VPN),
     ("Clear cookies", "internet options cache history web inetcpl", SEC_VPN),
     ("Power mode", "best performance efficiency balanced overlay faster", SEC_POWER),
-    ("Power plan", "balanced high performance ultimate", SEC_POWER),
-    ("Sleep", "screen off timeout hibernate", SEC_POWER),
-    ("Shut down or restart", "power off reboot sign out lock", SEC_POWER),
+    ("Power plan", "balanced high performance ultimate powercfg", SEC_POWER),
+    ("Sleep", "screen off timeout hibernate never awake hibernation", SEC_POWER),
+    ("Shut down or restart", "power off reboot sign out lock shutdown", SEC_POWER),
     ("Battery", "saver charge", SEC_POWER),
     ("Energy saver", "battery saver eco low power", SEC_POWER),
     ("Power button", "sleep key lid closing press", SEC_POWER),
@@ -232,7 +233,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Transparency effects", "see-through acrylic mica", SEC_PERSONAL),
     ("RGB lighting", "lights led color keyboard motherboard fans strip argb graphics card gpu", SEC_LIGHTING),
     ("Lighting effect", "rgb breathing rainbow wave solid brightness", SEC_LIGHTING),
-    ("Fan speed", "fans cooling rpm noise loud quiet control cooler pump case", SEC_FANS),
+    ("Fan speed", "fans cooling rpm noise loud quiet control cooler pump case overheating hot", SEC_FANS),
     ("Fan curve", "temperature fans heat hysteresis points graph", SEC_FANS),
     ("Fan groups", "front intake exhaust name rename fans", SEC_FANS),
     ("Aero-glass", "transparent glass blur clear frosted see-through windows 7", SEC_GLASS),
@@ -243,7 +244,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Filter Keys", "accessibility keyboard", SEC_ACCESS),
     ("Toggle Keys", "caps lock sound", SEC_ACCESS),
     ("Animations", "motion effects", SEC_ACCESS),
-    ("Text size", "bigger larger letters", SEC_ACCESS),
+    ("Text size", "bigger larger letters small", SEC_ACCESS),
     ("Magnifier", "zoom larger screen", SEC_ACCESS),
     ("Narrator", "screen reader speak read aloud", SEC_ACCESS),
     ("On-screen keyboard", "touch type mouse osk", SEC_ACCESS),
@@ -258,13 +259,14 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Text cursor", "caret thick width blink", SEC_ACCESS),
     ("Focus border", "frame keyboard visible", SEC_ACCESS),
     ("Flash instead of a sound", "visual bell sound sentry deaf hearing captions", SEC_ACCESS),
-    ("Print Screen", "screenshot key snipping", SEC_ACCESS),
-    ("Show the screenshot afterwards", "snip card editor crop draw thumbnail", SEC_ACCESS),
+    ("Print Screen", "screenshot key snipping snip tool", SEC_ACCESS),
+    ("Show the screenshot afterwards", "snip card editor crop draw thumbnail snipping tool", SEC_ACCESS),
     ("Character map", "special characters symbols charmap", SEC_ACCESS),
     ("Voices", "text to speech read aloud narrator david zira", SEC_SPEECH),
     ("Speech recognition", "dictation voice typing languages", SEC_SPEECH),
+    ("PIN", "sign-in password hello number", SEC_ACCOUNT),
     ("Your account", "user profile name picture", SEC_ACCOUNT),
-    ("Change password", "sign-in options pin hello", SEC_ACCOUNT),
+    ("Change password", "sign-in options pin hello password login", SEC_ACCOUNT),
     ("Account picture", "photo avatar user tile", SEC_ACCOUNT),
     ("Restart apps after signing in", "open again reopen", SEC_ACCOUNT),
     ("Dynamic lock", "walk away phone leave bluetooth", SEC_ACCOUNT),
@@ -272,20 +274,20 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Windows Hello", "face fingerprint pin biometrics security key picture password", SEC_ACCOUNT),
     ("Work or school", "azure entra mdm join organization", SEC_ACCOUNT),
     ("Lock, switch user or sign out", "log off logout wake password", SEC_ACCOUNT),
-    ("Other people", "users add family groups netplwiz lusrmgr accounts", SEC_USERS),
-    ("Add a user", "account new person standard administrator remove", SEC_USERS),
+    ("Other people", "users add family groups netplwiz lusrmgr accounts administrator admin parental kids children guest", SEC_USERS),
+    ("Add a user", "account new person standard administrator remove admin guest", SEC_USERS),
     ("Credential manager", "saved passwords keymgr server network drive", SEC_PASSWORDS),
     ("Passkeys", "fido webauthn hello websites sign in without password", SEC_PASSWORDS),
     ("Certificates", "trusted root authorities certmgr", SEC_PASSWORDS),
     ("Time zone", "clock region", SEC_TIME),
     ("Daylight saving", "summer time clock", SEC_TIME),
-    ("Set the clock", "time date change sync internet", SEC_TIME),
+    ("Set the clock", "time date change sync internet timedate", SEC_TIME),
     ("Time server", "ntp internet synchronize clock automatically", SEC_TIME),
-    ("Language", "display locale", SEC_REGION),
+    ("Language", "display locale intl translate", SEC_REGION),
     ("Region", "country locale", SEC_REGION),
     ("Keyboard layout", "language input add qwerty qwertz azerty", SEC_REGION),
     ("Date format", "short long day month year order", SEC_REGION),
-    ("Time format", "12 24 hour clock am pm", SEC_REGION),
+    ("Time format", "12 24 hour clock am pm timedate", SEC_REGION),
     ("First day of the week", "monday sunday calendar", SEC_REGION),
     ("Number format", "decimal comma point thousands metric", SEC_REGION),
     ("Currency", "money symbol dollar euro negative", SEC_REGION),
@@ -329,7 +331,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("sudo", "administrator elevate command", SEC_DEVELOPER),
     ("Default terminal", "console host command prompt powershell windows terminal", SEC_DEVELOPER),
     ("PowerShell scripts", "execution policy remotesigned ps1 unsigned", SEC_DEVELOPER),
-    ("File endings", "extensions hidden files show explorer open save", SEC_DEVELOPER),
+    ("File endings", "extensions hidden files show explorer open save folder options", SEC_DEVELOPER),
     ("End task", "kill app dock taskbar right-click not responding", SEC_DEVELOPER),
     ("Control Panel", "administrative tools all tasks god mode", SEC_TOOLS),
     ("Device Manager", "hardware drivers devmgmt", SEC_TOOLS),
@@ -345,7 +347,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("ODBC", "data sources odbcad32 database", SEC_TOOLS),
     ("iSCSI", "initiator storage network", SEC_TOOLS),
     ("Phone and modem", "dialing rules telephon", SEC_TOOLS),
-    ("Password reset disk", "forgotten usb rescue", SEC_TOOLS),
+    ("Disk for a forgotten password", "reset usb rescue", SEC_TOOLS),
     ("Encrypted files", "efs certificate rekeywiz backup keys", SEC_TOOLS),
     ("Offline files", "sync center work folders mobsync", SEC_TOOLS),
     ("Steps recorder", "psr problem record", SEC_TOOLS),
@@ -388,7 +390,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Window previews", "dock thumbnails hover", SEC_DOCK),
     ("Tooltips", "dock hover", SEC_DOCK),
     ("PC info in the dock", "cpu ram gpu load monitor", SEC_DOCK),
-    ("Windows key", "start launcher", SEC_DOCK),
+    ("Windows key", "start launcher hotkeys shortcuts", SEC_DOCK),
     (
         "Progress and badges on icons",
         "taskbar download copying unread overlay thumbnail buttons",
@@ -434,44 +436,132 @@ pub struct Found {
     pub section: usize,
 }
 
+/// Found inside a word, not at its start.
+const INSIDE: usize = 10;
+
 /// How well `word` fits `text` (lowercase): 0 is best; `None` not at all.
 fn fit(text: &str, word: &str) -> Option<usize> {
     if text.starts_with(word) {
         return Some(0);
     }
-    if text
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| w.starts_with(word))
-    {
+    let mut words = text.split(|c: char| !c.is_alphanumeric());
+    // "wifi" is Wi-Fi.
+    if words.any(|w| w.starts_with(word)) || text.replace('-', "").starts_with(word) {
         return Some(1);
     }
-    // Inside a word only when there is enough of it to mean something.
-    (word.chars().count() >= 3 && text.contains(word)).then_some(3)
+    // Inside a word only when there is enough of it to mean something: "ram" is no program.
+    (word.chars().count() >= 4 && text.contains(word)).then_some(INSIDE)
 }
 
-/// What fits every word of `query`, best first.
+/// How well `word` fits a thing of so many names: its title, other words for it, its section.
+fn score(title: &str, more: &str, section: &str, word: &str) -> Option<usize> {
+    let others = || match more.split(' ').any(|w| w == word) {
+        true => Some(2), // it is what people call it
+        false => fit(more, word).map(|n| n + 4),
+    };
+    fit(title, word)
+        .or_else(others)
+        .or_else(|| fit(section, word).map(|n| n + 8))
+}
+
+/// As [`score`], for a word that fits nothing as it is: "monitors", "bluetoth".
+fn roughly(title: &str, more: &str, section: &str, word: &str) -> Option<usize> {
+    if let Some(n) = score(title, more, section, word) {
+        return Some(n);
+    }
+    if let Some(one) = word.strip_suffix('s').filter(|w| w.len() > 2) {
+        return score(title, more, section, one);
+    }
+    let near = |text: &str| {
+        let mut words = text.split(|c: char| !c.is_alphanumeric());
+        word.chars().count() >= 5 && words.any(|w| misspelled(w, word))
+    };
+    if near(title) {
+        return Some(INSIDE);
+    }
+    (near(more) || near(section)).then_some(2 * INSIDE)
+}
+
+/// Whether `word` is how one types `right` with one letter wrong, missing, too many or in
+/// another's place.
+fn misspelled(right: &str, word: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (right.chars().collect(), word.chars().collect());
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[start..], &b[start..]);
+    let rest = |x: &[char], n: usize| x.get(n..).unwrap_or_default().to_vec();
+    rest(a, 1) == rest(b, 1)
+        || rest(a, 1) == b
+        || rest(b, 1) == a
+        || a.len() > 1 && b.len() > 1 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..]
+}
+
+/// What fits every word of `query`, best first; where nothing does, what fits some.
 pub fn find(query: &str) -> Vec<Found> {
     let query = query.to_lowercase();
-    let words: Vec<&str> = query.split_whitespace().collect();
+    // "ncpa.cpl" and "devmgmt.msc" are known by their names.
+    let words: Vec<&str> = query
+        .split_whitespace()
+        .map(|w| {
+            let end = [".cpl", ".msc", ".exe"]
+                .iter()
+                .find_map(|e| w.strip_suffix(e));
+            end.filter(|w| !w.is_empty()).unwrap_or(w)
+        })
+        .collect();
     if words.is_empty() {
         return Vec::new();
     }
-    let score = |title: &str, more: &str, section: &str| -> Option<usize> {
-        let (title, section) = (title.to_lowercase(), section.to_lowercase());
-        let each = |w: &&str| {
-            fit(&title, w)
-                .or_else(|| fit(more, w).map(|n| n + 4))
-                .or_else(|| fit(&section, w).map(|n| n + 8))
-        };
+    let found = matching(query.trim(), |title, more, section| {
+        let each = |w: &&str| score(title, more, section, w);
         words.iter().map(each).sum()
+    });
+    if !found.is_empty() {
+        return found;
+    }
+    // Words that say little are not worth a find of their own.
+    const LITTLE: [&str; 24] = [
+        "the", "my", "to", "of", "is", "in", "on", "off", "it", "do", "how", "too", "for", "and",
+        "can", "turn", "change", "set", "make", "get", "why", "not", "want", "pc",
+    ];
+    let words: Vec<&str> = words
+        .into_iter()
+        .filter(|w| w.chars().count() > 1 && !LITTLE.contains(w))
+        .collect();
+    let best = |all: bool| {
+        let mut f = matching(query.trim(), |title, more, section| {
+            let fits: Vec<_> = words
+                .iter()
+                .filter_map(|w| roughly(title, more, section, w))
+                // One of several has to be what it is about.
+                .filter(|n| all || *n < 5)
+                .collect();
+            let missing = words.len() - fits.len();
+            let some = !fits.is_empty() && (missing == 0 || !all);
+            some.then(|| missing * 100 + fits.iter().sum::<usize>())
+        });
+        f.truncate(MOST_OF_WINDOWS);
+        f
     };
-    let sections = SECTIONS
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (_, name))| score(name, "", "").map(|n| (n, *name, i)));
-    let things = THINGS
-        .iter()
-        .filter_map(|(t, more, i)| score(t, more, SECTIONS[*i].1).map(|n| (n, *t, *i)));
+    Some(best(true))
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| best(false))
+}
+
+/// What `score` likes, best first. It is asked with a title, other words and a section, all
+/// lowercase.
+fn matching(query: &str, score: impl Fn(&str, &str, &str) -> Option<usize>) -> Vec<Found> {
+    let sections = SECTIONS.iter().enumerate().filter_map(|(i, (_, name))| {
+        let n = score(&name.to_lowercase(), "", "")?;
+        // Any word of a section's name is as good as its first.
+        Some((if n == 1 { 0 } else { n }, *name, i))
+    });
+    let things = THINGS.iter().filter_map(|(t, more, i)| {
+        let section = SECTIONS[*i].1.to_lowercase();
+        score(&t.to_lowercase(), more, &section).map(|n| (n, *t, *i))
+    });
     let mut all: Vec<_> = sections.chain(things).collect();
     all.sort_by_key(|(n, _, _)| *n); // stable: sections first among equals
     // What Windows calls it comes last, the exact name first.
@@ -484,8 +574,11 @@ pub fn find(query: &str) -> Vec<Found> {
     let mut windows: Vec<_> = names
         .chain(tasks)
         .filter_map(|(title, more, i)| {
-            let same = title.to_lowercase() == query.trim();
-            let n = if same { 0 } else { 1 + score(title, more, "")? };
+            let lower = title.to_lowercase();
+            let n = match lower == query {
+                true => 0,
+                false => 1 + score(&lower, more, "")?,
+            };
             Some((n, title, i))
         })
         .collect();
@@ -519,7 +612,7 @@ mod tests {
         assert_eq!(first("hz"), Some(("Refresh rate", SEC_DISPLAY)));
         assert_eq!(first("wallp"), Some(("Wallpaper", SEC_PERSONAL)));
         assert_eq!(first("rotate wall").map(|f| f.1), Some(SEC_PERSONAL));
-        assert_eq!(first("glass"), Some(("Glass tint", SEC_GLASS)));
+        assert_eq!(first("glass"), Some(("Aero-glass", SEC_GLASS)));
         assert!(find("night").iter().all(|f| f.section == SEC_NIGHT));
         // The section and its entry are the same thing: listed once.
         let named = find("night")
@@ -608,6 +701,45 @@ mod tests {
         ] {
             assert!(find(q).iter().any(|f| f.section == section), "{q}");
             assert_eq!(first(q).map(|f| f.1), Some(section), "{q}: {:?}", first(q));
+        }
+    }
+
+    #[test]
+    fn finds_what_people_type() {
+        for (q, section) in [
+            ("ram", SEC_SYSTEM), // not "programs"
+            ("wifi", SEC_WIFI),
+            ("monitor", SEC_DISPLAY),
+            ("monitors", SEC_DISPLAY),
+            ("2 monitors", SEC_DISPLAY),
+            ("password", SEC_PASSWORDS),
+            ("printer", SEC_PRINTERS),
+            ("screensaver", SEC_SAVER),
+            ("factory reset", SEC_RECOVERY),
+            ("never sleep", SEC_POWER),
+            ("text too small", SEC_ACCESS),
+            ("startup programs", SEC_STARTUP),
+            ("pc name", SEC_COMPUTER),
+            ("pin", SEC_ACCOUNT),
+            ("ncpa.cpl", SEC_NETWORK),
+            ("devmgmt.msc", SEC_TOOLS),
+            // Typed wrong.
+            ("bluetoth", SEC_BLUETOOTH),
+            ("blutooth", SEC_BLUETOOTH),
+            ("wallpapper", SEC_PERSONAL),
+        ] {
+            assert_eq!(first(q).map(|f| f.1), Some(section), "{q}: {:?}", first(q));
+        }
+        assert!(find("xyzzy plugh").is_empty());
+    }
+
+    #[test]
+    fn knows_what_is_misspelled() {
+        for w in ["sond", "soundd", "sounf", "osund", "sound"] {
+            assert!(misspelled("sound", w), "{w}");
+        }
+        for w in ["son", "sonud2", "ground", "", "sonnd2"] {
+            assert!(!misspelled("sound", w), "{w}");
         }
     }
 }

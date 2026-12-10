@@ -31,13 +31,25 @@ pub struct Command {
 }
 
 impl Model {
-    pub fn nav_w(&self) -> f32 {
-        if self.nav_open { NAV_OPEN } else { NAV_CLOSED }
+    /// Whether the navigation shows its words, in a window so wide: one with little room
+    /// keeps them away until they are asked for.
+    pub fn nav_shown(&self, width: f32) -> bool {
+        match width < crate::NARROW {
+            true => self.nav_open_narrow,
+            false => self.nav_open,
+        }
+    }
+
+    pub fn nav_w(&self, width: f32) -> f32 {
+        match self.nav_shown(width) {
+            true => NAV_OPEN,
+            false => NAV_CLOSED,
+        }
     }
 
     /// The content layer right of the navigation.
     pub fn content(&self, size: (f32, f32)) -> Rect {
-        let x = self.nav_w();
+        let x = self.nav_w(size.0);
         Rect::new(
             x,
             TITLE_H,
@@ -83,7 +95,7 @@ impl Model {
 
     /// Navigation items: the pages, then Settings at the bottom.
     pub fn nav_rects(&self, size: (f32, f32)) -> Vec<(Page, Rect)> {
-        let w = self.nav_w() - 8.0;
+        let w = self.nav_w(size.0) - 8.0;
         let mut out: Vec<(Page, Rect)> = Page::NAV
             .iter()
             .enumerate()
@@ -235,7 +247,9 @@ impl Model {
             .find(|(c, _)| c.cmd == Cmd::Run)
             .map(|(_, r)| r)?;
         let w = 440.0;
-        let x = (anchor.x).min(size.0 - w - 12.0).max(self.nav_w() + 8.0);
+        let x = (anchor.x)
+            .min(size.0 - w - 12.0)
+            .max(self.nav_w(size.0) + 8.0);
         Some(Rect::new(x, anchor.bottom() + 6.0, w, 170.0))
     }
 
@@ -281,7 +295,7 @@ impl Model {
             }
             return None;
         }
-        if x < self.nav_w() {
+        if x < self.nav_w(size.0) {
             if Self::hamburger_rect().contains(x, y) {
                 return Some(Hit::Hamburger);
             }
@@ -392,7 +406,7 @@ impl Model {
             }
             let gr = Rect::new(r.x, r.y, NAV_CLOSED - 8.0, r.h);
             c.text(&utf16(&p.glyph().to_string()), &st.glyph_nav, gr, TEXT);
-            if self.nav_open {
+            if self.nav_shown(size.0) {
                 c.text(
                     &utf16(p.title()),
                     &st.nav,
@@ -463,7 +477,10 @@ impl Model {
                 .as_ref()
                 .map(|v| v.footer())
                 .unwrap_or_default(),
-            Page::AppHistory => "CPU time and disk totals since each process started. Windows' own app history database has no public API, so it is not read.".into(),
+            Page::AppHistory => {
+                "CPU time and disk use since each program started; Windows' own history isn't read"
+                    .into()
+            }
             Page::Settings => String::new(),
             Page::Sensors => self.sensors.summary(),
             _ => {

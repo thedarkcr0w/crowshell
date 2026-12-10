@@ -358,7 +358,7 @@ impl AgentsPage {
         let part = p.done as f32 / p.total as f32;
         row.slider(Slider {
             meter: true,
-            ..Slider::new(part, format!("{} %", p.percent()), usize::MAX)
+            ..Slider::new(part, format!("{}%", p.percent()), usize::MAX)
         })
     }
 
@@ -624,7 +624,9 @@ impl AgentsPage {
                 .take(5)
                 .enumerate()
                 .map(|(i, d)| {
-                    let label = format!("{}: {}", d.letter, size_text(d.free));
+                    // As Storage and Files count it.
+                    let free = crate::storage_page::size_text(d.free);
+                    let label = format!("{}: {free}", d.letter);
                     choice(label, on_drive(&folder, d.letter), DRIVE + i)
                 })
                 .collect();

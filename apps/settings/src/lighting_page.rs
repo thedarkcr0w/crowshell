@@ -20,7 +20,7 @@ use crow_win32::signal::{Signal, wait_any};
 use crow_win32::{Win, lamparray};
 
 use crate::lighting_pictures::{bulb, picture};
-use crate::page::{Note, Page, READY};
+use crate::page::{Note, Page, READY, Stop};
 
 const PAD: f32 = 18.0;
 const GAP: f32 = 8.0;
@@ -609,7 +609,7 @@ impl LightingPage {
                 };
                 let text = Rect::new(r.x, r.y - 28.0, r.w, 20.0);
                 c.text(&utf16(label), &self.st.label, text, MUTED);
-                c.text(&utf16(&format!("{v} %")), &self.st.value, text, TEXT);
+                c.text(&utf16(&format!("{v}%")), &self.st.value, text, TEXT);
                 c.fill_round_rect(r, 3.0, Color::rgba(255, 255, 255, 0.14));
                 let x = r.x + f32::from(v) / 100.0 * r.w;
                 let dim = scope == 0 && !self.config.on;
@@ -711,7 +711,13 @@ impl Page for LightingPage {
     }
 
     fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
-        let mut found = None;
+        let all = self.stops(area);
+        let found = all.iter().rfind(|(_, r)| r.contains(x, y));
+        found.map(|f| f.0)
+    }
+
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let mut found = Vec::new();
         self.lay_out(area, &mut |part, r| {
             let (id, dx, dy) = match part {
                 Part::Button(id, ..) | Part::Swatch(id, _) => (id, 0.0, 0.0),
@@ -729,10 +735,7 @@ impl Page for LightingPage {
                 }
                 _ => return,
             };
-            let grown = Rect::new(r.x - dx, r.y - dy, r.w + 2.0 * dx, r.h + 2.0 * dy);
-            if grown.contains(x, y) {
-                found = Some(id);
-            }
+            found.push((id, r.inset(-dx, -dy)));
         });
         found
     }

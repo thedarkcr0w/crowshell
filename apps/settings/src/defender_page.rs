@@ -160,6 +160,17 @@ fn severity(n: u32) -> &'static str {
     }
 }
 
+/// The day of "12/4/2026 6:58:40 PM (UTC)", as Defender writes it.
+fn put_away(when: &str) -> &str {
+    let day = when.split(' ').next().unwrap_or_default();
+    let parts: Vec<&str> = day.split(['/', '.', '-']).collect();
+    let number = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    match parts.len() == 3 && parts.iter().all(number) {
+        true => day,
+        false => when,
+    }
+}
+
 fn became(b: Became) -> (&'static str, Tone) {
     match b {
         Became::Found => ("Nothing was done about it yet", Tone::Danger),
@@ -489,9 +500,13 @@ impl DefenderPage {
                 rows.push(Row::new('\u{E7B8}', "The quarantine is empty", ""));
             }
             Some(v) => rows.extend(v.iter().enumerate().map(|(i, q)| {
-                Row::new('\u{E7B8}', &q.name, format!("Put away {}", q.when))
-                    .detail(&q.place)
-                    .with(vec![self.armed.button("Put it back", RESTORE + i)])
+                Row::new(
+                    '\u{E7B8}',
+                    &q.name,
+                    format!("Put away {}", put_away(&q.when)),
+                )
+                .detail(&q.place)
+                .with(vec![self.armed.button("Put it back", RESTORE + i)])
             })),
         }
         rows
@@ -818,6 +833,15 @@ impl Source for DefenderPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_day_it_was_put_away() {
+        assert_eq!(put_away("12/4/2026 6:58:40 PM (UTC)"), "12/4/2026");
+        assert_eq!(put_away("04.12.2026 18:58:40 (UTC)"), "04.12.2026");
+        for other in ["", "4. 12. 2026 18:58 (UTC)", "yesterday at 3"] {
+            assert_eq!(put_away(other), other);
+        }
+    }
 
     #[test]
     fn says_how_well_it_does() {

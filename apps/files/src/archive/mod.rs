@@ -1252,7 +1252,7 @@ mod tests {
                 for e in i.list(inner).unwrap_or_default() {
                     assert!(e.path.starts_with(&p));
                 }
-                i.find(inner, &["a".into()], 10);
+                i.find(inner, &crate::query::Query::new("a"), 10);
             }
             let to = d.0.join("to");
             let _ = std::fs::remove_dir_all(&to);

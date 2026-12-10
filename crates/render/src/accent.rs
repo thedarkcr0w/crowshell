@@ -16,10 +16,11 @@ const fn pack((r, g, b): (u8, u8, u8)) -> u32 {
     (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
-/// Dark enough for white text on it, and light enough to be seen on what is dark.
+/// Dark enough for white text on it, and light enough to be seen on the dark of a window: a
+/// switch that is on, a slider, the frame of what is typed in.
 fn readable((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
     const MOST: f32 = 168.0;
-    const LEAST: f32 = 64.0;
+    const LEAST: f32 = 80.0;
     let light = 0.30 * f32::from(r) + 0.59 * f32::from(g) + 0.11 * f32::from(b);
     let dim = (MOST / light.max(1.0)).min(1.0);
     let lift = ((LEAST - light) / (255.0 - light)).max(0.0);
@@ -50,12 +51,12 @@ mod tests {
     fn constants_follow_it() {
         const HALF: Color = Color::accent(1.0).with_alpha(0.5);
         assert_eq!(HALF.resolved(), Color::rgba(10, 132, 255, 0.5));
-        set(Some((200, 10, 20)));
-        assert_eq!(HALF.resolved(), Color::rgba(200, 10, 20, 0.5));
-        assert_eq!(get(), (200, 10, 20));
+        set(Some((235, 61, 61)));
+        assert_eq!(HALF.resolved(), Color::rgba(235, 61, 61, 0.5));
+        assert_eq!(get(), (235, 61, 61));
         let white = Color::rgba(255, 255, 255, 1.0);
         let mixed = HALF.over(white);
-        assert!(mixed.r > 0.85 && mixed.g < 0.6 && mixed.a == 1.0);
+        assert!(mixed.r > 0.85 && mixed.g < 0.7 && mixed.a == 1.0);
         // White text is read on any.
         set(Some((255, 255, 0)));
         assert!(get().0 < 200);
@@ -65,6 +66,11 @@ mod tests {
             let (r, g, b) = get();
             assert!(u32::from(r) + u32::from(g) + u32::from(b) > 150, "{dark:?}");
         }
+        // And none is lost in the dark.
+        set(Some((0, 0, 0)));
+        assert!(get().0 > 70 && get().0 == get().2);
+        set(Some((0, 0, 255)));
+        assert!(get().2 == 255 && get().0 < 90);
         set(None);
         assert_eq!(get(), DEFAULT);
         assert_eq!(white.resolved(), white);

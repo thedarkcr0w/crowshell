@@ -11,7 +11,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
 use crow_win32::updates::{self, Done, Installed, Kind, Outcome, Past, Pending, Status, Step};
-use crow_win32::{Win, elevated, session};
+use crow_win32::{Win, clock, elevated, session};
 
 use crate::elevate;
 use crate::page::{Armed, Group, Note, Row, Source, Tone, Worker, button, primary};
@@ -299,7 +299,8 @@ impl UpdatePage {
                 .tone(Tone::Warning),
             );
         }
-        if let Some(until) = s.paused.as_deref().and_then(put_off) {
+        if let Some((y, m, d)) = s.paused.as_deref().and_then(put_off) {
+            let until = String::from_utf16_lossy(&clock::date(y, m, d).date_short());
             rows.push(
                 Row::new(
                     '\u{E769}',
@@ -327,9 +328,13 @@ impl UpdatePage {
             );
         }
         if let Some((from, to)) = s.active {
+            let hour = |h: u32| {
+                let at = clock::at(2026, 1, 1, (h % 24) as u16, 0);
+                String::from_utf16_lossy(&at.time_short())
+            };
             rows.push(Row::new(
                 '\u{E823}',
-                format!("No restart from {from}:00 to {to}:00"),
+                format!("No restart from {} to {}", hour(from), hour(to)),
                 "Windows doesn't restart by itself then. Only its own page changes the hours.",
             ));
         }
@@ -369,18 +374,29 @@ fn read_status() -> Msg {
 }
 
 fn day(t: u64) -> String {
-    crow_win32::clock::from_file_time(t)
+    clock::from_file_time(t)
         .map(|t| String::from_utf16_lossy(&t.date_short()))
         .unwrap_or_default()
 }
 
+/// The name of an app of the Store, which Windows gives with its number:
+/// "9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2".
+pub fn of_store(title: &str) -> Option<&str> {
+    let (id, name) = title.split_once('-')?;
+    let part = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit();
+    (id.len() == 12 && id.bytes().all(part)).then_some(name)
+}
+
 /// The day of "2077-01-01T10:38:56Z", when it has not come yet.
-fn put_off(until: &str) -> Option<String> {
+fn put_off(until: &str) -> Option<(u16, u16, u16)> {
     let mut parts = until.get(..10)?.split('-').map(|p| p.parse::<u16>().ok());
     let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
-    let now = crow_win32::clock::now();
+    let now = clock::now();
     let today = (now.year(), now.month(), now.day());
-    ((y, m, d) > (today.0, today.1, today.2)).then(|| format!("{y}-{m:02}-{d:02}"))
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    ((y, m, d) > (today.0, today.1, today.2)).then_some((y, m, d))
 }
 
 /// What `--elevated other-products on|off` does.
@@ -507,7 +523,8 @@ fn history_row(p: &Past) -> Row {
         Outcome::Cancelled => ('\u{E711}', "Cancelled", Tone::Plain),
         Outcome::Other => ('\u{E7BA}', "Finished with notes", Tone::Warning),
     };
-    Row::new(glyph, &p.title, format!("{result} \u{B7} {date}")).tone(tone)
+    let title = of_store(&p.title).unwrap_or(&p.title);
+    Row::new(glyph, title, format!("{result} \u{B7} {date}")).tone(tone)
 }
 
 // --- Installing, elevated ---------------------------------------------------------------------
@@ -594,12 +611,23 @@ mod tests {
     }
 
     #[test]
+    fn apps_of_the_store_have_names() {
+        assert_eq!(of_store("9NRZT3Q9R3DL-Made.Up.2"), Some("Made.Up.2"));
+        for other in [
+            "2026-12 Cumulative Update",
+            "KB5094126",
+            "",
+            "9nrzt3q9r3dl-x",
+        ] {
+            assert_eq!(of_store(other), None);
+        }
+    }
+
+    #[test]
     fn put_off_until_when() {
-        assert_eq!(
-            put_off("2999-03-01T10:38:56Z").as_deref(),
-            Some("2999-03-01")
-        );
+        assert_eq!(put_off("2999-03-01T10:38:56Z"), Some((2999, 3, 1)));
         assert_eq!(put_off("2019-03-01T10:38:56Z"), None);
+        assert_eq!(put_off("2999-13-01T10:38:56Z"), None);
         assert_eq!(put_off("soon"), None);
         assert!(other_products(&["maybe"]).is_err());
     }

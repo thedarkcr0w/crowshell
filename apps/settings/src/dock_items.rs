@@ -412,7 +412,7 @@ impl Items {
                 Some(all) => rows.extend(all.iter().enumerate().map(|(i, d)| {
                     let percent = d.battery.map_or(0, |b| b.percent);
                     let on = !s.bar.battery_hidden.contains(&d.name);
-                    Row::new(glyph(d.kind), d.name.clone(), format!("{percent} %"))
+                    Row::new(glyph(d.kind), d.name.clone(), format!("{percent}%"))
                         .switched(on, DEVICE + i)
                 })),
             }

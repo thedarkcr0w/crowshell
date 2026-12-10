@@ -65,6 +65,7 @@ use crow_render::{
 };
 use crow_theme::window::BASE_OPAQUE;
 use crow_theme::{FONT, FONT_DISPLAY, FONT_ICONS};
+use crow_ui::stops;
 use crow_win32::dwm;
 use crow_win32::msg::{self, *};
 use crow_win32::{Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
@@ -108,6 +109,12 @@ const ROW_H: f32 = 32.0;
 const FOOT_H: f32 = 30.0;
 /// Detail pane width, when a process or app is selected.
 const PANE_W: f32 = 320.0;
+/// The window is no smaller.
+const LEAST: (f32, f32) = (760.0, 540.0);
+/// In a window narrower than this, the navigation is closed at first.
+const NARROW: f32 = 1072.0;
+/// The list has at least so much beside the pane, or the pane doesn't show.
+const LIST_MIN: f32 = 480.0;
 const NAME_MIN: f32 = 220.0;
 const ICON: f32 = 16.0;
 const SNAPSHOT_SIZE: (f32, f32) = (1280.0, 800.0);
@@ -179,6 +186,7 @@ struct Styles {
     big_title: TextStyle,
     device_name: TextStyle,
     stat_value: TextStyle,
+    stat_small: TextStyle,
     device_title: TextStyle,
 }
 
@@ -211,6 +219,10 @@ struct Model {
     end_tree: bool,
     tree: bool,
     nav_open: bool,
+    /// The same of a window with little room.
+    nav_open_narrow: bool,
+    /// What Enter would click, and where it is, once Tab was pressed.
+    spot: Option<(Hit, Rect)>,
     /// Owner of the selected process, read when the selection changes.
     selected_user: Option<(u32, Option<String>)>,
     status: Option<String>,
@@ -269,6 +281,7 @@ impl Model {
             big_title: r.text_style(FONT_DISPLAY, 28.0, S, Align::Leading)?,
             device_name: r.text_style(FONT, 15.0, N, Align::Trailing)?,
             stat_value: r.text_style(FONT_DISPLAY, 20.0, N, Align::Leading)?,
+            stat_small: r.text_style(FONT_DISPLAY, 15.0, N, Align::Leading)?,
             device_title: r.text_style(FONT, 14.0, S, Align::Leading)?,
         };
         let settings = crow_config::Settings::load();
@@ -294,6 +307,8 @@ impl Model {
             end_tree: false,
             tree: false,
             nav_open: true,
+            nav_open_narrow: false,
+            spot: None,
             selected_user: None,
             status: None,
             run: None,
@@ -617,6 +632,9 @@ impl Model {
         }
         self.draw_footer(c, size);
         self.draw_flyout(c, size);
+        if let Some((_, at)) = self.spot {
+            stops::draw(c, at);
+        }
     }
 
     /// Reads the owner of the selected process (once per selection; it never changes).
@@ -725,6 +743,128 @@ impl App {
         let ms = self.model.settings.tasks_update_ms;
         if ms > 0 && (!win.hwnd().is_minimized() || self.model.sensors.logging()) {
             win.set_timer(TIMER_SAMPLE, ms);
+        }
+    }
+
+    /// Tab, or Shift+Tab: on to the next thing that can be clicked. Rows are what the arrows
+    /// go through, and what is typed goes to the search box by itself.
+    fn tab(&mut self, win: Win, back: bool) {
+        let size = Self::size(win);
+        let m = &mut self.model;
+        let run = m.run.is_some();
+        let found = stops::find(Rect::new(0.0, 0.0, size.0, size.1), |x, y| {
+            m.hit(size, x, y).filter(|h| match h {
+                Hit::RunGo | Hit::RunAdmin => run,
+                _ if run => false,
+                Hit::Minimize | Hit::Maximize | Hit::CloseWindow | Hit::Search => false,
+                Hit::Row(_) | Hit::Chevron(_) | Hit::RunField => false,
+                Hit::Table(crow_ui::table::Hit::Row(_)) => false,
+                Hit::Sensors(sensors::Hit::Row(_)) => false,
+                _ => true,
+            })
+        });
+        // The navigation, then the commands of the page, then the page.
+        let nav = m.nav_w(size.0);
+        let mut all: Vec<(Hit, Rect)> = found;
+        all.sort_by_key(|(h, r)| match h {
+            _ if r.x < nav => 0,
+            Hit::Cmd(_) => 1,
+            _ => 2,
+        });
+        m.spot = stops::next(&all, m.spot, back);
+        win.invalidate();
+    }
+
+    /// Keeps the frame of the keyboard around what it was around, or lets go of it.
+    fn find_spot(&mut self, win: Win) {
+        let size = Self::size(win);
+        let m = &mut self.model;
+        if let Some((hit, _)) = m.spot {
+            let all = Rect::new(0.0, 0.0, size.0, size.1);
+            let now = stops::find(all, |x, y| m.hit(size, x, y).filter(|h| *h == hit));
+            m.spot = now.into_iter().next();
+        }
+    }
+
+    /// The page after this one, or before it (Ctrl+Tab), as in Task Manager.
+    fn turn_page(&mut self, win: Win, back: bool) {
+        let all: Vec<Page> = Page::NAV.into_iter().chain([Page::Settings]).collect();
+        let at = all.iter().position(|p| *p == self.model.page).unwrap_or(0);
+        let by = if back { all.len() - 1 } else { 1 };
+        self.set_page(win, all[(at + by) % all.len()]);
+        self.model.spot = None;
+    }
+
+    /// The keys that go from one thing to another; whether one was used.
+    fn keyed(&mut self, win: Win, m: &Msg) -> bool {
+        let (ctrl, shift) = (msg::key_down(VK_CONTROL), msg::key_down(VK_SHIFT));
+        if m.id == WM_KEYDOWN {
+            let k = m.vkey();
+            if k == VK_TAB.0 && ctrl {
+                self.turn_page(win, shift);
+                return true;
+            }
+            let (up, down) = (k == VK_UP.0, k == VK_DOWN.0);
+            let by = match k {
+                _ if up => -1.0,
+                _ if down => 1.0,
+                _ if k == VK_PRIOR.0 => -12.0,
+                _ if k == VK_NEXT.0 => 12.0,
+                _ if k == VK_HOME.0 => -1e6,
+                _ if k == VK_END.0 => 1e6,
+                _ => return false,
+            };
+            let size = Self::size(win);
+            let model = &mut self.model;
+            match model.page {
+                _ if model.run.is_some() => return false,
+                Page::Performance if up || down => {
+                    let all = perf_page::Device::ALL;
+                    let at = all.iter().position(|d| *d == model.perf.device);
+                    let at = at.unwrap_or(0);
+                    let to = if up { at.saturating_sub(1) } else { at + 1 };
+                    let to = all[to.min(all.len() - 1)];
+                    self.click(win, Hit::Device(to));
+                }
+                Page::Sensors => {
+                    let most = model.max_scroll(size);
+                    model.scroll = (model.scroll + by * 2.0 * ROW_H).clamp(0.0, most);
+                }
+                p if p.is_list() && (k == VK_HOME.0 || k == VK_END.0) => {
+                    self.select_step(win, by as isize);
+                }
+                Page::Services | Page::Startup if k == VK_HOME.0 || k == VK_END.0 => {
+                    let body = model.body(size);
+                    if let Some(t) = model.sys_table_mut() {
+                        t.step(by as isize, body);
+                    }
+                }
+                _ => return false,
+            }
+            win.invalidate();
+            return true;
+        }
+        match char::from_u32(m.wparam as u32) {
+            Some('\t') => {
+                if !ctrl {
+                    self.tab(win, shift);
+                }
+                true
+            }
+            Some('\r' | ' ') if self.model.spot.is_some() => {
+                // Not held down: it would confirm what it asks.
+                if let Some((hit, _)) = self.model.spot.filter(|_| !m.repeated()) {
+                    self.click(win, hit);
+                    self.find_spot(win);
+                }
+                true
+            }
+            Some('\u{1b}') if self.model.spot.is_some() => {
+                self.model.spot = None;
+                win.invalidate();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1170,7 +1310,10 @@ impl App {
                 m.scroll = 0.0;
                 m.refresh_view();
             }
-            Hit::Hamburger => m.nav_open = !m.nav_open,
+            Hit::Hamburger => match Self::size(win).0 < NARROW {
+                true => m.nav_open_narrow = !m.nav_open_narrow,
+                false => m.nav_open = !m.nav_open,
+            },
             Hit::Nav(p) => self.set_page(win, p),
             Hit::Cmd(c) => self.command(win, c),
             Hit::Column(s) => {
@@ -1305,7 +1448,32 @@ fn caption_hit(code: isize) -> Option<Hit> {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        if matches!(m.id, WM_KEYDOWN | WM_CHAR) && self.keyed(win, &m) {
+            return Some(0);
+        }
         match m.id {
+            WM_GETMINMAXINFO => {
+                crow_ui::caption::least(win, &m, LEAST);
+                None
+            }
+            // The menu key, or Shift+F10: the menu of what is selected.
+            WM_CONTEXTMENU if m.lparam == -1 => {
+                let size = Self::size(win);
+                let model = &self.model;
+                let at = model.selected.as_ref().and_then(|k| {
+                    let is = |l: &Line| matches!(l, Line::Item(i) if &i.key == k);
+                    model.lines.iter().position(is)
+                });
+                if let Some(i) = at {
+                    let t = model.rows_rect(size);
+                    let y = t.y + (i + 1) as f32 * ROW_H - model.scroll;
+                    let y = y.clamp(t.y, t.bottom().max(t.y));
+                    let d = win.dpi();
+                    let (x, y) = (dpi::to_px(t.x + 60.0, d), dpi::to_px(y, d));
+                    self.row_menu(win, win.client_to_screen(x, y));
+                }
+                Some(0)
+            }
             id if id == crow_ui::glass::changed() && id != 0 => {
                 self.model.opaque = !crow_ui::glass::dress(win);
                 win.invalidate();
@@ -1412,6 +1580,7 @@ impl WindowHandler for App {
                 }
                 let max = self.model.max_scroll(Self::size(win));
                 self.model.scroll = self.model.scroll.min(max);
+                self.find_spot(win);
                 win.invalidate();
                 Some(0)
             }
@@ -1503,7 +1672,7 @@ impl WindowHandler for App {
                 let d = win.dpi();
                 let at = (dpi::to_dips(cx, d), dpi::to_dips(cy, d));
                 let pane = self.model.pane_rect(size);
-                if self.model.pane_open() && self.model.wheel_pane(pane, at.0, at.1, notches) {
+                if self.model.pane_open(size) && self.model.wheel_pane(pane, at.0, at.1, notches) {
                     win.invalidate();
                     return Some(0);
                 }
@@ -1528,6 +1697,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_LBUTTONUP => {
+                self.model.spot = None;
                 let (x, y) = Self::point(win, &m);
                 let hit = self.model.hit(Self::size(win), x, y);
                 // A click outside the flyout closes it.
@@ -1871,7 +2041,7 @@ fn run(page: Option<Page>, device: Option<perf_page::Device>) -> crow_win32::Res
 /// `CROWSHELL_SNAPSHOT_COLUMNS` the columns of Details (as in settings.ini), `CROWSHELL_SNAPSHOT_RUN=text` opens Run new task with that text.
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
-    m.opaque = true;
+    m.opaque = crow_ui::shot::looks();
     let page = std::env::var("CROWSHELL_SNAPSHOT_MODE")
         .ok()
         .and_then(|k| Page::from_key(&k))
@@ -1883,7 +2053,7 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         m.run = Some(t);
     }
     if std::env::var("CROWSHELL_SNAPSHOT_NAV").as_deref() == Ok("closed") {
-        m.nav_open = false;
+        (m.nav_open, m.nav_open_narrow) = (false, false);
     }
     match std::env::var("CROWSHELL_SNAPSHOT_DEVICE").as_deref() {
         Ok("cores") => m.perf.logical = true,
@@ -1927,7 +2097,7 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let size = SNAPSHOT_SIZE;
+    let size = crow_ui::shot::size(SNAPSHOT_SIZE);
     if std::env::var_os("CROWSHELL_SNAPSHOT_TREE").is_some() {
         m.tree = true;
         m.refresh_view();

@@ -12,7 +12,7 @@ use crow_win32::arranging::Switch as Own;
 use crow_win32::monitor::{self, Named};
 use crow_win32::{Hwnd, Win};
 
-use crate::page::{Group, ListPage, Note, Page, Row, Source, button, choice};
+use crate::page::{Group, ListPage, Note, Page, Row, Source, Stop, button, choice};
 
 /// Switches of ours: `SWITCH + index` into [`SWITCHES`].
 const SWITCH: usize = 1;
@@ -515,6 +515,22 @@ impl Page for MultitaskPage {
 
     fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
         self.list.hit(area, x, y)
+    }
+
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        self.list.stops(area)
+    }
+
+    fn typing(&self) -> Option<usize> {
+        self.list.typing()
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        self.list.is_field(hit)
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        self.list.nudge(hit, by, area)
     }
 
     fn click(&mut self, hit: usize, win: Win) -> Note {

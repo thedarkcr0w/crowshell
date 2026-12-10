@@ -693,7 +693,7 @@ impl StartupView {
         if self.exists(e) == Some(true) {
             actions.push("Open file location".to_string());
         }
-        actions.push("Startup apps in Windows Settings".to_string());
+        actions.push("Turn on or off in Settings".to_string());
         Some(Pane {
             title: e.name.clone(),
             subtitle: format!(
@@ -706,7 +706,7 @@ impl StartupView {
                 }
             ),
             facts,
-            body: Some("Turn startup apps on or off in Windows Settings > Apps > Startup.".into()),
+            body: Some("Startup apps are turned on and off in Settings > Startup apps.".into()),
             actions,
         })
     }
@@ -731,9 +731,8 @@ impl StartupView {
             .filter(|e| self.exists(e) == Some(false))
             .count();
         let mut s = format!(
-            "{} startup entries from the Run keys and Startup folders · read in {:.1} ms",
-            self.table.total(),
-            self.cost_ms
+            "{} apps start when somebody signs in, or could",
+            self.table.total()
         );
         if missing > 0 {
             s.push_str(&format!(" · {missing} point to a missing program"));

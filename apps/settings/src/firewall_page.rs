@@ -945,6 +945,18 @@ impl Page for FirewallPage {
         self.list.hit(area, x, y)
     }
 
+    fn typing(&self) -> Option<usize> {
+        self.list.typing()
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        self.list.is_field(hit)
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        self.list.nudge(hit, by, area)
+    }
+
     fn click(&mut self, hit: usize, win: Win) -> Note {
         let note = match table_hit(hit) {
             Some(table::Hit::Action(i)) => {

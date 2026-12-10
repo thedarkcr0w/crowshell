@@ -12,6 +12,7 @@ use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER, SELECTED};
 use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, GREEN, MUTED, RED, TEXT};
 use crow_ui::doing::Doing;
+use crow_ui::stops;
 use crow_win32::Win;
 use crow_win32::inputprefs::rest_of_double_click;
 
@@ -50,6 +51,23 @@ pub trait Page {
     /// A key went down (arrows and the like); whether it used it.
     fn key(&mut self, _vk: u16, _area: Rect) -> bool {
         false
+    }
+    /// What Tab goes through, from the top, and where it is; `area` is scrolled.
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let all = Rect::new(area.x, area.y, area.w, self.height(area));
+        stops::find(all, |x, y| self.hit(area, x, y))
+    }
+    /// The text box that is typed in.
+    fn typing(&self) -> Option<usize> {
+        None
+    }
+    /// Whether a click on `hit` only starts typing there.
+    fn is_field(&self, _hit: usize) -> bool {
+        false
+    }
+    /// An arrow key on slider `hit`: so much further (of 1). `None`: it is no slider.
+    fn nudge(&mut self, _hit: usize, _by: f32, _area: Rect) -> Option<Note> {
+        None
     }
     /// Ctrl+V.
     fn pasted(&mut self, _text: &str) {}
@@ -96,6 +114,9 @@ pub trait Page {
     /// `view` is the part of the window the page shows in.
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>);
 }
+
+/// What a click on something is, and where it is.
+pub type Stop = (usize, Rect);
 
 /// What a link at the end of a page does.
 #[derive(Clone, Copy)]
@@ -644,6 +665,98 @@ impl Row {
     }
 }
 
+/// Where what is at the right of a row goes.
+#[derive(Default)]
+struct Placed {
+    /// Where it starts: the text ends before that.
+    left: f32,
+    slider: Option<Rect>,
+    field: Option<Rect>,
+    buttons: Vec<Rect>,
+    /// What the row is higher, with lines under its text.
+    under: f32,
+}
+
+impl Row {
+    /// Places the buttons, as wide as `widths`, and the rest: beside the text, for which
+    /// `need` has to be left, or else in lines under it. `top` is the row without those.
+    fn place(&self, top: Rect, widths: &[f32], need: f32) -> Placed {
+        // From the right: the switch, the buttons, the text box, the slider.
+        let mut left = top.right() - 16.0;
+        if self.switch.is_some() {
+            left -= SWITCH_W + 12.0;
+        }
+        let text = left - 4.0;
+        let mut x = left - widths.iter().map(|w| w + 8.0).sum::<f32>() + 8.0;
+        if !widths.is_empty() {
+            left = x - 8.0;
+        }
+        let field = self.field.as_ref().map(|f| {
+            left -= f.w;
+            let at = Rect::new(left, top.y + (top.h - FIELD_H) / 2.0, f.w, FIELD_H);
+            left -= 8.0;
+            at
+        });
+        let slider = self.slider.as_ref().map(|s| {
+            left -= s.w + Slider::TEXT_W;
+            let at = Rect::new(left, top.y, s.w, top.h);
+            left -= 12.0;
+            at
+        });
+        let left = left - 4.0;
+        if left >= top.x + TEXT_X + need {
+            let y = top.y + (top.h - BUTTON_H) / 2.0;
+            let place = |w: &f32| {
+                let at = Rect::new(x, y, *w, BUTTON_H);
+                x += w + 8.0;
+                at
+            };
+            return Placed {
+                left,
+                slider,
+                field,
+                buttons: widths.iter().map(place).collect(),
+                under: 0.0,
+            };
+        }
+        // As many in a line as there is room for.
+        const LINE: f32 = BUTTON_H + 8.0;
+        let inner = (top.w - 32.0).max(0.0);
+        let mut lines: Vec<(f32, Vec<f32>)> = Vec::new();
+        let all = self.slider.iter().map(|s| s.w + Slider::TEXT_W);
+        let all = all.chain(self.field.iter().map(|f| f.w));
+        for w in all.chain(widths.iter().copied()).map(|w| w.min(inner)) {
+            match lines.last_mut() {
+                Some((used, l)) if *used + 8.0 + w <= inner => {
+                    *used += 8.0 + w;
+                    l.push(w);
+                }
+                _ => lines.push((w, vec![w])),
+            }
+        }
+        let mut places = lines.iter().enumerate().flat_map(|(i, (used, l))| {
+            let y = top.bottom() - 6.0 + i as f32 * LINE;
+            let mut x = top.right() - 16.0 - used;
+            l.iter().map(move |w| {
+                let at = Rect::new(x, y, *w, BUTTON_H);
+                x += w + 8.0;
+                at
+            })
+        });
+        Placed {
+            left: text,
+            slider: self.slider.as_ref().and_then(|_| {
+                let r = places.next()?;
+                let w = (r.w - Slider::TEXT_W).max(0.0);
+                Some(Rect::new(r.x, r.y, w, r.h))
+            }),
+            field: self.field.as_ref().and_then(|_| places.next()),
+            buttons: places.collect(),
+            under: lines.len() as f32 * LINE,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Group {
     pub title: String,
@@ -702,6 +815,8 @@ pub trait Source {
 }
 
 const HEAD_H: f32 = 34.0;
+/// Where the text of a row starts.
+const TEXT_X: f32 = 58.0;
 const ROW_H: f32 = 64.0;
 const PICK_H: f32 = 36.0;
 const LARGE_H: f32 = 104.0;
@@ -715,6 +830,8 @@ pub struct ListPage<S> {
     groups: Vec<Group>,
     /// Widths of the buttons, in the order of the rows.
     widths: Vec<f32>,
+    /// Of each row, how much room its text wants beside its buttons.
+    needs: Vec<f32>,
     head: TextStyle,
     about: TextStyle,
     title: TextStyle,
@@ -729,6 +846,9 @@ pub struct ListPage<S> {
     dragged: Option<(usize, Rect, f32)>,
     /// What was clicked last, and the title of its row then.
     clicked: Option<(usize, String)>,
+    /// The slider the arrow keys moved last, where it was and where it was to go: its steps
+    /// may be bigger than theirs.
+    nudged: Option<(usize, f32, f32)>,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -742,6 +862,7 @@ impl<S: Source> ListPage<S> {
             source,
             groups: Vec::new(),
             widths: Vec::new(),
+            needs: Vec::new(),
             head: r.text_style(FONT, 12.5, B, Align::Leading)?,
             about: r.text_style(FONT, 11.5, N, Align::Leading)?.wrapped()?,
             title: r.text_style(FONT, 13.0, B, Align::Leading)?,
@@ -753,6 +874,7 @@ impl<S: Source> ListPage<S> {
             icons: Icons::new(48),
             dragged: None,
             clicked: None,
+            nudged: None,
         };
         p.reload();
         Ok(p)
@@ -769,6 +891,18 @@ impl<S: Source> ListPage<S> {
                 None => (self.measure.measure(&utf16(&b.label), &self.button) + 28.0).ceil(),
             })
             .collect();
+        let rows = self.groups.iter().flat_map(|g| &g.rows);
+        self.needs = rows.map(|r| self.need(r)).collect();
+    }
+
+    fn need(&self, r: &Row) -> f32 {
+        if r.buttons.is_empty() && r.field.is_none() && r.slider.is_none() {
+            return 0.0;
+        }
+        let title = if r.large { &self.large } else { &self.title };
+        let title = self.measure.measure(&utf16(&r.title), title);
+        let sub = self.measure.measure(&utf16(&r.sub), &self.sub);
+        title.max(sub.min(160.0)).min(320.0).ceil()
     }
 
     /// The title of the row that has button, switch or choice `id`.
@@ -797,7 +931,7 @@ impl<S: Source> ListPage<S> {
     /// Calls `f` with each part and where it goes.
     fn lay_out(&self, area: Rect, mut f: impl FnMut(Part<'_>, Rect)) -> f32 {
         let mut y = area.y;
-        let mut n = 0;
+        let (mut n, mut m) = (0, 0);
         for g in &self.groups {
             if !g.title.is_empty() {
                 let at = Rect::new(area.x + 2.0, y, area.w - 4.0, HEAD_H);
@@ -813,53 +947,36 @@ impl<S: Source> ListPage<S> {
                 f(Part::About(&g.about), Rect::new(area.x + 2.0, y, w, h));
                 y += h + 10.0;
             }
-            for row in &g.rows {
-                let h = row.height();
-                let card = Rect::new(area.x, y, area.w, h);
+            for (i, row) in g.rows.iter().enumerate() {
                 let widths = &self.widths[n..n + row.buttons.len()];
                 n += row.buttons.len();
-                // From the right: the switch, the buttons, the text box.
-                let mut left = card.right() - 16.0;
-                if row.switch.is_some() {
-                    left -= SWITCH_W + 12.0;
-                }
-                let mut x = left - widths.iter().map(|w| w + 8.0).sum::<f32>() + 8.0;
-                if !widths.is_empty() {
-                    left = x - 8.0;
-                }
-                let field = row.field.as_ref().map(|fl| {
-                    left -= fl.w;
-                    let at = Rect::new(left, y + (h - FIELD_H) / 2.0, fl.w, FIELD_H);
-                    left -= 8.0;
-                    (fl, at)
-                });
-                let slider = row.slider.as_ref().map(|s| {
-                    left -= s.w + Slider::TEXT_W;
-                    let at = Rect::new(left, y, s.w, h);
-                    left -= 12.0;
-                    (s, at)
-                });
+                let h = row.height();
+                let top = Rect::new(area.x, y, area.w, h);
+                let p = row.place(top, widths, self.needs[m]);
+                m += 1;
+                let card = Rect::new(area.x, y, area.w, h + p.under);
                 match row.room > 0.0 {
                     true => f(Part::Room, card),
-                    false => f(Part::Row(row, left - 4.0), card),
+                    false => f(Part::Row(row, p.left), card),
                 }
-                if let Some((s, at)) = slider {
+                if let (Some(s), Some(at)) = (&row.slider, p.slider) {
                     f(Part::Slider(s), at);
                 }
-                if let Some((fl, at)) = field {
+                if let (Some(fl), Some(at)) = (&row.field, p.field) {
                     f(Part::Field(fl), at);
                 }
-                for (b, w) in row.buttons.iter().zip(widths) {
-                    let at = Rect::new(x, y + (h - BUTTON_H) / 2.0, *w, BUTTON_H);
+                for (b, at) in row.buttons.iter().zip(p.buttons) {
                     f(Part::Button(b), at);
-                    x += w + 8.0;
                 }
                 if let Some((on, id)) = row.switch {
                     let x = card.right() - 16.0 - SWITCH_W;
                     let at = Rect::new(x, y + (h - 22.0) / 2.0, SWITCH_W, 22.0);
                     f(Part::Switch(on, id), at);
                 }
-                y += h + if row.pick.is_some() { 2.0 } else { GAP };
+                // The lines of a list stand together.
+                let next = g.rows.get(i + 1);
+                let on = row.pick.is_some() && next.is_none_or(|r| r.pick.is_some());
+                y += card.h + if on { 2.0 } else { GAP };
             }
             y += 8.0;
         }
@@ -884,7 +1001,8 @@ impl<S: Source> ListPage<S> {
                 Part::Row(row, right) => {
                     self.draw_row(c, row, r, right, hover);
                     if let Some(file) = &row.icon {
-                        let at = Rect::new(r.x + 18.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0);
+                        let y = r.y + (row.height() - 24.0) / 2.0;
+                        let at = Rect::new(r.x + 18.0, y, 24.0, 24.0);
                         self.icons.with(renderer, file, |img| c.image(img, at, 1.0));
                     }
                 }
@@ -937,11 +1055,13 @@ impl<S: Source> ListPage<S> {
             return;
         }
         c.fill_round_rect(r, 12.0, CARD);
+        // Without the lines under it.
+        let r = Rect::new(r.x, r.y, r.w, row.height());
         let g = Rect::new(r.x + 14.0, r.y, 32.0, r.h);
         if row.icon.is_none() {
             c.text(&utf16(&row.glyph.to_string()), &self.glyph, g, TEXT);
         }
-        let x = r.x + 58.0;
+        let x = r.x + TEXT_X;
         let w = (right - x).max(0.0);
         if row.sub.is_empty() {
             let t = Rect::new(x, r.y, w, r.h);
@@ -1051,11 +1171,17 @@ impl<S: Source> ListPage<S> {
             false => 0.0,
         };
         c.clip(at, |c| {
-            let line = Rect::new(at.x - over, at.y, at.w.max(w + 4.0), at.h);
+            // What to type is not under the caret.
+            let hint = if f.focus && f.text.is_empty() {
+                5.0
+            } else {
+                0.0
+            };
+            let line = Rect::new(at.x - over + hint, at.y, at.w.max(w + 4.0), at.h);
             let color = if f.text.is_empty() { FAINT } else { TEXT };
             c.text(&t, &self.sub, line, color);
             if f.focus {
-                let caret = Rect::new(line.x + w + 1.0, at.y + 8.0, 1.5, at.h - 16.0);
+                let caret = Rect::new(line.x - hint + w + 1.0, at.y + 8.0, 1.5, at.h - 16.0);
                 c.fill_rect(caret, ACCENT);
             }
         });
@@ -1159,6 +1285,53 @@ impl<S: Source> Page for ListPage<S> {
         found
     }
 
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let mut v = Vec::new();
+        self.lay_out(area, |part, r| {
+            let id = match part {
+                Part::Button(b) => b.id,
+                Part::Field(f) => f.id,
+                Part::Slider(s) if !s.meter => s.id,
+                Part::Switch(_, id) => id,
+                Part::Row(Row { pick: Some(p), .. }, _) => p.1,
+                _ => return,
+            };
+            let r = match part {
+                Part::Slider(_) => r.inset(-10.0, (r.h - 32.0).max(0.0) / 2.0),
+                Part::Row(..) => r.inset(12.0, 0.0),
+                _ => r,
+            };
+            // As they are read: the text box comes before the buttons right of it.
+            v.push((id, r));
+        });
+        v
+    }
+
+    fn typing(&self) -> Option<usize> {
+        let mut rows = self.groups.iter().flat_map(|g| &g.rows);
+        rows.find_map(|r| r.field.as_ref().filter(|f| f.focus).map(|f| f.id))
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        let mut rows = self.groups.iter().flat_map(|g| &g.rows);
+        rows.any(|r| r.field.as_ref().is_some_and(|f| f.id == hit))
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, _: Rect) -> Option<Note> {
+        let mut rows = self.groups.iter().flat_map(|g| &g.rows);
+        let has = |r: &Row| r.slider.as_ref().filter(|s| s.id == hit).map(|s| s.value);
+        let value = rows.find_map(has)?;
+        let from = match self.nudged {
+            Some((of, was, to)) if of == hit && was == value => to,
+            _ => value,
+        };
+        let to = (from + by).clamp(0.0, 1.0);
+        self.nudged = Some((hit, value, to));
+        let note = self.source.slide(hit, to, true);
+        self.reload();
+        Some(note)
+    }
+
     fn click(&mut self, hit: usize, win: Win) -> Note {
         // Other rows came or went since the first click: this is the button of another thing.
         let now = self.title_of(hit);
@@ -1234,6 +1407,92 @@ mod tests {
         assert_eq!(found, Some(30));
         let third = second + ROW_H + GAP;
         assert_eq!(p.hit(area, area.x + 30.0, third), Some(40));
+    }
+
+    #[test]
+    fn buttons_go_under_the_text_where_there_is_no_room() {
+        let row = Row::new('x', "T", "")
+            .with(vec![button("One", 1), button("Two", 2), button("Three", 3)])
+            .switched(true, 4);
+        let widths = [100.0, 120.0, 90.0];
+        let top = |w: f32| Rect::new(10.0, 20.0, w, ROW_H);
+        let wide = row.place(top(800.0), &widths, 160.0);
+        assert_eq!(wide.under, 0.0);
+        assert_eq!(wide.buttons.len(), 3);
+        assert_eq!(wide.buttons[2].right(), 810.0 - 16.0 - SWITCH_W - 12.0);
+        // The last width it fits at.
+        let least = TEXT_X + 160.0 + 4.0 + 8.0 + 326.0 + 12.0 + SWITCH_W + 16.0;
+        assert_eq!(row.place(top(least), &widths, 160.0).under, 0.0);
+        let narrow = row.place(top(least - 1.0), &widths, 160.0);
+        assert_eq!(narrow.under, 40.0);
+        assert!(narrow.left > 10.0 + TEXT_X + 160.0, "room for the text");
+        for w in [360.0, 250.0, 120.0, 40.0] {
+            let p = row.place(top(w), &widths, 160.0);
+            assert_eq!(p.buttons.len(), 3, "{w}");
+            let end = top(w).bottom() + p.under;
+            for (i, b) in p.buttons.iter().enumerate() {
+                assert!(b.y >= top(w).bottom() - 6.0 && b.bottom() < end, "{w}");
+                assert!(b.x >= 10.0 && b.right() <= 10.0 + w - 16.0, "{w}");
+                assert!(!p.buttons[..i].iter().any(|o| o.overlaps(b)), "{w}");
+            }
+        }
+        // The text box and the slider come first.
+        let form = Form::<1>::default();
+        let row = Row::new('x', "T", "")
+            .field(form.field(0, "", 1, 200.0))
+            .slider(Slider::new(0.5, "", 2))
+            .with(vec![button("One", 3)]);
+        let p = row.place(top(400.0), &[100.0], 160.0);
+        let (s, f, b) = (p.slider.unwrap(), p.field.unwrap(), p.buttons[0]);
+        assert!(s.y < f.y && f.y == b.y && f.right() < b.x);
+    }
+
+    #[test]
+    fn tab_goes_through_rows() {
+        let p = ListPage::new(&Renderer::new().unwrap(), Two).unwrap();
+        let area = Rect::new(100.0, 50.0, 600.0, 400.0);
+        let ids: Vec<usize> = p.stops(area).iter().map(|s| s.0).collect();
+        assert_eq!(ids, [10, 11, 30, 20, 21, 40]);
+        // All of them are where a click finds them.
+        for (id, r) in p.stops(area) {
+            assert_eq!(p.hit(area, r.x + r.w / 2.0, r.y + r.h / 2.0), Some(id));
+        }
+        assert!(p.is_field(30) && !p.is_field(20));
+        assert_eq!(p.typing(), None);
+    }
+
+    /// A slider of three steps.
+    struct Three(f32);
+
+    impl Source for Three {
+        fn groups(&mut self) -> Vec<Group> {
+            let row = Row::new('x', "T", "").slider(Slider::new(self.0, "", 5));
+            vec![Group::new("", vec![row])]
+        }
+        fn click(&mut self, _: usize, _: Win) -> Note {
+            None
+        }
+        fn slide(&mut self, _: usize, v: f32, _: bool) -> Note {
+            self.0 = (v * 2.0).round() / 2.0;
+            None
+        }
+    }
+
+    #[test]
+    fn arrows_move_sliders() {
+        let mut p = ListPage::new(&Renderer::new().unwrap(), Three(0.0)).unwrap();
+        let area = Rect::new(0.0, 0.0, 600.0, 400.0);
+        assert!(p.nudge(6, 0.05, area).is_none());
+        for _ in 0..4 {
+            p.nudge(5, 0.05, area);
+            assert_eq!(p.source.0, 0.0);
+        }
+        p.nudge(5, 0.05, area);
+        assert_eq!(p.source.0, 0.5);
+        for _ in 0..20 {
+            p.nudge(5, -0.05, area);
+        }
+        assert_eq!(p.source.0, 0.0);
     }
 
     #[test]

@@ -151,15 +151,34 @@ fn forget_recent() -> Note {
 
 /// When Windows itself was updated last: what the antivirus knows comes every day.
 fn updated() -> Option<u64> {
-    let all = updates::history(60).ok()?;
-    let windows = |title: &str| {
-        !["Defender", "Security Intelligence", "KB2267602", "KB890830"]
-            .iter()
-            .any(|w| title.contains(w))
-    };
-    all.iter()
-        .filter(|p| p.outcome == Outcome::Succeeded && windows(&p.title))
-        .find_map(|p| p.date)
+    let all = updates::installed().unwrap_or_default();
+    let newest = all.iter().filter_map(|u| installed_on(&u.date)).max();
+    newest.or_else(|| {
+        let all = updates::history(60).ok()?;
+        all.iter()
+            .filter(|p| p.outcome == Outcome::Succeeded && of_windows(&p.title))
+            .find_map(|p| p.date)
+    })
+}
+
+/// "6/17/2026", as Windows writes the day of an update whatever the language.
+fn installed_on(date: &str) -> Option<u64> {
+    let mut n = date.split('/').map(|p| p.parse::<u16>().ok());
+    let (m, d, y) = (n.next()??, n.next()??, n.next()??);
+    crow_win32::clock::file_time_at((y, m, d), (0, 0, 0))
+}
+
+/// Whether what was installed is an update of Windows itself: not of its antivirus, which come
+/// every day, and no app of the Store ("9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2").
+fn of_windows(title: &str) -> bool {
+    const OTHERS: [&str; 5] = [
+        "Defender",
+        "Security Intelligence",
+        "Windows Security platform",
+        "KB2267602",
+        "KB890830",
+    ];
+    crate::update_page::of_store(title).is_none() && !OTHERS.iter().any(|w| title.contains(w))
 }
 
 fn read() -> Msg {
@@ -292,7 +311,8 @@ impl PrivacyPage {
                         memory_wanted: true,
                         ..
                     }) => (
-                        "Set to be on, but it doesn't run: virtualization may be off".into(),
+                        "Set to be on, but it doesn't run: a driver, or the firmware, is in its way"
+                            .into(),
                         Tone::Warning,
                     ),
                     Some(_) => ("Off".into(), Tone::Warning),
@@ -656,5 +676,28 @@ mod tests {
         assert_eq!(updating(Some(1)).1, Tone::Danger);
         assert_eq!(encrypted(Some(Protection::Waiting)).1, Tone::Warning);
         assert_eq!(encrypted(None).1, Tone::Plain);
+    }
+
+    #[test]
+    fn knows_updates_of_windows() {
+        for t in [
+            "2026-12 Cumulative Update for Windows 11 Version 25H2 (KB5094126) (26200.8655)",
+            "2026-06 .NET Framework 3.5 Security Update",
+            "9NRZT3Q9R3DLX-Made up",
+        ] {
+            assert!(of_windows(t), "{t}");
+        }
+        for t in [
+            "9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2",
+            "Security Intelligence Update for Microsoft Defender Antivirus - KB2267602",
+            "Update for Windows Security platform - KB5007651 (Version 10.0.29680.1000)",
+        ] {
+            assert!(!of_windows(t), "{t}");
+        }
+        assert!(installed_on("6/17/2026") > installed_on("6/16/2026"));
+        assert!(installed_on("6/16/2026").is_some());
+        for t in ["", "soon", "6/17", "17.6.2026", "77/17/2026"] {
+            assert_eq!(installed_on(t), None, "{t}");
+        }
     }
 }

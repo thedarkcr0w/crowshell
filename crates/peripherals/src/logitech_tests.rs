@@ -302,7 +302,7 @@ fn what_a_superstrike_has() {
         [
             "Clicks",
             "Pointer",
-            "Report rate",
+            "Polling rate",
             "Buttons",
             "Wheel",
             "Battery",

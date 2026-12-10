@@ -50,16 +50,15 @@ impl Model {
             .iter()
             .map(|(ms, l)| (Choice::Speed(*ms), l.to_string()))
             .collect();
+        let pages = chips(body.y + 62.0, pages);
+        // The next card begins under this one, however many lines its choices take.
+        let below = pages.last().map_or(body.y, |p| p.2.bottom()) + 20.0 + 16.0;
         vec![
-            (
-                "Default start page",
-                "The page Tasks opens on.",
-                chips(body.y + 62.0, pages),
-            ),
+            ("Default start page", "The page Tasks opens on.", pages),
             (
                 "Real time update speed",
                 "How often figures refresh while the window is visible. Minimized, Tasks reads nothing.",
-                chips(body.y + 62.0 + 150.0, speeds),
+                chips(below + 62.0, speeds),
             ),
         ]
     }
@@ -151,7 +150,7 @@ impl Model {
             MUTED,
         );
         c.text(
-            &utf16("Shortcuts: type to search · Ctrl+V pastes · Esc clears · Del ends the task · F5 refreshes · ←/→ close or open a group"),
+            &utf16("Type to search · Tab and arrows · Ctrl+Tab turns pages · Del ends the task · Menu key · F5 refreshes · ←/→ close or open a group"),
             &st.small,
             Rect::new(about.x + 20.0, about.y + 58.0, about.w - 40.0, 18.0),
             MUTED,

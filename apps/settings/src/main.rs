@@ -186,7 +186,7 @@ use std::process::ExitCode;
 use crow_render::{Align, Backend, Canvas, Color, Frame, Rect, Renderer, Surface, TextStyle};
 use crow_theme::window::{BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
-use crow_ui::{doing, table};
+use crow_ui::{doing, stops, table};
 use crow_win32::dwm;
 use crow_win32::msg::{self, *};
 use crow_win32::{Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
@@ -197,6 +197,8 @@ const CHECK_CLASS: &str = "CrowShell.Check.Settings";
 const WORD: &str = "settings";
 const DOCK_CLASS: &str = "CrowShell.Dock";
 
+/// The window is no smaller.
+const LEAST: (f32, f32) = (800.0, 460.0);
 const SIDEBAR_W: f32 = 220.0;
 const PAD: f32 = 28.0;
 const ROW_H: f32 = 68.0;
@@ -363,6 +365,15 @@ enum Hit {
     Page(usize),
 }
 
+/// What the keyboard is at, once Tab was pressed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Spot {
+    /// A section in the list.
+    Section(usize),
+    /// Something on the page, and where it is when the page is not scrolled.
+    On(Hit, Rect),
+}
+
 struct Styles {
     nav: TextStyle,
     glyph: TextStyle,
@@ -403,6 +414,8 @@ struct Model {
     found_at: usize,
     /// How far the list of sections is scrolled.
     nav_scroll: f32,
+    /// What Enter would click; `None` while the mouse is used.
+    spot: Option<Spot>,
     /// The window, once it exists (pages with workers post to it).
     win: Option<Win>,
     /// Vertical scroll of the page.
@@ -449,6 +462,7 @@ impl Model {
             found: Vec::new(),
             found_at: 0,
             nav_scroll: 0.0,
+            spot: None,
             win: None,
             scroll: 0.0,
             closing: doing::Closing::new(WORD),
@@ -465,18 +479,8 @@ impl Model {
                 _ => {}
             }
         }
-        // Its line in the list is in view.
-        if let Some(win) = self.win
-            && self.find.is_empty()
-        {
-            let at = NAV.iter().position(|&s| s == nav::shown(i)).unwrap_or(0);
-            let top = at as f32 * NAV_ROW;
-            let room = App::size(win).1 - NAV_Y;
-            if room > NAV_ROW {
-                let least = (top + NAV_ROW + 8.0 - room).max(0.0);
-                self.nav_scroll = self.nav_scroll.clamp(least.min(top), top);
-            }
-        }
+        self.spot = None;
+        self.show_in_list(i);
         self.note = None;
         self.copied = false;
         self.scroll = 0.0;
@@ -516,6 +520,224 @@ impl Model {
                 Err(e) => self.note = Some((format!("Can't show apps: {e}"), true)),
             }
         }
+    }
+
+    /// Scrolls the list of sections so that the line of section `i` is in view.
+    fn show_in_list(&mut self, i: usize) {
+        if let Some(win) = self.win
+            && self.find.is_empty()
+        {
+            let at = NAV.iter().position(|&s| s == nav::shown(i)).unwrap_or(0);
+            let top = at as f32 * NAV_ROW;
+            let room = App::size(win).1 - NAV_Y;
+            if room > NAV_ROW {
+                let least = (top + NAV_ROW + 8.0 - room).max(0.0);
+                self.nav_scroll = self.nav_scroll.clamp(least.min(top), top);
+            }
+        }
+    }
+
+    // --- the keyboard ---
+
+    /// What Tab goes through on the page, where it is when the page is not scrolled.
+    fn stops(&self, size: (f32, f32)) -> Vec<(Hit, Rect)> {
+        let area = self.page_area(size);
+        if let Some((_, p)) = &self.page {
+            let on = p.stops(area).into_iter();
+            return on.map(|(h, r)| (Hit::Page(h), r)).collect();
+        }
+        let all = Rect::new(area.x, area.y, area.w, self.content_height(size));
+        match self.section {
+            SEC_SYSTEM => self.system.as_ref().map(|p| {
+                let of = |x, y| p.hit(area, x, y).map(Hit::System);
+                stops::find(all, of)
+            }),
+            SEC_PERSONAL => self.personal.as_ref().map(|p| {
+                let of = |x, y| p.hit(area, x, y).map(Hit::Personal);
+                stops::find(all, of)
+            }),
+            SEC_APPS => self.apps.as_ref().map(|a| {
+                let pane = self.apps_pane();
+                let of = |x, y| {
+                    let hit = a.table.hit(area, pane.as_ref(), x, y);
+                    // The arrows go through the rows.
+                    hit.filter(|h| !matches!(h, table::Hit::Row(_)))
+                        .map(Hit::Table)
+                };
+                stops::find(area, of)
+            }),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+
+    /// The text box of the page that is typed in.
+    fn typing(&self) -> Option<usize> {
+        self.page.as_ref().and_then(|(_, p)| p.typing())
+    }
+
+    fn is_field(&self, hit: Hit) -> bool {
+        match (hit, &self.page) {
+            (Hit::Page(h), Some((_, p))) => p.is_field(h),
+            _ => false,
+        }
+    }
+
+    /// Goes on to something on the page: a text box is typed in at once.
+    fn go_to(&mut self, (hit, at): (Hit, Rect), win: Win) {
+        let size = App::size(win);
+        if self.is_field(hit) {
+            page::clicked(|| self.apply(win, hit));
+        }
+        self.finding = false;
+        self.spot = Some(Spot::On(hit, at));
+        let view = self.page_area(size);
+        self.scroll = stops::scrolled(self.scroll, at.offset(0.0, -self.scroll), view);
+        self.scroll_by(0.0, size);
+    }
+
+    /// Tab, or Shift+Tab: the search box, the list of sections, the page, and around again.
+    fn tab(&mut self, back: bool, win: Win) {
+        let stops = self.stops(App::size(win));
+        let now = match self.spot {
+            _ if self.finding => None,
+            Some(Spot::On(hit, at)) => Some((hit, at)),
+            Some(Spot::Section(_)) => None,
+            // Where one types.
+            None => self.typing().and_then(|f| {
+                let there = stops.iter().find(|s| s.0 == Hit::Page(f));
+                there.copied()
+            }),
+        };
+        let in_list = matches!(self.spot, Some(Spot::Section(_)));
+        let list = (self.find.is_empty()).then(|| Spot::Section(nav::shown(self.section)));
+        let to = match (self.finding, in_list, back) {
+            // From the search box: the list, then the page; back, the page's end.
+            (true, _, false) if list.is_some() => None,
+            (true, ..) => stops::next(&stops, None, back),
+            (_, true, false) => stops::next(&stops, None, false),
+            (_, true, true) => None,
+            _ => stops::next(&stops, now, back),
+        };
+        if let Some(to) = to {
+            return self.go_to(to, win);
+        }
+        let find = match (self.finding, in_list) {
+            (true, _) => false,
+            (_, true) => true,
+            _ => !back || list.is_none(),
+        };
+        self.finding = find;
+        self.spot = if find { None } else { list };
+        if let Some(Spot::Section(s)) = self.spot {
+            self.show_in_list(s);
+        }
+    }
+
+    /// Enter or Space on what the keyboard is at; whether there is something.
+    fn press_spot(&mut self, win: Win) -> bool {
+        match self.spot {
+            Some(Spot::Section(s)) => {
+                self.open_section(s);
+                self.spot = Some(Spot::Section(s));
+                true
+            }
+            Some(Spot::On(hit, at)) if !self.is_field(hit) => {
+                page::clicked(|| self.apply(win, hit));
+                // Unless that led elsewhere.
+                if self.spot.is_some() {
+                    self.spot = Some(Spot::On(hit, at));
+                    self.find_spot(App::size(win));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Where what the keyboard is at is now: the page may have changed.
+    fn find_spot(&mut self, size: (f32, f32)) {
+        if let Some(Spot::On(hit, _)) = self.spot
+            && let Some(s) = self.stops(size).into_iter().find(|s| s.0 == hit)
+        {
+            self.spot = Some(Spot::On(s.0, s.1));
+        }
+    }
+
+    /// The arrow keys and the like; whether the key was used.
+    fn arrow(&mut self, k: u16, win: Win) -> bool {
+        let size = App::size(win);
+        let (up, down) = (k == VK_UP.0, k == VK_DOWN.0);
+        let (left, right) = (k == VK_LEFT.0, k == VK_RIGHT.0);
+        match self.spot {
+            Some(Spot::Section(s)) => {
+                let at = NAV.iter().position(|&n| n == s).unwrap_or(0);
+                let to = match k {
+                    _ if up => at.saturating_sub(1),
+                    _ if down => at + 1,
+                    _ if k == VK_HOME.0 => 0,
+                    _ if k == VK_END.0 => NAV.len(),
+                    _ if right => {
+                        self.tab(false, win);
+                        return true;
+                    }
+                    _ => return false,
+                };
+                let s = NAV[to.min(NAV.len() - 1)];
+                self.spot = Some(Spot::Section(s));
+                self.show_in_list(s);
+                return true;
+            }
+            Some(Spot::On(hit, at)) if left || right => {
+                let area = self.page_area(size);
+                let by = if left { -0.05 } else { 0.05 };
+                if let (Hit::Page(h), Some((_, p))) = (hit, &mut self.page)
+                    && let Some(note) = p.nudge(h, by, area)
+                {
+                    self.note = note.or(self.note.take());
+                    return true;
+                }
+                // Along a row of buttons.
+                if let Some(to) = stops::next(&self.stops(size), Some((hit, at)), left)
+                    && to.1.y < at.bottom()
+                    && at.y < to.1.bottom()
+                {
+                    self.go_to(to, win);
+                }
+                return true;
+            }
+            _ => {}
+        }
+        let area = self.page_area(size);
+        if let Some((_, p)) = &mut self.page
+            && p.key(k, area)
+        {
+            return true;
+        }
+        if self.section == SEC_APPS {
+            return false; // the rows of the table
+        }
+        if let Some(Spot::On(hit, at)) = self.spot
+            && (up || down)
+            && let Some(to) = stops::toward(&self.stops(size), (hit, at), up)
+        {
+            self.go_to(to, win);
+            return true;
+        }
+        let screen = (area.h / 64.0 - 1.0).max(1.0);
+        let notches = match k {
+            _ if up => 1.0,
+            _ if down => -1.0,
+            _ if k == VK_PRIOR.0 => screen,
+            _ if k == VK_NEXT.0 => -screen,
+            // In a text box they mean something else.
+            _ if self.typing().is_some() => return false,
+            _ if k == VK_HOME.0 => f32::MAX / 100.0,
+            _ if k == VK_END.0 => f32::MIN / 100.0,
+            _ => return false,
+        };
+        self.scroll_by(notches, size);
+        true
     }
 
     /// A worker of a page's has something, or a "Click again" ended.
@@ -959,7 +1181,14 @@ impl Model {
         c.text(&[0xE721], &self.st.glyph, glyph, MUTED);
         let room = Rect::new(r.x + 34.0, r.y, r.w - 68.0, r.h);
         if self.find.is_empty() {
-            c.text(&utf16("Find a setting"), &self.st.nav, room, MUTED);
+            // Not under the caret.
+            let x = if self.finding { 5.0 } else { 0.0 };
+            c.text(
+                &utf16("Find a setting"),
+                &self.st.nav,
+                room.offset(x, 0.0),
+                MUTED,
+            );
         } else {
             c.text(&utf16(&self.find), &self.st.nav, room, TEXT);
             let x = Self::find_clear_rect();
@@ -1034,6 +1263,9 @@ impl Model {
                     c.fill_round_rect(Rect::new(r.x, r.y + 10.0, 3.0, r.h - 20.0), 1.5, ACCENT);
                 } else if self.hover == Some(Hit::Nav(i)) {
                     c.fill_round_rect(r, 8.0, CARD);
+                }
+                if self.spot == Some(Spot::Section(i)) {
+                    stops::draw(c, r);
                 }
                 let (glyph, label) = SECTIONS[i];
                 c.text(
@@ -1119,6 +1351,12 @@ impl Model {
                 }
             }
             _ => self.draw_about(c, size),
+        }
+        if let Some(Spot::On(hit, at)) = self.spot
+            && !self.is_field(hit)
+        {
+            let view = self.page_area(size).inset(-4.0, 0.0);
+            c.clip(view, |c| stops::draw(c, at.offset(0.0, -self.scroll)));
         }
 
         if let Some((note, error)) = &self.note {
@@ -1217,6 +1455,30 @@ struct App {
 }
 
 impl App {
+    /// A key that goes from one thing to the next, or clicks it; whether it did.
+    fn keyed(&mut self, win: Win, m: &Msg) -> bool {
+        let model = &mut self.model;
+        if m.id == WM_KEYDOWN {
+            let plain = !msg::key_down(VK_CONTROL) && !msg::key_down(VK_MENU);
+            return plain && !model.finding && model.arrow(m.vkey(), win);
+        }
+        let c = char::from_u32(m.wparam as u32).unwrap_or_default();
+        match c {
+            '\t' => {
+                model.tab(msg::key_down(VK_SHIFT), win);
+                true
+            }
+            '\r' | ' ' if !model.finding => match model.spot {
+                Some(Spot::On(hit, _)) if model.is_field(hit) => false,
+                // Held down, it would confirm what it asks.
+                Some(_) if m.repeated() => true,
+                _ => model.press_spot(win),
+            },
+            '\u{1b}' if !model.finding && model.typing().is_none() => model.spot.take().is_some(),
+            _ => false,
+        }
+    }
+
     fn size(win: Win) -> (f32, f32) {
         let (w, h) = win.client_size_px();
         let d = win.dpi();
@@ -1230,6 +1492,10 @@ impl WindowHandler for App {
         let control = |x, y| model.hit(Self::size(win), x, y).is_some();
         if let Some(r) = caption.on_message(win, &m, control) {
             return Some(r);
+        }
+        if matches!(m.id, WM_KEYDOWN | WM_CHAR) && self.keyed(win, &m) {
+            win.invalidate();
+            return Some(0);
         }
         match m.id {
             id if id == crow_ui::glass::changed() && id != 0 => {
@@ -1283,6 +1549,7 @@ impl WindowHandler for App {
             // Let go, or the button came up where it was not seen.
             WM_LBUTTONUP | WM_MOUSEMOVE if self.dragging => {
                 self.dragging = false;
+                self.model.spot = None;
                 win.release_capture();
                 if let Some((_, p)) = &mut self.model.page {
                     self.model.note = p.release();
@@ -1300,6 +1567,7 @@ impl WindowHandler for App {
             }
             page::READY => {
                 self.model.woke();
+                self.model.find_spot(Self::size(win));
                 self.model.closing.settle(win);
                 win.invalidate();
                 Some(0)
@@ -1348,6 +1616,10 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_GETMINMAXINFO => {
+                crow_ui::caption::least(win, &m, LEAST);
+                None
+            }
             WM_SIZE if m.wparam == SIZE_MINIMIZED => {
                 if let Some(s) = &mut self.surface {
                     s.release();
@@ -1359,6 +1631,10 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_SIZE => {
+                let size = Self::size(win);
+                self.model.scroll_by(0.0, size);
+                self.model.scroll_nav(0.0, size);
+                self.model.find_spot(size);
                 win.invalidate();
                 Some(0)
             }
@@ -1416,6 +1692,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_LBUTTONUP => {
+                self.model.spot = None;
                 let (x, y) = m.point();
                 let d = win.dpi();
                 if let Some(hit) =
@@ -1548,6 +1825,8 @@ impl WindowHandler for App {
                     _ if k == VK_UP.0 => -1,
                     _ if k == VK_NEXT.0 => 12,
                     _ if k == VK_PRIOR.0 => -12,
+                    _ if k == VK_HOME.0 => -100_000,
+                    _ if k == VK_END.0 => 100_000,
                     _ => 0,
                 };
                 if step != 0 {
@@ -1912,7 +2191,7 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .and_then(|v| section_by_name(&v))
         .unwrap_or(0);
     let mut m = Model::new()?;
-    m.opaque = true;
+    m.opaque = crow_ui::shot::looks();
     m.open_section(section);
     if let Some((_, p)) = &mut m.page {
         p.settle();
@@ -2014,7 +2293,7 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let size = (1180.0, 760.0);
+    let size = crow_ui::shot::size((1180.0, 760.0));
     let area = m.page_area(size);
     let scroll = std::env::var("CROWSHELL_SNAPSHOT_SCROLL").ok();
     if let Some(n) = scroll.and_then(|v| v.parse::<f32>().ok()) {
@@ -2024,6 +2303,19 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
     if let Some(a) = &mut m.apps {
         a.table.step(3, area);
         a.table.hover = Some(table::Hit::Row(6));
+    }
+    // CROWSHELL_SNAPSHOT_FIND: what is typed into the search box.
+    if let Ok(q) = std::env::var("CROWSHELL_SNAPSHOT_FIND") {
+        m.set_find(q);
+        m.finding = true;
+    }
+    // CROWSHELL_SNAPSHOT_TAB=3: what Tab comes to fourth.
+    if let Ok(n) = std::env::var("CROWSHELL_SNAPSHOT_TAB") {
+        let begun = std::time::Instant::now();
+        let stops = m.stops(size);
+        println!("Tab: {} stops, in {:?}", stops.len(), begun.elapsed());
+        let at = n.parse().ok().and_then(|n: usize| stops.get(n));
+        m.spot = at.map(|s| Spot::On(s.0, s.1));
     }
     m.ensure_icons(size, d);
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);

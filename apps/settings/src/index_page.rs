@@ -116,7 +116,7 @@ fn grouped(n: i32) -> String {
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push('\u{2009}');
+            out.push(',');
         }
         out.push(c);
     }
@@ -251,7 +251,7 @@ mod tests {
     fn numbers_read_well() {
         assert_eq!(grouped(0), "0");
         assert_eq!(grouped(999), "999");
-        assert_eq!(grouped(184_223), "184\u{2009}223");
-        assert_eq!(grouped(1_000_000), "1\u{2009}000\u{2009}000");
+        assert_eq!(grouped(184_223), "184,223");
+        assert_eq!(grouped(1_000_000), "1,000,000");
     }
 }

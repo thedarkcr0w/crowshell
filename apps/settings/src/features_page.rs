@@ -466,7 +466,7 @@ impl FeaturesPage {
         if let Some((doing, n)) = &self.doing {
             let sub = match n {
                 0 => "Windows is getting ready; this can take minutes".to_string(),
-                n => format!("{n} %"),
+                n => format!("{n}%"),
             };
             rows.push(Row::new('\u{E895}', doing, sub).tone(Tone::Warning));
         }

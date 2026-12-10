@@ -246,10 +246,20 @@ impl Form {
         }
     }
 
+    /// The field that is typed in.
+    pub fn focus(&self) -> usize {
+        self.focus
+    }
+
     pub fn key(&mut self, vk: u16, shift: bool) -> bool {
         if vk == VK_TAB.0 {
-            self.focus = (self.focus + 1) % self.fields.len().max(1);
-            return true;
+            // From the last one on to the buttons, and back from the first one.
+            let to = match shift {
+                true => self.focus.checked_sub(1),
+                false => Some(self.focus + 1).filter(|i| *i < self.fields.len()),
+            };
+            self.focus = to.unwrap_or(self.focus);
+            return to.is_some();
         }
         match self.fields.get_mut(self.focus) {
             Some((_, f)) => f.key(vk, shift) != Typed::No,

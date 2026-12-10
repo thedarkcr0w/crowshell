@@ -479,8 +479,8 @@ impl NetworkPage {
         let mut rows = vec![row];
         for (i, n) in self.state.networks.iter().enumerate() {
             let sub = match n.category {
-                Category::Public => "Public: others on it don't see this PC",
-                Category::Private => "Private: others on it may see this PC",
+                Category::Public => "Public: one you share with strangers",
+                Category::Private => "Private: your own, such as at home",
                 Category::Domain => "Your organization's",
             };
             let mut row = Row::new('\u{E968}', &n.name, sub);

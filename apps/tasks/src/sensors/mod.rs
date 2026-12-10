@@ -460,8 +460,7 @@ pub struct State {
 }
 
 fn clock() -> String {
-    let t = crow_win32::clock::now();
-    format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second())
+    String::from_utf16_lossy(&crow_win32::clock::now().time_long())
 }
 
 /// A file name part that sorts by time: "2026-12-10 02-31-05".
@@ -792,11 +791,11 @@ impl State {
         }
     }
 
-    /// "214 sensors · read in 8 ms · minimum and maximum since 02:31:05".
+    /// "214 sensors · read in 8 ms · minimum and maximum since 2:31:05 AM".
     pub fn summary(&self) -> String {
         let n: usize = self.sections.iter().map(|s| s.rows.len()).sum();
         let mut t = format!(
-            "{n} sensors · read in {:.0} ms on a worker · minimum, maximum and average since {}",
+            "{n} sensors · read in {:.0} ms · minimum, maximum and average since {}",
             self.fast_ms, self.since
         );
         if let Some(l) = &self.log {

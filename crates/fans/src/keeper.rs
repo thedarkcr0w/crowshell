@@ -657,8 +657,8 @@ mod tests {
             times.sort();
             let percent = |i: usize| (now[i] - was[i]) / secs / 10.0;
             eprintln!(
-                "{what}: a step {:?} (at most {:?}); of one processor {:.2} % us, {:.2} % WMI, \
-                 {:.2} % services, {:.2} % kernel; {last:?}",
+                "{what}: a step {:?} (at most {:?}); of one processor {:.2}% us, {:.2}% WMI, \
+                 {:.2}% services, {:.2}% kernel; {last:?}",
                 times[times.len() / 2],
                 times.last().unwrap(),
                 percent(0),

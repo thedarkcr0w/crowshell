@@ -109,7 +109,7 @@ fn name(i: &Info) -> String {
 fn battery_text(b: Battery) -> String {
     let about = if b.roughly { "about " } else { "" };
     let more = if b.charging { ", charging" } else { "" };
-    format!("Battery {about}{} %{more}", b.percent)
+    format!("Battery {about}{}%{more}", b.percent)
 }
 
 /// How a device is connected and how full it is, and how that reads.
@@ -796,6 +796,21 @@ impl Page for MousePage {
         }
     }
 
+    fn typing(&self) -> Option<usize> {
+        self.devices.typing()
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        self.devices.is_field(hit)
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        match hit.checked_sub(INPUT) {
+            Some(h) => self.input.nudge(h, by),
+            None => self.devices.nudge(hit, by, area),
+        }
+    }
+
     fn click(&mut self, hit: usize, win: Win) -> Note {
         let Some(h) = hit.checked_sub(INPUT) else {
             return self.devices.click(hit, win);
@@ -930,7 +945,7 @@ fn demo() -> Opened {
                 ],
             ),
             section(
-                "Report rate",
+                "Polling rate",
                 vec![setting(
                     "p.rate",
                     "Wireless",
@@ -1059,7 +1074,7 @@ mod tests {
         };
         assert_eq!(
             state(&i),
-            ("Wireless \u{00B7} Battery 12 %".into(), Tone::Warning)
+            ("Wireless \u{00B7} Battery 12%".into(), Tone::Warning)
         );
         i.off = true;
         assert!(state(&i).0.contains("switched off"));

@@ -177,21 +177,26 @@ impl Table {
         }
     }
 
-    /// Column rectangles. When the flexible column would get less than [`MIN_FILL`], columns
-    /// are dropped from the right (they get zero width and are not drawn).
+    /// Column rectangles. When the flexible column would get less than [`MIN_FILL`], others
+    /// are dropped from the right (they get zero width and are not drawn), but the first one.
     fn col_rects(&self, t: Rect) -> Vec<Rect> {
-        let mut shown = self.cols.len();
-        let fixed_of = |n: usize| -> f32 { self.cols[..n].iter().map(|c| c.width).sum() };
-        while shown > 1 && t.w - fixed_of(shown) < MIN_FILL {
-            shown -= 1;
+        let mut shown = vec![true; self.cols.len()];
+        let fixed = |shown: &[bool]| -> f32 {
+            let cols = self.cols.iter().zip(shown).filter(|c| *c.1);
+            cols.map(|c| c.0.width).sum()
+        };
+        while t.w - fixed(&shown) < MIN_FILL {
+            let last = (1..self.cols.len()).rfind(|&i| shown[i] && self.cols[i].width > 0.0);
+            let Some(i) = last else { break };
+            shown[i] = false;
         }
-        let fill = (t.w - fixed_of(shown)).max(80.0);
+        let fill = (t.w - fixed(&shown)).max(80.0);
         let mut x = t.x;
         self.cols
             .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let w = if i >= shown {
+            .zip(shown)
+            .map(|(c, shown)| {
+                let w = if !shown {
                     0.0
                 } else if c.width == 0.0 {
                     fill
@@ -475,5 +480,34 @@ impl Table {
             c.fill_round_rect(*r, 9.0, bg);
             c.text(&utf16(label), &self.st.button, *r, TEXT);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_flexible_column_is_not_dropped() {
+        let col = |width| Col {
+            title: "",
+            width,
+            right: false,
+            desc_first: false,
+        };
+        let r = Renderer::new().unwrap();
+        let widths = |cols: Vec<Col>, w: f32| -> Vec<f32> {
+            let t = Table::new(&r, cols, 0, false).unwrap();
+            let rects = t.col_rects(Rect::new(0.0, 0.0, w, 400.0));
+            rects.iter().map(|r| r.w).collect()
+        };
+        let first = || vec![col(0.0), col(190.0), col(128.0)];
+        assert_eq!(widths(first(), 600.0), [282.0, 190.0, 128.0]);
+        assert_eq!(widths(first(), 500.0), [310.0, 190.0, 0.0]);
+        assert_eq!(widths(first(), 300.0), [300.0, 0.0, 0.0]);
+        let last = || vec![col(200.0), col(190.0), col(0.0)];
+        assert_eq!(widths(last(), 700.0), [200.0, 190.0, 310.0]);
+        assert_eq!(widths(last(), 602.0), [200.0, 0.0, 402.0]);
+        assert_eq!(widths(last(), 300.0), [200.0, 0.0, 100.0]);
     }
 }

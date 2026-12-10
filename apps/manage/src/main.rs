@@ -42,7 +42,7 @@ use std::process::ExitCode;
 use crow_render::{Backend, Canvas, Color, Frame, Rect, Renderer, Surface};
 use crow_theme::window::{BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
 use crow_theme::{ACCENT, MUTED, RED, TEXT};
-use crow_ui::{doing, menu, table};
+use crow_ui::{doing, menu, stops, table};
 use crow_win32::dwm;
 use crow_win32::msg::{self, *};
 use crow_win32::{
@@ -61,6 +61,9 @@ const WORD: &str = "manage";
 const WM_DEVICECHANGE: u32 = 0x0219;
 const DBT_DEVNODES_CHANGED: usize = 7;
 
+/// The window is no smaller.
+const LEAST: (f32, f32) = (1036.0, 520.0);
+const VK_SPACE: u16 = 0x20;
 const SIDEBAR_W: f32 = 220.0;
 const PAD: f32 = 28.0;
 const NAV_ROW: f32 = 38.0;
@@ -143,6 +146,10 @@ pub trait Tool {
     fn char(&mut self, _c: char, _cx: &Cx<'_>) -> bool {
         false
     }
+    /// The field that is typed in, where Tab goes on from.
+    fn typing(&self) -> Option<Id> {
+        None
+    }
     fn wheel(&mut self, notches: f32, x: f32, y: f32);
     /// What the footer says, when nothing happened that it should say instead.
     fn footer(&self) -> String;
@@ -165,6 +172,8 @@ struct Model {
     tools: [Option<Box<dyn Tool>>; TOOLS.len()],
     hover: Option<Id>,
     hits: Vec<(Rect, Id)>,
+    /// What Enter would click, and where it is, once Tab was pressed.
+    spot: Option<(Id, Rect)>,
     opaque: bool,
     elevated: bool,
     win: Option<Win>,
@@ -174,6 +183,7 @@ impl Model {
     fn open(&mut self, i: usize, r: &Renderer) {
         self.tool = i;
         self.hover = None;
+        self.spot = None;
         self.hits.clear();
         if self.tools[i].is_none() {
             let made: crow_render::Result<Box<dyn Tool>> = match i {
@@ -213,8 +223,8 @@ impl Model {
 
     fn page(size: (f32, f32), title_w: f32) -> Page {
         let x = SIDEBAR_W + PAD;
-        // Smaller windows cut it off: it has no smaller form.
-        let w = (size.0 - x - PAD).max(760.0);
+        // A display that is smaller cuts it off: it has no smaller form.
+        let w = (size.0 - x - PAD).max(LEAST.0 - x - PAD);
         let left = x + title_w + 24.0;
         Page {
             bar: Rect::new(left, 38.0, (x + w - left).max(0.0), 36.0),
@@ -292,7 +302,33 @@ impl Model {
             };
             ui.text(&text, &st.small, line, color);
         }
+        // Where it is scrolled away, or gone, Tab goes on from where it was.
+        if let Some((id, at)) = &mut self.spot
+            && let Some(h) = hits.iter().find(|h| h.1 == *id)
+        {
+            *at = h.0;
+            stops::draw(c, h.0);
+        }
         self.hits = hits;
+    }
+
+    /// Tab, or Shift+Tab: on to the next thing that can be clicked. The arrows go through
+    /// the lists.
+    fn tab(&mut self, back: bool) {
+        let list = |id: &Id| match id {
+            Id::Table(table::Hit::Row(_)) => true,
+            Id::Ctl(part, _) => kit::TREES.iter().any(|t| part == t || *part == *t + 1),
+            _ => false,
+        };
+        let mut all: Vec<(Id, Rect)> = Vec::new();
+        for (r, id) in self.hits.iter().filter(|h| !list(&h.1)) {
+            if !all.iter().any(|a| a.0 == *id) {
+                all.push((*id, *r));
+            }
+        }
+        let typing = self.tools[self.tool].as_ref().and_then(|t| t.typing());
+        let from = typing.and_then(|id| all.iter().find(|a| a.0 == id).copied());
+        self.spot = stops::next(&all, self.spot.or(from), back);
     }
 }
 
@@ -326,6 +362,50 @@ fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
 }
 
 impl App {
+    /// The keys that go from one thing to the next, or click it; whether one was used.
+    fn keyed(&mut self, win: Win, m: &Msg) -> bool {
+        let spot = self.model.spot;
+        if m.id == WM_KEYDOWN {
+            let k = m.vkey();
+            if k == VK_TAB.0 {
+                let shift = key_down(VK_SHIFT);
+                let its = |t: &mut dyn Tool, cx: &Cx<'_>| t.key(k, false, shift, cx);
+                let used = spot.is_none() && self.with_tool(win, (0.0, 0.0), its) == Some(true);
+                if !used {
+                    self.model.tab(shift);
+                }
+                win.invalidate();
+                return true;
+            }
+            // Enter and Space are for what has the frame; with another key it is the tool's
+            // turn again (Shift, Ctrl and Alt only go with one).
+            let for_spot = [VK_RETURN.0, VK_ESCAPE.0, VK_SPACE].contains(&k);
+            if spot.is_some() && !for_spot && !(0x10..=0x12).contains(&k) {
+                self.model.spot = None;
+                win.invalidate();
+            }
+            return spot.is_some() && for_spot;
+        }
+        match char::from_u32(m.wparam as u32) {
+            Some('\t') => true,
+            Some('\r' | ' ') if spot.is_some() => {
+                // Not held down: it would confirm what it asks.
+                if let Some((id, r)) = spot.filter(|_| !m.repeated()) {
+                    self.click(win, id, (r.x + r.w / 2.0, r.y + r.h / 2.0));
+                    self.model.spot = spot;
+                    win.invalidate();
+                }
+                true
+            }
+            Some('\u{1b}') if spot.is_some() => {
+                self.model.spot = None;
+                win.invalidate();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn point(win: Win, m: &Msg) -> (f32, f32) {
         let (x, y) = m.point();
         let d = win.dpi();
@@ -439,7 +519,14 @@ impl WindowHandler for App {
         if let Some(r) = caption.on_message(win, &m, control) {
             return Some(r);
         }
+        if matches!(m.id, WM_KEYDOWN | WM_CHAR) && self.keyed(win, &m) {
+            return Some(0);
+        }
         match m.id {
+            WM_GETMINMAXINFO => {
+                crow_ui::caption::least(win, &m, LEAST);
+                None
+            }
             id if id == crow_ui::glass::changed() && id != 0 => {
                 self.model.opaque = !crow_ui::glass::dress(win);
                 win.invalidate();
@@ -582,6 +669,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_LBUTTONUP => {
+                self.model.spot = None;
                 let at = Self::point(win, &m);
                 if let Some(id) = self.model.hit(at.0, at.1) {
                     self.click(win, id, at);
@@ -702,6 +790,7 @@ fn new_model() -> Model {
         tools: [const { None }; TOOLS.len()],
         hover: None,
         hits: Vec::new(),
+        spot: None,
         opaque: false,
         elevated: crow_win32::elevation::elevated(),
         win: None,
@@ -770,7 +859,7 @@ fn snapshot(path: &str, tool: usize) -> crow_win32::Result<()> {
     let renderer = Renderer::new()?;
     let st = Styles::new(&renderer)?;
     let mut m = new_model();
-    m.opaque = true;
+    m.opaque = crow_ui::shot::looks();
     let t = std::time::Instant::now();
     m.open(tool, &renderer);
     let wait = |m: &mut Model| {
@@ -801,7 +890,8 @@ fn snapshot(path: &str, tool: usize) -> crow_win32::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let (w, h) = (dpi::to_px(SIZE.0, d) as u32, dpi::to_px(SIZE.1, d) as u32);
+    let size = crow_ui::shot::size(SIZE);
+    let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
     // Once to learn the places of things, once for the picture.
     for _ in 0..2 {
         renderer.snapshot(w, h, d, path, |c| m.draw(c, &renderer, &st))?;

@@ -20,6 +20,8 @@ pub mod menu;
 pub mod place;
 pub mod print;
 pub mod screens;
+pub mod shot;
+pub mod stops;
 pub mod table;
 pub mod view;
 
