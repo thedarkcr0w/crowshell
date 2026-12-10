@@ -78,6 +78,7 @@ mod listing;
 mod measure;
 mod openwith;
 mod pathbar;
+mod pick;
 mod pins;
 mod preview;
 mod props;
@@ -105,6 +106,7 @@ use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, co
 use listing::{Entry, Sort};
 
 const CLASS: &str = "CrowShell.Files";
+const PICK_CLASS: &str = "CrowShell.Pick";
 const MENU_CLASS: &str = "CrowShell.Files.Menu";
 /// Posted by the folder watcher.
 const FOLDER_CHANGED: u32 = WM_APP + 1;
@@ -175,6 +177,9 @@ const MI_GADGETS: usize = 31;
 const MI_PERSONALIZE: usize = 28;
 const MI_HIDDEN: usize = 29;
 const MI_VIEW: usize = 30;
+
+/// Menu ids from this one up choose which files are shown.
+const MI_FILTER: usize = 900;
 
 /// The Recycle Bin's place in the sidebar and as the "folder" shown.
 const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
@@ -277,6 +282,8 @@ enum Hit {
     Tab(usize),
     TabClose(usize),
     NewTab,
+    /// The strip for choosing files for another app.
+    Pick(pick::Id),
     /// The path bar outside its folder buttons: click to edit the path.
     PathField,
 }
@@ -430,6 +437,8 @@ struct Model {
     desk_area: Rect,
     /// Hidden and system items are listed (saved setting `files.show_hidden`).
     show_hidden: bool,
+    /// Files are chosen here for another app.
+    pick: Option<pick::Pick>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -523,6 +532,7 @@ impl Model {
             desk: desk::Desk::new(),
             desk_area: Rect::new(0.0, 0.0, 0.0, 0.0),
             show_hidden: crow_config::Settings::load().files_show_hidden,
+            pick: None,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -729,6 +739,10 @@ impl Model {
                 self.cwd = dir;
                 self.entries = entries;
                 self.error = None;
+                if let Some(p) = &mut self.pick {
+                    p.sure = None;
+                    p.selected(Some(&self.cwd));
+                }
             }
             Err(e) => {
                 if self.cwd.as_os_str().is_empty() {
@@ -1162,7 +1176,41 @@ impl Model {
                 types.get(&e.ext()).cloned().unwrap_or_default()
             }
         });
+        if let Some(p) = &self.pick {
+            let entries = &self.entries;
+            self.view
+                .retain(|&i| p.shows(&entries[i].name, entries[i].is_dir));
+        }
         self.arrange_desk();
+    }
+
+    /// How high what is below the list is.
+    fn foot(&self) -> f32 {
+        STATUS_H
+            + if self.pick.is_some() {
+                pick::HEIGHT
+            } else {
+                0.0
+            }
+    }
+
+    /// Where files are chosen for another app.
+    fn pick_area(&self, size: (f32, f32)) -> Rect {
+        let x = self.main_x();
+        let h = pick::HEIGHT;
+        Rect::new(x, size.1 - h, size.0 - x - M, h)
+    }
+
+    /// Takes what is selected or typed, for another app.
+    fn take_pick(&mut self) {
+        let selection = self.selection();
+        let cwd = self.cwd.clone();
+        let Some(p) = &mut self.pick else { return };
+        match p.take(&cwd, &selection) {
+            Ok(Some(dir)) => self.open_dir(dir, true),
+            Ok(None) => {}
+            Err(e) => self.note = Some((e, true)),
+        }
     }
 
     fn selected_entry(&self) -> Option<&Entry> {
@@ -1244,6 +1292,9 @@ impl Model {
         if e.is_dir {
             self.open_dir(e.path, true);
             None
+        } else if self.pick.is_some() {
+            self.take_pick();
+            None
         } else if nothing_opens(&e.path) {
             crow_win32::filesapp::open_with(&e.path)
                 .err()
@@ -1282,7 +1333,7 @@ impl Model {
             size.0 - M - preview::WIDTH,
             COLS_Y,
             preview::WIDTH,
-            (size.1 - COLS_Y - STATUS_H - 8.0).max(0.0),
+            (size.1 - COLS_Y - self.foot() - 8.0).max(0.0),
         )
     }
 
@@ -1505,7 +1556,7 @@ impl Model {
             x,
             COLS_Y,
             size.0 - x - M,
-            (size.1 - COLS_Y - STATUS_H - 8.0).max(0.0),
+            (size.1 - COLS_Y - self.foot() - 8.0).max(0.0),
         )
     }
 
@@ -1528,7 +1579,7 @@ impl Model {
             x,
             COLS_Y + COLS_H,
             self.content_right(size) - x,
-            (size.1 - COLS_Y - COLS_H - STATUS_H).max(0.0),
+            (size.1 - COLS_Y - COLS_H - self.foot()).max(0.0),
         )
     }
 
@@ -1758,6 +1809,11 @@ impl Model {
         if self.disk_toggle(size).contains(x, y) {
             return Some(Hit::DiskUsage);
         }
+        if let Some(p) = &self.pick
+            && self.pick_area(size).contains(x, y)
+        {
+            return p.hit(x, y).map(Hit::Pick);
+        }
         if x >= SIDEBAR_W && (TAB_Y..TAB_Y + TAB_H).contains(&y) {
             let (rects, plus) = self.tab_rects(size);
             for (i, r) in rects.iter().enumerate() {
@@ -1904,6 +1960,13 @@ impl Model {
             preview::draw(c, r, self.preview.as_ref(), &self.pst, &listing::size_text);
         }
         self.draw_toolbar(c, size);
+        if let Some(p) = &self.pick {
+            let hover = match self.hover {
+                Some(Hit::Pick(id)) => Some(id),
+                _ => None,
+            };
+            p.draw(c, &self.renderer, self.pick_area(size), hover);
+        }
         if let Some(a) = &self.analysis {
             a.draw(c, self.analysis_area(size));
             self.draw_status(c, size);
@@ -2629,7 +2692,7 @@ impl Model {
     fn draw_status(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         let (w, h) = size;
         let x = self.main_x();
-        let y = h - STATUS_H;
+        let y = h - self.foot();
         c.fill_rect(Rect::new(x, y, w - x - M, 1.0), BORDER);
         if let Some(a) = &self.analysis {
             c.text(
@@ -2769,6 +2832,40 @@ struct App {
 }
 
 impl App {
+    fn new(model: Model, caption: Option<Caption>) -> Self {
+        Self {
+            model,
+            surface: None,
+            caption,
+            layered: None,
+            shown: Default::default(),
+            tracking: false,
+            status_note: None,
+            watch: None,
+            watching: PathBuf::new(),
+            menu: None,
+            menu_target: None,
+            thumbs: None,
+            drives_rx: None,
+            ops: None,
+            drop_state: Default::default(),
+            drop_reg: None,
+            press: None,
+            dragging: false,
+            drag_from: (0, 0),
+            dragged: Vec::new(),
+            walls: None,
+            measure: None,
+            selecting_text: false,
+            moving: false,
+            desk_menu: Default::default(),
+            desk_menu_wanted: false,
+            menu_at: (0, 0),
+            shell_menu: None,
+            shell_rx: None,
+        }
+    }
+
     fn size(win: Win) -> (f32, f32) {
         let (w, h) = win.client_size_px();
         let d = win.dpi();
@@ -2781,7 +2878,106 @@ impl App {
         (dpi::to_dips(x, d), dpi::to_dips(y, d))
     }
 
+    /// Something may have been chosen for another app: says so, and is done.
+    fn pick_done(&mut self, win: Win) {
+        if let Some(p) = &mut self.model.pick
+            && !p.chosen.is_empty()
+        {
+            pick::print(&std::mem::take(&mut p.chosen));
+            win.close();
+        }
+        win.invalidate();
+    }
+
+    fn click_pick(&mut self, win: Win, id: pick::Id) {
+        let Some(p) = &mut self.model.pick else {
+            return;
+        };
+        match id {
+            pick::Id::Name => p.typing = true,
+            pick::Id::Ok => self.model.take_pick(),
+            pick::Id::Cancel => win.close(),
+            pick::Id::Sure => p.chosen.extend(p.sure.take()),
+            pick::Id::No => p.sure = None,
+            pick::Id::Filter => {
+                let entries =
+                    p.filters
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (name, _))| menu::Entry::Rich {
+                            id: MI_FILTER + i,
+                            glyph: ' ',
+                            picture: None,
+                            label: name.clone(),
+                            checked: i == p.filter,
+                            enabled: true,
+                        });
+                let entries = entries.collect();
+                let (x, y) = p.menu_at.get();
+                let d = win.dpi();
+                let at = win.client_to_screen(dpi::to_px(x, d), dpi::to_px(y, d));
+                self.show_menu(win, entries, at, menu::Placement::AtCursor);
+            }
+        }
+        self.pick_done(win);
+    }
+
+    /// A key while files are chosen for another app: whether it was for that.
+    fn pick_key(&mut self, win: Win, k: u16) -> bool {
+        let (ctrl, shift) = (msg::key_down(VK_CONTROL), msg::key_down(VK_SHIFT));
+        let quiet = self.model.query.is_empty() && self.model.deep.is_none();
+        let Some(p) = &mut self.model.pick else {
+            return false;
+        };
+        match k {
+            _ if k == VK_ESCAPE.0 && p.sure.is_some() => p.sure = None,
+            _ if k == VK_ESCAPE.0 && (quiet || p.typing) => win.close(),
+            _ if k == VK_TAB.0 && !ctrl => p.typing = !p.typing,
+            _ if k == VK_RETURN.0 && p.sure.is_some() => p.chosen.extend(p.sure.take()),
+            _ if k == VK_RETURN.0 && p.typing => self.model.take_pick(),
+            // Select all, copy, cut and paste arrive as characters.
+            _ if p.typing && ctrl && [0x41, 0x43, 0x56, 0x58].contains(&k) => return true,
+            _ if p.typing => {
+                let used = p.type_in(|f| f.key(k, ctrl, shift));
+                if !used {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        self.pick_done(win);
+        true
+    }
+
+    /// Shows a menu whose picks come back to this window.
+    fn show_menu(
+        &self,
+        win: Win,
+        entries: Vec<menu::Entry>,
+        at: (i32, i32),
+        placement: menu::Placement,
+    ) {
+        if let Some((w, _, mailbox)) = &self.menu {
+            *mailbox.borrow_mut() = Some(menu::Request {
+                entries,
+                at,
+                placement,
+                reply_to: win,
+            });
+            w.win().post(menu::SHOW, 0, 0);
+        }
+    }
+
     fn paint(&mut self, win: Win) {
+        if let Some(p) = &self.model.pick
+            && p.seen.as_deref() != self.model.selected_entry().map(|e| e.path.as_path())
+        {
+            let now = self.model.selected_entry().map(|e| e.path.clone());
+            if let Some(p) = &mut self.model.pick {
+                p.selected(now.as_deref());
+                p.seen = now;
+            }
+        }
         let size = Self::size(win);
         self.model.ensure_icons(size, win.dpi());
         {
@@ -3869,6 +4065,15 @@ impl App {
             self.run_shell_command(win, id - MI_SHELL);
             return;
         }
+        if id >= MI_FILTER {
+            if let Some(p) = &mut self.model.pick {
+                p.filter = id - MI_FILTER;
+                self.model.refresh_view();
+                self.model.selected = None;
+                win.invalidate();
+            }
+            return;
+        }
         self.shell_menu = None;
         let target = self.menu_target.take();
         let path = target.clone().unwrap_or_else(|| self.model.cwd.clone());
@@ -4109,6 +4314,9 @@ impl App {
         if self.model.desktop {
             return "Desktop".into();
         }
+        if let Some(p) = &self.model.pick {
+            return p.title.clone();
+        }
         format!("{} - Files", folder_label(&self.model.cwd))
     }
 }
@@ -4258,7 +4466,13 @@ impl WindowHandler for App {
                     // what it always does.
                     self.end_rename(win, true);
                 }
-                self.press = match self.model.hit(Self::size(win), dx, dy) {
+                let hit = self.model.hit(Self::size(win), dx, dy);
+                if let (Some(Hit::Pick(pick::Id::Name)), Some(p)) = (hit, &mut self.model.pick) {
+                    p.typing = true;
+                    p.press(win, &self.model.renderer, (dx, dy), false);
+                    win.invalidate();
+                }
+                self.press = match hit {
                     Some(Hit::Row(k)) if self.model.rename.is_none() => Some((x, y, k)),
                     _ => None,
                 };
@@ -4551,7 +4765,12 @@ impl WindowHandler for App {
                 if self.model.rename.is_some() && !self.model.desktop {
                     self.end_rename(win, true);
                 }
+                if let (Some(p), Some(Hit::Row(_) | Hit::PathField)) = (&mut self.model.pick, hit) {
+                    p.typing =
+                        p.what == crow_win32::filesapp::Pick::Save && hit != Some(Hit::PathField);
+                }
                 match hit {
+                    Some(Hit::Pick(id)) => self.click_pick(win, id),
                     Some(Hit::PathField) => {
                         if self.model.path_edit.is_some() {
                             let at = self.model.path_caret_at(size, x);
@@ -4677,6 +4896,7 @@ impl WindowHandler for App {
                     self.model.select_only(k);
                     let mut note = None;
                     self.navigate(win, |m| note = m.activate());
+                    self.pick_done(win);
                     self.status_note = note;
                     if let Some(n) = &self.status_note {
                         eprintln!("{n}");
@@ -4773,6 +4993,17 @@ impl WindowHandler for App {
                     && let Some(e) = self.model.path_edit.as_mut()
                 {
                     e.insert(c.encode_utf8(&mut [0; 4]));
+                    win.invalidate();
+                }
+                Some(0)
+            }
+            WM_KEYDOWN if self.pick_key(win, m.vkey()) => Some(0),
+            WM_CHAR if self.model.pick.as_ref().is_some_and(|p| p.typing) => {
+                if let Some(c) = char::from_u32(m.wparam as u32)
+                    && !matches!(c, '\r' | '\t' | '\u{1b}')
+                    && let Some(p) = &mut self.model.pick
+                {
+                    p.type_in(|f| f.char(c, Some(win)));
                     win.invalidate();
                 }
                 Some(0)
@@ -4910,6 +5141,7 @@ impl WindowHandler for App {
                 } else if k == VK_RETURN.0 {
                     let mut note = None;
                     self.navigate(win, |m| note = m.activate());
+                    self.pick_done(win);
                     self.status_note = note;
                 } else if k == VK_BACK.0 && self.model.query.is_empty() {
                     self.navigate(win, Model::go_up);
@@ -5116,6 +5348,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        Some("--pick") => run_pick(&args[1..]),
         Some("--open-with") => openwith::run(&args[1..]),
         Some("--snapshot-open-with") => openwith::snapshot(&args[1..]),
         Some("--properties") => props::run(&args[1..]),
@@ -5281,37 +5514,9 @@ fn run_desktop() -> crow_win32::Result<()> {
     model.mode = ViewMode::Grid;
     model.open_dir(start, false);
     let measured = measure.is_some();
-    let app = App {
-        model,
-        surface: None,
-        caption: None,
-        layered: None,
-        shown: Default::default(),
-        tracking: false,
-        status_note: None,
-        watch: None,
-        watching: PathBuf::new(),
-        menu: None,
-        menu_target: None,
-        thumbs: None,
-        drives_rx: None,
-        ops: None,
-        drop_state: Default::default(),
-        drop_reg: None,
-        press: None,
-        dragging: false,
-        drag_from: (0, 0),
-        dragged: Vec::new(),
-        walls,
-        measure,
-        selecting_text: false,
-        moving: false,
-        desk_menu: Default::default(),
-        desk_menu_wanted: false,
-        menu_at: (0, 0),
-        shell_menu: None,
-        shell_rx: None,
-    };
+    let mut app = App::new(model, None);
+    app.walls = walls;
+    app.measure = measure;
     let window = Window::create(&class, &opts, Box::new(app))?;
     if let Some(h) = &host {
         window.win().keep_above(h.window());
@@ -5335,49 +5540,47 @@ fn run_desktop() -> crow_win32::Result<()> {
 }
 
 fn run(start: PathBuf, select: Option<PathBuf>) -> crow_win32::Result<()> {
-    let class = WindowClass::register_with(CLASS, true)?;
-    let opts = WindowOptions {
-        title: "Files".into(),
-        kind: Default::default(),
-        width_dips: 1120.0,
-        height_dips: 700.0,
-        no_redirection_bitmap: false,
-    };
     let mut model = Model::new(start)?;
     if let Some(item) = select {
         model.select_path(&item);
     }
-    let app = App {
-        caption: Some(Caption::new(&model.renderer, BAR_Y)?),
-        model,
-        surface: None,
-        layered: None,
-        shown: Default::default(),
-        tracking: false,
-        status_note: None,
-        watch: None,
-        watching: PathBuf::new(),
-        menu: None,
-        menu_target: None,
-        thumbs: None,
-        drives_rx: None,
-        ops: None,
-        drop_state: Default::default(),
-        drop_reg: None,
-        press: None,
-        dragging: false,
-        drag_from: (0, 0),
-        dragged: Vec::new(),
-        walls: None,
-        measure: None,
-        selecting_text: false,
-        moving: false,
-        desk_menu: Default::default(),
-        desk_menu_wanted: false,
-        menu_at: (0, 0),
-        shell_menu: None,
-        shell_rx: None,
+    show(CLASS, model, (1120.0, 700.0))
+}
+
+/// A window to choose files in for another app.
+fn run_pick(args: &[String]) -> crow_win32::Result<()> {
+    let Some(pick) = pick::Pick::parse(args, &Renderer::new()?) else {
+        eprintln!(
+            "usage: crowshell-files --pick folder|file|files|save [--title text] [--start path] \
+             [--name name] [--filter \"Pictures|*.jpg;*.png|All files|*\"]"
+        );
+        return Ok(());
     };
+    show(PICK_CLASS, pick_model(pick)?, (980.0, 640.0))
+}
+
+fn pick_model(pick: pick::Pick) -> crow_render::Result<Model> {
+    let start = pick.folder();
+    let start = start.map(|p| p.to_string_lossy().into_owned());
+    let mut model = Model::new(start_folder(start.as_ref()))?;
+    let cwd = model.cwd.clone();
+    model.pick = Some(pick);
+    model.open_dir(cwd, false);
+    Ok(model)
+}
+
+/// Opens a window and runs it until it is closed.
+fn show(class: &str, model: Model, size: (f32, f32)) -> crow_win32::Result<()> {
+    let class = WindowClass::register_with(class, true)?;
+    let opts = WindowOptions {
+        title: "Files".into(),
+        kind: Default::default(),
+        width_dips: size.0,
+        height_dips: size.1,
+        no_redirection_bitmap: false,
+    };
+    let caption = Caption::new(&model.renderer, BAR_Y)?;
+    let app = App::new(model, Some(caption));
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
     // automated checks never pull the user out of what they are doing; without one, not at all.
     let test_area = match crow_win32::monitor::test_area() {
@@ -5420,7 +5623,18 @@ fn recycle(args: &[String]) -> bool {
 
 /// Renders the window offscreen for design review.
 fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
-    let mut m = Model::new(start)?;
+    // CROWSHELL_SNAPSHOT_PICK="save --name a.png": choosing files for another app.
+    let mut m = match std::env::var("CROWSHELL_SNAPSHOT_PICK") {
+        Ok(v) => {
+            let mut args: Vec<String> = v.split(' ').map(str::to_string).collect();
+            args.extend(["--start".into(), start.to_string_lossy().into_owned()]);
+            match pick::Pick::parse(&args, &Renderer::new()?) {
+                Some(p) => pick_model(p)?,
+                None => Model::new(start)?,
+            }
+        }
+        Err(_) => Model::new(start)?,
+    };
     m.opaque = true;
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()
