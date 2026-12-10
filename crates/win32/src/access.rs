@@ -1,105 +1,345 @@
-//! Accessibility preferences of the current user: Sticky Keys, Filter Keys and Toggle Keys
-//! (each the feature and its keyboard shortcut, such as "press Shift five times"), animation
-//! effects, always-underlined access keys, and how long notifications stay. Read and written
-//! with `SystemParametersInfoW`, saved to the profile and broadcast as Windows Settings does.
+//! Accessibility preferences of the current user: Sticky Keys, Filter Keys, Toggle Keys and
+//! Mouse Keys with all their options, contrast themes, the text cursor, the focus border,
+//! visual signs for sounds, animation effects, always-underlined access keys, how long
+//! notifications stay, and which helpers start at sign-in. Read and written with
+//! `SystemParametersInfoW`, saved to the profile, as Windows' Settings does; windows are told
+//! without waiting for them (`sysparam`).
 //!
 //! Microsoft Learn:
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-stickykeys>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-filterkeys>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-togglekeys>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-mousekeys>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-highcontrastw>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-soundsentryw>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-audiodescription>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setcaretblinktime>
+//! - <https://learn.microsoft.com/en-us/windows/win32/winauto/ease-of-access---assistive-technology-registration>
 
-use windows::Win32::UI::Accessibility::{FILTERKEYS, STICKYKEYS, STICKYKEYS_FLAGS, TOGGLEKEYS};
-use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETCLIENTAREAANIMATION, SPI_GETFILTERKEYS, SPI_GETKEYBOARDCUES, SPI_GETMESSAGEDURATION,
-    SPI_GETSTICKYKEYS, SPI_GETTOGGLEKEYS, SPI_SETCLIENTAREAANIMATION, SPI_SETFILTERKEYS,
-    SPI_SETKEYBOARDCUES, SPI_SETMESSAGEDURATION, SPI_SETSTICKYKEYS, SPI_SETTOGGLEKEYS,
-    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::UI::Accessibility::{
+    AUDIODESCRIPTION, FILTERKEYS, HCF_HIGHCONTRASTON, HIGHCONTRASTW, MOUSEKEYS, SOUNDSENTRYW,
+    SSF_SOUNDSENTRYON, SSWF_DISPLAY, SSWF_NONE, SSWF_TITLE, SSWF_WINDOW, STICKYKEYS,
+    STICKYKEYS_FLAGS, TOGGLEKEYS,
 };
-
-/// The feature is on (`SKF_STICKYKEYSON`, `FKF_FILTERKEYSON`, `TKF_TOGGLEKEYSON`; WinUser.h).
-const ON: u32 = 0x1;
-/// Its keyboard shortcut is active (`*_HOTKEYACTIVE`, WinUser.h).
-const HOTKEY: u32 = 0x4;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCaretBlinkTime, SPI_GETACTIVEWINDOWTRACKING, SPI_GETAUDIODESCRIPTION, SPI_GETCARETWIDTH,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETDISABLEOVERLAPPEDCONTENT, SPI_GETFILTERKEYS,
+    SPI_GETFOCUSBORDERWIDTH, SPI_GETHIGHCONTRAST, SPI_GETKEYBOARDCUES, SPI_GETMESSAGEDURATION,
+    SPI_GETMOUSEKEYS, SPI_GETSHOWSOUNDS, SPI_GETSOUNDSENTRY, SPI_GETSTICKYKEYS, SPI_GETTOGGLEKEYS,
+    SPI_SETACTIVEWINDOWTRACKING, SPI_SETAUDIODESCRIPTION, SPI_SETCARETWIDTH,
+    SPI_SETCLIENTAREAANIMATION, SPI_SETDISABLEOVERLAPPEDCONTENT, SPI_SETFILTERKEYS,
+    SPI_SETFOCUSBORDERHEIGHT, SPI_SETFOCUSBORDERWIDTH, SPI_SETHIGHCONTRAST, SPI_SETKEYBOARDCUES,
+    SPI_SETMESSAGEDURATION, SPI_SETMOUSEKEYS, SPI_SETSHOWSOUNDS, SPI_SETSOUNDSENTRY,
+    SPI_SETSTICKYKEYS, SPI_SETTOGGLEKEYS, SYSTEM_PARAMETERS_INFO_ACTION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCaretBlinkTime, SystemParametersInfoW,
+};
+use windows::core::PWSTR;
 
 const NONE: SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
 
-/// One of the three keyboard helpers.
+/// A structure `SystemParametersInfoW` reads and writes whole.
+///
+/// # Safety
+/// `GET` and `SET` must document a pointer to `Self` in pvParam and its size in uiParam, and
+/// `empty` must set the size in it.
+unsafe trait Params: Sized {
+    const GET: SYSTEM_PARAMETERS_INFO_ACTION;
+    const SET: SYSTEM_PARAMETERS_INFO_ACTION;
+    fn empty() -> Self;
+}
+
+macro_rules! params {
+    ($t:ident, $get:ident, $set:ident) => {
+        // SAFETY: as documented for both actions (the pages above).
+        unsafe impl Params for $t {
+            const GET: SYSTEM_PARAMETERS_INFO_ACTION = $get;
+            const SET: SYSTEM_PARAMETERS_INFO_ACTION = $set;
+            fn empty() -> Self {
+                Self {
+                    cbSize: size_of::<Self>() as u32,
+                    ..Default::default()
+                }
+            }
+        }
+    };
+}
+
+params!(STICKYKEYS, SPI_GETSTICKYKEYS, SPI_SETSTICKYKEYS);
+params!(FILTERKEYS, SPI_GETFILTERKEYS, SPI_SETFILTERKEYS);
+params!(TOGGLEKEYS, SPI_GETTOGGLEKEYS, SPI_SETTOGGLEKEYS);
+params!(MOUSEKEYS, SPI_GETMOUSEKEYS, SPI_SETMOUSEKEYS);
+params!(HIGHCONTRASTW, SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST);
+params!(SOUNDSENTRYW, SPI_GETSOUNDSENTRY, SPI_SETSOUNDSENTRY);
+params!(
+    AUDIODESCRIPTION,
+    SPI_GETAUDIODESCRIPTION,
+    SPI_SETAUDIODESCRIPTION
+);
+
+fn get<T: Params>() -> crate::Result<T> {
+    let mut t = T::empty();
+    // SAFETY: per the trait's contract; `t` outlives the call.
+    unsafe {
+        SystemParametersInfoW(
+            T::GET,
+            size_of::<T>() as u32,
+            Some((&mut t as *mut T).cast()),
+            NONE,
+        )
+    }?;
+    Ok(t)
+}
+
+fn put<T: Params>(mut t: T) -> crate::Result<()> {
+    // SAFETY: per the trait's contract; `t` outlives the call.
+    unsafe {
+        crate::sysparam::save(
+            T::SET,
+            size_of::<T>() as u32,
+            Some((&mut t as *mut T).cast()),
+        )
+    }
+}
+
+// --- The keyboard's helpers -----------------------------------------------------------------
+
+/// One of the keyboard helpers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keys {
     Sticky,
     Filter,
     Toggle,
+    /// The pointer is moved with the number pad.
+    Mouse,
 }
 
-/// A keyboard helper's state: on, and its shortcut active.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Helper {
-    pub on: bool,
-    pub shortcut: bool,
+/// What can be switched about a keyboard helper: the bits of its `dwFlags` (WinUser.h has
+/// the same values under four names, `SKF_`, `FKF_`, `TKF_` and `MKF_`).
+pub mod bit {
+    /// The feature is on.
+    pub const ON: u32 = 0x1;
+    /// Its keyboard shortcut works.
+    pub const SHORTCUT: u32 = 0x4;
+    /// The shortcut asks before it turns the feature on.
+    pub const ASK: u32 = 0x8;
+    /// A sound when the shortcut turns it on or off.
+    pub const SOUND: u32 = 0x10;
+    /// Sticky keys: a sound for each modifier key. Filter keys: a click for each key.
+    pub const CLICK: u32 = 0x40;
+    /// Mouse keys: Ctrl speeds the pointer up, Shift slows it down.
+    pub const MODIFIERS: u32 = 0x40;
+    /// Sticky keys: pressing one twice locks it.
+    pub const LOCK: u32 = 0x80;
+    /// Mouse keys: the number pad moves the pointer while Num Lock is on (else while off).
+    pub const NUM_LOCK: u32 = 0x80;
+    /// Sticky keys: pressing one together with another key turns the feature off.
+    pub const TWO_KEYS_OFF: u32 = 0x100;
 }
+
+/// A helper's flags ([`bit`]), or `None` when Windows did not answer.
+pub fn flags(k: Keys) -> Option<u32> {
+    match k {
+        Keys::Sticky => get::<STICKYKEYS>().map(|s| s.dwFlags.0),
+        Keys::Filter => get::<FILTERKEYS>().map(|s| s.dwFlags),
+        Keys::Toggle => get::<TOGGLEKEYS>().map(|s| s.dwFlags),
+        Keys::Mouse => get::<MOUSEKEYS>().map(|s| s.dwFlags),
+    }
+    .ok()
+}
+
+/// Switches one of a helper's [`bit`]s; the others are kept.
+pub fn set_flag(k: Keys, bit: u32, on: bool) -> crate::Result<()> {
+    let set = |f: u32| if on { f | bit } else { f & !bit };
+    match k {
+        Keys::Sticky => {
+            let mut s: STICKYKEYS = get()?;
+            s.dwFlags = STICKYKEYS_FLAGS(set(s.dwFlags.0));
+            put(s)
+        }
+        Keys::Filter => {
+            let mut s: FILTERKEYS = get()?;
+            s.dwFlags = set(s.dwFlags);
+            put(s)
+        }
+        Keys::Toggle => {
+            let mut s: TOGGLEKEYS = get()?;
+            s.dwFlags = set(s.dwFlags);
+            put(s)
+        }
+        Keys::Mouse => {
+            let mut s: MOUSEKEYS = get()?;
+            s.dwFlags = set(s.dwFlags);
+            put(s)
+        }
+    }
+}
+
+/// What Filter Keys do with a key, in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// How long a key is held until it counts (slow keys).
+    pub wait: u32,
+    /// How long until a held key repeats, and between the repeats; 0: it doesn't.
+    pub delay: u32,
+    pub repeat: u32,
+    /// The same key again sooner than this is ignored (bounce keys). Not together with
+    /// `wait`: one of them is 0.
+    pub bounce: u32,
+}
+
+pub fn filter() -> Option<Filter> {
+    get::<FILTERKEYS>().ok().map(|s| Filter {
+        wait: s.iWaitMSec,
+        delay: s.iDelayMSec,
+        repeat: s.iRepeatMSec,
+        bounce: s.iBounceMSec,
+    })
+}
+
+/// Either slow keys or bounce keys: the documentation allows one of them to be more than 0.
+pub fn set_filter(f: Filter) -> crate::Result<()> {
+    let mut s: FILTERKEYS = get()?;
+    s.iWaitMSec = f.wait.min(20_000);
+    s.iDelayMSec = f.delay.min(20_000);
+    s.iRepeatMSec = f.repeat.min(20_000);
+    s.iBounceMSec = if f.wait > 0 { 0 } else { f.bounce.min(20_000) };
+    put(s)
+}
+
+/// How Mouse Keys move the pointer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseSpeed {
+    /// Pixels a second, at most (10 to 360).
+    pub top: u32,
+    /// Milliseconds until it gets there (1000 to 5000).
+    pub rise: u32,
+}
+
+pub fn mouse_speed() -> Option<MouseSpeed> {
+    get::<MOUSEKEYS>().ok().map(|s| MouseSpeed {
+        top: s.iMaxSpeed,
+        rise: s.iTimeToMaxSpeed,
+    })
+}
+
+pub fn set_mouse_speed(m: MouseSpeed) -> crate::Result<()> {
+    let mut s: MOUSEKEYS = get()?;
+    s.iMaxSpeed = m.top.clamp(10, 360);
+    s.iTimeToMaxSpeed = m.rise.clamp(1000, 5000);
+    put(s)
+}
+
+// --- Contrast themes ------------------------------------------------------------------------
+
+/// The contrast themes of Windows 11 as Settings calls them, and the names of their color
+/// schemes.
+pub const CONTRAST: [(&str, &str); 4] = [
+    ("Aquatic", "High Contrast Black"),
+    ("Desert", "High Contrast White"),
+    ("Dusk", "High Contrast #1"),
+    ("Night sky", "High Contrast #2"),
+];
+
+/// Whether a contrast theme is on, and the one that is (or would be): an index of
+/// [`CONTRAST`], `None` for one of the user's own.
+pub fn contrast() -> Option<(bool, Option<usize>)> {
+    let h: HIGHCONTRASTW = get().ok()?;
+    let on = h.dwFlags.contains(HCF_HIGHCONTRASTON);
+    let name = if h.lpszDefaultScheme.is_null() {
+        String::new()
+    } else {
+        // SAFETY: Windows points it at the scheme's name, NUL-terminated, in memory of its
+        // own that lives on after the call.
+        unsafe { h.lpszDefaultScheme.to_string() }.unwrap_or_default()
+    };
+    let i = CONTRAST
+        .iter()
+        .position(|(_, scheme)| scheme.eq_ignore_ascii_case(&name));
+    Some((on, i))
+}
+
+/// Turns a contrast theme ([`CONTRAST`]) on, or them all off. Takes Windows a few seconds:
+/// worker threads only.
+pub fn set_contrast(theme: Option<usize>) -> crate::Result<()> {
+    let mut h: HIGHCONTRASTW = get()?;
+    let mut name = Vec::new();
+    match theme.and_then(|i| CONTRAST.get(i)) {
+        Some((_, scheme)) => {
+            name = crate::wide(scheme);
+            h.dwFlags.0 |= HCF_HIGHCONTRASTON.0;
+            h.lpszDefaultScheme = PWSTR(name.as_mut_ptr());
+        }
+        None => h.dwFlags.0 &= !HCF_HIGHCONTRASTON.0,
+    }
+    let r = put(h);
+    drop(name); // it was read by the call
+    r
+}
+
+// --- Signs for sounds -----------------------------------------------------------------------
+
+/// What flashes when Windows plays a warning sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flash {
+    Nothing,
+    TitleBar,
+    Window,
+    Screen,
+}
+
+pub fn flash() -> Option<Flash> {
+    let s: SOUNDSENTRYW = get().ok()?;
+    Some(match s.iWindowsEffect {
+        _ if !s.dwFlags.contains(SSF_SOUNDSENTRYON) => Flash::Nothing,
+        SSWF_TITLE => Flash::TitleBar,
+        SSWF_WINDOW => Flash::Window,
+        SSWF_DISPLAY => Flash::Screen,
+        _ => Flash::Nothing,
+    })
+}
+
+pub fn set_flash(f: Flash) -> crate::Result<()> {
+    let mut s: SOUNDSENTRYW = get()?;
+    s.iWindowsEffect = match f {
+        Flash::Nothing => SSWF_NONE,
+        Flash::TitleBar => SSWF_TITLE,
+        Flash::Window => SSWF_WINDOW,
+        Flash::Screen => SSWF_DISPLAY,
+    };
+    match f {
+        Flash::Nothing => s.dwFlags.0 &= !SSF_SOUNDSENTRYON.0,
+        _ => s.dwFlags.0 |= SSF_SOUNDSENTRYON.0,
+    }
+    put(s)
+}
+
+/// Films say what can be seen, where they have a track for it.
+pub fn set_audio_description(on: bool) -> crate::Result<()> {
+    let mut a: AUDIODESCRIPTION = get()?;
+    a.Enabled = on.into();
+    put(a)
+}
+
+// --- Single values --------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Prefs {
-    pub sticky: Option<Helper>,
-    pub filter: Option<Helper>,
-    pub toggle: Option<Helper>,
     pub animations: Option<bool>,
     pub underline_keys: Option<bool>,
     /// Seconds notifications stay on screen.
     pub message_seconds: Option<u32>,
-}
-
-/// Reads a helper's flags, or `None` when Windows did not answer.
-fn helper_flags(k: Keys) -> Option<u32> {
-    // SAFETY: each structure has its size set and `uiParam` is that size, as documented; the
-    // pointer is to a local of the right type.
-    unsafe {
-        match k {
-            Keys::Sticky => {
-                let mut s = STICKYKEYS {
-                    cbSize: size_of::<STICKYKEYS>() as u32,
-                    ..Default::default()
-                };
-                SystemParametersInfoW(
-                    SPI_GETSTICKYKEYS,
-                    s.cbSize,
-                    Some((&mut s as *mut STICKYKEYS).cast()),
-                    NONE,
-                )
-                .ok()
-                .map(|()| s.dwFlags.0)
-            }
-            Keys::Filter => {
-                let mut s = FILTERKEYS {
-                    cbSize: size_of::<FILTERKEYS>() as u32,
-                    ..Default::default()
-                };
-                SystemParametersInfoW(
-                    SPI_GETFILTERKEYS,
-                    s.cbSize,
-                    Some((&mut s as *mut FILTERKEYS).cast()),
-                    NONE,
-                )
-                .ok()
-                .map(|()| s.dwFlags)
-            }
-            Keys::Toggle => {
-                let mut s = TOGGLEKEYS {
-                    cbSize: size_of::<TOGGLEKEYS>() as u32,
-                    ..Default::default()
-                };
-                SystemParametersInfoW(
-                    SPI_GETTOGGLEKEYS,
-                    s.cbSize,
-                    Some((&mut s as *mut TOGGLEKEYS).cast()),
-                    NONE,
-                )
-                .ok()
-                .map(|()| s.dwFlags)
-            }
-        }
-    }
+    /// Pixels.
+    pub caret_width: Option<u32>,
+    pub focus_width: Option<u32>,
+    /// Apps show in writing what they say with a sound only.
+    pub show_sounds: Option<bool>,
+    pub audio_description: Option<bool>,
+    /// Pictures behind text in windows.
+    pub backgrounds: Option<bool>,
+    /// The window under the pointer is the one typed in.
+    pub hover_activates: Option<bool>,
 }
 
 fn get_u32(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<u32> {
@@ -111,93 +351,17 @@ fn get_u32(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<u32> {
 }
 
 pub fn read() -> Prefs {
-    let helper = |k| {
-        helper_flags(k).map(|f| Helper {
-            on: f & ON != 0,
-            shortcut: f & HOTKEY != 0,
-        })
-    };
+    let on = |a| get_u32(a).map(|v| v != 0);
     Prefs {
-        sticky: helper(Keys::Sticky),
-        filter: helper(Keys::Filter),
-        toggle: helper(Keys::Toggle),
-        animations: get_u32(SPI_GETCLIENTAREAANIMATION).map(|v| v != 0),
-        underline_keys: get_u32(SPI_GETKEYBOARDCUES).map(|v| v != 0),
+        animations: on(SPI_GETCLIENTAREAANIMATION),
+        underline_keys: on(SPI_GETKEYBOARDCUES),
         message_seconds: get_u32(SPI_GETMESSAGEDURATION),
-    }
-}
-
-/// Sets a helper on or off and its shortcut active or not; other flags are kept.
-pub fn set_helper(k: Keys, h: Helper) -> crate::Result<()> {
-    let set = |flags: u32| {
-        let mut f = flags & !(ON | HOTKEY);
-        if h.on {
-            f |= ON;
-        }
-        if h.shortcut {
-            f |= HOTKEY;
-        }
-        f
-    };
-    // SAFETY: as in `helper_flags`: each structure is read whole, changed and written back
-    // with its size in cbSize and uiParam.
-    unsafe {
-        match k {
-            Keys::Sticky => {
-                let mut s = STICKYKEYS {
-                    cbSize: size_of::<STICKYKEYS>() as u32,
-                    ..Default::default()
-                };
-                SystemParametersInfoW(
-                    SPI_GETSTICKYKEYS,
-                    s.cbSize,
-                    Some((&mut s as *mut STICKYKEYS).cast()),
-                    NONE,
-                )?;
-                s.dwFlags = STICKYKEYS_FLAGS(set(s.dwFlags.0));
-                crate::sysparam::save(
-                    SPI_SETSTICKYKEYS,
-                    s.cbSize,
-                    Some((&mut s as *mut STICKYKEYS).cast()),
-                )
-            }
-            Keys::Filter => {
-                let mut s = FILTERKEYS {
-                    cbSize: size_of::<FILTERKEYS>() as u32,
-                    ..Default::default()
-                };
-                SystemParametersInfoW(
-                    SPI_GETFILTERKEYS,
-                    s.cbSize,
-                    Some((&mut s as *mut FILTERKEYS).cast()),
-                    NONE,
-                )?;
-                s.dwFlags = set(s.dwFlags);
-                crate::sysparam::save(
-                    SPI_SETFILTERKEYS,
-                    s.cbSize,
-                    Some((&mut s as *mut FILTERKEYS).cast()),
-                )
-            }
-            Keys::Toggle => {
-                let mut s = TOGGLEKEYS {
-                    cbSize: size_of::<TOGGLEKEYS>() as u32,
-                    ..Default::default()
-                };
-                SystemParametersInfoW(
-                    SPI_GETTOGGLEKEYS,
-                    s.cbSize,
-                    Some((&mut s as *mut TOGGLEKEYS).cast()),
-                    NONE,
-                )?;
-                s.dwFlags = set(s.dwFlags);
-                crate::sysparam::save(
-                    SPI_SETTOGGLEKEYS,
-                    s.cbSize,
-                    Some((&mut s as *mut TOGGLEKEYS).cast()),
-                )
-            }
-        }
+        caret_width: get_u32(SPI_GETCARETWIDTH),
+        focus_width: get_u32(SPI_GETFOCUSBORDERWIDTH),
+        show_sounds: on(SPI_GETSHOWSOUNDS),
+        audio_description: get::<AUDIODESCRIPTION>().ok().map(|a| a.Enabled.as_bool()),
+        backgrounds: on(SPI_GETDISABLEOVERLAPPEDCONTENT).map(|off| !off),
+        hover_activates: on(SPI_GETACTIVEWINDOWTRACKING),
     }
 }
 
@@ -229,18 +393,53 @@ pub fn set_message_seconds(s: u32) -> crate::Result<()> {
     set_value(SPI_SETMESSAGEDURATION, s.clamp(5, 300))
 }
 
+/// How thick the text cursor is, in pixels (1 to 20).
+pub fn set_caret_width(px: u32) -> crate::Result<()> {
+    set_value(SPI_SETCARETWIDTH, px.clamp(1, 20))
+}
+
+/// How thick the border around what has the keyboard is, in pixels (1 to 20).
+pub fn set_focus_width(px: u32) -> crate::Result<()> {
+    set_value(SPI_SETFOCUSBORDERHEIGHT, px.clamp(1, 20))?;
+    set_value(SPI_SETFOCUSBORDERWIDTH, px.clamp(1, 20))
+}
+
+pub fn set_show_sounds(on: bool) -> crate::Result<()> {
+    // SAFETY: the value is uiParam; there is no pointer.
+    unsafe { crate::sysparam::save(SPI_SETSHOWSOUNDS, on as u32, None) }
+}
+
+pub fn set_backgrounds(on: bool) -> crate::Result<()> {
+    set_value(SPI_SETDISABLEOVERLAPPEDCONTENT, !on as u32)
+}
+
+pub fn set_hover_activates(on: bool) -> crate::Result<()> {
+    set_value(SPI_SETACTIVEWINDOWTRACKING, on as u32)
+}
+
+/// How long the text cursor shows and hides, in milliseconds; `None`: it does not blink.
+pub fn caret_blink() -> Option<u32> {
+    // SAFETY: a plain query.
+    let ms = unsafe { GetCaretBlinkTime() };
+    (ms != u32::MAX && ms != 0).then_some(ms)
+}
+
+/// For this session, and (Control Panel's value) for the ones after it.
+pub fn set_caret_blink(ms: Option<u32>) -> crate::Result<()> {
+    let ms = ms.map(|m| m.clamp(200, 1200));
+    // SAFETY: a plain value; INFINITE means it does not blink.
+    unsafe { SetCaretBlinkTime(ms.unwrap_or(u32::MAX)) }?;
+    let text = ms.map_or("-1".to_string(), |m| m.to_string());
+    crate::userreg::set_text(r"Control Panel\Desktop", "CursorBlinkRate", &text)
+}
+
 const ACCESSIBILITY: &str = r"Software\Microsoft\Accessibility";
 
 /// How large text is, in percent: 100 to 225. Windows' Settings keep it in this value, and
 /// apps read it as `UISettings.TextScaleFactor`.
 /// <https://learn.microsoft.com/en-us/uwp/api/windows.ui.viewmanagement.uisettings.textscalefactor>
 pub fn text_scale() -> u32 {
-    crate::sysinfo::reg_dword(
-        windows::Win32::System::Registry::HKEY_CURRENT_USER,
-        ACCESSIBILITY,
-        "TextScaleFactor",
-    )
-    .unwrap_or(100)
+    crate::sysinfo::reg_dword(HKEY_CURRENT_USER, ACCESSIBILITY, "TextScaleFactor").unwrap_or(100)
 }
 
 /// Apps follow it when they start.
@@ -248,12 +447,67 @@ pub fn set_text_scale(percent: u32) -> crate::Result<()> {
     crate::userreg::set_dword(ACCESSIBILITY, "TextScaleFactor", percent.clamp(100, 225))
 }
 
+// --- What starts at sign-in -----------------------------------------------------------------
+
+/// The Ease of Access list of what starts at sign-in, for this user: names separated by
+/// commas ("Running at installation and on the logon desktop" in the registration page).
+const EASE: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Accessibility";
+const LIST: &str = "Configuration";
+
+fn listed(list: &str, name: &str) -> bool {
+    list.split(',').any(|n| n.trim().eq_ignore_ascii_case(name))
+}
+
+fn with(list: &str, name: &str, on: bool) -> String {
+    let mut v: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(name))
+        .collect();
+    if on {
+        v.push(name);
+    }
+    v.join(",")
+}
+
+fn ease_list() -> String {
+    crate::sysinfo::reg_string(HKEY_CURRENT_USER, EASE, LIST).unwrap_or_default()
+}
+
+/// Whether a helper of Windows' (its name in Ease of Access, such as "Narrator") starts when
+/// this user signs in.
+pub fn starts_at_sign_in(name: &str) -> bool {
+    listed(&ease_list(), name)
+}
+
+pub fn set_starts_at_sign_in(name: &str, on: bool) -> crate::Result<()> {
+    crate::userreg::set_text(EASE, LIST, &with(&ease_list(), name, on))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn ease_of_access_list() {
+        assert!(!listed("", "Narrator"));
+        assert!(listed("osk, narrator", "Narrator"));
+        assert_eq!(with("", "Narrator", true), "Narrator");
+        assert_eq!(with("osk,narrator", "Narrator", true), "osk,Narrator");
+        assert_eq!(with("osk,narrator,", "Narrator", false), "osk");
+        assert_eq!(with("narrator", "Narrator", false), "");
+    }
+
     /// Reads this user's accessibility preferences (machine dependent, changes nothing).
     #[test]
     #[ignore]
     fn reads_preferences() {
-        println!("{:?}", super::read());
+        println!("{:?}", read());
+        for k in [Keys::Sticky, Keys::Filter, Keys::Toggle, Keys::Mouse] {
+            println!("{k:?} {:?}", flags(k).map(|f| format!("{f:#x}")));
+        }
+        println!("{:?} {:?} {:?}", filter(), mouse_speed(), contrast());
+        println!("{:?} {:?} {}", flash(), caret_blink(), text_scale());
+        assert!(flags(Keys::Sticky).is_some() && contrast().is_some());
     }
 }
