@@ -523,24 +523,23 @@ impl Page for GlassPage {
         };
         self.done_typing();
         self.dragging = Some(s);
-        self.drag(area, x);
+        self.drag(area, x, y);
         true
     }
 
-    fn drag(&mut self, area: Rect, x: f32) -> bool {
-        let Some(s) = self.dragging else { return false };
+    fn drag(&mut self, area: Rect, x: f32, _: f32) {
+        let Some(s) = self.dragging else { return };
         let t = Self::track(self.slider_card(area, s));
         let before = self.value(s);
         self.set_value(s, (x - t.x) / t.w * s.max());
         if self.value(s) != before && self.told.elapsed() >= FOLLOW {
             let _ = self.save();
         }
-        true
     }
 
-    fn release(&mut self) -> Option<Note> {
+    fn release(&mut self) -> Note {
         self.dragging.take()?;
-        Some(self.save())
+        self.save()
     }
 
     fn click(&mut self, hit: usize, _: Win) -> Note {

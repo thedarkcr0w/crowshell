@@ -19,7 +19,7 @@ const FOLDER_H: f32 = 40.0;
 /// The second line of the rotation card: how often.
 const OFTEN_H: f32 = 54.0;
 /// Posted when the user chose a folder.
-pub const PICKED: u32 = crow_win32::msg::WM_APP + 45;
+pub const PICKED: u32 = crow_win32::msg::WM_APP + 60;
 /// How often the wallpaper may change by itself, in seconds.
 const OFTEN: [(&str, u32); 7] = [
     ("10 s", 10),

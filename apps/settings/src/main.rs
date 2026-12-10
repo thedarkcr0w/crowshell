@@ -26,6 +26,7 @@
 //!   and crash dumps, Recycle Bin and Downloads sizes (measured and cleaned on a worker).
 //! - **Personalization**: light or dark mode for apps and for Windows, transparency, accent
 //!   color, and a wallpaper grid (a click applies it to every monitor).
+//! - **Lighting**: the PC's RGB lights, all together or one device at a time (`lighting_page`).
 //! - **Accessibility**: Sticky, Filter and Toggle keys and their shortcuts, animation effects,
 //!   always-underlined access keys, how long notifications stay.
 //! - **Date & time**: the time now, the time zone (Windows' list) and automatic daylight
@@ -45,6 +46,9 @@
 //! crowshell-settings bluetooth          # open it on a page (any section name: display,
 //!                                       # sound, network, windows-update, ...); an open
 //!                                       # Settings window switches to it instead
+//! crowshell-settings --lighting         # no window: keeps the RGB lights as set, until
+//!                                       # lighting is turned off (crow_lighting::worker)
+//! crowshell-settings --lighting-devices # prints the devices with lights; only reads
 //! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..17)
 //! ```
 
@@ -59,6 +63,8 @@ mod display_page;
 mod fonts_page;
 mod glass_page;
 mod input_page;
+mod lighting_page;
+mod lighting_pictures;
 mod lists;
 mod network_page;
 mod page;
@@ -104,7 +110,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 23] = [
+const SECTIONS: [(char, &str); 24] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -119,6 +125,7 @@ const SECTIONS: [(char, &str); 23] = [
     ('\u{E945}', "Power"),
     ('\u{EDA2}', "Storage"),
     ('\u{E771}', "Personalization"),
+    ('\u{EA80}', "Lighting"),
     ('\u{E81E}', "Aero-glass"),
     ('\u{E8D2}', "Fonts"),
     ('\u{E776}', "Accessibility"),
@@ -191,15 +198,16 @@ const SEC_NETWORK: usize = 10;
 const SEC_POWER: usize = 11;
 const SEC_STORAGE: usize = 12;
 const SEC_PERSONAL: usize = 13;
-const SEC_GLASS: usize = 14;
-const SEC_FONTS: usize = 15;
-const SEC_ACCESS: usize = 16;
-const SEC_ACCOUNT: usize = 17;
-const SEC_TIME: usize = 18;
-const SEC_UPDATE: usize = 19;
-const SEC_DOCK: usize = 20;
-const SEC_LINKS: usize = 21;
-const SEC_ABOUT: usize = 22;
+const SEC_LIGHTING: usize = 14;
+const SEC_GLASS: usize = 15;
+const SEC_FONTS: usize = 16;
+const SEC_ACCESS: usize = 17;
+const SEC_ACCOUNT: usize = 18;
+const SEC_TIME: usize = 19;
+const SEC_UPDATE: usize = 20;
+const SEC_DOCK: usize = 21;
+const SEC_LINKS: usize = 22;
+const SEC_ABOUT: usize = 23;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -390,6 +398,9 @@ impl Model {
         }
         if self.page.as_ref().is_none_or(|(of, _)| *of != i) {
             self.page = self.make_page(i).map(|p| (i, p));
+            if let (Some((_, p)), Some(win)) = (&mut self.page, self.win) {
+                p.window(win);
+            }
         } else if let Some((_, p)) = &mut self.page {
             p.refresh();
         }
@@ -470,6 +481,7 @@ impl Model {
         Some(match section {
             SEC_NIGHT => Box::new(page::ListPage::new(r, lists::Night).ok()?),
             SEC_GLASS => Box::new(glass_page::GlassPage::new(r).ok()?),
+            SEC_LIGHTING => Box::new(lighting_page::LightingPage::new(r).ok()?),
             SEC_PRINTERS => Box::new(page::ListPage::new(r, lists::Printers::default()).ok()?),
             SEC_ACCOUNT => Box::new(page::ListPage::new(r, lists::Account).ok()?),
             SEC_FONTS => Box::new(fonts_page::FontsPage::new(r).ok()?),
@@ -1717,6 +1729,8 @@ struct App {
     model: Model,
     surface: Option<Surface>,
     tracking: bool,
+    /// The page is being dragged in (see [`page::Page::press`]).
+    dragging: bool,
     caption: crow_ui::caption::Caption,
     /// The registered [`SHOW_SECTION`] message.
     show_section: u32,
@@ -1752,6 +1766,54 @@ impl WindowHandler for App {
                 }
                 self.surface = Some(Surface::new(win, Backend::Software));
                 self.model.win = Some(win);
+                if let Some((_, p)) = &mut self.model.page {
+                    p.window(win);
+                }
+                Some(0)
+            }
+            lighting_page::READY => {
+                if let Some((_, p)) = &mut self.model.page {
+                    p.poll();
+                }
+                win.invalidate();
+                Some(0)
+            }
+            WM_LBUTTONDOWN if self.model.page.is_some() => {
+                let size = Self::size(win);
+                let (x, y) = m.point();
+                let d = win.dpi();
+                let (x, y) = (dpi::to_dips(x, d), dpi::to_dips(y, d));
+                let area = self.model.scrolled_area(size);
+                if self.model.page_area(size).contains(x, y)
+                    && let Some((_, p)) = &mut self.model.page
+                    && p.press(area, x, y)
+                {
+                    self.dragging = true;
+                    win.set_capture();
+                    win.invalidate();
+                }
+                Some(0)
+            }
+            WM_MOUSEMOVE if self.dragging && m.wparam & 0x1 != 0 => {
+                let (x, y) = m.point();
+                let d = win.dpi();
+                let area = self.model.scrolled_area(Self::size(win));
+                if let Some((_, p)) = &mut self.model.page {
+                    p.drag(area, dpi::to_dips(x, d), dpi::to_dips(y, d));
+                }
+                win.invalidate();
+                Some(0)
+            }
+            // Let go, or the button came up where it was not seen.
+            WM_LBUTTONUP | WM_MOUSEMOVE if self.dragging => {
+                self.dragging = false;
+                win.release_capture();
+                if let Some((_, p)) = &mut self.model.page {
+                    self.model.note = p.release();
+                }
+                let size = Self::size(win);
+                self.model.scroll_by(0.0, size);
+                win.invalidate();
                 Some(0)
             }
             update_page::READY => {
@@ -1854,14 +1916,6 @@ impl WindowHandler for App {
                 }
                 let (x, y) = m.point();
                 let d = win.dpi();
-                let area = self.model.scrolled_area(Self::size(win));
-                if m.wparam & 0x1 != 0
-                    && let Some((_, p)) = &mut self.model.page
-                    && p.drag(area, dpi::to_dips(x, d))
-                {
-                    win.invalidate();
-                    return Some(0);
-                }
                 let hit = self
                     .model
                     .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d));
@@ -1898,30 +1952,7 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
-            WM_LBUTTONDOWN => {
-                let (x, y) = m.point();
-                let d = win.dpi();
-                let (x, y) = (dpi::to_dips(x, d), dpi::to_dips(y, d));
-                let size = Self::size(win);
-                let area = self.model.scrolled_area(size);
-                if self.model.page_area(size).contains(x, y)
-                    && let Some((_, p)) = &mut self.model.page
-                    && p.press(area, x, y)
-                {
-                    win.set_capture();
-                    win.invalidate();
-                }
-                Some(0)
-            }
             WM_LBUTTONUP => {
-                if let Some((_, p)) = &mut self.model.page
-                    && let Some(note) = p.release()
-                {
-                    win.release_capture();
-                    self.model.note = note;
-                    win.invalidate();
-                    return Some(0);
-                }
                 let (x, y) = m.point();
                 let d = win.dpi();
                 // A slider let go outside its row still applies the value shown.
@@ -2149,7 +2180,9 @@ impl WindowHandler for App {
                 let c = char::from_u32(m.wparam as u32);
                 if let (Some(c), Some((_, p))) = (c, &mut self.model.page) {
                     if p.typed(c) {
-                        self.model.scroll = 0.0;
+                        if p.typing_scrolls_up() {
+                            self.model.scroll = 0.0;
+                        }
                     } else if !c.is_control() {
                         self.model.finding = true;
                         self.model.find_char(c);
@@ -2212,6 +2245,11 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         [flag, path] if flag == "--snapshot" => snapshot(path),
         [] => run(SEC_SYSTEM),
+        [flag] if flag == crow_lighting::worker::ARGUMENT => crow_lighting::worker::run(),
+        [flag] if flag == "--lighting-devices" => {
+            print_lights();
+            Ok(())
+        }
         [page] => match section_by_name(page) {
             Some(i) => run(i),
             None => {
@@ -2230,6 +2268,26 @@ fn main() -> ExitCode {
             eprintln!("fatal: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn print_lights() {
+    let s = crow_lighting::survey();
+    for d in s.devices {
+        let n = d.lights.len();
+        println!("{} ({:?}, {n} lights, {}) {}", d.name, d.kind, d.via, d.id);
+        if !d.note.is_empty() {
+            println!("    {}", d.note);
+        }
+        if d.windows_too {
+            println!("    Windows' Dynamic Lighting sets it too");
+        }
+    }
+    for o in s.others {
+        println!(
+            "{} ({:?}): not controllable\n    {}",
+            o.name, o.kind, o.reason
+        );
     }
 }
 
@@ -2289,6 +2347,7 @@ fn run(section: usize) -> crow_win32::Result<()> {
         model,
         surface: None,
         tracking: false,
+        dragging: false,
         show_section,
     };
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
@@ -2322,6 +2381,14 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .unwrap_or(0)
         .min(SECTIONS.len() - 1);
     m.open_section(section);
+    if let Some((_, p)) = &mut m.page {
+        p.settle();
+    }
+    // CROWSHELL_SNAPSHOT_SCROLL: how far down the page, in DIPs.
+    m.scroll = std::env::var("CROWSHELL_SNAPSHOT_SCROLL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
     // CROWSHELL_SNAPSHOT_WIFI_DEMO: the Wi-Fi page with made-up networks (nothing is read or
     // changed), a password being typed for the second one.
     if std::env::var_os("CROWSHELL_SNAPSHOT_WIFI_DEMO").is_some()

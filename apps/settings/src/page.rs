@@ -22,16 +22,24 @@ pub trait Page {
     fn typed(&mut self, _c: char) -> bool {
         false
     }
-    /// The mouse went down at a point; returns whether something is dragged from now on.
+    /// A used character goes to the top of the page (a search does).
+    fn typing_scrolls_up(&self) -> bool {
+        true
+    }
+    /// The window, once there is one: pages with workers post to it.
+    fn window(&mut self, _win: Win) {}
+    /// A worker posted: take what it found.
+    fn poll(&mut self) {}
+    /// Do now what a worker would do (snapshots, which have no window).
+    fn settle(&mut self) {}
+    /// The left button went down; `true`: a drag begins, and no click comes of it.
     fn press(&mut self, _area: Rect, _x: f32, _y: f32) -> bool {
         false
     }
-    /// The mouse moved to `x` while dragging; returns whether anything was dragged.
-    fn drag(&mut self, _area: Rect, _x: f32) -> bool {
-        false
-    }
-    /// The mouse was let go; `None` when nothing was being dragged.
-    fn release(&mut self) -> Option<Note> {
+    /// The pointer moved during a drag.
+    fn drag(&mut self, _area: Rect, _x: f32, _y: f32) {}
+    /// The drag is over.
+    fn release(&mut self) -> Note {
         None
     }
     /// A click on nothing.

@@ -2,8 +2,9 @@
 
 use crate::{
     SEC_ABOUT, SEC_ACCESS, SEC_ACCOUNT, SEC_APPS, SEC_BLUETOOTH, SEC_DEFAULTS, SEC_DISPLAY,
-    SEC_DOCK, SEC_FONTS, SEC_GLASS, SEC_INPUT, SEC_NETWORK, SEC_NIGHT, SEC_PERSONAL, SEC_POWER,
-    SEC_PRINTERS, SEC_SOUND, SEC_STORAGE, SEC_SYSTEM, SEC_TIME, SEC_UPDATE, SEC_WIFI, SECTIONS,
+    SEC_DOCK, SEC_FONTS, SEC_GLASS, SEC_INPUT, SEC_LIGHTING, SEC_NETWORK, SEC_NIGHT, SEC_PERSONAL,
+    SEC_POWER, SEC_PRINTERS, SEC_SOUND, SEC_STORAGE, SEC_SYSTEM, SEC_TIME, SEC_UPDATE, SEC_WIFI,
+    SECTIONS,
 };
 
 /// Title, other words people may type for it, section.
@@ -58,6 +59,8 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Dark mode", "light theme app color", SEC_PERSONAL),
     ("Accent color", "theme colour", SEC_PERSONAL),
     ("Transparency effects", "see-through acrylic mica", SEC_PERSONAL),
+    ("RGB lighting", "lights led color keyboard motherboard fans strip argb", SEC_LIGHTING),
+    ("Lighting effect", "rgb breathing rainbow wave solid brightness", SEC_LIGHTING),
     ("Aero-glass", "transparent glass blur clear frosted see-through windows 7", SEC_GLASS),
     ("Glass tint", "dark light transparency opacity color strength", SEC_GLASS),
     ("Fonts", "typeface installed", SEC_FONTS),

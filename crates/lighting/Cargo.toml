@@ -1,0 +1,13 @@
+[package]
+name = "crow-lighting"
+description = "The PC's lights: which devices have them, how to control each, effects, the saved settings and the worker that applies them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crow-win32.workspace = true
+
+[lints]
+workspace = true
