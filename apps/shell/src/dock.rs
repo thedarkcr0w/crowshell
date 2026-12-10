@@ -553,10 +553,13 @@ impl Dock {
                 }
                 None => "Not connected  ·  click for settings".to_string(),
             })),
-            Hit::Volume => Some(utf16(match self.volume {
-                Some((_, true)) => "Muted  ·  click to unmute",
-                Some(_) => "Volume  ·  scroll to change, click to mute",
-                None => "No audio output device",
+            Hit::Volume => Some(utf16(&match self.volume {
+                Some((_, true)) => "Muted  ·  middle button to unmute".into(),
+                Some((level, _)) => format!(
+                    "Volume {:.0} %  ·  scroll to change, middle button to mute",
+                    level * 100.0
+                ),
+                None => "No audio output device".to_string(),
             })),
             Hit::Desktop => Some(utf16("Show desktop")),
             Hit::Hdr => None, // depends on the monitor: see `hdr_tooltip`

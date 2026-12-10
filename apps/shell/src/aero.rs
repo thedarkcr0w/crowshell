@@ -83,9 +83,13 @@ impl App {
 
     /// A window was shaken: the others are minimized, or come back when they were.
     pub(crate) fn shake(&mut self, h: Hwnd) {
-        if !self.settings.shake {
-            return;
+        if self.settings.shake {
+            self.only(h);
         }
+    }
+
+    /// Minimizes every window but this one; they come back the next time.
+    pub(crate) fn only(&mut self, h: Hwnd) {
         if let Some((of, others)) = self.aero.shaken.take()
             && of == h
         {
@@ -97,17 +101,8 @@ impl App {
                 return;
             }
         }
-        let others: Vec<Hwnd> = self
-            .dock
-            .list
-            .entries
-            .iter()
-            .map(|e| e.hwnd)
-            .filter(|o| *o != h && !o.is_minimized())
-            .collect();
-        for o in &others {
-            o.minimize();
-        }
+        let mut others = self.open_windows();
+        others.retain(|o| *o != h && o.minimize());
         if !others.is_empty() {
             self.aero.shaken = Some((h, others));
         }

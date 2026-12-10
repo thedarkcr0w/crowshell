@@ -528,6 +528,8 @@ struct App {
     snap_restore: std::collections::HashMap<Hwnd, PxRect>,
     /// What Win+Down minimized, and when.
     snap_minimized: Option<(Hwnd, std::time::Instant)>,
+    /// How far the wheel was turned over the volume that has not counted yet.
+    wheel: i32,
     /// Where the hover is shown (`None`: this dock).
     hover_on: Option<usize>,
     /// Fullscreen apps in front on their monitors: the dock there is hidden.
@@ -721,6 +723,7 @@ impl App {
             drag: None,
             snap_restore: std::collections::HashMap::new(),
             snap_minimized: None,
+            wheel: 0,
             hover_on: None,
             fullscreen: Vec::new(),
             cover_watch: None,
@@ -3904,15 +3907,11 @@ impl App {
         h.move_to(snap::outer(target, window, frame));
     }
 
-    /// Win+Home: minimizes every window but the one in front.
-    fn only_this(&self) {
-        let Some(front) = self.dock.list.foreground else {
-            return;
-        };
-        for e in &self.dock.list.entries {
-            if e.hwnd != front && !e.hwnd.is_minimized() {
-                e.hwnd.minimize();
-            }
+    /// Win+Home: minimizes every window but the one in front, or brings them back.
+    fn only_this(&mut self) {
+        let front = self.dock.list.foreground;
+        if let Some(h) = front.filter(|h| self.dock.list.entries.iter().any(|e| e.hwnd == *h)) {
+            self.only(h);
         }
     }
 
@@ -4603,10 +4602,17 @@ impl WindowHandler for App {
                     let x = dpi::to_dips(sx - rect.left, d) - ox;
                     let y = dpi::to_dips(sy - rect.top, d) - oy;
                     if self.layout(win).hit(x, y) == Some(Hit::Volume)
-                        && let (Some(a), Some((level, _))) = (&self.audio, self.dock.volume)
+                        && let (Some(a), Some((level, muted))) = (&self.audio, self.dock.volume)
                     {
-                        let step = 0.02 * m.wheel_delta() as f32 / 120.0;
-                        a.set_level(((level + step) * 50.0).round() / 50.0);
+                        // Fine wheels and touchpads tell of a notch in small parts.
+                        self.wheel += m.wheel_delta();
+                        let notches = self.wheel / 60;
+                        self.wheel -= notches * 60;
+                        let step = 0.01 * notches as f32;
+                        a.set_level(((level + step) * 100.0).round() / 100.0);
+                        if muted && notches > 0 {
+                            a.set_mute(false); // as the keys do
+                        }
                     }
                 }
                 Some(0)
@@ -4806,6 +4812,11 @@ impl WindowHandler for App {
                         self.new_window(i);
                     }
                     Some(Hit::TrayIcon(i)) => self.click_tray_icon(i, Click::Middle, None),
+                    Some(Hit::Volume) => {
+                        if let (Some(a), Some((_, muted))) = (&self.audio, self.dock.volume) {
+                            a.set_mute(!muted);
+                        }
+                    }
                     _ => {}
                 }
                 Some(0)
