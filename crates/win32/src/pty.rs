@@ -357,7 +357,11 @@ impl Pty {
         let mut c = std::process::Command::new(host);
         c.args(["--headless", "--width", &cmd.cols.to_string()])
             .args(["--height", &cmd.rows.to_string()])
-            .args(["--signal", &format!("0x{:x}", signal_read.0.0 as usize), "--"])
+            .args([
+                "--signal",
+                &format!("0x{:x}", signal_read.0.0 as usize),
+                "--",
+            ])
             .stdin(stdio(in_read))
             .stdout(stdio(out_write));
         std::os::windows::process::CommandExt::raw_arg(&mut c, cmd.command_line);

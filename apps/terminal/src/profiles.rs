@@ -1,9 +1,8 @@
 //! What can be run in a tab: the shells that are found, and what the user made of them in
 //! Settings.
 
-use std::path::PathBuf;
-
 use crow_config::terminal::{Rgb, Terminal};
+use crow_win32::installed::{self, ShellKind as Kind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -40,47 +39,17 @@ impl Profile {
     }
 }
 
-/// PowerShell 7 (where installed), Windows PowerShell, Command Prompt, Git Bash (where Git
-/// for Windows is installed) and each WSL distribution.
+/// The shells of this PC.
 pub fn found() -> Vec<Profile> {
-    let mut v = Vec::new();
-    let pwsh = std::env::var_os("PATH")
-        .and_then(|p| {
-            std::env::split_paths(&p)
-                .map(|d| d.join("pwsh.exe"))
-                .find(|f| f.is_file())
-        })
-        .or_else(|| {
-            let f = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
-            f.is_file().then_some(f)
-        });
-    if let Some(p) = pwsh {
-        let command = format!("\"{}\" -NoLogo", p.display());
-        v.push(Profile::found("PowerShell", command, CODE));
-    }
-    let command = "powershell.exe -NoLogo".into();
-    v.push(Profile::found("Windows PowerShell", command, CODE));
-    v.push(Profile::found("Command Prompt", "cmd.exe".into(), PROMPT));
-    // Git for Windows: its bash, as a login shell (so its profile and prompt load).
-    let git_bash = ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .flat_map(|base| {
-            let base = PathBuf::from(base);
-            [
-                base.join(r"Git\bin\bash.exe"),
-                base.join(r"Programs\Git\bin\bash.exe"),
-            ]
-        })
-        .find(|p| p.is_file());
-    if let Some(bash) = git_bash {
-        let command = format!("\"{}\" --login -i", bash.display());
-        v.push(Profile::found("Git Bash", command, LINUX));
-    }
-    for d in crow_win32::installed::wsl_distributions() {
-        v.push(Profile::found(&d, format!("wsl.exe -d \"{d}\""), LINUX));
-    }
-    v
+    let glyph = |k| match k {
+        Kind::PowerShell => CODE,
+        Kind::Prompt => PROMPT,
+        Kind::Linux => LINUX,
+    };
+    installed::shells()
+        .into_iter()
+        .map(|s| Profile::found(&s.name, s.command, glyph(s.kind)))
+        .collect()
 }
 
 /// The ones that were found, as the user wants them, and the user's own after them.

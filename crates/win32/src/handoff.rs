@@ -680,7 +680,9 @@ mod tests {
         }
         println!("told {all:?}");
         assert_eq!(all[0], 8);
-        output.write_all(b"hello from a console program\r\n").unwrap();
+        output
+            .write_all(b"hello from a console program\r\n")
+            .unwrap();
         std::thread::sleep(Duration::from_millis(500));
         drop(output);
         assert!(child.wait().unwrap().success());
