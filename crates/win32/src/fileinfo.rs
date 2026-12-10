@@ -42,7 +42,7 @@ const SETTABLE: u32 = READ_ONLY | HIDDEN | SYSTEM | ARCHIVE | 0x100 | 0x1000 | 0
 
 pub fn attributes(path: &Path) -> std::io::Result<u32> {
     use std::os::windows::fs::MetadataExt;
-    Ok(std::fs::symlink_metadata(path)?.file_attributes())
+    Ok(std::fs::symlink_metadata(long(path))?.file_attributes())
 }
 
 /// Turns attributes on and off.
@@ -87,8 +87,14 @@ pub fn long(p: &Path) -> PathBuf {
     if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
         return p.to_path_buf();
     }
-    // That form is taken as it is: without "." and "..".
-    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    // That form is taken as it is: without "." and "..". A path that is whole already is not
+    // given to Windows, which would leave out a dot or a space at the end of a name: of a file
+    // "x." that would make another one, "x".
+    let p = if is_whole(&s) {
+        p.to_path_buf()
+    } else {
+        std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+    };
     let s = p.to_string_lossy();
     if let Some(unc) = s.strip_prefix(r"\\") {
         PathBuf::from(format!(r"\\?\UNC\{unc}"))
@@ -97,6 +103,29 @@ pub fn long(p: &Path) -> PathBuf {
     } else {
         p
     }
+}
+
+/// Whether a path is from a drive or share on, with nothing in it that has to be worked out.
+fn is_whole(s: &str) -> bool {
+    let rest = match s.strip_prefix(r"\\") {
+        Some(rest) => rest,
+        None => match s.as_bytes() {
+            [c, b':', b'\\', ..] if c.is_ascii_alphabetic() => &s[3..],
+            _ => return false,
+        },
+    };
+    let odd = |part: &str| matches!(part, "" | "." | "..");
+    !rest.contains('/') && !rest.strip_suffix('\\').unwrap_or(rest).split('\\').any(odd)
+}
+
+/// Whether a name in a path ends with a dot or a space. There are such files (other systems
+/// make them), but most of Windows takes their names for others, without: only a [`long`]
+/// path leads there.
+pub fn is_odd(p: &Path) -> bool {
+    p.components().any(|c| match c {
+        std::path::Component::Normal(n) => n.to_string_lossy().ends_with(['.', ' ']),
+        _ => false,
+    })
 }
 
 /// The path as people know it.
@@ -437,6 +466,14 @@ mod tests {
         assert_eq!(l(r"C:\a/.\x\..\b"), r"\\?\C:\a\b");
         assert_eq!(l(r"\\srv\x"), r"\\?\UNC\srv\x");
         assert_eq!(l(r"\\?\C:\a"), r"\\?\C:\a");
+        // Names only such a path can say, which are not to become others.
+        for p in [r"C:\a\x.", r"C:\a\x ", r"C:\a .\x", r"C:\a\nul"] {
+            assert_eq!(l(p), format!(r"\\?\{p}"));
+        }
+        assert_eq!(l(r"C:\"), r"\\?\C:\");
+        assert_eq!(l(r"C:\a\\b"), r"\\?\C:\a\b");
+        assert!(is_odd(Path::new(r"C:\a.\b")) && is_odd(Path::new(r"\\?\C:\a ")));
+        assert!(!is_odd(Path::new(r"C:\a.b\..\c")));
         for p in [r"C:\a\b", r"\\srv\x"] {
             assert_eq!(plain(&long(Path::new(p))), Path::new(p));
         }

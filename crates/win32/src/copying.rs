@@ -18,12 +18,11 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, COPY_FILE_ALLOW_DECRYPTED_DESTINATION, COPY_FILE_COPY_SYMLINK,
-    COPY_FILE_FAIL_IF_EXISTS, COPYFILE_FLAGS, COPYFILE2_CALLBACK_CHUNK_FINISHED,
-    COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE, COPYFILE2_MESSAGE_ACTION,
-    COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CopyFile2, CreateFileW,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, GetVolumePathNameW, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING,
-    MoveFileExW, OPEN_EXISTING,
+    COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS,
+    COPYFILE2_MESSAGE, COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL,
+    COPYFILE2_PROGRESS_CONTINUE, CopyFile2, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    GetVolumePathNameW, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING,
 };
 use windows::Win32::System::RestartManager::{
     RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources, RmStartSession,
@@ -40,10 +39,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HRESULT, PCWSTR, PWSTR, Ref, implement};
 
-use crate::fileinfo::{long, plain};
+use crate::fileinfo::{is_odd, long, plain};
 
 fn w(p: &Path) -> Vec<u16> {
-    crate::wide(&long(p).to_string_lossy())
+    use std::os::windows::ffi::OsStrExt;
+    // As it is, also where that is no text: what it would become is another file's name.
+    long(p).as_os_str().encode_wide().chain([0]).collect()
 }
 
 // --- What errors mean -------------------------------------------------------------------------
@@ -139,27 +140,36 @@ unsafe extern "system" fn heard(
 /// is). `on` hears how many bytes are done, and stops it by answering false: `Ok(false)`, and
 /// nothing of the copy is left.
 pub fn copy(from: &Path, to: &Path, on: &mut dyn FnMut(u64) -> bool) -> crate::Result<bool> {
-    let r = copy_to(from, to, COPY_FILE_FAIL_IF_EXISTS, on);
-    match r {
-        // So says Windows of any name in a folder that is reached through a junction.
-        Err(e) if exists(&e) && std::fs::symlink_metadata(long(to)).is_err() => {
-            copy_to(from, to, COPYFILE_FLAGS(0), on)
-        }
+    match copy_new(from, to, on) {
+        Err(e) if exists(&e) => match without_junctions(to) {
+            Some(real) => copy_new(from, &real, on),
+            None => Err(e),
+        },
         r => r,
     }
 }
 
-fn copy_to(
-    from: &Path,
-    to: &Path,
-    flags: COPYFILE_FLAGS,
-    on: &mut dyn FnMut(u64) -> bool,
-) -> crate::Result<bool> {
+/// Another way to a name Windows says is taken. It says so of any name in a folder that is
+/// reached through a junction; by way of the folder itself it can be made. `None` when it is
+/// taken, or there is no other way.
+fn without_junctions(p: &Path) -> Option<PathBuf> {
+    let p = long(p);
+    let there = std::fs::symlink_metadata(&p);
+    if !there.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    let real = std::fs::canonicalize(p.parent()?).ok()?;
+    Some(real.join(p.file_name()?)).filter(|r| *r != p)
+}
+
+fn copy_new(from: &Path, to: &Path, on: &mut dyn FnMut(u64) -> bool) -> crate::Result<bool> {
     let (from, to) = (w(from), w(to));
     let mut listener = Listener { on };
     let params = COPYFILE2_EXTENDED_PARAMETERS {
         dwSize: size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
-        dwCopyFlags: flags | COPY_FILE_COPY_SYMLINK | COPY_FILE_ALLOW_DECRYPTED_DESTINATION,
+        dwCopyFlags: COPY_FILE_FAIL_IF_EXISTS
+            | COPY_FILE_COPY_SYMLINK
+            | COPY_FILE_ALLOW_DECRYPTED_DESTINATION,
         pfCancel: core::ptr::null_mut(),
         pProgressRoutine: Some(heard),
         pvCallbackContext: (&raw mut listener).cast(),
@@ -403,8 +413,13 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 /// where it is ([`Recycling::kept`]). With `admin`, Windows asks for administrator rights
 /// where they are needed. Needs a COM apartment.
 pub fn recycle(paths: &[PathBuf], admin: bool) -> crate::Result<Recycling> {
-    let mut out = Recycling::default();
-    let mut todo: Vec<PathBuf> = paths.to_vec();
+    // Windows' Recycle Bin would take another file for one of these ("x" for "x.").
+    let (odd, mut todo): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.iter().cloned().partition(|p| is_odd(p));
+    let mut out = Recycling {
+        kept: odd,
+        ..Default::default()
+    };
     while !todo.is_empty() {
         let heard = Arc::new(Mutex::new(Heard::default()));
         let r = recycle_once(&todo, admin, heard.clone());
@@ -556,7 +571,13 @@ impl Step {
         match self {
             Step::Copy { from, to } => copy(from, to, on),
             Step::Rename { from, to, replace } => rename(from, to, *replace).map(|()| true),
-            Step::MakeFolder(p) => io(std::fs::create_dir(long(p))),
+            Step::MakeFolder(p) => match io(std::fs::create_dir(long(p))) {
+                Err(e) if exists(&e) => match without_junctions(p) {
+                    Some(real) => io(std::fs::create_dir(real)),
+                    None => Err(e),
+                },
+                r => r,
+            },
             Step::DeleteFile(p) => {
                 // A file that is only to be read can't be deleted as it is.
                 let _ = crate::fileinfo::set_attributes(p, 0, crate::fileinfo::READ_ONLY);
@@ -821,6 +842,56 @@ mod tests {
         rename(&a, &b, true).unwrap();
         assert!(!a.exists() && b.exists());
         assert_eq!(volume_of(&b), volume_of(&d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// "x." is not "x".
+    #[test]
+    fn odd_names_are_not_others() {
+        let d = temp("odd");
+        std::fs::write(d.join("x"), "good").unwrap();
+        let odd = d.join("x.");
+        std::fs::write(long(&odd), "odd").unwrap();
+        // It never gets to the Recycle Bin (which needs no COM here, then).
+        let r = recycle(std::slice::from_ref(&odd), false).unwrap();
+        assert_eq!((r.kept, r.failed.len()), (vec![odd.clone()], 0));
+        assert!(!same_file(&odd, &d.join("x")));
+        Step::DeleteFile(odd.clone()).run(&mut |_| true).unwrap();
+        assert!(d.join("x").exists() && !long(&odd).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Two threads that copy to one name: one gets it. Also in a folder that is reached
+    /// through a junction, where Windows says of every name that it is taken.
+    #[test]
+    fn one_name_is_had_once() {
+        let d = temp("race");
+        let (a, b, real) = (d.join("a"), d.join("b"), d.join("real"));
+        std::fs::write(&a, "aaaa").unwrap();
+        std::fs::write(&b, "bbbb").unwrap();
+        std::fs::create_dir(&real).unwrap();
+        let link = d.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &real])
+            .stdout(std::process::Stdio::null())
+            .status();
+        assert!(made.unwrap().success());
+        Step::MakeFolder(link.join("sub"))
+            .run(&mut |_| true)
+            .unwrap();
+        assert!(real.join("sub").is_dir());
+        for i in 0..100 {
+            let to = if i % 2 == 0 { &link } else { &real }.join("to");
+            let (x, y) = std::thread::scope(|s| {
+                let t = s.spawn(|| copy(&a, &to, &mut |_| true).is_ok());
+                (copy(&b, &to, &mut |_| true).is_ok(), t.join().unwrap())
+            });
+            assert!(x != y);
+            let got = std::fs::read(&to).unwrap();
+            assert_eq!(got, if x { b"bbbb" } else { b"aaaa" });
+            std::fs::remove_file(&to).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

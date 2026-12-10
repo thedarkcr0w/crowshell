@@ -72,7 +72,7 @@ impl Item {
         let m = std::fs::symlink_metadata(long(p)).ok();
         Self {
             path: plain(p),
-            is_dir: m.as_ref().is_some_and(|m| m.is_dir()),
+            is_dir: m.as_ref().is_some_and(is_folder),
             size: m.as_ref().map_or(0, |m| m.len()),
             changed: m.as_ref().map_or(0, |m| m.last_write_time()),
         }
@@ -326,12 +326,22 @@ fn name_of(p: &Path) -> OsString {
     match p.file_name() {
         Some(n) => n.to_os_string(),
         // A drive: "C:\" becomes "C".
-        None => OsString::from(p.to_string_lossy().trim_matches([':', '\\', '?', '.'])),
+        // A share: "\\PC\Music" becomes "Music".
+        None => {
+            let p = p.to_string_lossy();
+            let p = p.trim_matches([':', '\\', '?', '.']);
+            OsString::from(p.rsplit('\\').next().unwrap_or(p))
+        }
     }
 }
 
 fn there(p: &Path) -> Option<std::fs::Metadata> {
     std::fs::symlink_metadata(long(p)).ok()
+}
+
+/// Whether it is a folder, or a link to one.
+fn is_folder(m: &std::fs::Metadata) -> bool {
+    m.is_dir() || m.file_type().is_symlink_dir()
 }
 
 /// A name for a file or folder in `dir` that isn't taken: "name (2).ext", or "name -
@@ -863,7 +873,7 @@ impl Engine<'_> {
             let n = &self.nodes[i];
             let from = n.from.clone();
             let whole = n.kind == Kind::Whole;
-            let is_dir = whole && there(&from).is_some_and(|m| m.is_dir());
+            let is_dir = whole && there(&from).is_some_and(|m| is_folder(&m));
             let to = match n.choice {
                 Some(Choice::Skip) => return Some(None),
                 Some(Choice::Both) => free_name(base, &n.name, is_dir, n.copy_of_itself),
@@ -882,8 +892,8 @@ impl Engine<'_> {
                 self.clash_now(i, &to)?;
                 continue;
             }
-            if replace && was.as_ref().is_some_and(|m| m.is_dir()) {
-                // A file never takes the place of a folder.
+            if replace && was.as_ref().is_some_and(|m| is_dir || is_folder(m)) {
+                // A file never takes the place of a folder, nor a folder a file's.
                 self.clash_now(i, &to)?;
                 continue;
             }
@@ -1078,7 +1088,8 @@ impl Engine<'_> {
                 use std::os::windows::fs::MetadataExt;
                 let keep = fileinfo::HIDDEN | fileinfo::SYSTEM | fileinfo::READ_ONLY;
                 let a = m.file_attributes() & keep;
-                if a != 0 {
+                // (A drive says of itself that it is hidden: a folder made of one is not.)
+                if a != 0 && n.from.file_name().is_some() {
                     let _ = fileinfo::set_attributes(to, a, 0);
                 }
                 let empty = || std::fs::read_dir(&n.from).is_ok_and(|mut d| d.next().is_none());
@@ -1625,7 +1636,7 @@ impl Engine<'_> {
             let r = bin.iter().find(|r| r.parsing == parsing);
             let back = r.and_then(|r| {
                 Some(Back {
-                    to: Path::new(r.from.as_ref()?).join(&r.name),
+                    to: Path::new(r.from.as_ref()?).join(r.file()),
                     is_dir: r.is_dir,
                     choice: None,
                 })
@@ -2340,6 +2351,75 @@ mod tests {
         run(&task(What::Move, &[&f], Some(&b)), &mut j);
         assert_eq!(t.read("b\\y\\in.txt"), "in");
         assert_eq!(t.read("b\\y (2)"), "a file");
+    }
+
+    /// Nor does a folder that is moved as a whole take the place of a file.
+    #[test]
+    fn a_whole_folder_never_replaces_a_file() {
+        let t = Temp::new("wholefolder");
+        t.file("x\\in.txt", "in");
+        t.file("b\\x", "a file");
+        let (x, b) = (t.0.join("x"), t.0.join("b"));
+        let mut j = script(&[all(Choice::Replace, 1), all(Choice::Replace, 1)]);
+        j.answers.push_back(all(Choice::Both, 1));
+        run(&task(What::Move, &[&x], Some(&b)), &mut j);
+        assert_eq!(t.read("b\\x"), "a file");
+        assert_eq!(t.read("b\\x (2)\\in.txt"), "in");
+        // And no link to one.
+        t.file("y\\in.txt", "in");
+        let link = t.0.join("link");
+        assert!(junction(&link, &t.0.join("y")));
+        t.file("b\\link", "a file");
+        let mut j = script(&[all(Choice::Replace, 1), all(Choice::Skip, 1)]);
+        run(&task(What::Move, &[&link], Some(&b)), &mut j);
+        assert_eq!(t.read("b\\link"), "a file");
+        assert!(link.join("in.txt").exists());
+    }
+
+    /// A file of a name Windows would take for another's.
+    #[test]
+    fn a_dot_at_the_end_is_part_of_the_name() {
+        let t = Temp::new("dot");
+        let good = t.file("x", "good");
+        t.file("dir\\in.txt", "good");
+        for odd in ["x.", "x "] {
+            std::fs::write(long(&t.0).join(odd), "odd").unwrap();
+        }
+        std::fs::create_dir(long(&t.0).join("dir.")).unwrap();
+        for what in [What::Delete, What::Recycle] {
+            std::fs::write(long(&t.0).join("x."), "odd").unwrap();
+            let odd = [t.0.join("x."), t.0.join("x "), t.0.join("dir.")];
+            let odd: Vec<&Path> = odd.iter().map(PathBuf::as_path).collect();
+            let mut j = script(&[Answer::Yes]);
+            let out = run(&task(what, &odd, None), &mut j);
+            assert!(!out.stopped && j.asked.len() == 1, "{:?}", j.asked);
+            assert_eq!(std::fs::read(&good).unwrap(), b"good");
+            assert_eq!(t.read("dir\\in.txt"), "good");
+            assert_eq!(t.list(""), ["dir\\", "dir\\in.txt", "x"]);
+        }
+    }
+
+    /// Folders can be some 16,000 deep; here a 20th of that, with a 20th of the room.
+    #[test]
+    fn very_deep_folders() {
+        let t = Temp::new("deep");
+        let mut deep = long(&t.dir("a"));
+        for _ in 0..800 {
+            deep.push("d");
+            std::fs::create_dir(&deep).unwrap();
+        }
+        std::fs::write(deep.join("f"), "deep").unwrap();
+        let (a, b) = (t.0.join("a"), t.dir("b"));
+        let work = move || {
+            let mut j = script(&[]);
+            let out = run(&task(What::Copy, &[&a], Some(&b)), &mut j);
+            assert!(!out.stopped && out.skipped == 0);
+            let mut j = script(&[Answer::Yes]);
+            let out = run(&task(What::Delete, &[&a, &b], None), &mut j);
+            assert!(!out.stopped && !a.exists() && !b.exists());
+        };
+        let t = std::thread::Builder::new().stack_size(crate::transfer::STACK / 20);
+        t.spawn(work).unwrap().join().unwrap();
     }
 
     #[test]

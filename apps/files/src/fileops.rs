@@ -224,7 +224,7 @@ pub fn pick_recycled(bin: &[recycle::Recycled], originals: &[PathBuf]) -> Vec<Pa
             let parent = o.parent()?.to_string_lossy().into_owned();
             bin.iter()
                 .filter(|r| {
-                    r.name.eq_ignore_ascii_case(&name)
+                    r.file().eq_ignore_ascii_case(&name)
                         && r.from.as_deref().is_some_and(|f| {
                             f.trim_end_matches('\\')
                                 .eq_ignore_ascii_case(parent.trim_end_matches('\\'))
@@ -282,6 +282,11 @@ pub fn folder_for(archive: &Path) -> PathBuf {
     let stem = match lower.strip_suffix(".tar") {
         Some(s) if !s.is_empty() => &stem[..s.len()],
         _ => stem,
+    };
+    // No folder is to be called "a.".
+    let stem = match stem.trim_end_matches([' ', '.']) {
+        "" => stem,
+        s => s,
     };
     unique(archive.parent().unwrap_or(archive), stem, "")
 }
@@ -371,6 +376,7 @@ mod tests {
         assert_eq!(folder_for(&d.join("b.tar.gz")), d.join("b"));
         assert_eq!(folder_for(&d.join("a.zip")), d.join("a (2)"));
         assert_eq!(folder_for(Path::new(r"C:\x\.zip")), Path::new(r"C:\x\.zip"));
+        assert_eq!(folder_for(&d.join("odd. .zip")), d.join("odd"));
         assert_eq!(zip_name(&[d.join("a")], &d), d.join("a.zip"));
         assert_eq!(zip_name(&[d.join("x.txt")], &d), d.join("x.zip"));
         assert_eq!(
@@ -406,6 +412,10 @@ mod tests {
             ],
         );
         assert_eq!(got, [PathBuf::from(r"C:\$R\2"), PathBuf::from(r"C:\$R\4")]);
+        // Windows shows a shortcut without its extension.
+        let bin = [r("Brave", r"C:\x", 1, r"C:\$R\$R0XEERD.lnk")];
+        let got = super::pick_recycled(&bin, &[PathBuf::from(r"C:\x\Brave.lnk")]);
+        assert_eq!(got, [PathBuf::from(r"C:\$R\$R0XEERD.lnk")]);
     }
 
     #[test]
