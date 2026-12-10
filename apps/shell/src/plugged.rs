@@ -155,7 +155,7 @@ impl App {
                         ),
                         Err(e) => (format!("{letter}: stays in"), e),
                     };
-                    self.plug_banner(win, title, text, None);
+                    self.device_banner(win, "AutoPlay", title, text, None);
                 }
             }
         }
@@ -175,23 +175,33 @@ impl App {
                 open(&start);
             } else if !self.settings.quiet {
                 let text = "Click to open it. Win+X takes it out again safely.";
-                self.plug_banner(win, d.title(), text.into(), Some(start));
+                self.device_banner(win, "AutoPlay", d.title(), text.into(), Some(start));
             }
         }
         for p in &new.phones {
             if self.settings.autoplay_phone != PlugIn::Nothing && !self.settings.quiet {
                 let start = "crowshell-settings.exe devices".to_string();
-                self.plug_banner(win, p.name.clone(), "It is connected".into(), Some(start));
+                let text = "It is connected".into();
+                self.device_banner(win, "AutoPlay", p.name.clone(), text, Some(start));
             }
         }
     }
 
-    fn plug_banner(&mut self, win: Win, title: String, text: String, offer: Option<String>) {
+    /// A banner of ours; a click on it opens `offer`, one of CrowShell's programs and its
+    /// arguments.
+    pub(crate) fn device_banner(
+        &mut self,
+        win: Win,
+        app: &str,
+        title: String,
+        text: String,
+        offer: Option<String>,
+    ) {
         self.plugged.banners += 1;
         let icon = OURS | self.plugged.banners;
         let shown = self.show_banner(banner::Balloon {
             icon,
-            app: "AutoPlay".into(),
+            app: app.into(),
             image: None,
             title,
             text,

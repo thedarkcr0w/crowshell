@@ -252,6 +252,7 @@ version = "0.0.1"
 dependencies = [
  "crow-config",
  "crow-lighting",
+ "crow-peripherals",
  "crow-render",
  "crow-tasklist",
  "crow-theme",

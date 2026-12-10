@@ -2,10 +2,31 @@
 //! into the window the user came from).
 //! <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput>
 
+use std::time::Duration;
+
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL,
+    GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, SendInput, VIRTUAL_KEY, VK_CONTROL,
 };
+
+/// How long nothing was typed or moved in this session.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getlastinputinfo>
+pub fn idle() -> Option<Duration> {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: a local structure with its size set.
+    if !unsafe { GetLastInputInfo(&mut last) }.as_bool() {
+        return None;
+    }
+    // SAFETY: no arguments.
+    let now = unsafe { GetTickCount() };
+    Some(Duration::from_millis(u64::from(
+        now.wrapping_sub(last.dwTime),
+    )))
+}
 
 fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT {

@@ -307,7 +307,7 @@ fn show_value(c: &mut Control, v: &Value) {
 /// So few and short that they fit in the row as buttons.
 fn fit(options: &[String]) -> bool {
     let room: usize = options.iter().map(|o| o.chars().count() * 7 + 36).sum();
-    options.len() <= 7 && room <= 560
+    options.len() <= 7 && room <= 620
 }
 
 /// Where a number is on its slider, and the number at a place of it (pure; unit tested).

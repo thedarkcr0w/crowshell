@@ -283,6 +283,8 @@ pub struct Settings {
     pub quiet_schedule: Option<NightSchedule>,
     /// "Do not disturb" also while an app fills the screen.
     pub quiet_fullscreen: bool,
+    /// A banner when the battery of a mouse, keyboard or headset gets empty.
+    pub battery_banners: bool,
     /// Apps that show banners even then.
     pub loud_apps: Vec<String>,
     /// Apps whose banners make no sound.
@@ -395,6 +397,7 @@ impl Default for Settings {
             screen_colors: Vec::new(),
             quiet_schedule: None,
             quiet_fullscreen: false,
+            battery_banners: true,
             loud_apps: Vec::new(),
             silent_apps: Vec::new(),
             wallpaper_folders: Vec::new(),
@@ -584,6 +587,7 @@ impl Settings {
                 "notify.quiet_fullscreen" => {
                     parse_bool(v).map(|b| s.quiet_fullscreen = b).is_some()
                 }
+                "notify.batteries" => parse_bool(v).map(|b| s.battery_banners = b).is_some(),
                 "notify.loud_apps" => {
                     s.loud_apps = ids(v);
                     true
@@ -751,6 +755,9 @@ impl Settings {
         }
         if self.quiet_fullscreen {
             out.push_str("notify.quiet_fullscreen = true\n");
+        }
+        if !self.battery_banners {
+            out.push_str("notify.batteries = false\n");
         }
         if let Some(h) = self.quiet_schedule {
             out.push_str(&format!("notify.quiet_hours = {}\n", h.to_text()));

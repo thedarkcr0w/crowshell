@@ -9,16 +9,20 @@
 //! Where the main display can be asked over its cable (`crow_win32::ddc`), its brightness is a
 //! slider under the volume; it is asked and told on a worker too, which posts [`BRIGHT`].
 //!
+//! Under the tiles is how full the batteries of the mouse, keyboard, headset and so on are,
+//! where there are any (`batteries.rs`); they are asked when the panel opens.
+//!
 //! The Wi-Fi and Bluetooth tiles are switches, as in Windows 11: the tile turns the radio on
 //! or off, its right edge (the arrow) opens the Settings page. The radios are read and switched on
 //! a worker thread (WinRT, blocking), which posts [`RADIOS`] back to the panel.
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crow_peripherals::Info;
 use crow_render::{Align, Canvas, Color, LayeredSurface, Rect, Renderer, TextStyle};
 use crow_theme::*;
 use crow_win32::msg::*;
@@ -37,6 +41,8 @@ const RADIOS: u32 = WM_APP + 76;
 /// From the brightness worker: `wparam` is the main display's, in percent and one more, or 0
 /// when it doesn't answer.
 const BRIGHT: u32 = WM_APP + 77;
+/// The batteries were read.
+const DEVICES: u32 = WM_APP + 78;
 /// Width of the "more" strip on the right of a switch tile.
 const MORE_W: f32 = 30.0;
 /// Tiles that are switches: 0 Wi-Fi, 1 Bluetooth, 2 Night light.
@@ -49,6 +55,10 @@ const RADIUS: f32 = 16.0;
 const MARGIN: f32 = 20.0;
 const TILE_H: f32 = 64.0;
 const BRIGHT_H: f32 = 40.0;
+/// The heading above the devices with a battery, a row of theirs, and how many fit.
+const DEVICES_HEAD: f32 = 26.0;
+const DEVICE_H: f32 = 34.0;
+const DEVICE_ROWS: usize = 6;
 const CONFIRM: Duration = Duration::from_secs(4);
 
 /// What a click asks the dock to do (`wparam` of [`PICKED`]).
@@ -71,6 +81,8 @@ pub enum Pick {
     Output = 12,
     /// Night light on (`lparam` 1) or off.
     NightLight = 13,
+    /// The page of mice and keyboards.
+    Devices = 14,
 }
 
 impl Pick {
@@ -90,6 +102,7 @@ impl Pick {
             11 => ShutDown,
             12 => Output,
             13 => NightLight,
+            14 => Devices,
             _ => return None,
         })
     }
@@ -180,6 +193,8 @@ enum Hit {
     Devices,
     /// A device in the list.
     Device(usize),
+    /// A device with a battery.
+    Battery(usize),
 }
 
 struct Styles {
@@ -220,6 +235,10 @@ pub struct Panel {
     /// Whether each radio exists, once read (a missing one shows its tile dimmed).
     radio_known: bool,
     radio_busy: bool,
+    /// The devices with a battery, as they were read last.
+    devices: Vec<Info>,
+    /// What was read and not taken yet.
+    found: Arc<Mutex<Option<Vec<Info>>>>,
 }
 
 /// Tells the display its brightness on a worker, which a monitor takes a while for: only the
@@ -353,6 +372,8 @@ impl Panel {
             radios: [None; NIGHT],
             radio_known: false,
             radio_busy: false,
+            devices: Vec::new(),
+            found: Arc::default(),
         })
     }
 
@@ -430,10 +451,28 @@ impl Panel {
             TILE_H,
         )
     }
-    fn status_y(&self) -> f32 {
+    fn devices_y(&self) -> f32 {
         let tiles = 3.0 * (TILE_H + 8.0);
         let list = self.state.outputs.len() as f32 * 42.0 + 4.0;
         self.tiles_y() + if self.picking { list.max(tiles) } else { tiles } + 4.0
+    }
+    /// How many devices with a battery are shown.
+    fn battery_count(&self) -> usize {
+        match self.picking {
+            true => 0,
+            false => self.devices.len().min(DEVICE_ROWS),
+        }
+    }
+    fn battery_row(&self, i: usize) -> Rect {
+        let y = self.devices_y() + DEVICES_HEAD + i as f32 * (DEVICE_H + 4.0);
+        Rect::new(Self::x0(), y, Self::inner_w(), DEVICE_H)
+    }
+    fn status_y(&self) -> f32 {
+        self.devices_y()
+            + match self.battery_count() {
+                0 => 0.0,
+                n => DEVICES_HEAD + n as f32 * (DEVICE_H + 4.0) + 2.0,
+            }
     }
     fn power(&self, i: usize) -> Rect {
         let w = (Self::inner_w() - 3.0 * 6.0) / 4.0;
@@ -503,6 +542,9 @@ impl Panel {
             }
             return Some(Hit::Tile(i));
         }
+        if let Some(i) = (0..self.battery_count()).find(|&i| self.battery_row(i).contains(x, y)) {
+            return Some(Hit::Battery(i));
+        }
         (0..POWER.len())
             .find(|&i| self.power(i).contains(x, y))
             .map(Hit::Power)
@@ -533,6 +575,17 @@ impl Panel {
         if spawned.is_err() {
             self.radio_busy = false;
         }
+    }
+
+    /// Asks how full the batteries are.
+    fn ask_batteries(&self, win: Win) {
+        let found = self.found.clone();
+        crate::batteries::ask(move |all| {
+            if let Ok(mut f) = found.lock() {
+                *f = Some(all);
+            }
+            win.post(DEVICES, 0, 0);
+        });
     }
 
     /// Asks the display how bright it is.
@@ -588,6 +641,7 @@ impl Panel {
         self.picking = false;
         self.radio_work(win, None);
         self.ask_brightness(win);
+        self.ask_batteries(win);
         self.appear.begin(win, at.edge);
         self.render(win);
         if !win.show_and_activate() {
@@ -826,6 +880,8 @@ impl Panel {
             );
         }
 
+        self.draw_batteries(c);
+
         // Power.
         let y = self.status_y();
         c.text(
@@ -863,6 +919,45 @@ impl Panel {
                     TEXT,
                 );
             }
+        }
+    }
+
+    /// The devices with a battery.
+    fn draw_batteries(&self, c: &mut Canvas<'_>) {
+        let n = self.battery_count();
+        if n == 0 {
+            return;
+        }
+        let head = Rect::new(Self::x0(), self.devices_y(), 200.0, DEVICES_HEAD);
+        c.text(&utf16("Devices"), &self.st.small, head, MUTED);
+        for (i, d) in self.devices.iter().enumerate().take(n) {
+            let Some(b) = d.battery else { continue };
+            let r = self.battery_row(i);
+            let hover = self.hover == Some(Hit::Battery(i));
+            c.fill_round_rect(r, 10.0, if hover { CARD_HOVER } else { CARD });
+            let glyph = Rect::new(r.x + 8.0, r.y, 24.0, r.h);
+            let icon = utf16(crate::batteries::glyph(d.kind));
+            c.text(&icon, &self.st.glyph_small, glyph, TEXT);
+            let color = match (b.charging, crate::batteries::low(d)) {
+                (true, _) => GREEN,
+                (_, 2) => RED,
+                (_, 1) => AMBER,
+                _ => TEXT,
+            };
+            let about = if b.roughly { "~" } else { "" };
+            let percent = Rect::new(r.right() - 62.0, r.y, 50.0, r.h);
+            let text = format!("{about}{}%", b.percent);
+            c.text(&utf16(&text), &self.st.value, percent, color);
+            let bar = Rect::new(r.right() - 116.0, r.y + r.h / 2.0 - 2.0, 48.0, 4.0);
+            c.fill_round_rect(bar, 2.0, BORDER);
+            let full = (bar.w * f32::from(b.percent) / 100.0).max(4.0);
+            c.fill_round_rect(Rect::new(bar.x, bar.y, full, bar.h), 2.0, color);
+            if b.charging {
+                let bolt = Rect::new(bar.x - 22.0, r.y, 18.0, r.h);
+                c.text(&utf16("\u{E945}"), &self.st.glyph_small, bolt, GREEN);
+            }
+            let name = Rect::new(r.x + 38.0, r.y, bar.x - r.x - 64.0, r.h);
+            c.text(&utf16(&d.name), &self.st.title, name, TEXT);
         }
     }
 
@@ -963,6 +1058,18 @@ impl WindowHandler for Panel {
                 self.request_frame(win);
                 Some(0)
             }
+            DEVICES => {
+                let found = self.found.lock().ok().and_then(|mut f| f.take());
+                if let Some(all) = found {
+                    let grows = all.len() != self.devices.len();
+                    self.devices = all;
+                    if let (true, true, Some(at)) = (grows, self.visible, self.spot) {
+                        self.place(win, at);
+                    }
+                    self.request_frame(win);
+                }
+                Some(0)
+            }
             WM_TIMER if m.wparam == crate::appear::TIMER => {
                 self.appear.tick(win, self.surface.as_mut());
                 Some(0)
@@ -1052,6 +1159,10 @@ impl WindowHandler for Panel {
                         self.hide(win);
                         self.pick(Pick::Tile, i as isize);
                     }
+                    Some(Hit::Battery(_)) => {
+                        self.hide(win);
+                        self.pick(Pick::Devices, 0);
+                    }
                     Some(Hit::Toggle(NIGHT)) => {
                         self.state.night = !self.state.night;
                         self.pick(Pick::NightLight, isize::from(self.state.night));
@@ -1098,6 +1209,14 @@ impl WindowHandler for Panel {
 pub fn snapshot(path: &str, state: State) -> crow_win32::Result<()> {
     let mut p = Panel::new(Default::default())?;
     p.state = state;
+    p.devices = crow_peripherals::batteries::read();
+    // Made-up devices.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_BATTERIES").is_some() {
+        p.devices = crow_peripherals::batteries::parse(
+            "0\t82\t0\t0\tPRO X2 SUPERSTRIKE\n1\t64\t0\t1\tMCHOSE Mix 87-III\n\
+             2\t12\t0\t0\tHeadphones\n3\t5\t1\t0\tXbox controller\n",
+        );
+    }
     p.hover = Some(Hit::Tile(4));
     p.bright = crow_win32::ddc::main_brightness();
     {
