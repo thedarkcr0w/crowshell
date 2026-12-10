@@ -489,10 +489,7 @@ fn tidy(message: &str) -> String {
         format!("{indent}{}", words.join(" "))
     };
     let lines: Vec<String> = message.lines().map(line).collect();
-    lines.join(
-        "
-",
-    )
+    lines.join("\n")
 }
 
 /// A source without what they all start with.

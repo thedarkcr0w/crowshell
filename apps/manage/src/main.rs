@@ -4,6 +4,8 @@
 //!   problem, the driver, turning off and on, uninstalling, scanning for new ones.
 //! - **Events** (Event Viewer, Reliability Monitor): what went wrong in the last two weeks,
 //!   day by day, and the logs by level, time, source and text.
+//! - **Scheduled tasks** (Task Scheduler): when each runs and how that went, in words;
+//!   running, ending, turning off and deleting them.
 //!
 //! Every tool reads on worker threads, when it is opened and not before. Whatever changes
 //! something asks for a second click; whatever needs administrator rights says so, and the
@@ -20,6 +22,7 @@
 mod devices;
 mod events;
 mod kit;
+mod schedule;
 
 use std::process::ExitCode;
 
@@ -56,7 +59,7 @@ const TIMER_DISARM: usize = 1;
 const TIMER_DEVICES: usize = 2;
 
 /// Glyph, title, other names for the command line.
-const TOOLS: [(char, &str, &[&str]); 2] = [
+const TOOLS: [(char, &str, &[&str]); 3] = [
     (
         '\u{E950}',
         "Devices",
@@ -67,9 +70,15 @@ const TOOLS: [(char, &str, &[&str]); 2] = [
         "Events",
         &["eventvwr", "eventvwr.msc", "event-viewer", "reliability"],
     ),
+    (
+        '\u{E823}',
+        "Scheduled tasks",
+        &["tasks", "taskschd", "taskschd.msc", "task-scheduler"],
+    ),
 ];
 const DEVICES: usize = 0;
 const EVENTS: usize = 1;
+const SCHEDULE: usize = 2;
 
 /// Where a tool draws.
 #[derive(Clone, Copy)]
@@ -140,6 +149,7 @@ impl Model {
             let made: crow_render::Result<Box<dyn Tool>> = match i {
                 DEVICES => Ok(Box::new(devices::Devices::new())),
                 EVENTS => events::Events::new(r).map(|t| Box::new(t) as _),
+                SCHEDULE => schedule::Schedule::new(r).map(|t| Box::new(t) as _),
                 _ => unreachable!(),
             };
             match made {

@@ -61,6 +61,7 @@ pub mod startup;
 pub mod sysinfo;
 mod sysparam;
 pub mod taskbar;
+pub mod tasksched;
 pub mod timezone;
 pub mod toplevel;
 pub mod tray;
