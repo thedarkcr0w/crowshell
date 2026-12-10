@@ -23,6 +23,17 @@ pub fn key_held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) ->
     // SAFETY: a plain query with no pointers.
     unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk.0 as i32) < 0 }
 }
+
+/// Whether a key that stays on ([`CAPS_LOCK`], [`NUM_LOCK`]) is on.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeystate>
+pub fn key_on(vk: u16) -> bool {
+    // SAFETY: a plain query with no pointers.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(i32::from(vk)) & 1 != 0 }
+}
+
+pub const CAPS_LOCK: u16 = 0x14;
+pub const NUM_LOCK: u16 = 0x90;
+
 pub use windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMEAUTOMATIC, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,

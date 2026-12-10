@@ -37,6 +37,7 @@ mod apps;
 mod arrange;
 mod autohide;
 mod banner;
+mod bar;
 mod batteries;
 mod calc;
 mod calendar_panel;
@@ -61,6 +62,7 @@ mod mirror;
 mod monitor_panel;
 mod multitask;
 mod notes;
+mod numbers;
 mod osd;
 mod peek;
 mod pins;
@@ -256,7 +258,7 @@ impl Part {
     fn of(self, l: &Layout) -> Option<Rect> {
         match self {
             Part::All => None,
-            Part::Pc => Some(l.pc),
+            Part::Pc => Some(l.numbers()),
             Part::Clock => Some(l.clock),
         }
     }
@@ -505,6 +507,7 @@ struct App {
     /// Drives and phones that are in, and what is done about new ones.
     plugged: plugged::Plugged,
     batteries: batteries::Watch,
+    numbers: numbers::Numbers,
     /// Night light's strength now, 0 to 1.
     night: f32,
     /// Whether Night light's hours were on at the last look; `None` before the first.
@@ -630,6 +633,7 @@ impl App {
             banner: None,
             plugged: Default::default(),
             batteries: Default::default(),
+            numbers: Default::default(),
             night: 0.0,
             night_hours: None,
             window_drag: None,
@@ -921,6 +925,7 @@ impl App {
         self.update_clock(win);
         self.apply_seconds(win);
         self.apply_pc_info(win);
+        self.apply_bar(win);
         if let Some(m) = &mut self.measure {
             m.begin(win);
             win.post(RELAYOUT, 0, 0);
@@ -1663,7 +1668,10 @@ impl App {
         if self.jump_pick(id) || self.folder_pick(id) || self.trick_pick(win, id) {
             return;
         }
-        if self.eject_pick(win, id) || self.desktop_pick(win, id) {
+        if self.eject_pick(win, id)
+            || self.desktop_pick(win, id)
+            || self.dock_menu_pick(win, id)
+        {
             return;
         }
         if id == MI_EXPLORER {
@@ -1784,6 +1792,7 @@ impl App {
             }
         } else {
             win.kill_timer(TIMER_PC);
+            self.numbers = Default::default();
             self.dock.pc = None;
             self.dock.pc_temp = None;
             self.pc_counters = None;
@@ -2434,6 +2443,7 @@ impl App {
             None => gpu_card.celsius(),
         };
         let gpu = sample.as_ref().and_then(|s| s.gpu).map(|g| g as f32);
+        self.numbers.counted = sample.as_ref().map(|s| (s.net_down, s.net_up));
         let h = &mut self.pc_hist;
         h.push(cpu, ram, gpu, sample.as_ref());
         if sensors.is_some() {
@@ -2539,12 +2549,13 @@ impl App {
         if moved {
             self.mirrors.clear(); // their bands are on the old edge
         }
-        if old.seconds != self.settings.seconds {
+        if old.shows_seconds() != self.settings.shows_seconds() || old.bar != self.settings.bar {
             self.apply_seconds(win);
             self.update_clock(win);
         }
         self.refresh_apps(win);
         self.apply_pc_info(win);
+        self.apply_bar(win);
         self.apply_tray_host(win);
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
         self.apply_tricks(win);
@@ -2568,11 +2579,7 @@ impl App {
 
     /// How the dock looks, by the settings.
     fn apply_look(&mut self) {
-        self.dock.labels = self.settings.labels;
-        self.dock.desktop_strip = self.settings.show_desktop;
-        self.dock.apps.combine = self.settings.combine;
-        self.dock.seconds = self.settings.seconds;
-        self.dock.zones = self.settings.zones.clone();
+        self.dock.look(&self.settings);
     }
 
     /// Starts CrowShell's desktop (`crowshell-files --desktop`) when the setting is on and it
@@ -2920,7 +2927,7 @@ impl App {
         let d = self.shape.dpi(m.window.win().dpi());
         let l = self
             .dock
-            .layout(self.shape.room(band, d), self.hdr_on(Some(m.mon)));
+            .layout(self.shape.room(band, d).other(), self.hdr_on(Some(m.mon)));
         let rect = self.shape.window(band, l.len, d);
         if m.rect != Some(rect) {
             m.window.win().place(rect, self.topmost);
@@ -3077,6 +3084,10 @@ impl App {
         let room = self
             .band
             .map_or(layout::Room::default(), |b| self.shape.room(b, self.d(win)));
+        let room = match self.input_from {
+            Some(_) => room.other(),
+            None => room,
+        };
         self.dock.layout(room, self.hdr_on(self.input_mon()))
     }
 
@@ -3194,6 +3205,7 @@ impl App {
             None => surface.draw(&dock.renderer, rect, d, |c| {
                 dock.draw(c, shape, &l, glass, None);
             }),
+            Some(card) if card.w <= 0.0 => Ok(Frame::Empty), // not on this dock
             Some(card) => surface.draw_part(rect, d, card.offset(origin.0, origin.1), |c| {
                 dock.draw(c, shape, &l, glass, Some(card.inset(-1.0, -1.0)));
             }),
@@ -3219,7 +3231,7 @@ impl App {
             dock.pressed = if here { pressed } else { None };
             let ml = dock.layout(
                 m.band
-                    .map_or(layout::Room::default(), |b| shape.room(b, md)),
+                    .map_or(layout::Room::default(), |b| shape.room(b, md).other()),
                 mirror_hdr.get(i).copied().flatten(),
             );
             let g = m.glass_image.as_ref().map(|(_, img)| img);
@@ -3227,6 +3239,7 @@ impl App {
                 None => m.surface.draw(&dock.renderer, mrect, md, |c| {
                     dock.draw(c, shape, &ml, g, None);
                 }),
+                Some(card) if card.w <= 0.0 => continue,
                 Some(card) => {
                     let part = card.offset(origin.0, origin.1);
                     m.surface.draw_part(mrect, md, part, |c| {
@@ -3299,7 +3312,7 @@ impl App {
 
     /// The next second, when the clock shows them.
     fn tick(&mut self, win: Win) {
-        let (cal, ms) = Calendar::now(true);
+        let (cal, ms) = Calendar::now(true, &self.dock.bar);
         win.set_timer(TIMER_SECOND, ms + 5);
         let same_width = cal.time.len() == self.dock.cal.time.len();
         if cal.month_day == self.dock.cal.month_day && same_width {
@@ -3315,8 +3328,8 @@ impl App {
 
     /// Starts or stops the seconds.
     fn apply_seconds(&mut self, win: Win) {
-        self.dock.seconds = self.settings.seconds;
-        if self.settings.seconds {
+        self.dock.seconds = self.settings.shows_seconds();
+        if self.dock.seconds {
             self.tick(win);
         } else {
             win.kill_timer(TIMER_SECOND);
@@ -3324,14 +3337,15 @@ impl App {
     }
 
     fn update_clock(&mut self, win: Win) {
-        let (cal, mut ms) = Calendar::now(self.settings.seconds);
-        if self.settings.seconds {
+        let (cal, mut ms) = Calendar::now(self.dock.seconds, &self.dock.bar);
+        if self.dock.seconds {
             ms = crow_win32::clock::now().ms_until_next_minute();
         }
         if cal != self.dock.cal {
             let width_may_change = cal.weekday != self.dock.cal.weekday
                 || cal.month_day != self.dock.cal.month_day
-                || cal.time.len() != self.dock.cal.time.len();
+                || cal.time.len() != self.dock.cal.time.len()
+                || cal.date != self.dock.cal.date;
             self.dock.cal = cal;
             if width_may_change {
                 self.place(win);
@@ -3340,6 +3354,7 @@ impl App {
             }
         }
         self.check_night(win);
+        self.minute_passed(win);
         self.remember_desktop();
         // One-shot, re-armed each minute: the only periodic wake-up in the dock.
         win.kill_timer(TIMER_CLOCK);
@@ -4229,7 +4244,10 @@ impl WindowHandler for App {
                                 m.toggle();
                             }
                         }
-                        _ => {}
+                        Some(more) => {
+                            self.click_more(win, more);
+                        }
+                        None => {}
                     }
                 }
                 self.request_frame(win);
@@ -4251,7 +4269,7 @@ impl WindowHandler for App {
                     Some(Hit::Start) => self.winx_menu(win),
                     Some(Hit::App(i)) => self.jump_list(win, i),
                     Some(Hit::Clock) => self.clock_menu(win),
-                    _ => {}
+                    _ => self.dock_menu(win, self.point_dips(win, &m)),
                 }
                 Some(0)
             }
@@ -4289,6 +4307,14 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == batteries::TIMER => {
                 self.look_for_empty_batteries(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == bar::TIMER_FOCUS => {
+                self.focus_tick(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == bar::TIMER_LOCKS => {
+                self.look_at_locks(win);
                 Some(0)
             }
             batteries::LOOKED => {
@@ -4376,6 +4402,7 @@ impl WindowHandler for App {
                     Some(Action::About) => {
                         companion("crowshell-settings.exe system", "ms-settings:about");
                     }
+                    Some(Action::LockKey) => self.lock_key(win),
                     Some(Action::Lock) => {
                         if let Err(e) = crow_win32::session::lock() {
                             eprintln!("could not lock: {e}");
@@ -4558,10 +4585,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_PC => {
-                if self.pc_counters.is_none() {
-                    win.set_timer(TIMER_PC, PC_MS); // from now on
-                }
-                self.sample_pc(win);
+                self.numbers_due(win);
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_CLOCK => {
@@ -4600,6 +4624,9 @@ impl WindowHandler for App {
                 None
             }
             WM_POWERBROADCAST => {
+                if let Some(on) = crow_win32::power::display_on(&m) {
+                    self.numbers.dark = !on;
+                }
                 if m.wparam == PBT_APMRESUMEAUTOMATIC as usize {
                     if self.night > 0.0 || crow_win32::nightlight::corrects() {
                         crow_win32::nightlight::set(self.night);
@@ -5268,6 +5295,11 @@ fn run(hide_taskbar: bool, measure: Option<measure::Run>) -> crow_win32::Result<
         no_redirection_bitmap: false,
     };
     let mut app = App::new(hide_taskbar)?;
+    if measure.is_some() {
+        // With other settings, to see what they cost.
+        app.settings = snapshot_settings();
+        app.shape = Shape::of(&app.settings);
+    }
     app.measure = measure;
     let window = Window::create(&class, &opts, Box::new(app))?;
     if let Err(e) = console::close_on_ctrl(window.win()) {
@@ -5328,9 +5360,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
     let shape = Shape::of(&settings);
     let d = shape.dpi(d);
     let mut dock = Dock::new()?;
-    dock.labels = settings.labels;
-    dock.desktop_strip = settings.show_desktop;
-    dock.apps.combine = settings.combine;
+    dock.look(&settings);
     dock.apps.pins = pins::load();
     dock.list.resync();
     dock.list.foreground = crow_win32::hwnd::foreground();
@@ -5338,9 +5368,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
         dock.apps.touch(fg);
     }
     dock.refresh_apps(d, None);
-    dock.seconds = settings.seconds;
-    dock.zones = settings.zones.clone();
-    dock.cal = Calendar::now(settings.seconds).0;
+    dock.cal = Calendar::now(dock.seconds, &dock.bar).0;
     dock.volume = crow_win32::audio::peek();
     dock.media = crow_win32::media::peek();
     dock.network = crow_win32::network::current();
@@ -5364,6 +5392,11 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
             .and_then(|c| c.sample().gpu)
             .map(|g| g as f32);
         dock.pc = Some((cpu, ram, gpu));
+    }
+
+    // CROWSHELL_SNAPSHOT_DEMO=1: made-up batteries, speeds and so on.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_DEMO").is_some() {
+        bar::demo(&mut dock);
     }
 
     let band = shape.edge_of(mon.monitor, dpi::to_px(shape.band(), d));

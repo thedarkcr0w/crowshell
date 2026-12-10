@@ -169,6 +169,8 @@ macro_rules! named {
     };
 }
 
+pub mod bar; // after the macro it uses
+
 named! {
     /// The edge of the screen the dock is on.
     Edge {
@@ -412,6 +414,8 @@ pub struct Settings {
     pub autoplay_card: PlugIn,
     pub autoplay_disc: PlugIn,
     pub autoplay_phone: PlugIn,
+    /// What is on the dock beside the apps.
+    pub bar: bar::Bar,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -504,6 +508,7 @@ impl Default for Settings {
             autoplay_card: PlugIn::default(),
             autoplay_disc: PlugIn::default(),
             autoplay_phone: PlugIn::default(),
+            bar: bar::Bar::default(),
             extra: Vec::new(),
         }
     }
@@ -752,10 +757,10 @@ impl Settings {
                 "autoplay.card" => PlugIn::parse(v).map(|x| s.autoplay_card = x).is_some(),
                 "autoplay.disc" => PlugIn::parse(v).map(|x| s.autoplay_disc = x).is_some(),
                 "autoplay.phone" => PlugIn::parse(v).map(|x| s.autoplay_phone = x).is_some(),
-                _ => {
+                _ => s.bar.set(k, v).unwrap_or_else(|| {
                     s.extra.push(raw.to_string());
                     true
-                }
+                }),
             };
             if !ok {
                 problems.push(format!("bad value for {k}: {v}"));
@@ -939,11 +944,18 @@ impl Settings {
         ] {
             out.push_str(&format!("autoplay.{k} = {}\n", v.name()));
         }
+        out.push_str(&self.bar.to_text());
         for l in &self.extra {
             out.push_str(l);
             out.push('\n');
         }
         out
+    }
+
+    /// The dock's clock shows seconds.
+    pub fn shows_seconds(&self) -> bool {
+        let asked = self.seconds || self.bar.clock_time.contains('s');
+        asked && self.bar.cards.shows(bar::Card::Clock)
     }
 
     /// "Do not disturb" is on at this minute of the day.
