@@ -189,7 +189,7 @@ impl Theme {
         let state = screensaver::read();
         let saver = match state.file {
             None => "none".to_string(),
-            Some(f) if f.to_lowercase().contains("crowshell-saver") => Saver::load().style,
+            Some(f) if saver_is_ours(&f) => Saver::load().style,
             Some(f) => f,
         };
         let wall = monitor::primary()
@@ -591,6 +591,12 @@ fn use_pointers(p: &str, accent: Option<Rgb>) -> Result<(), String> {
 pub fn saver_program() -> Option<PathBuf> {
     filesapp::companion("crowshell-saver.scr")
         .or_else(|| filesapp::companion("crowshell-saver.exe"))
+}
+
+/// Whether a screen saver's file is CrowShell's, also by its short name.
+pub fn saver_is_ours(file: &str) -> bool {
+    file.to_lowercase().contains("crowshell-saver")
+        || saver_program().is_some_and(|p| screensaver::short(&p).eq_ignore_ascii_case(file))
 }
 
 fn use_saver(saver: &str) -> Result<(), String> {

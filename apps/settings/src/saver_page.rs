@@ -12,6 +12,7 @@ use crow_win32::screensaver::{self, State};
 use crate::page::{
     Act, Button, Form, Group, Note, Row, Source, Typed, Worker, button, choice, primary,
 };
+use crate::themes::{self, saver_program as program};
 use crate::tiles::{Tile, Tiled, cache};
 
 const PREVIEW: usize = 1;
@@ -59,12 +60,6 @@ pub struct SaverPage {
     worker: Worker<Found>,
 }
 
-/// CrowShell's program, under the name screen savers have where it is installed.
-fn program() -> Option<PathBuf> {
-    filesapp::companion("crowshell-saver.scr")
-        .or_else(|| filesapp::companion("crowshell-saver.exe"))
-}
-
 fn picture(style: &str) -> Option<PathBuf> {
     Some(cache()?.join(format!("saver-{style}-{PICTURES}.jpg")))
 }
@@ -105,12 +100,8 @@ impl SaverPage {
 
     /// CrowShell's is the one chosen.
     fn ours(&self) -> bool {
-        let file = self.state.file.as_deref().unwrap_or_default();
-        file.to_lowercase().contains("crowshell-saver") || {
-            // Its short name.
-            let short = program().map(|p| screensaver::short(&p));
-            short.is_some_and(|s| s.eq_ignore_ascii_case(file))
-        }
+        let file = self.state.file.as_deref();
+        file.is_some_and(themes::saver_is_ours)
     }
 
     fn save(&mut self, change: impl FnOnce(&mut Saver)) -> Note {

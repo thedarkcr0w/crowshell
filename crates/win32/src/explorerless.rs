@@ -16,7 +16,7 @@ const FILES: &str = "crowshell-files.exe";
 
 /// Windows' Settings pages (after `ms-settings:`, the start is enough; the first that fits)
 /// and the CrowShell Settings page for each.
-const PAGES: [(&str, &str); 45] = [
+const PAGES: [(&str, &str); 47] = [
     ("about", "system"),
     ("appsfeatures", "apps"),
     ("optionalfeatures", "apps"),
@@ -33,6 +33,7 @@ const PAGES: [(&str, &str); 45] = [
     ("delivery-optimization", "windows-update"),
     ("devices-touch", "mouse"),
     ("display", "display"),
+    ("easeofaccess-mousepointer", "mouse-pointers"),
     ("easeofaccess", "accessibility"),
     ("emailandaccounts", "account"),
     ("fonts", "fonts"),
@@ -59,6 +60,7 @@ const PAGES: [(&str, &str); 45] = [
     ("startupapps", "startup"),
     ("storage", "storage"),
     ("taskbar", "dock"),
+    ("themes", "themes"),
     ("typing", "language"),
     ("windowsupdate", "windows-update"),
     ("yourinfo", "account"),
@@ -383,6 +385,7 @@ mod tests {
             ("ms-settings:network-vpn", "", "vpn"),
             ("ms-settings:network-status", "", "network"),
             ("ms-settings:privacy-notifications", "", "notifications"),
+            ("ms-settings:themes", "", "themes"),
             ("ms-settings:anything", "", "system"),
             ("MS-AvailableNetworks:", "", "wifi"),
             ("control", "", "system"),

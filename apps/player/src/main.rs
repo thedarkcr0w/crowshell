@@ -567,11 +567,16 @@ impl Player {
                 all.push(f.clone());
             }
         }
+        let few = all.len() < 30;
         let songs = all
             .iter()
             .map(|p| {
                 let known = self.songs.iter().find(|s| s.path == *p).cloned();
-                known.unwrap_or_else(|| Rc::new(Song::read(p)))
+                // Reading many would take a while.
+                known.unwrap_or_else(|| match few {
+                    true => Rc::new(Song::read(p)),
+                    false => Rc::new(Song::plain(p)),
+                })
             })
             .collect();
         self.play_all(songs, 0, cx);
@@ -2087,8 +2092,11 @@ impl App for Player {
                     self.dragged(x, y);
                     return true;
                 }
-                if self.full.is_some() && self.bar {
+                if self.full.is_some() {
                     cx.timer(T_HIDE, 2500);
+                    if !std::mem::replace(&mut self.bar, true) {
+                        return true;
+                    }
                 }
                 return self.searching && self.search.moved(x, cx);
             }
