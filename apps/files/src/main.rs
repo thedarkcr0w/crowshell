@@ -75,6 +75,7 @@ mod desk_menu;
 mod desktop;
 mod facts;
 mod fileops;
+mod groups;
 mod listing;
 mod measure;
 mod openwith;
@@ -196,6 +197,8 @@ const MI_MOVE_TO: usize = 599;
 const MI_SEND: usize = 600;
 const MI_TEMPLATE: usize = 640;
 const MI_BESIDE: usize = 680;
+const MI_UNGROUP: usize = 719;
+const MI_JOIN: usize = 720;
 // Menus of how a folder is shown: a view, an order, a group or a column, by number.
 const MI_OPTIONS: usize = 799;
 const MI_MODE: usize = 800;
@@ -230,7 +233,7 @@ fn is_recent(p: &Path) -> bool {
 
 /// A view that is not a real folder (nothing can be pasted, made or renamed in it).
 fn is_virtual(p: &Path) -> bool {
-    is_recycle_bin(p) || is_recent(p) || is_options(p)
+    is_recycle_bin(p) || is_recent(p) || is_options(p) || groups::name_of(p).is_some()
 }
 
 /// A system time as a FILETIME (100 ns since 1601).
@@ -249,6 +252,9 @@ fn folder_label(p: &Path) -> String {
     }
     if is_options(p) {
         return "Folder options".into();
+    }
+    if let Some(name) = groups::name_of(p) {
+        return name.into();
     }
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -633,6 +639,18 @@ impl Model {
                 }));
             }
         }
+        let groups = groups::load();
+        if !groups.is_empty() {
+            s.push(SideLine::Header("Groups"));
+            for g in groups {
+                s.push(SideLine::Place(Place {
+                    glyph: '\u{E8F1}',
+                    path: g.place(),
+                    label: g.name,
+                    space: None,
+                }));
+            }
+        }
         s.push(SideLine::Header("This PC"));
         for d in &self.drives {
             let letter = d.root.trim_end_matches('\\').to_string();
@@ -759,6 +777,15 @@ impl Model {
         Ok(out)
     }
 
+    /// What is in all folders of a group.
+    fn read_group(&self, name: &str) -> std::io::Result<Vec<Entry>> {
+        let all = groups::load();
+        let g = all.iter().find(|g| g.name == name);
+        let g = g.ok_or_else(|| std::io::Error::other("This group is no more"))?;
+        let read = |p: &PathBuf| listing::read(p, self.show_hidden).unwrap_or_default();
+        Ok(g.folders.iter().flat_map(read).collect())
+    }
+
     /// Reads `dir` and shows it; `record` pushes the current folder on the back stack.
     fn open_dir(&mut self, dir: PathBuf, record: bool) {
         self.deep = None; // stops a search of the previous folder
@@ -771,6 +798,8 @@ impl Model {
             desktop::read(&dir, self.desk.special())
         } else if is_options(&dir) {
             Ok(Vec::new())
+        } else if let Some(name) = groups::name_of(&dir) {
+            self.read_group(name)
         } else if is_recent(&dir) {
             // Newest first, the way Recent is meant to be read.
             self.sort = Sort::Modified;
@@ -1075,6 +1104,8 @@ impl Model {
             self.read_recent()
         } else if is_options(&self.cwd) {
             Ok(Vec::new())
+        } else if let Some(name) = groups::name_of(&self.cwd) {
+            self.read_group(name)
         } else if self.desktop {
             desktop::read(&self.cwd, self.desk.special())
         } else {
@@ -1381,6 +1412,12 @@ impl Model {
         }
         if is_options(&self.cwd) {
             return self.go_back();
+        }
+        if groups::name_of(&self.cwd).is_some() {
+            if let Some(d) = files::known_folder(Known::Profile) {
+                self.open_dir(d.into(), true);
+            }
+            return;
         }
         if self.in_recycle_bin() {
             // Up from the Recycle Bin is the Desktop, as in Explorer.
@@ -2643,7 +2680,7 @@ impl Model {
                 None => format!("{} selected", e.name),
             });
         }
-        if self.in_recent() {
+        if self.in_recent() || groups::name_of(&self.cwd).is_some() {
             // No drive to show free space for.
         } else if self.in_recycle_bin() {
             let bytes = self
@@ -2978,6 +3015,15 @@ impl App {
         }
         win.invalidate();
         true
+    }
+
+    fn keep_groups(&mut self, all: &[groups::Group]) {
+        if let Err(e) = groups::save(all) {
+            self.model.note = Some((format!("Couldn't save the groups: {e}"), true));
+        }
+        let scroll = self.model.side_scroll;
+        self.model.build_sidebar();
+        self.model.side_scroll = scroll;
     }
 
     /// What a menu was about: the selection, if what was right-clicked is in it.
@@ -3532,6 +3578,20 @@ impl App {
                 ];
                 if is_dir {
                     v.insert(2, item(MI_NEW_TAB, '\u{E8A7}', "Open in new tab", false));
+                    let mut some: Vec<menu::Entry> = groups::load()
+                        .iter()
+                        .take(20)
+                        .enumerate()
+                        .map(|(i, g)| item(MI_JOIN + i, '\u{E8F1}', &g.name, false))
+                        .collect();
+                    some.push(item(MI_JOIN + 20, '\u{E710}', "A new group", false));
+                    let group = menu::Entry::Sub {
+                        glyph: '\u{E8F1}',
+                        picture: None,
+                        label: "Add to group".into(),
+                        entries: some,
+                    };
+                    v.insert(4, group);
                 } else if preview::is_image(p) {
                     v.insert(1, item(MI_VIEW, '\u{E91B}', "View in Photos", false));
                 }
@@ -4327,6 +4387,17 @@ impl App {
                 self.submit(win, fileops::Op::Restore, all, None, false);
             }
             MI_EMPTY => self.submit(win, fileops::Op::Empty, Vec::new(), None, false),
+            MI_UNGROUP => {
+                let mut all = groups::load();
+                all.retain(|g| g.place() != path);
+                self.keep_groups(&all);
+            }
+            _ if (MI_JOIN..=MI_JOIN + 20).contains(&id) => {
+                let mut all = groups::load();
+                let name = all.get(id - MI_JOIN).map(|g| g.name.clone());
+                groups::add(&mut all, name.as_deref(), &path);
+                self.keep_groups(&all);
+            }
             MI_PIN | MI_UNPIN => self.model.set_pinned(&path, id == MI_PIN),
             MI_HIDDEN => self.model.toggle_hidden(),
             MI_GADGETS => {
@@ -4797,6 +4868,23 @@ impl WindowHandler for App {
                         // to copy.
                         self.start_path_edit();
                         win.invalidate();
+                    }
+                    Some(Hit::Side(i))
+                        if matches!(self.model.sidebar.get(i), Some(SideLine::Place(p))
+                            if groups::name_of(&p.path).is_some()) =>
+                    {
+                        if let Some(SideLine::Place(p)) = self.model.sidebar.get(i) {
+                            self.menu_target = Some(p.path.clone());
+                        }
+                        let (x, y) = m.point();
+                        let at = win.client_to_screen(x, y);
+                        let remove = menu::Entry::Item {
+                            id: MI_UNGROUP,
+                            glyph: '\u{E711}',
+                            label: "Remove the group (its folders stay)".into(),
+                            danger: false,
+                        };
+                        self.show_menu(win, vec![remove], at, menu::Placement::AtCursor);
                     }
                     Some(Hit::Side(i)) => {
                         if let Some(SideLine::Place(p)) = self.model.sidebar.get(i)
@@ -6051,6 +6139,36 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window that is never shown: made, told a few things, and closed.
+    #[test]
+    fn a_window_lives_and_dies() {
+        let _com = crow_win32::com::init_ole().unwrap();
+        let dir = std::env::temp_dir().join(format!("crow-window-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let class = WindowClass::register_with("CrowShell.Files.Test", true).unwrap();
+        let opts = WindowOptions {
+            title: "Files test".into(),
+            kind: Default::default(),
+            width_dips: 800.0,
+            height_dips: 600.0,
+            no_redirection_bitmap: false,
+        };
+        let app = App::new(Model::new(dir.clone()).unwrap(), None);
+        let w = Window::create(&class, &opts, Box::new(app)).unwrap();
+        let win = w.win();
+        // Over the folder, a click on it, and all columns found out.
+        let at = |x: isize, y: isize| y << 16 | x;
+        win.post(WM_MOUSEMOVE, 0, at(300, 150));
+        win.post(WM_LBUTTONDOWN, 1, at(300, 150));
+        win.post(WM_LBUTTONUP, 0, at(300, 150));
+        win.post(FACTS_READY, 0, 0);
+        win.post(FOLDER_CHANGED, 0, 0);
+        win.post(WM_CLOSE, 0, 0);
+        msg::run_message_loop();
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn drives_come_and_go_in_the_sidebar() {
