@@ -969,8 +969,8 @@ mod tests {
                 }
                 for at in [d.caret, d.anchor] {
                     assert!(d.paras[at.p].text.is_char_boundary(at.o));
-                    (d.left(at), d.right(at), d.word_at(at), d.style());
-                    (d.word(at, true), d.word(at, false));
+                    let _ = (d.left(at), d.right(at), d.word_at(at), d.style());
+                    let _ = (d.word(at, true), d.word(at, false));
                     let what = g.text(&["a", "i", "\u{307}", "S", "É"], 2);
                     if let Some((a, b)) = d.find(&what, at, g.one_in(2)) {
                         d.text((a, b));

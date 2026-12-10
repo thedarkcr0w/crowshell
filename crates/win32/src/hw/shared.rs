@@ -377,7 +377,8 @@ mod tests {
             u(&mut ab, at, v);
         }
         let mut ct = vec![0u8; 4096];
-        (u(&mut ct, 1536, 2), u(&mut ct, 1540, 1));
+        u(&mut ct, 1536, 2);
+        u(&mut ct, 1540, 1);
         let aida = b"<temp><id>TCPU</id><label>CPU</label><value>38</value></temp>";
         crate::fuzz::feed(800, &[&hw, &ab, &ct, aida], |b| {
             let _ = (

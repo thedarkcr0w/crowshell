@@ -716,8 +716,8 @@ fn whatever_comes_is_survived() {
                 3 => {
                     let mut place = || (g.below(t.end_line() + 3), g.below(20));
                     let (a, b) = (place(), place());
-                    (t.text(a, b), t.block(a, b));
-                    (find::link(&t, a), find::word(&t, a), find::line(&t, a));
+                    let _ = (t.text(a, b), t.block(a, b));
+                    let _ = (find::link(&t, a), find::word(&t, a), find::line(&t, a));
                     find::all(&t, g.pick(&["a", "本", "wo", " ", "😀"]), false);
                     t.everything();
                 }

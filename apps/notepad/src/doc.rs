@@ -569,8 +569,8 @@ mod tests {
                     _ => d.edit(a..b, &g.text(&pieces, 3), How::Other),
                 }
                 let a = d.text.floor(g.below(d.text.len() + 2));
-                (d.word(a), d.whole_line(a), d.name());
-                (d.word_step(a, true), d.word_step(a, false));
+                let _ = (d.word(a), d.whole_line(a), d.name());
+                let _ = (d.word_step(a, true), d.word_step(a, false));
                 assert_eq!(d.text.floor(d.caret), d.caret);
             }
             while d.redo() {}
