@@ -1,15 +1,42 @@
-//! Settings > Notifications: do not disturb, how long a banner stays, and which apps may show
-//! one. The banners are CrowShell's own; the settings are in its settings file.
+//! Settings > Notifications: do not disturb (always, at some hours, in games), how long a
+//! banner stays, and which apps may show one, make a sound with it, or come through anyway. The banners are CrowShell's own; the settings are in its settings file.
 
-use crow_config::Settings;
+use crow_config::{NightSchedule, Settings};
 use crow_win32::{Win, access, notify};
 
-use crate::page::{Group, Note, Row, Source, Tone, Worker, button, choice};
+use crate::page::{Form, Group, Note, Row, Source, Tone, Typed, Worker, button, choice};
 
 const QUIET: usize = 1;
 const ALLOW: usize = 2;
+const FULLSCREEN: usize = 3;
+const NEVER: usize = 4;
+const BOX: usize = 5;
+const SET: usize = 6;
 const TIME: usize = 10;
-const APP: usize = 100;
+const HOURS_ID: usize = 20;
+/// App `i`: whether it shows banners, makes a sound, comes through.
+const APP: usize = 1000;
+const SOUND: usize = 2000;
+const LOUD: usize = 3000;
+
+/// Hours to choose from (minutes after midnight).
+const HOURS: [(&str, (u16, u16)); 2] = [
+    ("10 PM to 7 AM", (22 * 60, 7 * 60)),
+    ("11 PM to 8 AM", (23 * 60, 8 * 60)),
+];
+
+fn hours_text((from, to): (u16, u16)) -> String {
+    let one = |m: u16| format!("{:02}:{:02}", m / 60, m % 60);
+    format!("{}-{}", one(from), one(to))
+}
+
+/// Puts an app into a list, or takes it out.
+fn flip(list: &mut Vec<String>, app: String) {
+    match list.contains(&app) {
+        true => list.retain(|a| *a != app),
+        false => list.push(app),
+    }
+}
 
 /// How long a banner may stay, seconds.
 const TIMES: [(u32, &str); 6] = [
@@ -27,6 +54,7 @@ type Apps = Result<Option<Vec<(String, String)>>, String>;
 pub struct NotesPage {
     apps: Option<Apps>,
     worker: Worker<Apps>,
+    hours: Form<1>,
 }
 
 fn read() -> Apps {
@@ -53,9 +81,25 @@ impl NotesPage {
         let mut p = Self {
             apps: None,
             worker: Worker::new(win),
+            hours: Form::default(),
         };
         p.refresh();
         p
+    }
+
+    /// Uses the hours that were typed.
+    fn set_hours(&mut self) -> Note {
+        let Some(h) = NightSchedule::parse(self.hours.get(0)) else {
+            return Some(("Write the hours as 22:30-06:45".into(), true));
+        };
+        self.hours.clear();
+        let mut s = Settings::load();
+        s.quiet_schedule = Some(h);
+        if let Err(e) = s.save() {
+            return Some((format!("Can't save: {e}"), true));
+        }
+        crate::tell_dock();
+        None
     }
 
     fn take(&mut self) {
@@ -70,7 +114,12 @@ impl NotesPage {
             Some(Ok(Some(v))) => v.clone(),
             _ => Vec::new(),
         };
-        for id in &s.quiet_apps {
+        for id in s
+            .quiet_apps
+            .iter()
+            .chain(&s.loud_apps)
+            .chain(&s.silent_apps)
+        {
             if !v.iter().any(|a| a.0 == *id) {
                 v.push((id.clone(), name_of(id)));
             }
@@ -136,12 +185,55 @@ impl Source for NotesPage {
             } else {
                 "No banners; what it says waits in the calendar"
             };
-            rows.push(Row::new('\u{EA8F}', name, sub).switched(on, APP + i));
+            let mut buttons = Vec::new();
+            if on {
+                let sound = !s.silent_apps.contains(id);
+                buttons.push(choice("Sound", sound && s.sound_notify, SOUND + i));
+                buttons.push(choice("Always", s.loud_apps.contains(id), LOUD + i));
+            }
+            let row = Row::new('\u{EA8F}', name, sub).with(buttons);
+            rows.push(row.switched(on, APP + i));
         }
         let about = "Apps are listed here while a notification of theirs waits. An app can also \
-                     be told not to notify in its own settings.";
+                     be told not to notify in its own settings. \u{201C}Always\u{201D}: it comes \
+                     through \u{201C}Do not disturb\u{201D}.";
         groups.push(Group::new("Apps", rows).about(about));
+
+        let now = s.quiet_schedule.map(|h| h.0);
+        let mut hours = vec![choice("Never", now.is_none(), NEVER)];
+        hours.extend(
+            HOURS
+                .iter()
+                .enumerate()
+                .map(|(i, (l, h))| choice(*l, now == Some(*h), HOURS_ID + i)),
+        );
+        hours.push(button("Set", SET));
+        let when = now.map_or("Other hours".into(), hours_text);
+        let hours = Row::new('\u{E823}', "Every night", "Or at hours of your own")
+            .field(self.hours.field(0, &when, BOX, 110.0))
+            .with(hours);
+        let full = Row::new(
+            '\u{E740}',
+            "While an app fills the screen",
+            "A game, a film, a presentation",
+        );
+        groups.push(Group::new(
+            "Do not disturb by itself",
+            vec![hours, full.switched(s.quiet_fullscreen, FULLSCREEN)],
+        ));
         groups
+    }
+
+    fn typed(&mut self, c: char) -> Option<Note> {
+        match self.hours.typed(c) {
+            Typed::Nothing => None,
+            Typed::Done => Some(self.set_hours()),
+            _ => Some(None),
+        }
+    }
+
+    fn pasted(&mut self, text: &str) {
+        self.hours.pasted(text);
     }
 
     fn click(&mut self, id: usize, _: Win) -> Note {
@@ -155,13 +247,27 @@ impl Source for NotesPage {
                 });
                 return None;
             }
+            FULLSCREEN => s.quiet_fullscreen = !s.quiet_fullscreen,
+            NEVER => s.quiet_schedule = None,
+            BOX => {
+                self.hours.focus = Some(0);
+                return None;
+            }
+            SET => return self.set_hours(),
             id if id >= APP => {
-                let app = self.listed(&s).get(id - APP)?.0.clone();
-                if s.quiet_apps.contains(&app) {
-                    s.quiet_apps.retain(|a| *a != app);
-                } else {
-                    s.quiet_apps.push(app);
+                let app = self.listed(&s).get(id % APP)?.0.clone();
+                match id / APP * APP {
+                    APP => flip(&mut s.quiet_apps, app),
+                    SOUND if !s.sound_notify => {
+                        let m = "The sound of notifications is off on the page Sounds";
+                        return Some((m.into(), false));
+                    }
+                    SOUND => flip(&mut s.silent_apps, app),
+                    _ => flip(&mut s.loud_apps, app),
                 }
+            }
+            id if id >= HOURS_ID => {
+                s.quiet_schedule = HOURS.get(id - HOURS_ID).map(|h| NightSchedule(h.1));
             }
             id => {
                 let t = TIMES.get(id.checked_sub(TIME)?)?.0;
@@ -180,6 +286,17 @@ impl Source for NotesPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hours_can_be_typed() {
+        for (_, h) in HOURS {
+            assert_eq!(NightSchedule::parse(&hours_text(h)), Some(NightSchedule(h)));
+        }
+        let mut v = vec!["a".to_string()];
+        flip(&mut v, "a".into());
+        flip(&mut v, "b".into());
+        assert_eq!(v, ["b"]);
+    }
 
     #[test]
     fn names_apps() {

@@ -268,7 +268,11 @@ impl More {
 
     fn plan_rows(&self) -> Vec<Row> {
         let Some(plan) = self.plan() else {
-            return vec![Row::new('\u{E945}', "Windows doesn't say which plan is used", "")];
+            return vec![Row::new(
+                '\u{E945}',
+                "Windows doesn't say which plan is used",
+                "",
+            )];
         };
         let mut rows = vec![
             Row::new('\u{E70F}', &plan.name, "The plan in use").with(vec![
@@ -384,7 +388,9 @@ impl More {
                         rows.push(Row::pick(text, c as u32 == now, id));
                     }
                 }
-                Kind::Range { least, most, unit, .. } => {
+                Kind::Range {
+                    least, most, unit, ..
+                } => {
                     let hint = match unit.as_str() {
                         "Seconds" => "10 min".to_string(),
                         "" => "Number".into(),
@@ -469,7 +475,10 @@ impl More {
     /// Sets the open range to what was written.
     fn set_written(&mut self) -> Note {
         let item = self.item(self.item?)?.clone();
-        let Kind::Range { least, most, unit, .. } = &item.kind else {
+        let Kind::Range {
+            least, most, unit, ..
+        } = &item.kind
+        else {
             return None;
         };
         let sides = if self.battery { 2 } else { 1 };
@@ -545,10 +554,16 @@ impl More {
             };
             let on = self.can.hibernate;
             rows.push(Row::new('\u{E7E8}', "Hibernation", sub).switched(on, HIBERNATE));
-            let fast = Row::new('\u{E945}', "Fast startup", match on {
-                true => "Windows itself hibernates when the PC shuts down; off if something is odd after that",
-                false => "Needs hibernation",
-            });
+            let fast = Row::new(
+                '\u{E945}',
+                "Fast startup",
+                match on {
+                    true => {
+                        "Windows itself hibernates when the PC shuts down; off if something is odd after that"
+                    }
+                    false => "Needs hibernation",
+                },
+            );
             rows.push(match (on, self.fast) {
                 (true, Some(f)) => fast.switched(f, FAST),
                 _ => fast,
@@ -716,7 +731,11 @@ impl Source for More {
                 }
             }
             NAME_IT | COPY => {
-                let to = if id == COPY { Naming::Copy } else { Naming::Rename };
+                let to = if id == COPY {
+                    Naming::Copy
+                } else {
+                    Naming::Rename
+                };
                 let again = self.naming == Some(to);
                 self.name.clear();
                 self.naming = (!again).then_some(to);
@@ -900,7 +919,11 @@ pub fn command(what: &str, a: &str, b: &str) -> u32 {
     let on = |v: &str| v == "on";
     let r = match what {
         "hibernate" => {
-            let args = if on(a) { "/hibernate on" } else { "/hibernate off" };
+            let args = if on(a) {
+                "/hibernate on"
+            } else {
+                "/hibernate off"
+            };
             match elevated::quietly(&elevated::system32("powercfg.exe"), args) {
                 Ok(0) => Ok(()),
                 Ok(_) => return 31, // ERROR_GEN_FAILURE

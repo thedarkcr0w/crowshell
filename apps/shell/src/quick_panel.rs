@@ -266,8 +266,7 @@ impl Dimmer {
             }
             self.busy.store(false, Ordering::SeqCst);
             // Another wish that came right now is either ours or a new worker's.
-            if self.wish.load(Ordering::SeqCst) == NO_WISH
-                || self.busy.swap(true, Ordering::SeqCst)
+            if self.wish.load(Ordering::SeqCst) == NO_WISH || self.busy.swap(true, Ordering::SeqCst)
             {
                 return;
             }

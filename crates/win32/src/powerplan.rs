@@ -25,11 +25,11 @@ use windows::Win32::System::Power::{
     IOCTL_BATTERY_QUERY_TAG, PDCAP_WAKE_FROM_S1_SUPPORTED, PDCAP_WAKE_FROM_S2_SUPPORTED,
     PDCAP_WAKE_FROM_S3_SUPPORTED, POWER_DATA_ACCESSOR, PowerCanRestoreIndividualDefaultPowerScheme,
     PowerDeleteScheme, PowerDuplicateScheme, PowerEnumerate, PowerImportPowerScheme,
-    PowerIsSettingRangeDefined, PowerReadACValueIndex, PowerReadDCValueIndex,
-    PowerReadDescription, PowerReadFriendlyName, PowerReadPossibleFriendlyName,
-    PowerReadSettingAttributes, PowerReadValueIncrement, PowerReadValueMax, PowerReadValueMin,
-    PowerReadValueUnitsSpecifier, PowerRestoreIndividualDefaultPowerScheme,
-    PowerWriteACValueIndex, PowerWriteDCValueIndex, PowerWriteFriendlyName,
+    PowerIsSettingRangeDefined, PowerReadACValueIndex, PowerReadDCValueIndex, PowerReadDescription,
+    PowerReadFriendlyName, PowerReadPossibleFriendlyName, PowerReadSettingAttributes,
+    PowerReadValueIncrement, PowerReadValueMax, PowerReadValueMin, PowerReadValueUnitsSpecifier,
+    PowerRestoreIndividualDefaultPowerScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex,
+    PowerWriteFriendlyName,
 };
 use windows::core::{GUID, PCWSTR};
 

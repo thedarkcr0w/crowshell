@@ -72,7 +72,13 @@ const NUMBERS: [(Format, char, &str, &Choices); 9] = [
         Format::Digits,
         '\u{E8EF}',
         "After the decimal point",
-        &[("0", "1"), ("1", "1.2"), ("2", "1.23"), ("3", "1.235"), ("4", "1.2346")],
+        &[
+            ("0", "1"),
+            ("1", "1.2"),
+            ("2", "1.23"),
+            ("3", "1.235"),
+            ("4", "1.2346"),
+        ],
     ),
     (
         Format::Grouping,
@@ -88,7 +94,13 @@ const NUMBERS: [(Format, char, &str, &Choices); 9] = [
         Format::Negative,
         '\u{E949}',
         "Negative numbers",
-        &[("1", "-1.1"), ("2", "- 1.1"), ("0", "(1.1)"), ("3", "1.1-"), ("4", "1.1 -")],
+        &[
+            ("1", "-1.1"),
+            ("2", "- 1.1"),
+            ("0", "(1.1)"),
+            ("3", "1.1-"),
+            ("4", "1.1 -"),
+        ],
     ),
     (
         Format::LeadingZero,
@@ -124,13 +136,22 @@ const NUMBERS: [(Format, char, &str, &Choices); 9] = [
         Format::FirstWeek,
         '\u{E8BF}',
         "The first week of a year",
-        &[("0", "Has January 1"), ("2", "Has 4 of its days"), ("1", "Is all its own")],
+        &[
+            ("0", "Has January 1"),
+            ("2", "Has 4 of its days"),
+            ("1", "Is all its own"),
+        ],
     ),
 ];
 
 /// What is written in a box.
 const TEXTS: [(Format, char, &str, &str); 3] = [
-    (Format::Currency, '\u{E8C7}', "The currency", "Its sign, as $ or \u{20AC}"),
+    (
+        Format::Currency,
+        '\u{E8C7}',
+        "The currency",
+        "Its sign, as $ or \u{20AC}",
+    ),
     (Format::Am, '\u{E823}', "Before noon", "As AM"),
     (Format::Pm, '\u{E823}', "After noon", "As PM"),
 ];
@@ -196,7 +217,8 @@ impl RegionPage {
             Open::Locales | Open::OldPrograms => region::locales(),
             Open::Languages => {
                 let all = region::installed_languages().into_iter();
-                all.map(|c| (c.clone(), region::language_name(&c))).collect()
+                all.map(|c| (c.clone(), region::language_name(&c)))
+                    .collect()
             }
             Open::NegativeMoney => {
                 let sign = region::get(Format::Currency).unwrap_or_default();
@@ -320,8 +342,12 @@ impl RegionPage {
             .map(|l| region::language_name(l))
             .collect();
         rows.push(
-            Row::new('\u{E8C1}', "Languages you like, the best first", liked.join(", "))
-                .detail("Apps and web pages go by it. Windows lets no program change the list"),
+            Row::new(
+                '\u{E8C1}',
+                "Languages you like, the best first",
+                liked.join(", "),
+            )
+            .detail("Apps and web pages go by it. Windows lets no program change the list"),
         );
         let (code, page) = region::old_programs();
         let row = Row::new(
@@ -365,7 +391,10 @@ impl RegionPage {
             Open::Countries => region::set_country(&code).err().map(failed),
             Open::NegativeMoney => region::set(Format::NegativeMoney, &code).err().map(failed),
             Open::Locales => {
-                self.answer(Answer::Locale(code), "Open apps may need to start again for it");
+                self.answer(
+                    Answer::Locale(code),
+                    "Open apps may need to start again for it",
+                );
                 None
             }
             Open::Languages => {
@@ -513,8 +542,8 @@ impl Source for RegionPage {
         );
         vec![
             Group::new("Dates, times and numbers", self.format_rows()).about(formats),
-            Group::new("Numbers and money", self.number_rows()),
             Group::new("Keyboards", self.keyboard_rows()),
+            Group::new("Numbers and money", self.number_rows()),
             Group::new("Country", self.country_rows()),
             Group::new("Language", self.language_rows()),
         ]
@@ -578,9 +607,7 @@ impl Source for RegionPage {
                 self.text.focus = Some(id - BOX);
                 None
             }
-            id if (SET_TEXT..SET_TEXT + TEXTS.len()).contains(&id) => {
-                self.set_text(id - SET_TEXT)
-            }
+            id if (SET_TEXT..SET_TEXT + TEXTS.len()).contains(&id) => self.set_text(id - SET_TEXT),
             id if id >= PICK => {
                 let k = self.all.get(id - PICK)?.clone();
                 self.toggle(Open::Nothing);

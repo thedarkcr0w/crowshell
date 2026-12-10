@@ -15,17 +15,17 @@
 
 use windows::Win32::Foundation::{LPARAM, SYSTEMTIME};
 use windows::Win32::Globalization::{
-    EnumSystemGeoNames, EnumSystemLocalesEx, EnumUILanguagesW, GEO_FRIENDLYNAME, GEOCLASS_NATION,
-    GetCurrencyFormatEx, GetGeoInfoEx, GetNumberFormatEx, GetSystemDefaultLocaleName,
-    GetUserDefaultGeoName, LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_IDEFAULTANSICODEPAGE,
-    LOCALE_IDIGITS, LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ILZERO, LOCALE_INEGCURR, LOCALE_INEGNUMBER,
-    LOCALE_IPAPERSIZE, LOCALE_S1159, LOCALE_S2359, LOCALE_SGROUPING, LOCALE_SMONDECIMALSEP,
-    LOCALE_SMONTHOUSANDSEP, LOCALE_SNAME, LOCALE_WINDOWS, SetUserGeoName,
-    DATE_LONGDATE, DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, EnumDateFormatsExEx, EnumTimeFormatsEx,
-    GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, GetUserPreferredUILanguages,
-    LOCALE_IFIRSTDAYOFWEEK, LOCALE_IMEASURE, LOCALE_SCURRENCY, LOCALE_SDECIMAL, LOCALE_SLIST,
-    LOCALE_SLOCALIZEDDISPLAYNAME, LOCALE_SLONGDATE, LOCALE_SSHORTDATE, LOCALE_SSHORTTIME,
-    LOCALE_STHOUSAND, LOCALE_STIMEFORMAT, LOCALE_USER_DEFAULT, MUI_LANGUAGE_NAME, SetLocaleInfoW,
+    DATE_LONGDATE, DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, EnumDateFormatsExEx,
+    EnumSystemGeoNames, EnumSystemLocalesEx, EnumTimeFormatsEx, EnumUILanguagesW, GEO_FRIENDLYNAME,
+    GEOCLASS_NATION, GetCurrencyFormatEx, GetDateFormatEx, GetGeoInfoEx, GetLocaleInfoEx,
+    GetNumberFormatEx, GetSystemDefaultLocaleName, GetTimeFormatEx, GetUserDefaultGeoName,
+    GetUserPreferredUILanguages, LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_IDEFAULTANSICODEPAGE,
+    LOCALE_IDIGITS, LOCALE_IFIRSTDAYOFWEEK, LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ILZERO,
+    LOCALE_IMEASURE, LOCALE_INEGCURR, LOCALE_INEGNUMBER, LOCALE_IPAPERSIZE, LOCALE_S1159,
+    LOCALE_S2359, LOCALE_SCURRENCY, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLIST,
+    LOCALE_SLOCALIZEDDISPLAYNAME, LOCALE_SLONGDATE, LOCALE_SMONDECIMALSEP, LOCALE_SMONTHOUSANDSEP,
+    LOCALE_SNAME, LOCALE_SSHORTDATE, LOCALE_SSHORTTIME, LOCALE_STHOUSAND, LOCALE_STIMEFORMAT,
+    LOCALE_USER_DEFAULT, LOCALE_WINDOWS, MUI_LANGUAGE_NAME, SetLocaleInfoW, SetUserGeoName,
     TIME_FORMAT_FLAGS, TIME_NOSECONDS,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
@@ -448,7 +448,10 @@ mod tests {
     #[test]
     fn writes_answer_files() {
         let f = answer_file(&Answer::Locale("de-CH".into())).unwrap();
-        assert!(f.contains(r#"<gs:Locale Name="de-CH" SetAsCurrent="true""#), "{f}");
+        assert!(
+            f.contains(r#"<gs:Locale Name="de-CH" SetAsCurrent="true""#),
+            "{f}"
+        );
         assert!(!f.contains("CopySettings"));
         let f = answer_file(&Answer::Copy).unwrap();
         assert!(f.contains(r#"CopySettingsToSystemAcct="true""#), "{f}");
@@ -461,9 +464,14 @@ mod tests {
     fn knows_countries_and_languages() {
         assert!(locales().iter().any(|l| l.0 == "de-CH"));
         assert!(countries().len() > 150);
-        assert_eq!(country_name("CH").is_some(), true);
+        assert!(country_name("CH").is_some());
         assert!(!locale().is_empty() && !installed_languages().is_empty());
-        eprintln!("{:?} {:?} {:?}", country(), liked_languages(), old_programs());
+        eprintln!(
+            "{:?} {:?} {:?}",
+            country(),
+            liked_languages(),
+            old_programs()
+        );
         eprintln!("{} {}", number("-123456.789"), money("-123456.789"));
         for f in [
             Format::Grouping,

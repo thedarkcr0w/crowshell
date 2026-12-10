@@ -235,7 +235,11 @@ impl More {
         ];
         for (range, glyph, title, id) in knobs {
             if let Some((now, most)) = range {
-                let sub = if s.built_in { "" } else { "As its own buttons do" };
+                let sub = if s.built_in {
+                    ""
+                } else {
+                    "As its own buttons do"
+                };
                 let text = format!("{}%", (now * 100).div_ceil(most.max(1)));
                 let slider = Slider::new(now as f32 / most.max(1) as f32, text, id);
                 rows.push(Row::new(glyph, title, sub).slider(slider));
@@ -271,10 +275,7 @@ impl More {
 
     /// Sets the display to something off this thread.
     fn turn(&mut self, k: Knob, value: u32) {
-        let (device, built_in) = (
-            self.device.clone(),
-            self.mine().is_some_and(|a| a.built_in),
-        );
+        let (device, built_in) = (self.device.clone(), self.mine().is_some_and(|a| a.built_in));
         self.setter.then(move |r| {
             let e = match built_in {
                 true => ddc::set_panel(value),
@@ -691,13 +692,29 @@ impl Source for More {
             }
             SMOOTH => {
                 let smooth = !self.look.smooth;
-                return self.set_look(Look { smooth, ..self.look });
+                return self.set_look(Look {
+                    smooth,
+                    ..self.look
+                });
             }
-            ORDER => return self.set_look(Look { bgr: false, ..self.look }),
-            id if id == ORDER + 1 => return self.set_look(Look { bgr: true, ..self.look }),
+            ORDER => {
+                return self.set_look(Look {
+                    bgr: false,
+                    ..self.look
+                });
+            }
+            id if id == ORDER + 1 => {
+                return self.set_look(Look {
+                    bgr: true,
+                    ..self.look
+                });
+            }
             id if (KIND..KIND + 2).contains(&id) => {
                 let cleartype = id == KIND;
-                return self.set_look(Look { cleartype, ..self.look });
+                return self.set_look(Look {
+                    cleartype,
+                    ..self.look
+                });
             }
             IDENTIFY => match Numbers::show(win.dpi()) {
                 Ok(n) => self.numbers = Some(n),

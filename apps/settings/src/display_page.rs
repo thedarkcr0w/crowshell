@@ -81,9 +81,7 @@ impl Hit {
             Hit::Select(i) => 1000 + i,
             Hit::Size(i) => 2000 + i,
             Hit::Orient(o) => 3000 + place(&Orientation::ALL, o),
-            Hit::Project(p) => {
-                4000 + Project::ALL.iter().position(|x| *x == p).unwrap_or(0)
-            }
+            Hit::Project(p) => 4000 + Project::ALL.iter().position(|x| *x == p).unwrap_or(0),
             Hit::Link(i) => 5000 + i,
             Hit::Sample(i) => 6000 + i,
             Hit::Rate(hz) => 100_000 + hz as usize,
@@ -885,7 +883,9 @@ impl DisplayPage {
         );
         let mut kept = self.samples.borrow_mut();
         if kept.as_ref().is_none_or(|(k, _)| *k != key) {
-            let text = utf16("The crow sat on the fence and looked at the 24 letters below, lit by a grey morning.");
+            let text = utf16(
+                "The crow sat on the fence and looked at the 24 letters below, lit by a grey morning.",
+            );
             let ink = Color::rgba(0, 0, 0, 1.0);
             let paper = Color::rgba(255, 255, 255, 1.0);
             let all = CONTRASTS.iter().filter_map(|contrast| {

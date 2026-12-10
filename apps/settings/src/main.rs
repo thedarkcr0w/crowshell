@@ -1631,6 +1631,9 @@ fn main() -> ExitCode {
         [flag, index, to] if flag == "--dns" => {
             std::process::exit(network_page::dns_command(index, to) as i32);
         }
+        [flag, server] if flag == "--time-server" => {
+            std::process::exit(time_page::server_command(server) as i32);
+        }
         [flag, what, language] if flag == "--region" => {
             std::process::exit(region_page::command(what, language) as i32);
         }

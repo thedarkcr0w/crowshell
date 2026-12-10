@@ -664,8 +664,8 @@ pub fn listening() -> Vec<String> {
     let Ok(en) = enumerator() else {
         return out;
     };
-    // SAFETY: live COM objects on this thread; each is released when dropped.
     let mut look = || -> crate::Result<()> {
+        // SAFETY: live COM objects on this thread; each is released when dropped.
         unsafe {
             let list = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
             for i in 0..list.GetCount()? {

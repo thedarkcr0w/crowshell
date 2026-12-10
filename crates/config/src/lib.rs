@@ -34,7 +34,7 @@ pub struct NightSchedule(pub (u16, u16));
 
 impl NightSchedule {
     /// "21:00-07:00".
-    fn parse(v: &str) -> Option<Self> {
+    pub fn parse(v: &str) -> Option<Self> {
         let time = |t: &str| {
             let (h, m) = t.trim().split_once(':')?;
             let (h, m) = (h.parse::<u16>().ok()?, m.parse::<u16>().ok()?);
@@ -266,6 +266,8 @@ pub struct Settings {
     pub screen_colors: Vec<ScreenColors>,
     /// The hours "Do not disturb" turns itself on for.
     pub quiet_schedule: Option<NightSchedule>,
+    /// "Do not disturb" also while an app fills the screen.
+    pub quiet_fullscreen: bool,
     /// Apps that show banners even then.
     pub loud_apps: Vec<String>,
     /// Apps whose banners make no sound.
@@ -368,6 +370,7 @@ impl Default for Settings {
             night_schedule: None,
             screen_colors: Vec::new(),
             quiet_schedule: None,
+            quiet_fullscreen: false,
             loud_apps: Vec::new(),
             silent_apps: Vec::new(),
             wallpaper_folders: Vec::new(),
@@ -548,6 +551,9 @@ impl Settings {
                 "notify.quiet_hours" => NightSchedule::parse(v)
                     .map(|n| s.quiet_schedule = Some(n))
                     .is_some(),
+                "notify.quiet_fullscreen" => {
+                    parse_bool(v).map(|b| s.quiet_fullscreen = b).is_some()
+                }
                 "notify.loud_apps" => {
                     s.loud_apps = ids(v);
                     true
@@ -707,6 +713,9 @@ impl Settings {
                 out.push_str(&format!("{k} = {}\n", apps.join("; ")));
             }
         }
+        if self.quiet_fullscreen {
+            out.push_str("notify.quiet_fullscreen = true\n");
+        }
         if let Some(h) = self.quiet_schedule {
             out.push_str(&format!("notify.quiet_hours = {}\n", h.to_text()));
         }
@@ -783,10 +792,11 @@ impl Settings {
     }
 
     /// Whether a notification of the app with this id shows a banner, at this minute of the
-    /// day.
-    pub fn banner_from(&self, app_id: &str, minute: u16) -> bool {
+    /// day, and where an app may fill the screen.
+    pub fn banner_from(&self, app_id: &str, minute: u16, fullscreen: bool) -> bool {
         let among = |apps: &[String]| apps.iter().any(|a| a == app_id);
-        !among(&self.quiet_apps) && (among(&self.loud_apps) || !self.quiet_at(minute))
+        let quiet = self.quiet_at(minute) || (fullscreen && self.quiet_fullscreen);
+        !among(&self.quiet_apps) && (among(&self.loud_apps) || !quiet)
     }
 
     pub fn path() -> Option<PathBuf> {
@@ -845,7 +855,7 @@ mod tests {
         assert!(s.aero_glass);
         let (s, problems) = Settings::parse("notify.quiet_apps = A.b!App; C\n");
         assert_eq!(s.quiet_apps, ["A.b!App", "C"]);
-        assert!(!s.banner_from("C", 0) && s.banner_from("D", 0));
+        assert!(!s.banner_from("C", 0, false) && s.banner_from("D", 0, true));
         assert_eq!(Settings::parse(&s.to_text()), (s, problems));
         let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
         assert_eq!((s.glass_effect, s.glass_tint), (GlassEffect::Frosted, 50));
@@ -859,8 +869,14 @@ mod tests {
         );
         assert!(problems.is_empty());
         assert!(s.quiet_at(23 * 60) && s.quiet_at(0) && !s.quiet_at(7 * 60));
-        assert!(!s.banner_from("Chat", 0) && s.banner_from("Alarm", 0));
-        assert!(s.banner_from("Chat", 12 * 60));
+        assert!(!s.banner_from("Chat", 0, false) && s.banner_from("Alarm", 0, true));
+        assert!(s.banner_from("Chat", 12 * 60, false));
+        assert!(s.banner_from("Chat", 12 * 60, true));
+        let s = Settings {
+            quiet_fullscreen: true,
+            ..s
+        };
+        assert!(!s.banner_from("Chat", 12 * 60, true) && s.banner_from("Alarm", 0, true));
         assert_eq!(Settings::parse(&s.to_text()).0, s);
     }
 

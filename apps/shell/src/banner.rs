@@ -64,6 +64,12 @@ fn minute() -> u16 {
     t.hour() * 60 + t.minute()
 }
 
+/// An app fills the screen: a game, a film.
+fn fullscreen() -> bool {
+    let front = crow_win32::hwnd::foreground();
+    front.and_then(monitor::fullscreen_monitor).is_some()
+}
+
 impl Banner {
     pub fn new(mailbox: Mailbox) -> crow_render::Result<Self> {
         let renderer = Renderer::new()?;
@@ -93,8 +99,9 @@ impl Banner {
             self.notes.take(f, &self.renderer, W);
         }
         let s = crow_config::Settings::load();
-        let now = minute();
-        let may = |id: &u32| s.banner_from(self.notes.app_id(*id).unwrap_or_default(), now);
+        let (now, full) = (minute(), fullscreen());
+        let app = |id: u32| self.notes.app_id(id).unwrap_or_default();
+        let may = |id: &u32| s.banner_from(app(*id), now, full);
         let news = self.notes.newest_unread().filter(may);
         self.notes.mark_seen();
         if let Some(id) = news {
@@ -109,7 +116,8 @@ impl Banner {
         let Some(b) = self.mailbox.borrow_mut().take() else {
             return;
         };
-        if crow_config::Settings::load().quiet_at(minute()) {
+        let s = crow_config::Settings::load();
+        if s.quiet_at(minute()) || (s.quiet_fullscreen && fullscreen()) {
             b.reply_to.post(BALLOON_GONE, b.icon as usize, 0);
             return;
         }
