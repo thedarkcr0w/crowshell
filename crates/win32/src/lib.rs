@@ -13,6 +13,7 @@ pub mod appbar;
 pub mod appid;
 pub mod arranging;
 pub mod audio;
+pub mod balloon;
 pub mod battery;
 pub mod bitlocker;
 pub mod bluetooth;
