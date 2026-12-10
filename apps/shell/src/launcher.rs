@@ -1560,7 +1560,7 @@ impl Launcher {
         self.take_glass(rect, d);
         self.rect = Some(rect);
         self.drain();
-        self.model.web_page = Settings::load().web_search;
+        self.model.web_page = web_page();
         self.model.usage = Usage::of_launcher();
         let _ = self.files_tx.send(file_search::Request::Refresh);
         let px = dpi::to_px(APP_ICON, d).max(16) as u32;
@@ -2115,7 +2115,7 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
         }
     }
     model.loading = false;
-    model.web_page = Settings::load().web_search;
+    model.web_page = web_page();
     model.set_query(query);
     if query.trim().chars().count() >= MIN_FILE_QUERY {
         let (hits, unavailable) = file_search::search_now(query, px);
@@ -2165,6 +2165,12 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
         model.files.len()
     );
     Ok(0)
+}
+
+/// The page to search the web with; empty where the user doesn't want to.
+fn web_page() -> String {
+    let s = Settings::load();
+    if s.web { s.web_page } else { String::new() }
 }
 
 /// Whether something didn't start because there is nothing of that name.
