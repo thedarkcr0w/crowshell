@@ -193,6 +193,7 @@ impl Model {
                 },
             ],
             Page::AppHistory => vec![run],
+            Page::Sensors => self.sensors_commands(),
             Page::Settings => Vec::new(),
         }
     }
@@ -457,6 +458,7 @@ impl Model {
                 .unwrap_or_default(),
             Page::AppHistory => "CPU time and disk totals since each process started. Windows' own app history database has no public API, so it is not read.".into(),
             Page::Settings => String::new(),
+            Page::Sensors => self.sensors.summary(),
             _ => {
                 let denied = if s.denied > 0 {
                     format!(" · {} not readable without administrator rights", s.denied)

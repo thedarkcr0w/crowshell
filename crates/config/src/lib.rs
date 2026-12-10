@@ -138,9 +138,10 @@ impl Default for Settings {
 }
 
 /// Pages Tasks can open on (`tasks.start_page`).
-pub const TASKS_PAGES: [&str; 7] = [
+pub const TASKS_PAGES: [&str; 8] = [
     "processes",
     "performance",
+    "sensors",
     "app_history",
     "startup",
     "users",

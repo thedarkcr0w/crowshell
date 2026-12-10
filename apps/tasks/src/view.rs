@@ -17,6 +17,7 @@ use crate::sampler::Row;
 pub enum Page {
     Processes,
     Performance,
+    Sensors,
     AppHistory,
     Startup,
     Users,
@@ -27,9 +28,10 @@ pub enum Page {
 
 impl Page {
     /// The pages in the navigation, in order (Settings sits at the bottom, apart).
-    pub const NAV: [Page; 7] = [
+    pub const NAV: [Page; 8] = [
         Page::Processes,
         Page::Performance,
+        Page::Sensors,
         Page::AppHistory,
         Page::Startup,
         Page::Users,
@@ -41,6 +43,7 @@ impl Page {
         match self {
             Page::Processes => "Processes",
             Page::Performance => "Performance",
+            Page::Sensors => "Sensors",
             Page::AppHistory => "App history",
             Page::Startup => "Startup apps",
             Page::Users => "Users",
@@ -55,6 +58,7 @@ impl Page {
         match self {
             Page::Processes => '\u{E71D}',
             Page::Performance => '\u{E9D9}',
+            Page::Sensors => '\u{E9CA}',
             Page::AppHistory => '\u{E81C}',
             Page::Startup => '\u{E7E8}',
             Page::Users => '\u{E716}',
@@ -69,6 +73,7 @@ impl Page {
         match self {
             Page::Processes => "processes",
             Page::Performance => "performance",
+            Page::Sensors => "sensors",
             Page::AppHistory => "app_history",
             Page::Startup => "startup",
             Page::Users => "users",
@@ -471,7 +476,9 @@ pub fn build(rows: &[Row], q: &Query) -> Vec<Line> {
             }
             out
         }
-        Page::Performance | Page::Startup | Page::Services | Page::Settings => Vec::new(),
+        Page::Performance | Page::Sensors | Page::Startup | Page::Services | Page::Settings => {
+            Vec::new()
+        }
     }
 }
 

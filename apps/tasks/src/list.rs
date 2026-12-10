@@ -160,6 +160,9 @@ impl Model {
     }
 
     pub fn max_scroll(&self, size: (f32, f32)) -> f32 {
+        if self.page == Page::Sensors {
+            return self.sensors_max_scroll(self.body(size));
+        }
         (self.lines.len() as f32 * ROW_H - self.rows_rect(size).h).max(0.0)
     }
 

@@ -11,6 +11,8 @@
 //! - **Performance**: CPU, memory, disks, network and GPU, each with a minute of history and
 //!   its figures; the CPU graph can show every logical processor. NVIDIA GPUs add temperature,
 //!   power, fan and clocks (NVML).
+//! - **Sensors**: every sensor of the PC by device, with the lowest, highest and average
+//!   (`sensors`), and latency and speed measured when asked (`sensors::latency`).
 //! - **App history**: CPU time and disk totals per program since its processes started.
 //!   Windows' own app history database has no public API, so it is not read.
 //! - **Startup apps**: the Run keys and Startup folders (read-only; turning entries on or off
@@ -42,6 +44,7 @@ mod chrome;
 mod list;
 mod perf_page;
 mod sampler;
+mod sensors;
 mod settings_page;
 mod sysviews;
 mod view;
@@ -99,6 +102,7 @@ enum Cmd {
     Copy,
     StartupSettings,
     OpenServices,
+    Sensors(sensors::Cmd),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -121,6 +125,7 @@ enum Hit {
     Table(crow_ui::table::Hit),
     Device(perf_page::Device),
     Setting(settings_page::Choice),
+    Sensors(sensors::Hit),
     /// The Run new task flyout.
     RunField,
     RunGo,
@@ -192,6 +197,9 @@ struct Model {
     services: Option<sysviews::ServicesView>,
     startup: Option<sysviews::StartupView>,
     settings: crow_config::Settings,
+    sensors: sensors::State,
+    /// The window, once there is one: workers post to it.
+    win: Option<Win>,
 }
 
 impl Model {
@@ -226,6 +234,7 @@ impl Model {
         };
         let settings = crow_config::Settings::load();
         let page = Page::from_key(&settings.tasks_start_page).unwrap_or(Page::Processes);
+        let sensors = sensors::State::new(&r)?;
         let mut m = Self {
             renderer: r,
             st,
@@ -254,6 +263,8 @@ impl Model {
             services: None,
             startup: None,
             settings,
+            sensors,
+            win: None,
         };
         m.open_page(page);
         Ok(m)
@@ -264,6 +275,7 @@ impl Model {
         self.sampler.sample();
         self.perf
             .sample(&self.sampler, self.page == Page::Performance);
+        self.sensors_tick();
         if let Some(v) = &mut self.services {
             v.refresh();
         }
@@ -387,6 +399,7 @@ impl Model {
         match self.page {
             Page::Performance => self.hit_performance(body, x, y),
             Page::Settings => self.hit_settings(body, x, y),
+            Page::Sensors => self.hit_sensors(body, x, y),
             Page::Startup | Page::Services => {
                 let (t, pane) = self.sys_table()?;
                 t.hit(body, pane.as_ref(), x, y).map(Hit::Table)
@@ -479,6 +492,7 @@ impl Model {
         match self.page {
             Page::Performance => self.draw_performance(c, body),
             Page::Settings => self.draw_settings(c, body),
+            Page::Sensors => self.draw_sensors(c, body),
             Page::Startup | Page::Services => {
                 if let Some((t, pane)) = self.sys_table() {
                     let icon = |p: &str| self.icons.get(&p.to_lowercase()).and_then(|o| o.as_ref());
@@ -903,7 +917,10 @@ impl App {
         if self.model.page != page {
             self.model.open_page(page);
             // Owners are read only for the pages that show them: take a fresh sample.
-            if matches!(page, Page::Users | Page::Details | Page::Performance) {
+            if matches!(
+                page,
+                Page::Users | Page::Details | Page::Performance | Page::Sensors
+            ) {
                 self.model.sample();
             }
             win.invalidate();
@@ -923,6 +940,11 @@ impl App {
             Cmd::Tree => {
                 self.model.tree = !self.model.tree;
                 self.model.refresh_view();
+            }
+            Cmd::Sensors(c) => {
+                if let Some(note) = self.model.sensors_command(win, c) {
+                    self.model.status = Some(note);
+                }
             }
             Cmd::Logical => self.model.perf.logical = !self.model.perf.logical,
             Cmd::Copy => {
@@ -1016,7 +1038,19 @@ impl App {
                     m.sample();
                 }
             }
-            Hit::Device(d) => m.perf.device = d,
+            Hit::Device(d) => {
+                m.perf.device = d;
+                m.sensors_tick();
+            }
+            Hit::Sensors(h) => {
+                if matches!(h, sensors::Hit::Tab(_)) {
+                    m.scroll = 0.0;
+                    m.status = None;
+                }
+                let query = m.query.clone();
+                m.sensors.click(&query, h);
+                m.scroll = m.scroll.min(m.max_scroll(Self::size(win)));
+            }
             Hit::Setting(choice) => {
                 self.model.apply_setting(choice);
                 self.arm_sampling(win);
@@ -1081,6 +1115,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_CREATE => {
+                self.model.win = Some(win);
                 if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
                     eprintln!("dark mode: {e}");
                 }
@@ -1249,6 +1284,12 @@ impl WindowHandler for App {
                     win.invalidate();
                     let (px, py) = m.point();
                     self.row_menu(win, win.client_to_screen(px, py));
+                }
+                Some(0)
+            }
+            sensors::READY => {
+                if self.model.sensors_ready() {
+                    win.invalidate();
                 }
                 Some(0)
             }
@@ -1460,8 +1501,9 @@ fn run() -> crow_win32::Result<()> {
 
 /// Renders the window offscreen after a few samples to review the design.
 /// `CROWSHELL_SNAPSHOT_MODE` picks the page (processes, performance, app_history, startup,
-/// users, details, services, settings), `CROWSHELL_SNAPSHOT_DEVICE` the Performance device
-/// (cpu, cores, memory, disk, network, gpu), `CROWSHELL_SNAPSHOT_NAV=closed` folds the
+/// sensors, users, details, services, settings), `CROWSHELL_SNAPSHOT_DEVICE` the Performance
+/// device (cpu, cores, clocks, memory, disk, network, gpu; on the sensors page: latency),
+/// `CROWSHELL_SNAPSHOT_SCROLL` how far down, `CROWSHELL_SNAPSHOT_QUERY` a search, `CROWSHELL_SNAPSHOT_NAV=closed` folds the
 /// navigation, `CROWSHELL_SNAPSHOT_TREE` shows the process tree, `CROWSHELL_SNAPSHOT_EXPAND`
 /// opens the first app, `CROWSHELL_SNAPSHOT_RUN=text` opens Run new task with that text.
 fn snapshot(path: &str) -> crow_win32::Result<()> {
@@ -1482,6 +1524,9 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
     }
     match std::env::var("CROWSHELL_SNAPSHOT_DEVICE").as_deref() {
         Ok("cores") => m.perf.logical = true,
+        Ok("latency") => m
+            .sensors
+            .click("", sensors::Hit::Tab(sensors::Tab::Latency)),
         Ok(d) => {
             if let Some(dev) = perf_page::Device::from_key(d) {
                 m.perf.device = dev;
@@ -1490,10 +1535,18 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         Err(_) => {}
     }
     m.sample();
-    let rounds = if m.page == Page::Performance { 12 } else { 1 };
+    let rounds = match m.page {
+        Page::Performance => 12,
+        Page::Sensors => 6,
+        _ => 1,
+    };
     for _ in 0..rounds {
         std::thread::sleep(std::time::Duration::from_millis(500));
         m.sample();
+        m.sensors.read_now();
+    }
+    if m.page == Page::Sensors && m.sensors.tab == sensors::Tab::Latency {
+        m.sensors.latency.run_now();
     }
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()
@@ -1522,6 +1575,16 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         t.step(2, body);
         t.step(1, body);
         t.hover = Some(crow_ui::table::Hit::Row(5));
+    }
+    if let Ok(q) = std::env::var("CROWSHELL_SNAPSHOT_QUERY") {
+        m.query = q;
+        m.refresh_view();
+    }
+    if let Some(y) = std::env::var("CROWSHELL_SNAPSHOT_SCROLL")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        m.scroll = y.min(m.max_scroll(size));
     }
     m.ensure_icons(size, d);
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
