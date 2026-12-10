@@ -11,12 +11,8 @@
 //! are not an API Microsoft documents, so a write is followed by the same `WM_SETTINGCHANGE`
 //! ("ImmersiveColorSet") broadcast Settings sends, and nothing else is changed.
 
-use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RegSetKeyValueW};
-use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
-};
-use windows::core::{PCWSTR, w};
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::core::w;
 
 use crate::sysinfo::reg_dword;
 
@@ -39,11 +35,11 @@ pub enum Switch {
 }
 
 impl Switch {
-    fn value(self) -> PCWSTR {
+    fn value(self) -> &'static str {
         match self {
-            Switch::AppsLight => w!("AppsUseLightTheme"),
-            Switch::SystemLight => w!("SystemUsesLightTheme"),
-            Switch::Transparency => w!("EnableTransparency"),
+            Switch::AppsLight => "AppsUseLightTheme",
+            Switch::SystemLight => "SystemUsesLightTheme",
+            Switch::Transparency => "EnableTransparency",
         }
     }
 }
@@ -69,41 +65,8 @@ pub fn theme() -> Theme {
 
 /// Turns a switch on or off and tells running apps (as Windows' Settings does).
 pub fn set(s: Switch, on: bool) -> crate::Result<()> {
-    let sub = crate::wide(PERSONALIZE);
-    let v: u32 = on as u32;
-    // SAFETY: NUL-terminated key and value names; the data is one DWORD.
-    let r = unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(sub.as_ptr()),
-            s.value(),
-            REG_DWORD.0,
-            Some((&v as *const u32).cast()),
-            4,
-        )
-    };
-    if r != ERROR_SUCCESS {
-        return Err(r.to_hresult().into());
-    }
-    // Windows that do not answer are waited for one after the other: not on this thread.
-    let _ = std::thread::Builder::new()
-        .name("theme-broadcast".into())
-        .spawn(|| {
-            let mut result = 0usize;
-            // SAFETY: a broadcast with a static string; hung windows are skipped, the wait
-            // for each is bounded.
-            unsafe {
-                SendMessageTimeoutW(
-                    HWND_BROADCAST,
-                    WM_SETTINGCHANGE,
-                    WPARAM(0),
-                    LPARAM(w!("ImmersiveColorSet").as_ptr() as isize),
-                    SMTO_ABORTIFHUNG,
-                    500,
-                    Some(&mut result),
-                );
-            }
-        });
+    crate::userreg::set_dword(PERSONALIZE, s.value(), on as u32)?;
+    crate::sysparam::broadcast(w!("ImmersiveColorSet"));
     Ok(())
 }
 

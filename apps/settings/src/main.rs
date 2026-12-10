@@ -62,15 +62,20 @@ mod fonts_page;
 mod input_page;
 mod lists;
 mod network_page;
+mod notes_page;
 mod page;
 mod personal_page;
 mod power_page;
 mod printers_page;
+mod privacy_page;
+mod region_page;
 mod sound_page;
+mod startup_page;
 mod storage_page;
 mod system;
 mod time_page;
 mod update_page;
+mod vpn_page;
 mod wifi_page;
 
 use std::collections::HashMap;
@@ -405,6 +410,23 @@ impl Model {
                 Box::new(page::ListPage::new(r, printers_page::Printers::default()).ok()?)
             }
             SEC_ACCOUNT => Box::new(page::ListPage::new(r, account_page::AccountPage::new()).ok()?),
+            SEC_STARTUP => {
+                let source = startup_page::StartupPage::new(self.win);
+                Box::new(page::ListPage::new(r, source).ok()?)
+            }
+            SEC_NOTES => {
+                let source = notes_page::NotesPage::new(self.win);
+                Box::new(page::ListPage::new(r, source).ok()?)
+            }
+            SEC_VPN => {
+                let source = vpn_page::VpnPage::new(self.win);
+                Box::new(page::ListPage::new(r, source).ok()?)
+            }
+            SEC_REGION => Box::new(page::ListPage::new(r, region_page::RegionPage::new()).ok()?),
+            SEC_PRIVACY => {
+                let source = privacy_page::PrivacyPage::new(self.win);
+                Box::new(page::ListPage::new(r, source).ok()?)
+            }
             SEC_POWER => Box::new(page::ListPage::new(r, power_page::PowerPage::new()).ok()?),
             SEC_WIFI => {
                 let source = wifi_page::WifiPage::new(self.win);
@@ -1739,6 +1761,10 @@ fn main() -> ExitCode {
         [flag, name, to] if flag == "--service" => {
             std::process::exit(background_page::command(name, to) as i32);
         }
+        // As well, by the Startup apps page.
+        [flag, location, name, to] if flag == "--startup" => {
+            std::process::exit(startup_page::command(location, name, to) as i32);
+        }
         [] => run(SEC_SYSTEM),
         [page] => match section_by_name(page) {
             Some(i) => run(i),
@@ -1785,6 +1811,20 @@ fn section_by_name(name: &str) -> Option<usize> {
                 .iter()
                 .position(|(_, label)| norm(label).starts_with(&want))
         })
+}
+
+/// Starts one of CrowShell's programs, next to this one.
+fn open_ours(exe: &str) -> page::Note {
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.parent()?.join(exe)))
+        .filter(|p| p.is_file());
+    let Some(path) = path else {
+        return Some((format!("{exe} is not next to Settings."), true));
+    };
+    crow_win32::shell::run(&path.to_string_lossy(), "")
+        .err()
+        .map(|e| (format!("Can't start it: {}", e.message()), true))
 }
 
 /// Shows another section of this window.
@@ -1885,6 +1925,12 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             Some("Neighbor 5G"),
         );
         m.page = Some((SEC_WIFI, Box::new(page::ListPage::new(&m.renderer, p)?)));
+    }
+    // CROWSHELL_SNAPSHOT_VPN_DEMO: made-up connections, one being added.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_VPN_DEMO").is_some() {
+        let mut source = vpn_page::VpnPage::new(None);
+        source.demo();
+        m.page = Some((SEC_VPN, Box::new(page::ListPage::new(&m.renderer, source)?)));
     }
     // CROWSHELL_SNAPSHOT_BLUETOOTH_DEMO: a device being added, which asks for its PIN.
     if std::env::var_os("CROWSHELL_SNAPSHOT_BLUETOOTH_DEMO").is_some() {

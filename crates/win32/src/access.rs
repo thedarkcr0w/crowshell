@@ -229,6 +229,25 @@ pub fn set_message_seconds(s: u32) -> crate::Result<()> {
     set_value(SPI_SETMESSAGEDURATION, s.clamp(5, 300))
 }
 
+const ACCESSIBILITY: &str = r"Software\Microsoft\Accessibility";
+
+/// How large text is, in percent: 100 to 225. Windows' Settings keep it in this value, and
+/// apps read it as `UISettings.TextScaleFactor`.
+/// <https://learn.microsoft.com/en-us/uwp/api/windows.ui.viewmanagement.uisettings.textscalefactor>
+pub fn text_scale() -> u32 {
+    crate::sysinfo::reg_dword(
+        windows::Win32::System::Registry::HKEY_CURRENT_USER,
+        ACCESSIBILITY,
+        "TextScaleFactor",
+    )
+    .unwrap_or(100)
+}
+
+/// Apps follow it when they start.
+pub fn set_text_scale(percent: u32) -> crate::Result<()> {
+    crate::userreg::set_dword(ACCESSIBILITY, "TextScaleFactor", percent.clamp(100, 225))
+}
+
 #[cfg(test)]
 mod tests {
     /// Reads this user's accessibility preferences (machine dependent, changes nothing).
