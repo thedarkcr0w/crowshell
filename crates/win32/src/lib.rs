@@ -92,6 +92,7 @@ pub mod magnify;
 pub mod media;
 pub mod monitor;
 pub mod msg;
+pub mod mtp;
 pub mod netconfig;
 pub mod netdrives;
 pub mod netlist;

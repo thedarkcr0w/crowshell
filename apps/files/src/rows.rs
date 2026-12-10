@@ -282,6 +282,13 @@ impl Model {
             c.text(&utf16(err), &self.st.empty, t, RED);
         } else if self.view.is_empty() {
             let t2 = match (self.query.is_empty(), self.view.len(), self.entries.len()) {
+                (true, ..) if self.reading.is_some() || self.phone.is_some() => "One moment…",
+                (true, _, 0) if self.cwd.as_os_str() == crate::phone::ROOT => {
+                    "No phone or camera is plugged in."
+                }
+                (true, _, 0) if self.cwd.components().count() == 2 && self.on_phone() => {
+                    "Nothing is here. Is it unlocked, and set to transfer files?"
+                }
                 (true, 0, 1..) => "There is nothing of that kind here.",
                 (true, ..) => "This folder is empty.",
                 (false, ..) => "No items match.",

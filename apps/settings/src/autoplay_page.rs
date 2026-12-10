@@ -57,7 +57,7 @@ const KINDS: [Kind; 4] = [
         glyph: '\u{E8EA}',
         title: "Phone or camera",
         sub: "One with a cable, that is not a drive",
-        choices: 2,
+        choices: 4,
         get: |s| &mut s.autoplay_phone,
     },
 ];

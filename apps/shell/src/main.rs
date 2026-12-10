@@ -70,6 +70,7 @@ mod quick_panel;
 mod rotate;
 mod run_box;
 mod search;
+mod shortcut_keys;
 mod snap;
 mod snip;
 mod space;
@@ -507,6 +508,8 @@ struct App {
     banner: Option<(Window, WindowClass, banner::Mailbox)>,
     /// Drives and phones that are in, and what is done about new ones.
     plugged: plugged::Plugged,
+    /// The keys of shortcuts.
+    shortcut_keys: shortcut_keys::Keys,
     /// The hour the drives' space was looked at last.
     space_hour: Option<u16>,
     batteries: batteries::Watch,
@@ -634,6 +637,7 @@ impl App {
             own_work: Vec::new(),
             banner: None,
             plugged: Default::default(),
+            shortcut_keys: Default::default(),
             space_hour: None,
             batteries: Default::default(),
             night: 0.0,
@@ -2575,6 +2579,7 @@ impl App {
         if self.explorer && !was {
             self.explorer_came(win);
         }
+        self.look_for_shortcut_keys(win);
         if debug() {
             eprintln!("shell: Explorer is running: {}", self.explorer);
         }
@@ -3903,6 +3908,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_HOTKEY if self.trick_key(win, m.wparam) => Some(0),
+            WM_HOTKEY if self.shortcut_key(m.wparam) => Some(0),
             WM_HOTKEY if m.wparam == HOTKEY_RESTORE as usize => {
                 // WM_DESTROY restores the stock taskbar. Without Explorer there is none: the
                 // dock would go and leave nothing.
@@ -4554,6 +4560,7 @@ impl WindowHandler for App {
                 {
                     h.post(WM_CLOSE, 0, 0);
                 }
+                self.shortcut_keys = Default::default();
                 crow_win32::clipboard::stop_listening(win);
                 win.kill_timer(TIMER_PASTE);
                 self.clip_panel = None;

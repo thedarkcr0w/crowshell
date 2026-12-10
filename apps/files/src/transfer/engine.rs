@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::archive::{self, Fail, Index};
 use crate::listing;
+use crate::phone;
 
 use crow_win32::copying::{self, Helper, Step};
 use crow_win32::fileinfo::{self, long, plain};
@@ -1153,7 +1154,65 @@ impl Engine<'_> {
         }
     }
 
+    /// Out of a phone or camera, into a folder.
+    fn fetch(&mut self, items: &[PathBuf], dest: &Path) -> Option<()> {
+        self.p.now = items.first().cloned().unwrap_or_default();
+        self.tell(true)?;
+        let near = match dest.is_dir() {
+            true => dest,
+            false => dest.parent().unwrap_or(dest),
+        };
+        let ours = long(&self.part_name(near, 0));
+        loop {
+            let _ = std::fs::remove_dir_all(&ours);
+            (self.p.bytes_done, self.p.items_done) = (0, 0);
+            let r = phone::Load::of(items).and_then(|load| {
+                (self.p.items, self.p.bytes) = load.amount();
+                self.p.phase = Phase::Working;
+                std::fs::create_dir_all(&ours)?;
+                let mut on = hear(&mut self.p, self.judge, &mut self.told);
+                load.copy(&ours, &mut on)
+            });
+            let Err(e) = r else {
+                return self.settle(&ours, dest);
+            };
+            let again = self.failed(items.first().unwrap_or(&ours), &e);
+            if again != Some(true) {
+                let _ = std::fs::remove_dir_all(&ours);
+                return again.map(drop);
+            }
+        }
+    }
+
+    /// Onto a phone.
+    fn send(&mut self, items: &[PathBuf], dest: &Path) -> Option<()> {
+        self.tell(true)?;
+        let add: Vec<(PathBuf, String)> =
+            items.iter().map(|p| (p.clone(), String::new())).collect();
+        self.count(&add);
+        self.p.phase = Phase::Working;
+        // One after the other: what is there already is not sent again.
+        for p in items {
+            loop {
+                let before = self.p.bytes_done;
+                let r = {
+                    let mut on = hear(&mut self.p, self.judge, &mut self.told);
+                    phone::send(std::slice::from_ref(p), dest, &mut on)
+                };
+                let Err(e) = r else { break };
+                self.p.bytes_done = before;
+                if !self.failed(p, &e)? {
+                    break;
+                }
+            }
+        }
+        Some(())
+    }
+
     fn unpack(&mut self, items: &[PathBuf], dest: &Path) -> Option<()> {
+        if items.first().is_some_and(|p| phone::is_phone(p)) {
+            return self.fetch(items, dest);
+        }
         let at: Vec<(PathBuf, String)> = items.iter().filter_map(|p| archive::split(p)).collect();
         let Some((file, first)) = at.first().cloned() else {
             return Some(());
@@ -1185,16 +1244,21 @@ impl Engine<'_> {
             let _ = std::fs::remove_dir_all(&ours);
             return done.map(drop);
         }
-        if !there_is && copying::rename(&ours, &long(dest), false).is_ok() {
+        self.settle(&ours, dest)
+    }
+
+    /// Everything is there, in a folder of ours: it goes where it is to go.
+    fn settle(&mut self, ours: &Path, dest: &Path) -> Option<()> {
+        if !dest.is_dir() && copying::rename(ours, &long(dest), false).is_ok() {
             self.out.created.push(dest.to_path_buf());
             return Some(());
         }
         let _ = std::fs::create_dir_all(long(dest));
-        let all = std::fs::read_dir(&ours).into_iter().flatten().flatten();
+        let all = std::fs::read_dir(ours).into_iter().flatten().flatten();
         let all: Vec<PathBuf> = all.map(|e| e.path()).collect();
         (self.what, self.dest) = (What::Move, long(dest));
         let went = self.transfer(&all);
-        let _ = std::fs::remove_dir_all(&ours);
+        let _ = std::fs::remove_dir_all(ours);
         went
     }
 
@@ -1307,6 +1371,9 @@ impl Engine<'_> {
     }
 
     fn add(&mut self, items: &[PathBuf], dest: &Path) -> Option<()> {
+        if phone::is_phone(dest) {
+            return self.send(items, dest);
+        }
         let Some((file, inner)) = archive::split(dest) else {
             return Some(());
         };
