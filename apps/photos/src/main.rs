@@ -4,10 +4,15 @@
 //!
 //! Mouse: wheel zooms at the pointer, double-click switches between the whole picture and
 //! 100 %, drag moves a zoomed picture, the filmstrip and the arrows move through the folder.
-//! Keys: Left/Right (or PgUp/PgDn), Home/End, +/-, Ctrl+0 fit, Ctrl+1 100 %, R rotate, I info,
-//! F11 or F fullscreen, F5 slideshow, Del to the Recycle Bin, Ctrl+C copy, Esc back or close.
+//! Keys: Left/Right (or PgUp/PgDn, Backspace/Space), Home/End, +/-, Ctrl+0 fit, Ctrl+1 100 %,
+//! R rotate (Shift+R or Ctrl+L to the left), I info, F11 or F fullscreen, F5 slideshow, Del to
+//! the Recycle Bin, Ctrl+O open, Ctrl+C copy (the file, and the picture for what takes no
+//! files), Alt+Enter its properties, Esc back or close.
 //!
-//! `crowshell-photos [--quick] [picture or folder]` (`--quick`, from Files: Space closes it
+//! A picture that another program changes, and what comes into its folder or goes, is shown
+//! once the window has the keyboard again.
+//!
+//! `crowshell-photos [--quick] [pictures or folder]` (`--quick`, from Files: Space closes it
 //! again) and `crowshell-photos --snapshot out.png [picture]` (`CROWSHELL_SNAPSHOT_INFO=1`
 //! with the info card, `CROWSHELL_SNAPSHOT_ZOOM=1` zoomed, `CROWSHELL_SNAPSHOT_EDIT=1|some|ask`
 //! edited).
@@ -66,6 +71,8 @@ const SLIDE_MS: u32 = 4000;
 const CHROME_MS: u32 = 2200;
 const NOTE_MS: u32 = 2600;
 const REST_MS: u32 = 700;
+/// The largest size a picture is copied in, for what takes no files.
+const COPIED: (u32, u32) = (3840, 2160);
 /// One wheel notch, or one press of + or -.
 const ZOOM_STEP: f32 = 1.25;
 const SNAPSHOT_SIZE: (f32, f32) = (1180.0, 760.0);
@@ -85,11 +92,25 @@ const MI_PRINT: usize = 10;
 enum Event {
     Details(PathBuf, Vec<(&'static str, String)>),
     Deleted(PathBuf, Result<bool, String>),
+    /// What was chosen to be opened.
+    Open(Vec<PathBuf>),
+    /// A picture to be copied, if it can be read.
+    Copy(PathBuf, Option<Photo>),
+    /// How the open picture's file is now, and what there is in its folder.
+    Looked(PathBuf, Option<Stamp>, Vec<PathBuf>),
     Note(String, bool),
     /// A picture to edit, small.
     Editing(PathBuf, Result<Box<Photo>, String>),
     /// It was saved: from which file, into which.
     Saved(PathBuf, Result<PathBuf, String>),
+}
+
+/// When a file was written, and how large it is.
+type Stamp = (Option<std::time::SystemTime>, u64);
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    let md = std::fs::metadata(p).ok()?;
+    Some((md.modified().ok(), md.len()))
 }
 
 struct App {
@@ -109,6 +130,8 @@ struct App {
     quick: bool,
     /// The picture whose details were asked for.
     detailed: Option<PathBuf>,
+    /// How the open picture's file was.
+    stamp: Option<(PathBuf, Stamp)>,
     editor: Option<Editor>,
 }
 
@@ -149,11 +172,73 @@ impl App {
             None => win.set_title("Photos"),
         }
         self.detailed = None;
+        self.look(win, false);
         self.play(win);
         if self.slides {
             win.set_timer(T_SLIDES, SLIDE_MS);
         }
         self.refresh(win);
+    }
+
+    /// Looks whether the open picture is still as it was, and (`around`) its folder.
+    fn look(&self, win: Win, around: bool) {
+        let Some(p) = self.model.current().cloned() else {
+            return;
+        };
+        let folder = self.model.folder.clone().filter(|_| around);
+        self.work(win, move || {
+            let there = folder.map_or_else(Vec::new, |d| model::pictures_in(&d));
+            Some(Event::Looked(p.clone(), stamp(&p), there))
+        });
+    }
+
+    fn looked(&mut self, win: Win, p: PathBuf, now: Option<Stamp>, there: Vec<PathBuf>) {
+        if self.editor.is_some() || self.model.current() != Some(&p) {
+            return;
+        }
+        let Some(now) = now else {
+            // It was there: it is gone.
+            if self.stamp.as_ref().is_some_and(|s| s.0 == p) {
+                let size = self.size(win);
+                self.model.remove(&p, size);
+                self.note(win, format!("{} is not there any more", name_of(&p)), false);
+                self.opened(win);
+            }
+            return;
+        };
+        let before = self.stamp.replace((p.clone(), now));
+        if before.is_some_and(|(q, s)| q == p && s != now) {
+            self.model.changed(&p);
+            self.detailed = None;
+            self.refresh(win);
+        }
+        if self.model.listed(there) {
+            self.refresh(win);
+        }
+    }
+
+    fn ask_open(&self, win: Win) {
+        let owner = win.hwnd();
+        let folder = self.model.folder.clone();
+        self.work(win, move || {
+            let kinds = [("Pictures", model::PATTERNS), ("All files", "*.*")];
+            let v = crow_win32::pick::open(Some(owner), &kinds, folder.as_deref(), true);
+            (!v.is_empty()).then_some(Event::Open(v))
+        });
+    }
+
+    /// Opens other pictures: one with all there are in its folder, or only these.
+    fn open(&mut self, win: Win, files: &[PathBuf]) {
+        if self.editor.is_some() {
+            return self.note(win, "This picture is being edited", true);
+        }
+        match files {
+            [] => return,
+            [one] => self.model.open(one),
+            many => self.model.open_these(many),
+        }
+        self.model.start_over();
+        self.opened(win);
     }
 
     /// Runs an animated picture.
@@ -244,6 +329,9 @@ impl App {
                     self.note(win, format!("Can't delete {}: {e}", name_of(&p)), true);
                 }
                 Event::Note(t, bad) => self.note(win, t, bad),
+                Event::Open(files) => self.open(win, &files),
+                Event::Copy(p, picture) => self.copied(win, &p, picture),
+                Event::Looked(p, now, there) => self.looked(win, p, now, there),
                 Event::Editing(p, Ok(small)) => self.start_editing(win, &p, *small),
                 Event::Editing(_, Err(e)) => self.note(win, e, true),
                 Event::Saved(from, Ok(to)) => self.saved(win, &from, to),
@@ -369,6 +457,7 @@ impl App {
 
     fn saved(&mut self, win: Win, from: &Path, to: PathBuf) {
         self.stop_editing(win);
+        self.stamp = None;
         let name = name_of(&to);
         if to == from {
             self.model.changed(from);
@@ -453,8 +542,10 @@ impl App {
         Some(0)
     }
 
-    fn rotate(&mut self, win: Win) {
-        self.model.rotate();
+    fn rotate(&mut self, win: Win, left: bool) {
+        for _ in 0..if left { 3 } else { 1 } {
+            self.model.rotate();
+        }
         self.refresh(win);
     }
 
@@ -462,7 +553,28 @@ impl App {
         let Some(p) = self.model.current().cloned() else {
             return;
         };
-        match crow_win32::clipboard::set_files(win, &[p], false) {
+        let turns = self.model.turns_of(&p);
+        self.work(win, move || {
+            let picture = crow_render::Renderer::new()
+                .and_then(|r| r.decode_photo(&p.to_string_lossy(), COPIED, turns))
+                .ok();
+            Some(Event::Copy(p, picture))
+        });
+    }
+
+    fn copied(&mut self, win: Win, p: &Path, picture: Option<Photo>) {
+        let r = match picture {
+            Some(photo) => {
+                let dib = crow_win32::capture::to_dib(&crow_win32::shell::Bgra {
+                    width: photo.pixels.width,
+                    height: photo.pixels.height,
+                    data: crow_render::on_white(&photo.pixels.data),
+                });
+                crow_win32::clipboard::set_picture(win, p, &dib)
+            }
+            None => crow_win32::clipboard::set_files(win, &[p.to_path_buf()], false),
+        };
+        match r {
             Ok(()) => self.note(win, "Copied", false),
             Err(e) => self.note(win, format!("Can't copy: {}", e.message()), true),
         }
@@ -488,7 +600,7 @@ impl App {
         };
         *mailbox.borrow_mut() = Some(menu::Request {
             entries: vec![
-                item(MI_COPY, '\u{E8C8}', "Copy", false),
+                item(MI_COPY, '\u{E8C8}', "Copy\tCtrl+C", false),
                 item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
                 item(MI_SHOW, '\u{E838}', "Show in Files", false),
                 item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false),
@@ -497,7 +609,7 @@ impl App {
                 item(MI_PRINT, '\u{E749}', "Print…\tCtrl+P", false),
                 item(MI_SLIDES, '\u{E786}', "Slideshow", false),
                 item(MI_WALLPAPER, '\u{E771}', "Set as wallpaper", false),
-                item(MI_PROPERTIES, '\u{E946}', "Properties", false),
+                item(MI_PROPERTIES, '\u{E946}', "Properties\tAlt+Enter", false),
                 Separator,
                 item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
             ],
@@ -519,8 +631,8 @@ impl App {
                 Err(e) => self.note(win, format!("Can't copy: {}", e.message()), true),
             },
             MI_SHOW => {
-                if let Err(e) = show_in_files(&p) {
-                    self.note(win, format!("Can't open Files: {}", e.message()), true);
+                if let Err(e) = crow_win32::filesapp::show(&p) {
+                    self.note(win, format!("Can't open Files: {e}"), true);
                 }
             }
             MI_OPEN_WITH => self.work(win, move || {
@@ -576,7 +688,7 @@ impl App {
 
     fn key(&mut self, win: Win, vk: u16) -> bool {
         let size = self.size(win);
-        let ctrl = msg::key_down(VK_CONTROL);
+        let (ctrl, shift) = (msg::key_down(VK_CONTROL), msg::key_down(VK_SHIFT));
         match vk {
             _ if vk == VK_ESCAPE.0 => {
                 if self.model.fullscreen {
@@ -586,7 +698,7 @@ impl App {
                 }
             }
             0x20 if self.quick => win.close(),
-            _ if vk == VK_LEFT.0 || vk == VK_PRIOR.0 => self.prev(win),
+            _ if vk == VK_LEFT.0 || vk == VK_PRIOR.0 || vk == VK_BACK.0 => self.prev(win),
             _ if vk == VK_RIGHT.0 || vk == VK_NEXT.0 || vk == 0x20 => self.next(win),
             _ if vk == VK_HOME.0 => self.go(win, 0),
             _ if vk == VK_END.0 => self.go(win, self.model.pics.len().saturating_sub(1)),
@@ -603,9 +715,17 @@ impl App {
             }
             0xBB | 0x6B => self.click(win, Hit::ZoomIn),
             0xBD | 0x6D => self.click(win, Hit::ZoomOut),
-            0x57 if ctrl => win.close(),                 // Ctrl+W
-            0x45 => self.edit(win),                      // E, Ctrl+E
-            0x52 => self.rotate(win),                    // R, Ctrl+R
+            0x57 if ctrl => win.close(),            // Ctrl+W
+            0x45 => self.edit(win),                 // E, Ctrl+E
+            0x52 => self.rotate(win, shift),        // R, Ctrl+R
+            0x4C if ctrl => self.rotate(win, true), // Ctrl+L
+            0x4F if ctrl => self.ask_open(win),     // Ctrl+O
+            0x5D => {
+                // The menu key.
+                let (w, h) = win.client_size_px();
+                let at = win.client_to_screen(w as i32 / 2, h as i32 / 2);
+                self.open_menu(win, at);
+            }
             0x49 if !ctrl => self.click(win, Hit::Info), // I
             0x46 if !ctrl => self.click(win, Hit::Full), // F
             0x7A => self.click(win, Hit::Full),          // F11
@@ -790,6 +910,7 @@ impl WindowHandler for App {
                 self.model.opaque = !crow_ui::glass::dress(win);
                 self.surface = Some(Surface::new(win, Backend::Hardware));
                 win.set_custom_caption();
+                win.accept_files();
                 self.model.dpr = win.dpi() as f32 / 96.0;
                 self.loader = Some(Loader::start(win, READY));
                 self.opened(win);
@@ -842,10 +963,17 @@ impl WindowHandler for App {
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 self.model.focused = m.id == WM_SETFOCUS;
+                if self.model.focused {
+                    self.look(win, true);
+                }
                 win.invalidate();
                 return None;
             }
             WM_KEYDOWN => return self.key(win, m.vkey()).then_some(0),
+            WM_SYSKEYDOWN if m.vkey() == VK_RETURN.0 => self.picked(win, MI_PROPERTIES),
+            // Windows would beep.
+            WM_SYSCHAR if m.wparam == usize::from(VK_RETURN.0) => {}
+            WM_DROPFILES => self.open(win, &m.dropped_files()),
             WM_MOUSEMOVE => {
                 let at = Self::point(win, &m);
                 self.mouse_move(win, at);
@@ -963,25 +1091,6 @@ fn details(p: &Path) -> Vec<(&'static str, String)> {
     v
 }
 
-/// Files in the picture's folder, or Explorer with the picture selected.
-fn show_in_files(p: &Path) -> crow_win32::Result<()> {
-    let ours = std::env::current_exe()
-        .ok()
-        .and_then(|e| Some(e.parent()?.join("crowshell-files.exe")))
-        .filter(|e| e.is_file());
-    match (ours, p.parent()) {
-        (Some(files), Some(dir)) => {
-            // A trailing backslash ("C:\") would escape the closing quote: double it.
-            let mut d = dir.display().to_string();
-            if d.ends_with('\\') {
-                d.push('\\');
-            }
-            crow_win32::shell::run(&files.to_string_lossy(), &format!("\"{d}\""))
-        }
-        _ => crow_win32::shell::run("explorer.exe", &format!("/select,\"{}\"", p.display())),
-    }
-}
-
 fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
     let class = WindowClass::register(MENU_CLASS)?;
     let mailbox: menu::Mailbox = Default::default();
@@ -1004,7 +1113,7 @@ fn start(arg: Option<&String>) -> PathBuf {
         .unwrap_or_default()
 }
 
-fn run(path: &Path, quick: bool) -> crow_win32::Result<()> {
+fn run(args: &[String], quick: bool) -> crow_win32::Result<()> {
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
     // automated checks never pull the user out of what they are doing; without one, not at all.
     let test_area = match crow_win32::monitor::test_area() {
@@ -1029,7 +1138,13 @@ fn run(path: &Path, quick: bool) -> crow_win32::Result<()> {
         .map(|(m, _)| (m.monitor.width() as u32, m.monitor.height() as u32))
         .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
         .unwrap_or(model.screen);
-    model.open(path);
+    match args {
+        [] | [_] => model.open(&start(args.first())),
+        many => {
+            let many: Vec<PathBuf> = many.iter().map(|a| start(Some(a))).collect();
+            model.open_these(&many);
+        }
+    }
     let app = App {
         model,
         surface: None,
@@ -1043,6 +1158,7 @@ fn run(path: &Path, quick: bool) -> crow_win32::Result<()> {
         slides: false,
         quick,
         detailed: None,
+        stamp: None,
         editor: None,
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
@@ -1130,8 +1246,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
-        Some("--quick") => run(&start(args.get(1)), true),
-        _ => run(&start(args.first()), false),
+        Some("--quick") => run(&args[1..], true),
+        _ => run(&args, false),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -38,6 +38,27 @@ const EXTENSIONS: &[&str] = &[
     "heif", "avif", "jxr", "wdp", "dds", "jxl", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2",
 ];
 
+/// The same, to choose files from.
+pub const PATTERNS: &str = "*.png;*.jpg;*.jpeg;*.jpe;*.jfif;*.gif;*.bmp;*.dib;*.tif;*.tiff;\
+     *.webp;*.ico;*.heic;*.heif;*.avif;*.jxr;*.wdp;*.dds;*.jxl;*.cr2;*.cr3;*.nef;*.arw;*.dng;\
+     *.orf;*.rw2";
+
+/// A folder's pictures, by name.
+pub fn pictures_in(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .map(|e| (e.file_type().is_ok_and(|t| t.is_file()), e.path()))
+                // A link to a picture is one too.
+                .filter(|(file, p)| is_picture(p) && (*file || p.is_file()))
+                .map(|(_, p)| (name_of(&p).to_lowercase(), p))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| files::natural(&a.0, &b.0));
+    v.into_iter().map(|(_, p)| p).collect()
+}
+
 pub fn is_picture(p: &Path) -> bool {
     p.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -116,6 +137,8 @@ pub struct Model {
     glyph_small: TextStyle,
     glyph_big: TextStyle,
     pub pics: Vec<PathBuf>,
+    /// Whose pictures they are; none, when they were named one by one.
+    pub folder: Option<PathBuf>,
     pub index: usize,
     slots: HashMap<PathBuf, Slot>,
     failed: HashMap<PathBuf, String>,
@@ -172,6 +195,7 @@ impl Model {
             glyph_big: r.text_style(FONT_ICONS, 44.0, n, Align::Center)?,
             renderer: r,
             pics: Vec::new(),
+            folder: None,
             index: 0,
             slots: HashMap::new(),
             failed: HashMap::new(),
@@ -211,17 +235,9 @@ impl Model {
         } else {
             path.parent().filter(|d| !d.as_os_str().is_empty())
         };
-        let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(dir.unwrap_or(Path::new(".")))
-            .map(|it| {
-                it.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| is_picture(p) && p.is_file())
-                    .map(|p| (name_of(&p).to_lowercase(), p))
-                    .collect()
-            })
-            .unwrap_or_default();
-        v.sort_by(|a, b| files::natural(&a.0, &b.0));
-        let mut pics: Vec<PathBuf> = v.into_iter().map(|(_, p)| p).collect();
+        let dir = dir.unwrap_or(Path::new("."));
+        let mut pics = pictures_in(dir);
+        self.folder = Some(dir.to_path_buf());
         let mut index = 0;
         if path.is_file() {
             let want = name_of(path).to_lowercase();
@@ -234,6 +250,53 @@ impl Model {
         self.pics = pics;
         self.index = index;
         self.strip.go(index as f32, false);
+    }
+
+    /// Opens these pictures, and no others. Of folders, what is in them.
+    pub fn open_these(&mut self, paths: &[PathBuf]) {
+        self.folder = None;
+        self.pics = paths
+            .iter()
+            .flat_map(|p| match p.is_dir() {
+                true => pictures_in(p),
+                false => vec![p.clone()],
+            })
+            .collect();
+        self.index = 0;
+        self.strip.go(0.0, false);
+    }
+
+    /// Nothing is left of the picture that was open before another folder was.
+    pub fn start_over(&mut self) {
+        self.leaving = None;
+        self.failed.clear();
+        self.arrive();
+    }
+
+    /// What is in the folder now; whether that is something else than before. The picture that
+    /// is open stays open.
+    pub fn listed(&mut self, mut there: Vec<PathBuf>) -> bool {
+        let Some(open) = self.current().cloned() else {
+            return false;
+        };
+        if self.folder.is_none() || there.is_empty() {
+            return false;
+        }
+        let same = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b);
+        let at = there.iter().position(|p| same(p, &open));
+        // One that was opened by its name.
+        let at = at.unwrap_or_else(|| {
+            there.insert(0, open.clone());
+            0
+        });
+        // As it is written here: by that its picture is known.
+        there[at] = open;
+        if there == self.pics {
+            return false;
+        }
+        (self.pics, self.index) = (there, at);
+        self.strip.go(at as f32, false);
+        true
     }
 
     pub fn current(&self) -> Option<&PathBuf> {
@@ -1068,6 +1131,23 @@ pub fn name_of(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_that_changes() {
+        let pics = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut m = Model::new().unwrap();
+        m.folder = Some("d".into());
+        m.pics = pics(&["d/a.png", "d/c.png"]);
+        m.index = 1;
+        assert!(!m.listed(pics(&["d/a.png", "d/c.png"])));
+        assert!(m.listed(pics(&["d/a.png", "d/b.png", "d/C.png", "d/e.png"])));
+        assert_eq!((m.index, m.pics.len()), (2, 4));
+        assert_eq!(m.current(), Some(&PathBuf::from("d/c.png")));
+        // The folder can't be read: what is known stays.
+        assert!(!m.listed(Vec::new()));
+        m.open_these(&pics(&["x.png", "y.png"]));
+        assert!(!m.listed(pics(&["x.png"])));
+    }
 
     #[test]
     fn knows_pictures_by_their_names() {

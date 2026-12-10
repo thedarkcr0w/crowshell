@@ -1058,9 +1058,9 @@ impl Notepad {
             }
             M_SHOW => {
                 if let Some(p) = &self.docs[self.active].path
-                    && let Err(e) = show_in_files(p)
+                    && let Err(e) = crow_win32::filesapp::show(p)
                 {
-                    self.say(cx, format!("Can't open Files: {}", e.message()), true);
+                    self.say(cx, format!("Can't open Files: {e}"), true);
                 }
             }
             M_CLOSE => self.close_tab(cx, id),
@@ -2335,18 +2335,6 @@ impl Notepad {
             crow_win32::ime::place(win, dpi::to_px(c.x, d), dpi::to_px(c.y, d));
         }
     }
-}
-
-/// Files in the file's folder.
-fn show_in_files(p: &Path) -> crow_win32::Result<()> {
-    let files = std::env::current_exe()
-        .unwrap_or_default()
-        .with_file_name("crowshell-files.exe");
-    let mut dir = p.parent().unwrap_or(p).display().to_string();
-    if dir.ends_with('\\') {
-        dir.push('\\'); // it would escape the quote
-    }
-    crow_win32::shell::run(&files.to_string_lossy(), &format!("\"{dir}\""))
 }
 
 fn run(files: Vec<PathBuf>) -> crow_win32::Result<()> {
