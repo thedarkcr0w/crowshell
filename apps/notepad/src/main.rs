@@ -1804,7 +1804,7 @@ impl App for Notepad {
                     self.select_to(cx, x, y);
                 }
             }
-            Ev::Timer(_) | Ev::Posted(_) | Ev::Hidden => return false,
+            Ev::Timer(_) | Ev::Posted(_) | Ev::Hidden | Ev::KeyUp(_) => return false,
             Ev::Down {
                 x,
                 y,
