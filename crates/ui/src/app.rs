@@ -102,11 +102,12 @@ pub struct Mods {
 
 impl Mods {
     fn now() -> Self {
+        let (ctrl, alt) = (key_down(VK_CONTROL), key_down(VK_MENU));
         Self {
-            // Not with Alt: together they are AltGr, which types.
-            ctrl: key_down(VK_CONTROL) && !key_down(VK_MENU),
+            // Not both: together they are AltGr, which types.
+            ctrl: ctrl && !alt,
             shift: key_down(VK_SHIFT),
-            alt: key_down(VK_MENU),
+            alt: alt && !ctrl,
         }
     }
 }
