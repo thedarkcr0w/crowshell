@@ -5561,7 +5561,8 @@ fn start_them() {
         let r = match e.location {
             Location::UserFolder | Location::CommonFolder => crow_win32::shell::open(&e.command),
             _ => {
-                let (program, args) = crow_win32::installed::split_command(&e.command);
+                let command = crow_win32::startup::expand_env(&e.command);
+                let (program, args) = crow_win32::installed::split_command(&command);
                 crow_win32::shell::run(&program, &args)
             }
         };
