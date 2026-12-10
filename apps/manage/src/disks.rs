@@ -589,7 +589,7 @@ impl Tool for Disks {
             }
             Id::Ctl(CTL, C_REFRESH) => self.refresh(cx.win),
             Id::Ctl(CTL, C_OLD) => {
-                if let Err(e) = crow_win32::shell::open("diskmgmt.msc") {
+                if let Err(e) = crow_win32::shell::console("diskmgmt.msc") {
                     self.note = Some(Note::failed("Can't open Disk Management", &e));
                 }
             }

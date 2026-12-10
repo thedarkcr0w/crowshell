@@ -52,7 +52,8 @@ const TASKS: [(&str, Tasks); 5] = [
         &[
             ("Display", '\u{E7F4}', "display"),
             ("Sound", '\u{E767}', "sound"),
-            ("Bluetooth & devices", '\u{E702}', "bluetooth"),
+            ("Devices & printers", '\u{E749}', "printers"),
+            ("Bluetooth", '\u{E702}', "bluetooth"),
             ("Personalization", '\u{E771}', "personalization"),
             ("Dock", '\u{E75B}', "dock"),
             ("Windows Update", '\u{E895}', "windows-update"),
@@ -339,7 +340,7 @@ impl App {
             if let Some((_, _, args)) = tasks_of(Some(&program)).get(id - TASK)
                 && let Err(e) = crow_win32::shell::run(&program, &place(args))
             {
-                eprintln!("could not open {args}: {e}");
+                crate::failed(args, &e);
             }
         } else if id >= PIN {
             if let Some((file, _)) = self.jump.docs.get(id - PIN) {
@@ -348,7 +349,7 @@ impl App {
         } else if let Some((file, _)) = self.jump.docs.get(id - OPEN)
             && let Err(e) = open_with(&program, file)
         {
-            eprintln!("could not open {}: {e}", file.display());
+            crate::failed(&file.to_string_lossy(), &e);
         }
         true
     }

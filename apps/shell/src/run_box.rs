@@ -39,35 +39,12 @@ const BUTTON_H: f32 = 32.0;
 const SHOWN: usize = 6;
 const KEPT: usize = 30;
 
-/// Windows' own windows that CrowShell has one for.
-const OURS: [(&str, &str); 12] = [
-    ("taskmgr", "crowshell-tasks.exe"),
-    ("services.msc", "crowshell-tasks.exe"),
-    ("devmgmt.msc", "crowshell-manage.exe devices"),
-    ("diskmgmt.msc", "crowshell-manage.exe disks"),
-    ("eventvwr", "crowshell-manage.exe events"),
-    ("eventvwr.msc", "crowshell-manage.exe events"),
-    ("taskschd.msc", "crowshell-manage.exe tasks"),
-    ("compmgmt.msc", "crowshell-manage.exe"),
-    ("sysdm.cpl", "crowshell-settings.exe system"),
-    ("winver", "crowshell-settings.exe about"),
-    ("mmsys.cpl", "crowshell-settings.exe sound"),
-    ("explorer", "crowshell-files.exe"),
-];
-
 /// Runs what was typed: a CrowShell window, an address or path, or a program and what it is
 /// told.
 pub fn run(text: &str) -> crow_win32::Result<()> {
     let q = crow_win32::startup::expand_env(text.trim());
     if q.is_empty() {
         return Ok(());
-    }
-    let bare = q.to_lowercase();
-    let bare = bare.trim_end_matches(".exe");
-    if let Some((_, ours)) = OURS.iter().find(|(n, _)| *n == bare)
-        && crate::companion_path(ours.split(' ').next().unwrap_or_default()).is_some()
-    {
-        return crate::open_companion_args(ours, "");
     }
     let unquoted = q.trim_matches('"');
     if q.contains("://") || q.to_lowercase().starts_with("shell:") || Path::new(unquoted).exists() {

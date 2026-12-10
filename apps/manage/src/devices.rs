@@ -513,7 +513,7 @@ impl Tool for Devices {
             Id::Ctl(CTL, C_UNINSTALL) => self.uninstall(cx.win),
             Id::Ctl(CTL, C_COPY) => self.note = self.pane.copy(cx),
             Id::Ctl(CTL, C_OLD) => {
-                if let Err(e) = crow_win32::shell::open("devmgmt.msc") {
+                if let Err(e) = crow_win32::shell::console("devmgmt.msc") {
                     self.note = Some(Note::failed("Can't open Device Manager", &e));
                 }
             }

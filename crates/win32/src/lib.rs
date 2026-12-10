@@ -53,6 +53,7 @@ pub mod index;
 pub mod input;
 pub mod inputprefs;
 pub mod installed;
+mod instead;
 pub mod keyboards;
 pub mod lamparray;
 pub mod media;

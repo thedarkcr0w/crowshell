@@ -661,7 +661,7 @@ impl Tool for Events {
             }
             Id::Ctl(CTL, C_COPY) => self.note = self.pane.copy(cx),
             Id::Ctl(CTL, C_OLD) => {
-                if let Err(e) = crow_win32::shell::open("eventvwr.msc") {
+                if let Err(e) = crow_win32::shell::console("eventvwr.msc") {
                     self.note = Some(Note::failed("Can't open Event Viewer", &e));
                 }
             }

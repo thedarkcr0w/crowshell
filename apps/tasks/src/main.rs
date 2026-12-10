@@ -942,7 +942,9 @@ impl App {
         match (svc, st) {
             (Some(ServiceAction::GoToProcess(pid)), _) => self.go_to_process(win, pid),
             (Some(ServiceAction::OpenConsole), _) => {
-                self.model.status = open("the Services console", "services.msc");
+                self.model.status = crow_win32::shell::console("services.msc")
+                    .err()
+                    .map(|e| format!("Can't open the Services console: {}", e.message()));
             }
             (_, Some(StartupAction::OpenLocation(dir))) => {
                 self.model.status = open("the folder", &dir);
@@ -1029,7 +1031,7 @@ impl App {
                 }
             }
             Cmd::OpenServices => {
-                if let Err(e) = crow_win32::shell::open("services.msc") {
+                if let Err(e) = crow_win32::shell::console("services.msc") {
                     self.model.status =
                         Some(format!("Can't open the Services console: {}", e.message()));
                 }
@@ -1572,9 +1574,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [flag, path] if flag == "--snapshot" => snapshot(path),
-        [] => run(),
+        [] => run(None),
+        [page] if Page::from_key(page).is_some() => run(Page::from_key(page)),
         _ => {
-            eprintln!("usage: crowshell-tasks [--snapshot out.png]");
+            eprintln!("usage: crowshell-tasks [page | --snapshot out.png]");
             return ExitCode::from(2);
         }
     };
@@ -1587,7 +1590,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> crow_win32::Result<()> {
+/// Opens the window, on `page` or on the one chosen in its Settings.
+fn run(page: Option<Page>) -> crow_win32::Result<()> {
     let class = WindowClass::register_with(CLASS, true)?;
     let opts = WindowOptions {
         title: "Tasks".into(),
@@ -1596,8 +1600,12 @@ fn run() -> crow_win32::Result<()> {
         height_dips: 780.0,
         no_redirection_bitmap: false,
     };
+    let mut model = Model::new()?;
+    if let Some(p) = page {
+        model.open_page(p);
+    }
     let app = App {
-        model: Model::new()?,
+        model,
         surface: None,
         tracking: false,
         menu: None,

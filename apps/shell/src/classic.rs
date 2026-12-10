@@ -110,7 +110,7 @@ enum Place {
     Sep,
 }
 
-const PLACES: [Place; 13] = [
+const PLACES: [Place; 14] = [
     Place::Folder(Known::Documents, "Documents"),
     Place::Folder(Known::Pictures, "Pictures"),
     Place::Folder(Known::Music, "Music"),
@@ -119,6 +119,7 @@ const PLACES: [Place; 13] = [
     Place::Sep,
     Place::Companion("crowshell-files.exe", "This PC"),
     Place::Companion("crowshell-settings.exe", "Control Panel"),
+    Place::Companion("crowshell-settings.exe printers", "Devices and printers"),
     Place::Companion("crowshell-manage.exe", "Manage"),
     Place::Companion("crowshell-settings.exe default-apps", "Default programs"),
     Place::Companion("crowshell-gadgets.exe --gallery", "Gadgets"),
@@ -1128,7 +1129,12 @@ impl Classic {
                     }
                 };
                 if let Err(e) = r {
-                    eprintln!("could not start {target:?}: {e}");
+                    let what = match &target {
+                        Target::Path(p) => p.to_string_lossy().into_owned(),
+                        Target::App(id) => id.clone(),
+                        Target::Ours(t) => t.to_string(),
+                    };
+                    crate::failed(&what, &e);
                 }
             }
             Some(Row::Folder { key, open, .. }) => {
@@ -1349,7 +1355,7 @@ impl Classic {
             MI_ADMIN => {
                 self.hide(win);
                 if let Err(e) = shell::run_as(&text, "") {
-                    eprintln!("could not start {text}: {e}");
+                    crate::failed(&text, &e);
                 }
             }
             MI_WHERE => {

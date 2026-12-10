@@ -321,7 +321,7 @@ impl App {
                         if let Some(program) = &program
                             && let Err(e) = crate::jump::open_with(program, p)
                         {
-                            eprintln!("could not open {}: {e}", p.display());
+                            crate::failed(&p.to_string_lossy(), &e);
                         }
                     }
                 }
@@ -407,7 +407,7 @@ impl App {
         if let Some(p) = path
             && let Err(e) = crow_win32::shell::open(&p.to_string_lossy())
         {
-            eprintln!("could not open {}: {e}", p.display());
+            crate::failed(&p.to_string_lossy(), &e);
         }
         true
     }
