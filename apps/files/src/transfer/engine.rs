@@ -839,8 +839,17 @@ impl Engine<'_> {
         if self.what == What::Move {
             // On the disk, before the other one is deleted.
             let open = std::fs::OpenOptions::new().write(true).open(long(&part));
-            if let Ok(f) = open {
-                let _ = f.sync_all();
+            if let Ok(f) = open
+                && let Err(e) = f.sync_all()
+            {
+                // The drive may have gone, or be failing: nothing is deleted.
+                drop(f);
+                throw_away(self);
+                self.p.bytes_done = before;
+                return match self.trouble(from, &fileinfo::error(e)) {
+                    None => Did::Stop,
+                    Some(_) => Did::Skipped,
+                };
             }
         }
         self.unlock(to, replace);
