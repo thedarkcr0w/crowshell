@@ -285,6 +285,11 @@ pub struct Settings {
     pub quiet_fullscreen: bool,
     /// A banner when the battery of a mouse, keyboard or headset gets empty.
     pub battery_banners: bool,
+    /// Say once a day when a drive is almost full.
+    pub space_banners: bool,
+    /// Folders that other programs show in Explorer's windows open in Files instead, while
+    /// Explorer is not the shell.
+    pub folder_windows: bool,
     /// Apps that show banners even then.
     pub loud_apps: Vec<String>,
     /// Apps whose banners make no sound.
@@ -400,6 +405,8 @@ impl Default for Settings {
             quiet_schedule: None,
             quiet_fullscreen: false,
             battery_banners: true,
+            space_banners: true,
+            folder_windows: true,
             loud_apps: Vec::new(),
             silent_apps: Vec::new(),
             wallpaper_folders: Vec::new(),
@@ -590,6 +597,8 @@ impl Settings {
                 "notify.quiet_fullscreen" => {
                     parse_bool(v).map(|b| s.quiet_fullscreen = b).is_some()
                 }
+                "notify.space" => parse_bool(v).map(|b| s.space_banners = b).is_some(),
+                "dock.folder_windows" => parse_bool(v).map(|b| s.folder_windows = b).is_some(),
                 "notify.batteries" => parse_bool(v).map(|b| s.battery_banners = b).is_some(),
                 "notify.loud_apps" => {
                     s.loud_apps = ids(v);
@@ -767,6 +776,12 @@ impl Settings {
         }
         if !self.battery_banners {
             out.push_str("notify.batteries = false\n");
+        }
+        if !self.space_banners {
+            out.push_str("notify.space = false\n");
+        }
+        if !self.folder_windows {
+            out.push_str("dock.folder_windows = false\n");
         }
         if let Some(h) = self.quiet_schedule {
             out.push_str(&format!("notify.quiet_hours = {}\n", h.to_text()));

@@ -71,6 +71,7 @@ mod run_box;
 mod search;
 mod snap;
 mod snip;
+mod space;
 mod stock_taskbar;
 mod switcher;
 mod taskview;
@@ -491,6 +492,8 @@ struct App {
     banner: Option<(Window, WindowClass, banner::Mailbox)>,
     /// Drives and phones that are in, and what is done about new ones.
     plugged: plugged::Plugged,
+    /// The hour the drives' space was looked at last.
+    space_hour: Option<u16>,
     batteries: batteries::Watch,
     /// Night light's strength now, 0 to 1.
     night: f32,
@@ -613,6 +616,7 @@ impl App {
             own_work: Vec::new(),
             banner: None,
             plugged: Default::default(),
+            space_hour: None,
             batteries: Default::default(),
             night: 0.0,
             night_hours: None,
@@ -3268,6 +3272,7 @@ impl App {
         }
         self.check_night(win);
         self.remember_desktop();
+        self.check_space(win);
         // One-shot, re-armed each minute: the only periodic wake-up in the dock.
         win.kill_timer(TIMER_CLOCK);
         win.set_timer(TIMER_CLOCK, ms + 20);

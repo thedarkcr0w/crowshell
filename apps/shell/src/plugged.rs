@@ -37,6 +37,8 @@ pub struct There {
 enum News {
     There(There),
     Ejected(char, Result<(), String>),
+    /// Drives that are almost full.
+    Full(Vec<crate::space::Full>),
 }
 
 pub struct Plugged {
@@ -132,6 +134,10 @@ impl App {
         }
     }
 
+    pub(crate) fn look_at_space(&self, win: Win) {
+        self.plug_work(win, || News::Full(crate::space::look()));
+    }
+
     pub(crate) fn plug_news(&mut self, win: Win) {
         let all: Vec<News> = self.plugged.channel.1.try_iter().collect();
         for n in all {
@@ -147,6 +153,7 @@ impl App {
                         self.plug_in(win, &new);
                     }
                 }
+                News::Full(full) => self.space_found(win, full),
                 News::Ejected(letter, done) => {
                     let (title, text) = match done {
                         Ok(()) => (
