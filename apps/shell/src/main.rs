@@ -196,7 +196,7 @@ const TIMER_SHELL: usize = 11;
 const SHELL_MS: u32 = 2500;
 /// CrowShell's desktop is closing; then Explorer is started.
 const TIMER_EXPLORER: usize = 12;
-const EXPLORER_MS: u32 = 900;
+const EXPLORER_MS: u32 = 250;
 /// The supervisor asks whether the dock still works (a registered message): a dock whose
 /// handler is running normally answers [`ALIVE`]; one that is stuck inside a handler does not.
 const PING: &str = "CrowShell.Ping";
@@ -3036,6 +3036,9 @@ impl WindowHandler for App {
             }
             id if id == self.ping && id != 0 => Some(ALIVE),
             WM_TIMER if m.wparam == TIMER_EXPLORER => {
+                if own_desktop() {
+                    return Some(0); // not yet
+                }
                 win.kill_timer(TIMER_EXPLORER);
                 if let Err(e) = crow_win32::shell::run("explorer.exe", "") {
                     eprintln!("could not start Explorer: {e}");
@@ -4028,6 +4031,14 @@ fn run(hide_taskbar: bool) -> crow_win32::Result<i32> {
     Ok(code)
 }
 
+/// CrowShell's desktop is (still) there: its icons, or the windows for wallpaper apps, which
+/// keep Explorer from becoming the shell.
+fn own_desktop() -> bool {
+    ["CrowShell.Desktop", "Progman"]
+        .iter()
+        .any(|c| Hwnd::find_by_class(c).is_some())
+}
+
 /// The dock was quit: without Explorer nothing would be left on the screen, so Explorer is
 /// started, once CrowShell's desktop is gone (it does not become the shell beside another).
 fn leave_a_desktop() {
@@ -4035,7 +4046,7 @@ fn leave_a_desktop() {
         return;
     }
     for _ in 0..30 {
-        if Hwnd::find_by_class("CrowShell.Desktop").is_none() {
+        if !own_desktop() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));

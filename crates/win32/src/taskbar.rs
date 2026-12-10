@@ -22,12 +22,16 @@ pub use windows::Win32::UI::Shell::{ABS_ALWAYSONTOP, ABS_AUTOHIDE};
 use crate::Hwnd;
 
 /// The primary taskbar window (`Shell_TrayWnd`), if Explorer's taskbar exists. Windows of this
-/// process are skipped: the tray host (`trayhost`, ADR-0004) registers the same class.
+/// process and of others than Explorer are skipped: the dock's tray host (`trayhost`,
+/// ADR-0004) registers the same class.
 pub fn primary() -> Option<Hwnd> {
     let me = std::process::id();
-    all_of_class(w!("Shell_TrayWnd"))
-        .into_iter()
-        .find(|h| h.process_id() != Some(me))
+    all_of_class(w!("Shell_TrayWnd")).into_iter().find(|h| {
+        h.process_id().filter(|p| *p != me).is_some_and(|p| {
+            crate::process::image_path(p)
+                .is_ok_and(|exe| exe.to_lowercase().ends_with(r"\explorer.exe"))
+        })
+    })
 }
 
 /// Explorer's taskbar button thumbnail popup. It can be left on screen when the taskbar is

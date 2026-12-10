@@ -4645,6 +4645,10 @@ fn run_desktop() -> crow_win32::Result<()> {
     if crow_win32::Hwnd::find_by_class(desktop::CLASS).is_some() {
         return Ok(());
     }
+    // One at a time: the dock can ask twice in a row, or while the last one is closing.
+    let Some(_only) = crow_win32::process::Only::one("Local\\CrowShell.Desktop", 3000) else {
+        return Ok(());
+    };
     let start = files::known_folder(Known::Desktop)
         .map(PathBuf::from)
         .ok_or_else(crow_win32::Error::empty)?;

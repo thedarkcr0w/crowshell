@@ -8,7 +8,7 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 /// An owned kernel handle, closed on drop.
 pub struct OwnedHandle(HANDLE);
@@ -154,4 +154,32 @@ fn version_string(path: &str, field: &str) -> Option<String> {
     let s = String::from_utf16_lossy(units);
     let s = s.trim_end_matches('\0').trim();
     (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Held by the one process that may do something; released when dropped (or when the process
+/// ends).
+pub struct Only(windows::Win32::Foundation::HANDLE);
+
+impl Only {
+    /// Becomes the one called `name` in this session, waiting at most `ms` for another to end.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createmutexw>
+    pub fn one(name: &str, ms: u32) -> Option<Self> {
+        use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let w = crate::wide(name);
+        // SAFETY: NUL-terminated name; the handle is ours (closed by drop).
+        let only = Self(unsafe { CreateMutexW(None, false, PCWSTR(w.as_ptr())) }.ok()?);
+        // SAFETY: a live handle.
+        let r = unsafe { WaitForSingleObject(only.0, ms) };
+        // Abandoned: the other one ended without letting go; it is ours now.
+        (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED).then_some(only)
+    }
+}
+
+impl Drop for Only {
+    fn drop(&mut self) {
+        // SAFETY: closes the handle opened in `one`, once. Closing lets go of the mutex when
+        // the process ends, which is when this is dropped.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+    }
 }

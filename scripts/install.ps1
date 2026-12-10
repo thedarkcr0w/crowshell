@@ -124,7 +124,8 @@ foreach ($a in $apps) {
 }
 
 $command = "`"$(Join-Path $dest 'crowshell.exe')`" --supervise"
-New-Item -Path $runKey -Force | Out-Null
+# Never New-Item -Force on an existing key: that empties it (everyone's startup entries).
+if (-not (Test-Path $runKey)) { New-Item -Path $runKey | Out-Null }
 Set-ItemProperty -Path $runKey -Name $runName -Value $command
 Write-Host "Sign-in entry: $command"
 
