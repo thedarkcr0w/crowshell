@@ -494,7 +494,7 @@ impl Default for Settings {
             night_schedule: None,
             screen_colors: Vec::new(),
             quiet_schedule: None,
-            quiet_fullscreen: false,
+            quiet_fullscreen: true,
             battery_banners: true,
             space_banners: true,
             folder_windows: true,
@@ -979,8 +979,8 @@ impl Settings {
                 out.push_str(&format!("{k} = {}\n", apps.join("; ")));
             }
         }
-        if self.quiet_fullscreen {
-            out.push_str("notify.quiet_fullscreen = true\n");
+        if !self.quiet_fullscreen {
+            out.push_str("notify.quiet_fullscreen = false\n");
         }
         if !self.battery_banners {
             out.push_str("notify.batteries = false\n");
@@ -1202,7 +1202,7 @@ mod tests {
         assert!(s.aero_glass);
         let (s, problems) = Settings::parse("notify.quiet_apps = A.b!App; C\n");
         assert_eq!(s.quiet_apps, ["A.b!App", "C"]);
-        assert!(!s.banner_from("C", 0, false) && s.banner_from("D", 0, true));
+        assert!(!s.banner_from("C", 0, false) && s.banner_from("D", 0, false));
         assert_eq!(Settings::parse(&s.to_text()), (s, problems));
         let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
         assert_eq!((s.glass_effect, s.glass_tint), (GlassEffect::Frosted, 50));
@@ -1229,12 +1229,12 @@ mod tests {
         assert!(s.quiet_at(23 * 60) && s.quiet_at(0) && !s.quiet_at(7 * 60));
         assert!(!s.banner_from("Chat", 0, false) && s.banner_from("Alarm", 0, true));
         assert!(s.banner_from("Chat", 12 * 60, false));
-        assert!(s.banner_from("Chat", 12 * 60, true));
+        assert!(!s.banner_from("Chat", 12 * 60, true) && s.banner_from("Alarm", 0, true));
         let s = Settings {
-            quiet_fullscreen: true,
+            quiet_fullscreen: false,
             ..s
         };
-        assert!(!s.banner_from("Chat", 12 * 60, true) && s.banner_from("Alarm", 0, true));
+        assert!(s.banner_from("Chat", 12 * 60, true));
         assert_eq!(Settings::parse(&s.to_text()).0, s);
     }
 

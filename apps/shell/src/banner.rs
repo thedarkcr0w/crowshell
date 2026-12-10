@@ -18,6 +18,7 @@ use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi, monitor};
 use crate::appear::Appear;
 use crate::notes::{self, Ask, Hit, Notes};
 
+/// `wparam` 1: something fills the display that banners are on.
 pub const CHECK: u32 = WM_APP + 140;
 const NOTES: u32 = WM_APP + 141;
 pub const BALLOON: u32 = WM_APP + 142;
@@ -55,6 +56,8 @@ pub struct Banner {
     shown: Option<u32>,
     rect: Option<PxRect>,
     tracking: bool,
+    /// Something fills the display this is on, as the dock knows.
+    covered: bool,
     channel: (Sender<notes::Found>, Receiver<notes::Found>),
 }
 
@@ -83,6 +86,7 @@ impl Banner {
             shown: None,
             rect: None,
             tracking: false,
+            covered: false,
             channel: channel(),
         })
     }
@@ -99,7 +103,7 @@ impl Banner {
             self.notes.take(f, &self.renderer, W);
         }
         let s = crow_config::Settings::load();
-        let (now, full) = (minute(), fullscreen());
+        let (now, full) = (minute(), self.covered || fullscreen());
         let app = |id: u32| self.notes.app_id(id).unwrap_or_default();
         let may = |id: &u32| s.banner_from(app(*id), now, full);
         let news = self.notes.newest_unread().filter(may);
@@ -249,7 +253,10 @@ impl WindowHandler for Banner {
                 self.read(win, Ask::Read);
                 return None;
             }
-            CHECK => self.read(win, Ask::Read),
+            CHECK => {
+                self.covered = m.wparam != 0;
+                self.read(win, Ask::Read);
+            }
             NOTES => self.found(win),
             BALLOON => self.show_balloon(win),
             WM_TIMER if m.wparam == T_HIDE => self.hide(win),

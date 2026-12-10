@@ -1491,9 +1491,18 @@ impl App {
         });
     }
 
+    /// An app fills the screen: it is in front, or on the display that banners are on. A film
+    /// on another one leaves them alone.
+    fn filled(&self) -> bool {
+        let banners_on = monitor::primary().map(|m| m.monitor);
+        let front = self.dock.list.foreground;
+        let mut all = self.fullscreen.iter();
+        all.any(|(h, r)| Some(*h) == front || Some(*r) == banners_on)
+    }
+
     /// Shows a message as a banner, unless something fills the screen; whether it did.
     pub(crate) fn show_banner(&mut self, b: banner::Balloon) -> bool {
-        if !self.fullscreen.is_empty() {
+        if self.settings.quiet_fullscreen && self.filled() {
             return false; // as Windows does
         }
         if self.banner.is_none() {
@@ -5077,11 +5086,12 @@ impl WindowHandler for App {
             }
             calendar_panel::UNREAD => {
                 if self.dock.unread != m.wparam {
+                    // Whether one may be shown over what fills the screen is for the banner
+                    // to say: some apps' always are.
                     if m.wparam > self.dock.unread
-                        && self.fullscreen.is_empty()
                         && let Some((w, _, _)) = &self.banner
                     {
-                        w.win().post(banner::CHECK, 0, 0);
+                        w.win().post(banner::CHECK, self.filled().into(), 0);
                     }
                     self.dock.unread = m.wparam;
                     self.request_frame(win);
