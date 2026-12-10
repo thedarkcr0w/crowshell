@@ -185,7 +185,7 @@ impl<T: Send + 'static> Worker<T> {
     /// do): for reading.
     pub fn run(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) {
         if !self.busy() {
-            self.start(f, None);
+            self.start(Box::new(f), None);
         }
     }
 
@@ -196,7 +196,7 @@ impl<T: Send + 'static> Worker<T> {
         if self.busy() {
             self.queued.push_back((Box::new(f), asked));
         } else {
-            self.start(f, Some(asked));
+            self.start(Box::new(f), Some(asked));
         }
     }
 
@@ -207,7 +207,7 @@ impl<T: Send + 'static> Worker<T> {
         self.then(f);
     }
 
-    fn start(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static, asked: Option<Asked>) {
+    fn start(&mut self, f: Job<T>, asked: Option<Asked>) {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.asked = asked.clone();
@@ -712,6 +712,12 @@ const SWITCH_W: f32 = 44.0;
 
 pub struct ListPage<S> {
     pub source: S,
+    rows: Rows,
+}
+
+/// The rows of a [`ListPage`], whatever page they are of: there are sixty, and code that is
+/// made for each of them takes a megabyte.
+struct Rows {
     groups: Vec<Group>,
     /// Widths of the buttons, in the order of the rows.
     widths: Vec<f32>,
@@ -736,10 +742,52 @@ fn utf16(s: &str) -> Vec<u16> {
 }
 
 impl<S: Source> ListPage<S> {
-    pub fn new(r: &Renderer, source: S) -> crow_render::Result<Self> {
+    pub fn new(r: &Renderer, mut source: S) -> crow_render::Result<Self> {
+        let mut rows = Rows::new(r)?;
+        rows.set(source.groups());
+        Ok(Self { source, rows })
+    }
+
+    /// Lays the rows out again, after something changed.
+    pub fn reload(&mut self) {
+        let groups = self.source.groups();
+        self.rows.set(groups);
+    }
+
+    /// How far down group `i` begins.
+    pub fn group_top(&self, area: Rect, i: usize) -> f32 {
+        self.rows.group_top(area, i)
+    }
+
+    pub fn draw(
+        &self,
+        c: &mut Canvas<'_>,
+        renderer: &Renderer,
+        area: Rect,
+        view: Rect,
+        hover: Option<usize>,
+    ) {
+        self.rows.draw(c, renderer, area, view, hover);
+    }
+
+    /// Where the room is that a row left ([`Row::room`]).
+    pub fn room(&self, area: Rect) -> Option<Rect> {
+        self.rows.room(area)
+    }
+
+    /// Drags to `x`, or ends the drag.
+    fn drag_to(&mut self, x: Option<f32>) -> Note {
+        let (id, value) = self.rows.drag_to(x)?;
+        let note = self.source.slide(id, value, x.is_none());
+        self.reload();
+        note
+    }
+}
+
+impl Rows {
+    fn new(r: &Renderer) -> crow_render::Result<Self> {
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as B};
-        let mut p = Self {
-            source,
+        Ok(Self {
             groups: Vec::new(),
             widths: Vec::new(),
             head: r.text_style(FONT, 12.5, B, Align::Leading)?,
@@ -753,14 +801,11 @@ impl<S: Source> ListPage<S> {
             icons: Icons::new(48),
             dragged: None,
             clicked: None,
-        };
-        p.reload();
-        Ok(p)
+        })
     }
 
-    /// Lays the rows out again, after something changed.
-    pub fn reload(&mut self) {
-        self.groups = self.source.groups();
+    fn set(&mut self, groups: Vec<Group>) {
+        self.groups = groups;
         let rows = self.groups.iter().flat_map(|g| &g.rows);
         self.widths = rows
             .flat_map(|r| &r.buttons)
@@ -782,8 +827,7 @@ impl<S: Source> ListPage<S> {
         rows.find(has).map(|r| r.title.as_str())
     }
 
-    /// How far down group `i` begins.
-    pub fn group_top(&self, area: Rect, i: usize) -> f32 {
+    fn group_top(&self, area: Rect, i: usize) -> f32 {
         let title = self.groups.get(i).map_or("", |g| &g.title);
         let mut at = 0.0;
         self.lay_out(area, |part, r| {
@@ -866,7 +910,7 @@ impl<S: Source> ListPage<S> {
         y - area.y
     }
 
-    pub fn draw(
+    fn draw(
         &self,
         c: &mut Canvas<'_>,
         renderer: &Renderer,
@@ -989,8 +1033,7 @@ impl<S: Source> ListPage<S> {
         c.text(&utf16(&s.text), &self.sub, text, color);
     }
 
-    /// Where the room is that a row left ([`Row::room`]).
-    pub fn room(&self, area: Rect) -> Option<Rect> {
+    fn room(&self, area: Rect) -> Option<Rect> {
         let mut found = None;
         self.lay_out(area, |part, r| {
             if let Part::Room = part {
@@ -1014,8 +1057,8 @@ impl<S: Source> ListPage<S> {
         found
     }
 
-    /// Drags to `x`, or ends the drag.
-    fn drag_to(&mut self, x: Option<f32>) -> Note {
+    /// The slider that is dragged, and how far it is now.
+    fn drag_to(&mut self, x: Option<f32>) -> Option<(usize, f32)> {
         let (id, r, value) = self.dragged.as_mut()?;
         if let Some(x) = x {
             *value = ((x - r.x) / r.w).clamp(0.0, 1.0);
@@ -1024,9 +1067,30 @@ impl<S: Source> ListPage<S> {
         if x.is_none() {
             self.dragged = None;
         }
-        let note = self.source.slide(id, value, x.is_none());
-        self.reload();
-        note
+        Some((id, value))
+    }
+
+    fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
+        let mut found = None;
+        self.lay_out(area, |part, r| {
+            if !r.contains(x, y) {
+                return;
+            }
+            match part {
+                Part::Button(b) => found = Some(b.id),
+                Part::Field(f) => found = Some(f.id),
+                Part::Switch(_, id) => found = Some(id),
+                // A row with nothing else is all switch.
+                Part::Slider(s) if !s.meter => found = Some(s.id),
+                Part::Row(row, _)
+                    if row.buttons.is_empty() && row.field.is_none() && row.slider.is_none() =>
+                {
+                    found = row.switch.or(row.pick).map(|s| s.1);
+                }
+                _ => {}
+            }
+        });
+        found
     }
 
     fn draw_field(&self, c: &mut Canvas<'_>, f: &Field, r: Rect) {
@@ -1093,10 +1157,10 @@ impl<S: Source> Page for ListPage<S> {
     }
 
     fn press(&mut self, area: Rect, x: f32, y: f32) -> bool {
-        let Some((id, r)) = self.slider_at(area, x, y) else {
+        let Some((id, r)) = self.rows.slider_at(area, x, y) else {
             return false;
         };
-        self.dragged = Some((id, r, 0.0));
+        self.rows.dragged = Some((id, r, 0.0));
         self.drag_to(Some(x));
         true
     }
@@ -1110,7 +1174,7 @@ impl<S: Source> Page for ListPage<S> {
     }
 
     fn minimized(&self) {
-        self.icons.release();
+        self.rows.icons.release();
     }
 
     fn refresh(&mut self) {
@@ -1133,36 +1197,17 @@ impl<S: Source> Page for ListPage<S> {
     }
 
     fn height(&self, area: Rect) -> f32 {
-        self.lay_out(area, |_, _| ()) + 8.0
+        self.rows.lay_out(area, |_, _| ()) + 8.0
     }
 
     fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
-        let mut found = None;
-        self.lay_out(area, |part, r| {
-            if !r.contains(x, y) {
-                return;
-            }
-            match part {
-                Part::Button(b) => found = Some(b.id),
-                Part::Field(f) => found = Some(f.id),
-                Part::Switch(_, id) => found = Some(id),
-                // A row with nothing else is all switch.
-                Part::Slider(s) if !s.meter => found = Some(s.id),
-                Part::Row(row, _)
-                    if row.buttons.is_empty() && row.field.is_none() && row.slider.is_none() =>
-                {
-                    found = row.switch.or(row.pick).map(|s| s.1);
-                }
-                _ => {}
-            }
-        });
-        found
+        self.rows.hit(area, x, y)
     }
 
     fn click(&mut self, hit: usize, win: Win) -> Note {
         // Other rows came or went since the first click: this is the button of another thing.
-        let now = self.title_of(hit);
-        if let Some((id, title)) = &self.clicked
+        let now = self.rows.title_of(hit);
+        if let Some((id, title)) = &self.rows.clicked
             && *id == hit
             && now != Some(title)
         {
@@ -1170,7 +1215,7 @@ impl<S: Source> Page for ListPage<S> {
         }
         let note = self.source.click(hit, win);
         self.reload();
-        self.clicked = self.title_of(hit).map(|t| (hit, t.to_string()));
+        self.rows.clicked = self.rows.title_of(hit).map(|t| (hit, t.to_string()));
         note
     }
 
@@ -1272,9 +1317,9 @@ mod tests {
     fn rows_are_told_by_what_is_in_them() {
         let p = ListPage::new(&Renderer::new().unwrap(), Two).unwrap();
         for (id, title) in [(11, "T"), (21, "T"), (40, "S")] {
-            assert_eq!(p.title_of(id), Some(title), "{id}");
+            assert_eq!(p.rows.title_of(id), Some(title), "{id}");
         }
-        assert_eq!(p.title_of(99), None);
+        assert_eq!(p.rows.title_of(99), None);
     }
 
     #[test]
