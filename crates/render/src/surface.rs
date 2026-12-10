@@ -53,6 +53,7 @@ impl Surface {
     pub fn release(&mut self) {
         self.trim();
         self.target = None;
+        crate::rest::later();
     }
 
     /// Has the graphics driver give back memory it keeps for later (old buffers of a window

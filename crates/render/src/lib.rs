@@ -31,6 +31,7 @@ mod outline;
 mod photo;
 mod print;
 mod raster;
+mod rest;
 mod rich;
 pub mod stage;
 mod surface;
@@ -470,8 +471,9 @@ pub struct Canvas<'a> {
     panels: Vec<(Rect, f32)>,
 }
 
-/// The most that waits, in shapes and characters (a screen of text is several thousand).
-const MAX_QUEUED: usize = 1600;
+/// The most that waits, in shapes (8 each) and characters. Every shape that waits is up to
+/// 80 KB; done so often, a frame is drawn no slower (docs/measurements/2026-12-10-ram-apps.md).
+const MAX_QUEUED: usize = 400;
 
 impl<'a> Canvas<'a> {
     fn new(

@@ -93,6 +93,24 @@ pub fn current_memory() -> MemoryInfo {
     }
 }
 
+/// Has the heaps give memory back to Windows that they keep for later.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation>
+pub fn trim_heaps() {
+    use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+    // HEAP_OPTIMIZE_RESOURCES_INFORMATION: its version (1) and no flags.
+    let info = [1u32, 0];
+    // SAFETY: `info` has the layout the class asks for and outlives the call; no heap means
+    // all of this process'.
+    let _ = unsafe {
+        HeapSetInformation(
+            None,
+            HeapOptimizeResources,
+            Some(info.as_ptr().cast()),
+            size_of_val(&info),
+        )
+    };
+}
+
 /// Milliseconds since this process was created, for measuring how long it takes to show its
 /// first frame.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes>
