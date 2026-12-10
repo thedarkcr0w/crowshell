@@ -3384,6 +3384,12 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_GADGETS => {
                 win.kill_timer(TIMER_GADGETS);
+                // Windows plays it only where Explorer is the shell.
+                let just = crow_win32::session::signed_in_for()
+                    .is_some_and(|d| d < std::time::Duration::from_secs(60));
+                if self.settings.sound_sign_in && just && !self.explorer {
+                    crow_win32::soundscheme::play_event(crow_win32::soundscheme::SIGN_IN);
+                }
                 // It ends by itself when there are none, or when it runs already.
                 let any = std::env::var_os("LOCALAPPDATA").is_some_and(|d| {
                     std::path::Path::new(&d)
