@@ -99,8 +99,7 @@ impl Magnifier {
                 "false" => false,
                 _ => now,
             };
-            let number =
-                |now: u32, a: u32, b: u32| v.parse::<u32>().map_or(now, |n| n.clamp(a, b));
+            let number = |now: u32, a: u32, b: u32| v.parse::<u32>().map_or(now, |n| n.clamp(a, b));
             match k.trim() {
                 "zoom" => m.zoom = number(m.zoom, 110, MOST),
                 "step" => m.step = number(m.step, 5, 400),

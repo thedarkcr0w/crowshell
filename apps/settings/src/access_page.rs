@@ -1,219 +1,866 @@
-//! Settings > Accessibility: text size, Windows' magnifier, narrator and on-screen keyboard,
-//! Sticky Keys, Filter Keys and Toggle Keys with their keyboard shortcuts (the "press Shift
-//! five times" box players turn off), animation effects and always-underlined access keys
-//! (`crow_win32::access`).
+//! Settings > Accessibility: text size, contrast themes, color filters, the text cursor and
+//! the focus border, CrowShell's magnifier and on-screen keyboard, Narrator, signs for
+//! sounds, Sticky, Filter, Toggle and Mouse Keys with all their options and shortcuts (the
+//! "press Shift five times" box players turn off), and what Print Screen does
+//! (`crow_win32::access`, `crow_config::magnifier`).
 
-use crow_win32::access::{self, Helper, Keys, Prefs};
+use crow_config::Settings;
+use crow_config::magnifier::{Filter as Colors, Magnifier};
+use crow_win32::access::{self, CONTRAST, Filter, Flash, Keys, MouseSpeed, Prefs, bit};
+use crow_win32::magnify::{self, Command};
 use crow_win32::{Win, elevated};
 
-use crate::page::{Group, Note, Row, Source, button, choice};
+use crate::page::{Button, Group, Note, Row, Source, Worker, button, choice};
 
 /// Percent.
-const SIZES: [u32; 6] = [100, 110, 125, 150, 175, 200];
+const SIZES: [(u32, &str); 7] = [
+    (100, "100%"),
+    (110, "110%"),
+    (125, "125%"),
+    (150, "150%"),
+    (175, "175%"),
+    (200, "200%"),
+    (225, "225%"),
+];
+/// Pixels.
+const THICK: [(u32, &str); 6] = [
+    (1, "1"),
+    (2, "2"),
+    (3, "3"),
+    (5, "5"),
+    (10, "10"),
+    (20, "20"),
+];
+/// Milliseconds.
+const BLINK: [(Option<u32>, &str); 4] = [
+    (None, "Doesn't"),
+    (Some(900), "Slowly"),
+    (Some(530), "Normal"),
+    (Some(250), "Fast"),
+];
+/// Seconds.
+const TIMES: [(u32, &str); 6] = [
+    (5, "5 s"),
+    (7, "7 s"),
+    (15, "15 s"),
+    (30, "30 s"),
+    (60, "1 min"),
+    (300, "5 min"),
+];
+const FLASHES: [(Flash, &str); 4] = [
+    (Flash::Nothing, "Nothing"),
+    (Flash::TitleBar, "Title bar"),
+    (Flash::Window, "Window"),
+    (Flash::Screen, "Screen"),
+];
+const STRENGTHS: [(u32, &str); 4] = [(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
+/// Milliseconds.
+const WAITS: [(u32, &str); 6] = [
+    (0, "At once"),
+    (300, "0.3 s"),
+    (500, "0.5 s"),
+    (700, "0.7 s"),
+    (1000, "1 s"),
+    (2000, "2 s"),
+];
+const BOUNCES: [(u32, &str); 5] = [
+    (0, "Never"),
+    (500, "0.5 s"),
+    (700, "0.7 s"),
+    (1000, "1 s"),
+    (2000, "2 s"),
+];
+const DELAYS: [(u32, &str); 5] = [
+    (0, "Never"),
+    (300, "0.3 s"),
+    (700, "0.7 s"),
+    (1000, "1 s"),
+    (2000, "2 s"),
+];
+const RATES: [(u32, &str); 4] = [(300, "0.3 s"), (500, "0.5 s"), (1000, "1 s"), (2000, "2 s")];
+/// Pixels a second.
+const SPEEDS: [(u32, &str); 4] = [
+    (40, "Slow"),
+    (80, "Normal"),
+    (160, "Fast"),
+    (360, "Fastest"),
+];
+const RISES: [(u32, &str); 4] = [(1000, "1 s"), (2000, "2 s"), (3000, "3 s"), (5000, "5 s")];
 
-#[derive(Clone, Copy)]
+/// What is one thing, on or off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Switch {
-    On(Keys),
-    Shortcut(Keys),
+    Colors,
     Animations,
+    Backgrounds,
     Underline,
+    Narrator,
+    ShowSounds,
+    Descriptions,
+    PrintScreen,
+    Hover,
 }
 
-/// The switches, with the first of those that are not about the keyboard.
-const VISUAL: usize = 6;
-const SWITCHES: [(Switch, char, &str, &str); 8] = [
-    (
-        Switch::On(Keys::Sticky),
-        '\u{E765}',
-        "Sticky keys",
-        "Press Shift, Ctrl, Alt or the Windows key one at a time for shortcuts",
-    ),
-    (
-        Switch::Shortcut(Keys::Sticky),
-        '\u{E765}',
-        "Sticky keys shortcut",
-        "Pressing Shift five times turns Sticky keys on (the box that pops up in games)",
-    ),
-    (
-        Switch::On(Keys::Filter),
-        '\u{E765}',
-        "Filter keys",
-        "Ignore brief or repeated keystrokes",
-    ),
-    (
-        Switch::Shortcut(Keys::Filter),
-        '\u{E765}',
-        "Filter keys shortcut",
-        "Holding the right Shift key for eight seconds turns Filter keys on",
-    ),
-    (
-        Switch::On(Keys::Toggle),
-        '\u{E765}',
-        "Toggle keys",
-        "A tone when Caps Lock, Num Lock or Scroll Lock is pressed",
-    ),
-    (
-        Switch::Shortcut(Keys::Toggle),
-        '\u{E765}',
-        "Toggle keys shortcut",
-        "Holding Num Lock for five seconds turns Toggle keys on",
-    ),
-    (
-        Switch::Animations,
-        '\u{E768}',
-        "Animation effects",
-        "Windows and controls animate as they open, close and change",
-    ),
-    (
-        Switch::Underline,
-        '\u{E8DC}',
-        "Always underline access keys",
-        "Show the underlined letter of menu items and buttons without pressing Alt",
-    ),
+const ALL: [Switch; 9] = [
+    Switch::Colors,
+    Switch::Animations,
+    Switch::Backgrounds,
+    Switch::Underline,
+    Switch::Narrator,
+    Switch::ShowSounds,
+    Switch::Descriptions,
+    Switch::PrintScreen,
+    Switch::Hover,
 ];
 
-/// Windows' own helpers, which run by themselves.
-const TOOLS: [(char, &str, &str, &str); 3] = [
-    (
-        '\u{E71E}',
-        "Magnifier",
-        "Makes part of the screen larger; Windows and Esc close it",
-        "magnify.exe",
-    ),
-    (
-        '\u{E7F3}',
-        "Narrator",
-        "Reads out what is on the screen; Ctrl+Windows+Enter stops it",
-        "narrator.exe",
-    ),
-    (
-        '\u{E765}',
-        "On-screen keyboard",
-        "Typed on with the mouse",
-        "osk.exe",
-    ),
-];
+/// Narrator's name in Ease of Access.
+const NARRATOR: &str = "Narrator";
 
-const CURSORS: usize = 1;
+const HELPERS: [Keys; 4] = [Keys::Sticky, Keys::Filter, Keys::Toggle, Keys::Mouse];
+
+fn helper_title(k: Keys) -> (char, &'static str, &'static str) {
+    match k {
+        Keys::Sticky => (
+            '\u{E765}',
+            "Sticky keys",
+            "Press Shift, Ctrl, Alt or the Windows key one at a time for shortcuts",
+        ),
+        Keys::Filter => (
+            '\u{E765}',
+            "Filter keys",
+            "Ignore brief or repeated keystrokes",
+        ),
+        Keys::Toggle => (
+            '\u{E765}',
+            "Toggle keys",
+            "A tone when Caps Lock, Num Lock or Scroll Lock is pressed",
+        ),
+        Keys::Mouse => (
+            '\u{E962}',
+            "Mouse keys",
+            "The number pad moves the pointer; 5 clicks",
+        ),
+    }
+}
+
+/// The options of a helper that are on or off.
+fn options(k: Keys) -> &'static [(u32, &'static str, &'static str)] {
+    const ASK: (u32, &str, &str) = (
+        bit::ASK,
+        "Ask first",
+        "The shortcut asks before it turns it on",
+    );
+    const SOUND: (u32, &str, &str) = (
+        bit::SOUND,
+        "Sound of the shortcut",
+        "When it turns it on or off",
+    );
+    match k {
+        Keys::Sticky => &[
+            (
+                bit::SHORTCUT,
+                "Shortcut",
+                "Pressing Shift five times (the box that pops up in games)",
+            ),
+            ASK,
+            SOUND,
+            (
+                bit::CLICK,
+                "Sound of the keys",
+                "When Shift, Ctrl, Alt or the Windows key is pressed",
+            ),
+            (bit::LOCK, "Lock", "Pressing one twice locks it"),
+            (
+                bit::TWO_KEYS_OFF,
+                "Two keys end it",
+                "Pressing one together with another key turns it off",
+            ),
+        ],
+        Keys::Filter => &[
+            (
+                bit::SHORTCUT,
+                "Shortcut",
+                "Holding the right Shift key for eight seconds",
+            ),
+            ASK,
+            SOUND,
+            (bit::CLICK, "Sound of the keys", "When a key is pressed"),
+        ],
+        Keys::Toggle => &[
+            (
+                bit::SHORTCUT,
+                "Shortcut",
+                "Holding Num Lock for five seconds",
+            ),
+            ASK,
+            SOUND,
+        ],
+        Keys::Mouse => &[
+            (
+                bit::SHORTCUT,
+                "Shortcut",
+                "Left Alt, left Shift and Num Lock together",
+            ),
+            ASK,
+            SOUND,
+            (
+                bit::NUM_LOCK,
+                "While Num Lock is on",
+                "Off: while it is off",
+            ),
+            (
+                bit::MODIFIERS,
+                "Ctrl and Shift",
+                "Ctrl makes the pointer faster, Shift slower",
+            ),
+        ],
+    }
+}
+
+const POINTERS: usize = 1;
+const VOICES: usize = 2;
+const NARRATE: usize = 3;
+const MAGNIFIER: usize = 4;
+const KEYBOARD: usize = 5;
+const CHARACTERS: usize = 6;
+
 const SIZE: usize = 10;
-const TOOL: usize = 20;
-const SWITCH: usize = 30;
+const THEME: usize = 20;
+const KIND: usize = 30;
+const STRENGTH: usize = 40;
+const CARET: usize = 50;
+const BLINKS: usize = 60;
+const FOCUS: usize = 70;
+const TIME: usize = 80;
+const FLASH: usize = 90;
+const WAIT: usize = 100;
+const BOUNCE: usize = 110;
+const DELAY: usize = 120;
+const RATE: usize = 130;
+const SPEED: usize = 140;
+const RISE: usize = 150;
+const OPTIONS: usize = 160;
+const SWITCH: usize = 200;
+/// Twenty for each helper: its own switch, then its options.
+const FLAG: usize = 300;
+const EACH: usize = 20;
 
 pub struct AccessPage {
     prefs: Prefs,
+    contrast: Option<(bool, Option<usize>)>,
+    /// The helper whose options are shown.
+    open: Option<Keys>,
+    /// Turns contrast themes on and off.
+    worker: Worker<Result<(), String>>,
+}
+
+fn choices<T: PartialEq>(all: &[(T, &str)], now: Option<&T>, id: usize) -> Vec<Button> {
+    all.iter()
+        .enumerate()
+        .map(|(i, (v, label))| choice(*label, now == Some(v), id + i))
+        .collect()
+}
+
+/// The choice nearest to a value Windows has, which may be any.
+fn nearest(all: &[(u32, &str)], now: Option<u32>) -> Option<u32> {
+    let now = now?;
+    all.iter().map(|a| a.0).min_by_key(|v| v.abs_diff(now))
+}
+
+fn seconds(ms: u32) -> String {
+    let s = f64::from(ms) / 1000.0;
+    format!("{s} s")
 }
 
 impl AccessPage {
-    pub fn new() -> Self {
+    pub fn new(win: Option<Win>) -> Self {
         Self {
             prefs: access::read(),
-        }
-    }
-
-    fn helper(&self, k: Keys) -> Option<Helper> {
-        match k {
-            Keys::Sticky => self.prefs.sticky,
-            Keys::Filter => self.prefs.filter,
-            Keys::Toggle => self.prefs.toggle,
+            contrast: access::contrast(),
+            open: None,
+            worker: Worker::new(win),
         }
     }
 
     fn state(&self, s: Switch) -> Option<bool> {
         match s {
-            Switch::On(k) => self.helper(k).map(|h| h.on),
-            Switch::Shortcut(k) => self.helper(k).map(|h| h.shortcut),
+            Switch::Colors => Some(Magnifier::load().filter_on),
             Switch::Animations => self.prefs.animations,
+            Switch::Backgrounds => self.prefs.backgrounds,
             Switch::Underline => self.prefs.underline_keys,
+            Switch::Narrator => Some(access::starts_at_sign_in(NARRATOR)),
+            Switch::ShowSounds => self.prefs.show_sounds,
+            Switch::Descriptions => self.prefs.audio_description,
+            Switch::PrintScreen => Some(Settings::load().print_screen),
+            Switch::Hover => self.prefs.hover_activates,
         }
     }
 
-    fn flip(&self, s: Switch) -> Option<crow_win32::Result<()>> {
+    fn flip(&self, s: Switch) -> Option<Note> {
         let on = !self.state(s)?;
-        Some(match s {
-            Switch::On(k) => access::set_helper(
-                k,
-                Helper {
-                    on,
-                    ..self.helper(k)?
-                },
-            ),
-            Switch::Shortcut(k) => access::set_helper(
-                k,
-                Helper {
-                    shortcut: on,
-                    ..self.helper(k)?
-                },
-            ),
+        let r = match s {
+            Switch::Colors => {
+                return Some(change_colors(|m| m.filter_on = on));
+            }
+            Switch::PrintScreen => {
+                let mut s = Settings::load();
+                s.print_screen = on;
+                let saved = s.save();
+                crate::tell_dock();
+                return Some(saved.err().map(|e| (format!("Can't save: {e}"), true)));
+            }
             Switch::Animations => access::set_animations(on),
+            Switch::Backgrounds => access::set_backgrounds(on),
             Switch::Underline => access::set_underline_keys(on),
-        })
+            Switch::Narrator => access::set_starts_at_sign_in(NARRATOR, on),
+            Switch::ShowSounds => access::set_show_sounds(on),
+            Switch::Descriptions => access::set_audio_description(on),
+            Switch::Hover => access::set_hover_activates(on),
+        };
+        Some(said(r))
     }
-}
 
-impl Source for AccessPage {
-    fn refresh(&mut self) {
-        self.prefs = access::read();
+    fn switch(&self, s: Switch, glyph: char, title: &str, sub: &str) -> Row {
+        let id = SWITCH + ALL.iter().position(|a| *a == s).unwrap_or_default();
+        match self.state(s) {
+            Some(on) => Row::new(glyph, title, sub).switched(on, id),
+            None => Row::new(glyph, title, "Windows doesn't say whether it is on"),
+        }
     }
 
-    fn groups(&mut self) -> Vec<Group> {
-        let mut switches: Vec<Row> = SWITCHES
-            .into_iter()
-            .enumerate()
-            .map(|(i, (s, glyph, title, sub))| {
-                let row = Row::new(glyph, title, sub);
-                match self.state(s) {
-                    Some(on) => row.switched(on, SWITCH + i),
-                    None => Row::new(glyph, title, "Windows doesn't say whether it is on"),
-                }
-            })
-            .collect();
-        let now = access::text_scale();
-        let sizes = SIZES
-            .iter()
-            .enumerate()
-            .map(|(i, p)| choice(format!("{p}%"), *p == now, SIZE + i))
-            .collect();
-        let mut seeing = vec![
+    // --- The groups ---
+
+    fn seeing(&self) -> Group {
+        let p = &self.prefs;
+        let size = access::text_scale();
+        let mut rows = vec![
             Row::new(
                 '\u{E8E9}',
                 "Text size",
                 "Apps follow it when they start again",
             )
-            .with(sizes),
+            .with(choices(&SIZES, Some(&size), SIZE)),
         ];
-        seeing.extend(switches.drain(VISUAL..));
-        let pointer = Row::new(
-            '\u{E962}',
-            "Mouse pointer",
-            "Larger or inverted ones, and where it is",
+        let themes = Row::new(
+            '\u{E793}',
+            "Contrast theme",
+            match self.worker.busy() {
+                true => "Windows is changing it\u{2026}",
+                false => "Few colors, easy to tell apart",
+            },
         );
-        seeing.push(pointer.with(vec![button("Open", CURSORS)]));
-        let tools = TOOLS
+        rows.push(match self.contrast {
+            Some((on, which)) => {
+                let mut b = vec![choice("Off", !on, THEME)];
+                b.extend(
+                    CONTRAST
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (name, _))| choice(*name, on && which == Some(i), THEME + 1 + i)),
+                );
+                themes.with(b)
+            }
+            None => Row::new(
+                '\u{E793}',
+                "Contrast theme",
+                "Windows doesn't say whether one is on",
+            ),
+        });
+        rows.push(self.switch(
+            Switch::Colors,
+            '\u{E790}',
+            "Color filter",
+            "For the whole screen; Win+Ctrl+C or Ctrl+Alt+Shift+C turns it off",
+        ));
+        let m = Magnifier::load();
+        if m.filter_on {
+            rows.extend(
+                Colors::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (f, _, name))| Row::pick(*name, *f == m.filter, KIND + i)),
+            );
+            if m.filter.graded() {
+                rows.push(
+                    Row::new('\u{E790}', "Strength", "Of the color filter").with(choices(
+                        &STRENGTHS,
+                        Some(&m.strength),
+                        STRENGTH,
+                    )),
+                );
+            }
+        }
+        rows.push(
+            Row::new(
+                '\u{E8AC}',
+                "Text cursor",
+                "How thick it is, in pixels, where Windows draws it",
+            )
+            .with(choices(&THICK, p.caret_width.as_ref(), CARET)),
+        );
+        let blink = access::caret_blink().map(|ms| match ms {
+            0..=390 => 250,
+            391..=700 => 530,
+            _ => 900,
+        });
+        rows.push(
+            Row::new('\u{E8AC}', "The text cursor blinks", "").with(choices(
+                &BLINK,
+                Some(&blink),
+                BLINKS,
+            )),
+        );
+        rows.push(
+            Row::new(
+                '\u{E739}',
+                "Focus border",
+                "Around what has the keyboard, in pixels",
+            )
+            .with(choices(&THICK, p.focus_width.as_ref(), FOCUS)),
+        );
+        rows.push(self.switch(
+            Switch::Animations,
+            '\u{E768}',
+            "Animation effects",
+            "Windows and controls animate as they open, close and change",
+        ));
+        rows.push(self.switch(
+            Switch::Backgrounds,
+            '\u{E91B}',
+            "Pictures behind text",
+            "Off: windows leave out the ones that make text hard to read",
+        ));
+        rows.push(
+            Row::new(
+                '\u{E823}',
+                "A notification stays for",
+                "CrowShell's banners and Windows'",
+            )
+            .with(choices(&TIMES, p.message_seconds.as_ref(), TIME)),
+        );
+        rows.push(
+            Row::new(
+                '\u{E962}',
+                "Mouse pointer",
+                "Larger or inverted ones, and where it is",
+            )
+            .with(vec![button("Open", POINTERS)]),
+        );
+        Group::new("Seeing", rows)
+    }
+
+    fn helpers(&self) -> Group {
+        let now = if magnify::running() {
+            "It is on; Windows and Esc end it"
+        } else {
+            "A larger screen or a lens; Windows and + anywhere"
+        };
+        let tool = |glyph, title, sub, label, id| {
+            Row::new(glyph, title, sub).with(vec![button(label, id)])
+        };
+        Group::new(
+            "Helpers",
+            vec![
+                tool('\u{E71E}', "Magnifier", now, "Open", MAGNIFIER),
+                tool(
+                    '\u{E765}',
+                    "On-screen keyboard",
+                    "Typed on with the mouse or a finger",
+                    "Open",
+                    KEYBOARD,
+                ),
+                tool(
+                    '\u{E8C1}',
+                    "Character map",
+                    "Every character of every font",
+                    "Open",
+                    CHARACTERS,
+                ),
+                tool(
+                    '\u{E7F3}',
+                    "Narrator",
+                    "Reads out what is on the screen; Ctrl+Windows+Enter stops it",
+                    "Start",
+                    NARRATE,
+                ),
+                self.switch(
+                    Switch::Narrator,
+                    '\u{E7F3}',
+                    "Narrator from the start",
+                    "When you sign in, and on the sign-in screen",
+                ),
+                tool(
+                    '\u{E720}',
+                    "Voices",
+                    "Who reads, and how fast",
+                    "Open",
+                    VOICES,
+                ),
+            ],
+        )
+    }
+
+    fn hearing(&self) -> Group {
+        let flash = access::flash();
+        let rows = vec![
+            Row::new(
+                '\u{E7E7}',
+                "Flash instead of a sound",
+                "What flashes when Windows warns with a sound",
+            )
+            .with(choices(&FLASHES, flash.as_ref(), FLASH)),
+            self.switch(
+                Switch::ShowSounds,
+                '\u{E7F0}',
+                "Sounds in writing",
+                "Programs that can, show what they say with a sound only",
+            ),
+            self.switch(
+                Switch::Descriptions,
+                '\u{E8B2}',
+                "Descriptions in films",
+                "A voice says what is seen, where a film has it",
+            ),
+        ];
+        Group::new("Hearing", rows).about(
+            "Mono sound and how captions look are set in Windows' own Settings only: Windows \
+             has no way for other programs.",
+        )
+    }
+
+    /// A helper, and its options when they are open.
+    fn helper(&self, k: Keys) -> Vec<Row> {
+        let n = HELPERS.iter().position(|h| *h == k).unwrap_or_default();
+        let (glyph, title, sub) = helper_title(k);
+        let Some(flags) = access::flags(k) else {
+            return vec![Row::new(
+                glyph,
+                title,
+                "Windows doesn't say whether it is on",
+            )];
+        };
+        let id = FLAG + n * EACH;
+        let open = self.open == Some(k);
+        let more = if open { "Fewer options" } else { "Options" };
+        let mut rows = vec![
+            Row::new(glyph, title, sub)
+                .with(vec![button(more, OPTIONS + n)])
+                .switched(flags & bit::ON != 0, id),
+        ];
+        // The box that pops up in games, always in sight.
+        for (i, (b, name, sub)) in options(k).iter().enumerate() {
+            let shortcut = k == Keys::Sticky && *b == bit::SHORTCUT;
+            if open || shortcut {
+                let name = if shortcut {
+                    "Sticky keys shortcut"
+                } else {
+                    *name
+                };
+                let row = Row::new('\u{E712}', name, *sub);
+                rows.push(row.switched(flags & b != 0, id + 1 + i));
+            }
+        }
+        if open {
+            rows.extend(self.helper_choices(k));
+        }
+        rows
+    }
+
+    fn helper_choices(&self, k: Keys) -> Vec<Row> {
+        let row = |title, sub: &str, b| Row::new('\u{E712}', title, sub).with(b);
+        match k {
+            Keys::Filter => {
+                let Some(f) = access::filter() else {
+                    return Vec::new();
+                };
+                let wait = nearest(&WAITS, Some(f.wait));
+                let bounce = nearest(&BOUNCES, Some(f.bounce));
+                let delay = nearest(&DELAYS, Some(if f.repeat == 0 { 0 } else { f.delay }));
+                let rate = nearest(&RATES, Some(f.repeat));
+                let mut rows = vec![
+                    row(
+                        "A key counts after",
+                        "It has to be held this long",
+                        choices(&WAITS, wait.as_ref(), WAIT),
+                    ),
+                    row(
+                        "The same key again",
+                        "Ignored within this time, where keys count at once",
+                        choices(&BOUNCES, bounce.as_ref(), BOUNCE),
+                    ),
+                    row(
+                        "A held key repeats after",
+                        "",
+                        choices(&DELAYS, delay.as_ref(), DELAY),
+                    ),
+                ];
+                if f.repeat > 0 {
+                    rows.push(row(
+                        "And again every",
+                        &format!("Now {}", seconds(f.repeat)),
+                        choices(&RATES, rate.as_ref(), RATE),
+                    ));
+                }
+                rows
+            }
+            Keys::Mouse => {
+                let m = access::mouse_speed();
+                let top = nearest(&SPEEDS, m.map(|m| m.top));
+                let rise = nearest(&RISES, m.map(|m| m.rise));
+                vec![
+                    row(
+                        "Speed",
+                        "Of the pointer, at most",
+                        choices(&SPEEDS, top.as_ref(), SPEED),
+                    ),
+                    row(
+                        "Up to speed in",
+                        "While a key is held",
+                        choices(&RISES, rise.as_ref(), RISE),
+                    ),
+                ]
+            }
+            Keys::Sticky | Keys::Toggle => Vec::new(),
+        }
+    }
+
+    fn keyboard(&self) -> Group {
+        let mut rows: Vec<Row> = [Keys::Sticky, Keys::Filter, Keys::Toggle]
             .into_iter()
-            .enumerate()
-            .map(|(i, (glyph, title, sub, _))| {
-                Row::new(glyph, title, sub).with(vec![button("Start", TOOL + i)])
-            })
+            .flat_map(|k| self.helper(k))
             .collect();
+        rows.push(self.switch(
+            Switch::Underline,
+            '\u{E8DC}',
+            "Always underline access keys",
+            "Show the underlined letter of menu items and buttons without pressing Alt",
+        ));
+        rows.push(self.switch(
+            Switch::PrintScreen,
+            '\u{E722}',
+            "Print Screen takes a screenshot",
+            "Opens the screenshot tool. Off: Windows copies the whole screen",
+        ));
+        Group::new("Keyboard", rows)
+    }
+
+    fn mouse(&self) -> Group {
+        let mut rows = self.helper(Keys::Mouse);
+        rows.push(self.switch(
+            Switch::Hover,
+            '\u{E962}',
+            "Point at a window to type in it",
+            "It gets the keyboard without a click",
+        ));
+        Group::new("Mouse", rows)
+    }
+
+    /// Changes what Filter Keys do.
+    fn change_filter(&self, f: impl FnOnce(&mut Filter)) -> Option<Note> {
+        let mut now = access::filter()?;
+        f(&mut now);
+        Some(said(access::set_filter(now)))
+    }
+
+    fn change_speed(&self, f: impl FnOnce(&mut MouseSpeed)) -> Option<Note> {
+        let mut now = access::mouse_speed()?;
+        f(&mut now);
+        Some(said(access::set_mouse_speed(now)))
+    }
+
+    fn pick(&mut self, id: usize) -> Option<Note> {
+        /// Choice `id` of the ones that start at `base`.
+        fn at<T: Copy>(all: &[(T, &str)], id: usize, base: usize) -> Option<T> {
+            Some(all.get(id - base)?.0)
+        }
+        match id {
+            SIZE..THEME => Some(said(access::set_text_scale(at(&SIZES, id, SIZE)?))),
+            THEME..KIND => {
+                let theme = (id - THEME).checked_sub(1);
+                self.worker.then(move |r| {
+                    let set = access::set_contrast(theme);
+                    r.send(set.map_err(|e| e.message()));
+                });
+                Some(None)
+            }
+            KIND..STRENGTH => {
+                let kind = Colors::ALL.get(id - KIND)?.0;
+                Some(change_colors(|m| m.filter = kind))
+            }
+            STRENGTH..CARET => {
+                let v = at(&STRENGTHS, id, STRENGTH)?;
+                Some(change_colors(|m| m.strength = v))
+            }
+            CARET..BLINKS => Some(said(access::set_caret_width(at(&THICK, id, CARET)?))),
+            BLINKS..FOCUS => Some(said(access::set_caret_blink(at(&BLINK, id, BLINKS)?))),
+            FOCUS..TIME => Some(said(access::set_focus_width(at(&THICK, id, FOCUS)?))),
+            TIME..FLASH => Some(said(access::set_message_seconds(at(&TIMES, id, TIME)?))),
+            FLASH..WAIT => Some(said(access::set_flash(at(&FLASHES, id, FLASH)?))),
+            WAIT..BOUNCE => {
+                let v = at(&WAITS, id, WAIT)?;
+                self.change_filter(|f| {
+                    f.wait = v;
+                    if v > 0 {
+                        f.bounce = 0;
+                    }
+                })
+            }
+            BOUNCE..DELAY => {
+                let v = at(&BOUNCES, id, BOUNCE)?;
+                self.change_filter(|f| {
+                    f.bounce = v;
+                    if v > 0 {
+                        f.wait = 0;
+                    }
+                })
+            }
+            DELAY..RATE => {
+                let v = at(&DELAYS, id, DELAY)?;
+                self.change_filter(|f| {
+                    f.delay = v;
+                    f.repeat = if v == 0 { 0 } else { f.repeat.max(300) };
+                })
+            }
+            RATE..SPEED => {
+                let v = at(&RATES, id, RATE)?;
+                self.change_filter(|f| f.repeat = v)
+            }
+            SPEED..RISE => {
+                let v = at(&SPEEDS, id, SPEED)?;
+                self.change_speed(|m| m.top = v)
+            }
+            RISE..OPTIONS => {
+                let v = at(&RISES, id, RISE)?;
+                self.change_speed(|m| m.rise = v)
+            }
+            OPTIONS..SWITCH => {
+                let k = *HELPERS.get(id - OPTIONS)?;
+                self.open = if self.open == Some(k) { None } else { Some(k) };
+                Some(None)
+            }
+            SWITCH..FLAG => self.flip(*ALL.get(id - SWITCH)?),
+            FLAG.. => {
+                let (n, i) = ((id - FLAG) / EACH, (id - FLAG) % EACH);
+                let k = *HELPERS.get(n)?;
+                let b = match i {
+                    0 => bit::ON,
+                    i => options(k).get(i - 1)?.0,
+                };
+                let on = access::flags(k)? & b == 0;
+                Some(said(access::set_flag(k, b, on)))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn said(r: crow_win32::Result<()>) -> Note {
+    r.err()
+        .map(|e| (format!("It didn't work: {}", e.message()), true))
+}
+
+/// Changes the color filter, and tells what filters, which is started when it is to.
+fn change_colors(f: impl FnOnce(&mut Magnifier)) -> Note {
+    let mut m = Magnifier::load();
+    f(&mut m);
+    if let Err(e) = m.save() {
+        return Some((format!("Can't save: {e}"), true));
+    }
+    if magnify::tell(Command::Reload) || !m.filter_on {
+        return None;
+    }
+    crate::open_ours_with("crowshell-magnifier.exe", "--colors")
+}
+
+impl Source for AccessPage {
+    fn refresh(&mut self) {
+        self.prefs = access::read();
+        self.contrast = access::contrast();
+    }
+
+    fn woke(&mut self) -> Note {
+        let r = self.worker.take().pop();
+        self.refresh();
+        let e = r?.err()?;
+        Some((format!("It didn't work: {e}"), true))
+    }
+
+    fn busy(&self) -> bool {
+        self.worker.busy()
+    }
+
+    fn groups(&mut self) -> Vec<Group> {
         vec![
-            Group::new("Seeing", seeing),
-            Group::new("Helpers", tools),
-            Group::new("Keyboard", switches),
+            self.seeing(),
+            self.helpers(),
+            self.hearing(),
+            self.keyboard(),
+            self.mouse(),
         ]
     }
 
-    fn click(&mut self, id: usize, _: Win) -> Note {
-        let r = match id {
-            CURSORS => crow_win32::shell::control_panel("main.cpl,,1"),
-            id if id >= SWITCH => self.flip(SWITCHES.get(id - SWITCH)?.0)?,
-            id if id >= TOOL => {
-                let exe = elevated::system32(TOOLS.get(id - TOOL)?.3);
-                crow_win32::shell::run(&exe, "")
+    fn click(&mut self, id: usize, win: Win) -> Note {
+        let note = match id {
+            POINTERS => {
+                crate::go(win, crate::SEC_POINTERS);
+                None
             }
-            id => access::set_text_scale(*SIZES.get(id.checked_sub(SIZE)?)?),
+            VOICES => {
+                crate::go(win, crate::SEC_SPEECH);
+                None
+            }
+            NARRATE => {
+                let exe = elevated::system32("narrator.exe");
+                said(crow_win32::shell::run(&exe, ""))
+            }
+            MAGNIFIER => crate::open_ours("crowshell-magnifier.exe"),
+            KEYBOARD => crate::open_ours("crowshell-osk.exe"),
+            CHARACTERS => crate::open_ours("crowshell-charmap.exe"),
+            id => self.pick(id).flatten(),
         };
         self.refresh();
-        r.err()
-            .map(|e| (format!("It didn't work: {}", e.message()), true))
+        note
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_do_not_run_into_each_other() {
+        assert!(SIZE + SIZES.len() <= THEME);
+        assert!(THEME + 1 + CONTRAST.len() <= KIND);
+        assert!(KIND + Colors::ALL.len() <= STRENGTH);
+        assert!(SWITCH + ALL.len() <= FLAG);
+        for k in HELPERS {
+            assert!(options(k).len() < EACH);
+            // Each option is listed once.
+            let mut bits: Vec<u32> = options(k).iter().map(|o| o.0).collect();
+            bits.sort();
+            bits.dedup();
+            assert_eq!(bits.len(), options(k).len());
+            assert!(!bits.contains(&bit::ON));
+        }
+    }
+
+    #[test]
+    fn the_nearest_choice_is_marked() {
+        assert_eq!(nearest(&SPEEDS, Some(90)), Some(80));
+        assert_eq!(nearest(&WAITS, Some(1000)), Some(1000));
+        assert_eq!(nearest(&WAITS, None), None);
+        assert_eq!(seconds(500), "0.5 s");
+        assert_eq!(seconds(2000), "2 s");
+    }
+
+    #[test]
+    fn the_page_shows_without_a_window() {
+        let mut p = AccessPage::new(None);
+        for open in [None, Some(Keys::Filter), Some(Keys::Mouse)] {
+            p.open = open;
+            let groups = p.groups();
+            assert_eq!(groups.len(), 5);
+            assert!(groups.iter().all(|g| !g.rows.is_empty()));
+        }
     }
 }

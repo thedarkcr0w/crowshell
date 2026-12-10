@@ -4,8 +4,8 @@ use crate::{
     SEC_ABOUT, SEC_ACCESS, SEC_ACCOUNT, SEC_APPS, SEC_BACKGROUND, SEC_BLUETOOTH, SEC_DEFAULTS,
     SEC_DISPLAY, SEC_DOCK, SEC_FONTS, SEC_GLASS, SEC_INPUT, SEC_LIGHTING, SEC_NETWORK, SEC_NIGHT,
     SEC_NOTES, SEC_PERSONAL, SEC_POINTERS, SEC_POWER, SEC_PRINTERS, SEC_PRIVACY, SEC_REGION,
-    SEC_SAVER, SEC_SOUND, SEC_SOUNDS, SEC_STARTUP, SEC_STORAGE, SEC_SYSTEM, SEC_THEMES, SEC_TIME,
-    SEC_UPDATE, SEC_VPN, SEC_WIFI, SECTIONS,
+    SEC_SAVER, SEC_SOUND, SEC_SOUNDS, SEC_SPEECH, SEC_STARTUP, SEC_STORAGE, SEC_SYSTEM, SEC_THEMES,
+    SEC_TIME, SEC_UPDATE, SEC_VPN, SEC_WIFI, SECTIONS,
 };
 // The pages about people and security.
 use crate::{SEC_DEFENDER, SEC_ENCRYPTION, SEC_PASSWORDS, SEC_PERMISSIONS, SEC_USERS};
@@ -104,6 +104,16 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Magnifier", "zoom larger screen", SEC_ACCESS),
     ("Narrator", "screen reader speak read aloud", SEC_ACCESS),
     ("On-screen keyboard", "touch type mouse osk", SEC_ACCESS),
+    ("Mouse Keys", "number pad move pointer keyboard", SEC_ACCESS),
+    ("Contrast themes", "high contrast aquatic desert dusk", SEC_ACCESS),
+    ("Color filter", "grayscale inverted color blind red green blue yellow daltonism", SEC_ACCESS),
+    ("Text cursor", "caret thick width blink", SEC_ACCESS),
+    ("Focus border", "frame keyboard visible", SEC_ACCESS),
+    ("Flash instead of a sound", "visual bell sound sentry deaf hearing captions", SEC_ACCESS),
+    ("Print Screen", "screenshot key snipping", SEC_ACCESS),
+    ("Character map", "special characters symbols charmap", SEC_ACCESS),
+    ("Voices", "text to speech read aloud narrator david zira", SEC_SPEECH),
+    ("Speech recognition", "dictation voice typing languages", SEC_SPEECH),
     ("Your account", "user profile name picture", SEC_ACCOUNT),
     ("Change password", "sign-in options pin hello", SEC_ACCOUNT),
     ("Lock, switch user or sign out", "log off logout wake password", SEC_ACCOUNT),

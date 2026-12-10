@@ -500,8 +500,8 @@ impl Model {
             SEC_GLASS => Some(Box::new(glass_page::GlassPage::new(r).ok()?)),
             SEC_LIGHTING => Some(Box::new(lighting_page::LightingPage::new(r).ok()?)),
             SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r, win).ok()?)),
-            SEC_ACCESS => list(r, access_page::AccessPage::new()),
             SEC_ACCOUNT => list(r, account_page::AccountPage::new(win)),
+            SEC_ACCESS => list(r, access_page::AccessPage::new(win)),
             SEC_TIME => list(r, time_page::TimePage::new(win)),
             SEC_REGION => list(r, region_page::RegionPage::new()),
             SEC_PRIVACY => list(r, privacy_page::PrivacyPage::new(win)),
@@ -1823,6 +1823,10 @@ fn section_by_name(name: &str) -> Option<usize> {
 
 /// Starts one of CrowShell's programs, next to this one.
 fn open_ours(exe: &str) -> page::Note {
+    open_ours_with(exe, "")
+}
+
+fn open_ours_with(exe: &str, args: &str) -> page::Note {
     let path = std::env::current_exe()
         .ok()
         .and_then(|p| Some(p.parent()?.join(exe)))
@@ -1830,7 +1834,7 @@ fn open_ours(exe: &str) -> page::Note {
     let Some(path) = path else {
         return Some((format!("{exe} is not next to Settings."), true));
     };
-    crow_win32::shell::run(&path.to_string_lossy(), "")
+    crow_win32::shell::run(&path.to_string_lossy(), args)
         .err()
         .map(|e| (format!("Can't start it: {}", e.message()), true))
 }

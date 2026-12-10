@@ -656,8 +656,8 @@ impl Engine {
             return;
         }
         match self.hook.take() {
-            // SAFETY: the hook was set by this thread and is unhooked once.
             Some(h) => {
+                // SAFETY: the hook was set by this thread and is unhooked once.
                 let _ = unsafe { UnhookWinEvent(h) };
                 self.caret = None;
             }
@@ -777,6 +777,28 @@ mod tests {
         }
         assert_eq!(z, 4.0);
         assert_eq!(glide(4.0, 4.0, Duration::from_millis(16)), 4.0);
+    }
+
+    /// Makes the windows the magnifier needs without showing any of them; the screen stays
+    /// as it is.
+    #[test]
+    #[ignore]
+    fn makes_a_lens() {
+        // SAFETY: plain calls, paired; the windows are made and destroyed by this thread.
+        unsafe {
+            assert!(MagInitialize().as_bool());
+            let l = Glass::new(Lens {
+                width: 300,
+                height: 200,
+                round: true,
+            });
+            let h = l.as_ref().map(|l| l.control.is_invalid());
+            assert_eq!(h.ok(), Some(false));
+            drop(l);
+            let ear = ear().unwrap();
+            let _ = DestroyWindow(ear);
+            let _ = MagUninitialize();
+        }
     }
 
     #[test]
