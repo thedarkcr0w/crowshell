@@ -76,6 +76,16 @@ impl Kind {
         }
     }
 
+    /// Where it is in the gallery.
+    pub fn group(self) -> &'static str {
+        match self {
+            Kind::Calendar | Kind::Clock => "Time",
+            Kind::Playing | Kind::Slides => "Music and pictures",
+            Kind::Meter | Kind::Drives | Kind::Bin => "This PC",
+            Kind::Note | Kind::Puzzle => "Notes and play",
+        }
+    }
+
     pub fn about(self) -> &'static str {
         match self {
             Kind::Calendar => "Today, and the month behind it.",

@@ -22,7 +22,10 @@ pub const SIZE: (f32, f32) = (820.0, 704.0);
 const BAR: f32 = 48.0;
 const PAD: f32 = 24.0;
 const GAP: f32 = 12.0;
-const GRID_Y: f32 = 100.0;
+const GRID_Y: f32 = 138.0;
+/// The kinds to choose from, above the grid.
+const CHIPS_Y: f32 = 94.0;
+const CHIP_H: f32 = 30.0;
 const FOOT: f32 = 68.0;
 const TILE_W: f32 = 178.0;
 const TILE_H: f32 = 164.0;
@@ -35,6 +38,9 @@ pub struct Gallery {
     opaque: bool,
     samples: Vec<(Kind, Box<dyn Gadget>)>,
     query: String,
+    /// The kinds there are ([`Kind::group`]), and which is shown; all of them at first.
+    groups: Vec<&'static str>,
+    group: Option<usize>,
     /// Which of those shown.
     selected: usize,
     hover: Option<Hit>,
@@ -52,6 +58,8 @@ pub struct Gallery {
 enum Hit {
     Tile(usize),
     Add,
+    /// A kind, or all of them.
+    Chip(Option<usize>),
 }
 
 /// The gadget under the mouse while it is dragged.
@@ -109,13 +117,24 @@ impl Ghost {
     }
 }
 
+/// The text of the kinds.
+fn chip() -> Type {
+    Type::text(12.5)
+}
+
 impl Gallery {
     pub fn new() -> crow_render::Result<Self> {
         let kit = Kit::new()?;
-        let samples = Kind::ALL
+        let samples: Vec<(Kind, Box<dyn Gadget>)> = Kind::ALL
             .into_iter()
             .map(|k| (k, k.sample(&kit, &Opts::default())))
             .collect();
+        let mut groups = Vec::new();
+        for (k, _) in &samples {
+            if !groups.contains(&k.group()) {
+                groups.push(k.group());
+            }
+        }
         Ok(Self {
             caption: Caption::new(&kit.r, BAR)?,
             kit,
@@ -123,6 +142,8 @@ impl Gallery {
             opaque: true,
             samples,
             query: String::new(),
+            groups,
+            group: None,
             selected: 0,
             hover: None,
             scroll: 0.0,
@@ -140,9 +161,11 @@ impl Gallery {
         (0..self.samples.len())
             .filter(|i| {
                 let k = self.samples[*i].0;
-                q.is_empty()
-                    || k.name().to_lowercase().contains(&q)
-                    || k.about().to_lowercase().contains(&q)
+                // What is typed is looked for among all of them.
+                if q.is_empty() {
+                    return self.group.is_none_or(|g| self.groups[g] == k.group());
+                }
+                k.name().to_lowercase().contains(&q) || k.about().to_lowercase().contains(&q)
             })
             .collect()
     }
@@ -175,6 +198,21 @@ impl Gallery {
             .collect()
     }
 
+    /// What to choose a kind by.
+    fn chips(&self) -> Vec<(Option<usize>, &'static str, Rect)> {
+        let mut x = PAD;
+        let names = self.groups.iter().enumerate();
+        core::iter::once((None, "All"))
+            .chain(names.map(|(i, n)| (Some(i), *n)))
+            .map(|(i, name)| {
+                let w = self.kit.measure(name, chip()) + 28.0;
+                let r = Rect::new(x, CHIPS_Y, w, CHIP_H);
+                x += w + 8.0;
+                (i, name, r)
+            })
+            .collect()
+    }
+
     fn add_button(size: (f32, f32)) -> Rect {
         Rect::new(size.0 - PAD - 108.0, size.1 - FOOT + 18.0, 108.0, 34.0)
     }
@@ -182,6 +220,9 @@ impl Gallery {
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
         if Self::add_button(size).contains(x, y) {
             return Some(Hit::Add);
+        }
+        if let Some((i, ..)) = self.chips().iter().find(|(.., r)| r.contains(x, y)) {
+            return Some(Hit::Chip(*i));
         }
         if !Self::grid(size).contains(x, y) {
             return None;
@@ -223,6 +264,17 @@ impl Gallery {
             kit.text(c, &self.query, t, tr, TEXT);
             let x = kit.measure(&self.query, t).min(tr.w);
             c.fill_rect(Rect::new(tr.x + x + 1.0, f.y + 9.0, 1.5, 16.0), ACCENT);
+        }
+        for (i, name, r) in self.chips() {
+            let on = self.group == i && self.query.trim().is_empty();
+            let back = match on {
+                true => SELECTED,
+                false if self.hover == Some(Hit::Chip(i)) => CARD_HOVER,
+                false => CARD,
+            };
+            c.fill_round_rect(r, CHIP_H / 2.0, back);
+            c.stroke_round_rect(r.inset(0.5, 0.5), CHIP_H / 2.0 - 0.5, BORDER, 1.0);
+            kit.text(c, name, chip().center(), r, if on { TEXT } else { MUTED });
         }
         let tiles = self.tiles(size);
         c.clip(Self::grid(size), |c| {
@@ -462,6 +514,12 @@ impl WindowHandler for Gallery {
                         }
                     }
                     Some(Hit::Add) => self.add(win, self.selected, None),
+                    Some(Hit::Chip(i)) => {
+                        self.group = i;
+                        self.query.clear();
+                        self.scroll = 0.0;
+                        self.select(win, 0);
+                    }
                     None => {}
                 }
             }
@@ -490,7 +548,7 @@ impl WindowHandler for Gallery {
                 match self.hit(Self::size(win), x, y) {
                     Some(Hit::Tile(at)) => self.add(win, at, None),
                     Some(Hit::Add) => self.add(win, self.selected, None),
-                    None => {}
+                    Some(Hit::Chip(_)) | None => {}
                 }
             }
             WM_MOUSEWHEEL => {
