@@ -2068,8 +2068,14 @@ impl WindowHandler for Launcher {
                     return Some(0);
                 }
                 let hit = self.model.tile_at(x, y);
-                if hit.is_some() && hit == self.pressed.take() {
-                    self.launch(win, hit.unwrap_or(0));
+                let same = hit.is_some() && hit == self.pressed.take();
+                if let Some(i) = hit.filter(|_| same) {
+                    // As with Enter.
+                    if key_down(VK_CONTROL) && key_down(VK_SHIFT) {
+                        self.launch_as_admin(win, i);
+                    } else {
+                        self.launch(win, i);
+                    }
                 }
                 Some(0)
             }

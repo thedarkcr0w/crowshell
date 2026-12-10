@@ -565,6 +565,8 @@ struct App {
     tray_apps: Vec<crow_win32::tray::TrayApp>,
     /// Windows hidden in the tray, the last ones in the panel.
     tray_windows: Vec<Hwnd>,
+    /// Drives to take out, after those ([`App::ejectable`]).
+    tray_drives: Vec<usize>,
     /// The tray host (setting `dock.tray_host`, off by default; ADR-0004).
     tray_host: Option<crow_win32::trayhost::TrayHost>,
     /// The Windows key hook (setting `dock.win_key`).
@@ -749,6 +751,7 @@ impl App {
             tray_panel: None,
             tray_apps: Vec::new(),
             tray_windows: Vec::new(),
+            tray_drives: Vec::new(),
             tray_host: None,
             win_key: None,
             tray_hosted: Vec::new(),
@@ -1585,6 +1588,15 @@ impl App {
                     .and_then(|i| self.dock.renderer.image_from_icon(&i).ok()),
             }
         }));
+        let drives = self.ejectable();
+        apps.extend(drives.iter().map(|(_, name)| {
+            tray_panel::App {
+                name: dock::utf16(name),
+                icon: crow_win32::icon::file_icon_sized("hotplug.dll", px)
+                    .and_then(|i| self.dock.renderer.image_from_icon(&i).ok()),
+            }
+        }));
+        self.tray_drives = drives.into_iter().map(|d| d.0).collect();
         *mailbox.borrow_mut() = Some(tray_panel::Request {
             apps,
             spot,
@@ -1682,6 +1694,17 @@ impl App {
             .and_then(|w| self.tray_windows.get(w).copied())
         {
             self.bring_back(h);
+            if let Some((w, _, _)) = &self.tray_panel {
+                w.win().post(tray_panel::HIDE, 0, 0);
+            }
+            return;
+        }
+        if let Some(drive) = i
+            .checked_sub(self.tray_apps.len() + self.tray_windows.len())
+            .and_then(|d| self.tray_drives.get(d).copied())
+            .filter(|_| !right)
+        {
+            self.eject_pick(win, drive);
             if let Some((w, _, _)) = &self.tray_panel {
                 w.win().post(tray_panel::HIDE, 0, 0);
             }
