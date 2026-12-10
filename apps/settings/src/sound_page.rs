@@ -1,15 +1,18 @@
-//! Settings > Sound: output and input devices (default marked) and the apps playing on the
-//! default output, each with a level slider and mute. Read when the page opens and when the
-//! window is activated; changes apply at once.
+//! Settings > Sound: output and input devices (default marked) and the apps playing, each with
+//! a level slider and mute. Read when the page opens and when the window is activated; changes
+//! apply at once. Below them, what else there is to set ([`crate::sound_more`]).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextStyle};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER};
-use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, GREEN, MUTED, TEXT};
+use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, GREEN, MUTED, RED, TEXT};
+use crow_win32::Win;
 use crow_win32::sound::{self, AppSession, Device};
 
-use crate::page::Act;
+use crate::page::{Act, ListPage, Note, Page, icon as icon_of};
+use crate::sound_more::More;
 
 const ROW_H: f32 = 56.0;
 const HEAD_H: f32 = 40.0;
@@ -17,7 +20,7 @@ const GAP: f32 = 6.0;
 const LINKS_H: f32 = 52.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Hit {
+enum Hit {
     /// Slider of a row, with the level at the click.
     Level(usize, u32),
     Mute(usize),
@@ -26,12 +29,41 @@ pub enum Hit {
     MakeDefault(usize),
     /// "Use for calls" on a device row.
     Calls(usize),
+    /// Something below.
+    More(usize),
 }
 
-pub const LINKS: [(&str, Act); 3] = [
-    ("Format, balance and enhancements", Act::Panel("mmsys.cpl")),
-    ("Microphones", Act::Panel("mmsys.cpl,,1")),
+const MORE: usize = 100_000;
+
+impl Hit {
+    /// As a page's number of it; the levels are dragged instead.
+    fn code(self) -> usize {
+        match self {
+            Hit::Level(i, _) => i,
+            Hit::Mute(i) => 1000 + i,
+            Hit::Link(i) => 2000 + i,
+            Hit::MakeDefault(i) => 3000 + i,
+            Hit::Calls(i) => 4000 + i,
+            Hit::More(i) => MORE + i,
+        }
+    }
+
+    fn of(code: usize) -> Option<Self> {
+        Some(match (code / 1000, code % 1000) {
+            _ if code >= MORE => Hit::More(code - MORE),
+            (1, i) => Hit::Mute(i),
+            (2, i) => Hit::Link(i),
+            (3, i) => Hit::MakeDefault(i),
+            (4, i) => Hit::Calls(i),
+            _ => return None,
+        })
+    }
+}
+
+const LINKS: [(&str, Act); 3] = [
     ("Sounds of events", Act::Go(crate::SEC_SOUNDS)),
+    ("Notifications", Act::Go(crate::SEC_NOTES)),
+    ("Who may use a microphone", Act::Go(crate::SEC_PERMISSIONS)),
 ];
 
 enum Line {
@@ -53,8 +85,13 @@ struct Styles {
 pub struct SoundPage {
     devices: Vec<Device>,
     apps: Vec<AppSession>,
-    pub error: Option<String>,
+    error: Option<String>,
     st: Styles,
+    more: ListPage<More>,
+    /// The app icons seen so far.
+    icons: RefCell<HashMap<String, Option<Image>>>,
+    /// The row whose level is dragged.
+    dragged: Option<usize>,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -62,7 +99,7 @@ fn utf16(s: &str) -> Vec<u16> {
 }
 
 impl SoundPage {
-    pub fn new(r: &Renderer) -> crow_render::Result<Self> {
+    pub fn new(r: &Renderer, win: Option<Win>) -> crow_render::Result<Self> {
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         let mut p = Self {
             devices: Vec::new(),
@@ -76,12 +113,15 @@ impl SoundPage {
                 glyph: r.text_style(FONT_ICONS, 16.0, N, Align::Center)?,
                 link: r.text_style(FONT, 12.0, S, Align::Center)?,
             },
+            more: ListPage::new(r, More::new(win))?,
+            icons: Default::default(),
+            dragged: None,
         };
-        p.refresh();
+        p.read();
         Ok(p)
     }
 
-    pub fn refresh(&mut self) {
+    fn read(&mut self) {
         match sound::devices() {
             Ok(d) => {
                 self.devices = d;
@@ -125,8 +165,13 @@ impl SoundPage {
         }
     }
 
-    pub fn content_height(&self) -> f32 {
-        self.lines().iter().map(Self::line_h).sum::<f32>() + LINKS_H + 16.0
+    fn lines_height(&self) -> f32 {
+        self.lines().iter().map(Self::line_h).sum::<f32>()
+    }
+
+    /// Where what is below begins.
+    fn below(&self, area: Rect) -> Rect {
+        Rect::new(area.x, area.y + self.lines_height() + 8.0, area.w, area.h)
     }
 
     /// (row index for hits, rect) of rows with controls, in content coordinates.
@@ -164,7 +209,8 @@ impl SoundPage {
     }
 
     fn links(&self, area: Rect) -> Vec<Rect> {
-        let y = area.y + self.lines().iter().map(Self::line_h).sum::<f32>() + 8.0;
+        let below = self.below(area);
+        let y = below.y + self.more.height(below);
         let w = (area.w - 2.0 * 8.0) / 3.0;
         (0..LINKS.len())
             .map(|i| Rect::new(area.x + i as f32 * (w + 8.0), y, w, 40.0))
@@ -172,7 +218,7 @@ impl SoundPage {
     }
 
     /// `area` is in content coordinates (already shifted by the scroll).
-    pub fn hit(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
+    fn find(&self, area: Rect, x: f32, y: f32) -> Option<Hit> {
         for (i, r) in self.rows(area) {
             let s = Self::slider(r);
             if Rect::new(s.x - 8.0, r.y, s.w + 16.0, r.h).contains(x, y) {
@@ -200,10 +246,21 @@ impl SoundPage {
             .iter()
             .position(|r| r.contains(x, y))
             .map(Hit::Link)
+            .or_else(|| self.more.hit(self.below(area), x, y).map(Hit::More))
+    }
+
+    /// Drags the level of a row to `x`.
+    fn drag_to(&mut self, area: Rect, x: f32) -> Note {
+        let i = self.dragged?;
+        let r = self.rows(area).into_iter().find(|r| r.0 == i)?.1;
+        let s = Self::slider(r);
+        let level = ((x - s.x) / s.w).clamp(0.0, 1.0);
+        self.apply(Hit::Level(i, (level * 100.0).round() as u32))
+            .map(|m| (m, true))
     }
 
     /// Applies a slider or mute click. Returns a message on failure.
-    pub fn apply(&mut self, hit: Hit) -> Option<String> {
+    fn apply(&mut self, hit: Hit) -> Option<String> {
         let lines = self.lines();
         let r = match hit {
             Hit::Level(i, pct) => match lines.get(i) {
@@ -239,7 +296,7 @@ impl SoundPage {
                 Some(Line::Device(d)) => {
                     let id = self.devices[*d].id.clone();
                     let r = sound::set_default(&id);
-                    self.refresh();
+                    self.read();
                     r
                 }
                 _ => Ok(()),
@@ -247,28 +304,18 @@ impl SoundPage {
             Hit::Calls(i) => match lines.get(i) {
                 Some(Line::Device(d)) => {
                     let r = sound::set_default_for_calls(&self.devices[*d].id);
-                    self.refresh();
+                    self.read();
                     r
                 }
                 _ => Ok(()),
             },
-            Hit::Link(_) => Ok(()), // `main` goes there
+            Hit::Link(_) | Hit::More(_) => Ok(()),
         };
         r.err().map(|e| format!("Can't change it: {}", e.message()))
     }
 
-    /// App icon paths of the mixer rows, to load.
-    pub fn icon_paths(&self) -> Vec<String> {
-        self.apps.iter().filter_map(|a| a.exe.clone()).collect()
-    }
-
-    pub fn draw(
-        &self,
-        c: &mut Canvas<'_>,
-        area: Rect,
-        hover: Option<Hit>,
-        icons: &HashMap<String, Option<Image>>,
-    ) {
+    fn draw_lines(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, hover: Option<Hit>) {
+        let mut icons = self.icons.borrow_mut();
         let mut y = area.y;
         for (i, l) in self.lines().iter().enumerate() {
             let h = Self::line_h(l);
@@ -316,11 +363,10 @@ impl SoundPage {
                 }
                 Line::App(a) => {
                     let a = &self.apps[*a];
-                    let icon = a
-                        .exe
-                        .as_ref()
-                        .and_then(|e| icons.get(&e.to_lowercase()))
-                        .and_then(|o| o.as_ref());
+                    let icon = a.exe.as_ref().and_then(|e| {
+                        let icon = icons.entry(e.to_lowercase());
+                        icon.or_insert_with(|| icon_of(r, e)).as_ref()
+                    });
                     let sub = if a.active { "Playing" } else { "" };
                     self.draw_row(
                         c,
@@ -465,4 +511,123 @@ impl SoundPage {
 enum RowIcon<'a> {
     Image(&'a Image),
     Glyph(&'a str),
+}
+
+impl Page for SoundPage {
+    fn refresh(&mut self) {
+        self.read();
+        self.more.refresh();
+    }
+
+    fn woke(&mut self) -> Note {
+        self.more.woke()
+    }
+
+    fn height(&self, area: Rect) -> f32 {
+        let below = self.below(area);
+        below.y - area.y + self.more.height(below) + LINKS_H
+    }
+
+    fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
+        self.find(area, x, y).map(Hit::code)
+    }
+
+    fn click(&mut self, hit: usize, win: Win) -> Note {
+        match Hit::of(hit)? {
+            Hit::Link(i) => LINKS[i].1.run(win),
+            Hit::More(h) => self.more.click(h, win),
+            h => self.apply(h).map(|m| (m, true)),
+        }
+    }
+
+    fn typed(&mut self, c: char) -> Option<Note> {
+        self.more.typed(c)
+    }
+
+    fn pasted(&mut self, text: &str) {
+        self.more.pasted(text);
+    }
+
+    fn window(&mut self, win: Win) {
+        self.more.window(win);
+    }
+
+    fn settle(&mut self) {
+        self.more.settle();
+        // CROWSHELL_SNAPSHOT_OPEN=3: the fourth device's rows.
+        let open = std::env::var("CROWSHELL_SNAPSHOT_OPEN").ok();
+        if let Some(i) = open.and_then(|v| v.parse().ok()) {
+            self.more.source.toggle(i);
+            self.more.settle();
+        }
+    }
+
+    fn tick(&mut self) -> Note {
+        self.more.tick()
+    }
+
+    fn ticking(&self) -> bool {
+        self.more.ticking()
+    }
+
+    fn press(&mut self, area: Rect, x: f32, y: f32) -> bool {
+        match self.find(area, x, y) {
+            Some(Hit::Level(i, _)) => {
+                self.dragged = Some(i);
+                let _ = self.drag_to(area, x);
+                true
+            }
+            Some(Hit::More(_)) => self.more.press(self.below(area), x, y),
+            _ => false,
+        }
+    }
+
+    fn drag(&mut self, area: Rect, x: f32, y: f32) {
+        match self.dragged {
+            Some(_) => drop(self.drag_to(area, x)),
+            None => self.more.drag(self.below(area), x, y),
+        }
+    }
+
+    fn release(&mut self) -> Note {
+        match self.dragged.take() {
+            Some(_) => {
+                self.more.refresh();
+                None
+            }
+            None => {
+                let note = self.more.release();
+                self.read();
+                note
+            }
+        }
+    }
+
+    fn minimized(&self) {
+        self.more.minimized();
+        self.icons.borrow().values().flatten().for_each(Image::release);
+    }
+
+    fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {
+        self.draw_lines(c, r, area, hover.and_then(Hit::of));
+        if let Some(e) = &self.error {
+            let at = Rect::new(area.x + 4.0, area.y + HEAD_H - 14.0, area.w, 20.0);
+            c.text(&utf16(e), &self.st.sub, at, RED);
+        }
+        let below = hover.and_then(|h| h.checked_sub(MORE));
+        self.more.draw(c, r, self.below(area), view, below);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hits_have_numbers() {
+        for h in [Hit::Mute(3), Hit::Link(1), Hit::MakeDefault(0), Hit::Calls(12), Hit::More(0)] {
+            assert_eq!(Hit::of(h.code()), Some(h));
+        }
+        assert_eq!(Hit::of(Hit::Level(5, 40).code()), None);
+    }
 }

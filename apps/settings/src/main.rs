@@ -112,6 +112,7 @@ mod remote_page;
 mod saver_page;
 mod search;
 mod sharing_page;
+mod sound_more;
 mod sound_page;
 mod sounds_page;
 mod speech_page;
@@ -264,9 +265,9 @@ const SEC_ENCRYPTION: usize = 49;
 const SEC_SPEECH: usize = 50;
 const SEC_HOME: usize = 51;
 const TIMER_DISARM: usize = 1;
-/// One second of the display page's "Keep these display settings?" countdown; runs only while
-/// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
-const TIMER_REVERT: usize = 2;
+/// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
+/// a microphone's level. Set by the page, killed as soon as no page needs it.
+const TIMER_PAGE: usize = 2;
 /// Content starts below the page title.
 const PAGE_Y: f32 = 92.0;
 
@@ -275,8 +276,6 @@ enum Hit {
     Nav(usize),
     System(system::Hit),
     Table(table::Hit),
-    Sound(sound_page::Hit),
-    Screen(display_page::Hit),
     Input(input_page::Hit),
     Storage(storage_page::Hit),
     Personal(personal_page::Hit),
@@ -314,9 +313,7 @@ struct Model {
     query: String,
     copied: bool,
     icons: HashMap<String, Option<Image>>,
-    sound: Option<sound_page::SoundPage>,
     personal: Option<personal_page::PersonalPage>,
-    display: Option<display_page::DisplayPage>,
     input: Option<input_page::InputPage>,
     storage: Option<storage_page::StoragePage>,
     /// The open section, when it is one of the simpler pages.
@@ -363,9 +360,7 @@ impl Model {
             query: String::new(),
             copied: false,
             icons: HashMap::new(),
-            sound: None,
             personal: None,
-            display: None,
             input: None,
             storage: None,
             page: None,
@@ -400,12 +395,6 @@ impl Model {
         self.note = None;
         self.copied = false;
         self.scroll = 0.0;
-        if i == SEC_SOUND {
-            match &mut self.sound {
-                Some(p) => p.refresh(),
-                None => self.sound = sound_page::SoundPage::new(&self.renderer).ok(),
-            }
-        }
         if i == SEC_PERSONAL {
             match &mut self.personal {
                 Some(p) => p.refresh(),
@@ -443,12 +432,6 @@ impl Model {
                 None => self.input = input_page::InputPage::new(&self.renderer).ok(),
             }
         }
-        if i == SEC_DISPLAY {
-            match &mut self.display {
-                Some(p) => p.refresh(),
-                None => self.display = display_page::DisplayPage::new(&self.renderer).ok(),
-            }
-        }
         if i == SEC_SYSTEM && self.system.is_none() {
             self.system = system::SystemPage::new(&self.renderer).ok();
         }
@@ -476,6 +459,18 @@ impl Model {
         self.note = note.or(self.note.take());
     }
 
+    /// Lets pages go on with what moves by itself; whether one still does.
+    fn tick(&mut self) -> bool {
+        let mut on = false;
+        for (_, p) in self.page.iter_mut().chain(&mut self.kept) {
+            let note = p.tick();
+            self.note = note.or(self.note.take());
+            on |= p.ticking();
+        }
+        self.kept.retain(|(_, p)| p.busy());
+        on
+    }
+
     fn make_page(&self, section: usize) -> Option<Box<dyn page::Page>> {
         fn list<S: page::Source + 'static>(r: &Renderer, s: S) -> Option<Box<dyn page::Page>> {
             Some(Box::new(page::ListPage::new(r, s).ok()?))
@@ -488,6 +483,8 @@ impl Model {
             SEC_NIGHT => list(r, lists::Night),
             SEC_STARTUP => list(r, startup_page::StartupPage::new(win)),
             SEC_DEFAULTS => list(r, defaults_page::DefaultsPage::new()),
+            SEC_DISPLAY => None,
+            SEC_SOUND => Some(Box::new(sound_page::SoundPage::new(r, win).ok()?)),
             SEC_SOUNDS => list(r, sounds_page::SoundsPage::new(win)),
             SEC_NOTES => list(r, notes_page::NotesPage::new(win)),
             SEC_BLUETOOTH => list(r, bluetooth_page::BluetoothPage::new(win)),
@@ -552,11 +549,6 @@ impl Model {
         }
         match self.section {
             SEC_SYSTEM => self.system.as_ref().map_or(0.0, |p| p.content_height(area)),
-            SEC_SOUND => self.sound.as_ref().map_or(0.0, |p| p.content_height()),
-            SEC_DISPLAY => self
-                .display
-                .as_ref()
-                .map_or(0.0, |p| p.content_height(area)),
             SEC_INPUT => self.input.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_STORAGE => self
                 .storage
@@ -673,13 +665,12 @@ impl Model {
     fn ensure_icons(&mut self, size: (f32, f32), d: u32) {
         let area = self.page_area(size);
         let px = dpi::to_px(20.0, d).max(16) as u32;
-        let paths: Vec<String> = match (self.section, &self.apps, &self.sound) {
-            (SEC_APPS, Some(a), _) => a
+        let paths: Vec<String> = match (self.section, &self.apps) {
+            (SEC_APPS, Some(a)) => a
                 .table
                 .visible(area)
                 .filter_map(|r| r.icon.clone())
                 .collect(),
-            (SEC_SOUND, _, Some(s)) => s.icon_paths(),
             _ => return,
         };
         for p in paths {
@@ -762,7 +753,7 @@ impl Model {
             _ if !self.page_area(size).contains(x, y)
                 && matches!(
                     self.section,
-                    SEC_SYSTEM | SEC_DISPLAY | SEC_SOUND | SEC_INPUT | SEC_STORAGE | SEC_PERSONAL
+                    SEC_SYSTEM | SEC_INPUT | SEC_STORAGE | SEC_PERSONAL
                 ) =>
             {
                 None
@@ -772,11 +763,6 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::System),
-            SEC_SOUND => self
-                .sound
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Sound),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -792,11 +778,6 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Input),
-            SEC_DISPLAY => self
-                .display
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), self.page_area(size), x, y))
-                .map(Hit::Screen),
             SEC_APPS => self.apps.as_ref().and_then(|a| {
                 a.table
                     .hit(self.page_area(size), self.apps_pane().as_ref(), x, y)
@@ -840,30 +821,12 @@ impl Model {
                 }
                 true
             }
-            Hit::Sound(sound_page::Hit::Link(i)) => {
-                self.note = sound_page::LINKS[i].1.run(win);
-                true
-            }
             Hit::Storage(storage_page::Hit::Link(i)) => {
                 self.note = storage_page::LINKS[i].1.run(win);
                 true
             }
             Hit::Input(input_page::Hit::Link(i)) => {
                 self.note = input_page::LINKS[i].1.run(win);
-                true
-            }
-            Hit::Screen(display_page::Hit::Link(i)) => {
-                self.note = display_page::LINKS[i].1.run(win);
-                true
-            }
-            Hit::Screen(display_page::Hit::Scale) => {
-                go(win, SEC_ACCESS);
-                true
-            }
-            Hit::Sound(h) => {
-                if let Some(p) = &mut self.sound {
-                    self.note = p.apply(h).map(|m| (m, true));
-                }
                 true
             }
             Hit::Storage(h) => {
@@ -880,17 +843,6 @@ impl Model {
             Hit::Input(h) => {
                 if let Some(p) = &mut self.input {
                     self.note = p.apply(h);
-                }
-                true
-            }
-            Hit::Screen(h) => {
-                if let Some(p) = &mut self.display {
-                    self.note = p.apply(h);
-                    if p.counting() {
-                        win.set_timer(TIMER_REVERT, 1000);
-                    } else {
-                        win.kill_timer(TIMER_REVERT);
-                    }
                 }
                 true
             }
@@ -1086,26 +1038,6 @@ impl Model {
                     });
                 }
             }
-            SEC_SOUND => {
-                if let Some(p) = &self.sound {
-                    let hover = match self.hover {
-                        Some(Hit::Sound(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| {
-                        p.draw(c, area, hover, &self.icons)
-                    });
-                    if let (Some(e), None) = (&p.error, &self.note) {
-                        c.text(
-                            &utf16(e),
-                            &self.st.row_sub,
-                            Rect::new(x, h - 40.0, w - x - PAD, 30.0),
-                            RED,
-                        );
-                    }
-                }
-            }
             SEC_PERSONAL => {
                 if let Some(p) = &self.personal {
                     let hover = match self.hover {
@@ -1134,16 +1066,6 @@ impl Model {
                     };
                     let area = self.scrolled_area(size);
                     c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_DISPLAY => {
-                if let Some(p) = &self.display {
-                    let hover = match self.hover {
-                        Some(Hit::Screen(h)) => Some(h),
-                        _ => None,
-                    };
-                    let (area, fixed) = (self.scrolled_area(size), self.page_area(size));
-                    c.clip(fixed, |c| p.draw(c, area, fixed, hover));
                 }
             }
             SEC_APPS => {
@@ -1407,10 +1329,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_DISPLAYCHANGE => {
-                if let Some((SEC_DOCK, p)) = &mut self.model.page {
-                    p.refresh();
-                }
-                if let Some(p) = &mut self.model.display {
+                if let Some((SEC_DOCK | SEC_DISPLAY, p)) = &mut self.model.page {
                     p.refresh();
                 }
                 win.invalidate();
@@ -1426,13 +1345,6 @@ impl WindowHandler for App {
                 let hit = self
                     .model
                     .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d));
-                // Dragging a sound slider (left button held).
-                if m.wparam & 0x1 != 0
-                    && let Some(Hit::Sound(h @ sound_page::Hit::Level(..))) = hit
-                {
-                    self.model.apply(win, Hit::Sound(h));
-                    win.invalidate();
-                }
                 if m.wparam & 0x1 != 0
                     && let Some(Hit::Input(h @ input_page::Hit::Slider(..))) = hit
                     && let Some(p) = &mut self.model.input
@@ -1494,16 +1406,9 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
-            WM_TIMER if m.wparam == TIMER_REVERT => {
-                if let Some(p) = &mut self.model.display {
-                    if let Some(note) = p.tick() {
-                        self.model.note = Some(note);
-                    }
-                    if !p.counting() {
-                        win.kill_timer(TIMER_REVERT);
-                    }
-                } else {
-                    win.kill_timer(TIMER_REVERT);
+            WM_TIMER if m.wparam == TIMER_PAGE => {
+                if !self.model.tick() {
+                    win.kill_timer(TIMER_PAGE);
                 }
                 win.invalidate();
                 Some(0)
@@ -1526,18 +1431,8 @@ impl WindowHandler for App {
                                 a.refresh();
                             }
                         }
-                        SEC_SOUND => {
-                            if let Some(p) = &mut self.model.sound {
-                                p.refresh();
-                            }
-                        }
                         SEC_PERSONAL => {
                             if let Some(p) = &mut self.model.personal {
-                                p.refresh();
-                            }
-                        }
-                        SEC_DISPLAY => {
-                            if let Some(p) = &mut self.model.display {
                                 p.refresh();
                             }
                         }
@@ -1700,12 +1595,10 @@ impl WindowHandler for App {
             }
             WM_DESTROY => {
                 win.kill_timer(TIMER_DISARM);
-                // Closing with a change still waiting counts as "Revert", as in Windows.
-                win.kill_timer(TIMER_REVERT);
-                if let Some(p) = &mut self.model.display
-                    && p.counting()
-                {
-                    let _ = p.apply(display_page::Hit::Revert);
+                win.kill_timer(TIMER_PAGE);
+                let model = &mut self.model;
+                for (_, p) in model.page.iter_mut().chain(&mut model.kept) {
+                    p.closing();
                 }
                 msg::post_quit(0);
                 Some(0)
@@ -1734,6 +1627,9 @@ fn main() -> ExitCode {
         }
         [flag, index, to] if flag == "--dns" => {
             std::process::exit(network_page::dns_command(index, to) as i32);
+        }
+        [flag, what, id, value] if flag == "--sound-device" => {
+            std::process::exit(sound_more::command(what, id, value) as i32);
         }
         [flag] if flag == "--sync-clock" => std::process::exit(time_page::sync_command() as i32),
         [flag, ids] if flag == "--install-updates" => {
@@ -1962,11 +1858,6 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             SEC_BLUETOOTH,
             Box::new(page::ListPage::new(&m.renderer, source)?),
         ));
-    }
-    if std::env::var_os("CROWSHELL_SNAPSHOT_DISPLAY_DEMO").is_some()
-        && let Some(p) = &mut m.display
-    {
-        p.demo();
     }
     let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
         .ok()

@@ -34,6 +34,7 @@ pub mod dragdrop;
 pub mod dwm;
 pub mod elevated;
 pub mod elevation;
+pub mod endpoints;
 pub mod environment;
 pub mod events;
 mod explorerless;
