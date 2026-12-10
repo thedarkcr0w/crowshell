@@ -42,7 +42,7 @@ impl App {
     fn takes_folders(&self) -> bool {
         (self.settings.without_explorer || !self.explorer)
             && self.settings.folder_windows
-            && !self.explorer_wanted
+            && !(self.explorer_wanted && self.explorer)
             && !self.calling_explorer
             && self.measure.is_none()
     }
