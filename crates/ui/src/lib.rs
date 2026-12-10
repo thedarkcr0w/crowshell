@@ -6,6 +6,9 @@
 #![forbid(unsafe_code)]
 
 pub mod caption;
+pub mod field;
 pub mod glass;
+pub mod kit;
 pub mod menu;
 pub mod table;
+pub mod view;
