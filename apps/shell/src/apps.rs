@@ -65,6 +65,8 @@ pub struct Apps {
     pub together: Vec<String>,
     /// Windows on other desktops are shown as well.
     pub everywhere: bool,
+    /// Windows that want no button.
+    pub unwanted: std::collections::HashSet<Hwnd>,
     /// Keys in first-seen order, so tiles do not jump around.
     order: Vec<String>,
     paths: HashMap<Hwnd, Option<String>>,
@@ -128,7 +130,8 @@ impl Apps {
     pub fn rebuild(&mut self, list: &WindowList) {
         let all = || {
             let there = list.elsewhere.iter().map(|e| (e, self.everywhere));
-            list.entries.iter().map(|e| (e, true)).chain(there)
+            let all = list.entries.iter().map(|e| (e, true)).chain(there);
+            all.filter(|(e, _)| !self.unwanted.contains(&e.hwnd))
         };
         let live: std::collections::HashSet<Hwnd> = all().map(|(e, _)| e.hwnd).collect();
         self.paths.retain(|h, _| live.contains(h));

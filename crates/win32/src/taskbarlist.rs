@@ -54,6 +54,12 @@ const BUTTON_IMAGES: u32 = 78;
 /// `lparam`: an icon, or 0.
 const OVERLAY: u32 = 79;
 
+/// Not a number but a name: what Windows tells shells of, which `AddTab` and `DeleteTab` send
+/// as well, `lparam` being the window. (Electron's `skipTaskbar` is one of those who do.)
+const SHELL: &str = "SHELLHOOK";
+const WINDOW_CREATED: usize = 1;
+const WINDOW_DESTROYED: usize = 2;
+
 const FULL: f32 = 65534.0;
 /// As many buttons as Windows takes.
 const MAX_BUTTONS: usize = 7;
@@ -109,6 +115,8 @@ pub struct Mark {
     pub overlay: u64,
     /// It has buttons for its preview.
     pub buttons: bool,
+    /// It wants no button.
+    pub hidden: bool,
 }
 
 /// What to draw on a button of the preview.
@@ -152,6 +160,8 @@ struct Entry {
     /// Our copy, 0 for none; and its number.
     overlay: isize,
     overlay_no: u64,
+    /// It wants no button.
+    hidden: bool,
     buttons: Vec<Button>,
     images: Vec<Bgra>,
 }
@@ -283,6 +293,26 @@ impl Marks {
             progress: Progress::of(e.state, e.value),
             overlay: if e.overlay == 0 { 0 } else { e.overlay_no },
             buttons: e.buttons.iter().any(|b| b.flags & THBF_HIDDEN == 0),
+            hidden: e.hidden,
+        }
+    }
+
+    /// The windows that want no button.
+    pub fn hidden(&self) -> std::collections::HashSet<Hwnd> {
+        let Ok(st) = self.shared.lock() else {
+            return Default::default();
+        };
+        let all = st.windows.iter().filter(|(_, e)| e.hidden);
+        all.map(|(h, _)| Hwnd::from_isize(*h)).collect()
+    }
+
+    /// The window is gone from the screen: when it comes back, it has a button, as on
+    /// Windows' taskbar.
+    pub fn forget_hidden(&self, h: Hwnd) {
+        if let Ok(mut st) = self.shared.lock()
+            && let Some(e) = st.windows.get_mut(&(h.raw().0 as isize))
+        {
+            e.hidden = false;
         }
     }
 
@@ -388,6 +418,12 @@ pub fn button_created(h: Hwnd) {
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(wp.0, WINDOW_CREATED | WINDOW_DESTROYED) && msg == shell_message() {
+        if let Some(shared) = CTX.with(|c| c.borrow().clone()) {
+            hid(&shared, lp.0, wp.0 == WINDOW_DESTROYED);
+        }
+        return LRESULT(0);
+    }
     let n = msg.wrapping_sub(WM_USER);
     if matches!(
         n,
@@ -400,6 +436,28 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     // SAFETY: default handling, with the arguments as they came.
     unsafe { DefWindowProcW(h, msg, wp, lp) }
+}
+
+fn shell_message() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG.get_or_init(|| crate::msg::register(SHELL))
+}
+
+/// A window wants no button, or one after all.
+fn hid(shared: &Shared, hwnd: isize, hidden: bool) {
+    if !Hwnd::from_isize(hwnd).is_window() {
+        return;
+    }
+    let Ok(mut st) = shared.lock() else { return };
+    let known = st.windows.contains_key(&hwnd);
+    if !known && (!hidden || st.windows.len() >= MAX_WINDOWS) {
+        return;
+    }
+    let e = st.windows.entry(hwnd).or_default();
+    let news = core::mem::replace(&mut e.hidden, hidden) != hidden;
+    if let (true, Some((win, m))) = (news, st.notify) {
+        win.post(m, MARKED, hwnd);
+    }
 }
 
 fn received(shared: &Shared, msg: u32, hwnd: isize, l: isize) {
@@ -789,6 +847,13 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     assert!(crate::msg::handle_waiting().is_none());
                 };
+                assert_eq!(marks.of(h), Mark::default());
+                list.DeleteTab(app).unwrap();
+                assert!(marks.of(h).hidden && marks.hidden().contains(&h));
+                list.AddTab(app).unwrap();
+                assert!(!marks.of(h).hidden && marks.hidden().is_empty());
+                list.DeleteTab(app).unwrap();
+                marks.forget_hidden(h);
                 assert_eq!(marks.of(h), Mark::default());
                 list.SetProgressValue(app, 1, 2).unwrap();
                 wait();

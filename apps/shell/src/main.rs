@@ -2201,9 +2201,7 @@ impl App {
         let me = std::process::id();
         let mut windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
             .into_iter()
-            .filter(|h| {
-                crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
-            })
+            .filter(|h| crow_win32::toplevel::in_switcher(*h))
             .filter(|h| h.process_id() != Some(me))
             .collect();
         self.of_desktops(&mut windows);
@@ -2516,9 +2514,7 @@ impl App {
         let me = std::process::id();
         let windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
             .into_iter()
-            .filter(|h| {
-                crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
-            })
+            .filter(|h| crow_win32::toplevel::in_switcher(*h))
             .filter(|h| h.process_id() != Some(me) && !self.multitask.is_away(*h))
             .collect();
         let Some(MonitorRects { monitor, work }) = monitor::cursor()

@@ -66,6 +66,26 @@ pub fn eligibility(h: Hwnd) -> Eligibility {
     Eligibility::Listed
 }
 
+/// Whether Alt+Tab goes to a window: those that have a button on the taskbar, and those that
+/// belong to a window nobody sees, which is how programs make ones without a button.
+/// <https://devblogs.microsoft.com/oldnewthing/20071008-00/?p=24863>
+pub fn in_switcher(h: Hwnd) -> bool {
+    match eligibility(h) {
+        Eligibility::Listed => true,
+        Eligibility::Owned => {
+            let owner = |h: Hwnd| {
+                // SAFETY: returns Err (null) when there is no owner.
+                let o = unsafe { GetWindow(h.raw(), GW_OWNER) }.ok()?;
+                (!o.is_invalid()).then(|| Hwnd::from_raw(o))
+            };
+            // Owners can't go around in circles; a few are more than there are.
+            let mut all = std::iter::successors(owner(h), |o| owner(*o)).take(16);
+            !h.title().is_empty() && !all.any(|o| o.is_visible() && !dwm::is_cloaked(o))
+        }
+        _ => false,
+    }
+}
+
 /// All current top-level windows in z-order (topmost first).
 pub fn enumerate() -> Vec<Hwnd> {
     unsafe extern "system" fn push(hwnd: HWND, lparam: LPARAM) -> BOOL {
