@@ -7,6 +7,7 @@
 //! Places are kept in `%LOCALAPPDATA%\CrowShell\desktop-icons`, one `x|y|path` per line (pixels
 //! from the top left of all displays together).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -66,6 +67,8 @@ pub struct Desk {
     pub cells: Vec<Rect>,
     /// Names as Windows shows them.
     pub names: HashMap<PathBuf, String>,
+    /// How tall they are when they wrap in the label of a cell.
+    heights: RefCell<HashMap<String, f32>>,
     /// The small arrow of shortcuts, drawn over the whole icon.
     pub arrow: Option<Image>,
     /// A box being drawn with the mouse around icons: its corners, and what was selected
@@ -89,6 +92,91 @@ impl Band {
     }
 }
 
+/// The smallest rectangle around two.
+pub fn union(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    let (r, l) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
+    Rect::new(x, y, r - x, l - y)
+}
+
+pub fn overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// What is drawn of the desktop: every item by its path's hash, with a hash of how it looks
+/// and where it is; and the selection box.
+#[derive(Default)]
+pub struct Shown {
+    pub items: HashMap<u64, (u64, Rect)>,
+    pub band: Option<Rect>,
+}
+
+impl Shown {
+    /// Where anything is drawn.
+    pub fn everything(&self) -> Vec<Rect> {
+        let mut v: Vec<Rect> = self.items.values().map(|(_, r)| *r).collect();
+        v.extend(self.band);
+        sort(&mut v);
+        v
+    }
+
+    /// Where it looks different from `old`.
+    pub fn changed_from(&self, old: &Shown) -> Vec<Rect> {
+        let mut v = Vec::new();
+        for (k, (look, now)) in &self.items {
+            match old.items.get(k) {
+                Some((l, was)) if l == look && was == now => {}
+                Some((_, was)) if overlap(*was, *now) => v.push(union(*was, *now)),
+                Some((_, was)) => v.extend([*was, *now]),
+                None => v.push(*now),
+            }
+        }
+        let gone = old
+            .items
+            .iter()
+            .filter(|(k, _)| !self.items.contains_key(k));
+        v.extend(gone.map(|(_, (_, was))| *was));
+        if self.band != old.band {
+            match (old.band, self.band) {
+                (Some(a), Some(b)) if overlap(a, b) => {
+                    // The inside of both looks the same.
+                    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+                    let right = a.right().min(b.right());
+                    let bottom = a.bottom().min(b.bottom());
+                    let same = Rect::new(x, y, right - x, bottom - y).inset(2.0, 2.0);
+                    v.extend(without(a, same));
+                    v.extend(without(b, same));
+                }
+                (a, b) => v.extend(a.into_iter().chain(b)),
+            }
+        }
+        sort(&mut v);
+        v
+    }
+}
+
+/// From the top left, so that what is close together is drawn together.
+fn sort(v: &mut [Rect]) {
+    v.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+}
+
+/// `a` without `hole`, which is inside it.
+fn without(a: Rect, hole: Rect) -> Vec<Rect> {
+    if hole.w <= 0.0 || hole.h <= 0.0 {
+        return vec![a];
+    }
+    let (below, right) = (a.bottom() - hole.bottom(), a.right() - hole.right());
+    [
+        Rect::new(a.x, a.y, a.w, hole.y - a.y),
+        Rect::new(a.x, hole.bottom(), a.w, below),
+        Rect::new(a.x, hole.y, hole.x - a.x, hole.h),
+        Rect::new(hole.right(), hole.y, right, hole.h),
+    ]
+    .into_iter()
+    .filter(|r| r.w > 0.0 && r.h > 0.0)
+    .collect()
+}
+
 impl Desk {
     pub fn new() -> Self {
         let (w, h) = cell(48);
@@ -100,6 +188,7 @@ impl Desk {
             special: Vec::new(),
             cells: Vec::new(),
             names: HashMap::new(),
+            heights: RefCell::default(),
             arrow: None,
             band: None,
             scale: 1.0,
@@ -138,7 +227,18 @@ impl Desk {
             .unwrap_or(48);
         let (w, h) = cell(icon);
         self.icon = icon as f32;
+        self.heights.get_mut().clear();
         self.cell = (w as f32, h as f32);
+    }
+
+    /// How tall a name is, measured once.
+    pub fn name_height(&self, name: &str, measure: impl FnOnce() -> f32) -> f32 {
+        if let Some(h) = self.heights.borrow().get(name) {
+            return *h;
+        }
+        let h = measure();
+        self.heights.borrow_mut().insert(name.to_string(), h);
+        h
     }
 
     pub fn special(&self) -> &[PathBuf] {
@@ -488,6 +588,46 @@ mod tests {
                 f(a).total_cmp(&f(b))
             });
         assert_eq!(nearest, Some(&(75.0, 98.0)));
+    }
+
+    #[test]
+    fn only_what_changed_is_drawn() {
+        let cell = |x: f32| Rect::new(x, 0.0, 75.0, 98.0);
+        let shown = |items: &[(u64, u64, f32)]| Shown {
+            items: items.iter().map(|&(k, l, x)| (k, (l, cell(x)))).collect(),
+            band: None,
+        };
+        let old = shown(&[(1, 10, 0.0), (2, 20, 75.0), (3, 30, 300.0)]);
+        assert_eq!(old.changed_from(&old), []);
+        assert_eq!(old.everything().len(), 3);
+        // The second looks different, the third moved, the first went, a fourth came.
+        let new = shown(&[(2, 21, 75.0), (3, 30, 600.0), (4, 40, 900.0)]);
+        let mut at: Vec<f32> = new.changed_from(&old).iter().map(|r| r.x).collect();
+        at.sort_by(f32::total_cmp);
+        assert_eq!(at, [0.0, 75.0, 300.0, 600.0, 900.0]);
+    }
+
+    #[test]
+    fn a_growing_box_changes_at_its_edges() {
+        let with = |w: f32, h: f32| Shown {
+            items: HashMap::new(),
+            band: Some(Rect::new(100.0, 100.0, w, h)),
+        };
+        let parts = with(310.0, 205.0).changed_from(&with(300.0, 200.0));
+        let inside = Rect::new(102.0, 102.0, 296.0, 196.0);
+        assert!(parts.iter().all(|r| !overlap(*r, inside)), "{parts:?}");
+        // All of the new part is in it.
+        for (x, y) in [
+            (405.0, 150.0),
+            (200.0, 303.0),
+            (409.5, 304.5),
+            (399.5, 120.0),
+        ] {
+            assert!(parts.iter().any(|r| r.contains(x, y)), "{x},{y}");
+        }
+        // It went away.
+        let parts = Shown::default().changed_from(&with(300.0, 200.0));
+        assert_eq!(parts, [Rect::new(100.0, 100.0, 300.0, 200.0)]);
     }
 
     #[test]

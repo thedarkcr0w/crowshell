@@ -49,6 +49,7 @@ mod osd;
 mod pins;
 mod preview;
 mod quick_panel;
+mod rotate;
 mod search;
 mod snap;
 mod snip;
@@ -128,16 +129,46 @@ const WINX: [(char, &str, &str, bool); 18] = [
     ),
     ('\u{EC50}', "Files", "crowshell:crowshell-files.exe", false),
     ('\u{E721}', "Search and run", "launcher", false),
-    ('\u{E772}', "Device Manager", "devmgmt.msc", true),
-    ('\u{EDA2}', "Disk Management", "diskmgmt.msc", false),
-    ('\u{E7F8}', "Computer Management", "compmgmt.msc", false),
-    ('\u{E7BA}', "Event Viewer", "eventvwr.msc", false),
-    ('\u{E839}', "Network Connections", "ncpa.cpl", false),
-    ('\u{E945}', "Power Options", "ms-settings:powersleep", false),
+    (
+        '\u{E772}',
+        "Device Manager",
+        "crowshell:crowshell-manage.exe devices",
+        true,
+    ),
+    (
+        '\u{EDA2}',
+        "Disk Management",
+        "crowshell:crowshell-manage.exe disks",
+        false,
+    ),
+    (
+        '\u{E7F8}',
+        "Manage",
+        "crowshell:crowshell-manage.exe",
+        false,
+    ),
+    (
+        '\u{E7BA}',
+        "Event Viewer",
+        "crowshell:crowshell-manage.exe events",
+        false,
+    ),
+    (
+        '\u{E839}',
+        "Network",
+        "crowshell:crowshell-settings.exe network",
+        false,
+    ),
+    (
+        '\u{E945}',
+        "Power",
+        "crowshell:crowshell-settings.exe power",
+        false,
+    ),
     (
         '\u{E7EE}',
         "Installed apps",
-        "ms-settings:appsfeatures",
+        "crowshell:crowshell-settings.exe apps",
         false,
     ),
     ('\u{E72E}', "Lock", "session:lock", true),
@@ -158,6 +189,8 @@ const NOTIFY_NETWORK: u32 = WM_APP + 7;
 const NOTIFY_TRAY: u32 = WM_APP + 8;
 /// The Windows key was pressed alone (`crow_win32::winkey`).
 const NOTIFY_WINKEY: u32 = WM_APP + 9;
+/// The window in front started or stopped covering its monitor (`winevent::CoverWatch`).
+const COVERED: u32 = WM_APP + 12;
 
 const HOTKEY_RESTORE: i32 = 1;
 
@@ -200,6 +233,14 @@ const EXPLORER_MS: u32 = 250;
 /// Explorer is closed, when the dock runs without it (`dock.without_explorer`): soon after
 /// the dock starts, but not before Explorer had time to start the sign-in's startup apps.
 const TIMER_CLOSE: usize = 13;
+/// The next wallpaper, while the user lets it change by itself.
+const TIMER_WALLPAPER: usize = 14;
+/// One-shot: windows were minimized, and have arrived where Windows puts them.
+const TIMER_PARK: usize = 15;
+const PARK_MS: u32 = 60;
+/// One-shot: the desktop is up, the user's gadgets go on it.
+const TIMER_GADGETS: usize = 16;
+const GADGETS_MS: u32 = 4000;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -318,8 +359,10 @@ struct App {
     snap_restore: std::collections::HashMap<Hwnd, PxRect>,
     /// Where the hover is shown (`None`: this dock).
     hover_on: Option<usize>,
-    /// The monitor a fullscreen app covers: the dock there is hidden.
-    fullscreen_on: Option<PxRect>,
+    /// Fullscreen apps in front on their monitors: the dock there is hidden.
+    fullscreen: Vec<(Hwnd, PxRect)>,
+    /// Tells when the window in front goes fullscreen or leaves it, where Explorer does not.
+    cover_watch: Option<(Hwnd, winevent::CoverWatch)>,
     quick_open: bool,
     quick_closed_at: Option<std::time::Instant>,
     /// Endpoint ids of the outputs listed in quick settings, in order.
@@ -380,14 +423,16 @@ struct App {
     /// Explorer is running; its taskbar window.
     explorer: bool,
     explorer_tray: Option<Hwnd>,
+    /// The user asked for Explorer, which is starting.
+    calling_explorer: bool,
     /// The hour the desktop's icons were last remembered in, and whether the dock has run
     /// for a minute.
     remembered: Option<u16>,
     settled: bool,
-    /// Work areas of other displays as they were before the dock set them itself.
-    own_mirror_work: Vec<PxRect>,
+    /// Monitors whose work area the dock sets itself (only when nothing manages appbars).
+    own_work: Vec<PxRect>,
     /// Notification banners, where Windows does not show them.
-    banner: Option<(Window, WindowClass)>,
+    banner: Option<(Window, WindowClass, banner::Mailbox)>,
     /// Night light's strength now, 0 to 1.
     night: f32,
     /// Whether Night light's hours were on at the last look; `None` before the first.
@@ -402,9 +447,6 @@ struct App {
     tip_for: Option<Hit>,
     hooks: Vec<WinEventHook>,
     appbar: Option<AppBar>,
-    /// The work area as it was before the dock set it itself (only when nothing manages
-    /// appbars); restored on exit.
-    own_work_area: Option<PxRect>,
     /// HDR state of each display that reports one, by its top-left corner; read again on
     /// display changes and after the dock's switch is used.
     hdr: Vec<((i32, i32), crow_win32::display::Hdr)>,
@@ -421,6 +463,7 @@ struct App {
 impl App {
     fn new(hide_taskbar: bool) -> crow_render::Result<Self> {
         let settings = Settings::load();
+        crow_ui::glass::load();
         Ok(Self {
             pc_prev: None,
             pc_counters: None,
@@ -439,7 +482,8 @@ impl App {
             drag: None,
             snap_restore: std::collections::HashMap::new(),
             hover_on: None,
-            fullscreen_on: None,
+            fullscreen: Vec::new(),
+            cover_watch: None,
             quick_open: false,
             quick_closed_at: None,
             quick_outputs: Vec::new(),
@@ -485,9 +529,10 @@ impl App {
             ping: msg::register(PING),
             explorer: true,
             explorer_tray: None,
+            calling_explorer: false,
             remembered: None,
             settled: false,
-            own_mirror_work: Vec::new(),
+            own_work: Vec::new(),
             banner: None,
             night: 0.0,
             night_hours: None,
@@ -499,7 +544,6 @@ impl App {
             tip_for: None,
             hooks: Vec::new(),
             appbar: None,
-            own_work_area: None,
             hdr: Vec::new(),
             mon: None,
             band: None,
@@ -521,6 +565,15 @@ impl App {
     }
 
     fn on_create(&mut self, win: Win) {
+        // The PC's RGB lights, as the user set them in Settings: a process of its own.
+        if crow_lighting::worker::wanted()
+            && let Some(exe) = companion_path("crowshell-settings.exe")
+            && let Err(e) = crow_lighting::worker::start(&exe)
+        {
+            eprintln!("lighting not started: {e}");
+        }
+        self.arm_wallpaper(win);
+        win.set_timer(TIMER_GADGETS, GADGETS_MS);
         self.surface = Some(LayeredSurface::new(win));
         if self.hide_taskbar {
             // Before the appbar registers, so its first position already sees the space the
@@ -842,6 +895,43 @@ impl App {
         }
     }
 
+    /// A message an app shows at its tray icon, as a banner. Windows' own cannot show it, with
+    /// or without Explorer: the icon is here.
+    fn show_balloon(&mut self, win: Win) {
+        let Some(b) = self.tray_host.as_ref().and_then(|h| h.take_balloon()) else {
+            return;
+        };
+        if !self.fullscreen.is_empty() {
+            return; // as Windows does
+        }
+        if self.banner.is_none() {
+            self.banner = create_banner()
+                .inspect_err(|e| eprintln!("notification banners unavailable: {e}"))
+                .ok();
+        }
+        let Some((w, _, mailbox)) = &self.banner else {
+            return;
+        };
+        let app = crow_win32::process::image_path(b.pid)
+            .ok()
+            .and_then(|exe| crow_win32::process::file_description(&exe))
+            .unwrap_or_else(|| "App".into());
+        let image = self
+            .tray_host
+            .as_ref()
+            .and_then(|h| h.with_icon(b.id, |i| self.dock.renderer.image_from_icon(i).ok()))
+            .flatten();
+        *mailbox.borrow_mut() = Some(banner::Balloon {
+            icon: b.id,
+            app,
+            image,
+            title: b.title,
+            text: b.text,
+            reply_to: win,
+        });
+        w.win().post(banner::BALLOON, 0, 0);
+    }
+
     /// Tells the tray host where the dock and its background-apps button are.
     fn update_tray_geometry(&mut self, win: Win) {
         let (Some(host), Some(rect)) = (&self.tray_host, self.rect) else {
@@ -1098,15 +1188,6 @@ impl App {
     fn winx_menu(&mut self, win: Win) {
         use menu::Entry::*;
         let mut entries = vec![Header("Power menu".into())];
-        if !self.explorer {
-            entries.push(Item {
-                id: MI_EXPLORER,
-                glyph: '\u{EC50}',
-                label: "Bring Windows' desktop back".into(),
-                danger: false,
-            });
-            entries.push(Separator);
-        }
         for (i, (glyph, label, target, sep)) in WINX.iter().enumerate() {
             if *sep {
                 entries.push(Separator);
@@ -1118,13 +1199,23 @@ impl App {
                 danger: target.starts_with("session:") && *label != "Lock",
             });
         }
+        if !self.explorer {
+            entries.push(Separator);
+            entries.push(Item {
+                id: MI_EXPLORER,
+                glyph: '\u{EC50}',
+                label: "Bring Windows' desktop back".into(),
+                danger: false,
+            });
+        }
         let anchor = self.layout(win).start;
         self.open_menu(win, anchor, entries);
     }
 
     /// Starts Explorer as the shell again. It only becomes the shell when there is no other
     /// desktop, so CrowShell's goes first.
-    fn bring_explorer_back(&self, win: Win) {
+    fn bring_explorer_back(&mut self, win: Win) {
+        self.calling_explorer = true;
         if let Some(h) = Hwnd::find_by_class("CrowShell.Desktop") {
             h.post(WM_CLOSE, 0, 0);
         }
@@ -1158,7 +1249,7 @@ impl App {
             return;
         };
         let r = if let Some(exe) = target.strip_prefix("crowshell:") {
-            open_companion(exe, "ms-settings:")
+            open_companion_args(exe, "ms-settings:")
         } else if let Some(exe) = target.strip_prefix("admin:") {
             crow_win32::shell::run_as(exe, "")
         } else if *target == "launcher" {
@@ -1219,7 +1310,9 @@ impl App {
             Item {
                 id: MI_QUIT,
                 glyph: '\u{E711}',
-                label: if self.stock.is_some() {
+                label: if !self.explorer {
+                    "Quit and bring Windows' desktop back"
+                } else if self.stock.is_some() {
                     "Quit and restore the taskbar"
                 } else {
                     "Quit CrowShell"
@@ -1277,7 +1370,7 @@ impl App {
                 }
             }
             MI_DATE_SETTINGS => {
-                if let Err(e) = crow_win32::shell::open("ms-settings:dateandtime") {
+                if let Err(e) = open_companion_args("crowshell-settings.exe date", "ms-settings:") {
                     eprintln!("date settings: {e}");
                 }
             }
@@ -1441,19 +1534,22 @@ impl App {
     }
 
     /// Opens the window switcher (Alt+Tab) on the monitor under the cursor, with the windows
-    /// in z-order (most recently used first) and the next (or last) one selected.
+    /// most recently used first and the next (or last) one selected.
     fn open_switcher(&mut self, forward: bool) {
         let Some((w, _, mailbox)) = &self.switcher else {
             return;
         };
         let me = std::process::id();
-        let windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
+        let mut windows: Vec<Hwnd> = crow_win32::toplevel::enumerate()
             .into_iter()
             .filter(|h| {
                 crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
             })
             .filter(|h| h.process_id() != Some(me))
             .collect();
+        apps::most_recent_first(&mut windows, crow_win32::hwnd::foreground(), |h| {
+            self.dock.apps.last_used(h)
+        });
         let n = windows.len();
         let selected = match (forward, n) {
             (_, 0 | 1) => 0,
@@ -1583,7 +1679,7 @@ impl App {
                     && let Err(e) = crow_win32::sound::set_default(&id)
                 {
                     eprintln!("default output not changed ({e}); opening Sound settings");
-                    let _ = crow_win32::shell::open("ms-settings:sound");
+                    let _ = open_companion_args("crowshell-settings.exe sound", "ms-settings:");
                 }
             }
             Pick::Mute => {
@@ -2022,6 +2118,15 @@ impl App {
     }
 
     /// Settings saved by CrowShell Settings: re-read and apply what changed.
+    /// Starts or stops the wallpaper changing by itself.
+    fn arm_wallpaper(&self, win: Win) {
+        win.kill_timer(TIMER_WALLPAPER);
+        if self.settings.wallpaper_rotate {
+            let ms = self.settings.wallpaper_seconds.saturating_mul(1000);
+            win.set_timer(TIMER_WALLPAPER, ms);
+        }
+    }
+
     fn on_settings_changed(&mut self, win: Win) {
         let new = Settings::load();
         let old = core::mem::replace(&mut self.settings, new);
@@ -2029,6 +2134,18 @@ impl App {
             self.night_hours = None;
         }
         self.check_night(win);
+        let rotation = |s: &Settings| (s.wallpaper_rotate, s.wallpaper_seconds);
+        if rotation(&old) != rotation(&self.settings) {
+            self.arm_wallpaper(win);
+        }
+        let look = crow_render::glass::get();
+        if crow_ui::glass::load() != look {
+            for m in &mut self.mirrors {
+                (m.glass, m.glass_image) = (None, None);
+            }
+            (self.glass, self.glass_image) = (None, None);
+            self.reserve(win);
+        }
         let want_hidden = self.settings.replace_taskbar && !self.keep_taskbar;
         if want_hidden && self.stock.is_none() {
             match StockTaskbar::hide() {
@@ -2094,6 +2211,9 @@ impl App {
         {
             eprintln!("minimized windows stay visible: {e}");
         }
+        if !self.explorer {
+            crow_win32::taskbar::park_minimized_windows();
+        }
         let banners = !self.explorer || self.settings.banners;
         if !banners {
             self.banner = None;
@@ -2114,8 +2234,8 @@ impl App {
             eprintln!("shell: Explorer is running: {}", self.explorer);
         }
         if self.explorer {
-            self.own_mirror_work.clear();
-            self.own_work_area = None;
+            self.calling_explorer = false;
+            self.own_work.clear();
         }
         match &self.stock {
             Some(s) => s.reapply(),
@@ -2132,6 +2252,7 @@ impl App {
         self.band = None;
         self.mirrors.clear(); // re-created with fresh appbars by reserve
         self.reserve(win);
+        self.update_fullscreen(win);
     }
 
     /// Reserves the band at the bottom of the primary monitor, rebuilds the glass for it, and
@@ -2167,11 +2288,11 @@ impl App {
             }
             None => {
                 // Nothing manages appbars (Explorer isn't running): keep the work area
-                // ourselves, so maximized windows stop above the dock; the original comes back
-                // on exit. With Explorer the appbar above does this.
+                // ourselves, so maximized windows stop above the dock; the whole monitor comes
+                // back on exit. With Explorer the appbar above does this.
                 let work = crow_win32::workarea::above_bottom_band(mon.monitor, thickness);
-                if self.own_work_area.is_none() {
-                    self.own_work_area = Some(mon.work);
+                if !self.own_work.contains(&mon.monitor) {
+                    self.own_work.push(mon.monitor);
                 }
                 if mon.work != work
                     && let Err(e) = crow_win32::workarea::set(work)
@@ -2191,6 +2312,28 @@ impl App {
         self.band = Some(band);
         self.place(win);
         self.sync_mirrors(win);
+        let docks: Vec<PxRect> = core::iter::once(mon.monitor)
+            .chain(self.mirrors.iter().map(|m| m.mon.monitor))
+            .collect();
+        self.give_work_back(|m| docks.contains(&m));
+    }
+
+    /// Gives the whole monitor back to windows where the dock took its band off the work area
+    /// itself and no longer is (`keep`: where it still is).
+    fn give_work_back(&mut self, keep: impl Fn(PxRect) -> bool) {
+        let now = monitor::all();
+        self.own_work.retain(|&m| {
+            if keep(m) {
+                return true;
+            }
+            // A monitor that went, or changed its resolution, has its work area anew.
+            if now.iter().any(|(x, _)| x.monitor == m)
+                && let Err(e) = crow_win32::workarea::set(m)
+            {
+                eprintln!("work area left as it is: {e}");
+            }
+            false
+        });
     }
 
     /// Explorer was asked for the dock's band a moment ago: when the work area still reaches
@@ -2286,7 +2429,7 @@ impl App {
         if let Some(st) = &self.stock {
             st.set_secondaries(!self.mirrors.is_empty());
         }
-        if self.fullscreen_on.is_some() {
+        if !self.fullscreen.is_empty() {
             self.apply_fullscreen(win);
         }
     }
@@ -2319,11 +2462,13 @@ impl App {
                         .map(|(x, _)| x)
                         .find(|x| x.monitor == full)
                         .map_or(m.mon.work, |x| x.work);
-                    if now.bottom > work.bottom {
-                        self.own_mirror_work.push(now);
-                        if let Err(e) = crow_win32::workarea::set(work) {
-                            eprintln!("work area left as it is: {e}");
-                        }
+                    if now != work
+                        && let Err(e) = crow_win32::workarea::set(work)
+                    {
+                        eprintln!("work area left as it is: {e}");
+                    }
+                    if !self.own_work.contains(&full) {
+                        self.own_work.push(full);
                     }
                     PxRect {
                         top: work.bottom,
@@ -2338,8 +2483,11 @@ impl App {
         if rebuild {
             let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
             let mon = self.mirrors[i].mon;
-            self.mirrors[i].glass =
-                Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION);
+            self.mirrors[i].glass = if crow_render::glass::get().is_some() {
+                None
+            } else {
+                Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION)
+            };
             self.mirrors[i].glass_image = None;
         }
         self.mirrors[i].band = Some(band);
@@ -2364,42 +2512,73 @@ impl App {
     }
 
     /// Hides the dock on the monitor a fullscreen app (game, video) covers, and shows it again
-    /// when that app leaves the foreground or fullscreen.
+    /// when the app leaves fullscreen or another one comes in front of it there. While the
+    /// user works on another monitor, the dock stays out of the app's way.
     fn update_fullscreen(&mut self, win: Win) {
         let fg = crow_win32::hwnd::foreground();
-        let fs = fg.and_then(monitor::fullscreen_monitor).map(|m| m.monitor);
-        if debug() && fs != self.fullscreen_on {
+        self.watch_foreground(win, fg);
+        let on = |h: Hwnd| monitor::fullscreen_monitor(h).map(|m| m.monitor);
+        let front = fg.and_then(|h| Some((h, on(h)?)));
+        // Only an app's window takes a monitor over; the desktop or a menu does not.
+        let here = fg
+            .filter(|h| {
+                crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
+            })
+            .and_then(monitor::of_window)
+            .map(|m| m.monitor);
+        let now: Vec<(Hwnd, PxRect)> = self
+            .fullscreen
+            .iter()
+            .copied()
+            .filter(|&(h, r)| Some(r) != here && on(h) == Some(r))
+            .chain(front)
+            .collect();
+        if let Some(k) = &self.win_key {
+            k.set_fullscreen(front.is_some());
+        }
+        if now == self.fullscreen {
+            return;
+        }
+        if debug() {
             eprintln!(
-                "fullscreen: {:?} (foreground class {:?}, {:?}, title {:?})",
-                fs,
+                "fullscreen: {now:?} (foreground class {:?}, {:?}, title {:?})",
                 fg.map(|h| h.class_name()),
                 fg.and_then(|h| h.process_id())
                     .and_then(|p| crow_win32::process::image_path(p).ok()),
                 fg.map(|h| h.title()),
             );
         }
-        if fs == self.fullscreen_on {
-            return;
-        }
-        self.fullscreen_on = fs;
+        self.fullscreen = now;
         self.apply_fullscreen(win);
     }
 
+    /// Follows the window in front, to hear that it goes fullscreen while it stays there
+    /// (a video, F11, a game that changes its window). With Explorer, the appbar hears it.
+    fn watch_foreground(&mut self, win: Win, fg: Option<Hwnd>) {
+        let fg = fg.filter(|_| !self.explorer);
+        if fg == self.cover_watch.as_ref().map(|(h, _)| *h) {
+            return;
+        }
+        self.cover_watch = None; // before the next one starts
+        self.cover_watch = fg.and_then(|h| {
+            winevent::CoverWatch::start(h, win, COVERED)
+                .ok()
+                .map(|w| (h, w))
+        });
+    }
+
     fn apply_fullscreen(&mut self, win: Win) {
-        let fs = self.fullscreen_on;
-        let main_hidden = fs.is_some() && self.mon.map(|m| m.monitor) == fs;
+        let hidden = |m: Option<PxRect>| self.fullscreen.iter().any(|(_, r)| Some(*r) == m);
+        let main_hidden = hidden(self.mon.map(|m| m.monitor));
         win.set_visible(!main_hidden);
+        for m in &self.mirrors {
+            m.window.win().set_visible(!hidden(Some(m.mon.monitor)));
+        }
         if main_hidden {
             self.hide_preview(win);
             if let Some(t) = self.tooltip.as_mut() {
                 t.hide();
             }
-        }
-        for m in &self.mirrors {
-            m.window.win().set_visible(Some(m.mon.monitor) != fs);
-        }
-        if let Some(k) = &self.win_key {
-            k.set_fullscreen(fs.is_some());
         }
         self.request_frame(win);
     }
@@ -2450,6 +2629,11 @@ impl App {
     }
 
     fn rebuild_glass(&mut self, mon: MonitorRects, band: PxRect, d: u32) {
+        self.glass_image = None;
+        if crow_render::glass::get().is_some() {
+            self.glass = None; // Aero-glass shows what is really behind
+            return;
+        }
         let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
         self.glass = Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION);
         self.glass_image = None;
@@ -2992,11 +3176,14 @@ impl WindowHandler for App {
                     self.dock.refresh_apps(win.dpi());
                     self.glass = None;
                 }
+                // Windows put the minimized windows back on the displays it has now.
+                win.set_timer(TIMER_PARK, 10 * PARK_MS);
                 // A display that changed mode forgot its tint.
                 if m.id == WM_DISPLAYCHANGE && self.night > 0.0 {
                     crow_win32::nightlight::set(self.night);
                 }
                 self.reserve(win);
+                self.update_fullscreen(win); // also of a game that changed the resolution
                 // Debug builds only: open the previews of app N at startup, to check them
                 // without moving the user's cursor.
                 #[cfg(debug_assertions)]
@@ -3066,8 +3253,38 @@ impl WindowHandler for App {
                     return Some(0); // not yet
                 }
                 win.kill_timer(TIMER_EXPLORER);
-                if let Err(e) = crow_win32::shell::run("explorer.exe", "") {
+                if let Err(e) = crow_win32::shell::start_explorer() {
                     eprintln!("could not start Explorer: {e}");
+                    self.calling_explorer = false;
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_GADGETS => {
+                win.kill_timer(TIMER_GADGETS);
+                // It ends by itself when there are none, or when it runs already.
+                let any = std::env::var_os("LOCALAPPDATA").is_some_and(|d| {
+                    std::path::Path::new(&d)
+                        .join(r"CrowShell\gadgets.ini")
+                        .is_file()
+                });
+                if any
+                    && let Some(exe) = companion_path("crowshell-gadgets.exe")
+                    && let Err(e) = crow_win32::shell::run(&exe, "")
+                {
+                    eprintln!("gadgets not started: {e}");
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_PARK => {
+                win.kill_timer(TIMER_PARK);
+                if !self.explorer {
+                    crow_win32::taskbar::park_minimized_windows();
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_WALLPAPER => {
+                if self.topmost {
+                    rotate::step(&self.settings); // not under a fullscreen app
                 }
                 Some(0)
             }
@@ -3096,7 +3313,11 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_HOTKEY if m.wparam == HOTKEY_RESTORE as usize => {
-                win.close(); // WM_DESTROY restores the stock taskbar
+                // WM_DESTROY restores the stock taskbar. Without Explorer there is none: the
+                // dock would go and leave nothing.
+                if crow_win32::taskbar::primary().is_some() {
+                    win.close();
+                }
                 Some(0)
             }
             NOTIFY_NETWORK => {
@@ -3160,11 +3381,32 @@ impl WindowHandler for App {
             }
             NOTIFY_WINEVENTS => {
                 let (events, overflowed) = winevent::drain();
+                // Another window in front, or the fullscreen one behind it went away.
+                let gone = |e: &winevent::WinEvent| {
+                    matches!(
+                        e.event,
+                        winevent::EVENT_OBJECT_DESTROY
+                            | winevent::EVENT_OBJECT_HIDE
+                            | winevent::EVENT_OBJECT_CLOAKED
+                            | winevent::EVENT_SYSTEM_MINIMIZESTART
+                    ) && e.is_window_itself()
+                        && self.fullscreen.iter().any(|(h, _)| *h == e.hwnd)
+                };
                 if events
                     .iter()
-                    .any(|e| e.event == winevent::EVENT_SYSTEM_FOREGROUND)
+                    .any(|e| e.event == winevent::EVENT_SYSTEM_FOREGROUND || gone(e))
                 {
                     self.update_fullscreen(win);
+                }
+                if !self.explorer
+                    && events.iter().any(|e| {
+                        e.event == winevent::EVENT_SYSTEM_MINIMIZESTART
+                            || e.event == winevent::EVENT_OBJECT_SHOW
+                                && e.is_window_itself()
+                                && e.hwnd.is_minimized()
+                    })
+                {
+                    win.set_timer(TIMER_PARK, PARK_MS);
                 }
                 self.follow_tray_menu(&events);
                 if let Some(s) = &self.stock
@@ -3318,13 +3560,30 @@ impl WindowHandler for App {
             WM_RBUTTONUP => {
                 self.hide_preview(win);
                 match self.hit(win, &m) {
+                    Some(Hit::Start) => self.winx_menu(win),
                     Some(Hit::App(i)) => self.app_menu(win, i),
                     Some(Hit::Clock) => self.clock_menu(win),
                     _ => {}
                 }
                 Some(0)
             }
-            NOTIFY_TRAY => Some(0), // read when the panel opens
+            COVERED => {
+                self.update_fullscreen(win);
+                Some(0)
+            }
+            NOTIFY_TRAY => {
+                // The icons are read when the panel opens.
+                if m.wparam == crow_win32::trayhost::BALLOON {
+                    self.show_balloon(win);
+                }
+                Some(0)
+            }
+            banner::BALLOON_GONE => {
+                if let Some(h) = &self.tray_host {
+                    h.balloon_gone(m.wparam as u64, m.lparam != 0);
+                }
+                Some(0)
+            }
             NOTIFY_WINKEY => {
                 use crow_win32::winkey::Action;
                 let companion = |exe: &str, fallback: &str| {
@@ -3375,6 +3634,11 @@ impl WindowHandler for App {
                     Some(Action::About) => {
                         companion("crowshell-settings.exe system", "ms-settings:about");
                     }
+                    Some(Action::Lock) => {
+                        if let Err(e) = crow_win32::session::lock() {
+                            eprintln!("could not lock: {e}");
+                        }
+                    }
                     Some(Action::SwitchOpenNext) => self.open_switcher(true),
                     Some(Action::SwitchOpenPrev) => self.open_switcher(false),
                     Some(Action::SwitchNext | Action::SwitchPrev) => {
@@ -3415,7 +3679,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             calendar_panel::PICKED => {
-                if let Err(e) = crow_win32::shell::open("ms-settings:dateandtime") {
+                if let Err(e) = open_companion_args("crowshell-settings.exe date", "ms-settings:") {
                     eprintln!("date settings: {e}");
                 }
                 Some(0)
@@ -3423,8 +3687,8 @@ impl WindowHandler for App {
             calendar_panel::UNREAD => {
                 if self.dock.unread != m.wparam {
                     if m.wparam > self.dock.unread
-                        && self.fullscreen_on.is_none()
-                        && let Some((w, _)) = &self.banner
+                        && self.fullscreen.is_empty()
+                        && let Some((w, _, _)) = &self.banner
                     {
                         w.win().post(banner::CHECK, 0, 0);
                     }
@@ -3544,13 +3808,29 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_CLOCK => {
                 self.update_clock(win);
+                // A desktop that crashed comes back. Without one, the next Explorer window
+                // another app opens would make Explorer the shell.
+                if !self.explorer && !self.calling_explorer {
+                    self.apply_desktop();
+                }
                 Some(0)
             }
             WM_SETTINGCHANGE => {
+                // "Environment", among others: programs started from here get the new
+                // variables, as they do from Explorer.
+                if m.wparam == 0 && m.lparam != 0 {
+                    crow_win32::environment::reload();
+                }
                 if m.wparam == msg::SPI_SETDESKWALLPAPER
                     && let (Some(mon), Some(band)) = (self.mon, self.band)
                 {
                     self.rebuild_glass(mon, band, win.dpi());
+                    for m in &mut self.mirrors {
+                        m.glass = None;
+                    }
+                    for i in 0..self.mirrors.len() {
+                        self.reserve_mirror(i);
+                    }
                     self.request_frame(win);
                 }
                 self.update_clock(win);
@@ -3574,11 +3854,7 @@ impl WindowHandler for App {
                     crow_win32::nightlight::set(0.0);
                 }
                 self.banner = None;
-                // A work area we set ourselves (no appbar manager) goes back as it was.
-                let mine = self.own_work_area.take();
-                for work in mine.into_iter().chain(self.own_mirror_work.drain(..)) {
-                    let _ = crow_win32::workarea::set(work);
-                }
+                self.give_work_back(|_| false);
                 // Quitting CrowShell gives Explorer's desktop back. A dock that only starts
                 // again (an update) leaves CrowShell's where it is.
                 let quit = QUIT.load(std::sync::atomic::Ordering::SeqCst);
@@ -3617,6 +3893,7 @@ impl WindowHandler for App {
                 self.appbar = None; // ABM_REMOVE: give the band back
                 self.stock = None; // restore the stock taskbar
                 self.hooks.clear();
+                self.cover_watch = None;
                 msg::post_quit(0);
                 Some(0)
             }
@@ -3718,6 +3995,11 @@ const CRASH_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 /// After this many crashes inside the window, the supervisor stops and gives the stock
 /// taskbar back instead of looping.
 const MAX_CRASHES: usize = 3;
+
+/// Exit code of a dock that could not run. Not 1, which says that another dock is there.
+const FAILED: u8 = 3;
+/// Between attempts to start a dock that keeps crashing, when there is nothing to fall back on.
+const LAST_RESORT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What the supervisor does after the dock exits.
 #[derive(Debug, PartialEq, Eq)]
@@ -3875,15 +4157,17 @@ fn supervise() -> crow_win32::Result<i32> {
                 eprintln!("supervisor: the dock ended with {code:?}; starting it again");
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
+            AfterExit::GiveUp if crow_win32::taskbar::primary().is_none() => {
+                // Without Explorer there is no taskbar to go back to, and starting Explorer is
+                // the user's choice only.
+                eprintln!("supervisor: the dock keeps crashing; trying again in a while");
+                std::thread::sleep(LAST_RESORT);
+            }
             AfterExit::GiveUp => {
                 eprintln!("supervisor: the dock keeps crashing; restoring the stock taskbar");
                 let _ = std::process::Command::new(&exe)
                     .arg("--restore-taskbar")
                     .status();
-                // Nothing would be left without Explorer.
-                if crow_win32::taskbar::primary().is_none() {
-                    let _ = crow_win32::shell::run("explorer.exe", "");
-                }
                 return Ok(1);
             }
         }
@@ -3986,7 +4270,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             eprintln!("fatal: {e}");
-            ExitCode::FAILURE
+            ExitCode::from(FAILED)
         }
     }
 }
@@ -4082,7 +4366,7 @@ fn leave_a_desktop() {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    if let Err(e) = crow_win32::shell::run("explorer.exe", "") {
+    if let Err(e) = crow_win32::shell::start_explorer() {
         eprintln!("could not start Explorer: {e}");
     }
 }
@@ -4389,7 +4673,7 @@ fn create_panel<H: WindowHandler + 'static, M: Default + Clone>(
 }
 
 /// Notification banners: shown without taking the focus.
-fn create_banner() -> crow_win32::Result<(Window, WindowClass)> {
+fn create_banner() -> crow_win32::Result<(Window, WindowClass, banner::Mailbox)> {
     let class = WindowClass::register(BANNER_CLASS)?;
     let opts = WindowOptions {
         title: "CrowShell notification".into(),
@@ -4398,8 +4682,10 @@ fn create_banner() -> crow_win32::Result<(Window, WindowClass)> {
         height_dips: 1.0,
         no_redirection_bitmap: false,
     };
-    let window = Window::create(&class, &opts, Box::new(banner::Banner::new()?))?;
-    Ok((window, class))
+    let mailbox = banner::Mailbox::default();
+    let handler = banner::Banner::new(mailbox.clone())?;
+    let window = Window::create(&class, &opts, Box::new(handler))?;
+    Ok((window, class, mailbox))
 }
 
 /// The volume and media pop-up: shown without taking the focus.

@@ -186,6 +186,17 @@ impl Hwnd {
         };
     }
 
+    /// Lets the window's process come to the front, when this one may (right after a click on
+    /// one of ours).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-allowsetforegroundwindow>
+    pub fn allow_foreground(self) {
+        use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+        if let Some(pid) = self.process_id() {
+            // SAFETY: a plain value; refused harmlessly when we may not.
+            let _ = unsafe { AllowSetForegroundWindow(pid) };
+        }
+    }
+
     /// Posts a message to the window (any process's), without waiting.
     /// Sends `msg` and waits at most `ms` for the answer; `None` when there is none in time.
     /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw>

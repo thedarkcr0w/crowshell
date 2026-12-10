@@ -183,6 +183,8 @@ pub struct PerfState {
     pub device: Device,
     /// The CPU graph shows each logical processor.
     pub logical: bool,
+    /// The CPU graph shows each logical processor's clock.
+    pub clocks: bool,
     pub sensors: Option<Sensors>,
     sensors_read: bool,
     gpu_name: Option<String>,
@@ -315,6 +317,11 @@ impl PerfState {
     /// The current processor speed: base speed times the performance counter.
     fn speed_mhz(&self) -> Option<f64> {
         Some(self.base_mhz()? * self.last.cpu_perf? / 100.0)
+    }
+
+    /// The name of the adapter shown ("Ethernet").
+    pub fn adapter_name(&self) -> Option<&str> {
+        self.adapter.as_ref().map(|a| a.name.as_str())
     }
 
     fn vram_total(&self) -> Option<u64> {
@@ -588,6 +595,7 @@ impl Model {
         for (k, v) in f.big.iter().chain(&f.small) {
             out.push_str(&format!("{k}: {v}\n"));
         }
+        out.push_str(&self.details_text(self.perf.device));
         out
     }
 
@@ -761,8 +769,10 @@ impl Model {
             TEXT,
         );
         let rows = f.big.len().div_ceil(3).max(1) as f32;
-        let stats_h = (rows * 52.0).max(f.small.len() as f32 * 22.0) + 8.0;
+        let figures_h = (rows * 52.0).max(f.small.len() as f32 * 22.0) + 8.0;
         let gtop = body.y + 64.0;
+        let details_h = self.details_height(d, body.bottom() - gtop - figures_h - 44.0);
+        let stats_h = figures_h + details_h;
         let gh = (body.bottom() - gtop - stats_h - 44.0).max(80.0);
         let p = &self.perf;
         let label = |c: &mut Canvas<'_>, r: Rect, left: &str, right: &str| {
@@ -801,6 +811,7 @@ impl Model {
             (top, bottom)
         };
         match d {
+            Device::Cpu if self.perf.clocks => self.draw_clocks(c, full),
             Device::Cpu if self.perf.logical && !p.cores.is_empty() => {
                 label(
                     c,
@@ -964,6 +975,9 @@ impl Model {
                 TEXT,
             );
         }
+        if details_h > 0.0 {
+            self.draw_details(c, d, Rect::new(x, sy + figures_h, w, details_h));
+        }
         let sx = x + half + 16.0;
         for (i, (k, v)) in f.small.iter().enumerate() {
             let y = sy + i as f32 * 22.0;
@@ -985,7 +999,7 @@ fn gb(b: u64) -> String {
 
 /// A Task Manager graph: a bordered box with a grid, each series as a filled area and line,
 /// newest on the right. `grid` draws the ten-by-ten grid (large graphs).
-fn graph(
+pub fn graph(
     c: &mut Canvas<'_>,
     r: Rect,
     series: &[(&VecDeque<f32>, Color)],

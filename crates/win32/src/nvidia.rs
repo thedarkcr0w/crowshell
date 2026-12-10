@@ -64,7 +64,7 @@ pub struct Nvml {
 ///
 /// # Safety
 /// `T` must be the function pointer type of `name` as declared in `nvml.h`.
-unsafe fn sym<T: Copy>(lib: HMODULE, name: &[u8]) -> Option<T> {
+pub(crate) unsafe fn sym<T: Copy>(lib: HMODULE, name: &[u8]) -> Option<T> {
     debug_assert_eq!(name.last(), Some(&0));
     // SAFETY: `name` is NUL-terminated; a missing export returns None.
     let f = unsafe { GetProcAddress(lib, PCSTR(name.as_ptr())) }?;

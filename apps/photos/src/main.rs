@@ -26,7 +26,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crow_render::{Backend, Frame, Surface};
 use crow_ui::menu;
-use crow_win32::dwm::{self, Backdrop};
+use crow_win32::dwm;
 use crow_win32::files::{self, FileOp};
 use crow_win32::msg::{self, *};
 use crow_win32::{Msg, Placement, Win, Window, WindowClass, WindowHandler, WindowKind};
@@ -589,11 +589,16 @@ impl App {
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            id if id == crow_ui::glass::changed() && id != 0 => {
+                self.model.opaque = !crow_ui::glass::dress(win);
+                win.invalidate();
+                return Some(0);
+            }
             WM_CREATE => {
                 if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
                     eprintln!("dark mode: {e}");
                 }
-                self.model.opaque = dwm::set_backdrop(win.hwnd(), Backdrop::Mica).is_err();
+                self.model.opaque = !crow_ui::glass::dress(win);
                 self.surface = Some(Surface::new(win, Backend::Hardware));
                 win.set_custom_caption();
                 self.model.dpr = win.dpi() as f32 / 96.0;

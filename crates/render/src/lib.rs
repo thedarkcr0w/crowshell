@@ -13,18 +13,20 @@
 //!
 //! This is still the spike-level API. The retained-mode UI layer (review R3) will sit above it.
 
+pub mod glass;
 mod image;
 mod layered;
 mod mono;
 mod photo;
 mod surface;
+mod text;
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::E_NOINTERFACE;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
     D2D1_PIXEL_FORMAT,
 };
@@ -32,10 +34,12 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap,
-    ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
 use windows::Win32::Graphics::DirectWrite::{
@@ -54,10 +58,11 @@ use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub use image::{Image, Pixels};
-pub use layered::LayeredSurface;
+pub use layered::{LayeredParts, LayeredSurface};
 pub use mono::MonoFont;
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use surface::Surface;
+pub use text::TextBlock;
 pub use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD as WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL as WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD as WEIGHT_SEMIBOLD,
@@ -373,6 +378,11 @@ pub struct Canvas<'a> {
     /// Where drawing waits to be done, and about how much of it does.
     queue: Option<&'a ID3D11DeviceContext>,
     queued: Cell<usize>,
+    origin: (f32, f32),
+    /// How the surface is see-through; `None` when it is not ([`Canvas::panel`]).
+    glass: Option<glass::Glass>,
+    /// The panels drawn in this frame, for the glass behind them.
+    panels: Vec<(Rect, f32)>,
 }
 
 /// The most that waits, in shapes and characters (a screen of text is several thousand).
@@ -392,6 +402,9 @@ impl<'a> Canvas<'a> {
             size,
             queue: None,
             queued: Cell::new(0),
+            origin: (0.0, 0.0),
+            glass: None,
+            panels: Vec::new(),
         }
     }
 
@@ -420,6 +433,99 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// How this surface is see-through (Aero-glass), if it is.
+    pub fn glass(&self) -> Option<glass::Glass> {
+        self.glass
+    }
+
+    /// The background of a shell surface: filled with `solid`, or a pane of Aero-glass when
+    /// that is on (and the surface is one that lets what is behind it through).
+    pub fn panel(&mut self, r: Rect, radius: f32, solid: Color) {
+        let Some(g) = self.glass else {
+            return self.fill_round_rect(r, radius, solid);
+        };
+        let (ox, oy) = self.origin;
+        self.panels.push((r.offset(ox, oy), radius));
+        // The tint *replaces* what is there: the panel's shadow must not darken the glass.
+        match self.rt.cast::<ID2D1DeviceContext>() {
+            // SAFETY: between BeginDraw and EndDraw on the same target; set back right after.
+            Ok(dc) => unsafe {
+                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                self.fill_round_rect(r, radius, g.color());
+                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            },
+            Err(_) => self.fill_round_rect(r, radius, g.color()),
+        }
+        if g.effect == glass::Effect::Frosted {
+            self.grain(r, radius, f32::from(g.grain) / 50.0);
+        }
+        if g.shine > 0 {
+            self.gloss(r, radius, g);
+            let edge = g.light(0.16);
+            self.stroke_round_rect(r.inset(1.5, 1.5), (radius - 1.5).max(0.0), edge, 1.0);
+        }
+    }
+
+    /// The light on the upper part of a pane of glass, as on Windows 7's.
+    fn gloss(&mut self, r: Rect, radius: f32, g: glass::Glass) {
+        let h = (r.h * 0.48).min(26.0);
+        self.clip(Rect::new(r.x, r.y, r.w, h), |c| {
+            c.fill_round_rects_linear(
+                &[r],
+                radius,
+                (r.x, r.y),
+                (r.x, r.y + h),
+                g.light(0.17),
+                g.light(0.05),
+            );
+        });
+    }
+
+    /// Frosted glass' fine grain.
+    fn grain(&mut self, r: Rect, radius: f32, strength: f32) {
+        const N: u32 = 64;
+        static NOISE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let noise = NOISE.get_or_init(|| {
+            let mut x = 0x2545_F491u32;
+            (0..N * N)
+                .flat_map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    let a = (x >> 24) as u8 / 7; // premultiplied white, up to 14 %
+                    [a; 4]
+                })
+                .collect()
+        });
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: premultiplied_bgra(),
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let wrap = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_WRAP,
+            extendModeY: D2D1_EXTEND_MODE_WRAP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        let size = D2D_SIZE_U {
+            width: N,
+            height: N,
+        };
+        // SAFETY: live target; `noise` holds N rows of N 4-byte pixels and, like the property
+        // structs, outlives the calls.
+        unsafe {
+            let data = Some(noise.as_ptr() as *const core::ffi::c_void);
+            let Ok(bitmap) = self.rt.CreateBitmap(size, data, N * 4, &props) else {
+                return;
+            };
+            let Ok(brush) = self.rt.CreateBitmapBrush(&bitmap, Some(&wrap), None) else {
+                return;
+            };
+            brush.SetOpacity(0.5 * strength);
+            self.rt.FillRoundedRectangle(&rounded(r, radius), &brush);
+        }
+    }
+
     pub fn size(&self) -> (f32, f32) {
         self.size
     }
@@ -433,8 +539,34 @@ impl<'a> Canvas<'a> {
 
     /// Moves the origin for the drawing calls that follow (absolute, not cumulative).
     pub fn set_origin(&mut self, x: f32, y: f32) {
+        self.origin = (x, y);
         // SAFETY: called between BeginDraw and EndDraw on a live target.
         unsafe { self.rt.SetTransform(&Matrix3x2::translation(x, y)) };
+    }
+
+    /// Runs `f` with everything it draws scaled about a point: `scale` times as large as
+    /// otherwise, across and down. [`Canvas::set_origin`] must not be called in it, and
+    /// panels in it are drawn solid.
+    pub fn scaled(&mut self, about: (f32, f32), scale: (f32, f32), f: impl FnOnce(&mut Self)) {
+        let mut before = Matrix3x2::identity();
+        let m = Matrix3x2 {
+            m11: scale.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: scale.1,
+            m31: about.0 * (1.0 - scale.0),
+            m32: about.1 * (1.0 - scale.1),
+        };
+        // SAFETY: between BeginDraw and EndDraw on a live target; `before` outlives the call.
+        unsafe {
+            self.rt.GetTransform(&mut before);
+            self.rt.SetTransform(&(m * before));
+        }
+        let glass = self.glass.take();
+        f(self);
+        self.glass = glass;
+        // SAFETY: as above.
+        unsafe { self.rt.SetTransform(&before) };
     }
 
     /// Runs `f` with drawing clipped to `r`.
@@ -678,6 +810,25 @@ impl<'a> Canvas<'a> {
                 opacity,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
+            )
+        };
+    }
+
+    /// Draws the part `src` (pixels) of an image scaled into `r`.
+    pub fn image_part(&mut self, img: &Image, src: Rect, r: Rect, opacity: f32) {
+        let Some(bitmap) = self.bitmap(img) else {
+            return;
+        };
+        let k = 96.0 / img.dpi;
+        let src = Rect::new(src.x * k, src.y * k, src.w * k, src.h * k);
+        // SAFETY: as in `image`.
+        unsafe {
+            self.rt.DrawBitmap(
+                &bitmap,
+                Some(&r.d2d()),
+                opacity,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&src.d2d()),
             )
         };
     }

@@ -1,73 +1,100 @@
-//! CrowShell Settings (spec §8): the shell's own settings, and shortcuts to the Windows settings
-//! pages people need most.
+//! CrowShell Settings (spec §8): this PC's settings and the shell's own, on pages of our own.
+//! Windows' Settings and most of Control Panel need Explorer, which CrowShell runs without: no
+//! page links to them. What only they can do is said where it would be.
 //!
 //! - **System**: what this PC is (Windows edition and build, device name, processor, memory,
 //!   graphics, motherboard and BIOS, displays with their model names, drives), "Copy specs".
-//! - **Display**: the displays as arranged; resolution, refresh rate, orientation, main display
-//!   and HDR for each, with a 15-second "Keep these display settings?" countdown that goes
-//!   back to the old setting unless kept. Scale is read only (no documented API sets it).
-//! - **Apps**: installed programs from the Uninstall registry keys, searchable and sortable,
-//!   with the program's own uninstaller behind a second click.
-//! - **Default apps**: the app that opens web links, mail, PDFs, pictures, video, music, text
-//!   and archives, and "Change" for each (Windows' own chooser; nothing is written by us).
-//! - **Sound**: output and input devices (default marked) and the apps playing, each with a
-//!   level slider and mute.
+//! - **Display**: the displays as arranged; resolution, refresh rate, orientation, how more
+//!   than one is used, main display and HDR, with a 15-second "Keep these display settings?"
+//!   countdown that goes back to the old setting unless kept. Scale is read only (no
+//!   documented API sets it).
+//! - **Night light**, **Aero-glass** (`lists.rs`).
+//! - **Apps**: installed programs from the Uninstall registry keys and Store apps, searchable
+//!   and sortable, removed behind a second click.
+//! - **Startup apps**: what starts at sign-in, each with a switch.
+//! - **Default apps**: the app that opens links and kinds of files from CrowShell, and
+//!   Windows' own default beside it (never written).
+//! - **Sound**: output and input devices (default, for calls, format) and the apps playing,
+//!   each with a level slider and mute.
+//! - **Notifications**: do not disturb, how long banners stay, which apps show them.
 //! - **Mouse & keyboard**: primary button, pointer speed, enhance pointer precision, wheel
 //!   scrolling, scrolling inactive windows, double-click speed, key repeat delay and rate.
-//! - **Bluetooth & devices**: Bluetooth on or off, paired devices with their connection state,
-//!   Remove (two clicks), Add device (Windows' pairing flow); read and changed on a worker.
+//! - **Bluetooth & devices**: Bluetooth on or off, adding a device (with its PIN), paired
+//!   devices with their connection state, Remove (two clicks).
+//! - **Printers**: default, queue, test page, properties, adding and removing.
 //! - **Wi-Fi**: the radio, networks in range with signal and security, Connect (saved
-//!   networks at once, new ones with the password typed here), Disconnect, Forget (two
-//!   clicks); work and school networks open Windows' own flyout. On a worker.
-//! - **Network**: adapters with link speed, addresses, gateway, DNS and MAC; Copy.
-//! - **Power**: status, power plan, screen and sleep timeouts, lock / sign out / sleep /
-//!   restart / shut down (the last three need a second click).
+//!   networks at once, new and hidden ones with the password typed here), Disconnect, Forget.
+//! - **Network**: adapters with their details, DNS servers, renewing addresses.
+//! - **VPN & proxy**: VPN connections (connect, add, remove), the proxy.
+//! - **Power**: status and power actions, power plan, screen and sleep timeouts, what the
+//!   power buttons and the lid do, what saves power.
 //! - **Storage**: drives and how full they are; cleanup of temporary files (older than a day)
 //!   and crash dumps, Recycle Bin and Downloads sizes (measured and cleaned on a worker).
 //! - **Personalization**: light or dark mode for apps and for Windows, transparency, accent
-//!   color, and a wallpaper grid (a click applies it to every monitor).
-//! - **Accessibility**: Sticky, Filter and Toggle keys and their shortcuts, animation effects,
-//!   always-underlined access keys, how long notifications stay.
-//! - **Date & time**: the time now, the time zone (Windows' list) and automatic daylight
-//!   saving; setting the clock itself opens Windows Settings (it needs administrator rights).
-//! - **Windows Update**: updates waiting to install and the update history (Windows Update
-//!   Agent, on a worker); installing opens Windows Update (it needs administrator rights).
+//!   color, a wallpaper grid (a click applies it to every monitor), themes.
+//! - **Lighting**: the PC's RGB lights, all together or one device at a time (`lighting_page`).
+//! - **Fonts**.
+//! - **Accessibility**: text size, Magnifier, Narrator and the on-screen keyboard, Sticky,
+//!   Filter and Toggle keys and their shortcuts, animation effects, underlined access keys.
+//! - **Account**: password and name of this account, the others on this PC.
+//! - **Date & time**: the time now, setting it, the time zone and daylight saving.
+//! - **Language & region**: date, time and number formats, keyboards.
+//! - **Privacy & security**: antivirus, firewall, what Windows may learn.
+//! - **Windows Update**: updates waiting, installing them with their progress, the history
+//!   (Windows Update Agent, on a worker).
+//! - **Background**: Windows' services that few people need, each with a switch.
 //! - **Dock**: which display it lives on, whether it replaces the Windows taskbar, tooltips and
 //!   window previews. Saved to the user's settings file on every change; the running dock is
 //!   told to re-read it (registered message `CrowShell.SettingsChanged`).
-//! - **Windows settings**: shortcuts to the Windows pages CrowShell doesn't cover itself
-//!   (VPN and proxy, accounts, privacy, notifications, gaming, accessibility, language, night
-//!   light).
 //! - **About**.
+//!
+//! What needs an administrator (a service, the clock, updates, DNS, startup apps of everyone)
+//! is done by this program run elevated for that one thing (`--service` and the like), with
+//! Windows' UAC prompt.
 //!
 //! ```text
 //! crowshell-settings                    # open the window
 //! crowshell-settings bluetooth          # open it on a page (any section name: display,
 //!                                       # sound, network, windows-update, ...); an open
 //!                                       # Settings window switches to it instead
-//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=0..17)
+//! crowshell-settings --lighting         # no window: keeps the RGB lights as set, until
+//!                                       # lighting is turned off (crow_lighting::worker)
+//! crowshell-settings --lighting-devices # prints the devices with lights; only reads
+//! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=wifi)
 //! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod access_page;
+mod account_page;
 mod apps_page;
+mod background_page;
 mod bluetooth_page;
 mod defaults_page;
 mod display_page;
 mod fonts_page;
+mod glass_page;
 mod input_page;
+mod lighting_page;
+mod lighting_pictures;
 mod lists;
 mod network_page;
+mod notes_page;
 mod page;
 mod personal_page;
 mod power_page;
+mod printers_page;
+mod privacy_page;
+mod region_page;
+mod search;
 mod sound_page;
+mod startup_page;
 mod storage_page;
 mod system;
 mod time_page;
 mod update_page;
+mod vpn_page;
 mod wifi_page;
 
 use std::collections::HashMap;
@@ -77,10 +104,10 @@ use crow_config::{DockDisplay, Settings};
 use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, Pixels, Rect, Renderer, Surface, TextStyle,
 };
-use crow_theme::window::{BASE_MICA, BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
+use crow_theme::window::{BASE_OPAQUE, CARD, CARD_HOVER, SIDEBAR_TINT};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
 use crow_ui::table;
-use crow_win32::dwm::{self, Backdrop};
+use crow_win32::dwm;
 use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::msg::{self, *};
 use crow_win32::{Hwnd, Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
@@ -95,68 +122,43 @@ const PAD: f32 = 28.0;
 const ROW_H: f32 = 68.0;
 const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 34.0;
-/// Where the list of sections starts.
-const NAV_Y: f32 = 52.0;
+/// Where the list of sections starts, under the search box.
+const NAV_Y: f32 = 94.0;
+/// The part of the window's top it is dragged by.
+const TITLE_H: f32 = 44.0;
+const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 22] = [
+const SECTIONS: [(char, &str); 29] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
     ('\u{E71D}', "Apps"),
+    ('\u{E7B5}', "Startup apps"),
     ('\u{E7AC}', "Default apps"),
     ('\u{E767}', "Sound"),
+    ('\u{EA8F}', "Notifications"),
     ('\u{E962}', "Mouse & keyboard"),
     ('\u{E702}', "Bluetooth & devices"),
     ('\u{E749}', "Printers"),
     ('\u{E701}', "Wi-Fi"),
     ('\u{E839}', "Network"),
+    ('\u{E705}', "VPN & proxy"),
     ('\u{E945}', "Power"),
     ('\u{EDA2}', "Storage"),
     ('\u{E771}', "Personalization"),
+    ('\u{EA80}', "Lighting"),
+    ('\u{E81E}', "Aero-glass"),
     ('\u{E8D2}', "Fonts"),
     ('\u{E776}', "Accessibility"),
     ('\u{E77B}', "Account"),
     ('\u{E787}', "Date & time"),
+    ('\u{E775}', "Language & region"),
+    ('\u{E72E}', "Privacy & security"),
     ('\u{E895}', "Windows Update"),
+    ('\u{E9F5}', "Background"),
     ('\u{E75B}', "Dock"),
-    ('\u{E713}', "Windows settings"),
     ('\u{E946}', "About"),
-];
-
-/// Windows settings shortcuts for what CrowShell Settings doesn't cover itself: glyph, title,
-/// description, `ms-settings:` page.
-const LINKS: [(char, &str, &str, &str); 5] = [
-    (
-        '\u{E701}',
-        "VPN & proxy",
-        "VPN connections, proxy, mobile hotspot",
-        "ms-settings:network-vpn",
-    ),
-    (
-        '\u{E72E}',
-        "Privacy & security",
-        "App permissions, Windows Security",
-        "ms-settings:privacy",
-    ),
-    (
-        '\u{EA8F}',
-        "Notifications",
-        "Which apps notify, do not disturb",
-        "ms-settings:notifications",
-    ),
-    (
-        '\u{E7FC}',
-        "Gaming",
-        "Game Mode, Game Bar, captures",
-        "ms-settings:gaming-gamebar",
-    ),
-    (
-        '\u{E775}',
-        "Language & region",
-        "Display language, keyboards, formats",
-        "ms-settings:regionlanguage",
-    ),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -175,23 +177,31 @@ const SEC_SYSTEM: usize = 0;
 const SEC_DISPLAY: usize = 1;
 const SEC_NIGHT: usize = 2;
 const SEC_APPS: usize = 3;
-const SEC_DEFAULTS: usize = 4;
-const SEC_SOUND: usize = 5;
-const SEC_INPUT: usize = 6;
-const SEC_BLUETOOTH: usize = 7;
-const SEC_PRINTERS: usize = 8;
-const SEC_WIFI: usize = 9;
-const SEC_NETWORK: usize = 10;
-const SEC_POWER: usize = 11;
-const SEC_STORAGE: usize = 12;
-const SEC_PERSONAL: usize = 13;
-const SEC_FONTS: usize = 14;
-const SEC_ACCESS: usize = 15;
-const SEC_ACCOUNT: usize = 16;
-const SEC_TIME: usize = 17;
-const SEC_UPDATE: usize = 18;
-const SEC_DOCK: usize = 19;
-const SEC_LINKS: usize = 20;
+const SEC_STARTUP: usize = 4;
+const SEC_DEFAULTS: usize = 5;
+const SEC_SOUND: usize = 6;
+const SEC_NOTES: usize = 7;
+const SEC_INPUT: usize = 8;
+const SEC_BLUETOOTH: usize = 9;
+const SEC_PRINTERS: usize = 10;
+const SEC_WIFI: usize = 11;
+const SEC_NETWORK: usize = 12;
+const SEC_VPN: usize = 13;
+const SEC_POWER: usize = 14;
+const SEC_STORAGE: usize = 15;
+const SEC_PERSONAL: usize = 16;
+const SEC_LIGHTING: usize = 17;
+const SEC_GLASS: usize = 18;
+const SEC_FONTS: usize = 19;
+const SEC_ACCESS: usize = 20;
+const SEC_ACCOUNT: usize = 21;
+const SEC_TIME: usize = 22;
+const SEC_REGION: usize = 23;
+const SEC_PRIVACY: usize = 24;
+const SEC_UPDATE: usize = 25;
+const SEC_BACKGROUND: usize = 26;
+const SEC_DOCK: usize = 27;
+const SEC_ABOUT: usize = 28;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -205,29 +215,24 @@ enum Hit {
     System(system::Hit),
     Table(table::Hit),
     Sound(sound_page::Hit),
-    Net(network_page::Hit),
-    Power(power_page::Hit),
     Screen(display_page::Hit),
     Input(input_page::Hit),
     Storage(storage_page::Hit),
-    Bluetooth(bluetooth_page::Hit),
-    Wifi(wifi_page::Hit),
-    Defaults(defaults_page::Hit),
-    Update(update_page::Hit),
-    Time(time_page::Hit),
-    Access(access_page::Hit),
     Personal(personal_page::Hit),
+    /// The search box, its clear button, and one of what was found.
+    Find,
+    FindClear,
+    Found(usize),
     /// Something on a [`page::Page`].
     Page(usize),
     Display(DockDisplay),
     Toggle(Toggle),
-    Link(usize),
 }
 
 struct Styles {
     nav: TextStyle,
     glyph: TextStyle,
-    glyph_big: TextStyle,
+    clear: TextStyle,
     title: TextStyle,
     row_title: TextStyle,
     row_sub: TextStyle,
@@ -256,26 +261,25 @@ struct Model {
     copied: bool,
     icons: HashMap<String, Option<Image>>,
     sound: Option<sound_page::SoundPage>,
-    network: Option<network_page::NetworkPage>,
-    net_copied: Option<usize>,
-    power: Option<power_page::PowerPage>,
     personal: Option<personal_page::PersonalPage>,
     display: Option<display_page::DisplayPage>,
     input: Option<input_page::InputPage>,
     storage: Option<storage_page::StoragePage>,
-    bluetooth: Option<bluetooth_page::BluetoothPage>,
-    wifi: Option<wifi_page::WifiPage>,
-    defaults: Option<defaults_page::DefaultsPage>,
-    update: Option<update_page::UpdatePage>,
-    time: Option<time_page::TimePage>,
     /// The open section, when it is one of the simpler pages.
     page: Option<(usize, Box<dyn page::Page>)>,
+    /// Pages left while they were in the middle of something.
+    kept: Vec<(usize, Box<dyn page::Page>)>,
+    /// What is searched for; typing goes there while `finding`.
+    find: String,
+    finding: bool,
+    found: Vec<search::Found>,
+    /// The one Enter opens.
+    found_at: usize,
     /// How far the list of sections is scrolled.
     nav_scroll: f32,
-    access: Option<access_page::AccessPage>,
     /// The window, once it exists (pages with workers post to it).
     win: Option<Win>,
-    /// Vertical scroll of the System, Sound and Network pages.
+    /// Vertical scroll of the page.
     scroll: f32,
 }
 
@@ -287,7 +291,7 @@ impl Model {
         let st = Styles {
             nav: r.text_style(FONT, 13.0, N, Align::Leading)?,
             glyph: r.text_style(FONT_ICONS, 15.0, N, Align::Center)?,
-            glyph_big: r.text_style(FONT_ICONS, 20.0, N, Align::Center)?,
+            clear: r.text_style(FONT_ICONS, 10.0, N, Align::Center)?,
             title: r.text_style(FONT_DISPLAY, 26.0, S, Align::Leading)?,
             row_title: r.text_style(FONT, 13.5, S, Align::Leading)?,
             row_sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
@@ -310,21 +314,17 @@ impl Model {
             copied: false,
             icons: HashMap::new(),
             sound: None,
-            network: None,
-            net_copied: None,
-            power: None,
             personal: None,
             display: None,
             input: None,
             storage: None,
-            bluetooth: None,
-            wifi: None,
-            defaults: None,
-            update: None,
-            time: None,
             page: None,
+            kept: Vec::new(),
+            find: String::new(),
+            finding: false,
+            found: Vec::new(),
+            found_at: 0,
             nav_scroll: 0.0,
-            access: None,
             win: None,
             scroll: 0.0,
         })
@@ -333,20 +333,23 @@ impl Model {
     /// Shows a section, reading its data the first time.
     fn open_section(&mut self, i: usize) {
         self.section = i;
+        // Its line in the list is in view.
+        if let Some(win) = self.win
+            && self.find.is_empty()
+        {
+            let (top, room) = (i as f32 * NAV_ROW, App::size(win).1 - NAV_Y);
+            if room > NAV_ROW {
+                let least = (top + NAV_ROW + 8.0 - room).max(0.0);
+                self.nav_scroll = self.nav_scroll.clamp(least.min(top), top);
+            }
+        }
         self.note = None;
         self.copied = false;
-        self.net_copied = None;
         self.scroll = 0.0;
         if i == SEC_SOUND {
             match &mut self.sound {
                 Some(p) => p.refresh(),
                 None => self.sound = sound_page::SoundPage::new(&self.renderer).ok(),
-            }
-        }
-        if i == SEC_POWER {
-            match &mut self.power {
-                Some(p) => p.refresh(),
-                None => self.power = power_page::PowerPage::new(&self.renderer).ok(),
             }
         }
         if i == SEC_PERSONAL {
@@ -355,47 +358,21 @@ impl Model {
                 None => self.personal = personal_page::PersonalPage::new(&self.renderer).ok(),
             }
         }
-        if i == SEC_ACCESS {
-            match &mut self.access {
-                Some(p) => p.refresh(),
-                None => self.access = access_page::AccessPage::new(&self.renderer).ok(),
-            }
-        }
-        if self.page.as_ref().is_none_or(|(of, _)| *of != i) {
-            self.page = self.make_page(i).map(|p| (i, p));
-        } else if let Some((_, p)) = &mut self.page {
+        if let Some((_, p)) = self.page.as_mut().filter(|(of, _)| *of == i) {
             p.refresh();
-        }
-        if i == SEC_TIME {
-            match &mut self.time {
-                Some(p) => p.refresh(),
-                None => self.time = time_page::TimePage::new(&self.renderer).ok(),
+        } else {
+            if let Some((_, p)) = &self.page
+                && p.busy()
+            {
+                self.kept.extend(self.page.take());
             }
-        }
-        if i == SEC_UPDATE && self.update.is_none() {
-            self.update = update_page::UpdatePage::new(&self.renderer, self.win).ok();
-        }
-        if i == SEC_DEFAULTS {
-            match &mut self.defaults {
-                Some(p) => p.refresh(),
-                None => {
-                    self.defaults = defaults_page::DefaultsPage::new(&self.renderer, self.win).ok()
-                }
-            }
-        }
-        if i == SEC_BLUETOOTH {
-            match &mut self.bluetooth {
-                Some(p) => p.refresh(),
-                None => {
-                    self.bluetooth =
-                        bluetooth_page::BluetoothPage::new(&self.renderer, self.win).ok()
-                }
-            }
-        }
-        if i == SEC_WIFI {
-            match &mut self.wifi {
-                Some(p) => p.refresh(),
-                None => self.wifi = wifi_page::WifiPage::new(&self.renderer, self.win).ok(),
+            let kept = self.kept.iter().position(|(of, _)| *of == i);
+            self.page = match kept {
+                Some(k) => Some(self.kept.remove(k)),
+                None => self.make_page(i).map(|p| (i, p)),
+            };
+            if let (Some((_, p)), Some(win)) = (&mut self.page, self.win) {
+                p.window(win);
             }
         }
         if i == SEC_STORAGE {
@@ -418,17 +395,11 @@ impl Model {
                 None => self.display = display_page::DisplayPage::new(&self.renderer).ok(),
             }
         }
-        if i == SEC_NETWORK {
-            match &mut self.network {
-                Some(p) => p.refresh(),
-                None => self.network = network_page::NetworkPage::new(&self.renderer).ok(),
-            }
-        }
         if i == SEC_SYSTEM && self.system.is_none() {
             self.system = system::SystemPage::new(&self.renderer).ok();
         }
         if i == SEC_APPS && self.apps.is_none() {
-            match apps_page::AppsPage::open(&self.renderer) {
+            match apps_page::AppsPage::open(&self.renderer, self.win) {
                 Ok(mut a) => {
                     a.table.set_query(&self.query);
                     self.apps = Some(a);
@@ -438,15 +409,47 @@ impl Model {
         }
     }
 
+    /// A worker of a page's has something, or a "Click again" ended.
+    fn woke(&mut self) {
+        let mut note = None;
+        for (_, p) in self.page.iter_mut().chain(&mut self.kept) {
+            note = p.woke().or(note);
+        }
+        self.kept.retain(|(_, p)| p.busy());
+        if let Some(a) = &mut self.apps {
+            note = a.woke().or(note);
+        }
+        self.note = note.or(self.note.take());
+    }
+
     fn make_page(&self, section: usize) -> Option<Box<dyn page::Page>> {
-        let r = &self.renderer;
-        Some(match section {
-            SEC_NIGHT => Box::new(page::ListPage::new(r, lists::Night).ok()?),
-            SEC_PRINTERS => Box::new(page::ListPage::new(r, lists::Printers::default()).ok()?),
-            SEC_ACCOUNT => Box::new(page::ListPage::new(r, lists::Account).ok()?),
-            SEC_FONTS => Box::new(fonts_page::FontsPage::new(r).ok()?),
-            _ => return None,
-        })
+        fn list<S: page::Source + 'static>(r: &Renderer, s: S) -> Option<Box<dyn page::Page>> {
+            Some(Box::new(page::ListPage::new(r, s).ok()?))
+        }
+        let (r, win) = (&self.renderer, self.win);
+        match section {
+            SEC_NIGHT => list(r, lists::Night),
+            SEC_STARTUP => list(r, startup_page::StartupPage::new(win)),
+            SEC_DEFAULTS => list(r, defaults_page::DefaultsPage::new()),
+            SEC_NOTES => list(r, notes_page::NotesPage::new(win)),
+            SEC_BLUETOOTH => list(r, bluetooth_page::BluetoothPage::new(win)),
+            SEC_PRINTERS => list(r, printers_page::Printers::default()),
+            SEC_WIFI => list(r, wifi_page::WifiPage::new(win)),
+            SEC_NETWORK => list(r, network_page::NetworkPage::new(win)),
+            SEC_VPN => list(r, vpn_page::VpnPage::new(win)),
+            SEC_POWER => list(r, power_page::PowerPage::new()),
+            SEC_GLASS => Some(Box::new(glass_page::GlassPage::new(r).ok()?)),
+            SEC_LIGHTING => Some(Box::new(lighting_page::LightingPage::new(r).ok()?)),
+            SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r).ok()?)),
+            SEC_ACCESS => list(r, access_page::AccessPage::new()),
+            SEC_ACCOUNT => list(r, account_page::AccountPage::new()),
+            SEC_TIME => list(r, time_page::TimePage::new(win)),
+            SEC_REGION => list(r, region_page::RegionPage::new()),
+            SEC_PRIVACY => list(r, privacy_page::PrivacyPage::new(win)),
+            SEC_UPDATE => list(r, update_page::UpdatePage::new(win)),
+            SEC_BACKGROUND => list(r, background_page::BackgroundPage::new(win)),
+            _ => None,
+        }
     }
 
     /// The area under the page title.
@@ -469,8 +472,6 @@ impl Model {
         match self.section {
             SEC_SYSTEM => self.system.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_SOUND => self.sound.as_ref().map_or(0.0, |p| p.content_height()),
-            SEC_NETWORK => self.network.as_ref().map_or(0.0, |p| p.content_height()),
-            SEC_POWER => self.power.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_DISPLAY => self
                 .display
                 .as_ref()
@@ -480,18 +481,6 @@ impl Model {
                 .storage
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
-            SEC_BLUETOOTH => self
-                .bluetooth
-                .as_ref()
-                .map_or(0.0, |p| p.content_height(area)),
-            SEC_DEFAULTS => self
-                .defaults
-                .as_ref()
-                .map_or(0.0, |p| p.content_height(area)),
-            SEC_WIFI => self.wifi.as_ref().map_or(0.0, |p| p.content_height(area)),
-            SEC_UPDATE => self.update.as_ref().map_or(0.0, |p| p.content_height(area)),
-            SEC_TIME => self.time.as_ref().map_or(0.0, |p| p.content_height(area)),
-            SEC_ACCESS => self.access.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -500,9 +489,87 @@ impl Model {
         }
     }
 
+    fn find_rect() -> Rect {
+        Rect::new(10.0, 48.0, SIDEBAR_W - 20.0, 34.0)
+    }
+
+    fn find_clear_rect() -> Rect {
+        let r = Self::find_rect();
+        Rect::new(r.right() - 32.0, r.y + 3.0, 28.0, r.h - 6.0)
+    }
+
+    /// What was found, in place of the sections while something is searched for.
+    fn found_rows(&self) -> Vec<Rect> {
+        (0..self.found.len())
+            .map(|i| {
+                let y = NAV_Y + i as f32 * FOUND_ROW - self.nav_scroll;
+                Rect::new(10.0, y, SIDEBAR_W - 20.0, FOUND_ROW - 4.0)
+            })
+            .collect()
+    }
+
+    fn set_find(&mut self, text: String) {
+        self.found = search::find(&text);
+        self.find = text;
+        self.found_at = 0;
+        self.nav_scroll = 0.0;
+    }
+
+    /// Opens what was found and goes back to the list of sections.
+    fn open_found(&mut self, i: usize) {
+        if let Some(f) = self.found.get(i).copied() {
+            self.set_find(String::new());
+            self.finding = false;
+            self.open_section(f.section);
+        }
+    }
+
+    /// A key for the search box; returns whether it used it.
+    fn find_key(&mut self, k: u16, size: (f32, f32)) -> bool {
+        let last = self.found.len().saturating_sub(1);
+        match k {
+            _ if k == VK_DOWN.0 => self.found_at = (self.found_at + 1).min(last),
+            _ if k == VK_UP.0 => self.found_at = self.found_at.saturating_sub(1),
+            _ if k == VK_RETURN.0 => {
+                self.open_found(self.found_at);
+                return true;
+            }
+            _ if k == VK_ESCAPE.0 => {
+                self.finding = !self.find.is_empty();
+                self.set_find(String::new());
+                return true;
+            }
+            _ => return false,
+        }
+        // Keep the one picked in view.
+        let (top, room) = (self.found_at as f32 * FOUND_ROW, size.1 - NAV_Y);
+        self.nav_scroll = self
+            .nav_scroll
+            .clamp((top + FOUND_ROW - room).max(0.0), top);
+        true
+    }
+
+    fn find_char(&mut self, c: char) {
+        let mut t = self.find.clone();
+        match c {
+            '\u{8}' => {
+                t.pop();
+            }
+            '\u{7f}' => t.clear(), // Ctrl+Backspace
+            c if !c.is_control() => t.push(c),
+            _ => return,
+        }
+        self.set_find(t);
+    }
+
     /// Scrolls the list of sections, where it is longer than the window.
     fn scroll_nav(&mut self, notches: f32, size: (f32, f32)) {
-        let max = (NAV_Y + SECTIONS.len() as f32 * NAV_ROW + 8.0 - size.1).max(0.0);
+        let list = if self.find.is_empty() {
+            SECTIONS.len() as f32 * NAV_ROW
+        } else {
+            self.found.len() as f32 * FOUND_ROW
+        };
+        let max = (NAV_Y + list + 8.0 - size.1).max(0.0);
         self.nav_scroll = (self.nav_scroll - notches * 64.0).clamp(0.0, max);
     }
 
@@ -532,11 +599,6 @@ impl Model {
                 .filter_map(|r| r.icon.clone())
                 .collect(),
             (SEC_SOUND, _, Some(s)) => s.icon_paths(),
-            (SEC_DEFAULTS, ..) => self
-                .defaults
-                .as_ref()
-                .map(|p| p.icon_paths())
-                .unwrap_or_default(),
             _ => return,
         };
         for p in paths {
@@ -544,7 +606,12 @@ impl Model {
             if self.icons.contains_key(&key) {
                 continue;
             }
-            let img = crow_win32::files::icon(&p, px).and_then(|b| {
+            let picture = key.ends_with(".png"); // of a Store app
+            let pixels = match picture {
+                true => crow_win32::files::thumbnail(&p, px),
+                false => crow_win32::files::icon(&p, px),
+            };
+            let img = pixels.and_then(|b| {
                 let scale = dpi::BASE_DPI as f32 * b.width as f32 / 20.0;
                 let pixels = Pixels {
                     width: b.width,
@@ -682,6 +749,19 @@ impl Model {
     }
 
     fn hit(&self, size: (f32, f32), x: f32, y: f32) -> Option<Hit> {
+        if !self.find.is_empty() && Self::find_clear_rect().contains(x, y) {
+            return Some(Hit::FindClear);
+        }
+        if Self::find_rect().contains(x, y) {
+            return Some(Hit::Find);
+        }
+        if x < SIDEBAR_W && !self.find.is_empty() {
+            return self
+                .found_rows()
+                .iter()
+                .position(|r| y >= NAV_Y && r.contains(x, y))
+                .map(Hit::Found);
+        }
         if x < SIDEBAR_W && y >= NAV_Y {
             return self
                 .nav_rows()
@@ -699,20 +779,7 @@ impl Model {
             _ if !self.page_area(size).contains(x, y)
                 && matches!(
                     self.section,
-                    SEC_SYSTEM
-                        | SEC_DISPLAY
-                        | SEC_SOUND
-                        | SEC_INPUT
-                        | SEC_STORAGE
-                        | SEC_BLUETOOTH
-                        | SEC_WIFI
-                        | SEC_DEFAULTS
-                        | SEC_UPDATE
-                        | SEC_TIME
-                        | SEC_ACCESS
-                        | SEC_NETWORK
-                        | SEC_POWER
-                        | SEC_PERSONAL
+                    SEC_SYSTEM | SEC_DISPLAY | SEC_SOUND | SEC_INPUT | SEC_STORAGE | SEC_PERSONAL
                 ) =>
             {
                 None
@@ -727,51 +794,11 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Sound),
-            SEC_NETWORK => self
-                .network
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Net),
-            SEC_POWER => self
-                .power
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Power),
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Personal),
-            SEC_DEFAULTS => self
-                .defaults
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Defaults),
-            SEC_UPDATE => self
-                .update
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Update),
-            SEC_TIME => self
-                .time
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Time),
-            SEC_ACCESS => self
-                .access
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Access),
-            SEC_BLUETOOTH => self
-                .bluetooth
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Bluetooth),
-            SEC_WIFI => self
-                .wifi
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Wifi),
             SEC_STORAGE => self
                 .storage
                 .as_ref()
@@ -806,31 +833,25 @@ impl Model {
                     .find(|(i, _)| self.row(i + 1, size).contains(x, y))
                     .map(|(_, t)| Hit::Toggle(t.0))
             }
-            SEC_LINKS => (0..LINKS.len())
-                .find(|&i| self.link_rect(i, size).contains(x, y))
-                .map(Hit::Link),
             _ => None,
         }
-    }
-
-    /// Windows settings shortcuts in two columns.
-    fn link_rect(&self, i: usize, size: (f32, f32)) -> Rect {
-        let full = self.row(0, size);
-        let w = (full.w - 10.0) / 2.0;
-        let (row, col) = (i / 2, i % 2);
-        Rect::new(
-            full.x + col as f32 * (w + 10.0),
-            92.0 + row as f32 * (ROW_H + ROW_GAP),
-            w,
-            ROW_H,
-        )
     }
 
     /// Applies a click: changes and saves the settings, then tells the dock.
     fn apply(&mut self, win: Win, hit: Hit) -> bool {
         // The dock and other pages save settings too.
         self.settings = Settings::load();
+        self.finding = matches!(hit, Hit::Find | Hit::FindClear);
         match hit {
+            Hit::Find => return true,
+            Hit::FindClear => {
+                self.set_find(String::new());
+                return true;
+            }
+            Hit::Found(i) => {
+                self.open_found(i);
+                return true;
+            }
             Hit::Page(h) => {
                 if let Some((_, p)) = &mut self.page {
                     self.note = p.click(h, win);
@@ -853,77 +874,28 @@ impl Model {
                 return true;
             }
             Hit::Sound(sound_page::Hit::Link(i)) => {
-                if let Err(e) = crow_win32::shell::open(sound_page::LINKS[i].1) {
-                    self.note = Some((format!("Can't open it: {}", e.message()), true));
-                }
+                self.note = sound_page::LINKS[i].1.run(win);
+                return true;
+            }
+            Hit::Storage(storage_page::Hit::Link(i)) => {
+                self.note = storage_page::LINKS[i].1.run(win);
+                return true;
+            }
+            Hit::Input(input_page::Hit::Link(i)) => {
+                self.note = input_page::LINKS[i].1.run(win);
+                return true;
+            }
+            Hit::Screen(display_page::Hit::Link(i)) => {
+                self.note = display_page::LINKS[i].1.run(win);
+                return true;
+            }
+            Hit::Screen(display_page::Hit::Scale) => {
+                go(win, SEC_ACCESS);
                 return true;
             }
             Hit::Sound(h) => {
                 if let Some(p) = &mut self.sound {
                     self.note = p.apply(h).map(|m| (m, true));
-                }
-                return true;
-            }
-            Hit::Power(power_page::Hit::Link(i)) => {
-                if let Err(e) = crow_win32::shell::open(power_page::LINKS[i].1) {
-                    self.note = Some((format!("Can't open it: {}", e.message()), true));
-                }
-                return true;
-            }
-            Hit::Power(h) => {
-                if let Some(p) = &mut self.power {
-                    let (note, armed) = p.apply(h);
-                    self.note = note;
-                    if armed {
-                        win.kill_timer(TIMER_DISARM);
-                        win.set_timer(TIMER_DISARM, 4000);
-                    }
-                }
-                return true;
-            }
-            Hit::Access(h) => {
-                if let Some(p) = &mut self.access {
-                    self.note = p.apply(h);
-                }
-                return true;
-            }
-            Hit::Time(h) => {
-                if let Some(p) = &mut self.time {
-                    self.note = p.apply(h);
-                }
-                return true;
-            }
-            Hit::Update(h) => {
-                if let Some(p) = &mut self.update {
-                    self.note = p.apply(h);
-                }
-                return true;
-            }
-            Hit::Defaults(h) => {
-                if let Some(p) = &mut self.defaults {
-                    self.note = p.apply(h);
-                }
-                return true;
-            }
-            Hit::Bluetooth(h) => {
-                if let Some(p) = &mut self.bluetooth {
-                    let (note, armed) = p.apply(h);
-                    self.note = note;
-                    if armed {
-                        win.kill_timer(TIMER_DISARM);
-                        win.set_timer(TIMER_DISARM, 4000);
-                    }
-                }
-                return true;
-            }
-            Hit::Wifi(h) => {
-                if let Some(p) = &mut self.wifi {
-                    let (note, armed) = p.apply(h);
-                    self.note = note;
-                    if armed {
-                        win.kill_timer(TIMER_DISARM);
-                        win.set_timer(TIMER_DISARM, 4000);
-                    }
                 }
                 return true;
             }
@@ -956,30 +928,14 @@ impl Model {
                 return true;
             }
             Hit::Personal(personal_page::Hit::Link(i)) => {
-                if let Err(e) = crow_win32::shell::open(personal_page::LINKS[i].1) {
-                    self.note = Some((format!("Can't open it: {}", e.message()), true));
-                }
+                self.note = personal_page::LINKS[i].1.run(win);
                 return true;
             }
             Hit::Personal(h) => {
                 if let Some(p) = &mut self.personal {
-                    self.note = p.apply(h, &self.renderer);
+                    self.note = p.apply(h, &self.renderer, win);
                 }
-                return true;
-            }
-            Hit::Net(network_page::Hit::Link(i)) => {
-                if let Err(e) = crow_win32::shell::open(network_page::LINKS[i].1) {
-                    self.note = Some((format!("Can't open it: {}", e.message()), true));
-                }
-                return true;
-            }
-            Hit::Net(network_page::Hit::Copy(i)) => {
-                if let Some(text) = self.network.as_ref().and_then(|p| p.details(i)) {
-                    match crow_win32::clipboard::set_text(win, &text) {
-                        Ok(()) => self.net_copied = Some(i),
-                        Err(e) => self.note = Some((format!("Can't copy: {}", e.message()), true)),
-                    }
-                }
+                self.scroll_by(0.0, App::size(win));
                 return true;
             }
             Hit::Table(table::Hit::Action(i)) => {
@@ -1005,7 +961,8 @@ impl Model {
                         })
                     }
                     Some(Action::OpenLocation(l)) => open("the folder", &l),
-                    Some(Action::OpenSettings) => open("Apps", "ms-settings:appsfeatures"),
+                    Some(Action::Features) => open("it", "optionalfeatures.exe"),
+                    Some(Action::Removing(name)) => Some((format!("Removing {name}…"), false)),
                     None => None,
                 };
                 return true;
@@ -1035,17 +992,11 @@ impl Model {
             Hit::Toggle(Toggle::WithoutExplorer) => {
                 self.settings.without_explorer = !self.settings.without_explorer;
             }
-            Hit::Link(i) => {
-                if let Err(e) = crow_win32::shell::open(LINKS[i].3) {
-                    self.note = Some((format!("Can't open {}: {}", LINKS[i].1, e.message()), true));
-                }
-                return true;
-            }
         }
         self.note = Some(match self.settings.save() {
             Ok(()) => match Hwnd::find_by_class(DOCK_CLASS) {
-                Some(dock) => {
-                    dock.post(msg::register(crow_config::CHANGED_MESSAGE), 0, 0);
+                Some(_) => {
+                    tell_dock();
                     ("Saved. The dock has been updated.".into(), false)
                 }
                 None => (
@@ -1090,15 +1041,71 @@ impl Model {
         });
     }
 
+    fn draw_find(&self, c: &mut Canvas<'_>) {
+        let r = Self::find_rect();
+        let lit = self.finding || self.hover == Some(Hit::Find);
+        c.fill_round_rect(r, 8.0, if lit { CARD_HOVER } else { CARD });
+        if self.finding {
+            c.stroke_round_rect(r.inset(0.5, 0.5), 7.5, ACCENT, 1.0);
+        }
+        let glyph = Rect::new(r.x + 8.0, r.y, 20.0, r.h);
+        c.text(&[0xE721], &self.st.glyph, glyph, MUTED);
+        let room = Rect::new(r.x + 34.0, r.y, r.w - 68.0, r.h);
+        if self.find.is_empty() {
+            c.text(&utf16("Find a setting"), &self.st.nav, room, MUTED);
+        } else {
+            c.text(&utf16(&self.find), &self.st.nav, room, TEXT);
+            let x = Self::find_clear_rect();
+            if self.hover == Some(Hit::FindClear) {
+                c.fill_round_rect(x, 6.0, CARD_HOVER);
+            }
+            c.text(&[0xE711], &self.st.clear, x, MUTED);
+        }
+        if self.finding {
+            let w = self.renderer.measure(&utf16(&self.find), &self.st.nav);
+            let x = room.x + w.min(room.w) + 1.0;
+            c.fill_rect(Rect::new(x, r.y + 9.0, 1.0, r.h - 18.0), TEXT);
+        }
+    }
+
+    fn draw_found(&self, c: &mut Canvas<'_>) {
+        if self.found.is_empty() {
+            let r = Rect::new(22.0, NAV_Y + 4.0, SIDEBAR_W - 44.0, 24.0);
+            c.text(&utf16("Nothing found"), &self.st.nav, r, MUTED);
+        }
+        for (i, (f, r)) in self.found.iter().zip(self.found_rows()).enumerate() {
+            if i == self.found_at {
+                c.fill_round_rect(r, 8.0, CARD_HOVER);
+            } else if self.hover == Some(Hit::Found(i)) {
+                c.fill_round_rect(r, 8.0, CARD);
+            }
+            let (glyph, section) = SECTIONS[f.section];
+            let at = Rect::new(r.x + 8.0, r.y, 24.0, r.h);
+            c.text(&utf16(&glyph.to_string()), &self.st.glyph, at, TEXT);
+            let line = |y: f32, h: f32| Rect::new(r.x + 40.0, r.y + y, r.w - 44.0, h);
+            if f.title == section {
+                c.text(&utf16(f.title), &self.st.nav, line(0.0, r.h), TEXT);
+            } else {
+                c.text(&utf16(f.title), &self.st.nav, line(3.0, 20.0), TEXT);
+                c.text(&utf16(section), &self.st.row_sub, line(22.0, 16.0), MUTED);
+            }
+        }
+    }
+
     fn draw(&self, c: &mut Canvas<'_>) {
         let size = c.size();
         let (w, h) = size;
         c.clear(Color::TRANSPARENT);
         c.fill_rect(
             Rect::new(0.0, 0.0, w, h),
-            if self.opaque { BASE_OPAQUE } else { BASE_MICA },
+            if self.opaque {
+                BASE_OPAQUE
+            } else {
+                crow_theme::window::base()
+            },
         );
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
+        crow_ui::glass::sheen(c);
 
         // Sidebar.
         c.text(
@@ -1107,8 +1114,12 @@ impl Model {
             Rect::new(22.0, 12.0, 180.0, 32.0),
             TEXT,
         );
+        self.draw_find(c);
         let list = Rect::new(0.0, NAV_Y - 4.0, SIDEBAR_W, h - NAV_Y + 4.0);
         c.clip(list, |c| {
+            if !self.find.is_empty() {
+                return self.draw_found(c);
+            }
             for (i, r) in self.nav_rows().into_iter().enumerate() {
                 let active = i == self.section;
                 if active {
@@ -1185,16 +1196,6 @@ impl Model {
                     }
                 }
             }
-            SEC_POWER => {
-                if let Some(p) = &self.power {
-                    let hover = match self.hover {
-                        Some(Hit::Power(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
             SEC_PERSONAL => {
                 if let Some(p) = &self.personal {
                     let hover = match self.hover {
@@ -1203,70 +1204,6 @@ impl Model {
                     };
                     let area = self.scrolled_area(size);
                     c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_ACCESS => {
-                if let Some(p) = &self.access {
-                    let hover = match self.hover {
-                        Some(Hit::Access(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_TIME => {
-                if let Some(p) = &self.time {
-                    let hover = match self.hover {
-                        Some(Hit::Time(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_UPDATE => {
-                if let Some(p) = &self.update {
-                    let hover = match self.hover {
-                        Some(Hit::Update(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_DEFAULTS => {
-                if let Some(p) = &self.defaults {
-                    let hover = match self.hover {
-                        Some(Hit::Defaults(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| {
-                        p.draw(c, area, hover, &self.icons)
-                    });
-                }
-            }
-            SEC_BLUETOOTH => {
-                if let Some(p) = &self.bluetooth {
-                    let hover = match self.hover {
-                        Some(Hit::Bluetooth(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_WIFI => {
-                if let Some(p) = &self.wifi {
-                    let hover = match self.hover {
-                        Some(Hit::Wifi(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| {
-                        p.draw(c, &self.renderer, area, hover)
-                    });
                 }
             }
             SEC_STORAGE => {
@@ -1299,26 +1236,6 @@ impl Model {
                     c.clip(fixed, |c| p.draw(c, area, fixed, hover));
                 }
             }
-            SEC_NETWORK => {
-                if let Some(p) = &self.network {
-                    let hover = match self.hover {
-                        Some(Hit::Net(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| {
-                        p.draw(c, area, hover, self.net_copied)
-                    });
-                    if self.note.is_none() {
-                        c.text(
-                            &utf16(&p.summary()),
-                            &self.st.row_sub,
-                            Rect::new(x, h - 40.0, w - x - PAD, 30.0),
-                            MUTED,
-                        );
-                    }
-                }
-            }
             SEC_APPS => {
                 if let Some(a) = &self.apps {
                     self.draw_search(c, size);
@@ -1342,7 +1259,6 @@ impl Model {
                 }
             }
             SEC_DOCK => self.draw_dock(c, size),
-            SEC_LINKS => self.draw_links(c, size),
             _ => self.draw_about(c, size),
         }
 
@@ -1449,36 +1365,6 @@ impl Model {
         }
     }
 
-    fn draw_links(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
-        for (i, (glyph, title, sub, _)) in LINKS.iter().enumerate() {
-            let r = self.link_rect(i, size);
-            let hover = self.hover == Some(Hit::Link(i));
-            c.fill_round_rect(r, 12.0, if hover { CARD_HOVER } else { CARD });
-            let g = Rect::new(r.x + 14.0, r.y + (ROW_H - 36.0) / 2.0, 36.0, 36.0);
-            c.fill_round_rect(g, 10.0, Color::rgba(10, 132, 255, 0.18));
-            c.text(&utf16(&glyph.to_string()), &self.st.glyph_big, g, ACCENT);
-            let tx = g.right() + 12.0;
-            c.text(
-                &utf16(title),
-                &self.st.row_title,
-                Rect::new(tx, r.y + 13.0, r.right() - tx - 34.0, 22.0),
-                TEXT,
-            );
-            c.text(
-                &utf16(sub),
-                &self.st.row_sub,
-                Rect::new(tx, r.y + 35.0, r.right() - tx - 34.0, 18.0),
-                MUTED,
-            );
-            c.text(
-                &utf16("\u{E8A7}"),
-                &self.st.glyph,
-                Rect::new(r.right() - 34.0, r.y, 24.0, r.h),
-                FAINT,
-            );
-        }
-    }
-
     fn draw_about(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         let r = self.row(0, size);
         let card = Rect::new(r.x, r.y, r.w, 200.0);
@@ -1525,12 +1411,15 @@ impl Model {
 
 struct App {
     model: Model,
-    /// The section to open on.
-    section: usize,
     surface: Option<Surface>,
     tracking: bool,
+    /// The page is being dragged in (see [`page::Page::press`]).
+    dragging: bool,
+    caption: crow_ui::caption::Caption,
     /// The registered [`SHOW_SECTION`] message.
     show_section: u32,
+    /// The section to start on.
+    first: usize,
 }
 
 impl App {
@@ -1543,49 +1432,70 @@ impl App {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let App { caption, model, .. } = self;
+        let control = |x, y| model.hit(Self::size(win), x, y).is_some();
+        if let Some(r) = caption.on_message(win, &m, control) {
+            return Some(r);
+        }
         match m.id {
+            id if id == crow_ui::glass::changed() && id != 0 => {
+                self.model.opaque = !crow_ui::glass::dress(win);
+                win.invalidate();
+                Some(0)
+            }
             WM_CREATE => {
                 if let Err(e) = dwm::set_dark_mode(win.hwnd(), true) {
                     eprintln!("dark mode: {e}");
                 }
-                if dwm::set_backdrop(win.hwnd(), Backdrop::Mica).is_err() {
+                if !crow_ui::glass::dress(win) {
                     self.model.opaque = true;
                 }
                 self.surface = Some(Surface::new(win, Backend::Software));
-                // Pages that read slowly do it on workers, which need the window.
+                // The pages that work off this thread need the window to post to.
                 self.model.win = Some(win);
-                self.model.open_section(self.section);
+                self.model.open_section(self.first);
                 Some(0)
             }
-            update_page::READY => {
-                if let Some(p) = &mut self.model.update {
-                    p.poll();
-                }
-                win.invalidate();
-                Some(0)
-            }
-            defaults_page::READY => {
-                if let Some(p) = &mut self.model.defaults {
-                    p.refresh();
-                }
-                win.invalidate();
-                Some(0)
-            }
-            bluetooth_page::READY => {
-                if let Some(p) = &mut self.model.bluetooth
-                    && let Some(note) = p.poll()
+            WM_LBUTTONDOWN if self.model.page.is_some() => {
+                let size = Self::size(win);
+                let (x, y) = m.point();
+                let d = win.dpi();
+                let (x, y) = (dpi::to_dips(x, d), dpi::to_dips(y, d));
+                let area = self.model.scrolled_area(size);
+                if self.model.page_area(size).contains(x, y)
+                    && let Some((_, p)) = &mut self.model.page
+                    && p.press(area, x, y)
                 {
-                    self.model.note = Some(note);
+                    self.dragging = true;
+                    win.set_capture();
+                    win.invalidate();
+                }
+                Some(0)
+            }
+            WM_MOUSEMOVE if self.dragging && m.wparam & 0x1 != 0 => {
+                let (x, y) = m.point();
+                let d = win.dpi();
+                let area = self.model.scrolled_area(Self::size(win));
+                if let Some((_, p)) = &mut self.model.page {
+                    p.drag(area, dpi::to_dips(x, d), dpi::to_dips(y, d));
                 }
                 win.invalidate();
                 Some(0)
             }
-            wifi_page::READY => {
-                if let Some(p) = &mut self.model.wifi
-                    && let Some(note) = p.poll()
-                {
-                    self.model.note = Some(note);
+            // Let go, or the button came up where it was not seen.
+            WM_LBUTTONUP | WM_MOUSEMOVE if self.dragging => {
+                self.dragging = false;
+                win.release_capture();
+                if let Some((_, p)) = &mut self.model.page {
+                    self.model.note = p.release();
                 }
+                let size = Self::size(win);
+                self.model.scroll_by(0.0, size);
+                win.invalidate();
+                Some(0)
+            }
+            page::READY => {
+                self.model.woke();
                 win.invalidate();
                 Some(0)
             }
@@ -1609,10 +1519,20 @@ impl WindowHandler for App {
             WM_PAINT => {
                 let size = Self::size(win);
                 self.model.ensure_icons(size, win.dpi());
-                let App { model, surface, .. } = self;
+                let App {
+                    model,
+                    surface,
+                    caption,
+                    ..
+                } = self;
                 match surface.as_mut() {
                     Some(s) => {
-                        let r = win.paint(|| s.draw(&model.renderer, |c| model.draw(c)));
+                        let r = win.paint(|| {
+                            s.draw(&model.renderer, |c| {
+                                model.draw(c);
+                                caption.draw(c, win);
+                            })
+                        });
                         if let Ok(Frame::DeviceLost) = r {
                             win.invalidate();
                         }
@@ -1627,6 +1547,8 @@ impl WindowHandler for App {
                 }
                 self.model.icons.values().flatten().for_each(Image::release);
                 self.model.personal.iter().for_each(|p| p.release());
+                let pages = self.model.page.iter().chain(&self.model.kept);
+                pages.for_each(|(_, p)| p.minimized());
                 Some(0)
             }
             WM_SIZE => {
@@ -1710,8 +1632,18 @@ impl WindowHandler for App {
                 if let Some(hit) =
                     self.model
                         .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d))
-                    && self.model.apply(win, hit)
                 {
+                    if self.model.apply(win, hit) {
+                        win.invalidate();
+                    }
+                } else {
+                    self.model.finding = false;
+                    if let Some((_, p)) = &mut self.model.page {
+                        p.click_away();
+                    }
+                    if let Some(p) = &mut self.model.personal {
+                        p.done_typing();
+                    }
                     win.invalidate();
                 }
                 Some(0)
@@ -1732,6 +1664,7 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_DISARM => {
                 win.kill_timer(TIMER_DISARM);
+                self.model.woke();
                 win.invalidate();
                 Some(0)
             }
@@ -1749,16 +1682,6 @@ impl WindowHandler for App {
                         }
                         SEC_SOUND => {
                             if let Some(p) = &mut self.model.sound {
-                                p.refresh();
-                            }
-                        }
-                        SEC_NETWORK => {
-                            if let Some(p) = &mut self.model.network {
-                                p.refresh();
-                            }
-                        }
-                        SEC_POWER => {
-                            if let Some(p) = &mut self.model.power {
                                 p.refresh();
                             }
                         }
@@ -1805,40 +1728,49 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
-            WM_KEYDOWN
-                if self.model.section == SEC_WIFI
-                    && self.model.wifi.as_ref().is_some_and(|p| p.typing()) =>
-            {
-                let k = m.vkey();
-                if k != VK_RETURN.0 && k != VK_ESCAPE.0 {
+            personal_page::PICKED => {
+                let Model {
+                    personal, renderer, ..
+                } = &mut self.model;
+                if let Some(p) = personal {
+                    p.picked(renderer);
+                }
+                win.invalidate();
+                Some(0)
+            }
+            WM_KEYDOWN if m.vkey() == u16::from(b'F') && msg::key_down(VK_CONTROL) => {
+                self.model.finding = true;
+                win.invalidate();
+                Some(0)
+            }
+            WM_KEYDOWN if self.model.finding => {
+                if !self.model.find_key(m.vkey(), Self::size(win)) {
                     return None;
                 }
-                if let Some(p) = &mut self.model.wifi {
-                    let (note, _) = p.key(k == VK_RETURN.0);
-                    if note.is_some() {
-                        self.model.note = note;
-                    }
+                win.invalidate();
+                Some(0)
+            }
+            WM_CHAR if self.model.finding => {
+                if m.wparam == 0x16 {
+                    // Ctrl+V
+                    let text = crow_win32::clipboard::get_text(win).unwrap_or_default();
+                    text.chars().for_each(|c| self.model.find_char(c));
+                } else if let Some(c) = char::from_u32(m.wparam as u32) {
+                    self.model.find_char(c);
                 }
                 win.invalidate();
                 Some(0)
             }
             WM_CHAR
-                if self.model.section == SEC_WIFI
-                    && self.model.wifi.as_ref().is_some_and(|p| p.typing()) =>
+                if self.model.section == SEC_PERSONAL
+                    && self.model.personal.as_ref().is_some_and(|p| p.typing()) =>
             {
-                let ch = m.wparam as u32;
-                if ch == 0x16 {
-                    // Ctrl+V
-                    let text = crow_win32::clipboard::get_text(win).unwrap_or_default();
-                    if let Some(p) = &mut self.model.wifi {
-                        p.paste(text.trim_end_matches(['\r', '\n']));
-                    }
-                    win.invalidate();
-                } else if let Some(p) = &mut self.model.wifi
-                    && p.type_char(ch)
+                if let (Some(p), Some(c)) =
+                    (&mut self.model.personal, char::from_u32(m.wparam as u32))
                 {
-                    win.invalidate();
+                    p.type_char(c);
                 }
+                win.invalidate();
                 Some(0)
             }
             WM_KEYDOWN if self.model.section == SEC_APPS => {
@@ -1866,10 +1798,29 @@ impl WindowHandler for App {
             }
             WM_CHAR if self.model.page.is_some() => {
                 let c = char::from_u32(m.wparam as u32);
-                if let (Some(c), Some((_, p))) = (c, &mut self.model.page)
-                    && p.typed(c)
-                {
-                    self.model.scroll = 0.0;
+                if let (Some(c), Some((_, p))) = (c, &mut self.model.page) {
+                    if c == '\u{16}' {
+                        // Ctrl+V
+                        let text = crow_win32::clipboard::get_text(win).unwrap_or_default();
+                        p.pasted(&text);
+                    } else {
+                        match p.typed(c) {
+                            None if c.is_control() => return Some(0),
+                            // Nothing here is typed into: it searches.
+                            None => {
+                                self.model.finding = true;
+                                self.model.find_char(c);
+                                win.invalidate();
+                                return Some(0);
+                            }
+                            Some(None) => {}
+                            Some(note) => self.model.note = note,
+                        }
+                    }
+                    if p.searches() {
+                        self.model.scroll = 0.0;
+                    }
+                    self.model.scroll_by(0.0, Self::size(win));
                     win.invalidate();
                 }
                 Some(0)
@@ -1888,6 +1839,17 @@ impl WindowHandler for App {
                 }
                 self.model.set_query();
                 win.invalidate();
+                Some(0)
+            }
+            // Typing on a page with nothing to type into searches.
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(m.wparam as u32)
+                    && !c.is_control()
+                {
+                    self.model.finding = true;
+                    self.model.find_char(c);
+                    win.invalidate();
+                }
                 Some(0)
             }
             WM_DESTROY => {
@@ -1916,7 +1878,30 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [flag, path] if flag == "--snapshot" => snapshot(path),
+        // Run elevated by the Background page, for one change.
+        [flag, name, to] if flag == "--service" => {
+            std::process::exit(background_page::command(name, to) as i32);
+        }
+        // As well, by other pages.
+        [flag, date, time] if flag == "--set-clock" => {
+            std::process::exit(time_page::set_command(date, time) as i32);
+        }
+        [flag, index, to] if flag == "--dns" => {
+            std::process::exit(network_page::dns_command(index, to) as i32);
+        }
+        [flag] if flag == "--sync-clock" => std::process::exit(time_page::sync_command() as i32),
+        [flag, ids] if flag == "--install-updates" => {
+            std::process::exit(update_page::command(ids) as i32);
+        }
+        [flag, location, name, to] if flag == "--startup" => {
+            std::process::exit(startup_page::command(location, name, to) as i32);
+        }
         [] => run(SEC_SYSTEM),
+        [flag] if flag == crow_lighting::worker::ARGUMENT => crow_lighting::worker::run(),
+        [flag] if flag == "--lighting-devices" => {
+            print_lights();
+            Ok(())
+        }
         [page] => match section_by_name(page) {
             Some(i) => run(i),
             None => {
@@ -1935,6 +1920,26 @@ fn main() -> ExitCode {
             eprintln!("fatal: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn print_lights() {
+    let s = crow_lighting::survey();
+    for d in s.devices {
+        let n = d.lights.len();
+        println!("{} ({:?}, {n} lights, {}) {}", d.name, d.kind, d.via, d.id);
+        if !d.note.is_empty() {
+            println!("    {}", d.note);
+        }
+        if d.windows_too {
+            println!("    Windows' Dynamic Lighting sets it too");
+        }
+    }
+    for o in s.others {
+        println!(
+            "{} ({:?}): not controllable\n    {}",
+            o.name, o.kind, o.reason
+        );
     }
 }
 
@@ -1964,11 +1969,28 @@ fn section_by_name(name: &str) -> Option<usize> {
         })
 }
 
-/// Tells the dock the settings file changed.
+/// Starts one of CrowShell's programs, next to this one.
+fn open_ours(exe: &str) -> page::Note {
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.parent()?.join(exe)))
+        .filter(|p| p.is_file());
+    let Some(path) = path else {
+        return Some((format!("{exe} is not next to Settings."), true));
+    };
+    crow_win32::shell::run(&path.to_string_lossy(), "")
+        .err()
+        .map(|e| (format!("Can't start it: {}", e.message()), true))
+}
+
+/// Shows another section of this window.
+fn go(win: Win, section: usize) {
+    win.post(msg::register(SHOW_SECTION), section, 0);
+}
+
+/// Tells the dock and the apps the settings file changed.
 fn tell_dock() {
-    if let Some(dock) = Hwnd::find_by_class(DOCK_CLASS) {
-        dock.post(msg::register(crow_config::CHANGED_MESSAGE), 0, 0);
-    }
+    crow_ui::glass::tell();
 }
 
 fn run(section: usize) -> crow_win32::Result<()> {
@@ -1989,12 +2011,15 @@ fn run(section: usize) -> crow_win32::Result<()> {
         height_dips: 760.0,
         no_redirection_bitmap: false,
     };
+    let model = Model::new()?;
     let app = App {
-        model: Model::new()?,
-        section,
+        caption: crow_ui::caption::Caption::new(&model.renderer, TITLE_H)?,
+        model,
         surface: None,
         tracking: false,
+        dragging: false,
         show_section,
+        first: section,
     };
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
     // automated checks never pull the user out of what they are doing; without one, not at all.
@@ -2010,28 +2035,30 @@ fn run(section: usize) -> crow_win32::Result<()> {
         Some(area) => window.show_inactive_in(area),
         None => window.show(),
     }
-    msg::run_message_loop();
+    let code = msg::run_message_loop();
     drop(window);
-    Ok(())
+    crow_win32::process::exit_now(code as u32)
 }
 
-/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=0 to 9) for design review.
+/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=wifi and so on) for design review,
+/// scrolled by CROWSHELL_SNAPSHOT_SCROLL.
 /// CROWSHELL_SNAPSHOT_DISPLAY_DEMO shows the Display page's countdown and rate list (nothing
 /// is changed).
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let section = std::env::var("CROWSHELL_SNAPSHOT_SECTION")
         .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
-        .min(SECTIONS.len() - 1);
+        .and_then(|v| section_by_name(&v))
+        .unwrap_or(0);
     let mut m = Model::new()?;
-    m.open_section(section);
     m.opaque = true;
+    m.open_section(section);
+    if let Some((_, p)) = &mut m.page {
+        p.settle();
+    }
     // CROWSHELL_SNAPSHOT_WIFI_DEMO: the Wi-Fi page with made-up networks (nothing is read or
     // changed), a password being typed for the second one.
-    if std::env::var_os("CROWSHELL_SNAPSHOT_WIFI_DEMO").is_some()
-        && let Some(p) = &mut m.wifi
-    {
+    if std::env::var_os("CROWSHELL_SNAPSHOT_WIFI_DEMO").is_some() {
+        let mut p = wifi_page::WifiPage::new(None);
         use crow_win32::wifi::{Network, Security};
         let net = |ssid: &str, signal, security, connected, profile: bool, aps| Network {
             ssid: ssid.into(),
@@ -2059,6 +2086,22 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             ],
             Some("Neighbor 5G"),
         );
+        m.page = Some((SEC_WIFI, Box::new(page::ListPage::new(&m.renderer, p)?)));
+    }
+    // CROWSHELL_SNAPSHOT_VPN_DEMO: made-up connections, one being added.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_VPN_DEMO").is_some() {
+        let mut source = vpn_page::VpnPage::new(None);
+        source.demo();
+        m.page = Some((SEC_VPN, Box::new(page::ListPage::new(&m.renderer, source)?)));
+    }
+    // CROWSHELL_SNAPSHOT_BLUETOOTH_DEMO: a device being added, which asks for its PIN.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_BLUETOOTH_DEMO").is_some() {
+        let mut source = bluetooth_page::BluetoothPage::new(None);
+        source.demo(crow_win32::pairing::Wants::Pin);
+        m.page = Some((
+            SEC_BLUETOOTH,
+            Box::new(page::ListPage::new(&m.renderer, source)?),
+        ));
     }
     if std::env::var_os("CROWSHELL_SNAPSHOT_DISPLAY_DEMO").is_some()
         && let Some(p) = &mut m.display
@@ -2071,6 +2114,11 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .unwrap_or_else(dpi::system_dpi);
     let size = (1180.0, 760.0);
     let area = m.page_area(size);
+    let scroll = std::env::var("CROWSHELL_SNAPSHOT_SCROLL").ok();
+    if let Some(n) = scroll.and_then(|v| v.parse::<f32>().ok()) {
+        m.scroll_by(-n / 64.0, size);
+        m.scroll_nav(-n / 64.0, size);
+    }
     if let Some(a) = &mut m.apps {
         a.table.step(3, area);
         a.table.hover = Some(table::Hit::Row(6));
@@ -2104,6 +2152,34 @@ mod tests {
         assert_eq!(section_by_name("Display"), Some(SEC_DISPLAY));
         assert_eq!(section_by_name("windows-update"), Some(SEC_UPDATE));
         assert_eq!(section_by_name("mouse"), Some(SEC_INPUT));
+        // The names other apps, and `crow_win32::explorerless`, ask for.
+        for name in [
+            "about",
+            "accessibility",
+            "account",
+            "aero-glass",
+            "apps",
+            "background",
+            "date",
+            "default-apps",
+            "dock",
+            "fonts",
+            "language",
+            "network",
+            "night-light",
+            "notifications",
+            "personalization",
+            "power",
+            "printers",
+            "privacy",
+            "sound",
+            "startup",
+            "storage",
+            "system",
+            "vpn",
+        ] {
+            assert!(section_by_name(name).is_some(), "{name}");
+        }
         assert_eq!(section_by_name("nope"), None);
         assert_eq!(section_by_name(""), None);
     }

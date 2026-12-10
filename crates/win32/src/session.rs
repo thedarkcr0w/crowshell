@@ -55,9 +55,17 @@ pub fn sign_out() -> crate::Result<()> {
 }
 
 pub fn sleep() -> crate::Result<()> {
+    suspend(false)
+}
+
+pub fn hibernate() -> crate::Result<()> {
+    suspend(true)
+}
+
+fn suspend(hibernate: bool) -> crate::Result<()> {
     enable_shutdown_privilege()?;
-    // SAFETY: plain flags: sleep (not hibernate), not forced, wake events enabled.
-    if unsafe { SetSuspendState(0, 0, 0) } == 0 {
+    // SAFETY: plain flags: sleep or hibernate, not forced, wake events enabled.
+    if unsafe { SetSuspendState(hibernate as u8, 0, 0) } == 0 {
         return Err(crate::Error::from_thread());
     }
     Ok(())

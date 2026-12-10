@@ -81,6 +81,8 @@ pub struct Table {
     pub hover: Option<Hit>,
     /// Rows have icons: the first column keeps room for one on every row.
     pub icon_column: bool,
+    /// The owner shows the selected row in a place of its own; the table has no pane.
+    pub own_pane: bool,
     scroll: f32,
     st: Styles,
 }
@@ -102,6 +104,7 @@ impl Table {
             selected: None,
             hover: None,
             icon_column: false,
+            own_pane: false,
             scroll: 0.0,
             st: Styles {
                 col: r.text_style(FONT, 11.5, S, Align::Leading)?,
@@ -163,7 +166,7 @@ impl Table {
     }
 
     fn split(&self, area: Rect) -> (Rect, Option<Rect>) {
-        if self.selected_row().is_some() {
+        if !self.own_pane && self.selected_row().is_some() {
             let pane = Rect::new(area.right() - PANE_W, area.y, PANE_W, area.h - 10.0);
             (
                 Rect::new(area.x, area.y, area.w - PANE_W - 12.0, area.h),

@@ -384,7 +384,7 @@ impl Menu {
     fn draw_level(&self, c: &mut Canvas<'_>, l: &Level, dx: f32, dy: f32) {
         let panel = l.rect().offset(dx, dy);
         c.shadow(panel, RADIUS, 6.0, 20.0, Color::rgba(0, 0, 0, 0.45));
-        c.fill_round_rect(panel, RADIUS, MENU);
+        c.panel(panel, RADIUS, MENU);
         c.fill_round_rect_vgradient(
             Rect::new(panel.x + 1.0, panel.y + 1.0, panel.w - 2.0, 40.0),
             RADIUS - 1.0,

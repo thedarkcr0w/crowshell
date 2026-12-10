@@ -17,6 +17,7 @@ use crate::sampler::Row;
 pub enum Page {
     Processes,
     Performance,
+    Sensors,
     AppHistory,
     Startup,
     Users,
@@ -27,9 +28,10 @@ pub enum Page {
 
 impl Page {
     /// The pages in the navigation, in order (Settings sits at the bottom, apart).
-    pub const NAV: [Page; 7] = [
+    pub const NAV: [Page; 8] = [
         Page::Processes,
         Page::Performance,
+        Page::Sensors,
         Page::AppHistory,
         Page::Startup,
         Page::Users,
@@ -41,6 +43,7 @@ impl Page {
         match self {
             Page::Processes => "Processes",
             Page::Performance => "Performance",
+            Page::Sensors => "Sensors",
             Page::AppHistory => "App history",
             Page::Startup => "Startup apps",
             Page::Users => "Users",
@@ -55,6 +58,7 @@ impl Page {
         match self {
             Page::Processes => '\u{E71D}',
             Page::Performance => '\u{E9D9}',
+            Page::Sensors => '\u{E9CA}',
             Page::AppHistory => '\u{E81C}',
             Page::Startup => '\u{E7E8}',
             Page::Users => '\u{E716}',
@@ -69,6 +73,7 @@ impl Page {
         match self {
             Page::Processes => "processes",
             Page::Performance => "performance",
+            Page::Sensors => "sensors",
             Page::AppHistory => "app_history",
             Page::Startup => "startup",
             Page::Users => "users",
@@ -113,11 +118,16 @@ pub enum Sort {
     DiskRead,
     DiskWritten,
     Started,
+    /// A column only Details has (`columns`).
+    Extra(crate::columns::Extra),
 }
 
 impl Sort {
     /// Whether a first click sorts largest first.
     pub fn desc_first(self) -> bool {
+        if let Sort::Extra(e) = self {
+            return e.numeric();
+        }
         matches!(
             self,
             Sort::Cpu
@@ -237,6 +247,7 @@ fn cmp_items(a: &Item, b: &Item, sort: Sort, descending: bool) -> core::cmp::Ord
             .map_or(0, |t| t.1)
             .cmp(&b.io_total.map_or(0, |t| t.1)),
         Sort::Started => a.started.cmp(&b.started),
+        Sort::Extra(_) => Equal, // `Model::sort_by_extra`
     };
     let o = if descending { o.reverse() } else { o };
     o.then_with(|| cmp_lower(&a.name, &b.name))
@@ -459,7 +470,9 @@ pub fn build(rows: &[Row], q: &Query) -> Vec<Line> {
             }
             out
         }
-        Page::Performance | Page::Startup | Page::Services | Page::Settings => Vec::new(),
+        Page::Performance | Page::Sensors | Page::Startup | Page::Services | Page::Settings => {
+            Vec::new()
+        }
     }
 }
 

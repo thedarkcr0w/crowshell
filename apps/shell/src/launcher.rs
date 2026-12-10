@@ -257,13 +257,13 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "Startup apps",
         "startup login boot",
         '\u{E7B5}',
-        "uri:ms-settings:startupapps",
+        "crowshell:crowshell-settings.exe startup",
     ),
     (
         "Your account",
         "account user profile sign-in",
         '\u{E77B}',
-        "uri:ms-settings:yourinfo",
+        "crowshell:crowshell-settings.exe account",
     ),
     (
         "Date & time",
@@ -275,13 +275,13 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "Language & region",
         "language region keyboard layout locale",
         '\u{E775}',
-        "uri:ms-settings:regionlanguage",
+        "crowshell:crowshell-settings.exe language",
     ),
     (
-        "Gaming",
-        "game bar mode capture",
-        '\u{E7FC}',
-        "uri:ms-settings:gaming-gamebar",
+        "VPN & proxy",
+        "vpn proxy private network tunnel",
+        '\u{E705}',
+        "crowshell:crowshell-settings.exe vpn",
     ),
     (
         "Accessibility",
@@ -293,7 +293,7 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "Privacy & security",
         "privacy permissions security",
         '\u{E72E}',
-        "uri:ms-settings:privacy",
+        "crowshell:crowshell-settings.exe privacy",
     ),
     (
         "Windows Update",
@@ -329,25 +329,73 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "Notifications",
         "notifications focus do not disturb",
         '\u{EA8F}',
-        "uri:ms-settings:notifications",
+        "crowshell:crowshell-settings.exe notifications",
     ),
     (
-        "Night light",
-        "night light blue warm",
-        '\u{E706}',
-        "uri:ms-settings:nightlight",
+        "Background services",
+        "services windows search sysmain telemetry memory",
+        '\u{E9F5}',
+        "crowshell:crowshell-settings.exe background",
     ),
     (
-        "Printers & scanners",
-        "printer scanner print",
-        '\u{E749}',
-        "uri:ms-settings:printers",
+        "Aero-glass",
+        "glass transparency blur see-through",
+        '\u{E81E}',
+        "crowshell:crowshell-settings.exe aero-glass",
+    ),
+    (
+        "Gadgets",
+        "desktop gadgets widgets clock sticky notes calendar cpu meter crowshell",
+        '\u{ECAA}',
+        "crowshell:crowshell-gadgets.exe --gallery",
+    ),
+    (
+        "Manage",
+        "computer management mmc admin tools crowshell",
+        '\u{E7F8}',
+        "crowshell:crowshell-manage.exe",
+    ),
+    (
+        "Device Manager",
+        "devices drivers hardware devmgmt",
+        '\u{E772}',
+        "crowshell:crowshell-manage.exe devices",
+    ),
+    (
+        "Event Viewer",
+        "events log errors crash reliability eventvwr",
+        '\u{E7BA}',
+        "crowshell:crowshell-manage.exe events",
+    ),
+    (
+        "Task Scheduler",
+        "scheduled tasks taskschd",
+        '\u{E823}',
+        "crowshell:crowshell-manage.exe tasks",
+    ),
+    (
+        "Disk Management",
+        "disks partitions drive letter health smart diskmgmt",
+        '\u{EDA2}',
+        "crowshell:crowshell-manage.exe disks",
+    ),
+    (
+        "Environment variables",
+        "path env system properties",
+        '\u{E756}',
+        "crowshell:crowshell-manage.exe environment",
+    ),
+    (
+        "Registry Editor",
+        "regedit registry keys",
+        '\u{E74C}',
+        "crowshell:crowshell-manage.exe registry",
     ),
     (
         "Control Panel",
         "control panel classic",
         '\u{E713}',
-        "uri:control",
+        "crowshell:crowshell-settings.exe",
     ),
     (
         "Files",
@@ -759,12 +807,12 @@ impl Model {
     pub fn draw(&self, c: &mut Canvas<'_>, o: (f32, f32), glass: Option<&Image>) {
         let panel = Rect::new(o.0, o.1, PANEL_W, PANEL_H);
         c.shadow(panel, PANEL_RADIUS, 8.0, 28.0, Color::rgba(0, 0, 0, 0.45));
-        match glass {
+        match glass.filter(|_| c.glass().is_none()) {
             Some(img) => {
                 c.fill_round_rect_image(img, panel, PANEL_RADIUS);
                 c.fill_round_rect(panel, PANEL_RADIUS, PANEL_TINT);
             }
-            None => c.fill_round_rect(panel, PANEL_RADIUS, SURFACE_SOLID),
+            None => c.panel(panel, PANEL_RADIUS, SURFACE_SOLID),
         }
         c.fill_round_rect_vgradient(
             Rect::new(panel.x + 1.0, panel.y + 1.0, panel.w - 2.0, 80.0),
@@ -1024,7 +1072,9 @@ impl Launcher {
             right: center_x - w / 2 + w,
             bottom,
         };
-        if self.glass.as_ref().map(|(r, _)| *r) != Some(rect) {
+        if crow_render::glass::get().is_some() {
+            self.glass = None;
+        } else if self.glass.as_ref().map(|(r, _)| *r) != Some(rect) {
             self.glass = monitor::primary().and_then(|mon: MonitorRects| {
                 let sigma = PANEL_BLUR * d as f32 / dpi::BASE_DPI as f32;
                 let g = Glass::build(&self.model.renderer, mon, rect, sigma, GLASS_SATURATION)?;

@@ -29,12 +29,14 @@ $dest = Join-Path $env:LOCALAPPDATA 'Programs\CrowShell'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = 'CrowShell'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrowShell'
-$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowfetch'
+$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowfetch'
 $shortcuts = @(
     @{ Name = 'Files'; Exe = 'crowshell-files.exe'; Info = 'CrowShell Files' },
     @{ Name = 'Photos'; Exe = 'crowshell-photos.exe'; Info = 'CrowShell Photos' },
     @{ Name = 'Terminal'; Exe = 'crowshell-terminal.exe'; Info = 'CrowShell Terminal' },
+    @{ Name = 'Gadgets'; Exe = 'crowshell-gadgets.exe'; Args = '--gallery'; Info = 'CrowShell Gadgets' },
     @{ Name = 'Tasks'; Exe = 'crowshell-tasks.exe'; Info = 'CrowShell Tasks' },
+    @{ Name = 'Manage'; Exe = 'crowshell-manage.exe'; Info = 'CrowShell Manage: devices, events, tasks, disks, environment, registry' },
     @{ Name = 'CrowShell Settings'; Exe = 'crowshell-settings.exe'; Info = 'CrowShell Settings' }
 )
 
@@ -84,6 +86,8 @@ if ($Uninstall) {
     }
     $d = [CrowInstall]::FindWindowW('CrowShell.Desktop', [NullString]::Value)
     if ($d -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($d, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 2 }
+    $g = [CrowInstall]::FindWindowW('CrowShell.Gadgets', [NullString]::Value)
+    if ($g -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($g, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
     if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
     Write-Host 'CrowShell is uninstalled. The stock taskbar is back.'
     return
@@ -123,6 +127,12 @@ if ((Test-Path $files) -and (Get-FileHash $files).Hash -ne (Get-FileHash (Join-P
     $d = [CrowInstall]::FindWindowW('CrowShell.Desktop', [NullString]::Value)
     if ($d -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($d, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
 }
+# So do the gadgets.
+$gadgets = Join-Path $dest 'crowshell-gadgets.exe'
+if ((Test-Path $gadgets) -and (Get-FileHash $gadgets).Hash -ne (Get-FileHash (Join-Path $release 'crowshell-gadgets.exe')).Hash) {
+    $g = [CrowInstall]::FindWindowW('CrowShell.Gadgets', [NullString]::Value)
+    if ($g -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($g, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+}
 # Copies set aside by an earlier install, if nothing uses them any more.
 Get-ChildItem $dest -Filter '*.old-*' -File -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
@@ -144,6 +154,7 @@ $shell = New-Object -ComObject WScript.Shell
 foreach ($s in $shortcuts) {
     $lnk = $shell.CreateShortcut((Join-Path $menu "$($s.Name).lnk"))
     $lnk.TargetPath = Join-Path $dest $s.Exe
+    $lnk.Arguments = "$($s.Args)"
     $lnk.WorkingDirectory = $dest
     $lnk.Description = $s.Info
     $lnk.Save()

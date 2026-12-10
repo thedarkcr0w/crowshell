@@ -20,6 +20,18 @@ impl Drop for OwnedHandle {
     }
 }
 
+/// Ends this process at once. Windows' orderly exit stops every other thread and then asks
+/// each DLL to clean up, and some of Windows' own (WinRT, app launching) wait there for a
+/// thread that is gone: a closed app would stay in the process list for good. Only after
+/// everything worth keeping is saved.
+pub fn exit_now(code: u32) -> ! {
+    // SAFETY: no pointers; does not return.
+    unsafe {
+        let _ = windows::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), code);
+    }
+    std::process::abort()
+}
+
 pub fn current_pid() -> u32 {
     // SAFETY: no arguments.
     unsafe { GetCurrentProcessId() }
