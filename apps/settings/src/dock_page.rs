@@ -7,6 +7,7 @@ use crow_win32::monitor::{self, MonitorRects};
 use crow_win32::timezone::{self, Zone};
 use crow_win32::{Hwnd, Win};
 
+use crate::dock_items::Items;
 use crate::page::{Group, Note, Row, Source, TextBox, button, choice};
 
 /// The name of this user's sign-in (Run) entry for CrowShell.
@@ -41,25 +42,23 @@ struct Switch {
 
 const ALL_DISPLAYS: usize = 0;
 const AUTOHIDE: usize = 1;
-const LABELS: usize = 2;
-const PREVIEWS: usize = 3;
-const PEEK: usize = 4;
-const TOOLTIPS: usize = 5;
-const PC_INFO: usize = 6;
-const SHOW_DESKTOP: usize = 7;
-const SECONDS: usize = 8;
-const WEEKS: usize = 9;
-const WIN_KEY: usize = 10;
-const RUN_BOX: usize = 11;
-const SHAKE: usize = 12;
-const FLIP: usize = 13;
-const EXTRAS: usize = 14;
-const TASKBAR: usize = 15;
-const NO_EXPLORER: usize = 16;
-const CLASSIC: usize = 17;
-const END_TASK: usize = 18;
+const PREVIEWS: usize = 2;
+const PEEK: usize = 3;
+const TOOLTIPS: usize = 4;
+const SHOW_DESKTOP: usize = 5;
+const SECONDS: usize = 6;
+const WEEKS: usize = 7;
+const WIN_KEY: usize = 8;
+const RUN_BOX: usize = 9;
+const SHAKE: usize = 10;
+const FLIP: usize = 11;
+const EXTRAS: usize = 12;
+const TASKBAR: usize = 13;
+const NO_EXPLORER: usize = 14;
+const CLASSIC: usize = 15;
+const END_TASK: usize = 16;
 
-const SWITCHES: [Switch; 19] = [
+const SWITCHES: [Switch; 17] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -71,12 +70,6 @@ const SWITCHES: [Switch; 19] = [
         title: "Hide the dock",
         sub: "It comes when the pointer is at its edge, and takes no room",
         flag: |s| &mut s.autohide,
-    },
-    Switch {
-        glyph: '\u{E8D2}',
-        title: "Window titles",
-        sub: "Beside the icons of open apps (not where the dock stands upright)",
-        flag: |s| &mut s.labels,
     },
     Switch {
         glyph: '\u{E737}',
@@ -95,12 +88,6 @@ const SWITCHES: [Switch; 19] = [
         title: "Tooltips",
         sub: "The name of the app under the pointer",
         flag: |s| &mut s.tooltips,
-    },
-    Switch {
-        glyph: '\u{E9D9}',
-        title: "PC info",
-        sub: "CPU, RAM and GPU load, updated every 2 seconds",
-        flag: |s| &mut s.pc_info,
     },
     Switch {
         glyph: '\u{E75B}',
@@ -184,6 +171,8 @@ pub struct DockPage {
     zones: Vec<Zone>,
     adding: bool,
     search: TextBox,
+    /// What is beside the apps.
+    items: Items,
 }
 
 fn switch(s: &Settings, i: usize) -> Row {
@@ -211,6 +200,7 @@ impl DockPage {
             zones: Vec::new(),
             adding: false,
             search: TextBox::default(),
+            items: Items::new(),
         }
     }
 
@@ -257,7 +247,8 @@ impl DockPage {
     }
 
     fn clocks(&self, s: &Settings) -> Vec<Row> {
-        let mut rows = vec![switch(s, SECONDS), switch(s, WEEKS)];
+        let mut rows = self.items.clock(s);
+        rows.extend([switch(s, SECONDS), switch(s, WEEKS)]);
         for (i, (name, zone)) in s.zones.iter().enumerate() {
             let now = timezone::ZoneClock::new(zone).map_or_else(
                 || "Windows doesn't know this time zone".into(),
@@ -293,7 +284,17 @@ impl DockPage {
 }
 
 impl Source for DockPage {
+    fn window(&mut self, win: Win) {
+        self.items.window(win);
+    }
+
+    fn woke(&mut self) -> Note {
+        self.items.woke();
+        None
+    }
+
     fn refresh(&mut self) {
+        self.items.refresh();
         self.monitors = monitor::all();
         self.at_sign_in = crow_win32::startup::user_run(RUN_NAME).is_some();
     }
@@ -353,7 +354,27 @@ impl Source for DockPage {
         )
         .switched(self.at_sign_in, SIGN_IN);
 
-        vec![
+        let mut apps = self.items.apps(&s);
+        apps.extend([
+            Row::new(
+                '\u{E8F4}',
+                "Windows of an app share a button",
+                "Off with titles, it is as Windows XP did it",
+            )
+            .with(combines.collect()),
+            switch(&s, PREVIEWS),
+            switch(&s, PEEK),
+            switch(&s, TOOLTIPS),
+        ]);
+        apps.extend(self.items.more_apps(&s));
+        let mut start = vec![
+            switch(&s, CLASSIC),
+            switch(&s, WIN_KEY),
+            switch(&s, RUN_BOX),
+        ];
+        start.extend(self.items.start(&s));
+
+        let mut groups = vec![
             Group::new(
                 "",
                 vec![
@@ -366,34 +387,13 @@ impl Source for DockPage {
                     switch(&s, AUTOHIDE),
                 ],
             ),
-            Group::new(
-                "Apps",
-                vec![
-                    switch(&s, LABELS),
-                    Row::new(
-                        '\u{E8F4}',
-                        "Windows of an app share a button",
-                        "Off with titles, it is as Windows XP did it",
-                    )
-                    .with(combines.collect()),
-                    switch(&s, PREVIEWS),
-                    switch(&s, PEEK),
-                    switch(&s, TOOLTIPS),
-                ],
-            ),
-            Group::new(
-                "Beside them",
-                vec![switch(&s, PC_INFO), switch(&s, SHOW_DESKTOP)],
-            ),
+            Group::new("Apps", apps),
+            self.items.cards(&s, switch(&s, SHOW_DESKTOP)),
+        ];
+        groups.extend(self.items.details(&s));
+        groups.extend([
             Group::new("Clock", self.clocks(&s)),
-            Group::new(
-                "Start",
-                vec![
-                    switch(&s, CLASSIC),
-                    switch(&s, WIN_KEY),
-                    switch(&s, RUN_BOX),
-                ],
-            ),
+            Group::new("Start", start),
             Group::new(
                 "Windows",
                 vec![
@@ -407,13 +407,19 @@ impl Source for DockPage {
                 "CrowShell",
                 vec![sign_in, switch(&s, TASKBAR), switch(&s, NO_EXPLORER)],
             ),
-        ]
+        ]);
+        groups
     }
 
     fn click(&mut self, id: usize, _: Win) -> Note {
         // The dock and other pages save settings too.
         let mut s = Settings::load();
         match id {
+            id if Items::mine(id) => {
+                if !self.items.click(id, &mut s) {
+                    return None;
+                }
+            }
             SIGN_IN => return self.toggle_sign_in(),
             ADD_CLOCK => {
                 self.adding = !self.adding;
@@ -445,22 +451,14 @@ impl Source for DockPage {
             id if id >= EDGE => s.dock_edge = *Edge::ALL.get(id - EDGE)?,
             id => s.dock_display = self.displays().get(id.checked_sub(DISPLAY)?)?.0,
         }
-        if let Err(e) = s.save() {
-            return Some((format!("Couldn't save the settings: {e}"), true));
-        }
-        let running = Hwnd::find_by_class(crate::DOCK_CLASS).is_some();
-        if running {
-            crate::tell_dock();
-        }
-        let said = if running {
-            "Saved. The dock has been updated."
-        } else {
-            "Saved. The dock will use it the next time it starts."
-        };
-        Some((said.into(), false))
+        save(&s)
     }
 
     fn typed(&mut self, c: char) -> Option<Note> {
+        let mut s = Settings::load();
+        if let Some(changed) = self.items.typed(c, &mut s) {
+            return Some(if changed { save(&s) } else { None });
+        }
         if !self.adding {
             return None;
         }
@@ -473,10 +471,28 @@ impl Source for DockPage {
     }
 
     fn pasted(&mut self, text: &str) {
+        self.items.pasted(text);
         if self.adding {
             self.search.paste(text);
         }
     }
+}
+
+/// Saves the settings and tells the dock.
+fn save(s: &Settings) -> Note {
+    if let Err(e) = s.save() {
+        return Some((format!("Couldn't save the settings: {e}"), true));
+    }
+    let running = Hwnd::find_by_class(crate::DOCK_CLASS).is_some();
+    if running {
+        crate::tell_dock();
+    }
+    let said = if running {
+        "Saved. The dock has been updated."
+    } else {
+        "Saved. The dock will use it the next time it starts."
+    };
+    Some((said.into(), false))
 }
 
 #[cfg(test)]

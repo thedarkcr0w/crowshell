@@ -104,6 +104,7 @@ impl App {
         // DBT_DEVNODES_CHANGED, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE
         if matches!(what, 7 | 0x8000 | 0x8004) && self.measure.is_none() {
             win.set_timer(TIMER, SETTLE_MS);
+            self.batteries_may_differ(win);
         }
     }
 

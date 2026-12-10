@@ -360,6 +360,17 @@ impl Network {
     }
 }
 
+/// How fast the network is, for who wants to know nothing else.
+#[derive(Default)]
+pub struct NetLoad(Network);
+
+impl NetLoad {
+    /// Bytes per second since the last reading, received and sent.
+    pub fn sample(&mut self) -> (f64, f64) {
+        self.0.read()
+    }
+}
+
 /// What the dock's PC card and the system monitor show.
 pub struct PcLoad(Source);
 
@@ -370,6 +381,8 @@ enum Source {
 }
 
 struct Light {
+    /// Video memory in use, once it was asked for.
+    vram: Option<Option<Query>>,
     cores: Busy,
     gpu: Option<Busy>,
     zone_tenths: Option<Query>,
@@ -393,6 +406,14 @@ impl PcLoad {
             Source::Pdh(c) => c.sample(),
         }
     }
+
+    /// Dedicated video memory in use on the busiest adapter, bytes.
+    pub fn vram(&mut self) -> Option<u64> {
+        match &mut self.0 {
+            Source::Light(l) => l.vram(),
+            Source::Pdh(c) => c.sample().vram_used,
+        }
+    }
 }
 
 impl Light {
@@ -403,6 +424,7 @@ impl Light {
             "Thermal Zone Information",
         ]);
         let mut l = Self {
+            vram: None,
             cores: Busy::open(&cpu?, "% Processor Time")?,
             gpu: match &gpu {
                 // A set without the counter as it is known: PDH may know better.
@@ -417,6 +439,18 @@ impl Light {
         };
         l.sample();
         l.cores.at.is_some().then_some(l)
+    }
+
+    fn vram(&mut self) -> Option<u64> {
+        let query = self.vram.get_or_insert_with(|| {
+            let [set] = find_sets(["GPU Adapter Memory"]);
+            Query::open(&set?, "Dedicated Usage")
+        });
+        let mut most = None;
+        query
+            .as_mut()?
+            .read(|_, used| most = most.max(Some(used)))?;
+        most
     }
 
     fn sample(&mut self) -> Sample {
@@ -489,6 +523,7 @@ mod tests {
         let (a, b) = (light.sample(), pdh.sample());
         println!("{a:?}\n{b:?}");
         assert_eq!(a.cores.len(), b.cores.len());
+        println!("video memory: {:?} {:?}", light.vram(), b.vram_used);
         let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
         assert!((mean(&a.cores) - mean(&b.cores)).abs() < 50.0);
         assert_eq!(a.gpu.is_some(), b.gpu.is_some());

@@ -39,6 +39,16 @@ impl Thermometer {
 
     /// Degrees Celsius now; `None` when the driver does not say.
     pub fn celsius(&self) -> Option<f32> {
+        let data = self.ask()?;
+        (data.Temperature > 0).then_some(data.Temperature as f32 / 10.0)
+    }
+
+    /// Turns of the fan in a minute; `None` when it stands still or the driver does not say.
+    pub fn fan(&self) -> Option<u32> {
+        Some(self.ask()?.FanRPM).filter(|n| (1..20_000).contains(n))
+    }
+
+    fn ask(&self) -> Option<D3DKMT_ADAPTER_PERFDATA> {
         let mut data = D3DKMT_ADAPTER_PERFDATA::default(); // the first adapter of a linked pair
         let mut query = D3DKMT_QUERYADAPTERINFO {
             hAdapter: self.adapter,
@@ -49,7 +59,7 @@ impl Thermometer {
         // SAFETY: a live adapter handle; `data` is the structure this query type documents, its
         // size is given, and it outlives the call.
         unsafe { D3DKMTQueryAdapterInfo(&mut query) }.ok().ok()?;
-        (data.Temperature > 0).then_some(data.Temperature as f32 / 10.0)
+        Some(data)
     }
 }
 
@@ -72,6 +82,7 @@ mod tests {
             if let Some(t) = super::Thermometer::open(g.luid) {
                 let c = t.celsius().unwrap_or_default();
                 assert!((5.0..120.0).contains(&c), "{}: {c} °C", g.name);
+                println!("{}: {c} °C, fan {:?}", g.name, t.fan());
             }
         }
     }

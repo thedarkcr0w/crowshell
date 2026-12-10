@@ -280,6 +280,24 @@ impl LocalTime {
         })
     }
 
+    /// A custom time picture: "HH:mm", "h:mm tt" (Microsoft Learn: "Hour, Minute, and Second
+    /// Format Pictures").
+    pub fn time_picture(&self, picture: &str) -> Vec<u16> {
+        let picture = crate::wide(picture);
+        format(|buf| {
+            // SAFETY: as in `time_short`; the picture is NUL-terminated.
+            unsafe {
+                GetTimeFormatEx(
+                    PCWSTR::null(),
+                    Default::default(),
+                    Some(&self.0),
+                    PCWSTR(picture.as_ptr()),
+                    buf,
+                )
+            }
+        })
+    }
+
     /// Short date, for example "07/12/2026". UTF-16, no terminator.
     pub fn date_short(&self) -> Vec<u16> {
         self.date_flags(DATE_SHORTDATE)
