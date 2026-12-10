@@ -1431,8 +1431,7 @@ mod tests {
             }
         }
         // The text box and the slider come first.
-        let mut form = Form::<1>::default();
-        form.focus = Some(0);
+        let form = Form::<1>::default();
         let row = Row::new('x', "T", "")
             .field(form.field(0, "", 1, 200.0))
             .slider(Slider::new(0.5, "", 2))

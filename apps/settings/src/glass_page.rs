@@ -60,7 +60,7 @@ impl Slider {
     fn unit(self) -> &'static str {
         match self {
             Slider::Hue => "\u{B0}",
-            _ => " %",
+            _ => "%",
         }
     }
 
