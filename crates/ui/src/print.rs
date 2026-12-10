@@ -481,7 +481,7 @@ impl Page {
             sheet.h * k,
         );
         let shade = Color::rgba(0, 0, 0, 0.5);
-        ui.c.shadow(paper, 2.0, 4.0, 18.0, shade);
+        ui.c.shadow_around(paper, 2.0, 4.0, 18.0, shade);
         ui.c.fill_rect(paper, Color::rgba(255, 255, 255, 1.0));
         if let (Some(pages), true) = (&mut self.pages, n > 0) {
             let about = (paper.x / (1.0 - k), paper.y / (1.0 - k));
