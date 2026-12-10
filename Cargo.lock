@@ -73,6 +73,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-clock"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-files"
 version = "0.0.1"
 dependencies = [
@@ -136,6 +146,16 @@ dependencies = [
 
 [[package]]
 name = "crowshell-photos"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-recorder"
 version = "0.0.1"
 dependencies = [
  "crow-render",

@@ -158,6 +158,13 @@ def cards(d):
     d.polygon(pts, fill=(222, 48, 62, 255))
 
 
+def microphone(d):
+    rr(d, (412, 210, 612, 560), 100, fill=WHITE)
+    d.arc((322, 310, 702, 690), 0, 180, fill=WHITE, width=60)
+    line(d, [(512, 690), (512, 800)], 60)
+    line(d, [(400, 800), (624, 800)], 60)
+
+
 def stopwatch(d):
     rr(d, (462, 180, 562, 290), 24, fill=WHITE)
     line(d, [(740, 300), (782, 342)], 64)
@@ -189,6 +196,7 @@ ICONS = {
     "paint": ((255, 150, 94), (222, 62, 122), brush),
     "games": ((66, 190, 112), (12, 112, 66), cards),
     "clock": ((255, 188, 72), (232, 112, 26), stopwatch),
+    "recorder": ((255, 112, 104), (200, 34, 54), microphone),
 }
 
 

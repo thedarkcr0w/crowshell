@@ -67,6 +67,7 @@ pub mod privacy;
 pub mod process;
 pub mod procs;
 pub mod pty;
+pub mod record;
 pub mod recycle;
 pub mod region;
 pub mod registry;
