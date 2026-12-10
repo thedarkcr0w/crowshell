@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 What the apps cost: memory, threads, handles and processor time, at the first frame, after
 being used, minimized, and after being used many times over (which must add nothing).
@@ -9,8 +9,8 @@ a posted WM_PAINT draws a frame), with a %LOCALAPPDATA% of its own, so nothing o
 changes and nobody is disturbed. What a user would do is posted to its window. The files it
 needs (10,000 in a folder, 50 photos, a long text) are made once, in -Data.
 
-Columns: First = ms from the process's start to its first frame. MB are private bytes, in
-brackets the private working set (what Task Manager shows). Min = minimized. Idle = processor
+Columns: First = ms from the process's start to its first frame. MB = private bytes, WS = the
+private working set (what Task Manager shows), Shared = the window's picture, shared with GDI. Min = minimized. Idle = processor
 time in ms per second while nothing happens, after use and minimized. Frame = ms to draw one,
 the median while scrolling.
 
@@ -229,8 +229,8 @@ function Measure-App([string]$name, $app) {
     $r = New-Object CrowMeasure.Run $exe, $arguments, $local, $null
     try {
         if (-not $r.Find(5000)) { Write-Warning "${name}: no window. $($r.Said -join ' | ')"; return }
-        $first = $r.Frame()
-        Start-Sleep -Milliseconds 1500
+        [void]$r.Frame()
+        Start-Sleep -Milliseconds 2500
         $a = $r.Cost()
         $o = [ordered]@{ App = $name; First = [Math]::Round($r.FirstFrameMs, 0); MB = $a.Private; WS = $a.PrivateWs; Threads = $a.Threads; Handles = $a.Handles; Dlls = $a.Dlls; Shared = $a.Shared }
         if (-not $Quick) {

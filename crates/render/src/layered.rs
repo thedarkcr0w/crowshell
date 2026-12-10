@@ -724,7 +724,8 @@ mod tests {
     }
 
     fn pixels(s: &LayeredSurface) -> Vec<u32> {
-        let t = s.target.as_ref().expect("drawn");
+        let t = s.target.it.borrow();
+        let t = t.as_ref().expect("drawn");
         let (w, h) = (t.size.0 as i32, t.size.1 as i32);
         let dib = Dib::new(w, h).unwrap();
         // SAFETY: two live DCs of at least that size; afterwards the section's `w` x `h`
