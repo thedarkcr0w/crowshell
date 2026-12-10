@@ -90,6 +90,7 @@ pub mod openwith;
 pub mod otherwin;
 pub mod packages;
 pub mod pairing;
+pub mod pawnio;
 pub mod people;
 pub mod perf;
 pub mod perflib;

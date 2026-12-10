@@ -29,6 +29,8 @@ type FnHandle = unsafe extern "C" fn(u32, *mut Dev) -> i32;
 type FnU32 = unsafe extern "C" fn(Dev, *mut u32) -> i32;
 type FnU64 = unsafe extern "C" fn(Dev, *mut u64) -> i32;
 type FnU32Arg = unsafe extern "C" fn(Dev, u32, *mut u32) -> i32;
+type FnSet = unsafe extern "C" fn(Dev, u32, u32) -> i32;
+type FnArg = unsafe extern "C" fn(Dev, u32) -> i32;
 type FnPair = unsafe extern "C" fn(Dev, *mut u32, *mut u32) -> i32;
 type FnTriple = unsafe extern "C" fn(Dev, *mut u32, *mut u32, *mut u32) -> i32;
 type FnText = unsafe extern "C" fn(Dev, *mut u8, u32) -> i32;
@@ -148,6 +150,11 @@ struct Table {
     fan_count: Option<FnU32>,
     fan: Option<FnU32Arg>,
     fan_rpm: Option<FnFanRpm>,
+    fan_range: Option<FnPair>,
+    fan_policy: Option<FnU32Arg>,
+    set_fan: Option<FnSet>,
+    auto_fan: Option<FnArg>,
+    set_fan_policy: Option<FnSet>,
     clock: Option<FnU32Arg>,
     max_clock: Option<FnU32Arg>,
     pstate: Option<FnU32>,
@@ -215,6 +222,134 @@ fn watts(mw: u32) -> f32 {
     mw as f32 / 1000.0
 }
 
+impl Table {
+    /// (percent, revolutions per minute) of each fan.
+    fn fans(&self, d: Dev) -> Vec<(Option<u32>, Option<u32>)> {
+        (0..u32_of(self.fan_count, d).unwrap_or(0).min(8))
+            .map(|k| {
+                // nvmlFanSpeedInfo_t, version 1: {version, fan, speed}.
+                let mut rpm = [12 | (1 << 24), k, 0];
+                let rpm_ok = self
+                    .fan_rpm
+                    // SAFETY: the struct and its version are as nvml.h declares them.
+                    .is_some_and(|f| unsafe { f(d, &mut rpm) } == OK);
+                (arg_of(self.fan, d, k), rpm_ok.then_some(rpm[2]))
+            })
+            .collect()
+    }
+
+    fn memory_temp(&self, d: Dev) -> Option<u32> {
+        let mut field = FieldValue {
+            field: FI_MEMORY_TEMP,
+            ..Default::default()
+        };
+        let ok = self
+            .fields
+            // SAFETY: one entry of the documented struct.
+            .is_some_and(|f| unsafe { f(d, 1, &mut field) } == OK)
+            && field.nvml_return == OK as u32;
+        ok.then_some((field.value & 0xFFFF_FFFF) as u32)
+            .filter(|v| (1..150).contains(v))
+    }
+}
+
+/// What one fan of a card is doing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FanNow {
+    pub percent: Option<u32>,
+    pub rpm: Option<u32>,
+    /// Somebody set its speed (`NVML_FAN_POLICY_MANUAL`); the driver decides otherwise.
+    pub manual: Option<bool>,
+}
+
+/// Fans and temperatures only, which is quickly read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cooling {
+    pub core_c: Option<u32>,
+    pub memory_c: Option<u32>,
+    pub fans: Vec<FanNow>,
+}
+
+/// What NVML says went wrong, in words.
+fn refusal(code: i32) -> &'static str {
+    match code {
+        3 => "the driver doesn't offer it for this card",
+        4 => "it needs an administrator",
+        15 => "the graphics card doesn't answer",
+        _ => "the graphics driver refused",
+    }
+}
+
+/// `NVML_FAN_POLICY_MANUAL`; 0 is the driver's own curve.
+const POLICY_MANUAL: u32 = 1;
+
+/// Controlling the fans. `nvmlDeviceSetFanSpeed_v2` makes a fan's policy manual and
+/// `nvmlDeviceSetDefaultFanSpeed_v2` has the driver decide again; both need an administrator.
+/// A speed stays set after this process ends, until it is given back or the driver is loaded
+/// again. <https://docs.nvidia.com/deploy/nvml-api/api/group__nvmlDeviceCommands.html>
+impl Nvml {
+    pub fn cooling(&self, i: usize) -> Option<Cooling> {
+        let (d, t) = (self.devices.get(i)?.0, &self.t);
+        let fans = t.fans(d).into_iter().zip(0..);
+        Some(Cooling {
+            core_c: arg_of(t.temperature, d, 0),
+            memory_c: t.memory_temp(d),
+            fans: fans
+                .map(|((percent, rpm), k)| FanNow {
+                    percent,
+                    rpm,
+                    manual: arg_of(t.fan_policy, d, k).map(|p| p == POLICY_MANUAL),
+                })
+                .collect(),
+        })
+    }
+
+    /// The lowest and highest percentage the fans of card `i` can be set to.
+    pub fn fan_range(&self, i: usize) -> Option<(u32, u32)> {
+        pair_of(self.t.fan_range, self.devices.get(i)?.0)
+    }
+
+    /// The driver lets fans be set, and given back.
+    pub fn sets_fans(&self) -> bool {
+        self.t.set_fan.is_some() && self.t.auto_fan.is_some()
+    }
+
+    /// Has fan `fan` of card `i` run at `percent`.
+    pub fn set_fan(&self, i: usize, fan: u32, percent: u32) -> Result<(), &'static str> {
+        let (Some((d, _)), Some(f)) = (self.devices.get(i), self.t.set_fan) else {
+            return Err(refusal(3));
+        };
+        // SAFETY: a live device; the driver checks the fan and the speed.
+        match unsafe { f(*d, fan, percent) } {
+            OK => Ok(()),
+            e => Err(refusal(e)),
+        }
+    }
+
+    /// Gives fan `fan` of card `i` back to the driver.
+    pub fn automatic_fan(&self, i: usize, fan: u32) -> Result<(), &'static str> {
+        let (Some((d, _)), Some(f)) = (self.devices.get(i), self.t.auto_fan) else {
+            return Err(refusal(3));
+        };
+        // SAFETY: as above.
+        let code = unsafe { f(*d, fan) };
+        // Some drivers set the default speed and leave the policy manual.
+        if arg_of(self.t.fan_policy, *d, fan) == Some(POLICY_MANUAL)
+            && let Some(policy) = self.t.set_fan_policy
+        {
+            // SAFETY: as above.
+            return match unsafe { policy(*d, fan, 0) } {
+                OK => Ok(()),
+                e => Err(refusal(e)),
+            };
+        }
+        match code {
+            OK => Ok(()),
+            e => Err(refusal(e)),
+        }
+    }
+}
+
 impl Nvml {
     /// `None` on a PC without an NVIDIA driver.
     pub fn open() -> Option<Self> {
@@ -253,6 +388,11 @@ impl Nvml {
                 fan_count: sym(lib, b"nvmlDeviceGetNumFans\0"),
                 fan: sym(lib, b"nvmlDeviceGetFanSpeed_v2\0"),
                 fan_rpm: sym(lib, b"nvmlDeviceGetFanSpeedRPM\0"),
+                fan_range: sym(lib, b"nvmlDeviceGetMinMaxFanSpeed\0"),
+                fan_policy: sym(lib, b"nvmlDeviceGetFanControlPolicy_v2\0"),
+                set_fan: sym(lib, b"nvmlDeviceSetFanSpeed_v2\0"),
+                auto_fan: sym(lib, b"nvmlDeviceSetDefaultFanSpeed_v2\0"),
+                set_fan_policy: sym(lib, b"nvmlDeviceSetFanControlPolicy\0"),
                 clock: sym(lib, b"nvmlDeviceGetClockInfo\0"),
                 max_clock: sym(lib, b"nvmlDeviceGetMaxClockInfo\0"),
                 pstate: sym(lib, b"nvmlDeviceGetPerformanceState\0"),
@@ -343,26 +483,6 @@ impl Nvml {
             .util
             // SAFETY: nvmlUtilization_t is two u32; a live device.
             .is_some_and(|f| unsafe { f(d, &mut util) } == OK);
-        let fans = (0..u32_of(t.fan_count, d).unwrap_or(0).min(8))
-            .map(|k| {
-                // nvmlFanSpeedInfo_t, version 1: {version, fan, speed}.
-                let mut rpm = [12 | (1 << 24), k, 0];
-                let rpm_ok = t
-                    .fan_rpm
-                    // SAFETY: the struct and its version are as nvml.h declares them.
-                    .is_some_and(|f| unsafe { f(d, &mut rpm) } == OK);
-                (arg_of(t.fan, d, k), rpm_ok.then_some(rpm[2]))
-            })
-            .collect();
-        let mut field = FieldValue {
-            field: FI_MEMORY_TEMP,
-            ..Default::default()
-        };
-        let field_ok = t
-            .fields
-            // SAFETY: one entry of the documented struct.
-            .is_some_and(|f| unsafe { f(d, 1, &mut field) } == OK)
-            && field.nvml_return == OK as u32;
         let (mut s, mut fps, mut lat) = (0, 0, 0);
         let enc_ok = t
             .encoder_stats
@@ -370,10 +490,8 @@ impl Nvml {
             .is_some_and(|f| unsafe { f(d, &mut s, &mut fps, &mut lat) } == OK);
         Some(Reading {
             temp_c: arg_of(t.temperature, d, 0),
-            memory_temp_c: field_ok
-                .then_some((field.value & 0xFFFF_FFFF) as u32)
-                .filter(|v| (1..150).contains(v)),
-            fans,
+            memory_temp_c: t.memory_temp(d),
+            fans: t.fans(d),
             power_w: u32_of(t.power, d).map(watts),
             power_limit_w: u32_of(t.limit, d).map(watts),
             energy_j: u64_of(t.energy, d).map(|mj| mj as f64 / 1000.0),
