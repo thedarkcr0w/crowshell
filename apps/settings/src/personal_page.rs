@@ -92,6 +92,12 @@ impl PersonalPage {
         })
     }
 
+    /// Lets go of what its pictures keep to be drawn with (the window is minimized).
+    pub fn release(&self) {
+        let pictures = self.choices.iter().filter_map(|c| c.1.as_ref());
+        pictures.chain(&self.current_img).for_each(Image::release);
+    }
+
     pub fn refresh(&mut self) {
         self.theme = personalize::theme();
     }

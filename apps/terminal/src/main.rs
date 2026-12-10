@@ -1610,6 +1610,12 @@ impl WindowHandler for App {
                 self.paint(win);
                 Some(0)
             }
+            WM_SIZE if m.wparam == SIZE_MINIMIZED => {
+                if let Some(s) = &mut self.surface {
+                    s.release();
+                }
+                Some(0)
+            }
             WM_SIZE => {
                 // Told to the program once the size settles: each size makes it paint its
                 // whole screen again, and what is on its way for the last one is wrong.

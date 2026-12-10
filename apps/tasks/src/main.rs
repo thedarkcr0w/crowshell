@@ -1170,8 +1170,12 @@ impl WindowHandler for App {
             }
             WM_SIZE => {
                 // Sample only while visible: minimized costs nothing.
-                if m.wparam == 1 {
+                if m.wparam == SIZE_MINIMIZED {
                     win.kill_timer(TIMER_SAMPLE);
+                    if let Some(s) = &mut self.surface {
+                        s.release();
+                    }
+                    self.model.icons.values().flatten().for_each(Image::release);
                 } else {
                     self.arm_sampling(win);
                 }

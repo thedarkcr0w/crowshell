@@ -622,6 +622,12 @@ impl WindowHandler for App {
             },
             WM_ERASEBKGND => return Some(1),
             WM_PAINT => self.paint(win),
+            WM_SIZE if m.wparam == SIZE_MINIMIZED => {
+                if let Some(s) = &mut self.surface {
+                    s.release();
+                }
+                self.model.release();
+            }
             WM_SIZE => win.invalidate(),
             WM_DPICHANGED => {
                 if let Some((l, t, r, b)) = m.dpi_changed_rect() {
@@ -855,6 +861,10 @@ fn snapshot(out: &str, path: &Path) -> crow_win32::Result<()> {
     m.settle(size);
     if let Some(z) = var("CROWSHELL_SNAPSHOT_ZOOM").and_then(|z| z.parse::<f32>().ok()) {
         m.zoom_to(z, None, size);
+        for job in m.jobs() {
+            let r = loader::decode(&m.renderer, &job);
+            m.loaded(&job, r);
+        }
     }
     m.hover = Some(Hit::Stage);
     let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);

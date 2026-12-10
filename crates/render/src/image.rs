@@ -36,6 +36,11 @@ impl Image {
         }
     }
 
+    /// Lets go of the copy made for drawing it; the next time it is drawn makes another.
+    pub fn release(&self) {
+        *self.cache.borrow_mut() = None;
+    }
+
     /// Size in pixels.
     pub fn size(&self) -> (u32, u32) {
         let (mut w, mut h) = (0, 0);

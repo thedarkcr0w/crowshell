@@ -1621,6 +1621,14 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_SIZE if m.wparam == SIZE_MINIMIZED => {
+                if let Some(s) = &mut self.surface {
+                    s.release();
+                }
+                self.model.icons.values().flatten().for_each(Image::release);
+                self.model.personal.iter().for_each(|p| p.release());
+                Some(0)
+            }
             WM_SIZE => {
                 win.invalidate();
                 Some(0)

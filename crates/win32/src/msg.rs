@@ -38,6 +38,9 @@ pub const HTTOP: isize = 12;
 pub const HTTOPLEFT: isize = 13;
 pub const HTTOPRIGHT: isize = 14;
 pub const HTCLOSE: isize = 20;
+/// `wparam` of `WM_SIZE` when the window was minimized.
+/// <https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-size>
+pub const SIZE_MINIMIZED: usize = 1;
 /// `WM_SYSCOMMAND` commands.
 pub const SC_MINIMIZE: usize = 0xF020;
 pub const SC_MAXIMIZE: usize = 0xF030;

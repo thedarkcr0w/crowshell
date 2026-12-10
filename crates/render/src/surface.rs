@@ -14,6 +14,8 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgisurface1-getdc>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd>
 
+use std::rc::Rc;
+
 use crow_win32::Win;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HMODULE, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -46,7 +48,6 @@ use crate::{
 };
 
 /// The Direct3D device windows draw with and its Direct2D side.
-#[derive(Clone)]
 pub(crate) struct Device {
     backend: Backend,
     d3d: ID3D11Device,
@@ -140,15 +141,14 @@ impl Device {
 }
 
 impl Renderer {
-    /// The device for `backend`, made the first time it is needed and shared by this
-    /// renderer's windows.
-    fn device(&self, backend: Backend) -> Result<Device> {
+    /// The device for `backend`, shared by this renderer's windows while any of them has it.
+    fn device(&self, backend: Backend) -> Result<Rc<Device>> {
         let mut shared = self.device.borrow_mut();
-        if let Some(d) = shared.as_ref().filter(|d| d.backend == backend) {
-            return Ok(d.clone());
+        if let Some(d) = shared.upgrade().filter(|d| d.backend == backend) {
+            return Ok(d);
         }
-        let d = Device::new(&self.d2d.cast()?, backend)?;
-        *shared = Some(d.clone());
+        let d = Rc::new(Device::new(&self.d2d.cast()?, backend)?);
+        *shared = Rc::downgrade(&d);
         Ok(d)
     }
 }
@@ -162,7 +162,7 @@ enum Output {
 
 struct Target {
     id: u64,
-    device: Device,
+    device: Rc<Device>,
     context: ID2D1DeviceContext,
     rt: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
@@ -338,6 +338,13 @@ impl Surface {
         self.frames
     }
 
+    /// Lets go of everything to draw with; the next frame makes it again. For windows that are
+    /// minimized: most of what such a process keeps in memory is this. Images drawn in the
+    /// window hold on to it too, until their own [`crate::Image::release`].
+    pub fn release(&mut self) {
+        self.target = None;
+    }
+
     /// Draws one frame, and with `CROWSHELL_TRACE_FRAMES` set reports on stderr when it was
     /// shown and how long it took to draw (for `docs/measurements`). Call only from
     /// `WM_PAINT`, inside [`Win::paint`].
@@ -392,7 +399,7 @@ impl Surface {
                 .contains(&e.code()) =>
             {
                 self.target = None;
-                *r.device.borrow_mut() = None;
+                *r.device.borrow_mut() = Default::default();
                 Ok(Frame::DeviceLost)
             }
             Err(e) => {

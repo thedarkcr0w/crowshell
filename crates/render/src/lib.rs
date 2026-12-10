@@ -181,8 +181,8 @@ pub struct Renderer {
     dwrite: IDWriteFactory,
     /// `None` when COM is not initialized on this thread; images are then unavailable.
     wic: Option<IWICImagingFactory>,
-    /// What this thread's windows draw with, once one has drawn.
-    device: RefCell<Option<surface::Device>>,
+    /// What this thread's windows draw with, while one does.
+    device: RefCell<std::rc::Weak<surface::Device>>,
 }
 
 impl Renderer {
@@ -200,7 +200,7 @@ impl Renderer {
             d2d,
             dwrite,
             wic,
-            device: RefCell::new(None),
+            device: Default::default(),
         })
     }
 

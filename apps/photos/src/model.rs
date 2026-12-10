@@ -424,6 +424,17 @@ impl Model {
         open
     }
 
+    /// Lets go of the copies of pictures the GPU has (the window is minimized).
+    pub fn release(&mut self) {
+        self.leaving = None;
+        for s in self.slots.values() {
+            s.image.release();
+            s.sharp.iter().for_each(|i| i.release());
+            s.frames.iter().for_each(|f| f.0.release());
+        }
+        self.thumbs.values().flatten().for_each(|i| i.release());
+    }
+
     fn image(&self, p: &Pixels) -> Option<Rc<Image>> {
         self.renderer.image_from_pixels(p, 96.0).ok().map(Rc::new)
     }
