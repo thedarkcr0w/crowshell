@@ -829,7 +829,7 @@ impl WindowHandler for App {
                 }
                 self.model.release();
             }
-            WM_SIZE => win.invalidate(),
+            WM_SIZE => self.refresh(win),
             WM_DPICHANGED => {
                 if let Some((l, t, r, b)) = m.dpi_changed_rect() {
                     win.set_rect_px(l, t, r, b);

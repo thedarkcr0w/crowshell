@@ -896,7 +896,6 @@ impl Model {
                     self.recycled_from.insert(path.clone(), from);
                 }
                 Entry {
-                    name_lower: r.name.to_lowercase(),
                     name: r.name,
                     path,
                     is_dir: r.is_dir,
@@ -960,7 +959,6 @@ impl Model {
                 .unwrap_or_else(|| target.to_string_lossy().into_owned());
             let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
             out.push(Entry {
-                name_lower: name.to_lowercase(),
                 name,
                 path: target.clone(),
                 is_dir,
@@ -4690,7 +4688,7 @@ impl App {
         let c = c.to_lowercase().next();
         let found = (0..n).map(|i| (after + i) % n.max(1)).find(|&k| {
             let e = &self.model.entries[self.model.view[k]];
-            e.name_lower.chars().next() == c
+            e.lower().chars().next() == c
         });
         if let Some(k) = found {
             self.model.select_only(k);

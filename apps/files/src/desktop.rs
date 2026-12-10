@@ -44,7 +44,6 @@ pub fn read(user: &Path, special: &[PathBuf]) -> std::io::Result<Vec<Entry>> {
         let path = p.to_string_lossy();
         if let Some(name) = crow_win32::files::display_name(&path) {
             all.push(Entry {
-                name_lower: name.to_lowercase(),
                 name,
                 path: p.clone(),
                 is_dir: false,
@@ -58,7 +57,7 @@ pub fn read(user: &Path, special: &[PathBuf]) -> std::io::Result<Vec<Entry>> {
         && let Ok(shared) = listing::read(&public, false)
     {
         for e in shared {
-            if !all.iter().any(|x| x.name_lower == e.name_lower) {
+            if !all.iter().any(|x| x.lower() == e.lower()) {
                 all.push(e);
             }
         }

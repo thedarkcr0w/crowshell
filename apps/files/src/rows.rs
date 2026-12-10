@@ -546,7 +546,7 @@ impl Model {
         let typed = typed.to_lowercase();
         (0..n).map(|i| (from + i) % n).find(|&k| {
             let e = &self.entries[self.view[k]];
-            e.name_lower.starts_with(&typed)
+            e.lower().starts_with(&typed)
         })
     }
 
