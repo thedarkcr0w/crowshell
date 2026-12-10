@@ -223,7 +223,7 @@ impl Source for TimePage {
         None
     }
 
-    fn typed(&mut self, c: char, _: Win) -> Option<Note> {
+    fn typed(&mut self, c: char) -> Option<Note> {
         if self.open && self.form.focus.is_none() {
             if c == '\u{1b}' {
                 self.open = false;

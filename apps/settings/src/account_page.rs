@@ -215,7 +215,7 @@ impl Source for AccountPage {
             .map(|e| (format!("Can't do that: {}", e.message()), true))
     }
 
-    fn typed(&mut self, c: char, _: Win) -> Option<Note> {
+    fn typed(&mut self, c: char) -> Option<Note> {
         match self.form.typed(c) {
             Typed::Nothing => None,
             Typed::Changed => {

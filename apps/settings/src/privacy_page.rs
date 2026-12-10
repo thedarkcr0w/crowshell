@@ -151,7 +151,7 @@ impl Source for PrivacyPage {
             ]);
         }
         let (text, tone) = health(Guard::Firewall);
-        let firewall = Row::new('\u{E785}', "Firewall", text)
+        let firewall = Row::new('\u{E72E}', "Firewall", text.replace(" and up to date", ""))
             .tone(tone)
             .with(vec![button("Rules", FIREWALL)]);
         let (text, tone) = health(Guard::Prompts);

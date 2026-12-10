@@ -434,7 +434,7 @@ impl Dock {
             } else if let Some(bg) = tile_bg(Hit::App(i), active) {
                 c.fill_round_rect(r, TILE_RADIUS, bg);
             }
-            let ir = Rect::new(r.x + (r.w - ICON) / 2.0, r.y + 3.0, ICON, ICON);
+            let ir = r.inset((r.w - ICON) / 2.0, (r.h - ICON) / 2.0);
             match self.icons.get(&app.key) {
                 Some(Some(img)) => c.image(img, ir, 1.0),
                 _ => {

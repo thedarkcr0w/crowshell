@@ -188,33 +188,35 @@ fn fix_alpha(data: &mut [u8]) {
     }
 }
 
-/// Starts an app by the parsing name from [`installed_apps`]. For Explorer's own (File
-/// Explorer, Windows' Settings) CrowShell's start ([`crate::explorerless`]).
+/// Starts an app by the parsing name from [`installed_apps`].
 pub fn open_app(parsing: &str) -> crate::Result<()> {
-    match crate::explorerless::redirect_app(parsing)? {
-        Some((exe, args)) => execute(&exe, &args),
-        None => execute(&format!("shell:AppsFolder\\{parsing}"), ""),
-    }
+    open(&format!("shell:AppsFolder\\{parsing}"))
 }
 
-/// Opens a file, folder, program or URI the way the shell would on a double-click. Folders
-/// and the pages of Windows' Settings open in CrowShell's apps ([`crate::explorerless`]), and
-/// what the user chose a program for with that ([`crate::handlers`]).
+/// Opens a file, folder, program or URI the way the shell would on a double-click. What is
+/// Explorer's (folders, Windows' Settings) opens in CrowShell's apps, and what the user chose
+/// a program for with that ([`crate::handlers`]).
 pub fn open(target: &str) -> crate::Result<()> {
-    let name = target.trim().to_ascii_lowercase();
-    if name == "explorer.exe" || name == "explorer" {
-        return open_app("Microsoft.Windows.Explorer"); // a window of files, not the shell
-    }
     run(target, "")
 }
 
 /// Runs `program` with `args` (a command line split by the caller), as the shell would; the
-/// program may ask for elevation itself.
+/// program may ask for elevation itself. Nothing that is run or opened starts Explorer:
+/// `explorerless` says what opens instead.
 pub fn run(program: &str, args: &str) -> crate::Result<()> {
-    match crate::explorerless::redirect(program, args)? {
-        Some((exe, args)) => execute(&exe, &args),
+    match crate::explorerless::instead(program, args)? {
+        Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
         None if args.is_empty() && crate::handlers::open_chosen(program) => Ok(()),
-        None => execute(program, args),
+        None => execute(w!("open"), program, args, QUIET),
+    }
+}
+
+/// Runs `program` elevated: Windows shows its UAC prompt (`runas` verb), nothing is bypassed.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw>
+pub fn run_as(program: &str, args: &str) -> crate::Result<()> {
+    match crate::explorerless::instead(program, args)? {
+        Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
+        None => execute(w!("runas"), program, args, SEE_MASK_NOASYNC),
     }
 }
 
@@ -222,43 +224,35 @@ pub fn run(program: &str, args: &str) -> crate::Result<()> {
 /// "main.cpl,@1" for another of its windows): those work without Explorer.
 /// <https://learn.microsoft.com/en-us/windows/win32/shell/executing-control-panel-items>
 pub fn control_panel(page: &str) -> crate::Result<()> {
-    execute(
-        "rundll32.exe",
-        &format!("shell32.dll,Control_RunDLL {page}"),
-    )
+    let args = format!("shell32.dll,Control_RunDLL {page}");
+    execute(w!("open"), "rundll32.exe", &args, QUIET)
 }
 
-fn execute(program: &str, args: &str) -> crate::Result<()> {
+/// Starts Explorer, which becomes the shell when there is no other desktop. Only for a user who
+/// asked for Windows' desktop: [`open`] and [`run`] never start it.
+pub fn start_explorer() -> crate::Result<()> {
+    execute(w!("open"), "explorer.exe", "", QUIET)
+}
+
+const QUIET: u32 = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+
+fn execute(verb: PCWSTR, program: &str, args: &str, mask: u32) -> crate::Result<()> {
     let program = crate::wide(program);
-    let args = crate::wide(args);
+    let params = crate::wide(args);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: w!("open"),
+        fMask: mask,
+        lpVerb: verb,
         lpFile: PCWSTR(program.as_ptr()),
-        lpParameters: PCWSTR(args.as_ptr()),
+        lpParameters: if args.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(params.as_ptr())
+        },
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    // SAFETY: `info` and both strings outlive the call; no process handle is requested.
-    unsafe { ShellExecuteExW(&mut info) }
-}
-
-/// Runs `program` elevated: Windows shows its UAC prompt (`runas` verb), nothing is bypassed.
-/// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw>
-pub fn run_as(program: &str, args: &str) -> crate::Result<()> {
-    let program = crate::wide(program);
-    let args = crate::wide(args);
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(program.as_ptr()),
-        lpParameters: PCWSTR(args.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    // SAFETY: `info` and both strings outlive the call; no process handle is requested.
+    // SAFETY: `info` and the strings outlive the call; no process handle is requested.
     unsafe { ShellExecuteExW(&mut info) }
 }
 

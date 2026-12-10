@@ -162,7 +162,7 @@ impl Page for FontsPage {
         true
     }
 
-    fn typed(&mut self, c: char, _: Win) -> Option<Note> {
+    fn typed(&mut self, c: char) -> Option<Note> {
         match c {
             '\u{8}' => {
                 self.query.pop();

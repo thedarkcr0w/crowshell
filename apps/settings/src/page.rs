@@ -36,7 +36,7 @@ pub trait Page {
     fn click(&mut self, hit: usize, win: Win) -> Note;
     /// A typed character (also Enter, Esc, Tab and Backspace, as `WM_CHAR` gives them);
     /// `None` when the page has no use for it.
-    fn typed(&mut self, _c: char, _win: Win) -> Option<Note> {
+    fn typed(&mut self, _c: char) -> Option<Note> {
         None
     }
     /// Ctrl+V.
@@ -45,6 +45,22 @@ pub trait Page {
     fn searches(&self) -> bool {
         false
     }
+    /// The window, once there is one: pages with workers post to it.
+    fn window(&mut self, _win: Win) {}
+    /// Do now what a worker would do (snapshots, which have no window).
+    fn settle(&mut self) {}
+    /// The left button went down; `true`: a drag begins, and no click comes of it.
+    fn press(&mut self, _area: Rect, _x: f32, _y: f32) -> bool {
+        false
+    }
+    /// The pointer moved during a drag.
+    fn drag(&mut self, _area: Rect, _x: f32, _y: f32) {}
+    /// The drag is over.
+    fn release(&mut self) -> Note {
+        None
+    }
+    /// A click on nothing.
+    fn click_away(&mut self) {}
     /// `view` is the part of the window the page shows in.
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>);
 }
@@ -521,7 +537,7 @@ pub trait Source {
     /// Button, switch, text box or choice `id` was clicked.
     fn click(&mut self, id: usize, win: Win) -> Note;
     /// As [`Page::typed`].
-    fn typed(&mut self, _c: char, _win: Win) -> Option<Note> {
+    fn typed(&mut self, _c: char) -> Option<Note> {
         None
     }
     fn pasted(&mut self, _text: &str) {}
@@ -842,8 +858,8 @@ impl<S: Source> Page for ListPage<S> {
         note
     }
 
-    fn typed(&mut self, c: char, win: Win) -> Option<Note> {
-        let used = self.source.typed(c, win)?;
+    fn typed(&mut self, c: char) -> Option<Note> {
+        let used = self.source.typed(c)?;
         self.reload();
         Some(used)
     }

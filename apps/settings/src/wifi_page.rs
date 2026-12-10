@@ -516,7 +516,7 @@ impl Source for WifiPage {
         None
     }
 
-    fn typed(&mut self, c: char, _: Win) -> Option<Note> {
+    fn typed(&mut self, c: char) -> Option<Note> {
         match self.form.typed(c) {
             Typed::Nothing => None,
             Typed::Changed => {

@@ -3,11 +3,14 @@
 //! without Explorer, or when `dock.banners` asks for it. It never takes the focus and goes
 //! after the time set in Accessibility (one-shot timer), unless the pointer is on it.
 //!
-//! The dock posts [`CHECK`] when there may be something new.
+//! The dock posts [`CHECK`] when there may be something new, and [`BALLOON`] for a message an
+//! app shows at its tray icon, which is not one of Windows' notifications.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use crow_render::{Canvas, Color, LayeredSurface, Rect, Renderer};
+use crow_render::{Canvas, Color, Image, LayeredSurface, Rect, Renderer};
 use crow_theme::*;
 use crow_win32::msg::*;
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi, monitor};
@@ -17,6 +20,9 @@ use crate::notes::{self, Ask, Hit, Notes};
 
 pub const CHECK: u32 = WM_APP + 140;
 const NOTES: u32 = WM_APP + 141;
+pub const BALLOON: u32 = WM_APP + 142;
+/// To the dock: a balloon is gone. `wparam`: its icon; `lparam` 1: it was clicked.
+pub const BALLOON_GONE: u32 = WM_APP + 143;
 const T_HIDE: usize = 1;
 
 const W: f32 = 350.0;
@@ -25,7 +31,22 @@ const MARGIN: f32 = 18.0;
 const EDGE: f32 = 12.0;
 const RADIUS: f32 = 14.0;
 
+/// A message at a tray icon.
+pub struct Balloon {
+    pub icon: u64,
+    pub app: String,
+    pub image: Option<Image>,
+    pub title: String,
+    pub text: String,
+    pub reply_to: Win,
+}
+
+pub type Mailbox = Rc<RefCell<Option<Balloon>>>;
+
 pub struct Banner {
+    mailbox: Mailbox,
+    /// The balloon shown: its id among the notes, its icon, and whom to tell.
+    balloon: Option<(u32, u64, Win)>,
     renderer: Renderer,
     notes: Notes,
     surface: Option<LayeredSurface>,
@@ -38,9 +59,11 @@ pub struct Banner {
 }
 
 impl Banner {
-    pub fn new() -> crow_render::Result<Self> {
+    pub fn new(mailbox: Mailbox) -> crow_render::Result<Self> {
         let renderer = Renderer::new()?;
         Ok(Self {
+            mailbox,
+            balloon: None,
             notes: Notes::new(&renderer)?,
             renderer,
             surface: None,
@@ -74,12 +97,42 @@ impl Banner {
         }
     }
 
+    /// Shows the balloon the dock left.
+    fn show_balloon(&mut self, win: Win) {
+        let Some(b) = self.mailbox.borrow_mut().take() else {
+            return;
+        };
+        let id = notes::OWN | b.icon as u32;
+        let note = crow_win32::notify::Note {
+            id,
+            app: b.app,
+            app_id: format!("tray icon {}", b.icon),
+            title: b.title,
+            body: b.text,
+            time: notes::now(),
+        };
+        self.balloon_gone(false);
+        self.notes.add(note, b.image, &self.renderer, W);
+        self.balloon = Some((id, b.icon, b.reply_to));
+        self.show(win, id);
+    }
+
+    fn balloon_gone(&mut self, clicked: bool) {
+        if let Some((id, icon, to)) = self.balloon.take() {
+            self.notes.remove(id);
+            to.post(BALLOON_GONE, icon as usize, clicked as isize);
+        }
+    }
+
     fn card(&self) -> Option<Rect> {
         let h = self.notes.card_height(self.shown?)?;
         Some(Rect::new(MARGIN, MARGIN, W, h))
     }
 
     fn show(&mut self, win: Win, id: u32) {
+        if self.balloon.is_some_and(|b| b.0 != id) {
+            self.balloon_gone(false);
+        }
         self.shown = Some(id);
         self.notes.hover = None;
         let (Some(card), Some(mon)) = (self.card(), monitor::primary()) else {
@@ -113,6 +166,7 @@ impl Banner {
     fn hide(&mut self, win: Win) {
         self.appear.stop(win);
         win.kill_timer(T_HIDE);
+        self.balloon_gone(false);
         self.shown = None;
         self.tracking = false;
         win.set_visible(false);
@@ -168,6 +222,7 @@ impl WindowHandler for Banner {
             }
             CHECK => self.read(win, Ask::Read),
             NOTES => self.found(win),
+            BALLOON => self.show_balloon(win),
             WM_TIMER if m.wparam == T_HIDE => self.hide(win),
             WM_TIMER if m.wparam == crate::appear::TIMER => {
                 self.appear.tick(win, self.surface.as_mut());
@@ -190,6 +245,10 @@ impl WindowHandler for Banner {
                 }
             }
             WM_LBUTTONUP => match self.hit(win, &m) {
+                Some(hit) if self.balloon.is_some() => {
+                    self.balloon_gone(matches!(hit, Hit::Open(_)));
+                    self.hide(win);
+                }
                 Some(Hit::Open(id)) => {
                     if let Some(app) = self.notes.app_id(id)
                         && let Err(e) = crow_win32::shell::open_app(app)
@@ -213,7 +272,7 @@ impl WindowHandler for Banner {
 
 /// Renders a banner with a made-up notification, for design review.
 pub fn snapshot(path: &str) -> crow_win32::Result<()> {
-    let mut b = Banner::new()?;
+    let mut b = Banner::new(Mailbox::default())?;
     b.notes.demo(&b.renderer, W);
     b.shown = Some(2);
     let card = b.card().ok_or_else(crow_win32::Error::empty)?;

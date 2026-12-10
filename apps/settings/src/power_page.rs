@@ -5,7 +5,7 @@
 use crow_win32::power::{self, Plan, Setting, Status};
 use crow_win32::{Win, session};
 
-use crate::page::{Armed, Group, Note, Row, Source, Tone, choice};
+use crate::page::{Armed, Group, Note, Row, Source, choice};
 
 /// Choices for timeouts, seconds (0: never).
 const TIMES: [(u32, &str); 7] = [
@@ -290,7 +290,7 @@ fn status_row(s: &Status) -> Row {
     } else {
         ""
     };
-    Row::new(glyph, title, format!("{sub}{saver}")).tone(Tone::Good)
+    Row::new(glyph, title, format!("{sub}{saver}"))
 }
 
 impl Source for PowerPage {

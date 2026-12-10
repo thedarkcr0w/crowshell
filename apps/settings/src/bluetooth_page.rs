@@ -405,7 +405,7 @@ impl Source for BluetoothPage {
         None
     }
 
-    fn typed(&mut self, c: char, _: Win) -> Option<Note> {
+    fn typed(&mut self, c: char) -> Option<Note> {
         match self.pin.typed(c) {
             Typed::Nothing => return None,
             Typed::Changed => {}

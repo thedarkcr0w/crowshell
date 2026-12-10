@@ -258,7 +258,7 @@ impl Source for RegionPage {
         }
     }
 
-    fn typed(&mut self, c: char, _: Win) -> Option<Note> {
+    fn typed(&mut self, c: char) -> Option<Note> {
         if self.open != Open::Keyboards {
             return None;
         }

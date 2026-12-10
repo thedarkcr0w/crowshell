@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use crow_render::{Backend, Image, Pixels, Rect, Renderer, Surface};
-use crow_win32::msg::{WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_PAINT, WM_SETTINGCHANGE};
+use crow_win32::msg::{WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_PAINT, WM_SETTINGCHANGE};
 use crow_win32::wallpaper::{self, Fit};
 use crow_win32::{Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
 
@@ -73,11 +73,7 @@ pub fn wallpaper_image(r: &Renderer, mon: PxRect, dpi: u32) -> Option<Image> {
         .ok()?;
     let (w, h) = (mon.width().max(1) as u32, mon.height().max(1) as u32);
     let (br, bg, bb) = wall.background;
-    let mut px = Pixels {
-        width: w,
-        height: h,
-        data: [bb, bg, br, 255].repeat((w * h) as usize),
-    };
+    let mut px = None;
     if let Some(path) = &wall.path
         && let Ok((iw, ih)) = r.file_image_size(path)
         && iw > 0
@@ -106,11 +102,26 @@ pub fn wallpaper_image(r: &Renderer, mon: PxRect, dpi: u32) -> Option<Image> {
                 (dw as u32, dh as u32),
                 (x0 - dx, y0 - dy, x1 - x0, y1 - y0),
             ) {
-                Ok(img) => paste(&mut px, &img, x0 as u32, y0 as u32),
+                Ok(img) => px = Some((img, x0 as u32, y0 as u32)),
                 Err(e) => eprintln!("wallpaper decode failed: {e}"),
             }
         }
     }
+    let px = match px {
+        // Nothing of the color is seen.
+        Some((img, ..)) if (img.width, img.height) == (w, h) => img,
+        picture => {
+            let mut all = Pixels {
+                width: w,
+                height: h,
+                data: [bb, bg, br, 255].repeat((w * h) as usize),
+            };
+            if let Some((img, x, y)) = picture {
+                paste(&mut all, &img, x, y);
+            }
+            all
+        }
+    };
     r.image_from_pixels(&px, dpi as f32).ok()
 }
 
@@ -128,23 +139,51 @@ fn paste(dst: &mut Pixels, src: &Pixels, x: u32, y: u32) {
 struct Wall {
     /// Which display, in Windows' order.
     index: usize,
-    renderer: Renderer,
-    surface: Option<Surface>,
-    image: Option<Image>,
+    /// For measuring: out of sight.
+    measured: bool,
 }
 
 impl Wall {
-    /// Covers its display (or hides, when there is none any more) and reads its wallpaper.
-    fn place(&mut self, win: Win) {
-        let all = crow_win32::monitor::all();
+    /// Covers its display, and reads its wallpaper when it paints; false when there is no
+    /// such display (any more).
+    fn place(&mut self, win: Win) -> bool {
+        let all = match self.measured {
+            true => crate::measure::displays(),
+            false => crow_win32::monitor::all(),
+        };
         let Some((m, _)) = all.get(self.index) else {
-            win.set_visible(false);
-            return;
+            return false;
         };
         let r = m.monitor;
-        win.set_rect_px(r.left, r.top, r.right, r.bottom);
-        self.image = None;
+        let aside = if self.measured {
+            crate::measure::left()
+        } else {
+            0
+        };
+        win.set_rect_px(r.left + aside, r.top, r.right + aside, r.bottom);
         win.invalidate();
+        true
+    }
+
+    /// Windows keeps what was drawn, and the next time is for another wallpaper or display: so
+    /// nothing of it stays here, Direct2D and its software device included (some 60 MB).
+    fn draw(&self, win: Win) -> crow_win32::Result<crow_render::Frame> {
+        let renderer = Renderer::new()?;
+        let all = match self.measured {
+            true => crate::measure::displays(),
+            false => crow_win32::monitor::all(),
+        };
+        // One image pixel per window pixel: it is made for this display.
+        let image = all
+            .get(self.index)
+            .and_then(|(m, _)| wallpaper_image(&renderer, m.monitor, win.dpi()));
+        Surface::new(win, Backend::Software).draw(&renderer, |c| {
+            let (w, h) = c.size();
+            c.clear(crow_render::Color::rgba(0, 0, 0, 1.0));
+            if let Some(img) = &image {
+                c.image(img, Rect::new(0.0, 0.0, w, h), 1.0);
+            }
+        })
     }
 }
 
@@ -155,69 +194,83 @@ impl WindowHandler for Wall {
                 self.place(win);
             }
             WM_ERASEBKGND => return Some(1),
-            WM_PAINT => {
-                if self.image.is_none()
-                    && let Some((m, _)) = crow_win32::monitor::all().get(self.index)
-                {
-                    // One image pixel per window pixel: it is made for this display.
-                    self.image = wallpaper_image(&self.renderer, m.monitor, win.dpi());
+            crate::measure::PAINT | WM_PAINT => match win.paint(|| self.draw(win)) {
+                Ok(crow_render::Frame::DeviceLost) => win.invalidate(),
+                Ok(_) => {}
+                Err(e) => eprintln!("wallpaper not drawn: {e}"),
+            },
+            // Displays come and go (unplugged, asleep), and so does the wallpaper of each.
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                let there = self.place(win);
+                if there != win.hwnd().is_visible() {
+                    win.set_visible(there);
                 }
-                let surface = self
-                    .surface
-                    .get_or_insert_with(|| Surface::new(win, Backend::Software));
-                let (renderer, image) = (&self.renderer, &self.image);
-                let drawn = win.paint(|| {
-                    surface.draw(renderer, |c| {
-                        let (w, h) = c.size();
-                        c.clear(crow_render::Color::rgba(0, 0, 0, 1.0));
-                        if let Some(img) = image {
-                            c.image(img, Rect::new(0.0, 0.0, w, h), 1.0);
-                        }
-                    })
-                });
-                match drawn {
-                    Ok(crow_render::Frame::DeviceLost) => win.invalidate(),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("wallpaper not drawn: {e}"),
-                }
-                // Windows keeps what was drawn; the next paint is for another wallpaper or
-                // display, so the pictures (some 45 MB a display) need not stay.
-                self.image = None;
-                self.surface = None;
             }
-            WM_DISPLAYCHANGE => self.place(win),
             // SPI_SETDESKWALLPAPER (20): the wallpaper changed.
-            WM_SETTINGCHANGE if m.wparam == 20 => self.place(win),
+            WM_SETTINGCHANGE if m.wparam == 20 => {
+                self.place(win);
+            }
             _ => return None,
         }
         Some(0)
     }
 }
 
-/// One wallpaper window per display, at the very bottom.
-pub fn walls(class: &WindowClass) -> crow_win32::Result<Vec<Window>> {
-    (0..crow_win32::monitor::all().len())
-        .map(|index| {
-            let opts = WindowOptions {
-                title: "Wallpaper".into(),
-                kind: WindowKind::Desktop,
-                width_dips: 1.0,
-                height_dips: 1.0,
-                no_redirection_bitmap: false,
-            };
-            let wall = Wall {
-                index,
-                renderer: Renderer::new()?,
-                surface: None,
-                image: None,
-            };
-            let w = Window::create(class, &opts, Box::new(wall))?;
-            w.show();
-            // Below the windows wallpaper apps draw in, which are at the bottom already.
-            if let Some(r) = w.win().hwnd().rect() {
-                w.win().place(r, false);
-            }
-            Ok(w)
-        })
-        .collect()
+/// One wallpaper window per display, at the very bottom. A window whose display is gone stays,
+/// hidden, for the next one.
+pub struct Walls {
+    class: WindowClass,
+    windows: Vec<Window>,
+    measured: bool,
+}
+
+impl Walls {
+    pub fn new(measured: bool) -> crow_win32::Result<Self> {
+        let name = if measured {
+            crate::measure::WALL_CLASS
+        } else {
+            WALL_CLASS
+        };
+        let mut w = Self {
+            class: WindowClass::register(name)?,
+            windows: Vec::new(),
+            measured,
+        };
+        w.fit()?;
+        Ok(w)
+    }
+
+    /// Makes the windows for displays that have none yet.
+    pub fn fit(&mut self) -> crow_win32::Result<()> {
+        let displays = match self.measured {
+            true => crate::measure::displays().len(),
+            false => crow_win32::monitor::all().len(),
+        };
+        for index in self.windows.len()..displays {
+            let w = wall(&self.class, index, self.measured)?;
+            self.windows.push(w);
+        }
+        Ok(())
+    }
+}
+
+fn wall(class: &WindowClass, index: usize, measured: bool) -> crow_win32::Result<Window> {
+    let opts = WindowOptions {
+        title: "Wallpaper".into(),
+        kind: WindowKind::Desktop,
+        width_dips: 1.0,
+        height_dips: 1.0,
+        no_redirection_bitmap: false,
+    };
+    let wall = Wall { index, measured };
+    let w = Window::create(class, &opts, Box::new(wall))?;
+    w.show();
+    // Below the windows wallpaper apps draw in, which are at the bottom already.
+    if let Some(r) = w.win().hwnd().rect() {
+        w.win().place(r, false);
+    }
+    if measured {
+        w.win().post(crate::measure::PAINT, 0, 0);
+    }
+    Ok(w)
 }

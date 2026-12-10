@@ -45,7 +45,7 @@ pub mod window {
     pub const BASE_OPAQUE: Color = Color::rgba(28, 28, 32, 1.0);
     /// The window's background over its backdrop: [`BASE_MICA`], or Aero-glass's own tint.
     pub fn base() -> Color {
-        crow_render::glass::get().map_or(BASE_MICA, |g| g.color())
+        crow_render::glass::get().map_or(BASE_MICA, |g| g.window_color())
     }
 
     pub const SIDEBAR_TINT: Color = Color::rgba(0, 0, 0, 0.18);

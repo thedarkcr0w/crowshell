@@ -50,6 +50,16 @@ pub struct HostedIcon {
     pub pid: u32,
 }
 
+/// A message an app shows at its icon (`NIF_INFO`): a notification, in the old way.
+#[derive(Clone, Debug)]
+pub struct Balloon {
+    /// The icon's.
+    pub id: u64,
+    pub pid: u32,
+    pub title: String,
+    pub text: String,
+}
+
 struct Entry {
     id: u64,
     hwnd: isize,
@@ -85,6 +95,7 @@ impl Entry {
 struct State {
     icons: Vec<Entry>,
     next_id: u64,
+    balloon: Option<Balloon>,
     /// The dock's background-apps button, answered to icon rectangle queries.
     anchor: Option<PxRect>,
     notify: Option<(Win, u32)>,
@@ -122,14 +133,20 @@ const COPYDATA_ICON_RECT: usize = 3;
 const NIM_ADD: u32 = 0;
 const NIM_MODIFY: u32 = 1;
 const NIM_DELETE: u32 = 2;
+const NIM_SETFOCUS: u32 = 3;
 const NIM_SETVERSION: u32 = 4;
 const NIF_MESSAGE: u32 = 0x1;
 const NIF_ICON: u32 = 0x2;
 const NIF_TIP: u32 = 0x4;
 const NIF_STATE: u32 = 0x8;
+const NIF_INFO: u32 = 0x10;
 const NIF_GUID: u32 = 0x20;
 const NIS_HIDDEN: u32 = 0x1;
 const NIN_SELECT: u32 = WM_USER;
+const NIN_BALLOONTIMEOUT: u32 = WM_USER + 4;
+const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
+/// Notification `wparam`: an app shows a message ([`TrayHost::take_balloon`]).
+pub const BALLOON: usize = 1;
 
 // Offsets in the notify-icon payload: an 8-byte header (signature, NIM_*), then a
 // NOTIFYICONDATAW with 32-bit window and icon handles.
@@ -142,7 +159,9 @@ const N_ICON: usize = 20;
 const N_TIP: usize = 24; // 128 UTF-16 units
 const N_STATE: usize = 280;
 const N_STATE_MASK: usize = 284;
+const N_INFO: usize = 288; // 256 UTF-16 units
 const N_VERSION: usize = 800;
+const N_INFO_TITLE: usize = 804; // 64 UTF-16 units
 const N_GUID: usize = 936;
 
 fn rd_u32(b: &[u8], at: usize) -> Option<u32> {
@@ -317,15 +336,31 @@ fn forward(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     Some(LRESULT(if ok.0 == 0 { 0 } else { result as isize }))
 }
 
-/// Applies a notify-icon message (payload `b`, from the header on). Returns whether the
-/// visible icon list changed.
-fn apply_notify_icon(state: &mut State, b: &[u8]) -> bool {
+/// What a notify-icon message came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Applied {
+    /// The answer `Shell_NotifyIcon` gives the app. Apps that change an icon before they add
+    /// it, or after the shell was started again, go by it.
+    ok: bool,
+    /// The icon list changed.
+    changed: bool,
+    /// There is a message to show.
+    balloon: bool,
+}
+
+/// Applies a notify-icon message (payload `b`, from the header on).
+fn apply_notify_icon(state: &mut State, b: &[u8]) -> Applied {
+    const NO: Applied = Applied {
+        ok: false,
+        changed: false,
+        balloon: false,
+    };
     let Some(nim) = rd_u32(b, 4) else {
-        return false;
+        return NO;
     };
     let n = b.get(HEADER..).unwrap_or(&[]);
     let (Some(hwnd), Some(uid)) = (rd_u32(n, N_HWND), rd_u32(n, N_UID)) else {
-        return false;
+        return NO;
     };
     let hwnd = handle(hwnd);
     let flags = rd_u32(n, N_FLAGS).unwrap_or(0);
@@ -340,14 +375,6 @@ fn apply_notify_icon(state: &mut State, b: &[u8]) -> bool {
             let i = match pos {
                 Some(i) => i,
                 None if nim == NIM_ADD && hwnd != 0 => {
-                    let mut pid = 0u32;
-                    // SAFETY: plain query on a window handle (stale handles return 0).
-                    unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
-                            HWND(hwnd as *mut _),
-                            Some(&mut pid),
-                        )
-                    };
                     state.next_id += 1;
                     state.icons.push(Entry {
                         id: state.next_id,
@@ -359,13 +386,20 @@ fn apply_notify_icon(state: &mut State, b: &[u8]) -> bool {
                         tip: String::new(),
                         icon: 0,
                         hidden: false,
-                        pid,
+                        pid: 0,
                     });
                     state.icons.len() - 1
                 }
-                None => return false,
+                None => return NO,
             };
             let e = &mut state.icons[i];
+            // Also of an icon known by its GUID, whose app was started again.
+            if nim == NIM_ADD && (e.pid == 0 || e.hwnd != hwnd) && hwnd != 0 {
+                (e.hwnd, e.uid) = (hwnd, uid);
+                e.pid = crate::Hwnd::from_raw(HWND(hwnd as *mut _))
+                    .process_id()
+                    .unwrap_or(0);
+            }
             if flags & NIF_MESSAGE != 0 {
                 e.callback = rd_u32(n, N_CALLBACK).unwrap_or(0);
             }
@@ -394,24 +428,64 @@ fn apply_notify_icon(state: &mut State, b: &[u8]) -> bool {
             if guid.is_some() {
                 e.guid = guid;
             }
-            true
+            let mut balloon = false;
+            if flags & NIF_INFO != 0 {
+                let (id, pid) = (e.id, e.pid);
+                let text = rd_wstr(n, N_INFO, 256);
+                balloon = !text.is_empty();
+                if balloon {
+                    state.balloon = Some(Balloon {
+                        id,
+                        pid,
+                        title: rd_wstr(n, N_INFO_TITLE, 64),
+                        text,
+                    });
+                }
+            }
+            Applied {
+                ok: true,
+                changed: true,
+                balloon,
+            }
         }
         NIM_DELETE => match pos {
             Some(i) => {
                 let mut e = state.icons.remove(i);
                 e.set_icon(0);
-                true
+                Applied {
+                    ok: true,
+                    changed: true,
+                    balloon: false,
+                }
             }
-            None => false,
+            None => NO,
         },
         NIM_SETVERSION => {
             if let Some(i) = pos {
                 state.icons[i].version = rd_u32(n, N_VERSION).unwrap_or(0);
             }
-            false
+            Applied {
+                ok: pos.is_some(),
+                ..NO
+            }
         }
-        _ => false,
+        NIM_SETFOCUS => Applied {
+            ok: pos.is_some(),
+            ..NO
+        },
+        _ => NO,
     }
+}
+
+/// Forgets the icons of apps that ended without removing them (crashed, or were ended).
+fn forget_dead(state: &mut State) {
+    state.icons.retain_mut(|e| {
+        let alive = crate::Hwnd::from_raw(HWND(e.hwnd as *mut _)).is_window();
+        if !alive {
+            e.set_icon(0);
+        }
+        alive
+    });
 }
 
 /// Answers an icon rectangle query (`Shell_NotifyIconGetRect`) for an icon we host.
@@ -463,19 +537,17 @@ unsafe extern "system" fn host_wndproc(
             };
             match kind {
                 COPYDATA_NOTIFY_ICON => {
-                    let notify = {
+                    let (done, notify) = {
                         let Ok(mut st) = shared.lock() else {
                             return LRESULT(0);
                         };
-                        apply_notify_icon(&mut st, data)
-                            .then_some(st.notify)
-                            .flatten()
+                        (apply_notify_icon(&mut st, data), st.notify)
                     };
-                    if let Some((win, m)) = notify {
-                        win.post(m, 0, 0);
+                    if let Some((win, m)) = notify.filter(|_| done.changed) {
+                        win.post(m, if done.balloon { BALLOON } else { 0 }, 0);
                     }
                     // Handled here, not forwarded: Explorer would send it straight back.
-                    LRESULT(1)
+                    LRESULT(isize::from(done.ok))
                 }
                 COPYDATA_ICON_RECT => {
                     let answer = shared.lock().ok().and_then(|st| icon_rect(&st, data));
@@ -551,12 +623,13 @@ impl TrayHost {
 
     /// Visible icons, in the order they were added.
     pub fn icons(&self) -> Vec<HostedIcon> {
-        let Ok(st) = self.shared.lock() else {
+        let Ok(mut st) = self.shared.lock() else {
             return Vec::new();
         };
+        forget_dead(&mut st);
         st.icons
             .iter()
-            .filter(|e| !e.hidden && e.hwnd != 0)
+            .filter(|e| !e.hidden)
             .map(|e| HostedIcon {
                 id: e.id,
                 tip: e.tip.clone(),
@@ -593,9 +666,45 @@ impl TrayHost {
         };
     }
 
+    /// The message an app last asked to show, once.
+    pub fn take_balloon(&self) -> Option<Balloon> {
+        self.shared.lock().ok()?.balloon.take()
+    }
+
+    /// Tells the app that its message was clicked, or that it is gone.
+    pub fn balloon_gone(&self, id: u64, clicked: bool) {
+        self.tell(id, |_| {
+            vec![if clicked {
+                NIN_BALLOONUSERCLICK
+            } else {
+                NIN_BALLOONTIMEOUT
+            }]
+        });
+    }
+
     /// Sends a click to the icon's app, as Explorer does, at the cursor. The app may then show
     /// its menu or window; it is allowed to take the foreground.
     pub fn click(&self, id: u64, right: bool) {
+        const WM_LBUTTONDOWN: u32 = 0x201;
+        const WM_LBUTTONUP: u32 = 0x202;
+        const WM_RBUTTONDOWN: u32 = 0x204;
+        const WM_RBUTTONUP: u32 = 0x205;
+        const WM_CONTEXTMENU: u32 = 0x7B;
+        self.tell(id, |version| {
+            let (mut events, then) = if right {
+                (vec![WM_RBUTTONDOWN, WM_RBUTTONUP], WM_CONTEXTMENU)
+            } else {
+                (vec![WM_LBUTTONDOWN, WM_LBUTTONUP], NIN_SELECT)
+            };
+            if version >= 3 {
+                events.push(then);
+            }
+            events
+        });
+    }
+
+    /// Sends the icon's app the events `what` gives for its version of the interface.
+    fn tell(&self, id: u64, what: impl FnOnce(u32) -> Vec<u32>) {
         let target = self.shared.lock().ok().and_then(|st| {
             st.icons
                 .iter()
@@ -614,7 +723,7 @@ impl TrayHost {
         // SAFETY: lets the app bring its menu or window to the front; it fails harmlessly if
         // this process may not grant it.
         let _ = unsafe { AllowSetForegroundWindow(pid) };
-        let send = |event: u32| {
+        for event in what(version) {
             let (w, l) = if version >= 4 {
                 (
                     makelong(pt.x, pt.y) as usize,
@@ -627,24 +736,6 @@ impl TrayHost {
             // wait for the app.
             let _ =
                 unsafe { SendNotifyMessageW(HWND(hwnd as *mut _), callback, WPARAM(w), LPARAM(l)) };
-        };
-        const WM_LBUTTONDOWN: u32 = 0x201;
-        const WM_LBUTTONUP: u32 = 0x202;
-        const WM_RBUTTONDOWN: u32 = 0x204;
-        const WM_RBUTTONUP: u32 = 0x205;
-        const WM_CONTEXTMENU: u32 = 0x7B;
-        if right {
-            send(WM_RBUTTONDOWN);
-            send(WM_RBUTTONUP);
-            if version >= 3 {
-                send(WM_CONTEXTMENU);
-            }
-        } else {
-            send(WM_LBUTTONDOWN);
-            send(WM_LBUTTONUP);
-            if version >= 3 {
-                send(NIN_SELECT);
-            }
         }
     }
 }
@@ -805,17 +896,24 @@ mod tests {
     #[test]
     fn applies_add_modify_hide_and_delete() {
         let mut st = State::default();
-        assert!(apply_notify_icon(
-            &mut st,
-            &payload(NIM_ADD, 0x1234, 7, NIF_MESSAGE | NIF_TIP, "Steam")
-        ));
+        let apply = |b: &[u8], st: &mut State| apply_notify_icon(st, b);
+        assert!(
+            apply(
+                &payload(NIM_ADD, 0x1234, 7, NIF_MESSAGE | NIF_TIP, "Steam"),
+                &mut st
+            )
+            .ok
+        );
         assert_eq!(st.icons.len(), 1);
         assert_eq!(st.icons[0].tip, "Steam");
         assert_eq!(st.icons[0].callback, 0x8001);
-        assert!(apply_notify_icon(
-            &mut st,
-            &payload(NIM_MODIFY, 0x1234, 7, NIF_TIP, "Steam - online")
-        ));
+        assert!(
+            apply(
+                &payload(NIM_MODIFY, 0x1234, 7, NIF_TIP, "Steam - online"),
+                &mut st
+            )
+            .ok
+        );
         assert_eq!(st.icons[0].tip, "Steam - online");
         let mut hide = payload(NIM_MODIFY, 0x1234, 7, NIF_STATE, "");
         hide[HEADER + N_STATE..HEADER + N_STATE + 4].copy_from_slice(&1u32.to_le_bytes());
@@ -823,22 +921,62 @@ mod tests {
         apply_notify_icon(&mut st, &hide);
         assert!(st.icons[0].hidden);
         // An unknown icon is not created by MODIFY.
-        assert!(!apply_notify_icon(
-            &mut st,
-            &payload(NIM_MODIFY, 0x9999, 1, NIF_TIP, "x")
-        ));
-        assert!(apply_notify_icon(
-            &mut st,
-            &payload(NIM_DELETE, 0x1234, 7, 0, "")
-        ));
+        assert!(!apply(&payload(NIM_MODIFY, 0x9999, 1, NIF_TIP, "x"), &mut st).ok);
+        assert!(apply(&payload(NIM_DELETE, 0x1234, 7, 0, ""), &mut st).ok);
         assert!(st.icons.is_empty());
+        // It is gone: the app hears it, and adds it again.
+        assert!(!apply(&payload(NIM_DELETE, 0x1234, 7, 0, ""), &mut st).ok);
+        assert!(!apply(&payload(NIM_MODIFY, 0x1234, 7, NIF_TIP, "x"), &mut st).ok);
+        assert!(!apply(&payload(NIM_SETVERSION, 0x1234, 7, 0, ""), &mut st).ok);
+    }
+
+    #[test]
+    fn icons_of_ended_apps_go_and_an_app_started_again_keeps_its_one() {
+        let mut st = State::default();
+        let mut add = payload(NIM_ADD, 0x7FFF_FFF0, 7, NIF_MESSAGE | NIF_GUID, "");
+        add[HEADER + N_GUID] = 9;
+        apply_notify_icon(&mut st, &add);
+        // The same GUID from a new window.
+        add[HEADER + N_HWND..HEADER + N_HWND + 4].copy_from_slice(&0x7FFF_FFE0u32.to_le_bytes());
+        assert!(apply_notify_icon(&mut st, &add).ok);
+        assert_eq!(st.icons.len(), 1);
+        assert_eq!(st.icons[0].hwnd, 0x7FFF_FFE0);
+        // Neither is a window.
+        forget_dead(&mut st);
+        assert!(st.icons.is_empty());
+    }
+
+    #[test]
+    fn balloons_are_read() {
+        let mut st = State::default();
+        let put = |b: &mut [u8], at: usize, t: &str| {
+            for (i, u) in t.encode_utf16().enumerate() {
+                let at = HEADER + at + i * 2;
+                b[at..at + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        };
+        let mut b = payload(NIM_MODIFY, 0x1234, 7, NIF_INFO, "");
+        put(&mut b, N_INFO, "ubuntu.iso has finished downloading.");
+        put(&mut b, N_INFO_TITLE, "Download completed");
+        // Nothing to show it at.
+        assert_eq!(apply_notify_icon(&mut st, &b), Applied::default());
+        apply_notify_icon(&mut st, &payload(NIM_ADD, 0x1234, 7, NIF_MESSAGE, ""));
+        assert!(apply_notify_icon(&mut st, &b).balloon);
+        let got = st.balloon.take().unwrap();
+        assert_eq!(got.id, st.icons[0].id);
+        assert_eq!(got.title, "Download completed");
+        assert_eq!(got.text, "ubuntu.iso has finished downloading.");
+        // No text: the app takes its message away.
+        let gone = payload(NIM_MODIFY, 0x1234, 7, NIF_INFO, "");
+        assert!(!apply_notify_icon(&mut st, &gone).balloon);
+        assert!(st.balloon.is_none());
     }
 
     #[test]
     fn short_payloads_are_ignored() {
         let mut st = State::default();
-        assert!(!apply_notify_icon(&mut st, &[0u8; 6]));
-        assert!(!apply_notify_icon(&mut st, &[0u8; 12]));
+        assert_eq!(apply_notify_icon(&mut st, &[0u8; 6]), Applied::default());
+        assert_eq!(apply_notify_icon(&mut st, &[0u8; 12]), Applied::default());
         assert!(st.icons.is_empty());
     }
 

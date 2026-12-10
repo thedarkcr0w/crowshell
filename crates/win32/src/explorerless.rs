@@ -1,9 +1,15 @@
 //! What only works while Explorer runs, and what CrowShell opens instead. Windows' Settings,
 //! Control Panel and folder windows belong to `explorer.exe`: without it, opening one does
 //! nothing, or starts Explorer, which then takes the desktop back. [`crate::shell::open`] and
-//! [`crate::shell::run`] ask here first, so no link anywhere can do that.
+//! its like ask here first, so no link anywhere can do that: folders open in Files, Windows'
+//! Settings in CrowShell's. Only [`crate::shell::start_explorer`] starts Explorer.
 
 use std::path::{Path, PathBuf};
+
+use windows::Win32::UI::Shell::IShellItem;
+use windows::core::PCWSTR;
+
+use crate::shell::display_name;
 
 const SETTINGS: &str = "crowshell-settings.exe";
 const FILES: &str = "crowshell-files.exe";
@@ -104,46 +110,29 @@ const CONTROL_PAGES: [(&str, &str); 8] = [
 
 /// What to run instead: one of CrowShell's programs and its command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Instead {
-    pub exe: &'static str,
-    pub args: String,
+struct Instead {
+    exe: &'static str,
+    args: String,
 }
 
-impl Instead {
-    fn settings(page: &str) -> Self {
-        Self {
-            exe: SETTINGS,
-            args: page.into(),
-        }
-    }
-
-    fn files(dir: &str) -> Self {
-        // A trailing backslash ("C:\") would escape the closing quote: double it.
-        let end = if dir.ends_with('\\') { "\\" } else { "" };
-        Self {
-            exe: FILES,
-            args: match dir {
-                "" => String::new(),
-                d => format!("\"{d}{end}\""),
-            },
-        }
-    }
-}
-
-/// What to run instead of `program` with `args`, when it is Explorer's. `is_dir` says whether
-/// a path is a folder. (Pure; unit tested.)
-fn instead(program: &str, args: &str, is_dir: impl Fn(&str) -> bool) -> Option<Instead> {
-    let program = program.trim().trim_matches('"');
-    let lower = program.to_ascii_lowercase();
-    if let Some(page) = lower.strip_prefix("ms-settings:") {
+/// CrowShell's Settings page for what is Windows' Settings' or Control Panel's. (Pure; unit
+/// tested.)
+fn settings_page(program: &str, args: &str) -> Option<&'static str> {
+    let program = program.trim().trim_matches('"').to_ascii_lowercase();
+    if let Some(page) = program.strip_prefix("ms-settings:") {
         let found = PAGES.iter().find(|(p, _)| page.starts_with(p));
-        return Some(Instead::settings(found.map_or("system", |f| f.1)));
+        return Some(found.map_or("system", |f| f.1));
     }
-    let name = lower.rsplit(['\\', '/']).next().unwrap_or_default();
-    if let Some((_, page)) = OTHERS.iter().find(|(n, _)| *n == lower || *n == name)
+    if let Some(app) = program.strip_prefix(r"shell:appsfolder\") {
+        let windows = app.starts_with("windows.immersivecontrolpanel_")
+            || app == "microsoft.windows.controlpanel";
+        return windows.then_some("system");
+    }
+    let name = program.rsplit(['\\', '/']).next().unwrap_or_default();
+    if let Some((_, page)) = OTHERS.iter().find(|(n, _)| *n == program || *n == name)
         && args.trim().is_empty()
     {
-        return Some(Instead::settings(page));
+        return Some(page);
     }
     if matches!(name, "control" | "control.exe") {
         let a = args.trim().to_ascii_lowercase();
@@ -151,58 +140,60 @@ fn instead(program: &str, args: &str, is_dir: impl Fn(&str) -> bool) -> Option<I
             return None;
         }
         if a.contains(".cpl") {
-            let page = a.split(',').next().unwrap_or_default();
-            return instead(page, "", is_dir);
+            return settings_page(a.split(',').next().unwrap_or_default(), "");
         }
         let found = CONTROL_PAGES.iter().find(|(p, _)| a.starts_with(p));
-        return Some(Instead::settings(found.map_or("system", |f| f.1)));
+        return Some(found.map_or("system", |f| f.1));
     }
-    if matches!(name, "explorer" | "explorer.exe") && !args.trim().is_empty() {
-        // "/select,"C:\x\y.txt"" or "C:\x"; with nothing after it, Explorer itself is wanted.
-        let a = args.trim();
-        let select = a.to_ascii_lowercase().starts_with("/select,");
-        let path = if select { &a["/select,".len()..] } else { a };
-        let path = path.trim().trim_matches('"');
-        let dir = match select {
-            true => Path::new(path).parent()?.to_string_lossy().into_owned(),
-            false => path.to_string(),
-        };
-        return Some(Instead::files(&dir));
-    }
-    if lower == "shell:recyclebinfolder" || lower == "shell:recent" {
-        return Some(Instead::files(program));
-    }
-    // "shell:", "https:" and the like are not folders, and not worth asking the disk about.
-    let local = program.get(1..3) == Some(":\\") || program.starts_with("\\\\");
-    (local && args.is_empty() && is_dir(program)).then(|| Instead::files(program))
+    None
 }
 
-/// The app Explorer's own entries in the list of apps stand for.
-fn instead_of_app(id: &str) -> Option<Instead> {
-    let id = id.to_ascii_lowercase();
-    if id == "microsoft.windows.explorer" {
-        return Some(Instead::files(""));
+/// What to run instead of `program` with `args`, when it is Explorer's. `is_dir` asks the
+/// disk; `resolve` tells where a shortcut points or a shell folder is. (Pure otherwise; unit
+/// tested.)
+fn find(
+    program: &str,
+    args: &str,
+    is_dir: &dyn Fn(&str) -> bool,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> Option<Instead> {
+    if let Some(page) = settings_page(program, args) {
+        return Some(Instead {
+            exe: SETTINGS,
+            args: page.into(),
+        });
     }
-    let settings =
-        id.starts_with("windows.immersivecontrolpanel_") || id == "microsoft.windows.controlpanel";
-    settings.then(|| Instead::settings("system"))
+    Some(Instead {
+        exe: FILES,
+        args: quoted(&explorers(program, args, is_dir, resolve)?),
+    })
 }
 
 /// A program of CrowShell's, next to this one.
 fn ours(exe: &str) -> Option<PathBuf> {
-    let p = std::env::current_exe().ok()?.parent()?.join(exe);
+    let p = std::env::current_exe().ok()?.with_file_name(exe);
     p.is_file().then_some(p)
 }
 
-/// What to open `program` with in place of Windows' own: `Ok(None)` is "as it is", an error
-/// that it needs Explorer, which does not run.
-fn resolve(i: Option<Instead>) -> crate::Result<Option<(String, String)>> {
-    let Some(i) = i else {
+/// The program and command line to run in place of `program` with `args`: `None` is "as it
+/// is"; an error, that only Explorer could, which does not run.
+pub(crate) fn instead(program: &str, args: &str) -> crate::Result<Option<(String, String)>> {
+    let resolve = |p: &str| {
+        if p.to_ascii_lowercase().ends_with(".lnk") {
+            let to = crate::files::link_target(Path::new(p))?;
+            Some(to.to_string_lossy().into_owned())
+        } else {
+            folder_path(p)
+        }
+    };
+    // Full paths only: a word is a program's name, whatever folders are around.
+    let is_dir = |p: &str| Path::new(p).is_absolute() && Path::new(p).is_dir();
+    let Some(i) = find(program, args, &is_dir, &resolve) else {
         return Ok(None);
     };
     match ours(i.exe) {
         Some(p) => Ok(Some((p.to_string_lossy().into_owned(), i.args))),
-        None if crate::session::explorer_running() => Ok(None),
+        None if crate::taskbar::primary().is_some() => Ok(None),
         None => Err(crate::Error::new(
             windows::Win32::Foundation::E_FAIL,
             "it needs Explorer, which does not run",
@@ -210,76 +201,213 @@ fn resolve(i: Option<Instead>) -> crate::Result<Option<(String, String)>> {
     }
 }
 
-/// As [`resolve`], for a program, file, folder or URI.
-pub(crate) fn redirect(program: &str, args: &str) -> crate::Result<Option<(String, String)>> {
-    resolve(instead(program, args, |p| Path::new(p).is_dir()))
+/// `path` as one argument: a trailing backslash ("C:\") would escape the closing quote.
+fn quoted(path: &str) -> String {
+    match path {
+        "" => String::new(),
+        p if p.ends_with('\\') => format!("\"{p}\\\""),
+        p => format!("\"{p}\""),
+    }
 }
 
-/// As [`resolve`], for an app's AppUserModelID.
-pub(crate) fn redirect_app(id: &str) -> crate::Result<Option<(String, String)>> {
-    resolve(instead_of_app(id))
+/// Where a shell folder named like `shell:Downloads` or `::{...}` is, when it is on disk.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shcreateitemfromparsingname>
+fn folder_path(name: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
+    let name = crate::wide(name);
+    // SAFETY: COM is initialized on this thread, as ShellExecute asks too; the string is
+    // NUL-terminated and outlives the call.
+    let item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }.ok()?;
+    display_name(&item, SIGDN_FILESYSPATH)
+}
+
+/// Whether Windows would start Explorer for `program` and `args`, and the folder it would
+/// show (empty: none in particular). `is_dir` asks the disk; `resolve` tells where a shortcut
+/// points or a shell folder is. Pure otherwise; unit tested.
+fn explorers(
+    program: &str,
+    args: &str,
+    is_dir: &dyn Fn(&str) -> bool,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let t = program.trim().trim_matches('"');
+    let lower = t.to_ascii_lowercase();
+    let is_explorer = |p: &str| {
+        let p = p.to_ascii_lowercase();
+        let name = p.rsplit(['\\', '/']).next().unwrap_or("");
+        name == "explorer.exe" || name == "explorer"
+    };
+    if let Some(app) = lower.strip_prefix(r"shell:appsfolder\") {
+        return match app {
+            "microsoft.windows.explorer" => Some(String::new()),
+            // Windows Tools: a folder of shortcuts.
+            "microsoft.windows.administrativetools" => {
+                Some(resolve("shell:Common Administrative Tools").unwrap_or_default())
+            }
+            _ => is_explorer(app).then(String::new),
+        };
+    }
+    if is_explorer(t) {
+        return Some(explorer_folder(args, is_dir, resolve));
+    }
+    if lower.starts_with("shell:") || t.starts_with("::{") {
+        return match lower.as_str() {
+            "shell:mycomputerfolder" => Some(String::new()),
+            "shell:recyclebinfolder" => Some("shell:RecycleBinFolder".into()),
+            "shell:recent" => Some("shell:Recent".into()),
+            _ => resolve(t).filter(|p| is_dir(p)),
+        };
+    }
+    if lower.starts_with("file:///") {
+        let p = t[8..].replace('/', "\\").replace("%20", " ");
+        return is_dir(&p).then_some(p);
+    }
+    if lower.ends_with(".lnk") {
+        let to = resolve(t)?;
+        return if is_dir(&to) {
+            Some(to)
+        } else {
+            is_explorer(&to).then(String::new)
+        };
+    }
+    is_dir(t).then(|| t.to_string())
+}
+
+/// The folder in Explorer's command line (`/select,"C:\a\b.txt"`, `/e,C:\`, `shell:Downloads`).
+fn explorer_folder(
+    args: &str,
+    is_dir: &dyn Fn(&str) -> bool,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let mut rest = args.trim();
+    let mut select = false;
+    while let Some(after) = rest.strip_prefix('/') {
+        let end = after.find([',', ' ']).unwrap_or(after.len());
+        select |= after[..end].eq_ignore_ascii_case("select");
+        rest = after[end..].trim_start_matches([',', ' ']);
+    }
+    let p = rest.trim_matches('"');
+    let dir = if select {
+        std::path::Path::new(p).parent().and_then(|d| d.to_str())
+    } else {
+        Some(p)
+    };
+    match dir {
+        Some(d) if is_dir(d) => d.to_string(),
+        Some(d) if d.to_ascii_lowercase().starts_with("shell:") => {
+            explorers(d, "", is_dir, resolve).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn of(program: &str, args: &str) -> Option<(&'static str, String)> {
-        instead(program, args, |p| p == r"C:\" || p == r"C:\Users").map(|i| (i.exe, i.args))
+    /// What would start Explorer, on a made-up disk.
+    fn shown(program: &str, args: &str) -> Option<String> {
+        let dir = |p: &str| matches!(p, r"C:\" | r"C:\Users" | r"D:\My Games" | r"C:\Downloads");
+        explorers(program, args, &dir, &|p| match p {
+            r"C:\games.lnk" => Some(r"D:\My Games".into()),
+            r"C:\explore.lnk" => Some(r"C:\Windows\explorer.exe".into()),
+            r"C:\app.lnk" => Some(r"C:\app.exe".into()),
+            "shell:Downloads" => Some(r"C:\Downloads".into()),
+            _ => None,
+        })
     }
 
-    fn page(program: &str) -> Option<String> {
-        of(program, "").filter(|i| i.0 == SETTINGS).map(|i| i.1)
+    #[test]
+    fn what_would_start_explorer_opens_files() {
+        for (program, args, folder) in [
+            // Folders, however they are named.
+            (r"C:\Users", "", r"C:\Users"),
+            (r#""C:\Users""#, "", r"C:\Users"),
+            ("file:///D:/My%20Games", "", r"D:\My Games"),
+            ("shell:Downloads", "", r"C:\Downloads"),
+            ("shell:RecycleBinFolder", "", "shell:RecycleBinFolder"),
+            (r"C:\games.lnk", "", r"D:\My Games"),
+            // Explorer itself.
+            ("explorer", "", ""),
+            (r"C:\Windows\EXPLORER.EXE", "", ""),
+            (r"C:\explore.lnk", "", ""),
+            (r"shell:AppsFolder\Microsoft.Windows.Explorer", "", ""),
+            ("explorer.exe", r"C:\Users", r"C:\Users"),
+            ("explorer.exe", r#"/e,"D:\My Games""#, r"D:\My Games"),
+            ("explorer.exe", r#"/select,"C:\Users\a.txt""#, r"C:\Users"),
+            ("explorer.exe", "shell:Downloads", r"C:\Downloads"),
+            ("explorer.exe", r"C:\gone", ""),
+        ] {
+            assert_eq!(
+                shown(program, args).as_deref(),
+                Some(folder),
+                "{program} {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn everything_else_goes_to_windows() {
+        for (program, args) in [
+            (r"C:\app.exe", ""),
+            (r"C:\app.lnk", ""),
+            (r"C:\gone.lnk", ""),
+            (r"C:\Users\a.txt", ""),
+            ("notepad", r"C:\Users"),
+            ("ms-settings:display", ""),
+            ("https://example.com", ""),
+            (r"shell:AppsFolder\Some.App_x!App", ""),
+        ] {
+            assert_eq!(shown(program, args), None, "{program} {args}");
+        }
+    }
+
+    #[test]
+    fn folders_are_one_argument() {
+        assert_eq!(quoted(r"C:\a b"), r#""C:\a b""#);
+        assert_eq!(quoted(r"C:\"), r#""C:\\""#);
+        assert_eq!(quoted(""), "");
+    }
+
+    fn page(program: &str, args: &str) -> Option<String> {
+        let i = find(program, args, &|_| false, &|_| None)?;
+        (i.exe == SETTINGS).then_some(i.args)
     }
 
     #[test]
     fn windows_settings_is_ours() {
-        assert_eq!(page("ms-settings:").as_deref(), Some("system"));
-        assert_eq!(page("ms-settings:sound").as_deref(), Some("sound"));
-        assert_eq!(page("ms-settings:network-vpn").as_deref(), Some("vpn"));
-        assert_eq!(
-            page("ms-settings:network-status").as_deref(),
-            Some("network")
-        );
-        assert_eq!(
-            page("ms-settings:privacy-notifications").as_deref(),
-            Some("notifications")
-        );
-        assert_eq!(page("ms-settings:anything").as_deref(), Some("system"));
-        assert_eq!(page("MS-AvailableNetworks:").as_deref(), Some("wifi"));
-        assert_eq!(page("control").as_deref(), Some("system"));
-        assert_eq!(
-            page(r"C:\Windows\System32\ncpa.cpl").as_deref(),
-            Some("network")
-        );
-        assert_eq!(of("control.exe", "main.cpl"), None);
-        assert_eq!(of("control", "keyboard"), None);
-        let page_of = |args| of("control.exe", args).map(|i| i.1);
-        assert_eq!(page_of("printers").as_deref(), Some("printers"));
-        assert_eq!(page_of("ncpa.cpl,,1").as_deref(), Some("network"));
-        assert_eq!(
-            page_of("/name Microsoft.Anything").as_deref(),
-            Some("system")
-        );
+        for (program, args, want) in [
+            ("ms-settings:", "", "system"),
+            ("ms-settings:sound", "", "sound"),
+            ("ms-settings:network-vpn", "", "vpn"),
+            ("ms-settings:network-status", "", "network"),
+            ("ms-settings:privacy-notifications", "", "notifications"),
+            ("ms-settings:anything", "", "system"),
+            ("MS-AvailableNetworks:", "", "wifi"),
+            ("control", "", "system"),
+            (r"C:\Windows\System32\ncpa.cpl", "", "network"),
+            ("control.exe", "printers", "printers"),
+            ("control.exe", "ncpa.cpl,,1", "network"),
+            ("control.exe", "/name Microsoft.Anything", "system"),
+            (
+                r"shell:AppsFolder\windows.immersivecontrolpanel_x!y",
+                "",
+                "system",
+            ),
+        ] {
+            let found = page(program, args);
+            assert_eq!(found.as_deref(), Some(want), "{program} {args}");
+        }
         // Those that are windows of their own work without Explorer.
-        assert_eq!(page("mmsys.cpl"), None);
-    }
-
-    #[test]
-    fn folders_open_in_files() {
-        assert_eq!(of(r"C:\Users", ""), Some((FILES, "\"C:\\Users\"".into())));
-        assert_eq!(of(r"C:\", ""), Some((FILES, r#""C:\\""#.into())));
-        assert_eq!(of(r"C:\a.txt", ""), None);
-        assert_eq!(of("https://example.com/", ""), None);
-        assert_eq!(
-            of("explorer.exe", "/select,\"C:\\a\\b.txt\""),
-            Some((FILES, "\"C:\\a\"".into()))
-        );
-        // Explorer itself is only started on purpose.
-        assert_eq!(of("explorer.exe", ""), None);
-        assert_eq!(
-            instead_of_app("Microsoft.Windows.Explorer").map(|i| i.exe),
-            Some(FILES)
-        );
+        for (program, args) in [
+            ("mmsys.cpl", ""),
+            ("control.exe", "main.cpl"),
+            ("control", "keyboard"),
+            (r"shell:AppsFolder\Some.App_x!App", ""),
+        ] {
+            let found = find(program, args, &|_| false, &|_| None);
+            assert_eq!(found, None, "{program} {args}");
+        }
     }
 }

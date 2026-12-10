@@ -10,7 +10,8 @@ use core::cell::RefCell;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, GetWindowThreadProcessId, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 pub use windows::Win32::UI::WindowsAndMessaging::{
@@ -120,6 +121,86 @@ impl Drop for WinEventHook {
         // SAFETY: the handle came from SetWinEventHook on this thread and is unhooked once.
         let _ = unsafe { UnhookWinEvent(self.0) };
     }
+}
+
+struct Watched {
+    hwnd: Hwnd,
+    /// Covers its monitor; has a title bar (a maximized window that loses it goes fullscreen).
+    state: (bool, bool),
+    notify: (Win, u32),
+}
+
+thread_local! {
+    static WATCHED: RefCell<Option<Watched>> = const { RefCell::new(None) };
+}
+
+/// Tells when a window starts or stops covering its monitor: an app in front went fullscreen,
+/// or left it. Only Explorer sends appbars `ABN_FULLSCREENAPP`; this is for when it is not
+/// there. Hooks `EVENT_OBJECT_LOCATIONCHANGE` for the window's own thread only, and looks at
+/// nothing but the window's rectangle. One watch per thread.
+/// <https://learn.microsoft.com/en-us/windows/win32/winauto/event-constants>
+pub struct CoverWatch(#[expect(dead_code, reason = "unhooks on drop")] WinEventHook);
+
+impl CoverWatch {
+    /// `msg` is posted to `win` on every change.
+    pub fn start(h: Hwnd, win: Win, msg: u32) -> crate::Result<Self> {
+        let mut pid = 0u32;
+        // SAFETY: a plain query; `pid` outlives the call.
+        let thread = unsafe { GetWindowThreadProcessId(h.raw(), Some(&mut pid)) };
+        if thread == 0 {
+            return Err(crate::Error::from_thread());
+        }
+        // SAFETY: out-of-context hook with a static callback; no module handle is needed.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(moved),
+                pid,
+                thread,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if hook.is_invalid() {
+            return Err(crate::Error::from_thread());
+        }
+        WATCHED.set(Some(Watched {
+            hwnd: h,
+            state: cover_state(h),
+            notify: (win, msg),
+        }));
+        Ok(Self(WinEventHook(hook)))
+    }
+}
+
+fn cover_state(h: Hwnd) -> (bool, bool) {
+    (crate::monitor::covered_by(h).is_some(), h.has_caption())
+}
+
+unsafe extern "system" fn moved(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
+        return; // a caret, a scroll bar
+    }
+    WATCHED.with_borrow_mut(|w| {
+        if let Some(w) = w
+            && w.hwnd.raw() == hwnd
+        {
+            let state = cover_state(w.hwnd);
+            if state != w.state {
+                w.state = state;
+                w.notify.0.post(w.notify.1, 0, 0);
+            }
+        }
+    });
 }
 
 /// Sets the window that receives `msg` when the queue goes from empty to non-empty.

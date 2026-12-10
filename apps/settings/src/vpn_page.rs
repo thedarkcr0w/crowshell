@@ -342,7 +342,7 @@ impl Source for VpnPage {
         None
     }
 
-    fn typed(&mut self, c: char, _: Win) -> Option<Note> {
+    fn typed(&mut self, c: char) -> Option<Note> {
         let was = self.form.focus?;
         match self.form.typed(c) {
             Typed::Nothing => None,
