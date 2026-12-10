@@ -333,7 +333,7 @@ impl ComputerPage {
         self.group = computer::group();
         self.priority = number(PRIORITY, "Win32PrioritySeparation");
         self.paging = Paging::read();
-        self.drives = crow_win32::files::drives()
+        self.drives = crow_win32::files::drives_here()
             .into_iter()
             .filter(|d| crow_win32::files::is_on_fixed_drive(&d.root))
             .filter_map(|d| Some((d.root.chars().next()?, d.free)))

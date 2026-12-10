@@ -87,6 +87,8 @@ enum Hit {
 }
 
 enum Msg {
+    /// With those of other PCs, which may take long to answer.
+    Drives(Vec<Drive>),
     Size(Kind, Option<u64>),
     Cleaned(Kind, Cleaned),
 }
@@ -297,7 +299,12 @@ fn measure(k: Kind) -> Option<u64> {
     }
 }
 
-/// Measures what can be cleaned up, or `one` of it.
+/// Reads the drives, all of them.
+fn read_drives(r: &crate::page::Reply<Msg>) {
+    r.send(Msg::Drives(files::drives()));
+}
+
+/// Measures what can be cleaned up, or `one` of it, and how full the drives are.
 fn measure_all(one: Option<Kind>) -> impl FnOnce(&crate::page::Reply<Msg>) + Send + 'static {
     move |r| {
         let _com = crow_win32::com::init_sta();
@@ -306,6 +313,7 @@ fn measure_all(one: Option<Kind>) -> impl FnOnce(&crate::page::Reply<Msg>) + Sen
                 r.send(Msg::Size(k, measure(k)));
             }
         }
+        read_drives(r);
     }
 }
 
@@ -315,7 +323,7 @@ impl StoragePage {
     pub fn new(r: &Renderer, win: Option<Win>) -> crow_render::Result<Self> {
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         let mut p = Self {
-            drives: files::drives(),
+            drives: files::drives_here(),
             sizes: [None; 5],
             busy: None,
             armed: None,
@@ -341,6 +349,7 @@ impl StoragePage {
         let mut note = None;
         for m in self.worker.take() {
             match m {
+                Msg::Drives(d) => self.drives = d,
                 Msg::Size(k, s) => self.sizes[kind_index(k)] = Some(s),
                 Msg::Cleaned(k, c) => {
                     self.busy = None;
@@ -351,7 +360,6 @@ impl StoragePage {
                         text.push_str(&format!("; {} in use or protected were kept", c.kept));
                     }
                     note = Some((text, false));
-                    self.drives = files::drives();
                     // Measure that one again.
                     self.worker.then(measure_all(Some(k)));
                 }
@@ -647,12 +655,13 @@ impl Hit {
 
 impl Page for StoragePage {
     fn refresh(&mut self) {
-        self.drives = files::drives();
         // Not each time Settings comes to the front.
         if self.measured.elapsed() > MEASURE_AGAIN {
             self.measured = Instant::now();
             self.worker.run(measure_all(None));
             self.more.refresh();
+        } else {
+            self.worker.run(read_drives);
         }
     }
 
