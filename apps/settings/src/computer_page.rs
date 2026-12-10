@@ -507,7 +507,7 @@ impl ComputerPage {
                 .and_then(unix_date)
                 .map(|d| format!("installed {d}")),
         );
-        let row = Row::new('\u{E782}', title, sub)
+        let row = Row::new('\u{E977}', title, sub)
             .tone(tone)
             .detail(detail.join(" \u{B7} "))
             .with(vec![button("Product key", KEY)]);

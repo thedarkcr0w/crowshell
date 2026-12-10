@@ -307,7 +307,7 @@ impl Source for SaverPage {
                 choice(name.as_str(), on, OTHER + i)
             };
             let buttons = self.others.iter().enumerate().take(8).map(one).collect();
-            let row = Row::new('\u{E782}', "Windows\u{2019} own", "");
+            let row = Row::new('\u{E7F4}', "Windows\u{2019} own", "");
             out.push(Group::new("", vec![row.with(buttons)]));
         }
         let power = Row::new(
