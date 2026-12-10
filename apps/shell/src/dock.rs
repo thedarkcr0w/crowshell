@@ -748,7 +748,7 @@ impl Dock {
             self.draw_pc(c, pc, l.upright);
         }
 
-        self.draw_more(c, l, origin, &shows);
+        self.draw_more(c, l, origin, shows);
         let right = [&l.volume, &l.network, &l.hdr, &l.date, &l.clock, &l.desktop];
         if !right.into_iter().any(&shows) {
             return;

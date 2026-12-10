@@ -1224,7 +1224,8 @@ impl App {
         let (Some(host), Some(rect)) = (&self.tray_host, self.rect) else {
             return;
         };
-        let tray = self.layout(win).tray;
+        let l = self.layout(win);
+        let tray = l.rect_of(Hit::Tray).unwrap_or(l.tray);
         let anchor = self.shape.on_screen(rect, tray, self.d(win));
         host.set_geometry(rect, anchor);
     }
@@ -1409,7 +1410,8 @@ impl App {
             },
         ];
         self.tray_menu_for = Some(app.exe);
-        let anchor = self.layout(win).tray;
+        let l = self.layout(win);
+        let anchor = l.rect_of(Hit::Tray).unwrap_or(l.tray);
         self.open_menu(win, anchor, entries);
     }
 
@@ -1547,7 +1549,8 @@ impl App {
                 danger: false,
             });
         }
-        let anchor = self.layout(win).start;
+        let l = self.layout(win);
+        let anchor = l.rect_of(Hit::Start).unwrap_or(l.start);
         self.open_menu(win, anchor, entries);
     }
 
@@ -5133,7 +5136,14 @@ fn main() -> ExitCode {
         }
         Mode::Snapshot(path) => snapshot(&path),
         Mode::SnapshotLauncher(path, query) => launcher::snapshot(&path, &query),
-        Mode::SnapshotMenu(path) => menu::snapshot(&path),
+        // CROWSHELL_SNAPSHOT_MENU=1: the dock's own menu, with that entry open.
+        Mode::SnapshotMenu(path) => match std::env::var("CROWSHELL_SNAPSHOT_MENU") {
+            Ok(open) => {
+                menu::snapshot_of(&path, bar::menu(&snapshot_settings()), open.parse().ok())
+                    .map(|()| 0)
+            }
+            Err(_) => menu::snapshot(&path),
+        },
         Mode::SnapshotTray(path) => snapshot_tray(&path),
         Mode::SnapshotMonitor(path) => snapshot_monitor(&path).map(|()| 0),
         Mode::SnapshotBanner(path) => banner::snapshot(&path).map(|()| 0),

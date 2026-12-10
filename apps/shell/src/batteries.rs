@@ -29,6 +29,8 @@ const NO_WINDOW: u32 = 0x0800_0000;
 const PATIENCE: Duration = Duration::from_secs(8);
 
 const FIRST_MS: u32 = 3 * 60_000;
+/// The first time when they are shown on the dock.
+const SHOWN_MS: u32 = 5_000;
 const OFTEN_MS: u32 = 10 * 60_000;
 /// Nothing here has a battery: it may be plugged in later.
 const SELDOM_MS: u32 = 30 * 60_000;
@@ -105,7 +107,8 @@ impl App {
     /// The dock was made.
     pub(crate) fn watch_batteries(&mut self, win: Win) {
         if self.measure.is_none() {
-            win.set_timer(TIMER, FIRST_MS);
+            let shown = self.shows_batteries();
+            win.set_timer(TIMER, if shown { SHOWN_MS } else { FIRST_MS });
         }
     }
 

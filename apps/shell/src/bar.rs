@@ -124,7 +124,7 @@ const SWITCHES: [Switch; 14] = [
         set: |s, on| s.bar.cards.show(Card::Date, on),
     },
     Switch {
-        label: "Seconds",
+        label: "Seconds on the clock",
         get: |s| s.seconds,
         set: |s, on| s.seconds = on,
     },
@@ -695,49 +695,7 @@ impl App {
 
     /// The menu of the dock's empty part and of cards without one, at a point of the bar.
     pub(crate) fn dock_menu(&mut self, win: Win, (x, y): (f32, f32)) {
-        let s = &self.settings;
-        let check = |id, label: &str, checked| Entry::Rich {
-            id,
-            glyph: '\0',
-            picture: None,
-            label: label.into(),
-            checked,
-            enabled: true,
-        };
-        let show = SWITCHES.iter().enumerate();
-        let show = show.map(|(i, w)| check(MENU + i, w.label, (w.get)(s)));
-        let names = [
-            ("Icons only", !s.labels),
-            ("App names", s.labels && s.bar.app_names),
-            ("Window titles", s.labels && !s.bar.app_names),
-        ];
-        let names = names.into_iter().enumerate();
-        let names = names.map(|(i, (label, on))| check(NAMES + i, label, on));
-        let item = |id, glyph, label: &str| Entry::Item {
-            id,
-            glyph,
-            label: label.into(),
-            danger: id == crate::MI_QUIT,
-        };
-        let sub = |glyph, label: &str, entries| Entry::Sub {
-            glyph,
-            picture: None,
-            label: label.into(),
-            entries,
-        };
-        let mut entries = vec![
-            Entry::Header("Dock".into()),
-            sub('\u{E7B3}', "Show", show.collect()),
-            sub('\u{E8D2}', "Beside the icons", names.collect()),
-            Entry::Separator,
-            item(crate::MI_TASKS, '\u{E9D9}', "Tasks"),
-            item(DOCK_SETTINGS, '\u{E713}', "Dock settings"),
-        ];
-        // The clock's menu has it, where there is one.
-        if !self.settings.bar.cards.shows(Card::Clock) {
-            entries.push(Entry::Separator);
-            entries.push(item(crate::MI_QUIT, '\u{E711}', "Quit CrowShell"));
-        }
+        let entries = menu(&self.settings);
         self.open_menu(win, Rect::new(x, y, 0.0, 0.0), entries);
     }
 
@@ -769,6 +727,53 @@ impl App {
         }
         true
     }
+}
+
+/// The menu of the dock's empty part.
+pub fn menu(s: &Settings) -> Vec<Entry> {
+    let check = |id, label: &str, checked| Entry::Rich {
+        id,
+        glyph: '\0',
+        picture: None,
+        label: label.into(),
+        checked,
+        enabled: true,
+    };
+    let show = SWITCHES.iter().enumerate();
+    let show = show.map(|(i, w)| check(MENU + i, w.label, (w.get)(s)));
+    let names = [
+        ("Icons only", !s.labels),
+        ("App names", s.labels && s.bar.app_names),
+        ("Window titles", s.labels && !s.bar.app_names),
+    ];
+    let names = names.into_iter().enumerate();
+    let names = names.map(|(i, (label, on))| check(NAMES + i, label, on));
+    let item = |id, glyph, label: &str| Entry::Item {
+        id,
+        glyph,
+        label: label.into(),
+        danger: id == crate::MI_QUIT,
+    };
+    let sub = |glyph, label: &str, entries| Entry::Sub {
+        glyph,
+        picture: None,
+        label: label.into(),
+        entries,
+    };
+    let mut entries = vec![
+        Entry::Header("Dock".into()),
+        sub('\u{E7B3}', "Show", show.collect()),
+        sub('\u{E8D2}', "Beside the icons", names.collect()),
+        Entry::Separator,
+        item(crate::MI_TASKS, '\u{E9D9}', "Tasks"),
+        item(DOCK_SETTINGS, '\u{E713}', "Dock settings"),
+    ];
+    // The clock's menu has it, where there is one.
+    if !s.bar.cards.shows(Card::Clock) {
+        entries.push(Entry::Separator);
+        entries.push(item(crate::MI_QUIT, '\u{E711}', "Quit CrowShell"));
+    }
+    entries
 }
 
 /// Made-up things, for a picture.

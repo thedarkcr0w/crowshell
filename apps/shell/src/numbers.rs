@@ -429,8 +429,8 @@ impl App {
             // From now on.
             win.set_timer(crate::TIMER_PC, self.numbers.every.unwrap_or(crate::PC_MS));
         }
-        let docks = 0..=self.mirrors.len();
-        let unseen = self.numbers.dark || docks.into_iter().all(|n| self.is_away(n));
+        let mut docks = 0..=self.mirrors.len();
+        let unseen = self.numbers.dark || docks.all(|n| self.is_away(n));
         if unseen && !self.monitor_open {
             return;
         }
