@@ -250,6 +250,17 @@ fn window_rect(band: PxRect, bar_w: f32, d: u32) -> PxRect {
     }
 }
 
+/// The pixels of a dock window that the card at `card` (bar DIPs) touches.
+fn card_px(card: Rect, d: u32) -> PxRect {
+    let px = |v: f32| v * d as f32 / dpi::BASE_DPI as f32;
+    PxRect {
+        left: px(SHADOW_X + card.x - 1.0).floor() as i32,
+        top: px(EDGE + card.y - 1.0).floor() as i32,
+        right: px(SHADOW_X + card.right() + 1.0).ceil() as i32,
+        bottom: px(EDGE + card.bottom() + 1.0).ceil() as i32,
+    }
+}
+
 fn max_bar_w(band: PxRect, d: u32) -> f32 {
     dpi::to_dips(band.width(), d) - 2.0 * SHADOW_X
 }
@@ -425,6 +436,10 @@ struct App {
     glass_image: Option<(PxRect, Image)>,
     topmost: bool,
     frame_pending: bool,
+    /// A frame of only the PC card.
+    pc_frame_pending: bool,
+    /// The dock was not drawn while a fullscreen app hid it.
+    stale: bool,
     tracking_leave: bool,
     /// `--measure`: hidden, and nothing outside this process is touched.
     measure: Option<measure::Run>,
@@ -520,6 +535,8 @@ impl App {
             glass_image: None,
             topmost: true,
             frame_pending: false,
+            pc_frame_pending: false,
+            stale: false,
             tracking_leave: false,
             measure: None,
         })
@@ -530,6 +547,14 @@ impl App {
         if !self.frame_pending {
             self.frame_pending = true;
             win.post(FRAME, 0, 0);
+        }
+    }
+
+    /// Schedules a frame that only draws the PC card again: what changes every two seconds.
+    fn request_pc_frame(&mut self, win: Win) {
+        if !self.frame_pending && !self.pc_frame_pending {
+            self.pc_frame_pending = true;
+            win.post(FRAME, 1, 0);
         }
     }
 
@@ -2044,7 +2069,7 @@ impl App {
         if width_changed {
             win.post(RELAYOUT, 0, 0);
         } else if temp_changed {
-            self.request_frame(win);
+            self.request_pc_frame(win);
         }
         let new = Some((cpu, ram, gpu));
         let rounded = |p: Option<(f32, f32, Option<f32>)>| {
@@ -2058,7 +2083,7 @@ impl App {
         };
         if rounded(new) != rounded(self.dock.pc) {
             self.dock.pc = new;
-            self.request_frame(win);
+            self.request_pc_frame(win);
         } else {
             self.dock.pc = new;
         }
@@ -2434,7 +2459,11 @@ impl App {
 
     fn apply_fullscreen(&mut self, win: Win) {
         let fs = self.fullscreen_on;
-        let main_hidden = fs.is_some() && self.mon.map(|m| m.monitor) == fs;
+        let main_hidden = self.is_hidden();
+        if !main_hidden && self.stale {
+            self.stale = false;
+            self.render(win, false); // it shows as it is now, not as it was
+        }
         win.set_visible(!main_hidden);
         if main_hidden {
             self.hide_preview(win);
@@ -2559,10 +2588,18 @@ impl App {
         self.request_frame(win);
     }
 
-    fn render(&mut self, win: Win) {
-        self.frame_pending = false;
+    /// The dock's own monitor is covered by a fullscreen app.
+    fn is_hidden(&self) -> bool {
+        self.fullscreen_on.is_some() && self.mon.map(|m| m.monitor) == self.fullscreen_on
+    }
+
+    /// Draws the docks: all of them, or only their PC cards (`pc`), but not one that a
+    /// fullscreen app hides.
+    fn render(&mut self, win: Win, pc: bool) {
         let Some(rect) = self.rect else { return };
         let d = win.dpi();
+        let hidden = self.is_hidden();
+        self.stale |= hidden;
         if self.glass_image.as_ref().map(|(r, _)| *r) != Some(rect)
             && let Some(g) = &self.glass
         {
@@ -2579,10 +2616,13 @@ impl App {
             .iter()
             .map(|m| self.hdr_on(Some(m.mon)))
             .collect();
+        // A dragged tile's shadow reaches over the others.
+        let pc = pc && self.dock.lifted.is_none();
         let App {
             dock,
             surface,
             glass_image,
+            fullscreen_on,
             ..
         } = self;
         let Some(surface) = surface.as_mut() else {
@@ -2595,11 +2635,20 @@ impl App {
             dock.hover = None;
             dock.pressed = None;
         }
-        let result = surface.draw(&dock.renderer, rect, d, |c| {
-            dock.draw(c, (SHADOW_X, EDGE), &l, glass);
-        });
+        let result = match pc.then_some(l.pc) {
+            _ if hidden => Ok(Frame::Empty),
+            None => surface.draw(&dock.renderer, rect, d, |c| {
+                dock.draw(c, (SHADOW_X, EDGE), &l, glass, None);
+            }),
+            Some(card) => surface.draw_part(&dock.renderer, rect, d, card_px(card, d), |c| {
+                dock.draw(c, (SHADOW_X, EDGE), &l, glass, Some(card.inset(-1.0, -1.0)));
+            }),
+        };
         for (i, m) in self.mirrors.iter_mut().enumerate() {
             let Some(mrect) = m.rect else { continue };
+            if Some(m.mon.monitor) == *fullscreen_on {
+                continue;
+            }
             let md = m.window.win().dpi();
             if m.glass_image.as_ref().map(|(r, _)| *r) != Some(mrect)
                 && let Some(g) = &m.glass
@@ -2618,9 +2667,18 @@ impl App {
                 mirror_hdr.get(i).copied().flatten(),
             );
             let g = m.glass_image.as_ref().map(|(_, img)| img);
-            if let Err(e) = m.surface.draw(&dock.renderer, mrect, md, |c| {
-                dock.draw(c, (SHADOW_X, EDGE), &ml, g);
-            }) {
+            let drawn = match pc.then_some(ml.pc) {
+                None => m.surface.draw(&dock.renderer, mrect, md, |c| {
+                    dock.draw(c, (SHADOW_X, EDGE), &ml, g, None);
+                }),
+                Some(card) => {
+                    let part = card_px(card, md);
+                    m.surface.draw_part(&dock.renderer, mrect, md, part, |c| {
+                        dock.draw(c, (SHADOW_X, EDGE), &ml, g, Some(card.inset(-1.0, -1.0)));
+                    })
+                }
+            };
+            if let Err(e) = drawn {
                 eprintln!("mirror draw failed: {e}");
             }
         }
@@ -3060,8 +3118,17 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            FRAME if m.wparam == 1 => {
+                self.pc_frame_pending = false;
+                // A whole frame that was asked for since will follow.
+                if !self.frame_pending {
+                    self.render(win, true);
+                }
+                Some(0)
+            }
             FRAME => {
-                self.render(win);
+                self.frame_pending = false;
+                self.render(win, false);
                 Some(0)
             }
             WM_PAINT => {
@@ -4301,7 +4368,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
                 None => c.clear(crow_render::Color::rgba(40, 60, 90, 1.0)),
             }
             c.set_origin(0.0, above_dips);
-            dock.draw(c, (SHADOW_X, EDGE), &l, glass_img.as_ref());
+            dock.draw(c, (SHADOW_X, EDGE), &l, glass_img.as_ref(), None);
             if let Some(text) = &tip {
                 let anchor = match hover {
                     Hit::App(i) => l.apps[i],

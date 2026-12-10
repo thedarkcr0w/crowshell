@@ -123,6 +123,11 @@ impl Rect {
         self.y + self.h
     }
 
+    /// Whether they share any area.
+    pub fn overlaps(&self, o: &Rect) -> bool {
+        self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
+    }
+
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
@@ -439,6 +444,9 @@ pub struct Canvas<'a> {
     brush: &'a ID2D1SolidColorBrush,
     bitmaps: &'a Bitmaps,
     size: (f32, f32),
+    /// Where the canvas's corner is on the target: not at its corner when only a part of a
+    /// surface is drawn.
+    base: (f32, f32),
 }
 
 impl<'a> Canvas<'a> {
@@ -454,6 +462,7 @@ impl<'a> Canvas<'a> {
             brush,
             bitmaps,
             size,
+            base: (0.0, 0.0),
         }
     }
 
@@ -470,7 +479,10 @@ impl<'a> Canvas<'a> {
     /// Moves the origin for the drawing calls that follow (absolute, not cumulative).
     pub fn set_origin(&mut self, x: f32, y: f32) {
         // SAFETY: called between BeginDraw and EndDraw on a live target.
-        unsafe { self.rt.SetTransform(&Matrix3x2::translation(x, y)) };
+        unsafe {
+            self.rt
+                .SetTransform(&Matrix3x2::translation(self.base.0 + x, self.base.1 + y))
+        };
     }
 
     /// Runs `f` with drawing clipped to `r`.
