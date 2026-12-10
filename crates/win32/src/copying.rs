@@ -42,9 +42,7 @@ use windows::core::{HRESULT, PCWSTR, PWSTR, Ref, implement};
 use crate::fileinfo::{is_odd, long, plain};
 
 fn w(p: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    // As it is, also where that is no text: what it would become is another file's name.
-    long(p).as_os_str().encode_wide().chain([0]).collect()
+    crate::fileinfo::long_wide(p)
 }
 
 // --- What errors mean -------------------------------------------------------------------------

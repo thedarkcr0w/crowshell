@@ -2519,6 +2519,52 @@ mod tests {
         assert_eq!(t.list("b").len(), 1);
     }
 
+    /// All that belongs to files, one by one and several at a time: other streams, dates,
+    /// and names that are no text.
+    #[test]
+    fn what_belongs_to_a_file_comes_with_it() {
+        use std::os::windows::ffi::OsStringExt;
+        let odd: OsString = OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        for (n, by_copy) in [(1, false), (1, true), (4, false), (4, true)] {
+            let t = Temp::new("belongs");
+            let (a, b) = (t.dir("a"), t.dir("b"));
+            let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            for i in 0..n {
+                let f = a.join(format!("{i}.txt"));
+                std::fs::write(&f, vec![i as u8; 100_000 * (1 + 3 * (i % 2))]).unwrap();
+                std::fs::write(a.join(format!("{i}.txt:Zone.Identifier")), "ZoneId=3").unwrap();
+                let open = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+                open.set_modified(old).unwrap();
+            }
+            std::fs::hard_link(a.join("0.txt"), t.0.join("link.txt")).unwrap();
+            std::fs::write(a.join(&odd), "odd").unwrap();
+            let what = if by_copy { What::Move } else { What::Copy };
+            // Itself, and as part of a folder.
+            let top = t.0.join(&odd);
+            std::fs::write(&top, "top").unwrap();
+            let mut j = script(&[]);
+            let out = start(&task(what, &[&a, &top], Some(&b)), &mut j, by_copy);
+            assert!(!out.stopped && out.skipped == 0, "{:?}", j.asked);
+            for i in 0..n {
+                let f = b.join("a").join(format!("{i}.txt"));
+                let zone = b.join("a").join(format!("{i}.txt:Zone.Identifier"));
+                assert_eq!(std::fs::read(zone).unwrap(), b"ZoneId=3");
+                assert_eq!(std::fs::metadata(&f).unwrap().modified().unwrap(), old);
+            }
+            assert_eq!(std::fs::read(b.join("a").join(&odd)).unwrap(), b"odd");
+            assert_eq!(std::fs::read(b.join(&odd)).unwrap(), b"top");
+            assert_eq!((a.exists(), top.exists()), (!by_copy, !by_copy));
+            // Its other name is still there.
+            assert_eq!(
+                std::fs::metadata(t.0.join("link.txt")).unwrap().len(),
+                100_000
+            );
+            let mut j = script(&[Answer::Yes]);
+            run(&task(What::Delete, &[&b.join(&odd)], None), &mut j);
+            assert!(!b.join(&odd).exists());
+        }
+    }
+
     /// Many files of all sizes, and what they are like at the other end.
     fn many(t: &Temp) -> (PathBuf, Vec<(String, Vec<u8>)>) {
         let a = t.dir("many");
