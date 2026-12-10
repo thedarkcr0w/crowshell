@@ -76,6 +76,7 @@ const MI_SLIDES: usize = 6;
 const MI_PROPERTIES: usize = 7;
 const MI_DELETE: usize = 8;
 const MI_EDIT: usize = 9;
+const MI_PRINT: usize = 10;
 
 /// What a one-off worker sends back.
 enum Event {
@@ -483,6 +484,7 @@ impl App {
                 item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false),
                 Separator,
                 item(MI_EDIT, '\u{E70F}', "Edit\tE", false),
+                item(MI_PRINT, '\u{E749}', "Print…\tCtrl+P", false),
                 item(MI_SLIDES, '\u{E786}', "Slideshow", false),
                 item(MI_WALLPAPER, '\u{E771}', "Set as wallpaper", false),
                 item(MI_PROPERTIES, '\u{E946}', "Properties", false),
@@ -522,6 +524,11 @@ impl App {
                 })
             }),
             MI_EDIT => self.edit(win),
+            MI_PRINT => {
+                if let Err(e) = crow_ui::print::files(&[p]) {
+                    self.note(win, format!("Can't print: {}", e.message()), true);
+                }
+            }
             MI_SLIDES => self.start_slides(win),
             MI_PROPERTIES => {
                 files::properties(win, &p.to_string_lossy());
@@ -575,6 +582,7 @@ impl App {
             _ if vk == VK_END.0 => self.go(win, self.model.pics.len().saturating_sub(1)),
             0x2E => self.delete(win),
             0x43 if ctrl => self.copy(win),
+            0x50 if ctrl => self.picked(win, MI_PRINT),
             0x30 | 0x60 if ctrl => {
                 self.model.zoom_fit(size);
                 self.refresh(win);

@@ -83,6 +83,7 @@ const C_SAVE: usize = 3;
 const C_SAVE_AS: usize = 4;
 const C_WALLPAPER: usize = 5;
 const C_EXIT: usize = 6;
+const C_PRINT: usize = 7;
 const C_UNDO: usize = 10;
 const C_REDO: usize = 11;
 const C_CUT: usize = 12;
@@ -1461,6 +1462,13 @@ impl Paint {
                     });
                 } else {
                     self.say(cx, "Save the picture first", true);
+                }
+            }
+            C_PRINT => {
+                self.settle(cx.r);
+                let p = self.img.read(self.img.area());
+                if let Err(e) = crow_ui::print::picture(cx.r, &p, &self.name()) {
+                    self.say(cx, format!("Can't print: {}", e.message()), true);
                 }
             }
             C_EXIT => cx.close(),
@@ -2870,6 +2878,7 @@ impl Paint {
                 ('V', _) => C_PASTE,
                 ('A', _) => C_ALL,
                 ('R', _) => C_ROTATE,
+                ('P', _) => C_PRINT,
                 _ => match vk {
                     0xBB | 0x6B => {
                         self.zoom_step(true, self.pointer);
@@ -3402,6 +3411,7 @@ impl App for Paint {
                             Entry::Separator,
                             item(C_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
                             item(C_COPY, '\u{E8C8}', "Copy\tCtrl+C"),
+                            item(C_PRINT, '\u{E749}', "Print…\tCtrl+P"),
                             item(C_WALLPAPER, '\u{E771}', "Set as wallpaper"),
                             Entry::Separator,
                             item(C_EXIT, '\u{E711}', "Exit"),

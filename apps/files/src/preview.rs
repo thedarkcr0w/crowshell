@@ -90,6 +90,28 @@ pub fn is_image(p: &Path) -> bool {
     IMAGE_EXTS.contains(&ext(p).as_str())
 }
 
+/// Whether CrowShell can put it on paper by itself.
+pub fn prints(p: &Path) -> bool {
+    let e = ext(p);
+    is_image(p) || e == "rtf" || TEXT_EXTS.contains(&e.as_str())
+}
+
+/// Opens the print page: one for all pictures, one for every text.
+pub fn print(files: &[std::path::PathBuf]) -> crow_win32::Result<()> {
+    let (pictures, texts): (Vec<_>, Vec<_>) = files.iter().partition(|p| is_image(p));
+    if !pictures.is_empty() {
+        crow_ui::print::files(&pictures)?;
+    }
+    for t in texts.into_iter().take(10) {
+        let file = t.display();
+        match ext(t).as_str() {
+            "rtf" => crow_ui::print::start("crowshell-write.exe", &format!("--print \"{file}\""))?,
+            _ => crow_ui::print::start("crowshell-print.exe", &format!("--text \"{file}\""))?,
+        }
+    }
+    Ok(())
+}
+
 /// The first `lines` lines of a small text file (no binary: stops at a NUL byte).
 fn text_head(p: &Path, lines: usize) -> Option<String> {
     use std::io::Read;

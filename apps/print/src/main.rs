@@ -70,7 +70,8 @@ fn may_go(p: &Path) -> bool {
 
 fn document(r: &Renderer, w: &Wanted) -> crow_win32::Result<Arc<dyn Document>> {
     let Some(first) = w.files.first() else {
-        return Err(std::io::Error::other("crowshell-print file ...").into());
+        eprintln!("crowshell-print file ...");
+        return Err(crow_win32::Error::empty());
     };
     let name = w.name.clone().unwrap_or_else(|| name_of(first));
     if !w.text && r.file_image_size(&first.to_string_lossy()).is_ok() {

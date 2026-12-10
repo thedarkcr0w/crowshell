@@ -727,6 +727,56 @@ fn entry(id: usize, label: &str, checked: bool) -> Entry {
     }
 }
 
+// --- From other programs ---
+
+/// A file to be printed and then to go, such as `crowshell-print-123.txt`.
+pub fn temporary(ext: &str) -> std::path::PathBuf {
+    let now = crow_win32::procs::uptime_ms();
+    let name = format!("crowshell-print-{}-{now}.{ext}", std::process::id());
+    std::env::temp_dir().join(name)
+}
+
+/// Starts one of CrowShell's programs beside this one.
+pub fn start(exe: &str, args: &str) -> crow_win32::Result<()> {
+    let exe = std::env::current_exe()
+        .unwrap_or_default()
+        .with_file_name(exe);
+    crow_win32::shell::run(&exe.to_string_lossy(), args)
+}
+
+const EXE: &str = "crowshell-print.exe";
+
+/// Opens the print page for text called `name`.
+pub fn text(name: &str, text: &str) -> crow_win32::Result<()> {
+    let path = temporary("txt");
+    std::fs::write(&path, [b"\xEF\xBB\xBF", text.as_bytes()].concat())?;
+    let name = name.replace('"', "'");
+    let file = path.display();
+    start(
+        EXE,
+        &format!("--text \"{file}\" --name \"{name}\" --delete"),
+    )
+}
+
+/// Opens the print page for a picture that is in no file, called `name`.
+pub fn picture(r: &Renderer, p: &crow_render::Pixels, name: &str) -> crow_win32::Result<()> {
+    let path = temporary("png");
+    r.save_picture(&path, p)?;
+    let name = name.replace('"', "'");
+    let file = path.display();
+    start(EXE, &format!("\"{file}\" --name \"{name}\" --delete"))
+}
+
+/// Opens the print page for files.
+pub fn files<P: AsRef<std::path::Path>>(files: &[P]) -> crow_win32::Result<()> {
+    let list: Vec<String> = files
+        .iter()
+        .take(200)
+        .map(|f| format!("\"{}\"", f.as_ref().display()))
+        .collect();
+    start(EXE, &list.join(" "))
+}
+
 /// Opens the print page for a document and stays until it is closed.
 pub fn run(doc: Arc<dyn Document>, r: Renderer) -> crow_win32::Result<()> {
     let o = app::Options {

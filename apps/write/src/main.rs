@@ -23,6 +23,7 @@ mod file;
 mod model;
 mod page;
 mod rtf;
+mod sheets;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -68,6 +69,7 @@ const C_OPEN: usize = 2;
 const C_SAVE: usize = 3;
 const C_SAVE_AS: usize = 4;
 const C_EXIT: usize = 5;
+const C_PRINT: usize = 6;
 const C_UNDO: usize = 10;
 const C_REDO: usize = 11;
 const C_CUT: usize = 12;
@@ -600,6 +602,12 @@ impl Write {
             C_OPEN => self.first_save(cx, Then::Choose),
             C_SAVE => self.save(cx),
             C_SAVE_AS => self.ask_where(cx),
+            C_PRINT => {
+                if let Err(e) = print_page(&self.doc, &self.name()) {
+                    eprintln!("print: {e}");
+                }
+                return;
+            }
             C_EXIT => cx.close(),
             C_UNDO => self.doc.undo(),
             C_REDO => self.doc.redo(),
@@ -1033,6 +1041,7 @@ impl Write {
             Entry::Separator,
             item(C_SAVE, '\u{E74E}', "Save\tCtrl+S"),
             item(C_SAVE_AS, '\u{E792}', "Save as…\tCtrl+Shift+S"),
+            item(C_PRINT, '\u{E749}', "Print…\tCtrl+P"),
             Entry::Separator,
             item(C_FIND, '\u{E721}', "Find\tCtrl+F"),
             Entry::Sub {
@@ -1208,6 +1217,7 @@ impl Write {
                 ('S', false) => C_SAVE,
                 ('S', true) => C_SAVE_AS,
                 ('F', _) => C_FIND,
+                ('P', _) => C_PRINT,
                 ('Z', false) if self.find.is_none() => C_UNDO,
                 ('Z', true) | ('Y', _) if self.find.is_none() => C_REDO,
                 ('X', _) if self.find.is_none() => C_CUT,
@@ -1606,6 +1616,45 @@ fn snapshot(out: &str, path: Option<&String>) -> crow_win32::Result<()> {
     })
 }
 
+/// Opens the print page for a document, in a process of its own.
+fn print_page(d: &Doc, name: &str) -> crow_win32::Result<()> {
+    let path = crow_ui::print::temporary("rtf");
+    std::fs::write(&path, rtf::write(&d.paras))?;
+    let (file, name) = (path.display(), name.replace('"', "'"));
+    let args = format!("--print \"{file}\" --name \"{name}\"");
+    crow_ui::print::start("crowshell-write.exe", &args)
+}
+
+/// What that process does: `--print file.rtf [--name <what it is called>]`.
+fn print(args: &[String], shot: Option<&str>) -> crow_win32::Result<()> {
+    let Some(path) = args.first().map(PathBuf::from) else {
+        return Ok(());
+    };
+    let bytes = std::fs::read(&path)?;
+    let stem = path.file_name().unwrap_or_default().to_string_lossy();
+    // Only what was made to be printed goes away.
+    if path.parent() == Some(&*std::env::temp_dir()) && stem.starts_with("crowshell-print-") {
+        let _ = std::fs::remove_file(&path);
+    }
+    let name = match args.iter().position(|a| a == "--name") {
+        Some(i) => args.get(i + 1).cloned().unwrap_or_default(),
+        None => stem.into_owned(),
+    };
+    let Some(read) = rtf::read(&bytes) else {
+        eprintln!("{} is no formatted text (.rtf)", path.display());
+        return Ok(());
+    };
+    let doc = std::sync::Arc::new(sheets::Sheets {
+        name,
+        paras: read.paras,
+    });
+    let r = Renderer::new()?;
+    match shot {
+        Some(out) => crow_ui::print::snapshot(doc, &r, out, false),
+        None => crow_ui::print::run(doc, r),
+    }
+}
+
 fn main() -> ExitCode {
     console::attach_parent();
     if let Err(e) = dpi::enable_per_monitor_v2() {
@@ -1613,7 +1662,18 @@ fn main() -> ExitCode {
     }
     let _com = crow_win32::com::init_sta().ok();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match app::snapshot_arg(&mut args) {
+    let shot = app::snapshot_arg(&mut args);
+    if args.first().is_some_and(|a| a == "--print") {
+        let _ = crow_ui::glass::load();
+        return match print(&args[1..], shot.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let result = match shot {
         Some(out) => snapshot(&out, args.first()),
         None => (|| {
             let r = Renderer::new()?;

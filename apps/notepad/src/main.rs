@@ -90,6 +90,7 @@ const M_CLOSE: usize = 5;
 const M_EXIT: usize = 6;
 const M_SAVE_ALL: usize = 7;
 const M_SHOW: usize = 8;
+const M_PRINT: usize = 9;
 const M_UNDO: usize = 10;
 const M_REDO: usize = 11;
 const M_CUT: usize = 12;
@@ -901,6 +902,7 @@ impl Notepad {
             ('S', true, false, false) => M_SAVE,
             ('S', true, true, false) => M_SAVE_AS,
             ('W', true, _, false) => M_CLOSE,
+            ('P', true, false, false) => M_PRINT,
             ('F', true, false, false) => M_FIND,
             ('H', true, false, false) => M_REPLACE,
             ('G', true, false, false) => M_GOTO,
@@ -968,6 +970,17 @@ impl Notepad {
                     .collect();
                 for id in all {
                     self.save(cx, id, false);
+                }
+            }
+            M_PRINT => {
+                let d = &self.docs[self.active];
+                if d.state == State::Ready {
+                    // More than that is not printed.
+                    let end = d.text.floor(d.text.len().min(8 << 20));
+                    let r = crow_ui::print::text(&d.name(), &d.text.slice(0..end));
+                    if let Err(e) = r {
+                        eprintln!("print: {e}");
+                    }
                 }
             }
             M_SHOW => {
@@ -1663,6 +1676,7 @@ impl Notepad {
                     item(M_SAVE, '\u{E74E}', "Save\tCtrl+S"),
                     item(M_SAVE_AS, '\u{E792}', "Save as…\tCtrl+Shift+S"),
                     item(M_SAVE_ALL, '\u{E8C8}', "Save all"),
+                    item(M_PRINT, '\u{E749}', "Print…\tCtrl+P"),
                     maybe(M_SHOW, '\u{E838}', "Show in Files", d.path.is_some()),
                     Entry::Separator,
                     item(M_CLOSE, '\u{E711}', "Close tab\tCtrl+W"),

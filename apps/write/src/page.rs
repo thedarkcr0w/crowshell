@@ -15,13 +15,13 @@ use crate::model::{Align, Doc, List, Para, Pos, Rgb, Style};
 const SHEET: f32 = 794.0;
 const MARGIN: f32 = 76.0;
 const TOP: f32 = 56.0;
-const BLACK: Color = Color::rgba(20, 20, 24, 1.0);
+pub const BLACK: Color = Color::rgba(20, 20, 24, 1.0);
 
-struct Laid {
+pub struct Laid {
     /// Keeps it, so that nothing else gets its address.
     _para: Rc<Para>,
-    text: RichText,
-    h: f32,
+    pub text: RichText,
+    pub h: f32,
 }
 
 pub struct Page {
@@ -44,7 +44,7 @@ pub fn rgb(c: Rgb) -> Color {
 }
 
 /// Twentieths of a point in DIPs.
-fn dips(v: i32) -> f32 {
+pub fn dips(v: i32) -> f32 {
     v as f32 / 15.0
 }
 
@@ -286,7 +286,7 @@ impl Page {
 }
 
 /// Half points in DIPs.
-fn points(size: u16) -> f32 {
+pub fn points(size: u16) -> f32 {
     f32::from(size) / 2.0 * 96.0 / 72.0
 }
 
@@ -304,7 +304,7 @@ fn run<'a>(s: &'a Style, range: Range<usize>, zoom: f32) -> Run<'a> {
     }
 }
 
-fn lay(r: &Renderer, p: &Rc<Para>, w: f32, zoom: f32) -> crow_render::Result<Laid> {
+pub fn lay(r: &Renderer, p: &Rc<Para>, w: f32, zoom: f32) -> crow_render::Result<Laid> {
     let mut at = 0;
     let mut unit = 0;
     let runs: Vec<Run<'_>> = p
