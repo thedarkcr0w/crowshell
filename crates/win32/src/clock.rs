@@ -47,6 +47,27 @@ pub fn date(year: u16, month: u16, day: u16) -> LocalTime {
     })
 }
 
+/// A time of a day (local), for formatting.
+pub fn at(year: u16, month: u16, day: u16, hour: u16, minute: u16) -> LocalTime {
+    let mut t = date(year, month, day);
+    (t.0.wHour, t.0.wMinute) = (hour, minute);
+    t
+}
+
+/// A local time as a `FILETIME` (UTC), or `None` when there was no such time.
+pub(crate) fn to_file_time(local: &SYSTEMTIME) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
+    let mut utc = SYSTEMTIME::default();
+    let mut ft = FILETIME::default();
+    // SAFETY: in and out structs outlive the calls; null time zone = the current one.
+    unsafe {
+        TzSpecificLocalTimeToSystemTime(None, local, &mut utc).ok()?;
+        SystemTimeToFileTime(&utc, &mut ft).ok()?;
+    }
+    Some(((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64)
+}
+
 /// Day of the week, 0 = Sunday (Sakamoto's method).
 pub fn weekday(year: u16, month: u16, day: u16) -> u32 {
     const T: [u32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];

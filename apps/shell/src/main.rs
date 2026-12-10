@@ -129,10 +129,30 @@ const WINX: [(char, &str, &str, bool); 18] = [
     ),
     ('\u{EC50}', "Files", "crowshell:crowshell-files.exe", false),
     ('\u{E721}', "Search and run", "launcher", false),
-    ('\u{E772}', "Device Manager", "devmgmt.msc", true),
-    ('\u{EDA2}', "Disk Management", "diskmgmt.msc", false),
-    ('\u{E7F8}', "Computer Management", "compmgmt.msc", false),
-    ('\u{E7BA}', "Event Viewer", "eventvwr.msc", false),
+    (
+        '\u{E772}',
+        "Device Manager",
+        "crowshell:crowshell-manage.exe devices",
+        true,
+    ),
+    (
+        '\u{EDA2}',
+        "Disk Management",
+        "crowshell:crowshell-manage.exe disks",
+        false,
+    ),
+    (
+        '\u{E7F8}',
+        "Manage",
+        "crowshell:crowshell-manage.exe",
+        false,
+    ),
+    (
+        '\u{E7BA}',
+        "Event Viewer",
+        "crowshell:crowshell-manage.exe events",
+        false,
+    ),
     (
         '\u{E839}',
         "Network Connections",
@@ -3771,6 +3791,11 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_SETTINGCHANGE => {
+                // "Environment", among others: programs started from here get the new
+                // variables, as they do from Explorer.
+                if m.wparam == 0 && m.lparam != 0 {
+                    crow_win32::environment::reload();
+                }
                 if m.wparam == msg::SPI_SETDESKWALLPAPER
                     && let (Some(mon), Some(band)) = (self.mon, self.band)
                 {
