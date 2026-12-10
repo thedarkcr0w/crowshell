@@ -79,6 +79,7 @@ mod chimes;
 mod computer_page;
 mod defaults_page;
 mod defender_page;
+mod display_more;
 mod display_page;
 mod dock_page;
 mod encryption_page;
@@ -89,6 +90,7 @@ mod gamepads_page;
 mod gaming_page;
 mod glass_page;
 mod home_page;
+mod identify;
 mod input_page;
 mod lighting_page;
 mod lighting_pictures;
@@ -483,7 +485,7 @@ impl Model {
             SEC_NIGHT => list(r, lists::Night),
             SEC_STARTUP => list(r, startup_page::StartupPage::new(win)),
             SEC_DEFAULTS => list(r, defaults_page::DefaultsPage::new()),
-            SEC_DISPLAY => None,
+            SEC_DISPLAY => Some(Box::new(display_page::DisplayPage::new(r, win).ok()?)),
             SEC_SOUND => Some(Box::new(sound_page::SoundPage::new(r, win).ok()?)),
             SEC_SOUNDS => list(r, sounds_page::SoundsPage::new(win)),
             SEC_NOTES => list(r, notes_page::NotesPage::new(win)),

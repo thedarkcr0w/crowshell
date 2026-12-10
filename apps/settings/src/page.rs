@@ -500,6 +500,8 @@ pub struct Row {
     pub large: bool,
     /// The file whose icon is shown instead of the glyph.
     pub icon: Option<String>,
+    /// Only room, so high, for a page to draw in ([`ListPage::room`]).
+    pub room: f32,
 }
 
 impl Row {
@@ -508,6 +510,14 @@ impl Row {
             glyph,
             title: title.into(),
             sub: sub.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Room to draw something of the page's own in.
+    pub fn room(h: f32) -> Self {
+        Self {
+            room: h,
             ..Default::default()
         }
     }
@@ -563,6 +573,7 @@ impl Row {
 
     fn height(&self) -> f32 {
         match (&self.pick, self.detail.is_empty()) {
+            _ if self.room > 0.0 => self.room,
             (Some(_), _) => PICK_H,
             _ if self.large => LARGE_H,
             (None, true) => ROW_H,
@@ -755,7 +766,10 @@ impl<S: Source> ListPage<S> {
                     left -= 12.0;
                     (s, at)
                 });
-                f(Part::Row(row, left - 4.0), card);
+                match row.room > 0.0 {
+                    true => f(Part::Room, card),
+                    false => f(Part::Row(row, left - 4.0), card),
+                }
                 if let Some((s, at)) = slider {
                     f(Part::Slider(s), at);
                 }
@@ -807,6 +821,7 @@ impl<S: Source> ListPage<S> {
                         }
                     }
                 }
+                Part::Room => {}
                 Part::Field(f) => self.draw_field(c, f, r),
                 Part::Slider(s) => self.draw_slider(c, s, r, hover == Some(s.id)),
                 Part::Switch(on, id) => {
@@ -906,6 +921,17 @@ impl<S: Source> ListPage<S> {
         c.text(&utf16(&s.text), &self.sub, text, color);
     }
 
+    /// Where the room is that a row left ([`Row::room`]).
+    pub fn room(&self, area: Rect) -> Option<Rect> {
+        let mut found = None;
+        self.lay_out(area, |part, r| {
+            if let Part::Room = part {
+                found = Some(r);
+            }
+        });
+        found
+    }
+
     /// The slider at a point and where it is.
     fn slider_at(&self, area: Rect, x: f32, y: f32) -> Option<(usize, Rect)> {
         let mut found = None;
@@ -977,6 +1003,7 @@ enum Part<'a> {
     Field(&'a Field),
     Slider(&'a Slider),
     Switch(bool, usize),
+    Room,
 }
 
 impl<S: Source> Page for ListPage<S> {
