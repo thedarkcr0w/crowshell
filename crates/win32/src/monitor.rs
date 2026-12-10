@@ -98,10 +98,13 @@ pub fn secondary() -> Option<MonitorRects> {
 /// Where an app window goes for an automated check. With `CROWSHELL_TEST_MONITOR=secondary`
 /// it is the work area of a non-primary display (`Ok(Some(area))`: show it there without
 /// activation); with no such display it is `Err`, and the app must not open at all, since
-/// falling back to the main display is exactly what the check must avoid. `Ok(None)` when
+/// falling back to the main display is exactly what the check must avoid. With
+/// `CROWSHELL_TEST_MONITOR=hidden` it is an empty area: the window is made but not shown at
+/// all (a posted `WM_PAINT` still draws it), for measuring without one. `Ok(None)` when
 /// the variable is not set: open normally.
 pub fn test_area() -> Result<Option<PxRect>, &'static str> {
     match std::env::var("CROWSHELL_TEST_MONITOR").as_deref() {
+        Ok("hidden") => Ok(Some(PxRect::default())),
         Ok("secondary") => secondary()
             .map(|m| Some(m.work))
             .ok_or("CROWSHELL_TEST_MONITOR=secondary: no second display, not opening"),

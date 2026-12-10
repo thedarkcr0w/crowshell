@@ -322,8 +322,12 @@ impl Window {
     }
 
     /// Centers the window in `area` (virtual-screen pixels) and shows it without taking focus.
-    /// Used to run test windows on another display without disturbing what the user is doing.
+    /// Used to run test windows on another display without disturbing what the user is doing;
+    /// in an empty area it stays hidden.
     pub fn show_inactive_in(&self, area: PxRect) {
+        if area.width() <= 0 {
+            return;
+        }
         let mut r = RECT::default();
         // SAFETY: valid owned window; `r` outlives the call.
         let _ = unsafe {
