@@ -24,6 +24,8 @@ pub mod display;
 pub mod dpi;
 pub mod dragdrop;
 pub mod dwm;
+pub mod elevated;
+mod explorerless;
 pub mod files;
 pub mod glass;
 pub mod hotkey;

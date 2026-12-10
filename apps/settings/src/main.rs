@@ -52,7 +52,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod access_page;
+mod account_page;
 mod apps_page;
+mod background_page;
 mod bluetooth_page;
 mod defaults_page;
 mod display_page;
@@ -63,6 +65,7 @@ mod network_page;
 mod page;
 mod personal_page;
 mod power_page;
+mod printers_page;
 mod sound_page;
 mod storage_page;
 mod system;
@@ -99,18 +102,21 @@ const NAV_ROW: f32 = 34.0;
 const NAV_Y: f32 = 52.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 23] = [
+const SECTIONS: [(char, &str); 28] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
     ('\u{E71D}', "Apps"),
+    ('\u{E7B5}', "Startup apps"),
     ('\u{E7AC}', "Default apps"),
     ('\u{E767}', "Sound"),
+    ('\u{EA8F}', "Notifications"),
     ('\u{E962}', "Mouse & keyboard"),
     ('\u{E702}', "Bluetooth & devices"),
     ('\u{E749}', "Printers"),
     ('\u{E701}', "Wi-Fi"),
     ('\u{E839}', "Network"),
+    ('\u{E705}', "VPN & proxy"),
     ('\u{E945}', "Power"),
     ('\u{EDA2}', "Storage"),
     ('\u{E771}', "Personalization"),
@@ -119,45 +125,12 @@ const SECTIONS: [(char, &str); 23] = [
     ('\u{E776}', "Accessibility"),
     ('\u{E77B}', "Account"),
     ('\u{E787}', "Date & time"),
+    ('\u{E775}', "Language & region"),
+    ('\u{E72E}', "Privacy & security"),
     ('\u{E895}', "Windows Update"),
+    ('\u{E9F5}', "Background"),
     ('\u{E75B}', "Dock"),
-    ('\u{E713}', "Windows settings"),
     ('\u{E946}', "About"),
-];
-
-/// Windows settings shortcuts for what CrowShell Settings doesn't cover itself: glyph, title,
-/// description, `ms-settings:` page.
-const LINKS: [(char, &str, &str, &str); 5] = [
-    (
-        '\u{E701}',
-        "VPN & proxy",
-        "VPN connections, proxy, mobile hotspot",
-        "ms-settings:network-vpn",
-    ),
-    (
-        '\u{E72E}',
-        "Privacy & security",
-        "App permissions, Windows Security",
-        "ms-settings:privacy",
-    ),
-    (
-        '\u{EA8F}',
-        "Notifications",
-        "Which apps notify, do not disturb",
-        "ms-settings:notifications",
-    ),
-    (
-        '\u{E7FC}',
-        "Gaming",
-        "Game Mode, Game Bar, captures",
-        "ms-settings:gaming-gamebar",
-    ),
-    (
-        '\u{E775}',
-        "Language & region",
-        "Display language, keyboards, formats",
-        "ms-settings:regionlanguage",
-    ),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -176,24 +149,29 @@ const SEC_SYSTEM: usize = 0;
 const SEC_DISPLAY: usize = 1;
 const SEC_NIGHT: usize = 2;
 const SEC_APPS: usize = 3;
-const SEC_DEFAULTS: usize = 4;
-const SEC_SOUND: usize = 5;
-const SEC_INPUT: usize = 6;
-const SEC_BLUETOOTH: usize = 7;
-const SEC_PRINTERS: usize = 8;
-const SEC_WIFI: usize = 9;
-const SEC_NETWORK: usize = 10;
-const SEC_POWER: usize = 11;
-const SEC_STORAGE: usize = 12;
-const SEC_PERSONAL: usize = 13;
-const SEC_GLASS: usize = 14;
-const SEC_FONTS: usize = 15;
-const SEC_ACCESS: usize = 16;
-const SEC_ACCOUNT: usize = 17;
-const SEC_TIME: usize = 18;
-const SEC_UPDATE: usize = 19;
-const SEC_DOCK: usize = 20;
-const SEC_LINKS: usize = 21;
+const SEC_STARTUP: usize = 4;
+const SEC_DEFAULTS: usize = 5;
+const SEC_SOUND: usize = 6;
+const SEC_NOTES: usize = 7;
+const SEC_INPUT: usize = 8;
+const SEC_BLUETOOTH: usize = 9;
+const SEC_PRINTERS: usize = 10;
+const SEC_WIFI: usize = 11;
+const SEC_NETWORK: usize = 12;
+const SEC_VPN: usize = 13;
+const SEC_POWER: usize = 14;
+const SEC_STORAGE: usize = 15;
+const SEC_PERSONAL: usize = 16;
+const SEC_GLASS: usize = 17;
+const SEC_FONTS: usize = 18;
+const SEC_ACCESS: usize = 19;
+const SEC_ACCOUNT: usize = 20;
+const SEC_TIME: usize = 21;
+const SEC_REGION: usize = 22;
+const SEC_PRIVACY: usize = 23;
+const SEC_UPDATE: usize = 24;
+const SEC_BACKGROUND: usize = 25;
+const SEC_DOCK: usize = 26;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -223,13 +201,11 @@ enum Hit {
     Page(usize),
     Display(DockDisplay),
     Toggle(Toggle),
-    Link(usize),
 }
 
 struct Styles {
     nav: TextStyle,
     glyph: TextStyle,
-    glyph_big: TextStyle,
     title: TextStyle,
     row_title: TextStyle,
     row_sub: TextStyle,
@@ -288,7 +264,6 @@ impl Model {
         let st = Styles {
             nav: r.text_style(FONT, 13.0, N, Align::Leading)?,
             glyph: r.text_style(FONT_ICONS, 15.0, N, Align::Center)?,
-            glyph_big: r.text_style(FONT_ICONS, 20.0, N, Align::Center)?,
             title: r.text_style(FONT_DISPLAY, 26.0, S, Align::Leading)?,
             row_title: r.text_style(FONT, 13.5, S, Align::Leading)?,
             row_sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
@@ -448,8 +423,14 @@ impl Model {
         Some(match section {
             SEC_NIGHT => Box::new(page::ListPage::new(r, lists::Night).ok()?),
             SEC_GLASS => Box::new(page::ListPage::new(r, lists::AeroGlass).ok()?),
-            SEC_PRINTERS => Box::new(page::ListPage::new(r, lists::Printers::default()).ok()?),
-            SEC_ACCOUNT => Box::new(page::ListPage::new(r, lists::Account).ok()?),
+            SEC_PRINTERS => {
+                Box::new(page::ListPage::new(r, printers_page::Printers::default()).ok()?)
+            }
+            SEC_ACCOUNT => Box::new(page::ListPage::new(r, account_page::AccountPage::new()).ok()?),
+            SEC_BACKGROUND => {
+                let source = background_page::BackgroundPage::new(self.win);
+                Box::new(page::ListPage::new(r, source).ok()?)
+            }
             SEC_FONTS => Box::new(fonts_page::FontsPage::new(r).ok()?),
             _ => return None,
         })
@@ -812,24 +793,8 @@ impl Model {
                     .find(|(i, _)| self.row(i + 1, size).contains(x, y))
                     .map(|(_, t)| Hit::Toggle(t.0))
             }
-            SEC_LINKS => (0..LINKS.len())
-                .find(|&i| self.link_rect(i, size).contains(x, y))
-                .map(Hit::Link),
             _ => None,
         }
-    }
-
-    /// Windows settings shortcuts in two columns.
-    fn link_rect(&self, i: usize, size: (f32, f32)) -> Rect {
-        let full = self.row(0, size);
-        let w = (full.w - 10.0) / 2.0;
-        let (row, col) = (i / 2, i % 2);
-        Rect::new(
-            full.x + col as f32 * (w + 10.0),
-            92.0 + row as f32 * (ROW_H + ROW_GAP),
-            w,
-            ROW_H,
-        )
     }
 
     /// Applies a click: changes and saves the settings, then tells the dock.
@@ -1040,12 +1005,6 @@ impl Model {
             }
             Hit::Toggle(Toggle::WithoutExplorer) => {
                 self.settings.without_explorer = !self.settings.without_explorer;
-            }
-            Hit::Link(i) => {
-                if let Err(e) = crow_win32::shell::open(LINKS[i].3) {
-                    self.note = Some((format!("Can't open {}: {}", LINKS[i].1, e.message()), true));
-                }
-                return true;
             }
         }
         self.note = Some(match self.settings.save() {
@@ -1353,7 +1312,6 @@ impl Model {
                 }
             }
             SEC_DOCK => self.draw_dock(c, size),
-            SEC_LINKS => self.draw_links(c, size),
             _ => self.draw_about(c, size),
         }
 
@@ -1460,36 +1418,6 @@ impl Model {
         }
     }
 
-    fn draw_links(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
-        for (i, (glyph, title, sub, _)) in LINKS.iter().enumerate() {
-            let r = self.link_rect(i, size);
-            let hover = self.hover == Some(Hit::Link(i));
-            c.fill_round_rect(r, 12.0, if hover { CARD_HOVER } else { CARD });
-            let g = Rect::new(r.x + 14.0, r.y + (ROW_H - 36.0) / 2.0, 36.0, 36.0);
-            c.fill_round_rect(g, 10.0, Color::rgba(10, 132, 255, 0.18));
-            c.text(&utf16(&glyph.to_string()), &self.st.glyph_big, g, ACCENT);
-            let tx = g.right() + 12.0;
-            c.text(
-                &utf16(title),
-                &self.st.row_title,
-                Rect::new(tx, r.y + 13.0, r.right() - tx - 34.0, 22.0),
-                TEXT,
-            );
-            c.text(
-                &utf16(sub),
-                &self.st.row_sub,
-                Rect::new(tx, r.y + 35.0, r.right() - tx - 34.0, 18.0),
-                MUTED,
-            );
-            c.text(
-                &utf16("\u{E8A7}"),
-                &self.st.glyph,
-                Rect::new(r.right() - 34.0, r.y, 24.0, r.h),
-                FAINT,
-            );
-        }
-    }
-
     fn draw_about(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
         let r = self.row(0, size);
         let card = Rect::new(r.x, r.y, r.w, 200.0);
@@ -1541,6 +1469,8 @@ struct App {
     caption: crow_ui::caption::Caption,
     /// The registered [`SHOW_SECTION`] message.
     show_section: u32,
+    /// The section to start on.
+    first: usize,
 }
 
 impl App {
@@ -1572,7 +1502,18 @@ impl WindowHandler for App {
                     self.model.opaque = true;
                 }
                 self.surface = Some(Surface::new(win, Backend::Software));
+                // The pages that work off this thread need the window to post to.
                 self.model.win = Some(win);
+                self.model.open_section(self.first);
+                Some(0)
+            }
+            page::READY => {
+                if let Some((_, p)) = &mut self.model.page
+                    && let Some(note) = p.woke()
+                {
+                    self.model.note = Some(note);
+                }
+                win.invalidate();
                 Some(0)
             }
             update_page::READY => {
@@ -1882,10 +1823,22 @@ impl WindowHandler for App {
             }
             WM_CHAR if self.model.page.is_some() => {
                 let c = char::from_u32(m.wparam as u32);
-                if let (Some(c), Some((_, p))) = (c, &mut self.model.page)
-                    && p.typed(c)
-                {
-                    self.model.scroll = 0.0;
+                if let (Some(c), Some((_, p))) = (c, &mut self.model.page) {
+                    if c == '\u{16}' {
+                        // Ctrl+V
+                        let text = crow_win32::clipboard::get_text(win).unwrap_or_default();
+                        p.pasted(&text);
+                    } else {
+                        match p.typed(c, win) {
+                            None => return Some(0),
+                            Some(None) => {}
+                            Some(note) => self.model.note = note,
+                        }
+                    }
+                    if p.searches() {
+                        self.model.scroll = 0.0;
+                    }
+                    self.model.scroll_by(0.0, Self::size(win));
                     win.invalidate();
                 }
                 Some(0)
@@ -1932,6 +1885,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
         [flag, path] if flag == "--snapshot" => snapshot(path),
+        // Run elevated by the Background page, for one change.
+        [flag, name, to] if flag == "--service" => {
+            std::process::exit(background_page::command(name, to) as i32);
+        }
         [] => run(SEC_SYSTEM),
         [page] => match section_by_name(page) {
             Some(i) => run(i),
@@ -1980,6 +1937,11 @@ fn section_by_name(name: &str) -> Option<usize> {
         })
 }
 
+/// Shows another section of this window.
+fn go(win: Win, section: usize) {
+    win.post(msg::register(SHOW_SECTION), section, 0);
+}
+
 /// Tells the dock and the apps the settings file changed.
 fn tell_dock() {
     crow_ui::glass::tell();
@@ -2001,16 +1963,14 @@ fn run(section: usize) -> crow_win32::Result<()> {
         height_dips: 760.0,
         no_redirection_bitmap: false,
     };
-    let mut model = Model::new()?;
-    if section != SEC_SYSTEM {
-        model.open_section(section);
-    }
+    let model = Model::new()?;
     let app = App {
         caption: crow_ui::caption::Caption::new(&model.renderer, NAV_Y)?,
         model,
         surface: None,
         tracking: false,
         show_section,
+        first: section,
     };
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
     // automated checks never pull the user out of what they are doing; without one, not at all.
@@ -2031,7 +1991,8 @@ fn run(section: usize) -> crow_win32::Result<()> {
     Ok(())
 }
 
-/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=0 to 9) for design review.
+/// Renders a section offscreen (CROWSHELL_SNAPSHOT_SECTION=wifi and so on) for design review,
+/// scrolled by CROWSHELL_SNAPSHOT_SCROLL.
 /// CROWSHELL_SNAPSHOT_DISPLAY_DEMO shows the Display page's countdown and rate list (nothing
 /// is changed).
 fn snapshot(path: &str) -> crow_win32::Result<()> {
@@ -2039,9 +2000,8 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
     m.opaque = true;
     let section = std::env::var("CROWSHELL_SNAPSHOT_SECTION")
         .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
-        .min(SECTIONS.len() - 1);
+        .and_then(|v| section_by_name(&v))
+        .unwrap_or(0);
     m.open_section(section);
     // CROWSHELL_SNAPSHOT_WIFI_DEMO: the Wi-Fi page with made-up networks (nothing is read or
     // changed), a password being typed for the second one.
@@ -2087,6 +2047,11 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .unwrap_or_else(dpi::system_dpi);
     let size = (1180.0, 760.0);
     let area = m.page_area(size);
+    let scroll = std::env::var("CROWSHELL_SNAPSHOT_SCROLL").ok();
+    if let Some(n) = scroll.and_then(|v| v.parse::<f32>().ok()) {
+        m.scroll_by(-n / 64.0, size);
+        m.scroll_nav(-n / 64.0, size);
+    }
     if let Some(a) = &mut m.apps {
         a.table.step(3, area);
         a.table.hover = Some(table::Hit::Row(6));

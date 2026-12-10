@@ -1,11 +1,17 @@
 //! What the simpler Settings pages have in common: [`Page`], which `main` draws and clicks
-//! without knowing which page it is, and [`ListPage`], a page of titled groups of rows with
-//! buttons, which only needs to be told what to show ([`Source`]).
+//! without knowing which page it is; [`ListPage`], a page of titled groups of rows with
+//! buttons, switches and text boxes, which only needs to be told what to show ([`Source`]);
+//! and [`Worker`], for pages that wait on Windows (never on the window's thread).
 
-use crow_render::{Align, Canvas, Rect, Renderer, TextStyle};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+
+use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER, SELECTED};
-use crow_theme::{FONT, FONT_ICONS, MUTED, TEXT};
+use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_ICONS, GREEN, MUTED, RED, TEXT};
 use crow_win32::Win;
+
+/// Posted to the window when a page's [`Worker`] has something.
+pub const READY: u32 = crow_win32::msg::WM_APP + 45;
 
 /// A message for the bottom of the window, and whether it is bad news.
 pub type Note = Option<(String, bool)>;
@@ -13,17 +19,121 @@ pub type Note = Option<(String, bool)>;
 pub trait Page {
     /// Read what it shows again (the page was opened, or Settings came back to the front).
     fn refresh(&mut self) {}
+    /// A worker of the page's has something ([`READY`]).
+    fn woke(&mut self) -> Note {
+        None
+    }
     /// Height of the whole page, for scrolling.
     fn height(&self, area: Rect) -> f32;
     /// What is at a point; `area` is scrolled.
     fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize>;
     fn click(&mut self, hit: usize, win: Win) -> Note;
-    /// A typed character; returns whether the page used it.
-    fn typed(&mut self, _c: char) -> bool {
+    /// A typed character (also Enter, Esc, Tab and Backspace, as `WM_CHAR` gives them);
+    /// `None` when the page has no use for it.
+    fn typed(&mut self, _c: char, _win: Win) -> Option<Note> {
+        None
+    }
+    /// Ctrl+V.
+    fn pasted(&mut self, _text: &str) {}
+    /// Typing searches a list, which then starts from its top again.
+    fn searches(&self) -> bool {
         false
     }
     /// `view` is the part of the window the page shows in.
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>);
+}
+
+// --- Work off the window's thread -------------------------------------------------------------
+
+/// Where a worker sends what it finds.
+pub struct Reply<T> {
+    tx: Sender<T>,
+    win: Option<Win>,
+}
+
+impl<T> Reply<T> {
+    pub fn send(&self, t: T) {
+        if self.tx.send(t).is_ok()
+            && let Some(w) = self.win
+        {
+            w.post(READY, 0, 0);
+        }
+    }
+}
+
+/// One thread at a time, whose findings come back through [`READY`]. Without a window (in a
+/// snapshot) the work is waited for.
+pub struct Worker<T> {
+    win: Option<Win>,
+    rx: Option<Receiver<T>>,
+}
+
+impl<T: Send + 'static> Worker<T> {
+    pub fn new(win: Option<Win>) -> Self {
+        Self { win, rx: None }
+    }
+
+    /// Something still runs, or has found something that was not taken yet.
+    pub fn busy(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// Starts `f` in a multithreaded apartment, unless something still runs; says whether it
+    /// did.
+    pub fn run(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        let win = self.win;
+        let thread = std::thread::Builder::new()
+            .name("settings-page".into())
+            .spawn(move || {
+                let _com = crow_win32::com::init_mta();
+                let reply = Reply { tx, win };
+                f(&reply);
+                drop(reply);
+                if let Some(w) = win {
+                    w.post(READY, 0, 0); // free again
+                }
+            });
+        match (thread, win) {
+            (Ok(t), None) => {
+                let _ = t.join();
+            }
+            (Ok(_), Some(_)) => {}
+            (Err(_), _) => self.rx = None,
+        }
+        true
+    }
+
+    /// What it has found since the last time.
+    pub fn take(&mut self) -> Vec<T> {
+        let mut v = Vec::new();
+        while let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Ok(t) => v.push(t),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.rx = None,
+            }
+        }
+        v
+    }
+}
+
+// --- Rows -------------------------------------------------------------------------------------
+
+/// What a button does, or how a line reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Tone {
+    #[default]
+    Plain,
+    /// The main thing to do here; good news.
+    Good,
+    Warning,
+    /// Click again to do what can't be undone; bad news.
+    Danger,
 }
 
 pub struct Button {
@@ -31,46 +141,318 @@ pub struct Button {
     /// The choice that is on now.
     pub on: bool,
     pub id: usize,
+    pub tone: Tone,
 }
 
 pub fn button(label: impl Into<String>, id: usize) -> Button {
+    choice(label, false, id)
+}
+
+/// One of several, `on` when it is the one chosen.
+pub fn choice(label: impl Into<String>, on: bool, id: usize) -> Button {
     Button {
         label: label.into(),
-        on: false,
+        on,
         id,
+        tone: Tone::Plain,
     }
 }
 
+/// The main thing to do.
+pub fn primary(label: impl Into<String>, id: usize) -> Button {
+    Button {
+        tone: Tone::Good,
+        ..button(label, id)
+    }
+}
+
+/// "Click again": which button was clicked once, and when.
+#[derive(Default)]
+pub struct Armed(Option<(usize, std::time::Instant)>);
+
+impl Armed {
+    const TIME: std::time::Duration = std::time::Duration::from_secs(4);
+
+    pub fn is(&self, id: usize) -> bool {
+        self.0
+            .is_some_and(|(i, t)| i == id && t.elapsed() < Self::TIME)
+    }
+
+    /// The button, which says so after its first click.
+    pub fn button(&self, label: &str, id: usize) -> Button {
+        if self.is(id) {
+            Button {
+                tone: Tone::Danger,
+                ..button("Click again", id)
+            }
+        } else {
+            button(label, id)
+        }
+    }
+
+    /// A click: whether it is the second one. After the first, the button goes back by itself
+    /// (the window's disarm timer).
+    pub fn click(&mut self, id: usize, win: Win) -> bool {
+        if self.is(id) {
+            self.0 = None;
+            return true;
+        }
+        self.0 = Some((id, std::time::Instant::now()));
+        win.kill_timer(crate::TIMER_DISARM);
+        win.set_timer(
+            crate::TIMER_DISARM,
+            Self::TIME.as_millis() as u32 + 50, // not drawn while it still counts
+        );
+        false
+    }
+}
+
+/// Text being typed.
+#[derive(Clone, Default)]
+pub struct TextBox(pub String);
+
+impl TextBox {
+    const MAX: usize = 256;
+
+    /// A character as `WM_CHAR` gives it; whether it changed the text.
+    pub fn type_char(&mut self, c: char) -> bool {
+        match c {
+            '\u{8}' => self.0.pop().is_some(),
+            c if c.is_control() || self.0.chars().count() >= Self::MAX => false,
+            c => {
+                self.0.push(c);
+                true
+            }
+        }
+    }
+
+    pub fn paste(&mut self, t: &str) {
+        for c in t.chars().filter(|c| !c.is_control()) {
+            self.type_char(c);
+        }
+    }
+}
+
+/// The text boxes of a form, one of which may be typed in.
+pub struct Form<const N: usize> {
+    pub text: [TextBox; N],
+    pub focus: Option<usize>,
+}
+
+/// What a typed character did to a [`Form`].
+#[derive(PartialEq, Eq, Debug)]
+pub enum Typed {
+    Nothing,
+    Changed,
+    /// Enter.
+    Done,
+    /// Esc.
+    Left,
+}
+
+impl<const N: usize> Default for Form<N> {
+    fn default() -> Self {
+        Self {
+            text: std::array::from_fn(|_| TextBox::default()),
+            focus: None,
+        }
+    }
+}
+
+impl<const N: usize> Form<N> {
+    pub fn get(&self, i: usize) -> &str {
+        &self.text[i].0
+    }
+
+    /// Empties it.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn typed(&mut self, c: char) -> Typed {
+        let Some(i) = self.focus else {
+            return Typed::Nothing;
+        };
+        match c {
+            '\r' => Typed::Done,
+            '\u{1b}' => {
+                self.focus = None;
+                Typed::Left
+            }
+            '\t' => {
+                self.focus = Some((i + 1) % N);
+                Typed::Changed
+            }
+            c if self.text[i].type_char(c) => Typed::Changed,
+            _ => Typed::Nothing,
+        }
+    }
+
+    pub fn pasted(&mut self, t: &str) {
+        if let Some(i) = self.focus {
+            self.text[i].paste(t);
+        }
+    }
+
+    /// Box `i`, whose click is `id`.
+    pub fn field(&self, i: usize, hint: &str, id: usize, w: f32) -> Field {
+        Field {
+            text: self.text[i].0.clone(),
+            hint: hint.into(),
+            secret: false,
+            focus: self.focus == Some(i),
+            id,
+            w,
+        }
+    }
+}
+
+/// A text box in a row.
+pub struct Field {
+    pub text: String,
+    /// What to type, while it is empty.
+    pub hint: String,
+    /// Shown as dots.
+    pub secret: bool,
+    /// Typing goes here.
+    pub focus: bool,
+    pub id: usize,
+    pub w: f32,
+}
+
+impl Field {
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
+        self
+    }
+}
+
+#[derive(Default)]
 pub struct Row {
     pub glyph: char,
     pub title: String,
     pub sub: String,
+    /// How `sub` reads.
+    pub tone: Tone,
+    /// A line under `sub`.
+    pub detail: String,
     pub buttons: Vec<Button>,
+    /// On or off, and what a click on it is.
+    pub switch: Option<(bool, usize)>,
+    pub field: Option<Field>,
+    /// A line of an open list of choices: chosen or not, and what a click on it is.
+    pub pick: Option<(bool, usize)>,
 }
 
+impl Row {
+    pub fn new(glyph: char, title: impl Into<String>, sub: impl Into<String>) -> Self {
+        Self {
+            glyph,
+            title: title.into(),
+            sub: sub.into(),
+            ..Default::default()
+        }
+    }
+
+    /// A line of an open list of choices.
+    pub fn pick(title: impl Into<String>, on: bool, id: usize) -> Self {
+        Self {
+            title: title.into(),
+            pick: Some((on, id)),
+            ..Default::default()
+        }
+    }
+
+    pub fn with(mut self, buttons: Vec<Button>) -> Self {
+        self.buttons = buttons;
+        self
+    }
+
+    pub fn switched(mut self, on: bool, id: usize) -> Self {
+        self.switch = Some((on, id));
+        self
+    }
+
+    pub fn detail(mut self, text: impl Into<String>) -> Self {
+        self.detail = text.into();
+        self
+    }
+
+    pub fn tone(mut self, t: Tone) -> Self {
+        self.tone = t;
+        self
+    }
+
+    pub fn field(mut self, f: Field) -> Self {
+        self.field = Some(f);
+        self
+    }
+
+    fn height(&self) -> f32 {
+        match (&self.pick, self.detail.is_empty()) {
+            (Some(_), _) => PICK_H,
+            (None, true) => ROW_H,
+            (None, false) => ROW_H + 18.0,
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Group {
     pub title: String,
+    /// A paragraph under the title.
+    pub about: String,
     pub rows: Vec<Row>,
+}
+
+impl Group {
+    pub fn new(title: impl Into<String>, rows: Vec<Row>) -> Self {
+        Self {
+            title: title.into(),
+            about: String::new(),
+            rows,
+        }
+    }
+
+    pub fn about(mut self, text: impl Into<String>) -> Self {
+        self.about = text.into();
+        self
+    }
 }
 
 /// What a [`ListPage`] shows.
 pub trait Source {
+    /// Read again what is not read by every [`Source::groups`].
+    fn refresh(&mut self) {}
+    /// A worker has something.
+    fn woke(&mut self) -> Note {
+        None
+    }
     fn groups(&mut self) -> Vec<Group>;
-    /// Button `id` was clicked.
+    /// Button, switch, text box or choice `id` was clicked.
     fn click(&mut self, id: usize, win: Win) -> Note;
+    /// As [`Page::typed`].
+    fn typed(&mut self, _c: char, _win: Win) -> Option<Note> {
+        None
+    }
+    fn pasted(&mut self, _text: &str) {}
 }
 
 const HEAD_H: f32 = 34.0;
 const ROW_H: f32 = 64.0;
+const PICK_H: f32 = 36.0;
 const GAP: f32 = 6.0;
 const BUTTON_H: f32 = 32.0;
+const FIELD_H: f32 = 34.0;
+const SWITCH_W: f32 = 44.0;
 
 pub struct ListPage<S> {
-    source: S,
+    pub source: S,
     groups: Vec<Group>,
     /// Widths of the buttons, in the order of the rows.
     widths: Vec<f32>,
     head: TextStyle,
+    about: TextStyle,
     title: TextStyle,
     sub: TextStyle,
     glyph: TextStyle,
@@ -90,6 +472,7 @@ impl<S: Source> ListPage<S> {
             groups: Vec::new(),
             widths: Vec::new(),
             head: r.text_style(FONT, 12.5, B, Align::Leading)?,
+            about: r.text_style(FONT, 11.5, N, Align::Leading)?.wrapped()?,
             title: r.text_style(FONT, 13.0, B, Align::Leading)?,
             sub: r.text_style(FONT, 11.5, N, Align::Leading)?,
             glyph: r.text_style(FONT_ICONS, 18.0, N, Align::Center)?,
@@ -100,7 +483,8 @@ impl<S: Source> ListPage<S> {
         Ok(p)
     }
 
-    fn reload(&mut self) {
+    /// Lays the rows out again, after something changed.
+    pub fn reload(&mut self) {
         self.groups = self.source.groups();
         let rows = self.groups.iter().flat_map(|g| &g.rows);
         self.widths = rows
@@ -119,36 +503,178 @@ impl<S: Source> ListPage<S> {
                 f(Part::Head(&g.title), at);
                 y += HEAD_H;
             }
+            if !g.about.is_empty() {
+                let w = (area.w - 4.0).max(1.0);
+                let h = self
+                    .measure
+                    .measure_height(&utf16(&g.about), &self.about, w)
+                    .ceil();
+                f(Part::About(&g.about), Rect::new(area.x + 2.0, y, w, h));
+                y += h + 10.0;
+            }
             for row in &g.rows {
-                let card = Rect::new(area.x, y, area.w, ROW_H);
+                let h = row.height();
+                let card = Rect::new(area.x, y, area.w, h);
                 let widths = &self.widths[n..n + row.buttons.len()];
                 n += row.buttons.len();
-                let total: f32 = widths.iter().map(|w| w + 8.0).sum();
-                let mut x = card.right() - 16.0 - total + 8.0;
-                f(Part::Row(row, x - 12.0), card);
+                // From the right: the switch, the buttons, the text box.
+                let mut left = card.right() - 16.0;
+                if row.switch.is_some() {
+                    left -= SWITCH_W + 12.0;
+                }
+                let mut x = left - widths.iter().map(|w| w + 8.0).sum::<f32>() + 8.0;
+                if !widths.is_empty() {
+                    left = x - 8.0;
+                }
+                let field = row.field.as_ref().map(|fl| {
+                    left -= fl.w;
+                    let at = Rect::new(left, y + (h - FIELD_H) / 2.0, fl.w, FIELD_H);
+                    left -= 8.0;
+                    (fl, at)
+                });
+                f(Part::Row(row, left - 4.0), card);
+                if let Some((fl, at)) = field {
+                    f(Part::Field(fl), at);
+                }
                 for (b, w) in row.buttons.iter().zip(widths) {
-                    let at = Rect::new(x, y + (ROW_H - BUTTON_H) / 2.0, *w, BUTTON_H);
+                    let at = Rect::new(x, y + (h - BUTTON_H) / 2.0, *w, BUTTON_H);
                     f(Part::Button(b), at);
                     x += w + 8.0;
                 }
-                y += ROW_H + GAP;
+                if let Some((on, id)) = row.switch {
+                    let x = card.right() - 16.0 - SWITCH_W;
+                    let at = Rect::new(x, y + (h - 22.0) / 2.0, SWITCH_W, 22.0);
+                    f(Part::Switch(on, id), at);
+                }
+                y += h + if row.pick.is_some() { 2.0 } else { GAP };
             }
             y += 8.0;
         }
         y - area.y
     }
+
+    pub fn draw(&self, c: &mut Canvas<'_>, area: Rect, view: Rect, hover: Option<usize>) {
+        self.lay_out(area, |part, r| {
+            if r.bottom() < view.y || r.y > view.bottom() {
+                return;
+            }
+            match part {
+                Part::Head(t) => c.text(&utf16(t), &self.head, r, MUTED),
+                Part::About(t) => c.text(&utf16(t), &self.about, r, MUTED),
+                Part::Row(row, right) => self.draw_row(c, row, r, right, hover),
+                Part::Field(f) => self.draw_field(c, f, r),
+                Part::Switch(on, id) => {
+                    let a = if hover == Some(id) { 0.24 } else { 0.16 };
+                    let off = Color::rgba(255, 255, 255, a);
+                    c.fill_round_rect(r, 11.0, if on { ACCENT } else { off });
+                    let kx = if on { r.right() - 11.0 } else { r.x + 11.0 };
+                    c.fill_ellipse(kx, r.y + 11.0, 8.0, 8.0, TEXT);
+                }
+                Part::Button(b) => {
+                    let over = hover == Some(b.id);
+                    let fill = match (b.tone, b.on) {
+                        (_, true) => SELECTED,
+                        (Tone::Good, _) if over => ACCENT,
+                        (Tone::Good, _) => ACCENT.with_alpha(0.75),
+                        (Tone::Danger, _) => RED.with_alpha(0.35),
+                        _ if over => CARD_HOVER,
+                        _ => CARD,
+                    };
+                    c.fill_round_rect(r, 8.0, fill);
+                    c.text(&utf16(&b.label), &self.button, r, TEXT);
+                }
+            }
+        });
+    }
+
+    fn draw_row(&self, c: &mut Canvas<'_>, row: &Row, r: Rect, right: f32, hover: Option<usize>) {
+        if let Some((on, id)) = row.pick {
+            let r = Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h);
+            match (on, hover == Some(id)) {
+                (true, _) => c.fill_round_rect(r, 8.0, SELECTED),
+                (_, true) => c.fill_round_rect(r, 8.0, CARD_HOVER),
+                _ => {}
+            }
+            let t = Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h);
+            let color = if on { TEXT } else { MUTED };
+            c.text(&utf16(&row.title), &self.sub, t, color);
+            return;
+        }
+        c.fill_round_rect(r, 12.0, CARD);
+        let g = Rect::new(r.x + 14.0, r.y, 32.0, r.h);
+        c.text(&utf16(&row.glyph.to_string()), &self.glyph, g, TEXT);
+        let x = r.x + 58.0;
+        let w = (right - x).max(0.0);
+        if row.sub.is_empty() {
+            let t = Rect::new(x, r.y, w, r.h);
+            c.text(&utf16(&row.title), &self.title, t, TEXT);
+            return;
+        }
+        let color = match row.tone {
+            Tone::Plain => MUTED,
+            Tone::Good => GREEN,
+            Tone::Warning => AMBER,
+            Tone::Danger => RED,
+        };
+        let line = |dy: f32, h: f32| Rect::new(x, r.y + dy, w, h);
+        c.text(&utf16(&row.title), &self.title, line(12.0, 21.0), TEXT);
+        c.text(&utf16(&row.sub), &self.sub, line(33.0, 18.0), color);
+        c.text(&utf16(&row.detail), &self.sub, line(51.0, 18.0), MUTED);
+    }
+
+    fn draw_field(&self, c: &mut Canvas<'_>, f: &Field, r: Rect) {
+        c.fill_round_rect(r, 8.0, Color::rgba(0, 0, 0, 0.25));
+        if f.focus {
+            c.stroke_round_rect(r.inset(0.5, 0.5), 7.5, ACCENT, 1.0);
+        }
+        let at = Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h);
+        let shown = match (f.text.is_empty(), f.secret) {
+            (true, _) => f.hint.clone(),
+            (_, true) => "\u{2022}".repeat(f.text.chars().count()),
+            _ => f.text.clone(),
+        };
+        let t = utf16(&shown);
+        let w = match f.text.is_empty() {
+            true => 0.0,
+            false => self.measure.measure(&t, &self.sub),
+        };
+        // The end of a long text is what is being typed.
+        let over = match f.focus {
+            true => (w + 3.0 - at.w).max(0.0),
+            false => 0.0,
+        };
+        c.clip(at, |c| {
+            let line = Rect::new(at.x - over, at.y, at.w.max(w + 4.0), at.h);
+            let color = if f.text.is_empty() { FAINT } else { TEXT };
+            c.text(&t, &self.sub, line, color);
+            if f.focus {
+                let caret = Rect::new(line.x + w + 1.0, at.y + 8.0, 1.5, at.h - 16.0);
+                c.fill_rect(caret, ACCENT);
+            }
+        });
+    }
 }
 
 enum Part<'a> {
     Head(&'a str),
-    /// A row, and where its buttons start.
+    About(&'a str),
+    /// A row, and where what is at its right starts.
     Row(&'a Row, f32),
     Button(&'a Button),
+    Field(&'a Field),
+    Switch(bool, usize),
 }
 
 impl<S: Source> Page for ListPage<S> {
     fn refresh(&mut self) {
+        self.source.refresh();
         self.reload();
+    }
+
+    fn woke(&mut self) -> Note {
+        let note = self.source.woke();
+        self.reload();
+        note
     }
 
     fn height(&self, area: Rect) -> f32 {
@@ -158,10 +684,18 @@ impl<S: Source> Page for ListPage<S> {
     fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
         let mut found = None;
         self.lay_out(area, |part, r| {
-            if let Part::Button(b) = part
-                && r.contains(x, y)
-            {
-                found = Some(b.id);
+            if !r.contains(x, y) {
+                return;
+            }
+            match part {
+                Part::Button(b) => found = Some(b.id),
+                Part::Field(f) => found = Some(f.id),
+                Part::Switch(_, id) => found = Some(id),
+                // A row with nothing else is all switch.
+                Part::Row(row, _) if row.buttons.is_empty() && row.field.is_none() => {
+                    found = row.switch.or(row.pick).map(|s| s.1);
+                }
+                _ => {}
             }
         });
         found
@@ -173,41 +707,19 @@ impl<S: Source> Page for ListPage<S> {
         note
     }
 
+    fn typed(&mut self, c: char, win: Win) -> Option<Note> {
+        let used = self.source.typed(c, win)?;
+        self.reload();
+        Some(used)
+    }
+
+    fn pasted(&mut self, text: &str) {
+        self.source.pasted(text);
+        self.reload();
+    }
+
     fn draw(&self, c: &mut Canvas<'_>, _: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {
-        self.lay_out(area, |part, r| {
-            if r.bottom() < view.y || r.y > view.bottom() {
-                return;
-            }
-            match part {
-                Part::Head(t) => c.text(&utf16(t), &self.head, r, MUTED),
-                Part::Row(row, right) => {
-                    c.fill_round_rect(r, 12.0, CARD);
-                    let g = Rect::new(r.x + 14.0, r.y, 32.0, r.h);
-                    c.text(&utf16(&row.glyph.to_string()), &self.glyph, g, TEXT);
-                    let x = r.x + 58.0;
-                    let w = (right - x).max(0.0);
-                    let (t, s) = if row.sub.is_empty() {
-                        (Rect::new(x, r.y, w, r.h), None)
-                    } else {
-                        let sub = Rect::new(x, r.y + 33.0, w, 18.0);
-                        (Rect::new(x, r.y + 12.0, w, 21.0), Some(sub))
-                    };
-                    c.text(&utf16(&row.title), &self.title, t, TEXT);
-                    if let Some(s) = s {
-                        c.text(&utf16(&row.sub), &self.sub, s, MUTED);
-                    }
-                }
-                Part::Button(b) => {
-                    let fill = match (b.on, hover == Some(b.id)) {
-                        (true, _) => SELECTED,
-                        (_, true) => CARD_HOVER,
-                        _ => CARD,
-                    };
-                    c.fill_round_rect(r, 8.0, fill);
-                    c.text(&utf16(&b.label), &self.button, r, TEXT);
-                }
-            }
-        });
+        ListPage::draw(self, c, area, view, hover);
     }
 }
 
@@ -219,21 +731,18 @@ mod tests {
 
     impl Source for Two {
         fn groups(&mut self) -> Vec<Group> {
-            let row = |id| Row {
-                glyph: 'x',
-                title: "T".into(),
-                sub: String::new(),
-                buttons: vec![button("One", id), button("Two", id + 1)],
-            };
+            let row =
+                |id| Row::new('x', "T", "").with(vec![button("One", id), button("Two", id + 1)]);
+            let form = Form::<1>::default();
             vec![
-                Group {
-                    title: "A".into(),
-                    rows: vec![row(10)],
-                },
-                Group {
-                    title: String::new(),
-                    rows: vec![row(20)],
-                },
+                Group::new("A", vec![row(10)]),
+                Group::new(
+                    "",
+                    vec![
+                        row(20).field(form.field(0, "Type", 30, 100.0)),
+                        Row::new('x', "S", "").switched(true, 40),
+                    ],
+                ),
             ]
         }
         fn click(&mut self, id: usize, _: Win) -> Note {
@@ -253,5 +762,37 @@ mod tests {
         assert_eq!(p.hit(area, right, second), Some(21));
         assert_eq!(p.hit(area, area.x + 30.0, first), None);
         assert!(p.height(area) > second - area.y);
+        // From the left: the text box, then the buttons. A row of only a switch is all switch.
+        let found = (0..600).find_map(|i| p.hit(area, area.x + i as f32, second));
+        assert_eq!(found, Some(30));
+        let third = second + ROW_H + GAP;
+        assert_eq!(p.hit(area, area.x + 30.0, third), Some(40));
+    }
+
+    #[test]
+    fn types_into_forms() {
+        let mut f = Form::<2>::default();
+        assert_eq!(f.typed('a'), Typed::Nothing);
+        f.focus = Some(0);
+        assert_eq!(f.typed('a'), Typed::Changed);
+        assert_eq!(f.typed('\t'), Typed::Changed);
+        f.pasted("x\r\ny");
+        assert_eq!(f.typed('\u{8}'), Typed::Changed);
+        assert_eq!((f.get(0), f.get(1)), ("a", "x"));
+        assert_eq!(f.typed('\r'), Typed::Done);
+        assert_eq!(f.typed('\u{1b}'), Typed::Left);
+        assert_eq!(f.focus, None);
+    }
+
+    #[test]
+    fn workers_report() {
+        let mut w = Worker::new(None);
+        assert!(w.run(|r| {
+            r.send(1);
+            r.send(2);
+        }));
+        assert!(w.busy());
+        assert_eq!(w.take(), [1, 2]);
+        assert!(!w.busy());
     }
 }

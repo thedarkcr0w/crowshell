@@ -188,30 +188,41 @@ fn fix_alpha(data: &mut [u8]) {
     }
 }
 
-/// Starts an app by the parsing name from [`installed_apps`].
+/// Starts an app by the parsing name from [`installed_apps`]. For Explorer's own (File
+/// Explorer, Windows' Settings) CrowShell's start ([`crate::explorerless`]).
 pub fn open_app(parsing: &str) -> crate::Result<()> {
-    open(&format!("shell:AppsFolder\\{parsing}"))
+    match crate::explorerless::redirect_app(parsing)? {
+        Some((exe, args)) => execute(&exe, &args),
+        None => execute(&format!("shell:AppsFolder\\{parsing}"), ""),
+    }
 }
 
-/// Opens a file, folder, program or URI (such as `ms-settings:network-status`) the way the
-/// shell would on a double-click.
+/// Opens a file, folder, program or URI the way the shell would on a double-click. Folders
+/// and the pages of Windows' Settings open in CrowShell's apps ([`crate::explorerless`]).
 pub fn open(target: &str) -> crate::Result<()> {
-    let target = crate::wide(target);
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: w!("open"),
-        lpFile: PCWSTR(target.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    // SAFETY: `info` and the target string outlive the call; no process handle is requested.
-    unsafe { ShellExecuteExW(&mut info) }
+    run(target, "")
 }
 
 /// Runs `program` with `args` (a command line split by the caller), as the shell would; the
 /// program may ask for elevation itself.
 pub fn run(program: &str, args: &str) -> crate::Result<()> {
+    match crate::explorerless::redirect(program, args)? {
+        Some((exe, args)) => execute(&exe, &args),
+        None => execute(program, args),
+    }
+}
+
+/// Opens one of Control Panel's pages that is a window of its own, such as "mmsys.cpl" (or
+/// "main.cpl,@1" for another of its windows): those work without Explorer.
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/executing-control-panel-items>
+pub fn control_panel(page: &str) -> crate::Result<()> {
+    execute(
+        "rundll32.exe",
+        &format!("shell32.dll,Control_RunDLL {page}"),
+    )
+}
+
+fn execute(program: &str, args: &str) -> crate::Result<()> {
     let program = crate::wide(program);
     let args = crate::wide(args);
     let mut info = SHELLEXECUTEINFOW {

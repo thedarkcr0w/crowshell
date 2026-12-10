@@ -146,29 +146,33 @@ impl Page for FontsPage {
 
     fn click(&mut self, hit: usize, _: Win) -> Note {
         let target = match hit {
-            FOLDER => "shell:fonts",
-            STORE => "ms-windows-store://collection/?CollectionId=Fonts",
+            FOLDER => crow_win32::startup::expand_env(r"%windir%\Fonts"),
+            STORE => "https://fonts.google.com/".to_string(),
             i => {
                 self.open = (self.open != Some(i)).then_some(i);
                 return None;
             }
         };
-        crow_win32::shell::open(target)
+        crow_win32::shell::open(&target)
             .err()
             .map(|e| (format!("Can't open it: {}", e.message()), true))
     }
 
-    fn typed(&mut self, c: char) -> bool {
+    fn searches(&self) -> bool {
+        true
+    }
+
+    fn typed(&mut self, c: char, _: Win) -> Option<Note> {
         match c {
             '\u{8}' => {
                 self.query.pop();
             }
             '\u{1B}' => self.query.clear(),
             c if c >= ' ' && c != '\u{7F}' => self.query.push(c),
-            _ => return false,
+            _ => return None,
         }
         self.search();
-        true
+        Some(None)
     }
 
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>) {
