@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ajazz;
 pub mod mchose;
 
 pub use crow_win32::hid::Device;
@@ -162,7 +163,7 @@ pub trait Peripheral: Send {
 pub type Find = fn(&[Device]) -> Vec<Box<dyn Peripheral>>;
 
 /// One for each maker.
-const MAKERS: &[Find] = &[mchose::find];
+const MAKERS: &[Find] = &[mchose::find, ajazz::find];
 
 /// All devices we can say something about.
 pub fn connected() -> Vec<Box<dyn Peripheral>> {
