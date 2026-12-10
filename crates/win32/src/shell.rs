@@ -271,6 +271,23 @@ pub fn run(program: &str, args: &str) -> crate::Result<()> {
     }
 }
 
+/// The folder a program or a file's program starts in: the one it is in, as when Explorer
+/// opens it. Batch files and old games look for their files there. `None` leaves it as it is:
+/// for what is no file, shortcuts, which have a folder of their own, and our own programs.
+/// (Pure; unit tested.)
+fn starts_in(program: &str) -> Option<&str> {
+    let p = program.trim_matches('"');
+    let full = p.get(1..3) == Some(r":\") || p.starts_with(r"\\");
+    let end = p.rfind('\\').filter(|_| full)?;
+    let name = p[end + 1..].to_ascii_lowercase();
+    let ours = name.starts_with("crowshell");
+    if name.is_empty() || !name.contains('.') || name.ends_with(".lnk") || ours {
+        return None;
+    }
+    // "C:\" stays what it is.
+    Some(if end == 2 { &p[..3] } else { &p[..end] })
+}
+
 /// Whether what is opened is one of the user's files: a full path, no program or shortcut, and
 /// not something unpacked to be looked at. (Pure but for the question whether it is there;
 /// unit tested.)
@@ -381,6 +398,7 @@ pub fn message(title: &str, text: &str) {
 const QUIET: u32 = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
 
 fn execute(verb: PCWSTR, program: &str, args: &str, mask: u32) -> crate::Result<()> {
+    let dir = starts_in(program).map(crate::wide);
     let program = crate::wide(program);
     let params = crate::wide(args);
     let mut info = SHELLEXECUTEINFOW {
@@ -393,6 +411,7 @@ fn execute(verb: PCWSTR, program: &str, args: &str, mask: u32) -> crate::Result<
         } else {
             PCWSTR(params.as_ptr())
         },
+        lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
@@ -434,6 +453,26 @@ mod tests {
         // What isn't known stays: a Store app, a part of the shell, another PC's, a folder.
         for t in ["", "Some.App_x!App", "::{26EE}", r"\\pc\a\b.exe", r"C:\x"] {
             assert!(!gone(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn programs_start_where_they_are() {
+        assert_eq!(
+            super::starts_in(r"D:\Games\Old\run.bat"),
+            Some(r"D:\Games\Old")
+        );
+        assert_eq!(super::starts_in(r#""C:\x.exe""#), Some(r"C:\"));
+        assert_eq!(super::starts_in(r"\\nas\a\b.exe"), Some(r"\\nas\a"));
+        for other in [
+            "notepad.exe",
+            "https://example.com/a.b",
+            r"C:\a.lnk",
+            r"C:\folder\",
+            r"shell:AppsFolder\a.b!c",
+            r"C:\Apps\crowshell-notes.exe",
+        ] {
+            assert_eq!(super::starts_in(other), None, "{other}");
         }
     }
 
