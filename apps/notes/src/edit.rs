@@ -601,7 +601,12 @@ impl Edit {
             return;
         }
         let goes_on = a == b && !is_space(unit);
-        self.changing(goes_on.then_some(Doing::Writing));
+        // The second half of an emoji goes with the first: half of one is nothing to undo to.
+        let half = a.checked_sub(1).map(|i| self.all.text[i]);
+        let half = half.is_some_and(|u| (0xD800..0xDC00).contains(&u));
+        if !(half && a == b && is_low(unit)) {
+            self.changing(goes_on.then_some(Doing::Writing));
+        }
         let look = self.look();
         self.replace((a, b), &[unit], &[look], None);
         if unit == b' '.into() {
@@ -1170,5 +1175,67 @@ mod tests {
         let units: usize = e.undo.iter().map(|b| b.all.text.len()).sum();
         assert!(units <= UNDO_UNITS, "{units}");
         assert!(e.undo());
+    }
+
+    /// Whatever was done: it is sound, is kept as it is, and all of it undone is what there was.
+    #[test]
+    fn everything_is_undone() {
+        use crate::fuzz::{Rng, rounds};
+        let pieces = ["a", "word ", "\n", "\t", "é", "😀", "www.x.org", "[] "];
+        for seed in 0..rounds(200) {
+            let mut g = Rng::new(seed);
+            let mut e = Edit::read(&g.text(&pieces, 12), "2b 1>3 4iu", "* c o rd");
+            let start = e.all.clone();
+            for _ in 0..g.below(40) {
+                let at = g.below(e.units().len() + 2);
+                let reach = *g.pick(&[Reach::Character, Reach::Word]);
+                let back = g.one_in(2);
+                match g.below(20) {
+                    0 | 1 => e.go(at, back),
+                    2 => e.left(reach, back),
+                    3 => e.right(reach, back),
+                    4 => e.select_word(at),
+                    5 => e.select_line(at),
+                    6 => e.select_all(),
+                    7 | 8 => drop(e.undo()),
+                    9 => drop(e.redo()),
+                    10 => g.text(&pieces, 3).encode_utf16().for_each(|u| {
+                        if u >= 0x20 || u == LF {
+                            e.write(u);
+                        }
+                    }),
+                    11 => e.insert(&g.text(&pieces, 4)),
+                    12 => {
+                        if let Some(p) = e.selected() {
+                            e.go(at, false);
+                            e.insert_piece(&p);
+                        }
+                    }
+                    13 | 14 => drop(e.delete(back, reach)),
+                    15 => drop(e.toggle(g.pick(&FLAGS).0)),
+                    16 => drop(e.grow(if back { 1 } else { -1 })),
+                    17 => e.set_list(e.line().list.next()),
+                    18 => e.tick(g.below(5)),
+                    _ => e.set_space(g.below(3) as u8),
+                }
+                let n = e.units().len();
+                assert_eq!(e.looks().len(), n);
+                let ends = e.units().iter().filter(|u| **u == LF).count();
+                assert_eq!(e.lines().len(), ends + 1);
+                assert!(e.caret <= n && e.anchor <= n);
+                assert!(!e.units().get(e.caret).is_some_and(|u| is_low(*u)) || e.caret == 0);
+                shown(e.units(), e.looks());
+                for (a, b) in links(e.units()) {
+                    assert!(a < b && b <= n);
+                }
+                for l in 0..e.lines().len() {
+                    e.marker(l);
+                }
+                let again = Edit::read(&e.text(), &e.looks_text(), &e.lines_text());
+                assert!(again.all == e.all, "{seed} {:?}", e.text());
+            }
+            while e.undo() {}
+            assert!(e.all == start, "{seed}");
+        }
     }
 }

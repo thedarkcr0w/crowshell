@@ -364,4 +364,30 @@ mod tests {
             eprintln!("{r:?}");
         }
     }
+
+    /// Whatever lies in another program's memory.
+    #[test]
+    fn damaged_memory_does_no_harm() {
+        let mut hw = vec![0u8; 44 + 264 + 316 * 2];
+        put(&mut hw, 0, b"HWiS");
+        for (at, v) in [(20, 44), (24, 264), (28, 1), (32, 308), (36, 316), (40, 2)] {
+            u(&mut hw, at, v);
+        }
+        let mut ab = vec![0u8; 32 + 2 * 1324];
+        for (at, v) in [(0, 0x4D41_484D), (8, 32), (12, 2), (16, 1324)] {
+            u(&mut ab, at, v);
+        }
+        let mut ct = vec![0u8; 4096];
+        u(&mut ct, 1536, 2);
+        u(&mut ct, 1540, 1);
+        let aida = b"<temp><id>TCPU</id><label>CPU</label><value>38</value></temp>";
+        crate::fuzz::feed(800, &[&hw, &ab, &ct, aida], |b| {
+            let _ = (
+                parse_hwinfo(b),
+                parse_afterburner(b),
+                parse_coretemp(b),
+                parse_aida(b),
+            );
+        });
+    }
 }

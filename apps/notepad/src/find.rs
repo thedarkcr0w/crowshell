@@ -345,6 +345,8 @@ pub struct Regex {
 struct Parser<'a> {
     it: std::iter::Peekable<std::str::Chars<'a>>,
     groups: usize,
+    /// Groups and repeats within others: each takes stack.
+    depth: usize,
 }
 
 const DIGIT: &[(char, char)] = &[('0', '9')];
@@ -358,6 +360,14 @@ const WORD: &[(char, char)] = &[
 ];
 
 impl Parser<'_> {
+    fn deeper(&mut self) -> Result<(), &'static str> {
+        self.depth += 1;
+        if self.depth > 100 {
+            return Err("The pattern is too long");
+        }
+        Ok(())
+    }
+
     fn alt(&mut self) -> Result<Node, &'static str> {
         let mut v = vec![self.seq()?];
         while self.it.next_if_eq(&'|').is_some() {
@@ -416,7 +426,10 @@ impl Parser<'_> {
         self.it.next();
         let greedy = self.it.next_if_eq(&'?').is_none();
         let n = Node::Repeat(Box::new(n), min, max, greedy);
-        self.repeat(n)
+        self.deeper()?;
+        let n = self.repeat(n)?;
+        self.depth -= 1;
+        Ok(n)
     }
 
     fn atom(&mut self) -> Result<Node, &'static str> {
@@ -435,7 +448,9 @@ impl Parser<'_> {
                     self.groups += 1;
                     group = Some(self.groups);
                 }
+                self.deeper()?;
                 let n = self.alt()?;
+                self.depth -= 1;
                 if self.it.next() != Some(')') {
                     return Err("A ) is missing");
                 }
@@ -523,6 +538,7 @@ impl Regex {
         let mut p = Parser {
             it: pattern.chars().peekable(),
             groups: 0,
+            depth: 0,
         };
         let n = p.alt()?;
         if p.it.next().is_some() {
@@ -534,14 +550,16 @@ impl Regex {
             case,
         };
         x.ops.push(Op::Save(0));
-        x.compile(&n)?;
+        x.compile(&n, &mut 0)?;
         x.ops.push(Op::Save(1));
         x.ops.push(Op::Match);
         Ok(x)
     }
 
-    fn compile(&mut self, n: &Node) -> Result<(), &'static str> {
-        if self.ops.len() > 20_000 {
+    fn compile(&mut self, n: &Node, steps: &mut usize) -> Result<(), &'static str> {
+        // Nothing, a thousand times a thousand times, is also much.
+        *steps += 1;
+        if self.ops.len() > 20_000 || *steps > 100_000 {
             return Err("The pattern is too long");
         }
         let fold = |c: char| if self.case { c } else { lower(c) };
@@ -554,24 +572,24 @@ impl Regex {
             Node::Edge(b) => self.ops.push(Op::Edge(*b)),
             Node::Group(n, g) => {
                 self.ops.push(Op::Save(2 * g));
-                self.compile(n)?;
+                self.compile(n, steps)?;
                 self.ops.push(Op::Save(2 * g + 1));
             }
             Node::Seq(v) => {
                 for n in v {
-                    self.compile(n)?;
+                    self.compile(n, steps)?;
                 }
             }
             Node::Alt(v) => {
                 let mut jumps = Vec::new();
                 for (i, n) in v.iter().enumerate() {
                     if i + 1 == v.len() {
-                        self.compile(n)?;
+                        self.compile(n, steps)?;
                         break;
                     }
                     let split = self.ops.len();
                     self.ops.push(Op::Jump(0));
-                    self.compile(n)?;
+                    self.compile(n, steps)?;
                     jumps.push(self.ops.len());
                     self.ops.push(Op::Jump(0));
                     self.ops[split] = Op::Split(split + 1, self.ops.len());
@@ -582,7 +600,7 @@ impl Regex {
             }
             Node::Repeat(n, min, max, greedy) => {
                 for _ in 0..*min {
-                    self.compile(n)?;
+                    self.compile(n, steps)?;
                 }
                 let order = |a, b| {
                     if *greedy {
@@ -595,7 +613,7 @@ impl Regex {
                     None => {
                         let split = self.ops.len();
                         self.ops.push(Op::Jump(0));
-                        self.compile(n)?;
+                        self.compile(n, steps)?;
                         self.ops.push(Op::Jump(split));
                         self.ops[split] = order(split + 1, self.ops.len());
                     }
@@ -604,7 +622,7 @@ impl Regex {
                         for _ in *min..*max {
                             splits.push(self.ops.len());
                             self.ops.push(Op::Jump(0));
-                            self.compile(n)?;
+                            self.compile(n, steps)?;
                         }
                         for s in splits {
                             self.ops[s] = order(s + 1, self.ops.len());
@@ -625,6 +643,13 @@ impl Regex {
             seen: Vec<u32>,
             round: u32,
             list: Vec<(usize, Slots)>,
+            /// What [`Run::add`] has yet to do, the next last.
+            to_do: Vec<Do>,
+        }
+        enum Do {
+            Follow(usize),
+            /// A slot is again what it was.
+            Back(usize, usize),
         }
         impl Run<'_> {
             /// Follows a thread up to where it needs a character.
@@ -636,30 +661,47 @@ impl Regex {
                 next: Option<char>,
                 slots: &mut Slots,
             ) {
-                if self.seen[pc] == self.round {
-                    return;
-                }
-                self.seen[pc] = self.round;
                 let x = self.x;
-                let go = match &x.ops[pc] {
-                    Op::Jump(to) => return self.add(*to, at, prev, next, slots),
-                    Op::Split(a, b) => {
-                        self.add(*a, at, prev, next, slots);
-                        return self.add(*b, at, prev, next, slots);
+                self.to_do.push(Do::Follow(pc));
+                while let Some(what) = self.to_do.pop() {
+                    let pc = match what {
+                        Do::Follow(pc) => pc,
+                        Do::Back(i, old) => {
+                            slots[i] = old;
+                            continue;
+                        }
+                    };
+                    if self.seen[pc] == self.round {
+                        continue;
                     }
-                    Op::Save(i) => {
-                        let old = std::mem::replace(&mut slots[*i], at);
-                        self.add(pc + 1, at, prev, next, slots);
-                        slots[*i] = old;
-                        return;
+                    self.seen[pc] = self.round;
+                    let go = match &x.ops[pc] {
+                        Op::Jump(to) => {
+                            self.to_do.push(Do::Follow(*to));
+                            false
+                        }
+                        Op::Split(a, b) => {
+                            self.to_do.extend([Do::Follow(*b), Do::Follow(*a)]);
+                            false
+                        }
+                        Op::Save(i) => {
+                            let old = std::mem::replace(&mut slots[*i], at);
+                            self.to_do.push(Do::Back(*i, old));
+                            true
+                        }
+                        Op::Start => prev.is_none(),
+                        Op::End => next.is_none(),
+                        Op::Edge(b) => {
+                            (prev.is_some_and(is_word) != next.is_some_and(is_word)) == *b
+                        }
+                        _ => {
+                            self.list.push((pc, slots.clone()));
+                            false
+                        }
+                    };
+                    if go {
+                        self.to_do.push(Do::Follow(pc + 1));
                     }
-                    Op::Start => prev.is_none(),
-                    Op::End => next.is_none(),
-                    Op::Edge(b) => (prev.is_some_and(is_word) != next.is_some_and(is_word)) == *b,
-                    _ => return self.list.push((pc, slots.clone())),
-                };
-                if go {
-                    self.add(pc + 1, at, prev, next, slots);
                 }
             }
         }
@@ -668,6 +710,7 @@ impl Regex {
             seen: vec![0; self.ops.len()],
             round: 0,
             list: Vec::new(),
+            to_do: Vec::new(),
         };
         let mut best: Option<Slots> = None;
         let mut prev = s[..from].chars().next_back();
@@ -834,5 +877,93 @@ mod tests {
             true
         });
         assert_eq!(n, 6);
+    }
+
+    /// Any pattern, for any text: no more than the line's length times the pattern's.
+    #[test]
+    fn odd_patterns_do_no_harm() {
+        use crate::fuzz::{Rng, rounds};
+        let pieces = [
+            "a", "b", "é", "İ", ".", "*", "+", "?", "{2,3}", "{0}", "{1000}", "{0,}", "(", ")",
+            "(?:", "|", "[", "]", "^", "$", r"\b", r"\B", r"\d", r"\W", r"\", "-", "[^a-c]", "x?",
+        ];
+        for seed in 0..rounds(400) {
+            let mut g = Rng::new(seed);
+            let p = g.text(&pieces, 10);
+            let how = ["", "c", "w", "r", "rc", "rw"][g.below(6)];
+            let f = Finder::new(&Query {
+                text: p.clone(),
+                case: how.contains('c'),
+                word: how.contains('w'),
+                regex: how.contains('r'),
+            });
+            let Ok(f) = f else { continue };
+            let s = g.text(&["a", "b", "ab", "É", "i", " ", "\n", "\r\n", "x-1"], 30);
+            let t = Text::from(s.as_str());
+            let mut n = 0;
+            let mut end = 0;
+            f.each(&t, &AtomicU64::new(0), 0, |r| {
+                assert!(r.start >= end && r.end > r.start && s.get(r.clone()).is_some());
+                (n, end) = (n + 1, r.end);
+                true
+            });
+            assert_eq!(
+                search(
+                    &f,
+                    &t,
+                    g.below(s.len() + 1),
+                    n % 2 == 0,
+                    &AtomicU64::new(0),
+                    0
+                )
+                .total,
+                n
+            );
+            let (_, m) = replace_all(&f, &t, r"<$0$1\n$$");
+            assert_eq!(n, m, "{p} {s}");
+            if how.contains('r') {
+                // What is replaced by itself stays.
+                let (same, _) = replace_all(&f, &t, "$0");
+                assert_eq!(same.slice(0..same.len()), s, "{p}");
+            }
+        }
+    }
+
+    /// As long as anyone can paste one, on as little stack as a window has.
+    #[test]
+    fn long_patterns_do_no_harm() {
+        let small = std::thread::Builder::new().stack_size(512 * 1024);
+        let go = small.spawn(|| {
+            for (p, n) in [
+                ("(", 50_000),
+                ("(?:", 50_000),
+                ("a?", 9_000),
+                ("a??", 9_000),
+                ("a*", 9_000),
+                ("a|", 9_000),
+                ("(", 90),
+                ("()", 6_000),
+                ("{0,1}", 9_000),
+                ("*", 9_000),
+                (r"\b", 9_000),
+                ("(?:){1000}", 1),
+                ("{1000}", 9),
+            ] {
+                for start in ["", "a", "(?:)", "[a"] {
+                    let text = format!("{start}{}", p.repeat(n));
+                    let q = |text: String| {
+                        Finder::new(&Query {
+                            text,
+                            regex: true,
+                            ..Query::default()
+                        })
+                    };
+                    if let Ok(f) = q(text) {
+                        f.all("a b aa");
+                    }
+                }
+            }
+        });
+        go.unwrap().join().unwrap();
     }
 }

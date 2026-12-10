@@ -1316,7 +1316,7 @@ impl FansPage {
             c.line((x, p.y), (x, p.bottom()), TEXT.with_alpha(0.35), 1.0);
             c.fill_ellipse(x, y, 4.0, 4.0, TEXT);
             let text = format!("{t:.0} °C: {:.0} %", curve.at(t));
-            let left = (x - 60.0).clamp(p.x, p.right() - 120.0);
+            let left = (x - 60.0).clamp(p.x, (p.right() - 120.0).max(p.x));
             let at = Rect::new(left, room.y + 3.0, 120.0, 18.0);
             c.text(&utf16(&text), &self.center, at, TEXT);
         }
@@ -1337,7 +1337,7 @@ impl FansPage {
                     false => format!("{t} °C: {v} %"),
                 };
                 let above = if y - p.y < 34.0 { 12.0 } else { -30.0 };
-                let left = (x - 70.0).clamp(p.x, p.right() - 140.0);
+                let left = (x - 70.0).clamp(p.x, (p.right() - 140.0).max(p.x));
                 let at = Rect::new(left, y + above, 140.0, 20.0);
                 c.text(&utf16(&text), &self.center, at, TEXT);
             }

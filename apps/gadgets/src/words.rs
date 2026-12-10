@@ -174,8 +174,7 @@ impl Words {
         let today = (t.year(), t.month(), t.day());
         let usual = format!("{}-01-01", t.year() + 1);
         let date = o.get("date").unwrap_or(&usual);
-        // One that is over counts up.
-        let found = month::coming(date, (1900, 1, 1)).into_iter().next();
+        let found = day_of(date, today);
         let name = match (o.get("text"), o.get("date")) {
             (Some(s), _) => s.to_string(),
             (None, None) => (t.year() + 1).to_string(),
@@ -360,9 +359,26 @@ impl Gadget for Words {
     }
 }
 
+/// The day that is counted to: the next one, and of a day that is over, since when.
+fn day_of(date: &str, today: (u16, u16, u16)) -> Option<((u16, u16, u16), String)> {
+    let first = |from| month::coming(date, from).into_iter().next();
+    first(today).or_else(|| first((1900, 1, 1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_to_the_next_one() {
+        let day = |s| day_of(s, (2026, 12, 10)).map(|d| d.0);
+        assert_eq!(day("12-24"), Some((2026, 12, 24)));
+        assert_eq!(day("12-01"), Some((2027, 12, 1)));
+        assert_eq!(day("2027-05-01"), Some((2027, 5, 1)));
+        // One that is over counts up.
+        assert_eq!(day("2020-05-01"), Some((2020, 5, 1)));
+        assert_eq!(day("soon"), None);
+    }
 
     #[test]
     fn says_what_fits_the_hour() {

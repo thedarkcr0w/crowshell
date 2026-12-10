@@ -96,6 +96,9 @@ mod facts;
 mod fileops;
 #[cfg(test)]
 mod fingers;
+#[cfg(test)]
+#[path = "../../../build/fuzz.rs"]
+mod fuzz;
 mod goto;
 mod groups;
 mod held;

@@ -325,4 +325,28 @@ mod tests {
         }
         let _ = std::fs::remove_file(&p);
     }
+
+    /// Any bytes are some text, and text saved and read again is the same.
+    #[test]
+    fn any_file_comes_back() {
+        use crate::fuzz::{Rng, rounds};
+        for seed in 0..rounds(2000) {
+            let mut g = Rng::new(seed);
+            let b = match g.below(3) {
+                0 => g.bytes(40),
+                1 => g
+                    .text(&["a", "é", "\r\n", "\n", "\r", "日"], 12)
+                    .into_bytes(),
+                _ => g.damaged(b"\xFF\xFEa\0\r\0\n\0=\xD8\0\xDEb\0"),
+            };
+            let (t, enc, eol) = decode(b.clone());
+            let mut out = Vec::new();
+            if write(&t, enc, eol, &mut out).is_err() {
+                assert_eq!(enc, Encoding::Ansi);
+                continue;
+            }
+            let (t2, _, _) = decode(out);
+            assert_eq!(all(&t2), all(&t), "{seed} {b:x?}");
+        }
+    }
 }

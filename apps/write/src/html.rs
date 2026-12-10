@@ -501,4 +501,65 @@ mod tests {
         let deep = "<ul><li>".repeat(2000) + "x";
         assert_eq!(all(&deep).len(), 1);
     }
+
+    /// Whatever is on the clipboard.
+    #[test]
+    fn nonsense_does_no_harm() {
+        use crate::fuzz::{Rng, rounds};
+        let pieces = [
+            "<b>",
+            "</b>",
+            "<i>",
+            "</i>",
+            "<p>",
+            "</p>",
+            "<ul>",
+            "<ol>",
+            "<li>",
+            "</ul>",
+            "</li>",
+            "<br>",
+            "<pre>",
+            "</pre>",
+            "<td>",
+            "</td>",
+            "<h1>",
+            "</h1>",
+            "<div style='",
+            "'>",
+            ">",
+            "font-weight:600;",
+            "white-space:pre",
+            "display:none",
+            "<!--",
+            "-->",
+            "&",
+            "&amp;",
+            "&#x1F600;",
+            "&#13;",
+            ";",
+            "word",
+            " ",
+            "\n",
+            "\r",
+            "\u{A0}",
+            "<style>",
+            "</style>",
+            "<!--StartFragment-->",
+            "<!--EndFragment-->",
+            "Version:0.9",
+            "<",
+            "/",
+            "=",
+        ];
+        for seed in 0..rounds(1000) {
+            let mut g = Rng::new(seed);
+            let s = g.text(&pieces, 40);
+            for p in all(&g.damage_text(&s)).iter().chain(&all(&s)) {
+                let long: usize = p.spans.iter().map(|s| s.len).sum();
+                assert_eq!(long, p.text.len(), "{s}");
+                assert!(!p.text.contains('\n'), "{s}");
+            }
+        }
+    }
 }

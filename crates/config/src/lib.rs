@@ -11,6 +11,9 @@
 
 pub mod colors;
 mod file;
+#[cfg(test)]
+#[path = "../../../build/fuzz.rs"]
+mod fuzz;
 pub mod magnifier;
 pub mod power;
 pub mod saver;
@@ -50,7 +53,7 @@ impl NightSchedule {
         let time = |t: &str| {
             let (h, m) = t.trim().split_once(':')?;
             let (h, m) = (h.parse::<u16>().ok()?, m.parse::<u16>().ok()?);
-            (h < 24 && m < 60).then_some(h * 60 + m)
+            (h < 24 && m < 60).then(|| h * 60 + m)
         };
         let (from, to) = v.split_once('-')?;
         Some(Self((time(from)?, time(to)?)))
@@ -1344,5 +1347,56 @@ dock.style = pill
         let (s, problems) = Settings::parse("dock.tooltips = maybe\ngarbage\n");
         assert!(s.tooltips);
         assert_eq!(problems.len(), 2);
+    }
+}
+
+/// Damaged files are read as far as they make sense, and what was read is what is written.
+#[cfg(test)]
+mod damaged {
+    use super::fuzz::{Rng, rounds};
+    use super::*;
+    use std::fmt::Debug;
+
+    fn all<T: PartialEq + Debug>(
+        samples: &[&str],
+        read: impl Fn(&str) -> T,
+        write: impl Fn(&T) -> String,
+    ) {
+        for seed in 0..rounds(150) {
+            let mut g = Rng::new(seed);
+            let text = {
+                let s = *g.pick(samples);
+                g.damage_text(s)
+            };
+            let a = read(&write(&read(&text)));
+            let b = read(&write(&a));
+            let (one, two) = (write(&a), write(&b));
+            let odd = one.lines().zip(two.lines()).find(|(a, b)| a != b);
+            assert!(a == b, "{seed}: {odd:?} {} {}", one.len(), two.len());
+        }
+    }
+
+    #[test]
+    fn files_are_read_and_written_the_same() {
+        let usual = Settings::default().to_text();
+        let more = "dock.edge = left\ndock.size = large\nclock.zones = Tokyo|Tokyo Standard Time; \
+                    NY|Eastern\nnotify.quiet_hours = 22:00-07:00\nnotify.loud_apps = A; B\n\
+                    display.colors = A#1&2|120|-5|90|100|95|80\ntheme = Aero\naccent = #102030\n\
+                    wallpaper.folders = C:\\a | D:\\b\ndesktops.everywhere = C:\\x.exe\n\
+                    quick.tiles = wifi; vpn\npower.battery = x\npower.games = a.exe\n\
+                    bar.numbers = cpu\nbar.cards = clock, date\nbar.clock_time = HH:mm:ss\n";
+        all(&[&usual, more], |t| Settings::parse(t).0, Settings::to_text);
+        let mut t = terminal::Terminal::default();
+        t.schemes = terminal::Scheme::built_in();
+        let text = t.to_text() + "[profile cmd]\ncommand = cmd\n[else]\na = b\nc\n";
+        all(&[&text], terminal::Terminal::parse, |t| t.to_text());
+        let text = saver::Saver::default().to_text();
+        all(&[&text], saver::Saver::parse, |t| t.to_text());
+        let text = magnifier::Magnifier::default().to_text();
+        all(&[&text], magnifier::Magnifier::parse, |t| t.to_text());
+        let text = colors::Colors::default().to_text() + "past = #102030 #405060\n";
+        all(&[&text], colors::Colors::parse, |t| t.to_text());
+        let text = "A = 0,0,2500,10000; 2500,0,7500,5000\nB = 0,0,10000,5000\n";
+        all(&[text], zones::Zones::parse, |t| t.to_text());
     }
 }

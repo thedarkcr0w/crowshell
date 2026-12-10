@@ -363,4 +363,18 @@ mod tests {
             println!("{id}: {:?}", names.collect::<Vec<_>>());
         }
     }
+
+    /// Whatever is in such a file.
+    #[test]
+    fn damaged_lists_do_no_harm() {
+        let mut f = u32s(&[2, 2, 0, 2, 2]);
+        f.extend([link(b'n'), link(b'-')].concat());
+        f.extend(u32s(&[FOOTER, 0]));
+        f.extend(3u16.to_le_bytes());
+        f.extend("Top".encode_utf16().flat_map(u16::to_le_bytes));
+        f.extend(u32s(&[1]));
+        f.extend(link(b't'));
+        f.extend(u32s(&[FOOTER]));
+        crate::fuzz::feed(800, &[&f], |b| drop(parse(b, four)));
+    }
 }

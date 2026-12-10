@@ -476,4 +476,13 @@ mod tests {
             }
         }
     }
+
+    /// Whatever a drive says.
+    #[test]
+    fn damaged_logs_do_no_harm() {
+        crate::fuzz::feed(800, &[&[1; 512], &[0xFF; 40], &[0; 300]], |b| {
+            let _ = (parse_temperatures(b), parse_health(b));
+            parse_attributes(b, &b[b.len() / 2..]);
+        });
+    }
 }

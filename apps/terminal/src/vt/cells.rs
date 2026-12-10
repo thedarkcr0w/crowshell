@@ -131,6 +131,11 @@ impl Line {
         &self.text
     }
 
+    /// How its cells look, one for each run of those that look alike.
+    pub fn attrs(&self) -> impl Iterator<Item = Attr> {
+        self.runs.iter().map(|r| r.1.attr)
+    }
+
     /// What is in its first cell besides the character.
     pub fn marks(&self) -> u8 {
         self.runs.first().map_or(0, |r| r.1.bits & MARKS)

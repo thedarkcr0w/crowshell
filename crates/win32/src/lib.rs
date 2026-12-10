@@ -7,6 +7,9 @@
 //! - Objects that belong to a UI thread are `!Send`; that is deliberate.
 
 #[macro_use]
+#[cfg(test)]
+#[path = "../../../build/fuzz.rs"]
+mod fuzz;
 pub mod say;
 
 pub mod access;

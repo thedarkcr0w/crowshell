@@ -224,14 +224,13 @@ fn cmp_items(a: &Item, b: &Item, sort: Sort, descending: bool) -> core::cmp::Ord
             .cmp(&b.pids.len())
             .then(a.pids.first().cmp(&b.pids.first())),
         Sort::Status => a.status.cmp(&b.status),
-        Sort::Cpu => f(a.cpu).partial_cmp(&f(b.cpu)).unwrap_or(Equal),
+        Sort::Cpu => f(a.cpu).total_cmp(&f(b.cpu)),
         Sort::Memory => a.private.unwrap_or(0).cmp(&b.private.unwrap_or(0)),
         Sort::Disk => a
             .io_rate
             .unwrap_or(-1.0)
-            .partial_cmp(&b.io_rate.unwrap_or(-1.0))
-            .unwrap_or(Equal),
-        Sort::Gpu => f(a.gpu).partial_cmp(&f(b.gpu)).unwrap_or(Equal),
+            .total_cmp(&b.io_rate.unwrap_or(-1.0)),
+        Sort::Gpu => f(a.gpu).total_cmp(&f(b.gpu)),
         Sort::Threads => a.threads.cmp(&b.threads),
         Sort::Handles => a.handles.unwrap_or(0).cmp(&b.handles.unwrap_or(0)),
         Sort::Publisher => text(&a.publisher, &b.publisher),

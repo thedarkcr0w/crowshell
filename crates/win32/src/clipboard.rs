@@ -399,7 +399,7 @@ pub(crate) fn parse_hdrop(b: &[u8]) -> Vec<std::path::PathBuf> {
     } else {
         list.split(|&c| c == 0)
             .take_while(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .map(|s| crate::codepage::decode(crate::codepage::ansi(), s))
             .collect()
     };
     names.into_iter().map(std::path::PathBuf::from).collect()

@@ -280,4 +280,16 @@ mod tests {
             eprintln!("{d:?}");
         }
     }
+
+    /// Whatever a monitor says.
+    #[test]
+    fn a_damaged_edid_does_no_harm() {
+        let mut b = vec![0u8; 256];
+        b[..8].copy_from_slice(&[0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0]);
+        b[57] = 0xFC;
+        b[59..62].copy_from_slice(b"TV ");
+        (b[75], b[77], b[78]) = (0xFD, 48, 144);
+        b[128..136].copy_from_slice(&[2, 3, 20, 0, 0xE3, 6, 4, 1]);
+        crate::fuzz::feed(800, &[&b], |b| drop(parse_edid(b)));
+    }
 }

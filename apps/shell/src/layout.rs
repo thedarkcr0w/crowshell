@@ -850,4 +850,112 @@ mod tests {
         assert_eq!(full.apps.len(), 9);
         assert!(full.apps.iter().all(|r| r.w == TILE) && full.len <= 1000.0);
     }
+
+    /// Whatever is on the dock and however little room there is: nothing lies on anything.
+    #[test]
+    fn any_dock_is_laid_out() {
+        use crate::fuzz::{Rng, rounds};
+        for seed in 0..rounds(500) {
+            let mut g = Rng::new(seed);
+            let mut some = |n: usize| {
+                if g.one_in(3) {
+                    0.0
+                } else {
+                    20.0 + g.below(n) as f32
+                }
+            };
+            let mut p = Parts {
+                media: some(200),
+                pc: some(150),
+                volume: some(80),
+                date: some(100),
+                clock: some(120),
+                search: some(200),
+                ..Parts::default()
+            };
+            let extra = [
+                Card::Batteries,
+                Card::Speed,
+                Card::Locks,
+                Card::Focus,
+                Card::Uptime,
+            ];
+            p.extra = extra.iter().map(|c| (*c, some(80))).collect();
+            let n = g.below(40);
+            p.apps = (0..n)
+                .map(|_| {
+                    let short = TILE + g.below(30) as f32;
+                    (short, short + g.below(150) as f32)
+                })
+                .collect();
+            p.tray_icons = g.below(8);
+            p.language = g.one_in(2);
+            p.hdr = [None, Some(true), Some(false)][g.below(3)];
+            p.desktop = g.one_in(2);
+            p.apart = g.below(10) as f32;
+            p.split = g.one_in(2).then(|| g.below(n + 2));
+            (p.no_start, p.no_tray) = (g.one_in(3), g.one_in(3));
+            (p.no_network, p.no_volume) = (g.one_in(3), g.one_in(3));
+            p.media_buttons = g.one_in(2);
+            if g.one_in(2) {
+                let mut order = Card::ALL.to_vec();
+                for i in 0..order.len() {
+                    let j = g.below(order.len());
+                    order.swap(i, j);
+                }
+                p.order = order;
+            }
+            let room = Room {
+                len: g.below(3000) as f32,
+                upright: g.one_in(3),
+                bar: g.one_in(2),
+                start: g.one_in(2),
+                other: false,
+            };
+            let l = Layout::new(&p, room);
+            let mut all = vec![l.start, l.search, l.sep, l.media, l.tray, l.language, l.pc];
+            all.extend([l.volume, l.hdr, l.date, l.clock]);
+            all.extend(l.apps.iter().chain(&l.tray_icons).copied());
+            all.extend(l.extra.iter().map(|e| e.1).chain(l.split));
+            all.retain(|r| r.w > 0.0);
+            let (w, h) = l.size();
+            let along = |r: &Rect| match room.upright {
+                true => (r.y, r.bottom()),
+                false => (r.x, r.right()),
+            };
+            all.sort_by(|a, b| along(a).0.total_cmp(&along(b).0));
+            for r in &all {
+                assert!(r.x >= 0.0 && r.y >= 0.0, "{seed} {r:?}");
+                assert!(
+                    r.right() <= w + 0.5 && r.bottom() <= h + 0.5,
+                    "{seed} {r:?} {w} {h}"
+                );
+            }
+            for two in all.windows(2) {
+                assert!(
+                    along(&two[0]).1 <= along(&two[1]).0 + 0.5,
+                    "{seed} {two:?} {p:?}"
+                );
+            }
+            // All there is room for is there, and takes no more.
+            let bare = Layout::new(
+                &Parts {
+                    apps: Vec::new(),
+                    ..p.clone()
+                },
+                room,
+            );
+            if !l.apps.is_empty() || bare.len <= room.len {
+                assert!(l.len <= room.len + 0.5, "{seed} {} {room:?}", l.len);
+            }
+            if Layout::fits(&p, room) {
+                assert_eq!(l.apps.len(), n, "{seed}");
+            }
+            for stop in l.stops() {
+                let r = l.rect_of(stop).unwrap();
+                let hit = l.hit(r.x + r.w / 2.0, r.y + r.h / 2.0);
+                assert!(hit.is_some(), "{seed} {stop:?}");
+            }
+        }
+    }
 }

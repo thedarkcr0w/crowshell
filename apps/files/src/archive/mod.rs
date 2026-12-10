@@ -1189,4 +1189,83 @@ mod tests {
         let r = i.rewrite(to, &|_| false, None, &[], &mut |_, _| true);
         assert!(matches!(r, Err(Fail::Other(_))));
     }
+
+    /// Damaged archives are read as far as they can be, or not at all.
+    #[test]
+    fn damaged_archives_do_no_harm() {
+        use crate::fuzz::{Rng, rounds};
+        let d = Temp::new("fuzz");
+        std::fs::write(d.0.join("a.txt"), "some text of no account ".repeat(20)).unwrap();
+        let zip = d.0.join("x.zip");
+        let mut w = zip::Writer::new(File::create(&zip).unwrap());
+        w.folder("ä/", 133_000_000_000_000_000).unwrap();
+        for name in ["ä/a.txt", "b", "c/d/e"] {
+            w.file(&d.0.join("a.txt"), name, &mut |_, _| true).unwrap();
+        }
+        w.finish(None).unwrap();
+        let mut tar = Vec::new();
+        for (kind, name, text) in [
+            (b'x', "pax", "17 path=a/\u{e4}.txt\n"),
+            (b'0', "a", "text"),
+            (b'L', "long", "a/long/name"),
+            (b'5', "folder/", ""),
+            (b'1', "same", ""),
+        ] {
+            let mut h = vec![0u8; 512];
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            h[124..136].copy_from_slice(format!("{:011o}\0", text.len()).as_bytes());
+            h[156] = kind;
+            h[257..263].copy_from_slice(b"ustar\0");
+            h.extend(text.bytes());
+            h.resize(h.len().next_multiple_of(512), 0);
+            tar.extend(h);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut gzip = vec![0x1F, 0x8B, 8, 8, 1, 2, 3, 4, 0, 0, b'n', 0];
+        gzip.extend(deflate::deflate(&tar, 0, true));
+        gzip.extend(zip::crc32(0, &tar).to_le_bytes());
+        gzip.extend((tar.len() as u32).to_le_bytes());
+        let good = [
+            ("x.zip", std::fs::read(&zip).unwrap()),
+            ("x.tar", tar),
+            ("x.gz", gzip),
+        ];
+        for seed in 0..rounds(40) {
+            let mut g = Rng::new(seed);
+            let (name, b) = g.pick(&good);
+            let p = d.0.join(name);
+            let mut b = b.clone();
+            if seed > 2 {
+                g.damage(&mut b);
+            }
+            std::fs::write(&p, &b).unwrap();
+            // (Not Windows' tar: that takes its time.)
+            if !is_zip(&p) && gz(&p).is_none() && tar::own(&p).is_none() {
+                assert!(seed > 2);
+                continue;
+            }
+            let Ok(i) = Index::read(&p) else {
+                assert!(seed > 2, "{name}");
+                continue;
+            };
+            for inner in ["", "ä", "c", "c\\d"] {
+                for e in i.list(inner).unwrap_or_default() {
+                    assert!(e.path.starts_with(&p));
+                }
+                i.find(inner, &["a".into()], 10);
+            }
+            let to = d.0.join("to");
+            let _ = std::fs::remove_dir_all(&to);
+            let _ = std::fs::create_dir(&to);
+            let mut bytes = 0;
+            let mut on = |n: u64, p: &Path| {
+                bytes += n;
+                assert!(p.components().all(|c| c.as_os_str() != ".."));
+                bytes < 1 << 20
+            };
+            if i.amount(&[]).1 < 1 << 24 {
+                let _ = i.unpack(&[], "", &to, None, &mut on);
+            }
+        }
+    }
 }

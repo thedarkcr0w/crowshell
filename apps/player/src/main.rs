@@ -39,7 +39,6 @@ mod stretch;
 mod subtitles;
 mod visual;
 
-use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
@@ -588,7 +587,7 @@ impl Player {
                     Column::Title => text(&a.title, &b.title),
                     Column::Artist => text(a.by(), b.by()).then_with(|| text(&a.album, &b.album)),
                     Column::Album => text(&a.album, &b.album).then_with(|| library::in_album(a, b)),
-                    Column::Time => a.seconds.partial_cmp(&b.seconds).unwrap_or(Ordering::Equal),
+                    Column::Time => a.seconds.total_cmp(&b.seconds),
                 };
                 if down { o.reverse() } else { o }
             });

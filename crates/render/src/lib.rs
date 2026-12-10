@@ -24,6 +24,9 @@ mod edited;
 mod ellipsis;
 mod fontfile;
 mod fonts;
+#[cfg(test)]
+#[path = "../../../build/fuzz.rs"]
+mod fuzz;
 mod gauge;
 pub mod glass;
 mod image;

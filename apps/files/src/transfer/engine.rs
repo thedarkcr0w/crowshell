@@ -2793,4 +2793,151 @@ mod tests {
         assert_eq!(n("v1.2", true, false), "v1.2 (2)");
         assert_eq!(n(".gitignore", false, false), ".gitignore (2)");
     }
+
+    /// Answers anything, and notes what may be gone by that.
+    struct Wild {
+        g: crate::fuzz::Rng,
+        may_go: std::collections::HashSet<Vec<u8>>,
+        /// Stops once in so many times.
+        stops: usize,
+        said: Vec<String>,
+    }
+
+    impl Judge for Wild {
+        fn ask(&mut self, q: Question) -> Answer {
+            if self.stops < 100 && self.g.one_in(8) {
+                return Answer::Stop;
+            }
+            let Question::Clashes(all) = q else {
+                self.said.push(format!("{q:?}"));
+                return [Answer::Skip, Answer::SkipAll][self.g.below(2)].clone();
+            };
+            let choose = |c: &Clash| match self.g.below(3) {
+                0 if c.can_replace() => Choice::Replace,
+                1 => Choice::Skip,
+                _ => Choice::Both,
+            };
+            let choices: Vec<Choice> = all.iter().map(choose).collect();
+            for (c, choice) in all.iter().zip(&choices) {
+                self.said.push(format!("{choice:?} {:?}", c.there.path));
+                if *choice == Choice::Replace {
+                    // What is there, and whatever else is to go there.
+                    let there = c.there.path.to_string_lossy().to_lowercase();
+                    self.may_go.extend(std::fs::read(&c.there.path));
+                    let same = |o: &&Clash| o.there.path.to_string_lossy().to_lowercase() == there;
+                    for o in all.iter().filter(same) {
+                        self.may_go.extend(std::fs::read(&o.new.path));
+                    }
+                }
+            }
+            Answer::Choices(choices)
+        }
+
+        fn heard(&mut self, _: &Progress) -> bool {
+            !self.g.one_in(self.stops)
+        }
+    }
+
+    /// Anything copied and moved anywhere: no file is lost, or half, or changed, unless it was
+    /// to be replaced.
+    #[test]
+    fn nothing_is_ever_lost() {
+        use crate::fuzz::{Rng, rounds};
+        use std::collections::{BTreeMap, HashSet};
+        fn tree(d: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>, dirs: &mut Vec<PathBuf>) {
+            dirs.push(d.to_path_buf());
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                match e.file_type().unwrap().is_dir() {
+                    true => tree(&e.path(), files, dirs),
+                    false => drop(files.insert(e.path(), std::fs::read(e.path()).unwrap())),
+                }
+            }
+        }
+        let names = [
+            "a",
+            "b.txt",
+            "B.TXT",
+            "c",
+            "c - Copy",
+            "ä ö.txt",
+            "x.tar.gz",
+            "b (2).txt",
+        ];
+        for seed in 0..rounds(6) {
+            let t = Temp::new("wild");
+            let mut g = Rng::new(seed);
+            let mut made = vec![t.0.clone()];
+            for id in 0..5 + g.below(25) {
+                let p = g.pick(&made).join(g.pick(&names));
+                if p.exists() {
+                } else if g.one_in(3) {
+                    std::fs::create_dir(&p).unwrap();
+                    made.push(p);
+                } else {
+                    let size = *g.pick(&[0, 0, 3, 70_000, 1_100_000]);
+                    let mut text = format!("{seed} {id} ").into_bytes();
+                    text.resize(text.len() + size, b'x');
+                    std::fs::write(&p, text).unwrap();
+                    if g.one_in(6) {
+                        fileinfo::set_attributes(&p, fileinfo::READ_ONLY, 0).unwrap();
+                    }
+                }
+            }
+            let mut log = Vec::new();
+            for _ in 0..4 {
+                let (mut before, mut dirs) = (BTreeMap::new(), Vec::new());
+                tree(&t.0, &mut before, &mut dirs);
+                let mut all: Vec<PathBuf> = before.keys().cloned().collect();
+                all.extend(dirs[1..].iter().cloned());
+                let items: Vec<PathBuf> =
+                    (0..1 + g.below(4)).map(|_| g.pick(&all).clone()).collect();
+                let dest = g.pick(&dirs).clone();
+                let what = *g.pick(&[What::Copy, What::Move]);
+                let by_copy = g.one_in(2);
+                let mut j = Wild {
+                    g: Rng::new(seed * 7 + log.len() as u64),
+                    may_go: HashSet::new(),
+                    stops: *g.pick(&[1_000_000_000, 1_000_000_000, 30]),
+                    said: Vec::new(),
+                };
+                let task = Task {
+                    what,
+                    items: items.clone(),
+                    dest: Some(dest.clone()),
+                };
+                let out = start(&task, &mut j, by_copy);
+                log.push(format!(
+                    "{what:?} {by_copy} {items:?} -> {dest:?} {:?} {out:?}",
+                    j.said
+                ));
+                let (mut after, mut dirs) = (BTreeMap::new(), Vec::new());
+                tree(&t.0, &mut after, &mut dirs);
+                let was: HashSet<&Vec<u8>> = before.values().collect();
+                let is: HashSet<&Vec<u8>> = after.values().collect();
+                for (p, c) in &before {
+                    let there = is.contains(c) || j.may_go.contains(c);
+                    assert!(there, "{seed}: {p:?} is gone\n{log:#?}");
+                    // What was copied is where it was.
+                    let stays = what == What::Copy && !j.may_go.contains(c);
+                    assert!(!stays || after.get(p) == Some(c), "{seed}: {p:?}\n{log:#?}");
+                }
+                for (p, c) in &after {
+                    assert!(was.contains(c), "{seed}: {p:?} is new\n{log:#?}");
+                    assert!(!p.ends_with(PART), "{seed}: {p:?}");
+                }
+                // All of it arrived.
+                if !out.stopped && out.skipped == 0 && j.said.is_empty() {
+                    for i in &items {
+                        for (p, c) in before.iter().filter(|(p, _)| p.starts_with(i)) {
+                            let n = |m: &BTreeMap<PathBuf, Vec<u8>>| {
+                                let below = m.iter().filter(|(p, _)| p.starts_with(&dest));
+                                below.filter(|(_, x)| *x == c).count()
+                            };
+                            assert!(n(&after) > 0, "{seed}: {p:?} isn't there\n{log:#?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
