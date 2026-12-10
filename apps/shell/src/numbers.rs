@@ -119,19 +119,15 @@ fn graph(c: &mut Canvas<'_>, r: Rect, values: &VecDeque<f32>, max: f32, color: C
     let step = r.w / (TRAIL - 1) as f32;
     let x0 = r.right() - step * values.len().saturating_sub(1) as f32;
     let y = |v: f32| r.bottom() - 1.0 - (v / max).clamp(0.0, 1.0) * (r.h - 2.0);
-    let mut last: Option<(f32, f32)> = None;
-    for (i, v) in values.iter().enumerate() {
-        let at = (x0 + i as f32 * step, y(*v));
-        if let Some(from) = last {
-            let top = from.1.min(at.1);
-            c.fill_rect(
-                Rect::new(from.0, top, step, r.bottom() - top),
-                color.with_alpha(0.14),
-            );
-            c.line(from, at, color, 1.4);
-        }
-        last = Some(at);
-    }
+    let points = values.iter().enumerate();
+    let mut points: Vec<(f32, f32)> = points.map(|(i, v)| (x0 + i as f32 * step, y(*v))).collect();
+    let Some((first, last)) = points.first().copied().zip(points.last().copied()) else {
+        return;
+    };
+    // Two shapes: a hundred small ones leave Direct2D with megabytes.
+    c.polyline(&points, color, 1.4);
+    points.extend([(last.0, r.bottom()), (first.0, r.bottom())]);
+    c.fill_polygon(&points, color.with_alpha(0.14));
 }
 
 impl Dock {

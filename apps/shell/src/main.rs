@@ -1671,10 +1671,7 @@ impl App {
         if self.jump_pick(id) || self.folder_pick(id) || self.trick_pick(win, id) {
             return;
         }
-        if self.eject_pick(win, id)
-            || self.desktop_pick(win, id)
-            || self.dock_menu_pick(win, id)
-        {
+        if self.eject_pick(win, id) || self.desktop_pick(win, id) || self.dock_menu_pick(win, id) {
             return;
         }
         if id == MI_EXPLORER {
