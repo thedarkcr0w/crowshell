@@ -4,8 +4,8 @@
 //! rest lives in memory and is gone when the dock exits. The clipboard reader skips what apps
 //! mark private (see `crow_win32::clipboard::read`).
 //!
-//! Pictures are kept compressed: the clipboard has them as plain pixels, 15 MB for a screenshot
-//! at 2560 x 1440, and thirty of those would be most of what the dock uses.
+//! Pictures are kept compressed, in temporary files only the dock can read (`crow_win32::spill`):
+//! the clipboard has them as plain pixels, 15 MB for a screenshot at 2560 x 1440.
 
 use std::hash::{DefaultHasher, Hasher};
 use std::rc::Rc;
@@ -15,6 +15,7 @@ use std::time::Instant;
 use crow_render::Pixels;
 use crow_win32::clipboard::Clip;
 use crow_win32::compress;
+use crow_win32::spill::Spilled;
 
 /// Unpinned items kept, unless the user says how many.
 const MAX: usize = 30;
@@ -29,11 +30,35 @@ pub enum Content {
         width: u32,
         height: u32,
         /// A small premultiplied copy for the list; `None` for bitmaps we cannot read.
-        thumb: Option<Rc<Pixels>>,
+        thumb: Option<Rc<Thumb>>,
     },
 }
 
-/// A copied picture's `CF_DIB` bytes.
+pub struct Thumb {
+    width: u32,
+    height: u32,
+    data: Arc<Picture>,
+}
+
+impl Thumb {
+    fn new(p: Pixels) -> Self {
+        Self {
+            width: p.width,
+            height: p.height,
+            data: Picture::new(p.data, 0),
+        }
+    }
+
+    pub fn pixels(&self) -> Option<Pixels> {
+        Some(Pixels {
+            width: self.width,
+            height: self.height,
+            data: self.data.bytes()?.to_vec(),
+        })
+    }
+}
+
+/// A copied picture's `CF_DIB` bytes, or a small copy's pixels.
 pub struct Picture {
     len: usize,
     hash: u64,
@@ -42,7 +67,9 @@ pub struct Picture {
 
 enum Stored {
     Plain(Arc<Vec<u8>>),
+    /// Compressed, in memory or in a file.
     Packed(Vec<u8>),
+    Away(Spilled),
 }
 
 /// Smaller pictures are not worth a thread.
@@ -71,7 +98,13 @@ impl Picture {
                     if let Some(packed) = compress::pack(&plain)
                         && let Ok(mut stored) = keep.stored.lock()
                     {
-                        *stored = Stored::Packed(packed);
+                        *stored = match Spilled::put(&packed) {
+                            Ok(away) => Stored::Away(away),
+                            Err(e) => {
+                                eprintln!("clipboard picture stays in memory: {e}");
+                                Stored::Packed(packed)
+                            }
+                        };
                     }
                 });
             if let Err(e) = spawned {
@@ -86,6 +119,10 @@ impl Picture {
         match &*self.stored.lock().ok()? {
             Stored::Plain(p) => Some(p.clone()),
             Stored::Packed(p) => compress::unpack(p, self.len).map(Arc::new),
+            Stored::Away(f) => {
+                let packed = f.get().inspect_err(|e| eprintln!("clipboard picture: {e}"));
+                compress::unpack(&packed.ok()?, self.len).map(Arc::new)
+            }
         }
     }
 
@@ -142,7 +179,8 @@ impl History {
             Clip::Text(t) => Content::Text(t),
             Clip::Dib(dib) => {
                 let (width, height) = dib_size(&dib).unwrap_or((0, 0));
-                let thumb = decode_dib(&dib, THUMB_W, THUMB_H).map(Rc::new);
+                let thumb = decode_dib(&dib, THUMB_W, THUMB_H);
+                let thumb = thumb.map(|p| Rc::new(Thumb::new(p)));
                 Content::Image {
                     dib: Picture::new(dib, picture_hash),
                     width,
@@ -428,6 +466,7 @@ mod tests {
         let packed = |p: &Picture| match &*p.stored.lock().unwrap() {
             Stored::Plain(_) => None,
             Stored::Packed(p) => Some(p.len()),
+            Stored::Away(f) => Some(f.len()),
         };
         let start = Instant::now();
         while packed(&kept).is_none() && start.elapsed().as_secs() < 10 {

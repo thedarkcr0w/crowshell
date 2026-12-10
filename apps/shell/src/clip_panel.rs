@@ -262,10 +262,7 @@ impl Panel {
             if let Some(s) = self.surface.take() {
                 s.put_away();
             }
-            self.thumbs.clear(); // made again from the history
-            // Thumbnails of items no longer in the history go.
-            let history = self.history.borrow();
-            self.thumbs.retain(|id, _| history.get(*id).is_some());
+            self.thumbs = HashMap::new(); // made again from the history
             if let Some(to) = self.reply_to {
                 to.post(CLOSED, 0, 0);
             }
@@ -298,7 +295,7 @@ impl Panel {
                 self.thumbs.entry(item.id).or_insert_with(|| {
                     thumb
                         .as_ref()
-                        .and_then(|p| self.renderer.image_from_pixels(p, 96.0).ok())
+                        .and_then(|t| self.renderer.image_from_pixels(&t.pixels()?, 96.0).ok())
                 });
             }
         }

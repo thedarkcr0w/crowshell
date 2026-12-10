@@ -5185,7 +5185,7 @@ enum Mode {
     Supervise(Way),
     Unshell,
     /// Seconds to idle, and how often to open and close every panel.
-    Measure(u32, usize),
+    Measure(u32, usize, usize),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -5217,7 +5217,8 @@ fn parse_args() -> Result<Mode, String> {
             "--measure" => {
                 let seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(30);
                 let rounds = it.next().and_then(|v| v.parse().ok()).unwrap_or(2);
-                mode = Mode::Measure(seconds, rounds);
+                let events = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                mode = Mode::Measure(seconds, rounds, events);
             }
             "--snapshot" => {
                 mode = Mode::Snapshot(it.next().ok_or("--snapshot needs a file path")?);
@@ -5379,13 +5380,27 @@ const STARTUP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5 * 6
 ///
 /// Entries turned off in Task Manager or Windows' Startup apps page stay off. Not long after
 /// the sign-in only: a dock started later (Explorer was closed) must not start apps the user
-/// has closed since. On a thread of their own: what is to run once, for all users, is waited
-/// for first (`crow_win32::runonce`), as installers want it.
+/// has closed since. In a process of its own, and on a thread of it: what is to run once, for
+/// all users, is waited for first (`crow_win32::runonce`), as installers want it.
 fn start_startup_apps() {
     let recent = crow_win32::session::signed_in_for().is_some_and(|d| d < STARTUP_WITHIN);
     if !recent || std::env::var_os("CROWSHELL_NO_STARTUP").is_some() {
         return;
     }
+    // Starting programs brings Windows' shell into the process that does it, and the
+    // supervisor is there for good.
+    let helper =
+        std::env::current_exe().and_then(|e| std::process::Command::new(e).arg(START_APPS).spawn());
+    if let Err(e) = helper {
+        eprintln!("supervisor: {e}");
+        start_apps();
+    }
+}
+
+/// `crowshell --start-apps`: does that, and ends.
+const START_APPS: &str = "--start-apps";
+
+fn start_apps() {
     let marker = std::env::var_os("LOCALAPPDATA").map(|l| {
         std::path::PathBuf::from(l)
             .join("CrowShell")
@@ -5405,7 +5420,7 @@ fn start_startup_apps() {
         }
         let _ = std::fs::write(m, id.to_string());
     }
-    let _ = std::thread::Builder::new()
+    let drives = std::thread::Builder::new()
         .name("network-drives".into())
         .spawn(|| {
             for (d, r) in crow_win32::netdrives::all_again() {
@@ -5417,7 +5432,7 @@ fn start_startup_apps() {
         });
     // Settings > Startup apps: they may wait a little.
     let wait = crow_config::Settings::load().startup_delay;
-    let _ = std::thread::Builder::new()
+    let apps = std::thread::Builder::new()
         .name("startup-apps".into())
         .spawn(move || {
             let _com = crow_win32::com::init_sta();
@@ -5426,6 +5441,9 @@ fn start_startup_apps() {
             start_them();
             run_once(false);
         });
+    for t in [drives, apps].into_iter().flatten() {
+        let _ = t.join();
+    }
 }
 
 /// Between two startup apps.
@@ -5521,7 +5539,6 @@ fn watch_over(dock: &mut std::process::Child) -> std::io::Result<Option<i32>> {
 /// welcome goes, and the startup apps, which would only be in the way before, are started.
 fn when_seen(way: Way, seen: as_shell::Seen) {
     let rest = move || {
-        let _com = crow_win32::com::init_sta();
         seen.wait();
         trace::mark("seen");
         if way == Way::Shell {
@@ -5658,6 +5675,10 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if helper == [START_APPS] {
+        start_apps();
+        return ExitCode::SUCCESS;
+    }
     if helper == [gpu::HELPER] {
         return ExitCode::from(gpu::helper() as u8);
     }
@@ -5675,10 +5696,14 @@ fn main() -> ExitCode {
     if let Err(e) = dpi::enable_per_monitor_v2() {
         eprintln!("per-monitor DPI awareness not set: {e}");
     }
-    // Keep the apartment alive until every window and image is gone.
-    let _com = crow_win32::com::init_sta()
-        .inspect_err(|e| eprintln!("COM unavailable, icons and glass disabled: {e}"))
-        .ok();
+    // Keep the apartment alive until every window and image is gone. The supervisor has none,
+    // and stays as small as it can.
+    let _com = (!matches!(mode, Mode::Supervise(_)))
+        .then(crow_win32::com::init_sta)
+        .and_then(|r| {
+            r.inspect_err(|e| eprintln!("COM unavailable, icons and glass disabled: {e}"))
+                .ok()
+        });
     // Things can be dropped on the dock.
     let _ole = matches!(mode, Mode::Run { .. } | Mode::Measure(..))
         .then(crow_win32::com::init_ole)
@@ -5697,8 +5722,9 @@ fn main() -> ExitCode {
             }
             run(hide_taskbar, await_explorer, None)
         }
-        Mode::Measure(seconds, rounds) => {
-            run(false, false, Some(measure::Run::new(seconds, rounds)))
+        Mode::Measure(seconds, rounds, events) => {
+            let run_ = measure::Run::new(seconds, rounds, events);
+            run(false, false, Some(run_))
         }
         Mode::RestoreTaskbar => {
             if Hwnd::find_by_class(CLASS).is_some() {

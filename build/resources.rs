@@ -87,14 +87,18 @@ fn version(name: &str) -> Vec<u8> {
     block("VS_VERSION_INFO", false, &fixed, &[strings, language])
 }
 
-/// What a program uses of Windows only now and then, if at all: loaded when it is first used,
-/// not before the program starts.
+/// What a program uses of Windows only now and then, if at all, and what those of its processes
+/// don't that have no window (the dock's supervisor, the lights' and the fans' keepers):
+/// loaded when it is first used, not before the program starts.
 /// <https://learn.microsoft.com/en-us/cpp/build/reference/delayload-delay-load-import>
-const LATER: [&str; 32] = [
-    "bcrypt", "cabinet", "cfgmgr32", "coremessaging", "crypt32", "dxva2", "hid", "imm32",
-    "iphlpapi", "mpr", "mscms", "netapi32", "pdh", "powrprof", "propsys", "psapi", "rasapi32",
-    "rstrtmgr", "secur32", "setupapi", "shlwapi", "tbs", "userenv", "version", "virtdisk",
-    "wcmapi", "wevtapi", "winhttp", "wininet", "winmm", "wlanapi", "wscapi",
+const LATER: [&str; 47] = [
+    "api-ms-win-core-winrt-error-l1-1-0", "api-ms-win-core-winrt-l1-1-0", "bcrypt", "cabinet",
+    "cfgmgr32", "combase", "coremessaging", "crypt32", "d2d1", "d3d11", "dcomp", "dwmapi",
+    "dwrite", "dxgi", "dxva2", "hid", "imm32", "iphlpapi", "mpr", "mscms", "netapi32", "ole32",
+    "oleaut32", "pdh", "powrprof", "propsys", "psapi", "rasapi32", "rstrtmgr", "secur32",
+    "setupapi", "shell32", "shlwapi", "tbs", "userenv", "version", "virtdisk", "wcmapi",
+    "webauthn", "wevtapi", "windowscodecs", "winhttp", "wininet", "winmm", "wlanapi", "ws2_32",
+    "wscapi",
 ];
 
 fn load_later() {
