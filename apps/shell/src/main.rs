@@ -1986,9 +1986,11 @@ impl App {
             .filter(|h| h.process_id() != Some(me))
             .collect();
         self.of_desktops(&mut windows);
-        apps::most_recent_first(&mut windows, crow_win32::hwnd::foreground(), |h| {
-            self.dock.apps.last_used(h)
+        let front = crow_win32::hwnd::foreground().map(|h| match windows.contains(&h) {
+            true => h,
+            false => crow_win32::otherwin::root_owner(h),
         });
+        apps::most_recent_first(&mut windows, front, |h| self.dock.apps.last_used(h));
         let n = windows.len();
         let selected = match (forward, n) {
             (_, 0 | 1) => 0,
@@ -4021,6 +4023,18 @@ impl WindowHandler for App {
                 {
                     eprintln!("gadgets not started: {e}");
                 }
+                // The sticky notes that were on the screen.
+                let any = std::env::var_os("LOCALAPPDATA").is_some_and(|d| {
+                    std::path::Path::new(&d)
+                        .join(r"CrowShell\notes.ini")
+                        .is_file()
+                });
+                if any
+                    && let Some(exe) = companion_path("crowshell-notes.exe")
+                    && let Err(e) = crow_win32::shell::run(&exe, "--start")
+                {
+                    eprintln!("notes not started: {e}");
+                }
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_PARK => {
@@ -4328,6 +4342,8 @@ impl WindowHandler for App {
                         && let Some(fg) = self.dock.list.foreground
                     {
                         self.dock.apps.touch(fg);
+                        // Or the one it belongs to, which is listed.
+                        self.dock.apps.touch(crow_win32::otherwin::root_owner(fg));
                         self.group_comes(fg);
                         self.note_places();
                     }

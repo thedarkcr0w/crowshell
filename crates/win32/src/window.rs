@@ -29,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE,
     WM_NCDESTROY, WNDCLASSEXW, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
@@ -187,6 +187,14 @@ pub enum WindowKind {
     /// above the desktop's icons and below every other window ([`Win::set_layer`]).
     /// Never takes focus unless `focus`. Created hidden.
     Gadget { focus: bool },
+    /// The one entry in taskbars and Alt+Tab of several windows ([`WindowKind::Grouped`]),
+    /// which are minimized, restored and brought to the front with it. Layered; where it
+    /// goes, and that it is not seen there, is up to its program. Created hidden.
+    Group,
+    /// One of the windows of a [`WindowKind::Group`]: a layered popup that takes focus, among
+    /// the other windows ([`Win::set_layer`]). Created hidden.
+    /// <https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#owned-windows>
+    Grouped { by: Hwnd },
     /// A part of another window, which may be another program's (a screen saver's preview):
     /// it moves, shows and goes with it. Created hidden, at its top left.
     Child { parent: Hwnd },
@@ -300,6 +308,11 @@ impl Window {
                 WS_POPUP,
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             ),
+            WindowKind::Group => (
+                WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
+                WS_EX_APPWINDOW | WS_EX_LAYERED,
+            ),
+            WindowKind::Grouped { .. } => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
             WindowKind::Gadget { focus: true } => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
             WindowKind::Gadget { focus: false } => (
                 WS_POPUP,
@@ -344,8 +357,10 @@ impl Window {
                 w,
                 h,
                 match opts.kind {
-                    WindowKind::Child { parent } => Some(parent.raw()),
                     WindowKind::Above { owner } => Some(owner.raw()),
+                    WindowKind::Child { parent } | WindowKind::Grouped { by: parent } => {
+                        Some(parent.raw())
+                    }
                     _ => None,
                 },
                 None,
