@@ -379,6 +379,14 @@ fn day(t: u64) -> String {
         .unwrap_or_default()
 }
 
+/// The name of an app of the Store, which Windows gives with its number:
+/// "9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2".
+pub fn of_store(title: &str) -> Option<&str> {
+    let (id, name) = title.split_once('-')?;
+    let part = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit();
+    (id.len() == 12 && id.bytes().all(part)).then_some(name)
+}
+
 /// The day of "2077-01-01T10:38:56Z", when it has not come yet.
 fn put_off(until: &str) -> Option<(u16, u16, u16)> {
     let mut parts = until.get(..10)?.split('-').map(|p| p.parse::<u16>().ok());
@@ -515,7 +523,8 @@ fn history_row(p: &Past) -> Row {
         Outcome::Cancelled => ('\u{E711}', "Cancelled", Tone::Plain),
         Outcome::Other => ('\u{E7BA}', "Finished with notes", Tone::Warning),
     };
-    Row::new(glyph, &p.title, format!("{result} \u{B7} {date}")).tone(tone)
+    let title = of_store(&p.title).unwrap_or(&p.title);
+    Row::new(glyph, title, format!("{result} \u{B7} {date}")).tone(tone)
 }
 
 // --- Installing, elevated ---------------------------------------------------------------------
@@ -599,6 +608,19 @@ mod tests {
         let c = collapse(h);
         assert_eq!(c.len(), 3);
         assert!(c[0].title.ends_with("1.2)"));
+    }
+
+    #[test]
+    fn apps_of_the_store_have_names() {
+        assert_eq!(of_store("9NRZT3Q9R3DL-Made.Up.2"), Some("Made.Up.2"));
+        for other in [
+            "2026-12 Cumulative Update",
+            "KB5094126",
+            "",
+            "9nrzt3q9r3dl-x",
+        ] {
+            assert_eq!(of_store(other), None);
+        }
     }
 
     #[test]

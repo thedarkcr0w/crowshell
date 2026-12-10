@@ -410,7 +410,7 @@ impl SoundPage {
         let line = Rect::new(at.x, at.y, at.w, 18.0);
         c.text(&utf16(text), &self.st.sub, line, color);
         if let Some(f) = &d.format {
-            let w = Self::slider(r).x - line.right() - 70.0;
+            let w = Self::slider(r).x - line.right() - 20.0;
             let line = Rect::new(line.right(), line.y, w.max(0.0), 18.0);
             c.text(&utf16(f), &self.st.sub, line, MUTED);
         }

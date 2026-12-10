@@ -178,12 +178,7 @@ fn of_windows(title: &str) -> bool {
         "KB2267602",
         "KB890830",
     ];
-    let id = title.split('-').next().unwrap_or_default();
-    let store = id.len() == 12
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-    !store && !OTHERS.iter().any(|w| title.contains(w))
+    crate::update_page::of_store(title).is_none() && !OTHERS.iter().any(|w| title.contains(w))
 }
 
 fn read() -> Msg {
