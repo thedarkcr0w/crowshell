@@ -15,6 +15,8 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HIDP_CAPS, HIDP_STATUS_SUCCESS, HIDP_VALUE_CAPS, HidD_GetFeature, HidD_SetFeature,
     HidP_Feature, HidP_GetCaps, HidP_GetValueCaps, PHIDP_PREPARSED_DATA,
 };
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RegSetKeyValueW};
+use windows::core::PCWSTR;
 
 use crate::hid::{self, Device, Handle};
 
@@ -178,6 +180,43 @@ impl LampArray {
         }
         Ok(())
     }
+}
+
+/// Windows' own Dynamic Lighting, whose settings Windows' Settings keeps here. Not an API
+/// Microsoft documents: read to tell the user, and changed only when they ask, as Windows'
+/// "Use Dynamic Lighting on my devices" switch does.
+const WINDOWS_LIGHTING: &str = r"Software\Microsoft\Lighting";
+const WINDOWS_LIGHTING_ON: &str = "AmbientLightingEnabled";
+/// How device paths start, which the keys leave out.
+const WIN32_DEVICES: &str = r"\\?\";
+
+/// Windows' Dynamic Lighting also sets this device's colors.
+pub fn windows_lighting(path: &str) -> bool {
+    let on = |sub: &str| {
+        crate::sysinfo::reg_dword(HKEY_CURRENT_USER, sub, WINDOWS_LIGHTING_ON)
+            .is_none_or(|v| v != 0)
+    };
+    let device = path.trim_start_matches(WIN32_DEVICES);
+    on(WINDOWS_LIGHTING) && on(&format!(r"{WINDOWS_LIGHTING}\Devices\{device}"))
+}
+
+/// Turns Windows' Dynamic Lighting on or off for all devices (this user).
+pub fn set_windows_lighting(on: bool) -> crate::Result<()> {
+    let sub = crate::wide(WINDOWS_LIGHTING);
+    let name = crate::wide(WINDOWS_LIGHTING_ON);
+    let v = on as u32;
+    // SAFETY: NUL-terminated key and value names; the data is one DWORD.
+    let r = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            REG_DWORD.0,
+            Some((&raw const v).cast()),
+            4,
+        )
+    };
+    r.ok()
 }
 
 /// The report ids of a device that has the standard's reports in the standard's layout.

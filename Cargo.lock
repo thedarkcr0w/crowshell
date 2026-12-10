@@ -7,6 +7,13 @@ name = "crow-config"
 version = "0.0.1"
 
 [[package]]
+name = "crow-lighting"
+version = "0.0.1"
+dependencies = [
+ "crow-win32",
+]
+
+[[package]]
 name = "crow-render"
 version = "0.0.1"
 dependencies = [
@@ -81,6 +88,7 @@ name = "crowshell-settings"
 version = "0.0.1"
 dependencies = [
  "crow-config",
+ "crow-lighting",
  "crow-render",
  "crow-theme",
  "crow-ui",
