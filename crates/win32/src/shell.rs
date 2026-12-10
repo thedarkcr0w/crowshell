@@ -288,6 +288,12 @@ fn aside(ms: u32, f: impl FnOnce() -> crate::Result<()> + Send + 'static) -> cra
     rx.recv_timeout(wait).unwrap_or(Ok(()))
 }
 
+/// Whether [`open`] shows something of Explorer's (a folder, by its path or as "::{...}") in
+/// one of CrowShell's windows, and not in Explorer's.
+pub fn opens_in_ours(target: &str) -> bool {
+    matches!(crate::explorerless::instead(target, ""), Ok(Some(_)))
+}
+
 /// Runs `program` with `args` (a command line split by the caller), as the shell would; the
 /// program may ask for elevation itself. Nothing that is run or opened starts Explorer:
 /// `explorerless` says what opens instead.

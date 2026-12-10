@@ -246,10 +246,23 @@ fn explorers(program: &str, args: &str, ask: &Ask<'_>) -> Option<String> {
         return Some(explorer_folder(args, ask));
     }
     if lower.starts_with("shell:") || t.starts_with("::{") {
-        return match lower.as_str() {
-            "shell:mycomputerfolder" => Some(String::new()),
-            "shell:recyclebinfolder" => Some("shell:RecycleBinFolder".into()),
-            "shell:recent" => Some("shell:Recent".into()),
+        let name = match lower.strip_prefix("shell:") {
+            Some(id) if id.starts_with("::{") => id,
+            _ => lower.as_str(),
+        };
+        return match name {
+            // This PC, Home, Quick access, the libraries: what Explorer shows by itself.
+            "shell:mycomputerfolder"
+            | "::{20d04fe0-3aea-1069-a2d8-08002b30309d}"
+            | "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"
+            | "::{679f85cb-0220-4080-b29b-5540cc05aab6}"
+            | "::{031e4825-7b94-4dc3-b131-e946b44c8dd5}" => Some(String::new()),
+            "shell:recyclebinfolder" | "::{645ff040-5081-101b-9f08-00aa002f954e}" => {
+                Some("shell:RecycleBinFolder".into())
+            }
+            "shell:recent" | "::{22877a6d-37a1-461a-91b0-dbda5aaebc99}" => {
+                Some("shell:Recent".into())
+            }
             _ => resolve(t).filter(|p| is_dir(p)),
         };
     }
@@ -348,6 +361,15 @@ mod tests {
             ("file:///D:/My%20Games", "", r"D:\My Games"),
             ("shell:Downloads", "", r"C:\Downloads"),
             ("shell:RecycleBinFolder", "", "shell:RecycleBinFolder"),
+            (
+                "::{645FF040-5081-101B-9F08-00AA002F954E}",
+                "",
+                "shell:RecycleBinFolder",
+            ),
+            // This PC, and Home, which Explorer starts with.
+            ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "", ""),
+            ("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "", ""),
+            ("::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}", "", ""),
             (r"C:\games.lnk", "", r"D:\My Games"),
             // Explorer itself.
             ("explorer", "", ""),

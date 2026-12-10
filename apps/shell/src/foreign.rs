@@ -105,7 +105,9 @@ fn take_over(h: Hwnd) {
         Open::Files(args) => companion_path("crowshell-files.exe")
             .and_then(|exe| std::process::Command::new(exe).args(args).spawn().ok())
             .map(|c| c.id()),
-        Open::Other(p) if p.is_empty() => None,
+        // What only Explorer can show stays there: opened again, it would be taken over again,
+        // and so on.
+        Open::Other(p) if p.is_empty() || !crow_win32::shell::opens_in_ours(&p) => None,
         Open::Other(p) => {
             if let Err(e) = crow_win32::shell::open(&p) {
                 return eprintln!("folder window: {p}: {e}");
