@@ -890,7 +890,20 @@ pub fn run<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
 
 /// The same, but the window is minimized at first (what sign-in starts).
 pub fn run_minimized<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
-    open_as(o, r, app, WindowKind::Normal, true)
+    open_as(o, r, app, WindowKind::Normal, Seen::Minimized)
+}
+
+/// The same, but the keyboard stays where it is (an alarm rings).
+pub fn run_quietly<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
+    open_as(o, r, app, WindowKind::Normal, Seen::Quietly)
+}
+
+/// How a window is seen at first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Normally,
+    Minimized,
+    Quietly,
 }
 
 /// The same for a window that stays above the others and never takes the focus. Where it goes
@@ -900,7 +913,7 @@ pub fn run_aside<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<
 }
 
 fn open<A: App>(o: Options, r: Renderer, app: A, kind: WindowKind) -> crow_win32::Result<()> {
-    open_as(o, r, app, kind, false)
+    open_as(o, r, app, kind, Seen::Normally)
 }
 
 fn open_as<A: App>(
@@ -908,7 +921,7 @@ fn open_as<A: App>(
     r: Renderer,
     app: A,
     kind: WindowKind,
-    minimized: bool,
+    seen: Seen,
 ) -> crow_win32::Result<()> {
     let test_area = match crow_win32::monitor::test_area() {
         Ok(a) => a,
@@ -951,7 +964,8 @@ fn open_as<A: App>(
     let window = Window::create(&class, &opts, Box::new(host))?;
     match test_area {
         Some(area) => window.show_inactive_in(area),
-        None if minimized => window.show_minimized(),
+        None if seen == Seen::Minimized => window.show_minimized(),
+        None if seen == Seen::Quietly => window.win().set_visible(true),
         None => window.show(),
     }
     msg::run_message_loop();

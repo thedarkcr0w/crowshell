@@ -132,7 +132,7 @@ impl App {
             win.kill_timer(TIMER);
             win.set_timer(TIMER, SELDOM_MS);
         }
-        if !self.fullscreen.is_empty() || self.settings.quiet {
+        if !self.fullscreen.is_empty() || self.settings.quiet_now() {
             return; // said at the next look
         }
         // This PC's own battery is in the dock's hands elsewhere.
