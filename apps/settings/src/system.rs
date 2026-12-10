@@ -1,10 +1,15 @@
 //! Settings > System: what this PC is (Windows, device, processor, memory, graphics, board,
-//! displays, drives), read once when the page opens, with "Copy specs".
+//! displays, drives), read once when the page opens, with "Copy specs". The scores of the
+//! Experience Index are with what they are of.
 
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER};
 use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, RED, TEXT};
+use crow_win32::Win;
 use crow_win32::sysinfo::{self, Board, Cpu, Display, Gpu, Os};
+
+use crate::page::Worker;
+use crate::rating_page::{self, Scores};
 
 const GAP: f32 = 12.0;
 const LINE: f32 = 20.0;
@@ -33,6 +38,8 @@ pub struct SystemPage {
     board: Board,
     displays: Vec<Display>,
     drives: Vec<crow_win32::files::Drive>,
+    worker: Worker<Option<Scores>>,
+    scores: Option<Scores>,
     st: Styles,
 }
 
@@ -59,7 +66,7 @@ struct Card {
 }
 
 impl SystemPage {
-    pub fn new(r: &Renderer) -> crow_render::Result<Self> {
+    pub fn new(r: &Renderer, win: Option<Win>) -> crow_render::Result<Self> {
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         let st = Styles {
             big: r.text_style(FONT_DISPLAY, 22.0, S, Align::Leading)?,
@@ -70,7 +77,7 @@ impl SystemPage {
             value: r.text_style(FONT, 12.0, N, Align::Leading)?,
             button: r.text_style(FONT, 12.0, S, Align::Center)?,
         };
-        Ok(Self {
+        let mut p = Self {
             os: sysinfo::os(),
             device: sysinfo::device_name(),
             cpu: sysinfo::cpu(),
@@ -79,8 +86,29 @@ impl SystemPage {
             board: sysinfo::board(),
             displays: sysinfo::displays(),
             drives: crow_win32::files::drives(),
+            worker: Worker::new(win),
+            scores: None,
             st,
-        })
+        };
+        p.worker
+            .run(|r| r.send(rating_page::rated().map(|r| r.scores)));
+        if win.is_none() {
+            p.woke();
+        }
+        Ok(p)
+    }
+
+    /// The scores have come.
+    pub fn woke(&mut self) {
+        if let Some(s) = self.worker.take().pop() {
+            self.scores = s;
+        }
+    }
+
+    /// A line for a score of the Experience Index, where this PC has one.
+    fn score(&self, of: impl Fn(&Scores) -> Option<f32>) -> Option<(String, String)> {
+        let n = self.scores.as_ref().and_then(of)?;
+        Some(("Experience Index".into(), format!("{n:.1}")))
     }
 
     fn cards(&self) -> Vec<Card> {
@@ -94,6 +122,7 @@ impl SystemPage {
         if let Some(m) = c.mhz {
             cpu.push(("Base clock".into(), format!("{:.2} GHz", m as f32 / 1000.0)));
         }
+        cpu.extend(self.score(|s| Some(s.processor)));
         out.push(Card {
             glyph: '\u{E950}',
             title: "Processor",
@@ -110,13 +139,14 @@ impl SystemPage {
                 format!("{} in use, {} available", gb(used), gb(m.available)),
             ));
         }
+        mem.extend(self.score(|s| Some(s.memory)));
         out.push(Card {
             glyph: '\u{EEA0}',
             title: "Memory",
             lines: mem,
             bars,
         });
-        let gpus = if self.gpus.is_empty() {
+        let mut gpus = if self.gpus.is_empty() {
             vec![("Adapter".into(), "Not available".into())]
         } else {
             self.gpus
@@ -124,6 +154,13 @@ impl SystemPage {
                 .map(|g| (format!("{} video memory", gb(g.vram)), g.name.clone()))
                 .collect()
         };
+        if let Some((s, (a, b))) = self
+            .scores
+            .as_ref()
+            .and_then(|s| Some(("Experience Index", (s.graphics?, s.gaming?))))
+        {
+            gpus.push((s.into(), format!("{a:.1} desktop \u{B7} {b:.1} games")));
+        }
         out.push(Card {
             glyph: '\u{E7F4}',
             title: "Graphics",
@@ -171,7 +208,7 @@ impl SystemPage {
         out.push(Card {
             glyph: '\u{EDA2}',
             title: "Storage",
-            lines: Vec::new(),
+            lines: self.score(|s| Some(s.disk)).into_iter().collect(),
             bars: self
                 .drives
                 .iter()
