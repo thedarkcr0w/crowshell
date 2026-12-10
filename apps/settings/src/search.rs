@@ -360,7 +360,6 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Window titles in the dock", "labels never combine taskbar buttons", SEC_DOCK),
     ("Classic start menu", "windows 7 xp two columns all programs", SEC_DOCK),
     ("Seconds on the clock", "time zones world clocks week numbers", SEC_DOCK),
-    ("Snap windows", "aero snap edges arrange half side layouts assist multitasking", SEC_DOCK),
     ("Aero Shake", "minimize others shaking peek flip 3d", SEC_DOCK),
     ("Always on top", "roll up transparent window tricks", SEC_DOCK),
     ("Run window", "win+r command", SEC_DOCK),
@@ -368,6 +367,14 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Tooltips", "dock hover", SEC_DOCK),
     ("PC info in the dock", "cpu ram gpu load monitor", SEC_DOCK),
     ("Windows key", "start launcher", SEC_DOCK),
+    ("Virtual desktops", "several desktops win+ctrl+d workspaces task view", SEC_MULTITASK),
+    ("Alt+Tab", "switcher windows of all desktops", SEC_MULTITASK),
+    ("Snap windows", "split half side by side win+arrows edges quarters tile", SEC_MULTITASK),
+    ("Snap layouts", "win+z arrange windows top bar", SEC_MULTITASK),
+    ("Snap assist", "offer other windows fill rest", SEC_MULTITASK),
+    ("Places for windows", "zones fancyzones powertoys shift drag custom layout", SEC_MULTITASK),
+    ("Remember window locations", "monitor unplugged back display positions", SEC_MULTITASK),
+    ("Title bar drag", "shake arrange windows maximize docking", SEC_MULTITASK),
     ("CrowShell version", "about", SEC_ABOUT),
 ];
 

@@ -200,10 +200,10 @@ impl Switcher {
     fn commit(&mut self, win: Win) {
         if let Some(t) = self.tiles.get(self.selected) {
             let h = t.hwnd;
-            if h.is_minimized() {
+            if h.is_minimized() && h.is_visible() {
                 h.show_restored();
             }
-            h.activate();
+            crate::multitask::bring(h);
         }
         self.hide(win);
     }

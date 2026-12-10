@@ -121,6 +121,7 @@ mod lighting_page;
 mod lighting_pictures;
 mod lists;
 mod lock_page;
+mod multitask_page;
 mod nav;
 mod net_admin;
 mod network_page;
@@ -197,7 +198,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 62] = [
+const SECTIONS: [(char, &str); 63] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -252,6 +253,7 @@ const SECTIONS: [(char, &str); 62] = [
     ('\u{E9F3}', "Fans"),
     ('\u{E765}', "Your keyboard"), // not in the sidebar: from "Mouse & keyboard"
     ('\u{E99A}', "Agents"),
+    ('\u{E7C4}', "Multitasking"),
     ('\u{EE3F}', "Lock screen"),
     ('\u{E91B}', "Desktop"),
     ('\u{E765}', "Typing & clipboard"),
@@ -316,14 +318,15 @@ const SEC_SPEECH: usize = 50;
 const SEC_FANS: usize = 51;
 const SEC_KEYBOARD: usize = 52;
 const SEC_AGENTS: usize = 53;
-const SEC_LOCK: usize = 54;
-const SEC_DESKTOP: usize = 55;
-const SEC_TYPING: usize = 56;
-const SEC_DEVELOPER: usize = 57;
-const SEC_CAMERAS: usize = 58;
-const SEC_INDEX: usize = 59;
-const SEC_TOOLS: usize = 60;
-const SEC_OLD: usize = 61;
+const SEC_MULTITASK: usize = 54;
+const SEC_LOCK: usize = 55;
+const SEC_DESKTOP: usize = 56;
+const SEC_TYPING: usize = 57;
+const SEC_DEVELOPER: usize = 58;
+const SEC_CAMERAS: usize = 59;
+const SEC_INDEX: usize = 60;
+const SEC_TOOLS: usize = 61;
+const SEC_OLD: usize = 62;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -578,6 +581,7 @@ impl Model {
                 keyboard_page::KeyboardPage::new(r, win, None).ok()?,
             )),
             SEC_AGENTS => list(r, agents_page::AgentsPage::new(win)),
+            SEC_MULTITASK => Some(Box::new(multitask_page::MultitaskPage::new(r).ok()?)),
             SEC_LOCK => list(r, lock_page::LockPage::new(win)),
             SEC_DESKTOP => list(r, desktop_page::DesktopPage::new(win)),
             SEC_TYPING => list(r, typing_page::TypingPage::new()),
@@ -1342,7 +1346,7 @@ impl WindowHandler for App {
                 None
             }
             WM_DISPLAYCHANGE => {
-                if let Some((SEC_DOCK | SEC_DISPLAY, p)) = &mut self.model.page {
+                if let Some((SEC_DOCK | SEC_DISPLAY | SEC_MULTITASK, p)) = &mut self.model.page {
                     p.refresh();
                 }
                 win.invalidate();

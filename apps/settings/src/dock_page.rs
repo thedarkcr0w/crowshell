@@ -57,10 +57,9 @@ const EXTRAS: usize = 14;
 const TASKBAR: usize = 15;
 const NO_EXPLORER: usize = 16;
 const CLASSIC: usize = 17;
-const SNAP: usize = 18;
-const END_TASK: usize = 19;
+const END_TASK: usize = 18;
 
-const SWITCHES: [Switch; 20] = [
+const SWITCHES: [Switch; 19] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -169,12 +168,6 @@ const SWITCHES: [Switch; 20] = [
         title: "Classic start menu",
         sub: "Start opens Windows 7's two columns in place of the launcher",
         flag: |s| &mut s.classic_start,
-    },
-    Switch {
-        glyph: '\u{E740}',
-        title: "Snap windows",
-        sub: "A window dragged to an edge of the screen fills half of it, or all",
-        flag: |s| &mut s.snap,
     },
     Switch {
         glyph: '\u{EA39}',
@@ -404,7 +397,6 @@ impl Source for DockPage {
             Group::new(
                 "Windows",
                 vec![
-                    switch(&s, SNAP),
                     switch(&s, SHAKE),
                     switch(&s, FLIP),
                     switch(&s, EXTRAS),

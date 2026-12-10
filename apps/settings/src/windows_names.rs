@@ -185,7 +185,7 @@ const PAGES: &[(&str, usize)] = &[
     ("gaming", SEC_GAMING),
     ("installedapps", SEC_APPS),
     ("lockscreen", SEC_LOCK),
-    ("multitasking", SEC_DOCK),
+    ("multitasking", SEC_MULTITASK),
     ("networkdialup", SEC_VPN),
     ("networkproxy", SEC_VPN),
     ("networkvpn", SEC_VPN),

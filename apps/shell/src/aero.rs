@@ -135,7 +135,7 @@ impl App {
         let mut windows: Vec<Hwnd> = toplevel::enumerate()
             .into_iter()
             .filter(|h| toplevel::eligibility(*h) == Eligibility::Listed)
-            .filter(|h| h.process_id() != Some(me))
+            .filter(|h| h.process_id() != Some(me) && !self.multitask.is_away(*h))
             .collect();
         crate::apps::most_recent_first(&mut windows, crow_win32::hwnd::foreground(), |h| {
             self.dock.apps.last_used(h)

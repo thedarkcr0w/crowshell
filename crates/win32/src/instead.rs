@@ -59,7 +59,7 @@ const PAGES: &[(&str, &str)] = &[
     ("maps", "storage"),
     ("mobile-devices", "bluetooth"),
     ("mousetouchpad", "mouse"),
-    ("multitasking", "dock"),
+    ("multitasking", "multitasking"),
     ("network-dialup", "vpn"),
     ("network-proxy", "vpn"),
     ("network-vpn", "vpn"),
