@@ -152,6 +152,45 @@ fn record(
         cbSize: 0,
     };
     let mut bytes: u32 = 0;
+    // How long it is stands at the start of the file; without it nothing plays it. So it is
+    // written every few seconds, and whatever ends the recording.
+    let finish = |out: &mut BufWriter<File>, bytes: u32| -> std::io::Result<()> {
+        out.seek(SeekFrom::Start(0))?;
+        out.write_all(&header(bytes))?;
+        out.seek(SeekFrom::End(0))?;
+        out.flush()
+    };
+    let r = hear(
+        &mut out, &format, &mut bytes, stop, pause, peak, samples, &finish,
+    );
+    let done = complete(out);
+    r?;
+    Ok(done?)
+}
+
+/// Writes what is still to be written, as far as there is room on the disk, and at the start
+/// of the file how much it is.
+fn complete(out: BufWriter<File>) -> std::io::Result<()> {
+    let (mut f, rest) = out.into_parts();
+    let put = rest.map_or(Ok(()), |rest| f.write_all(&rest));
+    let bytes = f.metadata()?.len().saturating_sub(HEADER as u64) & !1;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&header(bytes.min(u64::from(u32::MAX - 36)) as u32))?;
+    put
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hear(
+    out: &mut BufWriter<File>,
+    format: &WAVEFORMATEX,
+    bytes: &mut u32,
+    stop: &AtomicBool,
+    pause: &AtomicBool,
+    peak: &AtomicU32,
+    samples: &AtomicU64,
+    finish: &dyn Fn(&mut BufWriter<File>, u32) -> std::io::Result<()>,
+) -> crate::Result<()> {
+    let mut finished = 0;
     // SAFETY: COM is initialized on this thread; `format` outlives Initialize, which copies
     // it; each buffer is read within the frames GetBuffer reports (2 bytes each, by the
     // format above) and released before the next; interfaces are released on drop.
@@ -164,14 +203,18 @@ fn record(
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             5_000_000, // half a second
             0,
-            &format,
+            format,
             None,
         )?;
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         // At most three hours or so: the sizes in the file are 32 bits.
-        while !stop.load(Ordering::Relaxed) && bytes < u32::MAX - 10_000_000 {
+        while !stop.load(Ordering::Relaxed) && *bytes < u32::MAX - 10_000_000 {
             std::thread::sleep(Duration::from_millis(25));
+            if *bytes - finished > RATE * 2 * 5 {
+                finished = *bytes;
+                finish(out, finished)?;
+            }
             while capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags) = (core::ptr::null_mut(), 0, 0);
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
@@ -186,7 +229,7 @@ fn record(
                         core::slice::from_raw_parts(data, n)
                     };
                     out.write_all(sound)?;
-                    bytes += n as u32;
+                    *bytes += n as u32;
                     samples.fetch_add(u64::from(frames), Ordering::Relaxed);
                     let loud = sound
                         .as_chunks::<2>()
@@ -204,9 +247,6 @@ fn record(
         }
         let _ = client.Stop();
     }
-    out.seek(SeekFrom::Start(0))?;
-    out.write_all(&header(bytes))?;
-    out.flush()?;
     Ok(())
 }
 
@@ -230,6 +270,20 @@ pub fn quiet() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_is_completed() {
+        let p = std::env::temp_dir().join(format!("crow-wav-end-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let mut out = BufWriter::new(File::create_new(&p).unwrap());
+        out.write_all(&header(0)).unwrap();
+        out.write_all(&[1; 1001]).unwrap();
+        complete(out).unwrap();
+        let b = std::fs::read(&p).unwrap();
+        assert_eq!(b[..HEADER], header(1000));
+        assert_eq!(b.len(), HEADER + 1001);
+        let _ = std::fs::remove_file(&p);
+    }
 
     #[test]
     fn says_how_long() {

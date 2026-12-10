@@ -90,6 +90,8 @@ const SECOND: i64 = 10_000_000;
 const RATE: usize = 48_000;
 /// H.264 goes no further.
 const MAX_SIDE: u32 = 4096;
+/// A film ends when the drive has less room than this: it can't be played without its end.
+const ROOM: u64 = 200 << 20;
 
 #[derive(Default)]
 struct Shared {
@@ -735,6 +737,12 @@ fn film(what: What, o: Options, path: &Path, shared: &Shared) -> crate::Result<(
         written: 0,
     };
     let mut eye = Eye::open(&gpu, &item, o.pointer)?;
+    let say = |text: String| {
+        let mut note = shared.note.lock().unwrap_or_else(PoisonError::into_inner);
+        *note = Some(text);
+    };
+    let folder = path.parent().unwrap_or(path).to_string_lossy();
+    let full = || crate::files::free_space(&folder).is_some_and(|(free, _)| free < ROOM);
 
     let frame = Duration::from_secs(1) / rate;
     let lasts = SECOND / i64::from(rate);
@@ -743,7 +751,9 @@ fn film(what: What, o: Options, path: &Path, shared: &Shared) -> crate::Result<(
     let mut last: Option<i64> = None;
     let mut fresh = false;
     let mut stood_since: Option<Instant> = None;
-    while !shared.stop.load(Ordering::Relaxed) {
+    let mut looked = began;
+    // A picture more or less; what went wrong ends the film, but what there is of it is kept.
+    let mut on = || -> crate::Result<bool> {
         next += frame;
         let now = Instant::now();
         if next > now {
@@ -753,7 +763,7 @@ fn film(what: What, o: Options, path: &Path, shared: &Shared) -> crate::Result<(
         }
         if shared.pause.load(Ordering::Relaxed) {
             stood_since.get_or_insert_with(Instant::now);
-            continue;
+            return Ok(true);
         }
         if let Some(t) = stood_since.take() {
             // The time it stood still is not in the film.
@@ -799,30 +809,55 @@ fn film(what: What, o: Options, path: &Path, shared: &Shared) -> crate::Result<(
                     } else {
                         e.message()
                     };
-                    let mut note = shared.note.lock().unwrap_or_else(PoisonError::into_inner);
-                    *note = Some(format!("Without {name}: {}", why.trim()));
+                    say(format!("Without {name}: {}", why.trim()));
                     *ear = None;
                 }
             }
             sound.write(&film, at, false)?;
         }
-        if let What::Window(h) = what
-            && !h.is_window()
-        {
-            break;
+        if looked.elapsed() > Duration::from_secs(2) {
+            looked = Instant::now();
+            if full() {
+                say("It ended: the drive is nearly full".into());
+                return Ok(false);
+            }
         }
-    }
+        Ok(!matches!(what, What::Window(h) if !h.is_window()))
+    };
+    let failed = loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            break None;
+        }
+        match on() {
+            Ok(true) => {}
+            Ok(false) => break None,
+            Err(e) => break Some(e),
+        }
+    };
     drop(eye);
     let at = shared.long.load(Ordering::Relaxed).max(1);
     // The last picture stays until the end.
-    if last.is_none_or(|l| at > l + lasts / 2) {
-        film.picture(&gpu, &latest, at, lasts)?;
-    }
-    if with_sound {
-        sound.write(&film, at, true)?;
-    }
+    let mut end = || {
+        if last.is_none_or(|l| at > l + lasts / 2) {
+            film.picture(&gpu, &latest, at, lasts)?;
+        }
+        if with_sound {
+            sound.write(&film, at, true)?;
+        }
+        Ok(())
+    };
+    let ended = end();
     drop(sound);
-    film.finish()
+    match failed {
+        None => ended.and(film.finish()),
+        // What was filmed before that.
+        Some(e) if last.is_some() => {
+            film.finish()?;
+            say(format!("It ended early: {}", e.message().trim()));
+            Ok(())
+        }
+        Some(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

@@ -194,11 +194,13 @@ impl Film {
             State::Soon(n) => *n -= 1,
             State::On(f) => {
                 self.seconds = f.seconds();
+                // Before its last words are read.
+                let ended = f.ended();
                 if let Some(n) = f.note() {
                     self.note = Some(n);
                 }
                 // The window is gone, or it went wrong: finishing says which.
-                if f.ended() {
+                if ended {
                     self.stop(win);
                 }
             }
