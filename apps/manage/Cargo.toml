@@ -1,0 +1,21 @@
+[package]
+name = "crowshell-manage"
+description = "CrowShell Manage: devices, events, scheduled tasks, disks, environment variables and the registry (spec §7)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crowshell-manage"
+path = "src/main.rs"
+
+[dependencies]
+crow-win32.workspace = true
+crow-render.workspace = true
+crow-theme.workspace = true
+crow-ui.workspace = true
+crow-config.workspace = true
+
+[lints]
+workspace = true
