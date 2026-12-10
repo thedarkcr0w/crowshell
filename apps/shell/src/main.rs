@@ -924,6 +924,7 @@ impl App {
                 Err(e) => eprintln!("WinEvent hook {min:#x}-{max:#x} failed: {e}"),
             }
         }
+        trace::mark("hooks");
         self.apply_look();
         self.dock.apps.pins = pins::load();
         self.dock.list.resync();
@@ -931,10 +932,13 @@ impl App {
         if let Some(fg) = self.dock.list.foreground {
             self.dock.apps.touch(fg);
         }
+        trace::mark("window list");
         self.refresh_apps(win);
+        trace::mark("apps");
         self.update_clock(win);
         self.apply_seconds(win);
         self.apply_pc_info(win);
+        trace::mark("pc info");
         self.apply_bar(win);
         self.refresh_language(win, false);
         if let Some(m) = &mut self.measure {
@@ -962,7 +966,9 @@ impl App {
             1 => self.start_sounds(win),
             2 => self.create_panels(win),
             3 => {
+                trace::mark("panels");
                 self.create_launcher(win);
+                trace::mark("launcher");
                 self.accept_drops(win);
                 if self.measure.is_none() {
                     self.start_workers(win);
@@ -1035,7 +1041,9 @@ impl App {
             }
             Err(e) => eprintln!("volume unavailable: {e}"),
         }
+        trace::mark("audio");
         self.media = Some(crow_win32::media::Media::start(win, NOTIFY_MEDIA));
+        trace::mark("media");
         self.dock.network = crow_win32::network::current();
         match crow_win32::network::Watch::start(win, NOTIFY_NETWORK) {
             Ok(w) => self.network = Some(w),
@@ -3172,7 +3180,8 @@ impl App {
             self.mirrors[i].glass = if crow_render::glass::get().is_some() {
                 None
             } else {
-                Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION)
+                let r = &self.dock.renderer;
+                Glass::build(r, Some(""), mon, band, sigma, GLASS_SATURATION)
             };
             self.mirrors[i].glass_image = None;
         }
@@ -3361,8 +3370,8 @@ impl App {
             return;
         }
         let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
-        self.glass = Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION);
-        self.glass_image = None;
+        let r = &self.dock.renderer;
+        self.glass = Glass::build(r, Some(""), mon, band, sigma, GLASS_SATURATION);
     }
 
     fn layout(&self, win: Win) -> Layout {
@@ -3450,12 +3459,8 @@ impl App {
         if self.glass_image.as_ref().map(|(r, _)| *r) != Some(rect)
             && let Some(g) = &self.glass
         {
-            self.glass_image = self
-                .dock
-                .renderer
-                .image_from_pixels(&g.crop(rect), d as f32)
-                .ok()
-                .map(|img| (rect, img));
+            let img = g.image(&self.dock.renderer, rect, d);
+            self.glass_image = img.map(|img| (rect, img));
         }
         let l = self.layout(win);
         let mirror_hdr: Vec<Option<bool>> = self
@@ -3505,11 +3510,8 @@ impl App {
             if m.glass_image.as_ref().map(|(r, _)| *r) != Some(mrect)
                 && let Some(g) = &m.glass
             {
-                m.glass_image = dock
-                    .renderer
-                    .image_from_pixels(&g.crop(mrect), md as f32)
-                    .ok()
-                    .map(|img| (mrect, img));
+                let img = g.image(&dock.renderer, mrect, md);
+                m.glass_image = img.map(|img| (mrect, img));
             }
             let here = self.hover_on == Some(i);
             dock.hover = if here { hover } else { None };
@@ -3533,13 +3535,20 @@ impl App {
                 }
             };
             match drawn {
-                Ok(Frame::DeviceLost) => mirror_lost = true,
+                Ok(Frame::DeviceLost) => {
+                    mirror_lost = true;
+                    m.glass_image = None;
+                }
                 Ok(_) => {}
                 Err(e) => eprintln!("mirror draw failed: {e}"),
             }
         }
         dock.hover = hover;
         dock.pressed = pressed;
+        if part == Part::Pc {
+            // Nothing else is happening, and this won't again for two seconds.
+            crow_render::rest();
+        }
         if debug() {
             eprintln!("frame: {result:?} {rect:?} dpi {d}");
         }
@@ -3547,7 +3556,10 @@ impl App {
             m.frame();
         }
         match result {
-            Ok(Frame::DeviceLost) => self.request_frame(win),
+            Ok(Frame::DeviceLost) => {
+                self.glass_image = None;
+                self.request_frame(win);
+            }
             Ok(_) if mirror_lost => self.request_frame(win),
             Ok(_) => {}
             Err(e) => eprintln!("draw failed: {e}"),
@@ -6023,7 +6035,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
     let l = dock.layout(shape.room(band, d), hdr);
     let rect = shape.window(band, l.len, d);
     let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
-    let glass = Glass::build(&dock.renderer, mon, band, sigma, GLASS_SATURATION);
+    let glass = Glass::build(&dock.renderer, None, mon, band, sigma, GLASS_SATURATION);
     // With room for the tooltip on the side of the screen's middle.
     let room = dpi::to_px(56.0, d);
     let area = match shape.edge {
@@ -6044,17 +6056,9 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
             ..rect
         },
     };
-    let plain = Glass::build(&dock.renderer, mon, area, 0.0, 1.0);
-    let bg = plain.as_ref().and_then(|g| {
-        dock.renderer
-            .image_from_pixels(&g.crop(area), d as f32)
-            .ok()
-    });
-    let glass_img = glass.as_ref().and_then(|g| {
-        dock.renderer
-            .image_from_pixels(&g.crop(rect), d as f32)
-            .ok()
-    });
+    let plain = Glass::build(&dock.renderer, None, mon, area, 0.0, 1.0);
+    let bg = plain.and_then(|g| g.image(&dock.renderer, area, d));
+    let glass_img = glass.and_then(|g| g.image(&dock.renderer, rect, d));
 
     // CROWSHELL_SNAPSHOT_HOVER=clock: the pointer is on the clock.
     let on_clock = std::env::var("CROWSHELL_SNAPSHOT_HOVER").is_ok_and(|v| v == "clock");

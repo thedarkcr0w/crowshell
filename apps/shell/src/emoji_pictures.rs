@@ -4,13 +4,15 @@
 //! second, and leaves nearly 60 MB in the process for good. So the dock starts itself as
 //! `crowshell --emoji <dpi> <index>...` when the picker first opens. It draws every emoji in
 //! both sizes, the ones named first, and sends the pictures through its standard output (in
-//! `app_list`'s format) as they are ready. The picker then only copies pixels. While it is
-//! closed, the pictures are kept compressed (about 1 MB).
+//! `app_list`'s format) as they are ready. The picker then only copies pixels. When it closes,
+//! they go to two files ([`kept`]), and from then on each is read when it is drawn.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use crow_render::kept::{self, Sheet};
 use crow_render::{Align, Canvas, Image, Pixels, Rect, Renderer, WEIGHT_NORMAL};
 use crow_theme::TEXT;
 use crow_win32::compress;
@@ -67,11 +69,63 @@ pub struct Pictures {
     dpi: u32,
     from_helper: Receiver<(Key, Bgra)>,
     done: bool,
-    /// All pictures' pixels, one after another; `packed` instead while the picker is closed.
+    /// The files they are in.
+    sheets: Option<Sheets>,
+    /// They are being put there: from where that fails they come back, `packed`.
+    keeping: Option<Receiver<Option<Vec<u8>>>>,
+    /// Without files: all pictures' pixels, one after another; `packed` instead while the
+    /// picker is closed.
     pixels: Vec<u8>,
     packed: Option<Vec<u8>>,
+    /// What came while they were packed.
+    late: Vec<(Key, Bgra)>,
     have: Vec<bool>,
     images: RefCell<HashMap<Key, Image>>,
+}
+
+/// The emoji in the list, and the small ones.
+type Sheets = [Arc<Sheet>; 2];
+
+const SIZES: [Size; 2] = [Size::Cell, Size::Small];
+
+/// The files' names, and what the pictures in them were made from: the emoji, their font and
+/// what draws it.
+fn kept_as(size: Size, d: u32) -> (String, String) {
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let made_by = [
+        r"Fonts\seguiemj.ttf",
+        r"System32\dwrite.dll",
+        r"System32\d2d1.dll",
+    ]
+    .map(|f| kept::stamp(&format!(r"{windows}\{f}")));
+    let emoji: String = EMOJI.iter().map(|e| e.1).collect();
+    let (side, font) = (size.side(d), size.font());
+    (
+        format!("emoji-{side}"),
+        format!("{side} {font} {d} {TEXT:?} {made_by:?} {emoji}"),
+    )
+}
+
+fn sheets(d: u32) -> Option<Sheets> {
+    let open = |size: Size| {
+        let ((name, key), side) = (kept_as(size, d), size.side(d));
+        Sheet::of_picture(&name, &key, (side, side)).filter(|s| s.items().len() == EMOJI.len())
+    };
+    Some([open(Size::Cell)?, open(Size::Small)?])
+}
+
+/// Puts all pictures into the files; whether they are there then.
+fn keep(pixels: &[u8], d: u32) -> bool {
+    let mut rest = pixels;
+    for size in SIZES {
+        let (this, after) = rest.split_at(EMOJI.len() * bytes(size, d));
+        rest = after;
+        let side = size.side(d);
+        let (name, key) = kept_as(size, d);
+        // One a row.
+        kept::keep_pixels(&name, &key, (side * side, EMOJI.len() as u32), this);
+    }
+    sheets(d).is_some()
 }
 
 /// Which picture of the sheet `key` is.
@@ -101,6 +155,14 @@ fn place(key: Key, d: u32) -> core::ops::Range<usize> {
 impl Pictures {
     /// Starts the helper; `msg` is posted to `win` when some of them are there.
     pub fn start(win: Win, msg: u32, d: u32, first: &[usize]) -> Self {
+        if let Some(sheets) = sheets(d) {
+            return Self {
+                done: true,
+                sheets: Some(sheets),
+                pixels: Vec::new(),
+                ..Self::new(d, channel().1)
+            };
+        }
         let mut args = vec![HELPER.to_string(), d.to_string()];
         args.extend(first.iter().map(usize::to_string));
         let (tx, from_helper) = channel();
@@ -153,8 +215,11 @@ impl Pictures {
             dpi: d,
             from_helper,
             done: false,
+            sheets: None,
+            keeping: None,
             pixels: vec![0; place((EMOJI.len() - 1, Size::Small), d).end],
             packed: None,
+            late: Vec::new(),
             have: vec![false; EMOJI.len() * 2],
             images: Default::default(),
         }
@@ -166,49 +231,87 @@ impl Pictures {
 
     /// Takes what the helper sent. Returns whether there is something new to draw.
     pub fn take(&mut self) -> bool {
-        if self.packed.is_some() {
-            return false; // when the picker opens
+        if self.done {
+            return false;
         }
         let mut new = false;
         loop {
             match self.from_helper.try_recv() {
-                Ok((key, b)) => {
-                    let side = key.1.side(self.dpi);
-                    let at = place(key, self.dpi);
-                    if (b.width, b.height) == (side, side) && b.data.len() == at.len() {
-                        self.pixels[at].copy_from_slice(&b.data);
-                        self.have[slot(key)] = true;
-                        new = true;
-                    }
-                }
+                // The picker is closed: when that was all, they go where they are kept.
+                Ok(p) if self.packed.is_some() => self.late.push(p),
+                Ok(p) => new |= self.put(p),
                 Err(TryRecvError::Empty) => return new,
-                Err(TryRecvError::Disconnected) => {
-                    new |= !self.done;
-                    self.done = true;
-                    return new;
-                }
+                Err(TryRecvError::Disconnected) => break,
             }
+        }
+        self.done = true;
+        if self.packed.is_some() {
+            self.unpack();
+            self.close();
+            return false;
+        }
+        true
+    }
+
+    fn put(&mut self, (key, b): (Key, Bgra)) -> bool {
+        let side = key.1.side(self.dpi);
+        let at = place(key, self.dpi);
+        let right = (b.width, b.height) == (side, side) && b.data.len() == at.len();
+        if right {
+            self.pixels[at].copy_from_slice(&b.data);
+            self.have[slot(key)] = true;
+        }
+        right
+    }
+
+    fn unpack(&mut self) {
+        let Some(p) = self.packed.take() else { return };
+        let len = place((EMOJI.len() - 1, Size::Small), self.dpi).end;
+        self.pixels = compress::unpack(&p, len).unwrap_or_else(|| {
+            self.have.fill(false);
+            vec![0; len]
+        });
+        for p in std::mem::take(&mut self.late) {
+            self.put(p);
         }
     }
 
     /// The picker opens.
     pub fn open(&mut self) {
-        if let Some(p) = self.packed.take() {
-            let len = place((EMOJI.len() - 1, Size::Small), self.dpi).end;
-            match compress::unpack(&p, len) {
-                Some(pixels) => self.pixels = pixels,
-                None => {
-                    self.pixels = vec![0; len];
-                    self.have.fill(false);
-                }
+        if let Some(Ok(packed)) = self.keeping.take().map(|k| k.recv()) {
+            self.packed = packed;
+            if self.packed.is_none() {
+                self.sheets = sheets(self.dpi);
+            }
+            if self.packed.is_none() && self.sheets.is_none() {
+                self.have.fill(false); // as text
             }
         }
+        self.unpack();
         self.take();
     }
 
     /// The picker closed.
     pub fn close(&mut self) {
-        self.images.borrow_mut().clear();
+        *self.images.borrow_mut() = HashMap::new();
+        if self.pixels.is_empty() {
+            return;
+        }
+        if self.done && self.have.iter().all(|h| *h) {
+            let (tx, rx) = channel();
+            let (pixels, d) = (std::mem::take(&mut self.pixels), self.dpi);
+            let spawned = std::thread::Builder::new()
+                .name("emoji".into())
+                .spawn(move || {
+                    let kept = keep(&pixels, d);
+                    let _ = tx.send(if kept { None } else { compress::pack(&pixels) });
+                });
+            match spawned {
+                Ok(_) => self.keeping = Some(rx),
+                Err(e) => eprintln!("emoji: {e}"),
+            }
+            return;
+        }
         if self.packed.is_none() {
             self.packed = compress::pack(&self.pixels);
             if self.packed.is_some() {
@@ -219,7 +322,7 @@ impl Pictures {
 
     /// Draws the emoji `i` with its middle at `x`, `y` (DIPs).
     pub fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, key: Key, (x, y): (f32, f32)) -> Drawn {
-        if !self.have[slot(key)] {
+        if self.sheets.is_none() && !self.have[slot(key)] {
             return if self.done { Drawn::No } else { Drawn::Soon };
         }
         let d = self.dpi;
@@ -228,14 +331,23 @@ impl Pictures {
         let image = match images.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let pixels = Pixels {
-                    width: side,
-                    height: side,
-                    data: self.pixels[place(key, d)].to_vec(),
+                let image = match &self.sheets {
+                    Some([cells, small]) => {
+                        let sheet = if key.1 == Size::Cell { cells } else { small };
+                        Image::from_kept(sheet, key.0, d as f32)
+                    }
+                    None => {
+                        let pixels = Pixels {
+                            width: side,
+                            height: side,
+                            data: self.pixels[place(key, d)].to_vec(),
+                        };
+                        r.image_from_pixels(&pixels, d as f32).ok()
+                    }
                 };
-                match r.image_from_pixels(&pixels, d as f32) {
-                    Ok(image) => e.insert(image),
-                    Err(_) => return Drawn::No,
+                match image {
+                    Some(image) => e.insert(image),
+                    None => return Drawn::No,
                 }
             }
         };

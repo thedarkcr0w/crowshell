@@ -77,16 +77,16 @@ fn mb(v: u64) -> f64 {
 /// Opens or closes one panel.
 type Toggle = fn(&mut App, Win);
 
-const PANELS: [Toggle; 9] = [
-    App::toggle_start,
-    App::toggle_run,
-    App::toggle_quick,
-    App::toggle_calendar,
-    App::toggle_monitor,
-    App::toggle_clipboard,
-    App::toggle_emoji,
-    App::toggle_taskview,
-    toggle_tray,
+const PANELS: [(&str, Toggle); 9] = [
+    ("launcher", App::toggle_start),
+    ("run", App::toggle_run),
+    ("quick settings", App::toggle_quick),
+    ("calendar", App::toggle_calendar),
+    ("system monitor", App::toggle_monitor),
+    ("clipboard", App::toggle_clipboard),
+    ("emoji", App::toggle_emoji),
+    ("task view", App::toggle_taskview),
+    ("background apps", toggle_tray),
 ];
 
 fn toggle_tray(app: &mut App, win: Win) {
@@ -124,7 +124,11 @@ pub fn step(app: &mut App, win: Win) {
             } else if crate::debug() {
                 report(app, &format!("before panel step {}", s - 2));
             }
-            PANELS[(s - 2) / 2 % PANELS.len()](app, win);
+            let (name, toggle) = PANELS[(s - 2) / 2 % PANELS.len()];
+            let opens = (s - 2) % 2 == 0;
+            let what = if opens { "opens" } else { "closes" };
+            crow_win32::trace::mark(&format!("{name} {what}"));
+            toggle(app, win);
             STEP_MS
         }
         s if s - 2 == PANELS.len() * 2 * rounds => {
@@ -157,6 +161,7 @@ fn mark(app: &mut App) {
 }
 
 fn report(app: &App, what: &str) {
+    crow_win32::trace::mark(what);
     let pid = std::process::id();
     let (Some(m), Some(s)) = (&app.measure, procs::stats(pid)) else {
         return;

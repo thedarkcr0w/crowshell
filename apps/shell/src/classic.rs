@@ -11,7 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Pixels, Rect, Renderer, TextStyle};
+use crow_render::{
+    Align, Canvas, Color, Frame, Image, LayeredSurface, Pixels, Rect, Renderer, TextStyle,
+};
 use crow_ui::menu;
 use crow_win32::files::{self, Known};
 use crow_win32::msg::*;
@@ -894,7 +896,7 @@ pub struct Classic {
     surface: Option<LayeredSurface>,
     appear: crate::appear::Appear,
     rect: Option<PxRect>,
-    glass: Option<(PxRect, Image)>,
+    glass: Option<Image>,
     visible: bool,
     frame_pending: bool,
     tracking: bool,
@@ -1033,23 +1035,29 @@ impl Classic {
         }
     }
 
+    /// The wallpaper behind it, blurred, while it is shown without Aero-glass.
+    fn take_glass(&mut self, rect: PxRect, d: u32) {
+        self.glass = None;
+        if crow_render::glass::get().is_some() {
+            return;
+        }
+        let middle = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+        let mon = monitor::containing(middle.0, middle.1).or_else(monitor::primary);
+        let renderer = &self.model.renderer;
+        self.glass = mon.and_then(|mon| {
+            let sigma = 30.0 * d as f32 / dpi::BASE_DPI as f32;
+            let whose = Some("-start");
+            let g = Glass::build(renderer, whose, mon, rect, sigma, GLASS_SATURATION)?;
+            g.image(renderer, rect, d)
+        });
+    }
+
     fn show(&mut self, win: Win, spot: Spot) {
         let d = win.dpi();
         let w = dpi::to_px(W + 2.0 * M, d);
         let h = dpi::to_px(H + 2.0 * M, d);
         let rect = spot.window(w, h, dpi::to_px(M, d));
-        if crow_render::glass::get().is_some() {
-            self.glass = None;
-        } else if self.glass.as_ref().map(|(r, _)| *r) != Some(rect) {
-            let mon = monitor::containing(spot.at.0, spot.at.1).or_else(monitor::primary);
-            let renderer = &self.model.renderer;
-            self.glass = mon.and_then(|mon| {
-                let sigma = 30.0 * d as f32 / dpi::BASE_DPI as f32;
-                let g = Glass::build(renderer, mon, rect, sigma, GLASS_SATURATION)?;
-                let img = renderer.image_from_pixels(&g.crop(rect), d as f32).ok()?;
-                Some((rect, img))
-            });
-        }
+        self.take_glass(rect, d);
         self.rect = Some(rect);
         let m = &mut self.model;
         m.all = false;
@@ -1081,6 +1089,7 @@ impl Classic {
             if let Some(s) = self.surface.take() {
                 s.put_away();
             }
+            self.glass = None;
         }
     }
 
@@ -1096,13 +1105,19 @@ impl Classic {
         let (alpha, dy) = self.appear.state(win.dpi());
         surface.set_presentation(alpha, dy);
         let model = &self.model;
-        let glass = self.glass.as_ref().map(|(_, i)| i);
+        let glass = self.glass.as_ref();
         let r = surface.draw(&model.renderer, rect, win.dpi(), |c| {
             model.draw(c, (M, M), glass);
         });
         self.surface = Some(surface);
-        if let Err(e) = r {
-            eprintln!("start menu draw failed: {e}");
+        match r {
+            // The glass went with the device.
+            Ok(Frame::DeviceLost) => {
+                self.take_glass(rect, win.dpi());
+                self.request_frame(win);
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("start menu draw failed: {e}"),
         }
     }
 
@@ -1563,8 +1578,8 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<()> {
         bottom: mon.monitor.bottom - 64,
     };
     let glass = |sigma: f32| {
-        let g = Glass::build(&m.renderer, mon, rect, sigma, GLASS_SATURATION)?;
-        m.renderer.image_from_pixels(&g.crop(rect), d as f32).ok()
+        let g = Glass::build(&m.renderer, None, mon, rect, sigma, GLASS_SATURATION)?;
+        g.image(&m.renderer, rect, d)
     };
     let (plain, blurred) = (glass(0.0), glass(30.0));
     m.renderer.snapshot(w as u32, h as u32, d, path, |c| {
