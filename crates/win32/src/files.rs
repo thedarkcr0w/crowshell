@@ -199,7 +199,7 @@ pub fn icon(path: &str, px: u32) -> Option<Bgra> {
                 SIIGBF_ICONONLY,
             )
             .ok()?;
-        crate::shell::take_bitmap(hbm)
+        crate::shell::without_frame(crate::shell::take_bitmap(hbm)?, |px| icon(path, px))
     }
 }
 

@@ -120,8 +120,34 @@ fn icon(item: &IShellItem, px: u32) -> Option<Bgra> {
             cy: px as i32,
         };
         let hbm = factory.GetImage(size, SIIGBF_ICONONLY).ok()?;
-        take_bitmap(hbm)
+        without_frame(take_bitmap(hbm)?, |px| icon(item, px))
     }
+}
+
+/// What an icon that has no large picture is at most.
+const SMALL: u32 = 48;
+
+/// Where somewhat more than [`SMALL`] pixels were asked for and the icon has no larger picture,
+/// the shell puts the small one into a frame: then that, read by `icon`, without it.
+pub(crate) fn without_frame(b: Bgra, icon: impl FnOnce(u32) -> Option<Bgra>) -> Option<Bgra> {
+    let near = b.width > SMALL && b.width <= SMALL * 3 / 2;
+    if near && is_framed(&b) {
+        return icon(SMALL).or(Some(b));
+    }
+    Some(b)
+}
+
+/// Whether the outermost pixels are a thin gray line around nothing but the middle.
+fn is_framed(b: &Bgra) -> bool {
+    let (w, h) = (b.width as usize, b.height as usize);
+    if w != h || w < 16 || b.data.len() != w * h * 4 {
+        return false;
+    }
+    let at = |x: usize, y: usize| &b.data[(y * w + x) * 4..][..4];
+    let line = |p: &[u8]| p[0] == p[1] && p[1] == p[2] && (16..128).contains(&p[3]);
+    let edges = |i: usize, d: usize| [at(i, d), at(i, w - 1 - d), at(d, i), at(w - 1 - d, i)];
+    (3..w - 3).all(|i| edges(i, 0).into_iter().all(line))
+        && (3..w - 3).all(|i| edges(i, 2).into_iter().all(|p| p[3] == 0))
 }
 
 /// Reads a bitmap returned by the shell into premultiplied pixels and deletes it.
@@ -402,7 +428,38 @@ fn execute(verb: PCWSTR, program: &str, args: &str, mask: u32) -> crate::Result<
 
 #[cfg(test)]
 mod tests {
-    use super::fix_alpha;
+    use super::{Bgra, fix_alpha, is_framed, without_frame};
+
+    #[test]
+    fn small_icons_lose_the_shells_frame() {
+        let px = 60usize;
+        let mut b = Bgra {
+            width: px as u32,
+            height: px as u32,
+            data: vec![0; px * px * 4],
+        };
+        assert!(!is_framed(&b));
+        for i in 0..px {
+            for (x, y) in [(i, 0), (i, px - 1), (0, i), (px - 1, i)] {
+                b.data[(y * px + x) * 4..][..4].copy_from_slice(&[32, 32, 32, 49]);
+            }
+        }
+        // The icon in the middle of it.
+        b.data[(30 * px + 30) * 4..][..4].copy_from_slice(&[200, 10, 10, 255]);
+        assert!(is_framed(&b));
+        let small = Bgra {
+            width: 48,
+            ..Default::default()
+        };
+        let got = without_frame(b.clone(), |px| (px == 48).then(|| small.clone()));
+        assert_eq!(got, Some(small));
+        assert_eq!(without_frame(b.clone(), |_| None), Some(b.clone()));
+        // A picture up to its edges is an icon's own.
+        for p in b.data.chunks_mut(4) {
+            p.copy_from_slice(&[32, 32, 32, 49]);
+        }
+        assert!(!is_framed(&b));
+    }
 
     /// Reads the real app list (machine dependent): `cargo test -p crow-win32 -- --ignored`.
     #[test]
