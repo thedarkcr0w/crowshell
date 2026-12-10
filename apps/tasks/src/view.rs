@@ -522,14 +522,17 @@ fn tree(rows: &[Row], q: &Query) -> Vec<Line> {
     out
 }
 
-/// `pid` and all its descendants (for "End process tree").
+/// `pid` and all its descendants (for "End process tree"). Windows uses the number of a
+/// process that ended again: what is older than the process that has the number of its parent
+/// now is somebody else's, as in [`tree`].
 pub fn descendants(rows: &[Row], pid: u32) -> Vec<u32> {
+    let born = |pid: u32| rows.iter().find(|r| r.pid == pid).map_or(0, |r| r.created);
     let mut out = vec![pid];
     let mut i = 0;
     while i < out.len() {
-        let p = out[i];
+        let (p, since) = (out[i], born(out[i]));
         for r in rows {
-            if r.parent == p && r.pid != p && !out.contains(&r.pid) {
+            if r.parent == p && r.pid != p && r.created >= since && !out.contains(&r.pid) {
                 out.push(r.pid);
             }
         }
@@ -741,6 +744,23 @@ mod tests {
         let depth: Vec<(u32, u8)> = items(&lines).iter().map(|i| (i.pids[0], i.depth)).collect();
         assert_eq!(depth, vec![(10, 0), (11, 1), (12, 2), (20, 0)]);
         assert_eq!(descendants(&rows, 10), vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn older_processes_are_nobodys_children() {
+        let one = |pid, parent, created| Row {
+            created,
+            ..row(pid, parent, r"C:\a\x.exe", "X", false, Some(0.0), Some(1))
+        };
+        // 30's parent ended long ago; 20 has its number now.
+        let rows = [
+            one(30, 20, 100),
+            one(31, 30, 110),
+            one(20, 4, 500),
+            one(21, 20, 510),
+        ];
+        assert_eq!(descendants(&rows, 20), [20, 21]);
+        assert_eq!(descendants(&rows, 30), [30, 31]);
     }
 
     #[test]
