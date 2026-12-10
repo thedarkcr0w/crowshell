@@ -20,6 +20,16 @@ pub fn attach_parent() -> bool {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok()
 }
 
+/// This program's command line as it was written.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getcommandlinew>
+pub fn command_line() -> String {
+    // SAFETY: the string is the process's own and lives as long as it.
+    unsafe {
+        let line = windows::Win32::System::Environment::GetCommandLineW();
+        line.to_string().unwrap_or_default()
+    }
+}
+
 static CLOSE_TARGET: AtomicIsize = AtomicIsize::new(0);
 
 /// On Ctrl+C, Ctrl+Break or console close, posts `WM_CLOSE` to `win` and waits up to 3 s for

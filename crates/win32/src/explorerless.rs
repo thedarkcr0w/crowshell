@@ -61,6 +61,9 @@ pub(crate) fn instead(program: &str, args: &str) -> crate::Result<Option<(String
             folder_path(p)
         }
     };
+    if let Some(t) = crate::handoff::instead(program, args) {
+        return Ok(Some(t));
+    }
     // Full paths only: a word is a program's name, whatever folders are around.
     let is_dir = |p: &str| Path::new(p).is_absolute() && Path::new(p).is_dir();
     let Some(i) = find(program, args, &is_dir, &resolve) else {

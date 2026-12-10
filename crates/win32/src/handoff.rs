@@ -386,6 +386,73 @@ pub fn is_on() -> bool {
         })
 }
 
+// --- Only what CrowShell itself starts --------------------------------------------------------
+
+/// There while Windows can't hand programs over, and the user still wants those that
+/// CrowShell starts (Files, the launcher, the Run window) in Terminal.
+fn marker() -> Option<PathBuf> {
+    saved().map(|s| s.with_file_name("console-own"))
+}
+
+/// Console programs that CrowShell starts open in Terminal, others where they did.
+pub fn is_partly_on() -> bool {
+    marker().is_some_and(|m| m.exists())
+}
+
+/// A program for consoles, by its file.
+/// <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format>
+fn for_consoles(file: &str) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let read = std::fs::File::open(file).and_then(|f| f.take(1024).read_to_end(&mut head));
+    if read.is_err() {
+        return false;
+    }
+    let at = |i: usize| Some(u16::from_le_bytes([*head.get(i)?, *head.get(i + 1)?]));
+    let console = || {
+        let pe = at(0x3C)? as usize;
+        // After "PE", the file's header and 68 bytes of the next one.
+        Some(head.get(pe..pe + 2)? == b"PE" && at(pe + 4 + 20 + 68)? == 3)
+    };
+    head.starts_with(b"MZ") && console().unwrap_or(false)
+}
+
+/// What Terminal is told, to run `program` with `args` in it; `None`: it is no console
+/// program. (Pure but for `is_console`; unit tested.)
+fn told(program: &str, args: &str, is_console: &dyn Fn(&str) -> bool) -> Option<String> {
+    let program = program.trim().trim_matches('"');
+    let lower = program.to_ascii_lowercase();
+    let whole = std::path::Path::new(program).is_absolute();
+    let name = lower.rsplit(['\\', '/']).next().unwrap_or("");
+    let shell = matches!(
+        name.trim_end_matches(".exe"),
+        "cmd" | "powershell" | "pwsh" | "wsl"
+    );
+    let script = whole && (lower.ends_with(".bat") || lower.ends_with(".cmd"));
+    if !shell && !script && !(whole && lower.ends_with(".exe") && is_console(program)) {
+        return None;
+    }
+    let folder = program
+        .rfind('\\')
+        .filter(|_| script)
+        .map(|i| &program[..i]);
+    let cwd = folder
+        .map(|f| format!("--cwd \"{f}\\\\\" "))
+        .unwrap_or_default();
+    let line = format!("{cwd}--run \"{program}\" {args}");
+    Some(line.trim_end().to_string())
+}
+
+/// Terminal and its command line for a console program CrowShell is about to start, while the
+/// user wants that.
+pub(crate) fn instead(program: &str, args: &str) -> Option<(String, String)> {
+    if !is_partly_on() {
+        return None;
+    }
+    let line = told(program, args, &for_consoles)?;
+    Some((terminal()?.to_string_lossy().into_owned(), line))
+}
+
 /// What was there before, as [`turn_off`] takes it: a line for each value.
 fn before_text(console: Option<&str>, terminal: Option<&str>) -> String {
     let line = |name: &str, v: Option<&str>| match v {
@@ -409,10 +476,24 @@ fn put_back(before: &str) -> crate::Result<()> {
     Ok(())
 }
 
-/// Opens console programs in CrowShell's Terminal from now on. Nothing is changed for good
-/// before Windows was seen to start Terminal for one. Waits for that: worker threads only, in
-/// a multithreaded apartment.
+/// Opens console programs in CrowShell's Terminal from now on. Windows' setting is only
+/// changed after Windows was seen to start Terminal for one; when it can't, at least those that
+/// CrowShell starts open there, and the error says why. Waits for Windows: worker threads
+/// only, in a multithreaded apartment.
 pub fn turn_on() -> Result<(), String> {
+    let r = hand_over();
+    if r.is_err() {
+        take_back();
+        if terminal().is_some()
+            && let Some(m) = marker()
+        {
+            let _ = std::fs::write(m, "");
+        }
+    }
+    r
+}
+
+fn hand_over() -> Result<(), String> {
     let said = |e: crate::Error| e.message();
     let exe = terminal().ok_or("crowshell-terminal.exe isn't here")?;
     let host = host().ok_or(
@@ -420,39 +501,40 @@ pub fn turn_on() -> Result<(), String> {
          hands programs over comes with it",
     )?;
     let server = class().child("LocalServer32");
-    let done = (|| {
-        make(&server).map_err(said)?;
-        write(&class(), "", "CrowShell Terminal").map_err(said)?;
-        // Windows adds "-Embedding".
-        write(&server, "", &format!("\"{}\"", exe.display())).map_err(said)?;
-        // SAFETY: COM is initialized on this thread; Terminal is started, and goes again.
-        let test: crate::Result<ITerminalHandoff3> =
-            unsafe { CoCreateInstance(&TERMINAL, None, CLSCTX_LOCAL_SERVER) };
-        test.map_err(|e| format!("Windows can't start Terminal: {}", e.message()))?;
-        let file = saved().ok_or("LOCALAPPDATA isn't set")?;
-        if chosen() != Chosen::Ours {
-            let key = startup();
-            let (c, t) = (read(&key, CONSOLE), read(&key, CHOICE));
-            if let Some(dir) = file.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            // What can't be taken back is not done.
-            std::fs::write(&file, before_text(c.as_deref(), t.as_deref()))
-                .map_err(|e| e.to_string())?;
+    make(&server).map_err(said)?;
+    write(&class(), "", "CrowShell Terminal").map_err(said)?;
+    // Windows adds "-Embedding".
+    write(&server, "", &format!("\"{}\"", exe.display())).map_err(said)?;
+    // SAFETY: COM is initialized on this thread; Terminal is started, and goes again.
+    let test: crate::Result<ITerminalHandoff3> =
+        unsafe { CoCreateInstance(&TERMINAL, None, CLSCTX_LOCAL_SERVER) };
+    test.map_err(|e| format!("Windows can't start Terminal: {}", e.message()))?;
+    let file = saved().ok_or("LOCALAPPDATA isn't set")?;
+    let key = startup();
+    if chosen() != Chosen::Ours {
+        let (c, t) = (read(&key, CONSOLE), read(&key, CHOICE));
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
-        let key = startup();
-        make(&key).map_err(said)?;
-        write(&key, CONSOLE, host).map_err(said)?;
-        write(&key, CHOICE, &braced(&TERMINAL)).map_err(said)
-    })();
-    if done.is_err() {
-        let _ = turn_off();
+        // What can't be taken back is not done.
+        std::fs::write(&file, before_text(c.as_deref(), t.as_deref()))
+            .map_err(|e| e.to_string())?;
     }
-    done
+    make(&key).map_err(said)?;
+    write(&key, CONSOLE, host).map_err(said)?;
+    write(&key, CHOICE, &braced(&TERMINAL)).map_err(said)
+}
+
+/// All that can be taken back, whatever fails.
+fn take_back() {
+    let _ = turn_off();
 }
 
 /// Puts back what was there before [`turn_on`], unless the user chose something else since.
 pub fn turn_off() -> crate::Result<()> {
+    if let Some(m) = marker() {
+        let _ = std::fs::remove_file(m);
+    }
     let file = saved();
     if chosen() == Chosen::Ours {
         let before = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
@@ -496,6 +578,27 @@ mod tests {
             ITerminalHandoff3::IID,
             GUID::from_u128(0x6f23da90_15c5_4203_9db0_64e73f1b1b00)
         );
+    }
+
+    #[test]
+    fn what_is_run_in_terminal() {
+        let console = |f: &str| f == r"C:\t\tool.exe";
+        let t = |p: &str, a: &str| told(p, a, &console);
+        assert_eq!(t("cmd", "/k dir").as_deref(), Some("--run \"cmd\" /k dir"));
+        assert_eq!(
+            t(r"C:\a b\x.bat", "").as_deref(),
+            Some("--cwd \"C:\\a b\\\\\" --run \"C:\\a b\\x.bat\"")
+        );
+        assert_eq!(
+            t(r"C:\t\tool.exe", "-x").as_deref(),
+            Some("--run \"C:\\t\\tool.exe\" -x")
+        );
+        assert_eq!(t(r"C:\t\window.exe", ""), None);
+        assert_eq!(t("notepad", ""), None);
+        assert_eq!(t("x.bat", ""), None);
+        assert!(for_consoles(r"C:\Windows\System32\cmd.exe"));
+        assert!(!for_consoles(r"C:\Windows\notepad.exe"));
+        assert!(!for_consoles(r"C:\Windows\win.ini"));
     }
 
     /// A BSTR of ours: its length, its text, a zero.

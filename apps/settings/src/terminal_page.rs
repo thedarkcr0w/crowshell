@@ -88,6 +88,8 @@ const TAB_COLORS: [Rgb; 8] = [
 /// The switch that has console programs open in Terminal.
 pub struct Consoles {
     on: bool,
+    /// Only those that CrowShell starts.
+    partly: bool,
     chosen: Chosen,
     worker: Worker<Result<(), String>>,
     /// What was asked for.
@@ -97,7 +99,8 @@ pub struct Consoles {
 impl Consoles {
     pub fn new(win: Option<Win>) -> Self {
         Self {
-            on: handoff::is_on(),
+            on: handoff::is_on() || handoff::is_partly_on(),
+            partly: handoff::is_partly_on(),
             chosen: handoff::chosen(),
             worker: Worker::new(win),
             wanted: None,
@@ -105,7 +108,8 @@ impl Consoles {
     }
 
     pub fn refresh(&mut self) {
-        (self.on, self.chosen) = (handoff::is_on(), handoff::chosen());
+        self.partly = handoff::is_partly_on();
+        (self.on, self.chosen) = (handoff::is_on() || self.partly, handoff::chosen());
     }
 
     pub fn busy(&self) -> bool {
@@ -118,6 +122,10 @@ impl Consoles {
             let wanted = self.wanted.take();
             self.refresh();
             note = Some(match (r, wanted) {
+                (Err(e), _) if handoff::is_partly_on() => (
+                    format!("Only what CrowShell starts itself opens there: {e}."),
+                    true,
+                ),
                 (Err(e), _) => (format!("It stays as it was: {e}."), true),
                 (Ok(()), Some(true)) => (
                     "Console programs open in CrowShell's Terminal from now on.".into(),
@@ -150,6 +158,11 @@ impl Consoles {
             _ => "Those that other programs start: a .bat, an installer, cmd from anywhere",
         };
         let now = match self.chosen {
+            _ if self.partly => {
+                "Only those that Files, the launcher and the Run window start: Windows can't \
+                 hand over the others"
+                    .into()
+            }
             _ if self.on => "Turning it off puts back what was there".into(),
             Chosen::Ours => "Windows looks for Terminal where it isn't any more".to_string(),
             c => {

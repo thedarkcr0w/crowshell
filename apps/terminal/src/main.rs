@@ -91,12 +91,11 @@ struct Start {
     help: bool,
 }
 
-/// A command line's word, in quotation marks when it needs them.
-fn quoted(s: &str) -> String {
-    match s.is_empty() || s.contains([' ', '\t']) && !s.starts_with('"') {
-        true => format!("\"{s}\""),
-        false => s.to_string(),
-    }
+/// What follows `--run` in a command line, as it was written.
+fn after_run(line: &str) -> Option<String> {
+    let at = line.find(" --run ")?;
+    let rest = line[at + " --run ".len()..].trim();
+    (!rest.is_empty()).then(|| rest.to_string())
 }
 
 fn parse(args: &[String]) -> Start {
@@ -113,11 +112,8 @@ fn parse(args: &[String]) -> Start {
                 let rest: Vec<String> = it.by_ref().cloned().collect();
                 s.run = (!rest.is_empty()).then(|| rest.join(" "));
             }
-            // All that follows.
-            "--run" | "-e" | "--" => {
-                let rest: Vec<String> = it.by_ref().map(|a| quoted(a)).collect();
-                s.run = (!rest.is_empty()).then(|| rest.join(" "));
-            }
+            // All that follows, which is read as it was written.
+            "--run" => break,
             other => s.profile = Some(other.to_string()),
         }
     }
@@ -275,7 +271,10 @@ fn main() -> ExitCode {
     }
     let _com = crow_win32::com::init_sta().ok();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let s = parse(&args);
+    let mut s = parse(&args);
+    if s.snapshot.is_none() {
+        s.run = after_run(&console::command_line());
+    }
     if s.help {
         eprintln!(
             "usage: crowshell-terminal [pwsh|powershell|cmd|PROFILE] [--cwd DIR] [--run COMMAND]\n       \
@@ -305,8 +304,13 @@ mod tests {
         let s = start(&["cmd", "--cwd", r"C:\a b"]);
         assert_eq!(s.profile.as_deref(), Some("cmd"));
         assert_eq!(s.cwd.as_deref(), Some(r"C:\a b"));
-        let s = start(&["--run", r"C:\a b\x.bat", "-q", "two words"]);
-        assert_eq!(s.run.as_deref(), Some(r#""C:\a b\x.bat" -q "two words""#));
+        assert!(start(&["--run", "x", "-h"]).run.is_none());
+        let line = r#""C:\t.exe" --cwd x --run "C:\a b\x.bat" -q "two words""#;
+        assert_eq!(
+            after_run(line).as_deref(),
+            Some(r#""C:\a b\x.bat" -q "two words""#)
+        );
+        assert_eq!(after_run(r"C:\t.exe --run "), None);
         let s = start(&["--snapshot", "o.png", "cmd", "/k", "dir"]);
         assert_eq!(s.run.as_deref(), Some("cmd /k dir"));
         assert!(start(&["-Embedding"]).embedding);
