@@ -295,9 +295,10 @@ fn explorers(program: &str, args: &str, ask: &Ask<'_>) -> Option<String> {
         };
         return match name {
             // This PC, Home, Quick access, the libraries: what Explorer shows by itself.
-            "shell:mycomputerfolder"
-            | "::{20d04fe0-3aea-1069-a2d8-08002b30309d}"
-            | "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"
+            "shell:mycomputerfolder" | "::{20d04fe0-3aea-1069-a2d8-08002b30309d}" => {
+                Some("crow:ThisPC".into())
+            }
+            "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"
             | "::{679f85cb-0220-4080-b29b-5540cc05aab6}"
             | "::{031e4825-7b94-4dc3-b131-e946b44c8dd5}" => Some(String::new()),
             "shell:recyclebinfolder" | "::{645ff040-5081-101b-9f08-00aa002f954e}" => {
@@ -443,8 +444,16 @@ mod tests {
                 "shell:RecycleBinFolder",
             ),
             // This PC, and Home, which Explorer starts with.
-            ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "", ""),
-            ("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "", ""),
+            (
+                "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                "",
+                "crow:ThisPC",
+            ),
+            (
+                "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                "",
+                "crow:ThisPC",
+            ),
             ("::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}", "", ""),
             (r"C:\games.lnk", "", r"D:\My Games"),
             // Explorer itself.

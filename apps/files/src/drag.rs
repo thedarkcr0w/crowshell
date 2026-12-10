@@ -170,7 +170,12 @@ impl App {
             self.submit(win, files::FileOp::Recycle, d.paths, None, true);
             return;
         }
-        if let Some((x, y)) = d.ask {
+        if self.model.desktop && d.folder == self.model.cwd {
+            let dip = |px| dpi::to_dips(px, win.dpi());
+            self.landing = Some((dip(d.at.0), dip(d.at.1)));
+        }
+        if d.ask {
+            let (x, y) = d.at;
             // With the right button: what was meant?
             let item = |id, glyph, label: &str| menu::Entry::Item {
                 id,

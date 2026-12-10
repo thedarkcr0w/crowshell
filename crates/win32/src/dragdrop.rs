@@ -77,9 +77,10 @@ pub struct Dropped {
     pub effect: Effect,
     /// Where the files were, when they are held elsewhere ([`DropState::hold`]).
     pub held: Vec<PathBuf>,
-    /// They were dragged with the right button: what is to be done is asked here (client
-    /// pixels).
-    pub ask: Option<(i32, i32)>,
+    /// They were dragged with the right button: what is to be done is asked.
+    pub ask: bool,
+    /// Where they were dropped (client pixels).
+    pub at: (i32, i32),
 }
 
 /// Gives files that were dropped on a folder other paths, under which they stay when the
@@ -670,7 +671,8 @@ impl IDropTarget_Impl for Target_Impl {
                     folder,
                     effect: eff,
                     held,
-                    ask: ask.then_some(at),
+                    ask,
+                    at,
                 });
             }
             // We do the move ourselves (an optimized move): tell the source nothing is left

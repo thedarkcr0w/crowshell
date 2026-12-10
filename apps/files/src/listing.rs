@@ -302,8 +302,10 @@ pub fn size_text(bytes: u64) -> String {
         format!("{} KB", group(kb))
     } else if kb < 1024 * 1024 {
         format!("{:.1} MB", kb as f64 / 1024.0)
-    } else {
+    } else if kb < 1 << 30 {
         format!("{:.2} GB", kb as f64 / 1_048_576.0)
+    } else {
+        format!("{:.2} TB", kb as f64 / 1_073_741_824.0)
     }
 }
 

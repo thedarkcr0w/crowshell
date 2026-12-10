@@ -96,6 +96,7 @@ mod naming;
 mod openwith;
 mod options;
 mod pathbar;
+mod pc;
 mod phone;
 mod pick;
 mod pins;
@@ -107,6 +108,7 @@ mod rows;
 mod select;
 mod sendto;
 mod shutdown;
+mod spot;
 mod strip;
 mod thumbs;
 mod transfer;
@@ -266,6 +268,9 @@ fn is_recycle_bin(p: &Path) -> bool {
     p.as_os_str() == RECYCLE_BIN
 }
 
+/// What the drives are under in the sidebar.
+const HEAD_PC: &str = "This PC";
+
 /// The place of Files' own settings.
 const OPTIONS: &str = "crow:FolderOptions";
 
@@ -287,6 +292,7 @@ fn is_virtual(p: &Path) -> bool {
     is_recycle_bin(p)
         || is_recent(p)
         || is_options(p)
+        || pc::holds_places(p)
         || groups::name_of(p).is_some()
         || phone::is_phone(p)
         || archive::inside(p)
@@ -314,6 +320,12 @@ fn folder_label(p: &Path) -> String {
     }
     if p.as_os_str() == phone::ROOT {
         return "Phones".into();
+    }
+    if pc::is_this_pc(p) {
+        return "This PC".into();
+    }
+    if pc::is_server(p) {
+        return p.to_string_lossy().trim_matches('\\').to_string();
     }
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -614,7 +626,8 @@ fn icon_key(e: &Entry) -> String {
 impl Model {
     fn new(start: PathBuf) -> crow_render::Result<Self> {
         let mut m = Self::empty()?;
-        m.drives = files::drives();
+        // Those of other PCs come later: one that is off would keep the window waiting.
+        m.drives = files::drives_here();
         m.build_sidebar();
         m.open_dir(start, false);
         Ok(m)
@@ -799,7 +812,7 @@ impl Model {
                 }));
             }
         }
-        s.push(SideLine::Header("This PC"));
+        s.push(SideLine::Header(HEAD_PC));
         for d in &self.drives {
             if self.options.hide_empty && d.total.is_none() {
                 continue;
@@ -877,7 +890,7 @@ impl Model {
 
     /// Reads everything again, also what is only read when one asks for it.
     fn refresh(&mut self) {
-        match self.on_phone() {
+        match self.on_phone() || pc::is_server(&self.cwd) {
             true => self.open_dir(self.cwd.clone(), false),
             false => self.reload(),
         }
@@ -898,7 +911,10 @@ impl Model {
         if let Some(r) = done {
             self.phone = None;
             if let (Err(e), true) = (r, here) {
-                self.error = Some(format!("Can't read it: {e}. Is it unlocked?"));
+                self.error = Some(match pc::is_server(&self.cwd) {
+                    true => format!("{} doesn't say what it shares: {e}", self.cwd.display()),
+                    false => format!("Can't read it: {e}. Is it unlocked?"),
+                });
             }
         }
         if here {
@@ -1111,9 +1127,11 @@ impl Model {
             self.read_recent()
         } else if dir.as_os_str() == phone::ROOT {
             Ok(phone::devices())
-        } else if phone::is_phone(&dir) {
+        } else if phone::is_phone(&dir) || pc::is_server(&dir) {
             self.phone_wanted = Some(dir.clone());
             Ok(Vec::new())
+        } else if pc::is_this_pc(&dir) {
+            Ok(self.read_this_pc())
         } else if let Some((file, inner)) = archive::split(&dir) {
             self.read_archive(file, &inner)
         } else {
@@ -1428,7 +1446,7 @@ impl Model {
         if self.deep.is_some() {
             return; // the entries are search results, not the folder's listing
         }
-        if self.on_phone() {
+        if self.on_phone() || pc::is_server(&self.cwd) {
             return; // it takes too long to do it unasked
         }
         let keep = self.selected_entry().map(|e| e.path.clone());
@@ -1439,6 +1457,8 @@ impl Model {
             self.read_recent()
         } else if is_options(&self.cwd) {
             Ok(Vec::new())
+        } else if self.in_this_pc() {
+            Ok(self.read_this_pc())
         } else if let Some(name) = groups::name_of(&self.cwd) {
             self.read_group(name)
         } else if self.desktop {
@@ -1485,6 +1505,10 @@ impl Model {
 
     /// The selected entries' paths, in the order shown.
     fn selection(&self) -> Vec<PathBuf> {
+        // Nor are drives, and what other computers share.
+        if pc::holds_places(&self.cwd) {
+            return Vec::new();
+        }
         (0..self.view.len())
             .filter(|&k| self.is_sel(k))
             .filter_map(|k| self.path_at(k).cloned())
@@ -1560,6 +1584,9 @@ impl Model {
                 .parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+        }
+        if self.in_this_pc() {
+            return self.drive_text(e);
         }
         if e.is_dir {
             return "File folder".into();
@@ -1766,6 +1793,15 @@ impl Model {
             self.view
                 .retain(|&i| p.shows(&entries[i].name, entries[i].is_dir));
         }
+        if self.in_this_pc() && self.sort == Sort::Name {
+            // By their letters.
+            let entries = &self.entries;
+            self.view
+                .sort_by(|&a, &b| entries[a].path.cmp(&entries[b].path));
+            if self.descending {
+                self.view.reverse();
+            }
+        }
         self.lay_out();
         self.arrange_desk();
     }
@@ -1854,7 +1890,13 @@ impl Model {
             }
             return;
         }
-        if let Some(parent) = self.cwd.parent().map(Path::to_path_buf) {
+        if pc::holds_places(&self.cwd) {
+            return;
+        }
+        let parent = self.cwd.parent().map(Path::to_path_buf);
+        // For another app it has to be a folder.
+        let above = || pc::above(&self.cwd).filter(|_| self.pick.is_none());
+        if let Some(parent) = parent.or_else(above) {
             self.open_above(parent);
         }
     }
@@ -1882,7 +1924,7 @@ impl Model {
             let r = if desk::is_recycle_bin(&e.path) {
                 crow_win32::shell::run(&exe, RECYCLE_BIN)
             } else if desk::is_this_pc(&e.path) {
-                crow_win32::shell::run(&exe, "")
+                crow_win32::shell::run(&exe, pc::THIS_PC)
             } else {
                 crow_win32::shell::open(&format!("shell:{}", e.path.to_string_lossy()))
             };
@@ -2299,7 +2341,16 @@ impl Model {
         for c in self.cwd.components().filter(|_| !virt) {
             acc.push(c.as_os_str());
             let label = match c {
-                std::path::Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
+                std::path::Component::Prefix(p) => {
+                    let prefix = p.as_os_str().to_string_lossy().into_owned();
+                    match self.network_crumb(&prefix) {
+                        Some((server, at, share)) => {
+                            parts.push((server, at));
+                            share
+                        }
+                        None => prefix,
+                    }
+                }
                 std::path::Component::RootDir => continue,
                 _ if acc.as_os_str() == phone::ROOT => folder_label(&acc),
                 other => other.as_os_str().to_string_lossy().into_owned(),
@@ -2421,7 +2472,14 @@ impl Model {
                 .side_rows()
                 .iter()
                 .zip(&self.sidebar)
-                .position(|(r, l)| matches!(l, SideLine::Place(_)) && r.contains(x, y))
+                .position(|(r, l)| {
+                    let one = match l {
+                        SideLine::Place(_) => true,
+                        // Its name opens it.
+                        SideLine::Header(h) => *h == HEAD_PC && self.pick.is_none(),
+                    };
+                    one && r.contains(x, y)
+                })
                 .map(Hit::Side);
         }
         if let Some((n, _)) = self.nav_buttons().iter().find(|(_, r)| r.contains(x, y)) {
@@ -2688,6 +2746,10 @@ impl Model {
         for (i, (line, r)) in self.sidebar.iter().zip(self.side_rows()).enumerate() {
             match line {
                 SideLine::Header(t) => {
+                    if self.hover == Some(Hit::Side(i)) {
+                        let row = Rect::new(r.x, r.y + 4.0, r.w, r.h - 4.0);
+                        c.fill_round_rect(row, 8.0, CARD);
+                    }
                     c.text(
                         &utf16(t),
                         &self.st.side_head,
@@ -2744,7 +2806,13 @@ impl Model {
             let enabled = match nav {
                 Nav::Back => !self.back.is_empty(),
                 Nav::Forward => !self.forward.is_empty(),
-                Nav::Up => self.cwd.parent().is_some(),
+                Nav::Up if pc::holds_places(&self.cwd) => false,
+                Nav::Up => {
+                    self.cwd.parent().is_some()
+                        || self.pick.is_none()
+                            && !is_virtual(&self.cwd)
+                            && pc::above(&self.cwd).is_some()
+                }
                 Nav::Refresh | Nav::NewFolder | Nav::ViewMode | Nav::Preview => true,
             };
             if nav == Nav::Preview && self.preview_on {
@@ -3164,7 +3232,7 @@ impl Model {
         if takes {
             z.push(zone(t, &self.cwd));
         }
-        for k in self.visible(size).filter(|_| takes) {
+        for k in self.visible(size).filter(|_| takes || self.in_this_pc()) {
             let e = &self.entries[self.view[k]];
             let Some(to) = self.takes_drops(e).filter(|_| !dragged.contains(&k)) else {
                 continue;
@@ -3276,7 +3344,8 @@ impl Model {
                 None => format!("{} selected", e.name),
             });
         }
-        if self.in_recent() || groups::name_of(&self.cwd).is_some() || self.elsewhere() {
+        let places = pc::holds_places(&self.cwd) || groups::name_of(&self.cwd).is_some();
+        if self.in_recent() || places || self.elsewhere() {
             // No drive to show free space for.
         } else if self.in_recycle_bin() {
             let bytes = self
@@ -3352,6 +3421,10 @@ struct App {
     right_press: Option<(i32, i32, usize)>,
     /// It covers the whole display: how it was before.
     full: Option<crow_win32::Placement>,
+    /// Where the window is, is kept when it is closed.
+    remembers: bool,
+    /// Desktop mode: where what is being made or pasted goes (DIPs).
+    landing: Option<(f32, f32)>,
     /// Where the mouse is that draws a box.
     band_at: (f32, f32),
     /// A drag out of this window is in progress on its thread.
@@ -3429,6 +3502,8 @@ impl App {
             again: None,
             activated: std::time::Instant::now(),
             full: None,
+            remembers: false,
+            landing: None,
             held_over: None,
             asked: None,
             right_press: None,
@@ -3718,7 +3793,10 @@ impl App {
     /// A folder of a phone that is to be shown is read on a thread.
     fn read_phone(&mut self, win: Win) {
         if let Some(dir) = self.model.phone_wanted.take() {
-            self.model.phone = Some(phone::read(win, PHONE_READY, dir));
+            self.model.phone = Some(match pc::is_server(&dir) {
+                true => pc::read(win, PHONE_READY, dir),
+                false => phone::read(win, PHONE_READY, dir),
+            });
         }
     }
 
@@ -4200,6 +4278,7 @@ impl App {
         }
         let inside = self.model.elsewhere();
         // In disk usage mode every folder opened is analyzed.
+        let inside = inside || pc::holds_places(&self.model.cwd);
         if self.model.disk_mode && self.model.analysis.is_none() && !inside {
             self.start_analysis(win);
         }
@@ -4394,6 +4473,13 @@ impl App {
             self.show_desk_menu(win);
             return;
         }
+        if let Some(p) = target
+            .as_ref()
+            .filter(|_| pc::holds_places(&self.model.cwd))
+        {
+            let p = p.clone();
+            return self.open_side_menu(win, (x, y), p);
+        }
         let Some((w, _, mailbox)) = &self.menu else {
             return;
         };
@@ -4428,7 +4514,9 @@ impl App {
                 Separator,
                 item(MI_FORGET, '\u{E711}', "Remove from Recent", false),
             ],
-            None if in_recent => vec![item(MI_REFRESH, '\u{E72C}', "Refresh", false)],
+            None if in_recent || pc::holds_places(&self.model.cwd) => {
+                vec![item(MI_REFRESH, '\u{E72C}', "Refresh", false)]
+            }
             Some(_) if in_bin => vec![
                 item(MI_RESTORE, '\u{E777}', "Restore", false),
                 Separator,
@@ -4620,7 +4708,7 @@ impl App {
 
     /// Recycles the selection (or deletes it for good after Windows asks, with Shift).
     /// The menu of a sidebar place: open it, in a new tab, pin or unpin it.
-    fn open_side_menu(&mut self, win: Win, m: &Msg, path: PathBuf) {
+    fn open_side_menu(&mut self, win: Win, (x, y): (i32, i32), path: PathBuf) {
         let Some((w, _, mailbox)) = &self.menu else {
             return;
         };
@@ -4648,7 +4736,21 @@ impl App {
         if eject.is_some() {
             entries.insert(3, item(MI_EJECT, '\u{F847}', "Eject"));
         }
-        let (x, y) = m.point();
+        if is_recycle_bin(&path) {
+            entries.truncate(2);
+            entries.extend([
+                Separator,
+                Item {
+                    id: MI_EMPTY,
+                    glyph: '\u{E74D}',
+                    label: "Empty Recycle Bin".into(),
+                    danger: true,
+                },
+            ]);
+        } else if is_virtual(&path) && !archive::inside(&path) {
+            // No folder: nothing to pin, no terminal there.
+            entries.truncate(2);
+        }
         self.menu_at = win.client_to_screen(x, y);
         *mailbox.borrow_mut() = Some(menu::Request {
             entries,
@@ -5309,6 +5411,7 @@ impl App {
             let here = |p: &PathBuf| p.parent() == Some(self.model.cwd.as_path());
             if d.created.first().is_some_and(here) {
                 self.model.reload();
+                self.land(&d.created);
                 self.model.marked = d.created.iter().cloned().collect();
                 self.model.select_path(&d.created[0]);
                 if self.model.marked.len() == 1 {
@@ -5400,7 +5503,13 @@ impl App {
             return;
         }
         self.shell_menu = None;
+        self.landing = None;
         let target = self.menu_target.take();
+        if self.model.desktop && target.is_none() {
+            let (x, y) = win.screen_to_client(self.menu_at.0, self.menu_at.1);
+            let dip = |px| dpi::to_dips(px, win.dpi());
+            self.landing = Some((dip(x), dip(y)));
+        }
         let path = target.clone().unwrap_or_else(|| self.model.cwd.clone());
         if target.is_none() && needs_a_file(id) {
             return;
@@ -5549,7 +5658,10 @@ impl App {
                     self.model.note = Some((format!("Can't print: {}", e.message()), true));
                 }
             }
-            MI_NEW_TEXT => self.model.new_text_document(),
+            MI_NEW_TEXT => {
+                self.model.new_text_document();
+                self.land_selected();
+            }
             MI_MORE => {
                 let items = self.model.selection();
                 let items = if items.contains(&path) {
@@ -5627,14 +5739,17 @@ impl App {
                 }
             }
             MI_NEW_TAB => {
-                let dir = if path.is_dir() {
+                let dir = if path.is_dir() || is_virtual(&path) {
                     path
                 } else {
                     path.parent().map(Path::to_path_buf).unwrap_or(path)
                 };
                 self.model.new_tab(dir, false);
             }
-            MI_NEW_FOLDER => self.model.new_folder(),
+            MI_NEW_FOLDER => {
+                self.model.new_folder();
+                self.land_selected();
+            }
             MI_REFRESH => {
                 self.model.refresh();
                 if self.model.desktop {
@@ -6086,9 +6201,11 @@ impl WindowHandler for App {
                 if self.model.cwd.as_os_str() == phone::ROOT {
                     self.model.refresh();
                 }
-                if self.model.set_drives(drives)
-                    && let Some(home) = files::known_folder(Known::Profile)
-                {
+                let gone = self.model.set_drives(drives);
+                if self.model.in_this_pc() {
+                    self.model.reload();
+                }
+                if gone && let Some(home) = files::known_folder(Known::Profile) {
                     self.model.disk_mode = false;
                     self.navigate(win, |m| m.open_dir(home.into(), false));
                     self.model.note = Some(("The drive was removed".into(), false));
@@ -6163,11 +6280,9 @@ impl WindowHandler for App {
                         self.show_menu(win, vec![remove], at, menu::Placement::AtCursor);
                     }
                     Some(Hit::Side(i)) => {
-                        if let Some(SideLine::Place(p)) = self.model.sidebar.get(i)
-                            && !is_virtual(&p.path)
-                        {
+                        if let Some(SideLine::Place(p)) = self.model.sidebar.get(i) {
                             let path = p.path.clone();
-                            self.open_side_menu(win, &m, path);
+                            self.open_side_menu(win, m.point(), path);
                         }
                     }
                     Some(Hit::Column(_)) => {
@@ -6445,6 +6560,11 @@ impl WindowHandler for App {
                         }
                         win.invalidate();
                     }
+                    Some(Hit::Side(i))
+                        if matches!(self.model.sidebar.get(i), Some(SideLine::Header(_))) =>
+                    {
+                        self.navigate(win, |m| m.open_dir(pc::THIS_PC.into(), true));
+                    }
                     Some(Hit::Side(i)) => {
                         if let Some(SideLine::Place(p)) = self.model.sidebar.get(i) {
                             let path = p.path.clone();
@@ -6506,7 +6626,11 @@ impl WindowHandler for App {
                     }
                     Some(Hit::CrumbMore(i)) => {
                         let crumbs = self.model.crumbs(size);
-                        if let (Some((_, p, r)), Some((_, next, _))) =
+                        if let Some((_, p, _)) = crumbs.get(i).filter(|c| pc::is_server(&c.1)) {
+                            // It isn't asked what else it has while the window waits.
+                            let p = p.clone();
+                            self.navigate(win, |m| m.open_above(p));
+                        } else if let (Some((_, p, r)), Some((_, next, _))) =
                             (crumbs.get(i), crumbs.get(i + 1))
                         {
                             let d = win.dpi();
@@ -6651,6 +6775,11 @@ impl WindowHandler for App {
                     let mut items = self.model.selection();
                     if items.is_empty() && self.model.selected.is_none() {
                         items.push(self.model.cwd.clone());
+                    } else if items.is_empty()
+                        && self.model.in_this_pc()
+                        && let Some(e) = self.model.selected_entry()
+                    {
+                        items.push(e.path.clone());
                     }
                     self.show_properties(win, items);
                 } else if k == b'D' as u16 {
@@ -6943,6 +7072,9 @@ impl WindowHandler for App {
             WM_DESTROY => {
                 if !self.model.desktop {
                     self.keep_files(true);
+                }
+                if self.remembers && self.full.is_none() {
+                    spot::Spot::keep(win, self.model.preview_on);
                 }
                 self.drop_reg = None; // revokes the drop target while the window exists
                 win.kill_timer(TIMER_RELOAD);
@@ -7427,7 +7559,7 @@ fn show(class: &str, model: Model, size: (f32, f32)) -> crow_win32::Result<()> {
         no_redirection_bitmap: false,
     };
     let caption = Caption::new(&model.renderer, BAR_Y)?;
-    let app = App::new(model, Some(caption));
+    let mut app = App::new(model, Some(caption));
     // CROWSHELL_TEST_MONITOR=secondary: open on the other display without taking focus, so
     // automated checks never pull the user out of what they are doing; without one, not at all.
     let test_area = match crow_win32::monitor::test_area() {
@@ -7437,10 +7569,25 @@ fn show(class: &str, model: Model, size: (f32, f32)) -> crow_win32::Result<()> {
             return Ok(());
         }
     };
+    // As the last one was, where it was.
+    let spot = match test_area {
+        None if app.model.pick.is_none() => spot::Spot::load(),
+        _ => None,
+    };
+    app.remembers = test_area.is_none() && app.model.pick.is_none();
+    app.model.preview_on = spot.is_some_and(|s| s.preview);
+    let spot = spot.and_then(spot::Spot::now);
     let window = Window::create(&class, &opts, Box::new(app))?;
+    if let Some(r) = spot.map(|s| s.rect) {
+        let win = window.win();
+        win.set_rect_px(r.left, r.top, r.right, r.bottom);
+    }
     match test_area {
         Some(area) => window.show_inactive_in(area),
         None => window.show(),
+    }
+    if spot.is_some_and(|s| s.maximized) {
+        window.win().hwnd().maximize();
     }
     msg::run_message_loop();
     drop(window);

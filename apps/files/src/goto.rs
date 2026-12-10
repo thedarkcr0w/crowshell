@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use crow_win32::files::{self, Known};
 use crow_win32::{installed, shell, startup};
 
-use crate::{RECENT, RECYCLE_BIN, archive, is_virtual, opens_here};
+use crate::{RECENT, RECYCLE_BIN, archive, is_virtual, opens_here, pc};
 
 /// Where it leads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +33,7 @@ fn named(name: &str) -> Option<PathBuf> {
         "videos" | "my videos" => Known::Videos,
         "recycle bin" => return Some(RECYCLE_BIN.into()),
         "recent" => return Some(RECENT.into()),
+        "this pc" | "computer" | "my computer" => return Some(pc::THIS_PC.into()),
         _ => return None,
     };
     files::known_folder(k).map(PathBuf::from)
@@ -77,7 +78,14 @@ pub fn resolve(text: &str, here: &Path) -> Option<To> {
     if folder(Path::new(t)) && Path::new(t).is_absolute() || crate::is_recycle_bin(Path::new(t)) {
         return Some(To::Folder(t.into()));
     }
+    let place = t.replace('/', "\\");
+    if pc::is_server(Path::new(&place)) {
+        return Some(To::Folder(place.trim_end_matches('\\').into()));
+    }
     if t.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("shell:")) {
+        if t.eq_ignore_ascii_case("shell:MyComputerFolder") {
+            return Some(To::Folder(pc::THIS_PC.into()));
+        }
         return Some(match shell::folder(t).map(PathBuf::from) {
             Some(p) if p.is_dir() => To::Folder(p),
             _ => To::Open(t.into()),
@@ -179,6 +187,9 @@ mod tests {
         let start = files::known_folder(Known::Startup).unwrap();
         assert_eq!(to("shell:startup"), dir(Path::new(&start)));
         assert_eq!(to("recycle bin"), dir(Path::new(RECYCLE_BIN)));
+        assert_eq!(to("This PC"), dir(Path::new(pc::THIS_PC)));
+        assert_eq!(to(r"\\nas\"), dir(Path::new(r"\\nas")));
+        assert_eq!(to("//nas"), dir(Path::new(r"\\nas")));
         assert_eq!(to("cmd"), Some(To::Terminal("cmd".into())));
         assert_eq!(
             to("PowerShell.exe"),

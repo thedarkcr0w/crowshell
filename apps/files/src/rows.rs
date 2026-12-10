@@ -242,7 +242,9 @@ impl Model {
     pub(crate) fn columns(&self, size: (f32, f32)) -> Vec<(Sort, Rect)> {
         let x = self.main_x();
         let right = self.content_right(size);
-        let mut some: Vec<Sort> = if self.is_special() {
+        let mut some: Vec<Sort> = if self.in_this_pc() {
+            vec![Sort::Type, Sort::Size]
+        } else if self.is_special() {
             vec![Sort::Modified, Sort::Type, Sort::Size]
         } else if self.mode == ViewMode::Content {
             vec![Sort::Modified, Sort::Size]
@@ -269,6 +271,8 @@ impl Model {
             Sort::Modified if self.in_recycle_bin() => "Date deleted",
             Sort::Modified if self.in_recent() => "Opened",
             Sort::Type if self.in_recycle_bin() => "Original location",
+            Sort::Type if self.in_this_pc() => "Free space",
+            Sort::Size if self.in_this_pc() => "Total size",
             Sort::Type if self.in_recent() || self.deep.is_some() => "Location",
             other => other.title(),
         }
