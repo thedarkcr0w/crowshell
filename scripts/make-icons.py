@@ -200,6 +200,27 @@ def scanner(d):
     line(d, [(250, 600), (760, 300)], 62)
     rr(d, (210, 620, 814, 800), 52, fill=WHITE)
     d.polygon([(390, 590), (470, 470), (720, 470), (800, 590)], fill=(255, 255, 255, 190))
+def glass(d):
+    line(d, [(590, 590), (770, 770)], 100)
+    d.ellipse((230, 230, 650, 650), fill=WHITE)
+    d.ellipse((302, 302, 578, 578), fill=(120, 190, 250, 255))
+    rr(d, (414, 350, 466, 530), 22, fill=WHITE)
+    rr(d, (350, 414, 530, 466), 22, fill=WHITE)
+
+
+def keyboard(d):
+    rr(d, (190, 320, 834, 704), 64, fill=WHITE)
+    ink = (70, 84, 120, 255)
+    for row, x in ((390, 262), (470, 296)):
+        for i in range(6):
+            rr(d, (x + i * 82, row, x + i * 82 + 52, row + 52), 14, fill=ink)
+    rr(d, (350, 566, 674, 618), 22, fill=ink)
+
+
+def omega(d):
+    d.arc((250, 210, 774, 734), 122, 58, fill=WHITE, width=92)
+    rr(d, (230, 708, 470, 796), 34, fill=WHITE)
+    rr(d, (554, 708, 794, 796), 34, fill=WHITE)
 
 
 ICONS = {
@@ -218,6 +239,9 @@ ICONS = {
     "paint": ((255, 150, 94), (222, 62, 122), brush),
     "games": ((66, 190, 112), (12, 112, 66), cards),
     "clock": ((255, 188, 72), (232, 112, 26), stopwatch),
+    "magnifier": ((92, 178, 255), (32, 92, 214), glass),
+    "osk": ((150, 164, 196), (72, 86, 122), keyboard),
+    "charmap": ((178, 130, 250), (106, 58, 200), omega),
     "recorder": ((255, 112, 104), (200, 34, 54), microphone),
     "scan": ((94, 214, 214), (20, 128, 152), scanner),
 }

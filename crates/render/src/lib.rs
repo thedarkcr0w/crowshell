@@ -14,6 +14,7 @@
 //! This is still the spike-level API. The retained-mode UI layer (review R3) will sit above it.
 
 pub mod accent;
+mod fonts;
 pub mod glass;
 mod image;
 mod layered;

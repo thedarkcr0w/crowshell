@@ -486,6 +486,8 @@ struct Host<A: App> {
     surface: Option<Surface>,
     caption: Caption,
     backend: Backend,
+    /// It never takes the focus.
+    aside: bool,
     min: (f32, f32),
     menu_class: String,
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
@@ -610,8 +612,8 @@ impl<A: App> Host<A> {
         }
     }
 
-    fn down(&mut self, win: Win, m: &Msg, button: Button) {
-        let (x, y) = Self::point(win, m);
+    fn down(&mut self, win: Win, at: (f32, f32), button: Button) {
+        let (x, y) = at;
         self.at = (x, y);
         let id = find(&self.hits, x, y);
         let (when, (px, py), n) = self.clicks;
@@ -637,8 +639,8 @@ impl<A: App> Host<A> {
         win.invalidate();
     }
 
-    fn up(&mut self, win: Win, m: &Msg, button: Button) {
-        let (x, y) = Self::point(win, m);
+    fn up(&mut self, win: Win, at: (f32, f32), button: Button) {
+        let (x, y) = at;
         self.at = (x, y);
         self.captured = false;
         win.release_capture();
@@ -783,12 +785,29 @@ impl<A: App> WindowHandler for Host<A> {
                     win.invalidate();
                 }
             }
-            WM_LBUTTONDOWN => self.down(win, &m, Button::Left),
-            WM_LBUTTONUP => self.up(win, &m, Button::Left),
-            WM_RBUTTONDOWN => self.down(win, &m, Button::Right),
-            WM_RBUTTONUP => self.up(win, &m, Button::Right),
-            WM_MBUTTONDOWN => self.down(win, &m, Button::Middle),
-            WM_MBUTTONUP => self.up(win, &m, Button::Middle),
+            WM_LBUTTONDOWN => self.down(win, Self::point(win, &m), Button::Left),
+            WM_LBUTTONUP => self.up(win, Self::point(win, &m), Button::Left),
+            WM_RBUTTONDOWN => self.down(win, Self::point(win, &m), Button::Right),
+            WM_RBUTTONUP => self.up(win, Self::point(win, &m), Button::Right),
+            WM_MBUTTONDOWN => self.down(win, Self::point(win, &m), Button::Middle),
+            WM_MBUTTONUP => self.up(win, Self::point(win, &m), Button::Middle),
+            // A finger or a pen: a press at once, not only when it is let go again.
+            WM_POINTERDOWN | WM_POINTERUP if self.aside => {
+                let (x, y) = m.point();
+                let (x, y) = win.screen_to_client(x, y);
+                let at = (dpi::to_dips(x, win.dpi()), dpi::to_dips(y, win.dpi()));
+                match m.id {
+                    WM_POINTERDOWN => self.down(win, at, Button::Left),
+                    _ => self.up(win, at, Button::Left),
+                }
+            }
+            WM_MOUSEACTIVATE if self.aside => return Some(3), // MA_NOACTIVATE
+            // Windows shows where a window goes that never gets the focus only at the end.
+            WM_MOVING | WM_SIZING if self.aside => {
+                let (l, t, r, b) = m.dragged_to()?;
+                win.set_rect_px(l, t, r, b);
+                return Some(1);
+            }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let (sx, sy) = m.point();
                 let (cx, cy) = win.screen_to_client(sx, sy);
@@ -862,6 +881,16 @@ impl<A: App> WindowHandler for Host<A> {
 /// Opens the app's window and stays until it is closed. `CROWSHELL_TEST_MONITOR=secondary`
 /// opens it on the other display without taking focus; without one, not at all.
 pub fn run<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
+    open(o, r, app, WindowKind::Normal)
+}
+
+/// The same for a window that stays above the others and never takes the focus. Where it goes
+/// is up to the app, at [`Ev::Start`].
+pub fn run_aside<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
+    open(o, r, app, WindowKind::Aside)
+}
+
+fn open<A: App>(o: Options, r: Renderer, app: A, kind: WindowKind) -> crow_win32::Result<()> {
     let test_area = match crow_win32::monitor::test_area() {
         Ok(a) => a,
         Err(e) => {
@@ -876,6 +905,7 @@ pub fn run<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
         caption: Caption::new(&r, o.caption)?,
         r,
         backend: o.backend,
+        aside: kind == WindowKind::Aside,
         min: o.min,
         menu_class: format!("{}.Menu", o.class),
         menu: None,
@@ -894,7 +924,7 @@ pub fn run<A: App>(o: Options, r: Renderer, app: A) -> crow_win32::Result<()> {
     let class = WindowClass::register(o.class)?;
     let opts = WindowOptions {
         title: o.title,
-        kind: Default::default(),
+        kind,
         width_dips: o.size.0,
         height_dips: o.size.1,
         no_redirection_bitmap: false,

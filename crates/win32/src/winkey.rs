@@ -121,6 +121,11 @@ pub enum Action {
     Accessibility,
     /// Win+Pause: this PC's details.
     About,
+    /// Win+Plus, Win+Minus: the Magnifier, larger or smaller; Win+Esc: off (taken while it
+    /// runs).
+    MagnifyIn,
+    MagnifyOut,
+    MagnifyOff,
     /// Win+L: lock. Not left to Windows: pressing it for the user (the replay) may not count.
     Lock,
 }
@@ -168,6 +173,9 @@ impl Action {
             37 => Action::Search,
             38 => Action::FadeIn,
             39 => Action::FadeOut,
+            40 => Action::MagnifyIn,
+            41 => Action::MagnifyOut,
+            42 => Action::MagnifyOff,
             100..=109 => Action::DockApp((w - 100) as u8),
             _ => return None,
         })
@@ -216,6 +224,9 @@ impl Action {
             Action::Search => 37,
             Action::FadeIn => 38,
             Action::FadeOut => 39,
+            Action::MagnifyIn => 40,
+            Action::MagnifyOut => 41,
+            Action::MagnifyOff => 42,
             Action::DockApp(i) => 100 + (i as usize).min(9),
         }
     }
@@ -264,6 +275,9 @@ impl Action {
             0x30 => Some(Action::DockApp(9)),  // 0
             0x55 => Some(Action::Accessibility), // U
             0x13 => Some(Action::About),       // Pause
+            0xBB | 0x6B => Some(Action::MagnifyIn), // +
+            0xBD | 0x6D => Some(Action::MagnifyOut), // -
+            VK_ESC if crate::magnify::running() => Some(Action::MagnifyOff),
             0x24 if SNAP.load(Ordering::SeqCst) => Some(Action::OnlyThis), // Home
             0x25..=0x28 if SNAP.load(Ordering::SeqCst) => Some(match vk {
                 0x25 => Action::SnapLeft,
@@ -547,6 +561,13 @@ static MOUSE: AtomicBool = AtomicBool::new(false);
 /// To the hook thread: install the mouse hook (`wparam` 1) or remove it.
 const MSG_MOUSE: u32 = WM_APP + 6;
 
+static PRINT_SCREEN: AtomicBool = AtomicBool::new(true);
+
+/// Print Screen is the screenshot tool's, or Windows'.
+pub fn set_print_screen(on: bool) {
+    PRINT_SCREEN.store(on, Ordering::SeqCst);
+}
+
 /// Takes Ctrl+Alt and the wheel over a title bar, or leaves them to apps.
 pub fn set_extras(on: bool) {
     EXTRAS.store(on, Ordering::SeqCst);
@@ -778,6 +799,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             }
             // Print Screen (without Alt or Ctrl, which stay Windows'): the screenshot tool.
             if info.vkCode == 0x2C
+                && PRINT_SCREEN.load(Ordering::SeqCst)
                 && ENABLED.load(Ordering::SeqCst)
                 && !FULLSCREEN.load(Ordering::SeqCst)
                 && !key_held(VK_MENU)
@@ -1129,14 +1151,15 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=39).chain(100..=109) {
+        for w in (0..=42).chain(100..=109) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(40), None);
+        assert_eq!(Action::from_wparam(43), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));
+        assert_eq!(Action::for_key(0xBB), Some(Action::MagnifyIn));
     }
 
     #[test]

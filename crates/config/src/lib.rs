@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod magnifier;
 pub mod saver;
 
 use std::path::PathBuf;
@@ -273,6 +274,9 @@ pub struct Settings {
     pub sound_sign_in: bool,
     /// Notification banners of the dock's play Windows' notification sound.
     pub sound_notify: bool,
+    /// Print Screen opens CrowShell's screenshot tool; otherwise it is Windows' (the whole
+    /// screen to the clipboard).
+    pub print_screen: bool,
     /// The color of what is chosen, switched on or to be clicked; `None` is CrowShell's blue.
     pub accent: Option<(u8, u8, u8)>,
     /// The theme used last; empty for none.
@@ -344,6 +348,7 @@ impl Default for Settings {
             window_extras: false,
             sound_sign_in: false,
             sound_notify: true,
+            print_screen: true,
             accent: None,
             theme: String::new(),
             theme_sounds: true,
@@ -520,6 +525,7 @@ impl Settings {
                 }
                 "sound.sign_in" => parse_bool(v).map(|b| s.sound_sign_in = b).is_some(),
                 "sound.notify" => parse_bool(v).map(|b| s.sound_notify = b).is_some(),
+                "keys.print_screen" => parse_bool(v).map(|b| s.print_screen = b).is_some(),
                 "accent" if v == "default" => {
                     s.accent = None;
                     true
@@ -661,6 +667,7 @@ impl Settings {
         }
         out.push_str(&format!("sound.sign_in = {}\n", self.sound_sign_in));
         out.push_str(&format!("sound.notify = {}\n", self.sound_notify));
+        out.push_str(&format!("keys.print_screen = {}\n", self.print_screen));
         let accent = self.accent.map_or("default".to_string(), |(r, g, b)| {
             format!("#{r:02X}{g:02X}{b:02X}")
         });

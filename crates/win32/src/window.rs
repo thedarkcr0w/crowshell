@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, RegisterClassExW,
     SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE,
-    WM_NCDESTROY, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_NCDESTROY, WNDCLASSEXW, WS_CHILD, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
@@ -153,6 +153,10 @@ pub enum WindowKind {
     /// An ordinary application window with a frame, shown in Alt+Tab and taskbars.
     #[default]
     Normal,
+    /// An application window that stays above the others and never takes the focus, so that
+    /// what is clicked in it can type into the window in front (the on-screen keyboard).
+    /// Listed in taskbars.
+    Aside,
     /// A shell surface: borderless popup, topmost, never activated by clicks
     /// (`WS_EX_NOACTIVATE`, so the user's foreground window keeps focus), and kept out of
     /// Alt+Tab and taskbars (`WS_EX_TOOLWINDOW`). Created at (0, 0); position it yourself.
@@ -269,6 +273,10 @@ impl Window {
 
         let (style, mut ex_style) = match opts.kind {
             WindowKind::Normal => (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0)),
+            WindowKind::Aside => (
+                WS_OVERLAPPEDWINDOW,
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_APPWINDOW,
+            ),
             WindowKind::Dock => (
                 WS_POPUP,
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,

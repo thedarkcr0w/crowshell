@@ -75,6 +75,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-charmap"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-clock"
 version = "0.0.1"
 dependencies = [
@@ -116,6 +126,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-magnifier"
+version = "0.0.1"
+dependencies = [
+ "crow-config",
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-manage"
 version = "0.0.1"
 dependencies = [
@@ -128,6 +149,16 @@ dependencies = [
 
 [[package]]
 name = "crowshell-notepad"
+version = "0.0.1"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
+name = "crowshell-osk"
 version = "0.0.1"
 dependencies = [
  "crow-render",

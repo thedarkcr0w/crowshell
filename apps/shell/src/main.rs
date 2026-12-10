@@ -719,6 +719,15 @@ impl App {
         {
             eprintln!("lighting not started: {e}");
         }
+        // The color filter, when it was left on.
+        if self.measure.is_none()
+            && crow_config::magnifier::Magnifier::load().filter_on
+            && !crow_win32::magnify::tell(crow_win32::magnify::Command::Reload)
+            && let Some(exe) = companion_path("crowshell-magnifier.exe")
+            && let Err(e) = crow_win32::shell::run(&exe, "--colors")
+        {
+            eprintln!("color filter not started: {e}");
+        }
         if self.measure.is_none() {
             self.arm_wallpaper(win);
             win.set_timer(TIMER_GADGETS, GADGETS_MS);
@@ -1087,6 +1096,7 @@ impl App {
     /// Starts or stops the Windows key hook to match the setting (only with a launcher to open).
     fn apply_win_key(&mut self, win: Win) {
         let want = self.settings.win_key && self.launcher.is_some();
+        crow_win32::winkey::set_print_screen(self.settings.print_screen);
         match (&self.win_key, want) {
             (None, true) => match crow_win32::winkey::WinKey::start(win, NOTIFY_WINKEY) {
                 Ok(k) => {
@@ -2445,6 +2455,7 @@ impl App {
         self.refresh_apps(win);
         self.apply_pc_info(win);
         self.apply_tray_host(win);
+        crow_win32::winkey::set_print_screen(self.settings.print_screen);
         self.apply_tricks(win);
         if old.dock_display != self.settings.dock_display
             || old.all_displays != self.settings.all_displays
@@ -4215,6 +4226,17 @@ impl WindowHandler for App {
                             "crowshell-settings.exe accessibility",
                             "ms-settings:easeofaccess",
                         );
+                    }
+                    Some(a @ (Action::MagnifyIn | Action::MagnifyOut | Action::MagnifyOff)) => {
+                        use crow_win32::magnify::{Command, tell};
+                        let told = tell(match a {
+                            Action::MagnifyIn => Command::In,
+                            Action::MagnifyOut => Command::Out,
+                            _ => Command::Off,
+                        });
+                        if !told && a == Action::MagnifyIn {
+                            companion("crowshell-magnifier.exe --in", "");
+                        }
                     }
                     Some(Action::About) => {
                         companion("crowshell-settings.exe system", "ms-settings:about");
