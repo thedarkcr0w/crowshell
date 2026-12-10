@@ -8,11 +8,7 @@ const DAY: u64 = 24 * 60 * 60;
 
 /// A moment in local time.
 pub fn local(t: u64) -> Option<LocalTime> {
-    // Windows counts tenths of microseconds from the year 1601.
-    clock::from_file_time(
-        t.checked_mul(10_000_000)?
-            .checked_add(116_444_736_000_000_000)?,
-    )
+    clock::from_unix(t)
 }
 
 fn text(v: Vec<u16>) -> String {
@@ -39,7 +35,8 @@ pub fn words(t: u64) -> String {
 pub fn at(days: u64, hour: u32, minute: u32) -> u64 {
     let n = clock::now();
     let past = u64::from(n.hour()) * 3600 + u64::from(n.minute()) * 60 + u64::from(n.second());
-    (now() + days * DAY + u64::from(hour) * 3600 + u64::from(minute) * 60).saturating_sub(past)
+    let t = now() + days * DAY + u64::from(hour) * 3600 + u64::from(minute) * 60;
+    clock::at_minute(t.saturating_sub(past), hour * 60 + minute)
 }
 
 /// The next time it is some time of the day.
@@ -142,8 +139,13 @@ mod tests {
             let t = next(h, 30);
             assert!(t > now() && t <= now() + DAY + 1);
             let l = local(t).unwrap();
-            // But for the nights the clocks change.
+            // But for the hour that is not there in spring.
             assert!(u32::from(l.hour()).abs_diff(h) % 22 <= 1 && l.minute() == 30);
+        }
+        // Also when the clocks were changed until then.
+        for days in 0..400 {
+            let l = local(at(days, 9, 5)).unwrap();
+            assert_eq!((l.hour(), l.minute(), l.second()), (9, 5, 0));
         }
         assert!(!words(now() + 60).is_empty());
     }

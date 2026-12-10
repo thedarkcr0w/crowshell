@@ -246,8 +246,8 @@ struct Clock {
     alarms: Vec<Alarm>,
     open: Option<usize>,
     snooze: Option<Instant>,
-    /// When alarms were last looked at.
-    looked: Instant,
+    /// Up to when alarms that came have rung, in seconds since 1970.
+    looked: u64,
     ringing: Option<String>,
     asking: bool,
     hidden: bool,
@@ -276,7 +276,7 @@ impl Clock {
             alarms: Vec::new(),
             open: None,
             snooze: None,
-            looked: Instant::now(),
+            looked: unix(),
             ringing: None,
             asking: false,
             hidden: false,
@@ -370,9 +370,11 @@ impl Clock {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        if let Err(e) = std::fs::write(p, self.to_text()) {
+        if let Err(e) = crow_win32::saving::whole_with(p, self.to_text().as_bytes()) {
             eprintln!("{}: {e}", p.display());
         }
+        // Not only at the end, which is not told of when the power fails.
+        due::write(p, &self.to_come());
     }
 
     /// All that is still to ring.
@@ -390,7 +392,8 @@ impl Clock {
         let s = seconds(&t);
         v.extend(self.alarms.iter().filter_map(|a| {
             let until = a.until(day, s)?;
-            Some((at + u64::from(until), What::Alarm(a.at, a.days)))
+            let when = clock::at_minute(at + u64::from(until), a.at.into());
+            Some((when, What::Alarm(a.at, a.days)))
         }));
         v
     }
@@ -416,16 +419,67 @@ impl Clock {
             };
             if unix().saturating_sub(*at) <= LATE {
                 self.start = Some(text);
-            } else if let Some(t) = clock::from_file_time((at + 11_644_473_600) * 10_000_000) {
-                let day = String::from_utf16_lossy(&t.month_day());
-                let time = String::from_utf16_lossy(&t.time_short());
-                self.missed = Some(format!("It would have rung on {day} at {time}"));
+            } else {
+                self.miss(*at);
             }
         }
         if !all.is_empty() {
             self.save();
         }
         !all.is_empty()
+    }
+
+    /// Nobody could hear it any more.
+    fn miss(&mut self, at: u64) {
+        if let Some(t) = clock::from_unix(at) {
+            let day = String::from_utf16_lossy(&t.month_day());
+            let time = String::from_utf16_lossy(&t.time_short());
+            self.missed = Some(format!("It would have rung on {day} at {time}"));
+        }
+    }
+
+    /// The alarms that came since they were looked at, and when, at a moment which is a
+    /// weekday and a time of day.
+    fn came_since(&self, now: u64, weekday: u32, s: u32) -> Vec<(usize, u64)> {
+        let last = |a: &Alarm| {
+            let on = |d: u32| a.days == 0 || a.days >> (d % 7) & 1 == 1;
+            let at = u32::from(a.at) * 60;
+            let ago = match at <= s {
+                true => on(weekday).then_some(s - at),
+                false => on(weekday + 6).then_some(s + 86_400 - at),
+            };
+            now.checked_sub(ago?.into()).filter(|t| *t > self.looked)
+        };
+        let all = self.alarms.iter().enumerate().filter(|(_, a)| a.on);
+        all.filter_map(|(i, a)| Some((i, last(a)?))).collect()
+    }
+
+    fn came_now(&self) -> Vec<(usize, u64)> {
+        let t = clock::now();
+        let day = clock::weekday(t.year(), t.month(), t.day());
+        self.came_since(unix(), day, seconds(&t))
+    }
+
+    /// Rings the alarms that came. They are looked at once: not again when the clock is put
+    /// back a little.
+    fn due_alarms(&mut self, cx: &Cx<'_>) {
+        for (i, at) in self.came_now() {
+            let a = &mut self.alarms[i];
+            a.on &= a.days != 0;
+            let text = hhmm(a.at);
+            if unix().saturating_sub(at) <= LATE {
+                self.ring(cx, text);
+            } else {
+                // The PC slept.
+                self.page = Page::Alarm;
+                self.miss(at);
+            }
+            self.save();
+        }
+        let now = unix();
+        if now > self.looked || self.looked - now > 120 {
+            self.looked = now;
+        }
     }
 
     /// "Do not disturb" goes with the focus session; it ends by itself, whatever becomes of
@@ -512,11 +566,11 @@ impl Clock {
             )
             .min();
         match due {
+            _ if !self.came_now().is_empty() => cx.timer(T_DUE, 15),
             // Looked at again every ten minutes: the PC may have slept, or its clock moved.
-            Some(d) => cx.timer(T_DUE, (d.as_millis() as u32 + 15).min(600_000)),
+            Some(d) => cx.timer(T_DUE, (d.as_millis().min(600_000) as u32) + 15),
             None => cx.stop(T_DUE),
         }
-        self.looked = now;
     }
 
     /// Rings what is due.
@@ -542,24 +596,7 @@ impl Clock {
             self.snooze = None;
             self.ring(cx, "Time to get up".into());
         }
-        // Alarms whose minute came since they were last looked at.
-        let since = now.duration_since(self.looked).as_secs() as u32 + 2;
-        let t = clock::now();
-        let day = clock::weekday(t.year(), t.month(), t.day());
-        let s = seconds(&t);
-        for i in 0..self.alarms.len() {
-            let a = self.alarms[i];
-            let at = u32::from(a.at) * 60;
-            let today = a.days == 0 || a.days >> day & 1 == 1;
-            if a.on && today && s >= at && s - at < since.min(600) {
-                if a.days == 0 {
-                    self.alarms[i].on = false;
-                }
-                let text = hhmm(a.at);
-                self.ring(cx, text);
-                self.save();
-            }
-        }
+        self.due_alarms(cx);
         self.arm(cx);
     }
 
@@ -1098,7 +1135,15 @@ impl App for Clock {
     }
 
     fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool {
+        if matches!(ev, Ev::Click(_) | Ev::Wheel { .. } | Ev::Key(_)) {
+            // Before any of them is changed.
+            self.due_alarms(cx);
+        }
         match ev {
+            Ev::Posted(m) if matches!(m.id, WM_TIMECHANGE | WM_POWERBROADCAST) => {
+                self.due(cx);
+                return true;
+            }
             Ev::Start => {
                 if self.start.is_some() {
                     cx.timer(T_START, 200);
@@ -1288,8 +1333,7 @@ impl App for Clock {
                     self.hush(cx);
                 }
                 self.save();
-                if let Some(p) = &self.file {
-                    due::write(p, &self.to_come());
+                if self.file.is_some() {
                     crow_ui::glass::tell(); // the dock looks at it
                 }
                 return false;
@@ -1420,6 +1464,32 @@ mod tests {
         assert_eq!(a(0, 0b011_1110).days_text(), "On weekdays");
         assert_eq!(a(0, 0b000_1010).days_text(), "Mo, We");
         assert_eq!(a(0, 0b000_0011).days_text(), "Mo, Su");
+    }
+
+    #[test]
+    fn alarms_come_once() {
+        let mut c = new();
+        let a = |at, days| Alarm { at, days, on: true };
+        // Every day at 7:00, on Mondays at 23:59, once at 6:50.
+        c.alarms = vec![a(420, 127), a(1439, 1 << 1), a(410, 0)];
+        let seven = 7 * 3600;
+        c.looked = 10_000;
+        // The second it is for, and a little later, on a Tuesday.
+        assert_eq!(c.came_since(10_010, 2, seven), [(0, 10_010)]);
+        assert_eq!(c.came_since(10_011, 2, seven + 1), [(0, 10_010)]);
+        assert!(c.came_since(10_011, 2, seven - 1).is_empty());
+        // It rang; the clock is put back a second.
+        c.looked = 10_011;
+        assert!(c.came_since(10_011, 2, seven).is_empty());
+        assert!(c.came_since(10_010, 2, seven - 1).is_empty());
+        assert!(c.came_since(10_012, 2, seven).len() == 1);
+        // The PC slept from before midnight on.
+        c.looked = 10_000;
+        let now = 10_000 + 8 * 3600;
+        let slept = [(0, now - 1800), (1, now - 1800 - 25_260), (2, now - 2400)];
+        assert_eq!(c.came_since(now, 2, seven + 1800), slept);
+        c.alarms[0].on = false;
+        assert!(c.came_since(now, 4, seven + 1800).len() == 1);
     }
 
     #[test]

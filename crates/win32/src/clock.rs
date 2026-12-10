@@ -116,6 +116,29 @@ pub fn file_time_at(date: (u16, u16, u16), time: (u16, u16, u16)) -> Option<u64>
     })
 }
 
+/// A moment (seconds since 1970, UTC) in local time.
+pub fn from_unix(t: u64) -> Option<LocalTime> {
+    // Windows counts tenths of microseconds from the year 1601.
+    from_file_time(
+        t.checked_mul(10_000_000)?
+            .checked_add(116_444_736_000_000_000)?,
+    )
+}
+
+/// The moment near `t` at which clocks here show `minute` of the day: counted from now, a time
+/// of another day is off by what the clocks are put forward or back until then.
+pub fn at_minute(t: u64, minute: u32) -> u64 {
+    let t = t.saturating_add(30) / 60 * 60;
+    let Some(l) = from_unix(t) else { return t };
+    let shown = i64::from(l.hour()) * 60 + i64::from(l.minute());
+    let by = (i64::from(minute) - shown + 720).rem_euclid(1440) - 720;
+    // Not more than clocks are ever changed by.
+    if by.abs() > 180 {
+        return t;
+    }
+    t.saturating_add_signed(by * 60)
+}
+
 /// Day of the week, 0 = Sunday (Sakamoto's method).
 pub fn weekday(year: u16, month: u16, day: u16) -> u32 {
     const T: [u32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];

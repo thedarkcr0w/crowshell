@@ -1,5 +1,5 @@
-//! What rings though the window is closed: written down when it closes (`clock-next` beside
-//! the settings), for the dock to start Clock again in time.
+//! What rings though the window is closed: written down (`clock-next` beside the settings), for
+//! the dock to start Clock again in time.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,9 +49,11 @@ fn parse(s: &str) -> Vec<(u64, What)> {
 /// Writes down what is still to come, beside Clock's file.
 pub fn write(file: &Path, all: &[(u64, What)]) {
     let p = file.with_file_name("clock-next");
+    // What the dock took of it is here already.
+    let _ = std::fs::remove_file(file.with_file_name("clock-now"));
     if all.is_empty() {
         let _ = std::fs::remove_file(p);
-    } else if let Err(e) = std::fs::write(&p, to_text(all)) {
+    } else if let Err(e) = crow_win32::saving::whole_with(&p, to_text(all).as_bytes()) {
         eprintln!("{}: {e}", p.display());
     }
 }

@@ -712,7 +712,9 @@ impl Sticker {
         win.kill_timer(T_GONE);
         if self.shared.store.borrow_mut().dig(self.id()) {
             self.set_bar(win, Bar::None);
-            host::tell_list();
+            // Its reminder comes back with it.
+            self.keep(win);
+            self.tell_host(host::ARM);
         }
     }
 
