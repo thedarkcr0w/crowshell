@@ -2,6 +2,7 @@
 //! (`wallpaper.*` settings), or of Windows' own wallpapers when there are none.
 
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crow_config::Settings;
@@ -9,6 +10,27 @@ use crow_win32::{personalize, wallpaper};
 
 /// The picture shown last.
 static LAST: Mutex<Option<String>> = Mutex::new(None);
+
+/// Keeps it, and by its own time when that was: a picture a day is one a day though the PC is
+/// off at night.
+fn file() -> Option<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(local.join("CrowShell").join("wallpaper-last"))
+}
+
+/// How many milliseconds it is until the next change, with `every` seconds between two.
+pub fn wait(every: u32) -> u32 {
+    let gone = || file()?.metadata().ok()?.modified().ok()?.elapsed().ok();
+    left(every, gone().map_or(0, |d| d.as_secs())).saturating_mul(1000)
+}
+
+/// The seconds left of `every` (pure; unit tested).
+fn left(every: u32, gone: u64) -> u32 {
+    // Not in the middle of signing in.
+    const SOON: u32 = 30;
+    let left = u64::from(every).saturating_sub(gone) as u32;
+    left.max(SOON.min(every))
+}
 
 /// Any number, different each time.
 fn chance() -> usize {
@@ -41,11 +63,20 @@ pub fn step(s: &Settings) {
                 personalize::pictures(&folders, 5000)
             };
             let Ok(mut last) = LAST.lock() else { return };
+            if last.is_none() {
+                let kept = file().and_then(|f| std::fs::read_to_string(f).ok());
+                *last = kept.map(|t| t.trim().to_string());
+            }
             let Some(p) = next(&all, last.as_deref(), shuffle.then(chance)) else {
                 return;
             };
             match wallpaper::set_all(p) {
-                Ok(()) => *last = Some(p.clone()),
+                Ok(()) => {
+                    *last = Some(p.clone());
+                    if let Some(f) = file() {
+                        let _ = crow_win32::saving::whole_with(&f, p.as_bytes());
+                    }
+                }
                 Err(e) => eprintln!("wallpaper {p}: {e}"),
             }
         });
@@ -57,6 +88,16 @@ pub fn step(s: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_a_day_is_one_a_day() {
+        const DAY: u32 = 24 * 60 * 60;
+        assert_eq!(left(DAY, 0), DAY);
+        assert_eq!(left(DAY, 10 * 3600), DAY - 10 * 3600);
+        // It was due while the PC was off.
+        assert_eq!(left(DAY, 2 * u64::from(DAY)), 30);
+        assert_eq!((left(600, u64::MAX), left(3, 100)), (30, 3));
+    }
 
     #[test]
     fn goes_round_and_never_stays_when_shuffled() {

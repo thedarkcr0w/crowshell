@@ -62,6 +62,9 @@ mod emoji_pictures;
 mod file_search;
 mod flip;
 mod foreign;
+#[cfg(test)]
+#[path = "../../../build/fuzz.rs"]
+mod fuzz;
 mod glass;
 mod gpu;
 mod jump;
@@ -2761,9 +2764,11 @@ impl App {
     /// Starts or stops the wallpaper changing by itself.
     fn arm_wallpaper(&self, win: Win) {
         win.kill_timer(TIMER_WALLPAPER);
-        if self.settings.wallpaper_rotate {
-            let ms = self.settings.wallpaper_seconds.saturating_mul(1000);
-            win.set_timer(TIMER_WALLPAPER, ms);
+        if self.settings.wallpaper_rotate && self.measure.is_none() {
+            win.set_timer(
+                TIMER_WALLPAPER,
+                rotate::wait(self.settings.wallpaper_seconds),
+            );
         }
     }
 
@@ -4274,9 +4279,15 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_WALLPAPER => {
+                // The first came sooner, maybe, than the next ones do.
+                let mut ms = self.settings.wallpaper_seconds.saturating_mul(1000);
                 if self.topmost {
-                    rotate::step(&self.settings); // not under a fullscreen app
+                    rotate::step(&self.settings);
+                } else {
+                    // Not under a fullscreen app, but not in a day, either.
+                    ms = ms.min(5 * 60_000);
                 }
+                win.set_timer(TIMER_WALLPAPER, ms);
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_AWAIT => {

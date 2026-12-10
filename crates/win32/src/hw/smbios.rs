@@ -279,4 +279,13 @@ mod tests {
     fn reads_this_pc() {
         eprintln!("{:#?}", read());
     }
+
+    /// Whatever the firmware says.
+    #[test]
+    fn damaged_tables_do_no_harm() {
+        let whole = [module(), module(), vec![127, 4, 0, 0, 0, 0]].concat();
+        crate::fuzz::feed(800, &[&whole], |b| {
+            parse((3, 0), b);
+        });
+    }
 }

@@ -296,4 +296,15 @@ mod tests {
         assert_eq!(t.cores, 0);
         assert!(parse(&[]).caches.is_empty());
     }
+
+    /// Whatever records there are.
+    #[test]
+    fn damaged_records_do_no_harm() {
+        let mut core = vec![0u8; 48];
+        (core[4], core[30], core[32]) = (48, 1, 3);
+        let mut cache = vec![0u8; 52];
+        (cache[0], cache[4], cache[8]) = (2, 52, 1);
+        let whole = [core.clone(), cache, core].concat();
+        crate::fuzz::feed(800, &[&whole], |b| drop(parse(b)));
+    }
 }

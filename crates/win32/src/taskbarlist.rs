@@ -683,6 +683,27 @@ mod tests {
         }
     }
 
+    /// Whatever a program sends.
+    #[test]
+    fn what_programs_send_does_no_harm() {
+        let b = list(&[(0xE, 1, "a", 0), (0xE, 2, "b", 0)]);
+        let mut images = vec![0u8; 4];
+        images.extend(b"IL");
+        for v in [0x0101u16, 2, 4, 4, 2, 2] {
+            images.extend(v.to_le_bytes());
+        }
+        images.resize(32, 0xFF);
+        images.extend(b"BM");
+        for v in [54u32, 0, 54, 40, 8, 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+            images.extend(v.to_le_bytes());
+        }
+        images.resize(images.len() + 64, 0);
+        assert!(parse_images(&images).is_some());
+        crate::fuzz::feed(800, &[&b, &images], |b| {
+            let _ = (parse_buttons(b), parse_images(b));
+        });
+    }
+
     #[test]
     fn pictures_of_a_list_are_taken_apart() {
         // Two pictures of 2 x 2, in a bitmap of 8 x 2.

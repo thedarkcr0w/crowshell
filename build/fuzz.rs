@@ -9,6 +9,21 @@ pub fn rounds(n: u64) -> u64 {
     n * more.and_then(|m| m.parse().ok()).unwrap_or(1)
 }
 
+/// Gives a parser samples, damaged, and now and then bytes that are nothing at all.
+pub fn feed(n: u64, samples: &[&[u8]], mut f: impl FnMut(&[u8])) {
+    for seed in 0..rounds(n) {
+        let mut g = Rng::new(seed);
+        let b = match g.one_in(10) {
+            true => g.bytes(600),
+            false => {
+                let b = g.pick(samples);
+                g.damaged(b)
+            }
+        };
+        f(&b);
+    }
+}
+
 /// Random numbers (xorshift64*), the same for the same seed.
 pub struct Rng(u64);
 

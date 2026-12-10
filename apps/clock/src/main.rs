@@ -315,7 +315,10 @@ impl Clock {
                     let mut t = Timer::new(set.clamp(1, 359_999) as u32);
                     match (k, n.checked_sub(unix())) {
                         ("hold", _) => t.left = Some(Duration::from_secs(n.clamp(1, 359_999))),
-                        (_, Some(s)) => t.ends = Some(Instant::now() + Duration::from_secs(s)),
+                        (_, Some(s)) => {
+                            let left = Duration::from_secs(s.min(359_999));
+                            t.ends = Some(Instant::now() + left);
+                        }
                         // It is over: `due.rs` knows.
                         _ => continue,
                     }
