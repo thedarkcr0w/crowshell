@@ -158,24 +158,27 @@ pub fn rows(name: &str, key: &str, rows: core::ops::Range<u32>) -> Option<Pixels
     let row = width as usize * 4;
     let skip = i64::from(rows.start) * row as i64;
     f.seek(SeekFrom::Current(skip)).ok()?;
-    let mut data = vec![0u8; row * rows.len()];
-    f.read_exact(&mut data).ok()?;
     Some(Pixels {
         width,
         height: rows.len() as u32,
-        data,
+        data: read(&mut f, row * rows.len())?,
     })
+}
+
+/// So many bytes, into memory that isn't cleared before.
+fn read(f: &mut File, len: usize) -> Option<Vec<u8>> {
+    let mut data = Vec::with_capacity(len);
+    f.take(len as u64).read_to_end(&mut data).ok()?;
+    (data.len() == len).then_some(data)
 }
 
 /// The picture kept as `name`, if it was made from what `key` says.
 pub fn pixels(name: &str, key: &str) -> Option<Pixels> {
     let (mut f, (width, height)) = picture(name, key)?;
-    let mut data = vec![0u8; width as usize * height as usize * 4];
-    f.read_exact(&mut data).ok()?;
     Some(Pixels {
         width,
         height,
-        data,
+        data: read(&mut f, width as usize * height as usize * 4)?,
     })
 }
 

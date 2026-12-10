@@ -101,7 +101,7 @@ fn kept_as(size: Size, d: u32) -> (String, String) {
     let emoji: String = EMOJI.iter().map(|e| e.1).collect();
     let (side, font) = (size.side(d), size.font());
     (
-        format!("emoji-{side}"),
+        format!("emoji-{font}-{side}"),
         format!("{side} {font} {d} {TEXT:?} {made_by:?} {emoji}"),
     )
 }

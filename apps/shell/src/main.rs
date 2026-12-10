@@ -2575,6 +2575,7 @@ impl App {
         if let Some((w, _, mailbox)) = &self.calendar {
             *mailbox.borrow_mut() = Some(calendar_panel::Request {
                 spot,
+                weeks: self.settings.weeks,
                 reply_to: win,
             });
             w.win().post(calendar_panel::SHOW, 0, 0);
@@ -4114,6 +4115,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             WALLPAPER_FOUND => {
+                if let Some((w, _)) = &self.launcher {
+                    w.win().post(launcher::WALLPAPER, 0, 0);
+                }
                 if let (Some(mon), Some(band)) = (self.mon, self.band) {
                     self.rebuild_glass(mon, band, self.d(win));
                     for m in &mut self.mirrors {

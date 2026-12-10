@@ -61,6 +61,8 @@ pub const TOGGLE: u32 = WM_APP + 20;
 const APPS_READY: u32 = WM_APP + 21;
 const FRAME: u32 = WM_APP + 22;
 const FILES_READY: u32 = WM_APP + 23;
+/// Posted by the dock: the wallpaper is another one.
+pub const WALLPAPER: u32 = WM_APP + 24;
 
 /// [`TOGGLE`]'s parameters for a place to open.
 pub fn spot_params(s: Spot) -> (usize, isize) {
@@ -1074,8 +1076,13 @@ impl Model {
     /// surface and is drawn at the canvas origin.
     pub fn draw(&self, c: &mut Canvas<'_>, o: (f32, f32), glass: Option<&Image>) {
         let panel = Rect::new(o.0, o.1, PANEL_W, PANEL_H);
-        c.shadow(panel, PANEL_RADIUS, 8.0, 28.0, Color::rgba(0, 0, 0, 0.45));
-        match glass.filter(|_| c.glass().is_none()) {
+        let glass = glass.filter(|_| c.glass().is_none());
+        let dark = Color::rgba(0, 0, 0, 0.45);
+        match glass {
+            Some(_) => c.shadow_around(panel, PANEL_RADIUS, 8.0, 28.0, dark),
+            None => c.shadow(panel, PANEL_RADIUS, 8.0, 28.0, dark),
+        }
+        match glass {
             Some(img) => {
                 c.fill_round_rect_image(img, panel, PANEL_RADIUS);
                 c.fill_round_rect(panel, PANEL_RADIUS, PANEL_TINT);
@@ -1233,6 +1240,10 @@ pub struct Launcher {
     visible: bool,
     rect: Option<PxRect>,
     glass: Option<Image>,
+    /// What that is taken from: where, at which DPI.
+    behind: Option<((PxRect, u32), Glass)>,
+    /// Nothing is typed, and everything is listed for that.
+    fresh: bool,
     frame_pending: bool,
     tracking_leave: bool,
     pressed: Option<usize>,
@@ -1256,6 +1267,8 @@ impl Launcher {
                 visible: false,
                 rect: None,
                 glass: None,
+                behind: None,
+                fresh: false,
                 frame_pending: false,
                 tracking_leave: false,
                 pressed: None,
@@ -1348,15 +1361,40 @@ impl Launcher {
         if crow_render::glass::get().is_some() {
             return;
         }
+        if self.behind.as_ref().is_none_or(|b| b.0 != (rect, d)) {
+            let g = Self::glass(&self.model.renderer, rect, d);
+            self.behind = g.map(|g| ((rect, d), g));
+        }
+        let (r, g) = (&self.model.renderer, self.behind.as_ref());
+        self.glass = g.and_then(|(_, g)| g.image(r, rect, d));
+    }
+
+    /// Makes it ready on a thread, where it was shown last: the next time it is there at once.
+    fn make_glass(&self, win: Win) {
+        let (Some(rect), d) = (self.rect, win.dpi()) else {
+            return;
+        };
+        if crow_render::glass::get().is_some() {
+            return;
+        }
+        let make = move || {
+            let _com = crow_win32::com::init_sta();
+            if let Ok(r) = Renderer::new() {
+                Self::glass(&r, rect, d);
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("glass".into()).spawn(make) {
+            eprintln!("launcher: {e}");
+        }
+    }
+
+    fn glass(renderer: &Renderer, rect: PxRect, d: u32) -> Option<Glass> {
         let middle = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
-        let mon = monitor::containing(middle.0, middle.1).or_else(monitor::primary);
-        let renderer = &self.model.renderer;
-        self.glass = mon.and_then(|mon: MonitorRects| {
-            let sigma = PANEL_BLUR * d as f32 / dpi::BASE_DPI as f32;
-            let whose = Some("-launcher");
-            let g = Glass::build(renderer, whose, mon, rect, sigma, GLASS_SATURATION)?;
-            g.image(renderer, rect, d)
-        });
+        let mon: MonitorRects =
+            monitor::containing(middle.0, middle.1).or_else(monitor::primary)?;
+        let sigma = PANEL_BLUR * d as f32 / dpi::BASE_DPI as f32;
+        let whose = Some("-launcher");
+        Glass::build(renderer, whose, mon, rect, sigma, GLASS_SATURATION)
     }
 
     fn show(&mut self, win: Win, spot: Spot) {
@@ -1382,7 +1420,10 @@ impl Launcher {
         self.rect = Some(rect);
         self.drain();
         let _ = self.files_tx.send(file_search::Request::Refresh);
-        self.set_query("");
+        if !self.fresh {
+            self.set_query("");
+        }
+        self.fresh = false;
         self.model.power_open = false;
         self.model.foot_hover = None;
         self.visible = true;
@@ -1408,6 +1449,9 @@ impl Launcher {
                 icon.release();
             }
             self.model.files = Vec::new();
+            // As it opens: so it need not be worked out then.
+            self.set_query("");
+            self.fresh = true;
         }
     }
 
@@ -1663,6 +1707,11 @@ impl WindowHandler for Launcher {
                 } else {
                     self.show(win, spot_of(m.wparam, m.lparam));
                 }
+                Some(0)
+            }
+            WALLPAPER => {
+                self.behind = None;
+                self.make_glass(win);
                 Some(0)
             }
             FILES_READY => {

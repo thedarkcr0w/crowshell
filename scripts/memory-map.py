@@ -1,8 +1,9 @@
-"""Where a process's memory is: python scripts/memory-map.py <pid> [--modules] [--regions N] [--heaps]
+"""Where a process' memory is: python scripts/memory-map.py <pid> [--modules] [--regions N] [--heaps]
 
-Only reads: VirtualQueryEx, QueryWorkingSetEx, Toolhelp and process counters, all documented on
-Microsoft Learn. Private bytes are what counts: what no
-other process shares and Windows has to keep room for.
+Only reads: VirtualQueryEx, QueryWorkingSetEx and process counters, all documented on Microsoft
+Learn. Private bytes are what counts: what no other process shares and Windows has to keep room
+for. `--heaps` (Toolhelp) has Windows walk the heaps inside of the process, which takes a while:
+not for a program somebody is using.
 """
 import ctypes as c
 import ctypes.wintypes as w
@@ -138,7 +139,7 @@ def look(pid):
                 kind = "heap"
             elif any(p[3] == COMMIT and p[4] & 0xF0 for p in parts):
                 kind = "private, code"
-            elif res >= MB and len(parts) > 1 or (res, commit) == (res, res) and False:
+            elif res >= MB and len(parts) > 1:
                 kind = "private, segment"
             else:
                 kind = "private, other"
@@ -206,9 +207,6 @@ def show(d, args):
 
 
 if __name__ == "__main__":
-    for a in sys.argv[1:]:
-        if a.isdigit():
-            show(look(int(a)), sys.argv[2:])
-            if "--regions" not in sys.argv:
-                continue
-            break
+    if len(sys.argv) < 2 or not sys.argv[1].isdigit():
+        raise SystemExit(__doc__)
+    show(look(int(sys.argv[1])), sys.argv[2:])

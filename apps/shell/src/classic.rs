@@ -610,8 +610,13 @@ impl Model {
 
     fn draw(&self, c: &mut Canvas<'_>, o: (f32, f32), glass: Option<&Image>) {
         let panel = Rect::new(o.0, o.1, W, H);
-        c.shadow(panel, RADIUS, 8.0, 24.0, Color::rgba(0, 0, 0, 0.45));
-        match glass.filter(|_| c.glass().is_none()) {
+        let glass = glass.filter(|_| c.glass().is_none());
+        let dark = Color::rgba(0, 0, 0, 0.45);
+        match glass {
+            Some(_) => c.shadow_around(panel, RADIUS, 8.0, 24.0, dark),
+            None => c.shadow(panel, RADIUS, 8.0, 24.0, dark),
+        }
+        match glass {
             Some(img) => {
                 c.fill_round_rect_image(img, panel, RADIUS);
                 c.fill_round_rect(panel, RADIUS, Color::rgba(28, 28, 32, 0.74));
