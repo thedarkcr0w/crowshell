@@ -791,7 +791,7 @@ impl Model {
             self.draw_tabs(c, size);
         }
         let p = self.panel(size);
-        c.fill_round_rect(p, 12.0, Color::rgba(8, 8, 12, 0.55));
+        c.fill_round_rect_on_base(p, 12.0, Color::rgba(8, 8, 12, 0.55));
         c.stroke_round_rect(p.inset(0.5, 0.5), 11.5, wt::BORDER, 1.0);
         if let Some(t) = self.tabs.get(self.active) {
             c.clip(p.inset(1.0, 1.0), |c| self.draw_grid(c, size, area, t));

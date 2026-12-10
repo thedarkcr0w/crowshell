@@ -519,4 +519,55 @@ mod tests {
             [px(0, 0, 300, 200)]
         );
     }
+
+    struct Nothing;
+
+    impl crow_win32::WindowHandler for Nothing {
+        fn on_message(&mut self, _: Win, _: crow_win32::Msg) -> Option<isize> {
+            None
+        }
+    }
+
+    /// Two windows that are never shown.
+    #[test]
+    fn layered_windows_take_frames() {
+        use crow_win32::{Window, WindowClass, WindowKind, WindowOptions};
+        let class = WindowClass::register("CrowShell.LayeredTest").unwrap();
+        let opts = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredDock,
+            width_dips: 10.0,
+            height_dips: 10.0,
+            no_redirection_bitmap: false,
+        };
+        let window = || Window::create(&class, &opts, Box::new(Nothing)).unwrap();
+        let r = Renderer::new().unwrap();
+        let white = Color::rgba(255, 255, 255, 0.5);
+
+        let w = window();
+        let mut s = LayeredSurface::new(w.win());
+        assert!(!s.present().unwrap());
+        for side in [300, 310, 90] {
+            let drawn = s.draw(&r, px(0, 0, side, 200), 96, |c| {
+                c.fill_round_rect(Rect::new(5.0, 5.0, 50.0, 50.0), 8.0, white)
+            });
+            assert_eq!(drawn.unwrap(), Frame::Presented);
+            assert!(s.present().unwrap());
+        }
+
+        let w = window();
+        let mut p = LayeredParts::new(w.win());
+        let (rect, icon) = (px(0, 0, 700, 400), Rect::new(600.0, 300.0, 60.0, 60.0));
+        for (parts, tiles) in [(vec![icon; 5], 1), (vec![icon], 1), (vec![], 0)] {
+            let mut n = 0;
+            let drawn = p.draw(&r, rect, 96, 1, &parts, |c, area| {
+                assert!(area.contains(icon.x, icon.y));
+                c.fill_rect(icon, white);
+                n += 1;
+            });
+            assert_eq!(drawn.unwrap(), Frame::Presented);
+            assert_eq!(n, tiles);
+            assert!(p.shows(rect, 96));
+        }
+    }
 }

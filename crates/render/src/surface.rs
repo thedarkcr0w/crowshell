@@ -289,6 +289,44 @@ mod tests {
         assert_eq!(copied(&s, at(20.0), at(50.0)), 0);
     }
 
+    /// Large fills that skip the blending look as if they had not.
+    #[test]
+    fn backgrounds_look_the_same_without_blending() {
+        let class = WindowClass::register("CrowShell.SurfaceTest.Base").unwrap();
+        let window = hidden_window(&class);
+        let r = Renderer::new().unwrap();
+        let base = Color::rgba(20, 20, 24, 0.35);
+        let panel = Color::rgba(8, 8, 12, 0.55);
+        let pane = Rect::new(8.0, 46.0, 284.0, 130.5);
+        let frame = |quick: bool| {
+            let mut s = Surface::new(window.win(), Backend::Software);
+            s.draw(&r, |c| {
+                if quick {
+                    c.clear(Color::TRANSPARENT);
+                    c.fill_rect(Rect::new(0.0, 0.0, 300.0, 200.0), base);
+                    c.fill_round_rect_on_base(pane, 12.0, panel);
+                } else {
+                    c.clear(base);
+                    c.fill_round_rect(pane, 12.0, panel);
+                }
+            })
+            .unwrap();
+            let mut v = Vec::new();
+            for y in (0..window.win().client_size_px().1 as i32).step_by(3) {
+                v.extend([2, 9, 10, 14, 150, 290, 291].map(|x| copied(&s, x, y)));
+            }
+            v
+        };
+        for (a, b) in frame(true).into_iter().zip(frame(false)) {
+            let near = a
+                .to_le_bytes()
+                .into_iter()
+                .zip(b.to_le_bytes())
+                .all(|(x, y)| x.abs_diff(y) <= 1);
+            assert!(near, "{a:08x} {b:08x}");
+        }
+    }
+
     /// The window is never shown.
     #[test]
     fn a_part_is_drawn_and_the_rest_kept() {

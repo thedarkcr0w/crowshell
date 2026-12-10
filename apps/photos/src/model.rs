@@ -334,8 +334,8 @@ impl Model {
                 v.push(job(p, fits));
             }
         }
-        // A sharper copy of the open picture, when it is shown larger than it was decoded:
-        // one for the whole display first, then everything there is.
+        // A sharper copy of the open picture, when it is shown larger than it was decoded: as
+        // large as the window when that has grown, all there is when zoomed in.
         if let (Some(p), Some(s)) = (self.current(), self.slot())
             && s.sharp.is_none()
             && s.frames.is_empty()
@@ -350,7 +350,7 @@ impl Model {
                 };
                 let max = [fits, self.screen]
                     .into_iter()
-                    .find(|m| enough(*m))
+                    .find(|m| self.fitted && enough(*m))
                     .unwrap_or(SHARPEST);
                 v.insert(0, job(p.clone(), max));
             }
