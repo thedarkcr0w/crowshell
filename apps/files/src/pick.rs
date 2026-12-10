@@ -156,6 +156,35 @@ impl Pick {
                     .is_none_or(|(_, p)| fits_any(name, p))
     }
 
+    /// The ending files of the chosen kind have.
+    fn ending(&self) -> Option<&str> {
+        let first = self.filters.get(self.filter)?.1.first()?;
+        let ext = first.strip_prefix("*.")?;
+        Some(ext).filter(|e| !e.contains(['*', '?']))
+    }
+
+    /// Whether a name is one of any of the kinds there are, other than "all files".
+    fn known(&self, name: &str) -> bool {
+        let some = |f: &&String| !matches!(f.as_str(), "*" | "*.*");
+        let mut all = self.filters.iter().flat_map(|(_, f)| f.iter().filter(some));
+        all.any(|f| fits_any(name, std::slice::from_ref(f)))
+    }
+
+    /// Another kind of files: those are shown, and what is saved becomes one.
+    pub fn choose_kind(&mut self, i: usize) {
+        self.filter = i;
+        let name = self.name.get_mut().text.trim().to_string();
+        let is_one = |f: &(String, Vec<String>)| fits_any(&name, &f.1);
+        if self.what != What::Save || !self.known(&name) || self.filters.get(i).is_some_and(is_one)
+        {
+            return;
+        }
+        if let Some(ext) = self.ending() {
+            let name = Path::new(&name).with_extension(ext);
+            self.name.get_mut().set(&name.to_string_lossy());
+        }
+    }
+
     /// The selection changed: what its name field says.
     pub fn selected(&mut self, path: Option<&Path>) {
         let Some(p) = path else { return };
@@ -223,11 +252,17 @@ impl Pick {
                 if let Some(why) = crate::fileops::bad_name(&name) {
                     return Err(why.into());
                 }
-                // The kind of file it is to be, unless the name says another.
-                let ext = self.filters.get(self.filter).and_then(|(_, f)| f.first());
-                let ext = ext.and_then(|f| f.strip_prefix("*."));
-                if let Some(ext) = ext.filter(|e| !e.contains(['*', '?']))
-                    && p.extension().is_none()
+                // The kind of file it is to be, unless the name says another: what comes after
+                // the last dot of a date, or of "Mr. Smith", is none.
+                let says = p.extension().map(|e| e.to_string_lossy());
+                let says = says.is_some_and(|e| {
+                    e.len() <= 6
+                        && e.chars().all(char::is_alphanumeric)
+                        && e.chars().any(char::is_alphabetic)
+                });
+                if let Some(ext) = self.ending().map(String::from)
+                    && !says
+                    && !self.known(&name)
                 {
                     p.set_file_name(format!("{name}.{ext}"));
                 }
@@ -357,6 +392,25 @@ mod tests {
     }
 
     #[test]
+    fn another_kind_is_another_ending() {
+        let kinds = "PNG|*.png|JPEG|*.jpg;*.jpeg|All files|*.*";
+        let mut p = pick(&["save", "--name", "My v1.2.png", "--filter", kinds]).unwrap();
+        let mut to = |i: usize| {
+            p.choose_kind(i);
+            p.name.get_mut().text.clone()
+        };
+        assert_eq!(to(1), "My v1.2.jpg");
+        assert_eq!(to(2), "My v1.2.jpg");
+        assert_eq!(to(0), "My v1.2.png");
+        p.name.get_mut().set("x.jpeg");
+        p.choose_kind(1);
+        assert_eq!(p.name.get_mut().text, "x.jpeg");
+        p.name.get_mut().set("x.webp");
+        p.choose_kind(0);
+        assert_eq!(p.name.get_mut().text, "x.webp");
+    }
+
+    #[test]
     fn command_lines() {
         let p = pick(&["save", "--name", "a.png", "--filter", "PNG|*.png"]).unwrap();
         assert!(p.what == What::Save && p.typing && p.title == "Save as");
@@ -377,6 +431,16 @@ mod tests {
         p.name.get_mut().set("b");
         p.take(&d, &[]).unwrap();
         assert_eq!(p.chosen, [d.join("b.txt")]);
+        for (typed, name) in [
+            ("Notes 10.12.2026", "Notes 10.12.2026.txt"),
+            ("Mr. Smith", "Mr. Smith.txt"),
+            ("c.md", "c.md"),
+        ] {
+            p.chosen.clear();
+            p.name.get_mut().set(typed);
+            p.take(&d, &[]).unwrap();
+            assert_eq!(p.chosen, [d.join(name)]);
+        }
         p.chosen.clear();
         p.name.get_mut().set("a");
         p.take(&d, &[]).unwrap();
