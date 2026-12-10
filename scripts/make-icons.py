@@ -242,6 +242,28 @@ def speech(d):
     d.ellipse((562, 400, 654, 520), fill=ink)
 
 
+def snip(d):
+    # The corners of a frame around a lens: a part of the screen that is taken.
+    w = 74
+    for x, y, dx, dy in ((220, 260, 1, 1), (804, 260, -1, 1), (220, 764, 1, -1), (804, 764, -1, -1)):
+        for px, py in ((x, y + dy * 150), (x + dx * 150, y)):
+            d.line((x, y, px, py), fill=WHITE, width=w)
+            d.ellipse((px - w / 2, py - w / 2, px + w / 2, py + w / 2), fill=WHITE)
+        d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=WHITE)
+    d.ellipse((402, 402, 622, 622), fill=WHITE)
+
+
+def printer(d):
+    rr(d, (330, 220, 694, 440), 36, fill=WHITE)
+    rr(d, (210, 400, 814, 700), 70, fill=WHITE)
+    ink = (52, 70, 110, 255)
+    rr(d, (322, 560, 702, 820), 30, fill=ink)
+    rr(d, (350, 588, 674, 800), 18, fill=WHITE)
+    rr(d, (402, 640, 622, 676), 16, fill=ink)
+    rr(d, (402, 716, 560, 752), 16, fill=ink)
+    d.ellipse((704, 458, 756, 510), fill=ink)
+
+
 ICONS = {
     "crowshell": ((58, 70, 96), (18, 22, 34), crow),
     "files": ((255, 205, 92), (240, 150, 32), files),
@@ -263,6 +285,8 @@ ICONS = {
     "osk": ((150, 164, 196), (72, 86, 122), keyboard),
     "charmap": ((178, 130, 250), (106, 58, 200), omega),
     "recorder": ((255, 112, 104), (200, 34, 54), microphone),
+    "snip": ((120, 220, 130), (24, 138, 110), snip),
+    "print": ((138, 168, 226), (58, 84, 158), printer),
     "scan": ((94, 214, 214), (20, 128, 152), scanner),
     "agent": ((96, 208, 255), (36, 104, 214), speech),
 }

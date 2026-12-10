@@ -11,6 +11,7 @@
 
 pub mod magnifier;
 pub mod saver;
+pub mod snip;
 
 use std::path::PathBuf;
 
@@ -361,6 +362,11 @@ pub struct Settings {
     /// Print Screen opens CrowShell's screenshot tool; otherwise it is Windows' (the whole
     /// screen to the clipboard).
     pub print_screen: bool,
+    /// After a screenshot a card with the picture shows in the corner; otherwise only a word.
+    pub shot_card: bool,
+    /// Films of the screen have what the PC plays, and the microphone, in them.
+    pub film_sound: bool,
+    pub film_microphone: bool,
     /// Startup apps that the dock starts (without Explorer) wait so many seconds.
     pub startup_delay: u32,
     /// The color of what is chosen, switched on or to be clicked; `None` is CrowShell's blue.
@@ -442,6 +448,9 @@ impl Default for Settings {
             sound_sign_in: false,
             sound_notify: true,
             print_screen: true,
+            shot_card: true,
+            film_sound: true,
+            film_microphone: false,
             startup_delay: 0,
             accent: None,
             theme: String::new(),
@@ -650,6 +659,9 @@ impl Settings {
                 "sound.sign_in" => parse_bool(v).map(|b| s.sound_sign_in = b).is_some(),
                 "sound.notify" => parse_bool(v).map(|b| s.sound_notify = b).is_some(),
                 "keys.print_screen" => parse_bool(v).map(|b| s.print_screen = b).is_some(),
+                "snip.card" => parse_bool(v).map(|b| s.shot_card = b).is_some(),
+                "snip.film_sound" => parse_bool(v).map(|b| s.film_sound = b).is_some(),
+                "snip.film_microphone" => parse_bool(v).map(|b| s.film_microphone = b).is_some(),
                 "accent" if v == "default" => {
                     s.accent = None;
                     true

@@ -27,11 +27,7 @@ pub fn read(picture: &Bgra) -> crate::Result<Vec<Line>> {
     let most = OcrEngine::MaxImageDimension()?;
     // Small writing is read better when it is larger; what is too large has to be smaller.
     let longest = picture.width.max(picture.height).max(1);
-    let k = if longest * 2 <= most.min(3000) {
-        2
-    } else {
-        1
-    };
+    let k = if longest * 2 <= most.min(3000) { 2 } else { 1 };
     let (data, w, h, scale) = fitted(picture, most, k);
     let writer = DataWriter::new()?;
     writer.WriteBytes(&data)?;

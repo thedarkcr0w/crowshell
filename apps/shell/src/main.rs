@@ -2014,7 +2014,7 @@ impl App {
                     .is_some_and(|t| t.2 == quick_panel::SNIP) =>
             {
                 refresh = false;
-                self.screenshot(win);
+                self.screenshot(win, snip::Mode::Region);
             }
             Pick::Tile => {
                 refresh = false;
@@ -2080,10 +2080,13 @@ impl App {
     }
 
     /// The screenshot tool over the monitor under the cursor.
-    fn screenshot(&mut self, win: Win) {
+    fn screenshot(&mut self, win: Win, mode: snip::Mode) {
         let Some((w, _, mailbox)) = &self.snip else {
             return;
         };
+        if mode == snip::Mode::Film && snip::stop_film() {
+            return;
+        }
         let Some(m) = monitor::cursor()
             .and_then(|(x, y)| monitor::containing(x, y))
             .or_else(monitor::primary)
@@ -2092,6 +2095,7 @@ impl App {
         };
         *mailbox.borrow_mut() = Some(snip::Request {
             monitor: m.monitor,
+            mode,
             reply_to: win,
         });
         w.win().post(snip::SHOW, 0, 0);
@@ -4244,7 +4248,10 @@ impl WindowHandler for App {
                         }
                     }
                     Some(Action::Run) => self.toggle_run(win),
-                    Some(Action::Screenshot) => self.screenshot(win),
+                    Some(Action::Screenshot) => self.screenshot(win, snip::Mode::Region),
+                    Some(Action::ReadText) => self.screenshot(win, snip::Mode::Text),
+                    Some(Action::Film) => self.screenshot(win, snip::Mode::Film),
+                    Some(Action::FilmNow) => snip::film_now(),
                     Some(Action::Emoji) => self.toggle_emoji(win),
                     Some(Action::ShowDesktop) => self.show_desktop(),
                     Some(Action::MinimizeAll) => {
@@ -4356,15 +4363,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             snip::SAVED => {
-                let detail = if m.wparam == 1 {
-                    "Copied, and saved to Pictures\\Screenshots"
-                } else {
-                    "Copied to the clipboard"
-                };
-                self.show_osd(
-                    win,
-                    osd::Content::Notice('\u{E722}', "Screenshot taken".into(), detail.into()),
-                );
+                if let Some(said) = snip::said(&m) {
+                    self.show_osd(win, said);
+                }
                 Some(0)
             }
             snip::CLOSED => Some(0),
