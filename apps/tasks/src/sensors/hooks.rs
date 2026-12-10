@@ -33,7 +33,7 @@ impl Model {
 
     /// A worker has something: take it; whether the page shows it.
     pub fn sensors_ready(&mut self) -> bool {
-        let sensors = self.sensors.take();
+        let sensors = self.sensors.take(self.settings.tasks_update_ms == 0);
         let latency = self.sensors.latency.take();
         if self.page == Page::Details {
             self.take_command_lines();
@@ -47,6 +47,11 @@ impl Model {
             Page::Performance => sensors,
             _ => false,
         }
+    }
+
+    /// The table of sensors is on screen.
+    pub fn sensors_shown(&self) -> bool {
+        self.page == Page::Sensors && self.sensors.tab == Tab::Sensors
     }
 
     pub fn sensors_commands(&self) -> Vec<Command> {

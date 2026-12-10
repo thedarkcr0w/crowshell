@@ -249,7 +249,13 @@ fn serve(
     notify: Option<Win>,
     mut read: impl FnMut() -> Vec<Group>,
 ) {
+    let mut last = std::time::Instant::now();
     while ticks.recv().is_ok() {
+        // Rates over no time at all are noise: F5 held down does not read faster.
+        if let Some(wait) = fast::SETTLE.checked_sub(last.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        last = std::time::Instant::now();
         while ticks.try_recv().is_ok() {} // one answer for the ticks missed meanwhile
         let start = std::time::Instant::now();
         let groups = read();
@@ -277,7 +283,6 @@ impl Worker {
             .name("sensors".into())
             .spawn(move || {
                 let mut f = fast::Fast::open(scope);
-                std::thread::sleep(fast::SETTLE);
                 serve(Source::Fast, fast_rx, out2, notify, || f.read());
             });
         let _ = std::thread::Builder::new()
@@ -536,26 +541,30 @@ impl State {
         }
     }
 
-    /// Takes what the workers have read; whether there was any.
-    pub fn take(&mut self) -> bool {
+    /// Takes what the workers have read; whether it is worth drawing: at every reading of the
+    /// fast worker, and when the slow one has something new (or nothing else comes: `paused`).
+    pub fn take(&mut self, paused: bool) -> bool {
         let Some(w) = &self.worker else {
             return false;
         };
         let all = w.scope == scope::ALL;
         let got: Vec<Batch> = w.rx.try_iter().collect();
-        let any = !got.is_empty();
+        let count = |s: &[Section]| s.iter().map(|s| s.rows.len()).sum::<usize>();
+        let rows = count(&self.sections);
+        let mut draw = paused && !got.is_empty();
         for b in got {
             match b.source {
                 Source::Fast => self.fast_ms = b.cost_ms,
                 Source::Slow => self.slow_ms = b.cost_ms,
             }
             let fast = b.source == Source::Fast;
+            draw |= fast;
             self.absorb(b.source, b.groups, all);
             if fast && all {
                 self.write_log();
             }
         }
-        any
+        draw || count(&self.sections) != rows
     }
 
     /// Reads once and waits for both workers (snapshots have no window to post to).

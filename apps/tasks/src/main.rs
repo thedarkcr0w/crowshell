@@ -611,7 +611,7 @@ impl App {
     fn arm_sampling(&self, win: Win) {
         win.kill_timer(TIMER_SAMPLE);
         let ms = self.model.settings.tasks_update_ms;
-        if ms > 0 && !win.hwnd().is_minimized() {
+        if ms > 0 && (!win.hwnd().is_minimized() || self.model.sensors.logging()) {
             win.set_timer(TIMER_SAMPLE, ms);
         }
     }
@@ -1220,7 +1220,8 @@ impl WindowHandler for App {
             }
             WM_SIZE => {
                 // Sample only while visible: minimized costs nothing.
-                if m.wparam == 1 {
+                // A sensor log the user has started goes on, reading only the sensors.
+                if m.wparam == 1 && !self.model.sensors.logging() {
                     win.kill_timer(TIMER_SAMPLE);
                 } else {
                     self.arm_sampling(win);
@@ -1237,11 +1238,18 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            WM_TIMER if m.wparam == TIMER_SAMPLE && win.hwnd().is_minimized() => {
+                self.model.sensors_tick();
+                Some(0)
+            }
             WM_TIMER if m.wparam == TIMER_SAMPLE => {
                 self.model.sample();
                 let max = self.model.max_scroll(Self::size(win));
                 self.model.scroll = self.model.scroll.min(max);
-                win.invalidate();
+                // The sensors draw when they come, a moment later.
+                if !self.model.sensors_shown() {
+                    win.invalidate();
+                }
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_DISARM => {
@@ -1576,6 +1584,7 @@ fn run() -> crow_win32::Result<()> {
 /// `CROWSHELL_SNAPSHOT_SCROLL` how far down, `CROWSHELL_SNAPSHOT_QUERY` a search, `CROWSHELL_SNAPSHOT_NAV=closed` folds the
 /// navigation, `CROWSHELL_SNAPSHOT_TREE` shows the process tree, `CROWSHELL_SNAPSHOT_EXPAND`
 /// opens the first app, `CROWSHELL_SNAPSHOT_PANE` the pane's tab (libraries, network),
+/// `CROWSHELL_SNAPSHOT_SENSOR=cpu/Package power` graphs a sensor,
 /// `CROWSHELL_SNAPSHOT_COLUMNS` the columns of Details (as in settings.ini), `CROWSHELL_SNAPSHOT_RUN=text` opens Run new task with that text.
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
@@ -1648,6 +1657,9 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         m.selected = Some(i.key.clone());
     }
     m.refresh_selected_user();
+    if let Ok(s) = std::env::var("CROWSHELL_SNAPSHOT_SENSOR") {
+        m.sensors.select(&s);
+    }
     match std::env::var("CROWSHELL_SNAPSHOT_PANE").as_deref() {
         Ok("libraries") => m.open_pane_tab(pane_tabs::Tab::Modules),
         Ok("network") => m.open_pane_tab(pane_tabs::Tab::Network),

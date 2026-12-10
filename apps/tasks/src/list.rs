@@ -182,13 +182,22 @@ impl Model {
         } else {
             columns_of(self.page)
         };
+        let mut cut = None;
         // Columns the user chose scroll sideways when they do not fit; otherwise the least
         // important ones are left out.
         while details
             && shown.len() > 1
             && l.w - shown.iter().map(|c| c.width).sum::<f32>() < NAME_MIN
         {
-            shown.pop();
+            cut = shown.pop();
+        }
+        // The first one that did not fit shows as far as there is room.
+        let room = l.w - shown.iter().map(|c| c.width).sum::<f32>() - NAME_MIN;
+        if let Some(mut c) = cut.filter(|c| !c.right && room >= 100.0) {
+            c.width = room;
+            shown.push(c);
+        } else if details && let [only] = &mut shown[..] {
+            only.width = only.width.min((l.w - NAME_MIN).max(100.0));
         }
         while l.w - shown.iter().map(|c| c.width).sum::<f32>() < NAME_MIN {
             let Some((i, _)) = shown

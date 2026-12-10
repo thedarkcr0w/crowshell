@@ -208,6 +208,13 @@ impl State {
         }
     }
 
+    /// Selects a sensor by "group key/name".
+    pub fn select(&mut self, s: &str) {
+        self.selected = s
+            .split_once('/')
+            .map(|(k, n)| (k.to_string(), n.to_string()));
+    }
+
     /// The selected sensor, when it still is there.
     fn chosen(&self) -> Option<(&Section, &Row)> {
         let (k, n) = self.selected.as_ref()?;

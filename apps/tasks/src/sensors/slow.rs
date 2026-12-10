@@ -779,6 +779,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_this_pc() {
+        let _com = crow_win32::com::init_mta().unwrap();
+        let mut s = Slow::open(scope::ALL);
+        for what in ["first", "next"] {
+            let t = Instant::now();
+            let g = s.read();
+            eprintln!(
+                "{what} slow reading: {:.1} ms",
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+            assert!(g.iter().any(|g| g.key == "cpu"));
+        }
+    }
+
+    #[test]
     fn groups_of_one_device_join() {
         let g = |t: &str, n: &str| {
             let mut g = Group::new("net:Ethernet", t, 'x', 1);

@@ -430,7 +430,10 @@ impl Model {
         let shown = self.columns(size).1.len();
         match self.chosen_columns().len().saturating_sub(shown) {
             n if n > 0 && self.columns_chosen() => {
-                format!(" · {n} more columns: turn the wheel with Shift held")
+                format!(
+                    " · {n} more column{}: turn the wheel with Shift held",
+                    if n == 1 { "" } else { "s" }
+                )
             }
             _ => " · right-click a column's title to choose columns".into(),
         }
@@ -698,6 +701,26 @@ mod tests {
         assert_eq!(unique.len(), ids.len());
         assert!(all().iter().all(|c| c.1 < MENUS.len()));
         assert!(MENU_FIRST + ids.len() < MENU_RESET);
+    }
+
+    #[test]
+    fn reads_every_extra_of_every_process() {
+        use Extra::*;
+        let mut s = crate::sampler::Sampler::new();
+        s.sample();
+        let every = [GpuMemory, IoOps, PageFaults, Gdi, Affinity];
+        let mut x = State::default();
+        x.read(&s.rows, &every);
+        std::thread::sleep(Duration::from_millis(20));
+        let t = Instant::now();
+        x.read(&s.rows, &every);
+        eprintln!(
+            "extra columns of {} processes: {:.1} ms",
+            s.rows.len(),
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        let me = x.per.get(&std::process::id()).unwrap();
+        assert!(me.io.is_some() && me.faults.is_some());
     }
 
     #[test]

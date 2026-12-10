@@ -11,7 +11,7 @@ use crow_win32::hw::{cpu, drive, net, shared};
 use super::{Group, Reading, Unit, Value, maybe, missing, num, scope, temp, text};
 
 /// What to do about sensors no ordinary program can read.
-pub const NEEDS_DRIVER: &str = "needs a kernel driver, which CrowShell doesn't ship. It shows here while HWiNFO (Shared Memory Support on) or LibreHardwareMonitor runs";
+pub const NEEDS_DRIVER: &str = "needs a kernel driver: shows here while HWiNFO (Shared Memory Support on) or LibreHardwareMonitor runs";
 
 pub struct Fast {
     q: Option<Query>,
