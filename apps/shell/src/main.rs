@@ -175,6 +175,8 @@ const TIMER_PREVIEW_SHOW: usize = 3;
 /// PC info sampling (only while the PC info card is on).
 const TIMER_PC: usize = 5;
 const PC_MS: u32 = 2000;
+/// The first time, to have the first numbers soon.
+const PC_FIRST_MS: u32 = 300;
 const TIMER_PREVIEW_HIDE: usize = 4;
 /// One-shot: a background app asked to quit has had time to exit.
 const TIMER_TRAY_QUIT: usize = 6;
@@ -1386,7 +1388,7 @@ impl App {
             if self.dock.pc.is_none() {
                 self.dock.pc = Some((0.0, 0.0, None));
                 self.sample_pc(win);
-                win.set_timer(TIMER_PC, PC_MS);
+                win.set_timer(TIMER_PC, PC_FIRST_MS);
             }
         } else {
             win.kill_timer(TIMER_PC);
@@ -2015,6 +2017,7 @@ impl App {
 
     fn sample_pc(&mut self, win: Win) {
         let mut cpu = self.dock.pc.map_or(0.0, |p| p.0);
+        let first = self.pc_prev.is_none();
         if let Some((idle, busy)) = crow_win32::procs::system_times() {
             if let Some((pi, pb)) = self.pc_prev {
                 let (di, db) = (
@@ -2030,7 +2033,8 @@ impl App {
         let ram = crow_win32::procs::memory().map_or(0.0, |m| {
             (m.total - m.available) as f32 / m.total.max(1) as f32 * 100.0
         });
-        if self.pc_counters.is_none() {
+        // Not the first time, when the dock is about to appear: opening them takes a while.
+        if self.pc_counters.is_none() && !first {
             self.pc_counters = crow_win32::perflib::PcLoad::open().ok();
         }
         let gpu_card = self.gpu.get_or_insert_with(|| {
@@ -3671,6 +3675,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_PC => {
+                if self.pc_counters.is_none() {
+                    win.set_timer(TIMER_PC, PC_MS); // from now on
+                }
                 self.sample_pc(win);
                 Some(0)
             }

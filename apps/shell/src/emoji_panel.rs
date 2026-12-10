@@ -682,7 +682,8 @@ impl WindowHandler for Panel {
     }
 }
 
-/// Renders the picker, for design review (`CROWSHELL_SNAPSHOT_QUERY` searches).
+/// Renders the picker, for design review (`CROWSHELL_SNAPSHOT_QUERY` searches;
+/// `CROWSHELL_SNAPSHOT_TEXT` draws the emoji as text, without their pictures).
 pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut p = Panel::new(Default::default())?;
     if p.recent.is_empty() {
@@ -704,6 +705,9 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
         dpi::to_px(W + 2.0 * MARGIN, d) as u32,
         dpi::to_px(H + 2.0 * MARGIN, d) as u32,
     );
+    if std::env::var_os("CROWSHELL_SNAPSHOT_TEXT").is_none() {
+        p.pictures = Some(Pictures::all(d));
+    }
     p.renderer.snapshot(w, h, d, path, |c| {
         let (cw, ch) = c.size();
         c.fill_rect(Rect::new(0.0, 0.0, cw, ch), Color::rgba(70, 90, 120, 1.0));

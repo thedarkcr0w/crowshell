@@ -127,6 +127,28 @@ impl Pictures {
         if let Err(e) = spawned {
             eprintln!("emoji: {e}");
         }
+        Self::new(d, from_helper)
+    }
+
+    /// All of them, waiting for the helper (for snapshots).
+    pub fn all(d: u32) -> Self {
+        let (tx, from_helper) = channel();
+        let args = [HELPER.to_string(), d.to_string()];
+        let r = app_list::from_helper(&args, |a| {
+            if let (Some(key), Some(icon)) = (parse(&a.parsing), a.icon) {
+                let _ = tx.send((key, icon));
+            }
+        });
+        if let Err(e) = r {
+            eprintln!("emoji: {e}");
+        }
+        drop(tx);
+        let mut p = Self::new(d, from_helper);
+        p.take();
+        p
+    }
+
+    fn new(d: u32, from_helper: Receiver<(Key, Bgra)>) -> Self {
         Self {
             dpi: d,
             from_helper,

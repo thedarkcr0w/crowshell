@@ -7,7 +7,8 @@
 //! start, so nothing is indexed for someone who never searches files: spec §7, no always-on
 //! indexer), and rebuilt when the launcher opens or a query comes and it is older than
 //! [`STALE`]; it is never refreshed on a timer. Names share one buffer, so the list costs
-//! about 40 bytes per name (around 10 MB at the cap).
+//! about 40 bytes per name (around 10 MB at the cap). It is let go once it is stale and nobody
+//! searched since: it would be read again anyway.
 //!
 //! Matching and ranking are the same for both sources: every typed word must appear in the
 //! name; names that start with the query beat word starts, which beat other substrings; recent
@@ -17,7 +18,7 @@
 //! query only (older queries waiting in the channel are skipped).
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crow_win32::Win;
@@ -316,7 +317,25 @@ pub fn start(win: Win, msg: u32, icon_px: u32, rx: Receiver<Request>, tx: Sender
                 px: icon_px,
                 by_type: HashMap::new(),
             };
-            while let Ok(first) = rx.recv() {
+            loop {
+                let holds = !icons.by_type.is_empty()
+                    || matches!(&source, Some(Source::Local(list)) if list.built.is_some());
+                let first = if holds {
+                    rx.recv_timeout(STALE)
+                } else {
+                    rx.recv().map_err(RecvTimeoutError::from)
+                };
+                let first = match first {
+                    Ok(first) => first,
+                    Err(RecvTimeoutError::Timeout) => {
+                        icons.by_type = HashMap::new();
+                        if let Some(Source::Local(list)) = &mut source {
+                            *list = LocalList::default(); // as good as stale
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
                 // Only the newest query matters; a refresh anywhere in the queue counts.
                 let mut refresh = false;
                 let mut query = None;
