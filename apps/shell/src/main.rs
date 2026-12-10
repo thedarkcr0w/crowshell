@@ -163,6 +163,8 @@ const NOTIFY_NETWORK: u32 = WM_APP + 7;
 const NOTIFY_TRAY: u32 = WM_APP + 8;
 /// The Windows key was pressed alone (`crow_win32::winkey`).
 const NOTIFY_WINKEY: u32 = WM_APP + 9;
+/// The window in front started or stopped covering its monitor (`winevent::CoverWatch`).
+const COVERED: u32 = WM_APP + 12;
 
 const HOTKEY_RESTORE: i32 = 1;
 
@@ -323,8 +325,10 @@ struct App {
     snap_restore: std::collections::HashMap<Hwnd, PxRect>,
     /// Where the hover is shown (`None`: this dock).
     hover_on: Option<usize>,
-    /// The monitor a fullscreen app covers: the dock there is hidden.
-    fullscreen_on: Option<PxRect>,
+    /// Fullscreen apps in front on their monitors: the dock there is hidden.
+    fullscreen: Vec<(Hwnd, PxRect)>,
+    /// Tells when the window in front goes fullscreen or leaves it, where Explorer does not.
+    cover_watch: Option<(Hwnd, winevent::CoverWatch)>,
     quick_open: bool,
     quick_closed_at: Option<std::time::Instant>,
     /// Endpoint ids of the outputs listed in quick settings, in order.
@@ -444,7 +448,8 @@ impl App {
             drag: None,
             snap_restore: std::collections::HashMap::new(),
             hover_on: None,
-            fullscreen_on: None,
+            fullscreen: Vec::new(),
+            cover_watch: None,
             quick_open: false,
             quick_closed_at: None,
             quick_outputs: Vec::new(),
@@ -2139,6 +2144,7 @@ impl App {
         self.band = None;
         self.mirrors.clear(); // re-created with fresh appbars by reserve
         self.reserve(win);
+        self.update_fullscreen(win);
     }
 
     /// Reserves the band at the bottom of the primary monitor, rebuilds the glass for it, and
@@ -2293,7 +2299,7 @@ impl App {
         if let Some(st) = &self.stock {
             st.set_secondaries(!self.mirrors.is_empty());
         }
-        if self.fullscreen_on.is_some() {
+        if !self.fullscreen.is_empty() {
             self.apply_fullscreen(win);
         }
     }
@@ -2371,42 +2377,73 @@ impl App {
     }
 
     /// Hides the dock on the monitor a fullscreen app (game, video) covers, and shows it again
-    /// when that app leaves the foreground or fullscreen.
+    /// when the app leaves fullscreen or another one comes in front of it there. While the
+    /// user works on another monitor, the dock stays out of the app's way.
     fn update_fullscreen(&mut self, win: Win) {
         let fg = crow_win32::hwnd::foreground();
-        let fs = fg.and_then(monitor::fullscreen_monitor).map(|m| m.monitor);
-        if debug() && fs != self.fullscreen_on {
+        self.watch_foreground(win, fg);
+        let on = |h: Hwnd| monitor::fullscreen_monitor(h).map(|m| m.monitor);
+        let front = fg.and_then(|h| Some((h, on(h)?)));
+        // Only an app's window takes a monitor over; the desktop or a menu does not.
+        let here = fg
+            .filter(|h| {
+                crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
+            })
+            .and_then(monitor::of_window)
+            .map(|m| m.monitor);
+        let now: Vec<(Hwnd, PxRect)> = self
+            .fullscreen
+            .iter()
+            .copied()
+            .filter(|&(h, r)| Some(r) != here && on(h) == Some(r))
+            .chain(front)
+            .collect();
+        if let Some(k) = &self.win_key {
+            k.set_fullscreen(front.is_some());
+        }
+        if now == self.fullscreen {
+            return;
+        }
+        if debug() {
             eprintln!(
-                "fullscreen: {:?} (foreground class {:?}, {:?}, title {:?})",
-                fs,
+                "fullscreen: {now:?} (foreground class {:?}, {:?}, title {:?})",
                 fg.map(|h| h.class_name()),
                 fg.and_then(|h| h.process_id())
                     .and_then(|p| crow_win32::process::image_path(p).ok()),
                 fg.map(|h| h.title()),
             );
         }
-        if fs == self.fullscreen_on {
-            return;
-        }
-        self.fullscreen_on = fs;
+        self.fullscreen = now;
         self.apply_fullscreen(win);
     }
 
+    /// Follows the window in front, to hear that it goes fullscreen while it stays there
+    /// (a video, F11, a game that changes its window). With Explorer, the appbar hears it.
+    fn watch_foreground(&mut self, win: Win, fg: Option<Hwnd>) {
+        let fg = fg.filter(|_| !self.explorer);
+        if fg == self.cover_watch.as_ref().map(|(h, _)| *h) {
+            return;
+        }
+        self.cover_watch = None; // before the next one starts
+        self.cover_watch = fg.and_then(|h| {
+            winevent::CoverWatch::start(h, win, COVERED)
+                .ok()
+                .map(|w| (h, w))
+        });
+    }
+
     fn apply_fullscreen(&mut self, win: Win) {
-        let fs = self.fullscreen_on;
-        let main_hidden = fs.is_some() && self.mon.map(|m| m.monitor) == fs;
+        let hidden = |m: Option<PxRect>| self.fullscreen.iter().any(|(_, r)| Some(*r) == m);
+        let main_hidden = hidden(self.mon.map(|m| m.monitor));
         win.set_visible(!main_hidden);
+        for m in &self.mirrors {
+            m.window.win().set_visible(!hidden(Some(m.mon.monitor)));
+        }
         if main_hidden {
             self.hide_preview(win);
             if let Some(t) = self.tooltip.as_mut() {
                 t.hide();
             }
-        }
-        for m in &self.mirrors {
-            m.window.win().set_visible(Some(m.mon.monitor) != fs);
-        }
-        if let Some(k) = &self.win_key {
-            k.set_fullscreen(fs.is_some());
         }
         self.request_frame(win);
     }
@@ -3004,6 +3041,7 @@ impl WindowHandler for App {
                     crow_win32::nightlight::set(self.night);
                 }
                 self.reserve(win);
+                self.update_fullscreen(win); // also of a game that changed the resolution
                 // Debug builds only: open the previews of app N at startup, to check them
                 // without moving the user's cursor.
                 #[cfg(debug_assertions)]
@@ -3171,9 +3209,20 @@ impl WindowHandler for App {
             }
             NOTIFY_WINEVENTS => {
                 let (events, overflowed) = winevent::drain();
+                // Another window in front, or the fullscreen one behind it went away.
+                let gone = |e: &winevent::WinEvent| {
+                    matches!(
+                        e.event,
+                        winevent::EVENT_OBJECT_DESTROY
+                            | winevent::EVENT_OBJECT_HIDE
+                            | winevent::EVENT_OBJECT_CLOAKED
+                            | winevent::EVENT_SYSTEM_MINIMIZESTART
+                    ) && e.is_window_itself()
+                        && self.fullscreen.iter().any(|(h, _)| *h == e.hwnd)
+                };
                 if events
                     .iter()
-                    .any(|e| e.event == winevent::EVENT_SYSTEM_FOREGROUND)
+                    .any(|e| e.event == winevent::EVENT_SYSTEM_FOREGROUND || gone(e))
                 {
                     self.update_fullscreen(win);
                 }
@@ -3335,6 +3384,10 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            COVERED => {
+                self.update_fullscreen(win);
+                Some(0)
+            }
             NOTIFY_TRAY => Some(0), // read when the panel opens
             NOTIFY_WINKEY => {
                 use crow_win32::winkey::Action;
@@ -3434,7 +3487,7 @@ impl WindowHandler for App {
             calendar_panel::UNREAD => {
                 if self.dock.unread != m.wparam {
                     if m.wparam > self.dock.unread
-                        && self.fullscreen_on.is_none()
+                        && self.fullscreen.is_empty()
                         && let Some((w, _)) = &self.banner
                     {
                         w.win().post(banner::CHECK, 0, 0);
@@ -3628,6 +3681,7 @@ impl WindowHandler for App {
                 self.appbar = None; // ABM_REMOVE: give the band back
                 self.stock = None; // restore the stock taskbar
                 self.hooks.clear();
+                self.cover_watch = None;
                 msg::post_quit(0);
                 Some(0)
             }
