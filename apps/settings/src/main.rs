@@ -94,6 +94,7 @@ mod lighting_page;
 mod lighting_pictures;
 mod lists;
 mod nav;
+mod net_admin;
 mod network_page;
 mod notes_page;
 mod page;
@@ -1732,8 +1733,8 @@ fn main() -> ExitCode {
         [flag, date, time] if flag == "--set-clock" => {
             std::process::exit(time_page::set_command(date, time) as i32);
         }
-        [flag, index, to] if flag == "--dns" => {
-            std::process::exit(network_page::dns_command(index, to) as i32);
+        [flag, what @ ..] if flag == "--net" => {
+            std::process::exit(net_admin::command(what) as i32);
         }
         [flag] if flag == "--sync-clock" => std::process::exit(time_page::sync_command() as i32),
         [flag, ids] if flag == "--install-updates" => {

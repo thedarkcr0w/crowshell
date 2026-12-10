@@ -1,6 +1,8 @@
 //! Settings > Wi-Fi: the radio on or off, the networks in range with signal and security,
 //! connecting (a saved network at once, a new or hidden one with its password typed here),
-//! disconnecting, and forgetting (two clicks), also of saved networks that are not in range.
+//! disconnecting, and forgetting (two clicks), also of saved networks that are not in range;
+//! and how a saved network is joined: by itself or not, metered, under which hardware
+//! address, before which others, and its password.
 //!
 //! The WLAN and radio calls wait on Windows services, so they run off this thread. After a
 //! scan or a connect the worker itself waits the few seconds Windows needs before reading
@@ -8,9 +10,11 @@
 
 use std::time::{Duration, Instant};
 
-use crow_win32::Win;
+use crow_win32::wifi::saved::{Address, Air, Link, Saved};
 use crow_win32::wifi::{self, Network, Security, Wifi};
+use crow_win32::{Win, clipboard, elevation};
 
+use crate::net_admin::{self, said};
 use crate::page::{
     Armed, Form, Group, Note, Row, Source, Tone, Typed, Worker, button, choice, primary,
 };
@@ -25,10 +29,21 @@ const SHOW: usize = 6;
 const BOX: usize = 10;
 /// The kinds of security of a hidden network, by their place in [`KINDS`].
 const KIND: usize = 20;
+/// Of the saved network whose details show.
+const AUTO: usize = 40;
+const METERED: usize = 41;
+const ADDRESS: usize = 42;
+const EARLIER: usize = 45;
+const LATER: usize = 46;
+const SHOW_PASSWORD: usize = 47;
+const COPY_PASSWORD: usize = 48;
 /// Network `i`'s main button is `MAIN + i`, and so on.
 const MAIN: usize = 100;
 const FORGET: usize = 400;
 const SAVED: usize = 700;
+/// The details of network `i` in range, and of saved one `i` that is not.
+const OPEN: usize = 1000;
+const OPEN_AWAY: usize = 1300;
 
 const NAME: usize = 0;
 const PASSWORD: usize = 1;
@@ -44,13 +59,29 @@ struct State {
     radio: Result<Option<bool>, String>,
     adapter: Option<String>,
     networks: Result<Vec<Network>, String>,
-    /// Saved networks, in range or not.
+    /// Saved networks, in range or not, in the order Windows tries them.
     saved: Vec<String>,
+    /// The access points in range.
+    air: Vec<Air>,
+    /// The connection that is up.
+    link: Option<Link>,
 }
 
 enum Msg {
     Read(State),
+    /// How the network of this name is joined.
+    Saved(String, Option<Saved>),
+    Password(String, String),
     Note(Note),
+}
+
+/// The saved network whose details show.
+#[derive(Default)]
+struct Open {
+    name: String,
+    saved: Option<Saved>,
+    /// Once it was asked for.
+    password: Option<String>,
 }
 
 /// What is being typed for.
@@ -73,6 +104,17 @@ pub struct WifiPage {
     show: bool,
     /// The kind of security of the hidden network: an index into [`KINDS`].
     kind: usize,
+    open: Option<Open>,
+}
+
+/// Changes how a saved network is joined: by `f`, or as an administrator where that isn't
+/// allowed.
+fn change(what: &str, fields: &[&str], f: impl FnOnce(&Wifi) -> crow_win32::Result<()>) -> Note {
+    let w = Wifi::open().ok().flatten()?;
+    match f(&w) {
+        Err(e) if elevation::denied(&e) => net_admin::change(what, fields, ""),
+        r => net_admin::note(r, ""),
+    }
 }
 
 fn read() -> State {
@@ -82,12 +124,16 @@ fn read() -> State {
         adapter: None,
         networks: Ok(Vec::new()),
         saved: Vec::new(),
+        air: Vec::new(),
+        link: None,
     };
     match Wifi::open() {
         Ok(Some(w)) => {
             // Off: the adapter answers "powered down", not a list.
             if !matches!(s.radio, Ok(Some(false))) {
                 s.networks = w.networks().map_err(|e| e.message());
+                s.air = w.air().unwrap_or_default();
+                s.link = w.link();
             }
             s.saved = w.profiles().unwrap_or_default();
             s.adapter = Some(w.adapter.clone());
@@ -149,6 +195,7 @@ impl WifiPage {
             form: Form::default(),
             show: false,
             kind: 0,
+            open: None,
         };
         p.refresh();
         p
@@ -161,7 +208,19 @@ impl WifiPage {
             radio: Ok(Some(true)),
             adapter: Some(adapter.into()),
             networks: Ok(networks),
-            saved: vec!["Grandma's Wi-Fi".into()],
+            saved: vec!["Crow's Nest".into(), "Grandma's Wi-Fi".into()],
+            air: Vec::new(),
+            link: None,
+        });
+        self.open = Some(Open {
+            name: "Grandma's Wi-Fi".into(),
+            saved: Some(Saved {
+                auto: true,
+                address: Address::Random,
+                metered: Some(false),
+                password: true,
+            }),
+            password: None,
         });
         if let Some(j) = joining {
             self.start_joining(Joining::Network(j.into()));
@@ -175,6 +234,68 @@ impl WifiPage {
         self.worker.then(move |r| {
             let note = change();
             r.send(Msg::Read(read()));
+            r.send(Msg::Note(note));
+        });
+    }
+
+    /// Shows the details of a saved network, or no longer.
+    fn toggle(&mut self, name: String) {
+        if self.open.as_ref().is_some_and(|o| o.name == name) {
+            self.open = None;
+            return;
+        }
+        self.open = Some(Open {
+            name: name.clone(),
+            ..Default::default()
+        });
+        self.worker.then(move |r| {
+            let w = Wifi::open().ok().flatten();
+            let saved = w.and_then(|w| w.saved(&name).ok());
+            r.send(Msg::Saved(name, saved));
+        });
+    }
+
+    /// Changes how the open network is joined, then reads it again.
+    fn set(
+        &mut self,
+        what: &'static str,
+        to: String,
+        f: impl FnOnce(&Wifi, &str) -> crow_win32::Result<()> + Send + 'static,
+    ) {
+        let Some(o) = &self.open else { return };
+        let name = o.name.clone();
+        self.doing = "Changing it\u{2026}";
+        self.worker.then(move |r| {
+            let note = change(what, &[&name, &to], |w| f(w, &name));
+            r.send(Msg::Read(read()));
+            let w = Wifi::open().ok().flatten();
+            let saved = w.and_then(|w| w.saved(&name).ok());
+            r.send(Msg::Saved(name, saved));
+            r.send(Msg::Note(note));
+        });
+    }
+
+    /// Reads the open network's password, as an administrator where that is needed.
+    fn ask_password(&mut self) {
+        let Some(o) = &self.open else { return };
+        let name = o.name.clone();
+        self.doing = "Reading\u{2026}";
+        self.worker.then(move |r| {
+            let w = Wifi::open().ok().flatten();
+            let mut found = w.and_then(|w| w.password(&name).ok()).flatten();
+            let mut note = None;
+            if found.is_none() {
+                match net_admin::read("wifi-password", &[&name]) {
+                    Ok(p) => found = Some(p),
+                    Err(e) if crow_win32::elevated::cancelled(&e) => {}
+                    Err(e) => {
+                        note = Some((format!("It can't be read: {}", e.message()), true));
+                    }
+                }
+            }
+            if let Some(p) = found {
+                r.send(Msg::Password(name, p));
+            }
             r.send(Msg::Note(note));
         });
     }
@@ -282,6 +403,16 @@ impl WifiPage {
         for m in self.worker.take() {
             match m {
                 Msg::Read(s) => self.state = Some(s),
+                Msg::Saved(name, s) => {
+                    if let Some(o) = self.open.as_mut().filter(|o| o.name == name) {
+                        o.saved = s;
+                    }
+                }
+                Msg::Password(name, p) => {
+                    if let Some(o) = self.open.as_mut().filter(|o| o.name == name) {
+                        o.password = Some(p);
+                    }
+                }
                 Msg::Note(n) => note = n,
             }
         }
@@ -316,11 +447,13 @@ impl WifiPage {
             if n.access_points > 1 {
                 sub.push_str(&format!(" \u{B7} {} access points", n.access_points));
             }
+            sub.push_str(&self.place(n));
             let joinable = n.profile.is_some()
                 || n.security.needs_password()
                 || matches!(n.security, Security::Open | Security::EnhancedOpen);
             let mut buttons = Vec::new();
-            if n.profile.is_some() {
+            if let Some(p) = &n.profile {
+                buttons.push(button(self.details_label(p), OPEN + i));
                 buttons.push(self.armed.button("Forget", FORGET + i));
             }
             if n.connected {
@@ -341,6 +474,7 @@ impl WifiPage {
             if self.joining == Joining::Network(n.ssid.clone()) {
                 rows.push(self.password_row(format!("Password of {}", n.ssid)));
             }
+            rows.extend(n.profile.iter().flat_map(|p| self.details(p)));
         }
         if rows.is_empty() {
             let title = match (&self.state, self.radio()) {
@@ -357,6 +491,120 @@ impl WifiPage {
             rows.push(Row::new('\u{E701}', title, ""));
         }
         rows
+    }
+
+    /// Where a network is on the air: " · 5 GHz, channel 36".
+    fn place(&self, n: &Network) -> String {
+        let Some(s) = &self.state else {
+            return String::new();
+        };
+        let link = s.link.as_ref().filter(|_| n.connected);
+        // The access point in use, or else the nearest.
+        let at = s
+            .air
+            .iter()
+            .filter(|a| a.ssid == n.ssid && !a.band.is_empty())
+            .min_by_key(|a| link.is_none_or(|l| l.point != a.point));
+        let mut text = String::new();
+        if let Some(a) = at {
+            text = format!(" \u{B7} {}, channel {}", a.band, a.channel);
+        }
+        if let Some(l) = link {
+            text.push_str(&format!(
+                " \u{B7} {}, {} Mbps in, {} out",
+                l.kind, l.receive, l.send
+            ));
+        }
+        text
+    }
+
+    fn details_label(&self, profile: &str) -> &'static str {
+        match self.open.as_ref().is_some_and(|o| o.name == profile) {
+            true => "Close",
+            false => "Details",
+        }
+    }
+
+    /// How a saved network is joined, while its details show.
+    fn details(&self, profile: &str) -> Vec<Row> {
+        let Some(o) = self.open.as_ref().filter(|o| o.name == profile) else {
+            return Vec::new();
+        };
+        let Some(s) = &o.saved else {
+            let busy = self.worker.busy();
+            let title = if busy {
+                "Reading\u{2026}"
+            } else {
+                "It can't be read"
+            };
+            return vec![Row::new('\u{E946}', title, "")];
+        };
+        let auto = Row::new(
+            '\u{E71B}',
+            "Connect by itself",
+            "Whenever it is in range, and no better one is",
+        );
+        let metered = Row::new(
+            '\u{E9D2}',
+            "Metered",
+            match s.metered {
+                Some(_) => "Windows and programs hold back on it",
+                None => {
+                    "Windows and programs hold back on it (Windows doesn't say whether they do)"
+                }
+            },
+        );
+        let is = |a: Address| s.address == a;
+        let address = Row::new(
+            '\u{E8EC}',
+            "Hardware address",
+            "A made-up one, so that this PC isn't known by it elsewhere",
+        )
+        .with(vec![
+            choice("This PC's", is(Address::Real), ADDRESS),
+            choice("Made-up", is(Address::Random), ADDRESS + 1),
+            choice("Another every day", is(Address::Daily), ADDRESS + 2),
+        ]);
+        let mut rows = vec![
+            auto.switched(s.auto, AUTO),
+            metered.switched(s.metered == Some(true), METERED),
+            address,
+        ];
+        let all = self.state.iter().flat_map(|s| &s.saved);
+        let (at, n) = (
+            all.clone().position(|p| p == profile),
+            self.state.iter().flat_map(|s| &s.saved).count(),
+        );
+        if let Some(at) = at.filter(|_| n > 1) {
+            let sub = format!("Number {} of the {n} that are tried", at + 1);
+            let mut buttons = Vec::new();
+            if at > 0 {
+                buttons.push(button("Earlier", EARLIER));
+            }
+            if at + 1 < n {
+                buttons.push(button("Later", LATER));
+            }
+            rows.push(Row::new('\u{E8CB}', "When several are in range", sub).with(buttons));
+        }
+        if s.password {
+            let row = |sub: &str| Row::new('\u{E8D7}', "Password", sub);
+            rows.push(match &o.password {
+                Some(p) => row(p).with(vec![
+                    button("Copy", COPY_PASSWORD),
+                    button("Hide", SHOW_PASSWORD),
+                ]),
+                None => row("Saved. Whoever sees the screen sees it then")
+                    .with(vec![self.armed.button("Show", SHOW_PASSWORD)]),
+            });
+        }
+        rows
+    }
+
+    /// Where the open network is among the saved ones.
+    fn tried(&self) -> Option<usize> {
+        let o = self.open.as_ref()?;
+        let saved = &self.state.as_ref()?.saved;
+        saved.iter().position(|p| *p == o.name)
     }
 
     fn hidden_rows(&self) -> Vec<Row> {
@@ -445,15 +693,16 @@ impl Source for WifiPage {
             rows.extend(self.hidden_rows());
         }
         groups.push(Group::new("Networks in range", rows));
-        let away: Vec<Row> = self
-            .away()
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| {
-                Row::new('\u{E701}', p, "Saved \u{B7} joined when it is in range")
-                    .with(vec![self.armed.button("Forget", SAVED + i)])
-            })
-            .collect();
+        let mut away: Vec<Row> = Vec::new();
+        for (i, p) in self.away().into_iter().enumerate() {
+            let buttons = vec![
+                button(self.details_label(&p), OPEN_AWAY + i),
+                self.armed.button("Forget", SAVED + i),
+            ];
+            let row = Row::new('\u{E701}', &p, "Saved \u{B7} joined when it is in range");
+            away.push(row.with(buttons));
+            away.extend(self.details(&p));
+        }
         if !away.is_empty() {
             groups.push(Group::new("Saved networks", away));
         }
@@ -495,6 +744,57 @@ impl Source for WifiPage {
             CANCEL => self.stop_joining(),
             JOIN => return self.join(),
             SHOW => self.show = !self.show,
+            AUTO => {
+                let on = !self.open.as_ref()?.saved.as_ref()?.auto;
+                self.set("wifi-auto", said(on).into(), move |w, n| w.set_auto(n, on));
+            }
+            METERED => {
+                let on = self.open.as_ref()?.saved.as_ref()?.metered != Some(true);
+                self.set("wifi-metered", said(on).into(), move |w, n| {
+                    w.set_metered(n, on)
+                });
+            }
+            ADDRESS..EARLIER => {
+                let (to, name) = [
+                    (Address::Real, "real"),
+                    (Address::Random, "random"),
+                    (Address::Daily, "daily"),
+                ][id - ADDRESS];
+                self.set("wifi-address", name.into(), move |w, n| {
+                    w.set_address(n, to)
+                });
+            }
+            EARLIER | LATER => {
+                let at = self.tried()?;
+                let to = match id {
+                    EARLIER => at.checked_sub(1)?,
+                    _ => at + 1,
+                };
+                self.set("wifi-place", to.to_string(), move |w, n| {
+                    w.set_place(n, to as u32)
+                });
+            }
+            SHOW_PASSWORD => {
+                let o = self.open.as_mut()?;
+                if o.password.take().is_none() && self.armed.click(id, win) {
+                    self.ask_password();
+                }
+            }
+            COPY_PASSWORD => {
+                let p = self.open.as_ref()?.password.clone()?;
+                return Some(match clipboard::set_text(win, &p) {
+                    Ok(()) => ("Copied".into(), false),
+                    Err(e) => (format!("Can't copy: {}", e.message()), true),
+                });
+            }
+            id if id >= OPEN_AWAY => {
+                let p = self.away().get(id - OPEN_AWAY)?.clone();
+                self.toggle(p);
+            }
+            id if id >= OPEN => {
+                let p = self.networks().get(id - OPEN)?.profile.clone()?;
+                self.toggle(p);
+            }
             id if id >= SAVED => {
                 let p = self.away().get(id - SAVED)?.clone();
                 if self.armed.click(id, win) {

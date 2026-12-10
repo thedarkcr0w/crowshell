@@ -117,6 +117,16 @@ pub struct Waves {
     pub on: bool,
 }
 
+fn name(k: RadioKind) -> &'static str {
+    match k {
+        RadioKind::WiFi => "Wi-Fi",
+        RadioKind::Bluetooth => "Bluetooth",
+        RadioKind::MobileBroadband => "Mobile",
+        RadioKind::FM => "FM radio",
+        _ => "Another radio",
+    }
+}
+
 fn radios() -> crate::Result<Vec<Radio>> {
     Ok(Radio::GetRadiosAsync()?.join()?.into_iter().collect())
 }
@@ -125,13 +135,7 @@ fn radios() -> crate::Result<Vec<Radio>> {
 pub fn all_radios() -> crate::Result<Vec<Waves>> {
     let mut v: Vec<Waves> = Vec::new();
     for r in radios()? {
-        let name = match r.Kind()? {
-            RadioKind::WiFi => "Wi-Fi",
-            RadioKind::Bluetooth => "Bluetooth",
-            RadioKind::MobileBroadband => "Mobile",
-            RadioKind::FM => "FM radio",
-            _ => "Another radio",
-        };
+        let name = name(r.Kind()?);
         let on = r.State()? == RadioState::On;
         match v.iter_mut().find(|w| w.name == name) {
             Some(w) => w.on |= on,
@@ -141,13 +145,14 @@ pub fn all_radios() -> crate::Result<Vec<Waves>> {
     Ok(v)
 }
 
-/// Turns every radio on or off.
-pub fn turn_radios(on: bool) -> crate::Result<()> {
+/// Turns the radios of these names ([`Waves::name`]) on or off; none: every one.
+pub fn turn_radios(on: bool, which: &[&str]) -> crate::Result<()> {
     let _ = Radio::RequestAccessAsync()?.join();
     let state = if on { RadioState::On } else { RadioState::Off };
     let mut denied = false;
     for r in radios()? {
-        if r.State()? != state {
+        let meant = which.is_empty() || which.contains(&name(r.Kind()?));
+        if meant && r.State()? != state {
             denied |= r.SetStateAsync(state)?.join()? != RadioAccessStatus::Allowed;
         }
     }
