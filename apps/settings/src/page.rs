@@ -22,6 +22,20 @@ pub trait Page {
     fn typed(&mut self, _c: char) -> bool {
         false
     }
+    /// The mouse went down at a point; returns whether something is dragged from now on.
+    fn press(&mut self, _area: Rect, _x: f32, _y: f32) -> bool {
+        false
+    }
+    /// The mouse moved to `x` while dragging; returns whether anything was dragged.
+    fn drag(&mut self, _area: Rect, _x: f32) -> bool {
+        false
+    }
+    /// The mouse was let go; `None` when nothing was being dragged.
+    fn release(&mut self) -> Option<Note> {
+        None
+    }
+    /// A click on nothing.
+    fn click_away(&mut self) {}
     /// `view` is the part of the window the page shows in.
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>);
 }

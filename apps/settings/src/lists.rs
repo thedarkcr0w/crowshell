@@ -1,7 +1,7 @@
 //! Settings pages made of rows and buttons ([`crate::page::ListPage`]): Night light,
-//! Aero-glass, Printers and Account.
+//! Printers and Account.
 
-use crow_config::{GlassEffect, NightSchedule, Settings};
+use crow_config::{NightSchedule, Settings};
 use crow_win32::Win;
 use crow_win32::account;
 use crow_win32::printers::{self, Dialog, Printer};
@@ -131,106 +131,6 @@ impl Source for Night {
             Some(_) => None,
             None => Some(("Night light works while the dock runs.".into(), false)),
         }
-    }
-}
-
-// --- Aero-glass -----------------------------------------------------------------------------
-
-/// See-through windows, dock and panels.
-pub struct AeroGlass;
-
-const EFFECTS: [(&str, GlassEffect, &str); 3] = [
-    ("Clear", GlassEffect::Clear, "You see straight through"),
-    (
-        "Blurry",
-        GlassEffect::Blurry,
-        "What is behind is blurred, as in Windows 7",
-    ),
-    (
-        "Frosted",
-        GlassEffect::Frosted,
-        "Blurred behind milky, grainy glass",
-    ),
-];
-const TINTS: [(&str, u8); 5] = [
-    ("Lightest", 15),
-    ("Light", 32),
-    ("Medium", 50),
-    ("Dark", 68),
-    ("Darkest", 85),
-];
-const TINT_ID: usize = 20;
-
-impl Source for AeroGlass {
-    fn groups(&mut self) -> Vec<Group> {
-        let s = Settings::load();
-        let on = |label: &str, on: bool, id: usize| Button {
-            label: label.into(),
-            on,
-            id,
-        };
-        let effect = EFFECTS
-            .iter()
-            .find(|e| e.1 == s.glass_effect)
-            .map_or("", |e| e.2);
-        let saver = s.aero_glass && crow_win32::power::status().saver;
-        let row = |glyph, title: &str, sub: &str, buttons| Row {
-            glyph,
-            title: title.into(),
-            sub: sub.into(),
-            buttons,
-        };
-        let about = if saver {
-            "Paused while battery saver is on"
-        } else {
-            "See-through dock, panels, menus and windows"
-        };
-        let effects = EFFECTS
-            .iter()
-            .enumerate()
-            .map(|(i, e)| on(e.0, s.aero_glass && e.1 == s.glass_effect, WARMTH_ID + i));
-        let tints = TINTS
-            .iter()
-            .enumerate()
-            .map(|(i, t)| on(t.0, s.aero_glass && t.1 == s.glass_tint, TINT_ID + i));
-        let switch = vec![on("On", s.aero_glass, ON), on("Off", !s.aero_glass, OFF)];
-        vec![Group {
-            title: String::new(),
-            rows: vec![
-                row('\u{E81E}', "Aero-glass", about, switch),
-                row('\u{E790}', "Effect", effect, effects.collect()),
-                row(
-                    '\u{E7B3}',
-                    "Tint",
-                    "Darker is easier to read",
-                    tints.collect(),
-                ),
-            ],
-        }]
-    }
-
-    fn click(&mut self, id: usize, _: Win) -> Note {
-        let mut s = Settings::load();
-        match id {
-            ON | OFF => s.aero_glass = id == ON,
-            _ if id >= TINT_ID => {
-                if let Some(t) = TINTS.get(id - TINT_ID) {
-                    s.glass_tint = t.1;
-                    s.aero_glass = true; // so the choice can be seen
-                }
-            }
-            _ => {
-                if let Some(e) = EFFECTS.get(id.wrapping_sub(WARMTH_ID)) {
-                    s.glass_effect = e.1;
-                    s.aero_glass = true;
-                }
-            }
-        }
-        if let Err(e) = s.save() {
-            return Some((format!("Can't save: {e}"), true));
-        }
-        crate::tell_dock();
-        None
     }
 }
 

@@ -410,31 +410,32 @@ impl<'a> Canvas<'a> {
             Err(_) => self.fill_round_rect(r, radius, g.color()),
         }
         if g.effect == glass::Effect::Frosted {
-            self.grain(r, radius);
+            self.grain(r, radius, f32::from(g.grain) / 50.0);
         }
-        self.gloss(r, radius);
-        let white = Color::rgba(255, 255, 255, 0.16);
-        self.stroke_round_rect(r.inset(1.5, 1.5), (radius - 1.5).max(0.0), white, 1.0);
+        if g.shine > 0 {
+            self.gloss(r, radius, g);
+            let edge = g.light(0.16);
+            self.stroke_round_rect(r.inset(1.5, 1.5), (radius - 1.5).max(0.0), edge, 1.0);
+        }
     }
 
     /// The light on the upper part of a pane of glass, as on Windows 7's.
-    pub fn gloss(&mut self, r: Rect, radius: f32) {
+    fn gloss(&mut self, r: Rect, radius: f32, g: glass::Glass) {
         let h = (r.h * 0.48).min(26.0);
-        let white = |a| Color::rgba(255, 255, 255, a);
         self.clip(Rect::new(r.x, r.y, r.w, h), |c| {
             c.fill_round_rects_linear(
                 &[r],
                 radius,
                 (r.x, r.y),
                 (r.x, r.y + h),
-                white(0.17),
-                white(0.05),
+                g.light(0.17),
+                g.light(0.05),
             );
         });
     }
 
     /// Frosted glass' fine grain.
-    fn grain(&mut self, r: Rect, radius: f32) {
+    fn grain(&mut self, r: Rect, radius: f32, strength: f32) {
         const N: u32 = 64;
         static NOISE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         let noise = NOISE.get_or_init(|| {
@@ -444,7 +445,7 @@ impl<'a> Canvas<'a> {
                     x ^= x << 13;
                     x ^= x >> 17;
                     x ^= x << 5;
-                    let a = (x >> 24) as u8 / 14; // premultiplied white, up to 7 %
+                    let a = (x >> 24) as u8 / 7; // premultiplied white, up to 14 %
                     [a; 4]
                 })
                 .collect()
@@ -473,6 +474,7 @@ impl<'a> Canvas<'a> {
             let Ok(brush) = self.rt.CreateBitmapBrush(&bitmap, Some(&wrap), None) else {
                 return;
             };
+            brush.SetOpacity(0.5 * strength);
             self.rt.FillRoundedRectangle(&rounded(r, radius), &brush);
         }
     }

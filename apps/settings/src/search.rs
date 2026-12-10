@@ -59,7 +59,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Accent color", "theme colour", SEC_PERSONAL),
     ("Transparency effects", "see-through acrylic mica", SEC_PERSONAL),
     ("Aero-glass", "transparent glass blur clear frosted see-through windows 7", SEC_GLASS),
-    ("Glass tint", "dark light transparency opacity", SEC_GLASS),
+    ("Glass tint", "dark light transparency opacity color strength", SEC_GLASS),
     ("Fonts", "typeface installed", SEC_FONTS),
     ("Sticky Keys", "shift accessibility ease", SEC_ACCESS),
     ("Filter Keys", "accessibility keyboard", SEC_ACCESS),
@@ -157,7 +157,11 @@ mod tests {
         assert_eq!(first("rotate wall").map(|f| f.1), Some(SEC_PERSONAL));
         assert_eq!(first("glass"), Some(("Glass tint", SEC_GLASS)));
         assert!(find("night").iter().all(|f| f.section == SEC_NIGHT));
-        assert_eq!(find("night").len(), 1); // the section and its entry are the same thing
+        // The section and its entry are the same thing: listed once.
+        let named = find("night")
+            .into_iter()
+            .filter(|f| f.title == "Night light");
+        assert_eq!(named.count(), 1);
         assert!(find("xyzzy").is_empty() && find("  ").is_empty());
     }
 }

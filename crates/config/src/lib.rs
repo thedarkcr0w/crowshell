@@ -104,8 +104,15 @@ pub struct Settings {
     /// See-through windows, dock and panels, as Windows 7's Aero. Off by default.
     pub aero_glass: bool,
     pub glass_effect: GlassEffect,
-    /// How dark the glass is, 0 to 100.
+    /// How solid the tint of the dock and the panels is, in percent.
     pub glass_tint: u8,
+    /// The same for app windows.
+    pub glass_window_tint: u8,
+    /// The light on the glass, and the grain of frosted glass: 50 is normal.
+    pub glass_shine: u8,
+    pub glass_grain: u8,
+    /// The tint's color; `None` is the effect's own.
+    pub glass_color: Option<(u8, u8, u8)>,
     /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
     pub files_show_hidden: bool,
     /// The page Tasks opens on: one of [`TASKS_PAGES`].
@@ -140,6 +147,10 @@ impl Default for Settings {
             aero_glass: false,
             glass_effect: GlassEffect::Blurry,
             glass_tint: 50,
+            glass_window_tint: 50,
+            glass_shine: 50,
+            glass_grain: 50,
+            glass_color: None,
             files_show_hidden: false,
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
@@ -168,6 +179,17 @@ fn parse_bool(v: &str) -> Option<bool> {
         "false" | "no" | "off" | "0" => Some(false),
         _ => None,
     }
+}
+
+fn percent(v: &str) -> Option<u8> {
+    v.parse::<u8>().ok().filter(|n| *n <= 100)
+}
+
+/// "#1A2B3C", with or without the "#".
+pub fn parse_color(v: &str) -> Option<(u8, u8, u8)> {
+    let v = v.trim().trim_start_matches('#');
+    let n = u32::from_str_radix(v, 16).ok().filter(|_| v.len() == 6)?;
+    Some(((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
 impl Settings {
@@ -241,12 +263,15 @@ impl Settings {
                     .find(|(_, n)| *n == v)
                     .map(|(e, _)| s.glass_effect = *e)
                     .is_some(),
-                "glass.tint" => v
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|n| *n <= 100)
-                    .map(|n| s.glass_tint = n)
-                    .is_some(),
+                "glass.tint" => percent(v).map(|n| s.glass_tint = n).is_some(),
+                "glass.window_tint" => percent(v).map(|n| s.glass_window_tint = n).is_some(),
+                "glass.shine" => percent(v).map(|n| s.glass_shine = n).is_some(),
+                "glass.grain" => percent(v).map(|n| s.glass_grain = n).is_some(),
+                "glass.color" if v == "default" => {
+                    s.glass_color = None;
+                    true
+                }
+                "glass.color" => parse_color(v).map(|c| s.glass_color = Some(c)).is_some(),
                 "files.show_hidden" => parse_bool(v).map(|b| s.files_show_hidden = b).is_some(),
                 "tasks.start_page" => TASKS_PAGES
                     .contains(&v)
@@ -299,6 +324,10 @@ impl Settings {
              glass.on = {}\n\
              glass.effect = {}\n\
              glass.tint = {}\n\
+             glass.window_tint = {}\n\
+             glass.shine = {}\n\
+             glass.grain = {}\n\
+             glass.color = {}\n\
              files.show_hidden = {}\n\
              tasks.start_page = {}\n\
              tasks.update_ms = {}\n",
@@ -326,6 +355,13 @@ impl Settings {
                 .find(|(e, _)| *e == self.glass_effect)
                 .map_or("", |(_, n)| n),
             self.glass_tint,
+            self.glass_window_tint,
+            self.glass_shine,
+            self.glass_grain,
+            self.glass_color
+                .map_or("default".to_string(), |(r, g, b)| format!(
+                    "#{r:02X}{g:02X}{b:02X}"
+                )),
             self.files_show_hidden,
             self.tasks_start_page,
             self.tasks_update_ms
@@ -389,6 +425,18 @@ mod tests {
         let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
         assert!(s.aero_glass);
         assert_eq!((s.glass_effect, s.glass_tint), (GlassEffect::Frosted, 50));
+    }
+
+    #[test]
+    fn colors_are_hex() {
+        assert_eq!(parse_color("#1a2B3c"), Some((0x1A, 0x2B, 0x3C)));
+        assert_eq!(parse_color("000010"), Some((0, 0, 16)));
+        assert!(parse_color("#fff").is_none() && parse_color("red").is_none());
+        let s = Settings {
+            glass_color: Some((1, 2, 3)),
+            ..Default::default()
+        };
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
     }
 
     #[test]

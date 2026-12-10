@@ -57,6 +57,7 @@ mod bluetooth_page;
 mod defaults_page;
 mod display_page;
 mod fonts_page;
+mod glass_page;
 mod input_page;
 mod lists;
 mod network_page;
@@ -468,7 +469,7 @@ impl Model {
         let r = &self.renderer;
         Some(match section {
             SEC_NIGHT => Box::new(page::ListPage::new(r, lists::Night).ok()?),
-            SEC_GLASS => Box::new(page::ListPage::new(r, lists::AeroGlass).ok()?),
+            SEC_GLASS => Box::new(glass_page::GlassPage::new(r).ok()?),
             SEC_PRINTERS => Box::new(page::ListPage::new(r, lists::Printers::default()).ok()?),
             SEC_ACCOUNT => Box::new(page::ListPage::new(r, lists::Account).ok()?),
             SEC_FONTS => Box::new(fonts_page::FontsPage::new(r).ok()?),
@@ -1853,6 +1854,14 @@ impl WindowHandler for App {
                 }
                 let (x, y) = m.point();
                 let d = win.dpi();
+                let area = self.model.scrolled_area(Self::size(win));
+                if m.wparam & 0x1 != 0
+                    && let Some((_, p)) = &mut self.model.page
+                    && p.drag(area, dpi::to_dips(x, d))
+                {
+                    win.invalidate();
+                    return Some(0);
+                }
                 let hit = self
                     .model
                     .hit(Self::size(win), dpi::to_dips(x, d), dpi::to_dips(y, d));
@@ -1889,7 +1898,30 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_LBUTTONDOWN => {
+                let (x, y) = m.point();
+                let d = win.dpi();
+                let (x, y) = (dpi::to_dips(x, d), dpi::to_dips(y, d));
+                let size = Self::size(win);
+                let area = self.model.scrolled_area(size);
+                if self.model.page_area(size).contains(x, y)
+                    && let Some((_, p)) = &mut self.model.page
+                    && p.press(area, x, y)
+                {
+                    win.set_capture();
+                    win.invalidate();
+                }
+                Some(0)
+            }
             WM_LBUTTONUP => {
+                if let Some((_, p)) = &mut self.model.page
+                    && let Some(note) = p.release()
+                {
+                    win.release_capture();
+                    self.model.note = note;
+                    win.invalidate();
+                    return Some(0);
+                }
                 let (x, y) = m.point();
                 let d = win.dpi();
                 // A slider let go outside its row still applies the value shown.
@@ -1914,6 +1946,9 @@ impl WindowHandler for App {
                     }
                 } else {
                     self.model.finding = false;
+                    if let Some((_, p)) = &mut self.model.page {
+                        p.click_away();
+                    }
                     if let Some(p) = &mut self.model.personal {
                         p.done_typing();
                     }
