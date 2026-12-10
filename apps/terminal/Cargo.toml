@@ -11,6 +11,7 @@ name = "crowshell-terminal"
 path = "src/main.rs"
 
 [dependencies]
+crow-config.workspace = true
 crow-win32.workspace = true
 crow-render.workspace = true
 crow-theme.workspace = true

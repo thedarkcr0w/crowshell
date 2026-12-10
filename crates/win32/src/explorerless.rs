@@ -2,7 +2,8 @@
 //! Control Panel and folder windows belong to `explorer.exe`: without it, opening one does
 //! nothing, or starts Explorer, which then takes the desktop back. [`crate::shell::open`] and
 //! its like ask here first, so no link anywhere can do that: folders open in Files, Windows'
-//! Settings in CrowShell's. Only [`crate::shell::start_explorer`] starts Explorer.
+//! Settings in CrowShell's, and so do archives and whatever else has Explorer for its program.
+//! Only [`crate::shell::start_explorer`] starts Explorer.
 
 use std::path::{Path, PathBuf};
 
@@ -20,28 +21,42 @@ struct Instead {
     args: String,
 }
 
-/// What to run instead of `program` with `args`, when it is Explorer's. `is_dir` asks the
-/// disk; `resolve` tells where a shortcut points or a shell folder is. (Pure otherwise; unit
-/// tested.)
-fn find(
-    program: &str,
-    args: &str,
-    is_dir: &dyn Fn(&str) -> bool,
-    resolve: &dyn Fn(&str) -> Option<String>,
-) -> Option<Instead> {
+/// What there is to ask about names; the tests make it up.
+struct Ask<'a> {
+    /// Whether it is a folder on the disk.
+    is_dir: &'a dyn Fn(&str) -> bool,
+    /// Where a shortcut points, or a shell folder or a library is.
+    resolve: &'a dyn Fn(&str) -> Option<String>,
+    /// Whether Windows opens such files (".zip") or links ("search") with Explorer.
+    by_explorer: &'a dyn Fn(&str) -> bool,
+}
+
+/// What to run instead of `program` with `args`, when it is Explorer's. (Pure but for what
+/// it asks; unit tested.)
+fn find(program: &str, args: &str, ask: &Ask<'_>) -> Option<Instead> {
     if let Some((exe, args)) = crate::instead::ours(program, args) {
         return Some(Instead { exe, args });
     }
     // A shortcut to one of them.
     if program.to_ascii_lowercase().ends_with(".lnk")
-        && let Some((exe, args)) = resolve(program).and_then(|to| crate::instead::ours(&to, args))
+        && let Some((exe, args)) =
+            (ask.resolve)(program).and_then(|to| crate::instead::ours(&to, args))
     {
         return Some(Instead { exe, args });
     }
-    Some(Instead {
-        exe: FILES,
-        args: quoted(&explorers(program, args, is_dir, resolve)?),
-    })
+    let to = explorers(program, args, ask)?;
+    let args = match image(&to) {
+        // A disk image becomes a drive.
+        true => format!("--mount {}", quoted(&to)),
+        false => quoted(&to),
+    };
+    Some(Instead { exe: FILES, args })
+}
+
+/// Whether a file is a disk image. (Pure.)
+fn image(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    extension(&lower).is_some_and(|e| [".iso", ".img", ".vhd", ".vhdx"].contains(&e))
 }
 
 /// A program of CrowShell's, next to this one.
@@ -54,16 +69,27 @@ fn ours(exe: &str) -> Option<PathBuf> {
 /// is"; an error, that only Explorer could, which does not run.
 pub(crate) fn instead(program: &str, args: &str) -> crate::Result<Option<(String, String)>> {
     let resolve = |p: &str| {
-        if p.to_ascii_lowercase().ends_with(".lnk") {
+        let lower = p.to_ascii_lowercase();
+        if lower.ends_with(".library-ms") {
+            library_folder(p)
+        } else if lower.ends_with(".lnk") {
             let to = crate::files::link_target(Path::new(p))?;
             Some(to.to_string_lossy().into_owned())
         } else {
             folder_path(p)
         }
     };
+    if let Some(t) = crate::handoff::instead(program, args) {
+        return Ok(Some(t));
+    }
     // Full paths only: a word is a program's name, whatever folders are around.
     let is_dir = |p: &str| Path::new(p).is_absolute() && Path::new(p).is_dir();
-    let Some(i) = find(program, args, &is_dir, &resolve) else {
+    let ask = Ask {
+        is_dir: &is_dir,
+        resolve: &resolve,
+        by_explorer: &by_explorer,
+    };
+    let Some(i) = find(program, args, &ask) else {
         return Ok(None);
     };
     match ours(i.exe) {
@@ -74,6 +100,104 @@ pub(crate) fn instead(program: &str, args: &str) -> crate::Result<Option<(String
             "it needs Explorer, which does not run",
         )),
     }
+}
+
+/// Kinds of files that are folders of Explorer's: archives, which Files shows as folders too.
+pub(crate) const ARCHIVES: &[&str] = &[
+    ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz", ".zst",
+    ".tzst", ".cab", ".cpio", ".nupkg", ".lzh", ".lha", ".xar",
+];
+/// Those that are lists of folders, or of what Explorer found.
+const LISTS: &[&str] = &[
+    ".library-ms",
+    ".search-ms",
+    ".searchconnector-ms",
+    ".osdx",
+    ".scf",
+];
+
+/// Whether Windows opens files of a kind (".zip") or links ("search") with Explorer, or an
+/// archive with nothing; unless the user chose a program for them.
+fn by_explorer(assoc: &str) -> bool {
+    if crate::handlers::chosen(assoc).is_some_and(|id| !is_explorer(&id)) {
+        return false;
+    }
+    match crate::defaults::program(assoc) {
+        Some(p) => is_explorer(&p),
+        None => ARCHIVES.contains(&assoc),
+    }
+}
+
+/// Whether a file opens in CrowShell's Files as a folder, as an archive does (unless the user
+/// has a program for it).
+pub(crate) fn in_files(path: &str) -> bool {
+    if image(path) {
+        return false;
+    }
+    let ext = extension(&path.to_ascii_lowercase()).map(str::to_string);
+    ext.is_some_and(|e| by_explorer(&e))
+}
+
+/// ".zip" of "c:\a.b\c.zip". (Pure.)
+fn extension(path: &str) -> Option<&str> {
+    let name = path.rsplit(['\\', '/']).next()?;
+    name.rfind('.').filter(|i| *i > 0).map(|i| &name[i..])
+}
+
+pub(crate) fn is_explorer(program: &str) -> bool {
+    let p = program.trim_matches('"').to_ascii_lowercase();
+    let name = p.rsplit(['\\', '/']).next().unwrap_or("");
+    name == "explorer.exe" || name == "explorer"
+}
+
+/// The folder a library saves to.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllibrary-getdefaultsavefolder>
+fn library_folder(file: &str) -> Option<String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STGM_READ};
+    use windows::Win32::UI::Shell::{
+        DSFT_DETECT, IShellLibrary, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, ShellLibrary,
+    };
+    let w = crate::wide(file);
+    // SAFETY: COM is initialized on this thread, as in `folder_path`; interfaces are released
+    // on drop.
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+        let lib: IShellLibrary =
+            CoCreateInstance(&ShellLibrary, None, CLSCTX_INPROC_SERVER).ok()?;
+        lib.LoadLibraryFromItem(&item, STGM_READ.0).ok()?;
+        let folder: IShellItem = lib.GetDefaultSaveFolder(DSFT_DETECT).ok()?;
+        display_name(&folder, SIGDN_FILESYSPATH)
+    }
+}
+
+/// The folder a search link is about: "search-ms:query=x&crumb=location:C%3A%5Ca".
+/// (Pure; unit tested.)
+fn search_folder(link: &str) -> Option<String> {
+    let plain = unescape(link);
+    let at = plain.to_ascii_lowercase().find("location:")? + "location:".len();
+    let rest = &plain[at..];
+    Some(rest.split('&').next().unwrap_or(rest).to_string())
+}
+
+/// Takes "%20" and the like apart.
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = s.get(i + 1..i + 3).filter(|_| b[i] == b'%');
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `path` as one argument: a trailing backslash ("C:\") would escape the closing quote.
@@ -97,21 +221,21 @@ fn folder_path(name: &str) -> Option<String> {
     display_name(&item, SIGDN_FILESYSPATH)
 }
 
-/// Whether Windows would start Explorer for `program` and `args`, and the folder it would
-/// show (empty: none in particular). `is_dir` asks the disk; `resolve` tells where a shortcut
-/// points or a shell folder is. Pure otherwise; unit tested.
-fn explorers(
-    program: &str,
-    args: &str,
-    is_dir: &dyn Fn(&str) -> bool,
-    resolve: &dyn Fn(&str) -> Option<String>,
-) -> Option<String> {
+/// Whether Windows would start Explorer for `program` and `args`, and the folder (or archive)
+/// it would show (empty: none in particular). Pure but for what it asks; unit tested.
+fn explorers(program: &str, args: &str, ask: &Ask<'_>) -> Option<String> {
+    let Ask {
+        is_dir,
+        resolve,
+        by_explorer,
+    } = ask;
     let t = program.trim().trim_matches('"');
     let lower = t.to_ascii_lowercase();
-    let is_explorer = |p: &str| {
+    // A file with its full path: a word is a program's name.
+    let kind = |p: &str| {
         let p = p.to_ascii_lowercase();
-        let name = p.rsplit(['\\', '/']).next().unwrap_or("");
-        name == "explorer.exe" || name == "explorer"
+        let full = p.starts_with(r"\\") || p.get(1..3) == Some(r":\");
+        extension(&p).filter(|_| full).map(str::to_string)
     };
     if let Some(app) = lower.strip_prefix(r"shell:appsfolder\") {
         return match app {
@@ -120,7 +244,7 @@ fn explorers(
         };
     }
     if is_explorer(t) {
-        return Some(explorer_folder(args, is_dir, resolve));
+        return Some(explorer_folder(args, ask));
     }
     if lower.starts_with("shell:") || t.starts_with("::{") {
         return match lower.as_str() {
@@ -130,27 +254,37 @@ fn explorers(
             _ => resolve(t).filter(|p| is_dir(p)),
         };
     }
+    if ["search:", "search-ms:"]
+        .iter()
+        .any(|s| lower.starts_with(s))
+    {
+        let folder = search_folder(t).filter(|p| is_dir(p));
+        return Some(folder.unwrap_or_default());
+    }
     if lower.starts_with("file:///") {
-        let p = t[8..].replace('/', "\\").replace("%20", " ");
-        return is_dir(&p).then_some(p);
+        let p = unescape(&t[8..]).replace('/', "\\");
+        return (is_dir(&p) || kind(&p).is_some_and(|e| by_explorer(&e))).then_some(p);
     }
     if lower.ends_with(".lnk") {
         let to = resolve(t)?;
-        return if is_dir(&to) {
+        return if is_dir(&to) || kind(&to).is_some_and(|e| by_explorer(&e)) {
             Some(to)
         } else {
             is_explorer(&to).then(String::new)
         };
     }
-    is_dir(t).then(|| t.to_string())
+    if is_dir(t) {
+        return Some(t.to_string());
+    }
+    let ext = kind(t)?;
+    if LISTS.contains(&ext.as_str()) {
+        return Some(resolve(t).filter(|p| is_dir(p)).unwrap_or_default());
+    }
+    by_explorer(&ext).then(|| t.to_string())
 }
 
 /// The folder in Explorer's command line (`/select,"C:\a\b.txt"`, `/e,C:\`, `shell:Downloads`).
-fn explorer_folder(
-    args: &str,
-    is_dir: &dyn Fn(&str) -> bool,
-    resolve: &dyn Fn(&str) -> Option<String>,
-) -> String {
+fn explorer_folder(args: &str, ask: &Ask<'_>) -> String {
     let mut rest = args.trim();
     let mut select = false;
     while let Some(after) = rest.strip_prefix('/') {
@@ -165,9 +299,17 @@ fn explorer_folder(
         Some(p)
     };
     match dir {
-        Some(d) if is_dir(d) => d.to_string(),
+        Some(d) if (ask.is_dir)(d) => d.to_string(),
         Some(d) if d.to_ascii_lowercase().starts_with("shell:") => {
-            explorers(d, "", is_dir, resolve).unwrap_or_default()
+            explorers(d, "", ask).unwrap_or_default()
+        }
+        // "/idlist,:0:0,C:\a.zip", as archives are opened.
+        Some(d) if !select => {
+            let file = d.rsplit(',').next().unwrap_or(d).trim_matches('"');
+            match file.to_ascii_lowercase().ends_with(".exe") {
+                true => String::new(),
+                false => explorers(file, "", ask).unwrap_or_default(),
+            }
         }
         _ => String::new(),
     }
@@ -180,13 +322,22 @@ mod tests {
     /// What would start Explorer, on a made-up disk.
     fn shown(program: &str, args: &str) -> Option<String> {
         let dir = |p: &str| matches!(p, r"C:\" | r"C:\Users" | r"D:\My Games" | r"C:\Downloads");
-        explorers(program, args, &dir, &|p| match p {
+        let by_explorer = |k: &str| matches!(k, ".zip" | ".cab");
+        let resolve = |p: &str| match p {
             r"C:\games.lnk" => Some(r"D:\My Games".into()),
+            r"C:\zip.lnk" => Some(r"C:\a.zip".into()),
+            r"C:\Docs.library-ms" => Some(r"C:\Users".into()),
             r"C:\explore.lnk" => Some(r"C:\Windows\explorer.exe".into()),
             r"C:\app.lnk" => Some(r"C:\app.exe".into()),
             "shell:Downloads" => Some(r"C:\Downloads".into()),
             _ => None,
-        })
+        };
+        let ask = Ask {
+            is_dir: &dir,
+            resolve: &resolve,
+            by_explorer: &by_explorer,
+        };
+        explorers(program, args, &ask)
     }
 
     #[test]
@@ -209,6 +360,24 @@ mod tests {
             ("explorer.exe", r#"/select,"C:\Users\a.txt""#, r"C:\Users"),
             ("explorer.exe", "shell:Downloads", r"C:\Downloads"),
             ("explorer.exe", r"C:\gone", ""),
+            // What has Explorer for its program.
+            (r"C:\a.zip", "", r"C:\a.zip"),
+            (r#""C:\a b\A.ZIP""#, "", r"C:\a b\A.ZIP"),
+            (r"\\pc\share\a.cab", "", r"\\pc\share\a.cab"),
+            ("file:///C:/a%20b.zip", "", r"C:\a b.zip"),
+            (r"C:\zip.lnk", "", r"C:\a.zip"),
+            ("explorer.exe", r"/idlist,:12:34,C:\a.zip", r"C:\a.zip"),
+            ("explorer.exe", r#""C:\a.zip""#, r"C:\a.zip"),
+            (r"C:\Docs.library-ms", "", r"C:\Users"),
+            (r"C:\gone.library-ms", "", ""),
+            (r"C:\x.search-ms", "", ""),
+            (r"C:\Show Desktop.scf", "", ""),
+            (
+                "search-ms:displayname=x&crumb=kind%3Apics&crumb=location:C%3A%5CUsers",
+                "",
+                r"C:\Users",
+            ),
+            ("search:query=x", "", ""),
         ] {
             assert_eq!(
                 shown(program, args).as_deref(),
@@ -229,8 +398,53 @@ mod tests {
             ("ms-settings:display", ""),
             ("https://example.com", ""),
             (r"shell:AppsFolder\Some.App_x!App", ""),
+            // An archive with a program of its own, and one that is only a word.
+            (r"C:\a.7z", ""),
+            ("a.zip", ""),
+            (r"C:\zip", ""),
         ] {
             assert_eq!(shown(program, args), None, "{program} {args}");
+        }
+    }
+
+    #[test]
+    fn disk_images_become_drives() {
+        let no = |_: &str| false;
+        let ask = Ask {
+            is_dir: &no,
+            resolve: &|_| None,
+            by_explorer: &|k| matches!(k, ".iso" | ".zip"),
+        };
+        let args = |p: &str| find(p, "", &ask).map(|i| i.args);
+        let iso = args(r"C:\a b.ISO");
+        assert_eq!(iso.as_deref(), Some(r#"--mount "C:\a b.ISO""#));
+        assert_eq!(args(r"C:\a.zip").as_deref(), Some(r#""C:\a.zip""#));
+        // It has a program of its own.
+        assert_eq!(args(r"C:\a.vhd"), None);
+        assert!(!in_files(r"C:\a.iso"));
+    }
+
+    #[test]
+    fn kinds_of_files() {
+        assert_eq!(extension(r"c:\a.b\c.zip"), Some(".zip"));
+        assert_eq!(extension(r"c:\a.b\c"), None);
+        assert_eq!(extension(r"c:\.zip"), None);
+        assert_eq!(unescape("a%20b%C3%A4%zz%"), "a bä%zz%");
+        assert!(is_explorer(r#""C:\Windows\Explorer.EXE""#));
+        assert!(!is_explorer(r"C:\Windows\iexplorer.exe"));
+    }
+
+    /// What opens in Files on this PC. Only reads.
+    #[test]
+    #[ignore = "asks this PC"]
+    fn kinds_that_open_in_files() {
+        for e in ARCHIVES
+            .iter()
+            .chain(LISTS)
+            .chain(&[".iso", ".jar", ".txt", "search"])
+        {
+            let program = crate::defaults::program(e);
+            println!("{e}: {} ({program:?})", by_explorer(e));
         }
     }
 

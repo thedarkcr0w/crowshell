@@ -32,6 +32,12 @@ const SOUNDS: [&str; 16] = [
     ".avi", ".wmv", ".mov", ".webm", ".mpg",
 ];
 
+/// CrowShell's Files shows archives as folders; Windows' own program for them is Explorer.
+const FILES: &str = "crowshell-files.exe";
+/// CrowShell's page for a font's file (Windows' is `fontview.exe`).
+const FONTS: &str = "crowshell-charmap.exe";
+const FONT_FILES: [&str; 4] = [".ttf", ".otf", ".ttc", ".otc"];
+
 /// A program that opens something.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handler {
@@ -93,6 +99,8 @@ fn ours(assoc: &str) -> Option<Handler> {
     let (exe, name) = match assoc {
         a if PICTURES.contains(&a) => (PHOTOS, "Photos (CrowShell)"),
         a if SOUNDS.contains(&a) => (PLAYER, "Player (CrowShell)"),
+        a if crate::explorerless::ARCHIVES.contains(&a) => (FILES, "Files (CrowShell)"),
+        a if FONT_FILES.contains(&a) => (FONTS, "Font viewer (CrowShell)"),
         _ => return None,
     };
     let exe = std::env::current_exe().ok()?.parent()?.join(exe);
@@ -110,7 +118,9 @@ pub fn list(assoc: &str) -> Vec<Handler> {
         let (Some(id), Some(name)) = (id_of(&h), take(unsafe { h.GetUIName() })) else {
             continue;
         };
-        if !v.iter().any(|o| o.id.eq_ignore_ascii_case(&id)) {
+        // Explorer is not to be started.
+        let explorer = id.to_ascii_lowercase().ends_with(r"\explorer.exe");
+        if !explorer && !v.iter().any(|o| o.id.eq_ignore_ascii_case(&id)) {
             v.push(Handler { id, name });
         }
     }
@@ -131,6 +141,10 @@ pub fn known() -> Vec<String> {
 /// Opens a file or link with the program that has this id.
 pub fn open(target: &str, id: &str) -> crate::Result<()> {
     let assoc = assoc_of(target).ok_or_else(crate::Error::empty)?;
+    if crate::explorerless::is_explorer(id) {
+        // Chosen before that was known: what would start it opens in Files.
+        return crate::shell::run(id, &format!("\"{target}\""));
+    }
     let is_file = assoc.starts_with('.');
     let program = Path::new(id).is_file();
     // A link, or CrowShell's own program: just told what to open.
@@ -216,7 +230,10 @@ pub fn choose(assoc: &str, id: Option<&str>) -> std::io::Result<()> {
 /// Opens `target` with the program chosen for its kind: `false` when there is none, or it
 /// didn't work, and Windows is to open it.
 pub(crate) fn open_chosen(target: &str) -> bool {
-    let Some(id) = assoc_of(target).and_then(|a| chosen(&a)) else {
+    // Fonts open in CrowShell's page for them, if nothing else was chosen.
+    let font = |a: &str| ours(a).filter(|_| FONT_FILES.contains(&a)).map(|h| h.id);
+    let id = assoc_of(target).and_then(|a| chosen(&a).or_else(|| font(&a)));
+    let Some(id) = id else {
         return false;
     };
     match open(target, &id) {

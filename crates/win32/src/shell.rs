@@ -200,15 +200,83 @@ pub fn open(target: &str) -> crate::Result<()> {
     run(target, "")
 }
 
+/// Whether a file opens in CrowShell's Files when it is opened: an archive, which Files shows
+/// as a folder, where Windows has only Explorer for it and the user chose no program.
+pub fn opens_in_files(path: &str) -> bool {
+    crate::explorerless::in_files(path)
+}
+
 /// Runs `program` with `args` (a command line split by the caller), as the shell would; the
 /// program may ask for elevation itself. Nothing that is run or opened starts Explorer:
 /// `explorerless` says what opens instead.
 pub fn run(program: &str, args: &str) -> crate::Result<()> {
+    if args.is_empty() && is_document(program, &std::env::temp_dir()) {
+        remember(program);
+    }
     match crate::explorerless::instead(program, args)? {
         Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
         None if args.is_empty() && crate::handlers::open_chosen(program) => Ok(()),
         None => execute(w!("open"), program, args, QUIET),
     }
+}
+
+/// Whether what is opened is one of the user's files: a full path, no program or shortcut, and
+/// not something unpacked to be looked at. (Pure but for the question whether it is there;
+/// unit tested.)
+fn is_document(path: &str, temp: &std::path::Path) -> bool {
+    let p = std::path::Path::new(path);
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase());
+    let program = [
+        "exe", "com", "bat", "cmd", "lnk", "url", "msi", "scr", "cpl", "msc",
+    ];
+    ext.is_some_and(|e| !program.contains(&e.as_str()))
+        && p.is_absolute()
+        && !p.starts_with(temp)
+        && p.is_file()
+}
+
+/// Puts a file among the ones used lately, as Explorer does when it opens one (unless the
+/// user told Windows not to keep them).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shaddtorecentdocs>
+fn remember(path: &str) {
+    use windows::Win32::UI::Shell::{SHARD_PATHW, SHAddToRecentDocs};
+    let w = crate::wide(path);
+    // SAFETY: the kind says that the pointer is a NUL-terminated path, which outlives the
+    // call.
+    unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(w.as_ptr().cast())) };
+}
+
+/// Runs `program` with `args` as [`run`] does, and waits until it ends, but no longer than
+/// `limit`. Worker threads only.
+pub fn run_and_wait(program: &str, args: &str, limit: std::time::Duration) -> crate::Result<()> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    use windows::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS;
+    if crate::explorerless::instead(program, args)?.is_some() {
+        return run(program, args);
+    }
+    let program = crate::wide(program);
+    let params = crate::wide(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: QUIET | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(program.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    let ms = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: `info` and the strings outlive the call; the process handle, where there is
+    // one, is ours, waited for and closed once.
+    unsafe {
+        ShellExecuteExW(&mut info)?;
+        if !info.hProcess.is_invalid() {
+            WaitForSingleObject(info.hProcess, ms);
+            let _ = CloseHandle(info.hProcess);
+        }
+    }
+    Ok(())
 }
 
 /// Runs `program` elevated: Windows shows its UAC prompt (`runas` verb), nothing is bypassed.
@@ -286,6 +354,26 @@ mod tests {
             println!("  {} <- {}", a.name, a.parsing);
         }
         assert!(!apps.is_empty());
+    }
+
+    #[test]
+    fn documents_are_remembered_and_nothing_else() {
+        let temp = std::env::temp_dir();
+        let f = temp.join(format!("crow-doc-{}.txt", std::process::id()));
+        std::fs::write(&f, "x").unwrap();
+        let path = f.to_string_lossy();
+        let elsewhere = std::path::Path::new(r"C:\nowhere");
+        assert!(super::is_document(&path, elsewhere));
+        assert!(!super::is_document(&path, &temp));
+        std::fs::remove_file(&f).unwrap();
+        assert!(!super::is_document(&path, elsewhere));
+        for p in [
+            "notepad",
+            "https://example.com/a.txt",
+            r"C:\Windows\explorer.exe",
+        ] {
+            assert!(!super::is_document(p, elsewhere), "{p}");
+        }
     }
 
     #[test]

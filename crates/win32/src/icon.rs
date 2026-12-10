@@ -106,6 +106,32 @@ pub fn file_icon(path: &str) -> Option<Icon> {
     })
 }
 
+/// The icon of a kind of file ("x.txt") or of folders, whether there is one or not.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetfileinfow>
+pub fn of_kind(name: &str, is_dir: bool) -> Option<Icon> {
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows::Win32::UI::Shell::{
+        SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    };
+    let w = wide(name);
+    let mut info = SHFILEINFOW::default();
+    let kind = match is_dir {
+        true => FILE_ATTRIBUTE_DIRECTORY,
+        false => FILE_ATTRIBUTE_NORMAL,
+    };
+    // SAFETY: NUL-terminated name; `info` and its size are passed together; the icon is ours.
+    let ok = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(w.as_ptr()),
+            kind,
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+    (ok != 0 && !info.hIcon.is_invalid()).then(|| Icon::owned(info.hIcon))
+}
+
 /// The little arrow Windows puts on shortcuts, as a whole icon of `px` x `px` pixels to lay
 /// over the shortcut's own.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetstockiconinfo>

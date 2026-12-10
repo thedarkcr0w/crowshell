@@ -2,13 +2,16 @@
 
 use std::collections::HashMap;
 
+use crow_config::bar::{Bar, ClockLook};
 use crow_config::{Combine, Edge};
 use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextStyle};
 use crow_tasklist::WindowList;
 use crow_win32::{Hwnd, clock, icon};
 
 use crate::apps::{App, Apps};
+use crate::bar::More;
 use crate::layout::{Hit, Layout, Parts, Room};
+use crate::numbers::Readings;
 use crate::place::Shape;
 use crate::theme::*;
 
@@ -28,6 +31,11 @@ pub struct Styles {
     pub label: TextStyle,
     pub mini: TextStyle,
     pub mini_value: TextStyle,
+    pub number: TextStyle,
+    pub clock_date: TextStyle,
+    pub glyph_small: TextStyle,
+    pub glyph_tiny: TextStyle,
+    pub arrow: TextStyle,
 }
 
 impl Styles {
@@ -49,6 +57,11 @@ impl Styles {
             label: r.text_style(FONT, 12.0, N, Align::Leading)?,
             mini: r.text_style(FONT, 9.5, N, Align::Leading)?,
             mini_value: r.text_style(FONT, 10.0, S, Align::Trailing)?,
+            number: r.text_style(FONT, 11.0, S, Align::Trailing)?,
+            clock_date: r.text_style(FONT, 11.0, N, Align::Leading)?,
+            glyph_small: r.text_style(FONT_ICONS, 13.0, N, Align::Center)?,
+            glyph_tiny: r.text_style(FONT_ICONS, 10.5, N, Align::Center)?,
+            arrow: r.text_style(FONT_ICONS, 9.0, N, Align::Center)?,
         })
     }
 }
@@ -65,9 +78,27 @@ pub struct Calendar {
 }
 
 impl Calendar {
-    /// The time now, with seconds or without, and how long until it changes.
-    pub fn now(seconds: bool) -> (Self, u32) {
+    /// The time now, with seconds or without, in the user's pictures of it, and how long until
+    /// it changes.
+    pub fn now(seconds: bool, bar: &Bar) -> (Self, u32) {
         let t = clock::now();
+        // Where there is no picture, or a bad one, it is as Windows has it.
+        let or = |picture: Vec<u16>, usual: &dyn Fn() -> Vec<u16>| match picture.is_empty() {
+            true => usual(),
+            false => picture,
+        };
+        let time = match bar.clock_time.as_str() {
+            "" => Vec::new(),
+            p if seconds && !p.contains('s') => {
+                let minutes = if p.contains("mm") { "mm" } else { "m" };
+                t.time_picture(&p.replacen(minutes, &format!("{minutes}:ss"), 1))
+            }
+            p => t.time_picture(p),
+        };
+        let date = match bar.clock_date.as_str() {
+            "" => Vec::new(),
+            p => t.date_picture(p),
+        };
         let upper = |v: Vec<u16>| -> Vec<u16> {
             String::from_utf16_lossy(&v)
                 .trim_end_matches('.')
@@ -77,12 +108,11 @@ impl Calendar {
         };
         (
             Self {
-                time: if seconds {
-                    t.time_long()
-                } else {
-                    t.time_short()
-                },
-                date: t.date_short(),
+                time: or(time, &|| match seconds {
+                    true => t.time_long(),
+                    false => t.time_short(),
+                }),
+                date: or(date, &|| t.date_short()),
                 weekday: capitalize(t.date_picture("dddd")),
                 weekday_abbr: upper(t.date_picture("ddd")),
                 day: t.date_picture("d"),
@@ -113,21 +143,15 @@ fn capitalize(v: Vec<u16>) -> Vec<u16> {
 
 /// Width of the media card, in DIPs (titles are trimmed to fit).
 const MEDIA_W: f32 = 196.0;
-/// Width of the CPU / RAM / GPU card.
-const PC_W: f32 = 168.0;
-/// The PC card with the temperature gauge.
-const PC_TEMP_W: f32 = 222.0;
 
-/// A labelled tile: how short its window's title may be cut, and how long it may get.
+/// A labelled tile: how short its window's title may be cut ([`Dock::label_max`] is how long
+/// it may get).
 const LABEL_MIN: f32 = 72.0;
-const LABEL_MAX: f32 = 176.0;
 /// Where the title starts in it, and how far from its end it stops.
 const LABEL_X: f32 = 38.0;
 const LABEL_END: f32 = 10.0;
 /// A line of a tooltip with several.
 const TIP_LINE: f32 = 20.0;
-/// A line of the PC card where the dock stands upright.
-const MINI_H: f32 = 15.0;
 
 pub fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -171,6 +195,16 @@ pub struct Dock {
     pub seconds: bool,
     /// Other places' clocks: a name, and Windows' time zone.
     pub zones: Vec<(String, String)>,
+    /// What apps show on their tiles.
+    pub marks: crate::marks::Shown,
+    /// The icons of background apps that stand on the dock.
+    pub tray: Vec<crate::tray_icons::TrayIcon>,
+    /// The keyboard's language in short and in full, where there is more than one.
+    pub language: Option<(Vec<u16>, String)>,
+    /// What else the user wants on the dock (`bar.rs`), and what it shows.
+    pub bar: Bar,
+    pub more: More,
+    pub readings: Readings,
 }
 
 impl Dock {
@@ -198,6 +232,12 @@ impl Dock {
             desktop_strip: false,
             seconds: false,
             zones: Vec::new(),
+            marks: Default::default(),
+            tray: Vec::new(),
+            language: None,
+            bar: Bar::default(),
+            more: More::default(),
+            readings: Readings::default(),
         })
     }
 
@@ -241,42 +281,6 @@ impl Dock {
         }
     }
 
-    /// The gauges on the PC card: what it is, how much, its color, and whether it is a
-    /// temperature.
-    fn gauges(&self) -> Vec<(&'static str, Option<f32>, Color, bool)> {
-        let Some((cpu, ram, gpu)) = self.pc else {
-            return Vec::new();
-        };
-        let mut v = vec![
-            ("CPU", Some(cpu), ACCENT, false),
-            ("RAM", Some(ram), GREEN, false),
-            ("GPU", gpu, AMBER, false),
-        ];
-        if let Some((t, label)) = self.pc_temp {
-            v.push((label, Some(t), RED, true));
-        }
-        v
-    }
-
-    /// What is written beside an app's icon: the title of its window, or its name when it
-    /// has several.
-    fn label<'a>(&'a self, app: &'a App) -> &'a [u16] {
-        match app.windows.as_slice() {
-            [one] => self
-                .list
-                .entries
-                .iter()
-                .find(|e| e.hwnd == *one)
-                .map_or(&app.name, |e| &e.title),
-            _ => &app.name,
-        }
-    }
-
-    /// Whether this app's title is written beside its icon.
-    fn labelled(&self, app: &App, upright: bool) -> bool {
-        self.labels && !upright && !app.windows.is_empty()
-    }
-
     /// How long everything on the dock is.
     pub fn parts(&self, room: Room, hdr: Option<bool>) -> Parts {
         let r = &self.renderer;
@@ -284,18 +288,13 @@ impl Dock {
         let up = room.upright;
         let apps = self.apps.items.iter().map(|a| {
             if self.labelled(a, up) {
-                let w = LABEL_X + r.measure(self.label(a), &st.label) + LABEL_END;
-                (LABEL_MIN, w.ceil().clamp(LABEL_MIN, LABEL_MAX))
+                let w = LABEL_X + r.measure(&self.label(a), &st.label) + LABEL_END;
+                (LABEL_MIN, w.ceil().clamp(LABEL_MIN, self.label_max()))
             } else {
                 (TILE, TILE)
             }
         });
-        let pc = match (up, self.gauges().len()) {
-            (_, 0) => 0.0,
-            (true, n) => n as f32 * MINI_H + 8.0,
-            (false, 4) => PC_TEMP_W,
-            _ => PC_W,
-        };
+        let pc = self.pc_len(up);
         // Only while something plays: no "nothing playing" card taking room.
         let media = match &self.media {
             None => 0.0,
@@ -318,20 +317,25 @@ impl Dock {
                 (self.time_width().max(r.measure(&self.cal.date, &st.date)) + 24.0).max(64.0),
             )
         };
-        Parts {
+        let mut parts = Parts {
             apps: apps.collect(),
             media,
+            tray_icons: self.tray.len(),
             pc,
+            language: self.language.is_some(),
             volume: volume.ceil(),
             hdr,
             date: date.ceil(),
             clock: clock.ceil(),
             desktop: self.desktop_strip,
-        }
+            ..Default::default()
+        };
+        self.more_parts(&mut parts, room);
+        parts
     }
 
     /// The width of the time, the same for every time of as many digits.
-    fn time_width(&self) -> f32 {
+    pub fn time_width(&self) -> f32 {
         if !self.seconds {
             return self.renderer.measure(&self.cal.time, &self.styles.time);
         }
@@ -366,7 +370,10 @@ impl Dock {
             .items
             .iter()
             .map(|a| {
-                let name = if self.labels { self.label(a) } else { &a.name };
+                let name = match self.labels {
+                    true => self.label(a),
+                    false => a.name.as_slice().into(),
+                };
                 (
                     a.key.clone(),
                     name.to_vec(),
@@ -381,6 +388,11 @@ impl Dock {
     /// Whether `app` owns the foreground window (and it is not minimized).
     pub fn is_active(&self, app: &App) -> bool {
         self.list.foreground.is_some_and(|fg| {
+            // One that belongs to another (a dialog, a sticky note) stands for that one.
+            let fg = match app.windows.contains(&fg) {
+                true => fg,
+                false => crow_win32::otherwin::root_owner(fg),
+            };
             app.windows.contains(&fg)
                 && self
                     .list
@@ -445,6 +457,8 @@ impl Dock {
             }
             Hit::Start => Some(utf16("Start")),
             Hit::Tray => Some(utf16("Background apps")),
+            Hit::TrayIcon(i) => Some(utf16(&self.tray.get(i)?.tip)),
+            Hit::Language => Some(utf16(&self.language.as_ref()?.1)),
             Hit::Pc => Some(utf16(
                 "CPU, memory, GPU and temperature  ·  click for the system monitor",
             )),
@@ -485,6 +499,10 @@ impl Dock {
             Hit::Hdr => None, // depends on the monitor: see `hdr_tooltip`
             Hit::Clock if !self.zones.is_empty() => Some(utf16(&self.clocks())),
             Hit::Date | Hit::Clock => None,
+            Hit::Search => Some(utf16("Search apps and files")),
+            Hit::MediaBack => Some(utf16("Previous")),
+            Hit::MediaNext => Some(utf16("Next")),
+            Hit::Extra(card) => self.extra_tooltip(card).map(|t| utf16(&t)),
         }
     }
 
@@ -580,7 +598,9 @@ impl Dock {
 
         // Start tile: the Windows logo, as on the stock taskbar button (hover state only).
         let s = at(l.start);
-        if let Some(bg) = tile_bg(Hit::Start, false) {
+        if l.start.w > 0.0
+            && let Some(bg) = tile_bg(Hit::Start, false)
+        {
             c.fill_round_rect(s, TILE_RADIUS, bg);
         }
         let (q, g) = (START_LOGO_SQUARE, START_LOGO_GAP);
@@ -592,7 +612,7 @@ impl Dock {
             Rect::new(lx, ly + q + g, q, q),
             Rect::new(lx + q + g, ly + q + g, q, q),
         ];
-        if shows(&l.start) {
+        if l.start.w > 0.0 && shows(&l.start) {
             c.fill_round_rects_linear(
                 &squares,
                 1.0,
@@ -621,7 +641,12 @@ impl Dock {
             } else if let Some(bg) = tile_bg(Hit::App(i), active) {
                 c.fill_round_rect(r, TILE_RADIUS, bg);
             }
-            let labelled = self.labelled(app, l.upright);
+            let wants = self.marks.attention(app);
+            if let Some(amber) = wants {
+                c.fill_round_rect(r, TILE_RADIUS, amber);
+            }
+            // Where there is no room for a label, there is the icon.
+            let labelled = self.labelled(app, l.upright) && r.w >= LABEL_MIN;
             let ir = if labelled {
                 Rect::new(r.x + 6.0, r.y + (r.h - ICON) / 2.0, ICON, ICON)
             } else {
@@ -635,10 +660,14 @@ impl Dock {
                     r.h,
                 );
                 let color = if active { TEXT } else { MUTED };
-                c.text(self.label(app), &self.styles.label, at, color);
+                c.text(&self.label(app), &self.styles.label, at, color);
             }
+            let seen = match self.bar.dim && app.windows.is_empty() {
+                true => 0.45,
+                false => 1.0,
+            };
             match self.icons.get(&app.key) {
-                Some(Some(img)) => c.image(img, ir, 1.0),
+                Some(Some(img)) => c.image(img, ir, seen),
                 _ => {
                     c.fill_round_rect(ir, 8.0, CARD_HOVER);
                     let initial: Vec<u16> = String::from_utf16_lossy(&app.name)
@@ -654,7 +683,11 @@ impl Dock {
             // Running indicator under the icon.
             let y = r.bottom() - 4.0;
             let cx = ir.x + ir.w / 2.0;
-            if active {
+            if self.marks.has_progress(app) {
+                // The progress is there instead.
+            } else if wants.is_some() {
+                c.fill_round_rect(Rect::new(cx - 7.0, y, 14.0, 3.0), 1.5, AMBER);
+            } else if active {
                 c.fill_round_rect(Rect::new(cx - 7.0, y, 14.0, 3.0), 1.5, TEXT);
             } else {
                 let color = if self.all_minimized(app) {
@@ -669,6 +702,7 @@ impl Dock {
                     c.fill_round_rect(Rect::new(x - 1.5, y, 3.0, 3.0), 1.5, color);
                 }
             }
+            self.marks.draw(c, app, ir, r.bottom());
         }
 
         c.fill_rect(at(l.sep), BORDER);
@@ -701,7 +735,8 @@ impl Dock {
             };
             c.text(&utf16(&glyph.to_string()), &self.styles.glyph, mt, TEXT);
             let tx = mt.right() + 9.0;
-            let tw = (md.right() - tx - 10.0).max(0.0);
+            let end = l.media_buttons.map_or(md.right() - 10.0, |b| at(b[0]).x);
+            let tw = (end - tx).max(0.0);
             if !l.upright {
                 c.text(
                     &utf16(&title),
@@ -723,7 +758,7 @@ impl Dock {
         if let Some(bg) = tile_bg(Hit::Tray, false) {
             c.fill_round_rect(tr, TILE_RADIUS, bg);
         }
-        if shows(&l.tray) {
+        if l.tray.w > 0.0 && shows(&l.tray) {
             let glyph = match shape.edge {
                 Edge::Bottom => "\u{E70E}",
                 Edge::Top => "\u{E70D}",
@@ -733,143 +768,46 @@ impl Dock {
             c.text(&utf16(glyph), &self.styles.glyph, tr, MUTED);
         }
 
-        // PC info card: gauges (value, label, thin bar).
-        let gauges = self.gauges();
-        if !gauges.is_empty() {
-            let pc = at(l.pc);
-            c.fill_round_rect(pc, CARD_RADIUS, tile_bg(Hit::Pc, false).unwrap_or(CARD));
-            let cw = (pc.w - 16.0) / gauges.len() as f32;
-            for (i, (label, v, color, is_temp)) in gauges.into_iter().enumerate() {
-                if l.upright {
-                    let row = Rect::new(
-                        pc.x + 8.0,
-                        pc.y + 4.0 + i as f32 * MINI_H,
-                        pc.w - 16.0,
-                        MINI_H,
-                    );
-                    let short = if is_temp { "Temp" } else { label };
-                    c.text(&utf16(short), &self.styles.mini, row, MUTED);
-                    let text = match (v, is_temp) {
-                        (None, _) => "—".to_string(),
-                        (Some(v), true) => format!("{v:.0}°"),
-                        (Some(v), false) => format!("{v:.0}%"),
-                    };
-                    let hot = v.is_some_and(|v| v >= if is_temp { 85.0 } else { 90.0 });
-                    let color = if hot { RED } else { TEXT };
-                    c.text(&utf16(&text), &self.styles.mini_value, row, color);
-                    continue;
-                }
-                let x = pc.x + 8.0 + i as f32 * cw;
-                let text = match (v, is_temp) {
-                    (None, _) => "—".to_string(),
-                    (Some(v), true) => format!("{v:.0}°"),
-                    (Some(v), false) => format!("{v:.0}%"),
-                };
-                // Temperatures: green below 70 °C, amber to 85, red above.
-                let color = match (v, is_temp) {
-                    (Some(t), true) if t >= 85.0 => RED,
-                    (Some(t), true) if t >= 70.0 => AMBER,
-                    (_, true) => GREEN,
-                    _ => color,
-                };
-                c.text(
-                    &utf16(&text),
-                    &self.styles.pc_value,
-                    Rect::new(x, pc.y + 4.0, cw, 18.0),
-                    TEXT,
-                );
-                c.text(
-                    &utf16(label),
-                    &self.styles.date,
-                    Rect::new(x, pc.y + 20.0, cw, 12.0),
-                    MUTED,
-                );
-                let bar = Rect::new(x + 8.0, pc.y + 33.0, cw - 16.0, 2.5);
-                c.fill_round_rect(bar, 1.25, BORDER);
-                if let Some(v) = v {
-                    c.fill_round_rect(
-                        Rect::new(bar.x, bar.y, bar.w * (v / 100.0).clamp(0.0, 1.0), bar.h),
-                        1.25,
-                        if v > 90.0 && !is_temp { RED } else { color },
-                    );
-                }
+        // The icons beside it.
+        for (i, (icon, r)) in self.tray.iter().zip(&l.tray_icons).enumerate() {
+            if !shows(r) {
+                continue;
+            }
+            let t = at(*r);
+            if let Some(bg) = tile_bg(Hit::TrayIcon(i), false) {
+                c.fill_round_rect(t.inset(0.5, 3.0), 9.0, bg);
+            }
+            let ir = t.inset((t.w - 16.0) / 2.0, (t.h - 16.0) / 2.0);
+            match &icon.image {
+                Some(img) => c.image(img, ir, 1.0),
+                None => c.text(&utf16("\u{E7C4}"), &self.styles.glyph, ir, MUTED),
             }
         }
 
+        // The keyboard's language.
+        if let Some((short, _)) = &self.language
+            && shows(&l.language)
+        {
+            let k = at(l.language);
+            let bg = tile_bg(Hit::Language, false).unwrap_or(CARD);
+            c.fill_round_rect(k, CARD_RADIUS, bg);
+            c.text(short, &self.styles.pc_value, k, TEXT);
+        }
+
+        // PC info card: `numbers.rs`.
+        if l.pc.w > 0.0 {
+            let pc = at(l.pc);
+            c.fill_round_rect(pc, CARD_RADIUS, tile_bg(Hit::Pc, false).unwrap_or(CARD));
+            self.draw_pc(c, pc, l.upright);
+        }
+
+        self.draw_more(c, l, origin, shows);
         let right = [&l.volume, &l.network, &l.hdr, &l.date, &l.clock, &l.desktop];
         if !right.into_iter().any(&shows) {
             return;
         }
-
-        // Volume card: Segoe Fluent Icons speaker glyph and level.
-        let v = at(l.volume);
-        let status_bg = tile_bg(Hit::Volume, false)
-            .or(tile_bg(Hit::Network, false))
-            .unwrap_or(CARD);
-        c.fill_round_rect(v, CARD_RADIUS, status_bg);
-        // Network glyph (Segoe Fluent Icons): Wi-Fi bars, cellular, Ethernet, or offline.
-        use crow_win32::network::Kind;
-        let (net_glyph, net_color) = match &self.network {
-            None => ('\u{F384}', MUTED),
-            Some(n) => {
-                let g = match n.kind {
-                    Kind::Wifi(Some(b)) if b <= 1 => '\u{E872}',
-                    Kind::Wifi(Some(b)) if b <= 2 => '\u{E873}',
-                    Kind::Wifi(Some(b)) if b <= 3 => '\u{E874}',
-                    Kind::Wifi(_) => '\u{E701}',
-                    Kind::Cellular => '\u{EC3B}',
-                    Kind::Ethernet => '\u{E839}',
-                };
-                (g, if n.internet { TEXT } else { MUTED })
-            }
-        };
-        let n = at(l.network);
-        c.text(
-            &utf16(&net_glyph.to_string()),
-            &self.styles.glyph,
-            if l.upright {
-                Rect::new(n.x + 5.0, n.y, n.w - 5.0, n.h)
-            } else {
-                Rect::new(n.x + 8.0, n.y, 22.0, n.h)
-            },
-            net_color,
-        );
-        let v = Rect::new(n.right(), v.y, v.right() - n.right(), v.h);
-        let (glyph, label) = match self.volume {
-            None => ('\u{E74F}', "—".to_string()),
-            Some((_, true)) => ('\u{E74F}', "Muted".to_string()),
-            Some((level, false)) => {
-                let g = match level {
-                    l if l <= 0.0 => '\u{E992}',
-                    l if l < 0.34 => '\u{E993}',
-                    l if l < 0.67 => '\u{E994}',
-                    _ => '\u{E995}',
-                };
-                (g, format!("{}%", (level * 100.0).round() as u32))
-            }
-        };
-        let gc = if matches!(self.volume, Some((_, false))) {
-            TEXT
-        } else {
-            MUTED
-        };
-        c.text(
-            &utf16(&glyph.to_string()),
-            &self.styles.glyph,
-            if l.upright {
-                Rect::new(v.x, v.y, v.w - 5.0, v.h)
-            } else {
-                Rect::new(v.x, v.y, 22.0, v.h)
-            },
-            gc,
-        );
-        if !l.upright {
-            c.text(
-                &utf16(&label),
-                &self.styles.card_value,
-                Rect::new(v.x + 26.0, v.y, v.w - 30.0, v.h),
-                gc,
-            );
+        if l.volume.w > 0.0 {
+            self.draw_status(c, l, at(l.volume), at(l.network), &tile_bg);
         }
 
         // HDR switch: a vertical track whose knob sits up (on, accent) or down (off).
@@ -905,69 +843,75 @@ impl Dock {
             c.fill_round_rect(knob, k / 2.0, knob_color);
         }
 
-        // Calendar card.
-        let d = at(l.date);
-        c.fill_round_rect(d, CARD_RADIUS, tile_bg(Hit::Date, false).unwrap_or(CARD));
-        let t = if l.upright {
-            Rect::new(d.x + (d.w - 30.0) / 2.0, d.y + 4.0, 30.0, 30.0)
-        } else {
-            Rect::new(d.x + 4.0, d.y + 4.0, 30.0, 30.0)
-        };
-        c.fill_round_rect(t, 8.0, Color::rgba(255, 255, 255, 0.10));
-        c.text(
-            &self.cal.weekday_abbr,
-            &self.styles.cal_head,
-            Rect::new(t.x, t.y + 2.0, t.w, 9.0),
-            RED,
-        );
-        c.text(
-            &self.cal.day,
-            &self.styles.cal_day,
-            Rect::new(t.x, t.y + 9.0, t.w, 20.0),
-            TEXT,
-        );
-        if self.unread > 0 {
-            let b = Rect::new(t.right() - 10.0, t.y - 2.0, 14.0, 14.0);
-            c.fill_ellipse(b.x + 7.0, b.y + 7.0, 7.0, 7.0, ACCENT);
-            let n = match self.unread {
-                n @ 1..=9 => n.to_string(),
-                _ => "9+".into(),
+        if l.date.w > 0.0 {
+            // Calendar card.
+            let d = at(l.date);
+            c.fill_round_rect(d, CARD_RADIUS, tile_bg(Hit::Date, false).unwrap_or(CARD));
+            let t = if l.upright {
+                Rect::new(d.x + (d.w - 30.0) / 2.0, d.y + 4.0, 30.0, 30.0)
+            } else {
+                Rect::new(d.x + 4.0, d.y + 4.0, 30.0, 30.0)
             };
-            let n: Vec<u16> = n.encode_utf16().collect();
-            c.text(&n, &self.styles.badge, b, TEXT);
-        }
-        let tx = t.right() + 9.0;
-        let tw = (d.right() - tx - 8.0).max(0.0);
-        if !l.upright {
+            c.fill_round_rect(t, 8.0, Color::rgba(255, 255, 255, 0.10));
             c.text(
-                &self.cal.weekday,
-                &self.styles.card_title,
-                Rect::new(tx, d.y + 3.0, tw, 18.0),
+                &self.cal.weekday_abbr,
+                &self.styles.cal_head,
+                Rect::new(t.x, t.y + 2.0, t.w, 9.0),
+                RED,
+            );
+            c.text(
+                &self.cal.day,
+                &self.styles.cal_day,
+                Rect::new(t.x, t.y + 9.0, t.w, 20.0),
                 TEXT,
             );
-            c.text(
-                &self.cal.month_day,
-                &self.styles.card_sub,
-                Rect::new(tx, d.y + 19.0, tw, 15.0),
-                MUTED,
-            );
+            self.draw_unread(c, (t.right() - 3.0, t.y + 5.0));
+            let tx = t.right() + 9.0;
+            let tw = (d.right() - tx - 8.0).max(0.0);
+            if !l.upright {
+                c.text(
+                    &self.cal.weekday,
+                    &self.styles.card_title,
+                    Rect::new(tx, d.y + 3.0, tw, 18.0),
+                    TEXT,
+                );
+                c.text(
+                    &self.cal.month_day,
+                    &self.styles.card_sub,
+                    Rect::new(tx, d.y + 19.0, tw, 15.0),
+                    MUTED,
+                );
+            }
         }
-
-        // Clock card.
-        let k = at(l.clock);
-        c.fill_round_rect(k, CARD_RADIUS, tile_bg(Hit::Clock, false).unwrap_or(CARD));
-        c.text(
-            &self.cal.time,
-            &self.styles.time,
-            Rect::new(k.x, k.y + 3.0, k.w, 18.0),
-            TEXT,
-        );
-        c.text(
-            &self.cal.date,
-            &self.styles.date,
-            Rect::new(k.x, k.y + 19.0, k.w, 15.0),
-            MUTED,
-        );
+        if l.clock.w > 0.0 {
+            // Clock card.
+            let k = at(l.clock);
+            c.fill_round_rect(k, CARD_RADIUS, tile_bg(Hit::Clock, false).unwrap_or(CARD));
+            let st = &self.styles;
+            let look = match l.upright {
+                true => ClockLook::Both,
+                false => self.bar.clock_look,
+            };
+            match look {
+                ClockLook::Both => {
+                    let time = Rect::new(k.x, k.y + 3.0, k.w, 18.0);
+                    c.text(&self.cal.time, &st.time, time, TEXT);
+                    let date = Rect::new(k.x, k.y + 19.0, k.w, 15.0);
+                    c.text(&self.cal.date, &st.date, date, MUTED);
+                }
+                ClockLook::Time => c.text(&self.cal.time, &st.time, k, TEXT),
+                ClockLook::Line => {
+                    let time = Rect::new(k.x + 12.0, k.y, self.time_width(), k.h);
+                    c.text(&self.cal.time, &st.time, time, TEXT);
+                    let x = time.right() + 10.0;
+                    let date = Rect::new(x, k.y, (k.right() - x).max(0.0), k.h);
+                    c.text(&self.cal.date, &st.clock_date, date, MUTED);
+                }
+            }
+            if l.date.w <= 0.0 {
+                self.draw_unread(c, (k.right() - 5.0, k.y + 5.0));
+            }
+        }
 
         // The end, which shows the desktop: a slim card, or nothing until it is pointed at.
         let e = at(l.desktop);
@@ -986,6 +930,108 @@ impl Dock {
                 Rect::new(e.x + 1.0, e.y + e.h / 2.0 - 8.0, 2.5, 16.0)
             };
             c.fill_round_rect(mark, 1.25, MUTED);
+        }
+    }
+
+    /// How many notifications there are that the user hasn't seen, around a point.
+    fn draw_unread(&self, c: &mut Canvas<'_>, (x, y): (f32, f32)) {
+        if self.unread == 0 {
+            return;
+        }
+        c.fill_ellipse(x, y, 7.0, 7.0, ACCENT);
+        let n = match self.unread {
+            n @ 1..=9 => n.to_string(),
+            _ => "9+".into(),
+        };
+        let at = Rect::new(x - 7.0, y - 7.0, 14.0, 14.0);
+        c.text(&utf16(&n), &self.styles.badge, at, TEXT);
+    }
+
+    /// The network and volume card, in `v`; the network's part is `n`.
+    fn draw_status(
+        &self,
+        c: &mut Canvas<'_>,
+        l: &Layout,
+        v: Rect,
+        n: Rect,
+        tile_bg: &dyn Fn(Hit, bool) -> Option<Color>,
+    ) {
+        let status_bg = tile_bg(Hit::Volume, false)
+            .or(tile_bg(Hit::Network, false))
+            .unwrap_or(CARD);
+        c.fill_round_rect(v, CARD_RADIUS, status_bg);
+        // Network glyph (Segoe Fluent Icons): Wi-Fi bars, cellular, Ethernet, or offline.
+        use crow_win32::network::Kind;
+        let (with_network, with_volume) = (n.w > 0.0, n.w < v.w);
+        let (net_glyph, net_color) = match &self.network {
+            None => ('\u{F384}', MUTED),
+            Some(n) => {
+                let g = match n.kind {
+                    Kind::Wifi(Some(b)) if b <= 1 => '\u{E872}',
+                    Kind::Wifi(Some(b)) if b <= 2 => '\u{E873}',
+                    Kind::Wifi(Some(b)) if b <= 3 => '\u{E874}',
+                    Kind::Wifi(_) => '\u{E701}',
+                    Kind::Cellular => '\u{EC3B}',
+                    Kind::Ethernet => '\u{E839}',
+                };
+                (g, if n.internet { TEXT } else { MUTED })
+            }
+        };
+        if with_network {
+            c.text(
+                &utf16(&net_glyph.to_string()),
+                &self.styles.glyph,
+                match (l.upright, with_volume) {
+                    (_, false) => n,
+                    (true, _) => Rect::new(n.x + 5.0, n.y, n.w - 5.0, n.h),
+                    (false, _) => Rect::new(n.x + 8.0, n.y, 22.0, n.h),
+                },
+                net_color,
+            );
+        }
+        if !with_volume {
+            return;
+        }
+        let v = match (with_network, l.upright) {
+            (true, _) => Rect::new(n.right(), v.y, v.right() - n.right(), v.h),
+            (false, true) => Rect::new(v.x, v.y, v.w + 5.0, v.h),
+            (false, false) => Rect::new(v.x + 8.0, v.y, v.w - 8.0, v.h),
+        };
+        let (glyph, label) = match self.volume {
+            None => ('\u{E74F}', "—".to_string()),
+            Some((_, true)) => ('\u{E74F}', "Muted".to_string()),
+            Some((level, false)) => {
+                let g = match level {
+                    l if l <= 0.0 => '\u{E992}',
+                    l if l < 0.34 => '\u{E993}',
+                    l if l < 0.67 => '\u{E994}',
+                    _ => '\u{E995}',
+                };
+                (g, format!("{}%", (level * 100.0).round() as u32))
+            }
+        };
+        let gc = if matches!(self.volume, Some((_, false))) {
+            TEXT
+        } else {
+            MUTED
+        };
+        c.text(
+            &utf16(&glyph.to_string()),
+            &self.styles.glyph,
+            if l.upright {
+                Rect::new(v.x, v.y, v.w - 5.0, v.h)
+            } else {
+                Rect::new(v.x, v.y, 22.0, v.h)
+            },
+            gc,
+        );
+        if !l.upright {
+            c.text(
+                &utf16(&label),
+                &self.styles.card_value,
+                Rect::new(v.x + 26.0, v.y, v.w - 30.0, v.h),
+                gc,
+            );
         }
     }
 

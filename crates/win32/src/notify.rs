@@ -25,6 +25,22 @@ pub struct Note {
     pub body: String,
     /// When it arrived, as a file time (100 ns since 1601, UTC).
     pub time: u64,
+    /// What it does when it is clicked ([`attach`]).
+    pub toast: Option<crate::toast::Toast>,
+}
+
+/// Finds out what the notifications do, as far as their apps' history tells.
+pub fn attach(notes: &mut [Note]) {
+    let mut apps: Vec<String> = notes.iter().map(|n| n.app_id.clone()).collect();
+    apps.sort();
+    apps.dedup();
+    for app in apps.iter().filter(|a| !a.is_empty()) {
+        let toasts = crate::toast::of_app(app);
+        for n in notes.iter_mut().filter(|n| n.app_id == *app) {
+            let same = |t: &&crate::toast::Toast| t.title == n.title && t.body == n.body;
+            n.toast = toasts.iter().find(same).cloned();
+        }
+    }
 }
 
 /// The notifications, newest first. `Ok(None)`: the user or their organization does not let
@@ -79,6 +95,7 @@ fn read(n: &UserNotification) -> crate::Result<Note> {
         title: texts.next().unwrap_or_default(),
         body: texts.collect::<Vec<_>>().join("\n"),
         time: n.CreationTime()?.universal_time.max(0) as u64,
+        toast: None,
     })
 }
 

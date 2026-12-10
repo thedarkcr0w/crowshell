@@ -103,6 +103,19 @@ pub(crate) fn to_file_time(local: &SYSTEMTIME) -> Option<u64> {
     Some(((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64)
 }
 
+/// A local date and time (hour, minute, second) as a file time.
+pub fn file_time_at(date: (u16, u16, u16), time: (u16, u16, u16)) -> Option<u64> {
+    to_file_time(&SYSTEMTIME {
+        wYear: date.0,
+        wMonth: date.1,
+        wDay: date.2,
+        wHour: time.0,
+        wMinute: time.1,
+        wSecond: time.2,
+        ..Default::default()
+    })
+}
+
 /// Day of the week, 0 = Sunday (Sakamoto's method).
 pub fn weekday(year: u16, month: u16, day: u16) -> u32 {
     const T: [u32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
@@ -274,6 +287,24 @@ impl LocalTime {
                     TIME_NOSECONDS,
                     Some(&self.0),
                     PCWSTR::null(),
+                    buf,
+                )
+            }
+        })
+    }
+
+    /// A custom time picture: "HH:mm", "h:mm tt" (Microsoft Learn: "Hour, Minute, and Second
+    /// Format Pictures").
+    pub fn time_picture(&self, picture: &str) -> Vec<u16> {
+        let picture = crate::wide(picture);
+        format(|buf| {
+            // SAFETY: as in `time_short`; the picture is NUL-terminated.
+            unsafe {
+                GetTimeFormatEx(
+                    PCWSTR::null(),
+                    Default::default(),
+                    Some(&self.0),
+                    PCWSTR(picture.as_ptr()),
                     buf,
                 )
             }

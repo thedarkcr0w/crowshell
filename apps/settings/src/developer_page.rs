@@ -129,10 +129,7 @@ impl DeveloperPage {
                     .switched(matches!(scripts, Scripts::Own | Scripts::All), SCRIPTS),
             ],
         )
-        .about(
-            "CrowShell's Terminal opens its own shells; it can't take the console programs \
-             that others start.",
-        )
+        .about("The Terminal page can have them open in CrowShell's Terminal.")
     }
 
     fn files(&self) -> Group {

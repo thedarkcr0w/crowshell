@@ -86,6 +86,8 @@ impl Drive {
 pub struct Phone {
     pub id: String,
     pub name: String,
+    /// What it is opened by ([`crate::mtp::Phone::open`]).
+    pub path: String,
 }
 
 struct Handle(HANDLE);
@@ -217,6 +219,7 @@ pub fn phones() -> Vec<Phone> {
         out.push(Phone {
             name: name.unwrap_or_else(|| "Phone".into()),
             id,
+            path,
         });
     }
     out

@@ -63,14 +63,25 @@ pub fn send_paste() {
     }
 }
 
+/// How long a caret shows and hides; `None` when the user wants one that does not blink.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcaretblinktime>
+pub fn caret_blink() -> Option<u32> {
+    // SAFETY: a plain query; 0 on failure, INFINITE for no blinking.
+    let ms = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
+    (ms > 0 && ms < u32::MAX).then_some(ms)
+}
+
 /// The shapes of the mouse pointer CrowShell's own windows use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pointer {
     Arrow,
     /// Over text.
     Text,
-    /// Over a corner that resizes.
+    /// Over a corner that resizes: the upper left or lower right one, and the other two.
     Corner,
+    OtherCorner,
+    /// Over what can be moved.
+    Move,
     /// None at all.
     Hidden,
 }
@@ -79,12 +90,14 @@ pub enum Pointer {
 /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setcursor>
 pub fn set_pointer(p: Pointer) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        IDC_ARROW, IDC_IBEAM, IDC_SIZENWSE, LoadCursorW, SetCursor,
+        IDC_ARROW, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENWSE, LoadCursorW, SetCursor,
     };
     let id = match p {
         Pointer::Arrow => IDC_ARROW,
         Pointer::Text => IDC_IBEAM,
         Pointer::Corner => IDC_SIZENWSE,
+        Pointer::OtherCorner => IDC_SIZENESW,
+        Pointer::Move => IDC_SIZEALL,
         Pointer::Hidden => {
             // SAFETY: no pointer is shown over this window, until another is set.
             unsafe { SetCursor(None) };

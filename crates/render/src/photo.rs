@@ -139,7 +139,7 @@ fn number(q: &IWICMetadataQueryReader, name: &str) -> Option<u32> {
 }
 
 impl Renderer {
-    fn decoder(&self, path: &str) -> Result<IWICBitmapDecoder> {
+    pub(crate) fn decoder(&self, path: &str) -> Result<IWICBitmapDecoder> {
         let w = crow_win32::wide(path);
         // SAFETY: NUL-terminated path that outlives the call.
         unsafe {

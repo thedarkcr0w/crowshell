@@ -8,10 +8,10 @@
 
 use windows::Win32::Globalization::LCIDToLocaleName;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX,
-    MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY, VK_CAPITAL,
-    VK_NUMLOCK,
+    GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, HKL, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY,
+    VK_CAPITAL, VK_NUMLOCK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -111,6 +111,18 @@ pub struct With {
     pub caps: bool,
 }
 
+/// The layouts there are to type with.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayoutlist>
+pub fn installed() -> Vec<Layout> {
+    let mut v = [HKL::default(); 32];
+    // SAFETY: the array's length travels with it.
+    let n = unsafe { GetKeyboardLayoutList(Some(&mut v)) };
+    v.iter()
+        .take(n.max(0) as usize)
+        .map(|h| Layout(*h))
+        .collect()
+}
+
 /// A keyboard layout.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Layout(HKL);
@@ -123,6 +135,13 @@ impl Layout {
             let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
             Self(GetKeyboardLayout(thread))
         }
+    }
+
+    /// Asks the app of a window to type with it, as Windows' own switcher does.
+    /// <https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-inputlangchangerequest>
+    pub fn ask(self, h: crate::Hwnd) {
+        use windows::Win32::UI::WindowsAndMessaging::WM_INPUTLANGCHANGEREQUEST;
+        h.post(WM_INPUTLANGCHANGEREQUEST, 0, self.0.0 as isize);
     }
 
     /// The language it types, such as "en-US".

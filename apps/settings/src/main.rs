@@ -101,6 +101,7 @@ mod desktop_page;
 mod developer_page;
 mod display_more;
 mod display_page;
+mod dock_items;
 mod dock_page;
 mod elevate;
 mod encryption_page;
@@ -158,6 +159,8 @@ mod startup_page;
 mod storage_more;
 mod storage_page;
 mod system;
+mod terminal_page;
+mod theme_file;
 mod themes;
 mod themes_page;
 mod tiles;
@@ -201,7 +204,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 64] = [
+const SECTIONS: [(char, &str); 65] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -265,6 +268,7 @@ const SECTIONS: [(char, &str); 64] = [
     ('\u{E721}', "Search index"),
     ('\u{EC7A}', "Windows tools"),
     ('\u{E81C}', "Older programs"),
+    ('\u{E756}', "Terminal"),
     ('\u{E945}', "Power plan maker"), // not in the sidebar: from "Power"
 ];
 
@@ -331,7 +335,8 @@ const SEC_CAMERAS: usize = 59;
 const SEC_INDEX: usize = 60;
 const SEC_TOOLS: usize = 61;
 const SEC_OLD: usize = 62;
-const SEC_PLANS: usize = 63;
+const SEC_TERMINAL: usize = 63;
+const SEC_PLANS: usize = 64;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -536,7 +541,7 @@ impl Model {
         match section {
             SEC_NIGHT => list(r, lists::Night),
             SEC_STARTUP => list(r, startup_page::StartupPage::new(win)),
-            SEC_DEFAULTS => list(r, defaults_page::DefaultsPage::new()),
+            SEC_DEFAULTS => list(r, defaults_page::DefaultsPage::new(win)),
             SEC_DISPLAY => Some(Box::new(display_page::DisplayPage::new(r, win).ok()?)),
             SEC_SOUND => Some(Box::new(sound_page::SoundPage::new(r, win).ok()?)),
             SEC_SOUNDS => list(r, sounds_page::SoundsPage::new(win)),
@@ -595,6 +600,7 @@ impl Model {
             SEC_INDEX => list(r, index_page::IndexPage::new(win)),
             SEC_TOOLS => list(r, tools_page::ToolsPage::new(win)),
             SEC_OLD => list(r, compat_page::CompatPage::new(win)),
+            SEC_TERMINAL => list(r, terminal_page::TerminalPage::new(r, win)),
             SEC_PLANS => Some(Box::new(plans_page::PlansPage::new(r, win).ok()?)),
             _ => None,
         }
@@ -1696,6 +1702,17 @@ fn main() -> ExitCode {
         }
         [flag] if flag == fans_page::START => {
             std::process::exit(fans_page::start_command() as i32);
+        }
+        // One of Windows' themes was opened.
+        [flag, file] if flag == "--theme" => {
+            let file = std::path::Path::new(file);
+            match themes::Theme::import(file) {
+                Ok(_) => run(SEC_THEMES),
+                Err(e) => Err(crow_win32::Error::new(
+                    crow_win32::Error::empty().code(),
+                    format!("{}: {e}", file.display()),
+                )),
+            }
         }
         [flag] if flag == "--lighting-devices" => {
             print_lights();

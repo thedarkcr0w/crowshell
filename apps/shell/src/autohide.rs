@@ -173,6 +173,7 @@ impl App {
         self.hide.out = Some(number);
         self.present(0, 0); // what it last showed stays unseen until it is drawn anew
         self.stale = false;
+        self.numbers_due(win); // not read while nobody saw them
         self.render(win, crate::Part::All);
         self.slide(win, true);
         self.show_docks(win);
@@ -201,7 +202,7 @@ impl App {
                 .zip(r)
                 .is_some_and(|((x, y), r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
         };
-        if over(rect) || self.drag.is_some() || self.something_open() {
+        if over(rect) || self.drag.is_some() || self.something_open() || self.keys_here() {
             return; // the timer goes on until then
         }
         win.kill_timer(TIMER_HIDE);

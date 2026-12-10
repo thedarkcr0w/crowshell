@@ -128,8 +128,46 @@ pub enum Action {
     MagnifyOff,
     /// Win+Shift+C: the color picker (unless [`set_color_picker`] is off).
     ColorPicker,
+    /// Win+P: how to use the displays. (This and the next ones are taken without Explorer.)
+    Project,
+    /// Win+K: wireless displays.
+    Cast,
+    /// Win+B: the keyboard goes to the background apps on the dock.
+    Tray,
+    /// Win+T, Win+Shift+T: the keyboard goes along the dock's apps.
+    NextTile,
+    PreviousTile,
+    /// Win+,: the desktop shows until the Windows key is let go.
+    Peek,
+    PeekEnd,
+    /// Win+Shift+M: what Win+M minimized comes back.
+    RestoreAll,
+    /// Win+Shift+Up, Win+Shift+Down: the window in front is as tall as the screen, or not.
+    Taller,
+    LessTall,
+    /// Win+G: the PC's numbers.
+    Numbers,
+    /// Win+W: the gadgets come to the front.
+    Gadgets,
+    /// Ctrl+Alt+Tab: the switcher stays until a window is chosen.
+    SwitchStay,
+    /// The keyboard's language may have been changed (told while [`set_languages`] is on).
+    Language,
+    /// Win+Shift+1 ... 9, 0: another window of the dock's app at this position.
+    NewWindow(u8),
+    /// Caps Lock or Num Lock was pressed (told while [`set_lock_keys`] is on; the key goes on
+    /// to Windows).
+    LockKey,
+    /// Win and the key left of 1 (taken while [`set_terminal`] is on): the terminal that
+    /// slides down.
+    Terminal,
     /// Win+L: lock. Not left to Windows: pressing it for the user (the replay) may not count.
     Lock,
+    /// The words in a part of the screen, a film of it.
+    ReadText,
+    Film,
+    /// A film of the display, right away; or the end of the one that is being made.
+    FilmNow,
 }
 
 impl Action {
@@ -179,7 +217,27 @@ impl Action {
             41 => Action::MagnifyOut,
             42 => Action::MagnifyOff,
             50 => Action::ColorPicker,
+            60 => Action::Project,
+            61 => Action::Cast,
+            62 => Action::Tray,
+            63 => Action::NextTile,
+            64 => Action::PreviousTile,
+            65 => Action::Peek,
+            66 => Action::PeekEnd,
+            67 => Action::RestoreAll,
+            68 => Action::Taller,
+            69 => Action::LessTall,
+            70 => Action::Numbers,
+            71 => Action::Gadgets,
+            72 => Action::SwitchStay,
+            73 => Action::Language,
+            46 => Action::LockKey,
+            43 => Action::ReadText,
+            44 => Action::Film,
+            45 => Action::FilmNow,
+            47 => Action::Terminal,
             100..=109 => Action::DockApp((w - 100) as u8),
+            120..=129 => Action::NewWindow((w - 120) as u8),
             _ => return None,
         })
     }
@@ -231,7 +289,27 @@ impl Action {
             Action::MagnifyOut => 41,
             Action::MagnifyOff => 42,
             Action::ColorPicker => 50,
+            Action::Project => 60,
+            Action::Cast => 61,
+            Action::Tray => 62,
+            Action::NextTile => 63,
+            Action::PreviousTile => 64,
+            Action::Peek => 65,
+            Action::PeekEnd => 66,
+            Action::RestoreAll => 67,
+            Action::Taller => 68,
+            Action::LessTall => 69,
+            Action::Numbers => 70,
+            Action::Gadgets => 71,
+            Action::SwitchStay => 72,
+            Action::Language => 73,
+            Action::LockKey => 46,
+            Action::ReadText => 43,
+            Action::Film => 44,
+            Action::FilmNow => 45,
+            Action::Terminal => 47,
             Action::DockApp(i) => 100 + (i as usize).min(9),
+            Action::NewWindow(i) => 120 + (i as usize).min(9),
         }
     }
 
@@ -252,10 +330,19 @@ impl Action {
     fn for_shift_key(vk: u32) -> Option<Self> {
         match vk {
             0x53 => Some(Action::Screenshot), // S
+            0x54 => Some(Action::ReadText),   // T
+            0x52 => Some(Action::Film),       // R
             0x09 => Some(Action::Flip),       // Tab
             0x43 if COLORS.load(Ordering::SeqCst) => Some(Action::ColorPicker), // C
             0x25 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveLeft),
             0x27 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveRight),
+            _ if !SNAP.load(Ordering::SeqCst) => None, // Explorer's
+            0x26 => Some(Action::Taller),
+            0x28 => Some(Action::LessTall),
+            0x4D => Some(Action::RestoreAll), // M
+            0x56 => Some(Action::Calendar),   // V: the notifications
+            0x31..=0x39 => Some(Action::NewWindow((vk - 0x31) as u8)),
+            0x30 => Some(Action::NewWindow(9)),
             _ => None,
         }
     }
@@ -280,7 +367,8 @@ impl Action {
             0x30 => Some(Action::DockApp(9)),  // 0
             0x55 => Some(Action::Accessibility), // U
             0x13 => Some(Action::About),       // Pause
-            0xBB | 0x6B => Some(Action::MagnifyIn), // +
+            vk if vk == TERMINAL.load(Ordering::SeqCst) => Some(Action::Terminal),
+            0xBB | 0x6B => Some(Action::MagnifyIn),  // +
             0xBD | 0x6D => Some(Action::MagnifyOut), // -
             VK_ESC if crate::magnify::running() => Some(Action::MagnifyOff),
             0x24 if SNAP.load(Ordering::SeqCst) => Some(Action::OnlyThis), // Home
@@ -290,6 +378,14 @@ impl Action {
                 0x27 => Action::SnapRight,
                 _ => Action::SnapDown,
             }),
+            _ if !SNAP.load(Ordering::SeqCst) => None, // Explorer's
+            0x50 => Some(Action::Project),
+            0x4B => Some(Action::Cast),     // K
+            0x42 => Some(Action::Tray),     // B
+            0x54 => Some(Action::NextTile), // T
+            0xBC => Some(Action::Peek),     // ,
+            0x47 => Some(Action::Numbers),  // G
+            0x57 => Some(Action::Gadgets),  // W
             _ => None,
         }
     }
@@ -440,6 +536,13 @@ impl LoneWin {
         self.swallow_up = Some(vk);
         Verdict::Do(Action::Tasks)
     }
+
+    /// Win+Alt+R (checked by the caller): taken, and no launcher when Win is let go.
+    pub fn take_film(&mut self, vk: u32) -> Verdict {
+        self.swallow_up = Some(vk);
+        self.consumed = true;
+        Verdict::Do(Action::FilmNow)
+    }
 }
 
 const VK_TAB: u32 = 0x09;
@@ -575,6 +678,13 @@ pub fn set_color_picker(on: bool) {
 
 static PRINT_SCREEN: AtomicBool = AtomicBool::new(true);
 
+static LOCK_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// Tells when Caps Lock or Num Lock is pressed ([`Action::LockKey`]).
+pub fn set_lock_keys(on: bool) {
+    LOCK_KEYS.store(on, Ordering::SeqCst);
+}
+
 /// Print Screen is the screenshot tool's, or Windows'.
 pub fn set_print_screen(on: bool) {
     PRINT_SCREEN.store(on, Ordering::SeqCst);
@@ -585,10 +695,46 @@ pub fn set_extras(on: bool) {
     EXTRAS.store(on, Ordering::SeqCst);
 }
 
+/// Tell when keys were pressed that change the keyboard's language.
+static LANGUAGES: AtomicBool = AtomicBool::new(false);
+/// The desktop shows until the Windows key is let go.
+static PEEKING: AtomicBool = AtomicBool::new(false);
+
+/// Tells the dock of Alt+Shift, Ctrl+Shift and Win+Space, where there is more than one
+/// keyboard to change between. The keys stay Windows'.
+pub fn set_languages(on: bool) {
+    LANGUAGES.store(on, Ordering::SeqCst);
+}
+
+/// Whether letting go of this key may have changed the keyboard's language.
+fn changes_language(vk: u32, shift: bool, alt: bool, ctrl: bool, win: bool) -> bool {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => alt || ctrl,
+        0x11 | 0x12 | 0xA2..=0xA5 => shift,
+        0x20 => win,
+        _ => false,
+    }
+}
+
 /// Takes Win+Left/Right/Up/Down for window snapping, or leaves them to Windows. On only when
 /// Explorer is not running: with it, Windows' Snap (and Snap Assist) is better.
 pub fn set_snap(on: bool) {
     SNAP.store(on, Ordering::SeqCst);
+}
+
+/// The key left of 1 while Win and it are the terminal's, or 0.
+static TERMINAL: AtomicU32 = AtomicU32::new(0);
+
+/// Takes Win and the key left of 1 (` on a US keyboard) for the terminal that slides down,
+/// or leaves them to Windows.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapvirtualkeyw>
+pub fn set_terminal(on: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK, MapVirtualKeyW};
+    // The place of that key, whatever character is on it.
+    const LEFT_OF_ONE: u32 = 0x29;
+    // SAFETY: a plain query.
+    let vk = unsafe { MapVirtualKeyW(LEFT_OF_ONE, MAPVK_VSC_TO_VK) };
+    TERMINAL.store(if on { vk } else { 0 }, Ordering::SeqCst);
 }
 /// `CROWSHELL_DEBUG`: trace the Windows key decisions to stderr.
 static TRACE: AtomicBool = AtomicBool::new(false);
@@ -795,6 +941,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                     };
                 }
             }
+            if !pressed
+                && matches!(code, 0x14 | 0x90) // VK_CAPITAL, VK_NUMLOCK
+                && LOCK_KEYS.load(Ordering::Relaxed)
+            {
+                let key = WPARAM(Action::LockKey.to_wparam());
+                // SAFETY: a plain message to our hook thread.
+                let _ = unsafe { PostThreadMessageW(tid, MSG_NOTIFY, key, LPARAM(0)) };
+            }
             // Volume and media keys: the dock applies them and shows its pop-up. Presses (and
             // auto-repeats) are posted; releases are swallowed too.
             if let Some(a) = Action::for_media_key(info.vkCode)
@@ -828,6 +982,37 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                             LPARAM(0),
                         )
                     };
+                }
+                return LRESULT(1);
+            }
+            if !pressed && LANGUAGES.load(Ordering::Relaxed) {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+                let win = key_held(VK_LWIN) || key_held(VK_RWIN);
+                let (shift, alt, ctrl) =
+                    (key_held(VK_SHIFT), key_held(VK_MENU), key_held(VK_CONTROL));
+                if changes_language(info.vkCode, shift, alt, ctrl, win) {
+                    let w = WPARAM(Action::Language.to_wparam());
+                    // SAFETY: a plain message to our hook thread.
+                    let _ = unsafe { PostThreadMessageW(tid, MSG_NOTIFY, w, LPARAM(0)) };
+                }
+            }
+            // Ctrl+Esc and Ctrl+Alt+Tab, which Windows leaves to Explorer.
+            let chord = match info.vkCode {
+                VK_ESC if !key_held(VK_SHIFT) && !key_held(VK_MENU) => Some(Action::Launcher),
+                VK_TAB if key_held(VK_MENU) => Some(Action::SwitchStay),
+                _ => None,
+            };
+            if let Some(a) = chord
+                && key_held(VK_CONTROL)
+                && SNAP.load(Ordering::SeqCst)
+                && ENABLED.load(Ordering::SeqCst)
+                && !FULLSCREEN.load(Ordering::SeqCst)
+                && dock_responding()
+            {
+                if pressed {
+                    let w = WPARAM(a.to_wparam());
+                    // SAFETY: a plain message to our hook thread.
+                    let _ = unsafe { PostThreadMessageW(tid, MSG_OPEN, w, LPARAM(0)) };
                 }
                 return LRESULT(1);
             }
@@ -892,10 +1077,22 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 && key_held(VK_SHIFT)
                 && !key_held(VK_MENU)
                 && dock_responding();
+            // Win+Alt+R films the screen, or stops; in a game too.
+            let film_chord = pressed
+                && info.vkCode == 0x52
+                && enabled
+                && (state.down.is_some()
+                    || key_held(VIRTUAL_KEY(VK_LWIN as u16))
+                    || key_held(VIRTUAL_KEY(VK_RWIN as u16)))
+                && key_held(VK_MENU)
+                && !key_held(VK_CONTROL)
+                && dock_responding();
             let was_down = state.down;
             state.shift_before = key_held(VK_SHIFT);
             let verdict = if tasks_chord {
                 state.take_chord(info.vkCode)
+            } else if film_chord {
+                state.take_film(info.vkCode)
             } else {
                 state.key(info.vkCode, pressed, take_over)
             };
@@ -916,6 +1113,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             let post = |m: u32, w: usize, l: isize| unsafe {
                 PostThreadMessageW(tid, m, WPARAM(w), LPARAM(l)).is_ok()
             };
+            match verdict {
+                Verdict::Do(Action::Peek) => PEEKING.store(true, Ordering::SeqCst),
+                _ if is_win && !pressed && PEEKING.swap(false, Ordering::SeqCst) => {
+                    post(MSG_NOTIFY, Action::PeekEnd.to_wparam(), 0);
+                }
+                _ => {}
+            }
             let swallow = match verdict {
                 Verdict::Pass => false,
                 Verdict::Swallow => true,
@@ -1163,18 +1367,27 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=42).chain(100..=109) {
+        for w in (0..=47).chain(60..=73).chain(100..=109).chain(120..=129) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(43), None);
         assert_eq!(Action::from_wparam(50), Some(Action::ColorPicker));
         assert_eq!(Action::ColorPicker.to_wparam(), 50);
         assert_eq!(Action::for_shift_key(0x43), Some(Action::ColorPicker));
+        assert_eq!(Action::from_wparam(48), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));
         assert_eq!(Action::for_key(0xBB), Some(Action::MagnifyIn));
+    }
+
+    #[test]
+    fn keys_that_change_the_language() {
+        assert!(changes_language(0xA4, true, false, false, false)); // Alt, Shift held
+        assert!(changes_language(0xA0, false, true, false, false)); // Shift, Alt held
+        assert!(changes_language(0x20, false, false, false, true)); // Win+Space
+        assert!(!changes_language(0xA0, false, false, false, false));
+        assert!(!changes_language(0x41, true, true, true, true));
     }
 
     #[test]
@@ -1216,6 +1429,12 @@ mod tests {
         assert_eq!(s.key(VK_LWIN, false, true), Verdict::Pass);
         // Ctrl+Shift+Esc.
         assert_eq!(s.take_chord(0x1B), Verdict::Do(Action::Tasks));
+        // Alt, Win, R: a film, and neither Run nor the launcher.
+        let mut f = LoneWin::new();
+        assert_eq!(f.key(VK_LWIN, true, true), Verdict::Swallow);
+        assert_eq!(f.take_film(0x52), Verdict::Do(Action::FilmNow));
+        assert_eq!(f.key(0x52, false, true), Verdict::Swallow);
+        assert_eq!(f.key(VK_LWIN, false, true), Verdict::Swallow);
         assert_eq!(s.key(0x1B, false, false), Verdict::Swallow);
     }
 

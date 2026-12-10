@@ -69,6 +69,7 @@
 
 mod analyze;
 mod analyze_view;
+mod archive;
 mod deep;
 mod desk;
 mod desk_menu;
@@ -82,6 +83,7 @@ mod measure;
 mod openwith;
 mod options;
 mod pathbar;
+mod phone;
 mod pick;
 mod pins;
 mod preview;
@@ -89,6 +91,7 @@ mod props;
 mod rename;
 mod rows;
 mod sendto;
+mod shutdown;
 mod strip;
 mod thumbs;
 mod transfer;
@@ -97,6 +100,7 @@ mod worker;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crow_render::{
     Align, Backend, Canvas, Color, Frame, Image, LayeredParts, Pixels, Rect, Renderer, Surface,
@@ -108,6 +112,7 @@ use crow_win32::copying;
 use crow_win32::dwm;
 use crow_win32::files::{self, Known};
 use crow_win32::msg::{self, *};
+use crow_win32::netdrives;
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, console, dpi};
 
 use listing::{Entry, Sort};
@@ -144,6 +149,10 @@ const FACTS_READY: u32 = WM_APP + 11;
 const DRIVES_READY: u32 = WM_APP + 10;
 /// A drive was ejected, or not: what [`EJECTED_NOTE`] says.
 const EJECTED: u32 = WM_APP + 14;
+/// An archive was read.
+const ARCHIVE_READY: u32 = WM_APP + 15;
+/// A phone said what is on it.
+const PHONE_READY: u32 = WM_APP + 16;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 /// Sent to every window when devices come and go.
 /// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
@@ -195,6 +204,11 @@ const MI_PERSONALIZE: usize = 28;
 const MI_HIDDEN: usize = 29;
 const MI_VIEW: usize = 30;
 const MI_EJECT: usize = 32;
+/// An archive into the folder it is in, and into one that is chosen; showing what is in it.
+const MI_EXTRACT_HERE: usize = 33;
+const MI_EXTRACT_TO: usize = 34;
+const MI_INSIDE: usize = 35;
+const MI_PRINT: usize = 36;
 
 // "Send to", "New" and the folders of the path, by number.
 const MI_COPY_TO: usize = 598;
@@ -238,7 +252,12 @@ fn is_recent(p: &Path) -> bool {
 
 /// A view that is not a real folder (nothing can be pasted, made or renamed in it).
 fn is_virtual(p: &Path) -> bool {
-    is_recycle_bin(p) || is_recent(p) || is_options(p) || groups::name_of(p).is_some()
+    is_recycle_bin(p)
+        || is_recent(p)
+        || is_options(p)
+        || groups::name_of(p).is_some()
+        || phone::is_phone(p)
+        || archive::inside(p)
 }
 
 /// A system time as a FILETIME (100 ns since 1601).
@@ -260,6 +279,9 @@ fn folder_label(p: &Path) -> String {
     }
     if let Some(name) = groups::name_of(p) {
         return name.into();
+    }
+    if p.as_os_str() == phone::ROOT {
+        return "Phones".into();
     }
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -397,6 +419,8 @@ struct Model {
     st: Styles,
     sidebar: Vec<SideLine>,
     drives: Vec<files::Drive>,
+    /// Network drives that are kept, but not connected now.
+    offline: Vec<netdrives::Drive>,
     cwd: PathBuf,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
@@ -489,6 +513,19 @@ struct Model {
     into_view: bool,
     /// What was typed to find a file, and when.
     jump: Option<(String, std::time::Instant)>,
+    /// What is in the archive that is shown.
+    archive: Option<archive::Index>,
+    /// An archive that takes a moment to read, and whether a thread is at it.
+    reading: Option<(PathBuf, bool)>,
+    /// One that can't be read, and why.
+    unreadable: Option<(PathBuf, String)>,
+    /// Something in an archive, or on a phone, is to be opened.
+    look_inside: Option<PathBuf>,
+    /// Phones and cameras that are plugged in.
+    phones: Vec<String>,
+    /// A folder on one that is to be read, and the one being read.
+    phone_wanted: Option<PathBuf>,
+    phone: Option<phone::Reading>,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -535,6 +572,7 @@ impl Model {
             st,
             sidebar: Vec::new(),
             drives: files::drives(),
+            offline: Vec::new(),
             cwd: PathBuf::new(),
             back: Vec::new(),
             forward: Vec::new(),
@@ -591,6 +629,13 @@ impl Model {
             height: 0.0,
             into_view: false,
             jump: None,
+            archive: None,
+            reading: None,
+            unreadable: None,
+            look_inside: None,
+            phones: Vec::new(),
+            phone_wanted: None,
+            phone: None,
         };
         m.build_sidebar();
         m.open_dir(start, false);
@@ -658,6 +703,9 @@ impl Model {
         }
         s.push(SideLine::Header("This PC"));
         for d in &self.drives {
+            if self.options.hide_empty && d.total.is_none() {
+                continue;
+            }
             let letter = d.root.trim_end_matches('\\').to_string();
             let label = if d.label.is_empty() {
                 format!("Local Disk ({letter})")
@@ -669,6 +717,23 @@ impl Model {
                 label,
                 path: PathBuf::from(&d.root),
                 space: d.free.zip(d.total),
+            }));
+        }
+        for p in &self.phones {
+            s.push(SideLine::Place(Place {
+                glyph: '\u{E8EA}',
+                label: p.clone(),
+                path: phone::place(p),
+                space: None,
+            }));
+        }
+        for d in &self.offline {
+            let name = d.folder.rsplit('\\').next().unwrap_or(&d.folder);
+            s.push(SideLine::Place(Place {
+                glyph: '\u{E8CE}',
+                label: format!("{name} ({}) not connected", d.letter),
+                path: PathBuf::from(format!("{}\\", d.letter)),
+                space: None,
             }));
         }
         self.sidebar = s;
@@ -689,6 +754,79 @@ impl Model {
         before
             .iter()
             .any(|d| gone(&d.root) && self.cwd.starts_with(&d.root))
+    }
+
+    /// Phones came or went.
+    fn set_phones(&mut self, phones: Vec<String>) {
+        // Other apps want files on a disk.
+        if phones != self.phones && self.pick.is_none() {
+            self.phones = phones;
+            let scroll = self.side_scroll;
+            self.build_sidebar();
+            self.side_scroll = scroll;
+            self.hover = None;
+        }
+    }
+
+    fn on_phone(&self) -> bool {
+        phone::is_phone(&self.cwd)
+    }
+
+    /// What is shown is not on a disk: files have to be taken out of it first.
+    fn elsewhere(&self) -> bool {
+        self.on_phone() || self.archive_shown().is_some()
+    }
+
+    /// Reads everything again, also what is only read when one asks for it.
+    fn refresh(&mut self) {
+        match self.on_phone() {
+            true => self.open_dir(self.cwd.clone(), false),
+            false => self.reload(),
+        }
+    }
+
+    /// What was read of a phone.
+    fn hear_phone(&mut self) {
+        let Some(r) = &self.phone else { return };
+        let here = r.dir == self.cwd;
+        let mut done = None;
+        for m in r.rx.try_iter() {
+            match m {
+                phone::Msg::Found(v) if here => self.entries.extend(v),
+                phone::Msg::Found(_) => {}
+                phone::Msg::Done(r) => done = Some(r),
+            }
+        }
+        if let Some(r) = done {
+            self.phone = None;
+            if let (Err(e), true) = (r, here) {
+                self.error = Some(format!("Can't read it: {e}. Is it unlocked?"));
+            }
+        }
+        if here {
+            let keep = self.selected_entry().map(|e| e.path.clone());
+            self.refresh_view();
+            self.selected =
+                keep.and_then(|p| self.view.iter().position(|&i| self.entries[i].path == p));
+        }
+    }
+
+    /// Network drives that are not connected.
+    fn set_offline(&mut self, offline: Vec<netdrives::Drive>) {
+        if offline != self.offline {
+            self.offline = offline;
+            let scroll = self.side_scroll;
+            self.build_sidebar();
+            self.side_scroll = scroll;
+            self.hover = None;
+        }
+    }
+
+    /// The one that is this place in the sidebar.
+    fn offline_at(&self, p: &Path) -> Option<&netdrives::Drive> {
+        let letter = drive_letter(p)?;
+        let mut all = self.offline.iter();
+        all.find(|d| d.letter.starts_with(letter))
     }
 
     /// The Recycle Bin as entries: the original name, the deletion time as the date, and where
@@ -791,9 +929,65 @@ impl Model {
         Ok(g.folders.iter().flat_map(read).collect())
     }
 
+    /// The archive that is shown, as a folder.
+    fn archive_shown(&self) -> Option<&Path> {
+        let here = |f: &&Path| self.cwd.starts_with(f);
+        let read = self.archive.as_ref().map(|a| a.file.as_path());
+        let reading = self.reading.as_ref().map(|r| r.0.as_path());
+        read.filter(here).or(reading.filter(here))
+    }
+
+    /// The one things can be added to and taken out of.
+    fn archive_changes(&self) -> bool {
+        self.archive_shown().is_some_and(archive::can_change)
+    }
+
+    /// What is in a folder of an archive.
+    fn read_archive(&mut self, file: PathBuf, inner: &str) -> std::io::Result<Vec<Entry>> {
+        if let Some((f, why)) = &self.unreadable
+            && *f == file
+        {
+            return Err(std::io::Error::other(why.clone()));
+        }
+        let known = |a: &archive::Index| a.file == file && a.current();
+        if !self.archive.as_ref().is_some_and(known) {
+            self.archive = None;
+            // Also when nobody is there to wait for it.
+            if !archive::Index::quick(&file) && WINDOW.load(Relaxed) {
+                if self.reading.as_ref().is_none_or(|r| r.0 != file) {
+                    self.reading = Some((file, false));
+                }
+                return Ok(Vec::new());
+            }
+            let index = archive::Index::read(&file);
+            self.archive = Some(index.map_err(|e| std::io::Error::other(e.words()))?);
+        }
+        self.reading = None;
+        let list = self.archive.as_ref().and_then(|a| a.list(inner));
+        list.ok_or_else(|| std::io::Error::other("The archive has no such folder"))
+    }
+
+    /// Looks for names in the archive that is shown.
+    fn search_archive(&mut self) {
+        let Some((_, inner)) = archive::split(&self.cwd) else {
+            return;
+        };
+        let Some(a) = &self.archive else { return };
+        let query = self.query.trim().to_string();
+        let found = a.find(&inner, &deep::words(&query), deep::MAX_RESULTS);
+        let mut d = deep::Search::finished(self.cwd.clone(), query, std::sync::mpsc::channel().1);
+        d.capped = found.len() >= deep::MAX_RESULTS;
+        self.entries = found;
+        self.deep = Some(d);
+        self.scroll = 0.0;
+        self.marked.clear();
+        self.refresh_view();
+    }
+
     /// Reads `dir` and shows it; `record` pushes the current folder on the back stack.
     fn open_dir(&mut self, dir: PathBuf, record: bool) {
         self.deep = None; // stops a search of the previous folder
+        (self.phone, self.phone_wanted) = (None, None);
         if self.analysis.as_ref().is_some_and(|a| a.root() != dir) {
             self.analysis = None;
         }
@@ -810,7 +1004,15 @@ impl Model {
             self.sort = Sort::Modified;
             self.descending = true;
             self.read_recent()
+        } else if dir.as_os_str() == phone::ROOT {
+            Ok(phone::devices())
+        } else if phone::is_phone(&dir) {
+            self.phone_wanted = Some(dir.clone());
+            Ok(Vec::new())
+        } else if let Some((file, inner)) = archive::split(&dir) {
+            self.read_archive(file, &inner)
         } else {
+            (self.archive, self.reading) = (None, None);
             listing::read(&dir, self.show_hidden)
         };
         match read {
@@ -832,7 +1034,11 @@ impl Model {
                     self.cwd = dir;
                     self.entries.clear();
                 }
-                self.error = Some(format!("Can't open this folder: {e}"));
+                let what = match archive::inside(&self.cwd) || opens_here(&self.cwd) {
+                    true => "archive",
+                    false => "folder",
+                };
+                self.error = Some(format!("Can't open this {what}: {e}"));
             }
         }
         self.query.clear();
@@ -1057,6 +1263,12 @@ impl Model {
             self.note = Some((format!("Couldn't save the choice: {e}"), true));
         }
         self.preview = None;
+        // Other pictures, and other drives.
+        self.thumbs.clear();
+        self.pending.clear();
+        let scroll = self.side_scroll;
+        self.build_sidebar();
+        self.side_scroll = scroll;
         let keep = self.selected_entry().map(|e| e.path.clone());
         self.refresh_view();
         self.selected =
@@ -1102,6 +1314,9 @@ impl Model {
         if self.deep.is_some() {
             return; // the entries are search results, not the folder's listing
         }
+        if self.on_phone() {
+            return; // it takes too long to do it unasked
+        }
         let keep = self.selected_entry().map(|e| e.path.clone());
         let read = if self.in_recycle_bin() {
             self.read_recycle_bin()
@@ -1113,6 +1328,8 @@ impl Model {
             self.read_group(name)
         } else if self.desktop {
             desktop::read(&self.cwd, self.desk.special())
+        } else if let Some((file, inner)) = archive::split(&self.cwd) {
+            self.read_archive(file, &inner)
         } else {
             listing::read(&self.cwd, self.show_hidden)
         };
@@ -1418,6 +1635,12 @@ impl Model {
         if is_options(&self.cwd) {
             return self.go_back();
         }
+        if self.cwd.as_os_str() == phone::ROOT {
+            if let Some(d) = files::known_folder(Known::Profile) {
+                self.open_dir(d.into(), true);
+            }
+            return;
+        }
         if groups::name_of(&self.cwd).is_some() {
             if let Some(d) = files::known_folder(Known::Profile) {
                 self.open_dir(d.into(), true);
@@ -1474,8 +1697,15 @@ impl Model {
         if e.is_dir {
             self.open_dir(e.path, true);
             None
+        } else if self.elsewhere() {
+            self.look_inside = Some(e.path);
+            None
         } else if self.pick.is_some() {
             self.take_pick();
+            None
+        } else if opens_here(&e.path) && !self.desktop {
+            self.unreadable = None;
+            self.open_dir(e.path, true);
             None
         } else if nothing_opens(&e.path) {
             crow_win32::filesapp::open_with(&e.path)
@@ -1721,7 +1951,8 @@ impl Model {
             &self.renderer,
             icon,
         );
-        let want = (!e.is_dir).then(|| (info.key(), e.path.to_string_lossy().into_owned()));
+        let on_disk = !e.is_dir && !self.elsewhere();
+        let want = on_disk.then(|| (info.key(), e.path.to_string_lossy().into_owned()));
         info.thumb_pending = want.is_some();
         self.preview = Some(info);
         want
@@ -1837,7 +2068,7 @@ impl Model {
         let field = self.path_field(size);
         let mut parts: Vec<(String, PathBuf)> = Vec::new();
         let mut acc = PathBuf::new();
-        let virt = is_virtual(&self.cwd);
+        let virt = !self.elsewhere() && is_virtual(&self.cwd);
         if virt {
             parts.push((folder_label(&self.cwd), self.cwd.clone()));
         }
@@ -1846,6 +2077,7 @@ impl Model {
             let label = match c {
                 std::path::Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
                 std::path::Component::RootDir => continue,
+                _ if acc.as_os_str() == phone::ROOT => folder_label(&acc),
                 other => other.as_os_str().to_string_lossy().into_owned(),
             };
             let mut path = acc.clone();
@@ -2020,8 +2252,19 @@ impl Model {
             .map(|k| &self.entries[self.view[k]])
             .map(|e| (icon_key(e), e.path.to_string_lossy().into_owned()))
             .collect();
+        let inside = self.elsewhere();
         for (key, path) in wanted {
-            if !self.icons.contains_key(&key) {
+            if !self.icons.contains_key(&key) && inside {
+                // It is not on the disk: the icon of its kind.
+                let is_dir = !key.starts_with('.')
+                    && self
+                        .entries
+                        .iter()
+                        .any(|e| e.is_dir && e.path.to_string_lossy() == *path);
+                let icon = crow_win32::icon::of_kind(&path, is_dir);
+                let img = icon.and_then(|i| self.renderer.image_from_icon(&i).ok());
+                self.icons.insert(key, img);
+            } else if !self.icons.contains_key(&key) {
                 let img = files::icon(&path, px).and_then(|b| {
                     self.renderer
                         .image_from_pixels(
@@ -2590,10 +2833,11 @@ impl Model {
             return z;
         }
         let t = self.table(size);
-        if !is_virtual(&self.cwd) {
+        let takes = self.archive_changes() || phone::takes(&self.cwd) || !is_virtual(&self.cwd);
+        if takes {
             z.push(zone(t, &self.cwd));
         }
-        for k in self.visible(size).filter(|_| !is_virtual(&self.cwd)) {
+        for k in self.visible(size).filter(|_| takes) {
             let e = &self.entries[self.view[k]];
             if !e.is_dir {
                 continue;
@@ -2649,6 +2893,20 @@ impl Model {
         if is_options(&self.cwd) {
             return;
         }
+        let reading = match (&self.reading, &self.phone) {
+            (Some(_), _) => Some("Reading the archive…"),
+            (_, Some(_)) => Some("Asking it what is there…"),
+            _ => None,
+        };
+        if let Some(t) = reading {
+            c.text(
+                &utf16(t),
+                &self.st.status,
+                Rect::new(x + 4.0, y, w - x - M, STATUS_H),
+                MUTED,
+            );
+            return;
+        }
         let mut parts = vec![match (&self.deep, self.view.len()) {
             (Some(d), n) if !d.done => format!(
                 "Searching subfolders of {}… {n} found",
@@ -2663,7 +2921,8 @@ impl Model {
             (None, 1) => "1 item".to_string(),
             (None, n) => format!("{n} items"),
         }];
-        if self.deep.is_none() && !self.query.trim().is_empty() && !is_virtual(&self.cwd) {
+        let searched = self.archive_shown().is_some() || !is_virtual(&self.cwd);
+        if self.deep.is_none() && !self.query.trim().is_empty() && searched {
             parts.push("Enter searches subfolders".into());
         }
         if self.marked.len() > 1 {
@@ -2685,7 +2944,7 @@ impl Model {
                 None => format!("{} selected", e.name),
             });
         }
-        if self.in_recent() || groups::name_of(&self.cwd).is_some() {
+        if self.in_recent() || groups::name_of(&self.cwd).is_some() || self.elsewhere() {
             // No drive to show free space for.
         } else if self.in_recycle_bin() {
             let bytes = self
@@ -2737,7 +2996,7 @@ struct App {
     menu_target: Option<PathBuf>,
     thumbs: Option<thumbs::Thumbs>,
     /// The drives, being read again on a thread.
-    drives_rx: Option<std::sync::mpsc::Receiver<Vec<files::Drive>>>,
+    drives_rx: Option<std::sync::mpsc::Receiver<Drives>>,
     ops: Option<fileops::Ops>,
     /// Drop target registration and what it shares with this window.
     drop_state: std::rc::Rc<std::cell::RefCell<crow_win32::dragdrop::DropState>>,
@@ -2771,6 +3030,9 @@ struct App {
         std::sync::mpsc::Sender<Sent>,
         std::sync::mpsc::Receiver<Sent>,
     ),
+    /// Things being taken out of an archive, where to, and what for.
+    after: Vec<(PathBuf, After)>,
+    archive_rx: Option<std::sync::mpsc::Receiver<Result<archive::Index, (PathBuf, String)>>>,
     /// Where the last context menu opened (screen pixels).
     menu_at: (i32, i32),
     /// "More options": the paths and the shell commands being read or shown.
@@ -2778,8 +3040,27 @@ struct App {
     shell_rx: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<crow_win32::shellmenu::Item>)>>,
 }
 
-/// Files to be copied or moved, and where to.
-type Sent = (files::FileOp, Vec<PathBuf>, PathBuf);
+/// A window shows all this (or is about to), which can wait for what takes a moment.
+static WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The drives there are; network drives that are not connected; phones; and a network drive
+/// that was to be connected, with what came of it.
+type Drives = (
+    Vec<files::Drive>,
+    Vec<netdrives::Drive>,
+    Vec<String>,
+    Option<(PathBuf, Result<(), String>)>,
+);
+
+/// Files to be copied, moved or extracted, and where to.
+type Sent = (fileops::Op, Vec<PathBuf>, PathBuf);
+
+/// What happens to files that were taken out of an archive into a folder of ours.
+enum After {
+    Open,
+    Copy,
+    Drag,
+}
 
 impl App {
     fn new(model: Model, caption: Option<Caption>) -> Self {
@@ -2810,6 +3091,8 @@ impl App {
             moving: false,
             desk_menu: Default::default(),
             desk_menu_wanted: false,
+            after: Vec::new(),
+            archive_rx: None,
             menu_at: (0, 0),
             templates: Vec::new(),
             templates_rx: None,
@@ -2984,30 +3267,7 @@ impl App {
                     MI_COPY_TO => files::FileOp::Copy,
                     _ => files::FileOp::Move,
                 };
-                let start = items.first().and_then(|p| p.parent());
-                let picker = crow_win32::filesapp::Picker {
-                    title: match op {
-                        files::FileOp::Copy => "Copy to this folder".into(),
-                        _ => "Move to this folder".into(),
-                    },
-                    start: start.map(Path::to_path_buf),
-                    ..Default::default()
-                };
-                let tx = self.sent.0.clone();
-                let spawned =
-                    std::thread::Builder::new()
-                        .name("files-send".into())
-                        .spawn(move || {
-                            let chosen = crow_win32::filesapp::pick(&picker).unwrap_or_default();
-                            if let Some(dir) = chosen.into_iter().next()
-                                && tx.send((op, items, dir)).is_ok()
-                            {
-                                win.post(SEND, 0, 0);
-                            }
-                        });
-                if let Err(e) = spawned {
-                    eprintln!("not sent: {e}");
-                }
+                self.send_somewhere(win, op.into(), items);
             }
             _ if (MI_SEND..MI_SEND + 30).contains(&id) => {
                 let items = self.menu_items();
@@ -3020,6 +3280,220 @@ impl App {
         }
         win.invalidate();
         true
+    }
+
+    /// Asks for a folder, and does something with files and that.
+    fn send_somewhere(&mut self, win: Win, op: fileops::Op, items: Vec<PathBuf>) {
+        let first = items.first().cloned().unwrap_or_default();
+        let start = match archive::split(&first) {
+            Some((file, _)) => file.parent().map(Path::to_path_buf),
+            None if is_virtual(&first) => None,
+            None => items
+                .first()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf),
+        };
+        let picker = crow_win32::filesapp::Picker {
+            title: match op {
+                fileops::Op::File(files::FileOp::Copy) => "Copy to this folder".into(),
+                fileops::Op::Extract => "Extract to this folder".into(),
+                _ => "Move to this folder".into(),
+            },
+            start,
+            ..Default::default()
+        };
+        let tx = self.sent.0.clone();
+        let spawned = std::thread::Builder::new()
+            .name("files-send".into())
+            .spawn(move || {
+                let chosen = crow_win32::filesapp::pick(&picker).unwrap_or_default();
+                if let Some(dir) = chosen.into_iter().next()
+                    && tx.send((op, items, dir)).is_ok()
+                {
+                    win.post(SEND, 0, 0);
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("not sent: {e}");
+        }
+    }
+
+    /// An archive that takes a moment to read is read on a thread.
+    fn read_archive(&mut self, win: Win) {
+        let Some((file, started)) = &mut self.model.reading else {
+            return;
+        };
+        if std::mem::replace(started, true) {
+            return;
+        }
+        let file = file.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.archive_rx = Some(rx);
+        let spawned = std::thread::Builder::new()
+            .name("files-archive".into())
+            .spawn(move || {
+                let r = archive::Index::read(&file).map_err(|e| (file, e.words()));
+                if tx.send(r).is_ok() {
+                    win.post(ARCHIVE_READY, 0, 0);
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("archive not read: {e}");
+        }
+    }
+
+    /// A folder of a phone that is to be shown is read on a thread.
+    fn read_phone(&mut self, win: Win) {
+        if let Some(dir) = self.model.phone_wanted.take() {
+            self.model.phone = Some(phone::read(win, PHONE_READY, dir));
+        }
+    }
+
+    fn archive_ready(&mut self, win: Win) {
+        let Some(r) = self.archive_rx.as_ref().and_then(|r| r.try_recv().ok()) else {
+            return; // another one is being read now
+        };
+        self.archive_rx = None;
+        self.model.reading = None;
+        match r {
+            Ok(i) => {
+                let name = i.file.clone();
+                self.model.archive = Some(i);
+                if self.model.cwd.starts_with(&name) {
+                    self.model.error = None;
+                    self.model.reload();
+                }
+            }
+            Err((file, why)) => {
+                if self.model.cwd.starts_with(&file) {
+                    self.model.error = Some(format!("Can't open this archive: {why}"));
+                }
+                self.model.unreadable = Some((file, why));
+            }
+        }
+        win.invalidate();
+    }
+
+    /// Takes things out of the archive shown, into a folder of ours.
+    fn take_out(&mut self, win: Win, items: Vec<PathBuf>, what: After) {
+        let dir = match archive::place_to_look() {
+            Ok(d) => d,
+            Err(e) => {
+                self.model.note = Some((format!("No place to extract it to: {e}"), true));
+                win.invalidate();
+                return;
+            }
+        };
+        self.after.push((dir.clone(), what));
+        self.submit(win, fileops::Op::Extract, items, Some(dir), false);
+    }
+
+    /// What was taken out of an archive is there.
+    fn taken_out(&mut self, win: Win, what: After, made: Vec<PathBuf>) {
+        self.model.note = None;
+        match what {
+            After::Open => {
+                let Some(p) = made.into_iter().next() else {
+                    return;
+                };
+                if opens_here(&p) {
+                    self.navigate(win, |m| m.open_dir(p, true));
+                    return;
+                }
+                // What is changed in it would be lost.
+                archive::set_read_only(&p, true);
+                let opened = match nothing_opens(&p) {
+                    true => crow_win32::filesapp::open_with(&p).map_err(|e| e.to_string()),
+                    false => crow_win32::shell::open(&p.to_string_lossy())
+                        .map_err(|e| e.message().to_string()),
+                };
+                if let Err(e) = opened {
+                    let name = fileops::file_name(&p);
+                    self.model.note = Some((format!("Can't open {name}: {e}"), true));
+                }
+            }
+            After::Copy => {
+                self.model.note = Some(match crow_win32::clipboard::set_files(win, &made, false) {
+                    Ok(()) => ("Copied: paste with Ctrl+V".into(), false),
+                    Err(e) => (format!("Can't use the clipboard: {}", e.message()), true),
+                });
+            }
+            After::Drag => {
+                if msg::key_down(VK_LBUTTON) {
+                    self.drag_out(win, made);
+                } else {
+                    self.model.note = Some((
+                        "It took a moment to get ready: drag it again, or copy it".into(),
+                        false,
+                    ));
+                }
+            }
+        }
+        win.invalidate();
+    }
+
+    /// The menu of something on a phone, or of a folder there.
+    fn phone_menu(&self, win: Win, target: Option<&Path>) -> Vec<menu::Entry> {
+        let item = |id, glyph, label: &str| menu::Entry::Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger: false,
+        };
+        let mut v = Vec::new();
+        if target.is_some() {
+            v.push(item(MI_OPEN, '\u{E8E5}', "Open"));
+            if phone::takes(&self.model.cwd) {
+                v.push(item(MI_EXTRACT_TO, '\u{E8C8}', "Copy to a folder…"));
+                v.push(item(MI_COPY, '\u{E8C8}', "Copy"));
+            }
+            return v;
+        }
+        let some = crow_win32::clipboard::get_files(win).is_some();
+        if some && phone::takes(&self.model.cwd) {
+            v.push(item(MI_PASTE, '\u{E77F}', "Paste"));
+        }
+        v.push(item(MI_REFRESH, '\u{E72C}', "Refresh"));
+        v
+    }
+
+    /// The menu of something in an archive, or of the archive itself.
+    fn archive_menu(&self, win: Win, file: &Path, target: Option<&Path>) -> Vec<menu::Entry> {
+        use menu::Entry::Separator;
+        let item = |id, glyph, label: &str, danger| menu::Entry::Item {
+            id,
+            glyph,
+            label: label.into(),
+            danger,
+        };
+        let can = archive::can_change(file);
+        let mut v = Vec::new();
+        if target.is_some() {
+            v.push(item(MI_OPEN, '\u{E8E5}', "Open", false));
+            v.push(item(
+                MI_EXTRACT_TO,
+                '\u{E8B7}',
+                "Extract to a folder…",
+                false,
+            ));
+            v.push(item(MI_COPY, '\u{E8C8}', "Copy", false));
+            v.push(Separator);
+        }
+        v.push(item(MI_EXTRACT, '\u{E8B7}', "Extract all", false));
+        if target.is_none() {
+            v.push(item(MI_EXTRACT_TO, '\u{E8DE}', "Extract all to…", false));
+            if can && crow_win32::clipboard::get_files(win).is_some() {
+                v.push(item(MI_PASTE, '\u{E77F}', "Paste", false));
+            }
+            v.push(item(MI_REFRESH, '\u{E72C}', "Refresh", false));
+        }
+        v.push(item(MI_COPY_PATH, '\u{E71B}', "Copy path", false));
+        if target.is_some() && can {
+            v.push(Separator);
+            v.push(item(MI_RENAME, '\u{E8AC}', "Rename", false));
+            v.push(item(MI_DELETE, '\u{E74D}', "Delete from the archive", true));
+        }
+        v
     }
 
     fn keep_groups(&mut self, all: &[groups::Group]) {
@@ -3184,6 +3658,8 @@ impl App {
     }
 
     fn paint(&mut self, win: Win) {
+        self.read_archive(win);
+        self.read_phone(win);
         if let Some(p) = &self.model.pick
             && p.seen.as_deref() != self.model.selected_entry().map(|e| e.path.as_path())
         {
@@ -3214,7 +3690,7 @@ impl App {
                 dpi::to_px(preview::THUMB, win.dpi()).max(64) as u32,
             );
         }
-        if let Some(t) = &self.thumbs {
+        if let (Some(t), false) = (&self.thumbs, self.model.elsewhere()) {
             let size_dips = if self.model.desktop {
                 self.model.desk.icon
             } else {
@@ -3228,7 +3704,7 @@ impl App {
             }
             for p in self.model.wanted_thumbs(size) {
                 self.model.pending.insert(p.clone());
-                t.request(p, px);
+                t.request(p, px, self.model.options.icons_only && !self.model.desktop);
             }
         }
         if self.model.over_wallpaper {
@@ -3325,8 +3801,12 @@ impl App {
     fn navigate(&mut self, win: Win, f: impl FnOnce(&mut Model)) {
         self.model.path_edit = None;
         f(&mut self.model);
+        if let Some(p) = self.model.look_inside.take() {
+            self.take_out(win, vec![p], After::Open);
+        }
+        let inside = self.model.elsewhere();
         // In disk usage mode every folder opened is analyzed.
-        if self.model.disk_mode && self.model.analysis.is_none() {
+        if self.model.disk_mode && self.model.analysis.is_none() && !inside {
             self.start_analysis(win);
         }
         win.set_title(&self.window_title());
@@ -3352,7 +3832,9 @@ impl App {
                     return;
                 }
                 let p = PathBuf::from(&target);
-                if p.is_dir() {
+                let inside = archive::split(&p);
+                if p.is_dir() || inside.is_some_and(|i| !i.1.is_empty()) || opens_here(&p) {
+                    self.model.unreadable = None;
                     self.navigate(win, |m| m.open_dir(p, true));
                 } else if p.is_file() || target.contains("://") || target.starts_with("shell:") {
                     self.model.path_edit = None;
@@ -3416,11 +3898,22 @@ impl App {
             win.invalidate();
             return;
         }
+        self.read_drives(win, None);
+    }
+
+    /// Reads the drives on a thread, after connecting one again.
+    fn read_drives(&mut self, win: Win, connect: Option<netdrives::Drive>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("drives".into())
             .spawn(move || {
-                if tx.send(files::drives()).is_ok() {
+                let done = connect.map(|d| {
+                    let r = netdrives::again(&d).map_err(|e| e.message().to_string());
+                    (PathBuf::from(format!("{}\\", d.letter)), r)
+                });
+                let phones = phone::all().into_iter().map(|p| p.0).collect();
+                let found = (files::drives(), netdrives::offline(), phones, done);
+                if tx.send(found).is_ok() {
                     win.post(DRIVES_READY, 0, 0);
                 }
             });
@@ -3440,7 +3933,7 @@ impl App {
             let ours = desk::is_special(&e.path) || matches!(e.ext().as_str(), "lnk" | "url");
             if ours && self.model.thumbs.contains_key(&path) {
                 self.model.pending.insert(path.clone());
-                t.request(path, px);
+                t.request(path, px, false);
             }
         }
     }
@@ -3502,7 +3995,10 @@ impl App {
         };
         let in_bin = self.model.in_recycle_bin();
         let in_recent = self.model.in_recent();
+        let archive = self.model.archive_shown().map(Path::to_path_buf);
         let entries = match &target {
+            t if let Some(file) = &archive => self.archive_menu(win, file, t.as_deref()),
+            t if self.model.on_phone() => self.phone_menu(win, t.as_deref()),
             Some(p) if in_recent => vec![
                 item(
                     MI_OPEN,
@@ -3566,7 +4062,7 @@ impl App {
                     item(MI_CUT, '\u{E8C6}', "Cut", false),
                     item(MI_COPY, '\u{E8C8}', "Copy", false),
                     item(MI_RENAME, '\u{E8AC}', "Rename", false),
-                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                    if !is_dir && archive::is_archive(p) {
                         item(MI_EXTRACT, '\u{E8B7}', "Extract all", false)
                     } else {
                         item(MI_COMPRESS, '\u{E7B8}', "Compress to ZIP file", false)
@@ -3599,8 +4095,30 @@ impl App {
                         entries: some,
                     };
                     v.insert(4, group);
+                } else if archive::is_archive(p) {
+                    let at = v.iter().position(
+                        |e| matches!(e, menu::Entry::Item { id, .. } if *id == MI_EXTRACT),
+                    );
+                    let mut more = vec![
+                        item(MI_EXTRACT_HERE, '\u{E8B7}', "Into this folder", false),
+                        item(MI_EXTRACT_TO, '\u{E8DE}', "Into another folder…", false),
+                    ];
+                    if !opens_here(p) {
+                        more.push(item(MI_INSIDE, '\u{E838}', "Show what is in it", false));
+                    }
+                    let more = menu::Entry::Sub {
+                        glyph: '\u{E8B7}',
+                        picture: None,
+                        label: "Extract".into(),
+                        entries: more,
+                    };
+                    v.insert(at.map_or(0, |i| i + 1), more);
                 } else if preview::is_image(p) {
                     v.insert(1, item(MI_VIEW, '\u{E91B}', "View in Photos", false));
+                }
+                if preview::prints(p) {
+                    let at = v.len() - 5;
+                    v.insert(at, item(MI_PRINT, '\u{E749}', "Print", false));
                 }
                 v
             }
@@ -3719,6 +4237,22 @@ impl App {
             self.forget(win, &items);
             return;
         }
+        if self.model.on_phone() {
+            let t = "Files can only be deleted on the phone itself";
+            self.model.note = Some((t.into(), false));
+            win.invalidate();
+            return;
+        }
+        if self.model.archive_shown().is_some() {
+            if self.model.archive_changes() {
+                self.submit(win, fileops::Op::TakeOut, items, None, false);
+            } else {
+                let t = "Things can only be deleted from ZIP files";
+                self.model.note = Some((t.into(), false));
+                win.invalidate();
+            }
+            return;
+        }
         let op = if permanently {
             files::FileOp::Delete
         } else {
@@ -3759,7 +4293,9 @@ impl App {
             fileops::Op::Restore => "Restoring",
             fileops::Op::Empty => "Emptying the Recycle Bin:",
             fileops::Op::Extract => "Extracting",
-            fileops::Op::Compress => "Compressing",
+            fileops::Op::Compress | fileops::Op::AddTo => "Compressing",
+            fileops::Op::TakeOut => "Deleting",
+            fileops::Op::RenameIn => "Renaming",
         };
         let job = fileops::Job {
             op,
@@ -3794,6 +4330,39 @@ impl App {
             }
             self.drop_state.borrow_mut().rearranging = Some(self.model.cwd.clone());
         }
+        if items.is_empty() {
+            return;
+        }
+        if self.model.elsewhere() {
+            // They have to be files first.
+            const MOST: u64 = 512 << 20;
+            let want: Vec<String> = items
+                .iter()
+                .filter_map(|p| Some(archive::split(p)?.1))
+                .collect();
+            let bytes = match &self.model.archive {
+                Some(a) if !want.is_empty() => a.amount(&want).1,
+                // Of a folder on a phone it isn't known.
+                _ => {
+                    let all = self.model.entries.iter();
+                    let of = all.filter(|e| items.contains(&e.path));
+                    of.map(|e| e.size.unwrap_or(MOST / 4)).sum()
+                }
+            };
+            if bytes > MOST {
+                let t = "That is a lot: extract it, or copy it, instead of dragging it";
+                self.model.note = Some((t.into(), false));
+                win.invalidate();
+            } else {
+                self.take_out(win, items, After::Drag);
+            }
+            return;
+        }
+        self.drag_out(win, items);
+    }
+
+    /// Drags files out of the window.
+    fn drag_out(&mut self, win: Win, items: Vec<PathBuf>) {
         if items.is_empty() {
             return;
         }
@@ -3989,7 +4558,16 @@ impl App {
         let shown = match items.as_slice() {
             // What is no file: Windows knows about it.
             [] => Err("Properties are not available here".into()),
-            [one] if is_virtual(one) || one.to_string_lossy().starts_with("::") => {
+            // What is in an archive, or on a phone.
+            [one, ..]
+                if phone::is_phone(one) || archive::split(one).is_some_and(|a| !a.1.is_empty()) =>
+            {
+                Err("Properties are not available here: extract or copy it first".into())
+            }
+            [one]
+                if is_virtual(one) && !archive::inside(one)
+                    || one.to_string_lossy().starts_with("::") =>
+            {
                 match files::properties(win, &one.to_string_lossy()) {
                     true => Ok(()),
                     false => Err("Properties are not available here".into()),
@@ -4029,6 +4607,10 @@ impl App {
         if items.is_empty() {
             return;
         }
+        if self.model.elsewhere() {
+            self.take_out(win, items, After::Copy);
+            return;
+        }
         let n = items.len();
         self.model.note = Some(match crow_win32::clipboard::set_files(win, &items, cut) {
             Ok(()) => {
@@ -4057,6 +4639,26 @@ impl App {
 
     /// Ctrl+V: files from the clipboard into the current folder (moved when they were cut).
     fn paste(&mut self, win: Win) {
+        if self.model.elsewhere() {
+            let files = crow_win32::clipboard::get_files(win);
+            let takes = self.model.archive_changes() || phone::takes(&self.model.cwd);
+            match files {
+                Some((items, _)) if takes => {
+                    let dest = self.model.cwd.clone();
+                    self.submit(win, fileops::Op::AddTo, items, Some(dest), false);
+                }
+                Some(_) => {
+                    let t = match self.model.on_phone() {
+                        true => "Open one of its storages first",
+                        false => "Things can only be added to ZIP files",
+                    };
+                    self.model.note = Some((t.into(), false));
+                }
+                None => {}
+            }
+            win.invalidate();
+            return;
+        }
         if is_virtual(&self.model.cwd) {
             return;
         }
@@ -4084,7 +4686,7 @@ impl App {
     }
 
     fn start_rename(&mut self, win: Win) {
-        if is_virtual(&self.model.cwd) {
+        if is_virtual(&self.model.cwd) && !self.model.archive_changes() {
             return;
         }
         let Some(e) = self.model.selected_entry().cloned() else {
@@ -4111,9 +4713,18 @@ impl App {
         let from = edited.path;
         // A typed name without an extension keeps the file's (Explorer selects only the part
         // before it, so typing never drops it there either).
+        let inside = self.model.archive_shown().is_some();
+        let dir = match inside {
+            true => self
+                .model
+                .entries
+                .iter()
+                .any(|e| e.path == from && e.is_dir),
+            false => from.is_dir(),
+        };
         if !name.is_empty()
             && !name.contains('.')
-            && !from.is_dir()
+            && !dir
             && let Some(ext) = from.extension()
         {
             name = format!("{name}.{}", ext.to_string_lossy());
@@ -4126,6 +4737,16 @@ impl App {
             return;
         }
         let to = from.with_file_name(&name);
+        if self.model.archive_shown().is_some() {
+            let taken = |e: &Entry| e.path != from && e.name.eq_ignore_ascii_case(&name);
+            if self.model.entries.iter().any(taken) {
+                let t = format!("\u{201C}{name}\u{201D} already exists here");
+                self.model.note = Some((t, true));
+            } else {
+                self.submit(win, fileops::Op::RenameIn, vec![from], Some(to), false);
+            }
+            return;
+        }
         // A different name that only differs in case is the same file to Windows.
         if to.exists() && !name.eq_ignore_ascii_case(&fileops::file_name(&from)) {
             self.model.note = Some((format!("\u{201C}{name}\u{201D} already exists here"), true));
@@ -4243,7 +4864,22 @@ impl App {
     /// Results from the file operation worker.
     fn on_ops_done(&mut self, win: Win) {
         let Some(ops) = self.ops.as_mut() else { return };
+        let mut added = false;
         for d in ops.take() {
+            added |= d.job.op == fileops::Op::AddTo;
+            let after = self
+                .after
+                .iter()
+                .position(|a| Some(&a.0) == d.job.dest.as_ref());
+            if let Some(i) = after {
+                let (_, what) = self.after.remove(i);
+                match d.result {
+                    Ok(true) => self.taken_out(win, what, d.created),
+                    Ok(false) => self.model.note = None,
+                    Err(e) => self.model.note = Some((format!("Couldn't extract it: {e}"), true)),
+                }
+                continue;
+            }
             if let Some(u) = fileops::Undo::for_done(&d) {
                 self.model.undo.push(u);
             }
@@ -4257,6 +4893,12 @@ impl App {
             self.model.note = Some(match (&d.result, d.job.op) {
                 (Err(e), _) => (format!("Couldn't finish: {e}"), true),
                 (Ok(false), _) => ("Cancelled; some items may have been done".into(), false),
+                (Ok(true), Op::AddTo) if self.model.on_phone() => {
+                    (format!("Copied {what} to it"), false)
+                }
+                (Ok(true), Op::AddTo) => (format!("Added {what} to the archive"), false),
+                (Ok(true), Op::TakeOut) => ("Deleted from the archive".into(), false),
+                (Ok(true), Op::RenameIn) => ("Renamed".into(), false),
                 (Ok(true), _) if !d.job.record => ("Undone".into(), false),
                 (Ok(true), Op::File(files::FileOp::Copy)) => (format!("Copied {what}"), false),
                 (Ok(true), Op::File(files::FileOp::Move)) => (format!("Moved {what}"), false),
@@ -4278,7 +4920,8 @@ impl App {
                 });
             }
             // Select what a copy or move made here.
-            if d.job.dest.as_deref() == Some(self.model.cwd.as_path()) && !d.created.is_empty() {
+            let here = |p: &PathBuf| p.parent() == Some(self.model.cwd.as_path());
+            if d.created.first().is_some_and(here) {
                 self.model.reload();
                 self.model.marked = d.created.iter().cloned().collect();
                 self.model.selected = self
@@ -4292,6 +4935,9 @@ impl App {
             }
         }
         self.model.reload();
+        if added && self.model.on_phone() {
+            self.model.refresh();
+        }
         win.invalidate();
     }
 
@@ -4477,6 +5123,16 @@ impl App {
                 }
             }
             MI_VIEW => self.view_picture(&path, false),
+            MI_PRINT => {
+                let mut items = self.model.selection();
+                items.retain(|p| preview::prints(p));
+                if !items.contains(&path) {
+                    items = vec![path];
+                }
+                if let Err(e) = preview::print(&items) {
+                    self.model.note = Some((format!("Can't print: {}", e.message()), true));
+                }
+            }
             MI_NEW_TEXT => self.model.new_text_document(),
             MI_MORE => {
                 let items = self.model.selection();
@@ -4502,8 +5158,32 @@ impl App {
                 self.forget(win, &items);
             }
             MI_EXTRACT => {
+                let file = self.model.archive_shown().map_or(path, Path::to_path_buf);
+                let dest = fileops::folder_for(&file);
+                self.submit(win, fileops::Op::Extract, vec![file], Some(dest), true);
+            }
+            MI_EXTRACT_HERE => {
                 let dest = path.parent().map(Path::to_path_buf);
                 self.submit(win, fileops::Op::Extract, vec![path], dest, true);
+            }
+            MI_EXTRACT_TO => {
+                let file = self.model.archive_shown().map(Path::to_path_buf);
+                let items = match (file, &target) {
+                    // All of it.
+                    (Some(f), None) => vec![f],
+                    _ => {
+                        let items = self.model.selection();
+                        match items.contains(&path) {
+                            true => items,
+                            false => vec![path],
+                        }
+                    }
+                };
+                self.send_somewhere(win, fileops::Op::Extract, items);
+            }
+            MI_INSIDE => {
+                self.model.unreadable = None;
+                self.navigate(win, |m| m.open_dir(path, true));
             }
             MI_COMPRESS => {
                 let items = self.model.selection();
@@ -4539,7 +5219,7 @@ impl App {
             }
             MI_NEW_FOLDER => self.model.new_folder(),
             MI_REFRESH => {
-                self.model.reload();
+                self.model.refresh();
                 if self.model.desktop {
                     self.desk_menu.start(win, DESK_MENU);
                     self.draw_afresh();
@@ -4623,6 +5303,9 @@ impl App {
         if let Some(p) = &self.model.pick {
             return p.title.clone();
         }
+        if self.model.options.full_path && !is_virtual(&self.model.cwd) {
+            return self.model.cwd.to_string_lossy().into_owned();
+        }
         format!("{} - Files", folder_label(&self.model.cwd))
     }
 }
@@ -4677,6 +5360,9 @@ impl WindowHandler for App {
                         }
                     });
                 self.ops = Some(fileops::Ops::start(win, FILEOP_DONE));
+                if !self.model.desktop {
+                    self.read_drives(win, None);
+                }
                 if self.model.desktop {
                     self.place_desktop(win);
                     self.desk_menu.start(win, DESK_MENU);
@@ -4740,6 +5426,12 @@ impl WindowHandler for App {
                 }
                 let dropped = std::mem::take(&mut self.drop_state.borrow_mut().dropped);
                 for d in dropped {
+                    if phone::is_phone(&d.folder) || archive::inside(&d.folder) {
+                        // What is dropped stays where it was.
+                        let dest = Some(d.folder);
+                        self.submit(win, fileops::Op::AddTo, d.paths, dest, false);
+                        continue;
+                    }
                     if is_recycle_bin(&d.folder) {
                         self.submit(win, files::FileOp::Recycle, d.paths, None, true);
                         continue;
@@ -4776,6 +5468,15 @@ impl WindowHandler for App {
                     });
                     win.invalidate();
                 }
+                Some(0)
+            }
+            PHONE_READY => {
+                self.model.hear_phone();
+                win.invalidate();
+                Some(0)
+            }
+            ARCHIVE_READY => {
+                self.archive_ready(win);
                 Some(0)
             }
             SHELL_MENU_READY => {
@@ -4876,14 +5577,30 @@ impl WindowHandler for App {
             }
             DRIVES_READY => {
                 let read = self.drives_rx.as_ref().and_then(|r| r.try_recv().ok());
-                let Some(drives) = read else { return Some(0) };
+                let Some((drives, offline, phones, connected)) = read else {
+                    return Some(0);
+                };
                 self.drives_rx = None;
+                self.model.set_offline(offline);
+                self.model.set_phones(phones);
+                // The phone that is shown was taken out, or another one came.
+                if self.model.cwd.as_os_str() == phone::ROOT {
+                    self.model.refresh();
+                }
                 if self.model.set_drives(drives)
                     && let Some(home) = files::known_folder(Known::Profile)
                 {
                     self.model.disk_mode = false;
                     self.navigate(win, |m| m.open_dir(home.into(), false));
                     self.model.note = Some(("The drive was removed".into(), false));
+                }
+                match connected {
+                    Some((p, Ok(()))) => self.navigate(win, |m| m.open_dir(p, true)),
+                    Some((p, Err(e))) => {
+                        let t = format!("{} can't be connected: {}", p.display(), e.trim_end());
+                        self.model.note = Some((t, true));
+                    }
+                    None => {}
                 }
                 win.invalidate();
                 Some(0)
@@ -5167,13 +5884,20 @@ impl WindowHandler for App {
                     Some(Hit::Side(i)) => {
                         if let Some(SideLine::Place(p)) = self.model.sidebar.get(i) {
                             let path = p.path.clone();
-                            self.navigate(win, |m| m.open_dir(path, true));
+                            if let Some(d) = self.model.offline_at(&path).cloned() {
+                                let t = format!("Connecting {} to {}…", d.letter, d.folder);
+                                self.model.note = Some((t, false));
+                                self.read_drives(win, Some(d));
+                                win.invalidate();
+                            } else {
+                                self.navigate(win, |m| m.open_dir(path, true));
+                            }
                         }
                     }
                     Some(Hit::Nav(Nav::Back)) => self.navigate(win, Model::go_back),
                     Some(Hit::Nav(Nav::Forward)) => self.navigate(win, Model::go_forward),
                     Some(Hit::Nav(Nav::Up)) => self.navigate(win, Model::go_up),
-                    Some(Hit::Nav(Nav::Refresh)) => self.navigate(win, Model::reload),
+                    Some(Hit::Nav(Nav::Refresh)) => self.navigate(win, Model::refresh),
                     Some(Hit::Nav(Nav::NewFolder)) => self.navigate(win, Model::new_folder),
                     Some(Hit::DiskUsage) => {
                         self.model.disk_mode = !self.model.disk_mode;
@@ -5351,7 +6075,15 @@ impl WindowHandler for App {
             }
             // The desktop has no path bar, tabs or filter, and isn't closed by keys (the dock
             // closes it with a posted WM_CLOSE).
-            WM_SYSCOMMAND if self.model.desktop && (m.wparam & 0xFFF0) == 0xF060 => Some(0),
+            WM_SYSCOMMAND if self.model.desktop && (m.wparam & 0xFFF0) == 0xF060 => {
+                // Alt+F4: the PC is meant.
+                if let Ok(exe) = std::env::current_exe()
+                    && let Err(e) = std::process::Command::new(exe).arg("--shut-down").spawn()
+                {
+                    eprintln!("what to do isn't asked: {e}");
+                }
+                Some(0)
+            }
             // Another scale may come without the other message.
             WM_DISPLAYCHANGE | WM_DPICHANGED if self.model.desktop => {
                 if let Some(Err(e)) = self.walls.as_mut().map(desktop::Walls::fit) {
@@ -5531,6 +6263,14 @@ impl WindowHandler for App {
                     && self.model.selected.is_none()
                     && self.model.deep.is_none()
                     && !self.model.query.trim().is_empty()
+                    && self.model.archive_shown().is_some()
+                {
+                    self.model.search_archive();
+                    win.invalidate();
+                } else if k == VK_RETURN.0
+                    && self.model.selected.is_none()
+                    && self.model.deep.is_none()
+                    && !self.model.query.trim().is_empty()
                     && !is_virtual(&self.model.cwd)
                 {
                     // Enter after typing a filter: search the subfolders too.
@@ -5556,7 +6296,7 @@ impl WindowHandler for App {
                     self.navigate(win, Model::go_up);
                 } else if k == VK_F5.0 {
                     self.draw_afresh();
-                    self.navigate(win, Model::reload);
+                    self.navigate(win, Model::refresh);
                 } else if k == 0x2E {
                     // Delete: to the Recycle Bin, as in Explorer; Shift+Delete: for good,
                     // after Windows asks.
@@ -5683,6 +6423,11 @@ fn nothing_opens(p: &Path) -> bool {
                 && crow_win32::defaults::default_app(&assoc).is_none())
 }
 
+/// An archive that is shown as a folder.
+fn opens_here(p: &Path) -> bool {
+    archive::is_archive(p) && crow_win32::shell::opens_in_files(&p.to_string_lossy())
+}
+
 /// Opens a Files window on `dir` with an item in it selected.
 pub fn reveal_in_files(dir: &Path, item: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -5776,8 +6521,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         },
+        Some("--shut-down") => shutdown::run(),
+        Some("--snapshot-shut-down") if args.len() == 2 => shutdown::snapshot(&args[1]),
         // Run by the dock when a card with pictures was put in.
         Some("--import") if args.len() == 2 => import::run(&args[1]),
+        Some("--import-phone") => import::phones(),
         Some("--pick") => run_pick(&args[1..]),
         Some("--open-with") => openwith::run(&args[1..]),
         Some("--snapshot-open-with") => openwith::snapshot(&args[1..]),
@@ -5914,6 +6662,11 @@ fn run_desktop() -> crow_win32::Result<()> {
     } else {
         None
     };
+    if measure.is_none() {
+        let _ = std::thread::Builder::new()
+            .name("tidy".into())
+            .spawn(archive::tidy);
+    }
     let start = files::known_folder(Known::Desktop)
         .map(PathBuf::from)
         .ok_or_else(crow_win32::Error::empty)?;
@@ -5978,6 +6731,7 @@ fn run_desktop() -> crow_win32::Result<()> {
 }
 
 fn run(start: PathBuf, select: Option<PathBuf>) -> crow_win32::Result<()> {
+    WINDOW.store(true, Relaxed);
     let mut model = Model::new(start)?;
     if let Some(item) = select {
         model.select_path(&item);

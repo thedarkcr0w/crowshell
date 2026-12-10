@@ -249,8 +249,9 @@ impl Gadget for Bin {
                 }
                 let paths: Vec<PathBuf> = dropped.into_iter().flat_map(|d| d.paths).collect();
                 if !paths.is_empty() {
-                    self.work(cx, move || {
-                        files::perform(None, FileOp::Recycle, &paths, None).map(|_| ())
+                    self.work(cx, move || match crow_win32::filesapp::recycle(&paths) {
+                        Ok(_) => Ok(()),
+                        Err(_) => files::perform(None, FileOp::Recycle, &paths, None).map(|_| ()),
                     });
                 }
             }

@@ -12,9 +12,10 @@
 //! Under the tiles is how full the batteries of the mouse, keyboard, headset and so on are,
 //! where there are any (`batteries.rs`); they are asked when the panel opens.
 //!
-//! The Wi-Fi and Bluetooth tiles are switches, as in Windows 11: the tile turns the radio on
-//! or off, its right edge (the arrow) opens the Settings page. The radios are read and switched on
-//! a worker thread (WinRT, blocking), which posts [`RADIOS`] back to the panel.
+//! Some tiles are switches, as in Windows 11: the tile turns the radio (say) on or off, its
+//! right edge (the arrow) opens the Settings page. The radios, the hotspot and VPNs are read
+//! and switched on a worker thread (WinRT, blocking), which posts [`RADIOS`] back to the panel.
+//! Which tiles there are, and in which order, is chosen in Settings (`quick.tiles`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -45,9 +46,20 @@ const BRIGHT: u32 = WM_APP + 77;
 const DEVICES: u32 = WM_APP + 78;
 /// Width of the "more" strip on the right of a switch tile.
 const MORE_W: f32 = 30.0;
-/// Tiles that are switches: 0 Wi-Fi, 1 Bluetooth, 2 Night light.
-const SWITCHES: usize = 3;
+/// The radios, the first of [`TILES`]: 0 Wi-Fi, 1 Bluetooth.
+const RADIOS_N: usize = 2;
+// The other tiles that are switches.
 const NIGHT: usize = 2;
+const FOCUS: usize = 3;
+const AIRPLANE: usize = 9;
+const HOTSPOT: usize = 10;
+const VPN: usize = 11;
+const MAGNIFIER: usize = 12;
+const COLORS: usize = 13;
+
+fn is_switch(tile: usize) -> bool {
+    matches!(tile, 0..=FOCUS | AIRPLANE..=COLORS)
+}
 
 const W: f32 = 380.0;
 const PAD: f32 = 14.0;
@@ -83,6 +95,11 @@ pub enum Pick {
     NightLight = 13,
     /// The page of mice and keyboards.
     Devices = 14,
+    /// "Do not disturb" on (`lparam` 1) or off.
+    Quiet = 15,
+    /// The color filter, on or off.
+    Colors = 16,
+    Magnifier = 17,
 }
 
 impl Pick {
@@ -103,13 +120,17 @@ impl Pick {
             12 => Output,
             13 => NightLight,
             14 => Devices,
+            15 => Quiet,
+            16 => Colors,
+            17 => Magnifier,
             _ => return None,
         })
     }
 }
 
-/// Tiles: glyph, label, what they open (`crowshell:` = a CrowShell app and its arguments).
-pub const TILES: [(char, &str, &str); 9] = [
+/// Tiles: glyph, label, what they open (`crowshell:` = a CrowShell app and its arguments); in
+/// the order of `crow_config::QUICK_TILES`.
+pub const TILES: [(char, &str, &str); 15] = [
     ('\u{E701}', "Wi-Fi", "crowshell:crowshell-settings.exe wifi"),
     (
         '\u{E702}',
@@ -139,6 +160,24 @@ pub const TILES: [(char, &str, &str); 9] = [
     ('\u{F406}', "Snip", SNIP),
     ('\u{E713}', "Settings", "crowshell:crowshell-settings.exe"),
     ('\u{E8B7}', "Files", "crowshell:crowshell-files.exe"),
+    (
+        '\u{E709}',
+        "Airplane mode",
+        "crowshell:crowshell-settings.exe wifi",
+    ),
+    (
+        '\u{E88A}',
+        "Hotspot",
+        "crowshell:crowshell-settings.exe network",
+    ),
+    ('\u{E705}', "VPN", "crowshell:crowshell-settings.exe vpn"),
+    ('\u{E8A3}', "Magnifier", "crowshell:crowshell-magnifier.exe"),
+    (
+        '\u{E790}',
+        "Color filter",
+        "crowshell:crowshell-settings.exe accessibility",
+    ),
+    ('\u{E765}', "Keyboard", "crowshell:crowshell-osk.exe"),
 ];
 
 /// The Snip tile's target: the dock's own screenshot tool.
@@ -148,6 +187,12 @@ pub const SNIP: &str = "crowshell:snip";
 pub struct State {
     /// Night light is on.
     pub night: bool,
+    /// "Do not disturb" is on.
+    pub quiet: bool,
+    /// The color filter is on.
+    pub colors: bool,
+    /// The tiles, as places in [`TILES`].
+    pub tiles: Vec<usize>,
     /// Output level 0..=1 and mute; `None` without an output device.
     pub volume: Option<(f32, bool)>,
     pub output: String,
@@ -231,7 +276,10 @@ pub struct Panel {
     picking: bool,
     frame_pending: bool,
     /// Wi-Fi and Bluetooth: `None` while unknown or when there is no such radio.
-    radios: [Option<bool>; NIGHT],
+    radios: [Option<bool>; RADIOS_N],
+    /// What else the worker found.
+    live: Live,
+    live_found: Arc<Mutex<Option<Live>>>,
     /// Whether each radio exists, once read (a missing one shows its tile dimmed).
     radio_known: bool,
     radio_busy: bool,
@@ -309,17 +357,82 @@ fn unpack_one(v: usize) -> Option<bool> {
     }
 }
 
+/// What is only read where its tile is there.
+#[derive(Clone, Default)]
+struct Live {
+    hotspot: Option<bool>,
+    /// The VPN that is connected, or the only one there is; and whether it is connected.
+    vpn: Option<(String, bool)>,
+    /// There are VPNs.
+    vpns: bool,
+}
+
+impl Live {
+    /// Blocking: on the worker.
+    fn read(hotspot: bool, vpn: bool) -> Self {
+        let all = match vpn {
+            true => crow_win32::vpn::list(),
+            false => Vec::new(),
+        };
+        let one = match all.iter().find(|v| v.connected) {
+            Some(v) => Some(v),
+            None if all.len() == 1 => all.first(),
+            None => None,
+        };
+        Self {
+            hotspot: hotspot
+                .then(|| crow_win32::hotspot::read().ok())
+                .flatten()
+                .map(|h| h.on),
+            vpn: one.map(|v| (v.name.clone(), v.connected)),
+            vpns: !all.is_empty(),
+        }
+    }
+}
+
+/// What the worker switches before it reads.
+enum Switch {
+    Radio(usize, bool),
+    /// Every radio off (`true`), or on again.
+    Airplane(bool),
+    Hotspot(bool),
+    Vpn(String, bool),
+}
+
+impl Switch {
+    fn run(self) -> Result<(), String> {
+        let said = |e: crow_win32::Error| e.message();
+        match self {
+            Switch::Radio(0, on) => crow_win32::wifi::set_radio(on).map_err(said),
+            Switch::Radio(_, on) => crow_win32::bluetooth::set_radio(on).map_err(said),
+            Switch::Airplane(on) => crow_win32::hotspot::turn_radios(!on, &[]).map_err(said),
+            Switch::Hotspot(on) => crow_win32::hotspot::turn(on),
+            Switch::Vpn(name, on) => {
+                use crow_win32::vpn::{self, Failure};
+                let r = match on {
+                    true => vpn::connect(&name),
+                    false => vpn::disconnect(&name),
+                };
+                r.map_err(|f| match f {
+                    Failure::Said(s) => s,
+                    Failure::Asks => "It needs a name and a password: see Settings".into(),
+                })
+            }
+        }
+    }
+}
+
 /// Wi-Fi and Bluetooth states in one `wparam`.
-fn pack(r: [Option<bool>; NIGHT]) -> usize {
+fn pack(r: [Option<bool>; RADIOS_N]) -> usize {
     pack_one(r[0]) | pack_one(r[1]) << 2
 }
 
-fn unpack(w: usize) -> [Option<bool>; NIGHT] {
+fn unpack(w: usize) -> [Option<bool>; RADIOS_N] {
     [unpack_one(w), unpack_one(w >> 2)]
 }
 
 /// Reads both radios (blocking WinRT; worker threads only).
-fn read_radios() -> [Option<bool>; NIGHT] {
+fn read_radios() -> [Option<bool>; RADIOS_N] {
     [
         crow_win32::wifi::radio_on().ok().flatten(),
         crow_win32::bluetooth::radio_on().ok().flatten(),
@@ -369,7 +482,9 @@ impl Panel {
             spot: None,
             picking: false,
             frame_pending: false,
-            radios: [None; NIGHT],
+            radios: [None; RADIOS_N],
+            live: Live::default(),
+            live_found: Arc::default(),
             radio_known: false,
             radio_busy: false,
             devices: Vec::new(),
@@ -452,7 +567,7 @@ impl Panel {
         )
     }
     fn devices_y(&self) -> f32 {
-        let tiles = 3.0 * (TILE_H + 8.0);
+        let tiles = self.state.tiles.len().div_ceil(3) as f32 * (TILE_H + 8.0);
         let list = self.state.outputs.len() as f32 * 42.0 + 4.0;
         self.tiles_y() + if self.picking { list.max(tiles) } else { tiles } + 4.0
     }
@@ -535,9 +650,10 @@ impl Panel {
                 return Some(Hit::Next);
             }
         }
-        if let Some(i) = (0..TILES.len()).find(|&i| self.tile(i).contains(x, y)) {
-            let t = self.tile(i);
-            if i < SWITCHES && x < t.right() - MORE_W {
+        let at = (0..self.state.tiles.len()).find(|&i| self.tile(i).contains(x, y));
+        if let Some((at, &i)) = at.and_then(|at| Some((at, self.state.tiles.get(at)?))) {
+            let t = self.tile(at);
+            if is_switch(i) && x < t.right() - MORE_W {
                 return Some(Hit::Toggle(i));
             }
             return Some(Hit::Tile(i));
@@ -550,25 +666,107 @@ impl Panel {
             .map(Hit::Power)
     }
 
-    /// Reads the radios on a worker, or switches radio `toggle` to `to` first.
-    fn radio_work(&mut self, win: Win, toggle: Option<(usize, bool)>) {
+    /// Whether a tile is there.
+    fn has(&self, tile: usize) -> bool {
+        self.state.tiles.contains(&tile)
+    }
+
+    /// Whether a switch is on; `None` where it is not known or there is nothing to switch.
+    fn is_on(&self, tile: usize) -> Option<bool> {
+        match tile {
+            0..RADIOS_N => self.radios[tile],
+            NIGHT => Some(self.state.night),
+            FOCUS => Some(self.state.quiet),
+            AIRPLANE if self.radios.iter().all(Option::is_none) => None,
+            AIRPLANE => Some(!self.radios.contains(&Some(true))),
+            HOTSPOT => self.live.hotspot,
+            VPN => self
+                .live
+                .vpns
+                .then(|| self.live.vpn.as_ref().is_some_and(|v| v.1)),
+            MAGNIFIER => Some(crow_win32::magnify::running()),
+            COLORS => Some(self.state.colors),
+            _ => None,
+        }
+    }
+
+    /// Switches one: shown at once, and confirmed or undone by what the worker finds.
+    fn switch(&mut self, win: Win, tile: usize) {
+        let Some(on) = self.is_on(tile) else { return };
+        let to = !on;
+        let work = match tile {
+            NIGHT => {
+                self.state.night = to;
+                self.pick(Pick::NightLight, isize::from(to));
+                None
+            }
+            FOCUS => {
+                self.state.quiet = to;
+                self.pick(Pick::Quiet, isize::from(to));
+                None
+            }
+            COLORS => {
+                self.state.colors = to;
+                self.pick(Pick::Colors, 0);
+                None
+            }
+            MAGNIFIER => {
+                self.pick(Pick::Magnifier, 0);
+                None
+            }
+            _ if self.radio_busy => None,
+            0..RADIOS_N => {
+                self.radios[tile] = Some(to);
+                Some(Switch::Radio(tile, to))
+            }
+            AIRPLANE => {
+                for r in self.radios.iter_mut().flatten() {
+                    *r = !to;
+                }
+                Some(Switch::Airplane(to))
+            }
+            HOTSPOT => {
+                self.live.hotspot = Some(to);
+                Some(Switch::Hotspot(to))
+            }
+            _ => match &mut self.live.vpn {
+                Some((name, is)) => {
+                    *is = to;
+                    Some(Switch::Vpn(name.clone(), to))
+                }
+                // Several: which one is for the page.
+                None => {
+                    self.hide(win);
+                    self.pick(Pick::Tile, VPN as isize);
+                    return;
+                }
+            },
+        };
+        if let Some(w) = work {
+            self.radio_work(win, Some(w));
+        }
+        self.request_frame(win);
+    }
+
+    /// Reads the radios and so on with a worker, which switches one of them first.
+    fn radio_work(&mut self, win: Win, switch: Option<Switch>) {
         if self.radio_busy {
             return;
         }
         self.radio_busy = true;
+        let (hotspot, vpn) = (self.has(HOTSPOT), self.has(VPN));
+        let found = self.live_found.clone();
         let spawned = std::thread::Builder::new()
             .name("quick-radios".into())
             .spawn(move || {
                 let _com = crow_win32::com::init_mta();
-                if let Some((i, on)) = toggle {
-                    let r = if i == 0 {
-                        crow_win32::wifi::set_radio(on)
-                    } else {
-                        crow_win32::bluetooth::set_radio(on)
-                    };
-                    if let Err(e) = r {
-                        eprintln!("quick settings: radio {i}: {e}");
-                    }
+                if let Some(Err(e)) = switch.map(Switch::run) {
+                    eprintln!("quick settings: {e}");
+                }
+                if (hotspot || vpn)
+                    && let Ok(mut f) = found.lock()
+                {
+                    *f = Some(Live::read(hotspot, vpn));
                 }
                 win.post(RADIOS, pack(read_radios()), 0);
             });
@@ -858,9 +1056,12 @@ impl Panel {
         }
 
         // Tiles.
-        for (i, (g, label, _)) in TILES.iter().enumerate().filter(|_| !self.picking) {
-            let t = self.tile(i);
-            if i < SWITCHES {
+        for (at, &i) in self.state.tiles.iter().enumerate() {
+            let Some((g, label, _)) = TILES.get(i).filter(|_| !self.picking) else {
+                continue;
+            };
+            let t = self.tile(at);
+            if is_switch(i) {
                 self.draw_switch(c, i, t, *g, label);
                 continue;
             }
@@ -964,10 +1165,7 @@ impl Panel {
     /// A Wi-Fi or Bluetooth tile: accent when on, dimmed when the radio is missing, with the
     /// "more" strip on the right.
     fn draw_switch(&self, c: &mut Canvas<'_>, i: usize, t: Rect, glyph: char, label: &str) {
-        let on = match i {
-            NIGHT => Some(self.state.night),
-            _ => self.radios[i],
-        };
+        let on = self.is_on(i);
         let hover_main = self.hover == Some(Hit::Toggle(i));
         let hover_more = self.hover == Some(Hit::Tile(i));
         let missing = self.radio_known && on.is_none();
@@ -996,6 +1194,10 @@ impl Panel {
         );
         let text = match (i, on) {
             (0, Some(true)) => self.state.wifi_ssid.clone().unwrap_or_else(|| label.into()),
+            (VPN, Some(true)) => match &self.live.vpn {
+                Some((name, _)) => name.clone(),
+                None => label.into(),
+            },
             _ if missing => format!("No {label}"),
             _ => label.to_string(),
         };
@@ -1043,6 +1245,9 @@ impl WindowHandler for Panel {
             }
             RADIOS => {
                 self.radios = unpack(m.wparam);
+                if let Some(l) = self.live_found.lock().ok().and_then(|mut f| f.take()) {
+                    self.live = l;
+                }
                 self.radio_known = true;
                 self.radio_busy = false;
                 self.request_frame(win);
@@ -1163,21 +1368,7 @@ impl WindowHandler for Panel {
                         self.hide(win);
                         self.pick(Pick::Devices, 0);
                     }
-                    Some(Hit::Toggle(NIGHT)) => {
-                        self.state.night = !self.state.night;
-                        self.pick(Pick::NightLight, isize::from(self.state.night));
-                        self.request_frame(win);
-                    }
-                    Some(Hit::Toggle(i)) => {
-                        // Shown switched at once; the worker's read confirms or undoes it.
-                        if let Some(on) = self.radios[i]
-                            && !self.radio_busy
-                        {
-                            self.radios[i] = Some(!on);
-                            self.radio_work(win, Some((i, !on)));
-                            self.request_frame(win);
-                        }
-                    }
+                    Some(Hit::Toggle(i)) => self.switch(win, i),
                     Some(Hit::Power(i)) => {
                         let needs_confirm = matches!(POWER[i].2, Pick::Restart | Pick::ShutDown);
                         let armed = self
@@ -1209,6 +1400,12 @@ impl WindowHandler for Panel {
 pub fn snapshot(path: &str, state: State) -> crow_win32::Result<()> {
     let mut p = Panel::new(Default::default())?;
     p.state = state;
+    // CROWSHELL_SNAPSHOT_TILES=1: every tile there is.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_TILES").is_some() {
+        p.state.tiles = (0..TILES.len()).collect();
+        p.live.hotspot = Some(false);
+        (p.live.vpn, p.live.vpns) = (Some(("Office".into(), true)), true);
+    }
     p.devices = crow_peripherals::batteries::read();
     // Made-up devices.
     if std::env::var_os("CROWSHELL_SNAPSHOT_BATTERIES").is_some() {
@@ -1245,6 +1442,17 @@ pub fn snapshot(path: &str, state: State) -> crow_win32::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tiles_are_those_of_the_settings() {
+        for (t, (_, label)) in TILES.iter().zip(crow_config::QUICK_TILES) {
+            assert_eq!(t.1, label);
+        }
+        assert_eq!(TILES.len(), crow_config::QUICK_TILES.len());
+        assert_eq!((TILES[NIGHT].1, TILES[FOCUS].1), ("Night light", "Focus"));
+        assert_eq!((TILES[VPN].1, TILES[COLORS].1), ("VPN", "Color filter"));
+        assert!(is_switch(0) && !is_switch(4) && is_switch(MAGNIFIER) && !is_switch(14));
+    }
 
     #[test]
     fn radio_states_round_trip() {

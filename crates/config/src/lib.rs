@@ -13,6 +13,8 @@ pub mod colors;
 pub mod magnifier;
 pub mod power;
 pub mod saver;
+pub mod snip;
+pub mod trayapps;
 pub mod zones;
 
 use std::path::PathBuf;
@@ -181,6 +183,9 @@ macro_rules! named {
     };
 }
 
+pub mod bar; // after the macro it uses
+pub mod terminal;
+
 named! {
     /// The edge of the screen the dock is on.
     Edge {
@@ -300,6 +305,11 @@ pub struct Settings {
     pub quiet_fullscreen: bool,
     /// A banner when the battery of a mouse, keyboard or headset gets empty.
     pub battery_banners: bool,
+    /// Say once a day when a drive is almost full.
+    pub space_banners: bool,
+    /// Folders that other programs show in Explorer's windows open in Files instead, while
+    /// Explorer is not the shell.
+    pub folder_windows: bool,
     /// Apps that show banners even then.
     pub loud_apps: Vec<String>,
     /// Apps whose banners make no sound.
@@ -325,6 +335,8 @@ pub struct Settings {
     pub glass_color: Option<(u8, u8, u8)>,
     /// Do not disturb: no notification banners.
     pub quiet: bool,
+    /// The same until then, in seconds since 1970 (a focus session of Clock's).
+    pub quiet_until: u64,
     /// Apps (their AppUserModelIDs) that show no banners.
     pub quiet_apps: Vec<String>,
     /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
@@ -351,6 +363,21 @@ pub struct Settings {
     pub dock_size: DockSize,
     /// The dock hides until the pointer comes to its edge.
     pub autohide: bool,
+    /// What apps put on their taskbar button (progress, a badge, buttons in the preview)
+    /// shows on the dock, where Explorer is not there to show it.
+    pub marks: bool,
+    /// Apps that want attention flash on the dock. Without Explorer it takes a function
+    /// Microsoft does not document, so it is off.
+    pub flash: bool,
+    /// A dock that hides comes out for them.
+    pub flash_shows: bool,
+    /// Programs (their file names in lower case) whose icon in the notification area always
+    /// stands on the dock.
+    pub tray_apps: Vec<String>,
+    /// The keyboard's language is on the dock, where there is more than one.
+    pub language: bool,
+    /// The tiles of quick settings in their order; empty: the usual ones.
+    pub quick_tiles: Vec<String>,
     /// Window titles beside the icons.
     pub labels: bool,
     pub combine: Combine,
@@ -412,6 +439,11 @@ pub struct Settings {
     pub clip_most: u32,
     /// The menu of an app on the dock can end it, too.
     pub end_task: bool,
+    /// After a screenshot a card with the picture shows in the corner; otherwise only a word.
+    pub shot_card: bool,
+    /// Films of the screen have what the PC plays, and the microphone, in them.
+    pub film_sound: bool,
+    pub film_microphone: bool,
     /// Startup apps that the dock starts (without Explorer) wait so many seconds.
     pub startup_delay: u32,
     /// The color of what is chosen, switched on or to be clicked; `None` is CrowShell's blue.
@@ -428,6 +460,8 @@ pub struct Settings {
     pub autoplay_card: PlugIn,
     pub autoplay_disc: PlugIn,
     pub autoplay_phone: PlugIn,
+    /// What is on the dock beside the apps.
+    pub bar: bar::Bar,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -453,6 +487,8 @@ impl Default for Settings {
             quiet_schedule: None,
             quiet_fullscreen: false,
             battery_banners: true,
+            space_banners: true,
+            folder_windows: true,
             loud_apps: Vec::new(),
             silent_apps: Vec::new(),
             wallpaper_folders: Vec::new(),
@@ -467,6 +503,7 @@ impl Default for Settings {
             glass_grain: 50,
             glass_color: None,
             quiet: false,
+            quiet_until: 0,
             quiet_apps: Vec::new(),
             files_show_hidden: false,
             tasks_start_page: "processes".into(),
@@ -481,6 +518,12 @@ impl Default for Settings {
             dock_align: DockAlign::default(),
             dock_size: DockSize::default(),
             autohide: false,
+            marks: true,
+            flash: false,
+            flash_shows: false,
+            tray_apps: Vec::new(),
+            language: true,
+            quick_tiles: Vec::new(),
             labels: false,
             combine: Combine::default(),
             classic_start: false,
@@ -511,6 +554,9 @@ impl Default for Settings {
             clip_history: true,
             clip_most: 30,
             end_task: false,
+            shot_card: true,
+            film_sound: true,
+            film_microphone: false,
             startup_delay: 0,
             accent: None,
             theme: String::new(),
@@ -522,10 +568,32 @@ impl Default for Settings {
             autoplay_card: PlugIn::default(),
             autoplay_disc: PlugIn::default(),
             autoplay_phone: PlugIn::default(),
+            bar: bar::Bar::default(),
             extra: Vec::new(),
         }
     }
 }
+
+/// The tiles quick settings can have: what the file calls them, and people.
+pub const QUICK_TILES: [(&str, &str); 15] = [
+    ("wifi", "Wi-Fi"),
+    ("bluetooth", "Bluetooth"),
+    ("night", "Night light"),
+    ("focus", "Focus"),
+    ("access", "Accessibility"),
+    ("project", "Project"),
+    ("snip", "Snip"),
+    ("settings", "Settings"),
+    ("files", "Files"),
+    ("airplane", "Airplane mode"),
+    ("hotspot", "Hotspot"),
+    ("vpn", "VPN"),
+    ("magnifier", "Magnifier"),
+    ("colors", "Color filter"),
+    ("keyboard", "Keyboard"),
+];
+/// The first ones are there unless the user chose others.
+const QUICK_USUAL: usize = 9;
 
 /// How often a wallpaper may change: every 3 seconds to once a week.
 pub const WALLPAPER_SECONDS: std::ops::RangeInclusive<u32> = 3..=604_800;
@@ -647,6 +715,7 @@ impl Settings {
                     true
                 }
                 "glass.color" => parse_color(v).map(|c| s.glass_color = Some(c)).is_some(),
+                "notify.quiet_until" => v.parse().map(|n| s.quiet_until = n).is_ok(),
                 "notify.quiet" => parse_bool(v).map(|b| s.quiet = b).is_some(),
                 "notify.quiet_apps" => {
                     s.quiet_apps = ids(v);
@@ -662,6 +731,8 @@ impl Settings {
                 "notify.quiet_fullscreen" => {
                     parse_bool(v).map(|b| s.quiet_fullscreen = b).is_some()
                 }
+                "notify.space" => parse_bool(v).map(|b| s.space_banners = b).is_some(),
+                "dock.folder_windows" => parse_bool(v).map(|b| s.folder_windows = b).is_some(),
                 "notify.batteries" => parse_bool(v).map(|b| s.battery_banners = b).is_some(),
                 "notify.loud_apps" => {
                     s.loud_apps = ids(v);
@@ -695,6 +766,18 @@ impl Settings {
                 "dock.align" => DockAlign::parse(v).map(|x| s.dock_align = x).is_some(),
                 "dock.size" => DockSize::parse(v).map(|x| s.dock_size = x).is_some(),
                 "dock.autohide" => parse_bool(v).map(|b| s.autohide = b).is_some(),
+                "dock.marks" => parse_bool(v).map(|b| s.marks = b).is_some(),
+                "dock.flash" => parse_bool(v).map(|b| s.flash = b).is_some(),
+                "dock.flash_shows" => parse_bool(v).map(|b| s.flash_shows = b).is_some(),
+                "dock.tray_apps" => {
+                    s.tray_apps = ids(v);
+                    true
+                }
+                "dock.language" => parse_bool(v).map(|b| s.language = b).is_some(),
+                "quick.tiles" => {
+                    s.quick_tiles = ids(v);
+                    true
+                }
                 "dock.labels" => parse_bool(v).map(|b| s.labels = b).is_some(),
                 "dock.combine" => Combine::parse(v).map(|x| s.combine = x).is_some(),
                 "start.classic" => parse_bool(v).map(|b| s.classic_start = b).is_some(),
@@ -755,6 +838,9 @@ impl Settings {
                     .map(|n| s.clip_most = n)
                     .is_some(),
                 "dock.end_task" => parse_bool(v).map(|b| s.end_task = b).is_some(),
+                "snip.card" => parse_bool(v).map(|b| s.shot_card = b).is_some(),
+                "snip.film_sound" => parse_bool(v).map(|b| s.film_sound = b).is_some(),
+                "snip.film_microphone" => parse_bool(v).map(|b| s.film_microphone = b).is_some(),
                 "accent" if v == "default" => {
                     s.accent = None;
                     true
@@ -778,10 +864,10 @@ impl Settings {
                 "autoplay.card" => PlugIn::parse(v).map(|x| s.autoplay_card = x).is_some(),
                 "autoplay.disc" => PlugIn::parse(v).map(|x| s.autoplay_disc = x).is_some(),
                 "autoplay.phone" => PlugIn::parse(v).map(|x| s.autoplay_phone = x).is_some(),
-                _ => {
+                _ => s.bar.set(k, v).unwrap_or_else(|| {
                     s.extra.push(raw.to_string());
                     true
-                }
+                }),
             };
             if !ok {
                 problems.push(format!("bad value for {k}: {v}"));
@@ -862,10 +948,15 @@ impl Settings {
             self.tasks_update_ms
         );
         out.push_str(&format!("notify.quiet = {}\n", self.quiet));
+        if self.quiet_until > 0 {
+            out.push_str(&format!("notify.quiet_until = {}\n", self.quiet_until));
+        }
         for (k, apps) in [
             ("notify.quiet_apps", &self.quiet_apps),
             ("notify.loud_apps", &self.loud_apps),
             ("notify.silent_apps", &self.silent_apps),
+            ("dock.tray_apps", &self.tray_apps),
+            ("quick.tiles", &self.quick_tiles),
         ] {
             if !apps.is_empty() {
                 out.push_str(&format!("{k} = {}\n", apps.join("; ")));
@@ -876,6 +967,12 @@ impl Settings {
         }
         if !self.battery_banners {
             out.push_str("notify.batteries = false\n");
+        }
+        if !self.space_banners {
+            out.push_str("notify.space = false\n");
+        }
+        if !self.folder_windows {
+            out.push_str("dock.folder_windows = false\n");
         }
         if let Some(h) = self.quiet_schedule {
             out.push_str(&format!("notify.quiet_hours = {}\n", h.to_text()));
@@ -897,6 +994,10 @@ impl Settings {
             ("dock.flip3d", self.flip3d),
             ("dock.autohide", self.autohide),
             ("dock.labels", self.labels),
+            ("dock.marks", self.marks),
+            ("dock.flash", self.flash),
+            ("dock.flash_shows", self.flash_shows),
+            ("dock.language", self.language),
             ("start.classic", self.classic_start),
             ("run.box", self.run_box),
             ("clock.seconds", self.seconds),
@@ -967,6 +1068,7 @@ impl Settings {
         ] {
             out.push_str(&format!("autoplay.{k} = {}\n", v.name()));
         }
+        out.push_str(&self.bar.to_text());
         for l in &self.extra {
             out.push_str(l);
             out.push('\n');
@@ -974,10 +1076,47 @@ impl Settings {
         out
     }
 
+    /// The dock's clock shows seconds.
+    pub fn shows_seconds(&self) -> bool {
+        let asked = self.seconds || self.bar.clock_time.contains('s');
+        asked && self.bar.cards.shows(bar::Card::Clock)
+    }
+
     /// "Do not disturb" is on at this minute of the day.
     pub fn quiet_at(&self, minute: u16) -> bool {
         let hours = self.quiet_schedule.is_some_and(|h| h.contains(minute));
-        self.quiet || hours
+        self.quiet_now() || hours
+    }
+
+    /// "Do not disturb" was turned on, or a focus session is going on.
+    pub fn quiet_now(&self) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        self.quiet || now.is_ok_and(|d| d.as_secs() < self.quiet_until)
+    }
+
+    /// The tiles of quick settings in their order, as places in [`QUICK_TILES`].
+    pub fn quick_tiles(&self) -> Vec<usize> {
+        let mut v = Vec::new();
+        for name in &self.quick_tiles {
+            let at = QUICK_TILES.iter().position(|(n, _)| n == name);
+            if let Some(i) = at.filter(|i| !v.contains(i)) {
+                v.push(i);
+            }
+        }
+        match v.is_empty() {
+            true => (0..QUICK_USUAL).collect(),
+            false => v,
+        }
+    }
+
+    /// Chooses them.
+    pub fn set_quick_tiles(&mut self, tiles: &[usize]) {
+        let usual = tiles.iter().copied().eq(0..QUICK_USUAL);
+        let names = tiles.iter().filter_map(|i| QUICK_TILES.get(*i));
+        self.quick_tiles = match usual {
+            true => Vec::new(),
+            false => names.map(|(n, _)| n.to_string()).collect(),
+        };
     }
 
     /// Whether a notification of the app with this id shows a banner, at this minute of the
@@ -1057,6 +1196,17 @@ mod tests {
              notify.silent_apps = Chat\n",
         );
         assert!(problems.is_empty());
+        let focus = Settings {
+            quiet_until: u64::MAX,
+            ..Settings::default()
+        };
+        assert!(focus.quiet_now() && focus.quiet_at(600));
+        assert_eq!(Settings::parse(&focus.to_text()).0, focus);
+        let over = Settings {
+            quiet_until: 1000,
+            ..focus
+        };
+        assert!(!over.quiet_now());
         assert!(s.quiet_at(23 * 60) && s.quiet_at(0) && !s.quiet_at(7 * 60));
         assert!(!s.banner_from("Chat", 0, false) && s.banner_from("Alarm", 0, true));
         assert!(s.banner_from("Chat", 12 * 60, false));
@@ -1076,6 +1226,19 @@ mod tests {
         assert_eq!(s.screen_colors[0].gains, [100, 95, 80]);
         assert!(!s.screen_colors[0].plain() && ScreenColors::of("x").plain());
         assert_eq!(Settings::parse(&s.to_text()).0, s);
+    }
+
+    #[test]
+    fn quick_settings_have_the_tiles_one_chose() {
+        let mut s = Settings::default();
+        assert_eq!(s.quick_tiles(), (0..9).collect::<Vec<_>>());
+        s.set_quick_tiles(&[11, 0, 9]);
+        let (back, _) = Settings::parse(&s.to_text());
+        assert_eq!(back.quick_tiles(), [11, 0, 9]);
+        s.set_quick_tiles(&[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(s.quick_tiles.is_empty());
+        let (odd, _) = Settings::parse("quick.tiles = nonsense; vpn; vpn");
+        assert_eq!(odd.quick_tiles(), [11]);
     }
 
     #[test]

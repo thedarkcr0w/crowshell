@@ -350,7 +350,10 @@ impl Source for ThemesPage {
                 let picker = Picker {
                     what: Pick::File,
                     title: "Open a theme".into(),
-                    filters: vec![("Themes".into(), format!("*.{EXTENSION}"))],
+                    filters: vec![(
+                        "Themes".into(),
+                        format!("*.{EXTENSION};*.theme;*.themepack;*.deskthemepack"),
+                    )],
                     ..Default::default()
                 };
                 self.worker.then(move |r| {

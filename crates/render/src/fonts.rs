@@ -32,16 +32,25 @@ impl Renderer {
                     DWRITE_FONT_STYLE_NORMAL,
                 )?
                 .cast()?;
-            let mut count = 0;
-            // Says how many there are, as an error.
-            let _ = font.GetUnicodeRanges(None, &mut count);
-            let mut ranges = vec![DWRITE_UNICODE_RANGE::default(); count as usize];
-            if count > 0 {
-                font.GetUnicodeRanges(Some(&mut ranges), &mut count)?;
-            }
-            ranges.truncate(count as usize);
-            Ok(ranges.into_iter().map(|r| (r.first, r.last)).collect())
+            ranges_of(&font)
         }
+    }
+}
+
+/// The characters a font has, as ranges.
+pub(crate) fn ranges_of(font: &IDWriteFont1) -> Result<Vec<(u32, u32)>> {
+    let mut count = 0;
+    // SAFETY: a live font; out-pointers outlive their calls and the array holds the count
+    // asked for first.
+    unsafe {
+        // Says how many there are, as an error.
+        let _ = font.GetUnicodeRanges(None, &mut count);
+        let mut ranges = vec![DWRITE_UNICODE_RANGE::default(); count as usize];
+        if count > 0 {
+            font.GetUnicodeRanges(Some(&mut ranges), &mut count)?;
+        }
+        ranges.truncate(count as usize);
+        Ok(ranges.into_iter().map(|r| (r.first, r.last)).collect())
     }
 }
 

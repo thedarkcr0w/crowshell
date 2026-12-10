@@ -452,7 +452,11 @@ fn back(c: &mut Canvas<'_>, w: f32, h: f32) {
     let (cx, cy, s) = (w / 2.0, h / 2.0, w * 0.2);
     c.fill_ellipse(cx, cy, s, s, Color::rgba(20, 40, 110, 1.0));
     c.stroke_ellipse(cx, cy, s, s, WHITE.with_alpha(0.5), (w * 0.012).max(0.8));
-    // A crow in flight.
+    crow(c, cx, cy, s * 1.45, WHITE.with_alpha(0.92));
+}
+
+/// A crow in flight, about a point.
+pub fn crow(c: &mut Canvas<'_>, x: f32, y: f32, s: f32, color: Color) {
     let crow: [(f32, f32); 14] = [
         (190.0, 560.0),
         (330.0, 500.0),
@@ -469,12 +473,12 @@ fn back(c: &mut Canvas<'_>, w: f32, h: f32) {
         (190.0, 780.0),
         (300.0, 640.0),
     ];
-    let k = s * 1.45 / 1024.0;
+    let k = s / 1024.0;
     let v: Vec<_> = crow
         .iter()
-        .map(|(x, y)| (cx + (x - 520.0) * k, cy + (y - 515.0) * k))
+        .map(|(a, b)| (x + (a - 520.0) * k, y + (b - 515.0) * k))
         .collect();
-    c.fill_polygon(&v, WHITE.with_alpha(0.92));
+    c.fill_polygon(&v, color);
 }
 
 impl Pictures {

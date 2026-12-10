@@ -13,6 +13,10 @@ use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::archive::{self, Fail, Index};
+use crate::listing;
+use crate::phone;
+
 use crow_win32::copying::{self, Helper, Step};
 use crow_win32::fileinfo::{self, long, plain};
 use crow_win32::{Error, files};
@@ -28,6 +32,19 @@ pub enum What {
     Purge,
     /// All of the Recycle Bin.
     Empty,
+    /// Out of an archive: the archive itself, or things in it, into a folder (which is made
+    /// when it isn't there).
+    Unpack,
+    /// Into a new ZIP file.
+    Pack,
+    /// Into a ZIP file that is there, or a folder in it.
+    Add,
+    /// Deletes things in a ZIP file.
+    TakeOut,
+    /// Gives something in a ZIP file another path in it.
+    RenameIn,
+    /// Items in the Recycle Bin, back to where they were.
+    Restore,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +134,8 @@ pub enum Question {
     Nuke(Why, Vec<PathBuf>),
     /// How many bytes are missing, and where.
     Space(u64, PathBuf),
+    /// An archive's password; whether the last one was wrong.
+    Password(PathBuf, bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +148,7 @@ pub enum Answer {
     /// This one, and everything else that fails.
     SkipAll,
     Admin,
+    Password(String),
     /// Nothing more is to be done.
     Stop,
 }
@@ -196,6 +216,14 @@ struct Node {
     to: Option<PathBuf>,
 }
 
+/// Something in the Recycle Bin that goes back.
+struct Back {
+    to: PathBuf,
+    is_dir: bool,
+    /// Where its name is taken.
+    choice: Option<Choice>,
+}
+
 /// What became of one step.
 enum Did {
     Yes,
@@ -251,9 +279,33 @@ fn start(task: &Task, judge: &mut dyn Judge, by_copy: bool) -> Outcome {
         What::Delete => e.delete(&task.items, Why::Asked),
         What::Purge => e.purge(&task.items),
         What::Empty => e.empty(),
+        What::Unpack => e.unpack(&task.items, task.dest.as_deref().unwrap_or(Path::new(""))),
+        What::Pack => e.pack(&task.items, task.dest.as_deref().unwrap_or(Path::new(""))),
+        What::Add => e.add(&task.items, task.dest.as_deref().unwrap_or(Path::new(""))),
+        What::TakeOut => e.take_out(&task.items),
+        What::Restore => e.restore(&task.items),
+        What::RenameIn => e.rename_in(&task.items, task.dest.as_deref().unwrap_or(Path::new(""))),
     };
     e.out.stopped = went.is_none();
     e.out
+}
+
+/// Passes on how far an archive is: bytes, and one thing more when there are none.
+fn hear<'a>(
+    p: &'a mut Progress,
+    judge: &'a mut dyn Judge,
+    told: &'a mut Option<Instant>,
+) -> impl FnMut(u64, &Path) -> bool + 'a {
+    move |n, now| {
+        p.bytes_done += n;
+        p.items_done += u64::from(n == 0);
+        if told.is_some_and(|t| t.elapsed() < EVERY) {
+            return true;
+        }
+        p.now = now.to_path_buf();
+        *told = Some(Instant::now());
+        judge.heard(p)
+    }
 }
 
 fn name_of(p: &Path) -> OsString {
@@ -286,6 +338,14 @@ fn free_name(dir: &Path, name: &OsString, is_dir: bool, copy_of_itself: bool) ->
         })
         .find(|p| there(p).is_none())
         .unwrap_or_else(|| dir.join(&*name))
+}
+
+/// A name in a folder of an archive.
+fn join(folder: &str, name: &str) -> String {
+    match folder {
+        "" => name.to_string(),
+        f => format!("{f}\\{name}"),
+    }
 }
 
 /// Gives a folder the dates of the one it was moved from.
@@ -323,6 +383,10 @@ impl Engine<'_> {
         match self.what {
             What::Copy => "copy",
             What::Move => "move",
+            What::Unpack => "extract",
+            What::Pack | What::Add => "compress",
+            What::TakeOut | What::RenameIn => "change",
+            What::Restore => "restore",
             _ => "delete",
         }
     }
@@ -1058,6 +1122,488 @@ impl Engine<'_> {
         }
     }
 
+    // --- Archives ---------------------------------------------------------------------------
+
+    /// Something with an archive didn't work: whether to try again.
+    fn failed(&mut self, path: &Path, e: &Fail) -> Option<bool> {
+        if let Fail::Stopped = e {
+            return None;
+        }
+        self.trouble_is(Trouble {
+            verb: self.verb(),
+            path: path.to_path_buf(),
+            reason: e.words(),
+            in_use: false,
+            admin: false,
+        })
+    }
+
+    /// What is in an archive; `Some(None)`: it is left alone.
+    fn index(&mut self, file: &Path) -> Option<Option<Index>> {
+        self.p.now = file.to_path_buf();
+        self.tell(true)?;
+        loop {
+            match Index::read(file) {
+                Ok(i) => return Some(Some(i)),
+                Err(e) => {
+                    if !self.failed(file, &e)? {
+                        return Some(None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Out of a phone or camera, into a folder.
+    fn fetch(&mut self, items: &[PathBuf], dest: &Path) -> Option<()> {
+        self.p.now = items.first().cloned().unwrap_or_default();
+        self.tell(true)?;
+        let near = match dest.is_dir() {
+            true => dest,
+            false => dest.parent().unwrap_or(dest),
+        };
+        let ours = long(&self.part_name(near, 0));
+        loop {
+            let _ = std::fs::remove_dir_all(&ours);
+            (self.p.bytes_done, self.p.items_done) = (0, 0);
+            let r = phone::Load::of(items).and_then(|load| {
+                (self.p.items, self.p.bytes) = load.amount();
+                self.p.phase = Phase::Working;
+                std::fs::create_dir_all(&ours)?;
+                let mut on = hear(&mut self.p, self.judge, &mut self.told);
+                load.copy(&ours, &mut on)
+            });
+            let Err(e) = r else {
+                return self.settle(&ours, dest);
+            };
+            let again = self.failed(items.first().unwrap_or(&ours), &e);
+            if again != Some(true) {
+                let _ = std::fs::remove_dir_all(&ours);
+                return again.map(drop);
+            }
+        }
+    }
+
+    /// Onto a phone.
+    fn send(&mut self, items: &[PathBuf], dest: &Path) -> Option<()> {
+        self.tell(true)?;
+        let add: Vec<(PathBuf, String)> =
+            items.iter().map(|p| (p.clone(), String::new())).collect();
+        self.count(&add);
+        self.p.phase = Phase::Working;
+        // One after the other: what is there already is not sent again.
+        for p in items {
+            loop {
+                let before = self.p.bytes_done;
+                let r = {
+                    let mut on = hear(&mut self.p, self.judge, &mut self.told);
+                    phone::send(std::slice::from_ref(p), dest, &mut on)
+                };
+                let Err(e) = r else { break };
+                self.p.bytes_done = before;
+                if !self.failed(p, &e)? {
+                    break;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn unpack(&mut self, items: &[PathBuf], dest: &Path) -> Option<()> {
+        if items.first().is_some_and(|p| phone::is_phone(p)) {
+            return self.fetch(items, dest);
+        }
+        let at: Vec<(PathBuf, String)> = items.iter().filter_map(|p| archive::split(p)).collect();
+        let Some((file, first)) = at.first().cloned() else {
+            return Some(());
+        };
+        let want: Vec<String> = match at.iter().any(|(_, inner)| inner.is_empty()) {
+            true => Vec::new(), // all of it
+            false => at.into_iter().map(|a| a.1).collect(),
+        };
+        let base = match want.is_empty() {
+            true => "",
+            false => first.rsplit_once('\\').map_or("", |b| b.0),
+        };
+        let Some(index) = self.index(&file)? else {
+            return Some(());
+        };
+        let there_is = dest.is_dir();
+        let near = match there_is {
+            true => dest,
+            false => dest.parent().unwrap_or(dest),
+        };
+        self.dest = long(near);
+        (self.p.items, self.p.bytes) = index.amount(&want);
+        self.room()?;
+        self.p.phase = Phase::Working;
+        // Everything goes into a folder of its own first, so that nothing is half there.
+        let ours = long(&self.part_name(near, 0));
+        let done = self.unpack_to(&index, &file, &want, base, &ours);
+        if done != Some(true) {
+            let _ = std::fs::remove_dir_all(&ours);
+            return done.map(drop);
+        }
+        self.settle(&ours, dest)
+    }
+
+    /// Everything is there, in a folder of ours: it goes where it is to go.
+    fn settle(&mut self, ours: &Path, dest: &Path) -> Option<()> {
+        if !dest.is_dir() && copying::rename(ours, &long(dest), false).is_ok() {
+            self.out.created.push(dest.to_path_buf());
+            return Some(());
+        }
+        let _ = std::fs::create_dir_all(long(dest));
+        let all = std::fs::read_dir(ours).into_iter().flatten().flatten();
+        let all: Vec<PathBuf> = all.map(|e| e.path()).collect();
+        (self.what, self.dest) = (What::Move, long(dest));
+        let went = self.transfer(&all);
+        let _ = std::fs::remove_dir_all(ours);
+        went
+    }
+
+    /// Unpacks into a new folder, asking for a password where it takes one. `Some(false)`:
+    /// it is left alone.
+    fn unpack_to(
+        &mut self,
+        index: &Index,
+        file: &Path,
+        want: &[String],
+        base: &str,
+        to: &Path,
+    ) -> Option<bool> {
+        let mut password: Option<String> = None;
+        loop {
+            let _ = std::fs::remove_dir_all(to);
+            (self.p.bytes_done, self.p.items_done) = (0, 0);
+            let r = match std::fs::create_dir(to) {
+                Err(e) => Err(Fail::from(e)),
+                // What is asked for is asked for at once.
+                Ok(()) if password.is_none() && index.locked(want) => Err(Fail::Password),
+                Ok(()) => {
+                    let mut on = hear(&mut self.p, self.judge, &mut self.told);
+                    index.unpack(want, base, to, password.as_deref(), &mut on)
+                }
+            };
+            match r {
+                Ok(left) => {
+                    self.out.skipped += left;
+                    return Some(true);
+                }
+                Err(Fail::Password) => {
+                    let wrong = password.is_some();
+                    match self
+                        .judge
+                        .ask(Question::Password(file.to_path_buf(), wrong))
+                    {
+                        Answer::Password(p) => password = Some(p),
+                        _ => return None,
+                    }
+                }
+                Err(e) => {
+                    if !self.failed(file, &e)? {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes a file under a name of its own, and gives it its real one when it is whole.
+    fn make(
+        &mut self,
+        to: &Path,
+        replace: bool,
+        write: &dyn Fn(std::fs::File, &mut archive::On<'_>) -> Result<(), Fail>,
+    ) -> Option<bool> {
+        let dir = to.parent().unwrap_or(to);
+        let part = long(&self.part_name(dir, 0));
+        self.p.phase = Phase::Working;
+        loop {
+            (self.p.bytes_done, self.p.items_done) = (0, 0);
+            let r = match std::fs::File::create(&part) {
+                Err(e) => Err(Fail::from(e)),
+                Ok(f) => {
+                    let mut on = hear(&mut self.p, self.judge, &mut self.told);
+                    write(f, &mut on)
+                }
+            };
+            let r = r.and_then(|()| {
+                copying::rename(&part, &long(to), replace)
+                    .map_err(|e| Fail::Other(copying::words(&e)))
+            });
+            match r {
+                Ok(()) => return Some(true),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&part);
+                    if !self.failed(to, &e)? {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn pack(&mut self, items: &[PathBuf], zip: &Path) -> Option<()> {
+        self.tell(true)?;
+        let add: Vec<(PathBuf, String)> = items
+            .iter()
+            .map(|p| (p.clone(), name_of(p).to_string_lossy().into_owned()))
+            .collect();
+        self.count(&add);
+        // Taken since it was chosen.
+        let zip = match there(zip) {
+            Some(_) => free_name(zip.parent().unwrap_or(zip), &name_of(zip), false, false),
+            None => zip.to_path_buf(),
+        };
+        if self.make(&zip, false, &|f, on| archive::pack(f, &add, on))? {
+            self.out.created.push(zip);
+        }
+        Some(())
+    }
+
+    fn count(&mut self, add: &[(PathBuf, String)]) {
+        for (p, _) in add {
+            let (n, b) = archive::amount_of(p);
+            self.p.items += n;
+            self.p.bytes += b;
+        }
+    }
+
+    fn add(&mut self, items: &[PathBuf], dest: &Path) -> Option<()> {
+        if phone::is_phone(dest) {
+            return self.send(items, dest);
+        }
+        let Some((file, inner)) = archive::split(dest) else {
+            return Some(());
+        };
+        let Some(index) = self.index(&file)? else {
+            return Some(());
+        };
+        let there: Vec<listing::Entry> = index.list(&inner).unwrap_or_default();
+        let taken = |name: &str| there.iter().find(|e| e.name_lower == name.to_lowercase());
+        let mut names: Vec<(PathBuf, String)> = items
+            .iter()
+            // Not itself.
+            .filter(|p| !copying::same_file(p, &file))
+            .map(|p| (p.clone(), name_of(p).to_string_lossy().into_owned()))
+            .collect();
+        let mut at = Vec::new();
+        let mut clashes = Vec::new();
+        for (i, (p, name)) in names.iter().enumerate() {
+            if let Some(e) = taken(name) {
+                at.push(i);
+                clashes.push(Clash {
+                    new: Item::of(p),
+                    there: Item {
+                        path: e.path.clone(),
+                        is_dir: e.is_dir,
+                        size: e.size.unwrap_or(0),
+                        changed: e.modified.unwrap_or(0),
+                    },
+                });
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        if !clashes.is_empty() {
+            let choices = self.ask_clashes(clashes)?;
+            for (i, c) in at.into_iter().zip(choices).rev() {
+                match c {
+                    Choice::Skip => {
+                        names.remove(i);
+                    }
+                    Choice::Replace => out.push(join(&inner, &names[i].1)),
+                    Choice::Both => {
+                        let name = names[i].1.clone();
+                        let (stem, ext) = match name.rfind('.') {
+                            Some(d) if d > 0 && !names[i].0.is_dir() => name.split_at(d),
+                            _ => (&*name, ""),
+                        };
+                        let free = (2..)
+                            .map(|n| format!("{stem} ({n}){ext}"))
+                            .find(|n| taken(n).is_none());
+                        names[i].1 = free.unwrap_or(name);
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            return Some(());
+        }
+        for (_, n) in &mut names {
+            *n = join(&inner, n);
+        }
+        self.count(&names);
+        self.change(&file, &index, &out, None, &names)?;
+        Some(())
+    }
+
+    /// Writes an archive again ([`Index::rewrite`]).
+    fn change(
+        &mut self,
+        file: &Path,
+        index: &Index,
+        out: &[String],
+        renamed: Option<(&str, &str)>,
+        add: &[(PathBuf, String)],
+    ) -> Option<bool> {
+        self.p.bytes += there(file).map_or(0, |m| m.len());
+        let gone = |p: &str| out.iter().any(|o| archive::is_in(p, o));
+        self.make(file, true, &|f, on| {
+            if !index.current() {
+                return Err(Fail::Other("The archive was changed meanwhile".into()));
+            }
+            index.rewrite(f, &gone, renamed, add, on)
+        })
+    }
+
+    fn take_out(&mut self, items: &[PathBuf]) -> Option<()> {
+        let q = Question::Nuke(Why::Asked, items.to_vec());
+        if self.judge.ask(q) != Answer::Yes {
+            return None;
+        }
+        let at: Vec<(PathBuf, String)> = items.iter().filter_map(|p| archive::split(p)).collect();
+        let Some(file) = at.first().map(|a| a.0.clone()) else {
+            return Some(());
+        };
+        let Some(index) = self.index(&file)? else {
+            return Some(());
+        };
+        let out: Vec<String> = at
+            .into_iter()
+            .map(|a| a.1)
+            .filter(|i| !i.is_empty())
+            .collect();
+        if !out.is_empty() {
+            self.change(&file, &index, &out, None, &[])?;
+        }
+        Some(())
+    }
+
+    fn rename_in(&mut self, items: &[PathBuf], to: &Path) -> Option<()> {
+        let from = items.first().and_then(|p| archive::split(p));
+        let (Some((file, from)), Some((_, to))) = (from, archive::split(to)) else {
+            return Some(());
+        };
+        let Some(index) = self.index(&file)? else {
+            return Some(());
+        };
+        self.change(&file, &index, &[], Some((&from, &to)), &[])?;
+        Some(())
+    }
+
+    /// Puts items in the Recycle Bin back where they were. (Windows does it, and would ask in
+    /// a window of its own about names that are taken by now: that is asked here first.)
+    fn restore(&mut self, items: &[PathBuf]) -> Option<()> {
+        self.p.phase = Phase::Waiting;
+        self.p.items = items.len() as u64;
+        self.p.now = items.first().cloned().unwrap_or_default();
+        self.tell(true)?;
+        let bin = crow_win32::recycle::list().unwrap_or_default();
+        // What each one is, and where it goes.
+        let mut all: Vec<(String, Option<Back>)> = Vec::new();
+        let mut clashes = Vec::new();
+        let mut at = Vec::new();
+        for p in items {
+            let parsing = p.to_string_lossy().into_owned();
+            let r = bin.iter().find(|r| r.parsing == parsing);
+            let back = r.and_then(|r| {
+                Some(Back {
+                    to: Path::new(r.from.as_ref()?).join(&r.name),
+                    is_dir: r.is_dir,
+                    choice: None,
+                })
+            });
+            if let (Some(r), Some(b)) = (r, &back)
+                && there(&b.to).is_some()
+            {
+                at.push(all.len());
+                clashes.push(Clash {
+                    new: Item {
+                        path: p.clone(),
+                        is_dir: r.is_dir,
+                        size: r.size.unwrap_or(0),
+                        changed: Item::of(p).changed,
+                    },
+                    there: Item::of(&b.to),
+                });
+            }
+            all.push((parsing, back));
+        }
+        if !clashes.is_empty() {
+            let choices = self.ask_clashes(clashes)?;
+            for (i, c) in at.into_iter().zip(choices) {
+                if let Some(b) = &mut all[i].1 {
+                    b.choice = Some(c);
+                }
+            }
+        }
+        for (parsing, back) in all {
+            if !self.tell_item(&parsing) {
+                return None;
+            }
+            let names = [parsing.clone()];
+            let Some(b) = back.filter(|b| b.choice.is_some()) else {
+                // Nothing is in its way.
+                self.put_back(&names)?;
+                continue;
+            };
+            match b.choice {
+                Some(Choice::Skip) | None => self.out.skipped += 1,
+                Some(Choice::Replace) => {
+                    // The one there goes to the Recycle Bin in its place.
+                    let went = copying::recycle(std::slice::from_ref(&b.to), false);
+                    if went.is_ok() && there(&b.to).is_none() {
+                        self.put_back(&names)?;
+                    } else {
+                        self.out.skipped += 1;
+                    }
+                }
+                Some(Choice::Both) => {
+                    // The one there makes way for a moment.
+                    let dir = b.to.parent().unwrap_or(&b.to).to_path_buf();
+                    let aside = self.part_name(&dir, 0);
+                    if copying::rename(&b.to, &aside, false).is_err() {
+                        self.out.skipped += 1;
+                        continue;
+                    }
+                    let went = self.put_back(&names);
+                    if there(&b.to).is_some() {
+                        let name = name_of(&b.to);
+                        let free = free_name(&dir, &name, b.is_dir, false);
+                        let _ = copying::rename(&b.to, &free, false);
+                    }
+                    // Back, whatever happened.
+                    let _ = copying::rename(&aside, &b.to, false);
+                    went?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// The next one's turn: whether to go on.
+    fn tell_item(&mut self, name: &str) -> bool {
+        self.p.now = PathBuf::from(name);
+        self.p.items_done += 1;
+        self.tell(false).is_some()
+    }
+
+    /// Has Windows restore something.
+    fn put_back(&mut self, parsing: &[String]) -> Option<()> {
+        loop {
+            match crow_win32::recycle::restore(None, parsing) {
+                Ok(()) => return Some(()),
+                Err(e) => {
+                    let first = PathBuf::from(parsing.first().cloned().unwrap_or_default());
+                    if !self.trouble(&first, &e)? {
+                        return Some(());
+                    }
+                }
+            }
+        }
+    }
+
     fn purge(&mut self, items: &[PathBuf]) -> Option<()> {
         let q = Question::Nuke(Why::Asked, items.to_vec());
         if self.judge.ask(q) != Answer::Yes {
@@ -1127,6 +1673,95 @@ mod tests {
             self.last = p.clone();
             self.stop_at.is_none_or(|n| p.bytes_done < n)
         }
+    }
+
+    #[test]
+    fn archives_are_made_and_taken_apart() {
+        let t = Temp::new("archive");
+        let src = t.dir("src");
+        std::fs::write(src.join("a.txt"), "alpha").unwrap();
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub").join("b.txt"), "beta").unwrap();
+        let zip = t.0.join("x.zip");
+        let go = |what, items: &[PathBuf], dest: Option<&Path>, answers: &[Answer]| {
+            let mut s = script(answers);
+            let task = Task {
+                what,
+                items: items.to_vec(),
+                dest: dest.map(Path::to_path_buf),
+            };
+            let out = run(&task, &mut s);
+            (out, s)
+        };
+        let (out, s) = go(What::Pack, std::slice::from_ref(&src), Some(&zip), &[]);
+        assert_eq!(out.created, std::slice::from_ref(&zip));
+        assert!(s.last.bytes_done <= 9);
+        // All of it, into a folder that is made for it.
+        let (out, _) = go(
+            What::Unpack,
+            std::slice::from_ref(&zip),
+            Some(&t.0.join("new")),
+            &[],
+        );
+        assert_eq!(out.created, [t.0.join("new")]);
+        assert_eq!(std::fs::read(t.0.join(r"new\src\a.txt")).unwrap(), b"alpha");
+        // One thing of it, where there is one of that name already.
+        let dest = t.dir("dest");
+        std::fs::write(dest.join("a.txt"), "old").unwrap();
+        let inside = zip.join(r"src\a.txt");
+        let (out, s) = go(
+            What::Unpack,
+            std::slice::from_ref(&inside),
+            Some(&dest),
+            &[all(Choice::Both, 1)],
+        );
+        assert!(matches!(&s.asked[0], Question::Clashes(c) if c.len() == 1));
+        assert_eq!(out.created, [dest.join("a (2).txt")]);
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dest.join("a (2).txt")).unwrap(), b"alpha");
+        // Nothing of ours is left behind.
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
+
+        // Adding, renaming, deleting.
+        std::fs::write(t.0.join("c.txt"), "gamma").unwrap();
+        let (out, _) = go(
+            What::Add,
+            &[t.0.join("c.txt")],
+            Some(&zip.join(r"src\sub")),
+            &[],
+        );
+        assert!(!out.stopped);
+        let (_, s) = go(
+            What::Add,
+            &[t.0.join("c.txt")],
+            Some(&zip.join(r"src\sub")),
+            &[all(Choice::Skip, 1)],
+        );
+        assert_eq!(s.asked.len(), 1);
+        go(
+            What::RenameIn,
+            &[zip.join(r"src\sub")],
+            Some(&zip.join(r"src\other")),
+            &[],
+        );
+        go(What::TakeOut, &[inside], None, &[Answer::Yes]);
+        let i = Index::read(&zip).unwrap();
+        let mut names: Vec<String> = i.items.into_iter().map(|i| i.path).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["src", r"src\other", r"src\other\b.txt", r"src\other\c.txt"]
+        );
+        // What is no archive.
+        std::fs::write(t.0.join("bad.7z"), "nothing").unwrap();
+        let (out, s) = go(
+            What::Unpack,
+            &[t.0.join("bad.7z")],
+            Some(&t.0.join("bad")),
+            &[Answer::Skip],
+        );
+        assert!(matches!(s.asked[0], Question::Trouble(_)));
+        assert!(out.created.is_empty() && !t.0.join("bad").exists());
     }
 
     fn script(answers: &[Answer]) -> Script {

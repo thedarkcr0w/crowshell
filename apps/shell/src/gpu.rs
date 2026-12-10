@@ -59,6 +59,11 @@ impl Gpu {
         }
     }
 
+    /// Turns of its fan in a minute, where Windows knows them.
+    pub fn fan(&self) -> Option<u32> {
+        self.thermometer.as_ref()?.fan()
+    }
+
     /// All readings, if they are at hand in this process.
     pub fn sensors(&self) -> Option<Sensors> {
         self.nvml.as_ref().map(Nvml::sample)

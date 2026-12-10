@@ -29,14 +29,16 @@ $dest = Join-Path $env:LOCALAPPDATA 'Programs\CrowShell'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = 'CrowShell'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrowShell'
-$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notepad', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-agent', 'crowshell-scan', 'crowshell-magnifier', 'crowshell-osk', 'crowshell-charmap', 'crowshell-colors', 'crowshell-player', 'crowshell-saver', 'crowfetch'
+$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notes', 'crowshell-notepad', 'crowshell-write', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-snip', 'crowshell-print', 'crowshell-agent', 'crowshell-scan', 'crowshell-magnifier', 'crowshell-osk', 'crowshell-charmap', 'crowshell-colors', 'crowshell-player', 'crowshell-saver', 'crowfetch'
 $shortcuts = @(
     @{ Name = 'Files'; Exe = 'crowshell-files.exe'; Info = 'CrowShell Files' },
     @{ Name = 'Player'; Exe = 'crowshell-player.exe'; Info = 'CrowShell Player: music and films' },
     @{ Name = 'Photos'; Exe = 'crowshell-photos.exe'; Info = 'CrowShell Photos' },
     @{ Name = 'Terminal'; Exe = 'crowshell-terminal.exe'; Info = 'CrowShell Terminal' },
     @{ Name = 'Gadgets'; Exe = 'crowshell-gadgets.exe'; Args = '--gallery'; Info = 'CrowShell Gadgets' },
+    @{ Name = 'Sticky Notes'; Exe = 'crowshell-notes.exe'; Info = 'CrowShell Sticky Notes: colored paper to write on' },
     @{ Name = 'Notepad'; Exe = 'crowshell-notepad.exe'; Info = 'CrowShell Notepad' },
+    @{ Name = 'Write'; Exe = 'crowshell-write.exe'; Info = 'CrowShell Write: letters and other formatted text (.rtf)' },
     @{ Name = 'Calculator'; Exe = 'crowshell-calc.exe'; Info = 'CrowShell Calculator: standard, scientific, programmer, dates, units' },
     @{ Name = 'Paint'; Exe = 'crowshell-paint.exe'; Info = 'CrowShell Paint' },
     @{ Name = 'Games'; Exe = 'crowshell-games.exe'; Info = 'CrowShell Games: Solitaire, FreeCell, Spider, Minesweeper' },
@@ -102,6 +104,8 @@ if ($Uninstall) {
     if ($d -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($d, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 2 }
     $g = [CrowInstall]::FindWindowW('CrowShell.Gadgets', [NullString]::Value)
     if ($g -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($g, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+    $n = [CrowInstall]::FindWindowW('CrowShell.Notes', [NullString]::Value)
+    if ($n -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($n, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
     if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
     Write-Host 'CrowShell is uninstalled. The stock taskbar is back.'
     return
@@ -145,6 +149,11 @@ $gadgets = Join-Path $dest 'crowshell-gadgets.exe'
 if ((Test-Path $gadgets) -and (Get-FileHash $gadgets).Hash -ne (Get-FileHash (Join-Path $release 'crowshell-gadgets.exe')).Hash) {
     $g = [CrowInstall]::FindWindowW('CrowShell.Gadgets', [NullString]::Value)
     if ($g -ne [IntPtr]::Zero) { [void][CrowInstall]::PostMessageW($g, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+}
+# And the sticky notes, which save what is on them.
+$notes = Join-Path $dest 'crowshell-notes.exe'
+if ((Test-Path $notes) -and (Get-FileHash $notes).Hash -ne (Get-FileHash (Join-Path $release 'crowshell-notes.exe')).Hash) {
+    Start-Process $notes '--quit' -Wait
 }
 # Copies set aside by an earlier install, if nothing uses them any more.
 Get-ChildItem $dest -Filter '*.old-*' -File -ErrorAction SilentlyContinue |

@@ -126,6 +126,16 @@ def lines(d):
         rr(d, (354, y - 22, right, y + 22), 22, fill=(60, 120, 180, 255))
 
 
+def letter(d):
+    # A sheet with a large letter on it, and writing beside and below.
+    rr(d, (270, 220, 754, 804), 56, fill=WHITE)
+    ink = (44, 84, 190, 255)
+    line(d, [(354, 520), (438, 320), (522, 520)], 46, ink)
+    line(d, [(392, 462), (484, 462)], 38, ink)
+    for y, left, right in ((340, 580, 680), (430, 580, 680), (520, 580, 680), (620, 340, 680), (710, 340, 600)):
+        rr(d, (left, y - 20, right, y + 20), 20, fill=(120, 150, 200, 255))
+
+
 def keys(d):
     rr(d, (270, 210, 754, 814), 66, fill=WHITE)
     rr(d, (336, 276, 688, 396), 34, fill=(40, 60, 96, 255))
@@ -241,6 +251,37 @@ def dropper(d):
     d.polygon([(287, 631), (393, 737), (236, 788)], fill=WHITE)
 
 
+def snip(d):
+    # The corners of a frame around a lens: a part of the screen that is taken.
+    w = 74
+    for x, y, dx, dy in ((220, 260, 1, 1), (804, 260, -1, 1), (220, 764, 1, -1), (804, 764, -1, -1)):
+        for px, py in ((x, y + dy * 150), (x + dx * 150, y)):
+            d.line((x, y, px, py), fill=WHITE, width=w)
+            d.ellipse((px - w / 2, py - w / 2, px + w / 2, py + w / 2), fill=WHITE)
+        d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=WHITE)
+    d.ellipse((402, 402, 622, 622), fill=WHITE)
+
+
+def printer(d):
+    rr(d, (330, 220, 694, 440), 36, fill=WHITE)
+    rr(d, (210, 400, 814, 700), 70, fill=WHITE)
+    ink = (52, 70, 110, 255)
+    rr(d, (322, 560, 702, 820), 30, fill=ink)
+    rr(d, (350, 588, 674, 800), 18, fill=WHITE)
+    rr(d, (402, 640, 622, 676), 16, fill=ink)
+    rr(d, (402, 716, 560, 752), 16, fill=ink)
+    d.ellipse((704, 458, 756, 510), fill=ink)
+
+
+def sticky(d):
+    # A sheet with a corner that curls up, and writing on it.
+    d.polygon([(236, 230), (788, 230), (788, 640), (640, 788), (236, 788)], fill=WHITE)
+    d.polygon([(640, 788), (656, 656), (788, 640)], fill=(255, 226, 120, 255))
+    for i, right in enumerate((690, 690, 560)):
+        y = 356 + 104 * i
+        rr(d, (328, y - 24, right, y + 24), 24, fill=(214, 160, 20, 255))
+
+
 ICONS = {
     "crowshell": ((58, 70, 96), (18, 22, 34), crow),
     "files": ((255, 205, 92), (240, 150, 32), files),
@@ -252,7 +293,9 @@ ICONS = {
     "player": ((255, 168, 76), (226, 84, 40), play),
     "saver": ((46, 196, 182), (28, 58, 140), waves),
     "gadgets": ((255, 134, 150), (214, 52, 92), clock),
+    "notes": ((255, 222, 92), (244, 174, 28), sticky),
     "notepad": ((104, 196, 255), (34, 118, 214), lines),
+    "write": ((120, 150, 255), (52, 72, 204), letter),
     "calc": ((92, 108, 146), (36, 46, 74), keys),
     "paint": ((255, 150, 94), (222, 62, 122), brush),
     "games": ((66, 190, 112), (12, 112, 66), cards),
@@ -262,6 +305,8 @@ ICONS = {
     "charmap": ((178, 130, 250), (106, 58, 200), omega),
     "colors": ((255, 120, 190), (112, 74, 226), dropper),
     "recorder": ((255, 112, 104), (200, 34, 54), microphone),
+    "snip": ((120, 220, 130), (24, 138, 110), snip),
+    "print": ((138, 168, 226), (58, 84, 158), printer),
     "scan": ((94, 214, 214), (20, 128, 152), scanner),
     "agent": ((96, 208, 255), (36, 104, 214), speech),
 }

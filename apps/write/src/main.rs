@@ -1,0 +1,1824 @@
+//! CrowShell Write: what WordPad was for. Letters and other short texts, with fonts, sizes,
+//! colors, alignment and lists, in .rtf files (and plain .txt ones).
+//!
+//! What a file has that Write does not keep (pictures, tables) is told before it is saved
+//! over.
+//!
+//! Keys: Ctrl+B/I/U bold, italic, underline; Ctrl+L/E/R/J alignment; Ctrl+Shift+L a list;
+//! Ctrl+Shift+, and . the size; Ctrl+F find, F3 next; Ctrl+N/O/S, Shift+S; Ctrl+Z/Y;
+//! Ctrl+Shift+V pastes only the text; Ctrl+wheel zooms.
+//!
+//! ```text
+//! crowshell-write [file.rtf]
+//! crowshell-write --snapshot out.png [file]    # CROWSHELL_SNAPSHOT_DEMO=1 writes something
+//! ```
+//!
+//! Known gaps: no pictures, tables or page breaks; a first line's indent is kept but not shown;
+//! no .docx.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![forbid(unsafe_code)]
+
+mod file;
+mod model;
+mod page;
+mod rtf;
+mod sheets;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use crow_render::{Backend, Color, Rect, Renderer};
+use crow_theme::window::BORDER;
+use crow_theme::{ACCENT, AMBER, FAINT, MUTED, TEXT};
+use crow_ui::app::field::Field;
+use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, Ui};
+use crow_ui::menu::Entry;
+use crow_win32::cursor::Cursor;
+use crow_win32::files::Known;
+use crow_win32::msg::*;
+use crow_win32::{console, dpi};
+
+use file::{Format, Loaded};
+use model::{Align, Doc, How, List, Pos, Rgb, STEP};
+use page::Page;
+
+const CLASS: &str = "CrowShell.Write";
+const SIZE: (f32, f32) = (980.0, 760.0);
+const TITLE_H: f32 = 42.0;
+const TOOLS_H: f32 = 44.0;
+const STATUS_H: f32 = 30.0;
+
+const FILE: Id = (1, 0);
+const DO: u16 = 2;
+const PAPER: Id = (3, 0);
+const SCROLL: Id = (4, 0);
+const FONT: Id = (5, 0);
+const POINTS: Id = (6, 0);
+const ALIGN: u16 = 7;
+const COLOR: u16 = 8;
+const CARD: Id = (9, 0);
+const ASK: u16 = 10;
+const FIND: Id = (11, 0);
+const FIND_BTN: u16 = 12;
+const ZOOM: Id = (13, 0);
+
+const C_NEW: usize = 1;
+const C_OPEN: usize = 2;
+const C_SAVE: usize = 3;
+const C_SAVE_AS: usize = 4;
+const C_EXIT: usize = 5;
+const C_PRINT: usize = 6;
+const C_UNDO: usize = 10;
+const C_REDO: usize = 11;
+const C_CUT: usize = 12;
+const C_COPY: usize = 13;
+const C_PASTE: usize = 14;
+const C_PASTE_TEXT: usize = 15;
+const C_ALL: usize = 16;
+const C_DELETE: usize = 17;
+const C_FIND: usize = 18;
+const C_BOLD: usize = 20;
+const C_ITALIC: usize = 21;
+const C_UNDERLINE: usize = 22;
+const C_STRIKE: usize = 23;
+const C_BULLETS: usize = 24;
+const C_NUMBERS: usize = 25;
+const C_LESS: usize = 26;
+const C_MORE: usize = 27;
+const C_COLOR: usize = 28;
+const C_BACK: usize = 29;
+const C_LARGER: usize = 30;
+const C_SMALLER: usize = 31;
+const C_SPACING: usize = 40;
+const C_FONT: usize = 100;
+const C_POINTS: usize = 200;
+const C_RECENT: usize = 300;
+
+const T_BLINK: usize = 1;
+const T_NOTE: usize = 2;
+const T_DRAG: usize = 3;
+const BLINK_MS: u32 = 530;
+const BLINKS: u32 = 12;
+
+const POINT_SIZES: [u16; 16] = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 36, 48, 60, 72];
+const SPACINGS: [u16; 4] = [100, 115, 150, 200];
+
+/// The fonts offered, as far as they are there.
+const FONTS: [&str; 24] = [
+    "Aptos",
+    "Arial",
+    "Bahnschrift",
+    "Calibri",
+    "Cambria",
+    "Candara",
+    "Cascadia Mono",
+    "Century Gothic",
+    "Comic Sans MS",
+    "Consolas",
+    "Constantia",
+    "Corbel",
+    "Courier New",
+    "Franklin Gothic Medium",
+    "Garamond",
+    "Georgia",
+    "Impact",
+    "Ink Free",
+    "Palatino Linotype",
+    "Segoe Print",
+    "Segoe UI",
+    "Tahoma",
+    "Times New Roman",
+    "Verdana",
+];
+
+const COLORS: [Rgb; 20] = [
+    [0, 0, 0],
+    [89, 89, 89],
+    [127, 127, 127],
+    [192, 0, 0],
+    [255, 0, 0],
+    [255, 127, 39],
+    [255, 192, 0],
+    [0, 130, 60],
+    [0, 112, 192],
+    [112, 48, 160],
+    [255, 255, 255],
+    [217, 217, 217],
+    [255, 204, 204],
+    [255, 224, 178],
+    [255, 255, 0],
+    [204, 255, 153],
+    [153, 255, 255],
+    [189, 215, 255],
+    [225, 190, 255],
+    [255, 190, 230],
+];
+
+/// What is done once unsaved changes are dealt with.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Then {
+    Close,
+    New,
+    Choose,
+    Open(PathBuf),
+}
+
+/// A question over the window.
+enum Ask {
+    Unsaved(Then),
+    /// Saving it takes something from the file.
+    Lossy(PathBuf, String),
+}
+
+enum Done {
+    Loaded(PathBuf, Result<Loaded, String>),
+    Chosen(PathBuf),
+    SaveTo(Option<PathBuf>),
+    Saved(PathBuf, u64, Result<(), String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drag {
+    None,
+    /// Selecting, from the word (or paragraph) it began with.
+    Select(Pos, Pos),
+    Scroll(f32),
+    Field,
+}
+
+/// What colors are chosen for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Colors {
+    None,
+    Letters,
+    Behind,
+}
+
+struct Write {
+    doc: Doc,
+    page: Page,
+    path: Option<PathBuf>,
+    format: Format,
+    /// What the file has that is not kept.
+    lost: Vec<&'static str>,
+    /// The user knows.
+    told: bool,
+    dir: Option<PathBuf>,
+    recent: Vec<PathBuf>,
+    opening: Option<PathBuf>,
+    fonts: Vec<String>,
+    drag: Drag,
+    goal: Option<f32>,
+    colors: Colors,
+    ask: Option<Ask>,
+    then: Option<Then>,
+    find: Option<Field>,
+    missing: bool,
+    focused: bool,
+    caret_on: bool,
+    blink: u32,
+    busy: bool,
+    note: Option<(String, bool)>,
+    done: (Sender<Done>, Receiver<Done>),
+    thumb: Rect,
+    title: String,
+    /// It was closed as the user wished.
+    closed: bool,
+}
+
+fn item(id: usize, glyph: char, label: &str) -> Entry {
+    Entry::Item {
+        id,
+        glyph,
+        label: label.into(),
+        danger: false,
+    }
+}
+
+fn choice(id: usize, label: &str, checked: bool) -> Entry {
+    Entry::Rich {
+        id,
+        glyph: ' ',
+        picture: None,
+        label: label.into(),
+        checked,
+        enabled: true,
+    }
+}
+
+impl Write {
+    fn new(r: &Renderer, dir: Option<PathBuf>, opening: Option<PathBuf>) -> Self {
+        let there = r.font_families().unwrap_or_default();
+        let fonts = FONTS
+            .iter()
+            .filter(|f| there.iter().any(|t| t.0.eq_ignore_ascii_case(f)))
+            .map(|f| (*f).to_string())
+            .collect();
+        let kept = dir.as_deref().map(file::kept).unwrap_or_default();
+        let mut page = Page::new();
+        page.zoom = kept.zoom;
+        Self {
+            doc: Doc::default(),
+            page,
+            path: None,
+            format: Format::Rtf,
+            lost: Vec::new(),
+            told: false,
+            dir,
+            recent: kept.recent,
+            opening,
+            fonts,
+            drag: Drag::None,
+            goal: None,
+            colors: Colors::None,
+            ask: None,
+            then: None,
+            find: None,
+            missing: false,
+            focused: true,
+            caret_on: true,
+            blink: 0,
+            busy: false,
+            note: None,
+            done: channel(),
+            thumb: Rect::default(),
+            title: String::new(),
+            closed: false,
+        }
+    }
+
+    fn say(&mut self, cx: &Cx<'_>, text: impl Into<String>, bad: bool) {
+        self.note = Some((text.into(), bad));
+        cx.timer(T_NOTE, if bad { 9000 } else { 3000 });
+    }
+
+    fn name(&self) -> String {
+        match &self.path {
+            Some(p) => p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            None => "Untitled".into(),
+        }
+    }
+
+    fn retitle(&mut self, cx: &Cx<'_>) {
+        let mark = if self.doc.dirty() { "• " } else { "" };
+        let t = format!("{mark}{} - Write", self.name());
+        if t != self.title {
+            cx.title(&t);
+            self.title = t;
+        }
+    }
+
+    // --- Files ---
+
+    /// Does something that this document would be gone by, after asking.
+    fn first_save(&mut self, cx: &mut Cx<'_>, then: Then) {
+        if self.doc.dirty() {
+            self.ask = Some(Ask::Unsaved(then));
+        } else {
+            self.go_on(cx, then);
+        }
+    }
+
+    fn go_on(&mut self, cx: &mut Cx<'_>, then: Then) {
+        match then {
+            Then::Close => {
+                self.closed = true;
+                cx.close();
+            }
+            Then::New => self.become_(Doc::default(), None, Format::Rtf, Vec::new()),
+            Then::Choose => self.ask_open(cx),
+            Then::Open(p) => self.open(cx, p),
+        }
+        self.retitle(cx);
+    }
+
+    fn become_(
+        &mut self,
+        doc: Doc,
+        path: Option<PathBuf>,
+        format: Format,
+        lost: Vec<&'static str>,
+    ) {
+        self.doc = doc;
+        self.path = path;
+        self.format = format;
+        self.lost = lost;
+        self.told = false;
+        self.page.scroll = 0.0;
+        self.goal = None;
+    }
+
+    fn open(&mut self, cx: &mut Cx<'_>, path: PathBuf) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        self.busy = true;
+        cx.work(&self.done.0, move || {
+            let r = file::load(&path);
+            Some(Done::Loaded(path, r))
+        });
+        if cx.win.is_none() {
+            self.ready(cx);
+        }
+    }
+
+    fn ask_open(&self, cx: &Cx<'_>) {
+        let owner = cx.win.map(|w| w.hwnd());
+        let folder = self.folder();
+        cx.work(&self.done.0, move || {
+            let kinds = [("Rich text and text", "*.rtf;*.txt"), ("All files", "*.*")];
+            let f = crow_win32::pick::open(owner, &kinds, folder.as_deref(), false);
+            f.into_iter().next().map(Done::Chosen)
+        });
+    }
+
+    fn folder(&self) -> Option<PathBuf> {
+        match &self.path {
+            Some(p) => p.parent().map(Path::to_path_buf),
+            None => crow_win32::files::known_folder(Known::Documents).map(PathBuf::from),
+        }
+    }
+
+    fn ask_where(&self, cx: &Cx<'_>) {
+        let owner = cx.win.map(|w| w.hwnd());
+        let folder = self.folder();
+        let name = match &self.path {
+            Some(p) => p.file_name().unwrap_or_default().to_string_lossy().into(),
+            None => file::suggestion(&self.doc),
+        };
+        cx.work(&self.done.0, move || {
+            let kinds = [("Rich text", "*.rtf"), ("Text", "*.txt")];
+            let p = crow_win32::pick::save(owner, &kinds, folder.as_deref(), &name, "rtf");
+            Some(Done::SaveTo(p))
+        });
+    }
+
+    fn save(&mut self, cx: &mut Cx<'_>) {
+        match self.path.clone() {
+            Some(p) => self.save_to(cx, p, false),
+            None => self.ask_where(cx),
+        }
+    }
+
+    fn save_to(&mut self, cx: &mut Cx<'_>, path: PathBuf, sure: bool) {
+        let same = self.path.as_deref() == Some(&path);
+        let format = match file::is_text(&path) {
+            false => Format::Rtf,
+            true if same => self.format,
+            true => Format::Utf8 { lf: false },
+        };
+        if !sure {
+            let gone = if format != Format::Rtf && !self.doc.plain() {
+                Some("A text file has no fonts, sizes, colors or lists. Only the text would be saved.".into())
+            } else if same && !self.told && !self.lost.is_empty() {
+                Some(format!(
+                    "This file has things Write does not keep: {}. They would be gone from it.",
+                    self.lost.join(", ")
+                ))
+            } else {
+                None
+            };
+            if let Some(text) = gone {
+                self.ask = Some(Ask::Lossy(path, text));
+                return;
+            }
+        }
+        let version = self.doc.version();
+        let bytes = file::bytes(&self.doc, format);
+        self.format = format;
+        self.busy = true;
+        cx.work(&self.done.0, move || {
+            let r = file::save(&path, &bytes);
+            Some(Done::Saved(path, version, r))
+        });
+    }
+
+    fn remember(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(10);
+        self.keep();
+    }
+
+    fn keep(&self) {
+        if let Some(dir) = &self.dir {
+            file::keep(dir, &self.recent, self.page.zoom);
+        }
+    }
+
+    fn ready(&mut self, cx: &mut Cx<'_>) {
+        while let Ok(done) = self.done.1.try_recv() {
+            match done {
+                Done::Loaded(path, r) => {
+                    self.busy = false;
+                    match r {
+                        Ok(l) => {
+                            if !l.lost.is_empty() {
+                                let what = l.lost.join(", ");
+                                self.say(cx, format!("Not shown: {what}"), true);
+                            }
+                            self.become_(Doc::of(l.paras), Some(path.clone()), l.format, l.lost);
+                            self.remember(&path);
+                        }
+                        Err(e) => {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            self.say(cx, format!("{name}: {e}"), true);
+                        }
+                    }
+                }
+                Done::Chosen(p) => self.open(cx, p),
+                Done::SaveTo(Some(p)) => self.save_to(cx, p, false),
+                Done::SaveTo(None) => self.then = None,
+                Done::Saved(path, version, Ok(())) => {
+                    self.busy = false;
+                    self.doc.saved(version);
+                    // What was not kept is gone now, or another file has it.
+                    self.lost.clear();
+                    self.path = Some(path.clone());
+                    self.remember(&path);
+                    self.say(cx, "Saved", false);
+                    if let Some(t) = self.then.take() {
+                        self.go_on(cx, t);
+                    }
+                }
+                Done::Saved(_, _, Err(e)) => {
+                    self.busy = false;
+                    self.then = None;
+                    self.say(cx, format!("Not saved: {e}"), true);
+                }
+            }
+        }
+        self.retitle(cx);
+    }
+
+    // --- Editing ---
+
+    /// After the text or the caret changed.
+    fn moved(&mut self, cx: &mut Cx<'_>) {
+        self.page.settle(cx.r, &self.doc);
+        self.page.reveal(&self.doc);
+        self.goal = None;
+        self.wake(cx);
+        self.retitle(cx);
+    }
+
+    fn wake(&mut self, cx: &Cx<'_>) {
+        self.caret_on = true;
+        self.blink = 0;
+        if self.focused {
+            cx.timer(T_BLINK, BLINK_MS);
+        }
+    }
+
+    fn copy(&mut self, cx: &mut Cx<'_>) -> bool {
+        if !self.doc.selected() {
+            return false;
+        }
+        let Some(win) = cx.win else { return false };
+        let sel = self.doc.selection();
+        let text = self.doc.text(sel);
+        let rtf = rtf::write(&self.doc.parts(sel));
+        let ok = crow_win32::clipboard::set_rich(win, &text, &rtf).is_ok();
+        if !ok {
+            self.say(cx, "The clipboard is in use by another program", true);
+        }
+        ok
+    }
+
+    fn paste(&mut self, cx: &mut Cx<'_>, plain: bool) {
+        let Some(win) = cx.win else { return };
+        if !plain
+            && let Some(b) = crow_win32::clipboard::get_rich(win)
+            && let Some(r) = rtf::read(&b)
+            && r.paras.iter().any(|p| !p.text.is_empty())
+        {
+            self.doc.insert_paras(&r.paras);
+            if !r.lost.is_empty() {
+                self.say(cx, format!("Not pasted: {}", r.lost.join(", ")), false);
+            }
+        } else if let Some(t) = crow_win32::clipboard::get_text(win) {
+            let t = t.replace("\r\n", "\n").replace('\r', "\n");
+            self.doc.insert(&t, How::Other);
+        }
+        self.moved(cx);
+    }
+
+    /// A caret key.
+    fn caret_key(&mut self, cx: &mut Cx<'_>, vk: u16) -> bool {
+        let (ctrl, shift) = (cx.mods.ctrl, cx.mods.shift);
+        let d = &self.doc;
+        let at = d.caret;
+        let (a, b) = d.selection();
+        self.page.settle(cx.r, d);
+        let page = self.page.area.h - 60.0;
+        let mut goal = None;
+        let mut row = |down: bool, by: f32| {
+            let c = self.page.caret(d, at);
+            let x = self.goal.or(c.map(|c| c.x)).unwrap_or(0.0);
+            goal = Some(x);
+            self.page.row(d, at, x, down, by)
+        };
+        let to = match vk {
+            k if k == VK_LEFT.0 && a != b && !shift && !ctrl => a,
+            k if k == VK_RIGHT.0 && a != b && !shift && !ctrl => b,
+            k if k == VK_LEFT.0 && ctrl => d.word(at, false),
+            k if k == VK_RIGHT.0 && ctrl => d.word(at, true),
+            k if k == VK_LEFT.0 => d.left(at),
+            k if k == VK_RIGHT.0 => d.right(at),
+            k if k == VK_UP.0 => row(false, 0.0),
+            k if k == VK_DOWN.0 => row(true, 0.0),
+            k if k == VK_PRIOR.0 => row(false, page),
+            k if k == VK_NEXT.0 => row(true, page),
+            k if k == VK_HOME.0 && ctrl => Pos::default(),
+            k if k == VK_END.0 && ctrl => d.end(),
+            k if k == VK_HOME.0 => self.page.row_ends(d, at).0,
+            k if k == VK_END.0 => self.page.row_ends(d, at).1,
+            _ => return false,
+        };
+        self.doc.go(to, shift);
+        self.moved(cx);
+        self.goal = goal;
+        true
+    }
+
+    fn zoom(&mut self, cx: &Cx<'_>, z: f32) {
+        self.page.zoom = (z * 20.0).round().clamp(8.0, 60.0) / 20.0;
+        self.page.settle(cx.r, &self.doc);
+        self.keep();
+    }
+
+    fn set_points(&mut self, half: u16) {
+        let half = half.clamp(2, 800);
+        self.doc.restyle(|s| s.size = half);
+    }
+
+    fn command(&mut self, cx: &mut Cx<'_>, c: usize) {
+        match c {
+            C_NEW => self.first_save(cx, Then::New),
+            C_OPEN => self.first_save(cx, Then::Choose),
+            C_SAVE => self.save(cx),
+            C_SAVE_AS => self.ask_where(cx),
+            C_PRINT => {
+                if let Err(e) = print_page(&self.doc, &self.name()) {
+                    eprintln!("print: {e}");
+                }
+                return;
+            }
+            C_EXIT => cx.close(),
+            C_UNDO => self.doc.undo(),
+            C_REDO => self.doc.redo(),
+            C_COPY => {
+                self.copy(cx);
+                return;
+            }
+            C_CUT => {
+                if self.copy(cx) {
+                    self.doc.erase(self.doc.caret, How::Other);
+                }
+            }
+            C_PASTE => return self.paste(cx, false),
+            C_PASTE_TEXT => return self.paste(cx, true),
+            C_DELETE => self.doc.erase(self.doc.caret, How::Other),
+            C_ALL => {
+                self.doc.select_all();
+                return;
+            }
+            C_FIND => {
+                let sel = self.doc.selection();
+                let word = self.doc.text(sel);
+                let mut f = Field::default();
+                if sel.0.p == sel.1.p && word.len() < 100 {
+                    f.set(&word);
+                }
+                self.find = Some(f);
+                self.missing = false;
+                return;
+            }
+            C_BOLD => {
+                let on = !self.doc.style().bold;
+                self.doc.restyle(|s| s.bold = on);
+            }
+            C_ITALIC => {
+                let on = !self.doc.style().italic;
+                self.doc.restyle(|s| s.italic = on);
+            }
+            C_UNDERLINE => {
+                let on = !self.doc.style().underline;
+                self.doc.restyle(|s| s.underline = on);
+            }
+            C_STRIKE => {
+                let on = !self.doc.style().strike;
+                self.doc.restyle(|s| s.strike = on);
+            }
+            C_BULLETS => self.doc.list(List::Bullet),
+            C_NUMBERS => self.doc.list(List::Number),
+            C_LESS => self
+                .doc
+                .restyle_paras(|l| l.indent = (l.indent - STEP).max(0)),
+            C_MORE => self
+                .doc
+                .restyle_paras(|l| l.indent = (l.indent + STEP).min(10 * STEP)),
+            C_COLOR | C_BACK => {
+                let what = if c == C_COLOR {
+                    Colors::Letters
+                } else {
+                    Colors::Behind
+                };
+                self.colors = if self.colors == what {
+                    Colors::None
+                } else {
+                    what
+                };
+                return;
+            }
+            C_LARGER | C_SMALLER => {
+                let now = self.doc.style().size;
+                let all = POINT_SIZES.map(|p| p * 2);
+                let to = if c == C_LARGER {
+                    all.into_iter().find(|p| *p > now).unwrap_or(now + 20)
+                } else {
+                    let down = all.into_iter().rev().find(|p| *p < now);
+                    down.unwrap_or(now.saturating_sub(2).max(2))
+                };
+                self.set_points(to);
+            }
+            c if c >= C_RECENT => {
+                if let Some(p) = self.recent.get(c - C_RECENT).cloned() {
+                    self.first_save(cx, Then::Open(p));
+                }
+                return;
+            }
+            c if c >= C_POINTS => {
+                if let Some(p) = POINT_SIZES.get(c - C_POINTS) {
+                    self.set_points(p * 2);
+                }
+            }
+            c if c >= C_FONT => {
+                if let Some(f) = self.fonts.get(c - C_FONT) {
+                    let f: std::sync::Arc<str> = f.as_str().into();
+                    self.doc.restyle(|s| s.font = f.clone());
+                }
+            }
+            c if (C_SPACING..C_SPACING + SPACINGS.len()).contains(&c) => {
+                let to = SPACINGS[c - C_SPACING];
+                self.doc.restyle_paras(|l| l.spacing = to);
+            }
+            _ => return,
+        }
+        self.moved(cx);
+    }
+
+    fn seek(&mut self, cx: &mut Cx<'_>, back: bool) {
+        let Some(f) = &self.find else { return };
+        let (a, b) = self.doc.selection();
+        let from = if back { a } else { b };
+        match self.doc.find(&f.text, from, back) {
+            Some((a, b)) => {
+                self.doc.go(a, false);
+                self.doc.go(b, true);
+                self.missing = false;
+                self.moved(cx);
+            }
+            None => self.missing = !f.text.is_empty(),
+        }
+    }
+
+    // --- Drawing ---
+
+    fn draw_title(&self, ui: &mut Ui<'_, '_>) {
+        let st = ui.st;
+        let file = Rect::new(8.0, 6.0, 66.0, 30.0);
+        let c = ui.plate(file, 7.0, FILE, Kind::Flat(false));
+        let g = Rect::new(file.x + 8.0, file.y, 18.0, file.h);
+        ui.glyph('\u{E700}', &st.glyph, g, c);
+        let t = Rect::new(file.x + 32.0, file.y, 30.0, file.h);
+        ui.text("File", &st.body, t, c);
+        let mut x = 80.0;
+        for (id, glyph, on) in [
+            (C_SAVE, '\u{E74E}', true),
+            (C_UNDO, '\u{E7A7}', self.doc.can_undo()),
+            (C_REDO, '\u{E7A6}', self.doc.can_redo()),
+        ] {
+            let r = Rect::new(x, 6.0, 32.0, 30.0);
+            if on {
+                ui.icon(r, glyph, (DO, id), Kind::Flat(false));
+            } else {
+                ui.glyph(glyph, &st.glyph, r, FAINT);
+            }
+            x += 34.0;
+        }
+        let name = if self.doc.dirty() {
+            format!("• {}", self.name())
+        } else {
+            self.name()
+        };
+        let w = ui.size().0 - crow_ui::caption::WIDTH - x - 20.0;
+        let t = Rect::new(x + 10.0, 6.0, w.max(0.0), 30.0);
+        ui.text(&name, &st.body, t, MUTED);
+    }
+
+    fn draw_tools(&self, ui: &mut Ui<'_, '_>) {
+        let st = ui.st;
+        let style = self.doc.style();
+        let look = self.doc.look();
+        let y = TITLE_H + 5.0;
+        let h = 33.0;
+        let mut x = 10.0;
+        let drop = |ui: &mut Ui<'_, '_>, x: f32, w: f32, id: Id, text: &str| {
+            let r = Rect::new(x, y, w, h);
+            let c = ui.plate(r, 7.0, id, Kind::Normal);
+            let t = Rect::new(r.x + 10.0, r.y, r.w - 32.0, r.h);
+            ui.text(text, &st.body, t, c);
+            let g = Rect::new(r.right() - 24.0, r.y, 18.0, r.h);
+            ui.glyph('\u{E70D}', &st.glyph_small, g, MUTED);
+        };
+        drop(ui, x, 168.0, FONT, &style.font);
+        x += 174.0;
+        let pts = if style.size.is_multiple_of(2) {
+            format!("{}", style.size / 2)
+        } else {
+            format!("{}.5", style.size / 2)
+        };
+        drop(ui, x, 66.0, POINTS, &pts);
+        x += 66.0;
+        let gap = |ui: &mut Ui<'_, '_>, x: &mut f32| {
+            let l = *x + 7.5;
+            let color = Color::rgba(255, 255, 255, 0.08);
+            ui.c.line((l, y + 4.0), (l, y + h - 4.0), color, 1.0);
+            *x += 15.0;
+        };
+        gap(ui, &mut x);
+        for (c, glyph, on) in [
+            (C_BOLD, '\u{E8DD}', style.bold),
+            (C_ITALIC, '\u{E8DB}', style.italic),
+            (C_UNDERLINE, '\u{E8DC}', style.underline),
+            (C_STRIKE, '\u{EDE0}', style.strike),
+        ] {
+            let r = Rect::new(x, y, h, h);
+            ui.icon(r, glyph, (DO, c), Kind::Flat(on));
+            x += 35.0;
+        }
+        for (c, glyph, color, on) in [
+            (
+                C_COLOR,
+                '\u{E8D3}',
+                style.color.map_or(TEXT, page::rgb),
+                self.colors == Colors::Letters,
+            ),
+            (
+                C_BACK,
+                '\u{E7E6}',
+                style.back.map_or(FAINT, page::rgb),
+                self.colors == Colors::Behind,
+            ),
+        ] {
+            let r = Rect::new(x, y, h, h);
+            ui.icon(r, glyph, (DO, c), Kind::Flat(on));
+            let bar = Rect::new(r.x + 8.0, r.bottom() - 6.0, r.w - 16.0, 3.0);
+            ui.c.fill_round_rect(bar, 1.5, color);
+            x += 35.0;
+        }
+        gap(ui, &mut x);
+        for (i, a) in [Align::Left, Align::Center, Align::Right, Align::Justify]
+            .into_iter()
+            .enumerate()
+        {
+            let r = Rect::new(x, y, h, h);
+            let c = ui.plate(r, 7.0, (ALIGN, i), Kind::Flat(look.align == a));
+            for k in 0..4 {
+                let w = if k % 2 == 0 || a == Align::Justify {
+                    15.0
+                } else {
+                    9.0
+                };
+                let lx = r.x
+                    + match a {
+                        Align::Center => (r.w - w) / 2.0,
+                        Align::Right => 24.0 - w,
+                        _ => 9.0,
+                    };
+                let ly = r.y + 10.0 + k as f32 * 4.0;
+                ui.c.fill_rect(Rect::new(lx, ly, w, 1.4), c);
+            }
+            x += 35.0;
+        }
+        gap(ui, &mut x);
+        for (c, on) in [
+            (C_BULLETS, look.list == List::Bullet),
+            (C_NUMBERS, look.list == List::Number),
+        ] {
+            let r = Rect::new(x, y, h, h);
+            if c == C_BULLETS {
+                ui.icon(r, '\u{E8FD}', (DO, c), Kind::Flat(on));
+            } else {
+                let color = ui.plate(r, 7.0, (DO, c), Kind::Flat(on));
+                for k in 0..3 {
+                    let ly = r.y + 10.0 + k as f32 * 6.0;
+                    ui.c.fill_rect(Rect::new(r.x + 15.0, ly, 10.0, 1.4), color);
+                    let n = Rect::new(r.x + 6.0, ly - 4.0, 6.0, 9.0);
+                    let digit = char::from(b'1' + k as u8).to_string();
+                    ui.c.scaled((n.x, n.y), (0.6, 0.6), |c| {
+                        let r = Rect::new(n.x, n.y, 10.0, 15.0);
+                        c.text(&app::utf16(&digit), &st.small_c, r, color);
+                    });
+                }
+            }
+            x += 35.0;
+        }
+        for (c, left) in [(C_LESS, true), (C_MORE, false)] {
+            let r = Rect::new(x, y, h, h);
+            let color = ui.plate(r, 7.0, (DO, c), Kind::Flat(false));
+            for k in 0..4 {
+                let ly = r.y + 10.0 + k as f32 * 4.0;
+                let (lx, w) = match k {
+                    1 | 2 => (r.x + 16.0, 8.0),
+                    _ => (r.x + 9.0, 15.0),
+                };
+                ui.c.fill_rect(Rect::new(lx, ly, w, 1.4), color);
+            }
+            let (m, t) = (r.y + r.h / 2.0, 2.6);
+            let (p, q) = if left {
+                (r.x + 9.0, r.x + 13.0)
+            } else {
+                (r.x + 13.0, r.x + 9.0)
+            };
+            ui.c.fill_polygon(&[(p, m), (q, m - t), (q, m + t)], color);
+            x += 35.0;
+        }
+    }
+
+    /// The colors to choose from.
+    fn draw_colors(&self, ui: &mut Ui<'_, '_>) {
+        if self.colors == Colors::None {
+            return;
+        }
+        let st = ui.st;
+        let letters = self.colors == Colors::Letters;
+        let x = if letters { 405.0 } else { 440.0 };
+        let r = Rect::new(x, TITLE_H + TOOLS_H, 10.0 * 27.0 + 21.0, 118.0);
+        ui.c.shadow(r, 12.0, 6.0, 24.0, Color::rgba(0, 0, 0, 0.5));
+        ui.c.fill_round_rect(r, 12.0, Color::rgba(38, 38, 44, 0.99));
+        ui.c.stroke_round_rect(r.inset(0.5, 0.5), 11.5, BORDER, 1.0);
+        ui.hit(r, CARD);
+        let b = Rect::new(r.x + 12.0, r.y + 12.0, r.w - 24.0, 32.0);
+        let label = if letters { "Automatic" } else { "None" };
+        let c = ui.plate(b, 7.0, (COLOR, COLORS.len()), Kind::Normal);
+        ui.text(label, &st.body_c, b, c);
+        for (i, color) in COLORS.into_iter().enumerate() {
+            let at = Rect::new(
+                r.x + 12.0 + (i % 10) as f32 * 27.0,
+                r.y + 54.0 + (i / 10) as f32 * 28.0,
+                23.0,
+                23.0,
+            );
+            ui.c.fill_round_rect(at, 5.0, page::rgb(color));
+            let a = if ui.hot((COLOR, i)) { 0.9 } else { 0.16 };
+            let edge = Color::rgba(255, 255, 255, a);
+            ui.c.stroke_round_rect(at.inset(0.5, 0.5), 4.5, edge, 1.0);
+            ui.hit(at.inset(-2.0, -2.0), (COLOR, i));
+        }
+    }
+
+    fn draw_find(&mut self, ui: &mut Ui<'_, '_>) {
+        let Some(f) = &mut self.find else { return };
+        let st = ui.st;
+        let w = ui.size().0;
+        let r = Rect::new(w - 402.0, TITLE_H + TOOLS_H + 10.0, 372.0, 46.0);
+        ui.c.shadow(r, 10.0, 4.0, 18.0, Color::rgba(0, 0, 0, 0.45));
+        ui.c.fill_round_rect(r, 10.0, Color::rgba(38, 38, 44, 0.99));
+        ui.c.stroke_round_rect(r.inset(0.5, 0.5), 9.5, BORDER, 1.0);
+        ui.hit(r, CARD);
+        let at = Rect::new(r.x + 8.0, r.y + 7.0, 248.0, 32.0);
+        f.draw(ui, at, FIND, true, "Find");
+        if self.missing {
+            let t = Rect::new(at.right() - 78.0, at.y, 72.0, at.h);
+            ui.text("Not found", &st.small_r, t, AMBER);
+        }
+        for (i, g) in ['\u{E70E}', '\u{E70D}', '\u{E711}'].into_iter().enumerate() {
+            let b = Rect::new(r.x + 262.0 + i as f32 * 35.0, r.y + 7.0, 32.0, 32.0);
+            ui.icon(b, g, (FIND_BTN, i), Kind::Flat(false));
+        }
+    }
+
+    fn draw_status(&self, ui: &mut Ui<'_, '_>) {
+        let st = ui.st;
+        let (w, h) = ui.size();
+        let y = h - STATUS_H;
+        let z = Rect::new(w - 72.0, y + 3.0, 60.0, STATUS_H - 6.0);
+        let c = ui.plate(z, 6.0, ZOOM, Kind::Flat(false));
+        ui.text(
+            &format!("{:.0}%", self.page.zoom * 100.0),
+            &st.small_c,
+            z,
+            c,
+        );
+        let t = Rect::new(16.0, y, w - 240.0, STATUS_H);
+        match &self.note {
+            Some((n, bad)) => {
+                let color = if *bad { AMBER } else { ACCENT };
+                ui.text(n, &st.small, t, color);
+            }
+            None => {
+                let (words, chars) = self.doc.count();
+                let s = |n: usize| if n == 1 { "" } else { "s" };
+                let text = format!("{words} word{}, {chars} character{}", s(words), s(chars));
+                ui.text(&text, &st.small, t, MUTED);
+            }
+        }
+        let kind = match self.format {
+            Format::Rtf => "Rich text",
+            _ => "Text",
+        };
+        let k = Rect::new(w - 190.0, y, 108.0, STATUS_H);
+        ui.text(kind, &st.small_r, k, MUTED);
+    }
+
+    // --- Input ---
+
+    fn click(&mut self, cx: &mut Cx<'_>, id: Id) {
+        match id {
+            (DO, c) => self.command(cx, c),
+            (ALIGN, i) => {
+                let a = [Align::Left, Align::Center, Align::Right, Align::Justify][i];
+                self.doc.restyle_paras(|l| l.align = a);
+                self.moved(cx);
+            }
+            (COLOR, i) => {
+                let c = COLORS.get(i).copied();
+                match self.colors {
+                    Colors::Letters => self.doc.restyle(|s| s.color = c),
+                    _ => self.doc.restyle(|s| s.back = c),
+                }
+                self.colors = Colors::None;
+                self.moved(cx);
+            }
+            (FIND_BTN, 0) => self.seek(cx, true),
+            (FIND_BTN, 1) => self.seek(cx, false),
+            (FIND_BTN, _) => self.find = None,
+            ZOOM => self.zoom(cx, 1.0),
+            (ASK, b) => match (self.ask.take(), b) {
+                (Some(Ask::Unsaved(then)), 0) => {
+                    self.then = Some(then);
+                    self.save(cx);
+                }
+                (Some(Ask::Unsaved(then)), 1) => self.go_on(cx, then),
+                (Some(Ask::Lossy(path, _)), 0) => {
+                    self.told = true;
+                    self.save_to(cx, path, true);
+                }
+                (Some(Ask::Lossy(..)), 1) => self.ask_where(cx),
+                _ => self.then = None,
+            },
+            _ => {}
+        }
+    }
+
+    fn file_menu(&self, cx: &mut Cx<'_>) {
+        let mut v = vec![
+            item(C_NEW, '\u{E710}', "New\tCtrl+N"),
+            item(C_OPEN, '\u{E8E5}', "Open…\tCtrl+O"),
+        ];
+        if !self.recent.is_empty() {
+            let all = self.recent.iter().enumerate();
+            v.push(Entry::Sub {
+                glyph: '\u{E823}',
+                picture: None,
+                label: "Recent".into(),
+                entries: all
+                    .map(|(i, p)| {
+                        let n = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                        item(C_RECENT + i, '\u{E8A5}', &n)
+                    })
+                    .collect(),
+            });
+        }
+        let spacing = self.doc.look().spacing;
+        v.extend([
+            Entry::Separator,
+            item(C_SAVE, '\u{E74E}', "Save\tCtrl+S"),
+            item(C_SAVE_AS, '\u{E792}', "Save as…\tCtrl+Shift+S"),
+            item(C_PRINT, '\u{E749}', "Print…\tCtrl+P"),
+            Entry::Separator,
+            item(C_FIND, '\u{E721}', "Find\tCtrl+F"),
+            Entry::Sub {
+                glyph: '\u{E8FD}',
+                picture: None,
+                label: "Space between lines".into(),
+                entries: SPACINGS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let label = format!("{}.{:02}", s / 100, s % 100);
+                        choice(C_SPACING + i, &label, *s == spacing)
+                    })
+                    .collect(),
+            },
+            Entry::Separator,
+            item(C_EXIT, '\u{E7E8}', "Exit"),
+        ]);
+        cx.menu(v, (8.0, TITLE_H - 2.0));
+    }
+
+    fn down(
+        &mut self,
+        cx: &mut Cx<'_>,
+        (x, y): (f32, f32),
+        id: Option<Id>,
+        button: Button,
+        clicks: u32,
+    ) -> bool {
+        let Some(id) = id else { return false };
+        if self.ask.is_some() {
+            return id.0 != ASK;
+        }
+        if !matches!(id, CARD | (COLOR, _)) && id != (DO, C_COLOR) && id != (DO, C_BACK) {
+            self.colors = Colors::None;
+        }
+        match (id, button) {
+            (FILE, _) => self.file_menu(cx),
+            (FONT, _) => {
+                let now = self.doc.style().font;
+                let all = self.fonts.iter().enumerate();
+                let v = all
+                    .map(|(i, f)| choice(C_FONT + i, f, **f == *now))
+                    .collect();
+                cx.menu(v, (10.0, TITLE_H + TOOLS_H - 4.0));
+            }
+            (POINTS, _) => {
+                let now = self.doc.style().size;
+                let all = POINT_SIZES.iter().enumerate();
+                let v = all
+                    .map(|(i, p)| choice(C_POINTS + i, &p.to_string(), p * 2 == now))
+                    .collect();
+                cx.menu(v, (184.0, TITLE_H + TOOLS_H - 4.0));
+            }
+            (PAPER, Button::Right) => {
+                let at = self.page.at(&self.doc, x, y);
+                let (a, b) = self.doc.selection();
+                if !(a <= at && at < b) {
+                    self.doc.go(at, false);
+                }
+                let sel = self.doc.selected();
+                let maybe = |id, glyph, label: &str| Entry::Rich {
+                    id,
+                    glyph,
+                    picture: None,
+                    label: label.into(),
+                    checked: false,
+                    enabled: sel,
+                };
+                let v = vec![
+                    maybe(C_CUT, '\u{E8C6}', "Cut\tCtrl+X"),
+                    maybe(C_COPY, '\u{E8C8}', "Copy\tCtrl+C"),
+                    item(C_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
+                    item(
+                        C_PASTE_TEXT,
+                        '\u{E8D2}',
+                        "Paste only the text\tCtrl+Shift+V",
+                    ),
+                    maybe(C_DELETE, '\u{E74D}', "Delete\tDel"),
+                    Entry::Separator,
+                    item(C_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
+                ];
+                cx.menu(v, (x, y));
+            }
+            (PAPER, Button::Left) => {
+                self.find = self.find.take().filter(|f| !f.text.is_empty());
+                let at = self.page.at(&self.doc, x, y);
+                if cx.mods.shift && clicks == 1 {
+                    self.doc.go(at, true);
+                    let a = self.doc.anchor;
+                    self.drag = Drag::Select(a, a);
+                } else {
+                    let (a, b) = match clicks {
+                        1 => (at, at),
+                        2 => self.doc.word_at(at),
+                        _ => (
+                            Pos::new(at.p, 0),
+                            Pos::new(at.p, self.doc.paras[at.p].text.len()),
+                        ),
+                    };
+                    self.doc.go(a, false);
+                    self.doc.go(b, true);
+                    self.drag = Drag::Select(a, b);
+                }
+                self.goal = None;
+                self.wake(cx);
+            }
+            (SCROLL, Button::Left) => {
+                let t = self.thumb;
+                let on = y >= t.y && y < t.bottom();
+                let grip = if on { y - t.y } else { t.h / 2.0 };
+                self.drag = Drag::Scroll(grip);
+                self.scroll_bar(y);
+            }
+            (FIND, _) => {
+                self.drag = Drag::Field;
+                if let Some(f) = &mut self.find {
+                    f.press(x, clicks, cx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn scroll_bar(&mut self, y: f32) {
+        let Drag::Scroll(grip) = self.drag else {
+            return;
+        };
+        let a = self.page.area;
+        let room = a.h - self.thumb.h;
+        if room > 0.0 {
+            self.page.scroll_to((y - grip - a.y) / room);
+        }
+    }
+
+    fn select_to(&mut self, x: f32, y: f32) {
+        let Drag::Select(a, b) = self.drag else {
+            return;
+        };
+        let at = self.page.at(&self.doc, x, y);
+        let words = a != b;
+        let (from, to) = if at < a {
+            let to = if words { self.doc.word_at(at).0 } else { at };
+            (b, to)
+        } else {
+            let to = if words { self.doc.word_at(at).1 } else { at };
+            (a, to.max(b))
+        };
+        self.doc.go(from, false);
+        self.doc.go(to, true);
+    }
+
+    fn key(&mut self, cx: &mut Cx<'_>, vk: u16) -> bool {
+        let (ctrl, shift, alt) = (cx.mods.ctrl, cx.mods.shift, cx.mods.alt);
+        if let Some(a) = &self.ask {
+            let sure = matches!(a, Ask::Unsaved(_));
+            match vk {
+                k if k == VK_ESCAPE.0 => self.click(cx, (ASK, 2)),
+                k if k == VK_RETURN.0 && sure => self.click(cx, (ASK, 0)),
+                _ => return false,
+            }
+            return true;
+        }
+        if alt {
+            return false;
+        }
+        let letter = vk as u8 as char;
+        if ctrl {
+            let c = match (letter, shift) {
+                ('N', _) => C_NEW,
+                ('O', _) => C_OPEN,
+                ('S', false) => C_SAVE,
+                ('S', true) => C_SAVE_AS,
+                ('F', _) => C_FIND,
+                ('P', _) => C_PRINT,
+                ('Z', false) if self.find.is_none() => C_UNDO,
+                ('Z', true) | ('Y', _) if self.find.is_none() => C_REDO,
+                ('X', _) if self.find.is_none() => C_CUT,
+                ('C', _) if self.find.is_none() => C_COPY,
+                ('V', false) if self.find.is_none() => C_PASTE,
+                ('V', true) if self.find.is_none() => C_PASTE_TEXT,
+                ('A', _) if self.find.is_none() => C_ALL,
+                ('B', _) => C_BOLD,
+                ('I', _) => C_ITALIC,
+                ('U', _) => C_UNDERLINE,
+                ('L', true) => C_BULLETS,
+                _ => 0,
+            };
+            if c != 0 {
+                self.command(cx, c);
+                return true;
+            }
+            let align = match letter {
+                'L' => Some(0),
+                'E' => Some(1),
+                'R' => Some(2),
+                'J' => Some(3),
+                _ => None,
+            };
+            if let Some(i) = align {
+                self.click(cx, (ALIGN, i));
+                return true;
+            }
+            match vk {
+                0xBE if shift => self.command(cx, C_LARGER),
+                0xBC if shift => self.command(cx, C_SMALLER),
+                0xBB | 0x6B => self.zoom(cx, self.page.zoom + 0.1),
+                0xBD | 0x6D => self.zoom(cx, self.page.zoom - 0.1),
+                0x30 | 0x60 => self.zoom(cx, 1.0),
+                _ => {}
+            }
+        }
+        if vk == 0x72 {
+            // F3
+            if self.find.is_none() {
+                self.command(cx, C_FIND);
+            }
+            self.seek(cx, shift);
+            return true;
+        }
+        if let Some(f) = &mut self.find {
+            match vk {
+                k if k == VK_ESCAPE.0 => self.find = None,
+                k if k == VK_RETURN.0 => self.seek(cx, shift),
+                k => return f.key(k, cx),
+            }
+            return true;
+        }
+        if self.caret_key(cx, vk) {
+            return true;
+        }
+        match vk {
+            k if k == VK_ESCAPE.0 => {
+                self.colors = Colors::None;
+                return true;
+            }
+            k if k == VK_RETURN.0 => self.doc.enter(),
+            k if k == VK_TAB.0 && !ctrl => {
+                let (a, b) = self.doc.selection();
+                let p = &self.doc.paras[a.p];
+                if a.p != b.p || a.o == 0 && p.look.list != List::None {
+                    self.command(cx, if shift { C_LESS } else { C_MORE });
+                } else if !shift {
+                    self.doc.insert("\t", How::Type);
+                }
+            }
+            k if k == VK_BACK.0 => {
+                let at = self.doc.caret;
+                let look = self.doc.paras[at.p].look;
+                if !self.doc.selected() && at.o == 0 && (look.list != List::None || look.indent > 0)
+                {
+                    // Out of the list first.
+                    match look.list {
+                        List::None => self.doc.restyle_paras(|l| l.indent = 0),
+                        l => self.doc.list(l),
+                    }
+                } else {
+                    let to = if ctrl {
+                        self.doc.word(at, false)
+                    } else {
+                        self.doc.left(at)
+                    };
+                    self.doc.erase(to, How::Erase);
+                }
+            }
+            k if k == VK_DELETE.0 => {
+                let at = self.doc.caret;
+                let to = if ctrl {
+                    self.doc.word(at, true)
+                } else {
+                    self.doc.right(at)
+                };
+                self.doc.erase(to, How::Erase);
+            }
+            _ => return false,
+        }
+        self.moved(cx);
+        true
+    }
+
+    fn char(&mut self, cx: &mut Cx<'_>, c: char) {
+        if self.ask.is_some() {
+            return;
+        }
+        if let Some(f) = &mut self.find {
+            f.char(c, cx.win);
+            return;
+        }
+        if c.is_control() {
+            return;
+        }
+        if let (Some(win), Some(at)) = (cx.win, self.page.caret(&self.doc, self.doc.caret)) {
+            let d = win.dpi();
+            crow_win32::ime::place(win, dpi::to_px(at.x, d), dpi::to_px(at.y, d));
+        }
+        self.doc.insert(c.encode_utf8(&mut [0; 4]), How::Type);
+        // A list that is begun by typing "- " or "1. ".
+        if c == ' ' {
+            self.begin_list();
+        }
+        self.moved(cx);
+    }
+
+    fn begin_list(&mut self) {
+        let at = self.doc.caret;
+        let p = &self.doc.paras[at.p];
+        if p.look.list != List::None {
+            return;
+        }
+        let kind = match &p.text[..at.o] {
+            "- " | "* " => List::Bullet,
+            "1. " | "1) " => List::Number,
+            _ => return,
+        };
+        self.doc.erase(Pos::new(at.p, 0), How::Other);
+        self.doc.list(kind);
+    }
+}
+
+impl App for Write {
+    fn draw(&mut self, ui: &mut Ui<'_, '_>) {
+        let (w, h) = ui.size();
+        let top = TITLE_H + TOOLS_H;
+        let area = Rect::new(0.0, top, w, (h - top - STATUS_H).max(40.0));
+        ui.c.fill_round_rect_on_base(area, 0.0, Color::rgba(0, 0, 0, 0.22));
+        self.page.area = area;
+        ui.hit(area, PAPER);
+        let caret = self.focused && self.caret_on && self.find.is_none() && self.ask.is_none();
+        self.page.draw(ui, &self.doc, caret);
+        let (at, shown) = self.page.bar();
+        self.thumb = ui.scrollbar(
+            Rect::new(area.x, area.y, area.w - 2.0, area.h),
+            at,
+            shown,
+            SCROLL,
+        );
+        self.draw_title(ui);
+        self.draw_tools(ui);
+        self.draw_status(ui);
+        self.draw_find(ui);
+        self.draw_colors(ui);
+        match &self.ask {
+            None => {}
+            Some(Ask::Unsaved(_)) => ui.ask(
+                &format!("Save \"{}\"?", self.name()),
+                "It has changes that are not saved.",
+                &[
+                    ("Cancel", (ASK, 2), Kind::Normal),
+                    ("Don't save", (ASK, 1), Kind::Normal),
+                    ("Save", (ASK, 0), Kind::Primary),
+                ],
+            ),
+            Some(Ask::Lossy(_, text)) => ui.ask(
+                "Something would be lost",
+                text,
+                &[
+                    ("Cancel", (ASK, 2), Kind::Normal),
+                    ("Save it all the same", (ASK, 0), Kind::Danger),
+                    ("Save as…", (ASK, 1), Kind::Primary),
+                ],
+            ),
+        }
+    }
+
+    fn cursor(&self, _x: f32, _y: f32, over: Option<Id>) -> Cursor {
+        match over {
+            _ if matches!(self.drag, Drag::Select(..)) => Cursor::Text,
+            Some(PAPER | FIND) => Cursor::Text,
+            _ => Cursor::Arrow,
+        }
+    }
+
+    fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool {
+        match ev {
+            Ev::Start => {
+                if let Some(p) = self.opening.take() {
+                    self.open(cx, p);
+                } else if let Some(p) = self.dir.as_deref().and_then(file::take_unsaved) {
+                    // Windows went off before it was saved.
+                    let mut d = Doc::of(p);
+                    d.saved(u64::MAX);
+                    self.doc = d;
+                }
+                self.retitle(cx);
+                self.wake(cx);
+            }
+            Ev::Ready => self.ready(cx),
+            Ev::Picked(c) => self.command(cx, c),
+            Ev::Dropped(files) => {
+                if let Some(p) = files.into_iter().find(|p| p.is_file()) {
+                    self.first_save(cx, Then::Open(p));
+                }
+            }
+            Ev::Focus(on) => {
+                self.focused = on;
+                if on {
+                    self.wake(cx);
+                } else {
+                    cx.stop(T_BLINK);
+                }
+            }
+            Ev::Timer(T_BLINK) => {
+                self.caret_on = !self.caret_on;
+                self.blink += 1;
+                if self.blink >= BLINKS {
+                    self.caret_on = true;
+                    cx.stop(T_BLINK);
+                }
+            }
+            Ev::Timer(T_NOTE) => {
+                cx.stop(T_NOTE);
+                self.note = None;
+            }
+            Ev::Timer(T_DRAG) => {
+                let a = self.page.area;
+                let (x, y) = cx.at;
+                let out = (y - a.bottom()).max(0.0) - (a.y - y).max(0.0);
+                if out == 0.0 || !matches!(self.drag, Drag::Select(..)) {
+                    cx.stop(T_DRAG);
+                } else {
+                    self.page.scroll += out.signum() * (out.abs() * 0.6).clamp(6.0, 200.0);
+                    self.page.settle(cx.r, &self.doc);
+                    self.select_to(x, y.clamp(a.y, a.bottom() - 1.0));
+                }
+            }
+            Ev::Down {
+                x,
+                y,
+                id,
+                button,
+                clicks,
+            } => return self.down(cx, (x, y), id, button, clicks),
+            Ev::Move { x, y } => match self.drag {
+                Drag::None => return false,
+                Drag::Select(..) => {
+                    let a = self.page.area;
+                    if y < a.y || y > a.bottom() {
+                        cx.timer(T_DRAG, 30);
+                    } else {
+                        self.select_to(x, y);
+                    }
+                }
+                Drag::Scroll(_) => self.scroll_bar(y),
+                Drag::Field => return self.find.as_mut().is_some_and(|f| f.moved(x, cx)),
+            },
+            Ev::Up { .. } | Ev::Leave => {
+                cx.stop(T_DRAG);
+                if let Some(f) = &mut self.find {
+                    f.release();
+                }
+                if std::mem::replace(&mut self.drag, Drag::None) == Drag::None {
+                    return false;
+                }
+            }
+            Ev::Click(id) => self.click(cx, id),
+            Ev::Wheel { notches, .. } => {
+                if cx.mods.ctrl {
+                    self.zoom(cx, self.page.zoom + notches * 0.1);
+                } else {
+                    self.page.scroll -= notches * 90.0;
+                    self.page.settle(cx.r, &self.doc);
+                }
+            }
+            Ev::Key(vk) => return self.key(cx, vk),
+            Ev::Char(c) => self.char(cx, c),
+            Ev::Close => {
+                if self.closed || !self.doc.dirty() {
+                    self.closed = true;
+                    return false;
+                }
+                self.ask = Some(Ask::Unsaved(Then::Close));
+            }
+            Ev::End => {
+                if !self.closed
+                    && self.doc.dirty()
+                    && let Some(dir) = &self.dir
+                {
+                    file::keep_unsaved(dir, &self.doc);
+                }
+                self.closed = true;
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Something to look at.
+fn demo(d: &mut app::Driver<'_, Write>) {
+    let w = &mut *d.app;
+    w.doc.restyle(|s| {
+        s.size = 48;
+        s.bold = true;
+    });
+    w.doc.restyle_paras(|l| l.align = Align::Center);
+    w.doc.insert("A letter", How::Type);
+    w.doc.enter();
+    w.doc.restyle(|s| *s = model::Style::default());
+    w.doc.restyle_paras(|l| {
+        l.align = Align::Justify;
+        l.after = 160;
+        l.spacing = 115;
+    });
+    w.doc.insert(
+        "Dear crow, this is what the new program is for: short letters and notes, with \
+         fonts and colors where they are wanted, kept in files that every other program \
+         can open. Some of it is ",
+        How::Type,
+    );
+    w.doc.restyle(|s| s.bold = true);
+    w.doc.insert("bold", How::Type);
+    w.doc.restyle(|s| s.bold = false);
+    w.doc.insert(", some ", How::Type);
+    w.doc.restyle(|s| {
+        s.italic = true;
+        s.color = Some([192, 0, 0]);
+    });
+    w.doc.insert("slanted and red", How::Type);
+    w.doc.restyle(|s| {
+        s.italic = false;
+        s.color = None;
+        s.back = Some([255, 255, 0]);
+        s.underline = true;
+    });
+    w.doc.insert("marked", How::Type);
+    w.doc.restyle(|s| {
+        s.back = None;
+        s.underline = false;
+        s.font = "Comic Sans MS".into();
+    });
+    w.doc.insert(" or in another font.", How::Type);
+    w.doc.enter();
+    w.doc.restyle(|s| *s = model::Style::default());
+    w.doc.list(List::Bullet);
+    w.doc.insert("the first thing", How::Type);
+    w.doc.enter();
+    w.doc.insert("and the second", How::Type);
+    w.doc.enter();
+    w.doc.list(List::Number);
+    w.doc.insert("then one that counts", How::Type);
+    w.doc.enter();
+    w.doc.insert("up to two", How::Type);
+    w.doc.enter();
+    w.doc.enter();
+    w.doc.insert("The end", How::Type);
+    w.doc.go(Pos::new(1, 20), false);
+    w.doc.go(Pos::new(1, 130), true);
+}
+
+fn snapshot(out: &str, path: Option<&String>) -> crow_win32::Result<()> {
+    let r = Renderer::new()?;
+    let mut w = Write::new(&r, None, path.map(PathBuf::from));
+    app::snapshot(out, SIZE, &r, &mut w, |d| {
+        d.tell(Ev::Start);
+        let _ = d.draw();
+        match std::env::var("CROWSHELL_SNAPSHOT_DEMO").as_deref() {
+            Ok("colors") => {
+                demo(d);
+                d.tell(Ev::Picked(C_COLOR));
+            }
+            Ok("find") => {
+                demo(d);
+                d.tell(Ev::Picked(C_FIND));
+                d.type_text("second");
+                d.tell(Ev::Key(VK_RETURN.0));
+            }
+            Ok(_) => demo(d),
+            Err(_) => {}
+        }
+    })
+}
+
+/// Opens the print page for a document, in a process of its own.
+fn print_page(d: &Doc, name: &str) -> crow_win32::Result<()> {
+    let path = crow_ui::print::temporary("rtf");
+    std::fs::write(&path, rtf::write(&d.paras))?;
+    let (file, name) = (path.display(), name.replace('"', "'"));
+    let args = format!("--print \"{file}\" --name \"{name}\"");
+    crow_ui::print::start("crowshell-write.exe", &args)
+}
+
+/// What that process does: `--print file.rtf [--name <what it is called>]`.
+fn print(args: &[String], shot: Option<&str>) -> crow_win32::Result<()> {
+    let Some(path) = args.first().map(PathBuf::from) else {
+        return Ok(());
+    };
+    let bytes = std::fs::read(&path)?;
+    let stem = path.file_name().unwrap_or_default().to_string_lossy();
+    // Only what was made to be printed goes away.
+    if path.parent() == Some(&*std::env::temp_dir()) && stem.starts_with("crowshell-print-") {
+        let _ = std::fs::remove_file(&path);
+    }
+    let name = match args.iter().position(|a| a == "--name") {
+        Some(i) => args.get(i + 1).cloned().unwrap_or_default(),
+        None => stem.into_owned(),
+    };
+    let Some(read) = rtf::read(&bytes) else {
+        eprintln!("{} is no formatted text (.rtf)", path.display());
+        return Ok(());
+    };
+    let doc = std::sync::Arc::new(sheets::Sheets {
+        name,
+        paras: read.paras,
+    });
+    let r = Renderer::new()?;
+    match shot {
+        Some(out) => crow_ui::print::snapshot(doc, &r, out, false),
+        None => crow_ui::print::run(doc, r),
+    }
+}
+
+fn main() -> ExitCode {
+    console::attach_parent();
+    if let Err(e) = dpi::enable_per_monitor_v2() {
+        eprintln!("per-monitor DPI awareness not set: {e}");
+    }
+    let _com = crow_win32::com::init_sta().ok();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let shot = app::snapshot_arg(&mut args);
+    if args.first().is_some_and(|a| a == "--print") {
+        let _ = crow_ui::glass::load();
+        return match print(&args[1..], shot.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("fatal: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let result = match shot {
+        Some(out) => snapshot(&out, args.first()),
+        None => (|| {
+            let r = Renderer::new()?;
+            let w = Write::new(&r, file::folder(), args.first().map(PathBuf::from));
+            let o = app::Options {
+                class: CLASS,
+                title: "Write".into(),
+                size: SIZE,
+                min: (820.0, 420.0),
+                caption: TITLE_H,
+                backend: Backend::Software,
+            };
+            app::run(o, r, w)
+        })(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("fatal: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(f: impl FnOnce(&mut app::Driver<'_, Write>)) {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut w = Write::new(&r, None, None);
+        let out =
+            std::env::temp_dir().join(format!("crow-write-{:?}.png", std::thread::current().id()));
+        app::snapshot(&out.to_string_lossy(), SIZE, &r, &mut w, f).unwrap();
+        let _ = std::fs::remove_file(out);
+    }
+
+    fn all(d: &app::Driver<'_, Write>) -> String {
+        let doc = &d.app.doc;
+        doc.text((Pos::default(), doc.end())).replace("\r\n", "|")
+    }
+
+    fn ctrl(d: &mut app::Driver<'_, Write>, vk: u16) {
+        d.mods.ctrl = true;
+        d.tell(Ev::Key(vk));
+        d.mods.ctrl = false;
+    }
+
+    #[test]
+    fn used_like_a_user_would() {
+        with(|d| {
+            d.type_text("one two");
+            d.tell(Ev::Key(VK_RETURN.0));
+            d.type_text("- first");
+            d.tell(Ev::Key(VK_RETURN.0));
+            d.type_text("second");
+            assert_eq!(all(d), "one two|first|second");
+            assert_eq!(d.app.doc.look().list, List::Bullet);
+            // Out of the list, then up into the paragraph before.
+            d.tell(Ev::Key(VK_HOME.0));
+            d.tell(Ev::Key(VK_BACK.0));
+            assert_eq!(d.app.doc.look().list, List::None);
+            d.tell(Ev::Key(VK_BACK.0));
+            assert_eq!(all(d), "one two|firstsecond");
+            ctrl(d, b'Z'.into());
+            assert_eq!(all(d), "one two|first|second");
+            // A word with the mouse, made bold with the button.
+            let _ = d.draw();
+            let c = d.app.page.caret(&d.app.doc, Pos::new(0, 5)).unwrap();
+            let (x, y) = (c.x + 1.0, c.y + 4.0);
+            d.tell(Ev::Down {
+                x,
+                y,
+                id: Some(PAPER),
+                button: Button::Left,
+                clicks: 2,
+            });
+            d.tell(Ev::Up {
+                x,
+                y,
+                button: Button::Left,
+            });
+            assert_eq!(d.app.doc.text(d.app.doc.selection()), "two");
+            d.click((DO, C_BOLD));
+            let spans = &d.app.doc.paras[0].spans;
+            assert_eq!(
+                spans.iter().map(|s| s.style.bold).collect::<Vec<_>>(),
+                [false, true]
+            );
+            d.click((DO, C_COLOR));
+            d.click((COLOR, 3));
+            assert_eq!(d.app.doc.style().color, Some(COLORS[3]));
+            // Arrow keys.
+            ctrl(d, VK_HOME.0);
+            d.tell(Ev::Key(VK_DOWN.0));
+            assert_eq!(d.app.doc.caret.p, 1);
+            d.tell(Ev::Key(VK_END.0));
+            assert_eq!(d.app.doc.caret, Pos::new(1, 5));
+            d.tell(Ev::Key(VK_UP.0));
+            d.tell(Ev::Key(VK_UP.0));
+            assert_eq!(d.app.doc.caret.p, 0);
+            // Closing asks.
+            assert!(d.tell(Ev::Close));
+            assert!(d.app.ask.is_some());
+            let _ = d.draw();
+            d.click((ASK, 2));
+            assert!(d.app.ask.is_none());
+        });
+    }
+
+    #[test]
+    fn saving_over_what_is_not_kept_asks() {
+        let dir = std::env::temp_dir().join(format!("crow-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.rtf");
+        std::fs::write(&p, br"{\rtf1\ansi a{\pict 00}b\par}").unwrap();
+        with(|d| {
+            d.tell(Ev::Dropped(vec![p.clone()]));
+            d.tell(Ev::Ready);
+            assert_eq!(all(d), "ab");
+            d.type_text("x");
+            ctrl(d, b'S'.into());
+            assert!(matches!(d.app.ask, Some(Ask::Lossy(..))));
+            let _ = d.draw();
+            d.click((ASK, 0));
+            d.tell(Ev::Ready);
+            assert!(!d.app.doc.dirty());
+            let r = file::load(&p).unwrap();
+            assert!(r.lost.is_empty());
+            assert_eq!(r.paras[0].text, "xab");
+            // Formatting in a text file.
+            let t = p.with_extension("txt");
+            std::fs::write(&t, "caf\u{e9}\nb\n").unwrap();
+            d.tell(Ev::Dropped(vec![t.clone()]));
+            d.tell(Ev::Ready);
+            d.type_text("a");
+            ctrl(d, b'S'.into());
+            d.tell(Ev::Ready);
+            assert_eq!(std::fs::read_to_string(&t).unwrap(), "acaf\u{e9}\nb\n");
+            ctrl(d, b'A'.into());
+            ctrl(d, b'B'.into());
+            ctrl(d, b'S'.into());
+            assert!(matches!(d.app.ask, Some(Ask::Lossy(..))));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

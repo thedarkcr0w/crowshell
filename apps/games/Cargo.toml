@@ -1,6 +1,6 @@
 [package]
 name = "crowshell-games"
-description = "CrowShell Games: Solitaire, FreeCell, Spider and Minesweeper."
+description = "CrowShell Games: Solitaire, FreeCell, Spider, Minesweeper, Hearts and Pinball."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -405,6 +405,9 @@ impl Theme {
 
     /// Takes a theme from a file among the user's.
     pub fn import(from: &Path) -> std::io::Result<Self> {
+        if crate::theme_file::is_windows(from) {
+            return crate::theme_file::import(from);
+        }
         let text = std::fs::read_to_string(from)?;
         let (t, _) = Self::parse(&text);
         let to = Self::place(&t.name)

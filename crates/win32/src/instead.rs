@@ -182,10 +182,13 @@ const NAMES: &[(&str, Place)] = &[
     ("calc", ("crowshell-calc.exe", "")),
     ("notepad", ("crowshell-notepad.exe", "")),
     ("mspaint", ("crowshell-paint.exe", "")),
+    ("wordpad", ("crowshell-write.exe", "")),
+    ("write", ("crowshell-write.exe", "")),
     ("regedit", (M, "registry")),
     ("magnify", ("crowshell-magnifier.exe", "")),
     ("osk", ("crowshell-osk.exe", "")),
     ("charmap", ("crowshell-charmap.exe", "")),
+    ("fontview", ("crowshell-charmap.exe", "")),
 ];
 
 /// Control Panel's canonical names (after `/name microsoft.`), what `control.exe` is told
@@ -348,6 +351,13 @@ fn exact(table: &[(&str, Place)], what: &str) -> Option<Place> {
 /// line. (Pure; unit tested.)
 pub(crate) fn ours(program: &str, args: &str) -> Option<(&'static str, String)> {
     let told = args.trim();
+    // Windows' themes, whose own window is one of its Settings'.
+    let file = program.trim().trim_matches('"');
+    let lower = file.to_ascii_lowercase();
+    let theme = [".theme", ".themepack", ".deskthemepack", ".crowtheme"];
+    if lower.contains('\\') && theme.iter().any(|e| lower.ends_with(e)) {
+        return Some((S, format!("--theme \"{file}\"")));
+    }
     let program = program.trim().trim_matches('"').to_ascii_lowercase();
     let place = |p: Place| Some((p.0, p.1.to_string()));
     if let Some(page) = program.strip_prefix("ms-settings:") {
@@ -413,7 +423,13 @@ fn by_name(name: &str, told: &str) -> Option<(&'static str, String)> {
     }
     let (exe, page) = exact(NAMES, name)?;
     // What they are told matters to those that open files; the registry's editor imports.
-    let opens = ["crowshell-notepad.exe", "crowshell-paint.exe"].contains(&exe);
+    let opens = [
+        "crowshell-notepad.exe",
+        "crowshell-paint.exe",
+        "crowshell-charmap.exe",
+        "crowshell-write.exe",
+    ];
+    let opens = opens.contains(&exe);
     match told {
         "" => place((exe, page)),
         _ if opens && !told.starts_with('/') => Some((exe, told.to_string())),
@@ -508,6 +524,14 @@ mod tests {
         ] {
             assert_eq!(at(program, args), want, "{program} {args}");
         }
+    }
+
+    #[test]
+    fn themes_are_ours() {
+        let lake = r"C:\My Themes\Lake.DeskThemePack";
+        let want = r#"settings --theme "C:\My Themes\Lake.DeskThemePack""#;
+        assert_eq!(at(lake, ""), want);
+        assert_eq!(at("x.theme", ""), "-");
     }
 
     #[test]

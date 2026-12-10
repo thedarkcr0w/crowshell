@@ -39,6 +39,8 @@ pub enum Known {
     /// The Start menu's programs: this user's, and everyone's.
     Programs,
     CommonPrograms,
+    /// What is on everyone's desktop.
+    PublicDesktop,
 }
 
 fn folder_id(k: Known) -> &'static windows::core::GUID {
@@ -55,6 +57,7 @@ fn folder_id(k: Known) -> &'static windows::core::GUID {
         Known::Recent => &windows::Win32::UI::Shell::FOLDERID_Recent,
         Known::Programs => &windows::Win32::UI::Shell::FOLDERID_Programs,
         Known::CommonPrograms => &windows::Win32::UI::Shell::FOLDERID_CommonPrograms,
+        Known::PublicDesktop => &windows::Win32::UI::Shell::FOLDERID_PublicDesktop,
     }
 }
 

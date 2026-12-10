@@ -33,8 +33,8 @@ impl TextStyle {
 }
 
 pub struct TextLayout {
-    layout: IDWriteTextLayout,
-    len: usize,
+    pub(crate) layout: IDWriteTextLayout,
+    pub(crate) len: usize,
 }
 
 impl Renderer {

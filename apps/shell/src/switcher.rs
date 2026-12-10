@@ -37,6 +37,8 @@ pub struct Request {
     pub selected: usize,
     /// Work area of the monitor to center on.
     pub work: PxRect,
+    /// It stays, with the keyboard, until a window is chosen (Ctrl+Alt+Tab).
+    pub stay: bool,
 }
 
 pub type Mailbox = Rc<RefCell<Option<Request>>>;
@@ -58,6 +60,7 @@ pub struct Switcher {
     selected: usize,
     rect: Option<PxRect>,
     visible: bool,
+    stay: bool,
     frame_pending: bool,
 }
 
@@ -79,6 +82,7 @@ impl Switcher {
             selected: 0,
             rect: None,
             visible: false,
+            stay: false,
             frame_pending: false,
         })
     }
@@ -162,7 +166,33 @@ impl Switcher {
         self.visible = true;
         self.render(win);
         self.place_thumbnails(d);
-        win.set_visible(true);
+        self.stay = req.stay && win.show_and_activate();
+        if !self.stay {
+            win.set_visible(true);
+        }
+    }
+
+    /// The keyboard, while it stays.
+    fn key(&mut self, win: Win, k: u16) {
+        let n = self.tiles.len();
+        match k {
+            k if k == VK_TAB.0 => self.step(win, !key_down(VK_SHIFT)),
+            k if k == VK_RIGHT.0 => self.step(win, true),
+            k if k == VK_LEFT.0 => self.step(win, false),
+            k if k == VK_DOWN.0 || k == VK_UP.0 => {
+                let to = match k == VK_DOWN.0 {
+                    true => Some(self.selected + COLS),
+                    false => self.selected.checked_sub(COLS),
+                };
+                if let Some(to) = to.filter(|t| *t < n) {
+                    self.selected = to;
+                    self.request_frame(win);
+                }
+            }
+            k if k == VK_RETURN.0 || k == 0x20 => self.commit(win),
+            k if k == VK_ESCAPE.0 => self.hide(win),
+            _ => {}
+        }
     }
 
     fn place_thumbnails(&self, d: u32) {
@@ -188,6 +218,7 @@ impl Switcher {
     fn hide(&mut self, win: Win) {
         if self.visible {
             self.visible = false;
+            self.stay = false;
             win.set_visible(false);
             if let Some(s) = self.surface.take() {
                 s.put_away();
@@ -311,6 +342,16 @@ impl WindowHandler for Switcher {
             WM_PAINT => {
                 win.paint(|| ());
                 Some(0)
+            }
+            WM_KEYDOWN if self.stay => {
+                self.key(win, m.vkey());
+                Some(0)
+            }
+            WM_ACTIVATE => {
+                if self.stay && (m.wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                    self.hide(win);
+                }
+                None
             }
             WM_MOUSEMOVE => {
                 if let Some(i) = self.tile_at(win, &m)

@@ -66,6 +66,62 @@ pub fn get_text(win: Win) -> Option<String> {
     }
 }
 
+/// What programs call formatted text on the clipboard.
+/// <https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats>
+const RTF: &str = "Rich Text Format";
+
+/// Puts a text on the clipboard together with how it looks (RTF), owned by `win`.
+pub fn set_rich(win: Win, text: &str, rtf: &str) -> crate::Result<()> {
+    let units: Vec<u8> = text
+        .encode_utf16()
+        .chain(core::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut rtf = rtf.as_bytes().to_vec();
+    rtf.push(0);
+    let format = format_id(RTF);
+    // SAFETY: as in `set_text`: the clipboard is closed on every path, and each block goes to
+    // it or is freed.
+    unsafe {
+        OpenClipboard(Some(win.hwnd().raw()))?;
+        let result = (|| {
+            EmptyClipboard()?;
+            for (format, data) in [(CF_UNICODETEXT.0 as u32, &units), (format, &rtf)] {
+                let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
+                let p = GlobalLock(mem) as *mut u8;
+                if p.is_null() {
+                    let _ = GlobalFree(Some(mem));
+                    return Err(crate::Error::from_thread());
+                }
+                core::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+                let _ = GlobalUnlock(mem);
+                if let Err(e) = SetClipboardData(format, Some(HANDLE(mem.0))) {
+                    let _ = GlobalFree(Some(mem));
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// The formatted text on the clipboard (RTF), if there is any.
+pub fn get_rich(win: Win) -> Option<Vec<u8>> {
+    let format = format_id(RTF);
+    // SAFETY: the clipboard is closed again on every path.
+    unsafe {
+        OpenClipboard(Some(win.hwnd().raw())).ok()?;
+        let data = data_bytes(format, 64 << 20);
+        let _ = CloseClipboard();
+        let mut data = data?;
+        let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+        data.truncate(end);
+        (!data.is_empty()).then_some(data)
+    }
+}
+
 /// Posted to a window registered with [`listen`] when the clipboard's contents change.
 pub const WM_CLIPBOARDUPDATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE;
 

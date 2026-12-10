@@ -14,6 +14,7 @@ use crow_win32::{Win, com};
 
 use crate::equalizer::{Equalizer, Gains};
 use crate::spectrum::SIZE;
+use crate::stretch::Stretch;
 
 pub enum Order {
     /// Plays a file, from so many seconds on.
@@ -27,6 +28,8 @@ pub enum Order {
     /// 0 to 1.
     Volume(f32),
     Equalizer(Option<Gains>),
+    /// 1 is as it is; the pitch stays.
+    Speed(f32),
 }
 
 /// What happened: `wparam` of the message.
@@ -138,6 +141,7 @@ struct Thread<F> {
     /// Ready for the device.
     queue: VecDeque<f32>,
     equalizer: Equalizer,
+    stretch: Stretch,
     volume: f32,
     /// How loud the last samples were made, so changes are not heard as clicks.
     volume_now: f32,
@@ -162,6 +166,7 @@ impl<F: Fn(Event)> Thread<F> {
             next: None,
             queue: VecDeque::new(),
             equalizer: Equalizer::default(),
+            stretch: Stretch::new(),
             volume: 1.0,
             volume_now: 1.0,
             made: 0,
@@ -224,6 +229,7 @@ impl<F: Fn(Event)> Thread<F> {
             self.song = None;
         }
         self.queue.clear();
+        self.stretch.clear();
         (self.made, self.given) = (0, 0);
         self.turn = None;
         self.over = false;
@@ -275,6 +281,15 @@ impl<F: Fn(Event)> Thread<F> {
             }
             Order::Volume(v) => self.volume = v.clamp(0.0, 1.0),
             Order::Equalizer(g) => self.equalizer.set(g),
+            Order::Speed(v) if v != self.stretch.speed() => {
+                let at = self.shared.at();
+                self.stretch.set(v);
+                // What was made ready has the old speed.
+                if self.song.is_some() && self.turn.is_none() {
+                    self.order(Order::Seek(at));
+                }
+            }
+            Order::Speed(_) => {}
         }
     }
 
@@ -292,8 +307,9 @@ impl<F: Fn(Event)> Thread<F> {
             match song.read()? {
                 Some(mut p) => {
                     self.equalizer.run(rate, &mut p.samples);
-                    self.made += p.samples.len() as u64 / 2;
-                    self.queue.extend(p.samples);
+                    let samples = self.stretch.run(rate, p.samples);
+                    self.made += samples.len() as u64 / 2;
+                    self.queue.extend(samples);
                 }
                 None => match self.next.take().map(|f| Decoder::open(&f)) {
                     // Right after this one, if the device can go on as it is.
@@ -351,7 +367,8 @@ impl<F: Fn(Event)> Thread<F> {
             (self.event)(Event::WentOn);
         }
         let since = heard.saturating_sub(self.base.0) as f64 / f64::from(rate);
-        self.shared.set_at(self.base.1 + since);
+        let speed = f64::from(self.stretch.speed());
+        self.shared.set_at(self.base.1 + since * speed);
         if self.over && self.queue.is_empty() && waiting == 0 {
             self.halt(false);
             (self.event)(Event::Ended);

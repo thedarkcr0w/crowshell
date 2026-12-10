@@ -14,7 +14,7 @@ use windows_numerics::Vector2;
 use crate::{Canvas, Color, Rect, Renderer, Result, TextStyle};
 
 pub struct TextBlock {
-    layout: IDWriteTextLayout,
+    pub(crate) layout: IDWriteTextLayout,
     len: usize,
 }
 
