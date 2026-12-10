@@ -1959,9 +1959,11 @@ fn tell_dock() {
 }
 
 fn run(section: usize) -> crow_win32::Result<()> {
-    // One Settings window: an open one switches to the page asked for and comes forward.
+    // One Settings window: an open one switches to the page asked for and comes forward (but
+    // never in a check, which would pull the user out of what they are doing).
     let show_section = msg::register(SHOW_SECTION);
-    if let Some(open) = Hwnd::find_by_class(CLASS) {
+    let checking = std::env::var_os("CROWSHELL_TEST_MONITOR").is_some();
+    if let Some(open) = Hwnd::find_by_class(CLASS).filter(|_| !checking) {
         open.post(show_section, section, 0);
         open.activate();
         return Ok(());

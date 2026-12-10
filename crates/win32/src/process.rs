@@ -81,6 +81,27 @@ pub fn current_memory() -> MemoryInfo {
     }
 }
 
+/// Milliseconds since this process was created, for measuring how long it takes to show its
+/// first frame.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemtimepreciseasfiletime>
+pub fn age_ms() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let (mut created, mut x, mut k, mut u) = Default::default();
+    // SAFETY: four out-pointers that outlive the call; the pseudo-handle needs no closing.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut x, &mut k, &mut u) }
+        .is_err()
+    {
+        return 0.0;
+    }
+    // SAFETY: no arguments.
+    let now = unsafe { GetSystemTimePreciseAsFileTime() };
+    let t = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    t(now).saturating_sub(t(created)) as f64 / 1e4
+}
+
 /// The "FileDescription" of an executable's version resource, which is the name apps are
 /// shown under (for example "Google Chrome"). `None` when the file has no version resource.
 pub fn file_description(path: &str) -> Option<String> {

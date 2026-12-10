@@ -26,6 +26,8 @@ pub struct Surface {
     backend: Backend,
     target: Option<Target>,
     frames: u64,
+    /// `CROWSHELL_TRACE_FRAMES` is set: each frame is reported on stderr.
+    trace: bool,
 }
 
 impl Surface {
@@ -35,6 +37,7 @@ impl Surface {
             backend,
             target: None,
             frames: 0,
+            trace: std::env::var_os("CROWSHELL_TRACE_FRAMES").is_some(),
         }
     }
 
@@ -106,12 +109,14 @@ impl Surface {
         Ok(t)
     }
 
-    /// Draws one frame. Call only from `WM_PAINT`, inside [`Win::paint`].
+    /// Draws one frame, and with `CROWSHELL_TRACE_FRAMES` set reports on stderr when it was
+    /// shown and how long it took to draw (for `docs/measurements`). Call only from `WM_PAINT`, inside [`Win::paint`].
     pub fn draw(&mut self, r: &Renderer, f: impl FnOnce(&mut Canvas<'_>)) -> Result<Frame> {
         let (w, h) = self.win.client_size_px();
         if w == 0 || h == 0 {
             return Ok(Frame::Empty);
         }
+        let started = self.trace.then(std::time::Instant::now);
         let dpi = self.win.dpi();
         let t = self.ensure_target(r)?;
         let size = (
@@ -127,6 +132,14 @@ impl Surface {
         match end {
             Ok(()) => {
                 self.frames += 1;
+                if let Some(s) = started {
+                    eprintln!(
+                        "frame {} at {:.1} ms, drawn in {:.2} ms",
+                        self.frames,
+                        crow_win32::process::age_ms(),
+                        s.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
                 Ok(Frame::Presented)
             }
             Err(e) if e.code() == D2DERR_RECREATE_TARGET => {
