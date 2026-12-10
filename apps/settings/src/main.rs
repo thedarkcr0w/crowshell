@@ -280,8 +280,8 @@ struct Model {
 }
 
 impl Model {
-    /// Opens on `section` (only that page is read).
-    fn new(section: usize) -> crow_render::Result<Self> {
+    /// No page is open yet ([`Model::open_section`]).
+    fn new() -> crow_render::Result<Self> {
         let r = Renderer::new()?;
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         let st = Styles {
@@ -327,10 +327,6 @@ impl Model {
             access: None,
             win: None,
             scroll: 0.0,
-        })
-        .map(|mut m| {
-            m.open_section(section);
-            m
         })
     }
 
@@ -1529,6 +1525,8 @@ impl Model {
 
 struct App {
     model: Model,
+    /// The section to open on.
+    section: usize,
     surface: Option<Surface>,
     tracking: bool,
     /// The registered [`SHOW_SECTION`] message.
@@ -1554,7 +1552,9 @@ impl WindowHandler for App {
                     self.model.opaque = true;
                 }
                 self.surface = Some(Surface::new(win, Backend::Software));
+                // Pages that read slowly do it on workers, which need the window.
                 self.model.win = Some(win);
+                self.model.open_section(self.section);
                 Some(0)
             }
             update_page::READY => {
@@ -1989,9 +1989,9 @@ fn run(section: usize) -> crow_win32::Result<()> {
         height_dips: 760.0,
         no_redirection_bitmap: false,
     };
-    let model = Model::new(section)?;
     let app = App {
-        model,
+        model: Model::new()?,
+        section,
         surface: None,
         tracking: false,
         show_section,
@@ -2024,7 +2024,8 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
         .min(SECTIONS.len() - 1);
-    let mut m = Model::new(section)?;
+    let mut m = Model::new()?;
+    m.open_section(section);
     m.opaque = true;
     // CROWSHELL_SNAPSHOT_WIFI_DEMO: the Wi-Fi page with made-up networks (nothing is read or
     // changed), a password being typed for the second one.

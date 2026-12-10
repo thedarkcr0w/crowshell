@@ -395,9 +395,9 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Has what is drawn done a piece at a time. WARP otherwise keeps a whole frame's work
-    /// (over a kilobyte for every character) until the end, and never gives the memory back:
-    /// three quarters of what a window drawn in software used to take.
+    /// Has what is drawn done a piece at a time. WARP otherwise collects a whole frame's work
+    /// (over a kilobyte for every character: several megabytes for a window full of text), and
+    /// keeps the memory.
     fn in_pieces(mut self, context: &'a ID3D11DeviceContext) -> Self {
         self.queue = Some(context);
         self

@@ -2,10 +2,9 @@
 //!
 //! - **Software**: the WARP device, kept to the calling thread. It draws into one GDI-compatible
 //!   texture, which is copied to the window with `BitBlt`. Next to a software
-//!   `ID2D1HwndRenderTarget` (also WARP underneath) this takes a third less CPU per frame, less
-//!   than half the memory and no worker threads
-//!   (`docs/measurements/2026-12-10-app-windows.md`). The texture
-//!   keeps its contents, so [`Surface::draw_part`] can draw and copy only what changed.
+//!   `ID2D1HwndRenderTarget` (also WARP underneath) this takes less CPU and memory, and no
+//!   worker threads (`docs/measurements/2026-12-10-app-windows.md`). The texture keeps its
+//!   contents, so [`Surface::draw_part`] can draw and copy only what changed.
 //! - **Hardware**: the GPU, presenting through a blt-model swap chain, which keeps the alpha
 //!   that Mica shows through. Falls back to software when there is no usable GPU.
 //!
