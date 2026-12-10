@@ -319,6 +319,11 @@ pub fn clicked<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Nothing that was clicked once waits for its second click any more.
+fn disarm() {
+    CLICKS.fetch_add(2, Ordering::Relaxed);
+}
+
 /// "Click again": which button was clicked once, when, and as which of the window's clicks.
 /// Only the very next click counts as the second: after one on another account, rule or
 /// device, the same button means something else.
@@ -705,6 +710,8 @@ pub struct ListPage<S> {
     icons: Icons,
     /// The slider being dragged: its id, where it is and how far.
     dragged: Option<(usize, Rect, f32)>,
+    /// What was clicked last, and the title of its row then.
+    clicked: Option<(usize, String)>,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -728,6 +735,7 @@ impl<S: Source> ListPage<S> {
             measure: r.clone(),
             icons: Icons::new(48),
             dragged: None,
+            clicked: None,
         };
         p.reload();
         Ok(p)
@@ -744,6 +752,17 @@ impl<S: Source> ListPage<S> {
                 None => (self.measure.measure(&utf16(&b.label), &self.button) + 28.0).ceil(),
             })
             .collect();
+    }
+
+    /// The title of the row that has button, switch or choice `id`.
+    fn title_of(&self, id: usize) -> Option<&str> {
+        let has = |r: &&Row| {
+            r.buttons.iter().any(|b| b.id == id)
+                || r.switch.is_some_and(|s| s.1 == id)
+                || r.pick.is_some_and(|p| p.1 == id)
+        };
+        let mut rows = self.groups.iter().flat_map(|g| &g.rows);
+        rows.find(has).map(|r| r.title.as_str())
     }
 
     /// How far down group `i` begins.
@@ -1124,8 +1143,17 @@ impl<S: Source> Page for ListPage<S> {
     }
 
     fn click(&mut self, hit: usize, win: Win) -> Note {
+        // Other rows came or went since the first click: this is the button of another thing.
+        let now = self.title_of(hit);
+        if let Some((id, title)) = &self.clicked
+            && *id == hit
+            && now != Some(title)
+        {
+            disarm();
+        }
         let note = self.source.click(hit, win);
         self.reload();
+        self.clicked = self.title_of(hit).map(|t| (hit, t.to_string()));
         note
     }
 
@@ -1215,6 +1243,21 @@ mod tests {
         // It went to another thing: this button starts anew.
         assert!(!a.is(7));
         clicked(|| assert!(!a.is(7)));
+        // What it was for is not there any more.
+        clicked(|| a.arm(7));
+        clicked(|| {
+            disarm();
+            assert!(!a.is(7));
+        });
+    }
+
+    #[test]
+    fn rows_are_told_by_what_is_in_them() {
+        let p = ListPage::new(&Renderer::new().unwrap(), Two).unwrap();
+        for (id, title) in [(11, "T"), (21, "T"), (40, "S")] {
+            assert_eq!(p.title_of(id), Some(title), "{id}");
+        }
+        assert_eq!(p.title_of(99), None);
     }
 
     #[test]
