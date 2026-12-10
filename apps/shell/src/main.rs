@@ -1189,6 +1189,22 @@ impl App {
             .as_ref()
             .and_then(|h| h.with_icon(b.id, |i| self.dock.renderer.image_from_icon(i).ok()))
             .flatten();
+        // Windows keeps no list of these: the calendar does.
+        let copy = self
+            .tray_host
+            .as_ref()
+            .and_then(|h| h.with_icon(b.id, |i| self.dock.renderer.image_from_icon(i).ok()))
+            .flatten();
+        if let Some((w, _, _)) = &self.calendar {
+            calendar_panel::keep(calendar_panel::Kept {
+                app: app.clone(),
+                image: copy,
+                title: b.title.clone(),
+                text: b.text.clone(),
+                program: crow_win32::process::image_path(b.pid).ok(),
+            });
+            w.win().post(calendar_panel::KEPT_ONE, 0, 0);
+        }
         self.show_banner(banner::Balloon {
             icon: b.id,
             app,

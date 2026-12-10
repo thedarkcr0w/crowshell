@@ -148,6 +148,7 @@ pub mod taskbar;
 pub mod taskbarlist;
 pub mod tasksched;
 pub mod timezone;
+pub mod toast;
 pub mod toplevel;
 pub mod transport;
 pub mod tray;

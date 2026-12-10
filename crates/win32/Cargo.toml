@@ -18,6 +18,7 @@ workspace = true
 features = [
     "ApplicationModel",
     "ApplicationModel_DataTransfer",
+    "Data_Xml_Dom",
     "Devices_Bluetooth",
     "Devices_Enumeration",
     "Devices_Radios",
@@ -137,6 +138,7 @@ features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_Magnification",
     "Win32_UI_LegacyWindowsEnvironmentFeatures",
+    "Win32_UI_Notifications",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
