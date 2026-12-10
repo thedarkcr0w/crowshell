@@ -77,7 +77,7 @@ fn pin_of(path: &Path) -> Pin {
         .then(|| shortcut::read(path).ok())
         .flatten()
         .filter(|s| s.args.is_empty() && is_program(&s.target))
-        .map(|s| PathBuf::from(s.target));
+        .map(|s| PathBuf::from(crow_win32::startup::expand_env(&s.target)));
     let what = target.as_deref().unwrap_or(path);
     let name = if path.is_dir() {
         path.file_name().unwrap_or(path.as_os_str())
