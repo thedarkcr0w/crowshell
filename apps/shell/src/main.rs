@@ -34,6 +34,7 @@ mod aero;
 mod app_list;
 mod appear;
 mod apps;
+mod arrange;
 mod autohide;
 mod banner;
 mod batteries;
@@ -64,6 +65,7 @@ mod osd;
 mod peek;
 mod pins;
 mod place;
+mod places;
 mod plugged;
 mod preview;
 mod programs;
@@ -73,6 +75,9 @@ mod rotate;
 mod run_box;
 mod search;
 mod snap;
+mod snap_assist;
+mod snap_layouts;
+mod snapping;
 mod snip;
 mod stock_taskbar;
 mod switcher;
@@ -403,6 +408,7 @@ struct App {
     quick_launch: quick::Quick,
     tricks: tricks::Tricks,
     multitask: multitask::Multitask,
+    snapping: snapping::Snapping,
     /// Win+D: the windows it minimized and the one that was in front, to bring them back on
     /// the next Win+D.
     desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
@@ -557,6 +563,7 @@ impl App {
             quick_launch: Default::default(),
             tricks: Default::default(),
             multitask: Default::default(),
+            snapping: Default::default(),
             desktop_shown: None,
             drag: None,
             snap_restore: std::collections::HashMap::new(),
@@ -915,6 +922,7 @@ impl App {
         multitask::rescue();
         self.apply_tricks(win);
         self.apply_multitask(win);
+        self.apply_snapping(win);
         self.apply_desktop();
         self.correct_colors();
         self.check_night(win);
@@ -1002,13 +1010,17 @@ impl App {
                     if !self.explorer
                         && self.dock.list.entries.iter().any(|w| w.hwnd == e.hwnd) =>
                 {
-                    self.window_drag = Some(drag_snap::Drag::begin(e.hwnd));
+                    self.window_drag = Some(drag_snap::Drag::begin(e.hwnd, self.drag_ways()));
                     win.set_timer(TIMER_DRAG, DRAG_STEP_MS);
                 }
                 winevent::EVENT_SYSTEM_MOVESIZEEND => {
                     win.kill_timer(TIMER_DRAG);
-                    let Some((h, zone, work)) = self.window_drag.take().and_then(|d| d.end())
-                    else {
+                    let drag = self.window_drag.take();
+                    if let Some(old) = drag.as_ref().and_then(|d| d.resized_from()) {
+                        self.resized(e.hwnd, old);
+                    }
+                    self.note_places();
+                    let Some((h, zone, work, rest)) = drag.and_then(|d| d.end()) else {
                         continue;
                     };
                     if zone == drag_snap::Zone::Full {
@@ -1017,6 +1029,7 @@ impl App {
                         let frame = crow_win32::dwm::frame_bounds(h).unwrap_or(now);
                         self.snap_restore.entry(h).or_insert(now);
                         h.move_to(snap::outer(zone.rect(work), now, frame));
+                        self.snapped_to(h, zone, work, rest);
                     }
                 }
                 _ => {}
@@ -2490,6 +2503,7 @@ impl App {
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
         self.apply_tricks(win);
         self.apply_multitask(win);
+        self.apply_snapping(win);
         if old.dock_display != self.settings.dock_display
             || old.all_displays != self.settings.all_displays
             || old.replace_taskbar != self.settings.replace_taskbar
@@ -2566,6 +2580,7 @@ impl App {
             eprintln!("shell: Explorer is running: {}", self.explorer);
         }
         self.apply_multitask(win);
+        self.apply_snapping(win);
         if self.explorer {
             self.calling_explorer = false;
             self.own_work.clear();
@@ -3291,7 +3306,7 @@ impl App {
     fn snap(&mut self, a: crow_win32::winkey::Action) {
         use crow_win32::winkey::Action;
         use snap::Side;
-        let Some(h) = self.dock.list.foreground else {
+        let Some(h) = self.dock.list.foreground.filter(|_| self.settings.snap) else {
             return;
         };
         if !self.dock.list.entries.iter().any(|e| e.hwnd == h) || h.is_minimized() || h.is_hung() {
@@ -3300,6 +3315,9 @@ impl App {
         let (Some(mon), Some(window)) = (monitor::of_window(h), h.rect()) else {
             return;
         };
+        if self.snap_quarter(h, a, mon.work) {
+            return;
+        }
         let frame = crow_win32::dwm::frame_bounds(h).unwrap_or(window);
         let current = if h.is_maximized() {
             None
@@ -3339,6 +3357,11 @@ impl App {
                     h.restore();
                 }
                 h.move_to(snap::outer(snap::half(work, side), window, frame));
+                let zone = match side {
+                    Side::Left => drag_snap::Zone::Left,
+                    Side::Right => drag_snap::Zone::Right,
+                };
+                self.snapped_to(h, zone, work, Vec::new());
             }
             Action::SnapUp => h.maximize(),
             Action::SnapDown => {
@@ -3619,6 +3642,9 @@ impl WindowHandler for App {
                 }
                 // Windows put the minimized windows back on the displays it has now.
                 win.set_timer(TIMER_PARK, 10 * PARK_MS);
+                if m.id == WM_DISPLAYCHANGE {
+                    self.displays_changed(win);
+                }
                 // A display that changed mode forgot its colors.
                 if m.id == WM_DISPLAYCHANGE
                     && (self.night > 0.0 || crow_win32::nightlight::corrects())
@@ -3884,7 +3910,12 @@ impl WindowHandler for App {
             }
             WM_HOTKEY if self.trick_key(win, m.wparam) => Some(0),
             WM_HOTKEY if self.multitask_key(win, m.wparam) => Some(0),
-            _ if self.multitask_message(win, &m) => Some(0),
+            WM_HOTKEY if self.snapping_key(win, m.wparam) => Some(0),
+            _ if self.multitask_message(win, &m) || self.snapping_message(win, &m) => Some(0),
+            WM_TIMER if m.wparam == snapping::TIMER_PLACES => {
+                self.displays_settled(win);
+                Some(0)
+            }
             WM_TIMER if m.wparam == multitask::TIMER_SETTLE => {
                 self.settle_desktops(win);
                 Some(0)
@@ -4026,6 +4057,8 @@ impl WindowHandler for App {
                         && let Some(fg) = self.dock.list.foreground
                     {
                         self.dock.apps.touch(fg);
+                        self.group_comes(fg);
+                        self.note_places();
                     }
                     self.refresh_apps(win);
                     let n = self.dock.apps.items.len();
@@ -4481,6 +4514,7 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_CLOCK => {
                 self.update_clock(win);
+                self.note_places();
                 // A desktop that crashed comes back. Without one, the next Explorer window
                 // another app opens would make Explorer the shell.
                 if !self.explorer && !self.calling_explorer {
@@ -4545,6 +4579,7 @@ impl WindowHandler for App {
                 self.clip_panel = None;
                 self.taskview = None;
                 self.end_multitask();
+                self.drop_snapping();
                 self.undo_tricks();
                 self.drop_aero();
                 self.drop_strips();
@@ -4610,6 +4645,8 @@ enum Mode {
     SnapshotFolder(String, String),
     SnapshotClassic(String, String),
     SnapshotRun(String),
+    SnapshotLayouts(String),
+    SnapshotAssist(String),
     SnapshotFlip(String),
     Supervise,
     /// Seconds to idle, and how often to open and close every panel.
@@ -4661,6 +4698,13 @@ fn parse_args() -> Result<Mode, String> {
             "--snapshot-classic" => {
                 let path = it.next().ok_or("--snapshot-classic needs a file path")?;
                 mode = Mode::SnapshotClassic(path, it.next().unwrap_or_default());
+            }
+            "--snapshot-layouts" => {
+                mode =
+                    Mode::SnapshotLayouts(it.next().ok_or("--snapshot-layouts needs a file path")?);
+            }
+            "--snapshot-assist" => {
+                mode = Mode::SnapshotAssist(it.next().ok_or("--snapshot-assist needs a file path")?);
             }
             "--snapshot-run" => {
                 mode = Mode::SnapshotRun(it.next().ok_or("--snapshot-run needs a file path")?);
@@ -5022,6 +5066,8 @@ fn main() -> ExitCode {
         Mode::SnapshotJump(path) => jump::snapshot(&path).map(|()| 0),
         Mode::SnapshotFolder(path, dir) => quick::snapshot(&path, &dir).map(|()| 0),
         Mode::SnapshotClassic(path, q) => classic::snapshot(&path, &q).map(|()| 0),
+        Mode::SnapshotLayouts(path) => snap_layouts::snapshot(&path).map(|()| 0),
+        Mode::SnapshotAssist(path) => snap_assist::snapshot(&path).map(|()| 0),
         Mode::SnapshotRun(path) => run_box::snapshot(&path).map(|()| 0),
         Mode::SnapshotFlip(path) => flip::snapshot(&path).map(|()| 0),
         Mode::SnapshotOsd(path) => {

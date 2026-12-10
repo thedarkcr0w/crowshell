@@ -73,6 +73,11 @@ pub fn bring(h: Hwnd) -> bool {
     }
 }
 
+/// The dock's window, once it runs.
+pub fn dock() -> Option<Win> {
+    DOCK.get()
+}
+
 #[derive(Default)]
 pub struct Multitask {
     desks: Desktops,
