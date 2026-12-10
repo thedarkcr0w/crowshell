@@ -18,19 +18,19 @@ Half of Windows 11 is web pages pretending to be programs. There is none of that
 
 | | RAM | Opens in |
 |---|---|---|
-| Dock (taskbar, Start menu, every panel) | 17 MB | 31 ms |
-| Desktop with wallpaper and icons | 15 MB | 59 ms |
-| Files | | 29 ms |
-| Settings | 8 MB | 29 ms |
-| Tasks | 15 MB | 57 ms |
-| Terminal | 6 MB | 38 ms |
+| Dock (taskbar, Start menu, every panel) | 13 MB | 33 ms |
+| Desktop with wallpaper and icons | 5 MB | 63 ms |
+| Files, in a folder with 10,000 files | 12 MB | 51 ms |
+| Settings | 5 MB | 29 ms |
+| Tasks | 11 MB | 50 ms |
+| Terminal | 5 MB | 38 ms |
 | Notepad | 8 MB | 26 ms |
-| Calculator | 11 MB | 26 ms |
-| Player, playing a song | 13 MB | |
-| Sticky Notes | 8 MB | |
+| Calculator | 6 MB | 28 ms |
+| Player | 6 MB | 30 ms |
+| Sticky Notes | 4 MB | |
 
 - Copying is faster too. On an SSD, Files copies 5,000 small files in under a second, where Windows takes almost 20.
-- The dock and the desktop together take a bit over 30 MB of RAM. The first version of the dock alone took 54 MB, and I keep cutting it down.
+- The whole shell takes about 20 MB of RAM while you use your PC. The first version of the dock alone took 54 MB.
 - When you aren't touching it, the dock uses about 0.05 seconds of CPU time per minute.
 - The full install is 27 programs in 45 MB.
 - It draws saved pictures of your wallpaper and icons first and loads everything else after, so there is something on the screen right away instead of a blank desktop.
