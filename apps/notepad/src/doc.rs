@@ -530,4 +530,59 @@ mod tests {
         assert_eq!(d.name(), "Shopping");
         assert!(d.dirty());
     }
+
+    /// Whatever was done, all of it undone is what there was.
+    #[test]
+    fn everything_is_undone_and_done_again() {
+        use crate::fuzz::{Rng, rounds};
+        let pieces = ["a", "word ", "\r\n", "\n", "\t", "    ", "é", "😀"];
+        for seed in 0..rounds(300) {
+            let mut g = Rng::new(seed);
+            let start = g.text(&pieces, 20);
+            let mut d = doc(&start);
+            for _ in 0..g.below(30) {
+                let mut place = || d.text.floor(g.below(d.text.len() + 2));
+                let (a, b) = (place(), place());
+                let (a, b) = (a.min(b), a.max(b));
+                match g.below(9) {
+                    0 => d.select(a..b),
+                    1 => d.indent(g.one_in(2)),
+                    2 => d.replace_all(Text::from(g.text(&pieces, 10))),
+                    3 => {
+                        d.undo();
+                    }
+                    4 => {
+                        d.redo();
+                    }
+                    5 => {
+                        let at = d.text.floor(d.caret.saturating_sub(1));
+                        d.edit(at..d.caret, "", How::Backspace);
+                    }
+                    6 => {
+                        let at = d.caret;
+                        d.edit(at..d.text.floor(at + 1).max(at), "", How::Delete);
+                    }
+                    7 => {
+                        let at = d.caret;
+                        d.edit(at..at, g.pick(&pieces), How::Type);
+                    }
+                    _ => d.edit(a..b, &g.text(&pieces, 3), How::Other),
+                }
+                let a = d.text.floor(g.below(d.text.len() + 2));
+                (d.word(a), d.whole_line(a), d.name());
+                (d.word_step(a, true), d.word_step(a, false));
+                assert_eq!(d.text.floor(d.caret), d.caret);
+            }
+            while d.redo() {}
+            let end = all(&d);
+            let mut n = 0;
+            while d.undo() {
+                n += 1;
+            }
+            assert_eq!(all(&d), start, "{seed}");
+            assert!(!d.dirty() || n == 0);
+            while d.redo() {}
+            assert_eq!(all(&d), end, "{seed}");
+        }
+    }
 }

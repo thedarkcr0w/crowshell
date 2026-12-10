@@ -81,6 +81,9 @@ mod desk_menu;
 mod desktop;
 mod facts;
 mod fileops;
+#[cfg(test)]
+#[path = "../../../build/fuzz.rs"]
+mod fuzz;
 mod groups;
 mod held;
 mod import;

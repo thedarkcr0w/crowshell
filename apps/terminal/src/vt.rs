@@ -876,7 +876,7 @@ impl Term {
         let mut text = String::new();
         self.push_char(&mut text, cell.ch);
         // What a joiner joins.
-        if !widths::joins(c) && !text.ends_with('\u{200D}') {
+        if !widths::joins(c) && (c.is_ascii() || !text.ends_with('\u{200D}')) {
             return false;
         }
         text.push(c);

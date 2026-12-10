@@ -867,7 +867,7 @@ mod tests {
             "{\\listtext 1.\\tab}",
             "\\qj",
         ];
-        for _ in 0..3000 {
+        for _ in 0..crate::fuzz::rounds(3000) {
             let mut f = b"{\\rtf1\\ansi ".to_vec();
             for _ in 0..next(60) {
                 f.extend_from_slice(words[next(words.len())].as_bytes());
@@ -892,6 +892,16 @@ mod tests {
                     .collect();
                 assert_eq!(b.text, shown, "{}", String::from_utf8_lossy(&f));
                 assert_eq!(a.look, b.look);
+                let sound = |s: &crate::model::Span| {
+                    s.style
+                        .font
+                        .bytes()
+                        .all(|b| b.is_ascii_alphabetic() || b == b' ')
+                        && s.style.font.trim() == &*s.style.font
+                };
+                if shown == a.text && a.spans.iter().all(sound) {
+                    assert_eq!(a.spans, b.spans, "{}", String::from_utf8_lossy(&f));
+                }
             }
         }
     }

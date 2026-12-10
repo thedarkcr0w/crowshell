@@ -23,6 +23,9 @@
 extern crate crow_win32;
 
 mod file;
+#[cfg(test)]
+#[path = "../../../build/fuzz.rs"]
+mod fuzz;
 mod model;
 mod page;
 mod rtf;

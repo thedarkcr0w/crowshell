@@ -31,6 +31,9 @@ mod cmds;
 mod draw;
 mod find;
 #[cfg(test)]
+#[path = "../../../build/fuzz.rs"]
+mod fuzz;
+#[cfg(test)]
 mod harness;
 mod keys;
 mod model;

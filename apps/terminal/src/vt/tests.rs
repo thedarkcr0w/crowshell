@@ -646,3 +646,114 @@ fn nonsense_does_no_harm() {
         let _ = crate::find::all(&t, "a", false);
     }
 }
+
+/// What must be so whatever came.
+fn sound(t: &Term) {
+    assert_eq!(t.screen.len(), t.rows);
+    assert!(t.cursor.0 < t.rows && t.cursor.1 < t.cols);
+    assert!(t.top <= t.bottom && t.bottom < t.rows);
+    assert_eq!(t.tabs.len(), t.cols);
+    assert!(t.scrollback.len() <= t.limit);
+    if let Some(m) = &t.main {
+        assert_eq!(m.len(), t.rows);
+        assert!(m.iter().all(|l| l.len() == t.cols));
+    }
+    for (r, l) in t.screen.iter().enumerate() {
+        assert_eq!(l.len(), t.cols);
+        for (i, c) in l.iter().enumerate() {
+            match c.wide {
+                1 => assert!(l.get(i + 1).is_some_and(|c| c.wide == 2), "{r} {i}"),
+                2 => assert!(i > 0 && l[i - 1].wide == 1, "{r} {i}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[rustfmt::skip]
+const PIECES: &[&str] = &[
+    "a", "word", " ", "\r", "\n", "\r\n", "\t", "\u{8}", "日", "本", "😀", "👨", "\u{200D}",
+    "\u{FE0F}", "\u{301}", "ﾃ", "https://a.b/c_(d)", ")", "\x1b", "\x1b[", "\x1b]", "\x1bP",
+    "\x1b\\", "\x07", "\x18", ";", ":", "?", "0", "1", "2", "3", "5", "9", "38", "65535", "m",
+    "\x1b[H", "\x1b[5;3H", "\x1b[2;4r", "\x1b[r", "\x1b[?6h", "\x1b[?6l", "\x1b[?7l", "\x1b[?7h",
+    "\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?1047l", "\x1b[4h", "\x1b[4l", "\x1b[20h",
+    "\x1b7", "\x1b8", "\x1b[s", "\x1b[u", "\x1bM", "\x1bD", "\x1bE", "\x1bH", "\x1bc", "\x1b[!p",
+    "\x1b#8", "\x1b(0", "\x1b(B", "\x0E", "\x0F", "\x1b[2J", "\x1b[3J", "\x1b[J", "\x1b[1J",
+    "\x1b[K", "\x1b[1K", "\x1b[@", "\x1b[3@", "\x1b[P", "\x1b[2P", "\x1b[X", "\x1b[4X", "\x1b[L",
+    "\x1b[2M", "\x1b[S", "\x1b[2T", "\x1b[A", "\x1b[3B", "\x1b[C", "\x1b[9C", "\x1b[D", "\x1b[99G",
+    "\x1b[d", "\x1b[I", "\x1b[2Z", "\x1b[3g", "\x1b[g", "\x1b[b", "\x1b[40b", "\x1b[8;4;9t",
+    "\x1b[31m", "\x1b[0;1;4:3m", "\x1b[38;2;1;2;3m", "\x1b[48:5:9m", "\x1b[58:2::1:2:3m",
+    "\x1b]8;;http://x/\x07", "\x1b]8;;\x07", "\x1b]133;A\x07", "\x1b]133;C\x07",
+    "\x1b]0;t\x07", "\x1b]4;1;#123;2;?\x07", "\x1b]10;?;?;?\x1b\\", "\x1b]52;c;aGk=\x07",
+    "\x1b]7;file://x/C:/%41%ff\x07", "\x1b]9;4;1;50\x07", "\x1b]104\x07", "\x1bP$qm\x1b\\",
+    "\x1b[6n", "\x1b[?2026h", "\x1b[22t", "\x1b[23t",
+];
+
+/// Anything may come, and the window may become any size in the middle of it.
+#[test]
+fn whatever_comes_is_survived() {
+    use crate::find;
+    use crate::fuzz::{Rng, rounds};
+    for seed in 0..rounds(150) {
+        let mut g = Rng::new(seed);
+        let mut t = Term::new(g.below(14), g.below(8));
+        t.joining = g.one_in(2);
+        t.follow_size = g.one_in(4);
+        t.settling = g.one_in(8);
+        t.set_limit(g.below(30));
+        for _ in 0..g.below(60) {
+            match g.below(10) {
+                0 => t.resize(g.below(16), g.below(9)),
+                1 => {
+                    let b = g.bytes(12);
+                    t.feed(&b);
+                }
+                2 => {
+                    let mut b = g.text(PIECES, 6).into_bytes();
+                    g.damage(&mut b);
+                    t.feed(&b);
+                }
+                3 => {
+                    let mut place = || (g.below(t.end_line() + 3), g.below(20));
+                    let (a, b) = (place(), place());
+                    (t.text(a, b), t.block(a, b));
+                    (find::link(&t, a), find::word(&t, a), find::line(&t, a));
+                    find::all(&t, g.pick(&["a", "本", "wo", " ", "😀"]), false);
+                    t.everything();
+                }
+                4 if g.one_in(8) => t.forget(),
+                4 if g.one_in(8) => t.notice("ended"),
+                4 if g.one_in(8) => t.set_limit(g.below(30)),
+                _ => {
+                    let s = g.text(PIECES, 8);
+                    t.feed(s.as_bytes());
+                }
+            }
+            sound(&t);
+        }
+    }
+}
+
+/// However it is cut up, the same comes out; also by the quick way for plain text.
+#[test]
+fn it_matters_not_how_it_arrives() {
+    use crate::fuzz::{Rng, rounds};
+    for seed in 0..rounds(200) {
+        let mut g = Rng::new(seed);
+        let (cols, rows) = (2 + g.below(14), 1 + g.below(8));
+        let mut s = g.text(PIECES, 60).into_bytes();
+        if g.one_in(3) {
+            g.damage(&mut s);
+        }
+        let [mut a, mut b] = [(); 2].map(|_| Term::new(cols, rows));
+        (a.joining, b.joining) = (seed % 2 == 0, seed % 2 == 0);
+        a.feed(&s);
+        for c in &s {
+            b.byte(*c);
+        }
+        assert_eq!(a.screen, b.screen, "{seed}");
+        assert_eq!((a.cursor, a.wrap_pending), (b.cursor, b.wrap_pending));
+        assert_eq!(a.everything(), b.everything(), "{seed}");
+        assert_eq!(a.responses, b.responses, "{seed}");
+    }
+}

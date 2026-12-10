@@ -915,4 +915,72 @@ mod tests {
         assert_eq!(d.word_at(Pos::new(0, 9)), (Pos::new(0, 8), Pos::new(0, 11)));
         assert_eq!(d.count(), (4, 17));
     }
+
+    /// Whatever was done: the document is sound, and all of it undone is what there was.
+    #[test]
+    fn everything_is_undone() {
+        use crate::fuzz::{Rng, rounds};
+        let pieces = ["a", "word ", "\n", "\t", "é", "😀", "İ", "ß"];
+        for seed in 0..rounds(300) {
+            let mut g = Rng::new(seed);
+            let mut d = Doc::default();
+            d.insert(&g.text(&pieces, 10).replace('\r', ""), How::Other);
+            d = Doc::of(d.paras.iter().map(|p| (**p).clone()).collect());
+            let start = d.paras.clone();
+            for _ in 0..g.below(40) {
+                let mut place = || {
+                    let p = g.below(d.paras.len());
+                    let t = &d.paras[p].text;
+                    let mut o = g.below(t.len() + 1);
+                    while !t.is_char_boundary(o) {
+                        o -= 1;
+                    }
+                    Pos::new(p, o)
+                };
+                let (a, b) = (place(), place());
+                let sel = (a.min(b), a.max(b));
+                match g.below(14) {
+                    0 => d.go(a, false),
+                    1 | 2 => {
+                        d.go(a, false);
+                        d.go(b, true);
+                    }
+                    3 => d.undo(),
+                    4 => d.redo(),
+                    5 => d.enter(),
+                    6 => d.erase(d.left(d.caret), How::Erase),
+                    7 => d.erase(a, How::Other),
+                    8 => d.restyle(|s| s.bold = !s.bold),
+                    9 => d.list([List::Bullet, List::Number][a.p % 2]),
+                    10 => {
+                        let parts = d.parts(sel);
+                        d.insert_paras(&parts);
+                    }
+                    11 => d.insert(&g.text(&pieces, 4).replace('\r', ""), How::Other),
+                    12 => d.insert(g.pick(&pieces), How::Type),
+                    _ => d.restyle_paras(|l| l.indent += 1),
+                }
+                assert!(!d.paras.is_empty());
+                for p in &d.paras {
+                    assert!(!p.spans.is_empty());
+                    let all: usize = p.spans.iter().map(|s| s.len).sum();
+                    assert_eq!(all, p.text.len());
+                    assert!(!p.text.contains('\n'));
+                }
+                for at in [d.caret, d.anchor] {
+                    assert!(d.paras[at.p].text.is_char_boundary(at.o));
+                    (d.left(at), d.right(at), d.word_at(at), d.style());
+                    (d.word(at, true), d.word(at, false));
+                    let what = g.text(&["a", "i", "\u{307}", "S", "É"], 2);
+                    if let Some((a, b)) = d.find(&what, at, g.one_in(2)) {
+                        d.text((a, b));
+                    }
+                }
+            }
+            while d.can_undo() {
+                d.undo();
+            }
+            assert!(d.paras == start && !d.dirty(), "{seed}");
+        }
+    }
 }
