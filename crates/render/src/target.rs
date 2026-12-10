@@ -248,6 +248,9 @@ pub fn rest() {
     };
     // SAFETY: a live device, used only on this thread, between frames.
     unsafe {
+        // What Direct2D made for things that aren't drawn any more (pictures made smaller
+        // well take 2 MB): not what the last frame, 1.5 s ago, needed.
+        d.d2d.ClearResources(2 * REST_MS);
         // What was let go of is only freed by this.
         if let Ok(c) = d.d3d.GetImmediateContext() {
             c.Flush();
