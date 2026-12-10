@@ -3,14 +3,14 @@
 //! buttons, switches and text boxes, which only needs to be told what to show ([`Source`]);
 //! and [`Worker`], for pages that wait on Windows (never on the window's thread).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
-use crow_render::{Align, Canvas, Color, Image, Pixels, Rect, Renderer, TextStyle};
+use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER, SELECTED};
 use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, GREEN, MUTED, RED, TEXT};
 use crow_win32::Win;
+
+use crate::icons::Icons;
 
 /// Posted to the window when a page's [`Worker`] has something.
 pub const READY: u32 = crow_win32::msg::WM_APP + 45;
@@ -672,27 +672,9 @@ pub struct ListPage<S> {
     button: TextStyle,
     measure: Renderer,
     /// Icons of files, read when they are first drawn.
-    icons: RefCell<HashMap<String, Option<Image>>>,
+    icons: Icons,
     /// The slider being dragged: its id, where it is and how far.
     dragged: Option<(usize, Rect, f32)>,
-}
-
-pub fn icon(r: &Renderer, file: &str) -> Option<Image> {
-    let kind = file.to_lowercase();
-    if kind.ends_with(".cur") || kind.ends_with(".ani") {
-        let pointer = crow_win32::pointers::load(file, 32)?;
-        return r.image_from_icon(&pointer).ok();
-    }
-    let b = match kind.ends_with(".png") {
-        true => crow_win32::files::thumbnail(file, 48)?, // of a Store app
-        false => crow_win32::files::icon(file, 48)?,
-    };
-    let p = Pixels {
-        width: b.width,
-        height: b.height,
-        data: b.data,
-    };
-    r.image_from_pixels(&p, 96.0).ok()
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -714,7 +696,7 @@ impl<S: Source> ListPage<S> {
             glyph: r.text_style(FONT_ICONS, 18.0, N, Align::Center)?,
             button: r.text_style(FONT, 12.0, B, Align::Center)?,
             measure: r.clone(),
-            icons: Default::default(),
+            icons: Icons::new(48),
             dragged: None,
         };
         p.reload();
@@ -836,14 +818,8 @@ impl<S: Source> ListPage<S> {
                 Part::Row(row, right) => {
                     self.draw_row(c, row, r, right, hover);
                     if let Some(file) = &row.icon {
-                        let mut icons = self.icons.borrow_mut();
-                        let img = icons
-                            .entry(file.clone())
-                            .or_insert_with(|| icon(renderer, file));
-                        if let Some(img) = img {
-                            let at = Rect::new(r.x + 18.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0);
-                            c.image(img, at, 1.0);
-                        }
+                        let at = Rect::new(r.x + 18.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0);
+                        self.icons.with(renderer, file, |img| c.image(img, at, 1.0));
                     }
                 }
                 Part::Room => {}
@@ -1068,8 +1044,7 @@ impl<S: Source> Page for ListPage<S> {
     }
 
     fn minimized(&self) {
-        let icons = self.icons.borrow();
-        icons.values().flatten().for_each(Image::release);
+        self.icons.release();
     }
 
     fn refresh(&mut self) {

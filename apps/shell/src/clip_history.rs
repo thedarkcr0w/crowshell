@@ -4,8 +4,9 @@
 //! rest lives in memory and is gone when the dock exits. The clipboard reader skips what apps
 //! mark private (see `crow_win32::clipboard::read`).
 //!
-//! Pictures are kept compressed: the clipboard has them as plain pixels, 15 MB for a screenshot
-//! at 2560 x 1440, and thirty of those would be most of what the dock uses.
+//! Pictures are kept compressed, in memory only (they can be private): the clipboard has them as
+//! plain pixels, 15 MB for a screenshot at 2560 x 1440, and thirty of those would be most of
+//! what the dock uses. Those that take more than [`MAX_BYTES`] together make the oldest go.
 
 use std::hash::{DefaultHasher, Hasher};
 use std::rc::Rc;
@@ -18,6 +19,8 @@ use crow_win32::compress;
 
 /// Unpinned items kept, unless the user says how many.
 const MAX: usize = 30;
+/// How much memory the unpinned pictures may take, compressed.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 const THUMB_W: u32 = 340;
 const THUMB_H: u32 = 180;
 
@@ -29,11 +32,35 @@ pub enum Content {
         width: u32,
         height: u32,
         /// A small premultiplied copy for the list; `None` for bitmaps we cannot read.
-        thumb: Option<Rc<Pixels>>,
+        thumb: Option<Rc<Thumb>>,
     },
 }
 
-/// A copied picture's `CF_DIB` bytes.
+pub struct Thumb {
+    width: u32,
+    height: u32,
+    data: Arc<Picture>,
+}
+
+impl Thumb {
+    fn new(p: Pixels) -> Self {
+        Self {
+            width: p.width,
+            height: p.height,
+            data: Picture::new(p.data, 0),
+        }
+    }
+
+    pub fn pixels(&self) -> Option<Pixels> {
+        Some(Pixels {
+            width: self.width,
+            height: self.height,
+            data: self.data.bytes()?.to_vec(),
+        })
+    }
+}
+
+/// A copied picture's `CF_DIB` bytes, or a small copy's pixels.
 pub struct Picture {
     len: usize,
     hash: u64,
@@ -86,6 +113,16 @@ impl Picture {
         match &*self.stored.lock().ok()? {
             Stored::Plain(p) => Some(p.clone()),
             Stored::Packed(p) => compress::unpack(p, self.len).map(Arc::new),
+        }
+    }
+
+    /// How much memory it takes. Nothing yet, while it is being compressed.
+    fn takes(&self) -> usize {
+        match self.stored.lock().as_deref() {
+            Ok(Stored::Plain(p)) if Arc::strong_count(p) > 1 => 0,
+            Ok(Stored::Plain(p)) => p.len(),
+            Ok(Stored::Packed(p)) => p.len(),
+            Err(_) => 0,
         }
     }
 
@@ -142,7 +179,8 @@ impl History {
             Clip::Text(t) => Content::Text(t),
             Clip::Dib(dib) => {
                 let (width, height) = dib_size(&dib).unwrap_or((0, 0));
-                let thumb = decode_dib(&dib, THUMB_W, THUMB_H).map(Rc::new);
+                let thumb = decode_dib(&dib, THUMB_W, THUMB_H);
+                let thumb = thumb.map(|p| Rc::new(Thumb::new(p)));
                 Content::Image {
                     dib: Picture::new(dib, picture_hash),
                     width,
@@ -166,15 +204,28 @@ impl History {
         true
     }
 
-    /// Keeps so many unpinned items at most, and drops the oldest beyond that.
+    /// Keeps so many unpinned items at most, and drops the oldest beyond that; and the oldest
+    /// pictures beyond [`MAX_BYTES`].
     pub fn keep(&mut self, most: usize) {
         self.most = most;
-        let mut unpinned = 0;
+        self.keep_within(MAX_BYTES);
+    }
+
+    fn keep_within(&mut self, bytes: usize) {
+        let (most, mut unpinned, mut pictures, mut taken) = (self.most, 0, 0, 0);
         self.items.retain(|i| {
             if i.pinned {
                 return true;
             }
             unpinned += 1;
+            if let Content::Image { dib, .. } = &i.content {
+                pictures += 1;
+                taken += dib.takes();
+                // The newest stays, however large it is.
+                if pictures > 1 && taken > bytes {
+                    return false;
+                }
+            }
             unpinned <= most
         });
     }
@@ -414,6 +465,28 @@ mod tests {
         assert!(!h.add(Clip::Dib(d)), "the same picture is not added twice");
         assert_eq!(h.view("image").len(), 1);
         assert_eq!(h.view("text").len(), 0);
+    }
+
+    #[test]
+    fn the_oldest_pictures_make_room() {
+        let mut h = History::new();
+        for n in 0..4 {
+            // Too small to be compressed: 40 + 4 * 1000 bytes.
+            h.add(Clip::Dib(dib(100, 10, [n, 0, 0])));
+            h.add(Clip::Text(format!("text {n}")));
+        }
+        let pictures = |h: &History| h.view("image").len();
+        h.keep_within(4 * 4040);
+        assert_eq!(pictures(&h), 4);
+        h.keep_within(2 * 4040);
+        assert_eq!(pictures(&h), 2);
+        h.keep_within(1);
+        assert_eq!(pictures(&h), 1, "the newest stays");
+        let Content::Image { dib: last, .. } = &h.view("image")[0].content else {
+            panic!("picture expected");
+        };
+        assert_eq!(last.bytes().unwrap().as_slice(), dib(100, 10, [3, 0, 0]));
+        assert_eq!(h.view("text").len(), 4, "texts are not pictures");
     }
 
     #[test]

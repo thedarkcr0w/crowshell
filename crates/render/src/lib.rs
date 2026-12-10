@@ -15,8 +15,10 @@
 
 pub mod accent;
 mod composed;
+mod copies;
 mod display;
 mod edited;
+mod ellipsis;
 mod fontfile;
 mod fonts;
 mod gauge;
@@ -37,7 +39,7 @@ mod surface;
 mod target;
 mod text;
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::E_NOINTERFACE;
@@ -79,7 +81,7 @@ pub use edited::can_write;
 pub use fontfile::{FontFace, FontFile};
 pub use gauge::Arc;
 pub use image::{Image, Pixels};
-pub use layered::{LayeredParts, LayeredSurface};
+pub use layered::{LayeredParts, LayeredSurface, first_drawn};
 pub use layout::TextLayout;
 pub use looks::Looks;
 pub use mono::MonoFont;
@@ -88,6 +90,7 @@ pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use raster::{Pen, Raster, TextLook};
 pub use rich::{RichAlign, RichText, Run};
 pub use surface::Surface;
+pub use target::rest;
 pub use text::TextBlock;
 pub use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD as WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL as WEIGHT_NORMAL,
@@ -307,37 +310,24 @@ impl Renderer {
         ),
         align: Align,
     ) -> Result<TextStyle> {
-        let family = crow_win32::wide(family);
-        let locale = crow_win32::wide("");
-        // SAFETY: both strings are NUL-terminated and outlive the call.
-        let format = unsafe {
-            self.dwrite.CreateTextFormat(
-                windows::core::PCWSTR(family.as_ptr()),
-                fonts,
-                weight,
-                style,
-                stretch,
-                size_dips,
-                windows::core::PCWSTR(locale.as_ptr()),
-            )?
+        let font = Font {
+            family: crow_win32::wide(family),
+            size: size_dips,
+            weight,
+            style,
+            stretch,
+            fonts: fonts.cloned(),
+            align,
         };
+        let format = font.format(&self.dwrite)?;
         let trimming = DWRITE_TRIMMING {
             granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
             delimiter: 0,
             delimiterCount: 0,
         };
+        let sign = ellipsis::Ellipsis::sign(&self.dwrite, font);
         // SAFETY: `format` is a live text format; `trimming` outlives the call.
-        unsafe {
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format.SetTextAlignment(match align {
-                Align::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
-                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            })?;
-            let sign = self.dwrite.CreateEllipsisTrimmingSign(&format).ok();
-            format.SetTrimming(&trimming, sign.as_ref())?;
-        }
+        unsafe { format.SetTrimming(&trimming, &sign)? };
         Ok(TextStyle { format })
     }
 
@@ -403,6 +393,49 @@ impl Renderer {
     }
 }
 
+/// What a [`TextStyle`] is made from.
+struct Font {
+    /// NUL-terminated.
+    family: Vec<u16>,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    style: DWRITE_FONT_STYLE,
+    stretch: DWRITE_FONT_STRETCH,
+    /// Where it is, if not among the system's.
+    fonts: Option<IDWriteFontCollection>,
+    align: Align,
+}
+
+impl Font {
+    /// For a single line, centered from top to bottom, not trimmed.
+    fn format(&self, dwrite: &IDWriteFactory) -> Result<IDWriteTextFormat> {
+        let locale = crow_win32::wide("");
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        let format = unsafe {
+            dwrite.CreateTextFormat(
+                windows::core::PCWSTR(self.family.as_ptr()),
+                self.fonts.as_ref(),
+                self.weight,
+                self.style,
+                self.stretch,
+                self.size,
+                windows::core::PCWSTR(locale.as_ptr()),
+            )?
+        };
+        // SAFETY: `format` is a live text format.
+        unsafe {
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetTextAlignment(match self.align {
+                Align::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+        }
+        Ok(format)
+    }
+}
+
 pub struct TextStyle {
     format: IDWriteTextFormat,
 }
@@ -448,9 +481,6 @@ fn premultiplied_bgra() -> D2D1_PIXEL_FORMAT {
     }
 }
 
-/// The per-image cache of the Direct2D copy, keyed by render target id.
-type BitmapCache = RefCell<Option<(u64, ID2D1Bitmap)>>;
-
 /// Drawing operations for one frame. Coordinates are DIPs.
 pub struct Canvas<'a> {
     rt: &'a ID2D1RenderTarget,
@@ -470,8 +500,9 @@ pub struct Canvas<'a> {
     panels: Vec<(Rect, f32)>,
 }
 
-/// The most that waits, in shapes and characters (a screen of text is several thousand).
-const MAX_QUEUED: usize = 1600;
+/// The most that waits, in shapes (8 each) and characters. Every shape that waits is up to
+/// 80 KB; done so often, a frame is drawn no slower.
+const MAX_QUEUED: usize = 400;
 
 impl<'a> Canvas<'a> {
     fn new(
@@ -709,22 +740,10 @@ impl<'a> Canvas<'a> {
     /// was cleared: nearly all of it can be given its color without blending, for a fraction
     /// of the work in software.
     pub fn fill_round_rect_on_base(&mut self, r: Rect, radius: f32, c: Color) {
-        let mut dpi = (96.0, 96.0);
-        // SAFETY: live target; out-pointers outlive the call.
-        unsafe { self.rt.GetDpi(&mut dpi.0, &mut dpi.1) };
-        let k = dpi.0 / 96.0;
-        let (ox, oy) = self.origin;
-        // The middle, from pixel to pixel, clear of the corners and the edges.
-        let left = ((r.x + ox) * k).ceil() + 1.0;
-        let right = ((r.right() + ox) * k).floor() - 1.0;
-        let top = ((r.y + oy + radius) * k).ceil();
-        let bottom = ((r.bottom() + oy - radius) * k).floor();
-        let base = match self.base {
-            Some(b) if right > left && bottom > top => b,
+        let (base, (x, y)) = match (self.base, self.whole_pixels(r, radius)) {
+            (Some(base), Some(middle)) => (base, middle),
             _ => return self.fill_round_rect(r, radius, c),
         };
-        let x = (left / k - ox, right / k - ox);
-        let y = (top / k - oy, bottom / k - oy);
         let edges = [
             (r.x - 1.0, r.y - 1.0, r.right() + 1.0, y.0),
             (r.x - 1.0, y.1, r.right() + 1.0, r.bottom() + 1.0),
@@ -907,6 +926,51 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// The [`Canvas::shadow`] of something that is drawn over it next, and hides it: a rounded
+    /// rectangle without any see-through in it (but for its corners). Only what is left of the
+    /// shadow then is drawn, which for a large panel is a fraction of the work.
+    pub fn shadow_around(&mut self, r: Rect, radius: f32, dy: f32, blur: f32, c: Color) {
+        let Some((x, y)) = self.whole_pixels(r, radius) else {
+            return self.shadow(r, radius, dy, blur, c);
+        };
+        // As far as the shadow reaches.
+        let out = Rect::new(
+            r.x - blur,
+            r.y - blur - dy.abs(),
+            r.w + 2.0 * blur,
+            r.h + 2.0 * (blur + dy.abs()),
+        );
+        let parts = [
+            (out.x, out.y, out.right(), y.0),
+            (out.x, y.1, out.right(), out.bottom()),
+            (out.x, y.0, x.0, y.1),
+            (x.1, y.0, out.right(), y.1),
+        ];
+        for (x0, y0, x1, y1) in parts {
+            self.clip(Rect::new(x0, y0, x1 - x0, y1 - y0), |t| {
+                t.shadow(r, radius, dy, blur, c)
+            });
+        }
+    }
+
+    /// The middle of a rounded rectangle, from pixel to pixel, clear of its corners and edges:
+    /// from left to right, and from top to bottom.
+    fn whole_pixels(&self, r: Rect, radius: f32) -> Option<((f32, f32), (f32, f32))> {
+        let mut dpi = (96.0, 96.0);
+        // SAFETY: live target; out-pointers outlive the call.
+        unsafe { self.rt.GetDpi(&mut dpi.0, &mut dpi.1) };
+        let k = dpi.0 / 96.0;
+        let (ox, oy) = self.origin;
+        let left = ((r.x + ox) * k).ceil() + 1.0;
+        let right = ((r.right() + ox) * k).floor() - 1.0;
+        let top = ((r.y + oy + radius) * k).ceil();
+        let bottom = ((r.bottom() + oy - radius) * k).floor();
+        (right > left && bottom > top).then_some((
+            (left / k - ox, right / k - ox),
+            (top / k - oy, bottom / k - oy),
+        ))
+    }
+
     /// A soft drop shadow for a rounded rectangle, approximated by stacked translucent layers
     /// (no effects pipeline needed). `blur` is the spread in DIPs; `c.a` the peak opacity.
     pub fn shadow(&mut self, r: Rect, radius: f32, dy: f32, blur: f32, c: Color) {
@@ -925,22 +989,43 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn copied(&self, p: &Pixels, props: &D2D1_BITMAP_PROPERTIES) -> Option<ID2D1Bitmap> {
+        let size = D2D_SIZE_U {
+            width: p.width,
+            height: p.height,
+        };
+        let pitch = p.width * 4;
+        if p.data.len() != pitch as usize * p.height as usize {
+            return None;
+        }
+        let data = Some(p.data.as_ptr().cast());
+        // SAFETY: live target; `data` is `height` rows of `pitch` bytes (checked above) and,
+        // like the properties, outlives the call, which copies it.
+        unsafe { self.rt.CreateBitmap(size, data, pitch, props) }.ok()
+    }
+
     fn bitmap(&mut self, img: &Image) -> Option<ID2D1Bitmap> {
         self.queue(16);
-        let mut cache = img.cache.borrow_mut();
-        if let Some((id, b)) = cache.as_ref()
-            && *id == self.target_id
-        {
-            return Some(b.clone());
+        if let Some(b) = img.copy.get(self.target_id) {
+            return Some(b);
         }
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: premultiplied_bgra(),
             dpiX: img.dpi,
             dpiY: img.dpi,
         };
-        // SAFETY: live target and WIC bitmap (premultiplied BGRA); `props` outlives the call.
-        let b = unsafe { self.rt.CreateBitmapFromWicBitmap(&img.wic, Some(&props)) }.ok()?;
-        *cache = Some((self.target_id, b.clone()));
+        let b = match &img.source {
+            // SAFETY: live target and WIC bitmap (premultiplied BGRA); `props` outlives the
+            // call.
+            image::Source::Wic(wic) => unsafe {
+                self.rt.CreateBitmapFromWicBitmap(wic, Some(&props)).ok()?
+            },
+            image::Source::Kept(sheet, i) => self.copied(&sheet.pixels(*i)?, &props)?,
+            image::Source::Once(p) => self.copied(&p.take()?, &props)?,
+        };
+        // One that can't be made again isn't let go of by itself.
+        let once = matches!(img.source, image::Source::Once(_));
+        img.copy.set(self.target_id, b.clone(), !once);
         Some(b)
     }
 

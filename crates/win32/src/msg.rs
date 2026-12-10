@@ -1,8 +1,12 @@
 //! Window messages and the thread message loop.
 
+use core::cell::Cell;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::WAIT_TIMEOUT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, TranslateMessage,
-    WM_QUIT, WaitMessage,
+    DispatchMessageW, GetMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, TranslateMessage, WM_QUIT, WaitMessage,
 };
 
 pub use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -194,11 +198,59 @@ pub fn register(name: &str) -> u32 {
     }
 }
 
+/// When, and what is to be done then.
+type Quiet = (Instant, fn());
+
+thread_local! {
+    static QUIET: Cell<Option<Quiet>> = const { Cell::new(None) };
+}
+
+/// Has this thread's message loop call `f` in `ms` milliseconds, once, unless it is asked
+/// again before: for tidying up after something that happens often, when it has stopped.
+pub fn when_quiet(ms: u32, f: fn()) {
+    QUIET.set(Some((Instant::now() + Duration::from_millis(ms.into()), f)));
+}
+
+/// It is done already.
+pub fn not_when_quiet() {
+    QUIET.set(None);
+}
+
+/// Waits for a message as long as [`when_quiet`] says; whether it is time.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-msgwaitformultipleobjectsex>
+fn wait_for_quiet(at: Instant) -> bool {
+    let left = at.saturating_duration_since(Instant::now());
+    // Up to the next whole millisecond, or it would be asked again for the rest of it.
+    let ms = left.as_micros().div_ceil(1000) as u32;
+    // SAFETY: no handles; messages that were there before count, too.
+    ms == 0
+        || unsafe { MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+            == WAIT_TIMEOUT
+}
+
 /// Runs the thread's message loop until `WM_QUIT`. The thread sleeps in `GetMessageW` while
 /// there is nothing to do: no polling, no timers unless a window asks for one.
 pub fn run_message_loop() -> i32 {
     let mut msg = MSG::default();
     loop {
+        if let Some((at, f)) = QUIET.get() {
+            if wait_for_quiet(at) {
+                QUIET.set(None);
+                f();
+            }
+            // Not GetMessageW: what woke it may be no message for it to get.
+            // SAFETY: as in `handle_waiting`.
+            unsafe {
+                if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return msg.wParam.0 as i32;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            continue;
+        }
         // SAFETY: `msg` outlives the call. GetMessageW returns -1 on error, 0 on WM_QUIT.
         let r = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
         if r == 0 {

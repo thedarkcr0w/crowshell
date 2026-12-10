@@ -102,8 +102,8 @@ fn find_sets<const N: usize>(names: [&str; N]) -> [Option<GUID>; N] {
 struct Query {
     handle: HANDLE,
     kind: u32,
-    /// The last answer (kept for its size; `u64` aligns what is in it).
-    buffer: Vec<u64>,
+    /// How much room the last answer took, in `u64`s.
+    room: usize,
 }
 
 impl Query {
@@ -144,7 +144,7 @@ impl Query {
         let query = Self {
             handle,
             kind,
-            buffer: Vec::new(),
+            room: 0,
         };
         /// The identifier with its instance name behind it, padded to 8 bytes.
         #[repr(C, align(8))]
@@ -175,15 +175,19 @@ impl Query {
     /// when, in 100 ns units.
     fn read(&mut self, mut each: impl FnMut(&[u8], u64)) -> Option<i64> {
         let mut n = 0u32;
+        // Only for the moment: that of the graphics card is over 100 KB (`u64` aligns what is
+        // in it).
+        let mut buffer = vec![0u64; self.room];
         for _ in 0..3 {
-            let room = (self.buffer.len() * 8) as u32;
-            let at = (room > 0).then(|| self.buffer.as_mut_ptr().cast());
+            let room = (buffer.len() * 8) as u32;
+            let at = (room > 0).then(|| buffer.as_mut_ptr().cast());
             // SAFETY: a live query; the buffer has `room` bytes, aligned for the header.
             match unsafe { PerfQueryCounterData(self.handle, at, room, &mut n) } {
                 SUCCESS => break,
                 // Instances come and go: leave room for some more.
                 e if e == ERROR_NOT_ENOUGH_MEMORY.0 => {
-                    self.buffer.resize(n as usize / 8 + 512, 0);
+                    buffer.resize(n as usize / 8 + 512, 0);
+                    self.room = buffer.len();
                     n = 0;
                 }
                 _ => return None,
@@ -192,8 +196,8 @@ impl Query {
         // SAFETY: the buffer's own memory, all of it initialized.
         let b = unsafe {
             core::slice::from_raw_parts(
-                self.buffer.as_ptr().cast::<u8>(),
-                (n as usize).min(self.buffer.len() * 8),
+                buffer.as_ptr().cast::<u8>(),
+                (n as usize).min(buffer.len() * 8),
             )
         };
         let header: PERF_DATA_HEADER = get(b, 0)?;
@@ -299,22 +303,27 @@ struct Network {
     /// The adapters that are up: LUID, and bytes received and sent so far.
     adapters: Vec<(u64, u64, u64)>,
     at: Option<Instant>,
-    readings: u32,
+    /// Readings until they are looked for again.
+    look_in: u32,
 }
 
 impl Network {
-    /// Adapters are looked for at every this many readings: that takes 1 ms, for the fifty
-    /// there are with every filter and miniport; asking one of them takes 0.03.
-    const LOOK: u32 = 5;
+    /// Adapters are looked for at every this many readings (a minute), and when the network
+    /// changed ([`PcLoad::network_changed`]): that takes 1 ms, for the fifty there are with
+    /// every filter and miniport; asking one of them takes 0.03.
+    const LOOK: u32 = 30;
 
     /// Bytes per second since the last reading, received and sent.
     fn read(&mut self) -> (f64, f64) {
         let mut now = Vec::with_capacity(self.adapters.len());
-        let looked = self.readings.is_multiple_of(Self::LOOK) && Self::look(&mut now);
-        if !looked {
+        let due = self.look_in == 0;
+        self.look_in = if due { Self::LOOK } else { self.look_in } - 1;
+        if !(due && Self::look(&mut now)) {
             now.extend(self.adapters.iter().filter_map(|a| Self::ask(a.0)));
+            if now.len() < self.adapters.len() {
+                self.look_in = 0; // one is gone
+            }
         }
-        self.readings = self.readings.wrapping_add(1);
         let at = Instant::now();
         let seconds = self
             .at
@@ -380,6 +389,11 @@ impl NetLoad {
     pub fn sample(&mut self) -> (f64, f64) {
         self.0.read()
     }
+
+    /// As [`PcLoad::network_changed`].
+    pub fn network_changed(&mut self) {
+        self.0.look_in = 0;
+    }
 }
 
 /// What the dock's PC card and the system monitor show.
@@ -415,6 +429,13 @@ impl PcLoad {
         match &mut self.0 {
             Source::Light(l) => l.sample(),
             Source::Pdh(c) => c.sample(),
+        }
+    }
+
+    /// The network changed: there may be other adapters.
+    pub fn network_changed(&mut self) {
+        if let Source::Light(l) = &mut self.0 {
+            l.network.look_in = 0;
         }
     }
 

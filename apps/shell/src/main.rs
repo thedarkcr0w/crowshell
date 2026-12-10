@@ -924,6 +924,7 @@ impl App {
                 Err(e) => eprintln!("WinEvent hook {min:#x}-{max:#x} failed: {e}"),
             }
         }
+        trace::mark("hooks");
         self.apply_look();
         self.dock.apps.pins = pins::load();
         self.dock.list.resync();
@@ -931,10 +932,13 @@ impl App {
         if let Some(fg) = self.dock.list.foreground {
             self.dock.apps.touch(fg);
         }
+        trace::mark("window list");
         self.refresh_apps(win);
+        trace::mark("apps");
         self.update_clock(win);
         self.apply_seconds(win);
         self.apply_pc_info(win);
+        trace::mark("pc info");
         self.apply_bar(win);
         self.refresh_language(win, false);
         if let Some(m) = &mut self.measure {
@@ -962,7 +966,9 @@ impl App {
             1 => self.start_sounds(win),
             2 => self.create_panels(win),
             3 => {
+                trace::mark("panels");
                 self.create_launcher(win);
+                trace::mark("launcher");
                 self.accept_drops(win);
                 if self.measure.is_none() {
                     self.start_workers(win);
@@ -1035,7 +1041,9 @@ impl App {
             }
             Err(e) => eprintln!("volume unavailable: {e}"),
         }
+        trace::mark("audio");
         self.media = Some(crow_win32::media::Media::start(win, NOTIFY_MEDIA));
+        trace::mark("media");
         self.dock.network = crow_win32::network::current();
         match crow_win32::network::Watch::start(win, NOTIFY_NETWORK) {
             Ok(w) => self.network = Some(w),
@@ -2567,6 +2575,7 @@ impl App {
         if let Some((w, _, mailbox)) = &self.calendar {
             *mailbox.borrow_mut() = Some(calendar_panel::Request {
                 spot,
+                weeks: self.settings.weeks,
                 reply_to: win,
             });
             w.win().post(calendar_panel::SHOW, 0, 0);
@@ -3172,7 +3181,8 @@ impl App {
             self.mirrors[i].glass = if crow_render::glass::get().is_some() {
                 None
             } else {
-                Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION)
+                let r = &self.dock.renderer;
+                Glass::build(r, Some(""), mon, band, sigma, GLASS_SATURATION)
             };
             self.mirrors[i].glass_image = None;
         }
@@ -3361,8 +3371,8 @@ impl App {
             return;
         }
         let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
-        self.glass = Glass::build(&self.dock.renderer, mon, band, sigma, GLASS_SATURATION);
-        self.glass_image = None;
+        let r = &self.dock.renderer;
+        self.glass = Glass::build(r, Some(""), mon, band, sigma, GLASS_SATURATION);
     }
 
     fn layout(&self, win: Win) -> Layout {
@@ -3450,12 +3460,8 @@ impl App {
         if self.glass_image.as_ref().map(|(r, _)| *r) != Some(rect)
             && let Some(g) = &self.glass
         {
-            self.glass_image = self
-                .dock
-                .renderer
-                .image_from_pixels(&g.crop(rect), d as f32)
-                .ok()
-                .map(|img| (rect, img));
+            let img = g.image(&self.dock.renderer, rect, d);
+            self.glass_image = img.map(|img| (rect, img));
         }
         let l = self.layout(win);
         let mirror_hdr: Vec<Option<bool>> = self
@@ -3505,11 +3511,8 @@ impl App {
             if m.glass_image.as_ref().map(|(r, _)| *r) != Some(mrect)
                 && let Some(g) = &m.glass
             {
-                m.glass_image = dock
-                    .renderer
-                    .image_from_pixels(&g.crop(mrect), md as f32)
-                    .ok()
-                    .map(|img| (mrect, img));
+                let img = g.image(&dock.renderer, mrect, md);
+                m.glass_image = img.map(|img| (mrect, img));
             }
             let here = self.hover_on == Some(i);
             dock.hover = if here { hover } else { None };
@@ -3533,13 +3536,20 @@ impl App {
                 }
             };
             match drawn {
-                Ok(Frame::DeviceLost) => mirror_lost = true,
+                Ok(Frame::DeviceLost) => {
+                    mirror_lost = true;
+                    m.glass_image = None;
+                }
                 Ok(_) => {}
                 Err(e) => eprintln!("mirror draw failed: {e}"),
             }
         }
         dock.hover = hover;
         dock.pressed = pressed;
+        if part == Part::Pc {
+            // Nothing else is happening, and this won't again for two seconds.
+            crow_render::rest();
+        }
         if debug() {
             eprintln!("frame: {result:?} {rect:?} dpi {d}");
         }
@@ -3547,7 +3557,10 @@ impl App {
             m.frame();
         }
         match result {
-            Ok(Frame::DeviceLost) => self.request_frame(win),
+            Ok(Frame::DeviceLost) => {
+                self.glass_image = None;
+                self.request_frame(win);
+            }
             Ok(_) if mirror_lost => self.request_frame(win),
             Ok(_) => {}
             Err(e) => eprintln!("draw failed: {e}"),
@@ -4102,6 +4115,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             WALLPAPER_FOUND => {
+                if let Some((w, _)) = &self.launcher {
+                    w.win().post(launcher::WALLPAPER, 0, 0);
+                }
                 if let (Some(mon), Some(band)) = (self.mon, self.band) {
                     self.rebuild_glass(mon, band, self.d(win));
                     for m in &mut self.mirrors {
@@ -4409,6 +4425,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             NOTIFY_NETWORK => {
+                self.look_for_adapters();
                 let now = crow_win32::network::current();
                 if now != self.dock.network {
                     self.dock.network = now;
@@ -5172,7 +5189,7 @@ enum Mode {
     Supervise(Way),
     Unshell,
     /// Seconds to idle, and how often to open and close every panel.
-    Measure(u32, usize),
+    Measure(u32, usize, usize),
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -5204,7 +5221,8 @@ fn parse_args() -> Result<Mode, String> {
             "--measure" => {
                 let seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(30);
                 let rounds = it.next().and_then(|v| v.parse().ok()).unwrap_or(2);
-                mode = Mode::Measure(seconds, rounds);
+                let events = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                mode = Mode::Measure(seconds, rounds, events);
             }
             "--snapshot" => {
                 mode = Mode::Snapshot(it.next().ok_or("--snapshot needs a file path")?);
@@ -5366,13 +5384,27 @@ const STARTUP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5 * 6
 ///
 /// Entries turned off in Task Manager or Windows' Startup apps page stay off. Not long after
 /// the sign-in only: a dock started later (Explorer was closed) must not start apps the user
-/// has closed since. On a thread of their own: what is to run once, for all users, is waited
-/// for first (`crow_win32::runonce`), as installers want it.
+/// has closed since. In a process of its own, and on a thread of it: what is to run once, for
+/// all users, is waited for first (`crow_win32::runonce`), as installers want it.
 fn start_startup_apps() {
     let recent = crow_win32::session::signed_in_for().is_some_and(|d| d < STARTUP_WITHIN);
     if !recent || std::env::var_os("CROWSHELL_NO_STARTUP").is_some() {
         return;
     }
+    // Starting programs brings Windows' shell into the process that does it, and the
+    // supervisor is there for good.
+    let helper =
+        std::env::current_exe().and_then(|e| std::process::Command::new(e).arg(START_APPS).spawn());
+    if let Err(e) = helper {
+        eprintln!("supervisor: {e}");
+        start_apps();
+    }
+}
+
+/// `crowshell --start-apps`: does that, and ends.
+const START_APPS: &str = "--start-apps";
+
+fn start_apps() {
     let marker = std::env::var_os("LOCALAPPDATA").map(|l| {
         std::path::PathBuf::from(l)
             .join("CrowShell")
@@ -5392,7 +5424,7 @@ fn start_startup_apps() {
         }
         let _ = std::fs::write(m, id.to_string());
     }
-    let _ = std::thread::Builder::new()
+    let drives = std::thread::Builder::new()
         .name("network-drives".into())
         .spawn(|| {
             for (d, r) in crow_win32::netdrives::all_again() {
@@ -5404,7 +5436,7 @@ fn start_startup_apps() {
         });
     // Settings > Startup apps: they may wait a little.
     let wait = crow_config::Settings::load().startup_delay;
-    let _ = std::thread::Builder::new()
+    let apps = std::thread::Builder::new()
         .name("startup-apps".into())
         .spawn(move || {
             let _com = crow_win32::com::init_sta();
@@ -5413,6 +5445,9 @@ fn start_startup_apps() {
             start_them();
             run_once(false);
         });
+    for t in [drives, apps].into_iter().flatten() {
+        let _ = t.join();
+    }
 }
 
 /// Between two startup apps.
@@ -5508,7 +5543,6 @@ fn watch_over(dock: &mut std::process::Child) -> std::io::Result<Option<i32>> {
 /// welcome goes, and the startup apps, which would only be in the way before, are started.
 fn when_seen(way: Way, seen: as_shell::Seen) {
     let rest = move || {
-        let _com = crow_win32::com::init_sta();
         seen.wait();
         trace::mark("seen");
         if way == Way::Shell {
@@ -5645,6 +5679,10 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if helper == [START_APPS] {
+        start_apps();
+        return ExitCode::SUCCESS;
+    }
     if helper == [gpu::HELPER] {
         return ExitCode::from(gpu::helper() as u8);
     }
@@ -5662,10 +5700,14 @@ fn main() -> ExitCode {
     if let Err(e) = dpi::enable_per_monitor_v2() {
         eprintln!("per-monitor DPI awareness not set: {e}");
     }
-    // Keep the apartment alive until every window and image is gone.
-    let _com = crow_win32::com::init_sta()
-        .inspect_err(|e| eprintln!("COM unavailable, icons and glass disabled: {e}"))
-        .ok();
+    // Keep the apartment alive until every window and image is gone. The supervisor has none,
+    // and stays as small as it can.
+    let _com = (!matches!(mode, Mode::Supervise(_)))
+        .then(crow_win32::com::init_sta)
+        .and_then(|r| {
+            r.inspect_err(|e| eprintln!("COM unavailable, icons and glass disabled: {e}"))
+                .ok()
+        });
     // Things can be dropped on the dock.
     let _ole = matches!(mode, Mode::Run { .. } | Mode::Measure(..))
         .then(crow_win32::com::init_ole)
@@ -5684,8 +5726,9 @@ fn main() -> ExitCode {
             }
             run(hide_taskbar, await_explorer, None)
         }
-        Mode::Measure(seconds, rounds) => {
-            run(false, false, Some(measure::Run::new(seconds, rounds)))
+        Mode::Measure(seconds, rounds, events) => {
+            let run_ = measure::Run::new(seconds, rounds, events);
+            run(false, false, Some(run_))
         }
         Mode::RestoreTaskbar => {
             if Hwnd::find_by_class(CLASS).is_some() {
@@ -6026,7 +6069,7 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
     let l = dock.layout(shape.room(band, d), hdr);
     let rect = shape.window(band, l.len, d);
     let sigma = GLASS_BLUR * d as f32 / dpi::BASE_DPI as f32;
-    let glass = Glass::build(&dock.renderer, mon, band, sigma, GLASS_SATURATION);
+    let glass = Glass::build(&dock.renderer, None, mon, band, sigma, GLASS_SATURATION);
     // With room for the tooltip on the side of the screen's middle.
     let room = dpi::to_px(56.0, d);
     let area = match shape.edge {
@@ -6047,17 +6090,9 @@ fn snapshot(path: &str) -> crow_win32::Result<i32> {
             ..rect
         },
     };
-    let plain = Glass::build(&dock.renderer, mon, area, 0.0, 1.0);
-    let bg = plain.as_ref().and_then(|g| {
-        dock.renderer
-            .image_from_pixels(&g.crop(area), d as f32)
-            .ok()
-    });
-    let glass_img = glass.as_ref().and_then(|g| {
-        dock.renderer
-            .image_from_pixels(&g.crop(rect), d as f32)
-            .ok()
-    });
+    let plain = Glass::build(&dock.renderer, None, mon, area, 0.0, 1.0);
+    let bg = plain.and_then(|g| g.image(&dock.renderer, area, d));
+    let glass_img = glass.and_then(|g| g.image(&dock.renderer, rect, d));
 
     // CROWSHELL_SNAPSHOT_HOVER=clock: the pointer is on the clock.
     let on_clock = std::env::var("CROWSHELL_SNAPSHOT_HOVER").is_ok_and(|v| v == "clock");

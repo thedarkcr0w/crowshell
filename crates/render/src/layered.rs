@@ -9,6 +9,10 @@
 //!
 //! Microsoft Learn: "Layered Windows", `UpdateLayeredWindow`, `IDXGISurface1::GetDC`.
 
+use core::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+
 use crow_win32::glass::{Pane, Shape};
 use crow_win32::{PxRect, Win};
 use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
@@ -96,10 +100,67 @@ impl Drop for Dib {
     }
 }
 
+/// Where a layered window's target is.
+#[derive(Default)]
+struct Slot {
+    it: RefCell<Option<Target>>,
+    /// When it was drawn on last.
+    at: Cell<Option<Instant>>,
+}
+
+impl Slot {
+    fn put(&self, t: Option<Target>) {
+        self.at.set(t.is_some().then(Instant::now));
+        *self.it.borrow_mut() = t;
+    }
+
+    /// The size and DPI of the last frame, if it is still there.
+    fn kept(&self) -> Option<((u32, u32), u32)> {
+        let t = self.it.borrow();
+        t.as_ref().filter(|t| t.kept).map(|t| (t.size, t.dpi))
+    }
+}
+
+thread_local! {
+    /// This thread's that are [`LayeredSurface::seldom`] drawn.
+    static SELDOM: RefCell<Vec<Weak<Slot>>> = const { RefCell::new(Vec::new()) };
+    static FIRST_DRAWN: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// When a window of this thread's that wasn't seen yet was drawn last, for measuring how long
+/// panels take to open.
+pub fn first_drawn() -> Option<Instant> {
+    FIRST_DRAWN.get()
+}
+
+/// After this long without a frame, one that is seldom drawn gives back what it is drawn on.
+const SELDOM_MS: u64 = 3000;
+
+/// Gives back what those that weren't drawn for a while are drawn on. In how many
+/// milliseconds there may be more.
+pub(crate) fn put_by() -> Option<u32> {
+    let mut more = None;
+    SELDOM.with_borrow(|all| {
+        for s in all.iter().filter_map(Weak::upgrade) {
+            let Some(at) = s.at.get() else { continue };
+            let left = Duration::from_millis(SELDOM_MS).saturating_sub(at.elapsed());
+            if left.is_zero() {
+                s.put(None);
+            } else {
+                let ms = left.as_millis() as u32 + 1;
+                more = Some(more.map_or(ms, |m: u32| m.max(ms)));
+            }
+        }
+    });
+    more
+}
+
 /// Drawing state for one layered window.
 pub struct LayeredSurface {
     win: Win,
-    target: Option<Target>,
+    /// What it is drawn on, with the last frame; gone after a while for one that is
+    /// [`LayeredSurface::seldom`] drawn.
+    target: Rc<Slot>,
     frames: u64,
     /// Whole-window opacity and vertical offset (physical pixels, down positive) applied when
     /// presenting: what an appear animation changes without redrawing.
@@ -116,7 +177,7 @@ impl LayeredSurface {
     pub fn new(win: Win) -> Self {
         Self {
             win,
-            target: None,
+            target: Rc::default(),
             frames: 0,
             alpha: 255,
             dy: 0,
@@ -124,6 +185,18 @@ impl LayeredSurface {
             pane: None,
             shapes: Vec::new(),
         }
+    }
+
+    /// For a window that stays and is seldom drawn (a gadget, a note): what it is drawn on is
+    /// given back some seconds after. [`LayeredSurface::draw_part`] and
+    /// [`LayeredSurface::present`] have nothing to go on then, and say so.
+    pub fn seldom(win: Win) -> Self {
+        let s = Self::new(win);
+        SELDOM.with_borrow_mut(|all| {
+            all.retain(|s| s.strong_count() > 0);
+            all.push(Rc::downgrade(&s.target));
+        });
+        s
     }
 
     /// Sets the opacity and vertical offset used from the next presentation on.
@@ -139,11 +212,8 @@ impl LayeredSurface {
             return Ok(false);
         };
         let size = (rect.width() as u32, rect.height() as u32);
-        if !self
-            .target
-            .as_ref()
-            .is_some_and(|t| t.kept && t.size == size)
-        {
+        let there = self.target.kept();
+        if there.is_none_or(|(s, _)| s != size) {
             return Ok(false);
         }
         self.update(rect, None)?;
@@ -173,10 +243,10 @@ impl LayeredSurface {
     /// since the last time (all of it if `None`).
     /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatelayeredwindowindirect>
     fn update(&self, rect: PxRect, dirty: Option<RECT>) -> Result<()> {
-        let Some(target) = self.target.as_ref() else {
-            return Ok(());
-        };
-        target.with_dc(|dc| self.hand_over(dc, rect, dirty))
+        match &*self.target.it.borrow() {
+            Some(target) => target.with_dc(|dc| self.hand_over(dc, rect, dirty)),
+            None => Ok(()),
+        }
     }
 
     /// Makes the window the pixels of `dc`, at `rect`.
@@ -223,7 +293,7 @@ impl LayeredSurface {
     /// becomes one transparent pixel. Make a new surface when it shows again.
     pub fn put_away(mut self) {
         self.pane = None;
-        self.target = None;
+        self.target.put(None);
         if let Some(at) = self.last
             && let Ok(dib) = Dib::new(1, 1)
         {
@@ -255,7 +325,7 @@ impl LayeredSurface {
         }
         let size = (w as u32, h as u32);
         let mut panels = Vec::new();
-        let drawn = match self.target.take() {
+        let drawn = match self.target.it.take() {
             Some(mut t) => t.fit(size, dpi).map(|()| t),
             None => Target::texture(r, size, dpi),
         }
@@ -269,7 +339,7 @@ impl LayeredSurface {
             Ok(t)
         });
         match drawn {
-            Ok(t) => self.target = Some(t),
+            Ok(t) => self.target.put(Some(t)),
             Err(e) if target::lost(&e) => return Ok(Frame::DeviceLost),
             Err(e) => return Err(e),
         }
@@ -291,6 +361,9 @@ impl LayeredSurface {
         self.update(rect, None)?;
         self.place_glass();
         crate::FIRST_FRAME.mark("first layered frame");
+        if self.frames == 0 {
+            FIRST_DRAWN.set(Some(Instant::now()));
+        }
         self.frames += 1;
         Ok(Frame::Presented)
     }
@@ -306,12 +379,9 @@ impl LayeredSurface {
         f: impl FnOnce(&mut Canvas<'_>),
     ) -> Result<Frame> {
         let (w, h) = (rect.width(), rect.height());
-        let there = self.last == Some(rect)
-            && self
-                .target
-                .as_ref()
-                .is_some_and(|t| t.kept && t.dpi == dpi && t.size == (w as u32, h as u32));
-        let Some(mut t) = self.target.take().filter(|_| there) else {
+        let there =
+            self.last == Some(rect) && self.target.kept() == Some(((w as u32, h as u32), dpi));
+        let Some(mut t) = self.target.it.take().filter(|_| there) else {
             return Ok(Frame::DeviceLost);
         };
         // Out to whole pixels.
@@ -330,7 +400,7 @@ impl LayeredSurface {
             dips(dirty.bottom - dirty.top),
         );
         if clip.w <= 0.0 || clip.h <= 0.0 {
-            self.target = Some(t);
+            self.target.put(Some(t));
             return Ok(Frame::Empty);
         }
         let drawn = t.frame(None, Some(clip), |c| {
@@ -339,7 +409,7 @@ impl LayeredSurface {
             f(c);
         });
         match drawn {
-            Ok(()) => self.target = Some(t),
+            Ok(()) => self.target.put(Some(t)),
             Err(e) if target::lost(&e) => return Ok(Frame::DeviceLost),
             Err(e) => return Err(e),
         }
@@ -654,7 +724,8 @@ mod tests {
     }
 
     fn pixels(s: &LayeredSurface) -> Vec<u32> {
-        let t = s.target.as_ref().expect("drawn");
+        let t = s.target.it.borrow();
+        let t = t.as_ref().expect("drawn");
         let (w, h) = (t.size.0 as i32, t.size.1 as i32);
         let dib = Dib::new(w, h).unwrap();
         // SAFETY: two live DCs of at least that size; afterwards the section's `w` x `h`
@@ -731,6 +802,93 @@ mod tests {
                 );
             }
             all.put_away();
+        }
+    }
+
+    /// What gives memory back changes nothing that is seen.
+    #[test]
+    fn resting_changes_no_pixel() {
+        use crow_win32::{Window, WindowClass, WindowKind, WindowOptions};
+        let r = Renderer::new().unwrap();
+        let class = WindowClass::register("CrowShell.LayeredRestTest").unwrap();
+        let options = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredPopup, // created hidden, and stays so
+            width_dips: 1.0,
+            height_dips: 1.0,
+            no_redirection_bitmap: false,
+        };
+        let window = Window::create(&class, &options, Box::new(Nothing)).unwrap();
+        let font = r
+            .text_style("Segoe UI", 13.0, crate::WEIGHT_NORMAL, crate::Align::Center)
+            .unwrap();
+        let (at, card) = (px(0, 0, 400, 64), Rect::new(144.0, 12.0, 110.0, 40.0));
+        let mut s = LayeredSurface::seldom(window.win());
+        s.draw(&r, at, 96, |c| {
+            scene(c, &font, "a name that does not fit in it")
+        })
+        .unwrap();
+        let before = pixels(&s);
+        target::rest();
+        assert_eq!(pixels(&s), before);
+        s.draw_part(at, 96, card, |c| {
+            scene(c, &font, "a name that does not fit in it")
+        })
+        .unwrap();
+        assert_eq!(pixels(&s).len(), before.len());
+        // After a while there is nothing to draw a part of.
+        s.target
+            .at
+            .set(Instant::now().checked_sub(Duration::from_secs(9)));
+        target::rest();
+        assert!(s.target.kept().is_none() && !s.present().unwrap());
+        let part = s.draw_part(at, 96, card, |_| ()).unwrap();
+        assert_eq!(part, Frame::DeviceLost);
+        s.draw(&r, at, 96, |c| {
+            scene(c, &font, "a name that does not fit in it")
+        })
+        .unwrap();
+        assert_eq!(pixels(&s), before);
+    }
+
+    /// Under something opaque, it doesn't matter whether there is a shadow.
+    #[test]
+    fn a_shadow_around_is_the_shadow() {
+        use crow_win32::{Window, WindowClass, WindowKind, WindowOptions};
+        let r = Renderer::new().unwrap();
+        let class = WindowClass::register("CrowShell.LayeredShadowTest").unwrap();
+        let options = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredPopup, // created hidden, and stays so
+            width_dips: 1.0,
+            height_dips: 1.0,
+            no_redirection_bitmap: false,
+        };
+        let window = Window::create(&class, &options, Box::new(Nothing)).unwrap();
+        for (dpi, rect) in [
+            (96u32, Rect::new(28.0, 28.0, 200.0, 120.0)),
+            (120, Rect::new(28.0, 28.0, 201.0, 121.0)),
+            (144, Rect::new(28.5, 27.0, 200.0, 60.0)),
+            (168, Rect::new(28.0, 28.0, 200.0, 30.0)), // all of it corners
+        ] {
+            let at = px(0, 0, 260 * dpi as i32 / 96, 190 * dpi as i32 / 96);
+            let black = Color::rgba(0, 0, 0, 0.45);
+            let solid = Color::rgba(30, 60, 90, 1.0);
+            let mut plain = LayeredSurface::new(window.win());
+            plain
+                .draw(&r, at, dpi, |c| {
+                    c.shadow(rect, 20.0, 8.0, 28.0, black);
+                    c.fill_round_rect(rect, 20.0, solid);
+                })
+                .unwrap();
+            let mut around = LayeredSurface::new(window.win());
+            around
+                .draw(&r, at, dpi, |c| {
+                    c.shadow_around(rect, 20.0, 8.0, 28.0, black);
+                    c.fill_round_rect(rect, 20.0, solid);
+                })
+                .unwrap();
+            assert_eq!(pixels(&plain), pixels(&around), "at {dpi} DPI");
         }
     }
 }

@@ -15,14 +15,18 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd>
 
 use core::cell::RefCell;
+use core::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
 
 use crow_win32::Win;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HMODULE};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_U, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_MAP_OPTIONS_READ, D2D1_TEXT_ANTIALIAS_MODE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -32,6 +36,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
     ID3D11DeviceContext,
 };
+use windows::Win32::Graphics::DirectWrite::IDWriteRenderingParams;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
@@ -40,7 +45,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER,
     DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIDevice1, IDXGIFactory2, IDXGISurface, IDXGISurface1, IDXGISwapChain1,
+    IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISurface1, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::core::Interface;
@@ -201,6 +206,9 @@ thread_local! {
     /// This thread's devices while anything draws with them, hardware and software: all its
     /// windows share one.
     static DEVICES: RefCell<[Weak<Device>; 2]> = Default::default();
+    /// The software device, where what is drawn with it comes and goes. (Not let go of when the
+    /// thread ends: Direct3D may be gone by then.)
+    static KEPT: RefCell<Option<ManuallyDrop<Rc<Device>>>> = const { RefCell::new(None) };
 }
 
 fn slot(backend: Backend) -> usize {
@@ -220,6 +228,44 @@ fn device(r: &Renderer, backend: Backend) -> Result<Rc<Device>> {
     Ok(d)
 }
 
+/// After this long without a frame, the thread's software device gives back what it only
+/// keeps to draw the next one sooner.
+const REST_MS: u32 = 300;
+
+/// Has the software device of this thread give back the memory it keeps for later, as it does
+/// by itself when nothing was drawn for a moment: 2 MB after a small frame, 5 or more after a
+/// window full of things. The next frame takes a fraction of a millisecond longer.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgidevice3-trim>
+pub fn rest() {
+    crate::copies::release_unseen();
+    let Some(d) = DEVICES.with(|d| d.borrow()[slot(Backend::Software)].upgrade()) else {
+        return;
+    };
+    let again = crate::layered::put_by();
+    if again.is_some() && KEPT.with_borrow(Option::is_none) {
+        // Making another for the next frame would take longer than drawing it.
+        KEPT.set(Some(ManuallyDrop::new(d.clone())));
+    }
+    // SAFETY: a live device, used only on this thread, between frames.
+    unsafe {
+        // What Direct2D made for things that aren't drawn any more (pictures made smaller
+        // well take 2 MB): not what the last frame needed.
+        d.d2d.ClearResources(3000);
+        // What was let go of is only freed by this.
+        if let Ok(c) = d.d3d.GetImmediateContext() {
+            c.Flush();
+        }
+        if let Ok(d) = d.d3d.cast::<IDXGIDevice3>() {
+            d.Trim();
+        }
+    }
+    match again {
+        Some(ms) => crow_win32::msg::when_quiet(ms, rest),
+        None => crow_win32::msg::not_when_quiet(),
+    }
+    crow_win32::trace::mark("at rest");
+}
+
 /// Whether drawing failed because the device is gone (the driver was updated or reset). The
 /// next target made then gets a new one.
 pub(crate) fn lost(e: &crow_win32::Error) -> bool {
@@ -230,6 +276,7 @@ pub(crate) fn lost(e: &crow_win32::Error) -> bool {
     ]
     .contains(&e.code());
     if lost {
+        KEPT.set(None);
         DEVICES.with(|d| *d.borrow_mut() = Default::default());
     }
     lost
@@ -422,7 +469,61 @@ impl Target {
             self.rt.EndDraw(None, None)?;
         }
         self.kept = matches!(self.output, Output::Copy(..));
+        crate::copies::framed();
+        if self.device.backend == Backend::Software {
+            crow_win32::msg::when_quiet(REST_MS, rest);
+        }
         Ok(())
+    }
+
+    /// How text is smoothed from now on.
+    pub fn smooth_text(&self, mode: D2D1_TEXT_ANTIALIAS_MODE, params: &IDWriteRenderingParams) {
+        // SAFETY: live context and parameters, between frames.
+        unsafe {
+            self.context.SetTextAntialiasMode(mode);
+            self.context.SetTextRenderingParams(params);
+        }
+    }
+
+    /// The pixels of the frame just drawn, row after row (premultiplied BGRA).
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/d2d1_1/nf-d2d1_1-id2d1bitmap1-map>
+    pub fn pixels(&self) -> Result<Vec<u8>> {
+        let (w, h) = self.size;
+        let dpi = self.dpi as f32;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: premultiplied_bgra(),
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let size = D2D_SIZE_U {
+            width: w,
+            height: h,
+        };
+        let row = w as usize * 4;
+        let mut data = Vec::with_capacity(row * h as usize);
+        // SAFETY: live objects of one device; `props` outlives the call; a mapped bitmap is
+        // `h` rows of `pitch` bytes, at least `row`, until it is unmapped.
+        unsafe {
+            let from = self.context.GetTarget()?;
+            let from: ID2D1Bitmap1 = from.cast()?;
+            let copy = self.context.CreateBitmap(size, None, 0, &props)?;
+            let part = D2D_RECT_U {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            copy.CopyFromBitmap(None, &from, Some(&part))?;
+            let m = copy.Map(D2D1_MAP_OPTIONS_READ)?;
+            for y in 0..h as usize {
+                let at = m.bits.add(y * m.pitch as usize);
+                data.extend_from_slice(core::slice::from_raw_parts(at, row));
+            }
+            copy.Unmap()?;
+        }
+        Ok(data)
     }
 
     /// Runs `f` with a DC of the texture's pixels (premultiplied BGRA).

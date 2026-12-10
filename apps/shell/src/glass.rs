@@ -5,16 +5,34 @@
 //! look without capturing the screen and without a system backdrop (which does not apply to
 //! layered windows). A window dragged under the bar is not reflected in the glass.
 
-use crow_render::{Pixels, Renderer, kept};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crow_render::{Image, Pixels, Renderer, kept};
 use crow_win32::PxRect;
 use crow_win32::monitor::MonitorRects;
 use crow_win32::wallpaper::{self, Fit};
 
-/// Blurred wallpaper for a part of the screen, in virtual-screen pixels.
+/// Blurred wallpaper for a part of the screen, in virtual-screen pixels. Its pixels are in a
+/// file ([`kept`]) and only here while they are wanted, or until they are there.
 pub struct Glass {
-    strip: Pixels,
-    left: i32,
-    top: i32,
+    of: Of,
+    /// What is kept: the file's name, and what it was made from.
+    name: String,
+    key: String,
+    /// The part of the screen it is of.
+    at: PxRect,
+    here: Arc<Mutex<Option<Pixels>>>,
+}
+
+/// What a glass is made of.
+#[derive(Clone)]
+struct Of {
+    /// Whose it is: each has a file of its own ("" is the dock). `None`: not worth keeping.
+    whose: Option<&'static str>,
+    mon: MonitorRects,
+    band: PxRect,
+    sigma: f32,
+    saturation: f32,
 }
 
 /// CROWSHELL_SNAPSHOT_WALLPAPER=file: another wallpaper, for pictures to show around.
@@ -28,15 +46,36 @@ fn in_snapshots() -> Option<wallpaper::Wallpaper> {
 }
 
 impl Glass {
-    /// Builds the glass for `band` (plus blur margin) on monitor `mon`. `sigma` is the blur in
-    /// physical pixels; 0 gives the plain wallpaper.
+    /// The glass for `band` on monitor `mon`, from its file or made now. `sigma` is the blur in
+    /// physical pixels; 0 gives the plain wallpaper. `whose` names the file.
     pub fn build(
         r: &Renderer,
+        whose: Option<&'static str>,
         mon: MonitorRects,
         band: PxRect,
         sigma: f32,
         saturation: f32,
     ) -> Option<Glass> {
+        Self::make(
+            r,
+            Of {
+                whose,
+                mon,
+                band,
+                sigma,
+                saturation,
+            },
+        )
+    }
+
+    fn make(r: &Renderer, of: Of) -> Option<Glass> {
+        let Of {
+            mon,
+            band,
+            sigma,
+            saturation,
+            ..
+        } = of;
         // What was known last: the dock asks again when it has been seen.
         let wall = in_snapshots()
             .or_else(|| wallpaper::known(mon.monitor))
@@ -58,14 +97,17 @@ impl Glass {
             right: band.right.min(region.right),
             bottom: band.bottom.min(region.bottom),
         };
-        let name = format!("glass-{},{}", m.left, m.top);
+        let name = format!("glass{}-{},{}", of.whose.unwrap_or_default(), m.left, m.top);
         let file = kept::stamp(wall.path.as_deref().unwrap_or_default());
         let key = format!("{wall:?} {file} {m:?} {band:?} {sigma} {saturation}");
-        if let Some(strip) = kept::pixels(&name, &key) {
+        let here = Arc::new(Mutex::new(None));
+        if of.whose.is_some() && kept::dimensions(&name, &key) == Some(size(keep)) {
             return Some(Glass {
-                strip,
-                left: keep.left,
-                top: keep.top,
+                of,
+                name,
+                key,
+                at: keep,
+                here,
             });
         }
         let (w, h) = (region.width().max(1) as u32, region.height().max(1) as u32);
@@ -122,45 +164,114 @@ impl Glass {
             blur(&mut strip, sigma);
             saturate(&mut strip, saturation);
         }
-        let all = Glass {
-            strip,
-            left: region.left,
-            top: region.top,
-        };
         if keep.width() <= 0 || keep.height() <= 0 {
-            return Some(all);
+            *here.lock().unwrap_or_else(PoisonError::into_inner) = Some(strip);
+            return Some(Glass {
+                of,
+                name,
+                key,
+                at: region,
+                here,
+            });
         }
-        let strip = all.crop(keep);
-        let copy = strip.clone();
-        let _ = std::thread::Builder::new().spawn(move || kept::keep(&name, &key, &copy));
+        let strip = cut(&strip, region, keep);
+        if of.whose.is_some() {
+            // Its file takes its place.
+            let (name, key, copy, here) = (name.clone(), key.clone(), strip.clone(), here.clone());
+            let _ = std::thread::Builder::new().spawn(move || {
+                kept::keep(&name, &key, &copy);
+                if kept::dimensions(&name, &key) == Some((copy.width, copy.height)) {
+                    *here.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                }
+            });
+        }
+        *here.lock().unwrap_or_else(PoisonError::into_inner) = Some(strip);
         Some(Glass {
-            strip,
-            left: keep.left,
-            top: keep.top,
+            of,
+            name,
+            key,
+            at: keep,
+            here,
         })
     }
 
     /// The glass under `rect` (virtual-screen pixels). Areas outside the strip repeat its
     /// nearest edge.
-    pub fn crop(&self, rect: PxRect) -> Pixels {
-        let (w, h) = (rect.width().max(0) as u32, rect.height().max(0) as u32);
-        let mut out = vec![0u8; (w * h * 4) as usize];
-        let sw = self.strip.width as i32;
-        let sh = self.strip.height as i32;
-        for y in 0..h as i32 {
-            let sy = (rect.top + y - self.top).clamp(0, sh - 1);
-            for x in 0..w as i32 {
-                let sx = (rect.left + x - self.left).clamp(0, sw - 1);
-                let s = ((sy * sw + sx) * 4) as usize;
-                let d = ((y * w as i32 + x) * 4) as usize;
-                out[d..d + 4].copy_from_slice(&self.strip.data[s..s + 4]);
-            }
+    pub fn crop(&self, r: &Renderer, rect: PxRect) -> Option<Pixels> {
+        if let Some(p) = self.crop_kept(rect) {
+            return Some(p);
         }
-        Pixels {
-            width: w,
-            height: h,
-            data: out,
+        // Its file is gone, or another one.
+        let again = Self::make(r, self.of.clone())?;
+        again.crop_kept(rect)
+    }
+
+    fn crop_kept(&self, rect: PxRect) -> Option<Pixels> {
+        let here = self.here.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(p) = &*here {
+            return Some(cut(p, self.at, rect));
         }
+        // Only the rows that show.
+        let rows = |y: i32| (y - self.at.top).clamp(0, self.at.height());
+        let (first, last) = (rows(rect.top), rows(rect.bottom));
+        let (first, last) = match first < last {
+            true => (first, last),
+            // All of it outside: the edge.
+            false if first > 0 => (first - 1, first),
+            false => (0, 1),
+        };
+        let p = kept::rows(&self.name, &self.key, first as u32..last as u32)?;
+        let at = PxRect {
+            top: self.at.top + first,
+            bottom: self.at.top + last,
+            ..self.at
+        };
+        Some(match at == rect {
+            true => p,
+            false => cut(&p, at, rect),
+        })
+    }
+
+    /// The glass under `rect`, to draw at `dpi`.
+    pub fn image(&self, r: &Renderer, rect: PxRect, dpi: u32) -> Option<Image> {
+        Some(Image::once(self.crop(r, rect)?, dpi as f32))
+    }
+}
+
+fn size(r: PxRect) -> (u32, u32) {
+    (r.width().max(0) as u32, r.height().max(0) as u32)
+}
+
+/// The part `rect` of pixels that are at `at`; where there are none, their nearest edge.
+fn cut(p: &Pixels, at: PxRect, rect: PxRect) -> Pixels {
+    let (w, h) = size(rect);
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let sw = p.width as i32;
+    let sh = p.height as i32;
+    for y in 0..h as i32 {
+        let sy = (rect.top + y - at.top).clamp(0, sh - 1);
+        let row = &p.data[(sy * sw * 4) as usize..][..(sw * 4) as usize];
+        let to = &mut out[(y * w as i32 * 4) as usize..][..(w * 4) as usize];
+        // What is there, in one go, and its edges before and after it.
+        let first = (at.left - rect.left).clamp(0, w as i32);
+        let last = (at.left + sw - rect.left).clamp(first, w as i32);
+        let edge = |x: i32| {
+            let sx = (rect.left + x - at.left).clamp(0, sw - 1) as usize * 4;
+            [row[sx], row[sx + 1], row[sx + 2], row[sx + 3]]
+        };
+        for x in (0..first).chain(last..w as i32) {
+            to[x as usize * 4..][..4].copy_from_slice(&edge(x));
+        }
+        if first < last {
+            let from = (rect.left + first - at.left) as usize * 4;
+            let n = (last - first) as usize * 4;
+            to[first as usize * 4..][..n].copy_from_slice(&row[from..][..n]);
+        }
+    }
+    Pixels {
+        width: w,
+        height: h,
+        data: out,
     }
 }
 
@@ -315,17 +426,17 @@ mod tests {
 
     #[test]
     fn crop_repeats_edges_outside_the_strip() {
-        let g = Glass {
-            strip: solid(4, 2, [1, 2, 3, 255]),
-            left: 10,
-            top: 10,
+        let r = |left, top, right, bottom| PxRect {
+            left,
+            top,
+            right,
+            bottom,
         };
-        let c = g.crop(PxRect {
-            left: 0,
-            top: 0,
-            right: 20,
-            bottom: 20,
-        });
+        let c = cut(
+            &solid(4, 2, [1, 2, 3, 255]),
+            r(10, 10, 14, 12),
+            r(0, 0, 20, 20),
+        );
         assert_eq!(c.data.len(), 20 * 20 * 4);
         assert!(
             c.data
@@ -334,5 +445,32 @@ mod tests {
                 .iter()
                 .all(|px| *px == [1, 2, 3, 255])
         );
+        // Every pixel its own color.
+        let p = Pixels {
+            width: 4,
+            height: 2,
+            data: (0..32).collect(),
+        };
+        let px = |x: i32, y: i32| {
+            let at = ((y.clamp(10, 11) - 10) * 4 + x.clamp(10, 13) - 10) as u8 * 4;
+            [at, at + 1, at + 2, at + 3]
+        };
+        for rect in [
+            r(10, 10, 14, 12),
+            r(11, 11, 13, 12),
+            r(8, 9, 16, 14),
+            r(0, 0, 5, 5),
+            r(20, 20, 23, 21),
+            r(12, 5, 30, 11),
+            r(2, 11, 12, 30),
+        ] {
+            let c = cut(&p, r(10, 10, 14, 12), rect);
+            for y in rect.top..rect.bottom {
+                for x in rect.left..rect.right {
+                    let i = ((y - rect.top) * rect.width() + x - rect.left) as usize;
+                    assert_eq!(c.data[i * 4..][..4], px(x, y), "{rect:?} {x} {y}");
+                }
+            }
+        }
     }
 }

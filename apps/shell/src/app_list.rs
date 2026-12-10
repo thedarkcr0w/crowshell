@@ -12,8 +12,9 @@
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
-use crow_render::kept;
+use crow_render::kept::{self, Sheet};
 use crow_win32::shell::{self, AppEntry, Bgra};
 
 /// `CREATE_NO_WINDOW`: no console of its own (debug builds are console programs).
@@ -46,19 +47,10 @@ pub fn installed(px: u32, mut each: impl FnMut(AppEntry)) -> crow_win32::Result<
     }
 }
 
-/// The apps that were installed the last time, with icons of `px` pixels.
-pub fn kept(px: u32) -> Vec<AppEntry> {
-    let entry = |i: kept::Item| AppEntry {
-        name: i.note,
-        parsing: i.name,
-        icon: (i.width > 0).then_some(Bgra {
-            width: i.width,
-            height: i.height,
-            data: i.data,
-        }),
-    };
-    let all = kept::items(KEPT, &px.to_string());
-    all.into_iter().map(entry).collect()
+/// The apps that were installed the last time, with icons of `px` pixels: a `note` is the name,
+/// and the `name` the parsing name.
+pub fn kept(px: u32) -> Option<Arc<Sheet>> {
+    Sheet::open(KEPT, &px.to_string()).filter(|s| !s.items().is_empty())
 }
 
 /// Keeps the installed apps for the next time.
@@ -77,13 +69,73 @@ pub fn keep(px: u32, all: &[AppEntry]) {
     kept::keep_items(KEPT, &px.to_string(), &all);
 }
 
-/// Whether nothing was installed, removed or changed in between.
-pub fn same(a: &[AppEntry], b: &[AppEntry]) -> bool {
-    let icon = |x: &AppEntry| x.icon.as_ref().map(|i| i.data.clone());
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(a, b)| (&a.name, &a.parsing) == (&b.name, &b.parsing) && icon(a) == icon(b))
+/// What was installed is compared with what there was, as it comes: usually all of it is the
+/// same, and then none of it needs to be in memory.
+#[derive(Default)]
+pub struct News<'a> {
+    before: Option<&'a Sheet>,
+    /// So many were as before.
+    same: usize,
+    /// All of them, once one was not.
+    all: Option<Vec<AppEntry>>,
+}
+
+impl<'a> News<'a> {
+    pub fn since(before: Option<&'a Sheet>) -> Self {
+        Self {
+            before,
+            ..Default::default()
+        }
+    }
+
+    pub fn add(&mut self, a: AppEntry) {
+        if let Some(all) = &mut self.all {
+            return all.push(a);
+        }
+        let before = self.before.and_then(|s| entry(s, self.same));
+        if before.is_some_and(|b| b == a) {
+            self.same += 1;
+        } else {
+            let mut all = self.those_before();
+            all.push(a);
+            self.all = Some(all);
+        }
+    }
+
+    fn those_before(&self) -> Vec<AppEntry> {
+        let entries = self
+            .before
+            .map(|s| (0..self.same).filter_map(|i| entry(s, i)));
+        entries.into_iter().flatten().collect()
+    }
+
+    /// All that there is now, if it isn't what there was.
+    pub fn end(self) -> Option<Vec<AppEntry>> {
+        if self.all.is_none() && self.before.is_some_and(|s| s.items().len() > self.same) {
+            return Some(self.those_before()); // the last ones are gone
+        }
+        self.all
+    }
+}
+
+fn entry(s: &Sheet, i: usize) -> Option<AppEntry> {
+    let held = s.items().get(i)?;
+    let icon = match held.width {
+        0 => None,
+        _ => {
+            let p = s.pixels(i)?;
+            Some(Bgra {
+                width: p.width,
+                height: p.height,
+                data: p.data,
+            })
+        }
+    };
+    Some(AppEntry {
+        name: held.note.clone(),
+        parsing: held.name.clone(),
+        icon,
+    })
 }
 
 /// The icons of apps by their app user model id, `px` pixels, in no particular order; apps

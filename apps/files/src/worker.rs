@@ -18,6 +18,8 @@ struct Shared<J> {
     more: Condvar,
     linger: Duration,
     run: Box<dyn Fn(J) + Send + Sync>,
+    /// Called when the thread ends.
+    ended: Box<dyn Fn() + Send + Sync>,
 }
 
 struct State<J> {
@@ -46,6 +48,7 @@ impl<J> Shared<J> {
             if timeout.timed_out() && state.jobs.is_empty() {
                 // Under the lock: a job pushed from now on starts another thread.
                 state.running = false;
+                (self.ended)();
                 return;
             }
         }
@@ -54,13 +57,23 @@ impl<J> Shared<J> {
 
 impl<J: Send + 'static> Worker<J> {
     pub fn new(name: &'static str, run: impl Fn(J) + Send + Sync + 'static) -> Self {
-        Self::lingering(name, LINGER, run)
+        Self::ending(name, run, || ())
+    }
+
+    /// The same, and `ended` is called when there has been nothing to do for a moment.
+    pub fn ending(
+        name: &'static str,
+        run: impl Fn(J) + Send + Sync + 'static,
+        ended: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::lingering(name, LINGER, run, ended)
     }
 
     fn lingering(
         name: &'static str,
         linger: Duration,
         run: impl Fn(J) + Send + Sync + 'static,
+        ended: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let state = Mutex::new(State {
             jobs: VecDeque::new(),
@@ -71,14 +84,27 @@ impl<J: Send + 'static> Worker<J> {
             more: Condvar::new(),
             linger,
             run: Box::new(run),
+            ended: Box::new(ended),
         });
         Self { name, shared }
     }
 
     /// Does `job` after the ones before it; false when no thread could be started for it.
     pub fn push(&self, job: J) -> bool {
+        self.add(job, false)
+    }
+
+    /// Does `job` before all others that wait.
+    pub fn push_first(&self, job: J) -> bool {
+        self.add(job, true)
+    }
+
+    fn add(&self, job: J, first: bool) -> bool {
         let mut state = self.shared.lock();
-        state.jobs.push_back(job);
+        match first {
+            true => state.jobs.push_front(job),
+            false => state.jobs.push_back(job),
+        }
         if state.running {
             self.shared.more.notify_one();
             return true;
@@ -93,7 +119,10 @@ impl<J: Send + 'static> Worker<J> {
         match spawned {
             Ok(_) => state.running = true,
             Err(e) => {
-                state.jobs.pop_back();
+                match first {
+                    true => state.jobs.pop_front(),
+                    false => state.jobs.pop_back(),
+                };
                 eprintln!("{} not started: {e}", self.name);
             }
         }
@@ -110,9 +139,10 @@ mod tests {
     fn works_again_after_it_ended() {
         let (tx, rx) = channel();
         let linger = Duration::from_millis(5);
-        let w = Worker::lingering("test", linger, move |n: u32| {
+        let run = move |n: u32| {
             let _ = tx.send((n, std::thread::current().id()));
-        });
+        };
+        let w = Worker::lingering("test", linger, run, || ());
         let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(w.push(1) && w.push(2));
         let (first, second) = (next(), next());

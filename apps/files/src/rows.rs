@@ -1,6 +1,8 @@
 //! The list of what is in a folder: where each thing is in each view, its columns and groups,
 //! and drawing them.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crow_render::{Canvas, Image, Rect};
@@ -178,6 +180,20 @@ impl Model {
             })
             .filter(|p| !self.thumbs.contains_key(p) && !self.pending.contains(p))
             .collect()
+    }
+
+    /// Lets go of the thumbnails that are more than two windows away: there may be thousands
+    /// in a folder.
+    pub(crate) fn drop_far_thumbs(&mut self, size: (f32, f32)) {
+        let seen = self.visible(size);
+        let room = 2 * seen.len();
+        if self.desktop || self.thumbs.len() <= 3 * room + 32 {
+            return;
+        }
+        let near = seen.start.saturating_sub(room)..(seen.end + room).min(self.view.len());
+        let path = |k: usize| self.entries[self.view[k]].path.to_string_lossy();
+        let near: HashSet<Cow<'_, str>> = near.map(path).collect();
+        self.thumbs.retain(|p, _| near.contains(p.as_str()));
     }
 
     /// Asks for what takes a moment to find out about the files in sight.
@@ -530,7 +546,7 @@ impl Model {
         let typed = typed.to_lowercase();
         (0..n).map(|i| (from + i) % n).find(|&k| {
             let e = &self.entries[self.view[k]];
-            e.name_lower.starts_with(&typed)
+            e.lower().starts_with(&typed)
         })
     }
 

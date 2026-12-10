@@ -59,6 +59,8 @@ const GRID_Y: f32 = 120.0;
 
 pub struct Request {
     pub spot: Spot,
+    /// Week numbers are to be shown.
+    pub weeks: bool,
     pub reply_to: Win,
 }
 
@@ -290,7 +292,7 @@ impl Panel {
         };
         self.reply_to = Some(req.reply_to);
         self.cursor = None;
-        self.weeks = crow_config::Settings::load().weeks;
+        self.weeks = req.weeks;
         let now = clock::now();
         self.year = now.year();
         self.month = now.month();
@@ -299,11 +301,11 @@ impl Panel {
         self.notes.scroll_to_top();
         self.tell();
         self.place(win);
-        self.read(win, Ask::Read);
         self.visible = true;
         self.hover = None;
         self.appear.begin(win, self.spot.edge);
         self.render(win);
+        self.read(win, Ask::Read);
         if !win.show_and_activate() {
             eprintln!("calendar: activation refused");
         }
