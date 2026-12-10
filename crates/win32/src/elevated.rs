@@ -2,6 +2,8 @@
 //! its UAC prompt, nothing is bypassed) and waited for. Blocks: worker threads only.
 //!
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-shellexecuteinfow>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createnamedpipew>
+//! - <https://learn.microsoft.com/en-us/windows/win32/ipc/impersonating-a-named-pipe-client>
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -67,6 +69,78 @@ pub fn run(program: &str, args: &str) -> crate::Result<u32> {
         r?;
         Ok(code)
     }
+}
+
+const PIPE: &str = r"\\.\pipe\crowshell-";
+
+/// Runs this program as an administrator to read something: `args` is given the name of a
+/// pipe, which that program gives to [`answer`]. What it answered; fails with its exit code
+/// when that is not 0.
+pub fn ask(args: impl FnOnce(&str) -> String) -> crate::Result<String> {
+    use std::io::Read;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let name = format!("{PIPE}{}-{now:x}", std::process::id());
+    let wide = crate::wide(&name);
+    // SAFETY: a NUL-terminated name that outlives the call; the handle is owned right away.
+    let pipe = unsafe {
+        let h = CreateNamedPipeW(
+            PCWSTR(wide.as_ptr()),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            0,
+            64 * 1024,
+            0,
+            None,
+        );
+        if h.is_invalid() {
+            return Err(crate::Error::from_thread());
+        }
+        OwnedHandle::from_raw_handle(h.0)
+    };
+    let reader = std::thread::spawn(move || {
+        // SAFETY: the handle is this thread's. Failing means that the other end was there
+        // already, which is as good.
+        let _ = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) };
+        let mut text = Vec::new();
+        let _ = std::fs::File::from(pipe)
+            .take(4 * 1024 * 1024)
+            .read_to_end(&mut text);
+        String::from_utf8_lossy(&text).into_owned()
+    });
+    let code = this().and_then(|p| run(&p, &args(&name)));
+    // Where nobody came (the user said no), the reader waits for somebody.
+    drop(std::fs::OpenOptions::new().write(true).open(&name));
+    let text = reader.join().unwrap_or_default();
+    error_of(code?)?;
+    Ok(text)
+}
+
+/// Answers [`ask`], in the program it started.
+pub fn answer(pipe: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    /// The other end may know who we are, but not act as us.
+    const SECURITY_IDENTIFICATION: u32 = 0x1_0000;
+    let ours = pipe
+        .strip_prefix(PIPE)
+        .is_some_and(|n| !n.contains(['\\', '/']));
+    if !ours {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(pipe)?;
+    f.write_all(text.as_bytes())
 }
 
 /// This program's path, for [`run`].
