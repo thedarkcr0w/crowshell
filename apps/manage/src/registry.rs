@@ -122,6 +122,8 @@ pub struct Registry {
     at: String,
     armed: Armed,
     note: Option<Note>,
+    /// Where keys are kept before they are deleted.
+    keep_in: PathBuf,
 }
 
 fn value_name(v: &Value) -> &str {
@@ -170,10 +172,11 @@ fn export_path(dir: &std::path::Path, key: &Key) -> PathBuf {
     path
 }
 
-/// Where keys are kept before they are deleted.
-fn backups() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join("CrowShell").join("registry"))
+fn backups() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(base) => PathBuf::from(base).join("CrowShell").join("registry"),
+        None => std::env::temp_dir(),
+    }
 }
 
 /// Exports a key into a file of its own in `dir`.
@@ -242,6 +245,7 @@ impl Registry {
             at: String::new(),
             armed: Armed::default(),
             note: None,
+            keep_in: backups(),
         })
     }
 
@@ -364,6 +368,7 @@ impl Registry {
                 // Whether it is there, before everything closes for it.
                 let k = key.clone();
                 self.worker.run(win, move |send| {
+                    let k = registry::spelled(&k);
                     send(match registry::values(&k) {
                         Err(e) if !crow_win32::elevation::denied(&e) => {
                             Reply::Missing(format!("There is no key {k}."))
@@ -654,8 +659,8 @@ impl Registry {
         self.card = None;
         let parent = key.parent();
         self.note = Some(Note::Info("Keeping a copy, then deleting…".into()));
+        let dir = self.keep_in.clone();
         self.worker.run(win, move |send| {
-            let dir = backups().unwrap_or_else(std::env::temp_dir);
             let kept = match export_into(&dir, &key) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1461,10 +1466,223 @@ impl Tool for Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kit::Styles;
 
     #[test]
     fn file_names_are_allowed_ones() {
         assert_eq!(file_name(r#"a\b:c*"d""#), "a-b-c--d-");
         assert_eq!(file_name(" .x. "), "x");
+    }
+
+    /// The tool without a window, used as a person would.
+    struct Rig {
+        t: Registry,
+        r: Renderer,
+        st: Styles,
+        dir: PathBuf,
+        hits: Vec<(Rect, Id)>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let r = Renderer::new().unwrap();
+            let dir = std::env::temp_dir().join(format!("crow-manage-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut t = Registry::new(&r).unwrap();
+            t.keep_in = dir.clone();
+            t.refresh(None);
+            let mut rig = Self {
+                st: Styles::new(&r).unwrap(),
+                t,
+                r,
+                dir,
+                hits: Vec::new(),
+            };
+            rig.settle();
+            rig
+        }
+
+        /// Waits for the workers, and draws.
+        fn settle(&mut self) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while self.t.busy() && Instant::now() < end {
+                self.t.poll(None);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.t.poll(None);
+            assert!(!self.t.busy());
+            let Rig {
+                t,
+                r,
+                st,
+                dir,
+                hits,
+            } = self;
+            hits.clear();
+            let path = dir.join("frame.png");
+            r.snapshot(1280, 800, 96, &path.to_string_lossy(), |c| {
+                let page = Page {
+                    bar: Rect::new(400.0, 38.0, 852.0, 36.0),
+                    body: Rect::new(248.0, 92.0, 1004.0, 664.0),
+                };
+                t.draw(&mut Ui::new(c, r, st, None, hits), page);
+            })
+            .unwrap();
+        }
+
+        /// Clicks on something, which must be there.
+        fn click(&mut self, id: Id) {
+            let (at, _) = *self
+                .hits
+                .iter()
+                .find(|(_, i)| *i == id)
+                .unwrap_or_else(|| panic!("{id:?} is not to be seen"));
+            let cx = Cx {
+                win: None,
+                r: &self.r,
+                st: &self.st,
+                at: (at.x + at.w / 2.0, at.y + at.h / 2.0),
+            };
+            self.t.note = None;
+            self.t.click(id, &cx);
+            self.settle();
+        }
+
+        fn ctl(&mut self, id: usize) {
+            self.click(Id::Ctl(CTL, id));
+        }
+
+        fn write(&mut self, s: &str) {
+            let Rig { t, r, st, .. } = self;
+            let cx = Cx {
+                win: None,
+                r,
+                st,
+                at: (0.0, 0.0),
+            };
+            // Over what is there.
+            t.char('\u{1}', &cx);
+            for c in s.chars() {
+                t.char(c, &cx);
+            }
+        }
+
+        fn enter(&mut self) {
+            let Rig { t, r, st, .. } = self;
+            let cx = Cx {
+                win: None,
+                r,
+                st,
+                at: (0.0, 0.0),
+            };
+            t.key(VK_RETURN.0, false, false, &cx);
+            self.settle();
+        }
+    }
+
+    fn test_key() -> String {
+        format!("manage-{}", std::process::id())
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            let above = Key::new(Root::CurrentUser, r"Software\CrowShellTest");
+            let _ = registry::delete_key(&above.child(&test_key()));
+            // Unless another test still uses it.
+            if registry::keys(&above).is_ok_and(|k| k.is_empty()) {
+                let _ = registry::delete_key(&above);
+            }
+        }
+    }
+
+    /// Everything that changes something, in a key of its own that is deleted.
+    #[test]
+    fn a_key_from_beginning_to_end() {
+        let _com = crow_win32::com::init_sta();
+        let above = Key::new(Root::CurrentUser, r"Software\CrowShellTest");
+        let name = test_key();
+        let key = above.child(&name);
+        let _ = registry::create_key(&above);
+        let mut rig = Rig::new();
+
+        // Goes there by the address bar, and makes a key.
+        rig.ctl(C_ADDRESS);
+        rig.write(r"hkcu\software\CrowShellTest");
+        rig.enter();
+        assert_eq!(rig.t.note, None);
+        rig.ctl(C_NEW_KEY);
+        rig.write(&name);
+        rig.enter();
+        assert_eq!(rig.t.current.name(), name);
+        assert!(registry::values(&key).unwrap().is_empty());
+        assert!(rig.t.tree.selected_at().is_some(), "not in the tree");
+
+        // A value: text, then changed, taken back, renamed.
+        rig.ctl(C_NEW_VALUE);
+        rig.write("color");
+        rig.enter();
+        rig.write("blue");
+        rig.enter();
+        let text = |n: &str| registry::value(&key, n).unwrap().map(|v| v.text());
+        assert_eq!(text("color").as_deref(), Some("blue"));
+        assert!(matches!(rig.t.card, Some(Card::Value(_))));
+        rig.click(Id::Ctl(LINE, 0));
+        rig.write("red");
+        rig.settle();
+        rig.ctl(C_SAVE);
+        assert_eq!(text("color").as_deref(), Some("red"));
+        rig.ctl(C_UNDO);
+        assert_eq!(text("color").as_deref(), Some("blue"));
+        rig.ctl(C_RENAME_VALUE);
+        rig.write("hue");
+        rig.enter();
+        assert_eq!(text("color"), None);
+        assert_eq!(text("hue").as_deref(), Some("blue"));
+
+        // A number that is none is not saved.
+        rig.ctl(C_NEW_VALUE);
+        rig.write("count");
+        rig.click(Id::Ctl(KIND, 3));
+        rig.click(Id::Ctl(LINE, 0));
+        rig.write("many");
+        rig.settle();
+        rig.ctl(C_SAVE);
+        assert!(matches!(rig.t.note, Some(Note::Bad(_))));
+        rig.write("0x20");
+        rig.settle();
+        rig.ctl(C_SAVE);
+        assert_eq!(text("count").as_deref(), Some("32 (0x20)"));
+
+        // Deleting a value takes two clicks.
+        rig.ctl(C_DELETE_VALUE);
+        assert!(text("count").is_some());
+        rig.ctl(C_DELETE_VALUE);
+        assert_eq!(text("count"), None);
+
+        // Searching finds the value.
+        rig.ctl(C_SEARCH);
+        rig.write("BLUE");
+        rig.enter();
+        assert_eq!(rig.t.found.len(), 1);
+        rig.ctl(C_CLOSE);
+
+        // Deleting the key takes three, says what goes, and keeps a copy.
+        rig.ctl(C_DELETE_KEY);
+        assert_eq!(rig.t.size, Some((key.clone(), 0, 1)));
+        rig.ctl(C_DELETE_KEY);
+        assert!(registry::values(&key).is_ok());
+        rig.ctl(C_DELETE_KEY);
+        assert!(registry::values(&key).is_err());
+        assert_eq!(rig.t.current.path, r"Software\CrowShellTest");
+        let kept = std::fs::read_dir(&rig.dir).unwrap().flatten();
+        let reg: Vec<_> = kept
+            .filter(|f| f.path().extension().is_some_and(|e| e == "reg"))
+            .collect();
+        assert_eq!(reg.len(), 1);
+        // What is Windows' own has no button that deletes.
+        rig.t.go(Key::new(Root::LocalMachine, "SOFTWARE"), None);
+        rig.settle();
+        assert!(!rig.hits.iter().any(|h| h.1 == Id::Ctl(CTL, C_DELETE_KEY)));
     }
 }

@@ -513,6 +513,22 @@ pub fn keys(key: &Key) -> crate::Result<Vec<Child>> {
     Ok(out)
 }
 
+/// The key with its path in the case the registry has it in, which does not tell cases apart.
+/// Parts that are not there stay as they are.
+pub fn spelled(key: &Key) -> Key {
+    let mut out = Key::new(key.root, "");
+    for part in key.path.split('\\').filter(|p| !p.is_empty()) {
+        let known = open(out.root.raw(), &out.path, KEY_READ)
+            .map(|h| h.keys())
+            .unwrap_or_default();
+        let name = known
+            .iter()
+            .find(|k| k.to_lowercase() == part.to_lowercase());
+        out = out.child(name.map_or(part, String::as_str));
+    }
+    out
+}
+
 /// The values in `key`, by name, the default one first.
 pub fn values(key: &Key) -> crate::Result<Vec<Value>> {
     let h = open(key.root.raw(), &key.path, KEY_READ)?;
@@ -911,6 +927,9 @@ mod tests {
         rename_value(&root, "Word", "other").unwrap();
         assert_eq!(values(&root).unwrap().len(), 1);
         assert_eq!(values(&root).unwrap()[0].name, "other");
+
+        let shouted = Key::parse(&root.to_string().to_uppercase()).unwrap();
+        assert_eq!(spelled(&shouted), root);
 
         let a = root.child("a");
         create_key(&a).unwrap();
