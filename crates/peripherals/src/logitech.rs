@@ -124,10 +124,9 @@ fn look(l: &mut dyn Link, p: &Paths) -> Vec<(Info, u8, Vec<u16>)> {
         .map(|pair| {
             let mut info = Info {
                 id: format!("{}#{}", p.port, pair.device),
-                name: match pair.name.starts_with("Logitech") {
-                    _ if pair.name.is_empty() => "Logitech device".into(),
-                    true => pair.name.clone(),
-                    false => format!("Logitech {}", pair.name),
+                name: match pair.name.is_empty() {
+                    true => "Logitech device".into(),
+                    false => pair.name.clone(),
                 },
                 maker: "Logitech".into(),
                 kind: pair.kind,

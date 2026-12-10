@@ -272,7 +272,7 @@ fn a_mouse_that_is_off() {
     assert!(info.off && info.battery.is_none());
     assert_eq!(
         (info.name.as_str(), info.kind),
-        ("Logitech X2 SUPERSTRIKE", Kind::Mouse)
+        ("X2 SUPERSTRIKE", Kind::Mouse)
     );
     let r = sheet(&mut Talk::new(&mut f, 1), Kind::Mouse, false);
     assert!(matches!(r, Err(Trouble::Off)));

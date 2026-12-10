@@ -98,6 +98,14 @@ fn glyph(k: Kind) -> char {
     }
 }
 
+/// With its maker's name.
+fn name(i: &Info) -> String {
+    match i.name.to_lowercase().contains(&i.maker.to_lowercase()) {
+        true => i.name.clone(),
+        false => format!("{} {}", i.maker, i.name),
+    }
+}
+
 fn battery_text(b: Battery) -> String {
     let about = if b.roughly { "about " } else { "" };
     let more = if b.charging { ", charging" } else { "" };
@@ -520,7 +528,7 @@ impl Source for Devices {
             return vec![Group::new("Your devices", list(self.devices.as_deref()))];
         };
         let (sub, tone) = state(&o.info);
-        let head = Row::new(glyph(o.info.kind), o.info.name.clone(), sub)
+        let head = Row::new(glyph(o.info.kind), name(&o.info), sub)
             .tone(tone)
             .with(vec![button("\u{2190}  All devices", BACK)]);
         let mut groups = vec![Group::new("", vec![head])];
@@ -693,7 +701,7 @@ fn list(devices: Option<&[Shared]>) -> Vec<Row> {
         .enumerate()
         .map(|(i, d)| {
             let (sub, tone) = state(&d.info);
-            Row::new(glyph(d.info.kind), d.info.name.clone(), sub)
+            Row::new(glyph(d.info.kind), name(&d.info), sub)
                 .tone(tone)
                 .with(vec![button("Configure", OPEN + i)])
         })
