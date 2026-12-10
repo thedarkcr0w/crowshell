@@ -18,6 +18,7 @@ mod image;
 mod layered;
 mod photo;
 mod surface;
+mod text;
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -58,6 +59,7 @@ pub use image::{Image, Pixels};
 pub use layered::{LayeredParts, LayeredSurface};
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use surface::Surface;
+pub use text::TextBlock;
 pub use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD as WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL as WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD as WEIGHT_SEMIBOLD,
@@ -496,6 +498,31 @@ impl<'a> Canvas<'a> {
         unsafe { self.rt.SetTransform(&Matrix3x2::translation(x, y)) };
     }
 
+    /// Runs `f` with everything it draws scaled about a point: `scale` times as large as
+    /// otherwise, across and down. [`Canvas::set_origin`] must not be called in it, and
+    /// panels in it are drawn solid.
+    pub fn scaled(&mut self, about: (f32, f32), scale: (f32, f32), f: impl FnOnce(&mut Self)) {
+        let mut before = Matrix3x2::identity();
+        let m = Matrix3x2 {
+            m11: scale.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: scale.1,
+            m31: about.0 * (1.0 - scale.0),
+            m32: about.1 * (1.0 - scale.1),
+        };
+        // SAFETY: between BeginDraw and EndDraw on a live target; `before` outlives the call.
+        unsafe {
+            self.rt.GetTransform(&mut before);
+            self.rt.SetTransform(&(m * before));
+        }
+        let glass = self.glass.take();
+        f(self);
+        self.glass = glass;
+        // SAFETY: as above.
+        unsafe { self.rt.SetTransform(&before) };
+    }
+
     /// Runs `f` with drawing clipped to `r`.
     pub fn clip(&mut self, r: Rect, f: impl FnOnce(&mut Self)) {
         // SAFETY: between BeginDraw and EndDraw; push and pop are paired because `f` cannot
@@ -735,6 +762,25 @@ impl<'a> Canvas<'a> {
                 opacity,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
+            )
+        };
+    }
+
+    /// Draws the part `src` (pixels) of an image scaled into `r`.
+    pub fn image_part(&mut self, img: &Image, src: Rect, r: Rect, opacity: f32) {
+        let Some(bitmap) = self.bitmap(img) else {
+            return;
+        };
+        let k = 96.0 / img.dpi;
+        let src = Rect::new(src.x * k, src.y * k, src.w * k, src.h * k);
+        // SAFETY: as in `image`.
+        unsafe {
+            self.rt.DrawBitmap(
+                &bitmap,
+                Some(&r.d2d()),
+                opacity,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&src.d2d()),
             )
         };
     }

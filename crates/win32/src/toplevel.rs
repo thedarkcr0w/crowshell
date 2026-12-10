@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::{Hwnd, dwm, process};
+use crate::{Hwnd, PxRect, dwm, process};
 
 /// Why a window is or is not listed. Kept as an enum so tests and diagnostics can say why.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,11 +80,107 @@ pub fn enumerate() -> Vec<Hwnd> {
     v
 }
 
+/// What is left of `area` once `cover` is taken out of it.
+fn without(area: Vec<PxRect>, cover: PxRect) -> Vec<PxRect> {
+    let mut left = Vec::with_capacity(area.len());
+    for a in area {
+        let c = PxRect {
+            left: a.left.max(cover.left),
+            top: a.top.max(cover.top),
+            right: a.right.min(cover.right),
+            bottom: a.bottom.min(cover.bottom),
+        };
+        if c.width() <= 0 || c.height() <= 0 {
+            left.push(a);
+            continue;
+        }
+        let parts = [
+            PxRect { bottom: c.top, ..a },
+            PxRect { top: c.bottom, ..a },
+            PxRect {
+                right: c.left,
+                top: c.top,
+                bottom: c.bottom,
+                ..a
+            },
+            PxRect {
+                left: c.right,
+                top: c.top,
+                bottom: c.bottom,
+                ..a
+            },
+        ];
+        left.extend(
+            parts
+                .into_iter()
+                .filter(|p| p.width() > 0 && p.height() > 0),
+        );
+    }
+    left
+}
+
+/// Whether other programs' windows in front of `win` cover all of `area` (virtual-screen
+/// pixels). Translucent windows, and those `see_through` says, hide nothing.
+pub fn covered(win: Hwnd, area: PxRect, see_through: impl Fn(Hwnd) -> bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    let mut left = vec![area];
+    for h in enumerate() {
+        if h == win {
+            break;
+        }
+        // SAFETY: stale handles return 0.
+        let ex = unsafe { GetWindowLongPtrW(h.raw(), GWL_EXSTYLE) } as u32;
+        if ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0
+            || !h.is_visible()
+            || h.is_minimized()
+            || dwm::is_cloaked(h)
+            || h.process_id() == Some(process::current_pid())
+            || see_through(h)
+        {
+            continue;
+        }
+        if let Some(r) = dwm::frame_bounds(h).or_else(|| h.rect()) {
+            left = without(left, r);
+            if left.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Posts a message to every window of CrowShell's, in this process and the others.
 pub fn tell_crowshell(id: u32) {
     for h in enumerate() {
         if h.class_name().starts_with("CrowShell.") {
             h.post(id, 0, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> PxRect {
+        PxRect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn covers_add_up() {
+        let a = vec![r(0, 0, 100, 100)];
+        let half = without(a.clone(), r(-10, -10, 60, 200));
+        assert_eq!(half, vec![r(60, 0, 100, 100)]);
+        assert!(without(half, r(60, 0, 100, 100)).is_empty());
+        assert_eq!(without(a.clone(), r(200, 0, 300, 100)), a);
+        // A hole in the middle leaves four sides.
+        let ring = without(a, r(40, 40, 60, 60));
+        let area: i32 = ring.iter().map(|p| p.width() * p.height()).sum();
+        assert_eq!((ring.len(), area), (4, 100 * 100 - 20 * 20));
     }
 }

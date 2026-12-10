@@ -105,6 +105,12 @@ pub fn drives() -> Vec<Drive> {
         .collect()
 }
 
+/// How many drive letters there are. Unlike [`drives`], never waits for a drive.
+pub fn drive_letters() -> usize {
+    // SAFETY: no arguments.
+    unsafe { GetLogicalDrives() }.count_ones() as usize
+}
+
 /// (free bytes available to the user, total bytes) of the volume holding `path`.
 pub fn free_space(path: &str) -> Option<(u64, u64)> {
     let w = crate::wide(path);

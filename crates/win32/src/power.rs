@@ -13,9 +13,10 @@
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
 use windows::Win32::System::Power::{
-    ACCESS_SCHEME, GetSystemPowerStatus, PowerEnumerate, PowerGetActiveScheme,
-    PowerReadACValueIndex, PowerReadDCValueIndex, PowerReadFriendlyName, PowerSetActiveScheme,
-    PowerWriteACValueIndex, PowerWriteDCValueIndex, SYSTEM_POWER_STATUS,
+    ACCESS_SCHEME, GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, PowerEnumerate,
+    PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex, PowerReadFriendlyName,
+    PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex,
+    RegisterPowerSettingNotification, SYSTEM_POWER_STATUS, UnregisterPowerSettingNotification,
 };
 use windows::core::GUID;
 
@@ -23,6 +24,7 @@ use windows::core::GUID;
 // crate's SystemServices module, copied to avoid that large feature).
 const GUID_VIDEO_SUBGROUP: GUID = GUID::from_u128(0x7516b95f_f776_4464_8c53_06167f40cc99);
 const GUID_VIDEO_POWERDOWN_TIMEOUT: GUID = GUID::from_u128(0x3c0bc021_c8a8_4e07_a973_6b14cbcb2b7e);
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
 const GUID_SLEEP_SUBGROUP: GUID = GUID::from_u128(0x238c9fa8_0aad_41ed_83f4_97be242c8f20);
 const GUID_STANDBY_TIMEOUT: GUID = GUID::from_u128(0x29f6c1db_86da_48c5_9fdb_f2b67b1f44da);
 const GUID_HIBERNATE_TIMEOUT: GUID = GUID::from_u128(0x9d7815a6_7ee4_497e_8888_515a05f02364);
@@ -83,6 +85,47 @@ pub fn status() -> Status {
         has_battery,
         saver: s.SystemStatusFlag == 1,
     }
+}
+
+/// Tells a window when the display turns on or off, until dropped (`WM_POWERBROADCAST`; see
+/// [`display_on`]).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerpowersettingnotification>
+pub struct DisplayWatch(HPOWERNOTIFY);
+
+impl DisplayWatch {
+    pub fn start(win: crate::Win) -> crate::Result<Self> {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE;
+        // SAFETY: our own window and a static GUID; unregistered once, on drop.
+        unsafe {
+            RegisterPowerSettingNotification(
+                HANDLE(win.hwnd().raw().0),
+                &GUID_CONSOLE_DISPLAY_STATE,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        }
+        .map(Self)
+    }
+}
+
+impl Drop for DisplayWatch {
+    fn drop(&mut self) {
+        // SAFETY: the registration made in `start`, ended once.
+        let _ = unsafe { UnregisterPowerSettingNotification(self.0) };
+    }
+}
+
+/// Whether a `WM_POWERBROADCAST` says the display is on now; `None` when it is about
+/// something else.
+pub fn display_on(m: &crate::Msg) -> Option<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{PBT_POWERSETTINGCHANGE, WM_POWERBROADCAST};
+    if m.id != WM_POWERBROADCAST || m.wparam != PBT_POWERSETTINGCHANGE as usize || m.lparam == 0 {
+        return None;
+    }
+    // SAFETY: for this event lparam points to a POWERBROADCAST_SETTING that is valid while
+    // the message is handled.
+    let s = unsafe { &*(m.lparam as *const POWERBROADCAST_SETTING) };
+    (s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE).then_some(s.Data[0] != 0)
 }
 
 fn active_guid() -> Option<GUID> {

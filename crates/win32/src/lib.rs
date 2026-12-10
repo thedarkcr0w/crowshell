@@ -83,7 +83,9 @@ pub mod workarea;
 
 pub use hwnd::Hwnd;
 pub use msg::Msg;
-pub use window::{Placement, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
+pub use window::{
+    Layer, Placement, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions,
+};
 
 /// Errors from Win32 calls carry the HRESULT (or `GetLastError` mapped to one).
 pub type Error = windows::core::Error;

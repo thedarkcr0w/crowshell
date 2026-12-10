@@ -1,0 +1,289 @@
+//! The gadgets on the desktop, kept in `%LOCALAPPDATA%\CrowShell\gadgets.ini`: a section for
+//! each gadget, its kind in brackets. `CROWSHELL_GADGETS_FILE` names another file (checks).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::gadget::Kind;
+use crate::place::Place;
+
+/// A gadget's own settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Opts(BTreeMap<String, String>);
+
+impl Opts {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    pub fn set(&mut self, key: &str, value: impl Into<String>) {
+        self.0.insert(key.into(), value.into());
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
+    pub fn number(&self, key: &str) -> Option<f32> {
+        self.get(key)?.parse().ok()
+    }
+
+    pub fn is_on(&self, key: &str, default: bool) -> bool {
+        match self.get(key) {
+            Some("yes") => true,
+            Some("no") => false,
+            _ => default,
+        }
+    }
+
+    pub fn set_on(&mut self, key: &str, on: bool) {
+        self.set(key, if on { "yes" } else { "no" });
+    }
+}
+
+/// The sizes a gadget can have, in percent.
+pub const SIZES: [(u32, &str); 3] = [(100, "Small"), (140, "Medium"), (180, "Large")];
+/// How solid it can be, in percent.
+pub const OPACITIES: [u8; 5] = [100, 80, 60, 40, 20];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub kind: Kind,
+    /// `None` until it has been put somewhere.
+    pub place: Option<Place>,
+    /// Percent.
+    pub size: u32,
+    /// Percent.
+    pub opacity: u8,
+    /// Above all windows.
+    pub top: bool,
+    pub opts: Opts,
+}
+
+impl Item {
+    pub fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            place: None,
+            size: 100,
+            opacity: 100,
+            top: false,
+            opts: Opts::default(),
+        }
+    }
+
+    fn read(&mut self, k: &str, v: &str) {
+        match k {
+            "place" => self.place = Place::parse(v),
+            "size" => {
+                if let Some(n) = v.parse().ok().filter(|n| (50..=400).contains(n)) {
+                    self.size = n;
+                }
+            }
+            "opacity" => {
+                if let Some(n) = v.parse().ok().filter(|n| (10..=100).contains(n)) {
+                    self.opacity = n;
+                }
+            }
+            "top" => self.top = v == "yes",
+            _ => self.opts.set(k, v),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Store {
+    /// Each with an id that lasts as long as the process.
+    pub items: Vec<(u32, Item)>,
+    /// Sections this version does not know, kept as they are.
+    unknown: String,
+    next: u32,
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    // Spaces at the ends would be lost with the line's.
+    if out.starts_with(' ') {
+        out.replace_range(..1, "\\s");
+    }
+    if out.ends_with(' ') {
+        out.replace_range(out.len() - 1.., "\\s");
+    }
+    out
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('s') => out.push(' '),
+            Some(o) => out.push(o),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+impl Store {
+    pub fn path() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("CROWSHELL_GADGETS_FILE") {
+            return Some(p.into());
+        }
+        Some(
+            PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                .join("CrowShell")
+                .join("gadgets.ini"),
+        )
+    }
+
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| Self::parse(&t))
+            .unwrap_or_default()
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut s = Self::default();
+        // Whether the section being read is one we know.
+        let mut known = None;
+        for line in text.trim_start_matches('\u{FEFF}').lines() {
+            let line = line.trim();
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                let kind = Kind::from_key(name);
+                known = Some(kind.is_some());
+                if let Some(kind) = kind {
+                    s.add(Item::new(kind));
+                    continue;
+                }
+            }
+            match known {
+                Some(false) => {
+                    s.unknown.push_str(line);
+                    s.unknown.push('\n');
+                }
+                Some(true) => {
+                    if let (Some((k, v)), Some((_, item))) =
+                        (line.split_once('='), s.items.last_mut())
+                    {
+                        item.read(k.trim(), &unescape(v.trim()));
+                    }
+                }
+                None => {}
+            }
+        }
+        s
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("# CrowShell's gadgets.\n");
+        for (_, i) in &self.items {
+            out.push_str(&format!("\n[{}]\n", i.kind.key()));
+            let mut line = |k: &str, v: &str| out.push_str(&format!("{k} = {}\n", escape(v)));
+            if let Some(p) = &i.place {
+                line("place", &p.to_text());
+            }
+            line("size", &i.size.to_string());
+            line("opacity", &i.opacity.to_string());
+            line("top", if i.top { "yes" } else { "no" });
+            for (k, v) in &i.opts.0 {
+                line(k, v);
+            }
+        }
+        if !self.unknown.is_empty() {
+            out.push('\n');
+            out.push_str(&self.unknown);
+        }
+        out
+    }
+
+    pub fn save(&self) {
+        let r = Self::path()
+            .ok_or_else(|| std::io::Error::other("LOCALAPPDATA is not set"))
+            .and_then(|p| {
+                if let Some(dir) = p.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                // Written then renamed, so a crash never leaves half a file.
+                let tmp = p.with_extension("ini.tmp");
+                std::fs::write(&tmp, self.to_text())?;
+                std::fs::rename(&tmp, &p)
+            });
+        if let Err(e) = r {
+            eprintln!("gadgets not saved: {e}");
+        }
+    }
+
+    /// Adds a gadget and returns its id.
+    pub fn add(&mut self, item: Item) -> u32 {
+        self.next += 1;
+        self.items.push((self.next, item));
+        self.next
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Item> {
+        self.items.iter().find(|(i, _)| *i == id).map(|(_, x)| x)
+    }
+
+    /// Replaces a gadget's entry and saves, if it changed.
+    pub fn update(&mut self, id: u32, item: &Item) {
+        if let Some((_, x)) = self.items.iter_mut().find(|(i, _)| *i == id)
+            && x != item
+        {
+            *x = item.clone();
+            self.save();
+        }
+    }
+
+    pub fn remove(&mut self, id: u32) {
+        self.items.retain(|(i, _)| *i != id);
+        self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comes_back_as_it_was_kept() {
+        let mut s = Store::default();
+        let mut note = Item::new(Kind::Note);
+        note.opts.set("text", " two\\three\r\nlines = 4 \n[clock] ");
+        note.opacity = 60;
+        note.place = Place::parse("GSM5B09#5&2c&0&UID123|right|24|top|-8");
+        assert!(note.place.is_some());
+        s.add(note.clone());
+        let mut clock = Item::new(Kind::Clock);
+        clock.size = 140;
+        clock.top = true;
+        s.add(clock.clone());
+        let back = Store::parse(&s.to_text());
+        assert_eq!(back.items, vec![(1, note), (2, clock)]);
+    }
+
+    #[test]
+    fn keeps_what_it_does_not_know() {
+        let s = Store::parse("[radio]\nstation = 3\n[clock]\nsize = 9000\nface = night\n");
+        assert_eq!(s.items.len(), 1);
+        assert_eq!(s.items[0].1.size, 100);
+        assert_eq!(s.items[0].1.opts.get("face"), Some("night"));
+        let again = Store::parse(&s.to_text());
+        assert_eq!(again.unknown.trim(), "[radio]\nstation = 3");
+    }
+}

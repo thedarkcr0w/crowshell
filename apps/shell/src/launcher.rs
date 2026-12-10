@@ -344,6 +344,12 @@ const PAGES: &[(&str, &str, char, &str)] = &[
         "uri:ms-settings:printers",
     ),
     (
+        "Gadgets",
+        "desktop gadgets widgets clock sticky notes calendar cpu meter crowshell",
+        '\u{ECAA}',
+        "crowshell:crowshell-gadgets.exe --gallery",
+    ),
+    (
         "Manage",
         "computer management mmc admin tools crowshell",
         '\u{E7F8}',

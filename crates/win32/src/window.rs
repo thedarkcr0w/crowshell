@@ -155,6 +155,21 @@ pub enum WindowKind {
     /// The desktop's icons over a [`crate::desktop_host`]: like `Desktop`, but layered (the
     /// wallpaper shows through) and kept right above the host ([`Win::keep_above`]).
     DesktopIcons,
+    /// A gadget on the desktop: a layered popup out of Alt+Tab and taskbars that stays right
+    /// above the desktop's icons and below every other window ([`Win::set_layer`]).
+    /// Never takes focus unless `focus`. Created hidden.
+    Gadget { focus: bool },
+}
+
+/// Where a gadget's window is among the others.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layer {
+    /// Right above the desktop's icons, always.
+    Desktop,
+    /// In front of normal windows, until one comes in front of it.
+    Front,
+    /// Above all windows, always.
+    Topmost,
 }
 
 /// How to create a window. Sizes are client-area sizes in device-independent pixels.
@@ -183,6 +198,8 @@ struct State {
     keep_bottom: Cell<bool>,
     /// Every z-order change puts it right above this window.
     keep_above: Cell<Option<Hwnd>>,
+    /// A gadget: every z-order change puts it right above the desktop.
+    on_desktop: Cell<bool>,
     /// The glass below it ([`crate::glass::Pane`]), which goes where it goes.
     glass: Cell<Option<Hwnd>>,
     /// Its frame is drawn as if the window were active, so an acrylic backdrop stays.
@@ -218,6 +235,7 @@ impl Window {
             custom_caption: Cell::new(false),
             keep_bottom: Cell::new(opts.kind == WindowKind::Desktop),
             keep_above: Cell::new(None),
+            on_desktop: Cell::new(matches!(opts.kind, WindowKind::Gadget { .. })),
             glass: Cell::new(None),
             look_active: Cell::new(false),
         }));
@@ -238,6 +256,11 @@ impl Window {
             WindowKind::Popup => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST),
             WindowKind::Desktop => (WS_POPUP, WS_EX_TOOLWINDOW),
             WindowKind::DesktopIcons => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
+            WindowKind::Gadget { focus: true } => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
+            WindowKind::Gadget { focus: false } => (
+                WS_POPUP,
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            ),
             WindowKind::Overlay => (
                 WS_POPUP,
                 WS_EX_TOOLWINDOW
@@ -629,6 +652,35 @@ impl Win {
         }
     }
 
+    /// Puts a gadget's window in front or back on the desktop, without activating it.
+    pub fn set_layer(self, layer: Layer) {
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE};
+        // SAFETY: as in `keep_above`.
+        unsafe {
+            let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
+            if let Some(st) = st.as_ref() {
+                st.on_desktop.set(layer == Layer::Desktop);
+            }
+        }
+        let after = match layer {
+            Layer::Desktop => HWND_NOTOPMOST,
+            Layer::Front => windows::Win32::UI::WindowsAndMessaging::HWND_TOP,
+            Layer::Topmost => HWND_TOPMOST,
+        };
+        // SAFETY: valid owned window; z-order only. On the desktop, `wndproc` says where.
+        let _ = unsafe {
+            SetWindowPos(
+                self.0.raw(),
+                Some(after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+    }
+
     /// Requests `WM_NCMOUSELEAVE` when the cursor leaves the window's non-client parts
     /// (custom caption buttons).
     pub fn track_mouse_leave_nonclient(self) {
@@ -724,6 +776,11 @@ impl Win {
     }
 }
 
+/// The window of the desktop's icons: CrowShell's, or Explorer's.
+fn desktop() -> Option<Hwnd> {
+    Hwnd::find_by_class("CrowShell.Desktop").or_else(|| Hwnd::find_by_class("Progman"))
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         // SAFETY: for WM_NCCREATE, lparam points to the CREATESTRUCTW of this window, and
@@ -763,7 +820,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGING
-        && let Some(below) = st.keep_above.get()
+        && let Some(below) = st
+            .keep_above
+            .get()
+            .or_else(|| st.on_desktop.get().then(desktop).flatten())
     {
         use windows::Win32::UI::WindowsAndMessaging::{
             GW_HWNDPREV, GetWindow, HWND_TOP, SWP_NOZORDER, WINDOWPOS,

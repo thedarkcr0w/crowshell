@@ -31,6 +31,22 @@ pub fn from_file_time(t: u64) -> Option<LocalTime> {
     Some(LocalTime(local))
 }
 
+/// The time now in a time zone of Windows' (one of [`crate::timezone::zones`]).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/timezoneapi/nf-timezoneapi-systemtimetotzspecificlocaltimeex>
+pub(crate) fn now_in(
+    zone: &windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION,
+) -> Option<LocalTime> {
+    use windows::Win32::System::SystemInformation::GetSystemTime;
+    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTimeEx;
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: all structures outlive the calls.
+    unsafe {
+        let utc = GetSystemTime();
+        SystemTimeToTzSpecificLocalTimeEx(Some(zone), &utc, &mut local).ok()?;
+    }
+    Some(LocalTime(local))
+}
+
 pub fn now() -> LocalTime {
     // SAFETY: no arguments; returns the structure by value.
     LocalTime(unsafe { GetLocalTime() })
@@ -122,6 +138,10 @@ impl LocalTime {
 
     pub fn second(&self) -> u16 {
         self.0.wSecond
+    }
+
+    pub fn millisecond(&self) -> u16 {
+        self.0.wMilliseconds
     }
 
     /// Milliseconds until the next minute boundary, for a one-shot clock timer.

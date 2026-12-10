@@ -21,6 +21,7 @@ features = [
     "Foundation",
     "Media_Control",
     "Networking_Connectivity",
+    "Storage_Streams",
     "System",
     "UI_Composition",
     "UI_Composition_Desktop",

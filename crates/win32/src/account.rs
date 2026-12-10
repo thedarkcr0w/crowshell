@@ -50,6 +50,46 @@ pub fn user_name() -> String {
     }
 }
 
+/// The signed-in account's security identifier ("S-1-5-21-..."), which names its folder in
+/// each drive's Recycle Bin.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-gettokeninformation>
+/// <https://learn.microsoft.com/en-us/windows/win32/secauthz/sid-components>
+pub fn user_sid() -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, SID, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut buf = [0u64; 64];
+    let mut len = 0u32;
+    // SAFETY: the token is ours and closed once. `buf` holds 512 bytes, as passed, aligned
+    // for TOKEN_USER; on success it starts with one, whose SID points inside `buf` and has
+    // as many subauthorities as it says.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            size_of_val(&buf) as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        ok.ok()?;
+        let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid.0 as *const SID;
+        let authority = (*sid)
+            .IdentifierAuthority
+            .Value
+            .iter()
+            .fold(0u64, |n, b| n << 8 | u64::from(*b));
+        let mut s = format!("S-{}-{authority}", (*sid).Revision);
+        let parts = (&raw const (*sid).SubAuthority) as *const u32;
+        for i in 0..(*sid).SubAuthorityCount as usize {
+            s.push_str(&format!("-{}", parts.add(i).read()));
+        }
+        Some(s)
+    }
+}
+
 /// The accounts people can sign in with: the signed-in one first.
 pub fn list() -> Vec<Account> {
     let me = user_name();

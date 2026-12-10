@@ -233,6 +233,9 @@ const TIMER_WALLPAPER: usize = 14;
 /// One-shot: windows were minimized, and have arrived where Windows puts them.
 const TIMER_PARK: usize = 15;
 const PARK_MS: u32 = 60;
+/// One-shot: the desktop is up, the user's gadgets go on it.
+const TIMER_GADGETS: usize = 16;
+const GADGETS_MS: u32 = 4000;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -565,6 +568,7 @@ impl App {
             eprintln!("lighting not started: {e}");
         }
         self.arm_wallpaper(win);
+        win.set_timer(TIMER_GADGETS, GADGETS_MS);
         self.surface = Some(LayeredSurface::new(win));
         if self.hide_taskbar {
             // Before the appbar registers, so its first position already sees the space the
@@ -3247,6 +3251,22 @@ impl WindowHandler for App {
                 if let Err(e) = crow_win32::shell::start_explorer() {
                     eprintln!("could not start Explorer: {e}");
                     self.calling_explorer = false;
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_GADGETS => {
+                win.kill_timer(TIMER_GADGETS);
+                // It ends by itself when there are none, or when it runs already.
+                let any = std::env::var_os("LOCALAPPDATA").is_some_and(|d| {
+                    std::path::Path::new(&d)
+                        .join(r"CrowShell\gadgets.ini")
+                        .is_file()
+                });
+                if any
+                    && let Some(exe) = companion_path("crowshell-gadgets.exe")
+                    && let Err(e) = crow_win32::shell::run(&exe, "")
+                {
+                    eprintln!("gadgets not started: {e}");
                 }
                 Some(0)
             }
