@@ -4134,6 +4134,10 @@ impl App {
                 if target.is_empty() {
                     return;
                 }
+                let target = match is_virtual(Path::new(&target)) {
+                    true => target,
+                    false => pathbar::whole(&target, &self.model.cwd),
+                };
                 let p = PathBuf::from(&target);
                 let inside = archive::split(&p);
                 if p.is_dir() || inside.is_some_and(|i| !i.1.is_empty()) || opens_here(&p) {
@@ -6877,7 +6881,11 @@ fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
 }
 
 fn start_folder(arg: Option<&String>) -> PathBuf {
-    arg.map(PathBuf::from)
+    let whole = |p: PathBuf| match (is_virtual(&p), std::env::current_dir()) {
+        (false, Ok(here)) => PathBuf::from(pathbar::whole(&p.to_string_lossy(), &here)),
+        _ => p,
+    };
+    arg.map(|a| whole(PathBuf::from(a)))
         .filter(|p| p.is_dir() || is_virtual(p))
         .or_else(|| files::known_folder(Known::Profile).map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("C:\\"))

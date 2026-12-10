@@ -797,7 +797,7 @@ impl View for Panel {
         ui.clip(area, |ui| self.draw_controls(ui, area));
         ui.scrollbar(area, self.scroll, self.content);
         ui.c.fill_rect(Rect::new(0.0, h - foot, w, 1.0), white(0.08));
-        let reset = button(None, "As it came", Id::Reset, Look::Quiet);
+        let reset = button(None, "Reset", Id::Reset, Look::Quiet);
         ui.buttons_left(PAD - 8.0, h - foot + 11.0, 30.0, &[reset]);
         let at = Rect::new(w - PAD - 200.0, h - foot + 11.0, 200.0, 30.0);
         ui.text("Changes show at once", &ui.st.small_r, at, FAINT);
