@@ -356,7 +356,7 @@ pub fn deflate(data: &[u8], from: usize, last: bool) -> Vec<u8> {
     while i < data.len() {
         let (n, far) = found.take().unwrap_or_else(|| f.find(i));
         f.add(i);
-        if n >= 3 && n < GOOD && i + 1 < data.len() {
+        if (3..GOOD).contains(&n) && i + 1 < data.len() {
             // One byte later may be better.
             let next = f.find(i + 1);
             if next.0 > n {

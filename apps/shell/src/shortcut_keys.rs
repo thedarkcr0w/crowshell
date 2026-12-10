@@ -17,13 +17,8 @@ const MOST: usize = 100;
 /// A shortcut's key, and the shortcut.
 pub type Found = Vec<(u16, PathBuf)>;
 
+#[derive(Default)]
 pub struct Keys(Vec<(HotKey, u16, PathBuf)>);
-
-impl Default for Keys {
-    fn default() -> Self {
-        Self(Vec::new())
-    }
-}
 
 /// The modifiers and the key of a shortcut's key. (Pure; unit tested.)
 fn parts(key: u16) -> (Mods, u32) {

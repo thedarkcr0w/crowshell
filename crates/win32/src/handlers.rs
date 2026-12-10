@@ -137,6 +137,10 @@ pub fn known() -> Vec<String> {
 /// Opens a file or link with the program that has this id.
 pub fn open(target: &str, id: &str) -> crate::Result<()> {
     let assoc = assoc_of(target).ok_or_else(crate::Error::empty)?;
+    if crate::explorerless::is_explorer(id) {
+        // Chosen before that was known: what would start it opens in Files.
+        return crate::shell::run(id, &format!("\"{target}\""));
+    }
     let is_file = assoc.starts_with('.');
     let program = Path::new(id).is_file();
     // A link, or CrowShell's own program: just told what to open.

@@ -1693,11 +1693,16 @@ mod tests {
             let out = run(&task, &mut s);
             (out, s)
         };
-        let (out, s) = go(What::Pack, &[src.clone()], Some(&zip), &[]);
-        assert_eq!(out.created, [zip.clone()]);
+        let (out, s) = go(What::Pack, std::slice::from_ref(&src), Some(&zip), &[]);
+        assert_eq!(out.created, std::slice::from_ref(&zip));
         assert!(s.last.bytes_done <= 9);
         // All of it, into a folder that is made for it.
-        let (out, _) = go(What::Unpack, &[zip.clone()], Some(&t.0.join("new")), &[]);
+        let (out, _) = go(
+            What::Unpack,
+            std::slice::from_ref(&zip),
+            Some(&t.0.join("new")),
+            &[],
+        );
         assert_eq!(out.created, [t.0.join("new")]);
         assert_eq!(std::fs::read(t.0.join(r"new\src\a.txt")).unwrap(), b"alpha");
         // One thing of it, where there is one of that name already.
@@ -1706,7 +1711,7 @@ mod tests {
         let inside = zip.join(r"src\a.txt");
         let (out, s) = go(
             What::Unpack,
-            &[inside.clone()],
+            std::slice::from_ref(&inside),
             Some(&dest),
             &[all(Choice::Both, 1)],
         );

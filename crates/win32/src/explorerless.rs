@@ -44,10 +44,19 @@ fn find(program: &str, args: &str, ask: &Ask<'_>) -> Option<Instead> {
     {
         return Some(Instead { exe, args });
     }
-    Some(Instead {
-        exe: FILES,
-        args: quoted(&explorers(program, args, ask)?),
-    })
+    let to = explorers(program, args, ask)?;
+    let args = match image(&to) {
+        // A disk image becomes a drive.
+        true => format!("--mount {}", quoted(&to)),
+        false => quoted(&to),
+    };
+    Some(Instead { exe: FILES, args })
+}
+
+/// Whether a file is a disk image. (Pure.)
+fn image(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    extension(&lower).is_some_and(|e| [".iso", ".img", ".vhd", ".vhdx"].contains(&e))
 }
 
 /// A program of CrowShell's, next to this one.
@@ -107,7 +116,7 @@ const LISTS: &[&str] = &[
 /// Whether Windows opens files of a kind (".zip") or links ("search") with Explorer, or an
 /// archive with nothing; unless the user chose a program for them.
 fn by_explorer(assoc: &str) -> bool {
-    if crate::handlers::chosen(assoc).is_some() {
+    if crate::handlers::chosen(assoc).is_some_and(|id| !is_explorer(&id)) {
         return false;
     }
     match crate::defaults::program(assoc) {
@@ -116,9 +125,12 @@ fn by_explorer(assoc: &str) -> bool {
     }
 }
 
-/// Whether a file opens in CrowShell's Files, as an archive does (unless the user has a
-/// program for it).
+/// Whether a file opens in CrowShell's Files as a folder, as an archive does (unless the user
+/// has a program for it).
 pub(crate) fn in_files(path: &str) -> bool {
+    if image(path) {
+        return false;
+    }
     let ext = extension(&path.to_ascii_lowercase()).map(str::to_string);
     ext.is_some_and(|e| by_explorer(&e))
 }
@@ -129,7 +141,7 @@ fn extension(path: &str) -> Option<&str> {
     name.rfind('.').filter(|i| *i > 0).map(|i| &name[i..])
 }
 
-fn is_explorer(program: &str) -> bool {
+pub(crate) fn is_explorer(program: &str) -> bool {
     let p = program.trim_matches('"').to_ascii_lowercase();
     let name = p.rsplit(['\\', '/']).next().unwrap_or("");
     name == "explorer.exe" || name == "explorer"
@@ -393,6 +405,23 @@ mod tests {
     }
 
     #[test]
+    fn disk_images_become_drives() {
+        let no = |_: &str| false;
+        let ask = Ask {
+            is_dir: &no,
+            resolve: &|_| None,
+            by_explorer: &|k| matches!(k, ".iso" | ".zip"),
+        };
+        let args = |p: &str| find(p, "", &ask).map(|i| i.args);
+        let iso = args(r"C:\a b.ISO");
+        assert_eq!(iso.as_deref(), Some(r#"--mount "C:\a b.ISO""#));
+        assert_eq!(args(r"C:\a.zip").as_deref(), Some(r#""C:\a.zip""#));
+        // It has a program of its own.
+        assert_eq!(args(r"C:\a.vhd"), None);
+        assert!(!in_files(r"C:\a.iso"));
+    }
+
+    #[test]
     fn kinds_of_files() {
         assert_eq!(extension(r"c:\a.b\c.zip"), Some(".zip"));
         assert_eq!(extension(r"c:\a.b\c"), None);
@@ -400,6 +429,20 @@ mod tests {
         assert_eq!(unescape("a%20b%C3%A4%zz%"), "a bä%zz%");
         assert!(is_explorer(r#""C:\Windows\Explorer.EXE""#));
         assert!(!is_explorer(r"C:\Windows\iexplorer.exe"));
+    }
+
+    /// What opens in Files on this PC. Only reads.
+    #[test]
+    #[ignore = "asks this PC"]
+    fn kinds_that_open_in_files() {
+        for e in ARCHIVES
+            .iter()
+            .chain(LISTS)
+            .chain(&[".iso", ".jar", ".txt", "search"])
+        {
+            let program = crate::defaults::program(e);
+            println!("{e}: {} ({program:?})", by_explorer(e));
+        }
     }
 
     #[test]

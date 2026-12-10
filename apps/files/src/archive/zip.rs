@@ -552,7 +552,7 @@ pub struct Writer {
 fn dos_time(t: u64) -> (u16, u16) {
     match clock::from_file_time(t) {
         Some(t) if (1980..2108).contains(&t.year()) => (
-            t.hour() << 11 | t.minute() << 5 | t.second() / 2,
+            t.hour() << 11 | t.minute() << 5 | (t.second() / 2),
             (t.year() - 1980) << 9 | t.month() << 5 | t.day(),
         ),
         _ => (0, 0x21),
