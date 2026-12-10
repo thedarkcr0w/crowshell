@@ -1,6 +1,6 @@
 //! Settings > Storage: the drives with how full they are, and cleanup of what can safely go:
-//! temporary files older than a day and crash dumps (two clicks, files in use are skipped),
-//! plus the Recycle Bin and Downloads sizes with buttons that open them in Files. Below it,
+//! the Temp folder, the graphics driver's cache and crash dumps (two clicks, files in use are
+//! skipped), plus the Recycle Bin and Downloads sizes with buttons that open them in Files. Below it,
 //! what Disk Cleanup and "Optimize drives" did (`crate::storage_more`).
 //!
 //! Measuring and cleaning walk folders, which can take seconds, so a worker does it; the page
@@ -26,8 +26,8 @@ const DRIVE_H: f32 = 74.0;
 const CONFIRM: Duration = Duration::from_secs(4);
 /// What was measured is good for so long.
 const MEASURE_AGAIN: Duration = Duration::from_secs(60);
-/// Temporary files newer than this are left alone (an installer or app may still need them).
-const TEMP_MIN_AGE: Duration = Duration::from_secs(24 * 3600);
+/// Files in the Temp folder newer than this are left alone (an installer may still run).
+const TEMP_MIN_AGE: Duration = Duration::from_secs(3600);
 
 /// What the buttons in the middle go to: another page, or a group further down this one.
 const LINKS: [(&str, Result<Act, usize>); 3] = [
@@ -39,17 +39,24 @@ const LINKS: [(&str, Result<Act, usize>); 3] = [
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Kind {
     Temp,
+    Graphics,
     CrashDumps,
     RecycleBin,
     Downloads,
 }
 
-const KINDS: [(Kind, char, &str, &str); 4] = [
+const KINDS: [(Kind, char, &str, &str); 5] = [
     (
         Kind::Temp,
         '\u{E7B8}',
-        "Temporary files",
-        "Left behind by apps and installers. Files newer than a day or in use are kept.",
+        "Clear the Temp folder",
+        "What apps and installers left behind. Files in use or from the last hour stay.",
+    ),
+    (
+        Kind::Graphics,
+        '\u{F211}',
+        "Clear the graphics driver cache",
+        "Shaders the driver and DirectX keep. Games build them again, so the next start is slower.",
     ),
     (
         Kind::CrashDumps,
@@ -103,7 +110,7 @@ struct Styles {
 
 pub struct StoragePage {
     drives: Vec<Drive>,
-    sizes: [Option<Option<u64>>; 4],
+    sizes: [Option<Option<u64>>; 5],
     busy: Option<Kind>,
     armed: Option<(Kind, Instant)>,
     worker: Worker<Msg>,
@@ -121,15 +128,68 @@ fn kind_index(k: Kind) -> usize {
     KINDS.iter().position(|x| x.0 == k).unwrap_or(0)
 }
 
-fn folder(k: Kind) -> Option<PathBuf> {
-    match k {
-        Kind::Temp => Some(std::env::temp_dir()),
-        Kind::CrashDumps => {
-            std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("CrashDumps"))
+/// The folders of a kind that are there.
+fn folders(k: Kind) -> Vec<PathBuf> {
+    let under = |variable: &str, below: &[&str]| -> Vec<PathBuf> {
+        let Some(base) = std::env::var_os(variable).map(PathBuf::from) else {
+            return Vec::new();
+        };
+        below.iter().map(|b| base.join(b)).collect()
+    };
+    let mut all = match k {
+        Kind::Temp => {
+            let mut v = under("windir", &["Temp"]);
+            v.insert(0, std::env::temp_dir());
+            v
         }
-        Kind::Downloads => files::known_folder(Known::Downloads).map(PathBuf::from),
-        Kind::RecycleBin => None,
+        // Where NVIDIA's, AMD's and Intel's drivers and DirectX keep compiled shaders.
+        Kind::Graphics => {
+            let local = [
+                r"NVIDIA\DXCache",
+                r"NVIDIA\GLCache",
+                r"AMD\DxCache",
+                r"AMD\DxcCache",
+                r"AMD\Dx9Cache",
+                r"AMD\GLCache",
+                r"AMD\OglCache",
+                r"AMD\VkCache",
+                r"Intel\ShaderCache",
+                "D3DSCache",
+            ];
+            let low = [
+                r"AppData\LocalLow\NVIDIA\DXCache",
+                r"AppData\LocalLow\NVIDIA\PerDriverVersion\DXCache",
+                r"AppData\LocalLow\NVIDIA\PerDriverVersion\GLCache",
+                r"AppData\LocalLow\AMD\DxCache",
+                r"AppData\LocalLow\Intel\ShaderCache",
+            ];
+            let mut v = under("LOCALAPPDATA", &local);
+            v.extend(under("USERPROFILE", &low));
+            v.extend(under("ProgramData", &[r"NVIDIA Corporation\NV_Cache"]));
+            v
+        }
+        Kind::CrashDumps => under("LOCALAPPDATA", &["CrashDumps"]),
+        Kind::Downloads => files::known_folder(Known::Downloads)
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
+        Kind::RecycleBin => Vec::new(),
+    };
+    all.retain(|f| f.is_dir());
+    all
+}
+
+/// Empties a kind's folders.
+fn clean_kind(k: Kind) -> Cleaned {
+    let cutoff = (k == Kind::Temp).then(|| SystemTime::now() - TEMP_MIN_AGE);
+    let mut all = Cleaned::default();
+    for f in folders(k) {
+        let c = clean(&f, cutoff);
+        all.files += c.files;
+        all.bytes += c.bytes;
+        all.kept += c.kept;
     }
+    all
 }
 
 /// Bytes of the files under `dir` (links and junctions are not followed).
@@ -147,7 +207,7 @@ pub fn folder_size(dir: &Path) -> u64 {
         .sum()
 }
 
-/// Deletes the files under `dir` last written before `cutoff` (all of them with `None`),
+/// Deletes the files under `dir` made and last written before `cutoff` (all of them with `None`),
 /// then the folders left empty. Files that can't be deleted are counted and kept; `dir`
 /// itself stays. Never follows links or junctions.
 pub fn clean(dir: &Path, cutoff: Option<SystemTime>) -> Cleaned {
@@ -171,7 +231,10 @@ pub fn clean(dir: &Path, cutoff: Option<SystemTime>) -> Cleaned {
                     c.kept += 1;
                     continue;
                 };
-                let old = cutoff.is_none_or(|t| meta.modified().is_ok_and(|m| m < t));
+                // What an installer unpacks keeps the date it was written long ago.
+                let old = cutoff.is_none_or(|t| {
+                    meta.modified().is_ok_and(|m| m < t) && meta.created().is_ok_and(|m| m < t)
+                });
                 if !old {
                     continue;
                 }
@@ -192,7 +255,7 @@ pub fn clean(dir: &Path, cutoff: Option<SystemTime>) -> Cleaned {
 fn measure(k: Kind) -> Option<u64> {
     match k {
         Kind::RecycleBin => crow_win32::recycle::totals().map(|t| t.1),
-        _ => folder(k).map(|d| folder_size(&d)),
+        _ => Some(folders(k).iter().map(|d| folder_size(d)).sum()),
     }
 }
 
@@ -215,7 +278,7 @@ impl StoragePage {
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         let mut p = Self {
             drives: files::drives(),
-            sizes: [None; 4],
+            sizes: [None; 5],
             busy: None,
             armed: None,
             worker: Worker::new(win),
@@ -274,9 +337,12 @@ impl StoragePage {
         match hit {
             Hit::Drive(i) => open(self.drives.get(i)?.root.clone()),
             Hit::Act(Kind::RecycleBin) => open("shell:RecycleBinFolder".into()),
-            Hit::Act(Kind::Downloads) => {
-                open(folder(Kind::Downloads)?.to_string_lossy().into_owned())
-            }
+            Hit::Act(Kind::Downloads) => open(
+                folders(Kind::Downloads)
+                    .first()?
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             Hit::Act(k) => {
                 if self.busy.is_some() {
                     return None;
@@ -288,11 +354,9 @@ impl StoragePage {
                     return None;
                 }
                 self.armed = None;
-                let dir = folder(k)?;
                 self.busy = Some(k);
-                let cutoff = (k == Kind::Temp).then(|| SystemTime::now() - TEMP_MIN_AGE);
                 self.worker
-                    .then(move |r| r.send(Msg::Cleaned(k, clean(&dir, cutoff))));
+                    .then(move |r| r.send(Msg::Cleaned(k, clean_kind(k))));
                 None
             }
             Hit::Link(i) => match LINKS.get(i)?.1 {
@@ -482,12 +546,12 @@ impl StoragePage {
                     FAINT
                 },
             );
-            let cleanable = matches!(k, Kind::Temp | Kind::CrashDumps);
+            let cleanable = matches!(k, Kind::Temp | Kind::Graphics | Kind::CrashDumps);
             let armed = self.armed(k);
             let label = match (cleanable, armed, self.busy == Some(k)) {
-                (_, _, true) => "Cleaning…",
+                (_, _, true) => "Clearing…",
                 (true, true, _) => "Click again",
-                (true, false, _) => "Clean",
+                (true, false, _) => "Clear",
                 (false, ..) => "Open",
             };
             let bg = if armed {

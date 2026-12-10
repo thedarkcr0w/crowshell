@@ -169,6 +169,8 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("What keeps the PC awake", "powercfg requests sleep prevents", SEC_POWER),
     ("What woke the PC", "last wake mouse keyboard network", SEC_POWER),
     ("Battery report", "wear health capacity cycles", SEC_POWER),
+    ("Clear the Temp folder", "temporary files clean tmp", SEC_STORAGE),
+    ("Clear the graphics driver cache", "gpu nvidia amd shader dxcache clean", SEC_STORAGE),
     ("Free up space", "clean temporary files disk cleanup", SEC_STORAGE),
     ("Disk Cleanup", "cleanmgr old updates windows.old leftovers shader cache", SEC_STORAGE),
     ("Clean up by itself", "storage sense automatic weekly low space", SEC_STORAGE),
