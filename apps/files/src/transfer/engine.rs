@@ -1597,6 +1597,38 @@ mod tests {
         assert_eq!(t.list("b").len(), 1);
     }
 
+    /// How fast it is beside plain copies, with `CROWSHELL_MEASURE_COPY` set: 5,000 files of
+    /// 4 KB and one of 1 GB, in the temp folder.
+    #[test]
+    fn measure() {
+        if std::env::var_os("CROWSHELL_MEASURE_COPY").is_none() {
+            return;
+        }
+        let t = Temp::new("measure");
+        let (small, big) = (t.dir("small"), t.dir("big"));
+        for i in 0..5000 {
+            std::fs::write(small.join(format!("{i}.bin")), [7u8; 4096]).unwrap();
+        }
+        let chunk: Vec<u8> = (0..1 << 24).map(|i: u32| (i * 7) as u8).collect();
+        std::fs::write(big.join("big.bin"), chunk.repeat(64)).unwrap();
+        for from in [&small, &big] {
+            for round in 0..5 {
+                let ours = t.dir(&format!("ours{round}"));
+                let now = Instant::now();
+                run(&task(What::Copy, &[from], Some(&ours)), &mut script(&[]));
+                let ours_took = now.elapsed();
+                let plain = t.dir(&format!("plain{round}"));
+                let now = Instant::now();
+                for e in std::fs::read_dir(from).unwrap().flatten() {
+                    std::fs::copy(e.path(), plain.join(e.file_name())).unwrap();
+                }
+                println!("{from:?}: {ours_took:?}, plain copies {:?}", now.elapsed());
+                std::fs::remove_dir_all(&ours).unwrap();
+                std::fs::remove_dir_all(&plain).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn free_names() {
         let t = Temp::new("names");
