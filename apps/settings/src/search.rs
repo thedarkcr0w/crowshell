@@ -86,6 +86,8 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Notifications of an app", "banners mute allow", SEC_NOTES),
     ("Mice and keyboards", "devices logitech mchose ajazz configure dpi polling report rate buttons battery actuation rapid trigger haptics superstrike profiles firmware", SEC_INPUT),
     ("Pointer speed", "mouse sensitivity dpi cursor", SEC_INPUT),
+    ("Rapid trigger", "keyboard mchose actuation snap tap socd dead zone hall magnetic", SEC_KEYBOARD),
+    ("What keys do", "keyboard mchose remap rebind key fn layer", SEC_KEYBOARD),
     ("Mouse acceleration", "enhance pointer precision", SEC_INPUT),
     ("Primary mouse button", "left right handed swap", SEC_INPUT),
     ("Wheel lines", "mouse scroll", SEC_INPUT),

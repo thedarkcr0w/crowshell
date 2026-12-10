@@ -13,6 +13,7 @@
 pub mod batteries;
 pub mod hidpp;
 mod logitech;
+pub mod mchose;
 mod onboard;
 mod plain;
 
@@ -168,7 +169,7 @@ pub trait Peripheral: Send {
 pub type Find = fn(&[Device]) -> Vec<Box<dyn Peripheral>>;
 
 /// One for each maker.
-const MAKERS: &[Find] = &[logitech::find];
+const MAKERS: &[Find] = &[logitech::find, mchose::find];
 
 /// The devices whose makers we know.
 fn known(devices: &[Device]) -> Vec<Box<dyn Peripheral>> {

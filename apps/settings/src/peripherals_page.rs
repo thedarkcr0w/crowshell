@@ -133,6 +133,12 @@ fn state(i: &Info) -> (String, Tone) {
     }
 }
 
+/// The section of a device that has one of its own.
+fn page_of(i: &Info) -> Option<usize> {
+    use crow_peripherals::mchose::keyboard::MIX_87_III;
+    (i.kind == Kind::Keyboard && i.usb == MIX_87_III).then_some(crate::SEC_KEYBOARD)
+}
+
 fn find() -> News {
     News::Devices(crow_peripherals::connected())
 }
@@ -572,7 +578,14 @@ impl Source for Devices {
                 self.talk();
             }
             LIGHTS => crate::go(win, crate::SEC_LIGHTING),
-            _ if self.open.is_none() => self.show(id.wrapping_sub(OPEN)),
+            _ if self.open.is_none() => {
+                let i = id.wrapping_sub(OPEN);
+                let device = self.devices.iter().flatten().nth(i)?;
+                match page_of(&device.info) {
+                    Some(section) => crate::go(win, section),
+                    None => self.show(i),
+                }
+            }
             _ => match self.act(id)? {
                 Do::Set(what, value) => {
                     if let Some(o) = &mut self.open {
