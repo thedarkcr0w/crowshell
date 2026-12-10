@@ -1099,15 +1099,6 @@ impl App {
     fn winx_menu(&mut self, win: Win) {
         use menu::Entry::*;
         let mut entries = vec![Header("Power menu".into())];
-        if !self.explorer {
-            entries.push(Item {
-                id: MI_EXPLORER,
-                glyph: '\u{EC50}',
-                label: "Bring Windows' desktop back".into(),
-                danger: false,
-            });
-            entries.push(Separator);
-        }
         for (i, (glyph, label, target, sep)) in WINX.iter().enumerate() {
             if *sep {
                 entries.push(Separator);
@@ -1117,6 +1108,15 @@ impl App {
                 glyph: *glyph,
                 label: (*label).into(),
                 danger: target.starts_with("session:") && *label != "Lock",
+            });
+        }
+        if !self.explorer {
+            entries.push(Separator);
+            entries.push(Item {
+                id: MI_EXPLORER,
+                glyph: '\u{EC50}',
+                label: "Bring Windows' desktop back".into(),
+                danger: false,
             });
         }
         let anchor = self.layout(win).start;
@@ -3335,6 +3335,7 @@ impl WindowHandler for App {
             WM_RBUTTONUP => {
                 self.hide_preview(win);
                 match self.hit(win, &m) {
+                    Some(Hit::Start) => self.winx_menu(win),
                     Some(Hit::App(i)) => self.app_menu(win, i),
                     Some(Hit::Clock) => self.clock_menu(win),
                     _ => {}
