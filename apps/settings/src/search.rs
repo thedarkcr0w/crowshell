@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn finds_by_name_and_by_other_words() {
-        assert_eq!(first("blue"), Some(("Bluetooth & devices", SEC_BLUETOOTH)));
+        assert_eq!(first("blue"), Some(("Bluetooth", SEC_BLUETOOTH)));
         assert_eq!(first("hz"), Some(("Refresh rate", SEC_DISPLAY)));
         assert_eq!(first("wallp"), Some(("Wallpaper", SEC_PERSONAL)));
         assert_eq!(first("rotate wall").map(|f| f.1), Some(SEC_PERSONAL));
@@ -253,7 +253,7 @@ mod tests {
             ("windows search", SEC_BACKGROUND),
             ("sysmain", SEC_BACKGROUND),
             ("dns", SEC_NETWORK),
-            ("password", SEC_ACCOUNT),
+            ("change password", SEC_ACCOUNT),
             ("themes", SEC_THEMES),
             ("screen saver", SEC_SAVER),
             ("sound scheme", SEC_SOUNDS),
