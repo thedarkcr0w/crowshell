@@ -770,7 +770,7 @@ fn snapshot(path: &str, tool: usize) -> crow_win32::Result<()> {
     let renderer = Renderer::new()?;
     let st = Styles::new(&renderer)?;
     let mut m = new_model();
-    m.opaque = true;
+    m.opaque = crow_ui::shot::looks();
     let t = std::time::Instant::now();
     m.open(tool, &renderer);
     let wait = |m: &mut Model| {
@@ -801,7 +801,8 @@ fn snapshot(path: &str, tool: usize) -> crow_win32::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let (w, h) = (dpi::to_px(SIZE.0, d) as u32, dpi::to_px(SIZE.1, d) as u32);
+    let size = crow_ui::shot::size(SIZE);
+    let (w, h) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
     // Once to learn the places of things, once for the picture.
     for _ in 0..2 {
         renderer.snapshot(w, h, d, path, |c| m.draw(c, &renderer, &st))?;

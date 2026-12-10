@@ -12,6 +12,7 @@ use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER, SELECTED};
 use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, FONT_ICONS, GREEN, MUTED, RED, TEXT};
 use crow_ui::doing::Doing;
+use crow_ui::stops;
 use crow_win32::Win;
 use crow_win32::inputprefs::rest_of_double_click;
 
@@ -50,6 +51,23 @@ pub trait Page {
     /// A key went down (arrows and the like); whether it used it.
     fn key(&mut self, _vk: u16, _area: Rect) -> bool {
         false
+    }
+    /// What Tab goes through, from the top, and where it is; `area` is scrolled.
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let all = Rect::new(area.x, area.y, area.w, self.height(area));
+        stops::find(all, |x, y| self.hit(area, x, y))
+    }
+    /// The text box that is typed in.
+    fn typing(&self) -> Option<usize> {
+        None
+    }
+    /// Whether a click on `hit` only starts typing there.
+    fn is_field(&self, _hit: usize) -> bool {
+        false
+    }
+    /// An arrow key on slider `hit`: so much further (of 1). `None`: it is no slider.
+    fn nudge(&mut self, _hit: usize, _by: f32, _area: Rect) -> Option<Note> {
+        None
     }
     /// Ctrl+V.
     fn pasted(&mut self, _text: &str) {}
@@ -96,6 +114,9 @@ pub trait Page {
     /// `view` is the part of the window the page shows in.
     fn draw(&self, c: &mut Canvas<'_>, r: &Renderer, area: Rect, view: Rect, hover: Option<usize>);
 }
+
+/// What a click on something is, and where it is.
+pub type Stop = (usize, Rect);
 
 /// What a link at the end of a page does.
 #[derive(Clone, Copy)]
@@ -729,6 +750,9 @@ pub struct ListPage<S> {
     dragged: Option<(usize, Rect, f32)>,
     /// What was clicked last, and the title of its row then.
     clicked: Option<(usize, String)>,
+    /// The slider the arrow keys moved last, where it was and where it was to go: its steps
+    /// may be bigger than theirs.
+    nudged: Option<(usize, f32, f32)>,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -753,6 +777,7 @@ impl<S: Source> ListPage<S> {
             icons: Icons::new(48),
             dragged: None,
             clicked: None,
+            nudged: None,
         };
         p.reload();
         Ok(p)
@@ -1159,6 +1184,53 @@ impl<S: Source> Page for ListPage<S> {
         found
     }
 
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let mut v = Vec::new();
+        self.lay_out(area, |part, r| {
+            let id = match part {
+                Part::Button(b) => b.id,
+                Part::Field(f) => f.id,
+                Part::Slider(s) if !s.meter => s.id,
+                Part::Switch(_, id) => id,
+                Part::Row(Row { pick: Some(p), .. }, _) => p.1,
+                _ => return,
+            };
+            let r = match part {
+                Part::Slider(_) => r.inset(-10.0, (r.h - 32.0).max(0.0) / 2.0),
+                Part::Row(..) => r.inset(12.0, 0.0),
+                _ => r,
+            };
+            // As they are read: the text box comes before the buttons right of it.
+            v.push((id, r));
+        });
+        v
+    }
+
+    fn typing(&self) -> Option<usize> {
+        let mut rows = self.groups.iter().flat_map(|g| &g.rows);
+        rows.find_map(|r| r.field.as_ref().filter(|f| f.focus).map(|f| f.id))
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        let mut rows = self.groups.iter().flat_map(|g| &g.rows);
+        rows.any(|r| r.field.as_ref().is_some_and(|f| f.id == hit))
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, _: Rect) -> Option<Note> {
+        let mut rows = self.groups.iter().flat_map(|g| &g.rows);
+        let has = |r: &Row| r.slider.as_ref().filter(|s| s.id == hit).map(|s| s.value);
+        let value = rows.find_map(has)?;
+        let from = match self.nudged {
+            Some((of, was, to)) if of == hit && was == value => to,
+            _ => value,
+        };
+        let to = (from + by).clamp(0.0, 1.0);
+        self.nudged = Some((hit, value, to));
+        let note = self.source.slide(hit, to, true);
+        self.reload();
+        Some(note)
+    }
+
     fn click(&mut self, hit: usize, win: Win) -> Note {
         // Other rows came or went since the first click: this is the button of another thing.
         let now = self.title_of(hit);
@@ -1234,6 +1306,54 @@ mod tests {
         assert_eq!(found, Some(30));
         let third = second + ROW_H + GAP;
         assert_eq!(p.hit(area, area.x + 30.0, third), Some(40));
+    }
+
+    #[test]
+    fn tab_goes_through_rows() {
+        let p = ListPage::new(&Renderer::new().unwrap(), Two).unwrap();
+        let area = Rect::new(100.0, 50.0, 600.0, 400.0);
+        let ids: Vec<usize> = p.stops(area).iter().map(|s| s.0).collect();
+        assert_eq!(ids, [10, 11, 30, 20, 21, 40]);
+        // All of them are where a click finds them.
+        for (id, r) in p.stops(area) {
+            assert_eq!(p.hit(area, r.x + r.w / 2.0, r.y + r.h / 2.0), Some(id));
+        }
+        assert!(p.is_field(30) && !p.is_field(20));
+        assert_eq!(p.typing(), None);
+    }
+
+    /// A slider of three steps.
+    struct Three(f32);
+
+    impl Source for Three {
+        fn groups(&mut self) -> Vec<Group> {
+            let row = Row::new('x', "T", "").slider(Slider::new(self.0, "", 5));
+            vec![Group::new("", vec![row])]
+        }
+        fn click(&mut self, _: usize, _: Win) -> Note {
+            None
+        }
+        fn slide(&mut self, _: usize, v: f32, _: bool) -> Note {
+            self.0 = (v * 2.0).round() / 2.0;
+            None
+        }
+    }
+
+    #[test]
+    fn arrows_move_sliders() {
+        let mut p = ListPage::new(&Renderer::new().unwrap(), Three(0.0)).unwrap();
+        let area = Rect::new(0.0, 0.0, 600.0, 400.0);
+        assert!(p.nudge(6, 0.05, area).is_none());
+        for _ in 0..4 {
+            p.nudge(5, 0.05, area);
+            assert_eq!(p.source.0, 0.0);
+        }
+        p.nudge(5, 0.05, area);
+        assert_eq!(p.source.0, 0.5);
+        for _ in 0..20 {
+            p.nudge(5, -0.05, area);
+        }
+        assert_eq!(p.source.0, 0.0);
     }
 
     #[test]

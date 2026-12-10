@@ -1179,6 +1179,14 @@ impl Page for DevicesPage {
         self.below.hit(p.below, x, y)
     }
 
+    fn typing(&self) -> Option<usize> {
+        self.details.typing().or_else(|| self.below.typing())
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        self.details.is_field(hit) || self.below.is_field(hit)
+    }
+
     fn click(&mut self, hit: usize, win: Win) -> Note {
         let note = {
             let mut it = self.it.borrow_mut();

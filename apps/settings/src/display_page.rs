@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
 use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextLook, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER};
 use crow_theme::{ACCENT, AMBER, FONT, FONT_DISPLAY, FONT_ICONS, MUTED, TEXT};
+use crow_ui::stops;
 use crow_win32::Win;
 use crow_win32::display::{self, Mode, Orientation, Output, Project};
 
 use crate::display_more::{CONTRASTS, More, Open};
-use crate::page::{Act, ListPage, Note, Page};
+use crate::page::{Act, ListPage, Note, Page, Stop};
 
 /// Seconds before an unconfirmed change is undone.
 const KEEP: Duration = Duration::from_secs(15);
@@ -1261,6 +1262,29 @@ impl Page for DisplayPage {
 
     fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
         self.find(area, x, y).map(Hit::code)
+    }
+
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let l = self.layout(area);
+        let own = Rect::new(area.x, area.y, area.w, l.more.y - area.y);
+        let mut v = stops::find(own, |x, y| self.find(area, x, y).map(Hit::code));
+        let more = self.more.stops(l.more).into_iter();
+        v.extend(more.map(|(h, r)| (MORE + h, r)));
+        let links = l.links.iter().enumerate();
+        v.extend(links.map(|(i, r)| (Hit::Link(i).code(), *r)));
+        v
+    }
+
+    fn typing(&self) -> Option<usize> {
+        self.more.typing().map(|h| MORE + h)
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        hit.checked_sub(MORE).is_some_and(|h| self.more.is_field(h))
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        self.more.nudge(hit.checked_sub(MORE)?, by, area)
     }
 
     fn click(&mut self, hit: usize, win: Win) -> Note {

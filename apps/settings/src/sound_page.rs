@@ -5,11 +5,12 @@
 use crow_render::{Align, Canvas, Color, Image, Rect, Renderer, TextStyle};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, GREEN, MUTED, RED, TEXT};
+use crow_ui::stops;
 use crow_win32::Win;
 use crow_win32::sound::{self, AppSession, Device};
 
 use crate::icons::Icons;
-use crate::page::{Act, ListPage, Note, Page};
+use crate::page::{Act, ListPage, Note, Page, Stop};
 use crate::sound_more::More;
 
 const ROW_H: f32 = 56.0;
@@ -529,6 +530,43 @@ impl Page for SoundPage {
 
     fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
         self.find(area, x, y).map(Hit::code)
+    }
+
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let below = self.below(area);
+        let rows = Rect::new(area.x, area.y, area.w, below.y - area.y);
+        let mut v = stops::find(rows, |x, y| self.find(area, x, y).map(Hit::code));
+        let more = self.more.stops(below).into_iter();
+        v.extend(more.map(|(h, r)| (MORE + h, r)));
+        let links = self.links(area).into_iter().enumerate();
+        v.extend(links.map(|(i, r)| (Hit::Link(i).code(), r)));
+        v
+    }
+
+    fn typing(&self) -> Option<usize> {
+        self.more.typing().map(|h| MORE + h)
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        hit.checked_sub(MORE).is_some_and(|h| self.more.is_field(h))
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        if let Some(h) = hit.checked_sub(MORE) {
+            return self.more.nudge(h, by, area);
+        }
+        if Hit::of(hit).is_some() {
+            return None; // a button
+        }
+        let now = match self.lines().get(hit)? {
+            Line::Device(d) => self.devices[*d].volume?.0,
+            Line::App(a) => self.apps[*a].level,
+            _ => return None,
+        };
+        let level = ((now + by).clamp(0.0, 1.0) * 100.0).round() as u32;
+        let note = self.apply(Hit::Level(hit, level)).map(|m| (m, true));
+        self.more.refresh();
+        Some(note)
     }
 
     fn click(&mut self, hit: usize, win: Win) -> Note {

@@ -1814,7 +1814,7 @@ fn run(page: Option<Page>, device: Option<perf_page::Device>) -> crow_win32::Res
 /// `CROWSHELL_SNAPSHOT_COLUMNS` the columns of Details (as in settings.ini), `CROWSHELL_SNAPSHOT_RUN=text` opens Run new task with that text.
 fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut m = Model::new()?;
-    m.opaque = true;
+    m.opaque = crow_ui::shot::looks();
     let page = std::env::var("CROWSHELL_SNAPSHOT_MODE")
         .ok()
         .and_then(|k| Page::from_key(&k))
@@ -1870,7 +1870,7 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
-    let size = SNAPSHOT_SIZE;
+    let size = crow_ui::shot::size(SNAPSHOT_SIZE);
     if std::env::var_os("CROWSHELL_SNAPSHOT_TREE").is_some() {
         m.tree = true;
         m.refresh_view();

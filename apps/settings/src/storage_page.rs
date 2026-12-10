@@ -12,11 +12,12 @@ use std::time::{Duration, Instant, SystemTime};
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER};
 use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_ICONS, MUTED, RED, TEXT};
+use crow_ui::stops;
 use crow_win32::Win;
 use crow_win32::files::{self, Drive, Known};
 use crow_win32::inputprefs::rest_of_double_click;
 
-use crate::page::{Act, ListPage, Note, Page, Worker};
+use crate::page::{Act, ListPage, Note, Page, Stop, Worker};
 use crate::storage_more::{self, More};
 
 const ROW_H: f32 = 64.0;
@@ -692,6 +693,26 @@ impl Page for StoragePage {
         self.own_hit(area, x, y)
             .map(Hit::id)
             .or_else(|| self.more.hit(self.below(area), x, y))
+    }
+
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let below = self.below(area);
+        let own = Rect::new(area.x, area.y, area.w, below.y - area.y);
+        let mut v = stops::find(own, |x, y| self.own_hit(area, x, y).map(Hit::id));
+        v.extend(self.more.stops(below));
+        v
+    }
+
+    fn typing(&self) -> Option<usize> {
+        self.more.typing()
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        self.more.is_field(hit)
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        self.more.nudge(hit, by, area)
     }
 
     fn click(&mut self, id: usize, win: Win) -> Note {

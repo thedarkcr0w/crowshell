@@ -18,8 +18,8 @@ use crow_theme::{ACCENT, FAINT, FONT, MUTED, TEXT};
 use crow_win32::{Win, elevation, procs};
 
 use crate::page::{
-    Armed, Button, Form, Group, ListPage, Note, Page, Reply, Row, Slider, Source, Tone, Typed,
-    Worker, as_administrator, button, choice, primary, reply,
+    Armed, Button, Form, Group, ListPage, Note, Page, Reply, Row, Slider, Source, Stop, Tone,
+    Typed, Worker, as_administrator, button, choice, primary, reply,
 };
 
 const TICK_MS: u32 = 2000;
@@ -1475,6 +1475,22 @@ impl Page for FansPage {
 
     fn hit(&self, area: Rect, x: f32, y: f32) -> Option<usize> {
         self.list.hit(area, x, y)
+    }
+
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        self.list.stops(area)
+    }
+
+    fn typing(&self) -> Option<usize> {
+        self.list.typing()
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        self.list.is_field(hit)
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        self.list.nudge(hit, by, area)
     }
 
     fn click(&mut self, hit: usize, win: Win) -> Note {

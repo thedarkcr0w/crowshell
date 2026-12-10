@@ -796,6 +796,21 @@ impl Page for MousePage {
         }
     }
 
+    fn typing(&self) -> Option<usize> {
+        self.devices.typing()
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        self.devices.is_field(hit)
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        match hit.checked_sub(INPUT) {
+            Some(h) => self.input.nudge(h, by),
+            None => self.devices.nudge(hit, by, area),
+        }
+    }
+
     fn click(&mut self, hit: usize, win: Win) -> Note {
         let Some(h) = hit.checked_sub(INPUT) else {
             return self.devices.click(hit, win);

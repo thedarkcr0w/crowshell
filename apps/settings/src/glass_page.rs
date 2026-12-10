@@ -542,6 +542,14 @@ impl Page for GlassPage {
         self.save()
     }
 
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        let Hit::Track(s) = self.places(area).get(hit)?.0 else {
+            return None;
+        };
+        self.set_value(s, self.value(s) + by * s.max());
+        Some(self.save())
+    }
+
     fn click(&mut self, hit: usize, _: Win) -> Note {
         // Where things are does not depend on the area, only which they are.
         let hit = self.places(Rect::new(0.0, 0.0, 800.0, 600.0)).get(hit)?.0;

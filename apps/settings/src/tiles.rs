@@ -10,7 +10,7 @@ use crow_theme::window::CARD;
 use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, MUTED, TEXT};
 use crow_win32::{Win, dpi};
 
-use crate::page::{ListPage, Note, Page, Source};
+use crate::page::{ListPage, Note, Page, Source, Stop};
 
 /// Tile `i` was clicked: `TILE + i`. The ids of rows are below.
 pub const TILE: usize = 1_000_000;
@@ -153,6 +153,25 @@ impl<S: Tiled> Page for TiledPage<S> {
             .position(|r| r.contains(x, y))
             .map(|i| TILE + i)
             .or_else(|| self.list.hit(self.below(area), x, y))
+    }
+
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let tiles = self.rects(area).into_iter().enumerate();
+        let mut v: Vec<Stop> = tiles.map(|(i, r)| (TILE + i, r)).collect();
+        v.extend(self.list.stops(self.below(area)));
+        v
+    }
+
+    fn typing(&self) -> Option<usize> {
+        self.list.typing()
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        self.list.is_field(hit)
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        self.list.nudge(hit, by, area)
     }
 
     fn click(&mut self, hit: usize, win: Win) -> Note {

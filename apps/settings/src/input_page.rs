@@ -380,6 +380,22 @@ impl InputPage {
         Hit::Slider(s, lo + (f * (hi - lo) as f32).round() as u32)
     }
 
+    /// An arrow key on the slider whose [`Hit::code`] this is, if it is one.
+    pub fn nudge(&mut self, code: usize, by: f32) -> Option<Option<(String, bool)>> {
+        let s = MOUSE.iter().chain(&KEYBOARD).find_map(|r| match r {
+            Row::Slider(s, _) if Hit::Slider(*s, 0).code() == code => Some(*s),
+            _ => None,
+        })?;
+        let (lo, hi) = s.range();
+        let step = ((hi - lo) as f32 * by.abs()).round().max(1.0) as u32;
+        let now = self.value(s).unwrap_or(lo);
+        let to = match by < 0.0 {
+            true => now.saturating_sub(step).max(lo),
+            false => (now + step).min(hi),
+        };
+        Some(self.apply(Hit::Slider(s, to)))
+    }
+
     /// The slider being dragged, as the click that would apply its shown value.
     pub fn dragged(&self) -> Option<Hit> {
         self.preview.map(|(s, v)| Hit::Slider(s, v))

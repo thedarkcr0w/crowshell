@@ -15,7 +15,7 @@ use crow_win32::Win;
 use crow_win32::msg::{VK_DOWN, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_UP};
 use crow_win32::powerplan::{self, GUID, Item, Kind, Section};
 
-use crate::page::{ListPage, Note, Page, Source, Tone};
+use crate::page::{ListPage, Note, Page, Source, Stop, Tone};
 use crate::plan_maker::*;
 use crate::plan_model::{self as model, Key, PROCESSOR, key};
 use crate::power_more::value_text;
@@ -1225,6 +1225,30 @@ impl Page for PlansPage {
             (None, false) => self.list.hit(self.list_area(area), x, y),
             (found, _) => found,
         }
+    }
+
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let shapes = self.all(area, None);
+        let list = self.list_area(area);
+        let end = if self.drawn() { area.bottom() } else { list.y };
+        let own = Rect::new(area.x, area.y, area.w, end - area.y);
+        let mut v = crow_ui::stops::find(own, |x, y| at(&shapes, x, y));
+        if !self.drawn() {
+            v.extend(self.list.stops(list));
+        }
+        v
+    }
+
+    fn typing(&self) -> Option<usize> {
+        self.list.typing()
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        self.list.is_field(hit)
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        self.list.nudge(hit, by, area)
     }
 
     fn click(&mut self, hit: usize, win: Win) -> Note {

@@ -17,11 +17,12 @@ use crow_peripherals::mchose::{Keyboard, is_ours, keyboard::version, usual};
 use crow_render::{Align, Canvas, Color, Rect, Renderer, TextStyle};
 use crow_theme::window::{CARD, CARD_HOVER, SELECTED};
 use crow_theme::{ACCENT, FAINT, FONT, FONT_ICONS, MUTED, TEXT};
+use crow_ui::stops;
 use crow_win32::Win;
 
 use crate::page::{
-    Armed, Button, Form, Group, ListPage, Note, Page, Row, Slider, Source, Typed, Worker, button,
-    choice, primary, spot,
+    Armed, Button, Form, Group, ListPage, Note, Page, Row, Slider, Source, Stop, Typed, Worker,
+    button, choice, primary, spot,
 };
 
 // --- What can be clicked -----------------------------------------------------------------------
@@ -1844,6 +1845,29 @@ impl Page for KeyboardPage {
         }
         self.chip_at(l.list, x, y)
             .or_else(|| self.list.hit(l.list, x, y))
+    }
+
+    fn stops(&self, area: Rect) -> Vec<Stop> {
+        let l = self.lay_out(area);
+        let keys = Rect::new(area.x, area.y, area.w, l.list.y - area.y);
+        let mut v = stops::find(keys, |x, y| self.hit(area, x, y));
+        if let Some(room) = self.list.room(l.list) {
+            v.extend(stops::find(room, |x, y| self.chip_at(l.list, x, y)));
+        }
+        v.extend(self.list.stops(l.list));
+        v
+    }
+
+    fn typing(&self) -> Option<usize> {
+        self.list.typing()
+    }
+
+    fn is_field(&self, hit: usize) -> bool {
+        self.list.is_field(hit)
+    }
+
+    fn nudge(&mut self, hit: usize, by: f32, area: Rect) -> Option<Note> {
+        self.list.nudge(hit, by, area)
     }
 
     fn click(&mut self, hit: usize, win: Win) -> Note {
