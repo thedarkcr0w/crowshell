@@ -51,6 +51,15 @@ pub struct Reply<T> {
     win: Option<Win>,
 }
 
+impl<T> Clone for Reply<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            win: self.win,
+        }
+    }
+}
+
 impl<T> Reply<T> {
     pub fn send(&self, t: T) {
         if self.tx.send(t).is_ok()
@@ -61,16 +70,29 @@ impl<T> Reply<T> {
     }
 }
 
+/// For what reports by itself, from threads of its own.
+pub fn reply<T>(win: Option<Win>) -> (Reply<T>, Receiver<T>) {
+    let (tx, rx) = channel();
+    (Reply { tx, win }, rx)
+}
+
+type Job<T> = Box<dyn FnOnce(&Reply<T>) + Send>;
+
 /// One thread at a time, whose findings come back through [`READY`]. Without a window (in a
 /// snapshot) the work is waited for.
 pub struct Worker<T> {
     win: Option<Win>,
     rx: Option<Receiver<T>>,
+    queued: Option<Job<T>>,
 }
 
 impl<T: Send + 'static> Worker<T> {
     pub fn new(win: Option<Win>) -> Self {
-        Self { win, rx: None }
+        Self {
+            win,
+            rx: None,
+            queued: None,
+        }
     }
 
     /// Something still runs, or has found something that was not taken yet.
@@ -78,12 +100,24 @@ impl<T: Send + 'static> Worker<T> {
         self.rx.is_some()
     }
 
-    /// Starts `f` in a multithreaded apartment, unless something still runs; says whether it
-    /// did.
-    pub fn run(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) -> bool {
-        if self.busy() {
-            return false;
+    /// Starts `f` in a multithreaded apartment, unless something still runs (which will then
+    /// do): for reading.
+    pub fn run(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) {
+        if !self.busy() {
+            self.start(f);
         }
+    }
+
+    /// Starts `f` now, or after what still runs: for what the user asked for.
+    pub fn then(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) {
+        if self.busy() {
+            self.queued = Some(Box::new(f));
+        } else {
+            self.start(f);
+        }
+    }
+
+    fn start(&mut self, f: impl FnOnce(&Reply<T>) + Send + 'static) {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         let win = self.win;
@@ -105,7 +139,6 @@ impl<T: Send + 'static> Worker<T> {
             (Ok(_), Some(_)) => {}
             (Err(_), _) => self.rx = None,
         }
-        true
     }
 
     /// What it has found since the last time.
@@ -115,7 +148,12 @@ impl<T: Send + 'static> Worker<T> {
             match rx.try_recv() {
                 Ok(t) => v.push(t),
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => self.rx = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.rx = None;
+                    if let Some(f) = self.queued.take() {
+                        self.start(f);
+                    }
+                }
             }
         }
         v
@@ -787,12 +825,14 @@ mod tests {
     #[test]
     fn workers_report() {
         let mut w = Worker::new(None);
-        assert!(w.run(|r| {
+        w.run(|r| {
             r.send(1);
             r.send(2);
-        }));
+        });
         assert!(w.busy());
-        assert_eq!(w.take(), [1, 2]);
+        w.run(|r| r.send(3)); // reading again is not worth a wait
+        w.then(|r| r.send(4));
+        assert_eq!(w.take(), [1, 2, 4]);
         assert!(!w.busy());
     }
 }

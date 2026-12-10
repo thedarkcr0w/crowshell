@@ -1,4 +1,5 @@
-//! Power plans, screen and sleep timeouts, and power status (Settings > Power).
+//! Power plans, their settings (timeouts, buttons, saving power) and power status (Settings >
+//! Power).
 //!
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powerenumerate>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/powersetting/nf-powersetting-powergetactivescheme>
@@ -7,25 +8,28 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-powerwriteacvalueindex>
 //! - <https://learn.microsoft.com/en-us/windows/win32/power/power-setting-guids>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getsystempowerstatus>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/powerbase/nf-powerbase-getpwrcapabilities>
 //!
 //! Changes apply to the user's active plan, as Windows' Power settings do; nothing here
 //! touches policy.
 
-use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree, WIN32_ERROR};
 use windows::Win32::System::Power::{
-    ACCESS_SCHEME, GetSystemPowerStatus, PowerEnumerate, PowerGetActiveScheme,
+    ACCESS_SCHEME, GetPwrCapabilities, GetSystemPowerStatus, PowerEnumerate, PowerGetActiveScheme,
     PowerReadACValueIndex, PowerReadDCValueIndex, PowerReadFriendlyName, PowerSetActiveScheme,
-    PowerWriteACValueIndex, PowerWriteDCValueIndex, SYSTEM_POWER_STATUS,
+    PowerWriteACValueIndex, PowerWriteDCValueIndex, SYSTEM_POWER_CAPABILITIES, SYSTEM_POWER_STATUS,
 };
 use windows::core::GUID;
 
 // Power setting GUIDs (Microsoft Learn "Power Setting GUIDs"; the same values as the windows
 // crate's SystemServices module, copied to avoid that large feature).
-const GUID_VIDEO_SUBGROUP: GUID = GUID::from_u128(0x7516b95f_f776_4464_8c53_06167f40cc99);
-const GUID_VIDEO_POWERDOWN_TIMEOUT: GUID = GUID::from_u128(0x3c0bc021_c8a8_4e07_a973_6b14cbcb2b7e);
-const GUID_SLEEP_SUBGROUP: GUID = GUID::from_u128(0x238c9fa8_0aad_41ed_83f4_97be242c8f20);
-const GUID_STANDBY_TIMEOUT: GUID = GUID::from_u128(0x29f6c1db_86da_48c5_9fdb_f2b67b1f44da);
-const GUID_HIBERNATE_TIMEOUT: GUID = GUID::from_u128(0x9d7815a6_7ee4_497e_8888_515a05f02364);
+const VIDEO: u128 = 0x7516b95f_f776_4464_8c53_06167f40cc99;
+const SLEEP: u128 = 0x238c9fa8_0aad_41ed_83f4_97be242c8f20;
+const BUTTONS: u128 = 0x4f971e89_eebd_4455_a8de_9e59040e7347;
+const DISK: u128 = 0x0012ee47_9041_4b5d_9b77_535fba8b1442;
+const USB: u128 = 0x2a737441_1930_4402_8d77_b2bebba308a3;
+const PCIE: u128 = 0x501a4d13_42af_4429_9fd1_a8218c268e20;
+const PROCESSOR: u128 = 0x54533251_82be_4824_96c1_47b60b740d00;
 
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -35,22 +39,67 @@ pub struct Plan {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Timeout {
-    /// Turn off the display after.
+pub enum Setting {
+    /// Seconds until the display turns off (0: never), as for the other times.
     Screen,
-    /// Sleep after.
     Sleep,
-    /// Hibernate after.
     Hibernate,
+    Disk,
+    /// 0 nothing, 1 sleep, 2 hibernate, 3 shut down, 4 display off.
+    PowerButton,
+    SleepButton,
+    Lid,
+    /// 0 no, 1 yes, 2 only important ones.
+    WakeTimers,
+    /// 0 no, 1 yes.
+    UsbSuspend,
+    /// 0 off, 1 moderate, 2 the most.
+    PcieSaving,
+    /// Percent of the processor's speed.
+    CpuMost,
+    /// 0 the processor slows down first, 1 the fans turn faster first.
+    Cooling,
 }
 
-impl Timeout {
+impl Setting {
+    /// Its group and itself.
     fn ids(self) -> (GUID, GUID) {
-        match self {
-            Timeout::Screen => (GUID_VIDEO_SUBGROUP, GUID_VIDEO_POWERDOWN_TIMEOUT),
-            Timeout::Sleep => (GUID_SLEEP_SUBGROUP, GUID_STANDBY_TIMEOUT),
-            Timeout::Hibernate => (GUID_SLEEP_SUBGROUP, GUID_HIBERNATE_TIMEOUT),
-        }
+        let (group, id) = match self {
+            Setting::Screen => (VIDEO, 0x3c0bc021_c8a8_4e07_a973_6b14cbcb2b7e),
+            Setting::Sleep => (SLEEP, 0x29f6c1db_86da_48c5_9fdb_f2b67b1f44da),
+            Setting::Hibernate => (SLEEP, 0x9d7815a6_7ee4_497e_8888_515a05f02364),
+            Setting::WakeTimers => (SLEEP, 0xbd3b718a_0680_4d9d_8ab2_e1d2b4ac806d),
+            Setting::Disk => (DISK, 0x6738e2c4_e8a5_4a42_b16a_e040e769756e),
+            Setting::PowerButton => (BUTTONS, 0x7648efa3_dd9c_4e3e_b566_50f929386280),
+            Setting::SleepButton => (BUTTONS, 0x96996bc0_ad50_47ec_923b_6f41874dd9eb),
+            Setting::Lid => (BUTTONS, 0x5ca83367_6e45_459f_a27b_476b1d01c936),
+            Setting::UsbSuspend => (USB, 0x48e6b7a6_50f5_4782_a5d4_53bb8f07e226),
+            Setting::PcieSaving => (PCIE, 0xee12f906_d277_404b_b6da_e5fa1a576df5),
+            Setting::CpuMost => (PROCESSOR, 0xbc5038f7_23e0_4960_96da_33abaf5935ec),
+            Setting::Cooling => (PROCESSOR, 0x94d3a615_a899_4ac5_ae2b_e4d8f634367f),
+        };
+        (GUID::from_u128(group), GUID::from_u128(id))
+    }
+}
+
+/// What this PC can do and has.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Can {
+    pub hibernate: bool,
+    pub lid: bool,
+    pub sleep_button: bool,
+}
+
+pub fn can() -> Can {
+    let mut c = SYSTEM_POWER_CAPABILITIES::default();
+    // SAFETY: an out-pointer to a local.
+    if unsafe { GetPwrCapabilities(&mut c) } == 0 {
+        return Can::default();
+    }
+    Can {
+        hibernate: c.SystemS4 != 0 && c.HiberFilePresent != 0,
+        lid: c.LidPresent != 0,
+        sleep_button: c.SleepButtonPresent != 0,
     }
 }
 
@@ -164,10 +213,10 @@ pub fn set_plan(guid: &GUID) -> crate::Result<()> {
     }
 }
 
-/// (plugged in, on battery) seconds of the active plan; 0 means never.
-pub fn timeout(t: Timeout) -> Option<(u32, u32)> {
+/// (plugged in, on battery) values of the active plan; `None` where this PC has no such thing.
+pub fn read(s: Setting) -> Option<(u32, u32)> {
     let g = active_guid()?;
-    let (sub, set) = t.ids();
+    let (sub, set) = s.ids();
     let (mut ac, mut dc) = (0u32, 0u32);
     // SAFETY: GUIDs outlive the calls; out-pointers are locals.
     unsafe {
@@ -179,20 +228,27 @@ pub fn timeout(t: Timeout) -> Option<(u32, u32)> {
     Some((ac, dc))
 }
 
-/// Sets the plugged-in timeout (and the battery one on PCs with a battery) of the active
-/// plan, in seconds (0: never), and applies it.
-pub fn set_timeout(t: Timeout, seconds: u32) -> crate::Result<()> {
+/// Sets the value for when the PC is plugged in, or on battery, in the active plan, and
+/// applies it.
+pub fn write(s: Setting, battery: bool, value: u32) -> crate::Result<()> {
     let g = active_guid().ok_or_else(crate::Error::empty)?;
-    let (sub, set) = t.ids();
+    let (sub, set) = s.ids();
     // SAFETY: GUIDs outlive the calls.
-    unsafe {
-        let r = PowerWriteACValueIndex(None, &g, Some(&sub), Some(&set), seconds);
-        if r != ERROR_SUCCESS {
-            return Err(r.to_hresult().into());
+    let r = unsafe {
+        if battery {
+            WIN32_ERROR(PowerWriteDCValueIndex(
+                None,
+                &g,
+                Some(&sub),
+                Some(&set),
+                value,
+            ))
+        } else {
+            PowerWriteACValueIndex(None, &g, Some(&sub), Some(&set), value)
         }
-        if status().has_battery {
-            let _ = PowerWriteDCValueIndex(None, &g, Some(&sub), Some(&set), seconds);
-        }
+    };
+    if r != ERROR_SUCCESS {
+        return Err(r.to_hresult().into());
     }
     // Writing to the active plan takes effect when it is set active again.
     set_plan(&g)
@@ -207,7 +263,9 @@ mod tests {
         let p = plans();
         assert!(!p.is_empty());
         assert_eq!(p.iter().filter(|p| p.active).count(), 1, "{p:?}");
-        assert!(timeout(Timeout::Screen).is_some());
-        let _ = status();
+        assert!(read(Setting::Screen).is_some());
+        assert!(read(Setting::CpuMost).is_some_and(|v| (1..=100).contains(&v.0)));
+        assert!(read(Setting::PowerButton).is_some_and(|v| v.0 <= 4));
+        let _ = (status(), can());
     }
 }

@@ -42,6 +42,7 @@ pub mod network;
 pub mod nightlight;
 pub mod notify;
 pub mod nvidia;
+pub mod pairing;
 pub mod perf;
 pub mod personalize;
 pub mod photo;

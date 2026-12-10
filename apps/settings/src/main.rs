@@ -186,12 +186,11 @@ enum Hit {
     Table(table::Hit),
     Sound(sound_page::Hit),
     Net(network_page::Hit),
-    Power(power_page::Hit),
+
     Screen(display_page::Hit),
     Input(input_page::Hit),
     Storage(storage_page::Hit),
-    Bluetooth(bluetooth_page::Hit),
-    Wifi(wifi_page::Hit),
+
     Defaults(defaults_page::Hit),
     Update(update_page::Hit),
     Time(time_page::Hit),
@@ -236,13 +235,12 @@ struct Model {
     sound: Option<sound_page::SoundPage>,
     network: Option<network_page::NetworkPage>,
     net_copied: Option<usize>,
-    power: Option<power_page::PowerPage>,
+
     personal: Option<personal_page::PersonalPage>,
     display: Option<display_page::DisplayPage>,
     input: Option<input_page::InputPage>,
     storage: Option<storage_page::StoragePage>,
-    bluetooth: Option<bluetooth_page::BluetoothPage>,
-    wifi: Option<wifi_page::WifiPage>,
+
     defaults: Option<defaults_page::DefaultsPage>,
     update: Option<update_page::UpdatePage>,
     time: Option<time_page::TimePage>,
@@ -288,13 +286,12 @@ impl Model {
             sound: None,
             network: None,
             net_copied: None,
-            power: None,
+
             personal: None,
             display: None,
             input: None,
             storage: None,
-            bluetooth: None,
-            wifi: None,
+
             defaults: None,
             update: None,
             time: None,
@@ -323,12 +320,7 @@ impl Model {
                 None => self.sound = sound_page::SoundPage::new(&self.renderer).ok(),
             }
         }
-        if i == SEC_POWER {
-            match &mut self.power {
-                Some(p) => p.refresh(),
-                None => self.power = power_page::PowerPage::new(&self.renderer).ok(),
-            }
-        }
+
         if i == SEC_PERSONAL {
             match &mut self.personal {
                 Some(p) => p.refresh(),
@@ -363,21 +355,7 @@ impl Model {
                 }
             }
         }
-        if i == SEC_BLUETOOTH {
-            match &mut self.bluetooth {
-                Some(p) => p.refresh(),
-                None => {
-                    self.bluetooth =
-                        bluetooth_page::BluetoothPage::new(&self.renderer, self.win).ok()
-                }
-            }
-        }
-        if i == SEC_WIFI {
-            match &mut self.wifi {
-                Some(p) => p.refresh(),
-                None => self.wifi = wifi_page::WifiPage::new(&self.renderer, self.win).ok(),
-            }
-        }
+
         if i == SEC_STORAGE {
             match &mut self.storage {
                 Some(p) => p.refresh(),
@@ -427,6 +405,15 @@ impl Model {
                 Box::new(page::ListPage::new(r, printers_page::Printers::default()).ok()?)
             }
             SEC_ACCOUNT => Box::new(page::ListPage::new(r, account_page::AccountPage::new()).ok()?),
+            SEC_POWER => Box::new(page::ListPage::new(r, power_page::PowerPage::new()).ok()?),
+            SEC_WIFI => {
+                let source = wifi_page::WifiPage::new(self.win);
+                Box::new(page::ListPage::new(r, source).ok()?)
+            }
+            SEC_BLUETOOTH => {
+                let source = bluetooth_page::BluetoothPage::new(self.win);
+                Box::new(page::ListPage::new(r, source).ok()?)
+            }
             SEC_BACKGROUND => {
                 let source = background_page::BackgroundPage::new(self.win);
                 Box::new(page::ListPage::new(r, source).ok()?)
@@ -457,7 +444,7 @@ impl Model {
             SEC_SYSTEM => self.system.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_SOUND => self.sound.as_ref().map_or(0.0, |p| p.content_height()),
             SEC_NETWORK => self.network.as_ref().map_or(0.0, |p| p.content_height()),
-            SEC_POWER => self.power.as_ref().map_or(0.0, |p| p.content_height(area)),
+
             SEC_DISPLAY => self
                 .display
                 .as_ref()
@@ -467,15 +454,12 @@ impl Model {
                 .storage
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
-            SEC_BLUETOOTH => self
-                .bluetooth
-                .as_ref()
-                .map_or(0.0, |p| p.content_height(area)),
+
             SEC_DEFAULTS => self
                 .defaults
                 .as_ref()
                 .map_or(0.0, |p| p.content_height(area)),
-            SEC_WIFI => self.wifi.as_ref().map_or(0.0, |p| p.content_height(area)),
+
             SEC_UPDATE => self.update.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_TIME => self.time.as_ref().map_or(0.0, |p| p.content_height(area)),
             SEC_ACCESS => self.access.as_ref().map_or(0.0, |p| p.content_height(area)),
@@ -691,14 +675,11 @@ impl Model {
                         | SEC_SOUND
                         | SEC_INPUT
                         | SEC_STORAGE
-                        | SEC_BLUETOOTH
-                        | SEC_WIFI
                         | SEC_DEFAULTS
                         | SEC_UPDATE
                         | SEC_TIME
                         | SEC_ACCESS
                         | SEC_NETWORK
-                        | SEC_POWER
                         | SEC_PERSONAL
                 ) =>
             {
@@ -719,11 +700,7 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Net),
-            SEC_POWER => self
-                .power
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Power),
+
             SEC_PERSONAL => self
                 .personal
                 .as_ref()
@@ -749,16 +726,7 @@ impl Model {
                 .as_ref()
                 .and_then(|p| p.hit(self.scrolled_area(size), x, y))
                 .map(Hit::Access),
-            SEC_BLUETOOTH => self
-                .bluetooth
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Bluetooth),
-            SEC_WIFI => self
-                .wifi
-                .as_ref()
-                .and_then(|p| p.hit(self.scrolled_area(size), x, y))
-                .map(Hit::Wifi),
+
             SEC_STORAGE => self
                 .storage
                 .as_ref()
@@ -835,23 +803,7 @@ impl Model {
                 }
                 return true;
             }
-            Hit::Power(power_page::Hit::Link(i)) => {
-                if let Err(e) = crow_win32::shell::open(power_page::LINKS[i].1) {
-                    self.note = Some((format!("Can't open it: {}", e.message()), true));
-                }
-                return true;
-            }
-            Hit::Power(h) => {
-                if let Some(p) = &mut self.power {
-                    let (note, armed) = p.apply(h);
-                    self.note = note;
-                    if armed {
-                        win.kill_timer(TIMER_DISARM);
-                        win.set_timer(TIMER_DISARM, 4000);
-                    }
-                }
-                return true;
-            }
+
             Hit::Access(h) => {
                 if let Some(p) = &mut self.access {
                     self.note = p.apply(h);
@@ -876,28 +828,7 @@ impl Model {
                 }
                 return true;
             }
-            Hit::Bluetooth(h) => {
-                if let Some(p) = &mut self.bluetooth {
-                    let (note, armed) = p.apply(h);
-                    self.note = note;
-                    if armed {
-                        win.kill_timer(TIMER_DISARM);
-                        win.set_timer(TIMER_DISARM, 4000);
-                    }
-                }
-                return true;
-            }
-            Hit::Wifi(h) => {
-                if let Some(p) = &mut self.wifi {
-                    let (note, armed) = p.apply(h);
-                    self.note = note;
-                    if armed {
-                        win.kill_timer(TIMER_DISARM);
-                        win.set_timer(TIMER_DISARM, 4000);
-                    }
-                }
-                return true;
-            }
+
             Hit::Storage(h) => {
                 if let Some(p) = &mut self.storage {
                     let (note, armed) = p.apply(h);
@@ -1155,16 +1086,7 @@ impl Model {
                     }
                 }
             }
-            SEC_POWER => {
-                if let Some(p) = &self.power {
-                    let hover = match self.hover {
-                        Some(Hit::Power(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
+
             SEC_PERSONAL => {
                 if let Some(p) = &self.personal {
                     let hover = match self.hover {
@@ -1217,28 +1139,7 @@ impl Model {
                     });
                 }
             }
-            SEC_BLUETOOTH => {
-                if let Some(p) = &self.bluetooth {
-                    let hover = match self.hover {
-                        Some(Hit::Bluetooth(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| p.draw(c, area, hover));
-                }
-            }
-            SEC_WIFI => {
-                if let Some(p) = &self.wifi {
-                    let hover = match self.hover {
-                        Some(Hit::Wifi(h)) => Some(h),
-                        _ => None,
-                    };
-                    let area = self.scrolled_area(size);
-                    c.clip(self.page_area(size), |c| {
-                        p.draw(c, &self.renderer, area, hover)
-                    });
-                }
-            }
+
             SEC_STORAGE => {
                 if let Some(p) = &self.storage {
                     let hover = match self.hover {
@@ -1530,24 +1431,7 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
-            bluetooth_page::READY => {
-                if let Some(p) = &mut self.model.bluetooth
-                    && let Some(note) = p.poll()
-                {
-                    self.model.note = Some(note);
-                }
-                win.invalidate();
-                Some(0)
-            }
-            wifi_page::READY => {
-                if let Some(p) = &mut self.model.wifi
-                    && let Some(note) = p.poll()
-                {
-                    self.model.note = Some(note);
-                }
-                win.invalidate();
-                Some(0)
-            }
+
             storage_page::READY => {
                 if let Some(p) = &mut self.model.storage
                     && let Some(note) = p.poll()
@@ -1693,6 +1577,11 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_DISARM => {
                 win.kill_timer(TIMER_DISARM);
+                if let Some((_, p)) = &mut self.model.page
+                    && let Some(note) = p.woke()
+                {
+                    self.model.note = Some(note);
+                }
                 win.invalidate();
                 Some(0)
             }
@@ -1718,11 +1607,7 @@ impl WindowHandler for App {
                                 p.refresh();
                             }
                         }
-                        SEC_POWER => {
-                            if let Some(p) = &mut self.model.power {
-                                p.refresh();
-                            }
-                        }
+
                         SEC_PERSONAL => {
                             if let Some(p) = &mut self.model.personal {
                                 p.refresh();
@@ -1762,42 +1647,7 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
-            WM_KEYDOWN
-                if self.model.section == SEC_WIFI
-                    && self.model.wifi.as_ref().is_some_and(|p| p.typing()) =>
-            {
-                let k = m.vkey();
-                if k != VK_RETURN.0 && k != VK_ESCAPE.0 {
-                    return None;
-                }
-                if let Some(p) = &mut self.model.wifi {
-                    let (note, _) = p.key(k == VK_RETURN.0);
-                    if note.is_some() {
-                        self.model.note = note;
-                    }
-                }
-                win.invalidate();
-                Some(0)
-            }
-            WM_CHAR
-                if self.model.section == SEC_WIFI
-                    && self.model.wifi.as_ref().is_some_and(|p| p.typing()) =>
-            {
-                let ch = m.wparam as u32;
-                if ch == 0x16 {
-                    // Ctrl+V
-                    let text = crow_win32::clipboard::get_text(win).unwrap_or_default();
-                    if let Some(p) = &mut self.model.wifi {
-                        p.paste(text.trim_end_matches(['\r', '\n']));
-                    }
-                    win.invalidate();
-                } else if let Some(p) = &mut self.model.wifi
-                    && p.type_char(ch)
-                {
-                    win.invalidate();
-                }
-                Some(0)
-            }
+
             WM_KEYDOWN if self.model.section == SEC_APPS => {
                 let k = m.vkey();
                 let area = self.model.page_area(Self::size(win));
@@ -2005,9 +1855,8 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
     m.open_section(section);
     // CROWSHELL_SNAPSHOT_WIFI_DEMO: the Wi-Fi page with made-up networks (nothing is read or
     // changed), a password being typed for the second one.
-    if std::env::var_os("CROWSHELL_SNAPSHOT_WIFI_DEMO").is_some()
-        && let Some(p) = &mut m.wifi
-    {
+    if std::env::var_os("CROWSHELL_SNAPSHOT_WIFI_DEMO").is_some() {
+        let mut p = wifi_page::WifiPage::new(None);
         use crow_win32::wifi::{Network, Security};
         let net = |ssid: &str, signal, security, connected, profile: bool, aps| Network {
             ssid: ssid.into(),
@@ -2035,6 +1884,16 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             ],
             Some("Neighbor 5G"),
         );
+        m.page = Some((SEC_WIFI, Box::new(page::ListPage::new(&m.renderer, p)?)));
+    }
+    // CROWSHELL_SNAPSHOT_BLUETOOTH_DEMO: a device being added, which asks for its PIN.
+    if std::env::var_os("CROWSHELL_SNAPSHOT_BLUETOOTH_DEMO").is_some() {
+        let mut source = bluetooth_page::BluetoothPage::new(None);
+        source.demo(crow_win32::pairing::Wants::Pin);
+        m.page = Some((
+            SEC_BLUETOOTH,
+            Box::new(page::ListPage::new(&m.renderer, source)?),
+        ));
     }
     if std::env::var_os("CROWSHELL_SNAPSHOT_DISPLAY_DEMO").is_some()
         && let Some(p) = &mut m.display

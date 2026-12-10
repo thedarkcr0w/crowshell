@@ -400,7 +400,8 @@ impl Source for BackgroundPage {
             }
             None => return Some((format!("Windows doesn't say how {display} starts"), true)),
         };
-        let started = self.worker.run(move |r| {
+        self.changing = Some(id);
+        self.worker.then(move |r| {
             let done = change(name, to);
             let note = match &done {
                 Ok(()) if to == StartType::Disabled => (format!("{display} is off"), false),
@@ -411,9 +412,6 @@ impl Source for BackgroundPage {
             r.send(Msg::Read(read()));
             r.send(Msg::Changed(Some(note)));
         });
-        if started {
-            self.changing = Some(id);
-        }
         None
     }
 }

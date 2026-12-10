@@ -13,6 +13,7 @@
 //! - WlanDisconnect: <https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/nf-wlanapi-wlandisconnect>
 //! - WlanSetProfile: <https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/nf-wlanapi-wlansetprofile>
 //! - WlanDeleteProfile: <https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/nf-wlanapi-wlandeleteprofile>
+//! - WlanGetProfileList: <https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/nf-wlanapi-wlangetprofilelist>
 //! - Profile schema: <https://learn.microsoft.com/en-us/windows/win32/nativewifi/wlan-profileschema-elements>
 //! - Windows.Devices.Radios: <https://learn.microsoft.com/en-us/uwp/api/windows.devices.radios.radio>
 
@@ -24,9 +25,10 @@ use windows::Win32::NetworkManagement::WiFi::{
     DOT11_AUTH_ALGO_WPA3_ENT, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_AUTH_ALGORITHM,
     WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
     WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO,
-    WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanConnect, WlanDeleteProfile, WlanDisconnect,
-    WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanScan,
-    WlanSetProfile, dot11_BSS_type_infrastructure, wlan_connection_mode_profile,
+    WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_INFO, WLAN_PROFILE_INFO_LIST, WlanCloseHandle,
+    WlanConnect, WlanDeleteProfile, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory,
+    WlanGetAvailableNetworkList, WlanGetProfileList, WlanOpenHandle, WlanScan, WlanSetProfile,
+    dot11_BSS_type_infrastructure, wlan_connection_mode_profile,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -240,10 +242,44 @@ impl Wifi {
     /// Saves a profile for a network this PC has not joined, then connects with it.
     /// `password` is used only for the Personal kinds.
     pub fn connect_new(&self, net: &Network, password: &str) -> crate::Result<()> {
-        let xml = profile_xml(&net.ssid, net.security, password).map_err(|m| {
-            crate::Error::new(windows::core::HRESULT(0x8007_0057_u32 as i32), m) // E_INVALIDARG
-        })?;
-        let wxml = crate::wide(&xml);
+        let xml = profile_xml(&net.ssid, net.security, password).map_err(invalid)?;
+        self.add_profile(&xml)?;
+        self.connect(&net.ssid)
+    }
+
+    /// Saves a profile for a network that does not show its name, then connects with it.
+    pub fn connect_hidden(
+        &self,
+        ssid: &str,
+        security: Security,
+        password: &str,
+    ) -> crate::Result<()> {
+        let xml = hidden_profile_xml(ssid, security, password).map_err(invalid)?;
+        self.add_profile(&xml)?;
+        self.connect(ssid)
+    }
+
+    /// The names of the saved profiles, those Windows tries first in front.
+    pub fn profiles(&self) -> crate::Result<Vec<String>> {
+        let mut list: *mut WLAN_PROFILE_INFO_LIST = core::ptr::null_mut();
+        // SAFETY: a valid handle and interface, an out-pointer to a local.
+        check(unsafe { WlanGetProfileList(self.handle, &self.iface, None, &mut list) })?;
+        let _mem = WlanMem(list.cast());
+        // SAFETY: as in `open`: the count gives the entries after the header, valid until freed.
+        let raw: &[WLAN_PROFILE_INFO] = unsafe {
+            let n = (*list).dwNumberOfItems as usize;
+            let items = core::ptr::addr_of!((*list).ProfileInfo).cast::<WLAN_PROFILE_INFO>();
+            core::slice::from_raw_parts(items, n)
+        };
+        Ok(raw
+            .iter()
+            .map(|p| utf16_until_nul(&p.strProfileName))
+            .filter(|p| !p.is_empty())
+            .collect())
+    }
+
+    fn add_profile(&self, xml: &str) -> crate::Result<()> {
+        let wxml = crate::wide(xml);
         let mut reason = 0u32;
         // SAFETY: valid handle and interface, NUL-terminated XML; flags 0 saves an all-users
         // profile (what Windows' own flyout does); `reason` is an out-pointer to a local.
@@ -267,7 +303,7 @@ impl Wifi {
                 format!("Windows refused the network settings (reason {reason})"),
             ));
         }
-        self.connect(&net.ssid)
+        Ok(())
     }
 
     pub fn disconnect(&self) -> crate::Result<()> {
@@ -312,6 +348,24 @@ fn sort(v: &mut [Network]) {
             .then(b.signal.cmp(&a.signal))
             .then(a.ssid.to_lowercase().cmp(&b.ssid.to_lowercase()))
     });
+}
+
+fn invalid(m: String) -> crate::Error {
+    crate::Error::new(windows::core::HRESULT(0x8007_0057_u32 as i32), m) // E_INVALIDARG
+}
+
+/// As [`profile_xml`], for a network that does not show its name.
+pub fn hidden_profile_xml(
+    ssid: &str,
+    security: Security,
+    password: &str,
+) -> Result<String, String> {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err("A network's name has 1 to 32 characters".into());
+    }
+    let xml = profile_xml(ssid, security, password)?;
+    let end = "</SSIDConfig>";
+    Ok(xml.replacen(end, &format!("<nonBroadcast>true</nonBroadcast>{end}"), 1))
 }
 
 fn xml_escape(s: &str) -> String {
