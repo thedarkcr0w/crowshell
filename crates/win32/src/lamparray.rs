@@ -7,7 +7,7 @@
 //! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/hidsdi/nf-hidsdi-hidd_setfeature>
 //! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/hidpi/nf-hidpi-hidp_getvaluecaps>
 //!
-//! This is the only place CrowShell writes to a HID device, and [`LampArray::open`] only opens
+//! Nothing is asked of a device but this here; [`LampArray::open`] only opens
 //! devices that say they follow the standard and whose reports have the standard's layout.
 //! The standard's reports are not kept by the device: what they set is gone when it restarts.
 
