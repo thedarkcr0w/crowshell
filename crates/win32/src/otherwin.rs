@@ -10,9 +10,9 @@ use windows::Win32::Foundation::{COLORREF, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GWL_EXSTYLE, GetAncestor, GetLayeredWindowAttributes, GetWindowLongPtrW,
     HWND_NOTOPMOST, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SW_HIDE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WS_EX_LAYERED,
-    WS_EX_TOPMOST, WindowFromPoint,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindowAsync, WS_EX_LAYERED, WS_EX_TOPMOST, WindowFromPoint,
 };
 
 use crate::{Hwnd, PxRect, dpi};
@@ -65,10 +65,75 @@ pub fn force_rect(h: Hwnd, r: PxRect) {
     };
 }
 
-/// Hides the window. Does not wait for it; [`Hwnd::show_restored`] brings it back.
-pub fn hide(h: Hwnd) {
+/// Hides the window. Does not wait for it; [`Hwnd::show_restored`] brings it back. False when
+/// it may not be hidden (one that runs as an administrator).
+pub fn hide(h: Hwnd) -> bool {
     // SAFETY: validated handle; the call only posts the request.
-    let _ = unsafe { ShowWindowAsync(h.raw(), SW_HIDE) };
+    unsafe { ShowWindowAsync(h.raw(), SW_HIDE) }.as_bool()
+}
+
+/// Shows a window that [`hide`] hid, as it was: its place, its size, and which windows it is
+/// in front of. Does not wait for it, and takes the focus from none.
+pub fn show_again(h: Hwnd) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW;
+    // SAFETY: validated handle; visibility only.
+    unsafe {
+        SetWindowPos(
+            h.raw(),
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | SWP_NOACTIVATE
+                | SWP_SHOWWINDOW
+                | SWP_ASYNCWINDOWPOS,
+        )
+    }
+    .is_ok()
+}
+
+/// Puts a window right behind another one, without the focus and without waiting.
+pub fn put_behind(h: Hwnd, front: Hwnd) {
+    // SAFETY: validated handles; z-order only.
+    let _ = unsafe {
+        SetWindowPos(
+            h.raw(),
+            Some(front.raw()),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    };
+}
+
+/// The window that a dialog, or a window of its, belongs to; itself for one that belongs to
+/// none.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getancestor>
+pub fn root_owner(h: Hwnd) -> Hwnd {
+    use windows::Win32::UI::WindowsAndMessaging::GA_ROOTOWNER;
+    // SAFETY: a plain query; null for a stale handle.
+    let r = Hwnd::from_raw(unsafe { GetAncestor(h.raw(), GA_ROOTOWNER) });
+    if r.is_null() { h } else { r }
+}
+
+/// A menu, a tooltip, a shadow: it goes by itself in a moment, and must not come back.
+pub fn is_passing(h: Hwnd) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+    const CLASSES: [&str; 5] = [
+        "#32768",
+        "tooltips_class32",
+        "SysShadow",
+        "ComboLBox",
+        "MSCTFIME UI",
+    ];
+    ex_style(h) & WS_EX_TRANSPARENT.0 != 0 || CLASSES.contains(&h.class_name().as_str())
 }
 
 /// The bottom of the title bar of a window at `frame`, for a display of `dpi`.
@@ -135,6 +200,55 @@ pub fn clear_opacity(h: Hwnd, plain: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a window of its own, which shows nothing, on another thread.
+    #[test]
+    #[ignore = "makes a window"]
+    fn a_hidden_window_comes_back() {
+        use crate::{Msg, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
+        struct Nothing;
+        impl WindowHandler for Nothing {
+            fn on_message(&mut self, _: Win, _: Msg) -> Option<isize> {
+                None
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let class = WindowClass::register("CrowShell.HideTest").unwrap();
+            let opts = WindowOptions {
+                title: "hide test".into(),
+                kind: WindowKind::Overlay,
+                width_dips: 1.0,
+                height_dips: 1.0,
+                no_redirection_bitmap: false,
+            };
+            let w = Window::create(&class, &opts, Box::new(Nothing)).unwrap();
+            w.show();
+            tx.send(w.win().hwnd()).unwrap();
+            crate::msg::run_message_loop();
+            drop(w);
+        });
+        let h = rx.recv().unwrap();
+        let until = |want: bool| {
+            (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                h.is_visible() == want
+            })
+        };
+        assert!(h.is_visible() && hide(h) && until(false));
+        assert!(show_again(h) && until(true));
+        // A hide that has not happened yet, and then a show: shown.
+        for _ in 0..20 {
+            assert!(hide(h) && show_again(h));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(h.is_visible());
+        assert!(show_again(h) && hide(h) && until(false));
+        assert_eq!(root_owner(h), h);
+        // WM_QUIT ends its thread's loop.
+        h.post(windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, 0, 0);
+        drop(t);
+    }
 
     #[test]
     fn a_title_bar_is_the_top_of_a_window() {

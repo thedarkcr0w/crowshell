@@ -19,6 +19,7 @@
 //! crowshell                    # run the dock in place of the taskbar
 //! crowshell --keep-taskbar     # run the dock above the stock taskbar
 //! crowshell --restore-taskbar  # put the stock taskbar back (after a crash) and exit
+//! crowshell --show-windows     # shows windows that a dock that crashed left hidden
 //! crowshell --supervise        # run the dock and start it again if it crashes (sign-in)
 //! crowshell --measure 30       # what the dock costs: hidden, beside the running one
 //! crowshell --list-apps 40     # (for the dock itself: see `app_list`)
@@ -41,6 +42,7 @@ mod calendar_panel;
 mod classic;
 mod clip_history;
 mod clip_panel;
+mod desktops;
 mod dock;
 mod drag_snap;
 mod emoji_data;
@@ -56,6 +58,7 @@ mod layout;
 mod measure;
 mod mirror;
 mod monitor_panel;
+mod multitask;
 mod notes;
 mod osd;
 mod peek;
@@ -399,6 +402,7 @@ struct App {
     jump: jump::Jump,
     quick_launch: quick::Quick,
     tricks: tricks::Tricks,
+    multitask: multitask::Multitask,
     /// Win+D: the windows it minimized and the one that was in front, to bring them back on
     /// the next Win+D.
     desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
@@ -552,6 +556,7 @@ impl App {
             jump: Default::default(),
             quick_launch: Default::default(),
             tricks: Default::default(),
+            multitask: Default::default(),
             desktop_shown: None,
             drag: None,
             snap_restore: std::collections::HashMap::new(),
@@ -907,7 +912,9 @@ impl App {
         self.apply_tray_host(win);
         self.apply_win_key(win);
         tricks::clean_up();
+        multitask::rescue();
         self.apply_tricks(win);
+        self.apply_multitask(win);
         self.apply_desktop();
         self.correct_colors();
         self.check_night(win);
@@ -1616,7 +1623,7 @@ impl App {
         if self.jump_pick(id) || self.folder_pick(id) || self.trick_pick(win, id) {
             return;
         }
-        if self.eject_pick(win, id) {
+        if self.eject_pick(win, id) || self.desktop_pick(win, id) {
             return;
         }
         if id == MI_EXPLORER {
@@ -1834,6 +1841,7 @@ impl App {
             })
             .filter(|h| h.process_id() != Some(me))
             .collect();
+        self.of_desktops(&mut windows);
         apps::most_recent_first(&mut windows, crow_win32::hwnd::foreground(), |h| {
             self.dock.apps.last_used(h)
         });
@@ -2114,16 +2122,18 @@ impl App {
             .filter(|h| {
                 crow_win32::toplevel::eligibility(*h) == crow_win32::toplevel::Eligibility::Listed
             })
-            .filter(|h| h.process_id() != Some(me))
+            .filter(|h| h.process_id() != Some(me) && !self.multitask.is_away(*h))
             .collect();
-        let Some(work) = monitor::cursor()
+        let Some(MonitorRects { monitor, work }) = monitor::cursor()
             .and_then(|(x, y)| monitor::containing(x, y))
             .or_else(monitor::primary)
-            .map(|m| m.work)
         else {
             return;
         };
         *mailbox.borrow_mut() = Some(taskview::Request {
+            desktops: self.desktop_cards(),
+            everywhere: self.on_every_desktop(&windows),
+            display: monitor,
             windows,
             work,
             reply_to: win,
@@ -2479,6 +2489,7 @@ impl App {
         self.apply_tray_host(win);
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
         self.apply_tricks(win);
+        self.apply_multitask(win);
         if old.dock_display != self.settings.dock_display
             || old.all_displays != self.settings.all_displays
             || old.replace_taskbar != self.settings.replace_taskbar
@@ -2554,6 +2565,7 @@ impl App {
         if debug() {
             eprintln!("shell: Explorer is running: {}", self.explorer);
         }
+        self.apply_multitask(win);
         if self.explorer {
             self.calling_explorer = false;
             self.own_work.clear();
@@ -3871,6 +3883,12 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_HOTKEY if self.trick_key(win, m.wparam) => Some(0),
+            WM_HOTKEY if self.multitask_key(win, m.wparam) => Some(0),
+            _ if self.multitask_message(win, &m) => Some(0),
+            WM_TIMER if m.wparam == multitask::TIMER_SETTLE => {
+                self.settle_desktops(win);
+                Some(0)
+            }
             WM_HOTKEY if m.wparam == HOTKEY_RESTORE as usize => {
                 // WM_DESTROY restores the stock taskbar. Without Explorer there is none: the
                 // dock would go and leave nothing.
@@ -3998,6 +4016,7 @@ impl WindowHandler for App {
                     self.explorer_tray = None;
                     win.set_timer(TIMER_SHELL, SHELL_MS);
                 }
+                self.follow_desktops(win, &events);
                 let changed = self.dock.list.apply(&events, overflowed);
                 if debug() && changed {
                     eprintln!("winevents: {} events changed the list", events.len());
@@ -4525,6 +4544,7 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_PASTE);
                 self.clip_panel = None;
                 self.taskview = None;
+                self.end_multitask();
                 self.undo_tricks();
                 self.drop_aero();
                 self.drop_strips();
@@ -4571,6 +4591,7 @@ enum Mode {
         hide_taskbar: bool,
     },
     RestoreTaskbar,
+    ShowWindows,
     Snapshot(String),
     SnapshotLauncher(String, String),
     SnapshotMenu(String),
@@ -4607,6 +4628,7 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--restore-taskbar" => mode = Mode::RestoreTaskbar,
             "--supervise" => mode = Mode::Supervise,
+            "--show-windows" => mode = Mode::ShowWindows,
             "--measure" => {
                 let seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(30);
                 let rounds = it.next().and_then(|v| v.parse().ok()).unwrap_or(2);
@@ -4844,6 +4866,10 @@ fn watch_over(dock: &mut std::process::Child) -> std::io::Result<Option<i32>> {
     });
     let status = dock.wait();
     drop(ended);
+    // Windows of other desktops, that a dock which crashed left hidden.
+    if Hwnd::find_by_class(CLASS).is_none() {
+        multitask::rescue();
+    }
     let stuck = watch.join().unwrap_or(false);
     Ok(if stuck { None } else { status?.code() })
 }
@@ -4971,11 +4997,16 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("nothing to restore");
             }
+            multitask::rescue();
             // Tray icons sent to a dock that crashed come back to Explorer's tray.
             crow_win32::trayhost::broadcast_taskbar_created();
             Ok(0)
         }
         Mode::Supervise => supervise(),
+        Mode::ShowWindows => {
+            println!("{} windows shown", multitask::rescue());
+            Ok(0)
+        }
         Mode::Snapshot(path) => snapshot(&path),
         Mode::SnapshotLauncher(path, query) => launcher::snapshot(&path, &query),
         Mode::SnapshotMenu(path) => menu::snapshot(&path),

@@ -11,6 +11,7 @@
 
 pub mod magnifier;
 pub mod saver;
+pub mod zones;
 
 use std::path::PathBuf;
 
@@ -352,6 +353,34 @@ pub struct Settings {
     /// Keys and mouse for windows of other apps: always on top (Win+Ctrl+T), roll up
     /// (Win+Ctrl+R), transparency (Ctrl+Alt and the wheel over a title bar).
     pub window_extras: bool,
+    /// Several desktops of windows (Win+Ctrl+D), where Explorer is not there for its own.
+    pub desktops: bool,
+    /// The dock, and Alt+Tab, show the windows of all desktops.
+    pub desktops_in_dock: bool,
+    pub desktops_in_switcher: bool,
+    /// Programs (their paths) whose windows are on every desktop.
+    pub desktops_everywhere: Vec<String>,
+    /// Win+arrows and dragging to an edge put windows into halves and quarters, without
+    /// Explorer;
+    pub snap: bool,
+    /// dragging does,
+    pub snap_drag: bool,
+    /// Win+Z shows layouts to choose from,
+    pub snap_layouts: bool,
+    /// and they come down while a window is dragged near the top.
+    pub snap_bar: bool,
+    /// Then the other windows are offered for the rest of the display.
+    pub snap_assist: bool,
+    /// Win+Up and Win+Down make quarters of halves.
+    pub snap_quarters: bool,
+    /// A window beside one that is resized gives way, or follows.
+    pub snap_resize: bool,
+    /// Windows that were put beside each other come to the front together.
+    pub snap_groups: bool,
+    /// Dragging with Shift puts windows into the places the user drew ([`zones`]).
+    pub snap_zones: bool,
+    /// Windows go back to a display that is there again.
+    pub remember_places: bool,
     /// The dock plays Windows' sign-in sound once CrowShell has started at sign-in.
     pub sound_sign_in: bool,
     /// Notification banners of the dock's play Windows' notification sound.
@@ -436,6 +465,20 @@ impl Default for Settings {
             weeks: false,
             zones: Vec::new(),
             window_extras: false,
+            desktops: true,
+            desktops_in_dock: false,
+            desktops_in_switcher: false,
+            desktops_everywhere: Vec::new(),
+            snap: true,
+            snap_drag: true,
+            snap_layouts: true,
+            snap_bar: false,
+            snap_assist: false,
+            snap_quarters: false,
+            snap_resize: false,
+            snap_groups: false,
+            snap_zones: true,
+            remember_places: false,
             sound_sign_in: false,
             sound_notify: true,
             print_screen: true,
@@ -639,6 +682,27 @@ impl Settings {
                 }
                 "windows.shake" => parse_bool(v).map(|b| s.shake = b).is_some(),
                 "windows.extras" => parse_bool(v).map(|b| s.window_extras = b).is_some(),
+                "desktops.on" => parse_bool(v).map(|b| s.desktops = b).is_some(),
+                "desktops.in_dock" => parse_bool(v).map(|b| s.desktops_in_dock = b).is_some(),
+                "desktops.in_switcher" => {
+                    parse_bool(v).map(|b| s.desktops_in_switcher = b).is_some()
+                }
+                "windows.snap" => parse_bool(v).map(|b| s.snap = b).is_some(),
+                "windows.snap_drag" => parse_bool(v).map(|b| s.snap_drag = b).is_some(),
+                "windows.snap_layouts" => parse_bool(v).map(|b| s.snap_layouts = b).is_some(),
+                "windows.snap_bar" => parse_bool(v).map(|b| s.snap_bar = b).is_some(),
+                "windows.snap_assist" => parse_bool(v).map(|b| s.snap_assist = b).is_some(),
+                "windows.snap_quarters" => parse_bool(v).map(|b| s.snap_quarters = b).is_some(),
+                "windows.snap_resize" => parse_bool(v).map(|b| s.snap_resize = b).is_some(),
+                "windows.snap_groups" => parse_bool(v).map(|b| s.snap_groups = b).is_some(),
+                "windows.snap_zones" => parse_bool(v).map(|b| s.snap_zones = b).is_some(),
+                "windows.remember_places" => parse_bool(v).map(|b| s.remember_places = b).is_some(),
+                "desktops.everywhere" => {
+                    // No Windows path has a "|" in it.
+                    let all = v.split('|').map(str::trim).filter(|p| !p.is_empty());
+                    s.desktops_everywhere = all.map(String::from).collect();
+                    true
+                }
                 "tasks.details_columns" => {
                     s.tasks_details_columns = v.to_string();
                     true
@@ -794,6 +858,19 @@ impl Settings {
             ("clock.weeks", self.weeks),
             ("windows.shake", self.shake),
             ("windows.extras", self.window_extras),
+            ("desktops.on", self.desktops),
+            ("desktops.in_dock", self.desktops_in_dock),
+            ("desktops.in_switcher", self.desktops_in_switcher),
+            ("windows.snap", self.snap),
+            ("windows.snap_drag", self.snap_drag),
+            ("windows.snap_layouts", self.snap_layouts),
+            ("windows.snap_bar", self.snap_bar),
+            ("windows.snap_assist", self.snap_assist),
+            ("windows.snap_quarters", self.snap_quarters),
+            ("windows.snap_resize", self.snap_resize),
+            ("windows.snap_groups", self.snap_groups),
+            ("windows.snap_zones", self.snap_zones),
+            ("windows.remember_places", self.remember_places),
         ] {
             out.push_str(&format!("{k} = {v}\n"));
         }
@@ -805,6 +882,10 @@ impl Settings {
             ("dock.combine", self.combine.name()),
         ] {
             out.push_str(&format!("{k} = {v}\n"));
+        }
+        if !self.desktops_everywhere.is_empty() {
+            let all = self.desktops_everywhere.join("|");
+            out.push_str(&format!("desktops.everywhere = {all}\n"));
         }
         if !self.zones.is_empty() {
             let zones: Vec<String> = self.zones.iter().map(|(n, z)| format!("{n}|{z}")).collect();
@@ -995,6 +1076,18 @@ dock.style = pill
         assert_eq!(problems.len(), 1);
         assert_eq!(s.zones.len(), 2);
         assert_eq!(s.zones[1].1, "Eastern Standard Time");
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
+    }
+
+    #[test]
+    fn windows_are_arranged_as_chosen() {
+        let (s, problems) = Settings::parse(
+            "windows.snap_bar = on\ndesktops.everywhere = C:\\a.exe | D:\\b c.exe |\n\
+             windows.snap = perhaps\n",
+        );
+        assert!(s.snap_bar && s.snap && s.desktops && !s.snap_assist);
+        assert_eq!(s.desktops_everywhere, ["C:\\a.exe", "D:\\b c.exe"]);
+        assert_eq!(problems.len(), 1);
         assert_eq!(Settings::parse(&s.to_text()).0, s);
     }
 

@@ -425,7 +425,7 @@ impl Dock {
         } else {
             windows[0]
         };
-        if !target.activate() {
+        if !crate::multitask::bring(target) {
             eprintln!("activation refused for {target:?} (foreground lock)");
         }
     }

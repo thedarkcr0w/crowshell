@@ -11,6 +11,7 @@ pub mod account;
 pub mod adapters;
 pub mod appbar;
 pub mod appid;
+pub mod arranging;
 pub mod audio;
 pub mod battery;
 pub mod bitlocker;
