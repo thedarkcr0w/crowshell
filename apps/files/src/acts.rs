@@ -91,7 +91,10 @@ impl Model {
             return desk::is_recycle_bin(&e.path).then(|| RECYCLE_BIN.into());
         }
         let ext = e.ext();
-        let file = || is_program(&ext) || ext == "lnk" || crate::archive::can_change(&e.path);
+        // In a list the rows are close together: a file let go too soon starts no batch file.
+        let script = ["bat", "cmd", "com"].contains(&ext.as_str());
+        let program = is_program(&ext) && (self.desktop || !script) || ext == "lnk";
+        let file = || program || crate::archive::can_change(&e.path);
         let here = e.is_dir || !self.elsewhere() && !self.in_recycle_bin() && file();
         here.then(|| e.path.clone())
     }
@@ -284,6 +287,7 @@ mod tests {
         assert!(m.takes_drops(&e("folder", true)).is_some());
         assert!(m.takes_drops(&e("a.exe", false)).is_some());
         assert!(m.takes_drops(&e("a.txt", false)).is_none());
+        assert!(m.takes_drops(&e("a.bat", false)).is_none());
         let bin = Entry {
             path: desk::RECYCLE_BIN.into(),
             ..Default::default()

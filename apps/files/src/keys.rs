@@ -61,6 +61,15 @@ impl App {
         if self.model.searching && self.search_key(win, k) {
             return true;
         }
+        // Text goes to where one is typing.
+        if ctrl
+            && !shift
+            && k == b'V' as u16
+            && !self.model.query.is_empty()
+            && crow_win32::clipboard::get_files(win).is_none()
+        {
+            return self.search_key(win, k);
+        }
         let digit = (b'1' as u16..=b'9' as u16).contains(&k);
         let n = k.wrapping_sub(b'1' as u16) as usize;
         match (ctrl, shift) {

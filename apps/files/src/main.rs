@@ -5818,6 +5818,7 @@ impl App {
                 self.model.refresh();
                 if self.model.desktop {
                     self.desk_menu.start(win, DESK_MENU);
+                    self.look_at_bin(win);
                     self.draw_afresh();
                 }
             }
@@ -6424,7 +6425,6 @@ impl WindowHandler for App {
             WM_ACTIVATE => {
                 // Coming back to the window: show changes made meanwhile (another window may
                 // have changed the hidden-items choice too).
-                self.look_at_bin(win);
                 if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE {
                     self.activated = std::time::Instant::now();
                     self.model.show_hidden = crow_config::Settings::load().files_show_hidden;
@@ -7118,6 +7118,7 @@ impl WindowHandler for App {
                 } else if k == VK_BACK.0 && self.model.query.is_empty() {
                     self.navigate(win, Model::go_up);
                 } else if k == VK_F5.0 {
+                    self.look_at_bin(win);
                     self.draw_afresh();
                     self.navigate(win, Model::refresh);
                 } else if k == 0x2E {
