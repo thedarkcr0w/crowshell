@@ -29,7 +29,7 @@ pub struct Image {
 }
 
 impl Image {
-    fn new(wic: IWICBitmap, dpi: f32) -> Self {
+    pub(crate) fn new(wic: IWICBitmap, dpi: f32) -> Self {
         Self {
             wic,
             dpi,
