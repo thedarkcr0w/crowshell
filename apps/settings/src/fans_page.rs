@@ -485,15 +485,15 @@ impl Fans {
                 let floor = self.floor(s);
                 let sub = match s {
                     Scope::Fan(_) if floor == 0 => "It may stand still".into(),
-                    Scope::Fan(_) => format!("At least {floor} %, so that it keeps turning"),
-                    _ => format!("At least {floor} %; some fans need more and get it"),
+                    Scope::Fan(_) => format!("At least {floor}%, so that it keeps turning"),
+                    _ => format!("At least {floor}%; some fans need more and get it"),
                 };
                 let span = f32::from(100 - floor);
                 let value = f32::from(p.saturating_sub(floor)) / span;
                 let shown = p.max(floor);
                 out.push(Row::new(SPEED_GLYPH, "Speed", sub).slider(Slider {
                     w: 260.0,
-                    ..Slider::new(value, format!("{shown} %"), base + SPEED)
+                    ..Slider::new(value, format!("{shown}%"), base + SPEED)
                 }));
             }
             Some(Plan::Curve(c)) => {
@@ -501,7 +501,7 @@ impl Fans {
                 let name = t.map_or("a temperature that isn't there", |t| t.name.as_str());
                 let (sub, tone) = match t.and_then(|t| t.value) {
                     Some(v) => (
-                        format!("{name}, {v:.0} °C now: {:.0} %", c.at(v)),
+                        format!("{name}, {v:.0} °C now: {:.0}%", c.at(v)),
                         Tone::Plain,
                     ),
                     None => (
@@ -628,8 +628,8 @@ impl Fans {
             }
             if fan.may_stop {
                 let sub = match own.stops {
-                    true => "A speed of 0 % is allowed for it",
-                    false => "It can, says its driver. Click twice to allow a speed of 0 %",
+                    true => "A speed of 0% is allowed for it",
+                    false => "It can, says its driver. Click twice to allow a speed of 0%",
                 };
                 let id = base + STOPS;
                 out.push(Row::new('\u{E71A}', "Let it stand still", sub).with(vec![
@@ -834,7 +834,7 @@ fn speed_text(now: &Now) -> String {
         Some(n) => format!("{n} rpm"),
     };
     match now.percent {
-        Some(p) => format!("{rpm} \u{B7} {p} %"),
+        Some(p) => format!("{rpm} \u{B7} {p}%"),
         None => rpm,
     }
 }
@@ -1170,7 +1170,7 @@ pub fn print() {
     for (f, n) in &seen.fans {
         println!("{} [{}]: {}", config.name(f), f.id, speed_text(n));
         println!(
-            "    by {}, at least {} %, {:?}; {:?}",
+            "    by {}, at least {}%, {:?}; {:?}",
             f.via,
             f.floor,
             f.can,
@@ -1271,7 +1271,7 @@ impl FansPage {
             let (_, y) = to_point(p, (20.0, v));
             c.line((p.x, y), (p.right(), y), grid, 1.0);
             let at = Rect::new(room.x + 4.0, y - 9.0, p.x - room.x - 14.0, 18.0);
-            c.text(&utf16(&format!("{v:.0} %")), &self.right, at, MUTED);
+            c.text(&utf16(&format!("{v:.0}%")), &self.right, at, MUTED);
         }
         for t in [20.0, 40.0, 60.0, 80.0, 100.0] {
             let (x, _) = to_point(p, (t, 0.0));
@@ -1286,7 +1286,7 @@ impl FansPage {
         if floor > 0 {
             let at = Rect::new(p.x + 8.0, p.bottom() - 20.0, 260.0, 18.0);
             c.text(
-                &utf16(&format!("Not below {floor} %")),
+                &utf16(&format!("Not below {floor}%")),
                 &self.label,
                 at,
                 FAINT,
@@ -1315,7 +1315,7 @@ impl FansPage {
             let (x, y) = to_point(p, (shown, curve.at(t)));
             c.line((x, p.y), (x, p.bottom()), TEXT.with_alpha(0.35), 1.0);
             c.fill_ellipse(x, y, 4.0, 4.0, TEXT);
-            let text = format!("{t:.0} °C: {:.0} %", curve.at(t));
+            let text = format!("{t:.0} °C: {:.0}%", curve.at(t));
             let left = (x - 60.0).clamp(p.x, p.right() - 120.0);
             let at = Rect::new(left, room.y + 3.0, 120.0, 18.0);
             c.text(&utf16(&text), &self.center, at, TEXT);
@@ -1334,7 +1334,7 @@ impl FansPage {
                 let (t, v) = curve.points()[i];
                 let text = match out {
                     true => "Let go to remove it".to_string(),
-                    false => format!("{t} °C: {v} %"),
+                    false => format!("{t} °C: {v}%"),
                 };
                 let above = if y - p.y < 34.0 { 12.0 } else { -30.0 };
                 let left = (x - 70.0).clamp(p.x, p.right() - 140.0);
@@ -1717,7 +1717,7 @@ mod tests {
         };
         assert_eq!(
             speed_text(&now(Some(1005), Some(45))),
-            "1,005 rpm \u{B7} 45 %"
+            "1,005 rpm \u{B7} 45%"
         );
         assert_eq!(speed_text(&now(None, None)), "No speed");
         assert!(speed_text(&now(Some(0), None)).starts_with("Standing still"));

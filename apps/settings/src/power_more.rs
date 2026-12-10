@@ -91,6 +91,7 @@ fn failed(what: &str, e: crow_win32::Error) -> Note {
 pub fn shown(v: u32, unit: &str) -> String {
     match unit {
         "Seconds" if v == 0 => "Never".into(),
+        "Seconds" if v == u32::MAX => "Without end".into(),
         "Seconds" if v.is_multiple_of(3600) => format!("{} h", v / 3600),
         "Seconds" if v.is_multiple_of(60) => format!("{} min", v / 60),
         "Seconds" => format!("{v} s"),
@@ -113,6 +114,9 @@ pub fn typed_value(s: &str, unit: &str) -> Option<u32> {
     let s = s.trim().trim_end_matches('%').trim().to_lowercase();
     if s == "never" || s == "no limit" {
         return Some(0);
+    }
+    if s == "without end" && unit == "Seconds" {
+        return Some(u32::MAX);
     }
     if unit != "Seconds" {
         // "200 ms" too.
@@ -543,18 +547,18 @@ impl More {
             ways.push("Modern Standby: asleep, but it goes on working a little (S0)");
         }
         if s.deep {
-            ways.push("deep sleep (S3)");
+            ways.push("Deep sleep (S3)");
         }
         if s.light {
-            ways.push("light sleep (S1)");
+            ways.push("Light sleep (S1)");
         }
         if self.can.hibernate {
-            ways.push("hibernation (S4)");
+            ways.push("Hibernation (S4)");
         }
         let ways = match ways.is_empty() {
             true if self.can.hibernates => "It can only hibernate, and that is off".into(),
             true => "It can't sleep, by what its firmware says".to_string(),
-            false => ways.join(", "),
+            false => ways.join("; "),
         };
         let mut rows = vec![Row::new('\u{E708}', "How this PC sleeps", ways)];
         if self.can.hibernates {
@@ -976,7 +980,7 @@ mod tests {
             assert_eq!(typed_value(&shown(v, unit), unit), Some(v), "{unit}");
         }
         // What is shown can be typed.
-        for v in [0, 60, 90, 600, 7200, 86_400] {
+        for v in [0, 60, 90, 600, 7200, 86_400, u32::MAX] {
             let text = shown(v, "Seconds");
             assert_eq!(typed_value(&text, "Seconds"), Some(v), "{text}");
         }

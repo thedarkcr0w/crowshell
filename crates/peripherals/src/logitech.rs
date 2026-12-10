@@ -1163,7 +1163,7 @@ fn facts(t: &mut Talk) -> Answer<Vec<Setting>> {
     let fact = |title: &str, v: String| setting("", title, "", Control::Fact(v));
     let mut out = Vec::new();
     if let Some(b) = lenient(battery_of(t))? {
-        let mut v = format!("{}{} %", if b.roughly { "about " } else { "" }, b.percent);
+        let mut v = format!("{}{}%", if b.roughly { "about " } else { "" }, b.percent);
         if b.charging {
             v.push_str(", charging");
         }

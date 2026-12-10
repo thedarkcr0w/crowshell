@@ -245,7 +245,7 @@ impl More {
         self.worker.then(move |r| {
             let end = elevate::ask(&args, |l| {
                 if let Some(n) = l.strip_prefix("% ") {
-                    r.send(Msg::Progress(format!("{doing} \u{B7} {n} %")));
+                    r.send(Msg::Progress(format!("{doing} \u{B7} {n}%")));
                 }
             });
             r.send(Msg::Done(match end {

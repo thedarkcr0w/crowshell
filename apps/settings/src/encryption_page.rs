@@ -97,7 +97,7 @@ fn text(s: &Seen) -> (String, Tone) {
     };
     let percent = s.more.as_ref().map_or(String::new(), |d| {
         let paused = if d.paused { ", stopped for now" } else { "" };
-        format!(": {} %{paused}", d.percent)
+        format!(": {}%{paused}", d.percent)
     });
     match p {
         Protection::On => {
@@ -594,6 +594,6 @@ mod tests {
         // What an administrator knows counts.
         let mut known = s(Some(Protection::Off));
         known.more = Drive::unpack("D 1 2 42 0 7 1 0");
-        assert_eq!(text(&known).0, "Being encrypted: 42 %");
+        assert_eq!(text(&known).0, "Being encrypted: 42%");
     }
 }

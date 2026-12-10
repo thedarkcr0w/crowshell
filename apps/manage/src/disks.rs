@@ -283,7 +283,7 @@ impl Disks {
                 if v.total > 0 {
                     let used = v.total.saturating_sub(v.free);
                     let pc = used as f64 * 100.0 / v.total as f64;
-                    p.fact("Used", format!("{} ({pc:.0} %)", kit::size(used)));
+                    p.fact("Used", format!("{} ({pc:.0}%)", kit::size(used)));
                     p.fact("Free", kit::size(v.free));
                 }
                 p.fact("Reached as", v.paths.join("\n"));
@@ -344,7 +344,7 @@ impl Disks {
             if let Some(n) = &d.health.nvme {
                 p.fact(
                     "Life used",
-                    format!("{} %, {} % of its spare blocks left", n.used, n.spare),
+                    format!("{}%, {}% of its spare blocks left", n.used, n.spare),
                 );
                 p.fact("Written so far", kit::size(n.written));
                 p.fact("Read so far", kit::size(n.read));

@@ -609,7 +609,7 @@ impl LightingPage {
                 };
                 let text = Rect::new(r.x, r.y - 28.0, r.w, 20.0);
                 c.text(&utf16(label), &self.st.label, text, MUTED);
-                c.text(&utf16(&format!("{v} %")), &self.st.value, text, TEXT);
+                c.text(&utf16(&format!("{v}%")), &self.st.value, text, TEXT);
                 c.fill_round_rect(r, 3.0, Color::rgba(255, 255, 255, 0.14));
                 let x = r.x + f32::from(v) / 100.0 * r.w;
                 let dim = scope == 0 && !self.config.on;

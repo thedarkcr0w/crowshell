@@ -372,7 +372,7 @@ impl TerminalPage {
                 "Background",
                 "How much of what is behind the window it covers",
             )
-            .slider(Slider::new(solid, format!("{} %", c.solid), SOLID)),
+            .slider(Slider::new(solid, format!("{}%", c.solid), SOLID)),
         );
         let cursors = Cursor::ALL.iter().enumerate().map(|(i, v)| {
             let label = match v {

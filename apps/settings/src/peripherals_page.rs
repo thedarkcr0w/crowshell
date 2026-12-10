@@ -109,7 +109,7 @@ fn name(i: &Info) -> String {
 fn battery_text(b: Battery) -> String {
     let about = if b.roughly { "about " } else { "" };
     let more = if b.charging { ", charging" } else { "" };
-    format!("Battery {about}{} %{more}", b.percent)
+    format!("Battery {about}{}%{more}", b.percent)
 }
 
 /// How a device is connected and how full it is, and how that reads.
@@ -1074,7 +1074,7 @@ mod tests {
         };
         assert_eq!(
             state(&i),
-            ("Wireless \u{00B7} Battery 12 %".into(), Tone::Warning)
+            ("Wireless \u{00B7} Battery 12%".into(), Tone::Warning)
         );
         i.off = true;
         assert!(state(&i).0.contains("switched off"));

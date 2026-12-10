@@ -940,7 +940,7 @@ impl Keys {
         };
         let mut rows = vec![Row::new('\u{E706}', "Brightness", "").slider(Slider::new(
             f32::from(b) / 100.0,
-            format!("{b} %"),
+            format!("{b}%"),
             bright,
         ))];
         if effect.is_some_and(|e| e.speed) {
@@ -1800,8 +1800,8 @@ impl KeyboardPage {
                 c.text(&utf16(&top.0), &self.legend, up, top.1);
                 c.text(&utf16(&text), &self.small, down, color);
             }
-            Some((text, color)) => c.text(&utf16(&text), &self.small, inside, color),
-            None => {
+            // Too small for both: which key it is matters more.
+            _ => {
                 let style = if p.button { &self.small } else { &self.legend };
                 c.text(&utf16(&top.0), style, inside, top.1);
             }

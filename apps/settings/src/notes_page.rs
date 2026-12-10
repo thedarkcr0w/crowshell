@@ -163,13 +163,13 @@ impl Source for NotesPage {
         let batteries = Row::new(
             '\u{E83F}',
             "When a battery gets empty",
-            "Of a mouse, keyboard, headset or controller: at 15 % and at 5 %",
+            "Of a mouse, keyboard, headset or controller: at 15% and at 5%",
         )
         .switched(s.battery_banners, BATTERIES);
         let space = Row::new(
             '\u{EDA2}',
             "When a drive is almost full",
-            "Once a day: less than 3 % free, or 1 GB where Windows is",
+            "Once a day: less than 3% free, or 1 GB where Windows is",
         )
         .switched(s.space_banners, SPACE);
         let first = vec![quiet, time.with(times), batteries, space];

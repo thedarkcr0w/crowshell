@@ -1068,7 +1068,7 @@ impl PlansPage {
         let lines = [
             ("Average clock", ghz(o.clock)),
             ("Fastest core", ghz(o.fastest)),
-            ("Of its base speed", o.speed.map(|v| format!("{v:.0} %"))),
+            ("Of its base speed", o.speed.map(|v| format!("{v:.0}%"))),
             ("Parked cores", parked),
             ("Package power", o.watts.map(|w| format!("{w:.0} W"))),
         ];

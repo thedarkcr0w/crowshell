@@ -172,7 +172,10 @@ fn state(t: &Thing, apps: &[Shown]) -> (String, Tone) {
         (Some(true), Some(a)) if matches!(a.app.last, Last::At(_)) => (
             format!("{}: {}", a.name, {
                 let (text, _) = last(a.app.last);
-                text.to_lowercase()
+                // "used it last today at 2:42 PM"
+                let mut c = text.chars();
+                let first = c.next().into_iter().flat_map(char::to_lowercase);
+                first.chain(c).collect::<String>()
             }),
             Tone::Plain,
         ),

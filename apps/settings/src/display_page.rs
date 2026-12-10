@@ -1001,16 +1001,16 @@ impl DisplayPage {
 
         // Resolution.
         let sizes = self.sizes();
-        let native = sizes.first().copied();
+        let best = o.recommended();
         let (w, h) = (o.current.width, o.current.height);
         let value = match aspect(w, h) {
             Some(a) => format!("{w} × {h}  ({a})"),
             None => format!("{w} × {h}"),
         };
-        let sub = if native == Some((w, h)) {
-            "The largest this display offers (recommended)".to_string()
+        let sub = if best == Some((w, h)) {
+            "The one this display is made for (recommended)".to_string()
         } else {
-            match native {
+            match best {
                 Some((nw, nh)) => format!("Recommended: {nw} × {nh}"),
                 None => String::new(),
             }
@@ -1090,7 +1090,7 @@ impl DisplayPage {
         self.row_text(
             c,
             l.scale_row,
-            &format!("Scale: {} %", o.scale),
+            &format!("Scale: {}%", o.scale),
             "Windows lets only its own Settings change it; the size of text can be changed here",
             b.x,
         );
