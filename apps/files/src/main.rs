@@ -2584,7 +2584,7 @@ impl Model {
             p.draw(c, &self.renderer, self.pick_area(size), hover);
         }
         if let Some(a) = &self.analysis {
-            a.draw(c, self.analysis_area(size));
+            a.draw(c, &self.renderer, self.analysis_area(size));
             self.draw_status(c, size);
             return;
         }
