@@ -5353,8 +5353,11 @@ const CRASH_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 /// taskbar back instead of looping.
 const MAX_CRASHES: usize = 3;
 
-/// Exit code of a dock that could not run. Not 1, which says that another dock is there.
+/// Exit code of a dock that could not run.
 const FAILED: u8 = 3;
+/// Exit code of a dock that found another one there. Not 1, which is what a program ends with
+/// that Tasks or Task Manager ends: the dock is to come back then.
+const THERE_ALREADY: u8 = 5;
 /// Exit code of a dock that Windows told that the user signs out.
 const SIGNED_OUT: u8 = 4;
 /// Between attempts to start a dock that keeps crashing, when there is nothing to fall back on.
@@ -5363,7 +5366,7 @@ const LAST_RESORT: std::time::Duration = std::time::Duration::from_secs(30);
 /// What the supervisor does after the dock exits.
 #[derive(Debug, PartialEq, Eq)]
 enum AfterExit {
-    /// The user quit (0), or another dock is already running (1): stop.
+    /// The user quit (0), or another dock is already running ([`THERE_ALREADY`]): stop.
     Stop,
     Restart,
     /// Windows ended it, as the user signs out, and will end the supervisor, too; should that
@@ -5384,7 +5387,7 @@ fn after_exit(
     /// What programs end with that Windows ends then (`DBG_TERMINATE_PROCESS`), or that can't
     /// begin any more (`STATUS_DLL_INIT_FAILED_LOGOFF`).
     const BY_WINDOWS: [u32; 2] = [0x4001_0004, 0xC000_026B];
-    if matches!(code, Some(0 | 1)) {
+    if code.is_some_and(|c| c == 0 || c == i32::from(THERE_ALREADY)) {
         return AfterExit::Stop;
     }
     let ended = |c: i32| c == i32::from(SIGNED_OUT) || BY_WINDOWS.contains(&(c as u32));
@@ -5794,7 +5797,7 @@ fn main() -> ExitCode {
         } => {
             if Hwnd::find_by_class(CLASS).is_some() {
                 eprintln!("CrowShell dock is already running");
-                return ExitCode::from(1);
+                return ExitCode::from(THERE_ALREADY);
             }
             if stock_taskbar::repair() {
                 eprintln!("restored the stock taskbar left hidden by a previous run");
@@ -6653,7 +6656,10 @@ mod tests {
         assert_eq!(quit, AfterExit::Stop);
         assert!(crashes.is_empty());
         assert_eq!(after_exit(Some(0), &mut crashes, t0), AfterExit::Stop);
-        assert_eq!(after_exit(Some(1), &mut crashes, t0), AfterExit::Stop);
+        assert_eq!(after_exit(Some(5), &mut crashes, t0), AfterExit::Stop);
+        // Ended in Tasks.
+        let mut ended = std::collections::VecDeque::new();
+        assert_eq!(after_exit(Some(1), &mut ended, t0), AfterExit::Restart);
         // 0xC0000409 (abort) reads as a negative code.
         assert_eq!(
             after_exit(Some(-1073740791), &mut crashes, t0),
@@ -6666,7 +6672,7 @@ mod tests {
         let mut crashes = std::collections::VecDeque::new();
         for i in 0..10u64 {
             let t = t0 + Duration::from_secs(i * 200);
-            assert_eq!(after_exit(Some(5), &mut crashes, t), AfterExit::Restart);
+            assert_eq!(after_exit(Some(3), &mut crashes, t), AfterExit::Restart);
         }
     }
 
