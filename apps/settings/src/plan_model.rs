@@ -766,6 +766,16 @@ pub fn file_name(name: &str) -> String {
     }
 }
 
+/// A file of this name in `dir` that isn't there yet: numbered, when there is one already.
+pub fn free_file(dir: &Path, name: &str) -> PathBuf {
+    let stem = name.strip_suffix(".pow").unwrap_or(name);
+    let mut all = (1..).map(|n| match n {
+        1 => dir.join(format!("{stem}.pow")),
+        n => dir.join(format!("{stem} ({n}).pow")),
+    });
+    all.find(|f| !f.exists()).unwrap_or_default()
+}
+
 impl Power for Windows {
     fn plans(&self) -> Vec<Plan> {
         power::plans()
@@ -1126,5 +1136,16 @@ mod tests {
         assert!(plain(&item(CPU, 77, "x", 0, 0, false)).is_none());
         assert_eq!(file_name("a/b: c."), "ab c.pow");
         assert_eq!(file_name("?"), "Power plan.pow");
+        // A copy takes no other one's place.
+        let dir = std::env::temp_dir().join(format!("crow-plans-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let free = || {
+            let f = free_file(&dir, "Mine.pow");
+            std::fs::write(&f, "").unwrap();
+            f.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        let names = [free(), free(), free()];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, ["Mine.pow", "Mine (2).pow", "Mine (3).pow"]);
     }
 }
