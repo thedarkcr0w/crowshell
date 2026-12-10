@@ -133,6 +133,7 @@ pub fn pins() -> Vec<Pin> {
         ("crowshell-notepad.exe", "Notepad"),
         ("crowshell-calc.exe", "Calculator"),
         ("crowshell-photos.exe", "Photos"),
+        ("crowshell-player.exe", "Player"),
         ("crowshell-tasks.exe", "Tasks"),
     ]
     .iter()

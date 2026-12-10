@@ -720,7 +720,7 @@ impl DisplayPage {
             let sel = i == self.selected;
             let hov = hover == Some(Hit::Select(i));
             let fill = if sel {
-                Color::rgba(10, 132, 255, 0.30)
+                ACCENT.with_alpha(0.30)
             } else if hov {
                 Color::rgba(255, 255, 255, 0.16)
             } else {
@@ -915,7 +915,7 @@ impl DisplayPage {
                 if hover == Some(Hit::MakePrimary) {
                     ACCENT
                 } else {
-                    Color::rgba(10, 132, 255, 0.75)
+                    ACCENT.with_alpha(0.75)
                 },
             );
             c.text(
@@ -992,7 +992,7 @@ impl DisplayPage {
                 if hover == Some(Hit::Keep) {
                     ACCENT
                 } else {
-                    Color::rgba(10, 132, 255, 0.85)
+                    ACCENT.with_alpha(0.85)
                 },
             );
             c.text(&utf16("Keep changes"), &self.st.button, keep, TEXT);

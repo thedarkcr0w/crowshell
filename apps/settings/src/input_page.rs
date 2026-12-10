@@ -18,7 +18,7 @@ const HEAD: f32 = 36.0;
 const SLIDER_W: f32 = 260.0;
 
 pub const LINKS: [(&str, Act); 3] = [
-    ("More about the mouse", Act::Panel("main.cpl")),
+    ("Mouse pointers", Act::Go(crate::SEC_POINTERS)),
     ("Cursor blinking", Act::Panel("main.cpl,@1")),
     ("Keyboard layouts", Act::Go(crate::SEC_REGION)),
 ];

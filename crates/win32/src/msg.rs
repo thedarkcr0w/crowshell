@@ -1,7 +1,8 @@
 //! Window messages and the thread message loop.
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PostQuitMessage, TranslateMessage,
+    DispatchMessageW, GetMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, TranslateMessage,
+    WM_QUIT, WaitMessage,
 };
 
 pub use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -25,8 +26,8 @@ pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMECHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP,
 };
 pub use windows::Win32::UI::WindowsAndMessaging::{
-    WM_CAPTURECHANGED, WM_DEVICECHANGE, WM_DROPFILES, WM_ENDSESSION, WM_GETMINMAXINFO, WM_KEYUP,
-    WM_MBUTTONDOWN, WM_SETCURSOR,
+    WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_DEVICECHANGE, WM_DROPFILES, WM_ENDSESSION,
+    WM_GETMINMAXINFO, WM_KEYUP, WM_MBUTTONDOWN, WM_SETCURSOR,
 };
 pub use windows::Win32::UI::WindowsAndMessaging::{
     WM_KILLFOCUS, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
@@ -49,6 +50,8 @@ pub const SIZE_MINIMIZED: usize = 1;
 pub const SC_MINIMIZE: usize = 0xF020;
 pub const SC_MAXIMIZE: usize = 0xF030;
 pub const SC_RESTORE: usize = 0xF120;
+/// Windows wants to start the screen saver.
+pub const SC_SCREENSAVE: usize = 0xF140;
 
 /// `WM_SYSCOMMAND` command that opens the Start menu when passed to `DefWindowProcW`
 /// (Microsoft Learn: `WM_SYSCOMMAND`, `SC_TASKLIST`).
@@ -180,6 +183,31 @@ pub fn run_message_loop() -> i32 {
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// Handles the messages that wait now, for what draws all the time (a screen saver) and has
+/// its own loop. `Some` when the loop is to end, with the exit code.
+pub fn handle_waiting() -> Option<i32> {
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: `msg` outlives the calls and was filled when it is dispatched.
+        unsafe {
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                return None;
+            }
+            if msg.message == WM_QUIT {
+                return Some(msg.wParam.0 as i32);
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Waits until there is a message to handle.
+pub fn wait() {
+    // SAFETY: no arguments.
+    let _ = unsafe { WaitMessage() };
 }
 
 /// Ends the current thread's message loop.

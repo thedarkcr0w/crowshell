@@ -135,7 +135,7 @@ impl Gadget for Bin {
         let whole = Rect::new(0.0, 0.0, W, H);
         card(c, whole, 14.0);
         if self.target {
-            c.fill_round_rect(whole, 14.0, Color::rgba(10, 132, 255, 0.35));
+            c.fill_round_rect(whole, 14.0, crow_theme::ACCENT.with_alpha(0.35));
         }
         let icon = Rect::new((W - 56.0) / 2.0, 10.0, 56.0, 56.0);
         match &self.icon {

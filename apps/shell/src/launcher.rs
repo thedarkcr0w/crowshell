@@ -360,6 +360,30 @@ pub const PAGES: &[(&str, &str, char, &str)] = &[
         "crowshell:crowshell-settings.exe aero-glass",
     ),
     (
+        "Themes",
+        "theme look wallpaper sounds aero luna",
+        '\u{E771}',
+        "crowshell:crowshell-settings.exe themes",
+    ),
+    (
+        "Screen saver",
+        "screensaver lock idle",
+        '\u{E7F4}',
+        "crowshell:crowshell-settings.exe screensaver",
+    ),
+    (
+        "Sounds",
+        "sound scheme chime events",
+        '\u{E767}',
+        "crowshell:crowshell-settings.exe sounds",
+    ),
+    (
+        "Mouse pointers",
+        "cursor scheme size color",
+        '\u{E962}',
+        "crowshell:crowshell-settings.exe mouse-pointers",
+    ),
+    (
         "Gadgets",
         "desktop gadgets widgets clock sticky notes calendar cpu meter crowshell",
         '\u{ECAA}',

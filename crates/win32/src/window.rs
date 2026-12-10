@@ -28,8 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, RegisterClassExW,
     SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCREATE,
-    WM_NCDESTROY, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_NCDESTROY, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -182,6 +183,9 @@ pub enum WindowKind {
     /// above the desktop's icons and below every other window ([`Win::set_layer`]).
     /// Never takes focus unless `focus`. Created hidden.
     Gadget { focus: bool },
+    /// A part of another window, which may be another program's (a screen saver's preview):
+    /// it moves, shows and goes with it. Created hidden, at its top left.
+    Child { parent: Hwnd },
 }
 
 /// Where a gadget's window is among the others.
@@ -279,6 +283,7 @@ impl Window {
             WindowKind::Popup => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST),
             WindowKind::Desktop => (WS_POPUP, WS_EX_TOOLWINDOW),
             WindowKind::DesktopIcons => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
+            WindowKind::Child { .. } => (WS_CHILD, WINDOW_EX_STYLE(0)),
             WindowKind::Gadget { focus: true } => (WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED),
             WindowKind::Gadget { focus: false } => (
                 WS_POPUP,
@@ -322,7 +327,10 @@ impl Window {
                 y,
                 w,
                 h,
-                None,
+                match opts.kind {
+                    WindowKind::Child { parent } => Some(parent.raw()),
+                    _ => None,
+                },
                 None,
                 Some(class.hinstance),
                 Some(state as *const core::ffi::c_void),
@@ -843,6 +851,23 @@ impl Win {
     /// Files can be dropped on the window from now on; they arrive as `WM_DROPFILES`
     /// ([`Msg::dropped_files`]).
     /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-dragacceptfiles>
+    /// Hides the window.
+    pub fn hide(self) {
+        // SAFETY: valid owned window; the return value is the previous visibility state.
+        let _ = unsafe { ShowWindow(self.0.raw(), SW_HIDE) };
+    }
+
+    /// Its parts that are windows of their own ([`WindowKind::Child`]) are left out when it
+    /// is drawn.
+    pub fn clip_children(self) {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, WS_CLIPCHILDREN};
+        // SAFETY: our own live window; one style bit is added.
+        unsafe {
+            let style = GetWindowLongPtrW(self.0.raw(), GWL_STYLE);
+            SetWindowLongPtrW(self.0.raw(), GWL_STYLE, style | WS_CLIPCHILDREN.0 as isize);
+        }
+    }
+
     pub fn accept_files(self) {
         // SAFETY: a plain call on our own window.
         unsafe { windows::Win32::UI::Shell::DragAcceptFiles(self.0.raw(), true) };

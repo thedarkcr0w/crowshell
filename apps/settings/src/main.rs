@@ -16,6 +16,8 @@
 //!   Windows' own default beside it (never written).
 //! - **Sound**: output and input devices (default, for calls, format) and the apps playing,
 //!   each with a level slider and mute.
+//! - **Sounds**: the sound of each of Windows' events, sound schemes, and the sounds the
+//!   dock plays (signing in, notifications).
 //! - **Notifications**: do not disturb, how long banners stay, which apps show them.
 //! - **Mouse & keyboard**: primary button, pointer speed, enhance pointer precision, wheel
 //!   scrolling, scrolling inactive windows, double-click speed, key repeat delay and rate.
@@ -71,6 +73,7 @@ mod account_page;
 mod apps_page;
 mod background_page;
 mod bluetooth_page;
+mod chimes;
 mod defaults_page;
 mod display_page;
 mod dock_page;
@@ -84,15 +87,22 @@ mod network_page;
 mod notes_page;
 mod page;
 mod personal_page;
+mod pointer_art;
+mod pointers_page;
 mod power_page;
 mod printers_page;
 mod privacy_page;
 mod region_page;
+mod saver_page;
 mod search;
 mod sound_page;
+mod sounds_page;
 mod startup_page;
 mod storage_page;
 mod system;
+mod themes;
+mod themes_page;
+mod tiles;
 mod time_page;
 mod update_page;
 mod vpn_page;
@@ -126,7 +136,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 29] = [
+const SECTIONS: [(char, &str); 33] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -134,8 +144,10 @@ const SECTIONS: [(char, &str); 29] = [
     ('\u{E7B5}', "Startup apps"),
     ('\u{E7AC}', "Default apps"),
     ('\u{E767}', "Sound"),
+    ('\u{E8D6}', "Sounds"),
     ('\u{EA8F}', "Notifications"),
     ('\u{E962}', "Mouse & keyboard"),
+    ('\u{E8B0}', "Mouse pointers"),
     ('\u{E702}', "Bluetooth & devices"),
     ('\u{E749}', "Printers"),
     ('\u{E701}', "Wi-Fi"),
@@ -144,6 +156,8 @@ const SECTIONS: [(char, &str); 29] = [
     ('\u{E945}', "Power"),
     ('\u{EDA2}', "Storage"),
     ('\u{E771}', "Personalization"),
+    ('\u{E790}', "Themes"),
+    ('\u{E708}', "Screen saver"),
     ('\u{EA80}', "Lighting"),
     ('\u{E81E}', "Aero-glass"),
     ('\u{E8D2}', "Fonts"),
@@ -165,28 +179,32 @@ const SEC_APPS: usize = 3;
 const SEC_STARTUP: usize = 4;
 const SEC_DEFAULTS: usize = 5;
 const SEC_SOUND: usize = 6;
-const SEC_NOTES: usize = 7;
-const SEC_INPUT: usize = 8;
-const SEC_BLUETOOTH: usize = 9;
-const SEC_PRINTERS: usize = 10;
-const SEC_WIFI: usize = 11;
-const SEC_NETWORK: usize = 12;
-const SEC_VPN: usize = 13;
-const SEC_POWER: usize = 14;
-const SEC_STORAGE: usize = 15;
-const SEC_PERSONAL: usize = 16;
-const SEC_LIGHTING: usize = 17;
-const SEC_GLASS: usize = 18;
-const SEC_FONTS: usize = 19;
-const SEC_ACCESS: usize = 20;
-const SEC_ACCOUNT: usize = 21;
-const SEC_TIME: usize = 22;
-const SEC_REGION: usize = 23;
-const SEC_PRIVACY: usize = 24;
-const SEC_UPDATE: usize = 25;
-const SEC_BACKGROUND: usize = 26;
-const SEC_DOCK: usize = 27;
-const SEC_ABOUT: usize = 28;
+const SEC_SOUNDS: usize = 7;
+const SEC_NOTES: usize = 8;
+const SEC_INPUT: usize = 9;
+const SEC_POINTERS: usize = 10;
+const SEC_BLUETOOTH: usize = 11;
+const SEC_PRINTERS: usize = 12;
+const SEC_WIFI: usize = 13;
+const SEC_NETWORK: usize = 14;
+const SEC_VPN: usize = 15;
+const SEC_POWER: usize = 16;
+const SEC_STORAGE: usize = 17;
+const SEC_PERSONAL: usize = 18;
+const SEC_THEMES: usize = 19;
+const SEC_SAVER: usize = 20;
+const SEC_LIGHTING: usize = 21;
+const SEC_GLASS: usize = 22;
+const SEC_FONTS: usize = 23;
+const SEC_ACCESS: usize = 24;
+const SEC_ACCOUNT: usize = 25;
+const SEC_TIME: usize = 26;
+const SEC_REGION: usize = 27;
+const SEC_PRIVACY: usize = 28;
+const SEC_UPDATE: usize = 29;
+const SEC_BACKGROUND: usize = 30;
+const SEC_DOCK: usize = 31;
+const SEC_ABOUT: usize = 32;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -400,11 +418,15 @@ impl Model {
         fn list<S: page::Source + 'static>(r: &Renderer, s: S) -> Option<Box<dyn page::Page>> {
             Some(Box::new(page::ListPage::new(r, s).ok()?))
         }
+        fn tiled<S: tiles::Tiled + 'static>(r: &Renderer, s: S) -> Option<Box<dyn page::Page>> {
+            Some(Box::new(tiles::TiledPage::new(r, s).ok()?))
+        }
         let (r, win) = (&self.renderer, self.win);
         match section {
             SEC_NIGHT => list(r, lists::Night),
             SEC_STARTUP => list(r, startup_page::StartupPage::new(win)),
             SEC_DEFAULTS => list(r, defaults_page::DefaultsPage::new()),
+            SEC_SOUNDS => list(r, sounds_page::SoundsPage::new(win)),
             SEC_NOTES => list(r, notes_page::NotesPage::new(win)),
             SEC_BLUETOOTH => list(r, bluetooth_page::BluetoothPage::new(win)),
             SEC_PRINTERS => list(r, printers_page::Printers::default()),
@@ -412,6 +434,9 @@ impl Model {
             SEC_NETWORK => list(r, network_page::NetworkPage::new(win)),
             SEC_VPN => list(r, vpn_page::VpnPage::new(win)),
             SEC_POWER => list(r, power_page::PowerPage::new()),
+            SEC_POINTERS => tiled(r, pointers_page::PointersPage::new(r, win)),
+            SEC_THEMES => tiled(r, themes_page::ThemesPage::new(win)),
+            SEC_SAVER => tiled(r, saver_page::SaverPage::new(win)),
             SEC_GLASS => Some(Box::new(glass_page::GlassPage::new(r).ok()?)),
             SEC_LIGHTING => Some(Box::new(lighting_page::LightingPage::new(r).ok()?)),
             SEC_FONTS => Some(Box::new(fonts_page::FontsPage::new(r).ok()?)),
@@ -1897,6 +1922,10 @@ mod tests {
             "date",
             "default-apps",
             "dock",
+            "screensaver",
+            "sounds",
+            "mouse-pointers",
+            "themes",
             "fonts",
             "language",
             "network",

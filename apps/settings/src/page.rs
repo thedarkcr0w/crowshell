@@ -230,6 +230,16 @@ pub struct Button {
     pub on: bool,
     pub id: usize,
     pub tone: Tone,
+    /// A color to choose: the button is a spot of it.
+    pub spot: Option<Color>,
+}
+
+/// A color to choose.
+pub fn spot(color: Color, on: bool, id: usize) -> Button {
+    Button {
+        spot: Some(color),
+        ..choice("", on, id)
+    }
 }
 
 pub fn button(label: impl Into<String>, id: usize) -> Button {
@@ -243,6 +253,7 @@ pub fn choice(label: impl Into<String>, on: bool, id: usize) -> Button {
         on,
         id,
         tone: Tone::Plain,
+        spot: None,
     }
 }
 
@@ -572,6 +583,11 @@ pub struct ListPage<S> {
 }
 
 fn icon(r: &Renderer, file: &str) -> Option<Image> {
+    let kind = file.to_lowercase();
+    if kind.ends_with(".cur") || kind.ends_with(".ani") {
+        let pointer = crow_win32::pointers::load(file, 32)?;
+        return r.image_from_icon(&pointer).ok();
+    }
     let b = crow_win32::files::icon(file, 48)?;
     let p = Pixels {
         width: b.width,
@@ -612,7 +628,10 @@ impl<S: Source> ListPage<S> {
         let rows = self.groups.iter().flat_map(|g| &g.rows);
         self.widths = rows
             .flat_map(|r| &r.buttons)
-            .map(|b| (self.measure.measure(&utf16(&b.label), &self.button) + 28.0).ceil())
+            .map(|b| match b.spot {
+                Some(_) => BUTTON_H - 4.0,
+                None => (self.measure.measure(&utf16(&b.label), &self.button) + 28.0).ceil(),
+            })
             .collect();
     }
 
@@ -711,6 +730,14 @@ impl<S: Source> ListPage<S> {
                     c.fill_round_rect(r, 11.0, if on { ACCENT } else { off });
                     let kx = if on { r.right() - 11.0 } else { r.x + 11.0 };
                     c.fill_ellipse(kx, r.y + 11.0, 8.0, 8.0, TEXT);
+                }
+                Part::Button(b) if b.spot.is_some() => {
+                    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                    if b.on || hover == Some(b.id) {
+                        let a = if b.on { 1.0 } else { 0.45 };
+                        c.stroke_ellipse(x, y, 14.0, 14.0, TEXT.with_alpha(a), 2.0);
+                    }
+                    c.fill_ellipse(x, y, 10.5, 10.5, b.spot.unwrap_or(TEXT));
                 }
                 Part::Button(b) => {
                     let over = hover == Some(b.id);

@@ -479,7 +479,7 @@ impl StoragePage {
         for (r, (k, glyph, title, sub)) in self.kind_rows(area).iter().zip(KINDS) {
             c.fill_round_rect(*r, 12.0, CARD);
             let g = Rect::new(r.x + 14.0, r.y + 14.0, 36.0, 36.0);
-            c.fill_round_rect(g, 10.0, Color::rgba(10, 132, 255, 0.18));
+            c.fill_round_rect(g, 10.0, ACCENT.with_alpha(0.18));
             c.text(&utf16(&glyph.to_string()), &self.st.glyph, g, ACCENT);
             let b = Self::button(*r);
             let vr = Rect::new(b.x - 140.0, r.y, 128.0, r.h);

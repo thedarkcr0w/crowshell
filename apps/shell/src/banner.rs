@@ -154,6 +154,9 @@ impl Banner {
         self.appear.begin(win, Default::default());
         self.render(win);
         win.set_visible(true);
+        if crow_config::Settings::load().sound_notify {
+            crow_win32::soundscheme::play_event(crow_win32::soundscheme::NOTIFICATION);
+        }
         self.start_clock(win);
     }
 
