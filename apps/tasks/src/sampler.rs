@@ -133,6 +133,26 @@ pub struct Sampler {
     pub last_cost_ms: f32,
 }
 
+/// What programs (key, path, file name) are called, a few at a time when there are many.
+fn names(programs: Vec<(String, (&str, &str))>) -> Vec<(String, About)> {
+    let one = |(key, (path, exe)): &(String, (&str, &str))| {
+        let (name, company) = crow_win32::process::file_names(path);
+        let plain = || exe.trim_end_matches(".exe").to_string();
+        (key.clone(), (name.unwrap_or_else(plain), company))
+    };
+    if programs.len() < 8 {
+        return programs.iter().map(one).collect();
+    }
+    std::thread::scope(|s| {
+        let parts = programs.chunks(programs.len().div_ceil(4));
+        let threads: Vec<_> = parts
+            .map(|part| s.spawn(move || part.iter().map(one).collect::<Vec<_>>()))
+            .collect();
+        let done = threads.into_iter().filter_map(|t| t.join().ok());
+        done.flatten().collect()
+    })
+}
+
 impl Sampler {
     pub fn new() -> Self {
         Self {
@@ -178,6 +198,7 @@ impl Sampler {
         self.denied_pids.retain(|p| live.contains(p));
         self.infos.retain(|p, _| live.contains(p));
         self.users.retain(|p, _| live.contains(p));
+        let mut new = Vec::new();
         for e in &self.entries {
             // System Idle Process: the idle part of the CPU card.
             if e.pid == 0 || self.tracked.contains_key(&e.pid) || self.denied_pids.contains(&e.pid)
@@ -189,16 +210,23 @@ impl Sampler {
                 continue;
             };
             let path = proc.image_path();
-            let about = path.as_ref().map(|p| {
-                self.programs
-                    .entry(p.to_lowercase())
-                    .or_insert_with(|| {
-                        let (name, company) = crow_win32::process::file_names(p);
-                        let plain = || e.exe.trim_end_matches(".exe").to_string();
-                        (name.unwrap_or_else(plain), company)
-                    })
-                    .clone()
-            });
+            new.push((e, proc, path));
+        }
+        // What their programs are called, read from the files: at first a hundred of them.
+        let mut unknown: HashMap<String, (&str, &str)> = HashMap::new();
+        for (e, _, path) in &new {
+            if let Some(p) = path {
+                let key = p.to_lowercase();
+                if !self.programs.contains_key(&key) {
+                    unknown.insert(key, (p, &e.exe));
+                }
+            }
+        }
+        self.programs.extend(names(unknown.into_iter().collect()));
+        for (e, proc, path) in new {
+            let about = path
+                .as_ref()
+                .and_then(|p| self.programs.get(&p.to_lowercase()).cloned());
             self.infos
                 .insert(e.pid, Rc::new(Info::new(&e.exe, path, about)));
             let cpu = proc.times().map_or(0, |(_, c)| c);
