@@ -209,9 +209,37 @@ fn gz(file: &Path) -> Option<(String, u64, Option<u64>)> {
     Some((stem, u64::from(u32::from_le_bytes(n)), t))
 }
 
-/// Reads the beginning of such a file: when what is in it was changed (0: it doesn't say).
+/// Unpacks such a file, which may be of several parts, one after the other.
+fn gunzip(f: &mut File, out: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let damaged = || std::io::Error::new(std::io::ErrorKind::InvalidData, "The archive is damaged");
+    gz_head(f).ok_or_else(damaged)?;
+    loop {
+        let (mut crc, mut n) = (0, 0u64);
+        let (_, left) = inflate::inflate_some(f, &mut |p| {
+            crc = zip::crc32(crc, p);
+            n += p.len() as u64;
+            out(p)
+        })?;
+        f.seek(SeekFrom::Current(-(left as i64)))?;
+        // What it should have been.
+        let mut end = [0; 8];
+        f.read_exact(&mut end).map_err(|_| damaged())?;
+        let [a, b, c, d, rest @ ..] = end;
+        if u32::from_le_bytes([a, b, c, d]) != crc || u32::from_le_bytes(rest) != n as u32 {
+            return Err(damaged());
+        }
+        if gz_head(f).is_none() {
+            return Ok(());
+        }
+    }
+}
+
+/// Reads the beginning of such a file, or of a part of one: when what is in it was changed
+/// (0: it doesn't say).
 fn gz_head(f: &mut File) -> Option<u64> {
     use std::io::{Read, Seek, SeekFrom};
+    let start = f.stream_position().ok()?;
     let mut b = vec![0; 64 << 10];
     let n = f.read(&mut b).ok()?;
     b.truncate(n);
@@ -231,7 +259,7 @@ fn gz_head(f: &mut File) -> Option<u64> {
     if b[3] & 2 != 0 {
         at += 2;
     }
-    f.seek(SeekFrom::Start(at as u64)).ok()?;
+    f.seek(SeekFrom::Start(start + at as u64)).ok()?;
     Some(match t {
         0 => 0,
         t => (t + 11_644_473_600) * 10_000_000,
@@ -398,7 +426,8 @@ impl Index {
     pub fn amount(&self, want: &[String]) -> (u64, u64) {
         self.wanted(want)
             .filter(|i| !i.is_dir)
-            .fold((0, 0), |(n, b), i| (n + 1, b + i.size))
+            // (It may say anything.)
+            .fold((0, 0u64), |(n, b), i| (n + 1, b.saturating_add(i.size)))
     }
 
     /// Whether what is asked for needs a password.
@@ -439,14 +468,14 @@ impl Index {
     ) -> Result<u64, Fail> {
         let mut f = File::open(long(&self.file))?;
         let mut left = 0;
+        let mut names = Names::default();
         for i in self.wanted(want) {
             let Some(rest) = below(&i.path, base) else {
                 continue;
             };
             let r = &d.all[i.at];
-            let path = to.join(rest);
             if i.is_dir {
-                std::fs::create_dir_all(&path)?;
+                std::fs::create_dir_all(to.join(rest))?;
                 continue;
             }
             if r.is_link() {
@@ -454,7 +483,7 @@ impl Index {
                 continue;
             }
             let shown = Path::new(&i.path);
-            let mut out = Out::new(&path, i.modified)?;
+            let mut out = Out::new(&to.join(names.take(rest)), i.modified)?;
             let went = zip::unpack(&mut f, d, r, password, &mut |p| {
                 out.write_all(p)?;
                 match on(p.len() as u64, shown) {
@@ -474,10 +503,9 @@ impl Index {
     fn unpack_gz(&self, to: &Path, on: &mut On<'_>) -> Result<u64, Fail> {
         let mut f = File::open(long(&self.file))?;
         let damaged = || Fail::Other("The archive is damaged".into());
-        gz_head(&mut f).ok_or_else(damaged)?;
         let i = self.items.first().ok_or_else(damaged)?;
         let mut out = Out::new(&to.join(&i.path), i.modified)?;
-        inflate::inflate(&mut f, &mut |p| {
+        gunzip(&mut f, &mut |p| {
             out.write_all(p)?;
             match on(p.len() as u64, Path::new(&i.path)) {
                 true => Ok(()),
@@ -498,6 +526,7 @@ impl Index {
         let now = std::cell::RefCell::new(PathBuf::new());
         let mut left = 0;
         let mut found = want.is_empty();
+        let mut names = Names::default();
         // What is the same as a file before it is copied from there, at the end.
         let mut same = Vec::new();
         let mut each = |h: &tar::Head| -> Result<tar::Go<'static>, Fail> {
@@ -518,7 +547,7 @@ impl Index {
                 tar::What::Folder => std::fs::create_dir_all(&place)?,
                 tar::What::File => {
                     // Two may have become one, where their names got lost.
-                    let mut place = place;
+                    let mut place = to.join(names.take(rest));
                     let mut n = 2;
                     while h.name.contains('?') && place.exists() {
                         let name = crate::fileops::file_name(Path::new(rest));
@@ -567,6 +596,12 @@ impl Index {
         let Kind::Zip(d) = &self.kind else {
             return Err(Fail::Other("Only ZIP files can be changed".into()));
         };
+        if !d.whole {
+            // What can't be read of it would be lost.
+            return Err(Fail::Other(
+                "The archive is damaged: it is left as it is".into(),
+            ));
+        }
         let mut f = File::open(long(&self.file))?;
         let mut w = zip::Writer::new(to);
         let known: HashMap<usize, &Item> = self.items.iter().map(|i| (i.at, i)).collect();
@@ -613,6 +648,9 @@ fn pack_one(w: &mut zip::Writer, path: &Path, name: &str, on: &mut On<'_>) -> Re
     let m = std::fs::symlink_metadata(long(path)).map_err(named)?;
     if m.is_symlink() {
         return Ok(()); // not followed
+    }
+    if name.ends_with(crate::transfer::PART) {
+        return Ok(()); // not whole yet: it may be this very archive, which would never end
     }
     if !m.is_dir() {
         let went = w.file(path, name, on);
@@ -680,6 +718,33 @@ pub fn is_in(path: &str, of: &str) -> bool {
 
 fn is_wanted(path: &str, want: &[String]) -> bool {
     want.is_empty() || want.iter().any(|w| is_in(path, w))
+}
+
+/// The second, third ... file of a name: "sub\a (2).txt". (Pure; unit tested.)
+pub fn numbered(path: &str, n: u64) -> String {
+    let name = path.rfind('\\').map_or(0, |i| i + 1);
+    let dot = path[name..].rfind('.').filter(|i| *i > 0);
+    let (stem, ext) = path.split_at(dot.map_or(path.len(), |i| name + i));
+    format!("{stem} ({n}){ext}")
+}
+
+/// Names files are unpacked under. Two that differ only in capitals are two in an archive, and
+/// one to Windows: the second gets another. (The very same one again takes the place of the
+/// first: so files are added to some kinds of archives once more.)
+#[derive(Default)]
+struct Names(HashMap<String, String>);
+
+impl Names {
+    fn take(&mut self, path: &str) -> String {
+        let mut own = path.to_string();
+        let mut n = 1;
+        while self.0.get(&own.to_lowercase()).is_some_and(|p| p != path) {
+            n += 1;
+            own = numbered(path, n);
+        }
+        self.0.insert(own.to_lowercase(), path.into());
+        own
+    }
 }
 
 /// A file being unpacked: it has its time when it is closed.
@@ -1023,5 +1088,63 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         i.unpack(&[], "", &out, None, &mut |_, _| true).unwrap();
         assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hello");
+        // Two of them, one after the other, are one.
+        let one = std::fs::read(&f).unwrap();
+        std::fs::write(&f, [&one[..], &one[..], &[0; 30]].concat()).unwrap();
+        let i = Index::read(&f).unwrap();
+        i.unpack(&[], "", &out, None, &mut |_, _| true).unwrap();
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hellohello");
+        // A damaged one says so.
+        let mut bad = one.clone();
+        let at = bad.len() - 8;
+        bad[at] ^= 1;
+        std::fs::write(&f, bad).unwrap();
+        let i = Index::read(&f).unwrap();
+        assert!(i.unpack(&[], "", &out, None, &mut |_, _| true).is_err());
+    }
+
+    /// Two names that are one to Windows, and things the size of which is not to be believed.
+    #[test]
+    fn nothing_in_an_archive_is_lost_or_believed() {
+        let t = Temp::new("odd");
+        for (n, s) in [("a", "one"), ("b", "two"), ("c", "three")] {
+            std::fs::write(t.0.join(n), s).unwrap();
+        }
+        let zip = t.0.join("x.zip");
+        let of = |n: &str, name: &str| (t.0.join(n), name.to_string());
+        let add = [of("a", r"d\Read.me"), of("b", r"d\read.ME"), of("c", "c")];
+        pack(File::create(&zip).unwrap(), &add, &mut |_, _| true).unwrap();
+        let out = t.0.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let i = Index::read(&zip).unwrap();
+        i.unpack(&[], "", &out, None, &mut |_, _| true).unwrap();
+        let read = |n: &str| std::fs::read_to_string(out.join("d").join(n)).unwrap();
+        assert_eq!(
+            [read("Read.me"), read("read (2).ME")],
+            ["one".to_string(), "two".into()]
+        );
+        // Whatever bytes are wrong in it: an error, or a file that is right.
+        let whole = std::fs::read(&zip).unwrap();
+        let bad = t.0.join("bad.zip");
+        for at in 0..whole.len() {
+            for v in [0xFF, whole[at] ^ 0x10] {
+                let mut b = whole.clone();
+                b[at] = v;
+                std::fs::write(&bad, &b).unwrap();
+                let _ = std::fs::remove_dir_all(&out);
+                std::fs::create_dir_all(&out).unwrap();
+                if let Ok(i) = Index::read(&bad) {
+                    let _ = i.amount(&[]);
+                    let _ = i.list("");
+                    let _ = i.unpack(&[], "", &out, None, &mut |_, _| true);
+                    let to = File::create(t.0.join("again.zip")).unwrap();
+                    let _ = i.rewrite(to, &|_| false, None, &[], &mut |_, _| true);
+                }
+            }
+        }
+        for n in 0..whole.len() {
+            std::fs::write(&bad, &whole[..n]).unwrap();
+            let _ = Index::read(&bad);
+        }
     }
 }

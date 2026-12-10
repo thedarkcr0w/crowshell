@@ -178,6 +178,14 @@ impl Code {
 
 /// Unpacks all of `from`; `out` gets it in pieces. Says how much it was.
 pub fn inflate(from: &mut dyn Read, out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<u64> {
+    Ok(inflate_some(from, out)?.0)
+}
+
+/// The same; also says how many bytes were read that are no part of it.
+pub fn inflate_some(
+    from: &mut dyn Read,
+    out: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<(u64, usize)> {
     let mut b = Bits {
         from,
         buf: vec![0; 64 << 10],
@@ -275,7 +283,8 @@ pub fn inflate(from: &mut dyn Read, out: &mut dyn FnMut(&[u8]) -> Result<()>) ->
         }
     }
     pass(&mut w, &mut told, true)?;
-    Ok(total)
+    let left = b.len - b.at + ((b.n - b.made_up) / 8) as usize;
+    Ok((total, left))
 }
 
 /// The codes of a block that brings its own.

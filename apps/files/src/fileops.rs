@@ -6,9 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use crow_win32::Win;
 use crow_win32::files::FileOp;
-use crow_win32::recycle;
+use crow_win32::{Win, copying, recycle};
 
 use crate::transfer::{self, Task, What};
 
@@ -224,7 +223,7 @@ pub fn pick_recycled(bin: &[recycle::Recycled], originals: &[PathBuf]) -> Vec<Pa
             let parent = o.parent()?.to_string_lossy().into_owned();
             bin.iter()
                 .filter(|r| {
-                    r.name.eq_ignore_ascii_case(&name)
+                    r.file().eq_ignore_ascii_case(&name)
                         && r.from.as_deref().is_some_and(|f| {
                             f.trim_end_matches('\\')
                                 .eq_ignore_ascii_case(parent.trim_end_matches('\\'))
@@ -283,6 +282,11 @@ pub fn folder_for(archive: &Path) -> PathBuf {
         Some(s) if !s.is_empty() => &stem[..s.len()],
         _ => stem,
     };
+    // No folder is to be called "a.".
+    let stem = match stem.trim_end_matches([' ', '.']) {
+        "" => stem,
+        s => s,
+    };
     unique(archive.parent().unwrap_or(archive), stem, "")
 }
 
@@ -290,6 +294,12 @@ pub fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.display().to_string())
+}
+
+/// Gives a file or folder another name in its folder. What has that name already stays: then
+/// it fails ([`copying::exists`]). (`std::fs::rename` would put it in the other one's place.)
+pub fn rename(from: &Path, to: &Path) -> crow_win32::Result<()> {
+    copying::rename(from, to, false)
 }
 
 /// Why a name cannot be used for a file, if it cannot (Windows' rules).
@@ -371,6 +381,7 @@ mod tests {
         assert_eq!(folder_for(&d.join("b.tar.gz")), d.join("b"));
         assert_eq!(folder_for(&d.join("a.zip")), d.join("a (2)"));
         assert_eq!(folder_for(Path::new(r"C:\x\.zip")), Path::new(r"C:\x\.zip"));
+        assert_eq!(folder_for(&d.join("odd. .zip")), d.join("odd"));
         assert_eq!(zip_name(&[d.join("a")], &d), d.join("a.zip"));
         assert_eq!(zip_name(&[d.join("x.txt")], &d), d.join("x.zip"));
         assert_eq!(
@@ -406,6 +417,29 @@ mod tests {
             ],
         );
         assert_eq!(got, [PathBuf::from(r"C:\$R\2"), PathBuf::from(r"C:\$R\4")]);
+        // Windows shows a shortcut without its extension.
+        let bin = [r("Brave", r"C:\x", 1, r"C:\$R\$R0XEERD.lnk")];
+        let got = super::pick_recycled(&bin, &[PathBuf::from(r"C:\x\Brave.lnk")]);
+        assert_eq!(got, [PathBuf::from(r"C:\$R\$R0XEERD.lnk")]);
+    }
+
+    /// Undoing a rename, too, when there is a new file of the old name by now.
+    #[test]
+    fn renaming_never_replaces() {
+        let d = std::env::temp_dir().join(format!("crow-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("ä.txt"), d.join("b.txt"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let e = super::rename(&a, &b).unwrap_err();
+        assert!(crow_win32::copying::exists(&e));
+        assert_eq!(std::fs::read(&a).unwrap(), b"a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+        // The same name in another case is not taken.
+        super::rename(&a, &d.join("Ä.TXT")).unwrap();
+        let all = std::fs::read_dir(&d).unwrap().flatten();
+        assert!(all.map(|e| e.file_name()).any(|n| n == "Ä.TXT"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

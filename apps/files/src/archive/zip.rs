@@ -47,6 +47,8 @@ pub struct Raw {
 #[derive(Clone, Debug, Default)]
 pub struct Directory {
     pub all: Vec<Raw>,
+    /// There are as many as there should be.
+    pub whole: bool,
     comment: Vec<u8>,
     /// Where the archive begins in the file (programs that unpack themselves).
     shift: u64,
@@ -254,6 +256,9 @@ impl Directory {
                 let (size, packed, offset) = (next(r.size), next(r.packed), next(r.offset));
                 (r.size, r.packed, r.offset) = (size, packed, offset);
             }
+            if r.packed > len {
+                return Err(damaged());
+            }
             all.push(r);
             if all.len() > MOST {
                 return Err(Error::other("There is too much in this archive"));
@@ -264,6 +269,8 @@ impl Directory {
             return Err(damaged());
         }
         Ok(Self {
+            // (Some programs count no further than 65,535.)
+            whole: all.len() as u64 & 0xFFFF == count & 0xFFFF,
             all,
             comment,
             shift,

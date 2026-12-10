@@ -3,6 +3,7 @@
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use crow_win32::fileinfo;
 pub use crow_win32::files::natural;
 
 use crate::options::Group;
@@ -114,7 +115,13 @@ impl Sort {
 /// entries are left out unless `show_hidden`.
 pub fn read(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(dir)? {
+    // Of a folder "x.", Windows would show what is in "x".
+    let odd = fileinfo::is_odd(dir);
+    let read = match odd {
+        true => std::fs::read_dir(fileinfo::long(dir)),
+        false => std::fs::read_dir(dir),
+    };
+    for e in read? {
         let Ok(e) = e else { continue };
         let Ok(meta) = e.metadata() else { continue };
         let attrs = meta.file_attributes();
@@ -128,7 +135,10 @@ pub fn read(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             continue;
         }
         let is_dir = meta.is_dir();
-        let mut path = e.path();
+        let mut path = match odd {
+            true => dir.join(e.file_name()),
+            false => e.path(),
+        };
         path.shrink_to_fit();
         out.push(Entry {
             name,
@@ -400,6 +410,11 @@ mod tests {
         let dir = std::env::temp_dir().join("crowshell-files-test");
         let _ = std::fs::create_dir_all(dir.join("sub"));
         std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        // A folder beside it, with a name Windows takes for this one's.
+        let odd = dir.with_file_name("crowshell-files-test.");
+        let _ = std::fs::create_dir(fileinfo::long(&odd));
+        assert_eq!(read(&odd, false).unwrap(), []);
+        std::fs::remove_dir(fileinfo::long(&odd)).unwrap();
         let entries = read(&dir, false).unwrap();
         assert!(entries.iter().any(|e| e.name == "sub" && e.is_dir));
         assert!(
