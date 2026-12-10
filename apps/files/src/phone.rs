@@ -280,13 +280,7 @@ impl Load {
             std::fs::create_dir_all(long(&to.join(f)))?;
         }
         for (id, path, o) in &self.files {
-            // Two may be called the same: on a phone, or only here.
-            let mut place = long(&to.join(path));
-            if let Some(name) = place.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                let dir = place.parent().unwrap_or(to).to_path_buf();
-                place = dir.join(free_name(&name, &|n| dir.join(n).exists()));
-            }
-            let mut f = File::create(&place)?;
+            let mut f = File::create(free_place(long(&to.join(path))))?;
             let whole = self
                 .phone
                 .copy_out(id, &mut f, &mut |n| on(n, path))
@@ -357,6 +351,15 @@ fn send_one(phone: &Phone, p: &Path, dir: &str, on: &mut On<'_>) -> Result<(), F
     }
 }
 
+/// Two files may be called the same: on a phone, or only here. The second gets another name.
+fn free_place(place: PathBuf) -> PathBuf {
+    let (Some(dir), Some(name)) = (place.parent(), place.file_name()) else {
+        return place;
+    };
+    let name = name.to_string_lossy();
+    dir.join(free_name(&name, &|n| dir.join(n).exists()))
+}
+
 /// "a.txt", "a (2).txt" and so on. (Pure; unit tested.)
 fn free_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
     let (stem, ext) = match name.rfind('.') {
@@ -423,6 +426,12 @@ mod tests {
         assert_eq!(free_name("a.txt", &taken), "a (3).txt");
         assert_eq!(free_name("b", &taken), "b (2)");
         assert_eq!(free_name("c.txt", &taken), "c.txt");
+        let d = std::env::temp_dir().join(format!("crow-place-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("IMG_1.HEIC"), "x").unwrap();
+        assert_eq!(free_place(d.join("IMG_1.heic")), d.join("IMG_1 (2).heic"));
+        assert_eq!(free_place(d.join("IMG_2.heic")), d.join("IMG_2.heic"));
+        std::fs::remove_dir_all(&d).unwrap();
         let o = Object {
             id: "1".into(),
             name: "a/b:c".into(),

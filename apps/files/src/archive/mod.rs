@@ -800,6 +800,11 @@ fn looking() -> PathBuf {
     std::env::temp_dir().join("CrowShell-archive")
 }
 
+/// Whether something is there.
+pub fn is_ours(p: &Path) -> bool {
+    p.starts_with(looking())
+}
+
 /// A new folder there.
 pub fn place_to_look() -> std::io::Result<PathBuf> {
     let t = std::time::SystemTime::now()
@@ -1146,5 +1151,17 @@ mod tests {
             std::fs::write(&bad, &whole[..n]).unwrap();
             let _ = Index::read(&bad);
         }
+        // A list that breaks off: what can be read of it can, and it stays as it is.
+        let heads: Vec<usize> = (0..whole.len() - 4)
+            .filter(|&i| whole[i..].starts_with(b"PK\x01\x02"))
+            .collect();
+        let mut b = whole.clone();
+        b[heads[1]] = b'X';
+        std::fs::write(&bad, &b).unwrap();
+        let i = Index::read(&bad).unwrap();
+        assert_eq!(i.items.len(), 1);
+        let to = File::create(t.0.join("again.zip")).unwrap();
+        let r = i.rewrite(to, &|_| false, None, &[], &mut |_, _| true);
+        assert!(matches!(r, Err(Fail::Other(_))));
     }
 }

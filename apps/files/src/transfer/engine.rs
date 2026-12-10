@@ -193,6 +193,36 @@ pub struct Outcome {
     pub skipped: u64,
     /// Links to folders that were left alone.
     pub links: u64,
+    /// What went to the Recycle Bin.
+    pub thrown: Thrown,
+}
+
+/// What went to the Recycle Bin, so that just that can be brought back: there may be others
+/// of their names.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Thrown {
+    /// Where they were, and what they are called there, as far as Windows said so.
+    pub items: Vec<(PathBuf, Option<String>)>,
+    /// From when to when they went (file times).
+    pub when: (u64, u64),
+    /// How many could not, and were deleted for good.
+    pub for_good: u64,
+}
+
+impl Thrown {
+    /// Those of `todo` that are there no more have gone; `gone` is what Windows said of some.
+    fn note(&mut self, todo: Vec<PathBuf>, gone: &[(PathBuf, String)], is: &dyn Fn(&Path) -> bool) {
+        for p in todo {
+            if is(&p) {
+                continue;
+            }
+            let s = p.to_string_lossy();
+            let mut all = gone.iter();
+            let of = all.find(|(q, _)| q.to_string_lossy().eq_ignore_ascii_case(&s));
+            let name = of.map(|(_, name)| name.clone());
+            self.items.push((p, name));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -383,6 +413,34 @@ fn join(folder: &str, name: &str) -> String {
         "" => name.to_string(),
         f => format!("{f}\\{name}"),
     }
+}
+
+/// The attributes a copy of a folder gets.
+fn kept_attributes(from: &Path, a: u32) -> u32 {
+    // A drive says of itself that it is hidden: a folder made of one is not.
+    match from.file_name() {
+        Some(_) => a & (fileinfo::HIDDEN | fileinfo::SYSTEM | fileinfo::READ_ONLY),
+        None => 0,
+    }
+}
+
+/// Has something put where something is already: that keeps its name, the new one gets
+/// another. `None`: the one there can't be moved out of the way.
+fn put_beside<T>(to: &Path, is_dir: bool, put: impl FnOnce() -> T) -> Option<T> {
+    let dir = to.parent().unwrap_or(to);
+    // (Under a name one would find it by, should this end in the middle.)
+    let name = name_of(to);
+    let free = || free_name(dir, &name, is_dir, false);
+    let aside = free();
+    copying::rename(to, &aside, false).ok()?;
+    let did = put();
+    let new = free();
+    let moved = copying::rename(to, &new, false).is_ok();
+    // Back, whatever happened.
+    if copying::rename(&aside, to, false).is_ok() && moved {
+        let _ = copying::rename(&new, &aside, false);
+    }
+    Some(did)
 }
 
 /// Gives a folder the dates of the one it was moved from.
@@ -1095,10 +1153,8 @@ impl Engine<'_> {
                 && !copying::same_file(&n.from, to)
             {
                 use std::os::windows::fs::MetadataExt;
-                let keep = fileinfo::HIDDEN | fileinfo::SYSTEM | fileinfo::READ_ONLY;
-                let a = m.file_attributes() & keep;
-                // (A drive says of itself that it is hidden: a folder made of one is not.)
-                if a != 0 && n.from.file_name().is_some() {
+                let a = kept_attributes(&n.from, m.file_attributes());
+                if a != 0 {
                     let _ = fileinfo::set_attributes(to, a, 0);
                 }
                 let empty = || std::fs::read_dir(&n.from).is_ok_and(|mut d| d.next().is_none());
@@ -1120,6 +1176,13 @@ impl Engine<'_> {
     // --- Deleting ---------------------------------------------------------------------------
 
     fn recycle(&mut self, items: &[PathBuf]) -> Option<()> {
+        let begin = listing::now();
+        let r = self.recycle_all(items);
+        self.out.thrown.when = (begin, listing::now());
+        r
+    }
+
+    fn recycle_all(&mut self, items: &[PathBuf]) -> Option<()> {
         self.p.phase = Phase::Waiting;
         self.p.items = items.len() as u64;
         self.p.now = items.first().cloned().unwrap_or_default();
@@ -1145,8 +1208,11 @@ impl Engine<'_> {
                     continue;
                 }
             };
+            let mut went = std::mem::take(&mut todo);
+            went.retain(|p| !r.kept.contains(p));
             nuke.extend(r.kept);
-            todo.clear();
+            let is = |p: &Path| there(p).is_some();
+            self.out.thrown.note(went, &r.gone, &is);
             for (p, e) in r.failed {
                 let t = Trouble {
                     verb: self.verb(),
@@ -1177,7 +1243,10 @@ impl Engine<'_> {
         if nuke.is_empty() {
             return Some(());
         }
-        self.delete(&nuke, Why::NoBin)
+        let r = self.delete(&nuke, Why::NoBin);
+        let gone = nuke.iter().filter(|p| there(p).is_none());
+        self.out.thrown.for_good = gone.count() as u64;
+        r
     }
 
     /// Deletes files and folders for good, after asking.
@@ -1703,23 +1772,10 @@ impl Engine<'_> {
                 }
                 Some(Choice::Both) => {
                     // The one there makes way for a moment.
-                    let dir = b.to.parent().unwrap_or(&b.to).to_path_buf();
-                    // (Under a name one would find it by, should this end in the middle.)
-                    let name = name_of(&b.to);
-                    let free = || free_name(&dir, &name, b.is_dir, false);
-                    let aside = free();
-                    if copying::rename(&b.to, &aside, false).is_err() {
-                        self.out.skipped += 1;
-                        continue;
+                    match put_beside(&b.to, b.is_dir, || self.put_back(&names)) {
+                        Some(went) => went?,
+                        None => self.out.skipped += 1,
                     }
-                    let went = self.put_back(&names);
-                    let new = free();
-                    let moved = copying::rename(&b.to, &new, false).is_ok();
-                    // Back, whatever happened.
-                    if copying::rename(&aside, &b.to, false).is_ok() && moved {
-                        let _ = copying::rename(&new, &aside, false);
-                    }
-                    went?;
                 }
             }
         }
@@ -2463,6 +2519,52 @@ mod tests {
         assert_eq!(t.list("b").len(), 1);
     }
 
+    /// All that belongs to files, one by one and several at a time: other streams, dates,
+    /// and names that are no text.
+    #[test]
+    fn what_belongs_to_a_file_comes_with_it() {
+        use std::os::windows::ffi::OsStringExt;
+        let odd: OsString = OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        for (n, by_copy) in [(1, false), (1, true), (4, false), (4, true)] {
+            let t = Temp::new("belongs");
+            let (a, b) = (t.dir("a"), t.dir("b"));
+            let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            for i in 0..n {
+                let f = a.join(format!("{i}.txt"));
+                std::fs::write(&f, vec![i as u8; 100_000 * (1 + 3 * (i % 2))]).unwrap();
+                std::fs::write(a.join(format!("{i}.txt:Zone.Identifier")), "ZoneId=3").unwrap();
+                let open = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+                open.set_modified(old).unwrap();
+            }
+            std::fs::hard_link(a.join("0.txt"), t.0.join("link.txt")).unwrap();
+            std::fs::write(a.join(&odd), "odd").unwrap();
+            let what = if by_copy { What::Move } else { What::Copy };
+            // Itself, and as part of a folder.
+            let top = t.0.join(&odd);
+            std::fs::write(&top, "top").unwrap();
+            let mut j = script(&[]);
+            let out = start(&task(what, &[&a, &top], Some(&b)), &mut j, by_copy);
+            assert!(!out.stopped && out.skipped == 0, "{:?}", j.asked);
+            for i in 0..n {
+                let f = b.join("a").join(format!("{i}.txt"));
+                let zone = b.join("a").join(format!("{i}.txt:Zone.Identifier"));
+                assert_eq!(std::fs::read(zone).unwrap(), b"ZoneId=3");
+                assert_eq!(std::fs::metadata(&f).unwrap().modified().unwrap(), old);
+            }
+            assert_eq!(std::fs::read(b.join("a").join(&odd)).unwrap(), b"odd");
+            assert_eq!(std::fs::read(b.join(&odd)).unwrap(), b"top");
+            assert_eq!((a.exists(), top.exists()), (!by_copy, !by_copy));
+            // Its other name is still there.
+            assert_eq!(
+                std::fs::metadata(t.0.join("link.txt")).unwrap().len(),
+                100_000
+            );
+            let mut j = script(&[Answer::Yes]);
+            run(&task(What::Delete, &[&b.join(&odd)], None), &mut j);
+            assert!(!b.join(&odd).exists());
+        }
+    }
+
     /// Many files of all sizes, and what they are like at the other end.
     fn many(t: &Temp) -> (PathBuf, Vec<(String, Vec<u8>)>) {
         let a = t.dir("many");
@@ -2593,6 +2695,88 @@ mod tests {
                 std::fs::remove_dir_all(&plain).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn what_comes_back_stands_beside() {
+        let t = Temp::new("beside");
+        let to = t.file("a.txt", "mine");
+        let did = put_beside(&to, false, || {
+            assert!(!to.exists() && t.read("a (2).txt") == "mine");
+            std::fs::write(&to, "old").unwrap();
+        });
+        assert!(did.is_some());
+        assert_eq!(
+            (t.read("a.txt"), t.read("a (2).txt")),
+            ("mine".into(), "old".into())
+        );
+        // It did not come back after all.
+        put_beside(&to, false, || ()).unwrap();
+        assert_eq!(t.list(""), ["a (2).txt", "a.txt"]);
+        assert_eq!(t.read("a.txt"), "mine");
+    }
+
+    #[test]
+    fn a_folder_made_of_a_drive_is_seen() {
+        let a = fileinfo::HIDDEN | fileinfo::SYSTEM | fileinfo::ARCHIVE;
+        let seen = fileinfo::HIDDEN | fileinfo::SYSTEM;
+        assert_eq!(kept_attributes(Path::new(r"\\?\E:\x"), a), seen);
+        assert_eq!(kept_attributes(Path::new(r"\\?\E:\"), a), 0);
+        assert_eq!(name_of(Path::new(r"\\?\E:\")), "E");
+        assert_eq!(name_of(Path::new(r"\\?\UNC\PC\Music")), "Music");
+    }
+
+    /// An archive another program writes to while we write it again: theirs stays.
+    #[test]
+    fn an_archive_that_changes_meanwhile() {
+        struct Meddler(PathBuf, bool);
+        impl Judge for Meddler {
+            fn ask(&mut self, q: Question) -> Answer {
+                assert!(matches!(q, Question::Trouble(t) if t.reason.contains("changed")));
+                Answer::Skip
+            }
+            fn heard(&mut self, p: &Progress) -> bool {
+                if p.phase == Phase::Working && !std::mem::replace(&mut self.1, true) {
+                    std::fs::write(&self.0, "theirs").unwrap();
+                }
+                true
+            }
+        }
+        let t = Temp::new("meddled");
+        let (a, zip) = (t.file("a.txt", "a"), t.0.join("x.zip"));
+        run(&task(What::Pack, &[&a], Some(&zip)), &mut script(&[]));
+        let b = t.file("b.txt", "b");
+        let mut j = Meddler(zip.clone(), false);
+        run(&task(What::Add, &[&b], Some(&zip)), &mut j);
+        assert!(j.1);
+        assert_eq!(std::fs::read(&zip).unwrap(), b"theirs");
+        assert!(!t.list("").iter().any(|n| n.ends_with(PART)));
+    }
+
+    #[test]
+    fn what_was_thrown_away_is_known() {
+        let mut t = Thrown::default();
+        let p = |s: &str| PathBuf::from(s);
+        let gone = [(p(r"C:\A\one.TXT"), r"C:\$Recycle.Bin\$R1.txt".to_string())];
+        let todo = vec![p(r"C:\a\one.txt"), p(r"C:\a\two"), p(r"C:\a\left")];
+        t.note(todo, &gone, &|p| p.ends_with("left"));
+        let one = Some(gone[0].1.clone());
+        assert_eq!(t.items, [(p(r"C:\a\one.txt"), one), (p(r"C:\a\two"), None)]);
+    }
+
+    /// What can't go to the Recycle Bin (here for its name) is not looked for there.
+    #[test]
+    fn what_is_deleted_for_good_is_not_undone() {
+        let t = Temp::new("forgood");
+        std::fs::write(long(&t.0).join("x."), "odd").unwrap();
+        let mut j = script(&[Answer::Yes]);
+        let out = run(&task(What::Recycle, &[&t.0.join("x.")], None), &mut j);
+        assert_eq!((out.thrown.items.len(), out.thrown.for_good), (0, 1));
+        // Not deleted after all.
+        std::fs::write(long(&t.0).join("x."), "odd").unwrap();
+        let mut j = script(&[Answer::Stop]);
+        let out = run(&task(What::Recycle, &[&t.0.join("x.")], None), &mut j);
+        assert_eq!((out.thrown.items.len(), out.thrown.for_good), (0, 0));
     }
 
     #[test]

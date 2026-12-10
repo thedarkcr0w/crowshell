@@ -52,7 +52,7 @@ pub fn set_attributes(path: &Path, on: u32, off: u32) -> crate::Result<()> {
     if want == now & SETTABLE {
         return Ok(());
     }
-    let w = crate::wide(&long(path).to_string_lossy());
+    let w = long_wide(path);
     let want = if want == 0 { 0x80 } else { want };
     // SAFETY: NUL-terminated path that outlives the call.
     unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(want)) }
@@ -96,13 +96,29 @@ pub fn long(p: &Path) -> PathBuf {
         std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
     };
     let s = p.to_string_lossy();
-    if let Some(unc) = s.strip_prefix(r"\\") {
-        PathBuf::from(format!(r"\\?\UNC\{unc}"))
+    if s.starts_with(r"\\") {
+        with(r"\\?\UNC\", &p, 2)
     } else if s.get(1..3) == Some(":\\") {
-        PathBuf::from(format!(r"\\?\{s}"))
+        with(r"\\?\", &p, 0)
     } else {
         p
     }
+}
+
+/// A [`long`] path for Windows: as it is, also where that is no text.
+pub(crate) fn long_wide(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    long(p).as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// A path with another beginning than its first few characters. (What is in it may be no
+/// text: then it would be another path as one.)
+fn with(begin: &str, p: &Path, skip: usize) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let rest: Vec<u16> = p.as_os_str().encode_wide().skip(skip).collect();
+    let mut out = std::ffi::OsString::from(begin);
+    out.push(std::ffi::OsString::from_wide(&rest));
+    out.into()
 }
 
 /// Whether a path is from a drive or share on, with nothing in it that has to be worked out.
@@ -118,12 +134,12 @@ fn is_whole(s: &str) -> bool {
     !rest.contains('/') && !rest.strip_suffix('\\').unwrap_or(rest).split('\\').any(odd)
 }
 
-/// Whether a name in a path ends with a dot or a space. There are such files (other systems
-/// make them), but most of Windows takes their names for others, without: only a [`long`]
-/// path leads there.
+/// Whether a name in a path ends with a dot or a space, or is no text. There are such files
+/// (other systems make them), but most of Windows takes their names for others, without: only
+/// a [`long`] path leads there.
 pub fn is_odd(p: &Path) -> bool {
     p.components().any(|c| match c {
-        std::path::Component::Normal(n) => n.to_string_lossy().ends_with(['.', ' ']),
+        std::path::Component::Normal(n) => n.to_str().is_none_or(|n| n.ends_with(['.', ' '])),
         _ => false,
     })
 }
@@ -131,10 +147,10 @@ pub fn is_odd(p: &Path) -> bool {
 /// The path as people know it.
 pub fn plain(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
-    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
+    if s.starts_with(r"\\?\UNC\") {
+        with(r"\\", p, 8)
+    } else if s.starts_with(r"\\?\") {
+        with("", p, 4)
     } else {
         p.to_path_buf()
     }

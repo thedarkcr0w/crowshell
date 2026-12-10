@@ -42,9 +42,7 @@ use windows::core::{HRESULT, PCWSTR, PWSTR, Ref, implement};
 use crate::fileinfo::{is_odd, long, plain};
 
 fn w(p: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    // As it is, also where that is no text: what it would become is another file's name.
-    long(p).as_os_str().encode_wide().chain([0]).collect()
+    crate::fileinfo::long_wide(p)
 }
 
 // --- What errors mean -------------------------------------------------------------------------
@@ -231,7 +229,7 @@ pub fn volume_of(p: &Path) -> Option<String> {
 /// Whether two paths are the same file or folder, however they are spelled (through a link, a
 /// drive that stands for a folder, or a short name).
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    let id = |p: &Path| -> Option<(u32, u32, u32)> {
+    let id = |p: &Path| -> Option<Id> {
         use windows::Win32::Foundation::CloseHandle;
         let p = w(p);
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -247,9 +245,9 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
                 None,
             )
             .ok()?;
-            let r = GetFileInformationByHandle(h, &mut info);
+            // (What isn't told stays zero.)
+            let _ = GetFileInformationByHandle(h, &mut info);
             let _ = CloseHandle(h);
-            r.ok()?;
         }
         Some((
             info.dwVolumeSerialNumber,
@@ -258,9 +256,25 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
         ))
     };
     match (id(a), id(b)) {
-        (Some(x), Some(y)) => x == y,
+        (Some(x), Some(y)) => same_by(x, y, a, b),
+        // One of them isn't there.
         _ => false,
     }
+}
+
+/// The volume's number, and the file's on it.
+type Id = (u32, u32, u32);
+
+/// Two files that are there. Some network drives and systems give files no numbers: then by
+/// where the paths lead.
+fn same_by(x: Id, y: Id, a: &Path, b: &Path) -> bool {
+    let none = |i: Id| (i.1, i.2) == (0, 0);
+    if !none(x) && !none(y) {
+        return x == y;
+    }
+    let real = |p: &Path| std::fs::canonicalize(long(p)).unwrap_or_else(|_| long(p));
+    let real = |p: &Path| real(p).to_string_lossy().to_lowercase();
+    real(a) == real(b)
 }
 
 // --- The Recycle Bin --------------------------------------------------------------------------
@@ -268,6 +282,8 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 /// What [`recycle`] did.
 #[derive(Default, Debug)]
 pub struct Recycling {
+    /// What went there, and what it is called there ([`crate::recycle::Recycled::parsing`]).
+    pub gone: Vec<(PathBuf, String)>,
     /// What can't go to the Recycle Bin (too big, or the drive has none): still there.
     pub kept: Vec<PathBuf>,
     /// What didn't work.
@@ -276,6 +292,7 @@ pub struct Recycling {
 
 #[derive(Default)]
 struct Heard {
+    gone: Vec<(PathBuf, String)>,
     kept: Vec<PathBuf>,
     failed: Vec<(PathBuf, crate::Error)>,
 }
@@ -364,13 +381,21 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         Err(E_ABORT.into())
     }
 
+    /// `new` is what it is in the Recycle Bin; nothing, when it was deleted for good.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postdeleteitem>
     fn PostDeleteItem(
         &self,
         _: u32,
         item: Ref<IShellItem>,
         r: HRESULT,
-        _: Ref<IShellItem>,
+        new: Ref<IShellItem>,
     ) -> Done {
+        if r.is_ok()
+            && let (Some(p), Some(new)) = (path_of(&item), path_of(&new))
+        {
+            let mut heard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            heard.gone.push((p, new.to_string_lossy().into_owned()));
+        }
         if r.is_err()
             && let Some(p) = path_of(&item)
         {
@@ -457,6 +482,7 @@ pub fn recycle(paths: &[PathBuf], admin: bool) -> crate::Result<Recycling> {
                 && !is_in(&failed, p)
                 && std::fs::symlink_metadata(long(p)).is_ok()
         });
+        out.gone.extend(heard.gone);
         out.failed.extend(heard.failed);
         if todo.len() == before {
             // It got nowhere, and doesn't say why.
@@ -854,6 +880,12 @@ mod tests {
         assert!(!copy(&a, &c, &mut |_| false).unwrap());
         assert!(!c.exists());
         assert!(same_file(&a, &d.join("A.BIN")) && !same_file(&a, &b));
+        // Where files have no numbers.
+        let same = |a: &Path, b: &Path| same_by((1, 0, 0), (1, 0, 0), a, b);
+        assert!(same(&a, &d.join("A.BIN")) && !same(&a, &b));
+        assert!(same(&d.join("x").join("..").join("a.bin"), &a));
+        assert!(same(&d, &d.canonicalize().unwrap()) && !same(&d, &a));
+        assert!(!same_file(&a, &d.join("none")));
         use crate::fileinfo::{READ_ONLY, attributes, set_attributes};
         set_attributes(&b, READ_ONLY, 0).unwrap();
         settle(&b).unwrap();

@@ -130,8 +130,12 @@ pub fn read(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             continue;
         }
         let name = e.file_name().to_string_lossy().into_owned();
-        // A file that is still being copied.
-        if name.ends_with(crate::transfer::PART) && !show_hidden {
+        // A file that is still being copied. (One that isn't any more was left by a program
+        // that ended in the middle: it is shown, so that it can be deleted.)
+        if name.ends_with(crate::transfer::PART)
+            && !show_hidden
+            && crate::transfer::is_at_work(&name)
+        {
             continue;
         }
         let is_dir = meta.is_dir();
@@ -415,7 +419,14 @@ mod tests {
         let _ = std::fs::create_dir(fileinfo::long(&odd));
         assert_eq!(read(&odd, false).unwrap(), []);
         std::fs::remove_dir(fileinfo::long(&odd)).unwrap();
+        // What is being copied, and what was when a program ended.
+        for pid in [std::process::id(), 3] {
+            let name = format!("~{pid:x}-0-1f{}", crate::transfer::PART);
+            std::fs::write(dir.join(name), b"half").unwrap();
+        }
         let entries = read(&dir, false).unwrap();
+        let parts = entries.iter().filter(|e| e.name.starts_with('~'));
+        assert!(parts.map(|e| e.name.as_str()).eq(["~3-0-1f.crowpart"]));
         assert!(entries.iter().any(|e| e.name == "sub" && e.is_dir));
         assert!(
             entries

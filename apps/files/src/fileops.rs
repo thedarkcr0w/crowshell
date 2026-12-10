@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use crow_win32::files::FileOp;
 use crow_win32::{Win, copying, recycle};
 
-use crate::transfer::{self, Task, What};
+use crate::transfer::{self, Task, Thrown, What};
 
 /// What a job does: a file operation, or one on Recycle Bin items (their `items` are the
 /// shell parsing names from `recycle::list`).
@@ -58,6 +58,8 @@ pub struct Done {
     pub created: Vec<PathBuf>,
     /// How many things were left as they were.
     pub skipped: u64,
+    /// What went to the Recycle Bin.
+    pub thrown: Thrown,
 }
 
 pub struct Ops {
@@ -117,6 +119,7 @@ impl Ops {
                 result: Ok(!o.stopped),
                 created: o.created,
                 skipped: o.skipped + o.links,
+                thrown: o.thrown,
             };
             if tx.send(done).is_ok() {
                 win.post(msg, 0, 0);
@@ -143,8 +146,9 @@ pub enum Undo {
     Created(PathBuf),
     /// Copies: recycled by the undo.
     Copied(Vec<PathBuf>),
-    /// Items sent to the Recycle Bin (where they were): restored by the undo.
-    Recycled(Vec<PathBuf>),
+    /// Items sent to the Recycle Bin: restored by the undo. Those that were deleted for good
+    /// instead are told of.
+    Recycled(Thrown),
     /// Moved items (where they are now) and the folder they came from.
     Moved {
         items: Vec<PathBuf>,
@@ -156,14 +160,19 @@ impl Undo {
     /// The undo step for a finished job, when it can be undone. A move is undone only when
     /// every item came from one folder (the usual case: one selection, one paste).
     pub fn for_done(d: &Done) -> Option<Undo> {
-        if d.job.record && d.job.op == Op::File(FileOp::Recycle) && matches!(d.result, Ok(true)) {
-            return Some(Undo::Recycled(d.job.items.clone()));
+        if d.job.record && d.job.op == Op::File(FileOp::Recycle) {
+            let any = !d.thrown.items.is_empty() || d.thrown.for_good > 0;
+            return any.then(|| Undo::Recycled(d.thrown.clone()));
         }
         if !d.job.record || d.created.is_empty() || d.result.is_err() {
             return None;
         }
         match d.job.op {
             Op::File(FileOp::Copy) | Op::Extract | Op::Compress => {
+                Some(Undo::Copied(d.created.clone()))
+            }
+            // They were held for a moment only, and are nowhere else ([`crate::held`]).
+            Op::File(FileOp::Move) if d.job.items.iter().all(|p| crate::archive::is_ours(p)) => {
                 Some(Undo::Copied(d.created.clone()))
             }
             Op::File(FileOp::Move) => {
@@ -188,24 +197,39 @@ impl Undo {
             Undo::Rename { to, .. } => format!("Undo renaming {}", file_name(to)),
             Undo::Created(p) => format!("Undo making {}", file_name(p)),
             Undo::Copied(v) => format!("Undo copying {}", n(v)),
-            Undo::Recycled(v) => format!("Undo deleting {}", n(v)),
+            Undo::Recycled(t) => match t.items.as_slice() {
+                [(one, _)] => format!("Undo deleting {}", file_name(one)),
+                [] => "Undo deleting".into(),
+                all => format!("Undo deleting {} items", all.len()),
+            },
             Undo::Moved { items, .. } => format!("Undo moving {}", n(items)),
         }
     }
 
     /// What the status bar says before undoing it.
     pub fn describe(&self) -> String {
-        let n = |v: &[PathBuf]| match v.len() {
+        let items = |k: u64| match k {
             1 => "1 item".to_string(),
             k => format!("{k} items"),
         };
+        let n = |v: &[PathBuf]| items(v.len() as u64);
         match self {
             Undo::Rename { to, from } => {
                 format!("Renamed {} back to {}", file_name(to), file_name(from))
             }
             Undo::Created(p) => format!("Removed {}", file_name(p)),
             Undo::Copied(v) => format!("Removed the copied {}", n(v)),
-            Undo::Recycled(v) => format!("Restored {} from the Recycle Bin", n(v)),
+            Undo::Recycled(t) => {
+                let of = items(t.items.len() as u64);
+                match (t.items.len(), t.for_good) {
+                    (0, _) => "That was deleted for good: it can't be brought back".into(),
+                    (_, 0) => format!("Restored {of} from the Recycle Bin"),
+                    (_, k) => format!(
+                        "Restored {of} from the Recycle Bin; {} had been deleted for good",
+                        items(k)
+                    ),
+                }
+            }
             Undo::Moved { items, back_to } => {
                 format!("Moved {} back to {}", n(items), back_to.display())
             }
@@ -213,17 +237,34 @@ impl Undo {
     }
 }
 
-/// The Recycle Bin entries (parsing names) for items recycled from `originals`: for each, the
-/// newest entry with its name that was deleted from its folder (pure; unit tested).
-pub fn pick_recycled(bin: &[recycle::Recycled], originals: &[PathBuf]) -> Vec<PathBuf> {
-    originals
+/// The Recycle Bin entries (parsing names) for what went there: the one Windows named, else
+/// the newest entry with its name that was deleted from its folder at that time. Never one
+/// that was there before, or came later (pure; unit tested).
+pub fn pick_recycled(bin: &[recycle::Recycled], thrown: &Thrown) -> Vec<PathBuf> {
+    // Their times are whole seconds.
+    const ROOM: u64 = 2 * 10_000_000;
+    let when = thrown.when.0.saturating_sub(ROOM)..=thrown.when.1.saturating_add(ROOM);
+    let then = |r: &recycle::Recycled| {
+        let t = r.deleted.and_then(|t| u64::try_from(t).ok());
+        t.is_some_and(|t| when.contains(&t))
+    };
+    thrown
+        .items
         .iter()
-        .filter_map(|o| {
+        .filter_map(|(o, named)| {
+            let named = named.as_deref();
+            if let Some(r) = bin
+                .iter()
+                .find(|r| named.is_some_and(|n| r.parsing.eq_ignore_ascii_case(n)))
+            {
+                return Some(PathBuf::from(&r.parsing));
+            }
             let name = o.file_name()?.to_string_lossy().into_owned();
             let parent = o.parent()?.to_string_lossy().into_owned();
             bin.iter()
                 .filter(|r| {
-                    r.file().eq_ignore_ascii_case(&name)
+                    then(r)
+                        && r.file().eq_ignore_ascii_case(&name)
                         && r.from.as_deref().is_some_and(|f| {
                             f.trim_end_matches('\\')
                                 .eq_ignore_ascii_case(parent.trim_end_matches('\\'))
@@ -324,7 +365,7 @@ pub fn bad_name(name: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Done, Job, Undo, bad_name};
+    use super::{Done, Job, Thrown, Undo, bad_name};
     use crow_win32::files::FileOp;
     use std::path::PathBuf;
 
@@ -339,6 +380,7 @@ mod tests {
             result: Ok(true),
             created: created.iter().map(PathBuf::from).collect(),
             skipped: 0,
+            thrown: Thrown::default(),
         }
     }
 
@@ -366,6 +408,15 @@ mod tests {
         assert_eq!(Undo::for_done(&m2), None);
         // Nothing created (cancelled, or all skipped): nothing to undo.
         assert_eq!(Undo::for_done(&done(FileOp::Copy, &[r"C:\a\x"], &[])), None);
+        // What was deleted for good is no step back to something else.
+        let mut gone = done(FileOp::Recycle, &[r"C:\a\x"], &[]);
+        assert_eq!(Undo::for_done(&gone), None);
+        gone.thrown.for_good = 1;
+        let u = Undo::for_done(&gone).unwrap();
+        assert!(u.describe().contains("for good"), "{}", u.describe());
+        gone.thrown.items.push((PathBuf::from(r"C:\a\x"), None));
+        let u = Undo::for_done(&gone).unwrap();
+        assert!(u.describe().starts_with("Restored 1 item"));
         // An undo job does not record another undo.
         let mut u = done(FileOp::Copy, &[r"C:\a\x"], &[r"D:\dest\x"]);
         u.job.record = false;
@@ -408,18 +459,37 @@ mod tests {
             r("a.txt", r"C:\y", 30, r"C:\$R\3"),
             r("B.txt", r"C:\X\", 5, r"C:\$R\4"),
         ];
-        let got = super::pick_recycled(
-            &bin,
-            &[
-                PathBuf::from(r"C:\x\a.txt"),
-                PathBuf::from(r"c:\x\b.txt"),
-                PathBuf::from(r"C:\z\q"),
-            ],
-        );
+        const S: u64 = 10_000_000;
+        let pick = |bin: &[Recycled], items: &[(&str, Option<&str>)], from: u64, to: u64| {
+            let items = items.iter();
+            let t = Thrown {
+                items: items
+                    .map(|(p, n)| (p.into(), n.map(str::to_string)))
+                    .collect(),
+                when: (from, to),
+                for_good: 0,
+            };
+            super::pick_recycled(bin, &t)
+        };
+        let plain = [
+            (r"C:\x\a.txt", None),
+            (r"c:\x\b.txt", None),
+            (r"C:\z\q", None),
+        ];
+        let got = pick(&bin, &plain, 0, 100 * S);
         assert_eq!(got, [PathBuf::from(r"C:\$R\2"), PathBuf::from(r"C:\$R\4")]);
+        // Not the one of before, nor one that came after.
+        let at = |s: u64, n: &str| r("a.txt", r"C:\x", (s * S) as i64, n);
+        let bin2 = [at(100, "old"), at(200, "ours"), at(300, "later")];
+        let one = [(r"C:\x\a.txt", None)];
+        assert_eq!(pick(&bin2, &one, 200 * S, 201 * S), [PathBuf::from("ours")]);
+        assert!(pick(&bin2[..1], &one, 200 * S, 201 * S).is_empty());
+        // Windows said which one it is.
+        let named = [(r"C:\x\a.txt", Some("LATER"))];
+        assert_eq!(pick(&bin2, &named, 0, 0), [PathBuf::from("later")]);
         // Windows shows a shortcut without its extension.
         let bin = [r("Brave", r"C:\x", 1, r"C:\$R\$R0XEERD.lnk")];
-        let got = super::pick_recycled(&bin, &[PathBuf::from(r"C:\x\Brave.lnk")]);
+        let got = pick(&bin, &[(r"C:\x\Brave.lnk", None)], 0, 1);
         assert_eq!(got, [PathBuf::from(r"C:\$R\$R0XEERD.lnk")]);
     }
 
