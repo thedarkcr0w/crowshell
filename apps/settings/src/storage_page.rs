@@ -730,7 +730,9 @@ fn open_in_files(target: &str) -> crow_win32::Result<()> {
 pub fn size_text(b: u64) -> String {
     const K: f64 = 1024.0;
     let f = b as f64;
-    if f >= K * K * K {
+    if f >= K * K * K * K {
+        format!("{:.1} TB", f / (K * K * K * K))
+    } else if f >= K * K * K {
         format!("{:.1} GB", f / (K * K * K))
     } else if f >= K * K {
         format!("{:.0} MB", f / (K * K))
@@ -795,6 +797,7 @@ mod tests {
         assert_eq!(size_text(300), "1 KB");
         assert_eq!(size_text(5 * 1024 * 1024), "5 MB");
         assert_eq!(size_text(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
+        assert_eq!(size_text(14_891_000_000_000), "13.5 TB");
     }
 
     /// Cleans a temp folder of its own (only files it made).
