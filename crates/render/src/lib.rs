@@ -19,6 +19,7 @@ mod layered;
 mod mono;
 mod photo;
 mod surface;
+mod target;
 mod text;
 
 use core::cell::{Cell, RefCell};
@@ -187,8 +188,6 @@ pub struct Renderer {
     dwrite: IDWriteFactory,
     /// `None` when COM is not initialized on this thread; images are then unavailable.
     wic: Option<IWICImagingFactory>,
-    /// What this thread's windows draw with, while one does.
-    device: RefCell<std::rc::Weak<surface::Device>>,
 }
 
 impl Renderer {
@@ -202,12 +201,7 @@ impl Renderer {
         // SAFETY: in-process class creation; fails cleanly (CO_E_NOTINITIALIZED) without COM.
         let wic: Option<IWICImagingFactory> =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
-        Ok(Self {
-            d2d,
-            dwrite,
-            wic,
-            device: Default::default(),
-        })
+        Ok(Self { d2d, dwrite, wic })
     }
 
     fn wic(&self) -> Result<&IWICImagingFactory> {
