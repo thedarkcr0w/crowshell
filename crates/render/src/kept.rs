@@ -13,6 +13,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crow_win32::Win;
 use windows::Win32::Graphics::Gdi::{
@@ -87,7 +88,10 @@ fn size(from: &mut impl Read) -> io::Result<(u32, u32)> {
 /// Writes a file so that it is either the old one or all of the new one.
 fn replace(name: &str, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) {
     let Some(path) = path(name) else { return };
-    let new = path.with_extension(format!("{}.new", std::process::id()));
+    // Of its own: another thread may be writing the same one.
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let new = path.with_extension(format!("{}-{n}.new", std::process::id()));
     let done = (|| {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
