@@ -81,7 +81,7 @@ pub use edited::can_write;
 pub use fontfile::{FontFace, FontFile};
 pub use gauge::Arc;
 pub use image::{Image, Pixels};
-pub use layered::{LayeredParts, LayeredSurface};
+pub use layered::{LayeredParts, LayeredSurface, first_drawn};
 pub use layout::TextLayout;
 pub use looks::Looks;
 pub use mono::MonoFont;

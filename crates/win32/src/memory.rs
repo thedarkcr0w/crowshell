@@ -11,6 +11,31 @@ use windows::Win32::System::Memory::{
     MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
     PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
 };
+use windows::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+};
+use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
+
+/// Processor cycles this process has used: for little, more telling than its times.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime>
+pub fn cycles() -> u64 {
+    let mut n = 0;
+    // SAFETY: the pseudo-handle of this process; the out-pointer outlives the call.
+    let _ = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut n) };
+    n
+}
+
+/// GDI and USER objects of this process.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguiresources>
+pub fn objects() -> (u32, u32) {
+    // SAFETY: the pseudo-handle of this process; plain values.
+    unsafe {
+        (
+            GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS),
+            GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
+        )
+    }
+}
 
 /// This process's heaps together, in bytes.
 #[derive(Clone, Copy, Debug, Default)]

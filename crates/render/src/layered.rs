@@ -124,6 +124,13 @@ impl Slot {
 thread_local! {
     /// This thread's that are [`LayeredSurface::seldom`] drawn.
     static SELDOM: RefCell<Vec<Weak<Slot>>> = const { RefCell::new(Vec::new()) };
+    static FIRST_DRAWN: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// When a window of this thread's that wasn't seen yet was drawn last, for measuring how long
+/// panels take to open.
+pub fn first_drawn() -> Option<Instant> {
+    FIRST_DRAWN.get()
 }
 
 /// After this long without a frame, one that is seldom drawn gives back what it is drawn on.
@@ -354,6 +361,9 @@ impl LayeredSurface {
         self.update(rect, None)?;
         self.place_glass();
         crate::FIRST_FRAME.mark("first layered frame");
+        if self.frames == 0 {
+            FIRST_DRAWN.set(Some(Instant::now()));
+        }
         self.frames += 1;
         Ok(Frame::Presented)
     }
