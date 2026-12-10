@@ -107,6 +107,10 @@ pub enum Action {
     MoveRight,
     /// Win+Home: minimize every window but the one in front (taken with the snap keys).
     OnlyThis,
+    /// Win+Shift+Tab: Flip 3D.
+    Flip,
+    /// Win+R: the Run window.
+    Run,
     /// Win+U: Accessibility settings.
     Accessibility,
     /// Win+Pause: this PC's details.
@@ -153,6 +157,8 @@ impl Action {
             32 => Action::Accessibility,
             33 => Action::About,
             34 => Action::Lock,
+            35 => Action::Flip,
+            36 => Action::Run,
             100..=109 => Action::DockApp((w - 100) as u8),
             _ => return None,
         })
@@ -196,6 +202,8 @@ impl Action {
             Action::Accessibility => 32,
             Action::About => 33,
             Action::Lock => 34,
+            Action::Flip => 35,
+            Action::Run => 36,
             Action::DockApp(i) => 100 + (i as usize).min(9),
         }
     }
@@ -217,6 +225,7 @@ impl Action {
     fn for_shift_key(vk: u32) -> Option<Self> {
         match vk {
             0x53 => Some(Action::Screenshot), // S
+            0x09 => Some(Action::Flip),       // Tab
             0x25 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveLeft),
             0x27 if SNAP.load(Ordering::SeqCst) => Some(Action::MoveRight),
             _ => None,
@@ -234,7 +243,8 @@ impl Action {
             0x56 => Some(Action::Clipboard),       // V
             0x09 => Some(Action::TaskView),        // Tab
             0xBE | 0xBA => Some(Action::Emoji),    // . and ;
-            0x51..=0x53 => Some(Action::Launcher), // Q and S (search), R (run)
+            0x51 | 0x53 => Some(Action::Launcher), // Q and S (search)
+            0x52 => Some(Action::Run),             // R
             VK_L => Some(Action::Lock),
             0x44 => Some(Action::ShowDesktop), // D
             0x4D => Some(Action::MinimizeAll), // M
@@ -1034,11 +1044,11 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        for w in (0..=34).chain(100..=109) {
+        for w in (0..=36).chain(100..=109) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);
         }
-        assert_eq!(Action::from_wparam(35), None);
+        assert_eq!(Action::from_wparam(37), None);
         assert_eq!(Action::for_key(0x33), Some(Action::DockApp(2)));
         assert_eq!(Action::for_key(0x30), Some(Action::DockApp(9)));
         assert_eq!(Action::for_key(0x44), Some(Action::ShowDesktop));

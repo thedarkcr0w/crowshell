@@ -236,6 +236,11 @@ impl Thumbnail {
 
     /// Shows the thumbnail in `rect` (client pixels of the destination window).
     pub fn place(&self, rect: crate::PxRect) -> crate::Result<()> {
+        self.place_faded(rect, 255)
+    }
+
+    /// [`Thumbnail::place`], see-through: an opacity of 0 is nothing, 255 all of it.
+    pub fn place_faded(&self, rect: crate::PxRect, opacity: u8) -> crate::Result<()> {
         use windows::Win32::Graphics::Dwm::{
             DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
             DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmUpdateThumbnailProperties,
@@ -251,7 +256,7 @@ impl Thumbnail {
                 right: rect.right,
                 bottom: rect.bottom,
             },
-            opacity: 255,
+            opacity,
             fVisible: true.into(),
             fSourceClientAreaOnly: false.into(),
             ..Default::default()

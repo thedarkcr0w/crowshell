@@ -2,7 +2,9 @@
 //!
 //! When the cursor rests on an app with open windows, the dock shows this window above the
 //! tile: one card per window with its title and a live DWM thumbnail. Click a card to switch to
-//! the window; click its × to ask it to close. The cards are drawn with `UpdateLayeredWindow`;
+//! the window; click its × (or the card with the middle button) to ask it to close. Resting on a
+//! card shows the window in its place ([`crate::peek`]). Under the app that plays something are
+//! its media buttons. The cards are drawn with `UpdateLayeredWindow`;
 //! the thumbnails are composed on top by DWM.
 //!
 //! Like the menu, it has its own handler and talks to the dock only by posted messages: the
@@ -25,6 +27,21 @@ pub const HIDE: u32 = WM_APP + 41;
 pub const ENTERED: u32 = WM_APP + 42;
 pub const LEFT: u32 = WM_APP + 43;
 const FRAME: u32 = WM_APP + 44;
+/// Posted to the dock: the window to peek at (its handle in `wparam`), or 0 to stop.
+pub const PEEK: u32 = WM_APP + 45;
+/// Posted to the dock: a media button, an index into [`MEDIA`].
+pub const MEDIA_BUTTON: u32 = WM_APP + 46;
+/// Posted to the dock: a card was clicked with the right button (its window in `wparam`).
+pub const CONTEXT: u32 = WM_APP + 47;
+
+/// Resting on a card this long peeks at its window.
+const T_PEEK: usize = 1;
+const PEEK_MS: u32 = 600;
+
+/// The media buttons, in order.
+pub const MEDIA: [&str; 3] = ["previous", "play", "next"];
+const MEDIA_H: f32 = 40.0;
+const MEDIA_BTN: (f32, f32) = (44.0, 32.0);
 
 const CARD_W: f32 = 220.0;
 const CARD_H: f32 = 168.0;
@@ -41,6 +58,8 @@ pub const MAX_CARDS: usize = 5;
 pub struct Request {
     pub windows: Vec<(Hwnd, Vec<u16>)>,
     pub bottom_center: (i32, i32),
+    /// The app plays something: whether it is playing now (and not paused).
+    pub media: Option<bool>,
     pub reply_to: Win,
 }
 
@@ -56,6 +75,7 @@ struct Card {
 enum Over {
     Card(usize),
     Close(usize),
+    Media(usize),
 }
 
 pub struct Preview {
@@ -63,6 +83,10 @@ pub struct Preview {
     renderer: Renderer,
     title: TextStyle,
     glyph: TextStyle,
+    media_glyph: TextStyle,
+    media: Option<bool>,
+    /// The window peeked at.
+    peeking: Option<Hwnd>,
     surface: Option<LayeredSurface>,
     cards: Vec<Card>,
     reply_to: Option<Win>,
@@ -80,6 +104,9 @@ impl Preview {
         Ok(Self {
             title: renderer.text_style(FONT, 12.0, N, Align::Leading)?,
             glyph: renderer.text_style(FONT_ICONS, 10.0, N, Align::Center)?,
+            media_glyph: renderer.text_style(FONT_ICONS, 14.0, N, Align::Center)?,
+            media: None,
+            peeking: None,
             renderer,
             mailbox,
             surface: None,
@@ -99,8 +126,22 @@ impl Preview {
             MARGIN,
             MARGIN,
             2.0 * PAD + n * CARD_W + (n - 1.0) * GAP,
-            2.0 * PAD + CARD_H,
+            2.0 * PAD + CARD_H + if self.media.is_some() { MEDIA_H } else { 0.0 },
         )
+    }
+
+    /// The media buttons, under the cards.
+    fn media_rects(&self) -> Vec<Rect> {
+        if self.media.is_none() {
+            return Vec::new();
+        }
+        let p = self.panel();
+        let (w, h) = MEDIA_BTN;
+        let left = p.x + (p.w - 3.0 * w) / 2.0;
+        let y = p.bottom() - PAD - h + 2.0;
+        (0..MEDIA.len())
+            .map(|i| Rect::new(left + i as f32 * w, y, w, h))
+            .collect()
     }
 
     fn card(&self, i: usize) -> Rect {
@@ -134,6 +175,9 @@ impl Preview {
     }
 
     fn over_at(&self, x: f32, y: f32) -> Option<Over> {
+        if let Some(i) = self.media_rects().iter().position(|r| r.contains(x, y)) {
+            return Some(Over::Media(i));
+        }
         (0..self.cards.len()).find_map(|i| {
             if self.close_rect(i).contains(x, y) {
                 Some(Over::Close(i))
@@ -168,7 +212,9 @@ impl Preview {
             })
             .collect();
         self.reply_to = Some(req.reply_to);
+        self.media = req.media;
         self.over = None;
+        win.kill_timer(T_PEEK);
         let d = win.dpi();
         let p = self.panel();
         let w = dpi::to_px(p.w + 2.0 * MARGIN, d);
@@ -210,9 +256,42 @@ impl Preview {
         }
     }
 
+    /// Another card is under the pointer: peeks at its window, after a while or at once when
+    /// already peeking.
+    fn follow_peek(&mut self, win: Win) {
+        win.kill_timer(T_PEEK);
+        match self.over {
+            Some(Over::Card(i)) if self.peeking.is_some() => self.peek(i),
+            Some(Over::Card(_)) => win.set_timer(T_PEEK, PEEK_MS),
+            _ => self.stop_peek(),
+        }
+    }
+
+    fn peek(&mut self, i: usize) {
+        let Some(h) = self.cards.get(i).map(|c| c.hwnd) else {
+            return;
+        };
+        if self.peeking != Some(h) {
+            self.peeking = Some(h);
+            if let Some(to) = self.reply_to {
+                to.post(PEEK, h.to_param(), 0);
+            }
+        }
+    }
+
+    fn stop_peek(&mut self) {
+        if self.peeking.take().is_some()
+            && let Some(to) = self.reply_to
+        {
+            to.post(PEEK, 0, 0);
+        }
+    }
+
     fn hide(&mut self, win: Win) {
         if self.visible {
             self.visible = false;
+            win.kill_timer(T_PEEK);
+            self.stop_peek();
             win.set_visible(false);
             if let Some(s) = self.surface.take() {
                 s.put_away();
@@ -271,6 +350,18 @@ impl Preview {
                 );
             }
         }
+        let playing = self.media.unwrap_or(false);
+        let glyphs = [
+            '\u{E892}',
+            if playing { '\u{E769}' } else { '\u{E768}' },
+            '\u{E893}',
+        ];
+        for (i, (r, g)) in self.media_rects().into_iter().zip(glyphs).enumerate() {
+            if self.over == Some(Over::Media(i)) {
+                c.fill_round_rect(r.inset(2.0, 1.0), 9.0, CARD_HOVER);
+            }
+            c.text(&[g as u16], &self.media_glyph, r, TEXT);
+        }
     }
 
     fn point(&self, win: Win, m: &Msg) -> (f32, f32) {
@@ -311,6 +402,7 @@ impl WindowHandler for Preview {
                 let over = self.over_at(x, y);
                 if over != self.over {
                     self.over = over;
+                    self.follow_peek(win);
                     self.request_frame(win);
                 }
                 Some(0)
@@ -318,6 +410,7 @@ impl WindowHandler for Preview {
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 self.over = None;
+                self.follow_peek(win);
                 self.request_frame(win);
                 if let Some(to) = self.reply_to {
                     to.post(LEFT, 0, 0);
@@ -341,7 +434,39 @@ impl WindowHandler for Preview {
                         }
                         self.hide(win);
                     }
+                    Some(Over::Media(i)) => {
+                        // The click pauses what plays; the dock tells when it has.
+                        if let (1, Some(p)) = (i, &mut self.media) {
+                            *p = !*p;
+                        }
+                        if let Some(to) = self.reply_to {
+                            to.post(MEDIA_BUTTON, i, 0);
+                        }
+                        self.request_frame(win);
+                    }
                     None => {}
+                }
+                Some(0)
+            }
+            WM_MBUTTONUP | WM_RBUTTONUP => {
+                let (x, y) = self.point(win, &m);
+                let card = match self.over_at(x, y) {
+                    Some(Over::Card(i) | Over::Close(i)) => self.cards.get(i),
+                    _ => None,
+                };
+                if let Some(h) = card.map(|c| c.hwnd) {
+                    if m.id == WM_MBUTTONUP {
+                        h.request_close();
+                    } else if let Some(to) = self.reply_to {
+                        to.post(CONTEXT, h.to_param(), 0);
+                    }
+                }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == T_PEEK => {
+                win.kill_timer(T_PEEK);
+                if let Some(Over::Card(i)) = self.over {
+                    self.peek(i);
                 }
                 Some(0)
             }

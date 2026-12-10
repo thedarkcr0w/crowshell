@@ -29,6 +29,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod aero;
 mod app_list;
 mod appear;
 mod apps;
@@ -43,6 +44,7 @@ mod emoji_data;
 mod emoji_panel;
 mod emoji_pictures;
 mod file_search;
+mod flip;
 mod glass;
 mod gpu;
 mod launcher;
@@ -52,6 +54,7 @@ mod mirror;
 mod monitor_panel;
 mod notes;
 mod osd;
+mod peek;
 mod pins;
 mod preview;
 mod quick_panel;
@@ -102,6 +105,7 @@ const EMOJI_CLASS: &str = "CrowShell.Emoji";
 const MIRROR_CLASS: &str = "CrowShell.DockMirror";
 const SWITCHER_CLASS: &str = "CrowShell.Switcher";
 const OSD_CLASS: &str = "CrowShell.Osd";
+const FLIP_CLASS: &str = "CrowShell.Flip";
 const BANNER_CLASS: &str = "CrowShell.Banner";
 /// Samples of PC history kept for the system monitor (2 s each: a minute).
 const PC_HISTORY: usize = 30;
@@ -252,6 +256,8 @@ const PARK_MS: u32 = 60;
 /// One-shot: the desktop is up, the user's gadgets go on it.
 const TIMER_GADGETS: usize = 16;
 const GADGETS_MS: u32 = 4000;
+/// While the desktop or a window being peeked at fades in.
+const TIMER_PEEK: usize = 17;
 const CLOSE_MS: u32 = 1500;
 const CLOSE_AFTER_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(60);
 /// The user chose Quit: something must be left on the screen.
@@ -367,6 +373,7 @@ struct App {
     mirror_class: Option<WindowClass>,
     /// The mirror whose input is being handled (`None`: this dock's own).
     input_from: Option<usize>,
+    aero: aero::Aero,
     /// Win+D: the windows it minimized and the one that was in front, to bring them back on
     /// the next Win+D.
     desktop_shown: Option<(Vec<Hwnd>, Option<Hwnd>)>,
@@ -501,6 +508,7 @@ impl App {
             mirrors: Vec::new(),
             mirror_class: None,
             input_from: None,
+            aero: Default::default(),
             desktop_shown: None,
             drag: None,
             snap_restore: std::collections::HashMap::new(),
@@ -2653,6 +2661,7 @@ impl App {
         }
         if main_hidden {
             self.hide_preview(win);
+            self.stop_peek(win);
             if let Some(t) = self.tooltip.as_mut() {
                 t.hide();
             }
@@ -3249,9 +3258,11 @@ impl App {
         let d = win.dpi();
         let cx = rect.left + dpi::to_px(SHADOW_X + anchor.x + anchor.w / 2.0, d);
         let bottom = rect.top + dpi::to_px(EDGE - TIP_GAP, d);
+        let media = self.dock.media.as_ref().filter(|m| plays(app, &m.source));
         *mailbox.borrow_mut() = Some(preview::Request {
             windows,
             bottom_center: (cx, bottom),
+            media: media.map(|m| m.playing),
             reply_to: win,
         });
         w.win().post(preview::SHOW, 0, 0);
@@ -3421,9 +3432,39 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_DRAG => {
                 match &mut self.window_drag {
-                    Some(d) => d.follow(),
+                    Some(d) => {
+                        let h = d.hwnd;
+                        if d.follow() {
+                            self.shake(h);
+                        }
+                    }
                     None => win.kill_timer(TIMER_DRAG),
                 }
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_PEEK => {
+                self.fade_peek(win);
+                Some(0)
+            }
+            preview::PEEK => {
+                match Hwnd::from_param(m.wparam) {
+                    Some(h) => self.start_peek(win, Some(h)),
+                    None => self.stop_peek(win),
+                }
+                Some(0)
+            }
+            preview::MEDIA_BUTTON => {
+                if let Some(media) = &self.media {
+                    match m.wparam {
+                        0 => media.previous(),
+                        1 => media.toggle(),
+                        _ => media.next(),
+                    }
+                }
+                Some(0)
+            }
+            flip::CLOSED => {
+                self.flip_closed();
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_BAND => {
@@ -3582,9 +3623,17 @@ impl WindowHandler for App {
                     if self.preview_for.is_some()
                         && previewed(&self.dock, &self.preview_for) != preview_before
                     {
-                        // The previewed app's windows changed: close rather than show stale
-                        // cards.
-                        self.hide_preview(win);
+                        // The previewed app's windows changed: show those it has now.
+                        let key = self.preview_for.clone();
+                        let i =
+                            self.dock.apps.items.iter().position(|a| {
+                                Some(&a.key) == key.as_ref() && !a.windows.is_empty()
+                            });
+                        self.stop_peek(win);
+                        match i {
+                            Some(i) => self.show_preview(win, i),
+                            None => self.hide_preview(win),
+                        }
                     }
                     if n != before {
                         self.place(win);
@@ -3732,7 +3781,10 @@ impl WindowHandler for App {
                     Some(Action::Calendar) => self.toggle_calendar(win),
                     Some(Action::PowerMenu) => self.winx_menu(win),
                     Some(Action::Clipboard) => self.toggle_clipboard(win),
+                    Some(Action::TaskView) if self.settings.flip3d => self.flip(win),
                     Some(Action::TaskView) => self.toggle_taskview(win),
+                    Some(Action::Flip) => self.flip(win),
+                    Some(Action::Run) => self.toggle_launcher(win),
                     Some(Action::Screenshot) => self.screenshot(win),
                     Some(Action::Emoji) => self.toggle_emoji(win),
                     Some(Action::ShowDesktop) => self.show_desktop(),
@@ -4005,6 +4057,7 @@ impl WindowHandler for App {
                 win.kill_timer(TIMER_PASTE);
                 self.clip_panel = None;
                 self.taskview = None;
+                self.drop_aero();
                 self.snip = None;
                 self.emoji = None;
                 win.kill_timer(TIMER_CLOCK);
@@ -4058,6 +4111,8 @@ enum Mode {
     SnapshotScreenshot(String),
     SnapshotEmoji(String),
     SnapshotOsd(String),
+    SnapshotPeek(String),
+    SnapshotFlip(String),
     Supervise,
     /// Seconds to idle, and how often to open and close every panel.
     Measure(u32, usize),
@@ -4092,6 +4147,12 @@ fn parse_args() -> Result<Mode, String> {
             }
             "--snapshot-osd" => {
                 mode = Mode::SnapshotOsd(it.next().ok_or("--snapshot-osd needs a file path")?);
+            }
+            "--snapshot-peek" => {
+                mode = Mode::SnapshotPeek(it.next().ok_or("--snapshot-peek needs a file path")?);
+            }
+            "--snapshot-flip" => {
+                mode = Mode::SnapshotFlip(it.next().ok_or("--snapshot-flip needs a file path")?);
             }
             "--snapshot-emoji" => {
                 mode = Mode::SnapshotEmoji(it.next().ok_or("--snapshot-emoji needs a file path")?);
@@ -4409,6 +4470,8 @@ fn main() -> ExitCode {
         Mode::SnapshotTaskView(path) => taskview::snapshot(&path).map(|()| 0),
         Mode::SnapshotScreenshot(path) => snip::snapshot(&path).map(|()| 0),
         Mode::SnapshotEmoji(path) => emoji_panel::snapshot(&path).map(|()| 0),
+        Mode::SnapshotPeek(path) => peek::snapshot(&path).map(|()| 0),
+        Mode::SnapshotFlip(path) => flip::snapshot(&path).map(|()| 0),
         Mode::SnapshotOsd(path) => {
             osd::snapshot(&path, osd::Content::Volume(crow_win32::audio::peek())).map(|()| 0)
         }
@@ -4452,6 +4515,26 @@ fn main() -> ExitCode {
             ExitCode::from(FAILED)
         }
     }
+}
+
+/// Whether the media session of `source` (an app user model ID; a program's name for most
+/// that give themselves none) is this app's.
+fn plays(app: &apps::App, source: &str) -> bool {
+    let source = source.to_lowercase();
+    let exe = app.path.as_deref().unwrap_or_default().to_lowercase();
+    let name = exe.rsplit('\\').next().unwrap_or_default();
+    let stem = name.trim_end_matches(".exe");
+    source == name
+        || source == stem
+        || app
+            .windows
+            .iter()
+            .any(|h| crow_win32::appid::of_window(*h).is_some_and(|id| id.to_lowercase() == source))
+        || source.split_once('!').is_some_and(|(family, _)| {
+            // A Store app: its package's folder is named as its family begins.
+            let package = family.split('_').next().unwrap_or_default();
+            !package.is_empty() && exe.contains(&format!("\\{package}_"))
+        })
 }
 
 /// Creates the (hidden) window preview window and its mailbox.

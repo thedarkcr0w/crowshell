@@ -1,8 +1,10 @@
 //! Snapping a window by dragging it to an edge of the screen, with a preview of where it will
 //! go. Explorer does this while it runs; the dock uses this only without it. A short timer
 //! follows the pointer from the start of a drag (`EVENT_SYSTEM_MOVESIZESTART`) to its end, and
-//! only then.
+//! only then. Shaking the window (Aero Shake) is noticed with the same timer.
 //! <https://learn.microsoft.com/en-us/windows/win32/winauto/event-constants>
+
+use std::time::Instant;
 
 use crow_render::{LayeredSurface, Rect, Renderer};
 use crow_theme::ACCENT;
@@ -82,6 +84,50 @@ pub struct Drag {
     size: Option<(i32, i32)>,
     zone: Option<(Zone, PxRect)>,
     preview: Option<Preview>,
+    shake: (Shake, Shake),
+    since: Instant,
+}
+
+/// Notices the pointer going back and forth quickly, along one axis.
+#[derive(Default)]
+struct Shake {
+    /// Which way it goes, and how far it got that way.
+    way: i32,
+    far: Option<i32>,
+    /// When it turned around, in milliseconds.
+    turns: Vec<u64>,
+}
+
+impl Shake {
+    /// It went at least this far, in pixels, before it turned around,
+    const FAR: i32 = 36;
+    /// and turned around this often,
+    const TURNS: usize = 4;
+    /// in this long.
+    const WITHIN: u64 = 900;
+
+    /// The pointer is at `at` now; whether that makes it a shake.
+    fn feed(&mut self, at: i32, now: u64) -> bool {
+        let far = *self.far.get_or_insert(at);
+        if self.way == 0 {
+            if (at - far).abs() >= Self::FAR {
+                (self.way, self.far) = ((at - far).signum(), Some(at));
+            }
+            return false;
+        }
+        if (at - far) * self.way > 0 {
+            self.far = Some(at);
+        } else if (far - at) * self.way >= Self::FAR {
+            (self.way, self.far) = (-self.way, Some(at));
+            self.turns.push(now);
+            self.turns.retain(|t| now - t <= Self::WITHIN);
+            if self.turns.len() >= Self::TURNS {
+                *self = Self::default();
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl Drag {
@@ -93,6 +139,8 @@ impl Drag {
             hwnd,
             zone: None,
             preview: None,
+            shake: Default::default(),
+            since: Instant::now(),
         }
     }
 
@@ -102,16 +150,20 @@ impl Drag {
         self.size.is_some() && now != self.size
     }
 
-    /// Follows the pointer: shows where the window would go.
-    pub fn follow(&mut self) {
-        let zone = monitor::cursor()
-            .filter(|_| !self.resized())
-            .and_then(|at| {
-                let m = monitor::containing(at.0, at.1)?;
-                Some((Zone::at(at, m.monitor)?, m.work))
-            });
+    /// Follows the pointer: shows where the window would go. Returns whether it was shaken.
+    pub fn follow(&mut self) -> bool {
+        let at = monitor::cursor().filter(|_| !self.resized());
+        let now = self.since.elapsed().as_millis() as u64;
+        let shaken = at.is_some_and(|(x, y)| {
+            let (a, b) = &mut self.shake;
+            a.feed(x, now) | b.feed(y, now)
+        });
+        let zone = at.and_then(|at| {
+            let m = monitor::containing(at.0, at.1)?;
+            Some((Zone::at(at, m.monitor)?, m.work))
+        });
         if zone == self.zone {
-            return;
+            return shaken;
         }
         self.zone = zone;
         match zone {
@@ -129,6 +181,7 @@ impl Drag {
                 }
             }
         }
+        shaken
     }
 
     /// The drag ended: where the window goes, and the display's work area.
@@ -215,6 +268,24 @@ mod tests {
         assert_eq!(Zone::at((3800, 700), D), None);
         // The bottom edge is the dock's: nothing happens there.
         assert_eq!(Zone::at((3800, 1439), D), None);
+    }
+
+    #[test]
+    fn a_shake_is_many_quick_turns() {
+        let shaken = |path: &[i32], step: u64| {
+            let mut s = Shake::default();
+            path.iter()
+                .enumerate()
+                .filter(|(i, x)| s.feed(**x, *i as u64 * step))
+                .count()
+        };
+        let path = [0, 80, 0, 80, 0, 80, 0];
+        assert_eq!(shaken(&path, 100), 1);
+        // Slowly, it is moving about.
+        assert_eq!(shaken(&path, 400), 0);
+        // Once there and back is not a shake, nor is a trembling hand.
+        assert_eq!(shaken(&[0, 300, 600, 300, 0], 50), 0);
+        assert_eq!(shaken(&[0, 9, 0, 9, 0, 9, 0, 9], 20), 0);
     }
 
     #[test]

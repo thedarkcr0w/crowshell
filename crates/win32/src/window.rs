@@ -556,6 +556,23 @@ impl Win {
         };
     }
 
+    /// Puts an always-on-top window over the other ones of its kind, without activating it.
+    pub fn raise_topmost(self) {
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE};
+        // SAFETY: valid owned window; z-order only.
+        let _ = unsafe {
+            SetWindowPos(
+                self.0.raw(),
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+    }
+
     /// Converts a client-area point (physical pixels) to virtual-screen pixels.
     pub fn client_to_screen(self, x: i32, y: i32) -> (i32, i32) {
         let mut p = windows::Win32::Foundation::POINT { x, y };

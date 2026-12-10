@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Hwnd(isize);
 
 impl Hwnd {
@@ -25,6 +25,16 @@ impl Hwnd {
     /// The raw handle, for crates that make their own reviewed FFI calls (`crow-render`).
     pub fn raw(self) -> HWND {
         HWND(self.0 as *mut core::ffi::c_void)
+    }
+
+    /// The handle as a message parameter; [`Hwnd::from_param`] is the way back.
+    pub fn to_param(self) -> usize {
+        self.0 as usize
+    }
+
+    /// `None` for 0.
+    pub fn from_param(v: usize) -> Option<Self> {
+        (v != 0).then_some(Self(v as isize))
     }
 
     pub fn is_null(self) -> bool {
@@ -126,6 +136,38 @@ impl Hwnd {
     pub fn restore(self) {
         // SAFETY: validated handle; the return value only says whether it was posted.
         let _ = unsafe { ShowWindowAsync(self.raw(), SW_RESTORE) };
+    }
+
+    /// [`Hwnd::restore`], without bringing the window to the front (`SW_SHOWNOACTIVATE`).
+    pub fn restore_behind(self) {
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
+        // SAFETY: validated handle; the return value only says whether it was posted.
+        let _ = unsafe { ShowWindowAsync(self.raw(), SW_SHOWNOACTIVATE) };
+    }
+
+    /// Where the window is when it is neither minimized nor maximized, and whether it would
+    /// be maximized when restored.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowplacement>
+    pub fn restored_rect(self) -> Option<(crate::PxRect, bool)> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+        };
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `wp` has its length set and outlives the call; a stale handle fails.
+        unsafe { GetWindowPlacement(self.raw(), &mut wp) }.ok()?;
+        // Workspace coordinates: from the primary display's work area.
+        let origin = crate::monitor::primary().map_or((0, 0), |m| (m.work.left, m.work.top));
+        let r = wp.rcNormalPosition;
+        let rect = crate::PxRect {
+            left: r.left + origin.0,
+            top: r.top + origin.1,
+            right: r.right + origin.0,
+            bottom: r.bottom + origin.1,
+        };
+        Some((rect, wp.flags.contains(WPF_RESTORETOMAXIMIZED)))
     }
 
     /// Maximizes the window without waiting for it (`ShowWindowAsync`, `SW_MAXIMIZE`).

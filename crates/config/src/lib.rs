@@ -65,6 +65,102 @@ impl GlassEffect {
     ];
 }
 
+/// A setting that is one of a few names.
+macro_rules! named {
+    ($(#[$doc:meta])* $name:ident { $($(#[$vdoc:meta])* $v:ident = $text:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+        pub enum $name {
+            $($(#[$vdoc])* $v),+
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$v),+];
+
+            fn parse(v: &str) -> Option<Self> {
+                match v {
+                    $($text => Some(Self::$v),)+
+                    _ => None,
+                }
+            }
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$v => $text),+
+                }
+            }
+        }
+    };
+}
+
+named! {
+    /// The edge of the screen the dock is on.
+    Edge {
+        #[default]
+        Bottom = "bottom",
+        Top = "top",
+        Left = "left",
+        Right = "right",
+    }
+}
+
+impl Edge {
+    /// On the left or right: the dock stands upright.
+    pub fn upright(self) -> bool {
+        matches!(self, Edge::Left | Edge::Right)
+    }
+}
+
+named! {
+    /// Whether the dock is a pill floating near the edge, or a bar along all of it.
+    DockStyle {
+        #[default]
+        Floating = "floating",
+        Bar = "bar",
+    }
+}
+
+named! {
+    /// Where the dock (or, on a bar, its apps) begins.
+    DockAlign {
+        #[default]
+        Center = "center",
+        /// On the left, or at the top where the dock stands upright.
+        Start = "start",
+    }
+}
+
+named! {
+    DockSize {
+        Small = "small",
+        #[default]
+        Medium = "medium",
+        Large = "large",
+    }
+}
+
+impl DockSize {
+    /// How much larger than normal everything on the dock is.
+    pub fn scale(self) -> f32 {
+        match self {
+            DockSize::Small => 0.8,
+            DockSize::Medium => 1.0,
+            DockSize::Large => 1.25,
+        }
+    }
+}
+
+named! {
+    /// Whether the windows of an app share one button on the dock.
+    Combine {
+        #[default]
+        Always = "always",
+        /// Only where there is no room for all of them.
+        WhenFull = "when_full",
+        Never = "never",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub dock_display: DockDisplay,
@@ -125,6 +221,38 @@ pub struct Settings {
     pub tasks_update_ms: u32,
     /// The columns of Tasks' Details page, parted by commas; empty is the usual ones.
     pub tasks_details_columns: String,
+    /// Resting on a window's preview shows that window in its place, and at the dock's end
+    /// the desktop, with glass outlines of the others.
+    pub peek: bool,
+    /// The strip at the dock's end that shows the desktop is always drawn, not only under the
+    /// pointer.
+    pub show_desktop: bool,
+    /// Shaking a window by its title bar minimizes the others.
+    pub shake: bool,
+    /// Win+Tab opens Flip 3D instead of Task View (Win+Shift+Tab always opens it).
+    pub flip3d: bool,
+    pub dock_edge: Edge,
+    pub dock_style: DockStyle,
+    pub dock_align: DockAlign,
+    pub dock_size: DockSize,
+    /// The dock hides until the pointer comes to its edge.
+    pub autohide: bool,
+    /// Window titles beside the icons.
+    pub labels: bool,
+    pub combine: Combine,
+    /// The start menu in two columns instead of the launcher.
+    pub classic_start: bool,
+    /// Win+R opens CrowShell's Run window instead of the launcher.
+    pub run_box: bool,
+    /// The clock shows seconds.
+    pub seconds: bool,
+    /// The calendar shows the numbers of the weeks.
+    pub weeks: bool,
+    /// Clocks of other places in the clock's tooltip: a name and Windows' time zone id.
+    pub zones: Vec<(String, String)>,
+    /// Keys and mouse for windows of other apps: always on top (Win+Ctrl+T), roll up
+    /// (Win+Ctrl+R), transparency (Ctrl+Alt and the wheel over a title bar).
+    pub window_extras: bool,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -163,6 +291,23 @@ impl Default for Settings {
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
             tasks_details_columns: String::new(),
+            peek: true,
+            show_desktop: false,
+            shake: true,
+            flip3d: false,
+            dock_edge: Edge::default(),
+            dock_style: DockStyle::default(),
+            dock_align: DockAlign::default(),
+            dock_size: DockSize::default(),
+            autohide: false,
+            labels: false,
+            combine: Combine::default(),
+            classic_start: false,
+            run_box: true,
+            seconds: false,
+            weeks: false,
+            zones: Vec::new(),
+            window_extras: false,
             extra: Vec::new(),
         }
     }
@@ -299,6 +444,30 @@ impl Settings {
                     .filter(|n| [0, 500, 1000, 4000].contains(n))
                     .map(|n| s.tasks_update_ms = n)
                     .is_some(),
+                "dock.peek" => parse_bool(v).map(|b| s.peek = b).is_some(),
+                "dock.show_desktop" => parse_bool(v).map(|b| s.show_desktop = b).is_some(),
+                "dock.flip3d" => parse_bool(v).map(|b| s.flip3d = b).is_some(),
+                "dock.edge" => Edge::parse(v).map(|x| s.dock_edge = x).is_some(),
+                "dock.style" => DockStyle::parse(v).map(|x| s.dock_style = x).is_some(),
+                "dock.align" => DockAlign::parse(v).map(|x| s.dock_align = x).is_some(),
+                "dock.size" => DockSize::parse(v).map(|x| s.dock_size = x).is_some(),
+                "dock.autohide" => parse_bool(v).map(|b| s.autohide = b).is_some(),
+                "dock.labels" => parse_bool(v).map(|b| s.labels = b).is_some(),
+                "dock.combine" => Combine::parse(v).map(|x| s.combine = x).is_some(),
+                "start.classic" => parse_bool(v).map(|b| s.classic_start = b).is_some(),
+                "run.box" => parse_bool(v).map(|b| s.run_box = b).is_some(),
+                "clock.seconds" => parse_bool(v).map(|b| s.seconds = b).is_some(),
+                "clock.weeks" => parse_bool(v).map(|b| s.weeks = b).is_some(),
+                "clock.zones" => {
+                    let zones = v.split(';').filter_map(|z| z.split_once('|'));
+                    s.zones = zones
+                        .map(|(n, id)| (n.trim().to_string(), id.trim().to_string()))
+                        .filter(|(_, id)| !id.is_empty())
+                        .collect();
+                    true
+                }
+                "windows.shake" => parse_bool(v).map(|b| s.shake = b).is_some(),
+                "windows.extras" => parse_bool(v).map(|b| s.window_extras = b).is_some(),
                 "tasks.details_columns" => {
                     s.tasks_details_columns = v.to_string();
                     true
@@ -397,6 +566,34 @@ impl Settings {
                 self.tasks_details_columns
             ));
         }
+        for (k, v) in [
+            ("dock.peek", self.peek),
+            ("dock.show_desktop", self.show_desktop),
+            ("dock.flip3d", self.flip3d),
+            ("dock.autohide", self.autohide),
+            ("dock.labels", self.labels),
+            ("start.classic", self.classic_start),
+            ("run.box", self.run_box),
+            ("clock.seconds", self.seconds),
+            ("clock.weeks", self.weeks),
+            ("windows.shake", self.shake),
+            ("windows.extras", self.window_extras),
+        ] {
+            out.push_str(&format!("{k} = {v}\n"));
+        }
+        for (k, v) in [
+            ("dock.edge", self.dock_edge.name()),
+            ("dock.style", self.dock_style.name()),
+            ("dock.align", self.dock_align.name()),
+            ("dock.size", self.dock_size.name()),
+            ("dock.combine", self.combine.name()),
+        ] {
+            out.push_str(&format!("{k} = {v}\n"));
+        }
+        if !self.zones.is_empty() {
+            let zones: Vec<String> = self.zones.iter().map(|(n, z)| format!("{n}|{z}")).collect();
+            out.push_str(&format!("clock.zones = {}\n", zones.join("; ")));
+        }
         for l in &self.extra {
             out.push_str(l);
             out.push('\n');
@@ -493,6 +690,25 @@ mod tests {
         assert_eq!(Settings::parse(&s.to_text()).0, s);
         let none = Settings::default();
         assert_eq!(Settings::parse(&none.to_text()).0, none);
+    }
+
+    #[test]
+    fn the_dock_is_where_and_how_it_was_asked_for() {
+        let (s, problems) = Settings::parse(
+            "dock.edge = left
+dock.size = large
+dock.combine = when_full
+dock.style = pill
+             clock.zones = Tokyo|Tokyo Standard Time; Bad; New York|Eastern Standard Time
+",
+        );
+        assert_eq!((s.dock_edge, s.dock_size), (Edge::Left, DockSize::Large));
+        assert_eq!(s.combine, Combine::WhenFull);
+        assert_eq!(s.dock_style, DockStyle::Floating);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(s.zones.len(), 2);
+        assert_eq!(s.zones[1].1, "Eastern Standard Time");
+        assert_eq!(Settings::parse(&s.to_text()).0, s);
     }
 
     #[test]
