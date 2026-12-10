@@ -20,7 +20,7 @@ use crate::storage_page::folder_size;
 const CONFIRM: Duration = Duration::from_secs(4);
 
 pub enum Action {
-    Uninstall(Program),
+    Uninstall(Box<Program>),
     OpenLocation(String),
     /// The page of Windows' features.
     Features,
@@ -366,7 +366,9 @@ impl AppsPage {
         let what = *Self::buttons(&item).get(i)?;
         match item {
             Item::Program(p) => match what {
-                Do::Uninstall if self.arm(what, row_key(&p)) => Some(Action::Uninstall(p)),
+                Do::Uninstall if self.arm(what, row_key(&p)) => {
+                    Some(Action::Uninstall(Box::new(p)))
+                }
                 Do::Uninstall => Some(Action::Armed),
                 Do::Open => p.location.map(Action::OpenLocation),
                 Do::Change | Do::Repair => {

@@ -96,6 +96,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Clean up by itself", "storage sense automatic weekly low space", SEC_STORAGE),
     ("Optimize drives", "defrag trim ssd defragment", SEC_STORAGE),
     ("Rename a drive", "label volume name", SEC_STORAGE),
+    ("Format a drive", "partition disk management resize extend shrink vhd iso mount", SEC_STORAGE),
     ("Where files are saved", "documents downloads pictures folder move location", SEC_STORAGE),
     ("Compress Windows", "compact os smaller", SEC_STORAGE),
     ("Drives", "disk space usage ssd", SEC_STORAGE),
