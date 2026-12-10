@@ -8,12 +8,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crow_render::{Align, Rect, Renderer, TextLayout, TextStyle, WEIGHT_NORMAL};
-use crow_theme::{ACCENT, AMBER, FAINT, MUTED, TEXT};
+use crow_theme::{ACCENT, AMBER, FAINT, MUTED, RED, TEXT};
 use crow_ui::app::field::{to_byte, to_unit};
 use crow_ui::app::{Ui, utf16};
 
 use crate::doc::Doc;
 use crate::find::Finder;
+use crate::spell::Speller;
 use crate::text::Text;
 
 /// The longest stretch of a line that is laid out as one.
@@ -481,7 +482,8 @@ impl View {
         s.line as f32 + ((s.start - ls) as f32 + own * part) / len
     }
 
-    /// Draws the document into `frame` and notes where its text is.
+    /// Draws the document into `frame` and notes where its text is. With `spell`, words that
+    /// are wrong are underlined, but not the one being typed.
     pub fn draw(
         &mut self,
         ui: &mut Ui<'_, '_>,
@@ -489,6 +491,7 @@ impl View {
         frame: Rect,
         caret: bool,
         marks: Option<&Finder>,
+        mut spell: Option<(&mut Speller, bool)>,
     ) {
         let digits = d.text.lines().to_string().len().max(2) as f32;
         let gutter = if self.numbers {
@@ -551,6 +554,19 @@ impl View {
                         }
                     }
                     ui.c.text_layout(&q.layout, x, y, TEXT);
+                    if let Some((s, typing)) = &mut spell {
+                        for m in s.wrong(&q.s) {
+                            // Not the word that is just being typed.
+                            let (a, b) = (q.start + m.start, q.start + m.end);
+                            if *typing && (a..=b).contains(&d.caret) {
+                                continue;
+                            }
+                            let (a, b) = (to_unit(&q.s, m.start), to_unit(&q.s, m.end));
+                            for k in q.layout.range(a, b) {
+                                squiggle(ui, x + k.x, y + k.bottom() - 2.5, k.w);
+                            }
+                        }
+                    }
                     if caret && d.caret >= q.start && d.caret <= q.end && {
                         // Where two stretches of a line meet, it is the second's.
                         d.caret < q.end || q.last
@@ -576,6 +592,18 @@ impl View {
         let room = lines - (bottom - top);
         self.position = if room > 0.0 { top / room } else { 0.0 };
     }
+}
+
+/// The line under a word that is wrong.
+fn squiggle(ui: &mut Ui<'_, '_>, x: f32, y: f32, w: f32) {
+    let n = (w / 2.0).round().max(2.0) as usize;
+    let points: Vec<(f32, f32)> = (0..=n)
+        .map(|i| {
+            let up = if i % 2 == 0 { 0.0 } else { 2.0 };
+            (x + w * i as f32 / n as f32, y - up)
+        })
+        .collect();
+    ui.c.polyline(&points, RED, 1.0);
 }
 
 /// Everything there is can be seen.
