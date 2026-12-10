@@ -4,7 +4,8 @@ use crate::{
     SEC_ABOUT, SEC_ACCESS, SEC_ACCOUNT, SEC_APPS, SEC_BACKGROUND, SEC_BLUETOOTH, SEC_DEFAULTS,
     SEC_DISPLAY, SEC_DOCK, SEC_FONTS, SEC_GLASS, SEC_INPUT, SEC_LIGHTING, SEC_NETWORK, SEC_NIGHT,
     SEC_NOTES, SEC_PERSONAL, SEC_POWER, SEC_PRINTERS, SEC_PRIVACY, SEC_REGION, SEC_SOUND,
-    SEC_STARTUP, SEC_STORAGE, SEC_SYSTEM, SEC_TIME, SEC_UPDATE, SEC_VPN, SEC_WIFI, SECTIONS,
+    SEC_SOUNDS, SEC_STARTUP, SEC_STORAGE, SEC_SYSTEM, SEC_TIME, SEC_UPDATE, SEC_VPN, SEC_WIFI,
+    SECTIONS,
 };
 
 /// Title, other words people may type for it, section.
@@ -40,7 +41,9 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Volume mixer", "app volume", SEC_SOUND),
     ("Device for calls", "communications headset chat", SEC_SOUND),
     ("Sound format", "bit khz quality balance enhancements", SEC_SOUND),
-    ("Windows' sounds", "scheme beep", SEC_SOUND),
+    ("Sound scheme", "windows sounds beep events chimes mute", SEC_SOUNDS),
+    ("Sign-in sound", "startup logon welcome music", SEC_SOUNDS),
+    ("Notification sound", "banner ding", SEC_SOUNDS),
     ("Do not disturb", "focus quiet silence banners", SEC_NOTES),
     ("Notification duration", "how long banners stay", SEC_NOTES),
     ("Notifications of an app", "banners mute allow", SEC_NOTES),

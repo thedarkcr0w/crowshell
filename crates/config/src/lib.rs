@@ -125,6 +125,10 @@ pub struct Settings {
     pub tasks_update_ms: u32,
     /// The columns of Tasks' Details page, parted by commas; empty is the usual ones.
     pub tasks_details_columns: String,
+    /// The dock plays Windows' sign-in sound once CrowShell has started at sign-in.
+    pub sound_sign_in: bool,
+    /// Notification banners of the dock's play Windows' notification sound.
+    pub sound_notify: bool,
     /// Lines this version does not understand, kept verbatim when saving.
     extra: Vec<String>,
 }
@@ -163,6 +167,8 @@ impl Default for Settings {
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
             tasks_details_columns: String::new(),
+            sound_sign_in: false,
+            sound_notify: true,
             extra: Vec::new(),
         }
     }
@@ -303,6 +309,8 @@ impl Settings {
                     s.tasks_details_columns = v.to_string();
                     true
                 }
+                "sound.sign_in" => parse_bool(v).map(|b| s.sound_sign_in = b).is_some(),
+                "sound.notify" => parse_bool(v).map(|b| s.sound_notify = b).is_some(),
                 _ => {
                     s.extra.push(raw.to_string());
                     true
@@ -397,6 +405,8 @@ impl Settings {
                 self.tasks_details_columns
             ));
         }
+        out.push_str(&format!("sound.sign_in = {}\n", self.sound_sign_in));
+        out.push_str(&format!("sound.notify = {}\n", self.sound_notify));
         for l in &self.extra {
             out.push_str(l);
             out.push('\n');

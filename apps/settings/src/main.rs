@@ -16,6 +16,8 @@
 //!   Windows' own default beside it (never written).
 //! - **Sound**: output and input devices (default, for calls, format) and the apps playing,
 //!   each with a level slider and mute.
+//! - **Sounds**: the sound of each of Windows' events, sound schemes, and the sounds the
+//!   dock plays (signing in, notifications).
 //! - **Notifications**: do not disturb, how long banners stay, which apps show them.
 //! - **Mouse & keyboard**: primary button, pointer speed, enhance pointer precision, wheel
 //!   scrolling, scrolling inactive windows, double-click speed, key repeat delay and rate.
@@ -71,6 +73,7 @@ mod account_page;
 mod apps_page;
 mod background_page;
 mod bluetooth_page;
+mod chimes;
 mod defaults_page;
 mod display_page;
 mod fonts_page;
@@ -89,6 +92,7 @@ mod privacy_page;
 mod region_page;
 mod search;
 mod sound_page;
+mod sounds_page;
 mod startup_page;
 mod storage_page;
 mod system;
@@ -129,7 +133,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 29] = [
+const SECTIONS: [(char, &str); 30] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -137,6 +141,7 @@ const SECTIONS: [(char, &str); 29] = [
     ('\u{E7B5}', "Startup apps"),
     ('\u{E7AC}', "Default apps"),
     ('\u{E767}', "Sound"),
+    ('\u{E8D6}', "Sounds"),
     ('\u{EA8F}', "Notifications"),
     ('\u{E962}', "Mouse & keyboard"),
     ('\u{E702}', "Bluetooth & devices"),
@@ -180,28 +185,29 @@ const SEC_APPS: usize = 3;
 const SEC_STARTUP: usize = 4;
 const SEC_DEFAULTS: usize = 5;
 const SEC_SOUND: usize = 6;
-const SEC_NOTES: usize = 7;
-const SEC_INPUT: usize = 8;
-const SEC_BLUETOOTH: usize = 9;
-const SEC_PRINTERS: usize = 10;
-const SEC_WIFI: usize = 11;
-const SEC_NETWORK: usize = 12;
-const SEC_VPN: usize = 13;
-const SEC_POWER: usize = 14;
-const SEC_STORAGE: usize = 15;
-const SEC_PERSONAL: usize = 16;
-const SEC_LIGHTING: usize = 17;
-const SEC_GLASS: usize = 18;
-const SEC_FONTS: usize = 19;
-const SEC_ACCESS: usize = 20;
-const SEC_ACCOUNT: usize = 21;
-const SEC_TIME: usize = 22;
-const SEC_REGION: usize = 23;
-const SEC_PRIVACY: usize = 24;
-const SEC_UPDATE: usize = 25;
-const SEC_BACKGROUND: usize = 26;
-const SEC_DOCK: usize = 27;
-const SEC_ABOUT: usize = 28;
+const SEC_SOUNDS: usize = 7;
+const SEC_NOTES: usize = 8;
+const SEC_INPUT: usize = 9;
+const SEC_BLUETOOTH: usize = 10;
+const SEC_PRINTERS: usize = 11;
+const SEC_WIFI: usize = 12;
+const SEC_NETWORK: usize = 13;
+const SEC_VPN: usize = 14;
+const SEC_POWER: usize = 15;
+const SEC_STORAGE: usize = 16;
+const SEC_PERSONAL: usize = 17;
+const SEC_LIGHTING: usize = 18;
+const SEC_GLASS: usize = 19;
+const SEC_FONTS: usize = 20;
+const SEC_ACCESS: usize = 21;
+const SEC_ACCOUNT: usize = 22;
+const SEC_TIME: usize = 23;
+const SEC_REGION: usize = 24;
+const SEC_PRIVACY: usize = 25;
+const SEC_UPDATE: usize = 26;
+const SEC_BACKGROUND: usize = 27;
+const SEC_DOCK: usize = 28;
+const SEC_ABOUT: usize = 29;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -431,6 +437,7 @@ impl Model {
             SEC_NIGHT => list(r, lists::Night),
             SEC_STARTUP => list(r, startup_page::StartupPage::new(win)),
             SEC_DEFAULTS => list(r, defaults_page::DefaultsPage::new()),
+            SEC_SOUNDS => list(r, sounds_page::SoundsPage::new(win)),
             SEC_NOTES => list(r, notes_page::NotesPage::new(win)),
             SEC_BLUETOOTH => list(r, bluetooth_page::BluetoothPage::new(win)),
             SEC_PRINTERS => list(r, printers_page::Printers::default()),

@@ -81,6 +81,7 @@ pub mod shellmenu;
 pub mod shortcut;
 pub mod signal;
 pub mod sound;
+pub mod soundscheme;
 pub mod startup;
 pub mod sysinfo;
 mod sysparam;

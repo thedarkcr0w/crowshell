@@ -31,7 +31,7 @@ pub enum Hit {
 pub const LINKS: [(&str, Act); 3] = [
     ("Format, balance and enhancements", Act::Panel("mmsys.cpl")),
     ("Microphones", Act::Panel("mmsys.cpl,,1")),
-    ("Windows' sounds", Act::Panel("mmsys.cpl,,2")),
+    ("Sounds of events", Act::Go(crate::SEC_SOUNDS)),
 ];
 
 enum Line {
