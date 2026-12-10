@@ -2036,9 +2036,17 @@ impl App {
         use crow_win32::winkey::Action;
         let content = match a {
             Action::VolumeUp | Action::VolumeDown | Action::VolumeMute => {
-                let Some(audio) = &self.audio else {
+                // There was none yet when the dock started.
+                if self.audio.is_none() {
+                    self.audio = crow_win32::audio::Volume::open(win, NOTIFY_AUDIO).ok();
+                }
+                let Some(audio) = &mut self.audio else {
                     return;
                 };
+                // Windows' sound service was started again since.
+                if audio.get().is_none() {
+                    audio.rebind();
+                }
                 let now = audio.get();
                 if let Some((level, muted)) = now {
                     match a {
