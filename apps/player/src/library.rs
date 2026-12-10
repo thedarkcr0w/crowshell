@@ -16,6 +16,10 @@ const FILMS: [&str; 12] = [
     "mp4", "m4v", "mkv", "avi", "wmv", "mov", "webm", "mpg", "mpeg", "m2ts", "3gp", "asf",
 ];
 
+/// The same, to choose files from.
+pub const PATTERNS: &str = "*.mp3;*.m4a;*.aac;*.flac;*.wma;*.wav;*.ogg;*.opus;*.mka;*.m3u;*.m3u8;\
+     *.mp4;*.m4v;*.mkv;*.avi;*.wmv;*.mov;*.webm;*.mpg;*.mpeg;*.m2ts;*.3gp;*.asf";
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Song {
     pub path: PathBuf,

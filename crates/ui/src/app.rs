@@ -85,7 +85,7 @@ pub enum Ev {
     Ready,
     /// It was minimized: nothing needs to be at hand for drawing.
     Hidden,
-    /// A message of the app's own.
+    /// A message of the app's own, or `WM_MOVE`: the window is somewhere else.
     Posted(Msg),
     /// The window is asked to close; wanted means it stays.
     Close,
@@ -745,6 +745,10 @@ impl<A: App> WindowHandler for Host<A> {
                 self.tell(win, Ev::Hidden);
             }
             WM_SIZE | WM_DISPLAYCHANGE => win.invalidate(),
+            WM_MOVE => {
+                self.tell(win, Ev::Posted(m));
+                return None;
+            }
             WM_DPICHANGED => {
                 if let Some((l, t, r, b)) = m.dpi_changed_rect() {
                     win.set_rect_px(l, t, r, b);
