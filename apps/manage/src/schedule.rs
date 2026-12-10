@@ -119,8 +119,8 @@ impl Schedule {
         let cols = vec![
             col("Task", 0.0, false),
             col("When it runs", 190.0, false),
-            col("Next run", 128.0, false),
-            col("Last run", 128.0, true),
+            col("Next run", 140.0, false),
+            col("Last run", 140.0, true),
             col("Result", 120.0, false),
         ];
         let mut table = Table::new(r, cols, 0, false)?;
@@ -176,7 +176,8 @@ impl Schedule {
         let mut paths: Vec<String> = all.into_iter().collect();
         paths.sort_by_key(|p| p.to_lowercase().replace('\\', "\u{1}"));
         let count = |f: &str| {
-            let n = self.list.iter().filter(|t| Self::in_folder(t, f)).count();
+            let shown = |t: &&Task| Self::in_folder(t, f) && (self.hidden || !t.hidden);
+            let n = self.list.iter().filter(shown).count();
             n.to_string()
         };
         let row = |key: &str, label: &str, glyph, depth, open| TreeRow {
@@ -514,6 +515,7 @@ impl Tool for Schedule {
             Id::Ctl(CTL, C_SEARCH) => self.search.click(cx),
             Id::Ctl(CTL, C_HIDDEN) => {
                 self.hidden = !self.hidden;
+                self.arrange();
                 self.fill();
             }
             Id::Ctl(CTL, C_FAILED) => {

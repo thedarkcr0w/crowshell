@@ -45,7 +45,7 @@ fn columns_of(page: Page) -> Vec<Col> {
     use Sort::*;
     match page {
         Page::Processes => vec![
-            col(Status, "Status", 150.0, 1, false, false),
+            col(Status, "Status", 172.0, 1, false, false),
             col(Cpu, "CPU", 78.0, 0, true, true),
             col(Memory, "Memory", 100.0, 0, true, true),
             col(Disk, "Disk", 92.0, 0, true, true),
