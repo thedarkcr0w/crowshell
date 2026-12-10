@@ -43,6 +43,7 @@ pub mod network;
 pub mod nightlight;
 pub mod notify;
 pub mod nvidia;
+pub mod packages;
 pub mod pairing;
 pub mod perf;
 pub mod personalize;

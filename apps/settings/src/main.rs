@@ -374,7 +374,7 @@ impl Model {
             self.system = system::SystemPage::new(&self.renderer).ok();
         }
         if i == SEC_APPS && self.apps.is_none() {
-            match apps_page::AppsPage::open(&self.renderer) {
+            match apps_page::AppsPage::open(&self.renderer, self.win) {
                 Ok(mut a) => {
                     a.table.set_query(&self.query);
                     self.apps = Some(a);
@@ -382,6 +382,18 @@ impl Model {
                 Err(e) => self.note = Some((format!("Can't show apps: {e}"), true)),
             }
         }
+    }
+
+    /// A worker of a page's has something, or a "Click again" ended.
+    fn woke(&mut self) {
+        let mut note = None;
+        if let Some((_, p)) = &mut self.page {
+            note = p.woke();
+        }
+        if let Some(a) = &mut self.apps {
+            note = a.woke().or(note);
+        }
+        self.note = note.or(self.note.take());
     }
 
     fn make_page(&self, section: usize) -> Option<Box<dyn page::Page>> {
@@ -526,7 +538,12 @@ impl Model {
             if self.icons.contains_key(&key) {
                 continue;
             }
-            let img = crow_win32::files::icon(&p, px).and_then(|b| {
+            let picture = key.ends_with(".png"); // of a Store app
+            let pixels = match picture {
+                true => crow_win32::files::thumbnail(&p, px),
+                false => crow_win32::files::icon(&p, px),
+            };
+            let img = pixels.and_then(|b| {
                 let scale = dpi::BASE_DPI as f32 * b.width as f32 / 20.0;
                 let pixels = Pixels {
                     width: b.width,
@@ -882,7 +899,8 @@ impl Model {
                         })
                     }
                     Some(Action::OpenLocation(l)) => open("the folder", &l),
-                    Some(Action::OpenSettings) => open("Apps", "ms-settings:appsfeatures"),
+                    Some(Action::Features) => open("it", "optionalfeatures.exe"),
+                    Some(Action::Removing(name)) => Some((format!("Removing {name}…"), false)),
                     None => None,
                 };
                 return true;
@@ -1355,11 +1373,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             page::READY => {
-                if let Some((_, p)) = &mut self.model.page
-                    && let Some(note) = p.woke()
-                {
-                    self.model.note = Some(note);
-                }
+                self.model.woke();
                 win.invalidate();
                 Some(0)
             }
@@ -1517,11 +1531,7 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_DISARM => {
                 win.kill_timer(TIMER_DISARM);
-                if let Some((_, p)) = &mut self.model.page
-                    && let Some(note) = p.woke()
-                {
-                    self.model.note = Some(note);
-                }
+                self.model.woke();
                 win.invalidate();
                 Some(0)
             }
