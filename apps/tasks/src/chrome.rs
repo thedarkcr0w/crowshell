@@ -5,7 +5,7 @@
 use crow_render::{Canvas, Color, Rect};
 use crow_theme::{ACCENT, FAINT, MUTED, RED, TEXT};
 
-use crate::view::Page;
+use crate::view::{Item, Page};
 use crate::{
     CAP_H, CAP_W, Cmd, FOOT_H, HEAD_H, Hit, Model, NAV_CLOSED, NAV_ITEM_H, NAV_OPEN, PAD, TITLE_H,
     utf16,
@@ -109,7 +109,7 @@ impl Model {
     /// The command bar of the current page.
     pub fn commands(&self) -> Vec<Command> {
         let sel = self.selected_item();
-        let process = sel.is_some_and(|i| !i.key.starts_with("user:"));
+        let process = sel.is_some_and(Item::ends);
         let armed = sel.is_some_and(|i| self.end_armed.as_ref() == Some(&i.key) && !self.end_tree);
         let run = Command {
             cmd: Cmd::Run,

@@ -522,6 +522,13 @@ fn tree(rows: &[Row], q: &Query) -> Vec<Line> {
     out
 }
 
+impl Item {
+    /// It can be ended: not everything somebody runs at once, Windows' own accounts' least.
+    pub fn ends(&self) -> bool {
+        !self.key.starts_with("user:")
+    }
+}
+
 /// `pid` and all its descendants (for "End process tree"). Windows uses the number of a
 /// process that ended again: what is older than the process that has the number of its parent
 /// now is somebody else's, as in [`tree`].
@@ -678,6 +685,7 @@ mod tests {
         let lines = build(&[a, b, c], &query(Page::Users, "", Sort::Memory, &none));
         let it = items(&lines);
         assert_eq!(it[0].name, "ana");
+        assert!(it.iter().all(|i| !i.ends()), "nobody's everything is ended");
         assert_eq!(it[0].private, Some(30));
         assert_eq!(it[1].name, "Not readable");
     }
