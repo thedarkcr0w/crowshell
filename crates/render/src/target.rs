@@ -15,6 +15,7 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforhwnd>
 
 use core::cell::RefCell;
+use core::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
 
 use crow_win32::Win;
@@ -201,6 +202,9 @@ thread_local! {
     /// This thread's devices while anything draws with them, hardware and software: all its
     /// windows share one.
     static DEVICES: RefCell<[Weak<Device>; 2]> = Default::default();
+    /// The software device, where what is drawn with it comes and goes. (Not let go of when the
+    /// thread ends: Direct3D may be gone by then.)
+    static KEPT: RefCell<Option<ManuallyDrop<Rc<Device>>>> = const { RefCell::new(None) };
 }
 
 fn slot(backend: Backend) -> usize {
@@ -232,6 +236,11 @@ pub fn rest() {
     let Some(d) = DEVICES.with(|d| d.borrow()[slot(Backend::Software)].upgrade()) else {
         return;
     };
+    let again = crate::layered::put_by();
+    if again.is_some() && KEPT.with_borrow(Option::is_none) {
+        // Making another for the next frame would take longer than drawing it.
+        KEPT.set(Some(ManuallyDrop::new(d.clone())));
+    }
     // SAFETY: a live device, used only on this thread, between frames.
     unsafe {
         // What was let go of is only freed by this.
@@ -242,7 +251,10 @@ pub fn rest() {
             d.Trim();
         }
     }
-    crow_win32::msg::not_when_quiet();
+    match again {
+        Some(ms) => crow_win32::msg::when_quiet(ms, rest),
+        None => crow_win32::msg::not_when_quiet(),
+    }
     crow_win32::trace::mark("at rest");
 }
 
@@ -256,6 +268,7 @@ pub(crate) fn lost(e: &crow_win32::Error) -> bool {
     ]
     .contains(&e.code());
     if lost {
+        KEPT.set(None);
         DEVICES.with(|d| *d.borrow_mut() = Default::default());
     }
     lost

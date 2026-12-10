@@ -465,7 +465,7 @@ impl Frame {
         let mut surface = self
             .surface
             .take()
-            .unwrap_or_else(|| LayeredSurface::new(win));
+            .unwrap_or_else(|| LayeredSurface::seldom(win));
         let alpha = if self.look.over || self.look.focus {
             255
         } else {
