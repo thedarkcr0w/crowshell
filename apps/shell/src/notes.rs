@@ -10,7 +10,9 @@ use crow_render::{Align, Canvas, Image, Pixels, Rect, Renderer, TextStyle};
 use crow_theme::*;
 use crow_win32::notify::{self, Note};
 use crow_win32::shell::Bgra;
-use crow_win32::{Win, clock, files};
+use crow_win32::{Win, clock};
+
+use crate::app_list;
 
 const HEAD: f32 = 48.0;
 const FOOT: f32 = 10.0;
@@ -90,20 +92,38 @@ fn find(ask: Ask, known: &HashSet<String>) -> Found {
             icons: Vec::new(),
         };
     }
-    // The shell's icons want a single-threaded apartment: a thread of their own.
-    let icons = std::thread::spawn(move || {
-        let _com = crow_win32::com::init_sta();
-        wanted
-            .into_iter()
-            .map(|id| {
-                let icon = files::thumbnail(&format!("shell:AppsFolder\\{id}"), ICON_PX);
-                (id, icon)
-            })
-            .collect()
-    });
     Found {
         notes,
-        icons: icons.join().unwrap_or_default(),
+        icons: icons(wanted.into_iter().collect()),
+    }
+}
+
+/// The icons of apps, read in a helper process, or here when it cannot run.
+fn icons(wanted: Vec<String>) -> Vec<(String, Option<Bgra>)> {
+    match app_list::icons(ICON_PX, &wanted) {
+        Ok(mut found) => wanted
+            .into_iter()
+            .map(|id| {
+                let at = found.iter().position(|(i, _)| *i == id);
+                let icon = at.map(|at| found.swap_remove(at).1);
+                (id, icon)
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("app icons: {e}; reading them in this process");
+            // The shell's icons want a single-threaded apartment: a thread of their own.
+            let icons = std::thread::spawn(move || {
+                let _com = crow_win32::com::init_sta();
+                wanted
+                    .into_iter()
+                    .map(|id| {
+                        let icon = app_list::icon(ICON_PX, &id);
+                        (id, icon)
+                    })
+                    .collect()
+            });
+            icons.join().unwrap_or_default()
+        }
     }
 }
 

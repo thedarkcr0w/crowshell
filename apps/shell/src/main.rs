@@ -21,6 +21,7 @@
 //! crowshell --restore-taskbar  # put the stock taskbar back (after a crash) and exit
 //! crowshell --supervise        # run the dock and start it again if it crashes (sign-in)
 //! crowshell --measure 30       # what the dock costs: hidden, beside the running one
+//! crowshell --list-apps 40     # (for the dock itself: see `app_list`)
 //! crowshell --snapshot out.png # render the dock over the wallpaper to a PNG and exit
 //! crowshell --snapshot-launcher out.png [query]  # the same for the launcher
 //! ```
@@ -28,6 +29,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_list;
 mod appear;
 mod apps;
 mod banner;
@@ -3931,6 +3933,26 @@ fn supervise() -> crow_win32::Result<i32> {
 }
 
 fn main() -> ExitCode {
+    // Before anything touches the standard output these write to.
+    let helper: Vec<String> = std::env::args().skip(1).collect();
+    if let [what, px, ids @ ..] = helper.as_slice()
+        && (what == app_list::LIST || what == app_list::ICONS)
+    {
+        let _com = crow_win32::com::init_sta();
+        let px = px.parse().unwrap_or(40);
+        let r = if what == app_list::LIST {
+            app_list::write_list(px)
+        } else {
+            app_list::write_icons(px, ids)
+        };
+        return match r {
+            Ok(code) => ExitCode::from(code as u8),
+            Err(e) => {
+                eprintln!("{what}: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     console::attach_parent();
     let mode = match parse_args() {
         Ok(m) => m,
