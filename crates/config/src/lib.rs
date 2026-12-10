@@ -477,6 +477,27 @@ impl Default for Settings {
     }
 }
 
+/// The tiles quick settings can have: what the file calls them, and people.
+pub const QUICK_TILES: [(&str, &str); 15] = [
+    ("wifi", "Wi-Fi"),
+    ("bluetooth", "Bluetooth"),
+    ("night", "Night light"),
+    ("focus", "Focus"),
+    ("access", "Accessibility"),
+    ("project", "Project"),
+    ("snip", "Snip"),
+    ("settings", "Settings"),
+    ("files", "Files"),
+    ("airplane", "Airplane mode"),
+    ("hotspot", "Hotspot"),
+    ("vpn", "VPN"),
+    ("magnifier", "Magnifier"),
+    ("colors", "Color filter"),
+    ("keyboard", "Keyboard"),
+];
+/// The first ones are there unless the user chose others.
+const QUICK_USUAL: usize = 9;
+
 /// How often a wallpaper may change: every 3 seconds to once a week.
 pub const WALLPAPER_SECONDS: std::ops::RangeInclusive<u32> = 3..=604_800;
 
@@ -894,6 +915,31 @@ impl Settings {
         self.quiet || hours
     }
 
+    /// The tiles of quick settings in their order, as places in [`QUICK_TILES`].
+    pub fn quick_tiles(&self) -> Vec<usize> {
+        let mut v = Vec::new();
+        for name in &self.quick_tiles {
+            let at = QUICK_TILES.iter().position(|(n, _)| n == name);
+            if let Some(i) = at.filter(|i| !v.contains(i)) {
+                v.push(i);
+            }
+        }
+        match v.is_empty() {
+            true => (0..QUICK_USUAL).collect(),
+            false => v,
+        }
+    }
+
+    /// Chooses them.
+    pub fn set_quick_tiles(&mut self, tiles: &[usize]) {
+        let usual = tiles.iter().copied().eq(0..QUICK_USUAL);
+        let names = tiles.iter().filter_map(|i| QUICK_TILES.get(*i));
+        self.quick_tiles = match usual {
+            true => Vec::new(),
+            false => names.map(|(n, _)| n.to_string()).collect(),
+        };
+    }
+
     /// Whether a notification of the app with this id shows a banner, at this minute of the
     /// day, and where an app may fill the screen.
     pub fn banner_from(&self, app_id: &str, minute: u16, fullscreen: bool) -> bool {
@@ -990,6 +1036,19 @@ mod tests {
         assert_eq!(s.screen_colors[0].gains, [100, 95, 80]);
         assert!(!s.screen_colors[0].plain() && ScreenColors::of("x").plain());
         assert_eq!(Settings::parse(&s.to_text()).0, s);
+    }
+
+    #[test]
+    fn quick_settings_have_the_tiles_one_chose() {
+        let mut s = Settings::default();
+        assert_eq!(s.quick_tiles(), (0..9).collect::<Vec<_>>());
+        s.set_quick_tiles(&[11, 0, 9]);
+        let (back, _) = Settings::parse(&s.to_text());
+        assert_eq!(back.quick_tiles(), [11, 0, 9]);
+        s.set_quick_tiles(&[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(s.quick_tiles.is_empty());
+        let (odd, _) = Settings::parse("quick.tiles = nonsense; vpn; vpn");
+        assert_eq!(odd.quick_tiles(), [11]);
     }
 
     #[test]

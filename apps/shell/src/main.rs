@@ -1953,6 +1953,9 @@ impl App {
         let battery = crow_win32::power::status();
         quick_panel::State {
             night: self.settings.night_on,
+            quiet: self.settings.quiet,
+            colors: crow_config::magnifier::Magnifier::load().filter_on,
+            tiles: self.settings.quick_tiles(),
             volume: self.audio.as_ref().and_then(|a| a.get()),
             output: out
                 .map(|d| d.name.clone())
@@ -2063,6 +2066,27 @@ impl App {
                 refresh = false;
                 self.set_night(l != 0);
                 self.check_night(win);
+            }
+            Pick::Quiet => {
+                refresh = false;
+                self.settings = Settings::load();
+                self.settings.quiet = l != 0;
+                if let Err(e) = self.settings.save() {
+                    eprintln!("settings not saved: {e}");
+                }
+            }
+            Pick::Colors => {
+                refresh = false;
+                self.toggle_colors(win);
+            }
+            Pick::Magnifier => {
+                use crow_win32::magnify::{Command, running, tell};
+                refresh = false;
+                if running() {
+                    tell(Command::Off);
+                } else if let Err(e) = open_companion_args("crowshell-magnifier.exe --in", "") {
+                    eprintln!("magnifier: {e}");
+                }
             }
             Pick::Tile
                 if quick_panel::TILES
@@ -5144,6 +5168,9 @@ fn main() -> ExitCode {
             let out = devices.iter().find(|d| d.output && d.default);
             let state = quick_panel::State {
                 night: true,
+                quiet: false,
+                colors: false,
+                tiles: snapshot_settings().quick_tiles(),
                 volume: out.and_then(|d| d.volume),
                 output: out.map(|d| d.name.clone()).unwrap_or_default(),
                 outputs: devices
