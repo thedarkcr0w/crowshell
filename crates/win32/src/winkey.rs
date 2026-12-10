@@ -824,6 +824,16 @@ fn run(tx: std::sync::mpsc::Sender<bool>) {
     }
     // SAFETY: plain query.
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    // Every key waits for this thread, and Windows removes the hook of one that lets it wait
+    // too often, as a busy PC would: it goes before what works. It only ever does little.
+    // <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority>
+    // SAFETY: this thread's own handle and a plain value.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     // SAFETY: a global low-level hook in this process (no module injection); removed below.
     let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0) } {
         Ok(h) => h,
