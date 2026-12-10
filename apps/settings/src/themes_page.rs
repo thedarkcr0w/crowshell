@@ -18,6 +18,7 @@ const NAME: usize = 5;
 const IMPORT: usize = 6;
 const SOUNDS: usize = 7;
 const SAVER: usize = 8;
+const POINTERS: usize = 9;
 /// The user's theme `i`: `OWN + 10 * i` plus one of these.
 const OWN: usize = 1000;
 const EXPORT: usize = 0;
@@ -246,6 +247,7 @@ impl Source for ThemesPage {
             vec![
                 Row::new('\u{E767}', "Sounds", "").switched(s.theme_sounds, SOUNDS),
                 Row::new('\u{E708}', "Screen saver", "").switched(s.theme_saver, SAVER),
+                Row::new('\u{E8B0}', "Mouse pointers", "").switched(s.theme_pointers, POINTERS),
             ],
         ));
         out
@@ -299,6 +301,7 @@ impl Source for ThemesPage {
             }
             SOUNDS => self.change(|s| s.theme_sounds = !s.theme_sounds),
             SAVER => self.change(|s| s.theme_saver = !s.theme_saver),
+            POINTERS => self.change(|s| s.theme_pointers = !s.theme_pointers),
             id if id >= OWN => self.own_button((id - OWN) / 10, (id - OWN) % 10, id, win),
             _ => None,
         }

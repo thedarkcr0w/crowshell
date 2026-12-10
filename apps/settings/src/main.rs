@@ -86,6 +86,8 @@ mod network_page;
 mod notes_page;
 mod page;
 mod personal_page;
+mod pointer_art;
+mod pointers_page;
 mod power_page;
 mod printers_page;
 mod privacy_page;
@@ -137,7 +139,7 @@ const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 const CONTENT_W: f32 = 600.0;
 
-const SECTIONS: [(char, &str); 32] = [
+const SECTIONS: [(char, &str); 33] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -148,6 +150,7 @@ const SECTIONS: [(char, &str); 32] = [
     ('\u{E8D6}', "Sounds"),
     ('\u{EA8F}', "Notifications"),
     ('\u{E962}', "Mouse & keyboard"),
+    ('\u{E8B0}', "Mouse pointers"),
     ('\u{E702}', "Bluetooth & devices"),
     ('\u{E749}', "Printers"),
     ('\u{E701}', "Wi-Fi"),
@@ -194,28 +197,29 @@ const SEC_SOUND: usize = 6;
 const SEC_SOUNDS: usize = 7;
 const SEC_NOTES: usize = 8;
 const SEC_INPUT: usize = 9;
-const SEC_BLUETOOTH: usize = 10;
-const SEC_PRINTERS: usize = 11;
-const SEC_WIFI: usize = 12;
-const SEC_NETWORK: usize = 13;
-const SEC_VPN: usize = 14;
-const SEC_POWER: usize = 15;
-const SEC_STORAGE: usize = 16;
-const SEC_PERSONAL: usize = 17;
-const SEC_THEMES: usize = 18;
-const SEC_SAVER: usize = 19;
-const SEC_LIGHTING: usize = 20;
-const SEC_GLASS: usize = 21;
-const SEC_FONTS: usize = 22;
-const SEC_ACCESS: usize = 23;
-const SEC_ACCOUNT: usize = 24;
-const SEC_TIME: usize = 25;
-const SEC_REGION: usize = 26;
-const SEC_PRIVACY: usize = 27;
-const SEC_UPDATE: usize = 28;
-const SEC_BACKGROUND: usize = 29;
-const SEC_DOCK: usize = 30;
-const SEC_ABOUT: usize = 31;
+const SEC_POINTERS: usize = 10;
+const SEC_BLUETOOTH: usize = 11;
+const SEC_PRINTERS: usize = 12;
+const SEC_WIFI: usize = 13;
+const SEC_NETWORK: usize = 14;
+const SEC_VPN: usize = 15;
+const SEC_POWER: usize = 16;
+const SEC_STORAGE: usize = 17;
+const SEC_PERSONAL: usize = 18;
+const SEC_THEMES: usize = 19;
+const SEC_SAVER: usize = 20;
+const SEC_LIGHTING: usize = 21;
+const SEC_GLASS: usize = 22;
+const SEC_FONTS: usize = 23;
+const SEC_ACCESS: usize = 24;
+const SEC_ACCOUNT: usize = 25;
+const SEC_TIME: usize = 26;
+const SEC_REGION: usize = 27;
+const SEC_PRIVACY: usize = 28;
+const SEC_UPDATE: usize = 29;
+const SEC_BACKGROUND: usize = 30;
+const SEC_DOCK: usize = 31;
+const SEC_ABOUT: usize = 32;
 const TIMER_DISARM: usize = 1;
 /// One second of the display page's "Keep these display settings?" countdown; runs only while
 /// a change waits to be kept (at most `display_page::KEEP_SECONDS` ticks), then is killed.
@@ -456,6 +460,7 @@ impl Model {
             SEC_NETWORK => list(r, network_page::NetworkPage::new(win)),
             SEC_VPN => list(r, vpn_page::VpnPage::new(win)),
             SEC_POWER => list(r, power_page::PowerPage::new()),
+            SEC_POINTERS => tiled(r, pointers_page::PointersPage::new(r, win)),
             SEC_THEMES => tiled(r, themes_page::ThemesPage::new(win)),
             SEC_SAVER => tiled(r, saver_page::SaverPage::new(win)),
             SEC_GLASS => Some(Box::new(glass_page::GlassPage::new(r).ok()?)),
@@ -2185,6 +2190,7 @@ mod tests {
             "dock",
             "screensaver",
             "sounds",
+            "mouse-pointers",
             "themes",
             "fonts",
             "language",

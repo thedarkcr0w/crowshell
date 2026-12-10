@@ -8,10 +8,14 @@ use std::process::Command;
 
 use crow_config::saver::{STYLES, Saver};
 use crow_config::{GlassEffect, Settings};
+use crow_render::{Color, Renderer};
 use crow_win32::personalize::{self, Switch};
-use crow_win32::{filesapp, monitor, screensaver, soundscheme, wallpaper};
+use crow_win32::{filesapp, monitor, pointers, screensaver, soundscheme, wallpaper};
 
-use crate::chimes;
+use crate::{chimes, pointer_art};
+
+/// How pointers that have no scheme's name are written.
+const FILES: &str = "files:";
 
 pub const EXTENSION: &str = "crowtheme";
 /// How it was before the last theme.
@@ -66,6 +70,8 @@ pub struct Theme {
     pub sounds: Option<String>,
     /// One of CrowShell's, a file, or "none".
     pub saver: Option<String>,
+    /// The name of a scheme, or the files themselves ("files:a,b,...").
+    pub pointers: Option<String>,
     /// Where it is kept; none: one of CrowShell's own.
     pub file: Option<PathBuf>,
 }
@@ -89,6 +95,10 @@ pub fn own() -> Vec<Theme> {
         glass: Some(glass),
         sounds: Some(sounds.into()),
         saver: Some(saver.into()),
+        pointers: Some(match light {
+            true => "CrowShell Dark".into(),
+            false => "CrowShell Light".into(),
+        }),
         file: None,
     };
     use GlassEffect::{Blurry, Clear, Frosted};
@@ -185,7 +195,15 @@ impl Theme {
         let wall = monitor::primary()
             .and_then(|m| wallpaper::for_monitor(m.monitor).ok())
             .and_then(|w| w.path);
+        let (scheme, files) = pointers::user().now();
+        let known = pointers::user().schemes();
+        let known = scheme.starts_with("CrowShell ") || known.iter().any(|s| s.name == scheme);
+        let pointers = match known {
+            true => scheme,
+            false => format!("{FILES}{}", files.join(",")),
+        };
         Self {
+            pointers: Some(pointers),
             name: name.into(),
             wall: wall.map_or(Wall::Keep, Wall::File),
             rotation: s.wallpaper_rotate.then(|| Rotation {
@@ -248,6 +266,7 @@ impl Theme {
                 "theme.light" => t.light = Some(v == "true"),
                 "theme.sounds" => t.sounds = some(),
                 "theme.saver" => t.saver = some(),
+                "theme.pointers" => t.pointers = some(),
                 "theme.picture" => picture = some(),
                 "theme.picture_data" => data = decode(v),
                 _ => {}
@@ -273,6 +292,9 @@ impl Theme {
         }
         if let Some(s) = &self.saver {
             line("theme.saver", s);
+        }
+        if let Some(p) = &self.pointers {
+            line("theme.pointers", p);
         }
         line("accent", &self.accent.map_or("default".to_string(), hex));
         line(
@@ -361,8 +383,9 @@ impl Theme {
     /// Writes it into a file to give away, with its picture inside.
     pub fn export(&self, to: &Path) -> std::io::Result<()> {
         let mut t = self.clone();
-        // Folders are only on this PC.
+        // Folders and files are only on this PC.
         t.rotation = None;
+        t.pointers = t.pointers.filter(|p| !p.starts_with(FILES));
         let mut text = t.to_text();
         if let Wall::File(f) = &self.wall
             && let Ok(m) = std::fs::metadata(f)
@@ -479,6 +502,9 @@ impl Theme {
         if let Some(saver) = self.saver.as_ref().filter(|_| s.theme_saver) {
             note("Screen saver", use_saver(saver));
         }
+        if let Some(p) = self.pointers.as_ref().filter(|_| s.theme_pointers) {
+            note("Mouse pointers", use_pointers(p, self.accent));
+        }
         crate::tell_dock();
         match wrong.is_empty() {
             true => Ok(()),
@@ -539,6 +565,26 @@ fn use_sounds(name: &str) -> Result<(), String> {
         (None, None) => return Err(format!("there is no scheme \u{201C}{name}\u{201D}")),
     };
     store.choose(&id).map_err(|e| e.message().to_string())
+}
+
+fn use_pointers(p: &str, accent: Option<Rgb>) -> Result<(), String> {
+    let windows = |r: crow_win32::Result<()>| r.map_err(|e| e.message().to_string());
+    let store = pointers::user();
+    if let Some(list) = p.strip_prefix(FILES) {
+        return windows(pointers::choose("", &pointers::split(list), false));
+    }
+    if p.starts_with("CrowShell ") {
+        let (r, g, b) = accent.unwrap_or((10, 132, 255));
+        // As large as they are.
+        let size = pointer_art::size_of(&store.now().1).unwrap_or(0);
+        let made = Renderer::new()
+            .and_then(|x| pointer_art::choose(&x, p, size, Color::rgba(r, g, b, 1.0)));
+        return windows(made);
+    }
+    match store.schemes().into_iter().find(|s| s.name == p) {
+        Some(s) => windows(pointers::choose(&s.name, &s.files, s.own)),
+        None => Err(format!("there is no scheme \u{201C}{p}\u{201D}")),
+    }
 }
 
 /// CrowShell's program of screen savers, under the name Windows wants where it has one.

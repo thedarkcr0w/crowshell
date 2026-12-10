@@ -64,6 +64,7 @@ pub mod perf;
 pub mod perflib;
 pub mod personalize;
 pub mod photo;
+pub mod pointers;
 pub mod power;
 pub mod printers;
 pub mod privacy;
