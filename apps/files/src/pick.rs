@@ -76,7 +76,9 @@ fn fits_any(name: &str, patterns: &[String]) -> bool {
 fn parse_filters(text: &str) -> Vec<(String, Vec<String>)> {
     let parts: Vec<&str> = text.split('|').collect();
     parts
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| {
             let p = c[1].split(';').map(|p| p.trim().to_lowercase());
             (
