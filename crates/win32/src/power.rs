@@ -15,13 +15,23 @@
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree, WIN32_ERROR};
 use windows::Win32::System::Power::{
-    ACCESS_SCHEME, GetPwrCapabilities, GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, PowerEnumerate, PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex, PowerReadFriendlyName, PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex, RegisterPowerSettingNotification, SYSTEM_POWER_CAPABILITIES, SYSTEM_POWER_STATUS, UnregisterPowerSettingNotification,
+    ACCESS_SCHEME, GetPwrCapabilities, GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+    PowerEnumerate, PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex,
+    PowerReadFriendlyName, PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex,
+    RegisterPowerSettingNotification, SYSTEM_POWER_CAPABILITIES, SYSTEM_POWER_STATUS,
+    UnregisterPowerSettingNotification,
 };
 use windows::core::GUID;
 
 // Power setting GUIDs (Microsoft Learn "Power Setting GUIDs"; the same values as the windows
 // crate's SystemServices module, copied to avoid that large feature).
-    const GUID_VIDEO_SUBGROUP: GUID = GUID::from_u128(0x7516b95f_f776_4464_8c53_06167f40cc99); const GUID_VIDEO_POWERDOWN_TIMEOUT: GUID = GUID::from_u128(0x3c0bc021_c8a8_4e07_a973_6b14cbcb2b7e); const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47); const GUID_SLEEP_SUBGROUP: GUID = GUID::from_u128(0x238c9fa8_0aad_41ed_83f4_97be242c8f20); const GUID_STANDBY_TIMEOUT: GUID = GUID::from_u128(0x29f6c1db_86da_48c5_9fdb_f2b67b1f44da); const GUID_HIBERNATE_TIMEOUT: GUID = GUID::from_u128(0x9d7815a6_7ee4_497e_8888_515a05f02364); const VIDEO: u128 = 0x7516b95f_f776_4464_8c53_06167f40cc99; const SLEEP: u128 = 0x238c9fa8_0aad_41ed_83f4_97be242c8f20; const BUTTONS: u128 = 0x4f971e89_eebd_4455_a8de_9e59040e7347; const DISK: u128 = 0x0012ee47_9041_4b5d_9b77_535fba8b1442; const USB: u128 = 0x2a737441_1930_4402_8d77_b2bebba308a3; const PCIE: u128 = 0x501a4d13_42af_4429_9fd1_a8218c268e20; const PROCESSOR: u128 = 0x54533251_82be_4824_96c1_47b60b740d00;,
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+const SLEEP: u128 = 0x238c9fa8_0aad_41ed_83f4_97be242c8f20;
+const BUTTONS: u128 = 0x4f971e89_eebd_4455_a8de_9e59040e7347;
+const DISK: u128 = 0x0012ee47_9041_4b5d_9b77_535fba8b1442;
+const USB: u128 = 0x2a737441_1930_4402_8d77_b2bebba308a3;
+const PCIE: u128 = 0x501a4d13_42af_4429_9fd1_a8218c268e20;
+const PROCESSOR: u128 = 0x54533251_82be_4824_96c1_47b60b740d00;
 
 #[derive(Clone, Debug)]
 pub struct Plan {
