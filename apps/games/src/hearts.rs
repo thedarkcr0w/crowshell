@@ -971,6 +971,19 @@ impl Hearts {
         if all != (0..52).collect::<Vec<C>>() {
             return None;
         }
+        // Those who played a card of this trick have one less.
+        let played =
+            |seat: usize| (0..trick.len()).any(|i| (turn + 4 - trick.len() + i) % 4 == seat);
+        let right = |(seat, hand): (usize, &Vec<C>)| {
+            hand.len() + tricks as usize + usize::from(played(seat)) == 13
+        };
+        if !hands.iter().enumerate().all(right) || !trick.iter().all(|c| seen.contains(c)) {
+            return None;
+        }
+        let (points, scores, last) = (four(points)?, four(scores)?, four(last)?);
+        if points.iter().chain(&last).any(|n| *n > 26) || scores.iter().any(|n| *n > 1000) {
+            return None;
+        }
         let mut g = Self::new(good == 1);
         g.round = Round {
             hands: hands.try_into().ok()?,
@@ -979,15 +992,14 @@ impl Hearts {
                 .map(|i| ((turn + 4 - trick.len() + i) % 4, trick[i]))
                 .collect(),
             turn,
-            points: four(points)?,
+            points,
             broken: broken == 1,
             seen: std::array::from_fn(|c| seen.contains(&(c as C))),
             void: std::array::from_fn(|s| std::array::from_fn(|k| void[s * 4 + k] == 1)),
             tricks,
         };
         g.number = number;
-        g.scores = four(scores)?;
-        g.last = four(last)?;
+        (g.scores, g.last) = (scores, last);
         g.phase = match phase {
             0 => Phase::Pass,
             1 => Phase::Play,
@@ -1131,5 +1143,31 @@ mod tests {
         assert_eq!((b.scores, b.phase), (g.scores, g.phase));
         assert!(Hearts::from_text("1,2|3").is_none());
         assert!(Hearts::from_text(&g.to_text().replace('/', "|")).is_none());
+        // One has a card of another's.
+        let t = g.to_text();
+        let (i, k) = (t.find('/').unwrap(), t.rfind('/').unwrap());
+        for i in [i, k] {
+            let comma = t[..i].rfind(',').unwrap();
+            let mut t = t.clone().into_bytes();
+            t.swap(i, comma);
+            assert!(Hearts::from_text(std::str::from_utf8(&t).unwrap()).is_none());
+        }
+    }
+
+    /// Whole games, put away and gone on with at every card.
+    #[test]
+    fn comes_back_at_any_time() {
+        let mut g = Hearts::seeded(true, Rng(5));
+        g.phase = Phase::Play;
+        while !g.round.over() {
+            for _ in 0..4 {
+                assert_eq!(Hearts::from_text(&g.to_text()).unwrap().round, g.round);
+                let c = g.round.quick(g.round.turn);
+                g.round.play(c);
+            }
+            assert_eq!(Hearts::from_text(&g.to_text()).unwrap().round, g.round);
+            g.round.take();
+        }
+        assert_eq!(Hearts::from_text(&g.to_text()).unwrap().round, g.round);
     }
 }

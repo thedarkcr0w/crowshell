@@ -1270,6 +1270,92 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// Games that were kept, as they were and damaged in every way: they are gone on with, or
+    /// new ones are begun.
+    #[test]
+    fn damaged_games_do_no_harm() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut g = Games::new(None, None);
+        let mut x = 0x2545_F491u32;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        let out = std::env::temp_dir().join(format!("crow-games-odd-{}.png", std::process::id()));
+        app::snapshot(&out.to_string_lossy(), SIZE, &r, &mut g, |d| {
+            let mut mines = Mines::new(1);
+            mines.demo(false);
+            let mut hearts = Hearts::new(true);
+            hearts.demo(5);
+            let table = |g: &Games, game| Table::new(g.rules(game), 7).to_text();
+            let whole: Vec<(Game, String)> = vec![
+                (Game::Solitaire, table(d.app, Game::Solitaire)),
+                (Game::FreeCell, table(d.app, Game::FreeCell)),
+                (Game::Spider, table(d.app, Game::Spider)),
+                (Game::Minesweeper, mines.to_text()),
+                (Game::Hearts, hearts.to_text()),
+                (Game::Pinball, "1200 2 1 300 3 5 2 1".into()),
+            ];
+            for round in 0..90 {
+                let (game, text) = &whole[next(whole.len())];
+                let mut t: Vec<char> = text.chars().collect();
+                for _ in 0..if round < 12 { 0 } else { 1 + next(3) } {
+                    let (a, b) = (next(t.len()), next(t.len()));
+                    match next(6) {
+                        0 => t.swap(a, b),
+                        1 => drop(t.remove(a)),
+                        2 => t.insert(a, t[b]),
+                        3 => t.truncate(a.max(1)),
+                        // Where one pile ends and the next begins.
+                        4 => {
+                            if let Some(i) = t.iter().position(|c| ['/', '|', ','].contains(c)) {
+                                let j = i + 1 + next(t.len() - i);
+                                if let Some(k) = (j..t.len()).find(|k| t[*k] == ',') {
+                                    t.swap(i, k);
+                                }
+                            }
+                        }
+                        _ => t[a] = ['0', '9', ',', '|', ' ', 'x', 'm', 'F'][next(8)],
+                    }
+                }
+                let t: String = t.into_iter().collect();
+                d.app.scene = Scene::Home;
+                d.app.kept.insert(game.key(), t);
+                d.tell(Ev::Click((
+                    TILE,
+                    Game::ALL.iter().position(|a| a.0 == *game).unwrap(),
+                )));
+                let _ = d.draw();
+                for _ in 0..30 {
+                    let (x, y) = (next(1000) as f32, 46.0 + next(700) as f32);
+                    let button = [Button::Left, Button::Right][next(2)];
+                    let clicks = 1 + next(2) as u32;
+                    d.tell(Ev::Down {
+                        x,
+                        y,
+                        id: Some(PLAY),
+                        button,
+                        clicks,
+                    });
+                    let (x, y) = (next(1000) as f32, 46.0 + next(700) as f32);
+                    d.tell(Ev::Move { x, y });
+                    d.tell(Ev::Up { x, y, button });
+                    d.tell(Ev::Timer(T_FRAME));
+                    d.mods.ctrl = next(2) == 0;
+                    d.tell(Ev::Key(
+                        [b'Z', b'H', 0x20, 0x0D, VK_LEFT.0 as u8][next(5)].into(),
+                    ));
+                    d.mods.ctrl = false;
+                }
+            }
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(out);
+    }
+
     /// FreeCell's first game, with the mouse.
     #[test]
     fn played_with_the_mouse() {
