@@ -3,6 +3,55 @@
 /// How well `name` matches `query`, higher is better; `None` when it does not match. An empty
 /// query matches everything equally.
 pub fn score(name: &str, query: &str) -> Option<u32> {
+    // The file search asks this of every name there is.
+    match name.is_ascii() && query.is_ascii() {
+        true => plain(name.as_bytes(), query.trim().as_bytes()),
+        false => any(name, query),
+    }
+}
+
+/// [`any`] for ASCII: as many times as fast, for it copies nothing.
+fn plain(n: &[u8], q: &[u8]) -> Option<u32> {
+    if q.is_empty() {
+        return Some(0);
+    }
+    let starts = |i: usize| i == 0 || !n[i - 1].is_ascii_alphanumeric();
+    let mut first = None;
+    for (i, w) in n.windows(q.len()).enumerate() {
+        if !w.eq_ignore_ascii_case(q) {
+            continue;
+        }
+        if i == 0 {
+            return Some(1000 - (n.len() - q.len()).min(200) as u32);
+        }
+        if starts(i) {
+            return Some(800);
+        }
+        first = first.or(Some(i));
+    }
+    if let Some(pos) = first {
+        return Some(600 - (pos as u32).min(100));
+    }
+    let mut initials = (0..n.len()).filter(|&i| starts(i)).map(|i| n[i]);
+    if q.iter()
+        .all(|c| initials.next().is_some_and(|i| i.eq_ignore_ascii_case(c)))
+    {
+        return Some(500);
+    }
+    // Subsequence, as below.
+    let (mut gaps, mut last, mut qi) = (0u32, None, 0);
+    for (i, c) in n.iter().enumerate() {
+        if qi < q.len() && c.eq_ignore_ascii_case(&q[qi]) {
+            gaps += last.map_or(0, |l: usize| (i - l - 1) as u32);
+            last = Some(i);
+            qi += 1;
+        }
+    }
+    (qi == q.len() && gaps <= 2 * q.len() as u32).then(|| 300u32.saturating_sub(gaps * 10))
+}
+
+/// Of any characters.
+fn any(name: &str, query: &str) -> Option<u32> {
     let q: Vec<char> = query.trim().to_lowercase().chars().collect();
     if q.is_empty() {
         return Some(0);
@@ -48,7 +97,52 @@ pub fn score(name: &str, query: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::score;
+    use super::{any, score};
+
+    /// Both ways say the same.
+    #[test]
+    fn plain_names_are_rated_like_any() {
+        let names = [
+            "",
+            "a",
+            "Visual Studio Code",
+            "report-2026 (final).pdf",
+            "readme.md",
+            "x__init__y",
+            "Windows PowerShell",
+            "N o t e p a d",
+            "aab aab",
+            "Program.Files.x86",
+        ];
+        let queries = [
+            "",
+            " ",
+            "a",
+            "vsc",
+            "code",
+            " ST",
+            "final",
+            "rp",
+            "6",
+            "ntp",
+            "ps",
+            "xfp",
+            "pf",
+            "md",
+            "aab",
+            "ab",
+            "(",
+            ".p",
+            "windows powershell and more",
+            "wps",
+            "o t",
+        ];
+        for n in names {
+            for q in queries {
+                assert_eq!(score(n, q), any(n, q), "{n:?} {q:?}");
+            }
+        }
+    }
 
     #[test]
     fn prefix_beats_word_beats_substring_beats_subsequence() {
