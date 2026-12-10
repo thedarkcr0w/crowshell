@@ -305,6 +305,13 @@ fn run_here(program: &str, args: &str) -> crate::Result<()> {
     match crate::explorerless::instead(program, args)? {
         Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
         None if args.is_empty() && crate::handlers::open_chosen(program) => Ok(()),
+        // A Store app that is another version now, in another folder.
+        None if program.contains(r"\WindowsApps\") && is_gone(program) => {
+            match crate::packages::app_of(program) {
+                Some(id) => execute(w!("open"), &app_target(&id), args, QUIET),
+                None => execute(w!("open"), program, args, QUIET),
+            }
+        }
         None => execute(w!("open"), program, args, QUIET),
     }
 }

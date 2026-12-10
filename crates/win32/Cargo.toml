@@ -17,6 +17,7 @@ windows-numerics.workspace = true
 workspace = true
 features = [
     "ApplicationModel",
+    "ApplicationModel_Core",
     "ApplicationModel_DataTransfer",
     "Data_Xml_Dom",
     "Devices_Bluetooth",
