@@ -534,6 +534,13 @@ impl App {
     }
 
     fn on_create(&mut self, win: Win) {
+        // The PC's RGB lights, as the user set them in Settings: a process of its own.
+        if crow_lighting::worker::wanted()
+            && let Some(exe) = companion_path("crowshell-settings.exe")
+            && let Err(e) = crow_lighting::worker::start(&exe)
+        {
+            eprintln!("lighting not started: {e}");
+        }
         self.arm_wallpaper(win);
         self.surface = Some(LayeredSurface::new(win));
         if self.hide_taskbar {
