@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use crow_win32::msg;
 use crow_win32::{Hwnd, Win, dpi, files, shell};
 
-use crate::{App, BIN, Entry, Model, RECYCLE_BIN, desk, desktop, fileops, opens_here, sendto};
+use crate::{App, BIN, Entry, LINK, Model, RECYCLE_BIN, desk, desktop, fileops};
+use crate::{opens_here, sendto};
 
 /// More files are not opened at once: somebody meant something else.
 const OPEN_MOST: usize = 15;
@@ -187,6 +188,58 @@ impl App {
                 self.model.undo.push(fileops::Undo::Copied(made));
             }
             Err(e) => self.model.note = Some((format!("Can't make a shortcut: {e}"), true)),
+        }
+        win.invalidate();
+    }
+
+    /// New, Shortcut: asks what it is to lead to.
+    pub(crate) fn choose_link(&mut self, win: Win, dir: PathBuf) {
+        if crate::is_virtual(&dir) {
+            return;
+        }
+        let picker = crow_win32::filesapp::Picker {
+            what: crow_win32::filesapp::Pick::File,
+            title: "What the shortcut opens".into(),
+            ..Default::default()
+        };
+        let tx = self.links.0.clone();
+        let spawned = std::thread::Builder::new()
+            .name("files-link".into())
+            .spawn(move || {
+                let chosen = crow_win32::filesapp::pick(&picker).unwrap_or_default();
+                if let Some(p) = chosen.into_iter().next()
+                    && tx.send((p, dir)).is_ok()
+                {
+                    win.post(LINK, 0, 0);
+                }
+            });
+        if let Err(e) = spawned {
+            self.model.note = Some((format!("Can't make a shortcut: {e}"), true));
+        }
+    }
+
+    /// It was chosen: the shortcut is made, ready to be named.
+    pub(crate) fn make_link(&mut self, win: Win, to: &Path, dir: &Path) {
+        let name = to.file_stem().map(|s| s.to_string_lossy().into_owned());
+        match sendto::shortcut(to, dir, &name.unwrap_or("Shortcut".into())) {
+            Ok(made) => {
+                let m = &mut self.model;
+                m.undo.push(fileops::Undo::Created(made.clone()));
+                if m.cwd == dir && m.deep.is_none() {
+                    m.reload();
+                    m.marked.clear();
+                    m.select_path(&made);
+                    m.rename = Some(m.renaming(made, false));
+                    m.into_view = !m.desktop;
+                    self.land_selected();
+                    if self.model.desktop {
+                        win.hwnd().activate();
+                    }
+                }
+            }
+            Err(e) => {
+                self.model.note = Some((format!("Can't make a shortcut: {e}"), true));
+            }
         }
         win.invalidate();
     }

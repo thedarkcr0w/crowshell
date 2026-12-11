@@ -201,6 +201,8 @@ const MORE_ICONS: u32 = WM_APP + 19;
 const BIN: u32 = WM_APP + 20;
 /// The folder that is shown was read again on a thread.
 const FRESH: u32 = WM_APP + 23;
+/// What a new shortcut is to lead to was chosen.
+const LINK: u32 = WM_APP + 24;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 /// Sent to every window when devices come and go.
 /// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
@@ -266,6 +268,10 @@ const MI_SHORTCUT: usize = 38;
 const MI_PASTE_SHORTCUT: usize = 39;
 const MI_NEW_WINDOW: usize = 40;
 const MI_NETWORK_DRIVES: usize = 41;
+const MI_NEW_LINK: usize = 42;
+const MI_SELECT_ALL: usize = 43;
+const MI_SELECT_NONE: usize = 44;
+const MI_INVERT: usize = 53;
 
 // "Send to", "New" and the folders of the path, by number.
 const MI_COPY_TO: usize = 598;
@@ -620,6 +626,8 @@ struct Model {
     kept_icons: HashMap<String, kept::Item>,
     recheck: Vec<(String, String)>,
     icons_new: bool,
+    /// The arrow on shortcuts in lists, for pictures so big (pixels).
+    arrow: (u32, Option<Image>),
     /// Where the desktop's icons go (the work area, client DIPs).
     desk_area: Rect,
     /// Hidden and system items are listed (saved setting `files.show_hidden`).
@@ -799,6 +807,7 @@ impl Model {
             over_wallpaper: false,
             desk: desk::Desk::new(),
             icons_off: false,
+            arrow: (0, None),
             desk_area: Rect::new(0.0, 0.0, 0.0, 0.0),
             show_hidden: crow_config::Settings::load().files_show_hidden,
             pick: None,
@@ -1661,6 +1670,22 @@ impl Model {
         if self.selected.is_none() && !self.view.is_empty() {
             self.selected = Some(0);
         }
+    }
+
+    fn select_none(&mut self) {
+        self.selected = None;
+        self.marked.clear();
+    }
+
+    /// Everything that isn't selected is, and the other way around.
+    fn invert_selection(&mut self) {
+        let n = self.view.len();
+        let others: Vec<usize> = (0..n).filter(|&k| !self.is_sel(k)).collect();
+        let paths = others.iter().filter_map(|&k| self.path_at(k).cloned());
+        *self.marked = paths.collect();
+        self.selected = others.first().copied();
+        self.anchor = self.selected;
+        self.note = None;
     }
 
     fn type_text(&self, e: &Entry) -> String {
@@ -2689,6 +2714,7 @@ impl Model {
             return true; // it has thumbnails of everything
         }
         let started = std::time::Instant::now();
+        self.ensure_arrow(d);
         let px = dpi::to_px(ICON, d).max(16) as u32;
         if px != self.icon_px {
             self.icons.clear();
@@ -3585,6 +3611,15 @@ struct App {
     right_press: Option<(i32, i32, usize)>,
     /// It covers the whole display: how it was before.
     full: Option<crow_win32::Placement>,
+    /// What was selected when the menu of what is beside the files was asked for.
+    was_selected: Vec<PathBuf>,
+    /// What new shortcuts are to lead to, and the folders they are made in.
+    links: (
+        std::sync::mpsc::Sender<NewLink>,
+        std::sync::mpsc::Receiver<NewLink>,
+    ),
+    /// The title of a column that is held, and may be taken elsewhere.
+    column: Option<cols::Held>,
     /// Where the window is, is kept when it is closed.
     remembers: bool,
     /// Desktop mode: where what is being made or pasted goes (DIPs).
@@ -3647,6 +3682,9 @@ type Drives = (
 /// Files to be copied, moved or extracted, and where to.
 type Sent = (fileops::Op, Vec<PathBuf>, PathBuf);
 
+/// What a new shortcut leads to, and the folder it is made in.
+type NewLink = (PathBuf, PathBuf);
+
 /// What happens to files that were taken out of an archive into a folder of ours.
 enum After {
     Open,
@@ -3667,6 +3705,9 @@ impl App {
             again: None,
             activated: std::time::Instant::now(),
             full: None,
+            was_selected: Vec::new(),
+            links: std::sync::mpsc::channel(),
+            column: None,
             remembers: false,
             landing: None,
             held_over: None,
@@ -3840,6 +3881,7 @@ impl App {
         let mut out = vec![
             plain(MI_NEW_FOLDER, '\u{E8F4}', "Folder"),
             plain(MI_NEW_TEXT, '\u{E8A5}', "Text document"),
+            plain(MI_NEW_LINK, '\u{E71B}', "Shortcut…"),
         ];
         let some = self.templates.iter().take(30).enumerate();
         out.extend(some.map(|(i, t)| plain(MI_TEMPLATE + i, '\u{E7C3}', &t.name)));
@@ -4614,6 +4656,7 @@ impl App {
         let ids = desk_menu::Ids {
             new_folder: MI_NEW_FOLDER,
             new_text: MI_NEW_TEXT,
+            new_link: MI_NEW_LINK,
             paste: MI_PASTE,
             undo: MI_UNDO,
             refresh: MI_REFRESH,
@@ -4877,6 +4920,16 @@ impl App {
                         checked: false,
                         enabled: false,
                     },
+                },
+                menu::Entry::Sub {
+                    glyph: '\u{E8B3}',
+                    picture: None,
+                    label: "Select".into(),
+                    entries: vec![
+                        item(MI_SELECT_ALL, '\u{E8B3}', "Select all", false),
+                        item(MI_SELECT_NONE, '\u{E8E6}', "Select none", false),
+                        item(MI_INVERT, '\u{E8AB}', "Invert selection", false),
+                    ],
                 },
                 item(MI_REFRESH, '\u{E72C}', "Refresh", false),
                 item(MI_TERMINAL, '\u{E756}', "Open in Terminal", false),
@@ -5820,6 +5873,15 @@ impl App {
             MI_PIN | MI_UNPIN => self.model.set_pinned(&path, id == MI_PIN),
             MI_EJECT => self.eject(win, &path),
             MI_HIDDEN => self.model.toggle_hidden(),
+            MI_SELECT_ALL => self.model.select_all(),
+            MI_SELECT_NONE => self.model.select_none(),
+            MI_INVERT => {
+                // The right click let go of it.
+                let was = std::mem::take(&mut self.was_selected);
+                *self.model.marked = was.into_iter().collect();
+                self.model.invert_selection();
+            }
+            MI_NEW_LINK => self.choose_link(win, path),
             MI_GADGETS => {
                 let exe = std::env::current_exe().unwrap_or_default();
                 let gadgets = exe.with_file_name("crowshell-gadgets.exe");
@@ -6269,6 +6331,13 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            LINK => {
+                let all: Vec<_> = self.links.1.try_iter().collect();
+                for (target, dir) in all {
+                    self.make_link(win, &target, &dir);
+                }
+                Some(0)
+            }
             FRESH => {
                 self.hear_fresh();
                 win.invalidate();
@@ -6371,6 +6440,9 @@ impl WindowHandler for App {
                 if let Some(Hit::Edge(i)) = hit {
                     self.press_edge(win, i, dx);
                     return None;
+                }
+                if let Some(Hit::Column(c)) = hit {
+                    self.press_column(win, c, dx);
                 }
                 // Beside the files: a box to select them with.
                 let quiet = self.model.rename.is_none() && self.model.path_edit.is_none();
@@ -6560,8 +6632,8 @@ impl WindowHandler for App {
                         self.open_menu(win, m.point(), p);
                     }
                     _ if self.model.table(size).contains(x, y) => {
-                        self.model.selected = None;
-                        self.model.marked.clear();
+                        self.was_selected = self.model.selection();
+                        self.model.select_none();
                         win.invalidate();
                         self.open_menu(win, m.point(), None);
                     }
@@ -6645,6 +6717,12 @@ impl WindowHandler for App {
                     return Some(0);
                 }
                 if self.move_edge(win, Self::point(win, &m).0) {
+                    return Some(0);
+                }
+                if self.column.is_some() && m.wparam & 0x1 == 0 {
+                    self.release_column(win);
+                }
+                if self.move_column(win, Self::point(win, &m).0) {
                     return Some(0);
                 }
                 if self.model.bar_held.is_some() {
@@ -6785,6 +6863,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_LBUTTONUP if self.release_bar(win) || self.release_edge(win) => Some(0),
+            WM_LBUTTONUP if self.release_column(win) => Some(0),
             WM_LBUTTONUP if self.drop_tab(win, Self::point(win, &m)) => Some(0),
             WM_SETCURSOR if matches!(self.model.hover, Some(Hit::Edge(_))) => {
                 crow_win32::cursor::set(crow_win32::cursor::Cursor::Horizontal);
@@ -7615,6 +7694,7 @@ fn snapshot_desk_menu(path: &str) -> crow_win32::Result<()> {
     let ids = desk_menu::Ids {
         new_folder: MI_NEW_FOLDER,
         new_text: MI_NEW_TEXT,
+        new_link: MI_NEW_LINK,
         paste: MI_PASTE,
         undo: MI_UNDO,
         refresh: MI_REFRESH,

@@ -24,6 +24,8 @@ pub enum Id {
     Unblock,
     Cleanup,
     Disks,
+    Errors,
+    Optimize,
 }
 
 /// What is in folders.
@@ -251,6 +253,13 @@ impl General {
     /// A drive's name.
     pub fn label(&self) -> &str {
         self.volume.as_ref().map_or("", |v| &v.label)
+    }
+
+    /// Whether it is a drive of this PC's that can be looked after: not another PC's, nor a
+    /// disc.
+    pub fn has_tools(&self) -> bool {
+        let ours = |v: &Volume| matches!(v.kind, "Local disk" | "Removable drive");
+        self.volume.as_ref().is_some_and(ours)
     }
 
     pub fn start(&mut self, jobs: &Jobs, items: &[PathBuf]) {
@@ -542,6 +551,52 @@ impl Props {
         y + 40.0
     }
 
+    /// The Tools page of a drive: each opens what CrowShell has for it.
+    pub(super) fn draw_tools(&mut self, ui: &mut Ui<'_, '_, Place>, top: f32) -> f32 {
+        const TOOLS: [(&str, &str, &str, Id); 4] = [
+            (
+                "Errors",
+                "Looks for errors on the drive, and mends them.",
+                "Check…",
+                Id::Errors,
+            ),
+            (
+                "Optimizing",
+                "Keeps the drive quick. Windows does it by itself now and then, too.",
+                "Optimize…",
+                Id::Optimize,
+            ),
+            (
+                "Cleaning up",
+                "Files nobody needs any more, and how much room they take.",
+                "Clean up…",
+                Id::Cleanup,
+            ),
+            (
+                "Partitions",
+                "How the disk is divided, and how healthy it is.",
+                "Manage disks",
+                Id::Disks,
+            ),
+        ];
+        let (w, _) = ui.size();
+        let mut y = top;
+        for (title, what, label, id) in TOOLS {
+            let card = Rect::new(M, y, w - 2.0 * M, 74.0);
+            ui.card(card);
+            let b = button(None, label, Place::General(id), Look::Normal);
+            let bw = ui.button_w(&b);
+            ui.button(Rect::new(card.right() - bw - 14.0, y + 21.0, bw, 32.0), &b);
+            let room = card.w - bw - 44.0;
+            let at = Rect::new(card.x + 14.0, y + 11.0, room, 20.0);
+            ui.text(title, &ui.st.strong, at, TEXT);
+            let at = Rect::new(card.x + 14.0, y + 31.0, room, 38.0);
+            ui.wrapped(what, &ui.st.wrap_small, at, MUTED);
+            y += 82.0;
+        }
+        y
+    }
+
     pub(super) fn click_general(&mut self, id: Id, cx: &Cx<'_>) {
         let first = self.first().to_path_buf();
         let g = &mut self.general;
@@ -586,9 +641,10 @@ impl Props {
                     self.note = Some((e.to_string(), true));
                 }
             }
-            Id::Cleanup | Id::Disks => {
+            Id::Cleanup | Id::Disks | Id::Errors | Id::Optimize => {
                 let (exe, page) = match id {
-                    Id::Cleanup => ("crowshell-settings.exe", "storage"),
+                    Id::Cleanup | Id::Optimize => ("crowshell-settings.exe", "storage"),
+                    Id::Errors => ("crowshell-settings.exe", "troubleshooting"),
                     _ => ("crowshell-manage.exe", "disks"),
                 };
                 let r = match crow_win32::filesapp::companion(exe) {

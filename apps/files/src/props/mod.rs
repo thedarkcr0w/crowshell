@@ -2,7 +2,7 @@
 //! folders, drives and shortcuts, in CrowShell's style. One window for what was selected.
 //!
 //! General (name, type, the app that opens it, size counted on a worker, dates, attributes,
-//! where it came from; for a drive, how full it is), Shortcut ([`link`]), Security
+//! where it came from; for a drive, how full it is), Tools (of a drive), Shortcut ([`link`]), Security
 //! ([`safety`]), Details and Checksums ([`sums`]). "More" opens Windows' own sheet, for the
 //! pages programs add.
 
@@ -51,6 +51,7 @@ enum Thing {
 enum Tab {
     General,
     Shortcut,
+    Tools,
     Security,
     Details,
     Checksums,
@@ -61,6 +62,7 @@ impl Tab {
         match self {
             Tab::General => "General",
             Tab::Shortcut => "Shortcut",
+            Tab::Tools => "Tools",
             Tab::Security => "Security",
             Tab::Details => "Details",
             Tab::Checksums => "Checksums",
@@ -208,7 +210,7 @@ impl Props {
         let link = is_link
             .then(|| link::Link::read(&first))
             .and_then(Result::ok);
-        let tabs: Vec<Tab> = match thing {
+        let mut tabs: Vec<Tab> = match thing {
             Thing::Several => vec![Tab::General],
             Thing::Drive | Thing::Folder => vec![Tab::General, Tab::Security],
             Thing::File if link.is_some() => {
@@ -217,6 +219,9 @@ impl Props {
             Thing::File => vec![Tab::General, Tab::Security, Tab::Details, Tab::Checksums],
         };
         let general = general::General::read(&items, thing);
+        if general.has_tools() {
+            tabs.insert(1, Tab::Tools);
+        }
         let named = match thing {
             Thing::Several => String::new(),
             Thing::Drive => general.label().to_string(),
@@ -580,6 +585,7 @@ impl View for Props {
             end = match self.tabs[self.tab] {
                 Tab::General => self.draw_general(ui, top),
                 Tab::Shortcut => self.draw_link(ui, top),
+                Tab::Tools => self.draw_tools(ui, top),
                 Tab::Security => self.draw_safety(ui, top),
                 Tab::Details => self.draw_details(ui, top),
                 Tab::Checksums => self.draw_sums(ui, top),

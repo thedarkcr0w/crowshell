@@ -439,3 +439,107 @@ fn another_ending_takes_enter_twice() {
     there(&h, "c.y", true);
     h.end();
 }
+
+#[test]
+fn what_is_selected_turns_around() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("invert", &["a.txt", "b.txt", "c.txt", "d.txt"]);
+    h.click(row(1));
+    h.look(|app, _| {
+        app.model.invert_selection();
+        assert_eq!(chosen(app), ["a.txt", "c.txt", "d.txt"]);
+        app.model.invert_selection();
+        assert_eq!(chosen(app), ["b.txt"]);
+        app.model.extend_to(3);
+    });
+    // By the menu of what is beside the files, which lets go of them first.
+    let below = (row(0).0 + 200.0, row(6).1);
+    h.post(WM_RBUTTONDOWN, 2, below);
+    h.post(WM_RBUTTONUP, 0, below);
+    h.look(|app, win| {
+        assert!(chosen(app).is_empty());
+        app.on_menu_pick(win, crate::MI_INVERT);
+        assert_eq!(chosen(app), ["a.txt"]);
+        app.model.select_all();
+        app.model.invert_selection();
+        assert!(chosen(app).is_empty() && app.model.selected.is_none());
+        app.model.invert_selection();
+        assert_eq!(chosen(app).len(), 4);
+        app.on_menu_pick(win, crate::MI_SELECT_NONE);
+        assert!(chosen(app).is_empty());
+    });
+    h.end();
+}
+
+#[test]
+fn a_column_is_dragged_by_its_title() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("columns", &["a.txt", "b.txt"]);
+    let y = crate::COLS_Y + 15.0;
+    use crate::Sort::{Modified, Name, Size, Type};
+    let mut m = Model::empty().unwrap();
+    (m.options, m.mode) = (Default::default(), ViewMode::Details);
+    m.cwd = h.dir.clone();
+    let cols = m.columns(App::size(h.win()));
+    let at = |c, right: bool| {
+        let r = cols.iter().find(|x| x.0 == c).unwrap().1;
+        (if right { r.right() - 10.0 } else { r.x + 30.0 }, y)
+    };
+    let titles = |app: &App, win| -> Vec<crate::Sort> {
+        let all = app.model.columns(App::size(win));
+        all.into_iter().map(|c| c.0).collect()
+    };
+    h.look(move |app, win| assert_eq!(titles(app, win), [Name, Modified, Type, Size]));
+    // Past the middle of the next one, and on.
+    h.post(WM_LBUTTONDOWN, 1, at(Modified, false));
+    h.post(WM_MOUSEMOVE, 1, at(Type, true));
+    h.post(WM_MOUSEMOVE, 1, at(Size, true));
+    h.post(WM_LBUTTONUP, 0, at(Size, true));
+    h.look(move |app, win| {
+        assert_eq!(titles(app, win), [Name, Type, Size, Modified]);
+        assert_eq!(app.model.sort, Name, "that was no click");
+        assert!(app.column.is_none());
+    });
+    // Far to the left: the name stays first.
+    h.post(WM_LBUTTONDOWN, 1, at(Size, false));
+    h.post(WM_MOUSEMOVE, 1, (5.0, y));
+    h.post(WM_LBUTTONUP, 0, (5.0, y));
+    h.look(move |app, win| {
+        assert_eq!(titles(app, win), [Name, Modified, Type, Size]);
+    });
+    // The name itself can't be taken, and a click still sorts.
+    h.post(WM_LBUTTONDOWN, 1, (row(0).0, y));
+    h.post(WM_MOUSEMOVE, 1, at(Size, true));
+    h.look(|app, _| assert!(app.column.is_none()));
+    h.post(WM_LBUTTONUP, 0, (row(0).0, y));
+    h.click(at(Type, false));
+    h.look(move |app, win| {
+        assert_eq!(app.model.sort, Type);
+        assert_eq!(titles(app, win), [Name, Modified, Type, Size]);
+    });
+    h.end();
+}
+
+#[test]
+fn a_new_shortcut_is_named() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("link", &["a.txt", "sub/"]);
+    let dir = h.dir.clone();
+    h.look(move |app, win| {
+        let (to, sub) = (dir.join("a.txt"), dir.join("sub"));
+        // One is elsewhere by now: it is only made.
+        app.make_link(win, &to, &sub);
+        assert!(sub.join("a.lnk").is_file() && app.model.rename.is_none());
+        app.make_link(win, &to, &dir);
+        let r = app.model.rename.as_ref().unwrap();
+        assert_eq!((r.edit.text.as_str(), r.edit.copied()), ("a.lnk", "a"));
+        assert_eq!(chosen(app), ["a.lnk"]);
+        let target = crow_win32::files::link_target(&dir.join("a.lnk"));
+        assert!(target.is_some_and(|t| t.ends_with("a.txt")));
+    });
+    h.text("Mine");
+    h.key(VK_RETURN.0);
+    let dir = h.dir.clone();
+    h.look(move |_, _| assert!(dir.join("Mine.lnk").is_file()));
+    h.end();
+}

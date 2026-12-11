@@ -68,6 +68,7 @@ enum Command {
 pub struct Ids {
     pub new_folder: usize,
     pub new_text: usize,
+    pub new_link: usize,
     pub paste: usize,
     pub undo: usize,
     pub refresh: usize,
@@ -203,6 +204,7 @@ impl DeskMenu {
         let mut fresh = vec![
             plain(ids.new_folder, '\u{E8F4}', "Folder", false, true),
             plain(ids.new_text, '\u{E8A5}', "Text document", false, true),
+            plain(ids.new_link, '\u{E71B}', "Shortcut…", false, true),
         ];
         let nodes = std::mem::take(&mut self.nodes);
         for n in &nodes {
@@ -212,7 +214,7 @@ impl DeskMenu {
                 .any(|x| x.verb.eq_ignore_ascii_case("NewFolder"));
             if is_new {
                 for x in &n.sub {
-                    let have = ["NewFolder", ".txt"].contains(&x.verb.as_str());
+                    let have = ["NewFolder", "NewLink", ".txt"].contains(&x.verb.as_str());
                     if !have && !(x.separator && fresh.len() <= 2) {
                         fresh.extend(self.entry(r, x));
                     }
