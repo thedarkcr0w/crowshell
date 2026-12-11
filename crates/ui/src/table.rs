@@ -149,6 +149,18 @@ impl Table {
         self.view = v;
     }
 
+    /// The column it is sorted by, and whether the largest comes first.
+    pub fn order(&self) -> (usize, bool) {
+        (self.sort, self.desc)
+    }
+
+    pub fn set_order(&mut self, column: usize, desc: bool) {
+        if column < self.cols.len() {
+            (self.sort, self.desc) = (column, desc);
+            self.refresh();
+        }
+    }
+
     pub fn total(&self) -> usize {
         self.rows.len()
     }
@@ -280,7 +292,8 @@ impl Table {
 
     pub fn wheel(&mut self, notches: f32, area: Rect) {
         let max = (self.view.len() as f32 * ROW_H - (area.h - COLS_H)).max(0.0);
-        self.scroll = (self.scroll - notches * ROW_H * 3.0).clamp(0.0, max);
+        self.scroll = (self.scroll - crow_win32::wheel::by(notches, ROW_H * 3.0, area.h - COLS_H))
+            .clamp(0.0, max);
     }
 
     /// Moves the selection by `step` rows and keeps it in view.

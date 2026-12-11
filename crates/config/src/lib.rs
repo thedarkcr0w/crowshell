@@ -354,6 +354,8 @@ pub struct Settings {
     pub tasks_update_ms: u32,
     /// The columns of Tasks' Details page, parted by commas; empty is the usual ones.
     pub tasks_details_columns: String,
+    /// How Tasks' pages were sorted last ("processes:memory:down, services:1:up").
+    pub tasks_sort: String,
     /// Resting on a window's preview shows that window in its place, and at the dock's end
     /// the desktop, with glass outlines of the others.
     pub peek: bool,
@@ -522,6 +524,7 @@ impl Default for Settings {
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
             tasks_details_columns: String::new(),
+            tasks_sort: String::new(),
             peek: true,
             show_desktop: false,
             shake: true,
@@ -840,6 +843,10 @@ impl Settings {
                     s.desktops_everywhere = all.map(String::from).collect();
                     true
                 }
+                "tasks.sort" => {
+                    s.tasks_sort = v.to_string();
+                    true
+                }
                 "tasks.details_columns" => {
                     s.tasks_details_columns = v.to_string();
                     true
@@ -1006,6 +1013,9 @@ impl Settings {
             let all = self.screen_colors.iter().map(ScreenColors::to_text);
             let all: Vec<String> = all.collect();
             out.push_str(&format!("display.colors = {}\n", all.join("; ")));
+        }
+        if !self.tasks_sort.is_empty() {
+            out.push_str(&format!("tasks.sort = {}\n", self.tasks_sort));
         }
         if !self.tasks_details_columns.is_empty() {
             out.push_str(&format!(
@@ -1210,6 +1220,9 @@ mod tests {
         );
         let (s, _) = Settings::parse("tasks.details_columns = pid,cpu\n");
         assert_eq!(s.tasks_details_columns, "pid,cpu");
+        let (s, _) = Settings::parse("tasks.sort = users:cpu:down\n");
+        let (s, _) = Settings::parse(&s.to_text());
+        assert_eq!(s.tasks_sort, "users:cpu:down");
         assert_eq!(Settings::parse(&s.to_text()).0, s);
         let (s, _) = Settings::parse("glass.on = yes\nglass.effect = frosted\nglass.tint = 101\n");
         assert!(s.aero_glass);
