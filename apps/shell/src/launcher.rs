@@ -2056,8 +2056,9 @@ impl WindowHandler for Launcher {
             }
             WM_MOUSEWHEEL => {
                 let notches = m.wheel_delta() as f32 / 120.0;
-                let next = (self.model.scroll - notches * (TILE_H + GAP))
-                    .clamp(0.0, self.model.max_scroll());
+                let next = (self.model.scroll
+                    - crow_win32::wheel::by(notches, TILE_H + GAP, GRID_H + GAP))
+                .clamp(0.0, self.model.max_scroll());
                 if next != self.model.scroll {
                     self.model.scroll = next;
                     self.model.hover = None;

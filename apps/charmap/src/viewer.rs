@@ -411,7 +411,8 @@ impl App for Viewer {
                 if across || on_faces {
                     self.face_scroll -= notches * 80.0;
                 } else {
-                    self.scroll = (self.scroll - notches * 90.0).clamp(0.0, self.most);
+                    self.scroll = (self.scroll - crow_win32::wheel::by(notches, 90.0, self.list.h))
+                        .clamp(0.0, self.most);
                 }
             }
             Ev::Char(c) if self.typing => {

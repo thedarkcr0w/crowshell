@@ -975,7 +975,8 @@ impl App for Helper {
             Ev::Picked(i) if i >= M_OPEN => self.open(i - M_OPEN),
             Ev::Wheel { notches, .. } => {
                 let most = (self.tall.0 - self.tall.1).max(0.0);
-                self.scroll = (self.scroll - notches * 64.0).clamp(0.0, most);
+                self.scroll = (self.scroll - crow_win32::wheel::by(notches, 64.0, self.tall.1))
+                    .clamp(0.0, most);
                 self.follows = self.scroll >= most - 1.0;
             }
             Ev::Key(vk) => match vk {

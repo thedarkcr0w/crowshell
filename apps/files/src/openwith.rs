@@ -533,8 +533,8 @@ impl View for OpenWith {
         }
     }
 
-    fn wheel(&mut self, notches: f32, _cx: &Cx<'_>) {
-        self.scroll -= notches * ROW * 2.0;
+    fn wheel(&mut self, notches: f32, cx: &Cx<'_>) {
+        self.scroll -= crow_win32::wheel::by(notches, ROW * 2.0, cx.size.1 - TOP - FOOT);
     }
 
     fn key(&mut self, vk: u16, ctrl: bool, shift: bool, cx: &Cx<'_>) -> bool {

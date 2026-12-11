@@ -625,7 +625,7 @@ impl View for Props {
     }
 
     fn wheel(&mut self, notches: f32, _cx: &Cx<'_>) {
-        self.scroll -= notches * 60.0;
+        self.scroll -= crow_win32::wheel::by(notches, 60.0, self.page.h);
     }
 
     fn key(&mut self, vk: u16, ctrl: bool, shift: bool, cx: &Cx<'_>) -> bool {

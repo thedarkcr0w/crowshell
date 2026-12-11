@@ -495,7 +495,7 @@ impl Editor {
         if !Self::panel(size).contains(at.0, at.1) {
             return Did::Nothing;
         }
-        self.scroll -= notches * 48.0;
+        self.scroll -= crow_win32::wheel::by(notches, 48.0, Self::panel(size).h);
         Did::Redraw
     }
 

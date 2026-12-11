@@ -1519,7 +1519,8 @@ impl WindowHandler for Classic {
                 }
             }
             WM_MOUSEWHEEL => {
-                let by = m.wheel_delta() as f32 / 120.0 * 60.0;
+                let notches = m.wheel_delta() as f32 / 120.0;
+                let by = crow_win32::wheel::by(notches, 60.0, Model::list().h);
                 let next = (self.model.scroll - by).clamp(0.0, self.model.max_scroll());
                 if next != self.model.scroll {
                     self.model.scroll = next;

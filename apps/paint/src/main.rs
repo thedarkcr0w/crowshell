@@ -3859,7 +3859,8 @@ impl App for Paint {
                     self.pan.0 -= notches * 60.0;
                     self.keep_pan();
                 } else {
-                    self.pan.1 -= notches * 60.0;
+                    let page = cx.size.1 - TITLE_H - RIBBON_H - 40.0;
+                    self.pan.1 -= crow_win32::wheel::by(notches, 60.0, page);
                     self.keep_pan();
                 }
             }

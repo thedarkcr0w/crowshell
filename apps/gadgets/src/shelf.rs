@@ -372,7 +372,7 @@ impl Shelf {
     }
 
     pub fn wheel(&mut self, size: (f32, f32), top: f32, notches: f32) {
-        self.scroll -= notches * 60.0;
+        self.scroll -= crow_win32::wheel::by(notches, 60.0, size.1 - top - FOOT);
         self.keep_scroll(size, top);
     }
 

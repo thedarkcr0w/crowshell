@@ -1496,7 +1496,9 @@ impl Notepad {
                 d.dx = (d.dx - notches * 60.0).clamp(0.0, room);
             }
         } else {
-            view.scroll(cx.r, d, -notches * 3.0 * view.row());
+            let row = view.row();
+            let by = crow_win32::wheel::by(notches, 3.0 * row, view.area.h - row);
+            view.scroll(cx.r, d, -by);
         }
     }
 

@@ -1306,8 +1306,9 @@ impl App for Clock {
                     }
                 }
                 _ => {
-                    self.lap_scroll -= notches * 60.0;
-                    self.world.scroll -= notches * 60.0;
+                    let by = crow_win32::wheel::by(notches, 60.0, cx.size.1 - 300.0);
+                    self.lap_scroll -= by;
+                    self.world.scroll -= by;
                 }
             },
             Ev::Down {

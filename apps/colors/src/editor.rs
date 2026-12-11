@@ -930,7 +930,7 @@ impl App for Editor {
                 true
             }
             Ev::Wheel { x, y, notches, .. } => {
-                let by = notches * 60.0;
+                let by = crow_win32::wheel::by(notches, 60.0, self.formats.h);
                 if self.history.contains(x, y) {
                     self.history_scroll -= by;
                 } else if self.formats.contains(x, y) {

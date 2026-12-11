@@ -1000,7 +1000,7 @@ impl Tool for Disks {
 
     fn wheel(&mut self, notches: f32, x: f32, y: f32) {
         if !self.pane.wheel(notches, x, y) && self.area.contains(x, y) {
-            self.scroll -= notches * 80.0;
+            self.scroll -= crow_win32::wheel::by(notches, 80.0, self.area.h);
         }
     }
 

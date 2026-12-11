@@ -6650,13 +6650,16 @@ impl WindowHandler for App {
             }
             WM_MOUSEWHEEL => {
                 let size = Self::size(win);
+                let notches = m.wheel_delta() as f32 / 120.0;
                 // Over the sidebar: scroll it (the wheel's point is in screen pixels).
                 let (sx, sy) = m.point();
                 let (cx, _) = win.screen_to_client(sx, sy);
                 if dpi::to_dips(cx, win.dpi()) < SIDEBAR_W {
                     let max = self.model.side_max_scroll(size);
-                    let next = (self.model.side_scroll - m.wheel_delta() as f32 / 120.0 * 48.0)
-                        .clamp(0.0, max);
+                    let page = self.model.side_area(size).h;
+                    let next = (self.model.side_scroll
+                        - crow_win32::wheel::by(notches, 48.0, page))
+                    .clamp(0.0, max);
                     if next != self.model.side_scroll {
                         self.model.side_scroll = next;
                         win.invalidate();
@@ -6665,11 +6668,12 @@ impl WindowHandler for App {
                 }
                 let area = self.model.analysis_area(size);
                 if let Some(a) = &mut self.model.analysis {
-                    a.wheel(m.wheel_delta() as f32 / 120.0, area);
+                    a.wheel(notches, area);
                     win.invalidate();
                     return Some(0);
                 }
-                let next = (self.model.scroll - m.wheel_delta() as f32 / 120.0 * 96.0)
+                let page = self.model.table(size).h;
+                let next = (self.model.scroll - crow_win32::wheel::by(notches, 96.0, page))
                     .clamp(0.0, self.model.max_scroll(size));
                 if next != self.model.scroll {
                     self.model.scroll = next;

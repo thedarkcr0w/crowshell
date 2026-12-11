@@ -398,7 +398,8 @@ impl Pane {
             return false;
         }
         let max = (self.content - self.area.h).max(0.0);
-        self.scroll = (self.scroll - notches * 60.0).clamp(0.0, max);
+        self.scroll =
+            (self.scroll - crow_win32::wheel::by(notches, 60.0, self.area.h)).clamp(0.0, max);
         true
     }
 
@@ -554,7 +555,8 @@ impl Tree {
         if !self.area.contains(x, y) {
             return false;
         }
-        self.scroll = (self.scroll - notches * ROW_H * 3.0).clamp(0.0, self.max_scroll());
+        let by = crow_win32::wheel::by(notches, ROW_H * 3.0, self.area.h);
+        self.scroll = (self.scroll - by).clamp(0.0, self.max_scroll());
         true
     }
 

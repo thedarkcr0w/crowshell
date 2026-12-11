@@ -526,7 +526,9 @@ impl App for Window {
                 return false;
             }
             Ev::Picked(c) => self.command(cx, c),
-            Ev::Wheel { notches, .. } => self.scroll -= notches * 56.0,
+            Ev::Wheel { notches, .. } => {
+                self.scroll -= crow_win32::wheel::by(notches, 56.0, cx.size.1 - 200.0);
+            }
             Ev::Char(c) => {
                 let Some((_, f)) = &mut self.renaming else {
                     return false;

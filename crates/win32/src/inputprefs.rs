@@ -86,6 +86,12 @@ pub fn double_click_ms() -> u32 {
     unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }
 }
 
+/// How many lines a notch of the wheel scrolls, or [`PAGE_SCROLL`]. Read when the wheel turns:
+/// it is in memory, and so always what the user said last.
+pub fn scroll_lines() -> Option<u32> {
+    get_u32(SPI_GETWHEELSCROLLLINES)
+}
+
 /// Reads the current preferences.
 pub fn read() -> Prefs {
     let mut mouse = [0i32; 3];
@@ -99,7 +105,7 @@ pub fn read() -> Prefs {
         precision,
         // SAFETY: a plain metric query.
         swap_buttons: unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0,
-        scroll_lines: get_u32(SPI_GETWHEELSCROLLLINES),
+        scroll_lines: scroll_lines(),
         scroll_inactive: get_u32(SPI_GETMOUSEWHEELROUTING)
             .map(|v| v == MOUSEWHEEL_ROUTING_MOUSE_POS),
         // SAFETY: a plain query.

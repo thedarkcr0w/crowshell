@@ -975,12 +975,14 @@ impl Model {
             self.found.len() as f32 * FOUND_ROW
         };
         let max = (NAV_Y + list + 8.0 - size.1).max(0.0);
-        self.nav_scroll = (self.nav_scroll - notches * 64.0).clamp(0.0, max);
+        self.nav_scroll = (self.nav_scroll - crow_win32::wheel::by(notches, 64.0, size.1 - NAV_Y))
+            .clamp(0.0, max);
     }
 
     fn scroll_by(&mut self, notches: f32, size: (f32, f32)) {
-        let max = (self.content_height(size) - self.page_area(size).h).max(0.0);
-        self.scroll = (self.scroll - notches * 64.0).clamp(0.0, max);
+        let page = self.page_area(size).h;
+        let max = (self.content_height(size) - page).max(0.0);
+        self.scroll = (self.scroll - crow_win32::wheel::by(notches, 64.0, page)).clamp(0.0, max);
     }
 
     /// The page area moved up by the scroll: where scrolled content is laid out.
