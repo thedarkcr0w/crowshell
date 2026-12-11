@@ -115,6 +115,7 @@ mod pc;
 mod phone;
 mod pick;
 mod pins;
+mod places;
 mod preview;
 mod props;
 mod query;
@@ -203,6 +204,8 @@ const BIN: u32 = WM_APP + 20;
 const FRESH: u32 = WM_APP + 23;
 /// What a new shortcut is to lead to was chosen.
 const LINK: u32 = WM_APP + 24;
+/// The Recycle Bin or Recent was read.
+const PLACE_READY: u32 = WM_APP + 25;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 /// Sent to every window when devices come and go.
 /// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
@@ -661,6 +664,8 @@ struct Model {
     /// A folder on one that is to be read, and the one being read.
     phone_wanted: Option<PathBuf>,
     phone: Option<phone::Reading>,
+    /// The Recycle Bin or Recent, while it is read.
+    place: places::Reading,
 }
 
 /// Files whose icon depends on the file itself, not just its extension.
@@ -829,6 +834,7 @@ impl Model {
             look_inside: None,
             phones: Vec::new(),
             phone_wanted: None,
+            place: Default::default(),
             phone: None,
         })
     }
@@ -1023,93 +1029,12 @@ impl Model {
         all.find(|d| d.letter.starts_with(letter))
     }
 
-    /// The Recycle Bin as entries: the original name, the deletion time as the date, and where
-    /// it came from (kept in `recycled_from`).
-    fn read_recycle_bin(&mut self) -> std::io::Result<Vec<Entry>> {
-        let items = crow_win32::recycle::list().map_err(|e| std::io::Error::other(e.message()))?;
-        self.recycled_from.clear();
-        self.recycle_bytes = crow_win32::recycle::totals().map(|(_, bytes)| bytes);
-        Ok(items
-            .into_iter()
-            .map(|r| {
-                let path = PathBuf::from(&r.parsing);
-                if let Some(from) = r.from {
-                    self.recycled_from.insert(path.clone(), from);
-                }
-                Entry {
-                    name: r.name,
-                    path,
-                    is_dir: r.is_dir,
-                    size: r.size,
-                    modified: r.deleted.map(|t| t as u64),
-                    ..Default::default()
-                }
-            })
-            .collect())
-    }
-
     fn in_recycle_bin(&self) -> bool {
         is_recycle_bin(&self.cwd)
     }
 
     fn in_recent(&self) -> bool {
         is_recent(&self.cwd)
-    }
-
-    /// Recent files and folders: Windows' Recent shortcuts, newest first, as entries for the
-    /// files they point to. Shortcuts to things that are gone are left out; network targets
-    /// are listed without touching them (they could hang).
-    fn read_recent(&mut self) -> std::io::Result<Vec<Entry>> {
-        let dir = files::known_folder(Known::Recent)
-            .map(PathBuf::from)
-            .ok_or_else(|| std::io::Error::other("Windows did not give the Recent folder"))?;
-        let mut links: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)?
-            .flatten()
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
-            })
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .collect();
-        links.sort_by_key(|l| std::cmp::Reverse(l.0));
-        self.recent_links.clear();
-        let mut out = Vec::new();
-        for (used, lnk) in links {
-            if out.len() >= RECENT_MAX {
-                break;
-            }
-            let Some(target) = files::link_target(&lnk) else {
-                continue;
-            };
-            if self.recent_links.contains_key(&target) {
-                continue;
-            }
-            let network = target.to_string_lossy().starts_with("\\\\");
-            let meta = if network {
-                None
-            } else {
-                std::fs::metadata(&target).ok()
-            };
-            if !network && meta.is_none() {
-                continue; // moved or deleted since
-            }
-            let name = target
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| target.to_string_lossy().into_owned());
-            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-            out.push(Entry {
-                name,
-                path: target.clone(),
-                is_dir,
-                size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()),
-                modified: file_time(used),
-                ..Default::default()
-            });
-            self.recent_links.insert(target, lnk);
-        }
-        Ok(out)
     }
 
     /// What is in all folders of a group.
@@ -1191,7 +1116,7 @@ impl Model {
             self.analysis = None;
         }
         let read = if is_recycle_bin(&dir) {
-            self.read_recycle_bin()
+            self.open_place(&dir)
         } else if self.desktop {
             desktop::read(&dir, self.desk.special())
         } else if is_options(&dir) {
@@ -1204,7 +1129,7 @@ impl Model {
             self.before_recent.get_or_insert(before);
             self.sort = Sort::Modified;
             self.descending = true;
-            self.read_recent()
+            self.open_place(&dir)
         } else if dir.as_os_str() == phone::ROOT {
             Ok(phone::devices())
         } else if phone::is_phone(&dir) || pc::is_server(&dir) {
@@ -1223,6 +1148,9 @@ impl Model {
                 if record && !self.cwd.as_os_str().is_empty() && self.cwd != dir {
                     self.back.push(core::mem::take(&mut self.cwd));
                     self.forward.clear();
+                }
+                if !places::is_one(&dir) {
+                    self.place = Default::default();
                 }
                 self.cwd = dir;
                 *self.entries = entries;
@@ -1534,10 +1462,11 @@ impl Model {
         if self.on_phone() || pc::is_server(&self.cwd) {
             return; // it takes too long to do it unasked
         }
-        let read = if self.in_recycle_bin() {
-            self.read_recycle_bin()
-        } else if self.in_recent() {
-            self.read_recent()
+        let read = if places::is_one(&self.cwd) {
+            match self.read_place_again() {
+                Some(read) => read,
+                None => return, // it is being read
+            }
         } else if is_options(&self.cwd) {
             Ok(Vec::new())
         } else if self.in_this_pc() {
@@ -2181,6 +2110,7 @@ impl Model {
     fn restore_tab(&mut self, t: TabState) {
         self.analysis = None;
         self.open_dir(t.cwd, false);
+        self.come_back_later(t.scroll, t.selected.as_ref());
         self.back = t.back;
         self.forward = t.forward;
         // (Where every folder has its own, this one has them already.)
@@ -3484,6 +3414,7 @@ impl Model {
         let reading = match (&self.reading, &self.phone) {
             (Some(_), _) => Some("Reading the archive…"),
             (_, Some(_)) => Some("Asking it what is there…"),
+            _ if self.place.is_new() => Some("Reading what is there…"),
             _ => None,
         };
         if let Some(t) = reading {
@@ -4325,6 +4256,7 @@ impl App {
         }
         self.read_archive(win);
         self.read_phone(win);
+        self.read_place(win);
         if self.model.icons_off {
             // Of one that isn't seen the name isn't changed.
             self.model.rename = None;
@@ -6345,6 +6277,11 @@ impl WindowHandler for App {
             }
             PHONE_READY => {
                 self.model.hear_phone();
+                win.invalidate();
+                Some(0)
+            }
+            PLACE_READY => {
+                self.model.hear_place();
                 win.invalidate();
                 Some(0)
             }

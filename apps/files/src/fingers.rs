@@ -543,3 +543,22 @@ fn a_new_shortcut_is_named() {
     h.look(move |_, _| assert!(dir.join("Mine.lnk").is_file()));
     h.end();
 }
+
+#[test]
+fn recent_is_read_on_a_thread() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("recent", &["a.txt"]);
+    h.look(|app, win| {
+        app.model.cwd = crate::RECENT.into();
+        app.model.entries.clear();
+        app.model.place = crate::places::Reading::opened();
+        app.read_place(win);
+        // Whatever is in it.
+        let began = std::time::Instant::now();
+        while app.model.place.is_new() {
+            assert!(began.elapsed().as_secs() < 60, "it was never read");
+            app.model.hear_place();
+        }
+    });
+    h.end();
+}

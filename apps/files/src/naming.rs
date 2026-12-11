@@ -34,6 +34,9 @@ impl Model {
 
     /// Back in a folder, from `from`: that is selected if it is in here, or else what was.
     pub(crate) fn come_back(&mut self, from: &Path) {
+        if self.place.comes_back(from) {
+            return; // when it is read
+        }
         let at = |path: &dyn Fn(&Path) -> bool| {
             let mut all = self.view.iter();
             all.position(|&i| path(&self.entries[i].path))

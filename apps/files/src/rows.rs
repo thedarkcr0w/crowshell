@@ -326,7 +326,11 @@ impl Model {
             c.text(&utf16(err), &self.st.empty, t, RED);
         } else if self.view.is_empty() {
             let t2 = match (self.query.is_empty(), self.view.len(), self.entries.len()) {
-                (true, ..) if self.reading.is_some() || self.phone.is_some() => "One moment…",
+                (true, ..)
+                    if self.reading.is_some() || self.phone.is_some() || self.place.is_new() =>
+                {
+                    "One moment…"
+                }
                 (true, _, 0) if self.cwd.as_os_str() == crate::phone::ROOT => {
                     "No phone or camera is plugged in."
                 }
