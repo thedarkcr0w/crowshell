@@ -354,6 +354,8 @@ pub struct Settings {
     pub tasks_update_ms: u32,
     /// The columns of Tasks' Details page, parted by commas; empty is the usual ones.
     pub tasks_details_columns: String,
+    /// The microphone Recorder records, as Windows calls it; empty is the default one.
+    pub recorder_microphone: String,
     /// How Tasks' pages were sorted last ("processes:memory:down, services:1:up").
     pub tasks_sort: String,
     /// Resting on a window's preview shows that window in its place, and at the dock's end
@@ -524,6 +526,7 @@ impl Default for Settings {
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
             tasks_details_columns: String::new(),
+            recorder_microphone: String::new(),
             tasks_sort: String::new(),
             peek: true,
             show_desktop: false,
@@ -843,6 +846,10 @@ impl Settings {
                     s.desktops_everywhere = all.map(String::from).collect();
                     true
                 }
+                "recorder.microphone" => {
+                    s.recorder_microphone = v.to_string();
+                    true
+                }
                 "tasks.sort" => {
                     s.tasks_sort = v.to_string();
                     true
@@ -1013,6 +1020,12 @@ impl Settings {
             let all = self.screen_colors.iter().map(ScreenColors::to_text);
             let all: Vec<String> = all.collect();
             out.push_str(&format!("display.colors = {}\n", all.join("; ")));
+        }
+        if !self.recorder_microphone.is_empty() {
+            out.push_str(&format!(
+                "recorder.microphone = {}\n",
+                self.recorder_microphone
+            ));
         }
         if !self.tasks_sort.is_empty() {
             out.push_str(&format!("tasks.sort = {}\n", self.tasks_sort));
