@@ -214,6 +214,7 @@ enum Foot {
     Lock,
     SignOut,
     Sleep,
+    Hibernate,
     Restart,
     ShutDown,
 }
@@ -228,6 +229,7 @@ impl Foot {
             Foot::Lock => '\u{E72E}',
             Foot::SignOut => '\u{E748}',
             Foot::Sleep => '\u{E708}',
+            Foot::Hibernate => '\u{E823}',
             Foot::Restart => '\u{E777}',
         }
     }
@@ -241,17 +243,19 @@ impl Foot {
             Foot::Lock => "Lock",
             Foot::SignOut => "Sign out",
             Foot::Sleep => "Sleep",
+            Foot::Hibernate => "Hibernate",
             Foot::Restart => "Restart",
             Foot::ShutDown => "Shut down",
         }
     }
 }
 
-const POWER_ROW: [Foot; 6] = [
+const POWER_ROW: [Foot; 7] = [
     Foot::Back,
     Foot::Lock,
     Foot::SignOut,
     Foot::Sleep,
+    Foot::Hibernate,
     Foot::Restart,
     Foot::ShutDown,
 ];
@@ -784,6 +788,8 @@ pub struct Model {
     scroll: f32,
     user: Vec<u16>,
     power_open: bool,
+    /// This PC can hibernate, and that is on.
+    hibernates: bool,
     foot_hover: Option<Foot>,
 }
 
@@ -826,6 +832,7 @@ impl Model {
             scroll: 0.0,
             user: utf16(&session::display_name()),
             power_open: false,
+            hibernates: false,
             foot_hover: None,
         };
         m.add_pages();
@@ -836,13 +843,28 @@ impl Model {
     fn footer(&self) -> Vec<(Foot, Rect)> {
         let y = FOOTER_Y + (FOOTER_H - FOOT_BTN) / 2.0;
         if self.power_open {
-            let n = POWER_ROW.len() as f32;
-            let w = (PANEL_W - 2.0 * PAD - (n - 1.0) * 6.0) / n;
-            POWER_ROW
-                .iter()
-                .enumerate()
-                .map(|(i, f)| (*f, Rect::new(PAD + i as f32 * (w + 6.0), y, w, FOOT_BTN)))
-                .collect()
+            let row = POWER_ROW.iter().copied();
+            let row: Vec<Foot> = row
+                .filter(|f| self.hibernates || *f != Foot::Hibernate)
+                .collect();
+            let room = PANEL_W - 2.0 * PAD - (row.len() as f32 - 1.0) * 6.0;
+            // All as wide, unless there are so many that the longest word has no room then.
+            let words = |f: &Foot| self.renderer.measure(&utf16(f.label()), &self.styles.pill);
+            let mut widths: Vec<f32> = row.iter().map(words).collect();
+            let left = (room - widths.iter().sum::<f32>()) / row.len() as f32;
+            for w in &mut widths {
+                *w = match self.hibernates {
+                    true => *w + left,
+                    false => room / row.len() as f32,
+                };
+            }
+            let mut x = PAD;
+            let place = |(f, w): (Foot, f32)| {
+                let at = Rect::new(x, y, w, FOOT_BTN);
+                x += w + 6.0;
+                (f, at)
+            };
+            row.into_iter().zip(widths).map(place).collect()
         } else {
             [Foot::Settings, Foot::Explorer, Foot::Power]
                 .iter()
@@ -1638,6 +1660,7 @@ impl Launcher {
         let result = match f {
             Foot::Power => {
                 self.model.power_open = true;
+                self.model.hibernates = crow_win32::power::can().hibernate;
                 self.request_frame(win);
                 return;
             }
@@ -1665,6 +1688,10 @@ impl Launcher {
             Foot::Sleep => {
                 self.hide(win);
                 session::sleep()
+            }
+            Foot::Hibernate => {
+                self.hide(win);
+                session::hibernate()
             }
             Foot::Restart => {
                 self.hide(win);
@@ -2140,6 +2167,9 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
     }
     if std::env::var_os("CROWSHELL_SNAPSHOT_POWER").is_some() {
         model.power_open = true;
+        // CROWSHELL_SNAPSHOT_POWER=hibernate: as where Windows can.
+        model.hibernates =
+            std::env::var("CROWSHELL_SNAPSHOT_POWER").is_ok_and(|v| v == "hibernate");
         model.foot_hover = Some(Foot::Restart);
     }
     let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);
