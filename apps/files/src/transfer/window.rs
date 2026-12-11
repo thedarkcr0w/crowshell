@@ -975,8 +975,8 @@ impl View for Transfers {
         self.act(id, cx);
     }
 
-    fn wheel(&mut self, notches: f32, _cx: &Cx<'_>) {
-        self.scroll -= notches * 60.0;
+    fn wheel(&mut self, notches: f32, cx: &Cx<'_>) {
+        self.scroll -= crow_win32::wheel::by(notches, 60.0, cx.size.1 - BAR);
     }
 
     fn press(&mut self, id: Option<Id>, double: bool, cx: &Cx<'_>) {

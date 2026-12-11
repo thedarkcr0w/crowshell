@@ -96,6 +96,9 @@ struct Slot {
     sharp: Option<Rc<Image>>,
     /// The frames of an animation and how long each shows.
     frames: Vec<(Rc<Image>, u32)>,
+    /// Which page of the file it is, and how many there are.
+    page: u32,
+    pages: u32,
 }
 
 /// A number moving smoothly to another (the filmstrip's position).
@@ -153,6 +156,8 @@ pub struct Model {
     arrived: Option<Instant>,
     strip: Glide,
     pub frame: usize,
+    /// The page of the open picture, of a file with several.
+    page: u32,
     pub hover: Option<Hit>,
     pub fullscreen: bool,
     /// The bars over a fullscreen picture (the mouse moved lately).
@@ -211,6 +216,7 @@ impl Model {
                 start: None,
             },
             frame: 0,
+            page: 0,
             hover: None,
             fullscreen: false,
             chrome: true,
@@ -312,6 +318,33 @@ impl Model {
         self.slot().map(|s| s.full)
     }
 
+    /// Which page of a file is shown; of all but the open one, the first.
+    pub fn page_of(&self, p: &Path) -> u32 {
+        match self.current() {
+            Some(open) if open == p => self.page,
+            _ => 0,
+        }
+    }
+
+    /// Turns to the next page of the open picture, or (`by` -1) the one before. False when
+    /// there is none.
+    pub fn turn_page(&mut self, by: i32) -> bool {
+        let pages = self.slot().map_or(1, |s| s.pages);
+        match self.page.checked_add_signed(by) {
+            Some(to) if to < pages => {
+                (self.page, self.fitted) = (to, true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// "page 2 of 5", of a file with several.
+    fn page_text(&self) -> Option<String> {
+        let n = self.slot()?.pages;
+        (n > 1).then(|| format!("page {} of {n}", self.page + 1))
+    }
+
     pub fn turns_of(&self, p: &Path) -> u8 {
         self.turns.get(p).copied().unwrap_or(0)
     }
@@ -341,7 +374,9 @@ impl Model {
     }
 
     fn arrive(&mut self) {
-        self.frame = 0;
+        (self.frame, self.page) = (0, 0);
+        // Of those that stay, the first page.
+        self.slots.retain(|_, s| s.page == 0);
         self.fitted = true;
         self.details.clear();
         self.arrived = (self.smooth && self.slot().is_some()).then(Instant::now);
@@ -391,13 +426,15 @@ impl Model {
         let fits = (part(self.screen.0), part(self.screen.1));
         let job = |path: PathBuf, max| Job {
             turns: self.turns_of(&path),
+            page: self.page_of(&path),
             path,
             max,
             sharp: max == SHARPEST,
         };
         let mut v = Vec::new();
         for p in self.neighbours() {
-            if !self.slots.contains_key(&p) && !self.failed.contains_key(&p) {
+            let there = self.slots.get(&p).map(|s| s.page);
+            if there != Some(self.page_of(&p)) && !self.failed.contains_key(&p) {
                 v.push(job(p, fits));
             }
         }
@@ -406,6 +443,7 @@ impl Model {
         if let (Some(p), Some(s)) = (self.current(), self.slot())
             && s.sharp.is_none()
             && s.frames.is_empty()
+            && s.page == self.page
             && s.full.0 > s.px.0
         {
             let wide = self.motion.target().scale * self.dpr * s.full.0 as f32;
@@ -446,12 +484,16 @@ impl Model {
         if job.turns != self.turns_of(&job.path) || !self.neighbours().contains(&job.path) {
             return false; // turned or left since
         }
+        if job.page != self.page_of(&job.path) {
+            return false;
+        }
         let open = self.current() == Some(&job.path);
         let d = match result {
             Ok(d) => d,
             Err(e) => {
                 if let Some(s) = self.slots.get_mut(&job.path) {
                     s.sharp = Some(s.image.clone()); // what there is will do
+                    self.page = s.page;
                 } else {
                     self.failed.insert(job.path.clone(), e);
                     if open {
@@ -483,6 +525,8 @@ impl Model {
             max: job.max,
             sharp: None,
             frames,
+            page: job.page,
+            pages: d.pages,
         };
         let first = self.slots.insert(job.path.clone(), slot).is_none();
         if open && first && self.smooth {
@@ -560,7 +604,7 @@ impl Model {
         self.details.clear();
         self.leaving = None;
         self.fitted = true;
-        self.frame = 0;
+        (self.frame, self.page) = (0, 0);
     }
 
     /// A new picture of this folder: it is opened.
@@ -699,6 +743,13 @@ impl Model {
         };
         self.motion
             .jump(moved.clamped(pic, self.layout(size).stage));
+    }
+
+    /// Whether a point is on the picture itself.
+    pub fn on_picture(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
+        let stage = self.layout(size).stage;
+        let r = self.pic().map(|p| self.motion.target().rect(p, stage));
+        r.is_some_and(|r| r.contains(x, y))
     }
 
     /// The picture is larger than the stage, so dragging moves it.
@@ -956,8 +1007,16 @@ impl Model {
         let left = left.map_or(size.0, |(r, _)| r.x);
         if let Some(p) = self.current() {
             let name = utf16(&name_of(p));
-            let count = utf16(&format!("{} of {}", self.index + 1, self.pics.len()));
-            let many = self.pics.len() > 1;
+            let mut count = String::new();
+            if self.pics.len() > 1 {
+                count = format!("{} of {}", self.index + 1, self.pics.len());
+            }
+            if let Some(t) = self.page_text() {
+                let gap = if count.is_empty() { "" } else { "  \u{00B7}  " };
+                count = format!("{count}{gap}{t}");
+            }
+            let many = !count.is_empty();
+            let count = utf16(&count);
             let count_w = self.renderer.measure(&count, &self.ui);
             let room = left - 30.0 - if many { count_w + 12.0 } else { 0.0 };
             let w = self.renderer.measure(&name, &self.ui_bold);

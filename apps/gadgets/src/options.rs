@@ -894,10 +894,11 @@ impl View for Panel {
         }
     }
 
-    fn wheel(&mut self, notches: f32, _cx: &Cx<'_>) {
+    fn wheel(&mut self, notches: f32, cx: &Cx<'_>) {
+        let page = cx.size.1 - 120.0;
         match &mut self.list {
-            Some(l) => l.scroll -= notches * 68.0,
-            None => self.scroll -= notches * 60.0,
+            Some(l) => l.scroll -= crow_win32::wheel::by(notches, 68.0, page),
+            None => self.scroll -= crow_win32::wheel::by(notches, 60.0, page),
         }
     }
 

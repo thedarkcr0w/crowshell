@@ -671,7 +671,8 @@ impl WindowHandler for Gallery {
                 if self.tab == Tab::Themes {
                     self.shelf.wheel(Self::size(win), GRID_Y, notches);
                 } else {
-                    self.scroll -= notches * 60.0;
+                    let page = Self::size(win).1 - GRID_Y;
+                    self.scroll -= crow_win32::wheel::by(notches, 60.0, page);
                     self.keep_scroll(Self::size(win));
                 }
                 win.invalidate();

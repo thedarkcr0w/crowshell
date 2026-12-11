@@ -250,7 +250,9 @@ impl App for List {
                 self.search.release();
                 return false;
             }
-            Ev::Wheel { notches, .. } => self.scroll -= notches * ROW_H,
+            Ev::Wheel { notches, .. } => {
+                self.scroll -= crow_win32::wheel::by(notches, ROW_H, cx.size.1 - 150.0);
+            }
             Ev::Char(c) => {
                 if self.search.char(c, cx.win) {
                     self.find();

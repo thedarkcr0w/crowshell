@@ -149,7 +149,9 @@ impl Model {
         }
         let all = self.pane.lines().len() as f32 * LINE_H;
         let most = (all - (p.h - 170.0)).max(0.0);
-        self.pane.scroll = (self.pane.scroll - notches * LINE_H * 3.0).clamp(0.0, most);
+        self.pane.scroll = (self.pane.scroll
+            - crow_win32::wheel::by(notches, LINE_H * 3.0, p.h - 170.0))
+        .clamp(0.0, most);
         true
     }
 

@@ -193,6 +193,7 @@ pub mod versions;
 pub mod video;
 pub mod vpn;
 pub mod wallpaper;
+pub mod wheel;
 pub mod wifi;
 pub mod window;
 pub mod winevent;

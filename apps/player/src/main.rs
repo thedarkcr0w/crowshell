@@ -2899,7 +2899,8 @@ impl App for Player {
                     self.set_volume(self.store.volume + notches * 0.05);
                 } else {
                     let most = (self.tall - self.list.h).max(0.0);
-                    self.scroll = (self.scroll - notches * 96.0).clamp(0.0, most);
+                    self.scroll = (self.scroll - crow_win32::wheel::by(notches, 96.0, self.list.h))
+                        .clamp(0.0, most);
                 }
             }
             Ev::Key(vk) => return self.key(vk, cx),

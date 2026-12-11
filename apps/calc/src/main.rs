@@ -1693,9 +1693,9 @@ impl App for Calc {
                 if let Some((SEG, i)) = cx_over(self, cx) {
                     self.turn_seg(i, notches.signum() as i32);
                 } else if self.mode == Mode::Units {
-                    self.rows_scroll -= notches * 60.0;
+                    self.rows_scroll -= crow_win32::wheel::by(notches, 60.0, cx.size.1 - 200.0);
                 } else if x > cx.size.0 - HISTORY_W || self.show_history {
-                    self.history_scroll -= notches * 60.0;
+                    self.history_scroll -= crow_win32::wheel::by(notches, 60.0, cx.size.1 - 200.0);
                 }
             }
             Ev::Picked(i) => match i {

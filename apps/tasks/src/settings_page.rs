@@ -72,6 +72,8 @@ impl Model {
     }
 
     pub fn apply_setting(&mut self, c: Choice) {
+        // Read again first: another CrowShell program may have saved since.
+        self.settings = crow_config::Settings::load();
         match c {
             Choice::StartPage(p) => self.settings.tasks_start_page = p.key().to_string(),
             Choice::Speed(ms) => self.settings.tasks_update_ms = ms,

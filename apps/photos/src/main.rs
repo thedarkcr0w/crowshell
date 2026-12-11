@@ -3,8 +3,10 @@
 //! color profiles and animated GIFs.
 //!
 //! Mouse: wheel zooms at the pointer, double-click switches between the whole picture and
-//! 100 %, drag moves a zoomed picture, the filmstrip and the arrows move through the folder.
-//! Keys: Left/Right (or PgUp/PgDn, Backspace/Space), Home/End, +/-, Ctrl+0 fit, Ctrl+1 100 %,
+//! 100 %, drag moves a zoomed picture, and drags one that isn't zoomed into other programs;
+//! the filmstrip and the arrows move through the folder.
+//! Keys: Left/Right (or PgUp/PgDn, Backspace/Space), PgUp/PgDn and Up/Down through the pages
+//! of a TIFF, Home/End, +/-, Ctrl+0 fit, Ctrl+1 100 %,
 //! R rotate (Shift+R or Ctrl+L to the left), I info, F11 or F fullscreen, F5 slideshow, Del to
 //! the Recycle Bin, Ctrl+O open, Ctrl+C copy (the file, and the picture for what takes no
 //! files), Alt+Enter its properties, Esc back or close.
@@ -14,7 +16,7 @@
 //!
 //! `crowshell-photos [--quick] [pictures or folder]` (`--quick`, from Files: Space closes it
 //! again) and `crowshell-photos --snapshot out.png [picture]` (`CROWSHELL_SNAPSHOT_INFO=1`
-//! with the info card, `CROWSHELL_SNAPSHOT_ZOOM=1` zoomed, `CROWSHELL_SNAPSHOT_EDIT=1|some|ask`
+//! with the info card, `CROWSHELL_SNAPSHOT_PAGE=2` a page, `CROWSHELL_SNAPSHOT_ZOOM=1` zoomed, `CROWSHELL_SNAPSHOT_EDIT=1|some|ask`
 //! edited).
 //!
 //! E edits the picture (`editor.rs`): crop, turn, straighten, colors, size; it is saved as a
@@ -55,6 +57,10 @@ const CLASS: &str = "CrowShell.Photos";
 const MENU_CLASS: &str = "CrowShell.Photos.Menu";
 /// A worker finished something.
 const READY: u32 = WM_APP + 1;
+/// What was dragged out of the window was dropped, or not.
+const DRAG_DONE: u32 = WM_APP + 90;
+/// So far (in DIPs) the mouse moves with the button down until it drags the picture.
+const DRAG_FAR: f32 = 6.0;
 
 /// While something glides or fades.
 const T_MOVE: usize = 1;
@@ -122,6 +128,10 @@ struct App {
     tracking: bool,
     /// The last point of a drag that moves the picture.
     drag: Option<(f32, f32)>,
+    /// Where the button went down on a picture that fits: moving on drags its file.
+    grabbed: Option<(f32, f32)>,
+    /// Its file is being dragged.
+    dragging: bool,
     /// Where the window was before it went fullscreen.
     placement: Option<Placement>,
     /// The pointer in DIPs, to tell a real move from a repeated message.
@@ -585,10 +595,10 @@ impl App {
         let Some(p) = self.model.current().cloned() else {
             return;
         };
-        let turns = self.model.turns_of(&p);
+        let (turns, page) = (self.model.turns_of(&p), self.model.page_of(&p));
         self.work(win, move || {
             let picture = crow_render::Renderer::new()
-                .and_then(|r| r.decode_photo(&p.to_string_lossy(), COPIED, turns))
+                .and_then(|r| r.decode_page(&p.to_string_lossy(), page, COPIED, turns))
                 .ok();
             Some(Event::Copy(p, picture))
         });
@@ -733,8 +743,23 @@ impl App {
                 }
             }
             0x20 if self.quick => win.close(),
-            _ if vk == VK_LEFT.0 || vk == VK_PRIOR.0 || vk == VK_BACK.0 => self.prev(win),
-            _ if vk == VK_RIGHT.0 || vk == VK_NEXT.0 || vk == 0x20 => self.next(win),
+            // Through the pages of a file with several, and from the last on to the next file.
+            _ if vk == VK_DOWN.0 || vk == VK_NEXT.0 => {
+                if self.model.turn_page(1) {
+                    self.refresh(win);
+                } else if vk == VK_NEXT.0 {
+                    self.next(win);
+                }
+            }
+            _ if vk == VK_UP.0 || vk == VK_PRIOR.0 => {
+                if self.model.turn_page(-1) {
+                    self.refresh(win);
+                } else if vk == VK_PRIOR.0 {
+                    self.prev(win);
+                }
+            }
+            _ if vk == VK_LEFT.0 || vk == VK_BACK.0 => self.prev(win),
+            _ if vk == VK_RIGHT.0 || vk == 0x20 => self.next(win),
             _ if vk == VK_HOME.0 => self.go(win, 0),
             _ if vk == VK_END.0 => self.go(win, self.model.pics.len().saturating_sub(1)),
             0x2E => self.delete(win),
@@ -845,6 +870,13 @@ impl App {
             self.model.pan(at.0 - from.0, at.1 - from.1, size);
             win.invalidate();
         }
+        if let Some(from) = self.grabbed
+            && (at.0 - from.0).hypot(at.1 - from.1) > DRAG_FAR
+        {
+            self.grabbed = None;
+            win.release_capture();
+            self.drag_out(win);
+        }
         self.pointer = at;
         if self.model.fullscreen && moved {
             if !self.model.chrome {
@@ -857,6 +889,29 @@ impl App {
         if hit != self.model.hover {
             self.model.hover = hit;
             win.invalidate();
+        }
+    }
+
+    /// Drags the picture's file out of the window, on a thread of its own: that takes until
+    /// it is dropped.
+    fn drag_out(&mut self, win: Win) {
+        let Some(p) = self.model.current().cloned() else {
+            return;
+        };
+        let owner = win.hwnd();
+        let spawned = std::thread::Builder::new()
+            .name("photos-drag".into())
+            .spawn(move || {
+                let r = crow_win32::com::init_ole()
+                    .and_then(|_ole| crow_win32::dragdrop::drag_files(owner, &[p]));
+                if let Err(e) = r {
+                    eprintln!("drag failed: {e}");
+                }
+                win.post(DRAG_DONE, 0, 0);
+            });
+        match spawned {
+            Ok(_) => self.dragging = true,
+            Err(e) => eprintln!("could not start the drag: {e}"),
         }
     }
 
@@ -1009,6 +1064,8 @@ impl WindowHandler for App {
             WM_SYSKEYDOWN if m.vkey() == VK_RETURN.0 => self.picked(win, MI_PROPERTIES),
             // Windows would beep.
             WM_SYSCHAR if m.wparam == usize::from(VK_RETURN.0) => {}
+            // The picture itself, dragged and dropped here.
+            WM_DROPFILES if self.dragging => drop(m.dropped_files()),
             WM_DROPFILES => self.open(win, &m.dropped_files()),
             WM_MOUSEMOVE => {
                 let at = Self::point(win, &m);
@@ -1029,11 +1086,25 @@ impl WindowHandler for App {
                         self.drag = Some(at);
                         win.set_capture();
                     }
+                    Some(Hit::Stage) if !self.dragging => {
+                        if self.model.on_picture(at.0, at.1, size) {
+                            self.grabbed = Some(at);
+                            win.set_capture();
+                        }
+                    }
                     Some(h) => self.click(win, h),
                     None => {}
                 }
             }
+            DRAG_DONE => {
+                self.dragging = false;
+                // It may have been moved away.
+                self.look(win, true);
+            }
             WM_LBUTTONUP => {
+                if self.grabbed.take().is_some() {
+                    win.release_capture();
+                }
                 if self.drag.take().is_some() {
                     win.release_capture();
                 }
@@ -1192,6 +1263,8 @@ fn run(args: &[String], quick: bool) -> crow_win32::Result<()> {
         events: channel(),
         tracking: false,
         drag: None,
+        grabbed: None,
+        dragging: false,
         placement: None,
         pointer: (0.0, 0.0),
         slides: false,
@@ -1231,6 +1304,13 @@ fn snapshot(out: &str, path: &Path) -> crow_win32::Result<()> {
     for (p, px) in m.thumb_jobs() {
         let t = files::thumbnail(&p.to_string_lossy(), px);
         m.add_thumb(p, t);
+    }
+    for _ in 1..var("CROWSHELL_SNAPSHOT_PAGE").map_or(1, |p| p.parse().unwrap_or(1)) {
+        m.turn_page(1);
+    }
+    for job in m.jobs() {
+        let r = loader::decode(&m.renderer, &job);
+        m.loaded(&job, r);
     }
     m.info = var("CROWSHELL_SNAPSHOT_INFO").is_some();
     if let Some(p) = m.current().filter(|_| m.info) {

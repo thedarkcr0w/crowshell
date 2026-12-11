@@ -303,7 +303,8 @@ impl Analysis {
     pub fn wheel(&mut self, delta: f32, area: Rect) {
         let (list, _, _) = self.split(area);
         let max = (self.rows().len() as f32 * ROW_H - (list.h - ROW_H)).max(0.0);
-        self.scroll = (self.scroll - delta * ROW_H * 3.0).clamp(0.0, max);
+        self.scroll = (self.scroll - crow_win32::wheel::by(delta, ROW_H * 3.0, list.h - ROW_H))
+            .clamp(0.0, max);
     }
 
     pub fn status(&self) -> String {

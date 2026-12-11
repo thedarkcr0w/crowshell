@@ -269,6 +269,7 @@ dependencies = [
 name = "crowshell-recorder"
 version = "0.0.1"
 dependencies = [
+ "crow-config",
  "crow-render",
  "crow-theme",
  "crow-ui",

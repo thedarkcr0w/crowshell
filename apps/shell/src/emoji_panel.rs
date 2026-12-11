@@ -632,7 +632,11 @@ impl WindowHandler for Panel {
                 Some(0)
             }
             WM_MOUSEWHEEL => {
-                self.scroll -= m.wheel_delta() as f32 / 120.0 * CELL * 1.5;
+                self.scroll -= crow_win32::wheel::by(
+                    m.wheel_delta() as f32 / 120.0,
+                    CELL * 1.5,
+                    Self::grid_area().h,
+                );
                 self.clamp_scroll();
                 self.request_frame(win);
                 Some(0)

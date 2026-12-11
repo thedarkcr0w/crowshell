@@ -1291,7 +1291,7 @@ impl Page for PlansPage {
             return false;
         }
         let (x, y) = self.mouse.get();
-        let by = notches * LINE_H * 3.0;
+        let by = crow_win32::wheel::by(notches, LINE_H * 3.0, self.places(area).pane.h);
         if self.places(area).pane.contains(x, y) {
             self.pane_scroll = (self.pane_scroll - by).clamp(0.0, self.pane_far.get());
         } else {

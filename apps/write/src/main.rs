@@ -1708,7 +1708,7 @@ impl App for Write {
                 if cx.mods.ctrl {
                     self.zoom(cx, self.page.zoom + notches * 0.1);
                 } else {
-                    self.page.scroll -= notches * 90.0;
+                    self.page.scroll -= crow_win32::wheel::by(notches, 90.0, cx.size.1 - 180.0);
                     self.page.settle(cx.r, &self.doc);
                 }
             }

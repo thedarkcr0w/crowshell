@@ -383,6 +383,15 @@ impl State {
     }
 }
 
+/// What a column of Details is called in the settings, and the other way around.
+pub fn id_of(s: Sort) -> Option<&'static str> {
+    all().into_iter().find(|c| c.2.sort == s).map(|c| c.0)
+}
+
+pub fn from_id(id: &str) -> Option<Sort> {
+    all().into_iter().find(|c| c.0 == id).map(|c| c.2.sort)
+}
+
 /// A cell that sorts: a number or words.
 enum Key {
     Number(f64),
@@ -678,6 +687,9 @@ impl Model {
         s.tasks_details_columns = on.join(",");
         self.status = s.save().err().map(|e| format!("Can't save settings: {e}"));
         self.settings = s;
+        if self.sort == Sort::Name {
+            self.keep_order();
+        }
         self.sample();
     }
 }

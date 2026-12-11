@@ -69,19 +69,21 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Records the default microphone into a new file.
-    pub fn start(path: &Path) -> std::io::Result<Self> {
+    /// Records a microphone, told by its id ([`crate::sound::devices`]), into a new file; the
+    /// default one when there is none of that id.
+    pub fn start(path: &Path, microphone: &str) -> std::io::Result<Self> {
         let file = File::create_new(path)?;
         let stop = Arc::new(AtomicBool::new(false));
         let pause = Arc::new(AtomicBool::new(false));
         let peak = Arc::new(AtomicU32::new(0));
         let samples = Arc::new(AtomicU64::new(0));
         let (s, p, k, n) = (stop.clone(), pause.clone(), peak.clone(), samples.clone());
+        let microphone = microphone.to_string();
         let thread = std::thread::Builder::new()
             .name("recorder".into())
             .spawn(move || {
                 let _com = crate::com::init_mta()?;
-                record(file, &s, &p, &k, &n)
+                record(file, &microphone, &s, &p, &k, &n)
             })?;
         Ok(Self {
             stop,
@@ -135,6 +137,7 @@ impl Drop for Recorder {
 
 fn record(
     file: File,
+    microphone: &str,
     stop: &AtomicBool,
     pause: &AtomicBool,
     peak: &AtomicU32,
@@ -161,7 +164,7 @@ fn record(
         out.flush()
     };
     let r = hear(
-        &mut out, &format, &mut bytes, stop, pause, peak, samples, &finish,
+        &mut out, microphone, &format, &mut bytes, stop, pause, peak, samples, &finish,
     );
     let done = complete(out);
     r?;
@@ -182,6 +185,7 @@ fn complete(out: BufWriter<File>) -> std::io::Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn hear(
     out: &mut BufWriter<File>,
+    microphone: &str,
     format: &WAVEFORMATEX,
     bytes: &mut u32,
     stop: &AtomicBool,
@@ -196,8 +200,21 @@ fn hear(
     // format above) and released before the next; interfaces are released on drop.
     unsafe {
         let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = all.GetDefaultAudioEndpoint(eCapture, eConsole)?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        // One that was chosen and is not there now can't be activated.
+        let chosen = (!microphone.is_empty())
+            .then(|| {
+                crate::sound::device(microphone)
+                    .ok()?
+                    .Activate(CLSCTX_ALL, None)
+                    .ok()
+            })
+            .flatten();
+        let client: IAudioClient = match chosen {
+            Some(c) => c,
+            None => all
+                .GetDefaultAudioEndpoint(eCapture, eConsole)?
+                .Activate(CLSCTX_ALL, None)?,
+        };
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,

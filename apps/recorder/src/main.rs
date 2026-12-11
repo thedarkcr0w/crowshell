@@ -1,14 +1,15 @@
 //! CrowShell Recorder: records the microphone into WAV files in Documents\Sound recordings.
 //!
-//! Space or R starts and ends a recording, P pauses it; Enter plays the one that is selected,
-//! Del puts it into the Recycle Bin.
+//! Space or R starts and ends a recording, P pauses it; Enter plays the one that is selected
+//! and lets it wait, Left and Right go back and on in it, Esc ends it (`play.rs`); Del puts it
+//! into the Recycle Bin. The microphone in the title bar is a menu of those there are.
 //!
 //! ```text
 //! crowshell-recorder
 //! crowshell-recorder --snapshot out.png
 //! ```
 //!
-//! Known gaps: the default microphone only; no trimming; playing cannot be paused.
+//! Known gap: no trimming.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -16,10 +17,12 @@
 #[macro_use]
 extern crate crow_win32;
 
+mod play;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 use crow_render::{Align, Backend, Color, Rect, Renderer, TextStyle, WEIGHT_SEMIBOLD};
 use crow_theme::window::SELECTED;
@@ -30,7 +33,9 @@ use crow_ui::menu::Entry;
 use crow_win32::files::{self, FileOp, Known};
 use crow_win32::msg::*;
 use crow_win32::record::{self, Recorder};
-use crow_win32::{clock, console, dpi};
+use crow_win32::{clock, console, dpi, sound};
+
+use play::Playing;
 
 const CLASS: &str = "CrowShell.Recorder";
 const SIZE: (f32, f32) = (440.0, 600.0);
@@ -42,11 +47,18 @@ const ROW: u16 = 3;
 const PLAY: u16 = 4;
 const FOLDER: Id = (5, 0);
 const NAME: Id = (6, 0);
+/// The line below what plays: where in it.
+const SEEK: Id = (7, 0);
+const MICROPHONE: Id = (8, 0);
+/// How far the arrow keys go, in seconds.
+const STEP: f32 = 5.0;
 
 const M_PLAY: usize = 1;
 const M_RENAME: usize = 2;
 const M_SHOW: usize = 3;
 const M_DELETE: usize = 4;
+/// Windows' default microphone, and from the next on those there are.
+const M_MICROPHONE: usize = 10;
 
 /// The level and the time, while something is recorded or played.
 const T_TICK: usize = 1;
@@ -68,11 +80,23 @@ struct Window {
     recording: Option<(Recorder, PathBuf)>,
     /// How loud it was lately, the newest last.
     levels: Vec<f32>,
-    /// What is played, and since when.
-    playing: Option<(PathBuf, Instant, f32)>,
+    playing: Option<Playing>,
+    /// The line below what plays, where it was drawn, and whether it is dragged.
+    line: Option<Rect>,
+    seeking: bool,
+    /// The microphone that is recorded, empty for the default one; and those there are, once
+    /// they were asked for: ids and names.
+    microphone: String,
+    microphones: Vec<(String, String)>,
     renaming: Option<(usize, Field)>,
     note: Option<String>,
-    done: (Sender<()>, Receiver<()>),
+    done: (Sender<Done>, Receiver<Done>),
+}
+
+enum Done {
+    Deleted,
+    /// The microphones there are.
+    Heard(Vec<(String, String)>),
 }
 
 fn minutes(s: f32) -> String {
@@ -108,6 +132,10 @@ impl Window {
             recording: None,
             levels: Vec::new(),
             playing: None,
+            line: None,
+            seeking: false,
+            microphone: String::new(),
+            microphones: Vec::new(),
             renaming: None,
             note: None,
             done: channel(),
@@ -163,7 +191,7 @@ impl Window {
             .map(|n| self.dir.join(format!("Recording {n}.wav")))
             .find(|p| !p.exists())
             .unwrap_or_default();
-        match Recorder::start(&path) {
+        match Recorder::start(&path, &self.microphone) {
             Ok(r) => {
                 self.recording = Some((r, path));
                 self.levels.clear();
@@ -200,31 +228,85 @@ impl Window {
     }
 
     fn quiet(&mut self) {
-        if self.playing.take().is_some() {
-            record::quiet();
-        }
+        self.seeking = false;
+        self.playing = None;
     }
 
     fn play(&mut self, cx: &Cx<'_>, i: usize) {
         let Some(s) = self.sounds.get(i) else { return };
-        if self.playing.as_ref().is_some_and(|p| p.0 == s.path) {
-            return self.quiet();
+        if let Some(p) = self.playing.as_mut().filter(|p| p.path == s.path) {
+            p.pause(!p.paused());
+            if !p.paused() {
+                cx.timer(T_TICK, TICK_MS);
+            }
+            return;
         }
         if self.recording.is_some() || cx.win.is_none() {
             return;
         }
-        if record::play(&s.path, false) {
-            self.playing = Some((s.path.clone(), Instant::now(), s.seconds));
-            cx.timer(T_TICK, TICK_MS);
-        } else {
-            self.note = Some("Windows can't play it".into());
+        let (path, seconds) = (s.path.clone(), s.seconds);
+        self.quiet();
+        self.note = None;
+        match Playing::start(&path, seconds) {
+            Ok(p) => {
+                self.playing = Some(p);
+                cx.timer(T_TICK, TICK_MS);
+            }
+            Err(e) => self.note = Some(format!("Can't play: {e}")),
         }
+    }
+
+    /// Goes to where the pointer is on the line.
+    fn seek_to(&mut self, x: f32) {
+        if let (Some(p), Some(l)) = (&mut self.playing, self.line) {
+            p.seek((x - l.x) / l.w.max(1.0) * p.seconds);
+        }
+    }
+
+    /// Asks which microphones there are, for the menu.
+    fn ask_microphones(&self, cx: &Cx<'_>) {
+        cx.work(&self.done.0, || {
+            let all = sound::devices().unwrap_or_default();
+            let mine = all.into_iter().filter(|d| !d.output);
+            Some(Done::Heard(mine.map(|d| (d.id, d.name)).collect()))
+        });
+    }
+
+    fn microphone_menu(&self) -> Vec<Entry> {
+        let item = |id, label: &str, checked| Entry::Rich {
+            id,
+            glyph: '\u{E720}',
+            picture: None,
+            label: label.into(),
+            checked,
+            enabled: true,
+        };
+        let there = self.microphones.iter().any(|m| m.0 == self.microphone);
+        // The default one comes first.
+        let default = match self.microphones.first() {
+            Some((_, name)) => format!("Windows' default: {name}"),
+            None => "No microphone is there".into(),
+        };
+        let mut v = vec![item(M_MICROPHONE, &default, !there)];
+        for (i, (id, name)) in self.microphones.iter().enumerate() {
+            v.push(item(M_MICROPHONE + 1 + i, name, *id == self.microphone));
+        }
+        v
+    }
+
+    fn choose_microphone(&mut self, n: usize) {
+        let id = n.checked_sub(1).and_then(|i| self.microphones.get(i));
+        self.microphone = id.map(|m| m.0.clone()).unwrap_or_default();
+        // Read again first: another CrowShell program may have saved since.
+        let mut s = crow_config::Settings::load();
+        s.recorder_microphone = self.microphone.clone();
+        self.note = s.save().err().map(|e| format!("Can't save settings: {e}"));
     }
 
     fn delete(&mut self, cx: &Cx<'_>, i: usize) {
         let Some(s) = self.sounds.get(i) else { return };
         let path = s.path.clone();
-        if self.playing.as_ref().is_some_and(|p| p.0 == path) {
+        if self.playing.as_ref().is_some_and(|p| p.path == path) {
             self.quiet();
         }
         let owner = cx.win.map(|w| w.hwnd());
@@ -233,7 +315,7 @@ impl Window {
             if crow_win32::filesapp::recycle(&one).is_err() {
                 let _ = files::perform(owner, FileOp::Recycle, &one, None);
             }
-            Some(())
+            Some(Done::Deleted)
         });
     }
 
@@ -251,10 +333,13 @@ impl Window {
             self.note = Some("A name can't have < > : \" / \\ | ? *".into());
             return;
         }
-        let to = s.path.with_file_name(format!("{name}.wav"));
+        let (from, to) = (s.path.clone(), s.path.with_file_name(format!("{name}.wav")));
+        if self.playing.as_ref().is_some_and(|p| p.path == from) {
+            self.quiet();
+        }
         if to.exists() {
             self.note = Some("There is one of that name already".into());
-        } else if let Err(e) = std::fs::rename(&s.path, &to) {
+        } else if let Err(e) = std::fs::rename(&from, &to) {
             self.note = Some(format!("Not renamed: {e}"));
         }
         self.read();
@@ -264,6 +349,7 @@ impl Window {
     fn command(&mut self, cx: &Cx<'_>, c: usize) {
         let Some(i) = self.selected else { return };
         match c {
+            c if c >= M_MICROPHONE => {}
             M_PLAY => self.play(cx, i),
             M_RENAME => {
                 if let Some(s) = self.sounds.get(i) {
@@ -331,8 +417,10 @@ impl Window {
             selected,
             playing,
             renaming,
+            line,
             ..
         } = self;
+        *line = None;
         ui.clip(list, |ui| {
             for (i, s) in sounds.iter().enumerate() {
                 let r = Rect::new(list.x, y, list.w, H - 4.0);
@@ -344,9 +432,10 @@ impl Window {
                 if *selected == Some(i) {
                     ui.c.fill_round_rect(r, 10.0, SELECTED);
                 }
-                let on = playing.as_ref().filter(|p| p.0 == s.path);
+                let on = playing.as_ref().filter(|p| p.path == s.path);
                 let b = Rect::new(r.x + 8.0, r.y + 9.0, 34.0, 34.0);
-                let g = if on.is_some() { '\u{E71A}' } else { '\u{E768}' };
+                let runs = on.is_some_and(|p| !p.paused());
+                let g = if runs { '\u{E769}' } else { '\u{E768}' };
                 ui.icon(b, g, (PLAY, i), Kind::Flat(on.is_some()));
                 let name = Rect::new(r.x + 52.0, r.y + 6.0, r.w - 130.0, 22.0);
                 match renaming {
@@ -363,15 +452,25 @@ impl Window {
                 }
                 let t = Rect::new(r.right() - 76.0, r.y, 62.0, r.h);
                 let text = match on {
-                    Some((_, since, _)) => minutes(since.elapsed().as_secs_f32()),
+                    Some(p) => minutes(p.at()),
                     None => minutes(s.seconds.round()),
                 };
                 let color = if on.is_some() { ACCENT } else { MUTED };
                 ui.text(&text, &st.body_r, t, color);
-                if let Some((_, since, all)) = on {
-                    let part = (since.elapsed().as_secs_f32() / all.max(0.1)).clamp(0.0, 1.0);
-                    let p = Rect::new(r.x + 10.0, r.bottom() - 3.0, (r.w - 20.0) * part, 2.0);
-                    ui.c.fill_round_rect(p, 1.0, ACCENT);
+                if let Some(p) = on {
+                    let part = (p.at() / p.seconds.max(0.1)).clamp(0.0, 1.0);
+                    let l = Rect::new(r.x + 10.0, r.bottom() - 3.0, r.w - 20.0, 2.0);
+                    let done = Rect::new(l.x, l.y, l.w * part, l.h);
+                    let hot = ui.hot(SEEK) || ui.held(SEEK);
+                    if hot {
+                        ui.c.fill_round_rect(l, 1.0, Color::rgba(255, 255, 255, 0.14));
+                    }
+                    ui.c.fill_round_rect(done, 1.0, ACCENT);
+                    if hot {
+                        ui.c.fill_ellipse(done.right(), l.y + 1.0, 5.0, 5.0, ACCENT);
+                    }
+                    ui.hit(Rect::new(l.x, l.y - 7.0, l.w, 12.0), SEEK);
+                    *line = Some(l);
                 }
             }
         });
@@ -390,6 +489,8 @@ impl App for Window {
         ui.text("Recorder", &st.heading, t, TEXT);
         let f = Rect::new(w - crow_ui::caption::WIDTH - 42.0, 6.0, 34.0, 32.0);
         ui.icon(f, '\u{E838}', FOLDER, Kind::Flat(false));
+        let m = Rect::new(f.x - 38.0, f.y, f.w, f.h);
+        ui.icon(m, '\u{E720}', MICROPHONE, Kind::Flat(false));
         let on = self.recording.as_ref().map(|r| (&r.0, r.0.paused()));
         let secs = on.map_or(0.0, |(r, _)| r.seconds());
         let r = Rect::new(0.0, TITLE_H + 8.0, w, 56.0);
@@ -446,18 +547,28 @@ impl App for Window {
                 if ended {
                     self.finish();
                 }
-                if let Some((_, since, all)) = &self.playing
-                    && since.elapsed().as_secs_f32() > all + 0.1
-                {
-                    self.playing = None;
+                if let Some(p) = self.playing.as_ref().filter(|p| p.ended()) {
+                    if p.failed() {
+                        self.note = Some("Windows can't play it".into());
+                    }
+                    self.quiet();
                 }
-                if self.recording.is_none() && self.playing.is_none() {
+                let runs = self.playing.as_ref().is_some_and(|p| !p.paused());
+                if self.recording.is_none() && !runs {
                     cx.stop(T_TICK);
                 }
             }
             Ev::Ready => {
-                while self.done.1.try_recv().is_ok() {}
-                self.read();
+                while let Ok(d) = self.done.1.try_recv() {
+                    match d {
+                        Done::Deleted => self.read(),
+                        Done::Heard(all) => {
+                            self.microphones = all;
+                            let x = cx.size.0 - crow_ui::caption::WIDTH - 80.0;
+                            cx.menu(self.microphone_menu(), (x, 40.0));
+                        }
+                    }
+                }
             }
             Ev::Click(GO) => self.toggle(cx),
             Ev::Click(PAUSE) => {
@@ -466,6 +577,7 @@ impl App for Window {
                 }
             }
             Ev::Click(FOLDER) => self.show_folder(),
+            Ev::Click(MICROPHONE) => self.ask_microphones(cx),
             Ev::Click((PLAY, i)) => {
                 self.selected = Some(i);
                 self.play(cx, i);
@@ -485,6 +597,10 @@ impl App for Window {
                 }
                 self.rename();
                 match (id, button) {
+                    (Some(SEEK), Button::Left) => {
+                        self.seeking = true;
+                        self.seek_to(x);
+                    }
                     (Some((ROW, i)), Button::Right) => {
                         self.selected = Some(i);
                         let item = |id, glyph, label: &str, danger| Entry::Item {
@@ -513,20 +629,31 @@ impl App for Window {
                     _ => return false,
                 }
             }
+            Ev::Move { x, .. } if self.seeking => self.seek_to(x),
             Ev::Move { x, .. } => {
                 return match &mut self.renaming {
                     Some((_, f)) => f.moved(x, cx),
                     None => false,
                 };
             }
+            Ev::Leave => {
+                self.seeking = false;
+                return false;
+            }
             Ev::Up { .. } => {
+                if std::mem::take(&mut self.seeking) {
+                    return true;
+                }
                 if let Some((_, f)) = &mut self.renaming {
                     f.release();
                 }
                 return false;
             }
+            Ev::Picked(c) if c >= M_MICROPHONE => self.choose_microphone(c - M_MICROPHONE),
             Ev::Picked(c) => self.command(cx, c),
-            Ev::Wheel { notches, .. } => self.scroll -= notches * 56.0,
+            Ev::Wheel { notches, .. } => {
+                self.scroll -= crow_win32::wheel::by(notches, 56.0, cx.size.1 - 200.0);
+            }
             Ev::Char(c) => {
                 let Some((_, f)) = &mut self.renaming else {
                     return false;
@@ -559,6 +686,11 @@ impl App for Window {
                     k if k == VK_RETURN.0 => self.command(cx, M_PLAY),
                     k if k == VK_ESCAPE.0 => self.quiet(),
                     k if k == VK_F5.0 => self.read(),
+                    0x25 | 0x27 if self.playing.is_some() => {
+                        if let Some(p) = &mut self.playing {
+                            p.seek(p.at() + if vk == 0x25 { -STEP } else { STEP });
+                        }
+                    }
                     k if k == VK_DOWN.0 && n > 0 => {
                         self.selected = Some(match self.selected {
                             None => 0,
@@ -615,9 +747,13 @@ fn main() -> ExitCode {
                 });
             }
             a.selected = Some(0);
+            if std::env::var_os("CROWSHELL_SNAPSHOT_DEMO").is_some() {
+                a.playing = Some(Playing::shown(Path::new("Guitar idea"), 83.0, 31.0));
+            }
             return app::snapshot(&out, SIZE, &r, &mut a, |_| ());
         }
-        let a = Window::new(&r, folder())?;
+        let mut a = Window::new(&r, folder())?;
+        a.microphone = crow_config::Settings::load().recorder_microphone;
         let o = app::Options {
             class: CLASS,
             title: "Recorder".into(),

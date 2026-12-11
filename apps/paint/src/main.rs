@@ -10,7 +10,8 @@
 //! X/C/V/A, N/O/S, Shift+S; Ctrl+wheel, Ctrl+plus and minus (or Page Up and Down) zoom, Ctrl+1
 //! 100 %, Ctrl+0 all of it; Space or the middle button and the mouse move the picture about;
 //! Ctrl+R turns it, Ctrl+W resizes, Ctrl+Shift+X crops, Ctrl+Shift+I inverts the colors.
-//! Shift while drawing: straight lines, squares and circles. Ctrl while a selection is dragged
+//! A curve is a line that is then pulled at twice; a polygon has a corner for each click, until
+//! one clicks on the first or twice. Shift while drawing: straight lines, squares and circles. Ctrl while a selection is dragged
 //! leaves a copy where it was.
 //!
 //! ```text
@@ -46,7 +47,7 @@ use crow_win32::msg::*;
 use crow_win32::{PxRect, console, dpi};
 
 use pixels::{Turn, ink};
-use shapes::{Look, Shape};
+use shapes::{Look, Path as Drawn, Shape};
 
 const CLASS: &str = "CrowShell.Paint";
 const SIZE: (f32, f32) = (1180.0, 780.0);
@@ -306,6 +307,8 @@ enum What {
         solid: Option<Pixels>,
     },
     Shape(Shape, Look),
+    /// A curve or a polygon.
+    Drawn(Drawn, Look),
     Text(TextBox),
 }
 
@@ -374,15 +377,48 @@ impl TextBox {
     }
 }
 
+/// Two points no farther apart than that.
+fn near(a: (f32, f32), b: (f32, f32), far: f32) -> bool {
+    (a.0 - b.0).hypot(a.1 - b.1) <= far
+}
+
 impl Float {
     fn rect(&self) -> Rect {
         let ((ax, ay), (bx, by)) = (self.a, self.b);
         Rect::new(ax.min(bx), ay.min(by), (ax - bx).abs(), (ay - by).abs())
     }
 
+    /// There is more to come of a curve or a polygon.
+    fn unfinished(&self) -> bool {
+        matches!(&self.kind, What::Drawn(d, _) if d.open)
+    }
+
+    /// The points of a curve or polygon.
+    fn points(&self) -> Vec<(f32, f32)> {
+        match &self.kind {
+            What::Drawn(d, _) => d.points(self.a, self.b),
+            _ => Vec::new(),
+        }
+    }
+
+    fn set_points(&mut self, points: &[(f32, f32)]) {
+        if let What::Drawn(d, _) = &mut self.kind {
+            (self.a, self.b) = d.set(points);
+        }
+    }
+
+    fn close(&mut self) {
+        if let What::Drawn(d, _) = &mut self.kind {
+            d.open = false;
+        }
+    }
+
     /// Where it is held to resize it: the place, and which side each corner's x and y are
     /// moved by (0: `a`, 1: `b`, 2: none).
     fn grips(&self) -> Vec<((f32, f32), (u8, u8))> {
+        if self.unfinished() {
+            return Vec::new();
+        }
         let ((ax, ay), (bx, by)) = (self.a, self.b);
         let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0);
         match self.kind {
@@ -413,6 +449,8 @@ enum Drag {
     Stroke,
     /// Drawing a new shape or text box from a corner.
     Make(Shape),
+    /// Pulling at the last point of a curve or polygon.
+    Bend,
     Select((f32, f32)),
     Move {
         from: (f32, f32),
@@ -896,12 +934,13 @@ impl Paint {
         // A box nothing was typed into, or a shape of no size, leaves no trace.
         match &f.kind {
             What::Text(t) if t.text.trim().is_empty() => return,
-            What::Shape(..) if box_.w < 1.0 && box_.h < 1.0 => return,
+            What::Shape(..) | What::Drawn(..) if box_.w < 1.0 && box_.h < 1.0 => return,
             _ => {}
         }
+        f.close();
         let joined = matches!(f.kind, What::Pixels { cut: true, .. });
         let pad = match &f.kind {
-            What::Shape(_, l) => l.width + 2.0,
+            What::Shape(_, l) | What::Drawn(_, l) => l.width + 2.0,
             _ => 1.0,
         };
         let touched = rect(
@@ -949,6 +988,7 @@ impl Paint {
                 c.raster(raster, at, same);
             }
             What::Shape(s, look) => shapes::draw(c, *s, f.a, f.b, *look, 1.0),
+            What::Drawn(d, look) => d.draw(c, &f.points(), *look, 1.0),
             What::Text(t) => {
                 if let Some(i) = &t.raster {
                     let (w, h) = i.size();
@@ -1861,7 +1901,7 @@ impl Paint {
     fn relook(&mut self) {
         let look = self.look(false);
         if let Some(Float {
-            kind: What::Shape(_, l),
+            kind: What::Shape(_, l) | What::Drawn(_, l),
             ..
         }) = &mut self.float
         {
@@ -2010,6 +2050,9 @@ impl Paint {
             return;
         }
         let p = self.to_picture(x, y);
+        if self.float.as_ref().is_some_and(Float::unfinished) {
+            return self.draw_on(p, right || clicks == 2);
+        }
         if let Some(f) = &self.float {
             let at = self.window_rect(f.rect());
             let inside = at.inset(-5.0, -5.0).contains(x, y);
@@ -2109,11 +2152,50 @@ impl Paint {
                 self.float = Some(Float {
                     a: p,
                     b: p,
-                    kind: What::Shape(self.shape, self.look(right)),
+                    kind: match self.shape {
+                        s @ (Shape::Curve | Shape::Polygon) => {
+                            What::Drawn(Drawn::new(s == Shape::Polygon), self.look(right))
+                        }
+                        s => What::Shape(s, self.look(right)),
+                    },
                 });
                 self.drag = Drag::Make(self.shape);
             }
             _ => self.begin(cx, p, right),
+        }
+    }
+
+    /// The next point of a curve or polygon, or (`ends`) no more of them.
+    fn draw_on(&mut self, p: (f32, f32), ends: bool) {
+        let k = self.scale();
+        let Some(f) = &mut self.float else { return };
+        let mut points = f.points();
+        let polygon = matches!(&f.kind, What::Drawn(d, _) if d.polygon);
+        // On its first corner it is closed.
+        if ends || polygon && points.len() > 2 && near(points[0], p, 8.0 / k) {
+            return f.close();
+        }
+        points.push(p);
+        f.set_points(&points);
+        self.drag = Drag::Bend;
+    }
+
+    /// The last point was let go.
+    fn drawn_on(&mut self) {
+        let k = self.scale();
+        let Some(f) = &mut self.float else { return };
+        let mut points = f.points();
+        match &f.kind {
+            What::Drawn(d, _) if d.polygon => {
+                if points.len() > 3 && near(points[0], points[points.len() - 1], 8.0 / k) {
+                    points.pop();
+                    f.set_points(&points);
+                    f.close();
+                }
+            }
+            // It is bent twice.
+            _ if points.len() >= 4 => f.close(),
+            _ => {}
         }
     }
 
@@ -2142,7 +2224,7 @@ impl Paint {
                     f.b = p;
                     if shift {
                         let (dx, dy) = (p.0 - f.a.0, p.1 - f.a.1);
-                        if s == Shape::Line {
+                        if matches!(s, Shape::Line | Shape::Curve | Shape::Polygon) {
                             let step = std::f32::consts::FRAC_PI_4;
                             let a = (dy.atan2(dx) / step).round() * step;
                             let d = dx * a.cos() + dy * a.sin();
@@ -2152,6 +2234,15 @@ impl Paint {
                             f.b = (f.a.0 + d * dx.signum(), f.a.1 + d * dy.signum());
                         }
                     }
+                }
+            }
+            Drag::Bend => {
+                if let Some(f) = &mut self.float {
+                    let mut points = f.points();
+                    if let Some(last) = points.last_mut() {
+                        *last = p;
+                    }
+                    f.set_points(&points);
                 }
             }
             Drag::Select(from) => {
@@ -2176,7 +2267,7 @@ impl Paint {
             Drag::Move { from, a, b } => {
                 if let Some(f) = &mut self.float {
                     let mut d = (p.0 - from.0, p.1 - from.1);
-                    if !matches!(f.kind, What::Shape(..)) {
+                    if !matches!(f.kind, What::Shape(..) | What::Drawn(..)) {
                         d = (d.0.round(), d.1.round());
                     }
                     f.a = (a.0 + d.0, a.1 + d.1);
@@ -2185,7 +2276,7 @@ impl Paint {
             }
             Drag::Grip((gx, gy)) => {
                 if let Some(f) = &mut self.float {
-                    let whole = !matches!(f.kind, What::Shape(..));
+                    let whole = !matches!(f.kind, What::Shape(..) | What::Drawn(..));
                     let mut p = if whole { (p.0.round(), p.1.round()) } else { p };
                     // A picture keeps its proportions with Shift.
                     if shift
@@ -2276,6 +2367,7 @@ impl Paint {
                     self.new_text(cx.r);
                 }
             }
+            Drag::Bend => self.drawn_on(),
             Drag::Make(_) => {
                 if let Some(f) = &self.float {
                     let at = f.rect();
@@ -2611,14 +2703,14 @@ impl Paint {
 
         for (i, s) in Shape::ALL.into_iter().enumerate() {
             let r = Rect::new(
-                x + (i % 8) as f32 * 30.0,
-                top + (i / 8) as f32 * 35.0,
-                28.0,
+                x + (i % 9) as f32 * 27.0,
+                top + (i / 9) as f32 * 35.0,
+                26.0,
                 33.0,
             );
             let on = self.tool == Tool::Shape && self.shape == s;
             ui.plate(r, 7.0, (SHAPE, i), Kind::Flat(on));
-            let b = Rect::new(r.x + 6.0, r.y + 8.5, 16.0, 16.0);
+            let b = Rect::new(r.x + 5.0, r.y + 8.5, 16.0, 16.0);
             let look = Look {
                 outline: Some(TEXT),
                 fill: None,
@@ -2806,6 +2898,10 @@ impl Paint {
                 let (a, b) = (self.to_window(f.a), self.to_window(f.b));
                 shapes::draw(ui.c, *s, a, b, *look, k);
             }
+            What::Drawn(d, look) => {
+                let points = f.points().into_iter().map(|p| self.to_window(p));
+                d.draw(ui.c, &points.collect::<Vec<_>>(), *look, k);
+            }
             What::Text(t) => {
                 if let Some(i) = &t.raster {
                     let (w, h) = i.size();
@@ -2828,7 +2924,7 @@ impl Paint {
                 }
             }
         }
-        if matches!(self.drag, Drag::Make(_)) {
+        if matches!(self.drag, Drag::Make(_)) || f.unfinished() {
             return;
         }
         if !matches!(f.kind, What::Shape(Shape::Line, _)) {
@@ -3644,7 +3740,7 @@ impl App for Paint {
                     .unwrap_or_default(),
             },
             (_, Some(SHEET)) => {
-                if let Some(f) = &self.float {
+                if let Some(f) = self.float.as_ref().filter(|f| !f.unfinished()) {
                     let at = self.window_rect(f.rect());
                     if at.inset(-5.0, -5.0).contains(x, y) {
                         let text = matches!(f.kind, What::Text(_));
@@ -3859,7 +3955,8 @@ impl App for Paint {
                     self.pan.0 -= notches * 60.0;
                     self.keep_pan();
                 } else {
-                    self.pan.1 -= notches * 60.0;
+                    let page = cx.size.1 - TITLE_H - RIBBON_H - 40.0;
+                    self.pan.1 -= crow_win32::wheel::by(notches, 60.0, page);
                     self.keep_pan();
                 }
             }
@@ -3946,10 +4043,23 @@ fn snapshot(out: &str, file: Option<&String>) -> crow_win32::Result<()> {
             );
             let a = [(x, y), (x + 40.0, y + 40.0), (x + 90.0, y + 72.0)];
             d.drag(&a);
+            match s {
+                Shape::Curve => {
+                    let (a, b) = ((x + 10.0, y + 120.0), (x + 80.0, y - 40.0));
+                    d.drag(&[a, a]);
+                    d.drag(&[b, b]);
+                }
+                Shape::Polygon => {
+                    for p in [(x + 20.0, y + 72.0), (x + 60.0, y + 20.0), (x, y)] {
+                        d.drag(&[p, p]);
+                    }
+                }
+                _ => {}
+            }
         }
         d.app.tool = Tool::Fill;
         d.app.colors[0] = Color::rgba(255, 201, 14, 1.0);
-        let at = (o.0 + 420.0 + 45.0 + 110.0, o.1 + 45.0);
+        let at = (o.0 + 420.0 + 45.0 + 220.0, o.1 + 45.0);
         d.drag(&[at, at]);
         d.app.tool = Tool::Text;
         d.app.colors[0] = Color::rgba(63, 72, 204, 1.0);
@@ -4156,6 +4266,46 @@ mod tests {
             ctrl(d, 'Z');
             ctrl(d, 'Y');
             assert_eq!(all(d).data, p.data);
+        });
+    }
+
+    #[test]
+    fn a_polygon_and_a_curve() {
+        with(|d| {
+            d.app.tool = Tool::Shape;
+            d.app.shape = Shape::Polygon;
+            let p = [(50.0, 50.0), (150.0, 50.0), (150.0, 150.0), (50.0, 150.0)];
+            let p = p.map(|p| at(d, p.0, p.1));
+            d.drag(&[p[0], p[1]]);
+            d.drag(&[p[2], p[2]]);
+            d.drag(&[p[3], p[3]]);
+            assert!(d.app.float.as_ref().unwrap().unfinished());
+            // On the first corner, and it is one that can be moved.
+            d.drag(&[p[0], p[0]]);
+            let f = d.app.float.as_ref().unwrap();
+            assert!(!f.unfinished() && f.points().len() == 4);
+            let (a, b) = (at(d, 100.0, 100.0), at(d, 110.0, 100.0));
+            d.drag(&[a, b]);
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert_eq!(pixels::at(&all(d), 60, 100), Some(BLACK));
+            assert_eq!(pixels::at(&all(d), 100, 100), Some([255; 4]));
+            ctrl(d, 'Z');
+            assert_eq!(pixels::at(&all(d), 60, 100), Some([255; 4]));
+            // A line from the left to the right, pulled down.
+            d.app.shape = Shape::Curve;
+            let (a, b) = (at(d, 20.0, 50.0), at(d, 220.0, 50.0));
+            d.drag(&[a, b]);
+            let c = at(d, 120.0, 150.0);
+            d.drag(&[c, c]);
+            assert!(d.app.float.as_ref().unwrap().unfinished());
+            d.drag(&[c, c]);
+            assert!(!d.app.float.as_ref().unwrap().unfinished());
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert_eq!(pixels::at(&all(d), 120, 125), Some(BLACK));
+            // What was begun goes with Esc.
+            d.drag(&[a, b]);
+            d.tell(Ev::Key(VK_ESCAPE.0));
+            assert!(d.app.float.is_none());
         });
     }
 

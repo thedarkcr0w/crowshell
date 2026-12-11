@@ -1459,7 +1459,11 @@ impl WindowHandler for Sticker {
                     self.sheet.set_text_size(&self.shared.kit, size);
                     win.set_timer(T_SAVE, SAVE_MS);
                     self.render(win);
-                } else if self.sheet.scroll_by(-n * self.sheet.note.text_size * 4.5) {
+                } else if self.sheet.scroll_by(-crow_win32::wheel::by(
+                    n,
+                    self.sheet.note.text_size * 4.5,
+                    self.sheet.size().1 - 50.0,
+                )) {
                     self.render(win);
                 }
             }

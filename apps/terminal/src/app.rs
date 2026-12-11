@@ -1544,8 +1544,10 @@ impl App {
         else {
             return;
         };
-        // Three lines each; wheels that turn smoothly add up.
-        self.wheel += notches * 3.0;
+        // Three lines each, or what Windows says; wheels that turn smoothly add up.
+        let rows = self.model.pane_of(id).map_or(3, |p| p.term.size().1);
+        let each = crow_win32::wheel::by(1.0, 3.0, rows as f32);
+        self.wheel += notches * each;
         let lines = self.wheel.trunc();
         self.wheel -= lines;
         let (n, up) = (lines.abs() as usize, lines > 0.0);
@@ -1559,7 +1561,7 @@ impl App {
                 .is_some_and(|p| p.term.modes.mouse != Mouse::Off);
             wants && {
                 // Once for each notch.
-                let times = n.div_ceil(3);
+                let times = (n as f32 / each).ceil() as usize;
                 (0..times).all(|_| self.report(id, MouseEvent::Wheel(!up), x, y))
             }
         };

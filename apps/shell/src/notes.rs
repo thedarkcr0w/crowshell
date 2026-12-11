@@ -617,8 +617,9 @@ impl Notes {
 
     /// Scrolls by wheel notches (0: only keeps the list in range after it changed).
     pub fn wheel(&mut self, notches: f32, p: Rect) {
-        let over = (self.content() - Self::list_area(p).h).max(0.0);
-        self.scroll = (self.scroll - notches * 60.0).clamp(0.0, over);
+        let page = Self::list_area(p).h;
+        let over = (self.content() - page).max(0.0);
+        self.scroll = (self.scroll - crow_win32::wheel::by(notches, 60.0, page)).clamp(0.0, over);
     }
 
     /// The rows that show, and where.

@@ -47,6 +47,7 @@ mod away;
 mod chrome;
 mod columns;
 mod list;
+mod order;
 mod pane_tabs;
 mod perf_details;
 mod perf_page;
@@ -445,13 +446,8 @@ impl Model {
             .err()
             .map(|e| format!("Can't show this page: {}", e.message()));
         self.status = err.clone();
-        // Each page has its own natural order.
-        (self.sort, self.descending) = match page {
-            Page::AppHistory => (Sort::CpuTime, true),
-            Page::Details => (Sort::Name, false),
-            Page::Users => (Sort::Memory, true),
-            _ => (Sort::Cpu, true),
-        };
+        (self.sort, self.descending) = self.order_of(page);
+        self.order_table();
         self.selected = None;
         self.end_armed = None;
         self.scroll = 0.0;
@@ -1324,6 +1320,7 @@ impl App {
                     m.descending = s.desc_first();
                 }
                 m.refresh_view();
+                m.keep_order();
             }
             Hit::Chevron(k) => {
                 if let Some(Line::Item(i)) = m.lines.get(k) {
@@ -1345,6 +1342,9 @@ impl App {
                     t.click(h);
                 }
                 m.status = None;
+                if matches!(h, crow_ui::table::Hit::Column(_)) {
+                    m.keep_order();
+                }
             }
             // Not both clicks of a double click.
             Hit::EndTree => {
@@ -1678,11 +1678,12 @@ impl WindowHandler for App {
                 }
                 let body = self.model.body(size);
                 if let Some(t) = self.model.sys_table_mut() {
-                    t.wheel(m.wheel_delta() as f32 / 120.0, body);
+                    t.wheel(notches, body);
                     win.invalidate();
                     return Some(0);
                 }
-                let next = (self.model.scroll - m.wheel_delta() as f32 / 120.0 * ROW_H * 3.0)
+                let page = self.model.rows_rect(size).h;
+                let next = (self.model.scroll - crow_win32::wheel::by(notches, ROW_H * 3.0, page))
                     .clamp(0.0, self.model.max_scroll(size));
                 if next != self.model.scroll {
                     self.model.scroll = next;

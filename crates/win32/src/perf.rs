@@ -2,6 +2,7 @@
 //! Consume Counter Data"): per-processor load, disk and network throughput, GPU 3D engine load.
 //! English counter names are used, so it works on any display language.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use windows::Win32::System::Performance::{
@@ -10,6 +11,8 @@ use windows::Win32::System::Performance::{
     PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
 use windows::core::{PCWSTR, w};
+
+use crate::perflib::NetLoad;
 
 /// One reading of the counters (rates are per second since the previous reading).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -47,10 +50,9 @@ pub struct Counters {
     cores: PDH_HCOUNTER,
     disk_read: PDH_HCOUNTER,
     disk_write: PDH_HCOUNTER,
-    network: PDH_HCOUNTER,
+    /// Not through PDH, where the network alone takes a millisecond.
+    network: RefCell<NetLoad>,
     gpu: Option<PDH_HCOUNTER>,
-    net_down: Option<PDH_HCOUNTER>,
-    net_up: Option<PDH_HCOUNTER>,
     zone_tenths: Option<PDH_HCOUNTER>,
     zone_kelvin: Option<PDH_HCOUNTER>,
     vram: Option<PDH_HCOUNTER>,
@@ -103,11 +105,10 @@ impl Counters {
             // call.
             (unsafe { PdhAddEnglishCounterW(query, path, 0, &mut c) } == SUCCESS).then_some(c)
         };
-        let (Some(cores), Some(disk_read), Some(disk_write), Some(network)) = (
+        let (Some(cores), Some(disk_read), Some(disk_write)) = (
             add(w!(r"\Processor(*)\% Processor Time")),
             add(w!(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec")),
             add(w!(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")),
-            add(w!(r"\Network Interface(*)\Bytes Total/sec")),
         ) else {
             // SAFETY: closes the query opened above.
             unsafe { PdhCloseQuery(query) };
@@ -121,8 +122,6 @@ impl Counters {
         } else {
             w!(r"\GPU Engine(*engtype_3D)\Utilization Percentage")
         });
-        let net_down = add(w!(r"\Network Interface(*)\Bytes Received/sec"));
-        let net_up = add(w!(r"\Network Interface(*)\Bytes Sent/sec"));
         let zone_tenths = add(w!(
             r"\Thermal Zone Information(*)\High Precision Temperature"
         ));
@@ -134,15 +133,15 @@ impl Counters {
         let disk_idle = add(w!(r"\PhysicalDisk(*)\% Idle Time"));
         // SAFETY: live query. The first collection only primes rate counters.
         unsafe { PdhCollectQueryData(query) };
+        let mut network = NetLoad::default();
+        network.sample(); // what the rates start from
         Ok(Self {
             query,
             cores,
             disk_read,
             disk_write,
-            network,
+            network: RefCell::new(network),
             gpu,
-            net_down,
-            net_up,
             zone_tenths,
             zone_kelvin,
             vram,
@@ -181,12 +180,13 @@ impl Counters {
             .filter_map(|(n, v)| n.parse::<usize>().ok().map(|i| (i, v.clamp(0.0, 100.0))))
             .collect();
         cores.sort_by_key(|(i, _)| *i);
+        let (net_down, net_up) = self.network.borrow_mut().sample();
         let engines = self.gpu.map(|g| self.array(g));
         Sample {
             cores: cores.into_iter().map(|(_, v)| v).collect(),
             disk_read: self.value(self.disk_read),
             disk_write: self.value(self.disk_write),
-            network: self.array(self.network).iter().map(|(_, v)| v).sum(),
+            network: net_down + net_up,
             gpu: engines.as_ref().map(|e| {
                 let of_3d = e.iter().filter(|(n, _)| n.ends_with("engtype_3D"));
                 of_3d.map(|(_, v)| v).sum::<f64>().min(100.0)
@@ -195,12 +195,8 @@ impl Counters {
                 Some(e) if self.by_process => gpu_by_process(e),
                 _ => HashMap::new(),
             },
-            net_down: self
-                .net_down
-                .map_or(0.0, |c| self.array(c).iter().map(|(_, v)| v).sum()),
-            net_up: self
-                .net_up
-                .map_or(0.0, |c| self.array(c).iter().map(|(_, v)| v).sum()),
+            net_down,
+            net_up,
             thermal_c: hottest_zone(
                 &self.zone_tenths.map(|c| self.array(c)).unwrap_or_default(),
                 &self.zone_kelvin.map(|c| self.array(c)).unwrap_or_default(),

@@ -17,6 +17,8 @@ pub struct Job {
     pub path: PathBuf,
     pub max: (u32, u32),
     pub turns: u8,
+    /// Which page of a file with several.
+    pub page: u32,
     /// The full-size copy for zooming in, not the one that fits the display.
     pub sharp: bool,
 }
@@ -24,6 +26,8 @@ pub struct Job {
 pub struct Decoded {
     pub photo: Photo,
     pub frames: Vec<AnimationFrame>,
+    /// How many pages the file has.
+    pub pages: u32,
 }
 
 pub struct Done {
@@ -190,7 +194,7 @@ fn unreadable(path: &std::path::Path) -> &'static str {
 pub fn decode(r: &Renderer, job: &Job) -> Result<Decoded, String> {
     let path = job.path.to_string_lossy();
     let photo = r
-        .decode_photo(&path, job.max, job.turns)
+        .decode_page(&path, job.page, job.max, job.turns)
         .map_err(|e| match e.code().0 as u32 {
             // WINCODEC_ERR_COMPONENTNOTFOUND, _UNKNOWNIMAGEFORMAT, _BADIMAGE
             0x8898_2F50 | 0x8898_2F07 | 0x8898_2F60 => unreadable(&job.path).into(),
@@ -206,7 +210,13 @@ pub fn decode(r: &Renderer, job: &Job) -> Result<Decoded, String> {
             });
         }
     }
-    Ok(Decoded { photo, frames })
+    let ext = job.path.extension().unwrap_or_default();
+    let paged = ["tif", "tiff"].iter().any(|e| ext.eq_ignore_ascii_case(e));
+    Ok(Decoded {
+        photo,
+        frames,
+        pages: if paged { r.pages(&job.path) } else { 1 },
+    })
 }
 
 #[cfg(test)]

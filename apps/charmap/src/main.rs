@@ -791,11 +791,12 @@ impl App for Window {
             }
             Ev::Wheel { x, notches, .. } => {
                 if let Some(c) = &mut self.chooser {
-                    c.scroll -= notches * LINE * 3.0;
+                    c.scroll -= crow_win32::wheel::by(notches, LINE * 3.0, cx.size.1 - 200.0);
                 } else if x < SIDE {
-                    self.block_scroll -= notches * LINE * 3.0;
+                    self.block_scroll -=
+                        crow_win32::wheel::by(notches, LINE * 3.0, self.block_list.h);
                 } else {
-                    self.scroll -= notches * CELL * 2.0;
+                    self.scroll -= crow_win32::wheel::by(notches, CELL * 2.0, self.grid.h);
                 }
             }
             Ev::Char(c) => {

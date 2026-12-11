@@ -893,7 +893,8 @@ impl Tool for Environment {
 
     fn wheel(&mut self, notches: f32, x: f32, y: f32) {
         if !self.tree.wheel(notches, x, y) && self.items.contains(x, y) {
-            self.scroll = (self.scroll - notches * ITEM_H * 2.0).max(0.0);
+            self.scroll =
+                (self.scroll - crow_win32::wheel::by(notches, ITEM_H * 2.0, self.items.h)).max(0.0);
         }
     }
 
