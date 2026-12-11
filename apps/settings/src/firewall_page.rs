@@ -541,7 +541,8 @@ impl Firewall {
                     .switched(g.tells, id + 2),
                 );
             }
-            groups.push(Group::new(title, rows).about(format!("{about}{here}.")));
+            let group = Group::new(title, rows).about(format!("{about}{here}."));
+            groups.push(group.asks());
         }
         let on = state.rules.iter().filter(|r| r.enabled).count();
         groups.push(Group::new(

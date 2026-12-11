@@ -492,7 +492,9 @@ impl More {
             _ => "Optimizing tells an SSD what is free, and puts files on a hard disk in order."
                 .into(),
         };
-        Group::new("Looking after the drives", rows).about(about)
+        Group::new("Looking after the drives", rows)
+            .about(about)
+            .asks()
     }
 
     fn folder_group(&self) -> Group {

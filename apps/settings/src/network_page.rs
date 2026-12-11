@@ -15,7 +15,8 @@ use crow_win32::{Win, clipboard, elevated};
 
 use crate::net_admin::{self, bytes, said};
 use crate::page::{
-    Armed, Button, Form, Group, Note, Row, Source, Tone, Typed, Worker, button, choice, primary,
+    Armed, Button, Form, Group, Note, Row, Source, Tone, Typed, Worker, asks, button, choice,
+    primary,
 };
 
 const RENEW: usize = 1;
@@ -831,7 +832,7 @@ impl Source for NetworkPage {
         let reset = Row::new(
             '\u{E777}',
             "Reset Windows' network",
-            "Without addresses set by hand, or what programs put into it. Needs a restart",
+            asks("Without addresses set by hand, or what programs put into it. Needs a restart"),
         );
         let other = Row::new('\u{E701}', "Wi-Fi and VPN", "On pages of their own");
         let guard = Row::new(
@@ -841,8 +842,8 @@ impl Source for NetworkPage {
         );
         let mut groups = vec![
             Group::new("", self.internet_rows()),
-            Group::new("Adapters", self.rows()).about(about),
-            Group::new("Who knows the addresses of websites (DNS)", self.dns_rows()),
+            Group::new("Adapters", self.rows()).about(about).asks(),
+            Group::new("Who knows the addresses of websites (DNS)", self.dns_rows()).asks(),
         ];
         let air = self.air_rows();
         if !air.is_empty() {

@@ -679,7 +679,7 @@ impl Source for SharingPage {
     fn groups(&mut self) -> Vec<Group> {
         vec![
             Group::new("", self.seen_rows()),
-            Group::new("Folders of this PC", self.share_rows()),
+            Group::new("Folders of this PC", self.share_rows()).asks(),
             Group::new("", self.people_rows()),
             Group::new("Network drives", self.drive_rows()),
             Group::new("Other computers", self.computer_rows()),

@@ -796,6 +796,28 @@ impl Group {
         self.about = text.into();
         self
     }
+
+    /// What is in it needs an administrator: says so where Windows will ask for one.
+    pub fn asks(mut self) -> Self {
+        if !crow_win32::elevated::already() {
+            let dot = if self.about.is_empty() { "" } else { " " };
+            self.about = format!("{}{dot}{ASKS}.", self.about);
+        }
+        self
+    }
+}
+
+/// Said where what is clicked makes Windows ask for an administrator.
+const ASKS: &str = "Windows asks for an administrator";
+
+/// `text`, a line of a row whose button needs an administrator, with that said where Windows
+/// will ask for one.
+pub fn asks(text: &str) -> String {
+    match crow_win32::elevated::already() {
+        true => text.into(),
+        false if text.is_empty() => ASKS.into(),
+        false => format!("{text} \u{B7} {ASKS}"),
+    }
 }
 
 /// What a [`ListPage`] shows.

@@ -8,7 +8,7 @@ use crow_win32::timezone::{self, Source as From, Zone};
 use crow_win32::{Win, clock, elevated, services};
 
 use crate::page::{
-    Form, Group, Note, Row, Source, TextBox, Typed, Worker, button, choice, primary,
+    Form, Group, Note, Row, Source, TextBox, Typed, Worker, asks, button, choice, primary,
 };
 
 const SET: usize = 1;
@@ -220,10 +220,15 @@ impl Source for TimePage {
         let now = clock::now();
         let time = String::from_utf16_lossy(&now.time_short());
         let date = String::from_utf16_lossy(&now.date_words("dddd, MMMM d, yyyy"));
-        let mut rows = vec![Row::new('\u{E823}', time, date).large().with(vec![
-            button("Get it from the internet", SYNC),
-            button("Set", SET),
-        ])];
+        let mut rows = vec![
+            Row::new('\u{E823}', time, date)
+                .large()
+                .detail(asks(""))
+                .with(vec![
+                    button("Get it from the internet", SYNC),
+                    button("Set", SET),
+                ]),
+        ];
         if self.setting {
             let field = |i, hint| self.form.field(i, hint, BOX + i, 160.0);
             rows.push(Row::new('\u{E823}', "Time", "").field(field(TIME, "14:05")));
@@ -253,7 +258,7 @@ impl Source for TimePage {
                     .with(vec![button("Dock", DOCK)]),
                 ],
             ),
-            Group::new("The internet's time", self.internet_rows()),
+            Group::new("The internet's time", self.internet_rows()).asks(),
         ]
     }
 
