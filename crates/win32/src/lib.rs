@@ -170,6 +170,7 @@ pub mod soundscheme;
 pub mod speech;
 pub mod spell;
 pub mod startup;
+mod storeapps;
 pub mod sysinfo;
 mod sysparam;
 pub mod tags;

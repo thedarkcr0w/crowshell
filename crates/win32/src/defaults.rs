@@ -13,13 +13,18 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/ns-shlobj_core-openasinfo>
 
 use windows::Win32::UI::Shell::{
-    ASSOCF_INIT_IGNOREUNKNOWN, ASSOCF_NOTRUNCATE, ASSOCSTR, ASSOCSTR_EXECUTABLE,
-    ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW, OAIF_ALLOW_REGISTRATION, OAIF_FORCE_REGISTRATION,
-    OAIF_REGISTER_EXT, OAIF_URL_PROTOCOL, OPEN_AS_INFO_FLAGS, OPENASINFO, SHOpenWithDialog,
+    ASSOCF, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCF_IS_PROTOCOL, ASSOCF_NOTRUNCATE, ASSOCSTR,
+    ASSOCSTR_APPID, ASSOCSTR_EXECUTABLE, ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW,
+    OAIF_ALLOW_REGISTRATION, OAIF_FORCE_REGISTRATION, OAIF_REGISTER_EXT, OAIF_URL_PROTOCOL,
+    OPEN_AS_INFO_FLAGS, OPENASINFO, SHOpenWithDialog,
 };
 use windows::core::{PCWSTR, PWSTR};
 
 fn query(kind: ASSOCSTR, assoc: &str) -> Option<String> {
+    query_as(ASSOCF_INIT_IGNOREUNKNOWN | ASSOCF_NOTRUNCATE, kind, assoc)
+}
+
+fn query_as(how: ASSOCF, kind: ASSOCSTR, assoc: &str) -> Option<String> {
     let a = crate::wide(assoc);
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
@@ -27,7 +32,7 @@ fn query(kind: ASSOCSTR, assoc: &str) -> Option<String> {
     // together and outlive the call.
     let hr = unsafe {
         AssocQueryStringW(
-            ASSOCF_INIT_IGNOREUNKNOWN | ASSOCF_NOTRUNCATE,
+            how,
             kind,
             PCWSTR(a.as_ptr()),
             PCWSTR::null(),
@@ -46,6 +51,16 @@ fn query(kind: ASSOCSTR, assoc: &str) -> Option<String> {
 /// The program Windows opens `assoc` with, as it is registered.
 pub(crate) fn program(assoc: &str) -> Option<String> {
     query(ASSOCSTR_EXECUTABLE, assoc)
+}
+
+/// The packaged app ("Name_id!App") that opens links of a scheme ("claude"), if one does.
+pub(crate) fn store_app_of_links(scheme: &str) -> Option<String> {
+    query_as(
+        ASSOCF_INIT_IGNOREUNKNOWN | ASSOCF_NOTRUNCATE | ASSOCF_IS_PROTOCOL,
+        ASSOCSTR_APPID,
+        scheme,
+    )
+    .filter(|id| id.contains('!'))
 }
 
 /// The app that opens `assoc` (an extension such as ".pdf", or a protocol such as "http"):

@@ -300,6 +300,8 @@ pub fn run(program: &str, args: &str) -> crate::Result<()> {
     match crate::explorerless::instead(program, args)? {
         Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
         None if args.is_empty() && crate::handlers::open_chosen(program) => Ok(()),
+        // A Store app, which Windows' shell can't start without Explorer.
+        None if let Some(app) = without_explorer(program) => crate::storeapps::start(&app, args),
         // A Store app that is another version now, in another folder.
         None if program.contains(r"\WindowsApps\") && is_gone(program) => {
             match crate::packages::app_of(program) {
@@ -316,6 +318,14 @@ pub fn run(program: &str, args: &str) -> crate::Result<()> {
             let dir = own_folder(program, args);
             execute_in(w!("open"), program, args, QUIET, dir.as_deref())
         }
+    }
+}
+
+/// The Store app that `program` is, when it has to be started without Explorer.
+fn without_explorer(program: &str) -> Option<crate::storeapps::Found> {
+    match crate::taskbar::primary() {
+        Some(_) => None,
+        None => crate::storeapps::find(program),
     }
 }
 
@@ -403,6 +413,12 @@ pub fn run_and_wait(program: &str, args: &str, limit: std::time::Duration) -> cr
 pub fn run_as(program: &str, args: &str) -> crate::Result<()> {
     match crate::explorerless::instead(program, args)? {
         Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
+        // (What an administrator's program starts is an administrator's.)
+        None if crate::elevated::already()
+            && let Some(app) = without_explorer(program) =>
+        {
+            crate::storeapps::start(&app, args)
+        }
         None => execute_in(
             w!("runas"),
             program,

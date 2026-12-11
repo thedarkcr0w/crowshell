@@ -6542,10 +6542,7 @@ pub(crate) fn failed(what: &str, e: &crow_win32::Error) {
     let name = app.rsplit(['\\', '/']).find(|n| !n.is_empty());
     // A Store app's name ends in what Windows calls its entry: "Publisher.Name_id!App".
     let name = name.unwrap_or(app).split(['_', '!']).next().unwrap_or(app);
-    let mut text = format!("{name}: {}", e.message().trim_end_matches(['.', ' ']));
-    if app.contains('!') && crow_win32::taskbar::primary().is_none() {
-        text.push_str(". Some Store apps only open while Windows' Explorer runs.");
-    }
+    let text = format!("{name}: {}", e.message().trim_end_matches(['.', ' ']));
     if let Ok(mut f) = FAILURE.lock() {
         *f = Some(text);
     }

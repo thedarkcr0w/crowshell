@@ -135,11 +135,18 @@ fn file_of(uri: &str) -> Option<String> {
 /// "C:\Program Files\WindowsApps\Name_1.2.3.4_x64__id\app.exe" is "Name_id". (Pure; unit
 /// tested.)
 fn family_of(program: &str) -> Option<String> {
+    program_of(program).map(|(family, _)| family)
+}
+
+/// That family, and where in the package's folder the program is. (Pure; unit tested.)
+pub(crate) fn program_of(program: &str) -> Option<(String, String)> {
     const DIR: &str = r"\windowsapps\";
     let at = program.to_ascii_lowercase().find(DIR)? + DIR.len();
-    let full = program[at..].split('\\').next()?;
+    let (full, rest) = program[at..].split_once('\\')?;
     match full.split('_').collect::<Vec<_>>()[..] {
-        [name, _, _, _, id] if !name.is_empty() && !id.is_empty() => Some(format!("{name}_{id}")),
+        [name, _, _, _, id] if !name.is_empty() && !id.is_empty() => {
+            Some((format!("{name}_{id}"), rest.to_string()))
+        }
         _ => None,
     }
 }

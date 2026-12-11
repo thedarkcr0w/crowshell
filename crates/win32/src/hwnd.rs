@@ -322,6 +322,15 @@ impl Hwnd {
     }
 }
 
+/// Lets whatever is started now come to the front, when this process may (right after a click
+/// on one of our windows).
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-allowsetforegroundwindow>
+pub(crate) fn allow_any_foreground() {
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    // SAFETY: a plain value; refused harmlessly when we may not.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
 /// The current foreground window, if any (none while the secure desktop is shown, for example).
 pub fn foreground() -> Option<Hwnd> {
     // SAFETY: no arguments; may return null.
