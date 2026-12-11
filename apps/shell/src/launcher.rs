@@ -68,6 +68,7 @@ static SEEN: Mutex<Option<u64>> = Mutex::new(None);
 /// Reads the installed apps, on a thread of its own.
 fn read_apps(win: Win, px: u32, tx: &std::sync::mpsc::Sender<Load>, wait: std::time::Duration) {
     let _com = crow_win32::com::init_sta();
+    let signed_in = crate::just_signed_in();
     let before = app_list::kept(px);
     if !wait.is_zero()
         && let Some(sheet) = &before
@@ -76,20 +77,39 @@ fn read_apps(win: Win, px: u32, tx: &std::sync::mpsc::Sender<Load>, wait: std::t
         win.post(APPS_READY, 0, 0);
         std::thread::sleep(wait);
     }
-    let stamp = programs::stamp();
-    let mut news = app_list::News::since(before.as_deref());
-    let mut n = 0;
-    let r = app_list::installed(px, |a| {
-        n += 1;
-        let show = before.is_none() && tx.send(Load::App(a.clone())).is_ok();
-        if show && n % 24 == 1 {
-            win.post(APPS_READY, 0, 0);
+    let mut tries = if signed_in { 3 } else { 1 };
+    let stamp = loop {
+        let stamp = programs::stamp();
+        let mut news = app_list::News::since(before.as_deref());
+        let mut n = 0;
+        let r = app_list::installed(px, |a| {
+            n += 1;
+            let show = before.is_none() && tx.send(Load::App(a.clone())).is_ok();
+            if show && n % 24 == 1 {
+                win.post(APPS_READY, 0, 0);
+            }
+            news.add(a);
+        });
+        let all = match r.map(|()| news.end()) {
+            Ok(None) => break stamp,
+            Ok(Some(all)) => Some(all),
+            Err(e) => {
+                eprintln!("app list unavailable: {e}");
+                None
+            }
+        };
+        if let Some(before) = before.as_ref().filter(|_| tries > 0) {
+            let old = before.items().iter().map(|i| i.name.as_str());
+            let new = all.iter().flatten().map(|a| a.parsing.as_str());
+            if app_list::too_few(old, new) {
+                eprintln!("the app list came out much too short; it is read again");
+                tries -= 1;
+                drop(all);
+                std::thread::sleep(ONCE_MORE);
+                continue;
+            }
         }
-        news.add(a);
-    });
-    match r.map(|()| news.end()) {
-        Ok(None) => {}
-        Ok(Some(all)) => {
+        if let Some(all) = all {
             app_list::keep(px, &all);
             let kept = app_list::kept(px);
             let _ = tx.send(match kept.filter(|s| s.items().len() == all.len()) {
@@ -97,8 +117,8 @@ fn read_apps(win: Win, px: u32, tx: &std::sync::mpsc::Sender<Load>, wait: std::t
                 None => Load::Read(all),
             });
         }
-        Err(e) => eprintln!("app list unavailable: {e}"),
-    }
+        break stamp;
+    };
     *SEEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(stamp);
     let _ = tx.send(Load::Done);
     win.post(APPS_READY, 0, 0);
@@ -126,6 +146,8 @@ fn read_news(win: Win, px: u32, tx: std::sync::mpsc::Sender<Load>) {
 const AGAIN: std::time::Duration = std::time::Duration::from_secs(4);
 /// Right after the sign-in Windows may not know all of them yet.
 const AGAIN_AT_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(20);
+/// Until they are read once more, when so many are missing that the list isn't believed.
+const ONCE_MORE: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn again() -> std::time::Duration {
     match crate::just_signed_in() {
