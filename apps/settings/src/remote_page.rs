@@ -330,7 +330,7 @@ impl Source for RemotePage {
                 vec![Row::new('\u{E8AF}', "Reading\u{2026}", "")],
             )];
         };
-        let mut groups = vec![Group::new("This PC", self.here(r))];
+        let mut groups = vec![Group::new("This PC", self.here(r)).asks()];
         if r.state.possible && r.state.allowed == Some(true) {
             groups.push(Group::new("Who may", self.who(r)));
         }

@@ -10,8 +10,8 @@ use crow_win32::powerplan::{self, Item, Kind, Request, Section, Waker, Wear};
 use crow_win32::{Win, clock, elevated, events};
 
 use crate::page::{
-    Armed, Form, Group, Note, Row, Source, TextBox, Tone, Typed, Worker, as_administrator, button,
-    choice, primary,
+    Armed, Form, Group, Note, Row, Source, TextBox, Tone, Typed, Worker, as_administrator, asks,
+    button, choice, primary,
 };
 
 const NAME_IT: usize = 1;
@@ -571,15 +571,15 @@ impl More {
                 None => "The PC would turn off and come back as it was".into(),
             };
             let on = self.can.hibernate;
-            rows.push(Row::new('\u{E7E8}', "Hibernation", sub).switched(on, HIBERNATE));
+            rows.push(Row::new('\u{E7E8}', "Hibernation", asks(&sub)).switched(on, HIBERNATE));
             let fast = Row::new(
                 '\u{E945}',
                 "Fast startup",
                 match on {
-                    true => {
-                        "Windows itself hibernates when the PC shuts down; off if something is odd after that"
-                    }
-                    false => "Needs hibernation",
+                    true => asks(
+                        "Windows itself hibernates when the PC shuts down; off if something is odd after that",
+                    ),
+                    false => "Needs hibernation".into(),
                 },
             );
             rows.push(match (on, self.fast) {

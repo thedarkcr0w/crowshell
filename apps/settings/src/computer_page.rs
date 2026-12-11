@@ -12,7 +12,9 @@ use crow_win32::{Win, elevated, filesapp, session, shell, sysinfo};
 
 use crate::backup::size_text;
 use crate::job::{self, Teller};
-use crate::page::{Armed, Form, Group, Note, Row, Source, Tone, Typed, Worker, button, choice};
+use crate::page::{
+    Armed, Form, Group, Note, Row, Source, Tone, Typed, Worker, asks, button, choice,
+};
 use crate::{SEC_RATING, SEC_RECOVERY, SEC_REMOTE, bcd};
 
 const CRASH: &str = r"SYSTEM\CurrentControlSet\Control\CrashControl";
@@ -482,7 +484,7 @@ impl ComputerPage {
                 Row::new('\u{E902}', "Workgroup", "Windows doesn't say").with(vec![domain])
             }
         });
-        Group::new("Name", rows)
+        Group::new("Name", rows).asks()
     }
 
     fn windows_group(&self) -> Group {
@@ -559,10 +561,12 @@ impl ComputerPage {
             Some(n) if !programs && !background => format!("Set by hand, to {n}"),
             _ => "What gets the processor first".into(),
         };
-        rows.push(Row::new('\u{E950}', "Processor time", sub).with(vec![
-            choice("The program in front", programs, PROGRAMS),
-            choice("Background services", background, BACKGROUND),
-        ]));
+        rows.push(
+            Row::new('\u{E950}', "Processor time", asks(&sub)).with(vec![
+                choice("The program in front", programs, PROGRAMS),
+                choice("Background services", background, BACKGROUND),
+            ]),
+        );
         rows.extend(self.paging_rows());
         Group::new("Performance", rows)
     }
@@ -576,7 +580,7 @@ impl ComputerPage {
             ),
             None => "Room on drives for when memory runs out".into(),
         };
-        let row = Row::new('\u{EEA0}', "Virtual memory", sub);
+        let row = Row::new('\u{EEA0}', "Virtual memory", asks(&sub));
         let Some(paging) = &self.paging else {
             return vec![row.detail("It is set up in a way that can't be changed here")];
         };
@@ -698,7 +702,7 @@ impl ComputerPage {
             Row::new('\u{E7C3}', "Note it in the event log", "Manage shows it")
                 .switched(on("LogEvent"), LOG),
         );
-        Group::new("Starting and crashes", rows)
+        Group::new("Starting and crashes", rows).asks()
     }
 
     fn people_group(&self) -> Group {

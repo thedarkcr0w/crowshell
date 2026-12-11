@@ -12,7 +12,7 @@ use crow_win32::{Win, session};
 
 use crate::elevate;
 use crate::owned;
-use crate::page::{Armed, Group, Note, Row, Source, Tone, Worker, button, choice};
+use crate::page::{Armed, Group, Note, Row, Source, Tone, Worker, asks, button, choice};
 
 const ADD: usize = 1;
 const SCHEDULING: usize = 2;
@@ -219,7 +219,7 @@ impl GamingPage {
                     true => chosen.unwrap_or(now),
                     false => now,
                 };
-                Row::new('\u{E964}', title, about)
+                Row::new('\u{E964}', title, asks(about))
                     .detail(names.join(", "))
                     .switched(on, SCHEDULING)
             }

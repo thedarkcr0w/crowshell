@@ -80,6 +80,16 @@ pub(crate) fn find(program: &str) -> Option<Found> {
     })
 }
 
+/// The program of the packaged desktop app with this id ("Name_id!App"), which its windows are
+/// of and which starts it ([`crate::shell::run`]). `None` of those that only Explorer can show.
+/// Asks Windows: on a thread, and it needs COM.
+pub fn program(id: &str) -> Option<String> {
+    let f = find(&format!(r"shell:AppsFolder\{id}")).filter(|f| f.app.desktop)?;
+    let p = f.dir.join(&f.app.exe).to_string_lossy().into_owned();
+    // Not where that would start another app, or none (Windows' own in SystemApps).
+    (find(&p)?.app.id == f.app.id).then_some(p)
+}
+
 /// The scheme of a link: "claude" of "claude://login?x". Not that of a path, of something of
 /// the shell's or of a web page. (Pure; unit tested.)
 fn scheme(link: &str) -> Option<&str> {
@@ -418,6 +428,11 @@ mod tests {
                     "{family}!{}: desktop {}, {:?} {there}",
                     a.id, a.desktop, a.own
                 );
+                // What is pinned of it is found again as the same app.
+                if let Some(file) = program(&format!("{family}!{}", a.id)) {
+                    println!("    {file}");
+                    assert!(find(&file).is_some(), "{file}");
+                }
             }
         }
     }

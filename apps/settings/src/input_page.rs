@@ -308,6 +308,17 @@ impl InputPage {
         (heads, rows, links)
     }
 
+    /// Where the row called `title` is.
+    pub fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        let (_, rows, _) = self.rows(area);
+        let named = |r: &Row| match r {
+            Row::Pills(t, ..) | Row::Slider(_, t) | Row::Switch(_, t, _) | Row::Others(t) => {
+                t.eq_ignore_ascii_case(title)
+            }
+        };
+        rows.iter().find(|(r, _)| named(r)).map(|r| r.1)
+    }
+
     fn track(row: Rect) -> Rect {
         Rect::new(row.right() - 18.0 - SLIDER_W, row.y + 40.0, SLIDER_W, 6.0)
     }

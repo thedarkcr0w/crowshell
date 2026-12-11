@@ -37,9 +37,19 @@ pub fn name_of_window(h: Hwnd) -> Option<String> {
 }
 
 fn property(h: Hwnd, key: &PROPERTYKEY) -> Option<String> {
-    // SAFETY: the window handle is validated; the value is cleared and the string freed once.
+    // SAFETY: the window handle is validated.
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(h.raw()) }.ok()?;
+    value(&store, key)
+}
+
+/// The id that something says it has.
+pub(crate) fn of_store(store: &IPropertyStore) -> Option<String> {
+    value(store, &PKEY_AppUserModel_ID)
+}
+
+fn value(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+    // SAFETY: a live interface; the value is cleared and the string freed once.
     unsafe {
-        let store: IPropertyStore = SHGetPropertyStoreForWindow(h.raw()).ok()?;
         let mut v = store.GetValue(key).ok()?;
         let s = PropVariantToStringAlloc(&v).ok().and_then(|p| {
             let s = p.to_string().ok();

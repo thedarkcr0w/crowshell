@@ -665,6 +665,10 @@ impl Hit {
 }
 
 impl Page for StoragePage {
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        self.more.place(self.below(area), title)
+    }
+
     fn refresh(&mut self) {
         // Not each time Settings comes to the front.
         if self.measured.elapsed() > MEASURE_AGAIN {

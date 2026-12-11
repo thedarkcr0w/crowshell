@@ -241,13 +241,12 @@ impl Source for StartupPage {
              just doesn't start by itself.",
             list.len()
         ))];
-        for (title, rows) in [
-            ("For you", rows(false)),
-            ("For everyone on this PC", rows(true)),
-        ] {
-            if !rows.is_empty() {
-                groups.push(Group::new(title, rows));
-            }
+        let (own, all) = (rows(false), rows(true));
+        if !own.is_empty() {
+            groups.push(Group::new("For you", own));
+        }
+        if !all.is_empty() {
+            groups.push(Group::new("For everyone on this PC", all).asks());
         }
         if !self.store.is_empty() {
             let rows = self.store.iter().enumerate().map(|(i, (t, name))| {

@@ -887,12 +887,15 @@ const MI_ADMIN: usize = 3;
 const MI_WHERE: usize = 4;
 const MI_FORGET: usize = 5;
 const MI_POWER: usize = 10;
+/// Only where Windows can.
+const HIBERNATE: &str = "Hibernate";
 /// Glyph, label, and what it does, of the arrow beside "Shut down".
 type Act = fn() -> crow_win32::Result<()>;
-const POWER: [(char, &str, Act); 5] = [
+const POWER: [(char, &str, Act); 6] = [
     ('\u{E72E}', "Lock", session::lock),
     ('\u{F3B1}', "Sign out", session::sign_out),
     ('\u{E708}', "Sleep", session::sleep),
+    ('\u{E823}', HIBERNATE, session::hibernate),
     ('\u{E777}', "Restart", session::restart),
     ('\u{E7E8}', "Shut down", session::shut_down),
 ];
@@ -1254,9 +1257,11 @@ impl Classic {
                 }
             }
             Hit::PowerMore => {
+                let hibernates = crow_win32::power::can().hibernate;
                 let entries = POWER
                     .iter()
                     .enumerate()
+                    .filter(|(_, p)| hibernates || p.1 != HIBERNATE)
                     .map(|(i, (glyph, label, _))| menu::Entry::Item {
                         id: MI_POWER + i,
                         glyph: *glyph,

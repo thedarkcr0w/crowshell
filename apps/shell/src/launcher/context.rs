@@ -12,7 +12,8 @@ use crow_win32::msg::*;
 use crow_win32::{Hwnd, Win, Window, WindowClass, dpi, files, shell};
 
 use super::{Launcher, M_SIDE};
-use crate::{opening, pins, programs, quick};
+use crate::pins::{self, Pin};
+use crate::{opening, programs, quick};
 
 const MENU_CLASS: &str = "CrowShell.LauncherMenu";
 /// Where a program is was found out.
@@ -33,9 +34,14 @@ struct About {
     parsing: String,
     /// The file, or the program's shortcut.
     file: Option<PathBuf>,
+    /// What goes on the dock.
+    pin: Option<Pin>,
     pinned: bool,
     at: (i32, i32),
 }
+
+/// What a tile's thread finds out.
+type Findings = (Option<PathBuf>, Option<Pin>);
 
 impl About {
     fn is_file(&self) -> bool {
@@ -48,7 +54,7 @@ pub struct Context {
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     open: bool,
     about: Option<About>,
-    found: Option<Receiver<Option<PathBuf>>>,
+    found: Option<Receiver<Findings>>,
 }
 
 impl Context {
@@ -79,6 +85,22 @@ fn file_of(name: &str, parsing: &str) -> Option<PathBuf> {
     found.map(|(_, p)| p.clone())
 }
 
+/// What a tile's app is on the dock: its program or file; of a Store app, its program in the
+/// package, where CrowShell can start that. On a thread, with COM.
+fn pin_for(name: &str, parsing: &str, file: Option<&Path>) -> Option<Pin> {
+    let store = !parsing.starts_with("file:") && parsing.contains('!');
+    match store
+        .then(|| crow_win32::storeapps::program(parsing))
+        .flatten()
+    {
+        Some(path) => Some(Pin {
+            path,
+            name: name.into(),
+        }),
+        None => file.map(quick::pin_of),
+    }
+}
+
 fn entries(a: &About) -> Vec<Entry> {
     let item = |id, glyph, label: &str| Entry::Item {
         id,
@@ -95,6 +117,8 @@ fn entries(a: &About) -> Vec<Entry> {
         if a.is_file() {
             v.push(item(MI_COPY, '\u{E8C8}', "Copy its path"));
         }
+    }
+    if a.pin.is_some() {
         v.push(match a.pinned {
             true => item(MI_DOCK, '\u{E77A}', "Unpin from the dock"),
             false => item(MI_DOCK, '\u{E718}', "Pin to the dock"),
@@ -135,12 +159,15 @@ impl Launcher {
             name: name.clone(),
             parsing: parsing.clone(),
             file: None,
+            pin: None,
             pinned: false,
             at,
         });
         let look = move || {
             let _com = crow_win32::com::init_sta();
-            let _ = tx.send(file_of(&name, &parsing));
+            let file = file_of(&name, &parsing);
+            let pin = pin_for(&name, &parsing, file.as_deref());
+            let _ = tx.send((file, pin));
             win.post(FOUND, 0, 0);
         };
         let started = std::thread::Builder::new()
@@ -156,13 +183,14 @@ impl Launcher {
         let Some(rx) = self.context.found.take() else {
             return;
         };
-        let file = rx.try_recv().ok().flatten();
+        let (file, pin) = rx.try_recv().unwrap_or_default();
         let Some(about) = self.context.about.as_mut().filter(|_| self.visible) else {
             return;
         };
         about.file = file;
-        about.pinned = about.file.as_deref().is_some_and(|f| {
-            let key = quick::pin_of(f).key();
+        about.pin = pin;
+        about.pinned = about.pin.as_ref().is_some_and(|p| {
+            let key = p.key();
             pins::load().iter().any(|p| p.key() == key)
         });
         let (entries, at) = (entries(about), about.at);
@@ -231,9 +259,7 @@ impl Launcher {
                 }
             }
             MI_DOCK => {
-                let Some(pin) = a.file.as_deref().map(quick::pin_of) else {
-                    return;
-                };
+                let Some(pin) = a.pin else { return };
                 let mut all = pins::load();
                 let before = all.len();
                 all.retain(|p| p.key() != pin.key());
@@ -279,6 +305,10 @@ mod tests {
                 name: "x".into(),
                 parsing: parsing.into(),
                 file: file.then(|| PathBuf::from("x")),
+                pin: file.then(|| Pin {
+                    path: "x".into(),
+                    name: "x".into(),
+                }),
                 pinned: false,
                 at: (0, 0),
             };
@@ -290,6 +320,20 @@ mod tests {
         };
         let app = labels("Microsoft.App!App", false);
         assert_eq!(app, [MI_ADMIN, MI_UNINSTALL]);
+        // A Store app has no file, but may be pinned.
+        let a = About {
+            name: "x".into(),
+            parsing: "Microsoft.App!App".into(),
+            file: None,
+            pin: Some(Pin {
+                path: r"C:\Program Files\WindowsApps\App_1_x64__id\app.exe".into(),
+                name: "x".into(),
+            }),
+            pinned: true,
+            at: (0, 0),
+        };
+        let unpin = |e: &Entry| matches!(e, Entry::Item { id: MI_DOCK, label, .. } if label.starts_with("Unpin"));
+        assert!(entries(&a).iter().any(unpin));
         let app = labels(r"C:\x.lnk", true);
         assert_eq!(app, [MI_ADMIN, MI_WHERE, MI_DOCK, MI_UNINSTALL]);
         let doc = labels(r"file:C:\x.txt", true);

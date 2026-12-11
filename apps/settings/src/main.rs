@@ -346,6 +346,12 @@ const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
 const TIMER_PAGE: usize = 2;
+/// One-shot: what was found is not marked any longer, or not waited for.
+const TIMER_FOUND: usize = 3;
+/// How long what was found is marked, and how long a page may take to show it.
+const MARKED_MS: u32 = 2200;
+const AWAITED_MS: u32 = 8000;
+const SOUGHT_ABOVE: f32 = 70.0;
 /// Content starts below the page title.
 const PAGE_Y: f32 = 92.0;
 
@@ -412,6 +418,8 @@ struct Model {
     found_at: usize,
     /// How far the list of sections is scrolled.
     nav_scroll: f32,
+    /// The thing on the page that was found: it is scrolled to and marked for a moment.
+    sought: Option<search::Found>,
     /// What Enter would click; `None` while the mouse is used.
     spot: Option<Spot>,
     /// The window, once it exists (pages with workers post to it).
@@ -460,6 +468,7 @@ impl Model {
             found: Vec::new(),
             found_at: 0,
             nav_scroll: 0.0,
+            sought: None,
             spot: None,
             win: None,
             scroll: 0.0,
@@ -478,6 +487,7 @@ impl Model {
             }
         }
         self.spot = None;
+        self.sought = None;
         self.show_in_list(i);
         self.note = None;
         self.copied = false;
@@ -925,7 +935,36 @@ impl Model {
             self.set_find(String::new());
             self.finding = false;
             self.open_section(f.section);
+            // Nothing is called as its page.
+            if f.title != SECTIONS[f.section].1 {
+                self.sought = Some(f);
+            }
+            if let Some(win) = self.win {
+                let there = self.seek(App::size(win));
+                if self.sought.is_some() {
+                    win.set_timer(TIMER_FOUND, if there { MARKED_MS } else { AWAITED_MS });
+                }
+            }
         }
+    }
+
+    /// Where what was found is on the page, which is laid out at `area`.
+    fn sought_at(&self, area: Rect) -> Option<Rect> {
+        let f = self.sought?;
+        let (_, p) = self.page.as_ref().filter(|(of, _)| *of == f.section)?;
+        f.names().find_map(|n| p.place(area, n))
+    }
+
+    /// Scrolls to what was found; whether the page has it (by now).
+    fn seek(&mut self, size: (f32, f32)) -> bool {
+        let area = self.page_area(size);
+        let Some(at) = self.sought_at(area) else {
+            return false;
+        };
+        // With a little of what is above it, so that one sees that there is more.
+        self.scroll = at.y - area.y - SOUGHT_ABOVE;
+        self.scroll_by(0.0, size);
+        true
     }
 
     /// A key for the search box; returns whether it used it.
@@ -1341,6 +1380,13 @@ impl Model {
             }
             _ => {}
         }
+        if let Some(at) = self.sought_at(self.scrolled_area(size)) {
+            let view = self.page_area(size).inset(-6.0, -6.0);
+            c.clip(view, |c| {
+                let at = at.inset(-3.0, -3.0);
+                c.stroke_round_rect(at, 14.0_f32.min(at.h / 2.0), ACCENT, 2.5);
+            });
+        }
         if let Some(Spot::On(hit, at)) = self.spot
             && !self.is_field(hit)
         {
@@ -1434,6 +1480,12 @@ impl App {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        // The user goes on: what was found needs no showing any more.
+        if matches!(m.id, WM_LBUTTONDOWN | WM_MOUSEWHEEL | WM_KEYDOWN)
+            && self.model.sought.take().is_some()
+        {
+            win.invalidate();
+        }
         let App { caption, model, .. } = self;
         let control = |x, y| model.hit(Self::size(win), x, y).is_some();
         if let Some(r) = caption.on_message(win, &m, control) {
@@ -1519,7 +1571,13 @@ impl WindowHandler for App {
                 Some(0)
             }
             page::READY => {
+                let there = self.model.sought_at(self.model.page_area(Self::size(win)));
+                let there = there.is_some();
                 self.model.woke();
+                // What was found is there by now, or somewhere else.
+                if self.model.seek(Self::size(win)) && !there {
+                    win.set_timer(TIMER_FOUND, MARKED_MS);
+                }
                 self.model.find_spot(Self::size(win));
                 self.model.closing.settle(win);
                 win.invalidate();
@@ -1671,6 +1729,12 @@ impl WindowHandler for App {
                 if !self.model.tick() {
                     win.kill_timer(TIMER_PAGE);
                 }
+                win.invalidate();
+                Some(0)
+            }
+            WM_TIMER if m.wparam == TIMER_FOUND => {
+                win.kill_timer(TIMER_FOUND);
+                self.model.sought = None;
                 win.invalidate();
                 Some(0)
             }
@@ -1866,6 +1930,7 @@ impl WindowHandler for App {
             WM_DESTROY => {
                 win.kill_timer(TIMER_DISARM);
                 win.kill_timer(TIMER_PAGE);
+                win.kill_timer(TIMER_FOUND);
                 let model = &mut self.model;
                 for (_, p) in model.page.iter_mut().chain(&mut model.kept) {
                     p.closing();
@@ -2261,6 +2326,15 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
     if let Ok(q) = std::env::var("CROWSHELL_SNAPSHOT_FIND") {
         m.set_find(q);
         m.finding = true;
+    }
+    // CROWSHELL_SNAPSHOT_FOUND: what is searched for, whose first find is opened.
+    if let Ok(q) = std::env::var("CROWSHELL_SNAPSHOT_FOUND") {
+        m.set_find(q);
+        m.open_found(0);
+        if let Some((_, p)) = &mut m.page {
+            p.settle();
+        }
+        println!("found: {}", m.seek(size));
     }
     // CROWSHELL_SNAPSHOT_TAB=3: what Tab comes to fourth.
     if let Ok(n) = std::env::var("CROWSHELL_SNAPSHOT_TAB") {

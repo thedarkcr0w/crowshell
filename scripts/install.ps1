@@ -175,9 +175,39 @@ foreach ($a in $apps) {
     if (-not (Test-Path (Join-Path $release "$a.exe"))) { throw "$a.exe is not built in $release" }
 }
 
-Stop-Dock
-
+# All of it is there before the dock is closed: where CrowShell is what Windows starts, the
+# dock is all the user has, and a full disk must not take it away.
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
+foreach ($a in $apps) {
+    Copy-Item (Join-Path $release "$a.exe") (Join-Path $dest "$a.exe.new") -Force
+}
+
+# Started through WMI (Win32_Process.Create), not as a child of this shell: a terminal
+# or tool that runs its children in a job object would end the dock when it exits.
+function Start-Dock {
+    $exe = Join-Path $dest 'crowshell.exe'
+    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine      = "`"$exe`" --supervise"
+        CurrentDirectory = $dest
+    }
+    if ($r.ReturnValue -ne 0) { throw "could not start the dock (Win32_Process.Create $($r.ReturnValue))" }
+}
+
+# Whatever goes wrong while the dock is closed: what is installed is started again.
+$closed = $false
+trap {
+    if ($closed -and -not $NoStart) {
+        $closed = $false
+        $exe = Join-Path $dest 'crowshell.exe'
+        if (-not (Test-Path $exe) -and (Test-Path "$exe.new")) { Move-Item "$exe.new" $exe }
+        Start-Dock
+    }
+    break
+}
+
+Stop-Dock
+$closed = $true
+
 # The desktop (crowshell-files --desktop) outlives a dock that restarts; a new version of it
 # has to be started, which the dock does.
 $files = Join-Path $dest 'crowshell-files.exe'
@@ -201,10 +231,8 @@ Get-ChildItem $dest -Filter '*.old-*' -File -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
 Write-Host "Installing to $dest"
 foreach ($a in $apps) {
-    # All of it is there before it takes the old one's place: what Windows starts at sign-in
-    # is never missing for longer than a rename takes.
+    # What Windows starts at sign-in is never missing for longer than a rename takes.
     $target = Join-Path $dest "$a.exe"
-    Copy-Item (Join-Path $release "$a.exe") "$target.new" -Force
     Remove-OrSetAside $target
     Move-Item "$target.new" $target
 }
@@ -242,14 +270,8 @@ foreach ($s in $shortcuts) {
 Write-Host "Start menu shortcuts: $menu"
 
 if (-not $NoStart) {
-    # Started through WMI (Win32_Process.Create), not as a child of this shell: a terminal
-    # or tool that runs its children in a job object would end the dock when it exits.
-    $exe = Join-Path $dest 'crowshell.exe'
-    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-        CommandLine      = "`"$exe`" --supervise"
-        CurrentDirectory = $dest
-    }
-    if ($r.ReturnValue -ne 0) { throw "could not start the dock (Win32_Process.Create $($r.ReturnValue))" }
+    $closed = $false
+    Start-Dock
     Write-Host 'Started the installed dock.'
 }
 Write-Host 'Done.'

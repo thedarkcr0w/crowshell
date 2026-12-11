@@ -1246,6 +1246,10 @@ impl DisplayPage {
 }
 
 impl Page for DisplayPage {
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        self.more.place(self.layout(area).more, title)
+    }
+
     fn refresh(&mut self) {
         self.read();
         self.more.refresh();

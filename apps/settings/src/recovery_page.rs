@@ -481,7 +481,7 @@ impl RecoveryPage {
             )
             .with(vec![button("Test at the next start", MEMORY)]),
         ];
-        Group::new("Start another way", rows)
+        Group::new("Start another way", rows).asks()
     }
 
     fn last_group(&self) -> Group {

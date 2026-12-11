@@ -480,8 +480,8 @@ impl Source for UsersPage {
             false => "Who may sign in",
         };
         let mut groups = vec![
-            Group::new(title, on),
-            Group::new("Somebody else", self.add_rows()),
+            Group::new(title, on).asks(),
+            Group::new("Somebody else", self.add_rows()).asks(),
         ];
         if !off.is_empty() {
             groups.push(Group::new("Turned off", off));

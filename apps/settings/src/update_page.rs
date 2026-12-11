@@ -14,7 +14,7 @@ use crow_win32::updates::{self, Done, Installed, Kind, Outcome, Past, Pending, S
 use crow_win32::{Win, clock, elevated, session};
 
 use crate::elevate;
-use crate::page::{Armed, Group, Note, Row, Source, Tone, Worker, button, primary};
+use crate::page::{Armed, Group, Note, Row, Source, Tone, Worker, asks, button, primary};
 
 const HISTORY_MAX: i32 = 300;
 
@@ -322,7 +322,7 @@ impl UpdatePage {
                 Row::new(
                     '\u{E8F1}',
                     "Microsoft's other products",
-                    "Updates of Office and others come with Windows'",
+                    asks("Updates of Office and others come with Windows'"),
                 )
                 .switched(on, OTHERS),
             );

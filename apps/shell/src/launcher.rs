@@ -68,6 +68,7 @@ static SEEN: Mutex<Option<u64>> = Mutex::new(None);
 /// Reads the installed apps, on a thread of its own.
 fn read_apps(win: Win, px: u32, tx: &std::sync::mpsc::Sender<Load>, wait: std::time::Duration) {
     let _com = crow_win32::com::init_sta();
+    let signed_in = crate::just_signed_in();
     let before = app_list::kept(px);
     if !wait.is_zero()
         && let Some(sheet) = &before
@@ -76,20 +77,39 @@ fn read_apps(win: Win, px: u32, tx: &std::sync::mpsc::Sender<Load>, wait: std::t
         win.post(APPS_READY, 0, 0);
         std::thread::sleep(wait);
     }
-    let stamp = programs::stamp();
-    let mut news = app_list::News::since(before.as_deref());
-    let mut n = 0;
-    let r = app_list::installed(px, |a| {
-        n += 1;
-        let show = before.is_none() && tx.send(Load::App(a.clone())).is_ok();
-        if show && n % 24 == 1 {
-            win.post(APPS_READY, 0, 0);
+    let mut tries = if signed_in { 3 } else { 1 };
+    let stamp = loop {
+        let stamp = programs::stamp();
+        let mut news = app_list::News::since(before.as_deref());
+        let mut n = 0;
+        let r = app_list::installed(px, |a| {
+            n += 1;
+            let show = before.is_none() && tx.send(Load::App(a.clone())).is_ok();
+            if show && n % 24 == 1 {
+                win.post(APPS_READY, 0, 0);
+            }
+            news.add(a);
+        });
+        let all = match r.map(|()| news.end()) {
+            Ok(None) => break stamp,
+            Ok(Some(all)) => Some(all),
+            Err(e) => {
+                eprintln!("app list unavailable: {e}");
+                None
+            }
+        };
+        if let Some(before) = before.as_ref().filter(|_| tries > 0) {
+            let old = before.items().iter().map(|i| i.name.as_str());
+            let new = all.iter().flatten().map(|a| a.parsing.as_str());
+            if app_list::too_few(old, new) {
+                eprintln!("the app list came out much too short; it is read again");
+                tries -= 1;
+                drop(all);
+                std::thread::sleep(ONCE_MORE);
+                continue;
+            }
         }
-        news.add(a);
-    });
-    match r.map(|()| news.end()) {
-        Ok(None) => {}
-        Ok(Some(all)) => {
+        if let Some(all) = all {
             app_list::keep(px, &all);
             let kept = app_list::kept(px);
             let _ = tx.send(match kept.filter(|s| s.items().len() == all.len()) {
@@ -97,8 +117,8 @@ fn read_apps(win: Win, px: u32, tx: &std::sync::mpsc::Sender<Load>, wait: std::t
                 None => Load::Read(all),
             });
         }
-        Err(e) => eprintln!("app list unavailable: {e}"),
-    }
+        break stamp;
+    };
     *SEEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(stamp);
     let _ = tx.send(Load::Done);
     win.post(APPS_READY, 0, 0);
@@ -126,6 +146,8 @@ fn read_news(win: Win, px: u32, tx: std::sync::mpsc::Sender<Load>) {
 const AGAIN: std::time::Duration = std::time::Duration::from_secs(4);
 /// Right after the sign-in Windows may not know all of them yet.
 const AGAIN_AT_SIGN_IN: std::time::Duration = std::time::Duration::from_secs(20);
+/// Until they are read once more, when so many are missing that the list isn't believed.
+const ONCE_MORE: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn again() -> std::time::Duration {
     match crate::just_signed_in() {
@@ -214,6 +236,7 @@ enum Foot {
     Lock,
     SignOut,
     Sleep,
+    Hibernate,
     Restart,
     ShutDown,
 }
@@ -228,6 +251,7 @@ impl Foot {
             Foot::Lock => '\u{E72E}',
             Foot::SignOut => '\u{E748}',
             Foot::Sleep => '\u{E708}',
+            Foot::Hibernate => '\u{E823}',
             Foot::Restart => '\u{E777}',
         }
     }
@@ -241,17 +265,19 @@ impl Foot {
             Foot::Lock => "Lock",
             Foot::SignOut => "Sign out",
             Foot::Sleep => "Sleep",
+            Foot::Hibernate => "Hibernate",
             Foot::Restart => "Restart",
             Foot::ShutDown => "Shut down",
         }
     }
 }
 
-const POWER_ROW: [Foot; 6] = [
+const POWER_ROW: [Foot; 7] = [
     Foot::Back,
     Foot::Lock,
     Foot::SignOut,
     Foot::Sleep,
+    Foot::Hibernate,
     Foot::Restart,
     Foot::ShutDown,
 ];
@@ -784,6 +810,8 @@ pub struct Model {
     scroll: f32,
     user: Vec<u16>,
     power_open: bool,
+    /// This PC can hibernate, and that is on.
+    hibernates: bool,
     foot_hover: Option<Foot>,
 }
 
@@ -826,6 +854,7 @@ impl Model {
             scroll: 0.0,
             user: utf16(&session::display_name()),
             power_open: false,
+            hibernates: false,
             foot_hover: None,
         };
         m.add_pages();
@@ -836,13 +865,28 @@ impl Model {
     fn footer(&self) -> Vec<(Foot, Rect)> {
         let y = FOOTER_Y + (FOOTER_H - FOOT_BTN) / 2.0;
         if self.power_open {
-            let n = POWER_ROW.len() as f32;
-            let w = (PANEL_W - 2.0 * PAD - (n - 1.0) * 6.0) / n;
-            POWER_ROW
-                .iter()
-                .enumerate()
-                .map(|(i, f)| (*f, Rect::new(PAD + i as f32 * (w + 6.0), y, w, FOOT_BTN)))
-                .collect()
+            let row = POWER_ROW.iter().copied();
+            let row: Vec<Foot> = row
+                .filter(|f| self.hibernates || *f != Foot::Hibernate)
+                .collect();
+            let room = PANEL_W - 2.0 * PAD - (row.len() as f32 - 1.0) * 6.0;
+            // All as wide, unless there are so many that the longest word has no room then.
+            let words = |f: &Foot| self.renderer.measure(&utf16(f.label()), &self.styles.pill);
+            let mut widths: Vec<f32> = row.iter().map(words).collect();
+            let left = (room - widths.iter().sum::<f32>()) / row.len() as f32;
+            for w in &mut widths {
+                *w = match self.hibernates {
+                    true => *w + left,
+                    false => room / row.len() as f32,
+                };
+            }
+            let mut x = PAD;
+            let place = |(f, w): (Foot, f32)| {
+                let at = Rect::new(x, y, w, FOOT_BTN);
+                x += w + 6.0;
+                (f, at)
+            };
+            row.into_iter().zip(widths).map(place).collect()
         } else {
             [Foot::Settings, Foot::Explorer, Foot::Power]
                 .iter()
@@ -1638,6 +1682,7 @@ impl Launcher {
         let result = match f {
             Foot::Power => {
                 self.model.power_open = true;
+                self.model.hibernates = crow_win32::power::can().hibernate;
                 self.request_frame(win);
                 return;
             }
@@ -1665,6 +1710,10 @@ impl Launcher {
             Foot::Sleep => {
                 self.hide(win);
                 session::sleep()
+            }
+            Foot::Hibernate => {
+                self.hide(win);
+                session::hibernate()
             }
             Foot::Restart => {
                 self.hide(win);
@@ -2140,6 +2189,9 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
     }
     if std::env::var_os("CROWSHELL_SNAPSHOT_POWER").is_some() {
         model.power_open = true;
+        // CROWSHELL_SNAPSHOT_POWER=hibernate: as where Windows can.
+        model.hibernates =
+            std::env::var("CROWSHELL_SNAPSHOT_POWER").is_ok_and(|v| v == "hibernate");
         model.foot_hover = Some(Foot::Restart);
     }
     let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);

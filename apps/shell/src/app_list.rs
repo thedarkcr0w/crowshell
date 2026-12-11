@@ -81,6 +81,17 @@ pub fn kept(px: u32) -> Option<Arc<Sheet>> {
     Sheet::open(KEPT, &px.to_string()).filter(|s| !s.items().is_empty())
 }
 
+/// Whether so many apps are missing from a list that Windows is more likely not ready yet (its
+/// services come up while the user signs in) than that they were removed: a quarter of them,
+/// or every Store app. Told by their parsing names. (Pure; unit tested.)
+pub fn too_few<'a>(old: impl Iterator<Item = &'a str>, new: impl Iterator<Item = &'a str>) -> bool {
+    let count = |(all, store), id: &str| (all + 1, store + usize::from(id.contains('!')));
+    let (old, old_store) = old.fold((0usize, 0), count);
+    let (new, new_store) = new.fold((0usize, 0), count);
+    let missing = old.saturating_sub(new);
+    missing >= 5 && missing * 4 >= old || old_store >= 5 && new_store == 0
+}
+
 /// Keeps the installed apps for the next time.
 pub fn keep(px: u32, all: &[AppEntry]) {
     let item = |a: &AppEntry| {
@@ -325,6 +336,30 @@ mod tests {
             parsing: format!("id of {name}"),
             icon,
         }
+    }
+
+    #[test]
+    fn a_list_is_not_believed_when_most_of_it_is_gone() {
+        let list = |apps: usize, store: usize| -> Vec<String> {
+            let apps = (0..apps).map(|i| format!("{i}.exe"));
+            apps.chain((0..store).map(|i| format!("{i}_x!App")))
+                .collect()
+        };
+        let too_few = |old: &[String], new: &[String]| {
+            super::too_few(
+                old.iter().map(String::as_str),
+                new.iter().map(String::as_str),
+            )
+        };
+        let full = list(200, 60);
+        assert!(!too_few(&full, &full));
+        assert!(!too_few(&full, &list(190, 58)), "some were removed");
+        assert!(too_few(&full, &list(100, 60)));
+        assert!(too_few(&full, &list(200, 0)), "no Store app any more");
+        assert!(too_few(&full, &[]));
+        // Few are soon half as many.
+        assert!(!too_few(&list(4, 0), &list(1, 0)));
+        assert!(!too_few(&[], &full));
     }
 
     #[test]

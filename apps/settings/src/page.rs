@@ -103,6 +103,10 @@ pub trait Page {
     }
     /// The window closes.
     fn closing(&mut self) {}
+    /// Where its row or group called `title` is; `area` is scrolled.
+    fn place(&self, _area: Rect, _title: &str) -> Option<Rect> {
+        None
+    }
     /// The wheel; `true`: something on the page scrolls by itself, and the page doesn't.
     fn wheel(&mut self, _notches: f32, _area: Rect) -> bool {
         false
@@ -792,6 +796,28 @@ impl Group {
         self.about = text.into();
         self
     }
+
+    /// What is in it needs an administrator: says so where Windows will ask for one.
+    pub fn asks(mut self) -> Self {
+        if !crow_win32::elevated::already() {
+            let dot = if self.about.is_empty() { "" } else { " " };
+            self.about = format!("{}{dot}{ASKS}.", self.about);
+        }
+        self
+    }
+}
+
+/// Said where what is clicked makes Windows ask for an administrator.
+const ASKS: &str = "Windows asks for an administrator";
+
+/// `text`, a line of a row whose button needs an administrator, with that said where Windows
+/// will ask for one.
+pub fn asks(text: &str) -> String {
+    match crow_win32::elevated::already() {
+        true => text.into(),
+        false if text.is_empty() => ASKS.into(),
+        false => format!("{text} \u{B7} {ASKS}"),
+    }
 }
 
 /// What a [`ListPage`] shows.
@@ -984,6 +1010,29 @@ impl Rows {
             }
         });
         at
+    }
+
+    /// Where the row called `title` is, or the group: from its title to its last row.
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        let title = title.to_lowercase();
+        let called = |t: &str| t.to_lowercase() == title;
+        let (mut row, mut group) = (None, None);
+        let mut inside = false;
+        self.lay_out(area, |part, r| match part {
+            Part::Head(t) => {
+                inside = group.is_none() && called(t);
+                if inside {
+                    group = Some(r);
+                }
+            }
+            Part::Row(w, _) if row.is_none() && called(&w.title) => row = Some(r),
+            Part::Row(..) | Part::Room if inside => {
+                let top = group.map_or(r.y, |g: Rect| g.y);
+                group = Some(Rect::new(r.x, top, r.w, r.bottom() - top));
+            }
+            _ => {}
+        });
+        row.or(group)
     }
 
     /// Calls `f` with each part and where it goes.
@@ -1369,6 +1418,10 @@ impl<S: Source> Page for ListPage<S> {
     fn typing(&self) -> Option<usize> {
         let mut rows = self.rows.groups.iter().flat_map(|g| &g.rows);
         rows.find_map(|r| r.field.as_ref().filter(|f| f.focus).map(|f| f.id))
+    }
+
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        self.rows.place(area, title)
     }
 
     fn is_field(&self, hit: usize) -> bool {

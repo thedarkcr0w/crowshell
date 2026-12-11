@@ -541,7 +541,8 @@ impl Firewall {
                     .switched(g.tells, id + 2),
                 );
             }
-            groups.push(Group::new(title, rows).about(format!("{about}{here}.")));
+            let group = Group::new(title, rows).about(format!("{about}{here}."));
+            groups.push(group.asks());
         }
         let on = state.rules.iter().filter(|r| r.enabled).count();
         groups.push(Group::new(
@@ -902,6 +903,11 @@ fn table_hit(id: usize) -> Option<table::Hit> {
 }
 
 impl Page for FirewallPage {
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        let rows = self.table.borrow().is_none();
+        rows.then(|| self.list.place(area, title)).flatten()
+    }
+
     fn refresh(&mut self) {
         Page::refresh(&mut self.list);
         self.look();
