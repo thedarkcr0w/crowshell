@@ -296,7 +296,15 @@ mod tests {
                 if next(4) == 0 {
                     b.truncate(next(told));
                 }
-                std::fs::write(&f, b).unwrap();
+                // (A virus scanner may be looking at the last one.)
+                let written = (0..50).any(|_| {
+                    let w = std::fs::write(&f, &b);
+                    if w.is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    w.is_ok()
+                });
+                assert!(written);
                 let _ = read(&f);
                 if let Ok(mut d) = crate::decode::Decoder::open(&f) {
                     let _ = d.seek(1.0);
