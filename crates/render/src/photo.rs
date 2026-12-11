@@ -156,13 +156,18 @@ impl Renderer {
     /// then by `turns` quarter turns clockwise, in sRGB. Multi-size files (icons) give their
     /// largest picture.
     pub fn decode_photo(&self, path: &str, max: (u32, u32), turns: u8) -> Result<Photo> {
+        self.decode_page(path, 0, max, turns)
+    }
+
+    /// [`Renderer::decode_photo`], of another than the first page of a file with several.
+    pub fn decode_page(&self, path: &str, page: u32, max: (u32, u32), turns: u8) -> Result<Photo> {
         let wic = self.wic()?;
         let decoder = self.decoder(path)?;
         let icon = path.to_ascii_lowercase().ends_with(".ico");
         // SAFETY: every WIC object is live and released on drop; out-pointers outlive their
         // calls; the pixel buffer holds exactly `sh` rows of `sw * 4` bytes.
         unsafe {
-            let mut frame = decoder.GetFrame(0)?;
+            let mut frame = decoder.GetFrame(page)?;
             let mut size = frame_size(&frame)?;
             if icon {
                 for i in 1..decoder.GetFrameCount()? {
