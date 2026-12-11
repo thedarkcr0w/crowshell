@@ -432,6 +432,19 @@ mod tests {
         start(&f.unwrap(), "--version").unwrap();
     }
 
+    /// Opens the app named in `CROWSHELL_TEST_OPEN` as the dock does. It is seen: only when
+    /// the user is asked.
+    #[test]
+    #[ignore]
+    fn opens_an_app() {
+        let Ok(app) = std::env::var("CROWSHELL_TEST_OPEN") else {
+            return;
+        };
+        let _com = crate::com::init_sta();
+        println!("Explorer: {}", crate::taskbar::primary().is_some());
+        crate::shell::open(&app).unwrap();
+    }
+
     /// Nothing is seen of it: Windows' `rundll32` ends at once when it is told nothing.
     #[test]
     #[ignore]
