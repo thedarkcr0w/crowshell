@@ -26,6 +26,8 @@ pub const BY_NAME: usize = 63;
 pub const BY_SIZE: usize = 64;
 pub const BY_TYPE: usize = 65;
 pub const BY_DATE: usize = 66;
+pub const AUTO: usize = 67;
+pub const ICONS: usize = 68;
 
 /// Commands of the shell's that CrowShell has entries of its own for, or that only Explorer's
 /// desktop can do.
@@ -73,6 +75,17 @@ pub struct Ids {
     pub display: usize,
     pub personalize: usize,
     pub gadgets: usize,
+}
+
+/// How the desktop is now.
+pub struct Now {
+    /// How big the icons are.
+    pub icon: i32,
+    /// They are shown, and stay lined up.
+    pub icons: bool,
+    pub auto: bool,
+    pub can_paste: bool,
+    pub can_undo: bool,
 }
 
 /// In this process: only its helper does ([`crate::aside`]).
@@ -139,14 +152,8 @@ impl DeskMenu {
     }
 
     /// The whole menu.
-    pub fn entries(
-        &mut self,
-        r: &Renderer,
-        ids: &Ids,
-        icon: i32,
-        can_paste: bool,
-        can_undo: bool,
-    ) -> Vec<Entry> {
+    pub fn entries(&mut self, r: &Renderer, ids: &Ids, now: &Now) -> Vec<Entry> {
+        let icon = now.icon;
         self.commands.clear();
         let plain = |id, glyph, label: &str, checked, enabled| Entry::Rich {
             id,
@@ -167,25 +174,29 @@ impl DeskMenu {
                 '\u{E8A9}',
                 "View",
                 vec![
-                    plain(LARGE, ' ', "Large icons", icon == 96, true),
-                    plain(MEDIUM, ' ', "Medium icons", icon == 48, true),
-                    plain(SMALL, ' ', "Small icons", icon == 32, true),
+                    plain(LARGE, ' ', "Large icons", icon == 96, now.icons),
+                    plain(MEDIUM, ' ', "Medium icons", icon == 48, now.icons),
+                    plain(SMALL, ' ', "Small icons", icon == 32, now.icons),
+                    Entry::Separator,
+                    plain(AUTO, ' ', "Auto arrange icons", now.auto, now.icons),
+                    Entry::Separator,
+                    plain(ICONS, ' ', "Show desktop icons", now.icons, true),
                 ],
             ),
             sub(
                 '\u{E8CB}',
                 "Sort by",
                 vec![
-                    plain(BY_NAME, ' ', "Name", false, true),
-                    plain(BY_SIZE, ' ', "Size", false, true),
-                    plain(BY_TYPE, ' ', "Item type", false, true),
-                    plain(BY_DATE, ' ', "Date modified", false, true),
+                    plain(BY_NAME, ' ', "Name", false, now.icons),
+                    plain(BY_SIZE, ' ', "Size", false, now.icons),
+                    plain(BY_TYPE, ' ', "Item type", false, now.icons),
+                    plain(BY_DATE, ' ', "Date modified", false, now.icons),
                 ],
             ),
             plain(ids.refresh, '\u{E72C}', "Refresh", false, true),
             Entry::Separator,
-            plain(ids.paste, '\u{E77F}', "Paste", false, can_paste),
-            plain(ids.undo, '\u{E7A7}', "Undo", false, can_undo),
+            plain(ids.paste, '\u{E77F}', "Paste", false, now.can_paste),
+            plain(ids.undo, '\u{E7A7}', "Undo", false, now.can_undo),
             Entry::Separator,
         ];
         // The shell's "New" menu goes into ours.

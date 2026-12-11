@@ -342,6 +342,7 @@ impl Model {
                 } else {
                     self.draw_grid(c, size);
                 }
+                self.draw_asked(c, t);
             });
         }
         self.draw_band(c, size);

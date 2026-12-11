@@ -17,6 +17,17 @@ pub struct Rename {
     hidden: String,
     /// Files that get the same name, with numbers.
     pub others: Vec<PathBuf>,
+    /// The ending that was asked about.
+    asked: Option<String>,
+}
+
+/// The endings of a file before and after, where they are different ones. Windows goes by
+/// them, so a file with another one may not open any more. (Pure; unit tested.)
+fn endings(from: &Path, name: &str) -> Option<(String, String)> {
+    let of = |p: &Path| p.extension().map(|e| e.to_string_lossy().into_owned());
+    let before = of(from)?;
+    let after = of(Path::new(name.trim_end_matches([' ', '.']))).unwrap_or_default();
+    (before.to_lowercase() != after.to_lowercase()).then_some((before, after))
 }
 
 impl Rename {
@@ -27,6 +38,7 @@ impl Rename {
             edit: PathEdit::new(name),
             hidden: String::new(),
             others: Vec::new(),
+            asked: None,
         }
     }
 
@@ -44,6 +56,32 @@ impl Rename {
         }
         r.hidden = hidden;
         r
+    }
+
+    /// Whether the name that was typed can be taken as far as its ending goes. The first time
+    /// it is another one it can't: that is asked.
+    pub fn sure(&mut self) -> bool {
+        if !self.others.is_empty() {
+            return true; // each keeps its own
+        }
+        let Some((_, after)) = endings(&self.path, &self.name()) else {
+            return true;
+        };
+        let after = after.to_lowercase();
+        let sure = self.asked.as_ref() == Some(&after);
+        self.asked = Some(after);
+        sure
+    }
+
+    /// What is asked about the ending that stands there.
+    pub fn asking(&self) -> Option<String> {
+        let asked = self.asked.as_ref()?;
+        let (before, after) = endings(&self.path, &self.name())?;
+        let is = after.to_lowercase() == *asked;
+        is.then(|| match after.as_str() {
+            "" => format!("Enter again drops .{before}"),
+            _ => format!("Enter again changes .{before} to .{after}"),
+        })
     }
 
     /// The file name that was typed, with the end that was not shown.
@@ -334,6 +372,42 @@ mod tests {
         assert_eq!(&text[..down], "New folder (2");
         assert_eq!(b.step(down, 1, text, &six), text.len());
         assert_eq!(b.step(3, -1, text, &six), 0);
+    }
+
+    #[test]
+    fn another_ending_is_asked_about_once() {
+        let of = |p: &str, name: &str| endings(Path::new(p), name);
+        let two = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(of("C:\\report.txt", "report.exe"), two("txt", "exe"));
+        assert_eq!(of("C:\\a.tar.gz", "b.tar.gz"), None);
+        assert_eq!(of("C:\\a.TXT", "b.txt"), None);
+        assert_eq!(of("C:\\a.txt", "b. "), two("txt", ""));
+        assert_eq!(of("C:\\README", "README.md"), None);
+        assert_eq!(of("C:\\.gitignore", ".x"), None);
+
+        let mut r = Rename::new("C:\\report.txt".into(), "report.txt".into());
+        assert!(r.sure() && r.asking().is_none());
+        r.edit.insert("report.exe");
+        assert!(r.asking().is_none());
+        assert!(!r.sure());
+        let t = r.asking().unwrap();
+        assert_eq!(t, "Enter again changes .txt to .exe");
+        // The rest of the name is nothing to ask about; another ending is.
+        r.edit.select_all();
+        r.edit.insert("b.EXE");
+        assert!(r.asking().is_some() && r.sure());
+        r.edit.insert("cute");
+        assert!(r.asking().is_none() && !r.sure());
+        r.edit.select_all();
+        r.edit.insert("b.");
+        assert!(!r.sure());
+        assert_eq!(r.asking().unwrap(), "Enter again drops .txt");
+        r.others = vec!["C:\\b.txt".into()];
+        assert!(r.sure());
+        // An ending that isn't shown isn't changed.
+        let mut r = Rename::shown_as("a.lnk".into(), "a.lnk".into(), "a", false);
+        r.edit.insert("v2.0");
+        assert!(r.sure());
     }
 
     #[test]

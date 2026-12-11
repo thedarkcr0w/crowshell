@@ -120,6 +120,7 @@ mod props;
 mod query;
 mod rename;
 mod rows;
+mod said;
 mod scroll;
 mod select;
 mod sendto;
@@ -498,6 +499,8 @@ struct Styles {
     tile: TextStyle,
     /// Names under the desktop's icons.
     desk: TextStyle,
+    /// What the desktop has to say.
+    said: TextStyle,
     /// The same while being changed: each line is placed on its own.
     desk_edit: TextStyle,
 }
@@ -608,8 +611,9 @@ struct Model {
     wall: Option<Image>,
     /// Desktop mode without Explorer: only the icons are drawn, over whatever wallpaper is below.
     over_wallpaper: bool,
-    /// Desktop mode: where the icons are.
+    /// Desktop mode: where the icons are, and whether none are shown.
     desk: desk::Desk,
+    icons_off: bool,
     /// Desktop mode: the icons or names are others than those kept for the next start.
     unkept: bool,
     /// Icons of the last time, those of them to look at again, and whether there are others.
@@ -698,6 +702,9 @@ impl Model {
         m.cwd = start;
         m.desktop = true;
         m.over_wallpaper = over_wallpaper;
+        let s = crow_config::Settings::load();
+        m.icons_off = !s.desktop_icons;
+        m.desk.auto = s.desktop_auto_arrange;
         m.mode = ViewMode::Medium;
         Ok(m)
     }
@@ -722,6 +729,7 @@ impl Model {
             desk: r
                 .text_style("Segoe UI", 12.0, N, Align::Center)?
                 .wrapped()?,
+            said: r.text_style(FONT, 12.5, N, Align::Leading)?.wrapped()?,
             desk_edit: r
                 .text_style("Segoe UI", 12.0, N, Align::Leading)?
                 .untrimmed()?,
@@ -790,6 +798,7 @@ impl Model {
             wall: None,
             over_wallpaper: false,
             desk: desk::Desk::new(),
+            icons_off: false,
             desk_area: Rect::new(0.0, 0.0, 0.0, 0.0),
             show_hidden: crow_config::Settings::load().files_show_hidden,
             pick: None,
@@ -1806,6 +1815,17 @@ impl Model {
         }
     }
 
+    /// Desktop mode: shows the icons or not, and keeps them lined up or not.
+    fn set_icons(&mut self, shown: bool, auto: bool) {
+        self.icons_off = !shown;
+        (self.selected, self.anchor, self.rename) = (None, None, None);
+        self.marked.clear();
+        self.refresh_view();
+        if auto != self.desk.auto {
+            self.change_desk(|desk, items| desk.set_auto(auto, items));
+        }
+    }
+
     /// Desktop mode: a change of the icons' places.
     fn change_desk(&mut self, f: impl FnOnce(&mut desk::Desk, &[&PathBuf])) {
         let shown = self.shown_paths();
@@ -1912,6 +1932,9 @@ impl Model {
             if self.descending {
                 view.reverse();
             }
+        }
+        if self.icons_off {
+            view.clear();
         }
         *self.view = view;
         self.lay_out();
@@ -3231,6 +3254,7 @@ impl Model {
             }
             shown.items.insert(key, (h.finish(), item.area));
         }
+        self.said_shown(&mut shown);
         shown
     }
 
@@ -3313,6 +3337,7 @@ impl Model {
             c.fill_rect(r, Color::rgba(0, 120, 215, 0.30));
             c.stroke_round_rect(r.inset(0.5, 0.5), 0.0, Color::rgba(80, 170, 255, 0.9), 1.0);
         }
+        self.draw_said(c, only);
     }
 
     /// Desktop mode: what is dragged would be dropped on an item.
@@ -3519,6 +3544,8 @@ struct App {
     layered: Option<LayeredParts>,
     /// What it shows.
     shown: desk::Shown,
+    /// What the desktop said last, and whether that something went wrong.
+    said: Option<(String, bool)>,
     tracking: bool,
     watch: Option<files::Watch>,
     watching: PathBuf,
@@ -3635,6 +3662,7 @@ impl App {
             caption,
             layered: None,
             shown: Default::default(),
+            said: None,
             tracking: false,
             again: None,
             activated: std::time::Instant::now(),
@@ -4255,6 +4283,13 @@ impl App {
         }
         self.read_archive(win);
         self.read_phone(win);
+        if self.model.icons_off {
+            // Of one that isn't seen the name isn't changed.
+            self.model.rename = None;
+        }
+        if self.model.desktop {
+            self.say(win);
+        }
         if let Some(p) = &self.model.pick
             && p.seen.as_deref() != self.model.selected_entry().map(|e| e.path.as_path())
         {
@@ -4590,9 +4625,13 @@ impl App {
         let entries = self.desk_menu.entries(
             &self.model.renderer,
             &ids,
-            self.model.desk.icon as i32,
-            crow_win32::clipboard::get_files(win).is_some(),
-            !self.model.undo.is_empty(),
+            &desk_menu::Now {
+                icon: self.model.desk.icon as i32,
+                icons: !self.model.icons_off,
+                auto: self.model.desk.auto,
+                can_paste: crow_win32::clipboard::get_files(win).is_some(),
+                can_undo: !self.model.undo.is_empty(),
+            },
         );
         let Some((w, _, mailbox)) = &self.menu else {
             return;
@@ -5079,6 +5118,9 @@ impl App {
     }
 
     fn resize_icons(&mut self, win: Win, size: i32) {
+        if self.model.icons_off {
+            return;
+        }
         self.model
             .change_desk(|desk, items| desk.resize(size, items));
         // Pictures of the new size.
@@ -5088,6 +5130,17 @@ impl App {
         self.model.desk.arrow = crow_win32::icon::shortcut_arrow(px)
             .and_then(|i| self.model.renderer.image_from_icon(&i).ok());
         win.invalidate();
+    }
+
+    /// The desktop's icons are to be shown, or not; to stay lined up, or not.
+    fn flip_icons(&mut self, shown: bool, auto: bool) {
+        let m = &mut self.model;
+        let mut s = crow_config::Settings::load();
+        (s.desktop_icons, s.desktop_auto_arrange) = (shown, auto);
+        if let Err(e) = s.save() {
+            m.note = Some((format!("Couldn't save the choice: {e}"), true));
+        }
+        m.set_icons(shown, auto);
     }
 
     /// Lines the desktop's icons up in an order.
@@ -5407,7 +5460,10 @@ impl App {
             _ if k == VK_DOWN.0 => e.end(shift),
             _ if k == VK_TAB.0 && !ctrl => return self.rename_next(win, shift),
             _ if k == VK_RETURN.0 => return self.commit_rename(win),
-            _ if k == VK_ESCAPE.0 => return self.end_rename(win, false),
+            _ if k == VK_ESCAPE.0 => {
+                self.end_rename(win, false);
+                return;
+            }
             _ if k == VK_LEFT.0 && ctrl => e.word_left(shift),
             _ if k == VK_RIGHT.0 && ctrl => e.word_right(shift),
             _ if k == VK_LEFT.0 => e.left(shift),
@@ -5912,6 +5968,14 @@ impl App {
             desk_menu::LARGE => self.resize_icons(win, 96),
             desk_menu::MEDIUM => self.resize_icons(win, 48),
             desk_menu::SMALL => self.resize_icons(win, 32),
+            desk_menu::AUTO => {
+                let m = &self.model;
+                self.flip_icons(!m.icons_off, !m.desk.auto);
+            }
+            desk_menu::ICONS => {
+                let m = &self.model;
+                self.flip_icons(m.icons_off, m.desk.auto);
+            }
             desk_menu::BY_NAME => self.sort_icons(Sort::Name),
             desk_menu::BY_SIZE => self.sort_icons(Sort::Size),
             desk_menu::BY_TYPE => self.sort_icons(Sort::Type),
@@ -6053,6 +6117,11 @@ impl WindowHandler for App {
                 }
                 // The rest once there is something to see.
                 win.set_timer(TIMER_SETTLE, 1000);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == said::TIMER => {
+                win.kill_timer(said::TIMER);
+                self.said_enough(win);
                 Some(0)
             }
             WM_TIMER if m.wparam == TIMER_PUT_AWAY => {
@@ -6230,6 +6299,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_RBUTTONDOWN => {
+                if self.model.desktop {
+                    self.said_enough(win);
+                }
                 let (x, y) = m.point();
                 let (dx, dy) = Self::point(win, &m);
                 let hit = self.model.hit(Self::size(win), dx, dy);
@@ -6240,6 +6312,9 @@ impl WindowHandler for App {
                 None
             }
             WM_LBUTTONDOWN => {
+                if self.model.desktop {
+                    self.said_enough(win);
+                }
                 let (x, y) = m.point();
                 let (dx, dy) = Self::point(win, &m);
                 if let Some(frame) = self.model.rename_frame() {
@@ -6252,8 +6327,8 @@ impl WindowHandler for App {
                     }
                     // Elsewhere on the desktop: the name typed is taken, and the click does
                     // what it always does.
-                    if self.model.desktop {
-                        self.end_rename(win, true);
+                    if self.model.desktop && !self.end_rename(win, true) {
+                        return Some(0);
                     }
                 }
                 let hit = self.model.hit(Self::size(win), dx, dy);
@@ -6430,7 +6505,9 @@ impl WindowHandler for App {
                     if frame.contains(x, y) {
                         return Some(0);
                     }
-                    self.end_rename(win, true);
+                    if !self.end_rename(win, true) {
+                        return Some(0);
+                    }
                 }
                 match self.model.hit(size, x, y) {
                     Some(Hit::Nav(nav @ (Nav::Back | Nav::Forward))) => self.show_past(win, nav),
@@ -6748,8 +6825,9 @@ impl WindowHandler for App {
                 }
                 // A click anywhere ends an in-place rename with the name typed, as in Explorer
                 // (on the desktop, pressing the button did).
-                if self.model.rename.is_some() && !self.model.desktop {
-                    self.end_rename(win, true);
+                if self.model.rename.is_some() && !self.model.desktop && !self.end_rename(win, true)
+                {
+                    return Some(0);
                 }
                 if let (Some(p), Some(Hit::Row(_) | Hit::PathField)) = (&mut self.model.pick, hit) {
                     p.typing =
@@ -6915,7 +6993,9 @@ impl WindowHandler for App {
                         win.invalidate();
                         return Some(0);
                     }
-                    self.end_rename(win, true);
+                    if !self.end_rename(win, true) {
+                        return Some(0);
+                    }
                 }
                 if let Some(Hit::Analyze(h)) = self.model.hit(Self::size(win), x, y) {
                     let target = self.model.analysis.as_mut().and_then(|a| {
@@ -7543,10 +7623,19 @@ fn snapshot_desk_menu(path: &str) -> crow_win32::Result<()> {
         personalize: MI_PERSONALIZE,
         gadgets: MI_GADGETS,
     };
-    let entries = m.entries(&r, &ids, 48, true, false);
+    let now = desk_menu::Now {
+        icon: 48,
+        icons: true,
+        auto: false,
+        can_paste: true,
+        can_undo: false,
+    };
+    let entries = m.entries(&r, &ids, &now);
+    // CROWSHELL_SNAPSHOT_OPEN=View: this submenu.
+    let wanted = std::env::var("CROWSHELL_SNAPSHOT_OPEN").unwrap_or("Ghost Mode".into());
     let open = entries
         .iter()
-        .rposition(|e| matches!(e, menu::Entry::Sub { label, .. } if label == "Ghost Mode"))
+        .rposition(|e| matches!(e, menu::Entry::Sub { label, .. } if *label == wanted))
         .or_else(|| {
             entries
                 .iter()
@@ -7607,8 +7696,14 @@ fn snapshot_desktop(path: &str) -> crow_win32::Result<()> {
             if let Ok(t) = std::env::var("CROWSHELL_SNAPSHOT_RENAME_TEXT") {
                 r.edit.insert(&t);
             }
+            // Enter was pressed.
+            r.sure();
             m.rename = Some(r);
         }
+    }
+    // CROWSHELL_SNAPSHOT_NOTE: what went wrong with item 1.
+    if let Ok(t) = std::env::var("CROWSHELL_SNAPSHOT_NOTE") {
+        m.note = Some((t, true));
     }
     let (pw, ph) = (mm.width() as u32, mm.height() as u32);
     m.renderer.snapshot(pw, ph, d, path, |c| m.draw(c))?;
@@ -7968,7 +8063,13 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         }
         if let Some(p) = m.path_at(5).cloned() {
             let name = fileops::file_name(&p);
-            m.rename = Some(rename::Rename::new(p, name));
+            let mut r = rename::Rename::new(p, name);
+            // CROWSHELL_SNAPSHOT_RENAME_TEXT: that was typed, and Enter.
+            if let Ok(t) = std::env::var("CROWSHELL_SNAPSHOT_RENAME_TEXT") {
+                r.edit.insert(&t);
+                r.sure();
+            }
+            m.rename = Some(r);
         }
         // A drag from elsewhere over the first folder.
         m.drop_hover = m.path_at(0).cloned();

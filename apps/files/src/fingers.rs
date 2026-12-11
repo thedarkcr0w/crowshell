@@ -393,3 +393,49 @@ fn a_folder_is_not_read_again_for_nothing() {
     });
     h.end();
 }
+
+#[test]
+fn another_ending_takes_enter_twice() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("ending", &["a.txt", "b.txt", "c.x/"]);
+    let there = |h: &Hands, name: &str, yes: bool| {
+        let p = h.dir.join(name);
+        let name = name.to_string();
+        h.look(move |_, _| assert_eq!(p.exists(), yes, "{name}"));
+    };
+    let retype = |h: &Hands, text: &'static str| {
+        h.key(0x71);
+        h.look(move |app, _| {
+            let r = app.model.rename.as_mut().unwrap();
+            r.edit.select_all();
+            r.edit.insert(text);
+        });
+    };
+    h.click(row(1));
+    retype(&h, "a.exe");
+    h.key(VK_RETURN.0);
+    there(&h, "a.txt", true);
+    h.look(|app, _| assert!(app.model.rename.as_ref().unwrap().asking().is_some()));
+    h.key(VK_RETURN.0);
+    there(&h, "a.exe", true);
+    h.look(|app, _| assert!(app.model.rename.is_none()));
+    // A click elsewhere asks, too, and does nothing else; the next one is no yes.
+    retype(&h, "a.txt");
+    h.click(row(2));
+    h.look(|app, _| {
+        assert!(app.model.rename.as_ref().unwrap().asking().is_some());
+        assert_eq!(chosen(app), ["a.exe"]);
+    });
+    h.click(row(2));
+    h.look(|app, _| {
+        assert!(app.model.rename.is_none());
+        assert_eq!(chosen(app), ["b.txt"]);
+    });
+    there(&h, "a.exe", true);
+    // Folders have no endings.
+    h.click(row(0));
+    retype(&h, "c.y");
+    h.key(VK_RETURN.0);
+    there(&h, "c.y", true);
+    h.end();
+}

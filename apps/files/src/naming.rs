@@ -102,9 +102,15 @@ fn same(a: &Path, b: &Path) -> bool {
 }
 
 impl App {
-    /// Ends an in-place rename; `commit` renames, otherwise the old name stays.
-    pub(crate) fn end_rename(&mut self, win: Win, commit: bool) {
-        self.try_rename(win, commit);
+    /// Ends an in-place rename; `commit` renames, otherwise the old name stays. False when it
+    /// goes on: the file would get another ending, and that is asked first. (Only Enter says
+    /// yes to that.)
+    pub(crate) fn end_rename(&mut self, win: Win, commit: bool) -> bool {
+        let asking = |r: &rename::Rename| r.asking().is_some();
+        let asked = self.model.rename.as_ref().is_some_and(asking);
+        let left = self.try_rename(win, commit && !asked);
+        self.model.rename = left.filter(asking);
+        self.model.rename.is_none()
     }
 
     /// Enter: a name that can't be isn't lost, it can be put right.
@@ -130,7 +136,7 @@ impl App {
 
     /// What is given back is a name that couldn't be.
     fn try_rename(&mut self, win: Win, commit: bool) -> Option<rename::Rename> {
-        let edited = self.model.rename.take()?;
+        let mut edited = self.model.rename.take()?;
         if std::mem::take(&mut self.selecting_text) {
             win.release_capture();
         }
@@ -161,6 +167,9 @@ impl App {
         if let Some(why) = fileops::bad_name(&name) {
             self.model.note = Some((why.into(), true));
             return Some(edited).filter(|r| !r.name().is_empty());
+        }
+        if !dir && !edited.sure() {
+            return Some(edited);
         }
         // As Windows does.
         name.truncate(name.trim_end_matches([' ', '.']).len());
