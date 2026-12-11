@@ -356,7 +356,7 @@ impl OpenWith {
 }
 
 /// Opens a file with the program (or packaged app) that has this id.
-fn open(file: &Path, id: &str) -> crow_win32::Result<()> {
+pub(crate) fn open(file: &Path, id: &str) -> crow_win32::Result<()> {
     let target = file.to_string_lossy();
     handlers::open(&target, id).or_else(|e| match Path::new(id).is_file() {
         true => crow_win32::shell::run(id, &format!("\"{target}\"")),

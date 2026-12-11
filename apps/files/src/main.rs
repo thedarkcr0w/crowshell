@@ -104,6 +104,7 @@ mod goto;
 mod groups;
 mod held;
 mod import;
+mod item_menu;
 mod keys;
 mod listing;
 mod measure;
@@ -207,13 +208,19 @@ const LINK: u32 = WM_APP + 24;
 /// The Recycle Bin or Recent was read.
 const PLACE_READY: u32 = WM_APP + 25;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+
+/// Says what went wrong on a worker, in the window [`EJECTED`] is posted to next.
+fn say_later(e: String) {
+    if let Ok(mut n) = EJECTED_NOTE.lock() {
+        *n = Some((e, true));
+    }
+}
 /// Sent to every window when devices come and go.
 /// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
 const WM_DEVICECHANGE: u32 = 0x0219;
 /// What it is about (wparam): a drive or such is there, is gone, or something changed.
 const DEVICES: [usize; 3] = [0x8000, 0x8004, 0x0007];
 /// Menu ids from this one up are shell menu commands (by index).
-const MI_SHELL: usize = 1000;
 /// How far the mouse moves with the button down before a drag starts, in pixels at 96 DPI
 /// (Windows' default `SM_CXDRAG` is 4).
 const DRAG_START_DIPS: f32 = 5.0;
@@ -3593,9 +3600,8 @@ struct App {
     archive_rx: Option<std::sync::mpsc::Receiver<Result<archive::Index, (PathBuf, String)>>>,
     /// Where the last context menu opened (screen pixels).
     menu_at: (i32, i32),
-    /// "More options": the paths and the shell commands being read or shown.
-    shell_menu: Option<(Vec<PathBuf>, Vec<crow_win32::shellmenu::Item>)>,
-    shell_rx: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<crow_win32::shellmenu::Item>)>>,
+    /// What Windows and apps have in the menu of files.
+    item_menu: item_menu::ItemMenu,
 }
 
 /// A window shows all this (or is about to), which can wait for what takes a moment.
@@ -3686,8 +3692,7 @@ impl App {
             templates_rx: None,
             beside: Vec::new(),
             sent: std::sync::mpsc::channel(),
-            shell_menu: None,
-            shell_rx: None,
+            item_menu: Default::default(),
         }
     }
 
@@ -4648,6 +4653,26 @@ impl App {
         let in_bin = self.model.in_recycle_bin();
         let in_recent = self.model.in_recent();
         let archive = self.model.archive_shown().map(Path::to_path_buf);
+        // What Windows and apps have for it, in the menu at once.
+        let plain = !in_bin && !in_recent && archive.is_none() && !self.model.on_phone();
+        let mut shell = Vec::new();
+        let (mut open_with, mut late) = (None, false);
+        if let Some(p) = target.as_ref().filter(|p| plain && !desk::is_special(p)) {
+            let items = self.model.selection();
+            let items = match items.contains(p) {
+                true => items,
+                false => vec![p.clone()],
+            };
+            let desktop = self.model.desktop;
+            match self.item_menu.read(win, SHELL_MENU_READY, items, desktop) {
+                Some(read) => {
+                    let r = &self.model.renderer;
+                    self.item_menu.add(r, read, &mut shell);
+                    open_with = self.item_menu.open_with(r, MI_OPEN_WITH);
+                }
+                None => late = true,
+            }
+        }
         let entries = match &target {
             t if let Some(file) = &archive => self.archive_menu(win, file, t.as_deref()),
             t if self.model.on_phone() => self.phone_menu(win, t.as_deref()),
@@ -4713,7 +4738,9 @@ impl App {
                     } else if is_dir {
                         item(MI_PIN, '\u{E718}', "Pin to sidebar", false)
                     } else {
-                        item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false)
+                        open_with
+                            .take()
+                            .unwrap_or_else(|| item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false))
                     },
                     item(MI_TERMINAL, '\u{E756}', "Open in Terminal", false),
                     Separator,
@@ -4733,10 +4760,18 @@ impl App {
                     },
                     item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
                     item(MI_PROPERTIES, '\u{E946}', "Properties", false),
-                    item(MI_MORE, '\u{E712}', "More options", false),
                     Separator,
                     item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
                 ];
+                let at = |v: &[menu::Entry], want: usize| {
+                    v.iter()
+                        .position(|e| matches!(e, menu::Entry::Item { id, .. } if *id == want))
+                };
+                if late {
+                    // What came too late for this menu.
+                    let props = at(&v, MI_PROPERTIES).map_or(v.len(), |i| i + 1);
+                    v.insert(props, item(MI_MORE, '\u{E712}', "More options", false));
+                }
                 let copied = v.iter().position(|e| {
                     matches!(
                         e,
@@ -4803,9 +4838,12 @@ impl App {
                     );
                 }
                 if preview::prints(p) {
-                    let at = v.len() - 5;
-                    v.insert(at, item(MI_PRINT, '\u{E749}', "Print", false));
+                    let path = at(&v, MI_COPY_PATH).unwrap_or(v.len());
+                    v.insert(path, item(MI_PRINT, '\u{E749}', "Print", false));
                 }
+                // Before Cut and the line above it.
+                let cut = at(&v, MI_CUT).map_or(v.len(), |i| i.saturating_sub(1));
+                v.splice(cut..cut, std::mem::take(&mut shell));
                 v
             }
             None => vec![
@@ -5168,76 +5206,20 @@ impl App {
         win.invalidate();
     }
 
-    /// Reads the shell's menu for `items` on a worker; [`SHELL_MENU_READY`] shows it.
-    fn read_shell_menu(&mut self, win: Win, items: Vec<PathBuf>) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.shell_rx = Some(rx);
-        self.model.note = Some(("Reading the menu…".into(), false));
-        win.invalidate();
-        let _ = std::thread::Builder::new()
-            .name("files-shell-menu".into())
-            .spawn(move || {
-                let _com = crow_win32::com::init_sta();
-                let found = crow_win32::shellmenu::items(&items).unwrap_or_default();
-                let _ = tx.send((items, found));
-                win.post(SHELL_MENU_READY, 0, 0);
-            });
-    }
-
-    /// Shows the shell commands read for "More options".
-    fn show_shell_menu(&mut self, win: Win) {
-        let Some((paths, items)) = self.shell_rx.as_ref().and_then(|r| r.try_recv().ok()) else {
+    /// "More options": what Windows and apps have, which came too late for the menu.
+    fn show_more(&mut self, win: Win) {
+        let Some(entries) = self.item_menu.late(&self.model.renderer, MI_OPEN_WITH) else {
+            self.model.note = Some(("Reading the menu…".into(), false));
+            win.invalidate();
             return;
         };
-        self.shell_rx = None;
         self.model.note = None;
         win.invalidate();
-        if items.is_empty() {
+        if entries.is_empty() {
             self.model.note = Some(("No more options for this item".into(), false));
             return;
         }
-        let Some((w, _, mailbox)) = &self.menu else {
-            return;
-        };
-        let entries = items
-            .iter()
-            .enumerate()
-            .map(|(i, it)| menu::Entry::Item {
-                id: MI_SHELL + i,
-                glyph: '\u{E8A7}',
-                label: it.label.clone(),
-                danger: false,
-            })
-            .collect();
-        *mailbox.borrow_mut() = Some(menu::Request {
-            entries,
-            at: self.menu_at,
-            placement: menu::Placement::AtCursor,
-            reply_to: win,
-        });
-        self.shell_menu = Some((paths, items));
-        w.win().post(menu::SHOW, 0, 0);
-    }
-
-    /// Runs a shell command on a worker (handlers may open their own windows).
-    fn run_shell_command(&mut self, win: Win, index: usize) {
-        let Some((paths, items)) = self.shell_menu.take() else {
-            return;
-        };
-        let Some(item) = items.get(index).cloned() else {
-            return;
-        };
-        let owner = win.hwnd();
-        let _ = std::thread::Builder::new()
-            .name("files-shell-command".into())
-            .spawn(move || {
-                let _com = crow_win32::com::init_sta();
-                if let Err(e) = crow_win32::shellmenu::invoke(Some(owner), &paths, item.id) {
-                    eprintln!("{}: {e}", item.label);
-                }
-                // Whatever it did to the folder, show it.
-                win.post(FOLDER_CHANGED, 0, 0);
-            });
+        self.show_menu(win, entries, self.menu_at, menu::Placement::AtCursor);
     }
 
     /// Removes entries from Recent by deleting their shortcuts (the files stay).
@@ -5675,8 +5657,14 @@ impl App {
             self.desk_menu.start(win, DESK_MENU);
             return;
         }
-        if id >= MI_SHELL {
-            self.run_shell_command(win, id - MI_SHELL);
+        if self.item_menu.run(win.hwnd(), id, move |e| {
+            if let Some(e) = e {
+                say_later(e);
+                win.post(EJECTED, 0, 0);
+            }
+            // Whatever it did to the folder, show it.
+            win.post(FOLDER_CHANGED, 0, 0);
+        }) {
             return;
         }
         if self.on_view_pick(win, id) || self.on_send_pick(win, id) {
@@ -5694,7 +5682,6 @@ impl App {
             }
             return;
         }
-        self.shell_menu = None;
         self.landing = None;
         let target = self.menu_target.take();
         if self.model.desktop && target.is_none() {
@@ -5863,15 +5850,7 @@ impl App {
                 self.model.new_text_document();
                 self.land_selected();
             }
-            MI_MORE => {
-                let items = self.model.selection();
-                let items = if items.contains(&path) {
-                    items
-                } else {
-                    vec![path]
-                };
-                self.read_shell_menu(win, items);
-            }
+            MI_MORE => self.show_more(win),
             MI_LOCATION => {
                 if let Some(dir) = path.parent().map(Path::to_path_buf) {
                     self.navigate(win, |m| m.reveal(dir, &path));
@@ -6290,7 +6269,9 @@ impl WindowHandler for App {
                 Some(0)
             }
             SHELL_MENU_READY => {
-                self.show_shell_menu(win);
+                if self.item_menu.arrived() {
+                    self.show_more(win);
+                }
                 Some(0)
             }
             DRAG_DONE => {
@@ -7599,6 +7580,7 @@ fn main() -> ExitCode {
         Some("--pick") => run_pick(&args[1..]),
         Some("--open-with") => openwith::run(&args[1..]),
         Some("--snapshot-open-with") => openwith::snapshot(&args[1..]),
+        Some("--snapshot-item-menu") if args.len() > 2 => item_menu::snapshot(&args[1], &args[2..]),
         Some("--properties") => props::run(&args[1..]),
         Some("--snapshot-properties") => props::snapshot(&args[1..]),
         // A disk image becomes a drive, which opens.

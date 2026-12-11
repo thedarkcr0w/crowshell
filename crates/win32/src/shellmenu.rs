@@ -288,7 +288,84 @@ pub fn items(paths: &[std::path::PathBuf]) -> crate::Result<Vec<Item>> {
 pub fn background() -> crate::Result<Vec<Node>> {
     let built = build_background()?;
     let menu2: Option<IContextMenu2> = built.menu.cast().ok();
-    Ok(read_nodes(&built.menu, menu2.as_ref(), built.hmenu, 0))
+    let shown = Shown::background();
+    Ok(read_nodes(
+        &built.menu,
+        menu2.as_ref(),
+        built.hmenu,
+        0,
+        &shown,
+    ))
+}
+
+/// What the shell's menu for files or folders (in one folder) has, as Explorer shows it:
+/// submenus and pictures included, Explorer's own commands for folders left out. Like
+/// [`items`], on a worker thread with a COM apartment.
+pub fn tree(paths: &[std::path::PathBuf]) -> crate::Result<Vec<Node>> {
+    let built = build(paths)?;
+    let menu2: Option<IContextMenu2> = built.menu.cast().ok();
+    let shown = Shown::of(paths);
+    Ok(read_nodes(
+        &built.menu,
+        menu2.as_ref(),
+        built.hmenu,
+        0,
+        &shown,
+    ))
+}
+
+/// Runs command `id` of [`tree`] for the same paths. Handlers may show their own windows,
+/// owned by `owner`.
+pub fn invoke_tree(
+    owner: Option<crate::Hwnd>,
+    paths: &[std::path::PathBuf],
+    id: u32,
+) -> crate::Result<()> {
+    let built = build(paths)?;
+    let menu2: Option<IContextMenu2> = built.menu.cast().ok();
+    // Submenus are filled when read, so the ids exist again.
+    read_nodes(
+        &built.menu,
+        menu2.as_ref(),
+        built.hmenu,
+        0,
+        &Shown::of(paths),
+    );
+    run(&built, owner, id)
+}
+
+/// What a menu is for: where submenus kept in the registry are, and whether Explorer's
+/// commands for folders are left out.
+struct Shown {
+    bases: Vec<String>,
+    folders: bool,
+}
+
+impl Shown {
+    fn background() -> Self {
+        let bases = [r"DesktopBackground\shell", r"Directory\Background\shell"];
+        Self {
+            bases: bases.map(String::from).to_vec(),
+            folders: false,
+        }
+    }
+
+    fn of(paths: &[std::path::PathBuf]) -> Self {
+        let folders = paths
+            .iter()
+            .any(|p| p.is_dir() || crate::shell::opens_in_files(&p.to_string_lossy()));
+        let mut bases: Vec<String> = match folders {
+            true => vec![r"Directory\shell".into(), r"Folder\shell".into()],
+            false => vec![r"*\shell".into()],
+        };
+        bases.push(r"AllFilesystemObjects\shell".into());
+        let ext = paths.first().and_then(|p| p.extension());
+        if let Some(e) = ext.filter(|_| !folders) {
+            let e = e.to_string_lossy();
+            bases.push(format!(r"SystemFileAssociations\.{e}\shell"));
+        }
+        Self { bases, folders }
+    }
 }
 
 /// Runs command `id` of [`background`].
@@ -296,7 +373,13 @@ pub fn invoke_background(owner: Option<crate::Hwnd>, id: u32) -> crate::Result<(
     let built = build_background()?;
     let menu2: Option<IContextMenu2> = built.menu.cast().ok();
     // Submenus are filled when read, so the ids exist again.
-    read_nodes(&built.menu, menu2.as_ref(), built.hmenu, 0);
+    read_nodes(
+        &built.menu,
+        menu2.as_ref(),
+        built.hmenu,
+        0,
+        &Shown::background(),
+    );
     run(&built, owner, id)
 }
 
@@ -332,6 +415,7 @@ fn read_nodes(
     menu2: Option<&IContextMenu2>,
     hmenu: HMENU,
     depth: u32,
+    shown: &Shown,
 ) -> Vec<Node> {
     use windows::Win32::UI::WindowsAndMessaging::{MFS_CHECKED, MIIM_BITMAP};
     let mut out: Vec<Node> = Vec::new();
@@ -385,10 +469,10 @@ fn read_nodes(
                     )
                 };
             }
-            node.sub = read_nodes(menu, menu2, mii.hSubMenu, depth + 1);
+            node.sub = read_nodes(menu, menu2, mii.hSubMenu, depth + 1, shown);
             if node.sub.is_empty() {
                 // Submenus made of registry keys are filled only for a menu on screen.
-                node.sub = cascade(&node.label);
+                node.sub = cascade(&node.label, &shown.bases);
             }
             if node.sub.is_empty() {
                 continue;
@@ -396,6 +480,10 @@ fn read_nodes(
         } else if (FIRST..=LAST).contains(&mii.wID) {
             node.id = mii.wID;
             node.verb = verb_of(menu, mii.wID);
+            // Those would start Explorer.
+            if shown.folders && EXPLORERS.contains(&node.verb.as_str()) {
+                continue;
+            }
         } else {
             continue;
         }
@@ -407,12 +495,12 @@ fn read_nodes(
     out
 }
 
-/// The submenu of a desktop verb that keeps it in the registry (`SubCommands` empty, entries
+/// The submenu of a verb that keeps it in the registry (`SubCommands` empty, entries
 /// under `Shell`), found by its label.
 /// <https://learn.microsoft.com/en-us/windows/win32/shell/how-to-create-cascading-menus-with-the-subcommands-registry-entry>
-fn cascade(label: &str) -> Vec<Node> {
+fn cascade(label: &str, bases: &[String]) -> Vec<Node> {
     use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
-    for base in [r"DesktopBackground\shell", r"Directory\Background\shell"] {
+    for base in bases {
         for k in crate::installed::subkeys(HKEY_CLASSES_ROOT, base) {
             let path = format!(r"{base}\{k}");
             if Verb::read(&path, &k).label == label {

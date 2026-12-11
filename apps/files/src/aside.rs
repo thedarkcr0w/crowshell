@@ -31,6 +31,9 @@ const PATIENCE: Duration = Duration::from_secs(30);
 // What is asked.
 const PICTURE: u32 = 1;
 const MENU: u32 = 2;
+const ITEMS: u32 = 3;
+/// More files than a menu is asked for at once.
+const MAX_PATHS: u32 = 10_000;
 
 /// More than any of them is: the other side is not ours.
 const MAX_TEXT: u32 = 1 << 20;
@@ -153,6 +156,32 @@ impl Aside {
         }
     }
 
+    /// The shell's menu of files and the programs that open them ([`crate::item_menu::read`]),
+    /// read by `here` where no process can be started.
+    pub fn items(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        here: impl FnOnce(&[std::path::PathBuf]) -> (Vec<Node>, Vec<Node>),
+    ) -> (Vec<Node>, Vec<Node>) {
+        let asked = self.ask(
+            |to| {
+                put(to, ITEMS)?;
+                put(to, paths.len() as u32)?;
+                paths
+                    .iter()
+                    .try_for_each(|p| put_text(to, &p.to_string_lossy()))
+            },
+            |from| Ok((nodes(from, 0)?, nodes(from, 0)?)),
+        );
+        match asked {
+            Ok(menu) => menu.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("the shell's process not started: {e}");
+                here(paths)
+            }
+        }
+    }
+
     /// Nothing more is asked for now.
     pub fn end(&mut self) {
         self.0 = None;
@@ -176,6 +205,18 @@ pub fn help() -> io::Result<()> {
                 put_text(&mut to, &name.unwrap_or_default())?;
             }
             Ok(MENU) => put_nodes(&mut to, &crate::desk_menu::read())?,
+            Ok(ITEMS) => {
+                let n = number(&mut from)?;
+                if n > MAX_PATHS {
+                    return Err(bad());
+                }
+                let paths = (0..n)
+                    .map(|_| text(&mut from).map(std::path::PathBuf::from))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let (menu, apps) = crate::item_menu::read(&paths);
+                put_nodes(&mut to, &menu)?;
+                put_nodes(&mut to, &apps)?;
+            }
             Ok(_) => return Err(bad()),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
