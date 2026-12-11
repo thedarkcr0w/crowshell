@@ -740,6 +740,13 @@ impl MousePage {
 }
 
 impl Page for MousePage {
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        let rows = || self.input.place(self.below(area), title);
+        self.devices
+            .place(area, title)
+            .or_else(|| (!self.is_open()).then(rows).flatten())
+    }
+
     fn window(&mut self, win: Win) {
         self.devices.window(win);
     }

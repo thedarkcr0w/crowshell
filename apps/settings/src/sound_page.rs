@@ -512,6 +512,10 @@ enum RowIcon<'a> {
 }
 
 impl Page for SoundPage {
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        self.more.place(self.below(area), title)
+    }
+
     fn refresh(&mut self) {
         self.read();
         self.more.refresh();

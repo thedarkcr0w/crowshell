@@ -1437,6 +1437,10 @@ fn demo_fans() -> Seen {
 }
 
 impl Page for FansPage {
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        self.list.place(area, title)
+    }
+
     fn refresh(&mut self) {
         Page::refresh(&mut self.list);
     }

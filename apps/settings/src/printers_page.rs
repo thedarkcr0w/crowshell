@@ -1137,6 +1137,10 @@ impl DevicesPage {
 }
 
 impl Page for DevicesPage {
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        self.below.place(self.places(area).below, title)
+    }
+
     fn refresh(&mut self) {
         self.it.borrow_mut().refresh();
         self.reload();

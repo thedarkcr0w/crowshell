@@ -902,6 +902,11 @@ fn table_hit(id: usize) -> Option<table::Hit> {
 }
 
 impl Page for FirewallPage {
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        let rows = self.table.borrow().is_none();
+        rows.then(|| self.list.place(area, title)).flatten()
+    }
+
     fn refresh(&mut self) {
         Page::refresh(&mut self.list);
         self.look();

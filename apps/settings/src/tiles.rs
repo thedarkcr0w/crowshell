@@ -122,6 +122,10 @@ impl<S: Tiled> TiledPage<S> {
 }
 
 impl<S: Tiled> Page for TiledPage<S> {
+    fn place(&self, area: Rect, title: &str) -> Option<Rect> {
+        self.list.place(self.below(area), title)
+    }
+
     fn refresh(&mut self) {
         self.list.refresh();
         self.look();
