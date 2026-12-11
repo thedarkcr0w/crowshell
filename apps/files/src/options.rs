@@ -133,6 +133,8 @@ pub struct Options {
     pub colored: bool,
     /// Each folder remembers its own view and order.
     pub own_views: bool,
+    /// Shortcuts have Windows' small arrow in lists.
+    pub arrows: bool,
     /// The preview pane is open.
     pub preview: bool,
     /// Columns of other widths than they begin with.
@@ -158,6 +160,7 @@ impl Default for Options {
             hide_empty: false,
             colored: false,
             own_views: false,
+            arrows: false,
             preview: false,
             widths: Vec::new(),
         }
@@ -165,7 +168,7 @@ impl Default for Options {
 }
 
 /// The switches: what each says, and more about it.
-pub const SWITCHES: [(&str, &str); 13] = [
+pub const SWITCHES: [(&str, &str); 14] = [
     (
         "Folders first",
         "Folders come before files, however they are sorted.",
@@ -215,6 +218,10 @@ pub const SWITCHES: [(&str, &str); 13] = [
         "Every folder keeps its view",
         "Downloads by date, Pictures as large icons: as each was left, the next time too.",
     ),
+    (
+        "Arrow on shortcuts",
+        "The small arrow that Windows draws on their icons.",
+    ),
 ];
 
 impl Options {
@@ -233,6 +240,7 @@ impl Options {
             10 => &mut self.hide_empty,
             11 => &mut self.colored,
             12 => &mut self.own_views,
+            13 => &mut self.arrows,
             _ => return None,
         })
     }
@@ -264,6 +272,9 @@ impl Options {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        if cfg!(test) {
+            return Ok(()); // the user's stay as they are
+        }
         let f = Self::file().ok_or_else(|| std::io::Error::other("no folder for it"))?;
         if let Some(dir) = f.parent() {
             std::fs::create_dir_all(dir)?;

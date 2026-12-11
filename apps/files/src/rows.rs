@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use crow_render::{Canvas, Image, Rect};
 use crow_theme::window::{BORDER, CARD, CARD_HOVER, SELECTED};
 use crow_theme::{ACCENT, FAINT, MUTED, RED, TEXT};
+use crow_win32::dpi;
 
 use crate::listing::{self, Entry, Sort};
 use crate::options::{Group, ViewMode};
@@ -17,6 +18,8 @@ use crate::{COLS_H, COLS_Y, Hit, ICON, Model, TILE_GAP, icon_key, utf16};
 const HEAD: f32 = 38.0;
 /// Room for the boxes to tick.
 const BOX: f32 = 26.0;
+/// The icon that has the arrow of shortcuts in its corner is at most this big.
+const ARROW: f32 = 72.0;
 /// The name's column is at least this wide.
 const NAME_W: f32 = 220.0;
 
@@ -342,6 +345,7 @@ impl Model {
                 } else {
                     self.draw_grid(c, size);
                 }
+                self.draw_asked(c, t);
             });
         }
         self.draw_band(c, size);
@@ -430,7 +434,8 @@ impl Model {
         if picture {
             let path = e.path.to_string_lossy();
             if let Some(Some(img)) = self.thumbs.get(path.as_ref()) {
-                return picture_in(c, img, r, faded);
+                picture_in(c, img, r, faded);
+                return self.draw_arrow(c, e, r);
             }
         }
         match self.icons.get(&icon_key(e)) {
@@ -439,12 +444,41 @@ impl Model {
                 let s = if r.w > 64.0 { 48.0 } else { r.w };
                 let at = Rect::new(r.x + (r.w - s) / 2.0, r.y + (r.h - s) / 2.0, s, s);
                 c.image(img, at, faded);
+                self.draw_arrow(c, e, at);
             }
             _ => {
                 let g = if e.is_dir { "\u{E8B7}" } else { "\u{E7C3}" };
                 c.text(&utf16(g), &self.st.glyph, r, MUTED);
             }
         }
+    }
+
+    /// The arrow on a shortcut's icon, where that is wanted.
+    fn draw_arrow(&self, c: &mut Canvas<'_>, e: &Entry, r: Rect) {
+        if let (true, Some(img)) = (self.options.arrows, &self.arrow.1)
+            && matches!(e.ext().as_str(), "lnk" | "url")
+        {
+            // It doesn't grow with the biggest pictures.
+            let s = r.w.min(ARROW);
+            let at = Rect::new(r.x, r.bottom() - s, s, s);
+            c.photo(img, at, self.faded(e), false);
+        }
+    }
+
+    /// Reads the arrow of shortcuts, for icons as big as they are in this view.
+    pub(crate) fn ensure_arrow(&mut self, d: u32) {
+        let dips = if self.mode.pictures() {
+            self.mode.thumb()
+        } else {
+            ICON
+        };
+        let px = dpi::to_px(dips.min(ARROW), d).max(16) as u32;
+        if !self.options.arrows || self.arrow.0 == px {
+            return;
+        }
+        let icon = crow_win32::icon::shortcut_arrow(px);
+        let img = icon.and_then(|i| self.renderer.image_from_icon(&i).ok());
+        self.arrow = (px, img);
     }
 
     /// The name of an item, or the box it is being changed in.

@@ -91,6 +91,8 @@ pub struct Desk {
     /// A box being drawn with the mouse around icons: its corners, and what was selected
     /// before.
     pub band: Option<Band>,
+    /// The icons stay lined up (Windows' "Auto arrange icons").
+    pub auto: bool,
     /// DIPs per pixel.
     scale: f32,
 }
@@ -208,6 +210,7 @@ impl Desk {
             heights: RefCell::default(),
             arrow: None,
             band: None,
+            auto: false,
             scale: 1.0,
         }
     }
@@ -267,6 +270,9 @@ impl Desk {
 
     /// Keeps the places of the icons.
     fn save(&self, items: &[&PathBuf]) {
+        if items.is_empty() {
+            return; // there is nothing to know about, or they aren't shown
+        }
         let kept = Kept {
             icon: self.icon as i32,
             items: items
@@ -284,6 +290,20 @@ impl Desk {
 
     /// Works out where every item is: where it was, or the first free place.
     pub fn arrange(&mut self, items: &[&PathBuf]) {
+        if self.auto {
+            let place = |i: usize| self.places.get(&key(items[i])).copied();
+            let all = (0..items.len()).map(place).collect::<Vec<_>>();
+            self.line(self.in_order(&all));
+            // (Those of a display that is gone keep the places they have there.)
+            for (p, r) in items.iter().zip(&self.cells) {
+                let k = key(p);
+                let there = self.places.get(&k).is_some_and(|at| !self.on_screen(*at));
+                if !there && !self.screens.is_empty() {
+                    self.places.insert(k, (r.x, r.y));
+                }
+            }
+            return;
+        }
         let mut at: Vec<Option<(f32, f32)>> = items
             .iter()
             .map(|p| {
@@ -310,6 +330,59 @@ impl Desk {
             .collect();
     }
 
+    /// The place of the grid that is nearest to a point: which display's, and the how
+    /// manieth of it.
+    fn slot(&self, (x, y): (f32, f32)) -> Option<(usize, usize)> {
+        let (mx, my) = (x + self.cell.0 / 2.0, y + self.cell.1 / 2.0);
+        let d = self.screens.iter().position(|s| s.contains(mx, my))?;
+        let s = &self.screens[d];
+        let (cols, rows) = self.size(s);
+        let n = |v: f32, step: f32, most: usize| ((v / step).round().max(0.0) as usize).min(most);
+        let col = n(x - s.x, self.cell.0, cols - 1);
+        Some((d, col * rows + n(y - s.y, self.cell.1, rows - 1)))
+    }
+
+    /// The items of each display, in the order of their places. Those without one come at
+    /// the main display's end.
+    fn in_order(&self, places: &[Option<(f32, f32)>]) -> Vec<Vec<usize>> {
+        let slot = |p: &Option<(f32, f32)>| p.and_then(|p| self.slot(p));
+        let mut all: Vec<((usize, usize), usize)> = places
+            .iter()
+            .map(|p| slot(p).unwrap_or((0, usize::MAX)))
+            .zip(0..)
+            .collect();
+        all.sort_unstable();
+        let mut lists = vec![Vec::new(); self.screens.len().max(1)];
+        for ((d, _), i) in all {
+            lists[d].push(i);
+        }
+        lists
+    }
+
+    /// Lines the items up, as they are on each display. What there is no room for goes to
+    /// another one.
+    fn line(&mut self, lists: Vec<Vec<usize>>) {
+        let n = lists.iter().map(Vec::len).sum();
+        let mut at = vec![(0.0, 0.0); n];
+        let (mut over, mut free) = (Vec::new(), Vec::new());
+        for (d, list) in lists.into_iter().enumerate() {
+            let mut grid = self.screens.get(d).map_or(Vec::new(), |s| self.grid_of(s));
+            let mut grid = grid.drain(..);
+            for i in list {
+                match grid.next() {
+                    Some(c) => at[i] = c,
+                    None => over.push(i),
+                }
+            }
+            free.extend(grid);
+        }
+        for (i, c) in over.into_iter().zip(free) {
+            at[i] = c;
+        }
+        let cell = |(x, y)| Rect::new(x, y, self.cell.0, self.cell.1);
+        self.cells = at.into_iter().map(cell).collect();
+    }
+
     /// Whether a place is on a display that is there.
     fn on_screen(&self, (x, y): (f32, f32)) -> bool {
         let (x, y) = (x + self.cell.0 / 2.0, y + self.cell.1 / 2.0);
@@ -331,13 +404,16 @@ impl Desk {
 
     /// Every place of the grid: down the columns, the main display first.
     fn grid(&self) -> Vec<(f32, f32)> {
-        let mut v = Vec::new();
-        for s in &self.screens {
-            let (cols, rows) = self.size(s);
-            for c in 0..cols {
-                for r in 0..rows {
-                    v.push((s.x + c as f32 * self.cell.0, s.y + r as f32 * self.cell.1));
-                }
+        self.screens.iter().flat_map(|s| self.grid_of(s)).collect()
+    }
+
+    /// Every place of a display.
+    fn grid_of(&self, s: &Rect) -> Vec<(f32, f32)> {
+        let (cols, rows) = self.size(s);
+        let mut v = Vec::with_capacity(cols * rows);
+        for c in 0..cols {
+            for r in 0..rows {
+                v.push((s.x + c as f32 * self.cell.0, s.y + r as f32 * self.cell.1));
             }
         }
         v
@@ -357,6 +433,28 @@ impl Desk {
     /// the nearest place no other item has.
     pub fn move_by(&mut self, moved: &[usize], by: (f32, f32), items: &[&PathBuf]) {
         let chosen: HashSet<usize> = moved.iter().copied().collect();
+        if self.auto {
+            // They go between the others, in the order they are in.
+            let now: Vec<_> = self.cells.iter().map(|r| Some((r.x, r.y))).collect();
+            let mut lists = self.in_order(&now);
+            let mut taken = Vec::new();
+            for l in &mut lists {
+                taken.extend(l.iter().copied().filter(|i| chosen.contains(i)));
+                l.retain(|i| !chosen.contains(i));
+            }
+            let Some(first) = taken.first().and_then(|i| self.cells.get(*i)) else {
+                return;
+            };
+            let to = self.slot((first.x + by.0, first.y + by.1));
+            let (d, n) = to
+                .or(self.slot((first.x, first.y)))
+                .unwrap_or((0, usize::MAX));
+            let n = n.min(lists[d].len());
+            lists[d].splice(n..n, taken);
+            self.line(lists);
+            self.keep(items, &chosen);
+            return;
+        }
         let mut free = self.grid();
         let others = self.cells.iter().enumerate();
         for (_, r) in others.filter(|(i, _)| !chosen.contains(i)) {
@@ -379,6 +477,13 @@ impl Desk {
     /// Lines the icons up from the top left of the main display, in the order given.
     pub fn line_up(&mut self, items: &[&PathBuf]) {
         self.places.clear();
+        self.arrange(items);
+        self.keep(items, &HashSet::new());
+    }
+
+    /// Whether the icons stay lined up, from now on.
+    pub fn set_auto(&mut self, on: bool, items: &[&PathBuf]) {
+        self.auto = on;
         self.arrange(items);
         self.keep(items, &HashSet::new());
     }
@@ -590,6 +695,50 @@ mod tests {
                 (0.0, 0.0)
             ]
         );
+    }
+
+    #[test]
+    fn icons_stay_lined_up() {
+        // (The places of a display of two columns of three.)
+        const A: [(f32, f32); 4] = [(0.0, 0.0), (0.0, 98.0), (0.0, 196.0), (75.0, 0.0)];
+        let at = |d: &Desk| d.cells.iter().map(|r| (r.x, r.y)).collect::<Vec<_>>();
+        let mut d = desk();
+        let p = paths(6);
+        let items: Vec<&PathBuf> = p.iter().collect();
+        d.places.insert(key(&p[0]), (75.0, 98.0));
+        d.places.insert(key(&p[1]), (3.0, 90.0));
+        d.places.insert(key(&p[2]), (235.0, 98.0)); // on the second display
+        d.places.insert(key(&p[3]), (9000.0, 0.0)); // on one that is gone
+        d.set_auto(true, &items[..4]);
+        assert_eq!(at(&d), [A[1], A[0], (160.0, 0.0), A[2]]);
+        assert_eq!(d.places[&key(&p[3])], (9000.0, 0.0));
+        // A new one comes last, and what is gone leaves no hole.
+        d.arrange(&items[..5]);
+        assert_eq!(d.cells[4].y, 0.0);
+        assert_eq!(at(&d)[4], A[3]);
+        d.arrange(&items[1..5]);
+        assert_eq!(at(&d), [A[0], (160.0, 0.0), A[2], A[1]]);
+        // Dragged to the top it is there, and the others make room.
+        d.move_by(&[3], (10.0, -90.0), &items[1..5]);
+        assert_eq!(at(&d), [A[1], (160.0, 0.0), A[2], A[0]]);
+        // To the other display; beside everything: it stays where it was.
+        d.move_by(&[3], (170.0, 140.0), &items[1..5]);
+        assert_eq!(at(&d), [A[0], (160.0, 0.0), A[1], (160.0, 98.0)]);
+        d.move_by(&[0], (-900.0, 0.0), &items[1..5]);
+        assert_eq!(at(&d), [A[0], (160.0, 0.0), A[1], (160.0, 98.0)]);
+        // Several at once.
+        d.move_by(&[0, 2], (160.0, 0.0), &items[1..5]);
+        assert_eq!(
+            at(&d),
+            [(160.0, 0.0), (160.0, 196.0), (160.0, 98.0), (235.0, 0.0)]
+        );
+        // More than there is room for, and no display at all.
+        let many = paths(30);
+        d.arrange(&many.iter().collect::<Vec<_>>());
+        assert_eq!(d.cells.len(), 30);
+        d.screens.clear();
+        d.arrange(&items);
+        assert_eq!(d.cells.len(), 6);
     }
 
     #[test]

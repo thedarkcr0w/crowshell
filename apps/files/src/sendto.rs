@@ -80,18 +80,22 @@ pub fn shortcuts(items: &[PathBuf], folder: &Path) -> Result<Vec<PathBuf>, Strin
             // A drive.
             None => p.display().to_string().replace([':', '\\'], ""),
         };
-        let name = format!("{name} - Shortcut");
-        let lnk = crate::fileops::unique(folder, &name, "lnk");
-        let dir = p.parent().filter(|_| p.is_file());
-        let what = crow_win32::shortcut::Shortcut {
-            target: p.to_string_lossy().into_owned(),
-            dir: dir.map(|d| d.display().to_string()).unwrap_or_default(),
-            ..Default::default()
-        };
-        crow_win32::shortcut::create(&lnk, &what).map_err(|e| e.message())?;
-        made.push(lnk);
+        made.push(shortcut(p, folder, &format!("{name} - Shortcut"))?);
     }
     Ok(made)
+}
+
+/// Makes a shortcut of a name in a folder: where it is.
+pub fn shortcut(to: &Path, folder: &Path, name: &str) -> Result<PathBuf, String> {
+    let lnk = crate::fileops::unique(folder, name, "lnk");
+    let dir = to.parent().filter(|_| to.is_file());
+    let what = crow_win32::shortcut::Shortcut {
+        target: to.to_string_lossy().into_owned(),
+        dir: dir.map(|d| d.display().to_string()).unwrap_or_default(),
+        ..Default::default()
+    };
+    crow_win32::shortcut::create(&lnk, &what).map_err(|e| e.message())?;
+    Ok(lnk)
 }
 
 /// What a new document begins with.

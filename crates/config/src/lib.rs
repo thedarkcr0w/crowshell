@@ -348,6 +348,9 @@ pub struct Settings {
     pub quiet_apps: Vec<String>,
     /// Files lists hidden and system items (dimmed), as Explorer's "Hidden items".
     pub files_show_hidden: bool,
+    /// Icons are shown on the desktop, and whether they stay lined up.
+    pub desktop_icons: bool,
+    pub desktop_auto_arrange: bool,
     /// The page Tasks opens on: one of [`TASKS_PAGES`].
     pub tasks_start_page: String,
     /// How often Tasks refreshes, in milliseconds: 500, 1000 or 4000; 0 is paused.
@@ -519,6 +522,8 @@ impl Default for Settings {
             quiet_until: 0,
             quiet_apps: Vec::new(),
             files_show_hidden: false,
+            desktop_icons: true,
+            desktop_auto_arrange: false,
             tasks_start_page: "processes".into(),
             tasks_update_ms: 1000,
             tasks_details_columns: String::new(),
@@ -764,6 +769,10 @@ impl Settings {
                     true
                 }
                 "files.show_hidden" => parse_bool(v).map(|b| s.files_show_hidden = b).is_some(),
+                "desktop.icons" => parse_bool(v).map(|b| s.desktop_icons = b).is_some(),
+                "desktop.auto_arrange" => {
+                    parse_bool(v).map(|b| s.desktop_auto_arrange = b).is_some()
+                }
                 "tasks.start_page" => TASKS_PAGES
                     .contains(&v)
                     .then(|| s.tasks_start_page = v.to_string())
@@ -1030,6 +1039,8 @@ impl Settings {
             ("clock.weeks", self.weeks),
             ("windows.shake", self.shake),
             ("windows.extras", self.window_extras),
+            ("desktop.icons", self.desktop_icons),
+            ("desktop.auto_arrange", self.desktop_auto_arrange),
             ("desktops.on", self.desktops),
             ("desktops.in_dock", self.desktops_in_dock),
             ("desktops.in_switcher", self.desktops_in_switcher),

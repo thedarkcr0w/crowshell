@@ -1,5 +1,6 @@
 //! The keys of Explorer's that are not about the list: the filter field (Ctrl+F, Ctrl+E, F3),
-//! tabs (Ctrl+1 to 9, Ctrl+Shift+T), views (Ctrl+Shift+1 to 8), Ctrl+Y, F11 and the like; and
+//! tabs (Ctrl+1 to 9, Ctrl+Shift+T), selecting (Ctrl+Shift+A nothing, Ctrl+Shift+I the
+//! others), views (Ctrl+Shift+1 to 8), Ctrl+Y, F11 and the like; and
 //! the path bar's Enter.
 
 use std::path::PathBuf;
@@ -51,6 +52,16 @@ impl App {
             }
             (false, true) if k == VK_INSERT.0 => {
                 self.paste(win);
+                return true;
+            }
+            (true, true) if k == b'A' as u16 && !self.model.searching => {
+                self.model.select_none();
+                win.invalidate();
+                return true;
+            }
+            (true, true) if k == b'I' as u16 && !self.model.searching => {
+                self.model.invert_selection();
+                win.invalidate();
                 return true;
             }
             _ => {}

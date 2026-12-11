@@ -1,5 +1,6 @@
 //! Columns as wide as they are wanted: their edges can be dragged, and a double click on one
-//! makes the column left of it as wide as what is in it. And folders that remember their own
+//! makes the column left of it as wide as what is in it. Their titles are dragged to have
+//! them in another order. And folders that remember their own
 //! view and order (a Folder option), kept in `%LOCALAPPDATA%\CrowShell\files-folders`, one
 //! `view|order|up or down|path` per line.
 
@@ -9,7 +10,7 @@ use crow_win32::Win;
 
 use crate::listing::Sort;
 use crate::options::ViewMode;
-use crate::{App, COLS_H, COLS_Y, Model, utf16};
+use crate::{App, COLS_H, COLS_Y, DRAG_START_DIPS, Hit, Model, utf16};
 
 /// How near an edge the mouse takes it (DIPs).
 const NEAR: f32 = 5.0;
@@ -26,7 +27,46 @@ pub struct Dragged {
     widths: (f32, f32),
 }
 
+/// The title of a column that the button went down on: which, where, and whether the column
+/// goes with the mouse since.
+#[derive(Clone, Copy, Debug)]
+pub struct Held {
+    column: Sort,
+    from: f32,
+    moving: bool,
+}
+
 impl Model {
+    /// Whether the columns shown are the ones that are chosen: those of search results and the
+    /// like are always the same.
+    fn own_columns(&self) -> bool {
+        self.mode == ViewMode::Details && !self.is_special()
+    }
+
+    /// A column is dragged to `x`: it changes places with those whose middle that is past.
+    fn drag_column(&mut self, size: (f32, f32), column: Sort, x: f32) {
+        for _ in 0..Sort::COLUMNS.len() {
+            let all = self.columns(size);
+            let Some(i) = all.iter().position(|c| c.0 == column) else {
+                return;
+            };
+            let middle = |r: &crow_render::Rect| r.x + r.w / 2.0;
+            let next = all.get(i + 1).filter(|(_, r)| x > middle(r));
+            // (Before the name there is nothing.)
+            let last = (i > 1).then(|| &all[i - 1]).filter(|(_, r)| x < middle(r));
+            let (beside, after) = match (next, last) {
+                (Some(c), _) => (c.0, 1),
+                (_, Some(c)) => (c.0, 0),
+                _ => return,
+            };
+            let order = &mut self.options.columns;
+            order.retain(|c| *c != column);
+            let at = order.iter().position(|c| *c == beside);
+            let at = at.map_or(order.len(), |i| i + after);
+            order.insert(at, column);
+        }
+    }
+
     /// The column whose left edge a point is on.
     pub(crate) fn edge_at(&self, size: (f32, f32), x: f32, y: f32) -> Option<usize> {
         if !self.mode.rows() || !(COLS_Y..COLS_Y + COLS_H).contains(&y) {
@@ -215,6 +255,44 @@ impl App {
         was
     }
 
+    pub(crate) fn press_column(&mut self, win: Win, column: Sort, x: f32) {
+        if column != Sort::Name && self.model.own_columns() {
+            self.column = Some(Held {
+                column,
+                from: x,
+                moving: false,
+            });
+            win.set_capture();
+        }
+    }
+
+    /// Whether a column is being taken elsewhere.
+    pub(crate) fn move_column(&mut self, win: Win, x: f32) -> bool {
+        let Some(h) = &mut self.column else {
+            return false;
+        };
+        h.moving |= (x - h.from).abs() > DRAG_START_DIPS;
+        let h = *h;
+        if h.moving {
+            self.model.drag_column(Self::size(win), h.column, x);
+            self.model.set_hover(Some(Hit::Column(h.column)));
+            win.invalidate();
+        }
+        true
+    }
+
+    /// Whether one was (otherwise its title was only clicked).
+    pub(crate) fn release_column(&mut self, win: Win) -> bool {
+        let Some(h) = self.column.take() else {
+            return false;
+        };
+        win.release_capture();
+        if h.moving {
+            self.keep_widths();
+        }
+        h.moving
+    }
+
     pub(crate) fn fit_edge(&mut self, win: Win, i: usize) {
         self.model.fit_column(Self::size(win), i);
         self.keep_widths();
@@ -223,7 +301,7 @@ impl App {
 
     fn keep_widths(&mut self) {
         if let Err(e) = self.model.options.save() {
-            eprintln!("the columns' widths aren't kept: {e}");
+            eprintln!("the columns aren't kept: {e}");
         }
     }
 }
