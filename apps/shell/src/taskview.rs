@@ -378,8 +378,7 @@ impl TaskView {
             .windows
             .into_iter()
             .map(|h| {
-                let exe = h
-                    .process_id()
+                let exe = crow_win32::toplevel::program_of(h)
                     .and_then(|p| crow_win32::process::image_path(p).ok());
                 let app = exe
                     .as_deref()

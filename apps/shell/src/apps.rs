@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crow_tasklist::WindowList;
-use crow_win32::{Hwnd, process, versions};
+use crow_win32::{Hwnd, process, toplevel, versions};
 
 use crate::pins::Pin;
 
@@ -149,19 +149,22 @@ impl Apps {
             all.filter(|(e, _)| !self.unwanted.contains(&e.hwnd))
         };
         let live: std::collections::HashSet<Hwnd> = all().map(|(e, _)| e.hwnd).collect();
-        self.paths.retain(|h, _| live.contains(h));
+        // (Of what wasn't known yet is asked again: Windows shows something in place of a window
+        // that doesn't answer, whose program is found out when both are there.)
+        self.paths.retain(|h, p| live.contains(h) && p.is_some());
+        let stood_for: std::collections::HashSet<Hwnd> =
+            live.iter().filter_map(|h| toplevel::behind(*h)).collect();
         self.web.retain(|h, _| live.contains(h));
         self.recency.retain(|h, _| live.contains(h));
 
         let mut groups: HashMap<String, App> = HashMap::new();
-        for (e, shown) in all() {
+        for (e, shown) in all().filter(|(e, _)| !stood_for.contains(&e.hwnd)) {
+            let pid = toplevel::program_of(e.hwnd);
             let path = self
                 .paths
                 .entry(e.hwnd)
                 .or_insert_with(|| {
-                    e.hwnd
-                        .process_id()
-                        .and_then(|pid| process::image_path(pid).ok())
+                    pid.and_then(|pid| process::image_path(pid).ok())
                         .map(|p| program_of(current(p)))
                 })
                 .clone();
@@ -190,9 +193,9 @@ impl Apps {
                 _ if pin.is_some() => pin.map(Pin::key).unwrap_or_default(),
                 (_, Some(id)) => format!("hwnd:{id}"),
                 _ if is(SHARED_HOSTS) => format!("hwnd:{:?}", e.hwnd),
-                _ if is(RUNNERS) => format!("hwnd:pid{:?}", e.hwnd.process_id()),
+                _ if is(RUNNERS) => format!("hwnd:pid{pid:?}"),
                 (Some(p), _) => versions::key(p),
-                (None, _) => format!("pid:{:?}", e.hwnd.process_id()),
+                (None, _) => format!("pid:{pid:?}"),
             };
             let shared = key.starts_with("hwnd:");
             let path = path.filter(|_| !shared);

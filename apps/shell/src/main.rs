@@ -2108,8 +2108,9 @@ impl App {
                         }
                     }
                     MI_END => {
-                        let mut pids: Vec<u32> =
-                            app.windows.iter().filter_map(|h| h.process_id()).collect();
+                        // (Not Windows' own, which shows a window that doesn't answer.)
+                        let of = |h: &Hwnd| crow_win32::toplevel::program_of(*h);
+                        let mut pids: Vec<u32> = app.windows.iter().filter_map(of).collect();
                         pids.sort_unstable();
                         pids.dedup();
                         // Never the dock itself.

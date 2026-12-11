@@ -100,6 +100,55 @@ pub fn enumerate() -> Vec<Hwnd> {
     v
 }
 
+/// The window that Windows shows `h` in place of: one of a program that doesn't answer is
+/// hidden, and a "ghost window" of Windows' own with the same place and title stands there, to
+/// which "(Not Responding)" is added in the user's language. `None` for all other windows, and
+/// where it can't be told.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-disableprocesswindowsghosting>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-ishungappwindow>
+pub fn behind(h: Hwnd) -> Option<Hwnd> {
+    if !is_ghost(h) {
+        return None;
+    }
+    let hung = enumerate().into_iter().filter(|w| *w != h && w.is_hung());
+    let hung: Vec<_> = hung.map(|w| (w, w.title(), w.rect())).collect();
+    haunts(&h.title(), h.rect(), &hung)
+}
+
+/// Whether Windows made this window in place of one that doesn't answer.
+fn is_ghost(h: Hwnd) -> bool {
+    h.class_name() == "Ghost"
+        && h.process_id().is_some_and(|p| {
+            // Not everybody may ask about Windows' window manager.
+            process::image_path(p).is_ok_and(|e| e.to_lowercase().ends_with(r"\dwm.exe"))
+                || process::image_path(p).is_err()
+        })
+}
+
+/// Which of the windows that don't answer a ghost stands for: the one whose title its own
+/// begins with, the longest of them; of several the one in the same place. (Pure; unit
+/// tested.)
+fn haunts<W: Copy>(
+    title: &str,
+    at: Option<PxRect>,
+    hung: &[(W, String, Option<PxRect>)],
+) -> Option<W> {
+    let fits = hung
+        .iter()
+        .filter(|(_, t, _)| !t.is_empty() && title.starts_with(t.as_str()));
+    let best = fits.max_by_key(|(_, t, r)| (t.len(), at.is_some() && *r == at));
+    best.map(|b| b.0)
+}
+
+/// The process a window is of, as people see it: that of a program that doesn't answer for the
+/// window Windows shows in place of its own ([`behind`]), and never Windows' window manager.
+pub fn program_of(h: Hwnd) -> Option<u32> {
+    match is_ghost(h) {
+        true => behind(h)?.process_id(),
+        false => h.process_id(),
+    }
+}
+
 /// What is left of `area` once `cover` is taken out of it.
 fn without(area: Vec<PxRect>, cover: PxRect) -> Vec<PxRect> {
     let mut left = Vec::with_capacity(area.len());
@@ -217,6 +266,30 @@ pub fn tell_crowshell(id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ghost_stands_for_the_window_that_does_not_answer() {
+        let at = |x| {
+            Some(PxRect {
+                left: x,
+                top: 0,
+                right: x + 100,
+                bottom: 100,
+            })
+        };
+        let hung = [
+            (1, "Game".to_string(), at(0)),
+            (2, "Game 2".to_string(), at(0)),
+            (3, "Game 2".to_string(), at(50)),
+            (4, String::new(), at(70)),
+        ];
+        let of = |t: &str, r| haunts(t, r, &hung);
+        assert_eq!(of("Game (Not Responding)", at(0)), Some(1));
+        assert_eq!(of("Game 2 (Keine R\u{fc}ckmeldung)", at(50)), Some(3));
+        assert_eq!(of("Game 2 (Not Responding)", at(0)), Some(2));
+        assert_eq!(of("Other (Not Responding)", at(70)), None);
+        assert_eq!(haunts::<u8>("Game", None, &[]), None);
+    }
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> PxRect {
         PxRect {
