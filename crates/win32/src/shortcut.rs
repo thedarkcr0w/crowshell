@@ -92,6 +92,14 @@ pub fn read(lnk: &Path) -> crate::Result<Shortcut> {
     }
 }
 
+/// The app (its application user model ID) whose windows a shortcut's are, where it says so:
+/// those of web apps do.
+pub fn app_id(lnk: &Path) -> Option<String> {
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    let (link, _) = load(lnk).ok()?;
+    crate::appid::of_store(&link.cast::<IPropertyStore>().ok()?)
+}
+
 /// Changes what differs between `new` and what the shortcut says now.
 pub fn write(lnk: &Path, new: &Shortcut) -> crate::Result<()> {
     let old = read(lnk)?;

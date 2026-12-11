@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use crow_tasklist::WindowList;
 use crow_win32::{Hwnd, process, versions};
 
+use crate::pins::Pin;
+
 /// Apps hosted by a shared process; each of their windows gets its own tile.
 const SHARED_HOSTS: &[&str] = &["applicationframehost.exe"];
 
@@ -58,7 +60,7 @@ impl App {
 #[derive(Default)]
 pub struct Apps {
     pub items: Vec<App>,
-    pub pins: Vec<crate::pins::Pin>,
+    pub pins: Vec<Pin>,
     /// Whether windows of an app share a button,
     pub combine: crow_config::Combine,
     /// and the apps (their keys) whose windows do although others' don't.
@@ -72,6 +74,8 @@ pub struct Apps {
     paths: HashMap<Hwnd, Option<String>>,
     /// The web apps that windows of browsers are.
     web: HashMap<Hwnd, Option<String>>,
+    /// The web apps that pinned shortcuts are.
+    web_pins: HashMap<String, Option<String>>,
     names: HashMap<String, Vec<u16>>,
     recency: HashMap<Hwnd, u64>,
     tick: u64,
@@ -104,6 +108,17 @@ fn program_of(path: String) -> String {
 fn web_app(id: &str) -> Option<String> {
     let id = id.to_ascii_lowercase();
     id.contains("._crx_").then_some(id)
+}
+
+/// The pin that is the web app with this id, by what `is` says of a pinned shortcut.
+fn web_pin<'a>(
+    pins: &'a [Pin],
+    id: &str,
+    mut is: impl FnMut(&str) -> Option<String>,
+) -> Option<&'a Pin> {
+    let is_link = |p: &&Pin| p.path.to_ascii_lowercase().ends_with(".lnk");
+    let mut links = pins.iter().filter(is_link);
+    links.find(|p| is(&p.path).is_some_and(|i| i.eq_ignore_ascii_case(id)))
 }
 
 /// A program that was replaced while it runs has an odd name now (installers rename it
@@ -159,7 +174,20 @@ impl Apps {
                 web_app(&crow_win32::appid::of_window(e.hwnd)?)
             });
             // What isn't told by its program has a key that says so.
+            // A web app that is pinned is its shortcut's.
+            let cache = &mut self.web_pins;
+            let pin = web.as_ref().and_then(|id| {
+                web_pin(&self.pins, id, |lnk| {
+                    let read = || match crow_win32::files::is_on_fixed_drive(lnk) {
+                        true => crow_win32::shortcut::app_id(std::path::Path::new(lnk)),
+                        false => None,
+                    };
+                    cache.entry(lnk.to_string()).or_insert_with(read).clone()
+                })
+            });
+            let path = pin.map(|p| p.path.clone()).or(path);
             let key = match (&path, &*web) {
+                _ if pin.is_some() => pin.map(Pin::key).unwrap_or_default(),
                 (_, Some(id)) => format!("hwnd:{id}"),
                 _ if is(SHARED_HOSTS) => format!("hwnd:{:?}", e.hwnd),
                 _ if is(RUNNERS) => format!("hwnd:pid{:?}", e.hwnd.process_id()),
@@ -169,7 +197,9 @@ impl Apps {
             let shared = key.starts_with("hwnd:");
             let path = path.filter(|_| !shared);
             let name =
-                if shared {
+                if let Some(p) = pin {
+                    utf16(&p.name)
+                } else if shared {
                     let own = web
                         .as_ref()
                         .and_then(|_| crow_win32::appid::name_of_window(e.hwnd));
@@ -283,7 +313,7 @@ impl Apps {
         let Some(path) = app.path.clone() else {
             return false;
         };
-        self.pins.push(crate::pins::Pin {
+        self.pins.push(Pin {
             path,
             name: String::from_utf16_lossy(&app.name),
         });
@@ -348,6 +378,27 @@ pub fn most_recent_first<W: Copy + PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_web_app_is_its_pinned_shortcut() {
+        let pin = |p: &str| Pin {
+            path: p.into(),
+            name: "x".into(),
+        };
+        let pins = [
+            pin(r"C:\brave.exe"),
+            pin(r"C:\a.lnk"),
+            pin(r"C:\YouTube.LNK"),
+        ];
+        let ids = |p: &str| match p {
+            r"C:\YouTube.LNK" => Some("Brave._crx_Abc".into()),
+            r"C:\a.lnk" => None,
+            _ => panic!("no shortcut: {p}"),
+        };
+        let found = web_pin(&pins, "brave._crx_abc", ids);
+        assert_eq!(found, Some(&pins[2]));
+        assert_eq!(web_pin(&pins, "brave._crx_def", ids), None);
+    }
 
     fn app(key: &str, pinned: bool) -> App {
         App {
@@ -430,7 +481,7 @@ mod tests {
     fn moving_stays_in_its_group_and_reorders_the_pins() {
         let mut a = Apps::default();
         for k in ["a", "b", "c"] {
-            a.pins.push(crate::pins::Pin {
+            a.pins.push(Pin {
                 path: k.into(),
                 name: k.into(),
             });
