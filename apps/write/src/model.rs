@@ -298,9 +298,27 @@ struct Step {
     caret: Pos,
     anchor: Pos,
     version: u64,
+    /// About how much memory it takes that the step before it doesn't.
+    bytes: usize,
 }
 
 const STEPS: usize = 300;
+/// All of them together take no more than about this (the last one is kept, whatever it
+/// takes): in a long document one change to all of it is many megabytes.
+const STEP_BYTES: usize = 48 * 1024 * 1024;
+
+/// What `new` takes beside `old`, with which it shares the paragraphs that are the same.
+fn bytes_beside(new: &[Rc<Para>], old: &[Rc<Para>]) -> usize {
+    let same = |(a, b): &(&Rc<Para>, &Rc<Para>)| Rc::ptr_eq(a, b);
+    let first = new.iter().zip(old).take_while(same).count();
+    let (rest, others) = (&new[first..], &old[first..]);
+    let ends = rest.iter().rev().zip(others.iter().rev());
+    let last = ends.take_while(same).count();
+    let of =
+        |p: &Rc<Para>| size_of::<Para>() + 32 + p.text.len() + p.spans.len() * size_of::<Span>();
+    let own: usize = rest[..rest.len() - last].iter().map(of).sum();
+    own + size_of_val(new)
+}
 
 pub struct Doc {
     pub paras: Vec<Rc<Para>>,
@@ -409,7 +427,23 @@ impl Doc {
             caret: self.caret,
             anchor: self.anchor,
             version: self.version,
+            bytes: 0,
         }
+    }
+
+    /// How it is now can be gone back to.
+    fn keep(&mut self) {
+        let mut s = self.step();
+        let before = self.undo.last().map_or(&s.paras, |b| &b.paras);
+        s.bytes = bytes_beside(&s.paras, before);
+        self.undo.push(s);
+        let mut all: usize = self.undo.iter().map(|s| s.bytes).sum();
+        let mut drop = 0;
+        while self.undo.len() - drop > STEPS || all > STEP_BYTES && self.undo.len() - drop > 1 {
+            all -= self.undo[drop].bytes;
+            drop += 1;
+        }
+        self.undo.drain(..drop);
     }
 
     /// Before a change.
@@ -419,10 +453,7 @@ impl Doc {
             && self.last == Some((how, self.caret))
             && !self.undo.is_empty();
         if !goes_on {
-            self.undo.push(self.step());
-            if self.undo.len() > STEPS {
-                self.undo.remove(0);
-            }
+            self.keep();
         }
         self.redo.clear();
         self.newest += 1;
@@ -462,7 +493,7 @@ impl Doc {
 
     pub fn redo(&mut self) {
         if let Some(s) = self.redo.pop() {
-            self.undo.push(self.step());
+            self.keep();
             self.become_(s);
         }
     }
@@ -970,6 +1001,33 @@ mod tests {
         assert_eq!(d.find("none", Pos::default(), false), None);
         assert_eq!(d.word_at(Pos::new(0, 9)), (Pos::new(0, 8), Pos::new(0, 11)));
         assert_eq!(d.count(), (4, 17));
+    }
+
+    #[test]
+    fn going_back_takes_no_more_memory_than_it_may() {
+        let mut d = Doc::default();
+        d.insert(&"a line of text\n".repeat(20_000), How::Other);
+        for _ in 0..40 {
+            d.go(Pos::new(0, 0), false);
+            d.go(Pos::new(d.paras.len() - 1, 0), true);
+            d.restyle(|s| s.bold = !s.bold);
+        }
+        let all = |d: &Doc| d.undo.iter().map(|s| s.bytes).sum::<usize>();
+        assert!(all(&d) <= STEP_BYTES && (2..30).contains(&d.undo.len()));
+        // What stays the same is counted once.
+        d.go(Pos::new(0, 0), false);
+        d.insert("x", How::Other);
+        d.insert("y", How::Other);
+        assert!(d.undo.last().unwrap().bytes < 200_000);
+        let n = d.undo.len();
+        for _ in 0..n {
+            d.undo();
+        }
+        for _ in 0..n {
+            d.redo();
+        }
+        assert!(d.undo.len() == n && !d.can_redo());
+        assert!(d.paras[0].text.starts_with("xy"));
     }
 
     /// Whatever was done: the document is sound, and all of it undone is what there was.
