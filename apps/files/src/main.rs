@@ -96,6 +96,7 @@ mod facts;
 mod fileops;
 #[cfg(test)]
 mod fingers;
+mod fresh;
 #[cfg(test)]
 #[path = "../../../build/fuzz.rs"]
 mod fuzz;
@@ -130,7 +131,7 @@ mod thumbs;
 mod transfer;
 mod worker;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -197,6 +198,8 @@ const SETTLE: u32 = WM_APP + 17;
 const MORE_ICONS: u32 = WM_APP + 19;
 /// Posted to the desktop: something went to the Recycle Bin, or left it.
 const BIN: u32 = WM_APP + 20;
+/// The folder that is shown was read again on a thread.
+const FRESH: u32 = WM_APP + 23;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 /// Sent to every window when devices come and go.
 /// <https://learn.microsoft.com/en-us/windows/win32/devio/wm-devicechange>
@@ -629,6 +632,8 @@ struct Model {
     height: f32,
     /// The selected entry is to be scrolled into view.
     into_view: bool,
+    /// The free space of a drive that may keep one waiting.
+    space: RefCell<Option<fresh::Space>>,
     /// What was typed to find a file, and when.
     jump: Option<(String, std::time::Instant)>,
     /// What is in the archive that is shown.
@@ -794,6 +799,7 @@ impl Model {
             heads: Vec::new(),
             height: 0.0,
             into_view: false,
+            space: RefCell::default(),
             jump: None,
             unkept: false,
             kept_icons: HashMap::new(),
@@ -1089,11 +1095,11 @@ impl Model {
     }
 
     /// What is in all folders of a group.
-    fn read_group(&self, name: &str) -> std::io::Result<Vec<Entry>> {
+    fn read_group(name: &str, hidden: bool) -> std::io::Result<Vec<Entry>> {
         let all = groups::load();
         let g = all.iter().find(|g| g.name == name);
         let g = g.ok_or_else(|| std::io::Error::other("This group is no more"))?;
-        let read = |p: &PathBuf| listing::read(p, self.show_hidden).unwrap_or_default();
+        let read = |p: &PathBuf| listing::read(p, hidden).unwrap_or_default();
         Ok(g.folders.iter().flat_map(read).collect())
     }
 
@@ -1173,7 +1179,7 @@ impl Model {
         } else if is_options(&dir) {
             Ok(Vec::new())
         } else if let Some(name) = groups::name_of(&dir) {
-            self.read_group(name)
+            Self::read_group(name, self.show_hidden)
         } else if is_recent(&dir) {
             // Newest first, the way Recent is meant to be read.
             let before = (self.sort, self.descending);
@@ -1510,8 +1516,6 @@ impl Model {
         if self.on_phone() || pc::is_server(&self.cwd) {
             return; // it takes too long to do it unasked
         }
-        let keep = self.selected_entry().map(|e| e.path.clone());
-        let anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
         let read = if self.in_recycle_bin() {
             self.read_recycle_bin()
         } else if self.in_recent() {
@@ -1521,7 +1525,7 @@ impl Model {
         } else if self.in_this_pc() {
             Ok(self.read_this_pc())
         } else if let Some(name) = groups::name_of(&self.cwd) {
-            self.read_group(name)
+            Self::read_group(name, self.show_hidden)
         } else if self.desktop {
             desktop::read(&self.cwd, self.desk.special())
         } else if let Some((file, inner)) = archive::split(&self.cwd) {
@@ -1529,6 +1533,13 @@ impl Model {
         } else {
             listing::read(&self.cwd, self.show_hidden)
         };
+        self.relist(read);
+    }
+
+    /// What is in the folder now.
+    fn relist(&mut self, read: std::io::Result<Vec<Entry>>) {
+        let keep = self.selected_entry().map(|e| e.path.clone());
+        let anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
         if let Ok(entries) = read {
             // Their order is known, if they are the same.
             if *self.entries != entries {
@@ -3472,7 +3483,7 @@ impl Model {
                 .recycle_bytes
                 .unwrap_or_else(|| self.entries.iter().filter_map(|e| e.size).sum());
             parts.push(format!("{} in the Recycle Bin", listing::size_text(bytes)));
-        } else if let Some((free, total)) = files::free_space(&self.cwd.to_string_lossy()) {
+        } else if let Some((free, total)) = self.free_space() {
             parts.push(format!(
                 "{} free of {}",
                 listing::size_text(free),
@@ -3511,6 +3522,8 @@ struct App {
     tracking: bool,
     watch: Option<files::Watch>,
     watching: PathBuf,
+    /// The folder that is being read again on a thread, with its hidden items or without.
+    fresh: Option<(PathBuf, bool, std::sync::mpsc::Receiver<fresh::Fresh>)>,
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     /// What the open context menu is about: an entry, or `None` for the folder itself.
     menu_target: Option<PathBuf>,
@@ -3635,6 +3648,7 @@ impl App {
             right_press: None,
             watch: None,
             watching: PathBuf::new(),
+            fresh: None,
             menu: None,
             menu_target: None,
             thumbs: None,
@@ -6186,6 +6200,11 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            FRESH => {
+                self.hear_fresh();
+                win.invalidate();
+                Some(0)
+            }
             PHONE_READY => {
                 self.model.hear_phone();
                 win.invalidate();
@@ -6509,8 +6528,8 @@ impl WindowHandler for App {
                 // have changed the hidden-items choice too).
                 if (m.wparam & 0xFFFF) as u32 != WA_INACTIVE {
                     self.activated = std::time::Instant::now();
-                    self.model.show_hidden = crow_config::Settings::load().files_show_hidden;
-                    self.model.reload();
+                    let hidden = crow_config::Settings::load().files_show_hidden;
+                    self.come_to_front(win, hidden);
                     win.invalidate();
                 } else if self.model.desktop {
                     // A click on another window takes the name typed.

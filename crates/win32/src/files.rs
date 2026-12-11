@@ -432,9 +432,9 @@ impl Watch {
     pub fn start(dir: &std::path::Path, win: crate::Win, msg: u32) -> crate::Result<Self> {
         use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
         use windows::Win32::Storage::FileSystem::{
-            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification,
-            FindFirstChangeNotificationW, FindNextChangeNotification,
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+            FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
         };
         use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
 
@@ -446,6 +446,7 @@ impl Watch {
                 false,
                 FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_ATTRIBUTES
                     | FILE_NOTIFY_CHANGE_SIZE
                     | FILE_NOTIFY_CHANGE_LAST_WRITE,
             )?
@@ -496,6 +497,12 @@ impl Watch {
                 Err(crate::Error::from_thread())
             }
         }
+    }
+
+    /// Whether changes are still heard of: the folder wasn't deleted, its drive not taken
+    /// out, its server didn't go.
+    pub fn is_on(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 }
 

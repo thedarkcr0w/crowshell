@@ -352,3 +352,44 @@ fn a_new_folder_is_seen() {
     });
     h.end();
 }
+
+#[test]
+fn a_folder_is_not_read_again_for_nothing() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("fresh", &["a.txt", "b.txt"]);
+    h.look(|app, win| {
+        assert!(app.hears());
+        let hidden = app.model.show_hidden;
+        app.come_to_front(win, hidden);
+        assert!(
+            app.fresh.is_none(),
+            "its watcher says when something changes"
+        );
+        // Other things are to be shown: not on the window's thread.
+        app.come_to_front(win, !hidden);
+        assert!(app.fresh.is_some());
+        app.come_to_front(win, hidden);
+        // Nobody says what changes any more.
+        (app.watch, app.fresh) = (None, None);
+        std::fs::write(app.model.cwd.join("c.txt"), "").unwrap();
+        app.come_to_front(win, hidden);
+        assert_eq!(app.model.entries.len(), 2);
+        while app.fresh.is_some() {
+            app.hear_fresh();
+        }
+        assert_eq!(app.model.entries.len(), 3);
+        assert!(app.hears());
+        // Of a folder that was left meanwhile nothing is heard.
+        app.watch = None;
+        app.come_to_front(win, hidden);
+        let here = std::mem::replace(&mut app.model.cwd, "C:\\".into());
+        std::fs::write(here.join("d.txt"), "").unwrap();
+        while app.fresh.is_some() {
+            app.hear_fresh();
+        }
+        assert_eq!(app.model.entries.len(), 3);
+        assert!(app.watch.is_none());
+        app.model.cwd = here;
+    });
+    h.end();
+}
