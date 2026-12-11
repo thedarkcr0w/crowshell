@@ -120,10 +120,31 @@ fn read(f: &mut Found) -> Seen {
     for b in &mut f.backends {
         let r = b.read().unwrap_or_default();
         let nows = r.fans.into_iter().chain(std::iter::repeat(Now::default()));
-        seen.fans.extend(b.fans().iter().cloned().zip(nows));
+        let mut fans: Vec<(Fan, Now)> = b.fans().iter().cloned().zip(nows).collect();
+        // The chips on a board have them in another order.
+        fans.sort_by_cached_key(|f| by_name(&f.0.name));
+        seen.fans.extend(fans);
         seen.temps.extend(r.temps);
     }
     seen
+}
+
+/// What sorts names with numbers in them: "Fan 10" comes after "Fan 9".
+fn by_name(name: &str) -> String {
+    let mut key = String::new();
+    let mut number = String::new();
+    for c in name.to_lowercase().chars().chain(['\0']) {
+        if c.is_ascii_digit() {
+            number.push(c);
+            continue;
+        }
+        if !number.is_empty() {
+            key.push_str(&format!("{number:0>8}"));
+            number.clear();
+        }
+        key.push(c);
+    }
+    key
 }
 
 enum Ask {
@@ -1594,6 +1615,28 @@ mod tests {
         let mut p = FansPage::new(&Renderer::new().unwrap(), None).unwrap();
         p.demo(what);
         p
+    }
+
+    #[test]
+    fn fans_are_in_the_order_of_their_names() {
+        let mut v = [
+            "System fan 5 / pump",
+            "System fan 10",
+            "System fan 6 / pump",
+            "CPU optional fan",
+            "System fan 4",
+            "CPU fan",
+        ];
+        v.sort_by_key(|n| by_name(n));
+        let sorted = [
+            "CPU fan",
+            "CPU optional fan",
+            "System fan 4",
+            "System fan 5 / pump",
+            "System fan 6 / pump",
+            "System fan 10",
+        ];
+        assert_eq!(v, sorted);
     }
 
     #[test]
