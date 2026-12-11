@@ -425,6 +425,8 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Remember window locations", "monitor unplugged back display positions", SEC_MULTITASK),
     ("Title bar drag", "shake arrange windows maximize docking", SEC_MULTITASK),
     ("CrowShell version", "about", SEC_ABOUT),
+    ("Report an issue", "bug problem feedback github about", SEC_ABOUT),
+    ("Support CrowShell", "ko-fi kofi donate author copyright license", SEC_ABOUT),
 ];
 
 /// So many of Windows' names of things are shown at most.

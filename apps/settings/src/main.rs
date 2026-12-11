@@ -83,6 +83,7 @@
 #[macro_use]
 extern crate crow_win32;
 
+mod about_page;
 mod access_page;
 mod account_page;
 mod agents_page;
@@ -201,15 +202,12 @@ const DOCK_CLASS: &str = "CrowShell.Dock";
 const LEAST: (f32, f32) = (800.0, 460.0);
 const SIDEBAR_W: f32 = 220.0;
 const PAD: f32 = 28.0;
-const ROW_H: f32 = 68.0;
-const ROW_GAP: f32 = 8.0;
 const NAV_ROW: f32 = 34.0;
 /// Where the list of sections starts, under the search box.
 const NAV_Y: f32 = 94.0;
 /// The part of the window's top it is dragged by.
 const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
-const CONTENT_W: f32 = 600.0;
 
 const SECTIONS: [(char, &str); 65] = [
     ('\u{E7F8}', "System"),
@@ -826,6 +824,7 @@ impl Model {
             SEC_UPDATE => list(r, update_page::UpdatePage::new(win)),
             SEC_BACKGROUND => list(r, background_page::BackgroundPage::new(win)),
             SEC_DOCK => list(r, dock_page::DockPage::new()),
+            SEC_ABOUT => list(r, about_page::AboutPage),
             SEC_COMPUTER => list(r, computer_page::ComputerPage::new(win)),
             SEC_BACKUP => list(r, backup_page::BackupPage::new(win)),
             SEC_RECOVERY => list(r, recovery_page::RecoveryPage::new(win)),
@@ -1013,16 +1012,6 @@ impl Model {
 
     fn content_x(&self) -> f32 {
         SIDEBAR_W + PAD
-    }
-
-    fn row(&self, i: usize, size: (f32, f32)) -> Rect {
-        let w = (size.0 - self.content_x() - PAD).min(CONTENT_W + 200.0);
-        Rect::new(
-            self.content_x(),
-            92.0 + i as f32 * (ROW_H + ROW_GAP),
-            w,
-            ROW_H,
-        )
     }
 
     /// The sections' rows in the sidebar.
@@ -1350,7 +1339,7 @@ impl Model {
                     }
                 }
             }
-            _ => self.draw_about(c, size),
+            _ => {}
         }
         if let Some(Spot::On(hit, at)) = self.spot
             && !self.is_field(hit)
@@ -1394,49 +1383,6 @@ impl Model {
     fn set_query(&mut self) {
         if let Some(a) = &mut self.apps {
             a.table.set_query(&self.query);
-        }
-    }
-
-    fn draw_about(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
-        let r = self.row(0, size);
-        let card = Rect::new(r.x, r.y, r.w, 200.0);
-        c.fill_round_rect(card, 12.0, CARD);
-        let lines = [
-            format!("CrowShell {}", env!("CARGO_PKG_VERSION")),
-            "A native Rust desktop for Windows 11: dock, launcher, Files, Tasks, Settings.".into(),
-            "No web runtime: every surface is Win32 + Direct2D, drawn by CrowShell.".into(),
-            format!(
-                "Settings file: {}",
-                crow_config::Settings::path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "unavailable".into())
-            ),
-            format!(
-                "Build: {}",
-                if cfg!(debug_assertions) {
-                    "debug"
-                } else {
-                    "release"
-                }
-            ),
-        ];
-        for (i, l) in lines.iter().enumerate() {
-            let style = if i == 0 {
-                &self.st.row_title
-            } else {
-                &self.st.body
-            };
-            c.text(
-                &utf16(l),
-                style,
-                Rect::new(
-                    card.x + 18.0,
-                    card.y + 16.0 + i as f32 * 34.0,
-                    card.w - 36.0,
-                    26.0,
-                ),
-                if i == 0 { TEXT } else { MUTED },
-            );
         }
     }
 }
