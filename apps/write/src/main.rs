@@ -8,9 +8,10 @@
 //! saved pictures as) are drawn by GDI and kept as they came.
 //!
 //! Keys: Ctrl+B/I/U bold, italic, underline; Ctrl+L/E/R/J alignment; Ctrl+Shift+L a list;
-//! Ctrl+Shift+, and . the size; Ctrl+F find, F3 next, Ctrl+H replace; Ctrl+N/O/S, Shift+S (or
-//! F12); Ctrl+Z/Y; Ctrl+Shift+V pastes only the text; Ctrl+Up and Down go by paragraphs; F5 the
-//! time and date; Ctrl+wheel zooms.
+//! Ctrl+Shift+, and . the size; Ctrl+Shift+F the font (as in Word); Ctrl+Shift+K the color of
+//! the letters (the arrows, Enter; Tab: the color behind them); Ctrl+F find, F3 next, Ctrl+H
+//! replace; Ctrl+N/O/S, Shift+S (or F12); Ctrl+Z/Y; Ctrl+Shift+V pastes only the text; Ctrl+Up
+//! and Down go by paragraphs; F5 the time and date; Ctrl+wheel zooms.
 //!
 //! ```text
 //! crowshell-write [file.rtf]
@@ -113,6 +114,10 @@ const C_DATE: usize = 32;
 const C_PICTURE: usize = 33;
 /// The selected picture as large as it is.
 const C_PICTURE_SIZE: usize = 34;
+/// The list of fonts, from the keyboard.
+const C_FONTS: usize = 35;
+/// The colors of the letters, chosen with the keyboard.
+const C_COLOR_KEYS: usize = 36;
 const C_SPACING: usize = 40;
 const C_FONT: usize = 100;
 const C_POINTS: usize = 200;
@@ -234,6 +239,34 @@ enum Colors {
     Behind,
 }
 
+/// Where an arrow key goes on the color card from `at`: "Automatic" (`COLORS.len()`) is
+/// above two rows of ten; Left and Right go through them all in a line.
+fn color_step(at: usize, vk: u16) -> usize {
+    let first = COLORS.len();
+    let row = 10;
+    match vk {
+        k if k == VK_LEFT.0 => match at {
+            a if a == first => first,
+            0 => first,
+            a => a - 1,
+        },
+        k if k == VK_RIGHT.0 => match at {
+            a if a == first => 0,
+            a => (a + 1).min(first - 1),
+        },
+        k if k == VK_UP.0 => match at {
+            a if a < row || a == first => first,
+            a => a - row,
+        },
+        k if k == VK_DOWN.0 => match at {
+            a if a == first => 0,
+            a if a + row < first => a + row,
+            a => a,
+        },
+        _ => at,
+    }
+}
+
 struct Write {
     doc: Doc,
     page: Page,
@@ -258,6 +291,11 @@ struct Write {
     drag: Drag,
     goal: Option<f32>,
     colors: Colors,
+    /// Which color of the card the keyboard is on (`COLORS.len()`: "Automatic" or "None"),
+    /// if it went there.
+    color_key: Option<usize>,
+    /// The Space that chose a color types nothing.
+    ate_space: bool,
     ask: Option<Ask>,
     then: Option<Then>,
     find: Option<Field>,
@@ -333,6 +371,8 @@ impl Write {
             drag: Drag::None,
             goal: None,
             colors: Colors::None,
+            color_key: None,
+            ate_space: false,
             ask: None,
             then: None,
             find: None,
@@ -950,8 +990,15 @@ impl Write {
                 } else {
                     what
                 };
+                self.color_key = None;
                 return;
             }
+            C_COLOR_KEYS => {
+                self.colors = Colors::Letters;
+                self.color_key = Some(self.color_now());
+                return;
+            }
+            C_FONTS => return self.font_menu(cx),
             C_LARGER | C_SMALLER => {
                 let now = self.doc.style().size;
                 let all = POINT_SIZES.map(|p| p * 2);
@@ -1233,6 +1280,12 @@ impl Write {
             let edge = Color::rgba(255, 255, 255, a);
             ui.c.stroke_round_rect(at.inset(0.5, 0.5), 4.5, edge, 1.0);
             ui.hit(at.inset(-2.0, -2.0), (COLOR, i));
+            if self.color_key == Some(i) {
+                crow_ui::stops::draw(ui.c, at);
+            }
+        }
+        if self.color_key == Some(COLORS.len()) {
+            crow_ui::stops::draw(ui.c, b);
         }
     }
 
@@ -1395,6 +1448,54 @@ impl Write {
         cx.menu(v, (8.0, TITLE_H - 2.0));
     }
 
+    /// The fonts to choose from, under their box.
+    fn font_menu(&self, cx: &mut Cx<'_>) {
+        let now = self.doc.style().font;
+        let all = self.fonts.iter().enumerate();
+        let v = all
+            .map(|(i, f)| choice(C_FONT + i, f, **f == *now))
+            .collect();
+        cx.menu(v, (10.0, TITLE_H + TOOLS_H - 4.0));
+    }
+
+    /// Where the keyboard begins on the color card: the color there is now.
+    fn color_now(&self) -> usize {
+        let style = self.doc.style();
+        let now = match self.colors {
+            Colors::Behind => style.back,
+            _ => style.color,
+        };
+        now.and_then(|c| COLORS.iter().position(|k| *k == c))
+            .unwrap_or(COLORS.len())
+    }
+
+    /// A key while the color card is open: whether it was one of the card's.
+    fn color_card_key(&mut self, cx: &mut Cx<'_>, vk: u16) -> bool {
+        let at = self.color_key;
+        match vk {
+            k if k == VK_ESCAPE.0 => self.colors = Colors::None,
+            k if k == VK_TAB.0 && at.is_some() => {
+                // The color behind the letters, or of them again.
+                self.colors = match self.colors {
+                    Colors::Letters => Colors::Behind,
+                    _ => Colors::Letters,
+                };
+                self.color_key = Some(self.color_now());
+            }
+            k if [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, VK_DOWN.0].contains(&k) => {
+                let from = at.unwrap_or_else(|| self.color_now());
+                self.color_key = Some(color_step(from, k));
+            }
+            0x0D | 0x20 => {
+                let Some(i) = at else { return false };
+                self.ate_space = vk == 0x20;
+                self.click(cx, (COLOR, i));
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// The menu of the text.
     fn edit_menu(&self, cx: &mut Cx<'_>, at: (f32, f32)) {
         let sel = self.doc.selected();
@@ -1419,6 +1520,13 @@ impl Write {
             Entry::Separator,
             item(C_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
             item(C_PICTURE, '\u{EB9F}', "Insert a picture…"),
+            Entry::Separator,
+            item(C_FONTS, '\u{E8D2}', "Font\tCtrl+Shift+F"),
+            item(
+                C_COLOR_KEYS,
+                '\u{E8D3}',
+                "Color of the letters\tCtrl+Shift+K",
+            ),
         ];
         if let Some((_, p)) = self.doc.picture_selected() {
             v.push(Entry::Rich {
@@ -1450,14 +1558,7 @@ impl Write {
         }
         match (id, button) {
             (FILE, _) => self.file_menu(cx),
-            (FONT, _) => {
-                let now = self.doc.style().font;
-                let all = self.fonts.iter().enumerate();
-                let v = all
-                    .map(|(i, f)| choice(C_FONT + i, f, **f == *now))
-                    .collect();
-                cx.menu(v, (10.0, TITLE_H + TOOLS_H - 4.0));
-            }
+            (FONT, _) => self.font_menu(cx),
             (POINTS, _) => {
                 let now = self.doc.style().size;
                 let all = POINT_SIZES.iter().enumerate();
@@ -1596,7 +1697,9 @@ impl Write {
                 ('O', _) => C_OPEN,
                 ('S', false) => C_SAVE,
                 ('S', true) => C_SAVE_AS,
-                ('F', _) => C_FIND,
+                ('F', false) => C_FIND,
+                ('F', true) => C_FONTS,
+                ('K', true) => C_COLOR_KEYS,
                 ('H', _) => C_REPLACE,
                 ('P', _) => C_PRINT,
                 ('Z', false) if self.find.is_none() => C_UNDO,
@@ -1635,6 +1738,9 @@ impl Write {
                 0x30 | 0x60 => self.zoom(cx, 1.0),
                 _ => {}
             }
+        }
+        if self.colors != Colors::None && !ctrl && self.color_card_key(cx, vk) {
+            return true;
         }
         // Cut, copy and paste, as they were before Ctrl+X, C and V, and still are.
         let old = match vk {
@@ -1734,7 +1840,7 @@ impl Write {
     }
 
     fn char(&mut self, cx: &mut Cx<'_>, c: char) {
-        if self.ask.is_some() {
+        if self.ask.is_some() || std::mem::take(&mut self.ate_space) && c == ' ' {
             return;
         }
         if self.find.is_some() {
@@ -2153,6 +2259,14 @@ fn snapshot(out: &str, path: Option<&String>) -> crow_win32::Result<()> {
                 demo(d);
                 d.tell(Ev::Picked(C_COLOR));
             }
+            Ok("color-keys") => {
+                // Ctrl+Shift+K, then Down and Right twice: the keyboard on the third color.
+                demo(d);
+                d.tell(Ev::Picked(C_COLOR_KEYS));
+                for k in [VK_DOWN.0, VK_RIGHT.0, VK_RIGHT.0] {
+                    d.tell(Ev::Key(k));
+                }
+            }
             Ok(what @ ("find" | "replace")) => {
                 demo(d);
                 d.tell(Ev::Picked(if what == "find" { C_FIND } else { C_REPLACE }));
@@ -2347,6 +2461,63 @@ mod tests {
             d.click((ASK, 2));
             assert!(d.app.ask.is_none());
         });
+    }
+
+    #[test]
+    fn the_font_and_the_colors_are_reached_by_keys() {
+        with(|d| {
+            d.type_text("red");
+            ctrl(d, b'A'.into());
+            let ctrl_shift = |d: &mut app::Driver<'_, Write>, vk: u8| {
+                (d.mods.ctrl, d.mods.shift) = (true, true);
+                let asked = d.tell_asking(Ev::Key(vk.into()));
+                (d.mods.ctrl, d.mods.shift) = (false, false);
+                asked
+            };
+            // Ctrl+Shift+F: the fonts, as the font box's menu; Ctrl+F stays Find.
+            let (wanted, menu) = ctrl_shift(d, b'F');
+            assert!(wanted);
+            let n = d.app.fonts.len();
+            assert!(menu.is_some_and(|m| m.len() == n), "{n}");
+            assert!(d.app.find.is_none());
+            // Ctrl+Shift+K: the letters' colors, the keyboard on "Automatic".
+            ctrl_shift(d, b'K');
+            assert_eq!(d.app.colors, Colors::Letters);
+            assert_eq!(d.app.color_key, Some(COLORS.len()));
+            let _ = d.draw();
+            for k in [VK_DOWN.0, VK_RIGHT.0, VK_RIGHT.0, VK_RIGHT.0] {
+                d.tell(Ev::Key(k));
+            }
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert_eq!(d.app.colors, Colors::None);
+            assert_eq!(d.app.doc.style().color, Some(COLORS[3]));
+            // Again: it begins at that color; Tab goes to the color behind; Space takes one
+            // and types nothing.
+            ctrl_shift(d, b'K');
+            assert_eq!(d.app.color_key, Some(3));
+            d.tell(Ev::Key(VK_TAB.0));
+            assert_eq!(d.app.colors, Colors::Behind);
+            d.tell(Ev::Key(VK_DOWN.0));
+            d.tell(Ev::Key(VK_DOWN.0));
+            d.tell(Ev::Key(0x20));
+            d.tell(Ev::Char(' '));
+            assert_eq!(d.app.doc.style().back, Some(COLORS[10]));
+            assert_eq!(d.app.doc.text(d.app.doc.selection()), "red");
+            // Esc closes it, and the arrows move the caret again.
+            ctrl_shift(d, b'K');
+            d.tell(Ev::Key(VK_ESCAPE.0));
+            assert_eq!(d.app.colors, Colors::None);
+        });
+        let auto = COLORS.len();
+        let (l, r, u, n) = (VK_LEFT.0, VK_RIGHT.0, VK_UP.0, VK_DOWN.0);
+        let steps = |from: usize, keys: &[u16]| keys.iter().fold(from, |a, k| color_step(a, *k));
+        assert_eq!(steps(auto, &[l, u]), auto);
+        assert_eq!(steps(auto, &[r]), 0);
+        assert_eq!(steps(0, &[l]), auto);
+        assert_eq!(steps(5, &[n, n]), 15);
+        assert_eq!(steps(15, &[u, u]), auto);
+        assert_eq!(steps(19, &[r]), 19);
+        assert_eq!(steps(9, &[r]), 10);
     }
 
     #[test]

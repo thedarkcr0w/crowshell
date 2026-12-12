@@ -109,6 +109,8 @@ const C_INVERT: usize = 23;
 const C_SEE: usize = 24;
 const C_REPLACE: usize = 25;
 const C_NOTHING: usize = 26;
+/// All but what is selected, as Windows 7's Paint's "Invert selection".
+const C_INVERT_SEL: usize = 27;
 const C_TURN: usize = 30;
 const C_FONT: usize = 50;
 const C_RECENT: usize = 100;
@@ -470,8 +472,13 @@ enum Drag {
     Caret,
 }
 
-/// Where Tab goes on the resize card: width, height, the slants, and its two check boxes.
-const RESIZE_STOPS: usize = 6;
+/// Where Tab goes on the resize card: width, height, the slants, its two check boxes, and
+/// whether the sizes are in percent or pixels ([`RESIZE_BY`]).
+const RESIZE_STOPS: usize = 7;
+/// The stop of "By: Percentage / Pixels".
+const RESIZE_BY: usize = 6;
+/// The order of the stops as they are on the card, top to bottom.
+const RESIZE_ORDER: [usize; RESIZE_STOPS] = [RESIZE_BY, 0, 1, 2, 3, 4, 5];
 
 /// A card over the window.
 #[allow(clippy::large_enum_variant)] // there is one
@@ -486,6 +493,8 @@ enum Over {
         slant: [Field; 2],
         keep: bool,
         smooth: bool,
+        /// The width and height are in percent of what it is now (Windows' "By: Percentage").
+        percent: bool,
     },
 }
 
@@ -546,6 +555,9 @@ struct Paint {
     stroke: Option<Stroke>,
     float: Option<Float>,
     sel: Option<PxRect>,
+    /// The selection was turned inside out: all of the picture but this part of it is
+    /// selected, as long as it is still [`Paint::sel`] ([`Paint::hole`]).
+    inverted: Option<PxRect>,
     drag: Drag,
     over: Over,
     focus: usize,
@@ -640,6 +652,31 @@ fn side(f: &Field) -> Option<u32> {
     v.filter(|v| (1..=MAX_SIDE).contains(v))
 }
 
+/// How large it becomes, in pixels, by what was typed: pixels, or percent of `now`.
+fn resized_to(w: &Field, h: &Field, percent: bool, now: (u32, u32)) -> Option<(u32, u32)> {
+    if !percent {
+        return side(w).zip(side(h));
+    }
+    let of = |f: &Field, full: u32| {
+        let p: u32 = f.text.trim().parse().ok().filter(|p| *p >= 1)?;
+        let v = (full as f64 * p as f64 / 100.0).round().max(1.0);
+        (v <= MAX_SIDE as f64).then_some(v as u32)
+    };
+    of(w, now.0).zip(of(h, now.1))
+}
+
+/// The number in a size field when it changes from pixels to percent of `full`, or back.
+fn rewritten(f: &Field, full: u32, to_percent: bool) -> Option<String> {
+    let v: f64 = f.text.trim().parse::<u32>().ok()?.into();
+    let full = f64::from(full.max(1));
+    let v = if to_percent {
+        v * 100.0 / full
+    } else {
+        v * full / 100.0
+    };
+    Some((v.round().max(1.0) as u64).to_string())
+}
+
 /// How much it is slanted, as it was typed.
 fn degrees(f: &Field) -> Option<f32> {
     let t = f.text.trim().replace('−', "-").replace(',', ".");
@@ -689,6 +726,7 @@ impl Paint {
             stroke: None,
             float: None,
             sel: None,
+            inverted: None,
             drag: Drag::None,
             over: Over::None,
             focus: 0,
@@ -1066,9 +1104,14 @@ impl Paint {
         if self.float.is_some() {
             self.settle(r);
         }
+        let (a, b) = (ink(self.colors[0]), ink(self.colors[1]));
+        if let Some(hole) = self.hole() {
+            let to = (!with_nothing).then_some(b);
+            let from = if with_nothing { b } else { a };
+            return self.outside(hole, |p| pixels::replace(&mut p[..], from, to));
+        }
         let s = self.img.within(self.sel.unwrap_or(self.img.area()));
         let before = self.img.read(s);
-        let (a, b) = (ink(self.colors[0]), ink(self.colors[1]));
         self.img.rows(s, |_, row| {
             if with_nothing {
                 pixels::replace(row, b, None);
@@ -1131,6 +1174,11 @@ impl Paint {
     fn copy(&mut self, cx: &Cx<'_>) -> bool {
         let Some(win) = cx.win else { return false };
         let mut p = self.chosen();
+        if let Some(h) = self.hole() {
+            // All of it, with the second color where the hole is.
+            p = self.img.read(self.img.area());
+            pixels::fill_rect(&mut p, h, ink(self.colors[1]));
+        }
         // A picture on the clipboard cannot be seen through.
         for q in p.data.as_chunks_mut::<4>().0 {
             let rest = 255 - q[3];
@@ -1154,7 +1202,11 @@ impl Paint {
     }
 
     fn delete(&mut self, r: &Renderer) {
-        if let Some(f) = self.float.take() {
+        if let Some(hole) = self.hole() {
+            let px = ink(self.colors[1]);
+            self.outside(hole, |p| *p = px);
+            (self.sel, self.inverted) = (None, None);
+        } else if let Some(f) = self.float.take() {
             drop(f); // where it was cut from stays empty
         } else if let Some(s) = self.sel.take() {
             self.clear_part(self.img.within(s));
@@ -1214,17 +1266,70 @@ impl Paint {
 
     /// Every color becomes its opposite.
     fn invert(&mut self) {
+        let opposite = |p: &mut [u8; 4]| {
+            for i in 0..3 {
+                p[i] = p[3] - p[i];
+            }
+        };
+        if let Some(hole) = self.hole() {
+            return self.outside(hole, opposite);
+        }
         let s = self.sel.unwrap_or(self.img.area());
         let s = self.img.within(s);
         let before = self.img.read(s);
         self.img.rows(s, |_, row| {
             for p in row.as_chunks_mut::<4>().0 {
-                for i in 0..3 {
-                    p[i] = p[3] - p[i];
-                }
+                opposite(p);
             }
         });
         self.push(Step::patch(s, before.data), false);
+    }
+
+    /// Where a selection turned inside out has its hole ([`C_INVERT_SEL`]): what is selected
+    /// is all of the picture but that.
+    fn hole(&self) -> Option<PxRect> {
+        self.inverted
+            .filter(|h| self.sel == Some(*h) && self.float.is_none())
+    }
+
+    /// Turns the selection inside out, or back. What floats is put down first, and its place
+    /// is the hole.
+    fn invert_selection(&mut self, cx: &Cx<'_>) {
+        if self.hole().is_some() {
+            self.inverted = None;
+            return;
+        }
+        if let Some(f) = &self.float {
+            let b = f.rect();
+            let at = self.img.within(rect(b.x, b.y, b.right(), b.bottom()));
+            self.settle(cx.r);
+            self.sel = (at.width() > 0 && at.height() > 0).then_some(at);
+        }
+        match self.sel {
+            Some(s) => {
+                self.inverted = Some(s);
+                self.tool = Tool::Select;
+            }
+            None => self.say(cx, "Select a part first", false),
+        }
+    }
+
+    /// Changes every pixel but those in `hole`, as one step that can be taken back.
+    fn outside(&mut self, hole: PxRect, mut f: impl FnMut(&mut [u8; 4])) {
+        let all = self.img.area();
+        let before = self.img.read(all);
+        self.img.rows(all, |y, row| {
+            let y = y as i32 + all.top;
+            let inside = (hole.top..hole.bottom).contains(&y);
+            for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if !(inside && (hole.left..hole.right).contains(&(x as i32 + all.left))) {
+                    f(p);
+                }
+            }
+        });
+        if self.img.read(all).data != before.data {
+            self.push(Step::patch(all, before.data), false);
+        }
     }
 
     // --- Strokes ---
@@ -1752,6 +1857,11 @@ impl Paint {
     // --- Commands ---
 
     fn command(&mut self, cx: &mut Cx<'_>, c: usize) {
+        // What would act on the hole acts on all of the picture.
+        let whole = matches!(c, C_CROP | C_RESIZE | C_ROTATE) || (C_TURN..C_TURN + 5).contains(&c);
+        if whole && self.hole().is_some() {
+            (self.sel, self.inverted) = (None, None);
+        }
         match c {
             C_NEW => self.first_save(cx, Then::New),
             C_OPEN => self.first_save(cx, Then::Choose),
@@ -1795,6 +1905,7 @@ impl Paint {
                 self.settle(cx.r);
                 self.tool = Tool::Select;
                 self.sel = Some(self.img.area());
+                self.inverted = None;
             }
             C_CROP => {
                 if self.sel.is_none() && self.float.is_none() {
@@ -1819,11 +1930,13 @@ impl Paint {
                     slant: [Field::with("0"), Field::with("0")],
                     keep: true,
                     smooth: true,
+                    percent: false,
                 };
                 self.focus = 0;
             }
             C_ROTATE => self.turn(cx.r, Turn::Right),
             C_INVERT => self.invert(),
+            C_INVERT_SEL => self.invert_selection(cx),
             C_REPLACE => self.replace(cx.r, false),
             C_NOTHING => self.replace(cx.r, true),
             C_SEE => {
@@ -2102,10 +2215,12 @@ impl Paint {
                 if right {
                     return self.context_menu(cx, x, y);
                 }
-                let inside = self.sel.is_some_and(|s| {
-                    let (px, py) = (p.0 as i32, p.1 as i32);
-                    (s.left..s.right).contains(&px) && (s.top..s.bottom).contains(&py)
-                });
+                // Inside out, a press begins a new one.
+                let inside = self.hole().is_none()
+                    && self.sel.is_some_and(|s| {
+                        let (px, py) = (p.0 as i32, p.1 as i32);
+                        (s.left..s.right).contains(&px) && (s.top..s.bottom).contains(&py)
+                    });
                 if inside && clicks == 1 {
                     let s = self.sel;
                     self.lift(cx.r);
@@ -2273,6 +2388,7 @@ impl Paint {
                     && s.height() > 0
                     && (p.0 - from.0).abs().max((p.1 - from.1).abs()) * self.scale() > 3.0;
                 self.sel = some.then_some(s);
+                self.inverted = None;
             }
             Drag::Move { from, a, b } => {
                 if let Some(f) = &mut self.float {
@@ -2420,6 +2536,7 @@ impl Paint {
                     ..
                 })
             );
+        let inverted = self.hole().is_some();
         let maybe = |id, glyph, label: &str, enabled| Entry::Rich {
             id,
             glyph,
@@ -2436,7 +2553,15 @@ impl Paint {
                 maybe(C_DELETE, '\u{E74D}', "Delete\tDel", some),
                 Entry::Separator,
                 item(C_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
-                maybe(C_CROP, '\u{E7A8}', "Crop to this", some),
+                Entry::Rich {
+                    id: C_INVERT_SEL,
+                    glyph: '\u{E8B2}',
+                    picture: None,
+                    label: "Invert selection".into(),
+                    checked: inverted,
+                    enabled: some || inverted,
+                },
+                maybe(C_CROP, '\u{E7A8}', "Crop to this", some && !inverted),
                 item(C_RESIZE, '\u{E744}', "Resize and slant"),
                 item(C_INVERT, '\u{E7A1}', "Invert colors"),
                 Entry::Rich {
@@ -2500,17 +2625,19 @@ impl Paint {
     }
 
     fn do_resize(&mut self, r: &Renderer) {
+        let now = self.resized();
         let Over::Resize {
             w,
             h,
             smooth,
             slant,
+            percent,
             ..
         } = &self.over
         else {
             return;
         };
-        let Some((w, h)) = side(w).zip(side(h)) else {
+        let Some((w, h)) = resized_to(w, h, *percent, now) else {
             return;
         };
         let [Some(across), Some(down)] = [degrees(&slant[0]), degrees(&slant[1])] else {
@@ -2524,7 +2651,6 @@ impl Paint {
             return;
         }
         let smooth = *smooth;
-        let now = self.resized();
         self.over = Over::None;
         if (w, h) == now && across == 0.0 && down == 0.0 {
             return;
@@ -2572,7 +2698,13 @@ impl Paint {
     /// One of the size fields changed: the other follows.
     fn proportion(&mut self) {
         let (iw, ih) = self.resized();
-        if let Over::Resize { w, h, keep, .. } = &mut self.over
+        if let Over::Resize {
+            w,
+            h,
+            keep,
+            percent,
+            ..
+        } = &mut self.over
             && *keep
             && self.focus < 2
         {
@@ -2581,8 +2713,28 @@ impl Paint {
             } else {
                 (h, w, iw as f32 / ih as f32)
             };
+            // In percent both are the same.
+            let k = if *percent { 1.0 } else { k };
             if let Ok(v) = from.text.trim().parse::<u32>() {
                 to.set(&((v as f32 * k).round().max(1.0) as u32).to_string());
+            }
+        }
+    }
+
+    /// The resize card's sizes are in percent, or in pixels: what is typed is turned into
+    /// the other.
+    fn resize_by(&mut self, to_percent: bool) {
+        let (iw, ih) = self.resized();
+        let Over::Resize { w, h, percent, .. } = &mut self.over else {
+            return;
+        };
+        if *percent == to_percent {
+            return;
+        }
+        *percent = to_percent;
+        for (f, full) in [(w, iw), (h, ih)] {
+            if let Some(t) = rewritten(f, full, to_percent) {
+                f.set(&t);
             }
         }
     }
@@ -2850,7 +3002,17 @@ impl Paint {
                 );
                 let r = self.window_rect(r);
                 ants(ui, r);
-                for (i, (x, y)) in eight(r).into_iter().enumerate() {
+                // Inside out: around all of it too, and nothing to pull at.
+                let grips = match self.hole() {
+                    Some(_) => {
+                        let (w, h) = self.img.size();
+                        let all = Rect::new(0.0, 0.0, w as f32, h as f32);
+                        ants(ui, self.window_rect(all));
+                        Vec::new()
+                    }
+                    None => eight(r).to_vec(),
+                };
+                for (i, (x, y)) in grips.into_iter().enumerate() {
                     grip(ui, x, y, (GRIP, 200 + i));
                 }
             }
@@ -3016,7 +3178,12 @@ impl Paint {
             _ => None,
         };
         if let Some((a, b)) = chosen {
-            parts.push(format!("{a:.0} × {b:.0} selected"));
+            let but = if self.hole().is_some() {
+                "all but "
+            } else {
+                ""
+            };
+            parts.push(format!("{but}{a:.0} × {b:.0} selected"));
         }
         if let Some((px, py)) = self.pointer {
             let (a, b) = self.to_picture(px, py);
@@ -3126,11 +3293,12 @@ impl Paint {
                 slant,
                 keep,
                 smooth,
+                percent,
             } => {
                 let (ww, wh) = ui.size();
                 ui.c.fill_rect(Rect::new(0.0, 0.0, ww, wh), Color::rgba(0, 0, 0, 0.4));
                 ui.hit(Rect::new(0.0, 0.0, ww, wh), SCRIM);
-                let r = Rect::new((ww - 360.0) / 2.0, (wh - 336.0) * 0.42, 360.0, 336.0);
+                let r = Rect::new((ww - 360.0) / 2.0, (wh - 372.0) * 0.42, 360.0, 372.0);
                 card(ui, r);
                 let x = r.x + 24.0;
                 let t = Rect::new(x, r.y + 16.0, 300.0, 28.0);
@@ -3140,14 +3308,35 @@ impl Paint {
                     "Resize the picture"
                 };
                 ui.text(title, &st.heading, t, TEXT);
-                let ok = side(fw).is_some()
-                    && side(fh).is_some()
-                    && slant.iter().all(|f| degrees(f).is_some());
+                let to = resized_to(fw, fh, *percent, img);
+                let ok = to.is_some() && slant.iter().all(|f| degrees(f).is_some());
+                // By: Percentage or Pixels, as in Windows' Paint.
+                let by = Rect::new(x, r.y + 52.0, 30.0, 30.0);
+                ui.text("By", &st.body, by, MUTED);
+                let mut bx = by.right() + 6.0;
+                for (i, label) in ["Percentage", "Pixels"].into_iter().enumerate() {
+                    let on = *percent == (i == 0);
+                    let at = Rect::new(bx, by.y, 28.0 + ui.width(label, &st.body) + 6.0, 30.0);
+                    radio(ui, at, label, on, (RESIZE, 4 + i));
+                    if on && self.focus == RESIZE_BY {
+                        crow_ui::stops::draw(ui.c, Rect::new(at.x - 4.0, at.y, at.w, at.h));
+                    }
+                    bx = at.right() + 14.0;
+                }
                 let half = (r.w - 60.0) / 2.0;
                 let [across, down] = slant;
+                // In percent, what that is in pixels.
+                let (wl, hl) = match (*percent, to) {
+                    (false, _) => ("Width".to_string(), "Height".to_string()),
+                    (true, Some((w, h))) => (
+                        format!("Width, %  ·  {w} px"),
+                        format!("Height, %  ·  {h} px"),
+                    ),
+                    (true, None) => ("Width, %".to_string(), "Height, %".to_string()),
+                };
                 for (i, (f, label)) in [
-                    (fw, "Width"),
-                    (fh, "Height"),
+                    (fw, wl.as_str()),
+                    (fh, hl.as_str()),
                     (across, "Slant across (degrees)"),
                     (down, "Slant down (degrees)"),
                 ]
@@ -3155,7 +3344,7 @@ impl Paint {
                 .enumerate()
                 {
                     let fx = x + (i % 2) as f32 * (half + 12.0);
-                    let fy = r.y + 52.0 + (i / 2) as f32 * 64.0;
+                    let fy = r.y + 88.0 + (i / 2) as f32 * 64.0;
                     let l = Rect::new(fx, fy, half, 20.0);
                     ui.text(label, &st.small, l, MUTED);
                     let at = Rect::new(fx, fy + 22.0, half, 34.0);
@@ -3168,7 +3357,7 @@ impl Paint {
                 .into_iter()
                 .enumerate()
                 {
-                    let at = Rect::new(x, r.y + 186.0 + i as f32 * 34.0, r.w - 48.0, 30.0);
+                    let at = Rect::new(x, r.y + 222.0 + i as f32 * 34.0, r.w - 48.0, 30.0);
                     check(ui, at, label, on, (RESIZE, 2 + i));
                     if self.focus == 4 + i {
                         // Where Tab is: around the box and its words.
@@ -3247,6 +3436,10 @@ impl Paint {
             (ZOOM_BTN, _) => self.zoom_to(1.0, None),
             (RESIZE, 0) => self.do_resize(cx.r),
             (RESIZE, 1) => self.over = Over::None,
+            (RESIZE, i @ (4 | 5)) => {
+                self.resize_by(i == 4);
+                self.focus = RESIZE_BY;
+            }
             (RESIZE, i) => {
                 if let Over::Resize { keep, smooth, .. } = &mut self.over {
                     let b = if i == 2 { keep } else { smooth };
@@ -3511,11 +3704,23 @@ impl Paint {
                 if vk == VK_RETURN.0 {
                     self.do_resize(cx.r);
                 } else if vk == VK_TAB.0 {
-                    // The four lines of text, then the two check boxes.
+                    // Percentage or pixels, the four lines of text, then the two check boxes.
                     let by = if cx.mods.shift { RESIZE_STOPS - 1 } else { 1 };
-                    self.focus = (self.focus + by) % RESIZE_STOPS;
+                    let now = RESIZE_ORDER.iter().position(|s| *s == self.focus);
+                    self.focus = RESIZE_ORDER[(now.unwrap_or(0) + by) % RESIZE_STOPS];
                     if let Some(f) = self.over.resize_field(self.focus) {
                         f.select_all();
+                    }
+                } else if self.focus == RESIZE_BY {
+                    // Space goes to the other; the arrows to the one they point at.
+                    let Over::Resize { percent, .. } = self.over else {
+                        return true;
+                    };
+                    match vk {
+                        0x20 => self.resize_by(!percent),
+                        k if k == VK_LEFT.0 || k == VK_UP.0 => self.resize_by(true),
+                        k if k == VK_RIGHT.0 || k == VK_DOWN.0 => self.resize_by(false),
+                        _ => {}
                     }
                 } else if vk == 0x20 && self.focus >= 4 {
                     let at = (RESIZE, self.focus - 2);
@@ -3682,6 +3887,22 @@ fn slider(ui: &mut Ui<'_, '_>, r: Rect, t: f32, id: Id) {
     ui.hit(r.inset(-8.0, 0.0), id);
 }
 
+/// One of a few choices, as a round button and its words.
+fn radio(ui: &mut Ui<'_, '_>, r: Rect, label: &str, on: bool, id: Id) {
+    let st = ui.st;
+    ui.hit(r, id);
+    let (cx, cy) = (r.x + 9.0, r.y + 15.0);
+    if on {
+        ui.c.fill_ellipse(cx, cy, 9.0, 9.0, ACCENT);
+        ui.c.fill_ellipse(cx, cy, 4.0, 4.0, TEXT);
+    } else {
+        let a = if ui.hot(id) { 0.6 } else { 0.35 };
+        ui.c.stroke_ellipse(cx, cy, 8.5, 8.5, Color::rgba(255, 255, 255, a), 1.0);
+    }
+    let t = Rect::new(r.x + 28.0, r.y, r.w - 28.0, r.h);
+    ui.text(label, &st.body, t, TEXT);
+}
+
 fn check(ui: &mut Ui<'_, '_>, r: Rect, label: &str, on: bool, id: Id) {
     let st = ui.st;
     ui.hit(r, id);
@@ -3831,11 +4052,12 @@ impl App for Paint {
                         };
                     }
                 }
-                let inside = self.sel.is_some_and(|s| {
-                    let (a, b) = self.to_picture(x, y);
-                    (s.left..s.right).contains(&(a as i32))
-                        && (s.top..s.bottom).contains(&(b as i32))
-                });
+                let inside = self.hole().is_none()
+                    && self.sel.is_some_and(|s| {
+                        let (a, b) = self.to_picture(x, y);
+                        (s.left..s.right).contains(&(a as i32))
+                            && (s.top..s.bottom).contains(&(b as i32))
+                    });
                 match self.tool {
                     Tool::Select if inside => Cursor::Move,
                     Tool::Text => Cursor::Text,
@@ -4120,8 +4342,20 @@ fn snapshot(out: &str, file: Option<&String>) -> crow_win32::Result<()> {
             "colors" => {
                 d.click(EDIT);
             }
-            "resize" => {
+            "inverted" => {
+                // All but the yellow square, as "Invert selection" leaves it.
+                d.app.tool = Tool::Select;
+                let at = |x: f32, y: f32| d.app.to_window((x, y));
+                let (a, b) = (at(670.0, 45.0), at(780.0, 135.0));
+                d.drag(&[a, b]);
+                d.tell(Ev::Picked(C_INVERT_SEL));
+            }
+            "resize" | "resize-percent" => {
                 d.tell(Ev::Picked(C_RESIZE));
+                if demo == "resize-percent" {
+                    let _ = d.draw();
+                    d.click((RESIZE, 4));
+                }
                 // CROWSHELL_SNAPSHOT_TABS=n: Tab pressed so many times.
                 let tabs = std::env::var("CROWSHELL_SNAPSHOT_TABS").ok();
                 for _ in 0..tabs.and_then(|t| t.parse().ok()).unwrap_or(0) {
@@ -4547,19 +4781,145 @@ mod tests {
             d.tell(Ev::Key(VK_TAB.0));
             d.tell(Ev::Key(0x20));
             assert_eq!(keep(d), (false, false));
+            // Then "By: Percentage / Pixels" at the top, and round to the width again.
+            d.tell(Ev::Key(VK_TAB.0));
+            assert_eq!(d.app.focus, RESIZE_BY);
             d.tell(Ev::Key(VK_TAB.0));
             assert_eq!(d.app.focus, 0);
-            // Shift+Tab goes back to the last check box.
+            // Shift+Tab goes back through them.
             d.mods.shift = true;
+            d.tell(Ev::Key(VK_TAB.0));
+            assert_eq!(d.app.focus, RESIZE_BY);
             d.tell(Ev::Key(VK_TAB.0));
             d.mods.shift = false;
             assert_eq!(d.app.focus, 5);
             // The proportions are not kept: the height stays as it was.
-            d.tell(Ev::Key(VK_TAB.0));
+            for _ in 0..2 {
+                d.tell(Ev::Key(VK_TAB.0));
+            }
             d.type_text("500");
             d.tell(Ev::Key(VK_RETURN.0));
             assert_eq!(d.app.img.size(), (500, NEW.1));
         });
+    }
+
+    #[test]
+    fn a_selection_is_turned_inside_out() {
+        with(|d| {
+            let _ = d.draw();
+            // Nothing is selected: there is nothing to turn.
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            assert_eq!(d.app.hole(), None);
+            d.app.tool = Tool::Select;
+            let (a, b) = (at(d, 10.0, 10.0), at(d, 60.0, 60.0));
+            d.drag(&[a, b]);
+            let part = d.app.sel.unwrap();
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            assert_eq!(d.app.hole(), Some(part));
+            let _ = d.draw();
+            // Delete makes all but the part the second color.
+            let red = [0, 0, 255, 255];
+            d.app.colors[1] = Color::rgba(255, 0, 0, 1.0);
+            d.tell(Ev::Key(VK_DELETE.0));
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 5, 5), Some(red));
+            assert_eq!(pixels::at(&p, 900, 500), Some(red));
+            assert_eq!(pixels::at(&p, 30, 30), Some([255; 4]));
+            assert_eq!(d.app.sel, None);
+            // One step to take back.
+            ctrl(d, 'Z');
+            assert_eq!(pixels::at(&all(d), 5, 5), Some([255; 4]));
+            // Inverted colors, around it only; and back the other way round.
+            d.app.sel = Some(part);
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            d.tell(Ev::Picked(C_INVERT));
+            assert_eq!(pixels::at(&all(d), 5, 5), Some(BLACK));
+            assert_eq!(pixels::at(&all(d), 30, 30), Some([255; 4]));
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            assert_eq!(d.app.hole(), None);
+            assert_eq!(d.app.sel, Some(part));
+            d.tell(Ev::Picked(C_INVERT));
+            assert_eq!(pixels::at(&all(d), 30, 30), Some(BLACK));
+            // A press begins a new selection; turning the picture turns all of it.
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            let (a, b) = (at(d, 30.0, 30.0), at(d, 40.0, 40.0));
+            d.drag(&[a, b]);
+            assert_eq!(d.app.hole(), None);
+            assert!(d.app.float.is_none());
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            d.tell(Ev::Picked(C_ROTATE));
+            assert_eq!(d.app.img.size(), (NEW.1, NEW.0));
+        });
+        let mut p = Pixels {
+            width: 3,
+            height: 2,
+            data: vec![0; 24],
+        };
+        pixels::fill_rect(
+            &mut p,
+            PxRect {
+                left: 1,
+                top: -4,
+                right: 9,
+                bottom: 1,
+            },
+            [7; 4],
+        );
+        assert_eq!(pixels::at(&p, 0, 0), Some([0; 4]));
+        assert_eq!(pixels::at(&p, 2, 0), Some([7; 4]));
+        assert_eq!(pixels::at(&p, 2, 1), Some([0; 4]));
+    }
+
+    #[test]
+    fn the_picture_is_resized_by_percent() {
+        with(|d| {
+            d.tell(Ev::Picked(C_RESIZE));
+            let _ = d.draw();
+            let sizes = |d: &app::Driver<'_, Paint>| match &d.app.over {
+                Over::Resize { w, h, percent, .. } => (w.text.clone(), h.text.clone(), *percent),
+                _ => panic!("the card is gone"),
+            };
+            assert_eq!(sizes(d), ("1000".into(), "600".into(), false));
+            // Shift+Tab from the width to "By", and the Left arrow: Percentage.
+            d.mods.shift = true;
+            d.tell(Ev::Key(VK_TAB.0));
+            d.mods.shift = false;
+            assert_eq!(d.app.focus, RESIZE_BY);
+            d.tell(Ev::Key(VK_LEFT.0));
+            assert_eq!(sizes(d), ("100".into(), "100".into(), true));
+            // Half as wide; the height follows, in percent too.
+            d.tell(Ev::Key(VK_TAB.0));
+            d.type_text("50");
+            assert_eq!(sizes(d), ("50".into(), "50".into(), true));
+            let _ = d.draw();
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert_eq!(d.app.img.size(), (500, 300));
+            ctrl(d, 'Z');
+            assert_eq!(d.app.img.size(), NEW);
+            // Clicked: Percentage, then back to Pixels, with what was typed turned into pixels.
+            d.tell(Ev::Picked(C_RESIZE));
+            let _ = d.draw();
+            d.click((RESIZE, 4));
+            d.tell(Ev::Key(VK_TAB.0));
+            d.type_text("150");
+            d.click((RESIZE, 5));
+            assert_eq!(sizes(d), ("1500".into(), "900".into(), false));
+            d.tell(Ev::Key(VK_ESCAPE.0));
+        });
+        // Too large, nothing, or not a number: no size.
+        let f = |t: &str| Field::with(t);
+        assert_eq!(
+            resized_to(&f("10"), &f("200"), true, (101, 3)),
+            Some((10, 6))
+        );
+        assert_eq!(resized_to(&f("0"), &f("50"), true, (100, 100)), None);
+        assert_eq!(resized_to(&f("x"), &f("50"), true, (100, 100)), None);
+        assert_eq!(resized_to(&f("2000"), &f("1"), true, (10_000, 10)), None);
+        assert_eq!(resized_to(&f("1"), &f("1"), true, (10, 10)), Some((1, 1)));
+        assert_eq!(rewritten(&f("333"), 1000, true).as_deref(), Some("33"));
+        assert_eq!(rewritten(&f("1"), 1000, true).as_deref(), Some("1"));
+        assert_eq!(rewritten(&f("50"), 7, false).as_deref(), Some("4"));
+        assert_eq!(rewritten(&f(""), 7, false), None);
     }
 
     #[test]

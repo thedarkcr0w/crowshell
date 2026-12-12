@@ -34,6 +34,22 @@ pub fn at(p: &Pixels, x: i32, y: i32) -> Option<Px> {
     p.data.get(i..i + 4)?.try_into().ok()
 }
 
+/// Makes a part (clamped to the picture) all of one color.
+pub fn fill_rect(p: &mut Pixels, r: PxRect, px: Px) {
+    let (w, h) = (p.width as i32, p.height as i32);
+    let (l, rr) = (r.left.clamp(0, w) as usize, r.right.clamp(0, w) as usize);
+    let (t, b) = (r.top.clamp(0, h) as usize, r.bottom.clamp(0, h) as usize);
+    for y in t..b {
+        let row = y * w as usize * 4;
+        for q in p.data[row + l * 4..row + rr.max(l) * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            *q = px;
+        }
+    }
+}
+
 /// How different two colors may be and still count as one, when filling: enough for the soft
 /// edges of lines.
 const NEAR: u8 = 28;
