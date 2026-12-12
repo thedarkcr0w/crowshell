@@ -306,6 +306,12 @@ pub fn run(program: &str, args: &str) -> crate::Result<()> {
     match crate::explorerless::instead(program, args)? {
         Some((exe, args)) => execute(w!("open"), &exe, &args, QUIET),
         None if args.is_empty() && crate::handlers::open_chosen(program) => Ok(()),
+        // A file Windows would open in a Store app that can't open now: CrowShell's program.
+        None if args.is_empty()
+            && let Some(ours) = crate::handlers::instead_of_store_app(program) =>
+        {
+            execute(w!("open"), &ours?, &format!("\"{program}\""), QUIET)
+        }
         // A Store app, which Windows' shell can't start without Explorer.
         None if let Some(app) = without_explorer(program) => crate::storeapps::start(&app, args),
         // A Store app that is another version now, in another folder.

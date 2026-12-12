@@ -12,7 +12,12 @@
 //!
 //! A program of a package is never started by its path alone: without its identity it would
 //! not find what it saved. Apps that are no desktop programs (the Store, Windows' own
-//! calculator) live in windows of Explorer's: there is no way without it, and this says so.
+//! calculator, Realtek's Audio Console) live in windows of Explorer's, and so do those that are
+//! a web page Windows hosts (`uap10:HostId`, no program of their own): there is no way without
+//! it, and this says so ([`NEEDS_EXPLORER`]). The manifest tells them apart beforehand
+//! ([`needs_explorer`]), so that what can't open now is left out of menus
+//! ([`crate::handlers::list`], [`verbs_needing_explorer`]), and where CrowShell has a program
+//! for the same thing, it is offered ([`known`]).
 //!
 //! What a package has is read from its manifest:
 //! <https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-application>
@@ -90,6 +95,172 @@ pub fn program(id: &str) -> Option<String> {
     (find(&p)?.app.id == f.app.id).then_some(p)
 }
 
+/// What [`start`] (and so [`crate::shell::open`]) says of an app that only Explorer can open.
+pub const NEEDS_EXPLORER: &str =
+    "Windows can only open this kind of Store app while its own desktop runs";
+
+pub(crate) fn needs_explorer_error() -> crate::Error {
+    crate::Error::new(windows::Win32::Foundation::E_FAIL, NEEDS_EXPLORER)
+}
+
+/// Whether `e` says that an app can only open while Explorer runs.
+pub fn is_needs_explorer(e: &crate::Error) -> bool {
+    e.message().trim() == NEEDS_EXPLORER
+}
+
+/// Whether the packaged app with this id ("Name_id!App") is one that only Explorer can open:
+/// no desktop program, but a UWP app or a web page that Windows hosts. `false` for all else,
+/// also for what is not installed. Asks Windows: on a thread, and it needs COM.
+pub fn needs_explorer(id: &str) -> bool {
+    id.contains('!') && find(&format!(r"shell:AppsFolder\{id}")).is_some_and(|f| !f.app.desktop)
+}
+
+/// The same while Explorer doesn't run: an app that can't open now.
+pub fn cannot_open_now(id: &str) -> bool {
+    crate::taskbar::primary().is_none() && needs_explorer(id)
+}
+
+/// The commands packaged apps add to the menu of files like `path` ("Edit with Photos") that
+/// only Explorer can carry out, by their verbs ("edit"), while it doesn't run. A kind of file
+/// names the apps that open it (`HKCR\.jpg\OpenWithProgids`); a packaged app's are "AppX..."
+/// and each of their verbs names its app (`AppUserModelID`). A verb that something else has
+/// for this kind of file too is kept. Reads the registry and asks Windows: worker threads,
+/// with COM.
+pub fn verbs_needing_explorer(path: &Path) -> Vec<String> {
+    use windows::Win32::System::Registry::HKEY_CLASSES_ROOT as ROOT;
+    let Some(ext) = path
+        .extension()
+        .filter(|_| crate::taskbar::primary().is_none())
+    else {
+        return Vec::new();
+    };
+    let ext = format!(".{}", ext.to_string_lossy());
+    let mut ids = Vec::new();
+    crate::startup::values(ROOT, &format!(r"{ext}\OpenWithProgids"), |name, _, _| {
+        ids.push(name.to_string())
+    });
+    let mut verbs: Vec<(String, Option<String>)> = Vec::new();
+    for id in ids.iter().filter(|i| is_package_id(i)) {
+        let shell = format!(r"{id}\Shell");
+        for verb in crate::installed::subkeys(ROOT, &shell) {
+            let app =
+                crate::sysinfo::reg_string(ROOT, &format!(r"{shell}\{verb}"), "AppUserModelID");
+            verbs.push((verb, app));
+        }
+    }
+    // What the kind of file has by itself, from a program that is no package.
+    let default = crate::sysinfo::reg_string(ROOT, &ext, "").filter(|d| !is_package_id(d));
+    let others = [
+        default.map(|d| format!(r"{d}\Shell")),
+        Some(format!(r"SystemFileAssociations\{ext}\Shell")),
+        Some(r"*\Shell".to_string()),
+    ];
+    let others: Vec<String> = others
+        .into_iter()
+        .flatten()
+        .flat_map(|k| crate::installed::subkeys(ROOT, &k))
+        .collect();
+    let mut asked = std::collections::HashMap::new();
+    let mut needs = |app: &str| {
+        *asked
+            .entry(app.to_string())
+            .or_insert_with(|| needs_explorer(app))
+    };
+    drop_verbs(verbs, &others, &mut needs)
+}
+
+/// A programmatic id that a package registered ("AppX5x2fk3..."). (Pure; unit tested.)
+fn is_package_id(id: &str) -> bool {
+    id.len() > 4 && id.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("appx"))
+}
+
+/// Of the verbs of packages and their apps, those to leave out: of an app that `needs`
+/// Explorer, and not one that `others` have as well. Each once. (Pure; unit tested.)
+fn drop_verbs(
+    verbs: Vec<(String, Option<String>)>,
+    others: &[String],
+    needs: &mut impl FnMut(&str) -> bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (verb, app) in verbs {
+        let has = |v: &[String]| v.iter().any(|o| o.eq_ignore_ascii_case(&verb));
+        if app.is_some_and(|a| needs(&a)) && !has(others) && !has(&out) {
+            out.push(verb);
+        }
+    }
+    out
+}
+
+/// A packaged app that only Explorer can open, as Windows calls it, and what CrowShell has in
+/// its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Known {
+    pub name: &'static str,
+    pub ours: Option<Ours>,
+}
+
+/// One of CrowShell's programs, what it is told, and what it is called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ours {
+    pub program: &'static str,
+    pub args: &'static str,
+    pub name: &'static str,
+}
+
+const fn ours(program: &'static str, args: &'static str, name: &'static str) -> Option<Ours> {
+    Some(Ours {
+        program,
+        args,
+        name,
+    })
+}
+
+const SETTINGS: &str = "crowshell-settings.exe";
+
+/// Windows' packaged apps by their package's name (before the publisher's id).
+#[rustfmt::skip]
+const KNOWN: &[(&str, &str, Option<Ours>)] = &[
+    ("microsoft.windowsstore", "Microsoft Store", None),
+    ("microsoft.zunemusic", "Media Player", ours("crowshell-player.exe", "", "Player")),
+    ("microsoft.zunevideo", "Movies & TV", ours("crowshell-player.exe", "", "Player")),
+    ("microsoft.windows.photos", "Photos", ours("crowshell-photos.exe", "", "Photos")),
+    ("microsoft.mspaint", "Paint 3D", ours("crowshell-paint.exe", "", "Paint")),
+    ("microsoft.windowscalculator", "Calculator", ours("crowshell-calc.exe", "", "Calculator")),
+    ("microsoft.windowsalarms", "Clock", ours("crowshell-clock.exe", "", "Clock")),
+    ("microsoft.windowssoundrecorder", "Sound Recorder", ours("crowshell-recorder.exe", "", "Recorder")),
+    ("microsoft.microsoftstickynotes", "Sticky Notes", ours("crowshell-notes.exe", "--list", "Sticky Notes")),
+    ("microsoft.sechealthui", "Windows Security", ours(SETTINGS, "virus-protection", "Settings' Virus protection")),
+    ("realteksemiconductorcorp.realtekaudiocontrol", "Realtek Audio Console", ours(SETTINGS, "sound", "Settings' Sound")),
+    ("microsoftcorporationii.windowshdrcalibration", "HDR Calibration", ours(SETTINGS, "display", "Settings' Display")),
+    ("microsoft.windows.narratorquickstart", "Narrator", ours(SETTINGS, "accessibility", "Settings' Accessibility")),
+    ("windows.immersivecontrolpanel", "Settings", ours(SETTINGS, "", "Settings")),
+    ("clipchamp.clipchamp", "Clipchamp", None),
+    ("microsoft.windowscamera", "Camera", None),
+    ("microsoft.windowsmaps", "Maps", None),
+    ("microsoft.bingweather", "Weather", None),
+    ("microsoft.bingnews", "News", None),
+    ("microsoft.windowscommunicationsapps", "Mail and Calendar", None),
+    ("microsoft.people", "People", None),
+    ("microsoft.getstarted", "Tips", None),
+    ("microsoft.windowsfeedbackhub", "Feedback Hub", None),
+    ("microsoft.yourphone", "Phone Link", None),
+    ("microsoft.xboxapp", "Xbox Console Companion", None),
+];
+
+/// What is known of the packaged app that `what` is: its id ("Name_id!App"), or that as
+/// "shell:AppsFolder\...". (Pure; unit tested.)
+pub fn known(what: &str) -> Option<Known> {
+    let what = what.trim().trim_matches('"');
+    let id = what.rsplit('\\').next().unwrap_or(what);
+    let (family, _) = id.split_once('!')?;
+    let (name, _) = family.split_once('_')?;
+    let found = KNOWN.iter().find(|k| k.0.eq_ignore_ascii_case(name))?;
+    Some(Known {
+        name: found.1,
+        ours: found.2,
+    })
+}
+
 /// The scheme of a link: "claude" of "claude://login?x". Not that of a path, of something of
 /// the shell's or of a web page. (Pure; unit tested.)
 fn scheme(link: &str) -> Option<&str> {
@@ -143,10 +314,7 @@ fn named(program: &str) -> Option<(String, Want)> {
 /// Starts it. An error where there is no way without Explorer.
 pub(crate) fn start(f: &Found, args: &str) -> crate::Result<()> {
     if !f.app.desktop {
-        return Err(crate::Error::new(
-            windows::Win32::Foundation::E_FAIL,
-            "Windows can only open this kind of Store app while its own desktop runs",
-        ));
+        return Err(needs_explorer_error());
     }
     let args = f.told.as_deref().unwrap_or(args);
     // What is started may come to the front, as when the shell starts it.
@@ -227,15 +395,18 @@ fn apps(manifest: &str) -> crate::Result<Vec<App>> {
 }
 
 fn app(e: &XmlElement) -> Option<App> {
-    let (id, exe) = (attribute(e, "Id")?, attribute(e, "Executable")?);
+    let id = attribute(e, "Id")?;
+    // Without one it is a web page that Windows' shell hosts ("uap10:HostId").
+    let exe = attribute(e, "Executable").unwrap_or_default();
     let exe = exe.replace('/', "\\");
-    let desktop = attribute(e, "EntryPoint")
-        .is_some_and(|p| p.eq_ignore_ascii_case("Windows.FullTrustApplication"))
-        || attribute(e, "RuntimeBehavior").is_some_and(|b| {
-            ["packagedClassicApp", "win32App"]
-                .iter()
-                .any(|k| b.eq_ignore_ascii_case(k))
-        });
+    let full_trust = attribute(e, "EntryPoint")
+        .is_some_and(|p| p.eq_ignore_ascii_case("Windows.FullTrustApplication"));
+    let classic = attribute(e, "RuntimeBehavior").is_some_and(|b| {
+        ["packagedClassicApp", "win32App"]
+            .iter()
+            .any(|k| b.eq_ignore_ascii_case(k))
+    });
+    let desktop = !exe.is_empty() && (full_trust || classic);
     let (mut own, mut others) = (Vec::new(), Vec::new());
     for x in below(e, ".//*[local-name()='Extension']") {
         if attribute(&x, "Category").as_deref() != Some("windows.appExecutionAlias") {
@@ -319,6 +490,8 @@ mod tests {
     </Application>
     <Application Id="Helper" Executable="help/me.exe" uap10:RuntimeBehavior="win32App"/>
     <Application Id="Store" Executable="WinStore.exe" EntryPoint="Store.App"/>
+    <Application Id="Web" uap10:HostId="EdgeWebView" uap10:Parameters="https://x"/>
+    <Application Id="Hosted" uap10:HostId="Python" uap10:RuntimeBehavior="win32App"/>
   </Applications>
 </Package>"#;
 
@@ -346,8 +519,72 @@ mod tests {
                 ("App", "Terminal.exe", true, s(""), s("wt.exe")),
                 ("Helper", r"help\me.exe", true, s(""), s("")),
                 ("Store", "WinStore.exe", false, s(""), s("")),
+                ("Web", "", false, s(""), s("")),
+                ("Hosted", "", false, s(""), s("")),
             ]
         );
+    }
+
+    #[test]
+    fn what_only_explorer_opens_is_told() {
+        let _com = crate::com::init_mta();
+        let e = needs_explorer_error();
+        assert!(is_needs_explorer(&e), "{}", e.message());
+        let other = crate::Error::new(windows::Win32::Foundation::E_FAIL, "Something else");
+        assert!(!is_needs_explorer(&other));
+        assert!(!needs_explorer("notepad.exe"));
+        assert!(!needs_explorer(""));
+    }
+
+    #[test]
+    fn windows_apps_are_known_with_ours() {
+        let k = known(r"shell:AppsFolder\Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic");
+        let k = k.unwrap();
+        assert_eq!(k.name, "Media Player");
+        assert_eq!(k.ours.unwrap().program, "crowshell-player.exe");
+        let store = known("Microsoft.WindowsStore_8wekyb3d8bbwe!App").unwrap();
+        assert_eq!((store.name, store.ours), ("Microsoft Store", None));
+        let audio = known("RealtekSemiconductorCorp.RealtekAudioControl_dt26b99r8h8gj!App");
+        assert_eq!(audio.unwrap().ours.unwrap().args, "sound");
+        for other in [
+            "Microsoft.WindowsStoreX_8wekyb3d8bbwe!App",
+            "Microsoft.WindowsStore",
+            "Claude_pzs8sxrjxfjjc!Claude",
+            r"C:\Program Files\App\app.exe",
+            "",
+        ] {
+            assert_eq!(known(other), None, "{other}");
+        }
+        // Every program offered is one of CrowShell's.
+        for (_, _, o) in KNOWN {
+            assert!(o.is_none_or(|o| o.program.starts_with("crowshell-")));
+        }
+    }
+
+    #[test]
+    fn verbs_of_apps_that_need_explorer_go() {
+        assert!(is_package_id("AppX5x2fk3tx27n2bc1073v687w94p448779"));
+        assert!(is_package_id("appxabc"));
+        for other in ["AppX", "jpegfile", "PhotoViewer.FileAssoc.Tiff", "", "Ap"] {
+            assert!(!is_package_id(other), "{other}");
+        }
+        let v = |verb: &str, app: Option<&str>| (verb.to_string(), app.map(String::from));
+        let verbs = vec![
+            v("edit", Some("Photos_x!App")),
+            v("Edit", Some("Photos_x!App")),
+            v("print", Some("Photos_x!App")),
+            v("Install", Some("Installer_x!App")),
+            v("open", None),
+            v("share", Some("Clipchamp_x!App")),
+        ];
+        let others = ["PRINT".to_string()];
+        let mut asked = Vec::new();
+        let mut needs = |a: &str| {
+            asked.push(a.to_string());
+            a != "Installer_x!App"
+        };
+        let out = drop_verbs(verbs, &others, &mut needs);
+        assert_eq!(out, ["edit", "share"]);
     }
 
     #[test]

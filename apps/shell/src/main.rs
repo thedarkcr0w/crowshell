@@ -650,6 +650,8 @@ struct App {
     banner: Option<(Window, WindowClass, banner::Mailbox)>,
     /// Drives and phones that are in, and what is done about new ones.
     plugged: plugged::Plugged,
+    /// What the banner of something that did not open offers in its place.
+    offered: Option<String>,
     /// The keys of shortcuts.
     shortcut_keys: shortcut_keys::Keys,
     /// The hour the drives' space was looked at last.
@@ -815,6 +817,7 @@ impl App {
             own_work: Vec::new(),
             banner: None,
             plugged: Default::default(),
+            offered: None,
             shortcut_keys: Default::default(),
             space_hour: None,
             batteries: Default::default(),
@@ -4959,9 +4962,11 @@ impl WindowHandler for App {
                 Some(0)
             }
             NOT_OPENED => {
-                if let Some(text) = FAILURE.lock().ok().and_then(|mut f| f.take()) {
+                if let Some((text, offer)) = FAILURE.lock().ok().and_then(|mut f| f.take()) {
+                    let icon = if offer.is_some() { OFFERED } else { 0 };
+                    self.offered = offer;
                     self.show_banner(banner::Balloon {
-                        icon: 0,
+                        icon,
                         app: "CrowShell".into(),
                         image: None,
                         title: "It didn't open".into(),
@@ -5005,6 +5010,14 @@ impl WindowHandler for App {
             }
             plugged::READY => {
                 self.plug_news(win);
+                Some(0)
+            }
+            banner::BALLOON_GONE if m.wparam as u64 == OFFERED => {
+                if let Some(t) = self.offered.take().filter(|_| m.lparam != 0)
+                    && let Err(e) = open_companion_args(&t, "")
+                {
+                    failed(&t, &e);
+                }
                 Some(0)
             }
             banner::BALLOON_GONE => {
@@ -6563,23 +6576,53 @@ fn load_clip_history() -> clip_history::History {
     h
 }
 
-/// What the dock is to say about something that did not open.
-static FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// What the dock is to say about something that did not open, and the program of CrowShell's
+/// it offers in its place (with its command line).
+static FAILURE: std::sync::Mutex<Option<(String, Option<String>)>> = std::sync::Mutex::new(None);
+
+/// The "icon" of that banner when a click on it opens what is offered: no tray icon has it.
+const OFFERED: u64 = 1 << 59;
 
 /// Says in a banner that `what` (a program, file or address) could not be opened.
 pub(crate) fn failed(what: &str, e: &crow_win32::Error) {
     eprintln!("could not open {what}: {e}");
-    let app = what.strip_prefix("shell:AppsFolder").unwrap_or(what);
-    let name = app.rsplit(['\\', '/']).find(|n| !n.is_empty());
-    // A Store app's name ends in what Windows calls its entry: "Publisher.Name_id!App".
-    let name = name.unwrap_or(app).split(['_', '!']).next().unwrap_or(app);
-    let text = format!("{name}: {}", e.message().trim_end_matches(['.', ' ']));
+    let needs_explorer = crow_win32::storeapps::is_needs_explorer(e);
+    let there = |exe: &str| companion_path(exe).is_some();
+    let said = not_opened(what, &e.message(), needs_explorer, there);
     if let Ok(mut f) = FAILURE.lock() {
-        *f = Some(text);
+        *f = Some(said);
     }
     if let Some(dock) = Hwnd::find_by_class(CLASS) {
         dock.post(NOT_OPENED, 0, 0);
     }
+}
+
+/// What the banner says of `what` that did not open, and CrowShell's program it offers: where
+/// a Store app only Explorer opens is one of Windows' that CrowShell has its own of (Media
+/// Player, Realtek's Audio Console), and that is `there`. (Pure; unit tested.)
+fn not_opened(
+    what: &str,
+    message: &str,
+    needs_explorer: bool,
+    there: impl Fn(&str) -> bool,
+) -> (String, Option<String>) {
+    let known = crow_win32::storeapps::known(what);
+    let app = what.strip_prefix("shell:AppsFolder").unwrap_or(what);
+    let name = app.rsplit(['\\', '/']).find(|n| !n.is_empty());
+    // A Store app's name ends in what Windows calls its entry: "Publisher.Name_id!App".
+    let name = name.unwrap_or(app).split(['_', '!']).next().unwrap_or(app);
+    let name = known.map_or(name, |k| k.name);
+    let mut text = format!("{name}: {}", message.trim_end_matches(['.', ' ']));
+    let ours = known.and_then(|k| k.ours);
+    let ours = ours.filter(|o| needs_explorer && there(o.program));
+    if let Some(o) = ours {
+        text.push_str(&format!(". Click here for {} instead", o.name));
+    }
+    let ours = ours.map(|o| match o.args {
+        "" => o.program.to_string(),
+        args => format!("{} {args}", o.program),
+    });
+    (text, ours)
 }
 
 /// Starts a CrowShell app that ships next to `crowshell.exe` (Files, Tasks), or `fallback` (the
@@ -6932,6 +6975,35 @@ fn snapshot_tray(path: &str) -> crow_win32::Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_did_not_open_is_said_with_what_crowshell_has() {
+        use super::not_opened;
+        let why = crow_win32::storeapps::NEEDS_EXPLORER;
+        let all = |_: &str| true;
+        let player = r"shell:AppsFolder\Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic";
+        let (text, offer) = not_opened(player, why, true, all);
+        assert_eq!(
+            text,
+            format!("Media Player: {why}. Click here for Player instead")
+        );
+        assert_eq!(offer.as_deref(), Some("crowshell-player.exe"));
+        let audio = "RealtekSemiconductorCorp.RealtekAudioControl_dt26b99r8h8gj!App";
+        let (_, offer) = not_opened(audio, why, true, all);
+        assert_eq!(offer.as_deref(), Some("crowshell-settings.exe sound"));
+        // Not there, or another trouble: nothing is offered.
+        assert_eq!(not_opened(audio, why, true, |_| false).1, None);
+        let (text, offer) = not_opened(player, "Access is denied.", false, all);
+        assert_eq!((&*text, offer), ("Media Player: Access is denied", None));
+        // The Store: why, and nothing in its place.
+        let store = "Microsoft.WindowsStore_8wekyb3d8bbwe!App";
+        let (text, offer) = not_opened(store, why, true, all);
+        assert_eq!((text, offer), (format!("Microsoft Store: {why}"), None));
+        // Others as before.
+        let (text, _) = not_opened(r"shell:AppsFolder\Some.App_x!App", "No", true, all);
+        assert_eq!(text, "Some.App: No");
+        assert_eq!(not_opened(r"C:\a\b.exe", "No.", false, all).0, "b.exe: No");
+    }
+
     #[test]
     fn startup_apps_start_once_and_only_without_explorer() {
         use super::should_start_apps;

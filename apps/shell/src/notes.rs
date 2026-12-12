@@ -147,7 +147,7 @@ fn do_it(app_id: String, what: &Does) {
     let open = std::thread::spawn(move || {
         let _com = crow_win32::com::init_sta();
         if let Err(e) = crow_win32::shell::open_app(&app_id) {
-            eprintln!("notification's app: {e}");
+            crate::failed(&app_id, &e);
         }
     });
     let _ = open.join();

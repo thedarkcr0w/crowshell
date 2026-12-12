@@ -63,6 +63,12 @@ pub(crate) fn store_app_of_links(scheme: &str) -> Option<String> {
     .filter(|id| id.contains('!'))
 }
 
+/// The packaged app ("Name_id!App") that Windows opens files of a kind (".mp4") with, if one
+/// does.
+pub(crate) fn store_app_of_files(ext: &str) -> Option<String> {
+    query(ASSOCSTR_APPID, ext).filter(|id| id.contains('!'))
+}
+
 /// The app that opens `assoc` (an extension such as ".pdf", or a protocol such as "http"):
 /// its name, and its program when it has one on disk. `None` when nothing is set.
 pub fn default_app(assoc: &str) -> Option<(String, Option<String>)> {

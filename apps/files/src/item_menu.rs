@@ -1,7 +1,9 @@
 //! What Windows' shell and apps put in the menu of files and folders (7-Zip, "Edit with ...",
 //! scans, "Include in library"), shown in Files' own menu at once, as Windows 10 did: no
 //! "More options" to click first. Left out is what Files has an entry of its own for, and
-//! what only Explorer can do. "Open with" is a submenu of the programs that open the file.
+//! what only Explorer can do, also what Store apps add that only Explorer can open ("Edit with
+//! Photos" where Photos is a UWP app; `crow_win32::storeapps::verbs_needing_explorer`). "Open
+//! with" is a submenu of the programs that open the file.
 //!
 //! The shell takes a moment to answer (the first time 0.2 s, then 30 ms), so the menu waits
 //! for it, but not long: what comes too late is behind "More options". On the desktop it is
@@ -88,9 +90,14 @@ pub struct ItemMenu {
 /// In this process; on the desktop only its helper does.
 pub fn read(paths: &[PathBuf]) -> (Vec<Node>, Vec<Node>) {
     let _com = crow_win32::com::init_sta();
-    let nodes = shellmenu::tree(paths)
+    let mut nodes = shellmenu::tree(paths)
         .inspect_err(|e| eprintln!("the shell's menu: {e}"))
         .unwrap_or_default();
+    let mut gone: Vec<String> = Vec::new();
+    for p in paths.iter().filter(|p| p.is_file()) {
+        gone.extend(crow_win32::storeapps::verbs_needing_explorer(p));
+    }
+    leave_out(&mut nodes, &gone);
     let file = match paths {
         [one] if one.is_file() => Some(one),
         _ => None,
@@ -304,6 +311,17 @@ fn ours(n: &Node) -> bool {
     OURS_BY_NAME.iter().any(|o| o.eq_ignore_ascii_case(label))
 }
 
+/// Leaves out the entries with these verbs, also in submenus. (Pure; unit tested.)
+fn leave_out(nodes: &mut Vec<Node>, verbs: &[String]) {
+    if verbs.is_empty() {
+        return;
+    }
+    nodes.retain(|n| n.verb.is_empty() || !verbs.iter().any(|v| v.eq_ignore_ascii_case(&n.verb)));
+    for n in nodes {
+        leave_out(&mut n.sub, verbs);
+    }
+}
+
 /// No line at the start or end, nor two in a row.
 fn tidy(v: &mut Vec<Entry>) {
     let mut out: Vec<Entry> = Vec::with_capacity(v.len());
@@ -381,6 +399,23 @@ mod tests {
             "Open with IntelliJ IDEA"
         )));
         assert!(!ours(&node("Edit", "edit")));
+    }
+
+    #[test]
+    fn what_only_explorer_opens_is_left_out() {
+        let mut sub = node("Clipchamp", "");
+        sub.sub = vec![
+            node("Edit with Clipchamp", "ClipchampEdit"),
+            node("7z", "SevenZip"),
+        ];
+        let mut v = vec![node("Edit with Photos", "Edit"), node("Edit", "edit2"), sub];
+        leave_out(&mut v, &["edit".into(), "clipchampedit".into()]);
+        let labels: Vec<&str> = v.iter().map(|n| &*n.label).collect();
+        assert_eq!(labels, ["Edit", "Clipchamp"]);
+        assert_eq!(v[1].sub.len(), 1);
+        let mut same = vec![node("A", "")];
+        leave_out(&mut same, &["".into()]);
+        assert_eq!(same.len(), 1);
     }
 
     #[test]
