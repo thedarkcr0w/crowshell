@@ -1572,7 +1572,14 @@ impl Paint {
         cx.work(&self.done.0, move || {
             let r = Renderer::new()
                 .and_then(|r| r.decode_photo(&path.to_string_lossy(), (MAX_SIDE, MAX_SIDE), 0))
-                .map_err(|e| e.message());
+                .map_err(|e| match e.code().0 as u32 {
+                    // WINCODEC_ERR_COMPONENTNOTFOUND, _UNKNOWNIMAGEFORMAT, _BADIMAGE: words
+                    // such as "The component cannot be found" say nothing to anyone.
+                    0x8898_2F50 | 0x8898_2F07 | 0x8898_2F60 => {
+                        "it is damaged, or of a kind Windows can't read".to_string()
+                    }
+                    _ => e.message(),
+                });
             let shrunk = r.as_ref().is_ok_and(|p| p.full.0.max(p.full.1) > MAX_SIDE);
             Some(Done::Opened(path, r.map(|p| p.pixels), shrunk))
         });
