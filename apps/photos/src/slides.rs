@@ -1,6 +1,5 @@
 //! The slideshow's ways, as Windows Photo Viewer had them in its menu: paused or playing, slow,
-//! medium or fast, in order or shuffled, over again at the end or not. Kept while the window is
-//! open.
+//! medium or fast, in order or shuffled, over again at the end or not. Kept in `photos.ini`.
 
 /// How long a picture stays, slow to fast.
 pub const SPEEDS: [(&str, u32); 3] = [("Slow", 8000), ("Medium", 4000), ("Fast", 2000)];
@@ -34,6 +33,18 @@ impl Default for Slides {
             left: Vec::new(),
             of: 0,
             seed: seed | 1,
+        }
+    }
+}
+
+impl From<&crow_config::photos::Photos> for Slides {
+    /// As the last window left them.
+    fn from(k: &crow_config::photos::Photos) -> Self {
+        Self {
+            speed: usize::from(k.slide_speed),
+            shuffle: k.shuffle,
+            looping: k.looping,
+            ..Default::default()
         }
     }
 }
