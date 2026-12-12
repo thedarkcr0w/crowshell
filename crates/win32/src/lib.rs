@@ -136,6 +136,7 @@ pub mod playback;
 pub mod pointers;
 pub mod power;
 pub mod powerplan;
+pub mod previewhost;
 pub mod printers;
 pub mod printfind;
 pub mod printing;
