@@ -82,6 +82,18 @@ impl Node {
         }
     }
 
+    /// Another pane in the place of one; whether it was there.
+    pub fn replace(&mut self, id: usize, new: usize) -> bool {
+        match self {
+            Node::Leaf(i) if *i == id => {
+                *i = new;
+                true
+            }
+            Node::Leaf(_) => false,
+            Node::Split { parts, .. } => parts.iter_mut().any(|p| p.replace(id, new)),
+        }
+    }
+
     /// Without a pane, whose room the one beside it gets; `None` when it was the last.
     pub fn without(self, id: usize) -> Option<Node> {
         match self {
@@ -305,6 +317,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_pane_takes_the_place_of_another() {
+        let mut n = three();
+        let before = n.places(AREA);
+        assert!(n.replace(2, 7));
+        assert!(!n.replace(2, 8));
+        assert_eq!(n.panes(), [1, 7, 3]);
+        let after = n.places(AREA);
+        assert_eq!(before[1].1, after[1].1);
     }
 
     #[test]

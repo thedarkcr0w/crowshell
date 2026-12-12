@@ -994,6 +994,48 @@ impl Model {
         true
     }
 
+    /// Starts the program of a pane whose program ended again, in the same place and folder
+    /// (in a new screen); false when there is nothing to start again.
+    pub fn restart(&mut self, win: Win, id: usize) -> bool {
+        let area = self.panel();
+        let Some(t) = self
+            .tabs
+            .iter()
+            .position(|t| t.panes.iter().any(|p| p.id == id))
+        else {
+            return false;
+        };
+        let Some(place) = self.tabs[t].places(area).into_iter().find(|p| p.0 == id) else {
+            return false;
+        };
+        let Some(p) = self.tabs[t].panes.iter().find(|p| p.id == id) else {
+            return false;
+        };
+        // One that was handed over can't be asked for again.
+        if !p.exited || p.passing {
+            return false;
+        }
+        let what = match (&p.command, p.profile) {
+            (Some(c), _) => What::Line(c.clone(), p.name.clone()),
+            (None, Some(i)) => What::Profile(i),
+            (None, None) => return false,
+        };
+        let folder = p.now_in();
+        let Some(new) = self.start(win, what, folder, place.1) else {
+            return false;
+        };
+        let tab = &mut self.tabs[t];
+        tab.root.replace(id, new.id);
+        if tab.active == id {
+            tab.active = new.id;
+        }
+        if let Some(slot) = tab.panes.iter_mut().find(|p| p.id == id) {
+            *slot = new; // the ended one's pseudoconsole closes
+        }
+        self.fit();
+        true
+    }
+
     /// Closes a tab; whether there is none left.
     pub fn close_tab(&mut self, i: usize) -> bool {
         if i < self.tabs.len() {
@@ -1111,9 +1153,12 @@ impl Model {
             return Change::Gone;
         }
         let name = p.name.clone();
-        let key = match tab.panes.len() {
-            1 => "Press Enter to close this tab.",
-            _ => "Press Enter to close this pane.",
+        let again = p.profile.is_some() || p.command.is_some();
+        let key = match (tab.panes.len(), again) {
+            (1, true) => "Press Enter to close this tab, Ctrl+Shift+R to start it again.",
+            (_, true) => "Press Enter to close this pane, Ctrl+Shift+R to start it again.",
+            (1, false) => "Press Enter to close this tab.",
+            (_, false) => "Press Enter to close this pane.",
         };
         let notice = format!("{name} ended (exit code {code}). {key}");
         if let Some(p) = tab.panes.iter_mut().find(|p| p.id == id) {

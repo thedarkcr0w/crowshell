@@ -929,6 +929,15 @@ impl App {
                     self.close_pane(win, id);
                 }
             }
+            Cmd::Restart => {
+                let Some(id) = self.model.pane().filter(|p| p.exited).map(|p| p.id) else {
+                    return false; // the program's key
+                };
+                if !self.model.restart(win, id) {
+                    return false;
+                }
+                self.refresh(win);
+            }
             Cmd::CloseTab => self.close_tab(win, self.model.active),
             Cmd::CloseOthers => {
                 let keep = self.model.active;

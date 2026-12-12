@@ -11,6 +11,8 @@ pub enum Cmd {
     NewWindow,
     Duplicate,
     ClosePane,
+    /// The program of the pane ended: start it again.
+    Restart,
     CloseTab,
     CloseOthers,
     /// The tabs after this one.
@@ -88,6 +90,7 @@ pub fn all(profiles: &[Profile]) -> Vec<(Cmd, String, String)> {
         add(Cmd::SplitOpen(i), &format!("Split: {}", p.name), "");
     }
     add(Cmd::ClosePane, "Close", "Ctrl+Shift+W");
+    add(Cmd::Restart, "Start the program that ended again", "Ctrl+Shift+R");
     add(Cmd::CloseTab, "Close tab", "");
     add(Cmd::CloseOthers, "Close other tabs", "");
     add(Cmd::CloseRight, "Close the tabs to the right", "");
@@ -176,6 +179,7 @@ pub fn of_keys(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             0x54 => Cmd::NewTab,
             0x31..=0x39 => Cmd::Open(vk as usize - 0x31),
             0x57 => Cmd::ClosePane,
+            0x52 => Cmd::Restart,
             0x44 => Cmd::Duplicate,
             0x4E => Cmd::NewWindow,
             0x46 => Cmd::Find,
