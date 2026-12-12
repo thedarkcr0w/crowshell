@@ -64,6 +64,8 @@ enum Hit {
 }
 
 pub struct Panel {
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
     mailbox: Mailbox,
     renderer: Renderer,
     emoji: TextStyle,
@@ -123,6 +125,7 @@ impl Panel {
             })
             .unwrap_or_default();
         Ok(Self {
+            halves: Halves::default(),
             emoji: r.text_style(emoji_pictures::FONT, Size::Cell.font(), N, Align::Center)?,
             search: r.text_style(FONT, 12.5, N, Align::Leading)?,
             header: r.text_style(FONT, 11.5, S, Align::Leading)?,
@@ -547,6 +550,9 @@ impl Panel {
 
 impl WindowHandler for Panel {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         match m.id {
             SHOW => {
                 self.show(win);

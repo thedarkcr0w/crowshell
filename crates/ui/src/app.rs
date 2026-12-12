@@ -563,7 +563,7 @@ struct Host<A: App> {
     /// When, where and how many times the button was last pressed.
     clicks: (Option<Instant>, (f32, f32), u32),
     /// The first half of a character that comes in two.
-    half: Option<u16>,
+    half: crow_win32::msg::Halves,
     /// The last key was one with Alt that the app wanted.
     with_alt: bool,
     /// The same with Ctrl.
@@ -686,7 +686,7 @@ impl<A: App> Host<A> {
             opaque: false,
             at: (0.0, 0.0),
             clicks: (None, (0.0, 0.0), 0),
-            half: None,
+            half: Default::default(),
             with_alt: false,
             with_ctrl: false,
             answered: false,
@@ -860,17 +860,6 @@ impl<A: App> Host<A> {
     fn keep_place(&self, win: Win) {
         if !self.aside && self.app.keeps_place() {
             place::keep(win, self.class);
-        }
-    }
-
-    fn char(&mut self, unit: u16) -> Option<char> {
-        match unit {
-            0xD800..0xDC00 => {
-                self.half = Some(unit);
-                None
-            }
-            0xDC00..0xE000 => char::decode_utf16([self.half.take()?, unit]).next()?.ok(),
-            _ => char::from_u32(u32::from(unit)),
         }
     }
 
@@ -1060,7 +1049,7 @@ impl<A: App> WindowHandler for Host<A> {
             }
             WM_CHAR => {
                 let done = self.eaten || self.with_ctrl && m.wparam < 0x20;
-                if let Some(c) = self.char(m.wparam as u16).filter(|_| !done) {
+                if let Some(c) = self.half.unit(m.wparam as u16).filter(|_| !done) {
                     self.keyed = None; // writing
                     self.tell(win, Ev::Char(c));
                 }

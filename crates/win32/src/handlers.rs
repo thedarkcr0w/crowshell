@@ -65,12 +65,23 @@ pub struct Handler {
     /// What it is known by: its program's path, or a packaged app's id.
     pub id: String,
     pub name: String,
+    /// The packaged app it is ("Name_id!App", its `AppUserModelID`), where it is one.
+    pub app: Option<String>,
 }
 
 impl Handler {
     /// Its program, for its icon.
     pub fn program(&self) -> Option<&str> {
         Path::new(&self.id).is_file().then_some(&self.id)
+    }
+
+    /// What its icon is looked up by ([`crate::files::icon`]): its program, else the packaged
+    /// app in the shell's Applications folder.
+    pub fn icon_path(&self) -> String {
+        match (self.program(), &self.app) {
+            (None, Some(app)) => format!("shell:AppsFolder\\{app}"),
+            _ => self.id.clone(),
+        }
     }
 }
 
@@ -152,6 +163,7 @@ fn ours(assoc: &str) -> Vec<Handler> {
         .map(|(exe, name)| Handler {
             id: exe.to_string_lossy().into_owned(),
             name: name.into(),
+            app: None,
         })
         .collect()
 }
@@ -171,7 +183,8 @@ pub fn list(assoc: &str) -> Vec<Handler> {
         // Explorer is not to be started.
         let explorer = id.to_ascii_lowercase().ends_with(r"\explorer.exe");
         if !explorer && !v.iter().any(|o| o.id.eq_ignore_ascii_case(&id)) {
-            v.push(Handler { id, name });
+            let app = app_of(&h);
+            v.push(Handler { id, name, app });
         }
     }
     v
@@ -326,6 +339,28 @@ mod tests {
         assert_eq!(of("notepad.exe"), None);
         assert_eq!(of("shell:AppsFolder\\x.y"), None);
         assert_eq!(of(r"C:\folder"), None);
+    }
+
+    #[test]
+    fn a_store_apps_icon_is_its_apps() {
+        let exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let h = |id: &str, app: Option<&str>| Handler {
+            id: id.into(),
+            name: "x".into(),
+            app: app.map(String::from),
+        };
+        // What `GetName` gives a packaged app is no name the Applications folder knows.
+        let app = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!App";
+        assert_eq!(
+            h("App Installer", Some(app)).icon_path(),
+            format!("shell:AppsFolder\\{app}")
+        );
+        assert_eq!(h(&exe, None).icon_path(), exe);
+        assert_eq!(h(&exe, Some(app)).icon_path(), exe);
+        assert_eq!(h("gone", None).icon_path(), "gone");
     }
 
     #[test]

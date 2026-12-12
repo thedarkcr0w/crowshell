@@ -9,7 +9,7 @@
 //! for it, but not long: what comes too late is behind "More options". On the desktop it is
 //! asked in the desktop's helper process ([`crate::aside`]).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -109,10 +109,8 @@ pub fn read(paths: &[PathBuf]) -> (Vec<Node>, Vec<Node>) {
     if !assoc.is_empty() {
         let px = 32;
         for h in handlers::list(&assoc).into_iter().take(MOST_APPS) {
-            let image = match Path::new(&h.id).is_file() {
-                true => crow_win32::files::icon(&h.id, px),
-                false => crow_win32::files::icon(&format!("shell:AppsFolder\\{}", h.id), px),
-            };
+            // A Store app's icon is looked up by its app's id.
+            let image = crow_win32::files::icon(&h.icon_path(), px);
             apps.push(Node {
                 label: h.name,
                 command: Some(h.id),

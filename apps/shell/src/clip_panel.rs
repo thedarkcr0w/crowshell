@@ -69,6 +69,8 @@ struct Styles {
 }
 
 pub struct Panel {
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
     mailbox: Mailbox,
     history: Shared,
     renderer: Renderer,
@@ -122,6 +124,7 @@ impl Panel {
         let r = Renderer::new()?;
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         Ok(Self {
+            halves: Halves::default(),
             st: Styles {
                 title: r.text_style(FONT_DISPLAY, 17.0, S, Align::Leading)?,
                 body: r.text_style(FONT, 12.5, N, Align::Leading)?.wrapped()?,
@@ -530,6 +533,9 @@ fn save_pins(text: &str) -> std::io::Result<()> {
 
 impl WindowHandler for Panel {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         match m.id {
             SHOW => {
                 self.show(win);

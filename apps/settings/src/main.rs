@@ -1436,6 +1436,8 @@ impl Model {
 }
 
 struct App {
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
     model: Model,
     surface: Option<Surface>,
     tracking: bool,
@@ -1482,6 +1484,9 @@ impl App {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         // The user goes on: what was found needs no showing any more.
         if matches!(m.id, WM_LBUTTONDOWN | WM_MOUSEWHEEL | WM_KEYDOWN)
             && self.model.sought.take().is_some()
@@ -2174,6 +2179,7 @@ fn run(section: usize) -> crow_win32::Result<()> {
     };
     let model = Model::new()?;
     let app = App {
+        halves: Halves::default(),
         caption: crow_ui::caption::Caption::new(&model.renderer, TITLE_H)?,
         model,
         surface: None,

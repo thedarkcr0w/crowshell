@@ -32,6 +32,8 @@ const TILE_H: f32 = 164.0;
 const NAME_H: f32 = 30.0;
 
 pub struct Gallery {
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
     kit: Kit,
     caption: Caption,
     surface: Option<Surface>,
@@ -196,6 +198,7 @@ impl Gallery {
         let sidebar = Box::new(sidebar::Preview::new(&kit));
         samples.insert(at, (Offer::Sidebar, sidebar));
         Ok(Self {
+            halves: Halves::default(),
             caption: Caption::new(&kit.r, BAR)?,
             kit,
             surface: None,
@@ -566,6 +569,9 @@ impl Gallery {
 
 impl WindowHandler for Gallery {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         if let Some(r) = self.caption.on_message(win, &m, |_, _| false) {
             return Some(r);
         }

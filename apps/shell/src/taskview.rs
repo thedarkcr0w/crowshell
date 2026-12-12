@@ -107,6 +107,8 @@ struct Pull {
 }
 
 pub struct TaskView {
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
     mailbox: Mailbox,
     renderer: Renderer,
     title: TextStyle,
@@ -145,6 +147,7 @@ impl TaskView {
         let r = Renderer::new()?;
         use crow_render::{WEIGHT_NORMAL as N, WEIGHT_SEMIBOLD as S};
         Ok(Self {
+            halves: Halves::default(),
             title: r.text_style(FONT, 12.5, S, Align::Leading)?,
             heading: r.text_style(FONT_DISPLAY, 20.0, S, Align::Leading)?,
             hint: r.text_style(FONT, 12.5, N, Align::Leading)?,
@@ -750,6 +753,9 @@ impl TaskView {
 
 impl WindowHandler for TaskView {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         match m.id {
             SHOW => {
                 self.show(win);

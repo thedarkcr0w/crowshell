@@ -901,6 +901,8 @@ const POWER: [(char, &str, Act); 6] = [
 ];
 
 pub struct Classic {
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
     model: Model,
     dock: Win,
     surface: Option<LayeredSurface>,
@@ -961,6 +963,7 @@ impl Classic {
     /// `dock` is told what it does for the menu.
     pub fn new(dock: Win) -> crow_render::Result<Self> {
         Ok(Self {
+            halves: Halves::default(),
             model: Model::new()?,
             dock,
             surface: None,
@@ -1440,6 +1443,9 @@ impl Classic {
 
 impl WindowHandler for Classic {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         match m.id {
             TOGGLE => {
                 if self.visible {
