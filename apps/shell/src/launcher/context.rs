@@ -18,9 +18,6 @@ use crate::{opening, programs, quick};
 const MENU_CLASS: &str = "CrowShell.LauncherMenu";
 /// Where a program is was found out.
 pub const FOUND: u32 = WM_APP + 25;
-/// While the menu is open: whether the user went elsewhere from there.
-pub const TIMER: usize = 1;
-const LOOK_MS: u32 = 250;
 
 const MI_ADMIN: usize = 1;
 const MI_WHERE: usize = 2;
@@ -212,14 +209,13 @@ impl Launcher {
         });
         self.context.open = true;
         w.win().post(menu::SHOW, 0, 0);
-        win.set_timer(TIMER, LOOK_MS);
     }
 
-    /// The menu is gone: so is the launcher, unless the user is back in it.
-    pub(super) fn watch_context(&mut self, win: Win) {
+    /// The menu went without a pick: so does the launcher, unless the user is back in it.
+    pub(super) fn context_gone(&mut self, win: Win) {
         let menu = self.context.menu.as_ref();
-        if !menu.is_some_and(|(w, _, _)| w.win().hwnd().is_visible()) {
-            win.kill_timer(TIMER);
+        // (Not one that was opened again meanwhile.)
+        if self.context.open && !menu.is_some_and(|(w, _, _)| w.win().hwnd().is_visible()) {
             self.context.open = false;
             if crow_win32::hwnd::foreground() != Some(win.hwnd()) {
                 self.hide(win);

@@ -883,10 +883,6 @@ impl Model {
     }
 }
 
-/// While its menu is open: whether the user went elsewhere from there.
-const T_MENU: usize = 1;
-const MENU_MS: u32 = 250;
-
 const MI_PIN: usize = 1;
 const MI_PIN_DOCK: usize = 2;
 const MI_ADMIN: usize = 3;
@@ -1106,7 +1102,6 @@ impl Classic {
 
     fn hide(&mut self, win: Win) {
         self.appear.stop(win);
-        win.kill_timer(T_MENU);
         self.menu_open = false;
         if self.visible {
             self.visible = false;
@@ -1341,17 +1336,16 @@ impl Classic {
         });
         self.menu_open = true;
         w.win().post(menu::SHOW, 0, 0);
-        win.set_timer(T_MENU, MENU_MS);
     }
 
-    /// Its menu is gone: so is this, unless the user is back here.
-    fn watch_menu(&mut self, win: Win) {
+    /// Its menu went without a pick: so does this, unless the user is back here.
+    fn menu_gone(&mut self, win: Win) {
         let open = self
             .menu
             .as_ref()
             .is_some_and(|(w, _, _)| w.win().hwnd().is_visible());
-        if !open {
-            win.kill_timer(T_MENU);
+        // (Not one that was opened again meanwhile.)
+        if self.menu_open && !open {
             self.menu_open = false;
             if crow_win32::hwnd::foreground() != Some(win.hwnd()) {
                 self.hide(win);
@@ -1468,7 +1462,7 @@ impl WindowHandler for Classic {
             WM_TIMER if m.wparam == crate::appear::TIMER => {
                 self.appear.tick(win, self.surface.as_mut());
             }
-            WM_TIMER if m.wparam == T_MENU => self.watch_menu(win),
+            menu::GONE => self.menu_gone(win),
             WM_PAINT => win.paint(|| ()),
             WM_ACTIVATE => {
                 if (m.wparam & 0xFFFF) as u32 == WA_INACTIVE {

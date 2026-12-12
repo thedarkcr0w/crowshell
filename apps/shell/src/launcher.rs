@@ -2011,8 +2011,8 @@ impl WindowHandler for Launcher {
                 self.context_picked(win, m.wparam);
                 Some(0)
             }
-            WM_TIMER if m.wparam == context::TIMER => {
-                self.watch_context(win);
+            crow_ui::menu::GONE => {
+                self.context_gone(win);
                 Some(0)
             }
             WM_RBUTTONUP => {
