@@ -138,7 +138,7 @@ fn find(ask: Ask, known: &HashSet<String>) -> Found {
 
 /// What a click does; where it is not known how, the app opens.
 fn do_it(app_id: String, what: &Does) {
-    match toast::does(&app_id, what) {
+    match toast::does(&app_id, what, &[]) {
         Ok(true) => return,
         Ok(false) => {}
         Err(e) => eprintln!("notification: {e}"),
@@ -798,6 +798,7 @@ impl Notes {
                     .map(|text| toast::Button {
                         text: text.into(),
                         does: Does::Goes,
+                        input: None,
                     })
                     .to_vec(),
                 picture: Some(r"C:\Windows\Web\Wallpaper\Windows\img0.jpg".into()),
