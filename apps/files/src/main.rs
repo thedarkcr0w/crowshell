@@ -1356,7 +1356,8 @@ impl Model {
         self.reload();
         self.marked.clear();
         self.select_path(path);
-        if self.selected.is_none() && !self.query.is_empty() {
+        // (Far away, when it is read: `places`.)
+        if self.selected.is_none() && self.place.select.is_none() && !self.query.is_empty() {
             self.query.clear();
             self.refresh_view();
             self.select_path(path);
@@ -1484,6 +1485,11 @@ impl Model {
     fn select_path(&mut self, path: &Path) {
         self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
         self.into_view = true;
+        // A folder far away is read again on a thread: what was just renamed or made in it is
+        // selected once that is done.
+        if self.selected.is_none() && self.place.is_read() {
+            self.place.select = Some(path.to_path_buf());
+        }
     }
 
     /// Opens `dir` and selects `path` in it (from the disk usage view).
@@ -3743,7 +3749,7 @@ struct App {
     /// The folder that is being read again on a thread, with its hidden items or without.
     fresh: Option<(PathBuf, bool, std::sync::mpsc::Receiver<fresh::Fresh>)>,
     /// Where what was typed leads, being found out on a thread: what was typed, and where.
-    going: Option<std::sync::mpsc::Receiver<(String, Option<goto::To>)>>,
+    going: Option<std::sync::mpsc::Receiver<(String, PathBuf, Option<goto::To>)>>,
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     /// What the open context menu is about: an entry, or `None` for the folder itself.
     menu_target: Option<PathBuf>,
@@ -6557,9 +6563,14 @@ impl WindowHandler for App {
                 Some(0)
             }
             GOTO_READY => {
-                if let Some((text, to)) = self.going.as_ref().and_then(|r| r.try_recv().ok()) {
+                if let Some((text, from, to)) = self.going.as_ref().and_then(|r| r.try_recv().ok())
+                {
                     self.going = None;
-                    self.went(win, &text, to);
+                    // Going elsewhere meanwhile ended what was asked, as in Explorer: the
+                    // window is not taken back, nor is a program run in another folder.
+                    if from == self.model.cwd {
+                        self.went(win, &text, to);
+                    }
                 }
                 Some(0)
             }

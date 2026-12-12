@@ -179,7 +179,7 @@ impl App {
             .spawn(move || {
                 let _com = crow_win32::com::init_sta();
                 let to = goto::resolve(&t, &here);
-                if tx.send((t, to)).is_ok() {
+                if tx.send((t, here, to)).is_ok() {
                     win.post(crate::GOTO_READY, 0, 0);
                 }
             });

@@ -297,6 +297,15 @@ fn near(p: &Path) -> bool {
     crow_win32::files::is_on_fixed_drive(&p.to_string_lossy())
 }
 
+/// Whether a file that could not be read is not there, so that it is a new one by that name:
+/// its folder is there and doesn't have it (`ERROR_FILE_NOT_FOUND`). A share that can't be
+/// reached, or a folder that is not there (a stick that was pulled out), Rust takes for "not
+/// found" too: that file may well be there, and is not written over by an empty one.
+fn not_there(e: &std::io::Error) -> bool {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)
+}
+
 fn log_entry(d: &mut Doc) {
     let n = d.text.len();
     let first = d.text.slice(0..d.text.floor(n.min(6)));
@@ -530,7 +539,7 @@ impl Notepad {
                 true => file::load_kept(&path),
                 false => file::load(&path),
             };
-            let r = r.map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()));
+            let r = r.map_err(|e| (not_there(&e), e.to_string()));
             // Whether another program wrote its own file meanwhile.
             let outside = own.filter(|_| stored).and_then(|p| file::stamp(&p));
             Some(Done::Loaded(id, r, stored, outside))
@@ -2611,6 +2620,21 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    /// A file on a share that can't be reached is no new file: typed into and saved when the
+    /// share is back, it would take the place of what is there. Only a file that its folder
+    /// doesn't have is a new one.
+    #[test]
+    fn a_share_that_is_gone_is_no_new_file() {
+        use std::io::Error;
+        assert!(super::not_there(&Error::from_raw_os_error(2)));
+        // ERROR_BAD_NETPATH, ERROR_BAD_NET_NAME, ERROR_PATH_NOT_FOUND: Rust takes them all for
+        // "not found".
+        for gone in [53, 67, 3] {
+            assert!(!super::not_there(&Error::from_raw_os_error(gone)), "{gone}");
+        }
+        assert!(!super::not_there(&Error::from_raw_os_error(5)));
+    }
+
     use super::*;
 
     /// Types, edits and finds as a user would, without a window.

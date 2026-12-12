@@ -45,6 +45,8 @@ pub struct Reading {
     rx: Option<Receiver<Read>>,
     /// One came back to it, from here.
     back_from: Option<PathBuf>,
+    /// What is to be selected once it is read: renamed or made while it was read again.
+    pub select: Option<PathBuf>,
     /// What hears of a far folder's changes, for the window to keep.
     pub watch: Option<files::Watch>,
 }
@@ -64,6 +66,11 @@ impl Reading {
         self.new
     }
 
+    /// Whether it is to be read, or being read.
+    pub fn is_read(&self) -> bool {
+        self.wanted || self.rx.is_some()
+    }
+
     /// One comes back to it: what was selected there will be when it is read. False when there
     /// is nothing to wait for.
     pub fn comes_back(&mut self, from: &Path) -> bool {
@@ -72,6 +79,22 @@ impl Reading {
         }
         self.new
     }
+}
+
+/// Whether places are read on threads: in the window, not where nobody waits for it (a
+/// snapshot), nor in tests unless they ask for it ([`THREADS`]).
+fn on_threads() -> bool {
+    #[cfg(test)]
+    if THREADS.with(std::cell::Cell::get) {
+        return true;
+    }
+    WINDOW.load(Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test of a window on this thread has places read on threads, as the window does.
+    pub static THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether this is the Recycle Bin or Recent.
@@ -88,7 +111,7 @@ pub fn is_far(p: &Path) -> bool {
 impl Model {
     /// One of them is opened.
     pub(crate) fn open_place(&mut self, dir: &Path) -> std::io::Result<Vec<Entry>> {
-        if !WINDOW.load(Relaxed) {
+        if !on_threads() {
             // Nobody is there to wait for it.
             return read(dir, self.show_hidden, None).map(|f| self.know(f));
         }
@@ -108,7 +131,7 @@ impl Model {
 
     /// The one shown is to be read again; `None` when that is done by a thread.
     pub(crate) fn read_place_again(&mut self) -> Option<std::io::Result<Vec<Entry>>> {
-        if !WINDOW.load(Relaxed) {
+        if !on_threads() {
             return Some(read(&self.cwd, self.show_hidden, None).map(|f| self.know(f)));
         }
         self.place.wanted = true;
@@ -158,6 +181,17 @@ impl Model {
         }
         if let Some(from) = self.place.back_from.take() {
             self.come_back(&from);
+        }
+        // What was renamed or made meanwhile, as where the folder is read at once.
+        if let Some(p) = self.place.select.take() {
+            self.select_path(&p);
+            // The new one being named is seen, also where a filter is typed it doesn't fit.
+            let naming = self.rename.as_ref().is_some_and(|r| r.path == p);
+            if self.selected.is_none() && naming && !self.query.is_empty() {
+                self.query.clear();
+                self.refresh_view();
+                self.select_path(&p);
+            }
         }
     }
 }

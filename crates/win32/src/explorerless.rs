@@ -34,6 +34,13 @@ struct Ask<'a> {
 /// What to run instead of `program` with `args`, when it is Explorer's. (Pure but for what
 /// it asks; unit tested.)
 fn find(program: &str, args: &str, ask: &Ask<'_>) -> Option<Instead> {
+    find_in(program, args, ask, true)
+}
+
+/// [`find`]; `urls`: whether an internet shortcut is followed to its address. It is once at
+/// most: one whose address is itself (or another that leads back, in quotes or not) would go
+/// round until the stack overflows.
+fn find_in(program: &str, args: &str, ask: &Ask<'_>, urls: bool) -> Option<Instead> {
     if let Some((exe, args)) = crate::instead::ours(program, args) {
         return Some(Instead { exe, args });
     }
@@ -46,14 +53,15 @@ fn find(program: &str, args: &str, ask: &Ask<'_>) -> Option<Instead> {
     }
     // An internet shortcut to one of them ("URL=ms-settings:display"), or to a folder: what
     // Windows does with its address goes to Explorer too.
-    if program
-        .trim()
-        .trim_matches('"')
-        .to_ascii_lowercase()
-        .ends_with(".url")
+    if urls
+        && program
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase()
+            .ends_with(".url")
         && let Some(to) = (ask.resolve)(program.trim().trim_matches('"'))
         && !to.trim().to_ascii_lowercase().ends_with(".url")
-        && let Some(i) = find(&to, args, ask)
+        && let Some(i) = find_in(&to, args, ask, false)
     {
         return Some(i);
     }
@@ -841,6 +849,28 @@ mod tests {
         assert_eq!(to(r"C:\Web.url"), None);
         assert_eq!(to(r"C:\Self.url"), None);
         assert_eq!(to(r"C:\Gone.url"), None);
+    }
+
+    /// An internet shortcut whose address is itself, or another that leads back, in quotes or
+    /// not: opening it is left to Windows, and nothing goes round and round (the stack would
+    /// overflow, and with it the dock or Files).
+    #[test]
+    fn internet_shortcuts_that_lead_to_themselves() {
+        let resolve = |p: &str| match p {
+            r"C:\Self.url" => Some(r#""C:\Self.url""#.to_string()),
+            r"C:\A.url" => Some(r#""C:\B.url""#.into()),
+            r"C:\B.url" => Some(r#""C:\A.url""#.into()),
+            r"C:\Spaced.url" => Some(r#"" "C:\Spaced.url" ""#.into()),
+            _ => None,
+        };
+        let ask = Ask {
+            is_dir: &|_| false,
+            resolve: &resolve,
+            by_explorer: &|_| false,
+        };
+        for p in [r"C:\Self.url", r"C:\A.url", r"C:\Spaced.url"] {
+            assert_eq!(find(p, "", &ask), None, "{p}");
+        }
     }
 
     #[test]
