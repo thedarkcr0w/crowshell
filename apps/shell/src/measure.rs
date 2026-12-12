@@ -12,6 +12,10 @@
 //! songs; what is never given back adds up.
 //!
 //! `scripts/check-memory.ps1` compares the numbers with what they may be.
+//!
+//! `timers` counts how often a timer woke the dock. `CROWSHELL_MEASURE_FULLSCREEN=1`: from the
+//! first report on, the dock acts as if an app (a game) filled its display, to see what it
+//! still does then.
 
 use std::time::Instant;
 
@@ -55,6 +59,11 @@ pub struct Run {
     cpu_at: u64,
     cycles_at: u64,
     frames_at: u64,
+    /// Times a timer of the dock went off, and how many of them at the last mark.
+    pub woke: u64,
+    woke_at: u64,
+    /// `CROWSHELL_MEASURE_FULLSCREEN`: an app is to fill the display.
+    pub full: bool,
 }
 
 impl Run {
@@ -74,6 +83,9 @@ impl Run {
             cpu_at: 0,
             cycles_at: 0,
             frames_at: 0,
+            woke: 0,
+            woke_at: 0,
+            full: std::env::var_os("CROWSHELL_MEASURE_FULLSCREEN").is_some(),
         }
     }
 
@@ -132,6 +144,9 @@ pub fn step(app: &mut App, win: Win) {
         0 => {
             report(app, "started");
             mark(app);
+            if app.measure.as_ref().is_some_and(|m| m.full) {
+                fill(app, win);
+            }
             idle
         }
         1 => {
@@ -319,6 +334,14 @@ fn frames(app: &App) -> u64 {
     app.surface.as_ref().map_or(0, |s| s.frames())
 }
 
+/// As if a game filled the dock's display: the dock is hidden as for one.
+fn fill(app: &mut App, win: Win) {
+    if let Some(mon) = app.mon {
+        app.fullscreen = vec![(win.hwnd(), mon.monitor)];
+        app.apply_fullscreen(win);
+    }
+}
+
 /// Starts counting afresh.
 fn mark(app: &mut App) {
     let cpu = procs::stats(std::process::id()).map_or(0, |s| s.cpu_time);
@@ -329,6 +352,7 @@ fn mark(app: &mut App) {
         m.cpu_at = cpu;
         m.cycles_at = cycles;
         m.frames_at = frames;
+        m.woke_at = m.woke;
     }
 }
 
@@ -341,6 +365,7 @@ fn report(app: &App, what: &str) {
     let secs = m.since.elapsed().as_secs_f64().max(0.001);
     let cpu = (s.cpu_time - m.cpu_at) as f64 / 10_000.0 / secs * 60.0;
     let frames = frames(app) - m.frames_at;
+    let timers = m.woke - m.woke_at;
     let handles = procs::Proc::open(pid).and_then(|p| p.handle_count());
     let threads = procs::snapshot()
         .unwrap_or_default()
@@ -354,7 +379,7 @@ fn report(app: &App, what: &str) {
     println!(
         "{{\"at\":\"{what}\",\"private_mb\":{},\"working_set_mb\":{},\"threads\":{threads},\
          \"handles\":{},\"cpu_ms_per_min\":{cpu:.0},\"mcycles_per_min\":{cycles:.0},\
-         \"frames\":{frames},\"seconds\":{secs:.0},\"heaps_mb\":{},\"heaps_used_mb\":{},\
+         \"frames\":{frames},\"timers\":{timers},\"seconds\":{secs:.0},\"heaps_mb\":{},\"heaps_used_mb\":{},\
          \"pages_mb\":{},\"library_data_mb\":{},\"libraries\":{},\"stacks\":{},\
          \"stacks_mb\":{},\"gdi\":{gdi},\"user\":{user}}}",
         mb(s.private),

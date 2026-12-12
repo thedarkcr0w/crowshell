@@ -122,6 +122,16 @@ fn start_for(what: PlugIn, root: &str) -> Option<String> {
     }
 }
 
+/// What is done while a game or a film fills the screen in front (`full`): what would open a
+/// window, which takes the focus from it, asks instead with a banner, which waits as other
+/// notifications do (pure; unit tested).
+fn while_full(what: PlugIn, full: bool) -> PlugIn {
+    match what {
+        PlugIn::Open | PlugIn::Import if full => PlugIn::Ask,
+        _ => what,
+    }
+}
+
 impl App {
     /// The dock was made: what is there already is not new.
     pub(crate) fn watch_what_is_plugged(&mut self, win: Win) {
@@ -240,12 +250,14 @@ impl App {
     }
 
     fn plug_in(&mut self, win: Win, new: &There) {
+        let full = self.full_in_front();
         for d in &new.drives {
             let what = match d.kind {
                 Kind::Usb => self.settings.autoplay_usb,
                 Kind::Card => self.settings.autoplay_card,
                 Kind::Disc => self.settings.autoplay_disc,
             };
+            let what = while_full(what, full);
             let Some(start) = start_for(what, &d.root()) else {
                 continue;
             };
@@ -258,7 +270,7 @@ impl App {
         }
         for p in &new.phones {
             let show = "crowshell-files.exe crow:phone".to_string();
-            match self.settings.autoplay_phone {
+            match while_full(self.settings.autoplay_phone, full) {
                 PlugIn::Nothing => {}
                 PlugIn::Open => open(&show),
                 PlugIn::Import => open("crowshell-files.exe --import-phone"),
@@ -356,6 +368,17 @@ mod tests {
             kind: Kind::Usb,
             label: label.into(),
             container: None,
+        }
+    }
+
+    #[test]
+    fn nothing_opens_over_a_game() {
+        for what in [PlugIn::Open, PlugIn::Import] {
+            assert_eq!(while_full(what, true), PlugIn::Ask);
+            assert_eq!(while_full(what, false), what);
+        }
+        for what in [PlugIn::Ask, PlugIn::Nothing] {
+            assert_eq!(while_full(what, true), what);
         }
     }
 

@@ -397,6 +397,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Tooltips", "dock hover", SEC_DOCK),
     ("PC info in the dock", "cpu ram gpu load monitor", SEC_DOCK),
     ("Windows key", "start launcher hotkeys shortcuts", SEC_DOCK),
+    ("Windows key off in games", "game mode lock disable win fullscreen", SEC_DOCK),
     (
         "Progress and badges on icons",
         "taskbar download copying unread overlay thumbnail buttons",

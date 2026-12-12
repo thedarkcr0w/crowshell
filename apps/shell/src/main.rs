@@ -702,6 +702,8 @@ struct App {
     tiles_frame_pending: bool,
     /// The dock was not drawn while a fullscreen app hid it.
     stale: bool,
+    /// The seconds' timer stopped while no dock could be seen (`docks_back` starts it).
+    seconds_resting: bool,
     tracking_leave: bool,
     /// `--measure`: hidden, and nothing outside this process is touched.
     measure: Option<measure::Run>,
@@ -857,6 +859,7 @@ impl App {
             clock_frame_pending: false,
             tiles_frame_pending: false,
             stale: false,
+            seconds_resting: false,
             tracking_leave: false,
             measure: None,
             later: false,
@@ -1488,9 +1491,12 @@ impl App {
     }
 
     /// Starts or stops the Windows key hook to match the setting (only with a launcher to open).
+    /// It also runs, but leaves every key to Windows, where only games have the key off.
     fn apply_win_key(&mut self, win: Win) {
-        let want = self.settings.win_key && self.launcher.is_some();
+        let s = &self.settings;
+        let want = (s.win_key || s.win_off_in_games) && self.launcher.is_some();
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
+        crow_win32::winkey::set_off_in_games(self.settings.win_off_in_games);
         crow_win32::winkey::set_color_picker(self.settings.color_picker);
         crow_win32::winkey::set_terminal(crow_config::terminal::Terminal::load().quake);
         match (&self.win_key, want) {
@@ -1505,6 +1511,9 @@ impl App {
             },
             (Some(_), false) => self.win_key = None,
             _ => {}
+        }
+        if let Some(k) = &self.win_key {
+            k.set_enabled(self.settings.win_key);
         }
     }
 
@@ -1573,6 +1582,12 @@ impl App {
         let front = self.dock.list.foreground;
         let mut all = self.fullscreen.iter();
         all.any(|(h, r)| Some(*h) == front || Some(*r) == banners_on)
+    }
+
+    /// The window in front fills its display: a game, a film.
+    pub(crate) fn full_in_front(&self) -> bool {
+        let front = crow_win32::hwnd::foreground();
+        self.fullscreen.iter().any(|(h, _)| Some(*h) == front)
     }
 
     /// Shows a message as a banner, unless something fills the screen; whether it did.
@@ -2817,6 +2832,7 @@ impl App {
         if !self.monitor_open {
             self.gpu_watch = None;
         }
+        self.numbers_back(win); // it reads them though no dock is seen
         if let Some(t) = self.tooltip.as_mut() {
             t.hide();
         }
@@ -3420,6 +3436,9 @@ impl App {
     /// when the app leaves fullscreen or another one comes in front of it there. While the
     /// user works on another monitor, the dock stays out of the app's way.
     fn update_fullscreen(&mut self, win: Win) {
+        if self.measure.as_ref().is_some_and(|m| m.full) {
+            return; // it stays as `measure` made it
+        }
         let fg = crow_win32::hwnd::foreground();
         self.watch_foreground(win, fg);
         let on = |h: Hwnd| monitor::fullscreen_monitor(h).map(|m| m.monitor);
@@ -3820,10 +3839,14 @@ impl App {
         }
     }
 
-    /// The next second, when the clock shows them.
+    /// The next second, when the clock shows them. While no dock can be seen (a game fills
+    /// the screen, the dock hides) nobody sees them go: the timer rests until one is back.
     fn tick(&mut self, win: Win) {
         let (cal, ms) = Calendar::now(true, &self.dock.bar);
-        win.set_timer(TIMER_SECOND, ms + 5);
+        self.seconds_resting = !self.dock_seen();
+        if !self.seconds_resting {
+            win.set_timer(TIMER_SECOND, ms + 5);
+        }
         let same_width = cal.time.len() == self.dock.cal.time.len();
         if cal.month_day == self.dock.cal.month_day && same_width {
             self.dock.cal = cal;
@@ -3834,6 +3857,23 @@ impl App {
         } else {
             self.update_clock(win);
         }
+    }
+
+    /// Whether a dock is on the screen.
+    pub(crate) fn dock_seen(&self) -> bool {
+        (0..=self.mirrors.len()).any(|n| !self.is_away(n))
+    }
+
+    /// A dock may be seen again: what rested while none was goes on.
+    pub(crate) fn docks_back(&mut self, win: Win) {
+        if !self.dock_seen() {
+            return;
+        }
+        if self.seconds_resting && self.dock.seconds {
+            self.tick(win);
+        }
+        self.numbers_back(win);
+        self.marks_back(win);
     }
 
     /// Starts or stops the seconds.
@@ -4274,6 +4314,12 @@ impl App {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        if let Some(r) = &mut self.measure
+            && m.id == WM_TIMER
+            && m.wparam != measure::TIMER
+        {
+            r.woke += 1;
+        }
         match m.id {
             WM_CREATE => {
                 self.on_create(win);
@@ -5408,6 +5454,9 @@ impl WindowHandler for App {
             WM_POWERBROADCAST => {
                 if let Some(on) = crow_win32::power::display_on(&m) {
                     self.numbers.dark = !on;
+                    if on {
+                        self.docks_back(win);
+                    }
                 }
                 if m.wparam == PBT_APMRESUMEAUTOMATIC as usize {
                     if self.night > 0.0 || crow_win32::nightlight::corrects() {

@@ -349,11 +349,20 @@ impl App {
         !self.marks.flashing.is_empty() && self.marks.since.is_some_and(|s| s.elapsed() < over)
     }
 
-    /// Starts the timer when something on the tiles moves.
+    /// A dock can be seen again: what moves on the tiles goes on.
+    pub(crate) fn marks_back(&mut self, win: Win) {
+        if self.marks.started.is_none() {
+            self.move_marks(win);
+        }
+    }
+
+    /// Starts the timer when something on the tiles moves, and a dock can be seen: under a
+    /// game it waits ([`App::marks_back`]).
     fn move_marks(&mut self, win: Win) {
         let tiles = self.dock.marks.tiles.values();
         let sweeps = tiles.into_iter().any(|t| t.progress == Progress::Unknown);
-        if (sweeps || self.pulsing()) && crow_win32::access::animations() {
+        let moves = sweeps || self.pulsing();
+        if moves && crow_win32::access::animations() && self.dock_seen() {
             if self.marks.started.is_none() {
                 self.marks.started = Some(Instant::now());
                 win.set_timer(TIMER_MARKS, STEP_MS);
@@ -385,8 +394,7 @@ impl App {
         let t = turn(started, SWEEP * 2) * 2.0;
         let t = if t > 1.0 { 2.0 - t } else { t };
         self.dock.marks.sweep = t * t * (3.0 - 2.0 * t);
-        let seen = (0..=self.mirrors.len()).any(|i| !self.is_away(i));
-        if seen {
+        if self.marks.started.is_some() {
             self.request_tiles_frame(win);
         }
     }

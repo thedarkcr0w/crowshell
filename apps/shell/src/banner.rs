@@ -77,6 +77,30 @@ pub struct Banner {
     halves: Halves,
 }
 
+/// How long a snoozed notification held back by a full screen waits before it looks again.
+const HELD_BACK: Duration = Duration::from_secs(60);
+
+/// What a snoozed notification does when its time comes.
+#[derive(Debug, PartialEq, Eq)]
+enum Back {
+    Show,
+    /// Something fills the screen: it waits for it to go.
+    Later,
+    /// It is only in the Win+N panel, as a new one would be now.
+    Panel,
+}
+
+/// (pure; unit tested)
+fn when_back(s: &crow_config::Settings, app: &str, minute: u16, full: bool) -> Back {
+    if s.banner_from(app, minute, full) {
+        Back::Show
+    } else if s.banner_from(app, minute, false) {
+        Back::Later
+    } else {
+        Back::Panel
+    }
+}
+
 /// The minute of the day.
 fn minute() -> u16 {
     let t = crow_win32::clock::now();
@@ -318,17 +342,25 @@ impl Banner {
         }
     }
 
-    /// Those whose time came come again; the newest of them is shown.
+    /// Those whose time came come again; the newest of them is shown. Not over a game or a
+    /// film that fills the screen: those wait until it is gone, as long as the user wants it
+    /// so; in quiet hours they stay in the Win+N panel only, as new ones do.
     fn snoozed_back(&mut self, win: Win) {
         let now = Instant::now();
         let (due, later): (Vec<_>, Vec<_>) = self.snoozed.iter().partition(|s| s.1 <= now);
         self.snoozed = later;
+        let s = crow_config::Settings::load();
+        let (minute, full) = (minute(), fullscreen());
+        let mut back = None;
+        for id in due.iter().map(|s| s.0).filter(|id| self.notes.has(*id)) {
+            let app = self.notes.app_id(id).unwrap_or_default();
+            match when_back(&s, app, minute, full) {
+                Back::Show => back = Some(id),
+                Back::Later => self.snoozed.push((id, now + HELD_BACK)),
+                Back::Panel => {}
+            }
+        }
         self.arm_snooze(win);
-        let back = due
-            .iter()
-            .map(|s| s.0)
-            .filter(|id| self.notes.has(*id))
-            .last();
         if let Some(id) = back {
             self.notes.say(id, None, &self.renderer, W);
             self.show(win, id, true);
@@ -534,4 +566,31 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     })?;
     println!("banner snapshot {path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snoozed_ones_wait_for_the_game_and_keep_quiet_hours() {
+        let mut s = crow_config::Settings::default();
+        s.quiet_fullscreen = true;
+        assert_eq!(when_back(&s, "a", 600, false), Back::Show);
+        // A game in front: not over it, but later.
+        assert_eq!(when_back(&s, "a", 600, true), Back::Later);
+        // Unless the user wants banners over full screens, or of this app always.
+        s.loud_apps = vec!["a".into()];
+        assert_eq!(when_back(&s, "a", 600, true), Back::Show);
+        s.loud_apps.clear();
+        s.quiet_fullscreen = false;
+        assert_eq!(when_back(&s, "a", 600, true), Back::Show);
+        // Do not disturb, or an app without banners: only in the panel, game or not.
+        s.quiet = true;
+        assert_eq!(when_back(&s, "a", 600, false), Back::Panel);
+        assert_eq!(when_back(&s, "a", 600, true), Back::Panel);
+        s.quiet = false;
+        s.quiet_apps = vec!["a".into()];
+        assert_eq!(when_back(&s, "a", 600, true), Back::Panel);
+    }
 }

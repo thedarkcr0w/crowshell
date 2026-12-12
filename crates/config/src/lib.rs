@@ -449,6 +449,8 @@ pub struct Settings {
     /// Print Screen opens CrowShell's screenshot tool; otherwise it is Windows' (the whole
     /// screen to the clipboard).
     pub print_screen: bool,
+    /// The Windows keys do nothing while a fullscreen game is in front (`keys.win_off_in_games`).
+    pub win_off_in_games: bool,
     /// Win+Shift+C picks a color from the screen.
     pub color_picker: bool,
     /// Power plans that are used by themselves.
@@ -574,6 +576,7 @@ impl Default for Settings {
             sound_sign_in: false,
             sound_notify: true,
             print_screen: true,
+            win_off_in_games: false,
             color_picker: true,
             power: power::Rules::default(),
             clip_history: true,
@@ -870,6 +873,7 @@ impl Settings {
                 "sound.sign_in" => parse_bool(v).map(|b| s.sound_sign_in = b).is_some(),
                 "sound.notify" => parse_bool(v).map(|b| s.sound_notify = b).is_some(),
                 "keys.print_screen" => parse_bool(v).map(|b| s.print_screen = b).is_some(),
+                "keys.win_off_in_games" => parse_bool(v).map(|b| s.win_off_in_games = b).is_some(),
                 "keys.color_picker" => parse_bool(v).map(|b| s.color_picker = b).is_some(),
                 k if k.starts_with("power.") => {
                     let known = s.power.line(&k["power.".len()..], v);
@@ -1100,6 +1104,9 @@ impl Settings {
         out.push_str(&format!("sound.sign_in = {}\n", self.sound_sign_in));
         out.push_str(&format!("sound.notify = {}\n", self.sound_notify));
         out.push_str(&format!("keys.print_screen = {}\n", self.print_screen));
+        if self.win_off_in_games {
+            out.push_str("keys.win_off_in_games = true\n");
+        }
         out.push_str(&format!("keys.color_picker = {}\n", self.color_picker));
         out.push_str(&self.power.to_text());
         out.push_str(&format!("clip.history = {}\n", self.clip_history));
@@ -1286,6 +1293,10 @@ mod tests {
         };
         assert!(s.banner_from("Chat", 12 * 60, true));
         assert_eq!(Settings::parse(&s.to_text()).0, s);
+        let (games, problems) = Settings::parse("keys.win_off_in_games = yes\n");
+        assert!(games.win_off_in_games && problems.is_empty());
+        assert!(!Settings::default().win_off_in_games);
+        assert_eq!(Settings::parse(&games.to_text()).0, games);
     }
 
     #[test]
