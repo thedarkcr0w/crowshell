@@ -335,9 +335,49 @@ pub fn group(n: u64) -> String {
     out
 }
 
+/// Where an entry that isn't there any more went: the one new entry that is like it in all
+/// but its name, since a rename by another program keeps the size and the times; else where
+/// it was. (Pure; unit tested.)
+pub fn renamed(before: &[Entry], after: &[Entry], p: PathBuf) -> PathBuf {
+    if after.iter().any(|e| e.path == p) {
+        return p;
+    }
+    let Some(old) = before.iter().find(|e| e.path == p) else {
+        return p;
+    };
+    let was: std::collections::HashSet<&PathBuf> = before.iter().map(|e| &e.path).collect();
+    let mut like = after.iter().filter(|e| {
+        let same = (e.is_dir, e.size, e.modified, e.created);
+        !was.contains(&e.path) && same == (old.is_dir, old.size, old.modified, old.created)
+    });
+    match (like.next(), like.next()) {
+        (Some(e), None) => e.path.clone(),
+        _ => p,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_renamed_is_found() {
+        let a = |n: &str, m| e(n, false, 3, m);
+        let before = [a("a", 1), a("b", 2), a("c", 2)];
+        let p = |n: &str| PathBuf::from(n);
+        // Still there, or like none.
+        assert_eq!(renamed(&before, &before, p("b")), p("b"));
+        assert_eq!(renamed(&before, &[a("a", 1), a("x", 9)], p("b")), p("b"));
+        assert_eq!(
+            renamed(&before, &[a("a", 1), a("x", 2), a("c", 2)], p("b")),
+            p("x")
+        );
+        // Two that are like it: which one isn't known.
+        let after = [a("a", 1), a("x", 2), a("y", 2)];
+        assert_eq!(renamed(&before, &after, p("b")), p("b"));
+        // Nor is one that was there before.
+        assert_eq!(renamed(&before, &[a("a", 1), a("c", 2)], p("b")), p("b"));
+    }
 
     fn e(name: &str, dir: bool, size: u64, modified: u64) -> Entry {
         Entry {

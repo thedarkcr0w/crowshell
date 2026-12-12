@@ -29,6 +29,23 @@ pub fn key_held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) ->
     unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk.0 as i32) < 0 }
 }
 
+/// For tests that post keys to a window: this thread takes a key as held, or not, when it
+/// asks [`key_down`]. Only the calling thread's table of keys changes; no other program and
+/// no other thread is told anything.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setkeyboardstate>
+pub fn pretend_key(vk: u16, down: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+    let mut keys = [0u8; 256];
+    // SAFETY: the array has the 256 bytes both functions read or write.
+    unsafe {
+        if GetKeyboardState(&mut keys).is_err() {
+            return;
+        }
+        keys[usize::from(vk & 0xFF)] = if down { 0x80 } else { 0 };
+        let _ = SetKeyboardState(&keys);
+    }
+}
+
 /// Whether a key that stays on ([`CAPS_LOCK`], [`NUM_LOCK`]) is on.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeystate>
 pub fn key_on(vk: u16) -> bool {

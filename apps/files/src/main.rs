@@ -543,6 +543,8 @@ struct Model {
     forward: Vec<PathBuf>,
     entries: Stamped<Vec<Entry>>,
     error: Option<String>,
+    /// The folder shown was found to be gone when it was read again.
+    gone: bool,
     view: Stamped<Vec<usize>>,
     /// All entries in the order they were last put in: the stamp of the entries, and how.
     sorted: Option<(u64, listing::Order, Vec<usize>)>,
@@ -772,6 +774,7 @@ impl Model {
             forward: Vec::new(),
             entries: Stamped::default(),
             error: None,
+            gone: false,
             view: Stamped::default(),
             sorted: None,
             query: String::new(),
@@ -1117,6 +1120,7 @@ impl Model {
     /// Reads `dir` and shows it; `record` pushes the current folder on the back stack.
     fn open_dir(&mut self, dir: PathBuf, record: bool) {
         self.remember_place();
+        self.gone = false;
         self.deep = None; // stops a search of the previous folder
         (self.phone, self.phone_wanted) = (None, None);
         // Recent's order is its own.
@@ -1188,6 +1192,7 @@ impl Model {
         }
         self.query.clear();
         self.searching = false;
+        self.jump = None;
         self.selected = None;
         self.marked.clear();
         self.anchor = None;
@@ -1220,9 +1225,7 @@ impl Model {
         };
         match std::fs::create_dir(&path) {
             Ok(()) => {
-                self.reload();
-                self.marked.clear();
-                self.select_path(&path);
+                self.show_new(&path);
                 self.undo.push(fileops::Undo::Created(path.clone()));
                 // Ready to be named, as in Explorer.
                 self.rename = Some(self.renaming(path, true));
@@ -1238,9 +1241,7 @@ impl Model {
         }
         match t.make(&self.cwd) {
             Ok(path) => {
-                self.reload();
-                self.marked.clear();
-                self.select_path(&path);
+                self.show_new(&path);
                 self.undo.push(fileops::Undo::Created(path.clone()));
                 self.rename = Some(self.renaming(path, false));
             }
@@ -1260,13 +1261,24 @@ impl Model {
             .open(&path)
         {
             Ok(_) => {
-                self.reload();
-                self.marked.clear();
-                self.select_path(&path);
+                self.show_new(&path);
                 self.undo.push(fileops::Undo::Created(path.clone()));
                 self.rename = Some(self.renaming(path, false));
             }
             Err(e) => self.note = Some((format!("Can't create a file here: {e}"), true)),
+        }
+    }
+
+    /// What was just made here, selected: seen also where a filter is typed that it doesn't
+    /// fit, since it is to be named.
+    fn show_new(&mut self, path: &Path) {
+        self.reload();
+        self.marked.clear();
+        self.select_path(path);
+        if self.selected.is_none() && !self.query.is_empty() {
+            self.query.clear();
+            self.refresh_view();
+            self.select_path(path);
         }
     }
 
@@ -1498,9 +1510,13 @@ impl Model {
 
     /// What is in the folder now.
     fn relist(&mut self, read: std::io::Result<Vec<Entry>>) {
-        let keep = self.selected_entry().map(|e| e.path.clone());
-        let anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
+        let mut keep = self.selected_entry().map(|e| e.path.clone());
+        let mut anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
+        self.gone = matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         if let Ok(entries) = read {
+            // What another program renamed is still what is selected, as in Explorer.
+            let now = |p| listing::renamed(&self.entries, &entries, p);
+            (keep, anchor) = (keep.map(now), anchor.map(now));
             // Their order is known, if they are the same.
             if *self.entries != entries {
                 *self.entries = entries;
@@ -1521,6 +1537,23 @@ impl Model {
         if self.rename.as_ref().is_some_and(gone) {
             self.rename = None;
         }
+    }
+
+    /// The folder shown was deleted, or renamed, while it was shown: the nearest one above it
+    /// that is there is shown instead, as in Explorer.
+    fn leave_if_gone(&mut self) {
+        if !std::mem::take(&mut self.gone) || self.desktop || is_virtual(&self.cwd) {
+            return;
+        }
+        let Some(up) = self.cwd.ancestors().skip(1).find(|p| p.is_dir()) else {
+            return;
+        };
+        let what = fileops::file_name(&self.cwd);
+        self.open_dir(up.to_path_buf(), false);
+        self.note = Some((
+            format!("\u{201C}{what}\u{201D} isn't there any more"),
+            false,
+        ));
     }
 
     // --- selection --------------------------------------------------------------------------
@@ -3634,6 +3667,8 @@ struct App {
     measure: Option<measure::Measure>,
     /// Text of the name being changed on the desktop is being selected with the mouse.
     selecting_text: bool,
+    /// The first half of a character typed outside the first plane (an emoji).
+    half: Option<u16>,
     /// They can only be moved around (the Recycle Bin): the mouse is captured.
     moving: bool,
     /// The kinds of documents "New" makes.
@@ -3737,6 +3772,7 @@ impl App {
             walls: None,
             measure: None,
             selecting_text: false,
+            half: None,
             moving: false,
             desk_menu: Default::default(),
             desk_menu_wanted: false,
@@ -4485,6 +4521,7 @@ impl App {
     fn navigate(&mut self, win: Win, f: impl FnOnce(&mut Model)) {
         self.model.path_edit = None;
         f(&mut self.model);
+        self.model.leave_if_gone();
         if let Some(p) = self.model.look_inside.take() {
             self.take_out(win, vec![p], After::Open);
         }
@@ -6120,7 +6157,27 @@ impl App {
 }
 
 impl WindowHandler for App {
-    fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+    fn on_message(&mut self, win: Win, mut m: Msg) -> Option<isize> {
+        // A character outside the first plane (an emoji) comes in two halves: it is handled
+        // as one.
+        if m.id == WM_CHAR {
+            match m.wparam {
+                0xD800..0xDC00 => {
+                    self.half = Some(m.wparam as u16);
+                    return Some(0);
+                }
+                0xDC00..0xE000 => {
+                    let Some(high) = self.half.take() else {
+                        return Some(0);
+                    };
+                    match char::decode_utf16([high, m.wparam as u16]).next() {
+                        Some(Ok(c)) => m.wparam = c as usize,
+                        _ => return Some(0),
+                    }
+                }
+                _ => self.half = None,
+            }
+        }
         if [
             WM_KEYDOWN,
             WM_SYSKEYDOWN,
@@ -6339,6 +6396,9 @@ impl WindowHandler for App {
             }
             FRESH => {
                 self.hear_fresh();
+                if self.model.gone {
+                    self.navigate(win, |_| {});
+                }
                 win.invalidate();
                 Some(0)
             }
@@ -6566,6 +6626,9 @@ impl WindowHandler for App {
                 let began = std::time::Instant::now();
                 self.model.reload();
                 self.changes.looked(began.elapsed());
+                if self.model.gone {
+                    self.navigate(win, |_| {});
+                }
                 win.invalidate();
                 Some(0)
             }
@@ -7152,6 +7215,10 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_XBUTTONUP => {
+                // The name being typed is taken first, as a click would.
+                if !self.model.desktop && !self.end_rename(win, true) {
+                    return Some(1);
+                }
                 // XBUTTON1 = back, XBUTTON2 = forward (high word of wparam).
                 match (m.wparam >> 16) & 0xFFFF {
                     1 => self.navigate(win, Model::go_back),
@@ -7165,6 +7232,11 @@ impl WindowHandler for App {
                 // The desktop has no history or path bar.
                 if self.model.desktop && [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, b'D' as u16].contains(&k)
                 {
+                    return Some(0);
+                }
+                // Elsewhere, or about the selection: the name being typed is taken first.
+                let leaves = [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, b'D' as u16, VK_RETURN.0];
+                if leaves.contains(&k) && !self.model.desktop && !self.end_rename(win, true) {
                     return Some(0);
                 }
                 if k == VK_RETURN.0 {
