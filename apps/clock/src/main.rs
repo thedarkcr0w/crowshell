@@ -59,6 +59,7 @@ const CHIP: u16 = 10;
 const NAME: Id = (11, 0);
 const SOUND: Id = (12, 0);
 const HEAR: Id = (13, 0);
+const SNOOZE_LENGTH: Id = (14, 0);
 
 const D_GO: usize = 1;
 const D_LAP: usize = 2;
@@ -76,7 +77,14 @@ const T_DUE: usize = 2;
 /// Something is due right at the start.
 const T_START: usize = 3;
 
-const SNOOZE: Duration = Duration::from_secs(5 * 60);
+/// How long an alarm can snooze, in minutes, as Windows' Alarms & Clock offers it; none is
+/// none at all. Five unless chosen.
+const SNOOZES: [u8; 7] = [0, 5, 10, 15, 20, 30, 60];
+const SNOOZE: u8 = 5;
+/// The menu of [`SNOOZES`], past the sounds'.
+const PICK_SNOOZE: usize = 100;
+/// An alarm, open to be changed.
+const OPEN_H: f32 = 246.0;
 const PRESETS: [u32; 7] = [1, 3, 5, 10, 15, 30, 60];
 /// So many timers at once.
 const TIMERS: usize = 10;
@@ -180,7 +188,7 @@ fn digits(s: u32) -> String {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct Alarm {
     /// Minutes after midnight.
     at: u16,
@@ -190,6 +198,29 @@ struct Alarm {
     /// Which of [`sounds`].
     sound: usize,
     name: String,
+    /// Minutes it snoozes for, one of [`SNOOZES`].
+    snooze: u8,
+}
+
+impl Default for Alarm {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            days: 0,
+            on: false,
+            sound: 0,
+            name: String::new(),
+            snooze: SNOOZE,
+        }
+    }
+}
+
+/// "10 minutes", or that it does not snooze.
+fn snooze_text(minutes: u8) -> String {
+    match minutes {
+        0 => "Doesn't snooze".into(),
+        m => format!("{m} minutes"),
+    }
 }
 
 /// What Windows' own alarms sound like, its files and what they are called.
@@ -209,46 +240,66 @@ fn play_sound(sound: usize, again: bool) {
     }
 }
 
-/// What is said while something rings, and the sound.
+/// What is said while something rings, the sound, and how long it can snooze.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 struct Ring {
     text: String,
     /// Below it, smaller.
     below: String,
     sound: usize,
+    /// Minutes; none: it can't.
+    snooze: u8,
 }
 
 impl Ring {
     fn says(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            snooze: SNOOZE,
             ..Self::default()
         }
     }
 }
 
 impl Alarm {
-    /// "420 62 1", then the sound and the name, where it has any of its own.
+    /// "420 62 1", then the sound, how long it snoozes ("z10", where not five minutes) and
+    /// the name, where it has any of its own.
     fn parse(v: &str) -> Option<Self> {
         let mut it = v.splitn(5, ' ');
         let mut number = || it.next()?.trim().parse::<u32>().ok();
         let (at, days, on) = (number()?, number()?, number()?);
         let sound = number().unwrap_or(0) as usize;
-        let name = it.next().unwrap_or_default().trim();
+        let mut name = it.next().unwrap_or_default().trim();
+        let mut snooze = SNOOZE;
+        let (first, rest) = name.split_once(' ').unwrap_or((name, ""));
+        if let Some(m) = first.strip_prefix('z').and_then(|m| m.parse::<u8>().ok()) {
+            snooze = if SNOOZES.contains(&m) { m } else { SNOOZE };
+            name = rest.trim();
+        }
         (at < 1440 && days < 128).then(|| Self {
             at: at as u16,
             days: days as u8,
             on: on == 1,
             sound: if sound < sounds().count() { sound } else { 0 },
             name: name.into(),
+            snooze,
         })
     }
 
     fn to_text(&self) -> String {
         let mut s = format!("{} {} {}", self.at, self.days, u8::from(self.on));
         let name = self.name.replace(char::is_control, " ");
-        if self.sound != 0 || !name.trim().is_empty() {
-            s.push_str(&format!(" {} {}", self.sound, name.trim()));
+        let name = name.trim();
+        // A name that looks like it is said too, so that it is not taken for it.
+        let looks = name
+            .strip_prefix('z')
+            .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+        let snooze = (self.snooze != SNOOZE || looks).then(|| format!(" z{}", self.snooze));
+        if self.sound != 0 || !name.is_empty() || snooze.is_some() {
+            s.push_str(&format!(" {}{}", self.sound, snooze.unwrap_or_default()));
+            if !name.is_empty() {
+                s.push_str(&format!(" {name}"));
+            }
         }
         s
     }
@@ -258,12 +309,14 @@ impl Alarm {
         match self.name.trim() {
             "" => Ring {
                 sound: self.sound,
+                snooze: self.snooze,
                 ..Ring::says(time)
             },
             name => Ring {
                 text: name.into(),
                 below: time,
                 sound: self.sound,
+                snooze: self.snooze,
             },
         }
     }
@@ -337,7 +390,7 @@ struct Clock {
     heard: bool,
     snooze: Option<Instant>,
     /// What rang last, for when it rings again.
-    rang: usize,
+    rang: Ring,
     /// Up to when alarms that came have rung, in seconds since 1970.
     looked: u64,
     ringing: Option<Ring>,
@@ -372,7 +425,7 @@ impl Clock {
             naming: false,
             heard: false,
             snooze: None,
-            rang: 0,
+            rang: Ring::default(),
             looked: unix(),
             ringing: None,
             asking: false,
@@ -697,10 +750,10 @@ impl Clock {
         }
         if self.snooze.is_some_and(|t| t <= now) {
             self.snooze = None;
-            let sound = self.rang;
-            let ring = Ring {
-                sound,
-                ..Ring::says("Time to get up")
+            // What snoozed, again.
+            let ring = match self.rang.text.is_empty() {
+                true => Ring::says("Time to get up"),
+                false => self.rang.clone(),
             };
             self.ring(cx, ring);
         }
@@ -709,12 +762,12 @@ impl Clock {
     }
 
     fn ring(&mut self, cx: &Cx<'_>, ring: Ring) {
-        self.rang = ring.sound;
+        self.rang = ring.clone();
         self.ringing = Some(ring);
         self.heard = false;
         if let Some(w) = cx.win {
             if !self.hidden_test(cx) {
-                play_sound(self.rang, true);
+                play_sound(self.rang.sound, true);
             }
             // Seen again, above the others, but the keyboard stays where it is.
             w.set_visible(true);
@@ -844,8 +897,12 @@ impl Clock {
                 self.stop_ringing(cx);
             }
             D_SNOOZE => {
+                let minutes = self.ringing.as_ref().map_or(SNOOZE, |r| r.snooze);
                 self.stop_ringing(cx);
-                self.snooze = Some(Instant::now() + SNOOZE);
+                if minutes > 0 {
+                    let d = Duration::from_secs(u64::from(minutes) * 60);
+                    self.snooze = Some(Instant::now() + d);
+                }
             }
             D_MORE => {
                 let more = Duration::from_secs(60);
@@ -1162,7 +1219,7 @@ impl Clock {
         let x = area.x + 16.0;
         let w = area.w - 32.0;
         let list = Rect::new(area.x, area.y, area.w, (area.h - 36.0).max(0.0));
-        let tall = |i| if self.open == Some(i) { 202.0 } else { 72.0 };
+        let tall = |i| if self.open == Some(i) { OPEN_H } else { 72.0 };
         let all: f32 = (0..self.alarms.len()).map(|i| tall(i) + 10.0).sum();
         let most = (4.0 + all + 50.0 - list.h).max(0.0);
         self.alarm_scroll = self.alarm_scroll.clamp(0.0, most);
@@ -1177,7 +1234,7 @@ impl Clock {
         } = self;
         let mut draw = |ui: &mut Ui<'_, '_>, i: usize, a: &Alarm| {
             let open = *opened == Some(i);
-            let h = if open { 202.0 } else { 72.0 };
+            let h = if open { OPEN_H } else { 72.0 };
             let r = Rect::new(x, y, w, h);
             ui.c.fill_round_rect(r, 12.0, CARD);
             ui.hit(r, (ALARM, i));
@@ -1228,6 +1285,12 @@ impl Clock {
                 ui.button(b, &sound.unwrap_or_default(), SOUND, Kind::Normal);
                 let b = Rect::new(r.right() - 48.0, y, 34.0, 34.0);
                 ui.icon(b, '\u{E768}', HEAR, Kind::Flat(false));
+                // How long it snoozes.
+                let y = y + 44.0;
+                let t = Rect::new(r.x + 18.0, y, 80.0, 34.0);
+                ui.text("Snooze", &st.small, t, MUTED);
+                let b = Rect::new(r.x + 84.0, y, 150.0, 34.0);
+                ui.button(b, &snooze_text(a.snooze), SNOOZE_LENGTH, Kind::Normal);
             }
             y += h + 10.0;
         };
@@ -1288,10 +1351,15 @@ impl Clock {
         let t = Rect::new(r.x, r.y + 106.0, r.w, 22.0);
         ui.text(&ring.below, &self.label, t, MUTED);
         let y = r.bottom() - 66.0;
+        if ring.snooze == 0 {
+            let b = Rect::new(r.x + 95.0, y, 130.0, 42.0);
+            return ui.button(b, "Stop", (DO, D_STOP), Kind::Primary);
+        }
         let b = Rect::new(r.x + 24.0, y, 130.0, 42.0);
         ui.button(b, "Stop", (DO, D_STOP), Kind::Primary);
         let b = Rect::new(r.x + 166.0, y, 130.0, 42.0);
-        ui.button(b, "In 5 minutes", (DO, D_SNOOZE), Kind::Normal);
+        let later = format!("In {} minutes", ring.snooze);
+        ui.button(b, &later, (DO, D_SNOOZE), Kind::Normal);
     }
 }
 
@@ -1456,6 +1524,22 @@ impl App for Clock {
                 let (x, y) = cx.at;
                 cx.menu(self.sound_menu(), (x, y));
             }
+            Ev::Click(SNOOZE_LENGTH) => {
+                let now = self.open.and_then(|i| self.alarms.get(i)).map(|a| a.snooze);
+                let v = SNOOZES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| Entry::Rich {
+                        id: PICK_SNOOZE + i,
+                        glyph: ' ',
+                        picture: None,
+                        label: snooze_text(*m),
+                        checked: Some(*m) == now,
+                        enabled: true,
+                    })
+                    .collect();
+                cx.menu(v, cx.at);
+            }
             Ev::Click(HEAR) => {
                 let a = self.open.and_then(|i| self.alarms.get(i));
                 if let Some(a) = a.filter(|_| self.ringing.is_none())
@@ -1465,9 +1549,12 @@ impl App for Clock {
                     self.heard = true;
                 }
             }
-            Ev::Picked(sound) => {
+            Ev::Picked(picked) => {
                 if let Some(a) = self.open.and_then(|i| self.alarms.get_mut(i)) {
-                    a.sound = sound;
+                    match picked.checked_sub(PICK_SNOOZE) {
+                        Some(i) => a.snooze = SNOOZES.get(i).copied().unwrap_or(SNOOZE),
+                        None => a.sound = picked,
+                    }
                 }
                 self.save();
             }
@@ -1700,6 +1787,7 @@ fn main() -> ExitCode {
             }
             if std::env::var_os("CROWSHELL_SNAPSHOT_DEMO").is_some() {
                 (c.alarms[0].name, c.alarms[0].sound) = ("Wake up".into(), 13);
+                c.alarms[0].snooze = 10;
                 c.ringing = (args.len() > 1).then(|| c.alarms[0].ring());
             }
             c.open_alarm(Some(0));
@@ -1970,6 +2058,18 @@ mod tests {
             on: false,
             sound: 12,
             name: "Tea, not coffee".into(),
+            snooze: 10,
+        });
+        c.alarms.push(Alarm {
+            at: 600,
+            on: true,
+            name: "z5 is a name".into(),
+            ..Alarm::default()
+        });
+        c.alarms.push(Alarm {
+            at: 601,
+            snooze: 0,
+            ..Alarm::default()
         });
         c.alarms.push(Alarm {
             at: 5,
@@ -1978,6 +2078,11 @@ mod tests {
         });
         // As ever, when there is nothing more to say.
         assert!(c.to_text().ends_with("alarm=5 0 1\n"));
+        assert!(
+            c.to_text()
+                .contains("alarm=431 3 0 12 z10 Tea, not coffee\n")
+        );
+        assert!(c.to_text().contains("alarm=601 0 0 0 z0\n"));
         let mut d = new();
         d.load(&c.to_text());
         assert_eq!((d.timer().set, d.alarms), (42, c.alarms));
@@ -1985,8 +2090,13 @@ mod tests {
         d.load("alarm=9999 1 1\nalarm=x\nalarm=1 2\n");
         assert!(d.alarms.is_empty());
         let odd = Alarm::parse("60 0 1 99 x  ").unwrap();
-        assert_eq!((odd.sound, odd.name.as_str()), (0, "x"));
+        assert_eq!((odd.sound, odd.name.as_str(), odd.snooze), (0, "x", SNOOZE));
         let r = odd.ring();
         assert_eq!((r.text.as_str(), r.below), ("x", hhmm(60)));
+        // It snoozes as long as it was told; what is not one of the lengths is five minutes.
+        assert_eq!(Alarm::parse("60 0 1 3 z20").unwrap().ring().snooze, 20);
+        assert_eq!(Alarm::parse("60 0 1 3 z7 Up").unwrap().snooze, SNOOZE);
+        assert_eq!(Alarm::parse("60 0 1 3 z7 Up").unwrap().name, "Up");
+        assert_eq!(Ring::says("Time is up").snooze, SNOOZE);
     }
 }
