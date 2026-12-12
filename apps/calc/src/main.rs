@@ -1,17 +1,18 @@
-//! CrowShell Calculator: standard, scientific, programmer's, dates, units and graphs.
+//! CrowShell Calculator: standard, scientific, programmer's, dates, units, graphs and Windows
+//! 7's statistics.
 //!
 //! What is typed is a whole sum, shown as it is typed and worked out along the way; Enter
 //! keeps it in the history. The keys on the screen type the same things.
 //!
 //! Keys: Enter or = the answer (once more: the last step again), Esc clear, Del only the number
-//! that was typed last, Ctrl+C copies the answer, Ctrl+1 to 6 what kind of
+//! that was typed last, Ctrl+C copies the answer, Ctrl+1 to 7 what kind of
 //! calculator (and Windows' Alt+1 to 5: standard, scientific, graphs, programmer's, dates;
 //! Windows 7's Ctrl+E dates and Ctrl+U units), Ctrl+H the history, Ctrl+M/R/P/Q/L memory (store, recall, add, subtract,
 //! clear; as in Windows 10 each MS keeps a number of its own, and M˅ lists them), F9 the sign,
 //! Alt+Up keeps the window on top and Alt+Down no more (the pin in the title bar). Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
 //!
 //! ```text
-//! crowshell-calc [standard|scientific|programmer|dates|units|graphs]
+//! crowshell-calc [standard|scientific|programmer|dates|units|graphs|statistics]
 //! crowshell-calc --snapshot out.png [kind] [what to type]
 //! ```
 
@@ -25,6 +26,7 @@ mod dates;
 mod eval;
 mod graph;
 mod number;
+mod stats;
 mod units;
 
 use std::path::PathBuf;
@@ -78,6 +80,13 @@ const PANE: u16 = 18;
 const MEM_ROW: u16 = 19;
 const MEM_DO: u16 = 20;
 const ON_TOP: Id = (21, 0);
+/// Statistics: a number of the list, taking it away, and one of what is said of them.
+const STAT_ROW: u16 = 22;
+const STAT_GONE: u16 = 23;
+const STAT: u16 = 24;
+const STAT_ADD: Id = (25, 0);
+/// So many numbers are kept for statistics.
+const STATS: usize = 1000;
 
 /// So many numbers are kept in memory.
 const MEMORY: usize = 100;
@@ -96,16 +105,18 @@ enum Mode {
     Dates,
     Units,
     Graphs,
+    Statistics,
 }
 
 impl Mode {
-    const ALL: [(Self, &'static str, char); 6] = [
+    const ALL: [(Self, &'static str, char); 7] = [
         (Self::Standard, "Standard", '\u{E8EF}'),
         (Self::Scientific, "Scientific", '\u{E9D9}'),
         (Self::Programmer, "Programmer", '\u{E943}'),
         (Self::Dates, "Dates", '\u{E787}'),
         (Self::Units, "Units", '\u{ECC6}'),
         (Self::Graphs, "Graphs", '\u{E9D2}'),
+        (Self::Statistics, "Statistics", '\u{E8FD}'),
     ];
 
     fn name(self) -> &'static str {
@@ -153,6 +164,9 @@ enum Act {
     Word,
     /// 1 divided by what is there.
     Over,
+    /// Statistics: the number typed goes into the list; the list is emptied.
+    Add,
+    ClearAll,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -244,6 +258,10 @@ struct Calc {
     amount: Field,
     graph: Graph,
     rows_scroll: f32,
+    /// Statistics: the numbers, and the one being typed.
+    stats: Vec<Num>,
+    stat: Field,
+    stat_scroll: f32,
     /// Two dates, and years, months, days: each a number.
     seg: [i32; 9],
     seg_on: usize,
@@ -332,6 +350,9 @@ impl Calc {
             amount: Field::with("1"),
             graph: Graph::default(),
             rows_scroll: 0.0,
+            stats: Vec::new(),
+            stat: Field::default(),
+            stat_scroll: 0.0,
             seg: [y, m, day, y, 12, 31, 0, 1, 0],
             seg_on: 5,
             seg_typed: String::new(),
@@ -370,6 +391,7 @@ impl Calc {
                     }
                 }
                 "memory" if self.memory.len() < MEMORY => self.memory.extend(Num::from_kept(v)),
+                "number" if self.stats.len() < STATS => self.stats.extend(Num::from_kept(v)),
                 _ => {}
             }
         }
@@ -394,6 +416,9 @@ impl Calc {
         }
         for m in &self.memory {
             s.push_str(&format!("memory={}\n", m.kept()));
+        }
+        for v in &self.stats {
+            s.push_str(&format!("number={}\n", v.kept()));
         }
         s
     }
@@ -575,6 +600,8 @@ impl Calc {
                 self.update();
             }
             Act::Inverse => self.inverse = !self.inverse,
+            // Statistics' own.
+            Act::Add | Act::ClearAll => {}
             Act::Angle => {
                 self.angle = match self.angle {
                     Angle::Degrees => Angle::Radians,
@@ -624,6 +651,13 @@ impl Calc {
         match self.mode {
             Mode::Programmer => eval::in_base(self.value, self.base, self.word),
             Mode::Dates => self.dates_answer().0,
+            Mode::Statistics => stats::summary(&self.stats).map_or_else(String::new, |s| {
+                let line = |(name, v): (&str, Option<Num>)| {
+                    let v = v.map_or_else(|| "-".into(), |v| v.show(16));
+                    format!("{}\t{}\r\n", name.replace("  ", " "), pretty(&v))
+                };
+                s.lines().into_iter().map(line).collect()
+            }),
             _ => self
                 .result()
                 .map(|(v, _)| v.show(16))
@@ -715,6 +749,181 @@ impl Calc {
     fn say(&mut self, cx: &Cx<'_>, s: &str) {
         self.note = Some(s.into());
         cx.timer(T_NOTE, 1800);
+    }
+
+    // --- Statistics ---
+
+    /// What became of adding: said below the numbers when it went wrong.
+    fn told(&mut self, r: Result<(), &'static str>) {
+        self.below = r.map(|()| String::new());
+    }
+
+    /// What is typed goes into the list, when it is a number (or a sum: its answer).
+    fn add_number(&mut self) -> Result<(), &'static str> {
+        let text = self.stat.text.trim().to_string();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let (good, bad) = stats::numbers(&text);
+        if good.len() + bad.len() > 1 {
+            return self.add_numbers(&good, &bad);
+        }
+        match eval::eval(&text, self.angle, self.ans) {
+            Ok((v, _)) => {
+                self.push_number(v)?;
+                self.stat.clear();
+                Ok(())
+            }
+            Err(Wrong::Unfinished) => Err("Something is missing"),
+            Err(w) => Err(w.text()),
+        }
+    }
+
+    /// Many at once, as pasted from a table; what is no number stays in the field.
+    fn add_numbers(&mut self, good: &[String], bad: &[String]) -> Result<(), &'static str> {
+        let mut left: Vec<&str> = bad.iter().map(String::as_str).collect();
+        for g in good {
+            match eval::eval(g, self.angle, self.ans) {
+                Ok((v, _)) => self.push_number(v)?,
+                Err(_) => left.push(g),
+            }
+        }
+        self.stat.set(&left.join(" "));
+        self.stat.to_end();
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err("Not all of it was a number")
+        }
+    }
+
+    fn push_number(&mut self, v: Num) -> Result<(), &'static str> {
+        if self.stats.len() >= STATS {
+            return Err("The list is full");
+        }
+        self.stats.push(v);
+        self.stat_scroll = f32::MAX; // the newest is seen
+        Ok(())
+    }
+
+    /// A key on the screen, of Statistics.
+    fn stat_act(&mut self, a: Act) -> Result<(), &'static str> {
+        match a {
+            Act::Type(s) => self.stat.insert(s),
+            Act::Clear => self.stat.clear(),
+            Act::Back => {
+                self.stat.char('\u{8}', None);
+            }
+            Act::Add => return self.add_number(),
+            Act::ClearAll => {
+                self.stats.clear();
+                self.stat_scroll = 0.0;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn draw_stats(&mut self, ui: &mut Ui<'_, '_>, area: Rect) {
+        let st = ui.st;
+        let pad_h = if area.h >= 560.0 { 172.0 } else { 0.0 };
+        const ROW_H: f32 = 30.0;
+        let results_h = 5.0 * ROW_H + 6.0;
+        let entry_h = 48.0;
+        let list = Rect::new(
+            area.x,
+            area.y,
+            area.w,
+            (area.h - entry_h - results_h - pad_h - 24.0).max(ROW_H),
+        );
+        // The numbers.
+        ui.c.fill_round_rect(list, 10.0, Color::rgba(0, 0, 0, 0.16));
+        const H: f32 = 28.0;
+        let inner = list.inset(4.0, 4.0);
+        let most = (self.stats.len() as f32 * H - inner.h).max(0.0);
+        self.stat_scroll = self.stat_scroll.clamp(0.0, most);
+        if self.stats.is_empty() {
+            let r = Rect::new(list.x, list.y + list.h / 2.0 - 30.0, list.w, 24.0);
+            ui.text("Type a number, then Enter or Add", &st.body_c, r, FAINT);
+            let r = Rect::new(list.x, r.bottom(), list.w, 24.0);
+            ui.text("Many at once can be pasted", &st.small_c, r, FAINT);
+        }
+        let scroll = self.stat_scroll;
+        let stats = &self.stats;
+        let number = &self.fonts.number;
+        ui.clip(inner, |ui| {
+            for (i, v) in stats.iter().enumerate() {
+                let r = Rect::new(inner.x, inner.y + i as f32 * H - scroll, inner.w, H - 2.0);
+                if r.bottom() < inner.y || r.y > inner.bottom() {
+                    continue;
+                }
+                ui.plate(r, 6.0, (STAT_ROW, i), Kind::Flat(false));
+                let n = Rect::new(r.x + 10.0, r.y, 60.0, r.h);
+                ui.text(&format!("{}", i + 1), &st.small, n, FAINT);
+                let hot = ui.hot((STAT_ROW, i)) || ui.hot((STAT_GONE, i));
+                let right = r.right() - if hot { 38.0 } else { 10.0 };
+                let s = pretty(&grouped(&v.show(16)));
+                let w = ui.r.measure(&app::utf16(&s), number);
+                let x = (right - w).max(r.x + 50.0);
+                ui.text(&s, number, Rect::new(x, r.y, right - x + 2.0, r.h), TEXT);
+                if hot {
+                    let b = Rect::new(r.right() - 32.0, r.y + 2.0, 28.0, r.h - 4.0);
+                    let c = ui.plate(b, 6.0, (STAT_GONE, i), Kind::Flat(false));
+                    ui.glyph('\u{E711}', &st.glyph_small, b, c);
+                }
+            }
+        });
+        // What is typed, and Add.
+        let mut y = list.bottom() + 8.0;
+        let line = Rect::new(area.x + 8.0, y, area.w - 100.0, entry_h);
+        ui.hit(line, INPUT);
+        let style = &self.fonts.big[2];
+        if self.stat.text.is_empty() {
+            let w = ui.r.measure(&app::utf16("0"), style);
+            let at = Rect::new(line.right() - w - 2.0, line.y, w + 2.0, line.h);
+            ui.text("0", style, at, FAINT);
+        }
+        self.stat.paint(ui, line, style, self.focused, true);
+        let b = Rect::new(area.right() - 84.0, y + 7.0, 84.0, 34.0);
+        let kind = if self.stat.text.trim().is_empty() {
+            Kind::Off
+        } else {
+            Kind::Primary
+        };
+        ui.button(b, "Add", STAT_ADD, kind);
+        y += entry_h + 8.0;
+        // What can be said of them; a click copies one.
+        let summary = stats::summary(&self.stats);
+        let lines = summary.as_ref().map(|s| s.lines());
+        let names = lines.unwrap_or_else(|| stats::Summary::NAMES.map(|n| (n, None)));
+        let cw = (area.w - 6.0) / 2.0;
+        for (i, (name, v)) in names.into_iter().enumerate() {
+            let (col, row) = ((i % 2) as f32, (i / 2) as f32);
+            let r = Rect::new(area.x + col * (cw + 6.0), y + row * ROW_H, cw, ROW_H - 3.0);
+            if v.is_some() {
+                ui.plate(r, 6.0, (STAT, i), Kind::Flat(false));
+            }
+            let t = Rect::new(r.x + 10.0, r.y, r.w - 20.0, r.h);
+            let s = v.map_or_else(String::new, |v| pretty(&grouped(&v.show(10))));
+            ui.text(&s, &st.body_r, t, TEXT);
+            // The name gives way to a long number.
+            let room = (t.w - ui.width(&s, &st.body_r) - 8.0).max(0.0);
+            ui.clip(Rect::new(t.x, t.y, room, t.h), |ui| {
+                ui.text(name, &st.small, t, MUTED);
+            });
+        }
+        y += results_h;
+        if let Some(n) = &self.note {
+            let r = Rect::new(area.x, y - 2.0, area.w, 18.0);
+            ui.text(n, &st.small_c, r, MUTED);
+        } else if let Err(e) = &self.below {
+            let r = Rect::new(area.x, y - 2.0, area.w, 18.0);
+            ui.text(e, &st.small_c, r, AMBER);
+        }
+        if pad_h > 0.0 {
+            let pad = Rect::new(area.x, area.bottom() - pad_h, area.w, pad_h);
+            self.draw_keys(ui, pad);
+        }
     }
 
     // --- The keys ---
@@ -879,6 +1088,27 @@ impl Calc {
                     ("C", Clear, Quiet),
                     d("0"),
                     d("."),
+                ],
+            ),
+            Mode::Statistics => (
+                4,
+                vec![
+                    d("7"),
+                    d("8"),
+                    d("9"),
+                    back,
+                    d("4"),
+                    d("5"),
+                    d("6"),
+                    ("C", Clear, Quiet),
+                    d("1"),
+                    d("2"),
+                    d("3"),
+                    ("−", Type("−"), Digit),
+                    d("0"),
+                    d("."),
+                    ("Clear all", Act::ClearAll, Quiet),
+                    ("Add", Act::Add, Main),
                 ],
             ),
             Mode::Dates | Mode::Graphs => (1, Vec::new()),
@@ -1469,6 +1699,7 @@ impl Calc {
         match self.mode {
             Mode::Dates => None,
             Mode::Units => Some(&mut self.amount),
+            Mode::Statistics => Some(&mut self.stat),
             Mode::Graphs => self.graph.field(),
             _ => Some(&mut self.field),
         }
@@ -1489,9 +1720,10 @@ impl Calc {
             if pasted && self.fresh {
                 self.field.clear();
             }
+            let statistics = self.mode == Mode::Statistics;
             let Some(f) = self.current() else { return };
             if f.char(c, cx.win) {
-                if pasted {
+                if pasted && !statistics {
                     let t = f.text.replace(['\u{202F}', '\u{A0}', ' '], "");
                     f.set(&pretty(&t));
                     f.to_end();
@@ -1500,11 +1732,23 @@ impl Calc {
                 if self.mode.sums() {
                     self.update();
                 }
+                // Many numbers pasted at once go into the list at once.
+                if pasted && statistics {
+                    let (good, bad) = stats::numbers(&self.stat.text);
+                    if good.len() + bad.len() > 1 {
+                        let r = self.add_numbers(&good, &bad);
+                        self.told(r);
+                    }
+                }
             }
             return;
         }
         let programmer = self.mode == Mode::Programmer;
         let s: &str = match c {
+            '=' if self.mode == Mode::Statistics => {
+                let r = self.add_number();
+                return self.told(r);
+            }
             '=' if self.mode != Mode::Graphs => return self.equals(),
             '*' => "×",
             '/' => "÷",
@@ -1540,6 +1784,11 @@ impl Calc {
             if c.is_ascii_digit() || "+-*/.,()^%".contains(c) {
                 self.amount.insert(s);
             }
+        } else if self.mode == Mode::Statistics {
+            if c.is_ascii_digit() || "+-*/.,()^%eE ;".contains(c) {
+                self.stat.insert(s);
+                self.below = Ok(String::new());
+            }
         } else {
             let s = s.to_string();
             self.insert(&s);
@@ -1553,7 +1802,7 @@ impl Calc {
             return true;
         }
         match vk {
-            0x31..=0x36 if ctrl => self.set_mode(Mode::ALL[(vk - 0x31) as usize].0),
+            0x31..=0x37 if ctrl => self.set_mode(Mode::ALL[(vk - 0x31) as usize].0),
             0x48 if ctrl => {
                 self.pane = Pane::History;
                 self.show_history = !self.show_history;
@@ -1582,6 +1831,8 @@ impl Calc {
                     self.show_history = false;
                 } else if self.mode == Mode::Units {
                     self.amount.clear();
+                } else if self.mode == Mode::Statistics {
+                    self.stat.clear();
                 } else if self.mode.sums() {
                     self.clear();
                 }
@@ -1589,6 +1840,9 @@ impl Calc {
             k if k == VK_RETURN.0 => {
                 if self.mode.sums() {
                     self.equals();
+                } else if self.mode == Mode::Statistics {
+                    let r = self.add_number();
+                    self.told(r);
                 }
             }
             k if self.mode == Mode::Dates => match k {
@@ -1656,7 +1910,33 @@ impl Calc {
                 match (self.mode, act) {
                     (Mode::Units, Act::Type(s)) => self.amount.insert(s),
                     (Mode::Units, Act::Clear) => self.amount.clear(),
+                    (Mode::Statistics, a) => {
+                        let r = self.stat_act(a);
+                        self.told(r);
+                    }
                     _ => self.act(act),
+                }
+            }
+            STAT_ADD => {
+                let r = self.add_number();
+                self.told(r);
+            }
+            (STAT_GONE, i) if i < self.stats.len() => {
+                self.stats.remove(i);
+            }
+            (STAT_ROW, i) => {
+                if let Some(v) = self.stats.get(i)
+                    && cx.copy(&v.show(16))
+                {
+                    self.say(cx, "Copied");
+                }
+            }
+            (STAT, i) => {
+                let v = stats::summary(&self.stats).and_then(|s| s.lines().get(i)?.1);
+                if let Some(v) = v
+                    && cx.copy(&v.show(16))
+                {
+                    self.say(cx, "Copied");
                 }
             }
             ON_TOP => self.keep_on_top(cx, !self.on_top),
@@ -1799,6 +2079,7 @@ impl App for Calc {
             Mode::Dates => self.draw_dates(ui, area),
             Mode::Units => self.draw_units(ui, area),
             Mode::Graphs => self.graph.draw(ui, area),
+            Mode::Statistics => self.draw_stats(ui, area),
             _ => self.draw_sums(ui, area),
         }
         if wide {
@@ -1843,12 +2124,14 @@ impl App for Calc {
                         mode,
                         field,
                         amount,
+                        stat,
                         fonts,
                         input,
                         ..
                     } = self;
                     let (f, i) = match mode {
                         Mode::Units => (amount, 0),
+                        Mode::Statistics => (stat, 2),
                         _ => (field, *input),
                     };
                     f.press_in(x, clicks, cx, &fonts.big[i]);
@@ -1904,10 +2187,12 @@ impl App for Calc {
                     mode,
                     field,
                     amount,
+                    stat,
                     ..
                 } = self;
                 let f = match mode {
                     Mode::Units => amount,
+                    Mode::Statistics => stat,
                     _ => field,
                 };
                 return f.moved(x, cx);
@@ -1915,6 +2200,7 @@ impl App for Calc {
             Ev::Up { .. } | Ev::Leave => {
                 self.field.release();
                 self.amount.release();
+                self.stat.release();
                 return false;
             }
             Ev::Click(id) => self.click(id, cx),
@@ -1923,6 +2209,8 @@ impl App for Calc {
                     self.turn_seg(i, notches.signum() as i32);
                 } else if self.mode == Mode::Units {
                     self.rows_scroll -= crow_win32::wheel::by(notches, 60.0, cx.size.1 - 200.0);
+                } else if self.mode == Mode::Statistics {
+                    self.stat_scroll -= crow_win32::wheel::by(notches, 84.0, cx.size.1 - 400.0);
                 } else if x > cx.size.0 - HISTORY_W || self.show_history {
                     self.history_scroll -= crow_win32::wheel::by(notches, 60.0, cx.size.1 - 200.0);
                 }
@@ -1934,7 +2222,7 @@ impl App for Calc {
                     self.unit = 0;
                     self.rows_scroll = 0.0;
                 }
-                _ => self.set_mode(Mode::ALL[(i - PICK_MODE).min(5)].0),
+                _ => self.set_mode(Mode::ALL[(i - PICK_MODE).min(Mode::ALL.len() - 1)].0),
             },
             Ev::Key(vk) => return self.key(vk, cx),
             Ev::Char(c) => self.char(c, cx),
@@ -1978,7 +2266,7 @@ fn snapshot(out: &str, c: &mut Calc, r: &Renderer, args: &[String]) -> crow_win3
             if let Some(m) = Mode::by_name(a) {
                 d.app.set_mode(m);
                 let _ = d.draw();
-            } else if a == "+" && d.app.mode == Mode::Graphs {
+            } else if a == "+" && matches!(d.app.mode, Mode::Graphs | Mode::Statistics) {
                 d.tell(Ev::Key(VK_RETURN.0));
             } else if a == "hex" {
                 d.app.set_base(16);
@@ -2156,6 +2444,39 @@ mod tests {
         c.memory('-');
         c.memory('-');
         assert_eq!(c.memory[0].show(16), "-1e+308");
+    }
+
+    #[test]
+    fn statistics() {
+        let mut c = calc();
+        c.set_mode(Mode::Statistics);
+        for n in ["2", "4", "4", "4", "5", "5", "7", "2×4.5"] {
+            c.stat.insert(n);
+            assert_eq!(c.add_number(), Ok(()));
+        }
+        assert!(c.stat.text.is_empty());
+        assert_eq!(c.stats.last().unwrap().show(16), "9");
+        let s = stats::summary(&c.stats).unwrap();
+        assert_eq!(
+            (s.mean.show(16), s.deviation.unwrap().show(16)),
+            ("5".into(), "2".into())
+        );
+        assert!(c.answer().starts_with("Count n\t8\r\nSum Σx\t40\r\n"));
+        // What is not finished stays; many at once go in, what is no number stays.
+        c.stat.insert("3+");
+        assert_eq!(c.add_number(), Err("Something is missing"));
+        assert_eq!(c.stat.text, "3+");
+        c.stat.set("1 2,5 x");
+        assert_eq!(c.add_number(), Err("Not all of it was a number"));
+        assert_eq!((c.stats.len(), c.stat.text.as_str()), (10, "x"));
+        // Kept and back; the keys on the screen.
+        let mut d = calc();
+        d.load(&c.to_text());
+        assert_eq!(d.stats.len(), 10);
+        assert_eq!(d.stats[9].show(16), "2.5");
+        assert_eq!(c.stat_act(Act::ClearAll), Ok(()));
+        assert!(c.stats.is_empty());
+        assert_eq!(Mode::by_name("statistics"), Some(Mode::Statistics));
     }
 
     #[test]
