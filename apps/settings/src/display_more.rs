@@ -1,7 +1,8 @@
 //! What is below the resolution and the rest of Settings > Display: the chosen display's own
 //! brightness and contrast (asked over its cable), its color profiles and calibration, how text
 //! is smoothed, and what there is to know of it. What Windows' Color Management, Display Color
-//! Calibration and ClearType windows did.
+//! Calibration and ClearType windows did; and one scale for all displays (Windows 7's custom
+//! size, `crow_win32::display::set_one_scale`).
 //!
 //! Calibrated colors are tried out at once and have to be kept like a resolution has
 //! ([`crate::display_page`] counts down); the dock gives them to the displays from then on.
@@ -39,6 +40,8 @@ const ORDER: usize = 22;
 const IDENTIFY: usize = 30;
 const DETECT: usize = 31;
 const KIND: usize = 40;
+/// Scale `i` of [`SCALES`] for all displays is `SCALE + i`.
+const SCALE: usize = 50;
 const INPUT: usize = 100;
 const PROFILE: usize = 1000;
 
@@ -88,6 +91,28 @@ pub struct More {
 
 fn failed(what: &str, e: crow_win32::Error) -> Note {
     Some((format!("{what}: {}", e.message()), true))
+}
+
+/// One scale for all displays (percent), or each display its own (`None`).
+const SCALES: [(Option<u32>, &str); 7] = [
+    (None, "Each its own"),
+    (Some(100), "100%"),
+    (Some(125), "125%"),
+    (Some(150), "150%"),
+    (Some(175), "175%"),
+    (Some(200), "200%"),
+    (Some(250), "250%"),
+];
+
+/// What the row of one scale says. (Pure; unit tested.)
+fn scale_text(now: Option<u32>) -> String {
+    match now {
+        None => "Off: each has its own, as Windows sets it".into(),
+        Some(p) if SCALES.iter().any(|s| s.0 == Some(p)) => {
+            format!("{p}% everywhere, from the next sign-in")
+        }
+        Some(p) => format!("Your own {p}%, from the next sign-in"),
+    }
 }
 
 /// A part of a range, 0 to 1.
@@ -611,6 +636,14 @@ impl Source for More {
             )
             .with(vec![button("Detect", DETECT)]),
         ];
+        let now = display::one_scale();
+        let scales = SCALES
+            .iter()
+            .enumerate()
+            .map(|(i, (v, label))| choice(*label, *v == now, SCALE + i))
+            .collect();
+        let mut all = all;
+        all.push(Row::new('\u{E740}', "One scale for all displays", scale_text(now)).with(scales));
         vec![
             Group::new("This display", self.screen_rows()),
             Group::new("Colors", self.color_rows()),
@@ -713,6 +746,17 @@ impl Source for More {
                     ..self.look
                 });
             }
+            id if (SCALE..SCALE + SCALES.len()).contains(&id) => {
+                let to = SCALES[id - SCALE].0;
+                if to == display::one_scale() {
+                    return None;
+                }
+                if let Err(e) = display::set_one_scale(to) {
+                    return failed("The scale stays", e);
+                }
+                let m = "Sign out and in again for it to count";
+                return Some((m.into(), false));
+            }
             id if (KIND..KIND + 2).contains(&id) => {
                 let cleartype = id == KIND;
                 return self.set_look(Look {
@@ -784,6 +828,19 @@ impl Source for More {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_the_scale_of_all_displays() {
+        assert!(scale_text(None).starts_with("Off"));
+        assert_eq!(
+            scale_text(Some(150)),
+            "150% everywhere, from the next sign-in"
+        );
+        assert_eq!(
+            scale_text(Some(140)),
+            "Your own 140%, from the next sign-in"
+        );
+    }
 
     #[test]
     fn sliders_go_there_and_back() {

@@ -133,6 +133,12 @@ pub const DYNAMIC_LOCK: Own = Own::new(SIGN_IN, "EnableGoodbye", 0);
 pub const SHARE_APPS: Own = Own::new(DEVICES, "RomeSdkChannelUserAuthzPolicy", 1);
 pub const NEARBY: Own = Own::new(DEVICES, "NearShareChannelUserAuthzPolicy", 0);
 pub const DRAG_TRAY: Own = Own::new(DEVICES, "DragTrayEnabled", 1);
+/// A notification when a Bluetooth device nearby is ready to pair (Swift Pair).
+pub const QUICK_PAIR: Own = Own::new(
+    r"Software\Microsoft\Windows\CurrentVersion\Bluetooth",
+    "QuickPair",
+    1,
+);
 pub const RESUME: Own = Own::new(
     r"Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration",
     "IsResumeAllowed",

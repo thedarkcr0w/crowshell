@@ -1,7 +1,9 @@
 //! Accessibility preferences of the current user: Sticky Keys, Filter Keys, Toggle Keys and
 //! Mouse Keys with all their options, contrast themes, the text cursor, the focus border,
 //! visual signs for sounds, animation effects, always-underlined access keys, how long
-//! notifications stay, and which helpers start at sign-in. Read and written with
+//! notifications stay, which helpers start at sign-in, and the size of the text of title
+//! bars, menus, message boxes, palette titles, icons and tooltips (Windows 7's "Advanced
+//! appearance", Windows 10's "Change only the text size"). Read and written with
 //! `SystemParametersInfoW`, saved to the profile, as Windows' Settings does; windows are told
 //! without waiting for them (`sysparam`).
 //!
@@ -16,23 +18,29 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-audiodescription>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setcaretblinktime>
 //! - <https://learn.microsoft.com/en-us/windows/win32/winauto/ease-of-access---assistive-technology-registration>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-nonclientmetricsw>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/dimm/ns-dimm-logfontw>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdpiforsystem>
 
+use windows::Win32::Graphics::Gdi::LOGFONTW;
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::Accessibility::{
     FILTERKEYS, HCF_HIGHCONTRASTON, HIGHCONTRASTW, MOUSEKEYS, SOUNDSENTRYW, SSF_SOUNDSENTRYON,
     SSWF_DISPLAY, SSWF_NONE, SSWF_TITLE, SSWF_WINDOW, STICKYKEYS, STICKYKEYS_FLAGS, TOGGLEKEYS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AUDIODESCRIPTION, GetCaretBlinkTime, SPI_GETACTIVEWINDOWTRACKING, SPI_GETAUDIODESCRIPTION,
-    SPI_GETCARETWIDTH, SPI_GETCLIENTAREAANIMATION, SPI_GETDISABLEOVERLAPPEDCONTENT,
-    SPI_GETFILTERKEYS, SPI_GETFOCUSBORDERWIDTH, SPI_GETHIGHCONTRAST, SPI_GETKEYBOARDCUES,
-    SPI_GETMESSAGEDURATION, SPI_GETMOUSEKEYS, SPI_GETSHOWSOUNDS, SPI_GETSOUNDSENTRY,
+    AUDIODESCRIPTION, GetCaretBlinkTime, NONCLIENTMETRICSW, SPI_GETACTIVEWINDOWTRACKING,
+    SPI_GETAUDIODESCRIPTION, SPI_GETCARETWIDTH, SPI_GETCLIENTAREAANIMATION,
+    SPI_GETDISABLEOVERLAPPEDCONTENT, SPI_GETFILTERKEYS, SPI_GETFOCUSBORDERWIDTH,
+    SPI_GETHIGHCONTRAST, SPI_GETICONTITLELOGFONT, SPI_GETKEYBOARDCUES, SPI_GETMESSAGEDURATION,
+    SPI_GETMOUSEKEYS, SPI_GETNONCLIENTMETRICS, SPI_GETSHOWSOUNDS, SPI_GETSOUNDSENTRY,
     SPI_GETSTICKYKEYS, SPI_GETTOGGLEKEYS, SPI_SETACTIVEWINDOWTRACKING, SPI_SETAUDIODESCRIPTION,
     SPI_SETCARETWIDTH, SPI_SETCLIENTAREAANIMATION, SPI_SETDISABLEOVERLAPPEDCONTENT,
     SPI_SETFILTERKEYS, SPI_SETFOCUSBORDERHEIGHT, SPI_SETFOCUSBORDERWIDTH, SPI_SETHIGHCONTRAST,
-    SPI_SETKEYBOARDCUES, SPI_SETMESSAGEDURATION, SPI_SETMOUSEKEYS, SPI_SETSHOWSOUNDS,
-    SPI_SETSOUNDSENTRY, SPI_SETSTICKYKEYS, SPI_SETTOGGLEKEYS, SYSTEM_PARAMETERS_INFO_ACTION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCaretBlinkTime, SystemParametersInfoW,
+    SPI_SETICONTITLELOGFONT, SPI_SETKEYBOARDCUES, SPI_SETMESSAGEDURATION, SPI_SETMOUSEKEYS,
+    SPI_SETNONCLIENTMETRICS, SPI_SETSHOWSOUNDS, SPI_SETSOUNDSENTRY, SPI_SETSTICKYKEYS,
+    SPI_SETTOGGLEKEYS, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetCaretBlinkTime, SystemParametersInfoW,
 };
 use windows::core::PWSTR;
 
@@ -483,9 +491,218 @@ pub fn set_starts_at_sign_in(name: &str, on: bool) -> crate::Result<()> {
     crate::userreg::set_text(EASE, LIST, &with(&ease_list(), name, on))
 }
 
+// --- The text of window parts ---------------------------------------------------------------
+
+/// A part of windows whose text has a size of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    TitleBars,
+    Menus,
+    MessageBoxes,
+    /// The small title bars of tool windows.
+    PaletteTitles,
+    /// The names under icons.
+    Icons,
+    /// And status bars.
+    Tooltips,
+}
+
+impl Part {
+    pub const ALL: [Part; 6] = [
+        Part::TitleBars,
+        Part::Menus,
+        Part::MessageBoxes,
+        Part::PaletteTitles,
+        Part::Icons,
+        Part::Tooltips,
+    ];
+}
+
+/// The smallest and largest size, in points, as Windows 10 offered them.
+pub const POINTS: (u32, u32) = (6, 24);
+/// Windows' own size, in points (Segoe UI 9).
+pub const USUAL_POINTS: u32 = 9;
+
+/// A part's text: its size in points, and whether it is bold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PartText {
+    pub points: u32,
+    pub bold: bool,
+}
+
+/// The height of a font (`lfHeight`, negative: the characters' own) in points, where the
+/// heights are counted at `dpi`. (Pure; unit tested.)
+pub fn points_of(height: i32, dpi: u32) -> u32 {
+    let px = height.unsigned_abs() as u64;
+    (px * 72 + u64::from(dpi.max(1)) / 2) as u32 / dpi.max(1)
+}
+
+/// The height (`lfHeight`) of a font of `points` at `dpi`. (Pure; unit tested.)
+pub fn height_of(points: u32, dpi: u32) -> i32 {
+    -(((u64::from(points) * u64::from(dpi) + 36) / 72) as i32)
+}
+
+/// `weight` as bold or not, and back. (Pure; unit tested.)
+fn is_bold(weight: i32) -> bool {
+    weight >= 600
+}
+
+fn weight(bold: bool) -> i32 {
+    if bold { 700 } else { 400 }
+}
+
+/// The heights `SystemParametersInfoW` reads and writes are counted at the system's DPI, as
+/// the calling thread sees it (96 for a program that isn't aware of DPI).
+fn units() -> u32 {
+    crate::dpi::system_dpi()
+}
+
+fn metrics() -> crate::Result<NONCLIENTMETRICSW> {
+    let mut m = NONCLIENTMETRICSW {
+        cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure with its size set, as SPI_GETNONCLIENTMETRICS documents.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            m.cbSize,
+            Some((&mut m as *mut NONCLIENTMETRICSW).cast()),
+            NONE,
+        )
+    }?;
+    Ok(m)
+}
+
+fn icon_font() -> crate::Result<LOGFONTW> {
+    let mut f = LOGFONTW::default();
+    // SAFETY: a LOGFONTW and its size, as SPI_GETICONTITLELOGFONT documents.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETICONTITLELOGFONT,
+            size_of::<LOGFONTW>() as u32,
+            Some((&mut f as *mut LOGFONTW).cast()),
+            NONE,
+        )
+    }?;
+    Ok(f)
+}
+
+fn font_of(m: &mut NONCLIENTMETRICSW, p: Part) -> Option<&mut LOGFONTW> {
+    Some(match p {
+        Part::TitleBars => &mut m.lfCaptionFont,
+        Part::Menus => &mut m.lfMenuFont,
+        Part::MessageBoxes => &mut m.lfMessageFont,
+        Part::PaletteTitles => &mut m.lfSmCaptionFont,
+        Part::Tooltips => &mut m.lfStatusFont,
+        Part::Icons => return None,
+    })
+}
+
+/// How large a part's text is; `None` when Windows doesn't say.
+pub fn part_text(p: Part) -> Option<PartText> {
+    let f = match p {
+        Part::Icons => icon_font().ok()?,
+        _ => *font_of(&mut metrics().ok()?, p)?,
+    };
+    Some(PartText {
+        points: points_of(f.lfHeight, units()),
+        bold: is_bold(f.lfWeight),
+    })
+}
+
+/// Changes the size of a part's text (within [`POINTS`]) for this session and the ones after
+/// it; the other parts and their fonts stay as they are. Windows' windows follow at once,
+/// other programs' when they read it again.
+pub fn set_part_text(p: Part, t: PartText) -> crate::Result<()> {
+    let points = t.points.clamp(POINTS.0, POINTS.1);
+    let height = height_of(points, units());
+    if p == Part::Icons {
+        let mut f = icon_font()?;
+        f.lfHeight = height;
+        f.lfWidth = 0;
+        f.lfWeight = weight(t.bold);
+        // SAFETY: the LOGFONTW read above and its size, as SPI_SETICONTITLELOGFONT documents.
+        return unsafe {
+            crate::sysparam::save(
+                SPI_SETICONTITLELOGFONT,
+                size_of::<LOGFONTW>() as u32,
+                Some((&mut f as *mut LOGFONTW).cast()),
+            )
+        };
+    }
+    let mut m = metrics()?;
+    if let Some(f) = font_of(&mut m, p) {
+        f.lfHeight = height;
+        f.lfWidth = 0;
+        f.lfWeight = weight(t.bold);
+    }
+    // SAFETY: the structure read above, with its size, as SPI_SETNONCLIENTMETRICS documents.
+    unsafe {
+        crate::sysparam::save(
+            SPI_SETNONCLIENTMETRICS,
+            m.cbSize,
+            Some((&mut m as *mut NONCLIENTMETRICSW).cast()),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_of_text_in_points() {
+        // Segoe UI 9, as Windows has it, at 100 % and 150 %.
+        assert_eq!(points_of(-12, 96), 9);
+        assert_eq!(points_of(-18, 144), 9);
+        assert_eq!(height_of(9, 96), -12);
+        assert_eq!(height_of(9, 144), -18);
+        assert_eq!(height_of(11, 120), -18);
+        for dpi in [96, 120, 144, 168, 192] {
+            for pt in POINTS.0..=POINTS.1 {
+                assert_eq!(points_of(height_of(pt, dpi), dpi), pt, "{pt} at {dpi}");
+            }
+        }
+        // Positive heights (the cell's) are read as they are; nothing divides by zero.
+        assert_eq!(points_of(16, 96), 12);
+        assert_eq!(points_of(-12, 0), 864);
+        assert!(is_bold(weight(true)) && !is_bold(weight(false)) && !is_bold(0));
+    }
+
+    /// What a program aware of each display's DPI reads is counted at the system's DPI: the
+    /// same as `SystemParametersInfoForDpi` says for it. Reads only.
+    #[test]
+    #[ignore]
+    fn reads_text_of_window_parts() {
+        let _ = crate::dpi::enable_per_monitor_v2();
+        let dpi = units();
+        let mut m = NONCLIENTMETRICSW {
+            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: as in `metrics`.
+        unsafe {
+            windows::Win32::UI::HiDpi::SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS.0,
+                m.cbSize,
+                Some((&mut m as *mut NONCLIENTMETRICSW).cast()),
+                0,
+                dpi,
+            )
+        }
+        .unwrap();
+        let here = metrics().unwrap();
+        println!(
+            "dpi {dpi}: {} and {}",
+            here.lfCaptionFont.lfHeight, m.lfCaptionFont.lfHeight
+        );
+        assert_eq!(here.lfCaptionFont.lfHeight, m.lfCaptionFont.lfHeight);
+        assert_eq!(here.lfMenuFont.lfHeight, m.lfMenuFont.lfHeight);
+        for p in Part::ALL {
+            println!("{p:?}: {:?}", part_text(p));
+        }
+    }
 
     #[test]
     fn ease_of_access_list() {

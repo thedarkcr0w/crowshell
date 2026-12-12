@@ -128,6 +128,7 @@ const SINGLE: &[(&str, usize)] = &[
     ("vpn", SEC_VPN),
     ("startup_advancedstartup", SEC_RECOVERY),
     ("users_delaylock", SEC_ACCOUNT),
+    ("start_storerecentlyopeneditems", SEC_PRIVACY),
     ("workaccess", SEC_ACCOUNT),
     ("storagesense_savelocations", SEC_STORAGE),
     ("connections_network_datausage", SEC_NETWORK),
@@ -380,6 +381,10 @@ mod tests {
             Some(SEC_DISPLAY)
         );
         assert_eq!(at("Start_ShowMostUsedApps", "Start"), Some(SEC_DOCK));
+        assert_eq!(
+            at("Start_StoreRecentlyOpenedItems", "Start"),
+            Some(SEC_PRIVACY)
+        );
         assert_eq!(at("x", "Startup"), Some(SEC_STARTUP));
         assert_eq!(at("x", "PrivacyWebcam"), Some(SEC_PERMISSIONS));
         assert_eq!(

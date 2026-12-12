@@ -26,6 +26,9 @@ pub enum May {
     Languages,
     /// Note which apps are started.
     AppLaunches,
+    /// Note which files are opened: the Recent folder and the programs' jump lists
+    /// (`SHAddToRecentDocs` keeps none while it is off).
+    Documents,
     /// Send speech to Microsoft to be understood.
     OnlineSpeech,
     /// Learn from what is typed and written.
@@ -45,10 +48,11 @@ struct Value {
 }
 
 impl May {
-    pub const ALL: [May; 7] = [
+    pub const ALL: [May; 8] = [
         May::AdvertisingId,
         May::Languages,
         May::AppLaunches,
+        May::Documents,
         May::OnlineSpeech,
         May::Typing,
         May::Feedback,
@@ -84,6 +88,18 @@ impl May {
                 const V: [Value; 1] = [v(
                     r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
                     "Start_TrackProgs",
+                    Some(1),
+                    0,
+                )];
+                &V
+            }
+            // What Windows' page "Show recently opened items in Start, Jump Lists and File
+            // Explorer" writes; the shell reads it (`windows.storage.dll`, `shell32.dll`),
+            // with Explorer or without.
+            May::Documents => {
+                const V: [Value; 1] = [v(
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                    "Start_TrackDocs",
                     Some(1),
                     0,
                 )];

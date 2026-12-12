@@ -5,7 +5,7 @@
 //! What needs an administrator is done by this program run elevated (`job.rs`).
 
 use crow_win32::computer::{self, Group as Member};
-use crow_win32::effects::Effect;
+use crow_win32::effects::{self, Effect};
 use crow_win32::hw::wmi::Wmi;
 use crow_win32::registry::{self, Key, Kind, Root, Value};
 use crow_win32::{Win, elevated, filesapp, session, shell, sysinfo};
@@ -50,6 +50,8 @@ const REPORT: usize = 25;
 /// Text box `i`.
 const FIELD: usize = 40;
 const DUMP: usize = 50;
+/// Choice `i` of [`MENU_DELAYS`] is `MENU_DELAY + i`.
+const MENU_DELAY: usize = 90;
 const EFFECT: usize = 100;
 /// System `i` of the boot menu.
 const BOOT: usize = 200;
@@ -72,6 +74,21 @@ const DUMPS: [(u32, &str); 5] = [
     (7, "Automatic"),
     (1, "Everything"),
 ];
+
+/// How long submenus wait, in milliseconds (Windows has 400).
+const MENU_DELAYS: [(u32, &str); 5] = [
+    (0, "At once"),
+    (100, "0.1 s"),
+    (200, "0.2 s"),
+    (400, "0.4 s"),
+    (1000, "1 s"),
+];
+
+/// The choice nearest to what Windows has, which may be any. (Pure; unit tested.)
+fn nearest_delay(ms: u32) -> u32 {
+    let all = MENU_DELAYS.iter().map(|d| d.0);
+    all.min_by_key(|d| d.abs_diff(ms)).unwrap_or(400)
+}
 
 // --- Virtual memory --------------------------------------------------------------------------
 
@@ -544,6 +561,24 @@ impl ComputerPage {
                 rows.push(row.switched(v.unwrap_or(false), EFFECT + i));
             }
         }
+        let row = Row::new(
+            '\u{E700}',
+            "Submenus open after",
+            "The pointer rests on a menu item so long",
+        );
+        rows.push(match effects::menu_delay() {
+            Some(ms) => {
+                let now = nearest_delay(ms);
+                row.with(
+                    MENU_DELAYS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (v, t))| choice(*t, *v == now, MENU_DELAY + i))
+                        .collect(),
+                )
+            }
+            None => Row::new('\u{E700}', "Submenus open after", "Windows doesn't say"),
+        });
         rows
     }
 
@@ -1016,6 +1051,11 @@ impl Source for ComputerPage {
                 let err = e.set(!e.on()?).err()?;
                 return Some((format!("Not changed: {}", err.message()), true));
             }
+            id if (MENU_DELAY..MENU_DELAY + MENU_DELAYS.len()).contains(&id) => {
+                let ms = MENU_DELAYS[id - MENU_DELAY].0;
+                let err = effects::set_menu_delay(ms).err()?;
+                return Some((format!("Not changed: {}", err.message()), true));
+            }
             id if id >= DUMP => {
                 let v = DUMPS.get(id - DUMP)?.0;
                 self.admin("crash", crash("CrashDumpEnabled", v), "It was changed");
@@ -1125,6 +1165,15 @@ pub fn job(what: &str, args: &[&str], t: &mut Teller) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submenus_wait_as_long_as_the_nearest_choice() {
+        assert_eq!(nearest_delay(400), 400);
+        assert_eq!(nearest_delay(0), 0);
+        assert_eq!(nearest_delay(250), 200);
+        assert_eq!(nearest_delay(u32::MAX), 1000);
+        assert!(MENU_DELAY + MENU_DELAYS.len() <= EFFECT && DUMP + DUMPS.len() <= MENU_DELAY);
+    }
 
     #[test]
     fn reads_paging_files() {
