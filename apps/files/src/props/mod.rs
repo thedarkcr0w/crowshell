@@ -734,6 +734,32 @@ impl View for Props {
         }
         Some(0)
     }
+
+    fn stops(&self, id: Id) -> bool {
+        !Self::passed_by(id)
+    }
+
+    fn tabbed(&mut self, id: Id, _cx: &Cx<'_>) -> bool {
+        // A line of text takes the keys, with what is in it chosen, as in Windows.
+        self.focus = Some(id).filter(|id| self.is_field(*id));
+        if let Some(f) = self.field() {
+            f.select_all();
+        }
+        self.focus.is_some()
+    }
+}
+
+impl Props {
+    /// What Tab passes by: the pictures to choose from and facts to copy, of which there
+    /// are many.
+    fn passed_by(id: Id) -> bool {
+        matches!(
+            id,
+            Id::Link(link::Id::Icon(_))
+                | Id::Custom(custom::Id::Icon(_))
+                | Id::Sums(sums::Id::Fact(..))
+        )
+    }
 }
 
 impl Drop for Props {
