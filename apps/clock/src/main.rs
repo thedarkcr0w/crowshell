@@ -1,6 +1,6 @@
 //! CrowShell Clock: stopwatch, timers, alarms, the time elsewhere, and focus sessions.
 //!
-//! Space starts and pauses, L takes a lap, R starts over; digits set the timer, Enter starts
+//! Space starts and pauses, L takes a lap, R starts over, Ctrl+C copies the laps; digits set the timer, Enter starts
 //! it, and set the alarm that is open (A and P: in the morning, after noon). Alarms and timers ring though Clock is closed: the dock starts it again in time (what
 //! is to come is in `clock-next`, see `due.rs`). Without the dock, closing it asks.
 //!
@@ -69,6 +69,7 @@ const D_STOP: usize = 5;
 const D_SNOOZE: usize = 6;
 const D_MORE: usize = 7;
 const D_NEW: usize = 8;
+const D_COPY: usize = 9;
 
 /// Drawing what runs, while it is seen.
 const T_TICK: usize = 1;
@@ -904,6 +905,11 @@ impl Clock {
                     self.snooze = Some(Instant::now() + d);
                 }
             }
+            D_COPY => {
+                if !self.laps.is_empty() {
+                    cx.copy(&laps_text(&self.laps));
+                }
+            }
             D_MORE => {
                 let more = Duration::from_secs(60);
                 let t = self.timer();
@@ -1039,6 +1045,11 @@ impl Clock {
                 },
             ],
         );
+        if !self.laps.is_empty() {
+            // The laps, to paste elsewhere (Ctrl+C).
+            let b = Rect::new(area.right() - 64.0, y + 4.0, 34.0, 34.0);
+            ui.icon(b, '\u{E8C8}', (DO, D_COPY), Kind::Flat(false));
+        }
         let list = Rect::new(area.x, y + 64.0, area.w, area.bottom() - y - 64.0);
         let laps: Vec<Duration> = self
             .laps
@@ -1368,6 +1379,18 @@ fn dock_runs() -> bool {
     Hwnd::find_by_class("CrowShell.Dock").is_some()
 }
 
+/// The laps as a table: each lap's time and the time so far, as Windows' stopwatch lists them.
+fn laps_text(laps: &[Duration]) -> String {
+    let mut s = String::from("Lap\tTime\tTotal\r\n");
+    let mut last = Duration::ZERO;
+    for (i, l) in laps.iter().enumerate() {
+        let lap = l.saturating_sub(last);
+        last = *l;
+        s.push_str(&format!("{}\t{}\t{}\r\n", i + 1, exact(lap), exact(*l)));
+    }
+    s
+}
+
 /// With hundredths.
 fn exact(d: Duration) -> String {
     let s = d.as_secs();
@@ -1670,6 +1693,10 @@ impl App for Clock {
                     return wanted;
                 }
                 match vk {
+                    // The laps, as a table to paste.
+                    0x43 if cx.mods.ctrl && self.page == Page::Stopwatch => {
+                        self.act(D_COPY, cx);
+                    }
                     _ if cx.mods.alt || cx.mods.ctrl => return false,
                     k if k == VK_ESCAPE.0 => {
                         if self.asking {
@@ -2098,5 +2125,15 @@ mod tests {
         assert_eq!(Alarm::parse("60 0 1 3 z7 Up").unwrap().snooze, SNOOZE);
         assert_eq!(Alarm::parse("60 0 1 3 z7 Up").unwrap().name, "Up");
         assert_eq!(Ring::says("Time is up").snooze, SNOOZE);
+    }
+
+    #[test]
+    fn laps_to_paste() {
+        let laps = [21_120, 40_900, 65_300].map(Duration::from_millis);
+        assert_eq!(
+            laps_text(&laps),
+            "Lap\tTime\tTotal\r\n1\t00:21.12\t00:21.12\r\n2\t00:19.78\t00:40.90\r\n\
+             3\t00:24.40\t01:05.30\r\n"
+        );
     }
 }
