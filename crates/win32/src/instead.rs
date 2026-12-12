@@ -15,6 +15,8 @@ const S: &str = "crowshell-settings.exe";
 const M: &str = "crowshell-manage.exe";
 const T: &str = "crowshell-tasks.exe";
 const F: &str = "crowshell-files.exe";
+/// Files' own Folder options, which it shows as a place.
+const OPTIONS: &str = "crow:FolderOptions";
 
 /// Windows' Settings pages (after `ms-settings:`; the start is enough, the first that fits)
 /// and the page of CrowShell's Settings for each.
@@ -73,6 +75,7 @@ const PAGES: &[(&str, &str)] = &[
     ("personalization-start", "dock"),
     ("personalization-background", "desktop"),
     ("personalization-colors", "personalization"),
+    ("personalization-lighting", "lighting"),
     ("personalization-textinput", "typing"),
     ("personalization", "personalization"),
     ("powersleep", "power"),
@@ -104,6 +107,11 @@ const PAGES: &[(&str, &str)] = &[
     ("troubleshoot", "troubleshooting"),
     ("typing", "typing"),
     ("devicestyping", "typing"),
+    ("devices", "bluetooth"),
+    ("defaultbrowsersettings", "default-apps"),
+    ("energyrecommendations", "power"),
+    ("findmydevice", "privacy"),
+    ("screenrotation", "display"),
     ("usb", "cameras"),
     ("videoplayback", "display"),
     ("windowsdefender", "virus-protection"),
@@ -118,6 +126,22 @@ const LINKS: &[(&str, Place)] = &[
     ("ms-availablenetworks:", (S, "wifi")),
     ("ms-settings-displays-topology:", (S, "display")),
     ("ms-settings-connectabledevices:", (S, "bluetooth")),
+    // Windows Phone's names, which Windows 11 still knows: its Settings, too.
+    ("ms-settings-airplanemode:", (S, "network")),
+    ("ms-settings-bluetooth:", (S, "bluetooth")),
+    ("ms-settings-cellular:", (S, "network")),
+    ("ms-settings-emailandaccounts:", (S, "account")),
+    ("ms-settings-language:", (S, "language")),
+    ("ms-settings-location:", (S, "app-permissions")),
+    ("ms-settings-lock:", (S, "lock-screen")),
+    ("ms-settings-mobilehotspot:", (S, "network")),
+    ("ms-settings-notifications:", (S, "notifications")),
+    ("ms-settings-power:", (S, "power")),
+    ("ms-settings-privacy:", (S, "privacy")),
+    ("ms-settings-proximity:", (S, "bluetooth")),
+    ("ms-settings-screenrotation:", (S, "display")),
+    ("ms-settings-wifi:", (S, "wifi")),
+    ("ms-settings-workplace:", (S, "account")),
     ("ms-contact-support:", (S, "troubleshooting")),
     ("windowsdefender:", (S, "virus-protection")),
     ("ms-calculator:", ("crowshell-calc.exe", "")),
@@ -210,7 +234,7 @@ const CONTROLS: &[(&str, Place)] = &[
     ("display", (S, "display")),
     ("easeofaccesscenter", (S, "accessibility")),
     ("filehistory", (S, "backup")),
-    ("folderoptions", (F, "")),
+    ("folderoptions", (F, OPTIONS)),
     ("fonts", (S, "fonts")),
     ("gamecontrollers", (S, "game-controllers")),
     ("indexingoptions", (S, "search-index")),
@@ -248,7 +272,7 @@ const CONTROLS: &[(&str, Place)] = &[
     ("color", (S, "personalization")),
     ("date/time", (S, "date")),
     ("desktop", (S, "personalization")),
-    ("folders", (F, "")),
+    ("folders", (F, OPTIONS)),
     ("international", (S, "language")),
     ("netconnections", (S, "network")),
     ("schedtasks", (M, "tasks")),
@@ -274,7 +298,7 @@ const FOLDERS: &[(&str, Place)] = &[
     ("{60632754-c523-4b62-b45c-4172da012619}", (S, "users")),
     ("{62d8ed13-c9d0-4ce8-a914-47dd628fb1b0}", (S, "language")),
     ("{6c8eec18-8d75-41b2-a177-8831d59d2d50}", (S, "mouse")),
-    ("{6dfd7c5c-2451-11d3-a299-00c04f8ef6af}", (F, "")),
+    ("{6dfd7c5c-2451-11d3-a299-00c04f8ef6af}", (F, OPTIONS)),
     ("{7007acc7-3202-11d1-aad2-00805fc1270e}", (S, "network")),
     ("{725be8f7-668e-4c7b-8f90-46bdb0936430}", (S, "mouse")),
     ("{74246bfc-4c96-11d0-abef-0020af6b0b7a}", (M, "devices")),
@@ -393,6 +417,17 @@ pub fn stands_for_app(app: &str) -> bool {
     SHELLS.iter().any(|s| app.starts_with(s))
         || file.is_some_and(|f| TOOLS.contains(&f))
         || ours(&format!(r"shell:appsfolder\{app}"), "").is_some()
+}
+
+/// The pages of CrowShell's Settings that Windows' pages are sent to (for its tests: each must
+/// be there).
+pub fn settings_pages() -> Vec<&'static str> {
+    let places = [LINKS, NAMES, CONTROLS, FOLDERS, APPS].concat();
+    let ours = places
+        .into_iter()
+        .filter(|(_, p)| p.0 == S)
+        .map(|(_, p)| p.1);
+    PAGES.iter().map(|p| p.1).chain(ours).collect()
 }
 
 /// The same of a program's file.
@@ -559,7 +594,34 @@ mod tests {
                 "settings gaming",
             ),
             ("ms-settings:themes", "", "settings themes"),
+            ("ms-settings:devices", "", "settings bluetooth"),
+            ("ms-settings:devices-touchpad", "", "settings mouse"),
+            (
+                "ms-settings:devicestyping-hwkbtextsuggestions",
+                "",
+                "settings typing",
+            ),
+            (
+                "ms-settings:deviceencryption",
+                "",
+                "settings drive-encryption",
+            ),
+            (
+                "ms-settings:defaultbrowsersettings",
+                "",
+                "settings default-apps",
+            ),
+            (
+                "ms-settings:personalization-lighting",
+                "",
+                "settings lighting",
+            ),
             ("ms-settings:anything", "", "settings system"),
+            // Windows Phone's names: without Explorer, Windows' Settings never opens.
+            ("ms-settings-wifi:", "", "settings wifi"),
+            ("MS-Settings-Bluetooth:", "", "settings bluetooth"),
+            ("ms-settings-lock:", "", "settings lock-screen"),
+            ("ms-settings-airplanemode:", "", "settings network"),
             ("MS-AvailableNetworks:", "", "settings wifi"),
             (
                 r"shell:AppsFolder\windows.immersivecontrolpanel_x!y",
@@ -605,6 +667,18 @@ mod tests {
                 "settings apps",
             ),
             ("shell:ControlPanelFolder", "", "settings system"),
+            // Folder options: Files' own page of them, not its first folder.
+            ("control.exe", "folders", "files crow:FolderOptions"),
+            (
+                "control",
+                "/name Microsoft.FolderOptions",
+                "files crow:FolderOptions",
+            ),
+            (
+                "shell:::{6DFD7C5C-2451-11d3-a299-00C04F8EF6AF}",
+                "",
+                "files crow:FolderOptions",
+            ),
             ("shell:Downloads", "", "-"),
         ] {
             assert_eq!(at(program, args), want, "{program} {args}");

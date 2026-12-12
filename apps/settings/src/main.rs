@@ -2435,6 +2435,10 @@ mod tests {
         ] {
             assert!(section_by_name(name).is_some(), "{name}");
         }
+        // Where Windows' own pages are sent.
+        for name in crow_win32::instead::settings_pages() {
+            assert!(section_by_name(name).is_some(), "{name}");
+        }
         assert_eq!(section_by_name("nope"), None);
         assert_eq!(section_by_name(""), None);
     }
