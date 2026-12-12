@@ -63,6 +63,7 @@
 //! ```text
 //! crowshell-files --desktop                  # the desktop (one per session)
 //! crowshell-files [folder]                   # open the window
+//! crowshell-files --search [folder]          # with the filter field to type in (Win+F)
 //! crowshell-files --snapshot out.png [folder] # render offscreen to a PNG and exit
 //! ```
 //!
@@ -1513,6 +1514,18 @@ impl Model {
         self.relist(read);
     }
 
+    /// A folder's own icon comes with a `desktop.ini` in it, which Windows reads only while
+    /// the folder is read-only: when a folder changed so, its icon is asked for again.
+    fn forget_folder_icons(&mut self, now: &[Entry]) {
+        let changed = now.iter().filter(|e| e.is_dir).filter(|e| {
+            let before = self.entries.iter().find(|b| b.path == e.path);
+            before.is_some_and(|b| b.attrs != e.attrs || b.modified != e.modified)
+        });
+        for e in changed {
+            self.icons.remove(&icon_key(e));
+        }
+    }
+
     /// What is in the folder now.
     fn relist(&mut self, read: std::io::Result<Vec<Entry>>) {
         let mut keep = self.selected_entry().map(|e| e.path.clone());
@@ -1524,6 +1537,7 @@ impl Model {
             (keep, anchor) = (keep.map(now), anchor.map(now));
             // Their order is known, if they are the same.
             if *self.entries != entries {
+                self.forget_folder_icons(&entries);
                 *self.entries = entries;
             }
             self.error = None;
@@ -7778,6 +7792,7 @@ fn main() -> ExitCode {
             std::process::exit(crow_win32::elevated::code_of(&done) as i32);
         }
         // A folder with something in it selected.
+        Some("--search") => run_searching(start_folder(args.get(1))),
         Some("--select") => {
             let item = args.get(1).map(PathBuf::from);
             let dir = item.as_deref().and_then(Path::parent);
@@ -7997,6 +8012,15 @@ fn run(start: PathBuf, select: Option<PathBuf>) -> crow_win32::Result<()> {
     if let Some(item) = select {
         model.select_path(&item);
     }
+    show(CLASS, model, (1120.0, 700.0))
+}
+
+/// A window whose filter field has the keyboard (Win+F, as in Windows 7): what is typed
+/// filters the folder, Enter looks in every folder below it too.
+fn run_searching(start: PathBuf) -> crow_win32::Result<()> {
+    WINDOW.store(true, Relaxed);
+    let mut model = Model::new(start)?;
+    model.begin_search();
     show(CLASS, model, (1120.0, 700.0))
 }
 

@@ -113,6 +113,8 @@ pub enum Action {
     Flip,
     /// Win+R: the Run window.
     Run,
+    /// Win+F: files to look for, as in Windows 7 (Windows 11's Feedback Hub needs Explorer).
+    FindFiles,
     /// Win+Q, Win+S: search.
     Search,
     /// Ctrl+Alt and the wheel over a title bar (`lparam` is the window; taken while
@@ -256,6 +258,7 @@ impl Action {
             83 => Action::SwitchUp,
             84 => Action::SwitchDown,
             85 => Action::SwitchClose,
+            86 => Action::FindFiles,
             100..=109 => Action::DockApp((w - 100) as u8),
             120..=129 => Action::NewWindow((w - 120) as u8),
             _ => return None,
@@ -335,6 +338,7 @@ impl Action {
             Action::SwitchUp => 83,
             Action::SwitchDown => 84,
             Action::SwitchClose => 85,
+            Action::FindFiles => 86,
             Action::DockApp(i) => 100 + (i as usize).min(9),
             Action::NewWindow(i) => 120 + (i as usize).min(9),
         }
@@ -426,13 +430,14 @@ impl Action {
             }),
             _ if !SNAP.load(Ordering::SeqCst) => None, // Explorer's
             0x50 => Some(Action::Project),
-            0x4B => Some(Action::Cast),     // K
-            0x42 => Some(Action::Tray),     // B
-            0x54 => Some(Action::NextTile), // T
-            0xBC => Some(Action::Peek),     // ,
-            0x47 => Some(Action::Numbers),  // G
-            0x57 => Some(Action::Gadgets),  // W
-            0x43 => Some(Action::Helper),   // C
+            0x4B => Some(Action::Cast),      // K
+            0x42 => Some(Action::Tray),      // B
+            0x54 => Some(Action::NextTile),  // T
+            0xBC => Some(Action::Peek),      // ,
+            0x47 => Some(Action::Numbers),   // G
+            0x57 => Some(Action::Gadgets),   // W
+            0x43 => Some(Action::Helper),    // C
+            0x46 => Some(Action::FindFiles), // F
             _ => None,
         }
     }
@@ -1564,7 +1569,7 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_wparam() {
-        let all = (0..=47).chain(60..=74).chain(80..=85);
+        let all = (0..=47).chain(60..=74).chain(80..=86);
         for w in all.chain(100..=109).chain(120..=129) {
             let a = Action::from_wparam(w).expect("a known action");
             assert_eq!(a.to_wparam(), w);

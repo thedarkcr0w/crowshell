@@ -203,6 +203,17 @@ pub fn icon(path: &str, px: u32) -> Option<Bgra> {
     }
 }
 
+/// Tells the shell, and the programs that show `path`, that it changed (a folder's icon, for
+/// one): its caches of icons are read again. Returns at once.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shchangenotify>
+pub fn tell_changed(path: &str) {
+    use windows::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify};
+    let w = crate::wide(path);
+    // SAFETY: a NUL-terminated path that outlives the call; without SHCNF_FLUSH the event is
+    // only queued.
+    unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(w.as_ptr().cast()), None) };
+}
+
 /// The shell's type name for a file name or extension ("Text Document"), without touching the
 /// disk (`SHGFI_USEFILEATTRIBUTES`).
 pub fn type_name(name: &str, is_dir: bool) -> Option<String> {

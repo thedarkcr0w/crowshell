@@ -3,9 +3,10 @@
 //!
 //! General (name, type, the app that opens it, size counted on a worker, dates, attributes,
 //! where it came from; for a drive, how full it is), Tools (of a drive), Shortcut ([`link`]), Security
-//! ([`safety`]), Details and Checksums ([`sums`]). "More" opens Windows' own sheet, for the
-//! pages programs add.
+//! ([`safety`]), Details and Checksums ([`sums`]), a folder's icon ([`custom`]). "More" opens
+//! Windows' own sheet, for the pages programs add.
 
+mod custom;
 mod general;
 mod link;
 mod safety;
@@ -55,6 +56,7 @@ enum Tab {
     Security,
     Details,
     Checksums,
+    Customize,
 }
 
 impl Tab {
@@ -66,6 +68,7 @@ impl Tab {
             Tab::Security => "Security",
             Tab::Details => "Details",
             Tab::Checksums => "Checksums",
+            Tab::Customize => "Customize",
         }
     }
 }
@@ -83,6 +86,7 @@ enum Id {
     Link(link::Id),
     Safety(safety::Id),
     Sums(sums::Id),
+    Custom(custom::Id),
 }
 
 /// What workers report.
@@ -100,6 +104,8 @@ enum News {
     Hashed(Result<Option<[String; 3]>, String>),
     /// The attributes were set, or some couldn't be.
     Applied(Result<(), String>),
+    /// A file to take a folder's icon from was chosen, or none.
+    IconFile(Option<String>),
 }
 
 /// Work on other threads, whose results come back to the window's.
@@ -168,6 +174,9 @@ struct Props {
     link: Option<link::Link>,
     safety: safety::Safety,
     sums: sums::Sums,
+    custom: custom::Custom,
+    /// How many pixels an icon of 32 DIPs is.
+    small_px: u32,
     jobs: Jobs,
     /// What happened, and whether that is bad.
     note: Option<(String, bool)>,
@@ -212,7 +221,8 @@ impl Props {
             .and_then(Result::ok);
         let mut tabs: Vec<Tab> = match thing {
             Thing::Several => vec![Tab::General],
-            Thing::Drive | Thing::Folder => vec![Tab::General, Tab::Security],
+            Thing::Drive => vec![Tab::General, Tab::Security],
+            Thing::Folder => vec![Tab::General, Tab::Security, Tab::Customize],
             Thing::File if link.is_some() => {
                 vec![Tab::Shortcut, Tab::General, Tab::Security, Tab::Details]
             }
@@ -242,6 +252,8 @@ impl Props {
             link,
             safety: Default::default(),
             sums: Default::default(),
+            custom: Default::default(),
+            small_px: 32,
             jobs: Jobs::new(),
             note: None,
             closing: false,
@@ -259,12 +271,16 @@ impl Props {
     /// Starts the workers the page shown needs.
     fn load(&mut self, icon_px: u32) {
         if self.icon.is_none() {
-            let path = self.first().to_string_lossy().into_owned();
-            self.jobs.run(move |tell| {
-                tell(News::Icon(files::icon(&path, icon_px)));
-            });
+            self.load_icon(icon_px);
             self.general.start(&self.jobs, &self.items);
         }
+    }
+
+    fn load_icon(&self, icon_px: u32) {
+        let path = self.first().to_string_lossy().into_owned();
+        self.jobs.run(move |tell| {
+            tell(News::Icon(files::icon(&path, icon_px)));
+        });
     }
 
     /// A page is shown for the first time.
@@ -276,6 +292,7 @@ impl Props {
         match self.tabs[i] {
             Tab::Security => self.safety.start(&self.jobs, &path),
             Tab::Details => self.sums.start(&self.jobs, &path),
+            Tab::Customize => self.custom.start(&path, self.small_px),
             _ => {}
         }
     }
@@ -299,6 +316,7 @@ impl Props {
                         Err(e) => (e, true),
                     });
                 }
+                News::IconFile(f) => self.custom.chose_file(f),
                 News::Hashing(n) => self.sums.hashing(n),
                 News::Hashed(r) => {
                     if let Err(e) = &r {
@@ -334,7 +352,10 @@ impl Props {
     }
 
     fn dirty(&self) -> bool {
-        self.renamed() || self.general.dirty() || self.link.as_ref().is_some_and(link::Link::dirty)
+        self.renamed()
+            || self.general.dirty()
+            || self.link.as_ref().is_some_and(link::Link::dirty)
+            || self.custom.dirty()
     }
 
     fn rename(&mut self) -> Result<(), String> {
@@ -368,6 +389,11 @@ impl Props {
         let mut go = || -> Result<(), String> {
             if let Some(l) = self.link.as_mut().filter(|l| l.dirty()) {
                 l.save()?;
+            }
+            if self.custom.dirty() {
+                let folder = self.first().to_path_buf();
+                self.custom.save(&folder)?;
+                self.load_icon(cx.px(ICON));
             }
             if self.renamed() {
                 self.rename()?;
@@ -570,6 +596,7 @@ impl View for Props {
 
     fn start(&mut self, cx: &Cx<'_>) {
         self.jobs.win = cx.win;
+        self.small_px = cx.px(32.0);
         self.load(cx.px(ICON));
         self.sums.offer(cx);
     }
@@ -589,6 +616,7 @@ impl View for Props {
                 Tab::Security => self.draw_safety(ui, top),
                 Tab::Details => self.draw_details(ui, top),
                 Tab::Checksums => self.draw_sums(ui, top),
+                Tab::Customize => self.draw_custom(ui, top),
             };
         });
         self.content = end - top + 24.0;
@@ -627,6 +655,7 @@ impl View for Props {
             Id::Link(i) => self.click_link(i, cx),
             Id::Safety(i) => self.click_safety(i),
             Id::Sums(i) => self.click_sums(i, cx),
+            Id::Custom(i) => self.click_custom(i),
         }
     }
 
@@ -756,6 +785,7 @@ pub fn snapshot(args: &[String]) -> crow_win32::Result<()> {
         at: (0.0, 0.0),
         size: SIZE,
     };
+    p.small_px = cx.px(32.0);
     p.load(cx.px(ICON));
     p.show_tab(tab_named(&p.tabs, page));
     p.hear(&cx);
