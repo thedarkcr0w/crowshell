@@ -4,17 +4,20 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-animationinfo>
 //!
 //! Five more are only Explorer's: values it reads when it starts.
+//!
+//! Also how long the pointer rests on a menu item before its submenu opens (XP's Tweak UI had
+//! it as "Menu speed"): `SPI_GETMENUSHOWDELAY`, `SPI_SETMENUSHOWDELAY`.
 
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::WindowsAndMessaging::{
     ANIMATIONINFO, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SPI_GETCOMBOBOXANIMATION,
     SPI_GETCURSORSHADOW, SPI_GETDRAGFULLWINDOWS, SPI_GETDROPSHADOW, SPI_GETFONTSMOOTHING,
-    SPI_GETLISTBOXSMOOTHSCROLLING, SPI_GETMENUANIMATION, SPI_GETSELECTIONFADE,
-    SPI_GETTOOLTIPANIMATION, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION,
+    SPI_GETLISTBOXSMOOTHSCROLLING, SPI_GETMENUANIMATION, SPI_GETMENUSHOWDELAY,
+    SPI_GETSELECTIONFADE, SPI_GETTOOLTIPANIMATION, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION,
     SPI_SETCOMBOBOXANIMATION, SPI_SETCURSORSHADOW, SPI_SETDRAGFULLWINDOWS, SPI_SETDROPSHADOW,
     SPI_SETFONTSMOOTHING, SPI_SETLISTBOXSMOOTHSCROLLING, SPI_SETMENUANIMATION,
-    SPI_SETSELECTIONFADE, SPI_SETTOOLTIPANIMATION, SYSTEM_PARAMETERS_INFO_ACTION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    SPI_SETMENUSHOWDELAY, SPI_SETSELECTIONFADE, SPI_SETTOOLTIPANIMATION,
+    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -172,6 +175,21 @@ impl Effect {
     }
 }
 
+/// How long submenus wait before they open, in milliseconds; `None`: Windows doesn't say.
+pub fn menu_delay() -> Option<u32> {
+    let mut ms = 0u32;
+    // SAFETY: the action writes one DWORD through pvParam.
+    unsafe { SystemParametersInfoW(SPI_GETMENUSHOWDELAY, 0, Some((&raw mut ms).cast()), NONE) }
+        .ok()?;
+    Some(ms)
+}
+
+/// Sets it (at most 4 s), for this session and the ones after it.
+pub fn set_menu_delay(ms: u32) -> crate::Result<()> {
+    // SAFETY: the value travels in uiParam; no pointers are passed.
+    unsafe { crate::sysparam::save(SPI_SETMENUSHOWDELAY, ms.min(4000), None) }
+}
+
 fn animation(on: bool) -> ANIMATIONINFO {
     ANIMATIONINFO {
         cbSize: size_of::<ANIMATIONINFO>() as u32,
@@ -190,5 +208,6 @@ mod tests {
             assert!(!e.title().is_empty());
         }
         assert_eq!(Effect::ALL.iter().filter(|e| e.explorer()).count(), 5);
+        assert!(menu_delay().is_some());
     }
 }
