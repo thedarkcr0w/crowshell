@@ -103,6 +103,22 @@ pub(crate) fn to_file_time(local: &SYSTEMTIME) -> Option<u64> {
     Some(((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64)
 }
 
+/// A file time that some part of Windows counts in local time (as the network list does) as
+/// one in UTC; `None` when there was no such time.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/timezoneapi/nf-timezoneapi-tzspecificlocaltimetosystemtime>
+pub fn local_file_time_to_utc(local: u64) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+    let ft = FILETIME {
+        dwLowDateTime: local as u32,
+        dwHighDateTime: (local >> 32) as u32,
+    };
+    let mut fields = SYSTEMTIME::default();
+    // SAFETY: in and out structs outlive the call.
+    unsafe { FileTimeToSystemTime(&ft, &mut fields).ok()? };
+    to_file_time(&fields)
+}
+
 /// A local date and time (hour, minute, second) as a file time.
 pub fn file_time_at(date: (u16, u16, u16), time: (u16, u16, u16)) -> Option<u64> {
     to_file_time(&SYSTEMTIME {
@@ -459,6 +475,29 @@ fn format(mut f: impl FnMut(Option<&mut [u16]>) -> i32) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A local time counted as a file time comes out as the same moment as the local time
+    /// given by its fields.
+    #[test]
+    fn local_file_times_become_utc() {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Time::SystemTimeToFileTime;
+        let fields = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 7,
+            wDay: 14,
+            wHour: 11,
+            wMinute: 55,
+            ..Default::default()
+        };
+        let mut ft = FILETIME::default();
+        // SAFETY: in and out structs outlive the call.
+        unsafe { SystemTimeToFileTime(&fields, &mut ft).unwrap() };
+        let naive = u64::from(ft.dwHighDateTime) << 32 | u64::from(ft.dwLowDateTime);
+        let utc = file_time_at((2026, 7, 14), (11, 55, 0));
+        assert_eq!(local_file_time_to_utc(naive), utc);
+        assert!(utc.is_some());
+    }
 
     /// Clocks an hour ahead of UTC, two from `change` on (forward) or the other way round.
     fn zone(change: u64, forward: bool) -> impl Fn(u64) -> Option<u32> {

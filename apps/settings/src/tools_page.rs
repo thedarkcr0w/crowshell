@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crow_win32::{Win, elevated, filesapp, shell};
 
-use crate::page::{Group, Note, Row, Source, Worker, button};
+use crate::page::{Form, Group, Note, Row, Source, Typed, Worker, button};
 
 /// What a tool is.
 #[derive(Clone, Copy)]
@@ -21,6 +21,9 @@ enum Tool {
     Ours(&'static str, &'static str),
     /// A section of Settings.
     Section(usize),
+    /// Another edition of Windows, by the key typed in the row: `changepk.exe /ProductKey`.
+    /// Without one it opens Windows' Settings (its "Change product key"), which needs Explorer.
+    Edition,
 }
 
 struct Entry {
@@ -75,7 +78,7 @@ const TOOLS: [Entry; 31] = [
     entry(1, '\u{E7C8}', "Steps Recorder", "Notes what you click, to show somebody", Tool::Program("psr.exe", "")),
     entry(1, '\u{E8F1}', "DirectX", "What the graphics card and sound can do", Tool::Program("dxdiag.exe", "")),
     entry(1, '\u{E896}', "Malicious software removal", "Microsoft's monthly scan, on demand", Tool::Program("MRT.exe", "")),
-    entry(1, '\u{E719}', "Another edition of Windows", "From Home to Pro, with a key", Tool::Program("changepk.exe", "")),
+    entry(1, '\u{E719}', "Another edition of Windows", "From Home to Pro, with a key", Tool::Edition),
 
     entry(2, '\u{E717}', "Phone and modem", "Dialing rules", Tool::Panel("telephon.cpl")),
     entry(2, '\u{E702}', "Files by Bluetooth", "Send or receive one", Tool::Program("fsquirt.exe", "")),
@@ -97,9 +100,16 @@ const TOOLS: [Entry; 31] = [
 ];
 
 impl Tool {
+    /// Whether it opens in a window of Explorer's: Sync Center (`mobsync.exe` asks Control
+    /// Panel for "Microsoft.SyncCenter"), which without Explorer starts it, or shows nothing.
+    fn needs_explorer(self) -> bool {
+        matches!(self, Tool::Program("mobsync.exe", _))
+    }
+
     /// Whether this Windows has it.
     fn there(self) -> bool {
         match self {
+            Tool::Edition => Path::new(&elevated::system32(CHANGEPK)).is_file(),
             Tool::Program(f, _) | Tool::Panel(f) | Tool::Console(f) => {
                 Path::new(&elevated::system32(f)).is_file()
             }
@@ -109,17 +119,77 @@ impl Tool {
     }
 }
 
+const CHANGEPK: &str = "changepk.exe";
+/// The text box for the key.
+const KEY_BOX: usize = 1000;
+
+/// A product key as Windows writes them, "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX", in capitals: what
+/// may go on a command line. (Pure; unit tested.)
+fn product_key(typed: &str) -> Option<String> {
+    let key = typed.trim().to_ascii_uppercase();
+    let groups: Vec<&str> = key.split('-').collect();
+    let fits = groups.len() == 5
+        && groups
+            .iter()
+            .all(|g| g.len() == 5 && g.bytes().all(|b| b.is_ascii_alphanumeric()));
+    fits.then_some(key)
+}
+
 pub struct ToolsPage {
     worker: Worker<Note>,
+    /// The key of another edition.
+    key: Form<1>,
     there: Vec<bool>,
+    /// Explorer runs, for what opens only in its windows.
+    explorer: bool,
+}
+
+/// Tool `i`'s row: what opens only with Explorer says so where Explorer doesn't run, and has
+/// no button that would start it. (Pure; unit tested.)
+fn row(i: usize, t: &Entry, explorer: bool, key: &Form<1>) -> Row {
+    if let Tool::Edition = t.tool {
+        let field = key.field(0, "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX", KEY_BOX, 250.0);
+        return Row::new(t.glyph, t.title, t.sub)
+            .field(field)
+            .with(vec![button("Upgrade", i)]);
+    }
+    if t.tool.needs_explorer() && !explorer {
+        let why = "Windows' Sync Center opens only with Explorer (Win+X, \"Bring Windows' \
+                   desktop back\")";
+        return Row::new(t.glyph, t.title, t.sub).detail(why);
+    }
+    let label = match t.tool {
+        Tool::Program("MSchedExe.exe", "Start") => "Start",
+        Tool::Program("MSchedExe.exe", _) => "Stop",
+        _ => "Open",
+    };
+    Row::new(t.glyph, t.title, t.sub).with(vec![button(label, i)])
 }
 
 impl ToolsPage {
     pub fn new(win: Option<Win>) -> Self {
         Self {
             worker: Worker::new(win),
+            key: Form::default(),
             there: TOOLS.iter().map(|t| t.tool.there()).collect(),
+            explorer: crow_win32::taskbar::primary().is_some(),
         }
+    }
+}
+
+impl ToolsPage {
+    /// Hands the key typed to Windows, which upgrades and restarts when it is one of another
+    /// edition. Without one, says where it goes.
+    /// <https://learn.microsoft.com/en-us/windows/deployment/upgrade/windows-edition-upgrades>
+    fn upgrade(&mut self) -> Note {
+        let Some(key) = product_key(self.key.get(0)) else {
+            self.key.focus = Some(0);
+            let m = "Type the key of the other edition, as XXXXX-XXXXX-XXXXX-XXXXX-XXXXX";
+            return Some((m.into(), true));
+        };
+        self.key.clear();
+        let e = shell::windows_own(CHANGEPK, &format!("/ProductKey {key}")).err()?;
+        Some((format!("Can't start it: {}", e.message()), true))
     }
 }
 
@@ -134,14 +204,7 @@ impl Source for ToolsPage {
                 .iter()
                 .enumerate()
                 .filter(|(i, t)| t.group == group && self.there[*i])
-                .map(|(i, t)| {
-                    let label = match t.tool {
-                        Tool::Program("MSchedExe.exe", "Start") => "Start",
-                        Tool::Program("MSchedExe.exe", _) => "Stop",
-                        _ => "Open",
-                    };
-                    Row::new(t.glyph, t.title, t.sub).with(vec![button(label, i)])
-                })
+                .map(|(i, t)| row(i, t, self.explorer, &self.key))
                 .collect::<Vec<_>>()
         };
         let mut out: Vec<Group> = GROUPS
@@ -158,17 +221,46 @@ impl Source for ToolsPage {
         out
     }
 
+    fn refresh(&mut self) {
+        self.explorer = crow_win32::taskbar::primary().is_some();
+    }
+
+    fn typed(&mut self, c: char) -> Option<Note> {
+        match self.key.typed(c) {
+            Typed::Nothing => None,
+            Typed::Done => Some(self.upgrade()),
+            _ => Some(None),
+        }
+    }
+
+    fn pasted(&mut self, text: &str) {
+        self.key.pasted(text);
+    }
+
     fn click(&mut self, id: usize, win: Win) -> Note {
+        if id == KEY_BOX {
+            self.key.focus = Some(0);
+            return None;
+        }
         let note = |r: crow_win32::Result<()>| {
             let e = r.err()?;
             Some((format!("Can't open it: {}", e.message()), true))
         };
-        match TOOLS.get(id)?.tool {
+        let tool = TOOLS.get(id)?.tool;
+        if tool.needs_explorer() && crow_win32::taskbar::primary().is_none() {
+            self.explorer = false;
+            return Some((
+                "It opens only with Explorer, which doesn't run".into(),
+                true,
+            ));
+        }
+        match tool {
             Tool::Section(s) => {
                 crate::go(win, s);
                 None
             }
             Tool::Ours(exe, page) => crate::open_ours_with(exe, page),
+            Tool::Edition => self.upgrade(),
             Tool::Panel(f) => note(shell::control_panel(f)),
             Tool::Console(f) => note(shell::console(f)),
             Tool::Program("MSchedExe.exe", what) => {
@@ -206,6 +298,65 @@ mod tests {
                 assert!(!f.contains("explorer") && !args.contains("ms-settings"));
             }
         }
+    }
+
+    /// Sync Center, which opens in Explorer's window, has no button where Explorer doesn't run
+    /// (`mobsync.exe` would start it, and it would take the desktop back), and says why.
+    #[test]
+    fn what_needs_explorer_says_so() {
+        let (i, sync) = TOOLS
+            .iter()
+            .enumerate()
+            .find(|(_, t)| matches!(t.tool, Tool::Program("mobsync.exe", _)))
+            .unwrap();
+        let key = Form::default();
+        let without = row(i, sync, false, &key);
+        assert!(without.buttons.is_empty());
+        assert!(without.detail.contains("only with Explorer"));
+        assert_eq!(row(i, sync, true, &key).buttons.len(), 1);
+        // Nothing else is touched.
+        let others = TOOLS
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.tool.needs_explorer());
+        assert!(others.clone().count() == TOOLS.len() - 1);
+        for (i, t) in others {
+            let (a, b) = (row(i, t, false, &key), row(i, t, true, &key));
+            assert_eq!(a.buttons.len(), b.buttons.len());
+        }
+    }
+
+    /// Another edition is asked for with its key, which is all that goes on the command line;
+    /// without a key Windows would open its Settings, which need Explorer.
+    #[test]
+    fn another_edition_takes_a_key() {
+        let k = "ABCDE-FGHJK-MNPQR-TVWXY-23467";
+        assert_eq!(product_key(&k.to_lowercase()).as_deref(), Some(k));
+        assert_eq!(product_key(&format!(" {k} ")).as_deref(), Some(k));
+        for bad in [
+            "",
+            "ABCDE-FGHJK-MNPQR-TVWXY",
+            "ABCDE-FGHJK-MNPQR-TVWXY-23467-AAAAA",
+            "ABCDE-FGHJK-MNPQR-TVWXY-2346",
+            "ABCDE-FGHJK-MNPQR-TVWXY-234 7",
+            "ABCDE-FGHJK-MNPQR-TVWXY-234\"7",
+            "ABCDE-FGHJK-MNPQR-TVWXY-23467 /NoReboot",
+        ] {
+            assert_eq!(product_key(bad), None, "{bad}");
+        }
+        let (i, t) = TOOLS
+            .iter()
+            .enumerate()
+            .find(|(_, t)| matches!(t.tool, Tool::Edition))
+            .unwrap();
+        let r = row(i, t, false, &Form::default());
+        assert!(r.field.is_some() && r.buttons.len() == 1);
+        // Nothing runs it without a key.
+        assert!(
+            !TOOLS
+                .iter()
+                .any(|t| matches!(t.tool, Tool::Program(CHANGEPK, _)))
+        );
     }
 
     /// Opening Color Management as programs are opened shows CrowShell's Display page: the
