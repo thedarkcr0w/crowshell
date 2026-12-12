@@ -1271,7 +1271,7 @@ impl<A: App> Driver<'_, A> {
     }
 
     /// The same, and the menu it asked for.
-    fn tell_asking(&mut self, ev: Ev) -> (bool, Option<Vec<menu::Entry>>) {
+    pub fn tell_asking(&mut self, ev: Ev) -> (bool, Option<Vec<menu::Entry>>) {
         let mut cx = Cx {
             win: None,
             r: self.r,
