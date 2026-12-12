@@ -714,7 +714,10 @@ impl PersonalPage {
             let icon = Rect::new(row.x + 8.0, row.y, 24.0, row.h);
             c.text(&[0xE8B7], &self.st.glyph, icon, MUTED);
             let name = Rect::new(row.x + 40.0, row.y, row.w - 84.0, row.h);
-            let missing = !std::path::Path::new(f).is_dir();
+            // Each frame: one on a share is not looked at (of a share that is gone Windows
+            // says nothing for 20 s).
+            let near = crow_win32::files::is_on_fixed_drive(f);
+            let missing = near && !std::path::Path::new(f).is_dir();
             let shown = if missing {
                 format!("{f}  (not there)")
             } else {
