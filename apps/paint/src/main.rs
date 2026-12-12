@@ -1326,7 +1326,7 @@ impl Paint {
             let px = ink(me.colors[1]);
             me.each_inside(l, |p| *p = px, false);
         }) {
-            self.sel = None;
+            (self.sel, self.lasso) = (None, None);
         } else if let Some(s) = self.sel.take() {
             self.clear_part(self.img.within(s));
         }
@@ -2162,7 +2162,7 @@ impl Paint {
 
     fn set_tool(&mut self, r: &Renderer, t: Tool) {
         self.settle(r);
-        self.sel = None;
+        (self.sel, self.lasso) = (None, None);
         if t == Tool::Pick && self.tool != Tool::Pick {
             self.last = self.tool;
         }
@@ -2398,7 +2398,7 @@ impl Paint {
                     }
                 } else if self.free {
                     self.sel = None;
-                    self.drawing = vec![p];
+                    self.drawing = vec![self.on_sheet(p)];
                     self.drag = Drag::Lasso;
                 } else {
                     self.sel = None;
@@ -2490,6 +2490,13 @@ impl Paint {
         }
     }
 
+    /// A point of the picture, or the nearest on its edge: a free-form selection's outline goes
+    /// along the edges where the mouse went past them.
+    fn on_sheet(&self, p: (f32, f32)) -> (f32, f32) {
+        let (w, h) = self.img.size();
+        (p.0.clamp(0.0, w as f32), p.1.clamp(0.0, h as f32))
+    }
+
     /// The outline of a free-form selection was let go: what it holds is selected. A click,
     /// or an outline that holds no pixel, selects nothing.
     fn lassoed(&mut self) {
@@ -2577,7 +2584,7 @@ impl Paint {
             }
             Drag::Lasso => {
                 // A point for each pixel of the screen it went; nothing else until it is let go.
-                let k = self.scale();
+                let (p, k) = (self.on_sheet(p), self.scale());
                 let far = |l: &(f32, f32)| (p.0 - l.0).abs().max((p.1 - l.1).abs()) * k >= 1.0;
                 if self.drawing.last().is_none_or(far) {
                     self.drawing.push(p);
@@ -3907,7 +3914,7 @@ impl Paint {
                 } else if self.float.is_some() {
                     self.drop_float(cx.r);
                 } else {
-                    self.sel = None;
+                    (self.sel, self.lasso) = (None, None);
                 }
             }
             k if k == VK_RETURN.0 && !typing => self.settle(cx.r),
@@ -5427,6 +5434,20 @@ mod tests {
             // A click selects nothing.
             d.drag(&[a, a]);
             assert!(d.app.sel.is_none() && d.app.lasso().is_none());
+            // Drawn past the picture's edges: along them.
+            lasso(
+                d,
+                &[(60.0, 60.0), (-30.0, 60.0), (-30.0, -30.0), (60.0, -30.0)],
+            );
+            let l = d.app.lasso().expect("selected");
+            assert_eq!((l.at.left, l.at.top), (0, 0));
+            assert!(l.contains(0, 0) && l.contains(59, 59) && !l.contains(61, 30));
+            assert!(l.points.iter().all(|p| p.0 >= 0.0 && p.1 >= 0.0));
+            d.tell(Ev::Key(VK_DELETE.0));
+            assert_eq!(pixels::at(&all(d), 0, 0), Some(WHITE));
+            assert!(d.app.lasso.is_none());
+            ctrl(d, 'Z');
+            assert_eq!(pixels::at(&all(d), 0, 0), Some(RED));
         });
     }
 
