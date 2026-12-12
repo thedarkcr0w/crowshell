@@ -48,7 +48,11 @@ pub fn installed(mut each: impl FnMut(Handler)) -> crate::Result<()> {
             }
             seen.push(lower);
             if let Some(name) = crate::shell::display_name(&item, SIGDN_NORMALDISPLAY) {
-                each(Handler { id: path, name });
+                each(Handler {
+                    id: path,
+                    name,
+                    app: None,
+                });
             }
         }
     }

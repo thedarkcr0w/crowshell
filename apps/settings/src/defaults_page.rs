@@ -160,6 +160,7 @@ fn opens(assoc: &str) -> Opens {
         found.unwrap_or(Handler {
             name: "An app that is gone".into(),
             id,
+            app: None,
         })
     });
     Opens {
@@ -186,7 +187,7 @@ impl DefaultsPage {
             _ => windows.to_string(),
         };
         let icon = match chosen {
-            Some(h) => h.program().map(String::from),
+            Some(h) => (h.program().is_some() || h.app.is_some()).then(|| h.icon_path()),
             None => default.and_then(|w| w.1.clone()),
         };
         let open = self.open.as_ref().filter(|o| o.0 == t);

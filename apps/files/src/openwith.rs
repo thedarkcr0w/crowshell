@@ -167,28 +167,27 @@ impl OpenWith {
                 let known = able.iter().any(|h| h.id.eq_ignore_ascii_case(&id));
                 if !known && Path::new(&id).is_file() {
                     let name = openwith::name_of(&id);
-                    able.push(Handler { id, name });
+                    able.push(Handler {
+                        id,
+                        name,
+                        app: None,
+                    });
                 }
             }
             let windows = defaults::default_app(&assoc).map(|(n, _)| n);
-            let ids: Vec<String> = able.iter().map(|h| h.id.clone()).collect();
+            // A Store app's icon is looked up by its app's id.
+            let ids: Vec<_> = able.iter().map(|h| (h.id.clone(), h.icon_path())).collect();
             tell(News::Able(able, windows));
-            let icon = |id: &str| match Path::new(id).is_file() {
-                true => files::icon(id, px),
-                false => files::icon(&format!("shell:AppsFolder\\{id}"), px),
-            };
-            for id in ids {
-                let i = icon(&id);
-                tell(News::Icon(id, i));
+            for (id, at) in ids {
+                tell(News::Icon(id, files::icon(&at, px)));
             }
             let mut all = Vec::new();
             let _ = openwith::installed(|h| {
-                all.push(h.id.clone());
+                all.push((h.id.clone(), h.icon_path()));
                 tell(News::Installed(h));
             });
-            for id in all {
-                let i = icon(&id);
-                tell(News::Icon(id, i));
+            for (id, at) in all {
+                tell(News::Icon(id, files::icon(&at, px)));
             }
         });
     }
@@ -226,6 +225,7 @@ impl OpenWith {
                         Handler {
                             id: id.clone(),
                             name,
+                            app: None,
                         },
                         true,
                         "",
