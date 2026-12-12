@@ -1497,10 +1497,13 @@ impl Model {
 
     /// What is in the folder now.
     fn relist(&mut self, read: std::io::Result<Vec<Entry>>) {
-        let keep = self.selected_entry().map(|e| e.path.clone());
-        let anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
+        let mut keep = self.selected_entry().map(|e| e.path.clone());
+        let mut anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
         self.gone = matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         if let Ok(entries) = read {
+            // What another program renamed is still what is selected, as in Explorer.
+            let now = |p| listing::renamed(&self.entries, &entries, p);
+            (keep, anchor) = (keep.map(now), anchor.map(now));
             // Their order is known, if they are the same.
             if *self.entries != entries {
                 *self.entries = entries;

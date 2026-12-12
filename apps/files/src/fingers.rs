@@ -1120,3 +1120,18 @@ fn the_folder_shown_is_deleted() {
     });
     h.end();
 }
+
+#[test]
+fn a_file_renamed_by_another_program_stays_selected() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("other", &["a.txt", "b.txt", "c.txt"]);
+    h.click(row(1));
+    let dir = h.dir.clone();
+    h.look(move |app, win| {
+        app.rewatch(win);
+        std::fs::rename(dir.join("b.txt"), dir.join("d.txt")).unwrap();
+    });
+    h.until(|app| shown(app).contains(&"d.txt".to_string()));
+    h.look(|app, _| assert_eq!(chosen(app), ["d.txt"]));
+    h.end();
+}
