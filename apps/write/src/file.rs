@@ -82,17 +82,22 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
 }
 
 fn decode(b: Vec<u8>) -> (String, Format) {
+    // A byte left over at the end (a cut-off copy) is U+FFFD where it is, as Notepad has it:
+    // not left out without a word, and then out of the file when it is saved.
     let utf16 = |b: &[u8], big: bool| {
-        let u: Vec<u16> = b
-            .as_chunks::<2>()
-            .0
+        let (pairs, odd) = b.as_chunks::<2>();
+        let u: Vec<u16> = pairs
             .iter()
             .map(|c| match big {
                 true => u16::from_be_bytes(*c),
                 false => u16::from_le_bytes(*c),
             })
             .collect();
-        String::from_utf16_lossy(&u)
+        let mut s = String::from_utf16_lossy(&u);
+        if !odd.is_empty() {
+            s.push('\u{FFFD}');
+        }
+        s
     };
     let (text, kind): (String, fn(bool) -> Format) = match b.as_slice() {
         [0xFF, 0xFE, rest @ ..] => (utf16(rest, false), |lf| Format::Utf16 {
@@ -327,6 +332,20 @@ mod tests {
         let (t, f) = decode(b"caf\xe9".to_vec());
         assert!(matches!(f, Format::Ansi { lf: false }));
         assert_eq!(t.chars().count(), 4);
+    }
+
+    /// A byte left over at the end of a UTF-16 file (a cut-off copy) is shown, as Notepad
+    /// shows it, not dropped without a word and then left out when the file is saved.
+    #[test]
+    fn a_byte_left_over_is_shown() {
+        for (b, want) in [
+            (&b"\xFF\xFEA\0B"[..], "A\u{FFFD}"),
+            (b"\xFE\xFF\0AB", "A\u{FFFD}"),
+            (b"H\0e\0l\0l\0o\0!", "Hello\u{FFFD}"),
+        ] {
+            let (t, f) = decode(b.to_vec());
+            assert_eq!(t, want, "{f:?}");
+        }
     }
 
     #[test]
