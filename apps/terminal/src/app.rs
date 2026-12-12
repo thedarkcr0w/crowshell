@@ -1879,8 +1879,9 @@ impl App {
         }
     }
 
-    /// `CROWSHELL_SNAPSHOT_OVER=palette|find:text|name|ask|split|tabs|mark`: what a snapshot
-    /// shows (`mark`: mark mode, two lines up and to their start selected with Shift).
+    /// `CROWSHELL_SNAPSHOT_OVER=palette|find:text|name|ask|split|tabs|mark|do:words`: what a
+    /// snapshot shows (`mark`: mark mode, two lines up and to their start selected with Shift;
+    /// `do:`, the palette's command with these words, run once the command has run).
     fn pose(&mut self, win: Win, what: &str) {
         for what in what.split(',') {
             match what.split_once(':').unwrap_or((what, "")) {
@@ -1916,7 +1917,7 @@ impl App {
                 }
                 ("full", _) => self.model.fullscreen = true,
                 // Once the command has run (`take_snapshot`).
-                ("mark", _) => {}
+                ("mark" | "do", _) => {}
                 _ => {}
             }
         }
@@ -1932,6 +1933,13 @@ impl App {
             self.model.search();
         }
         let over = std::env::var("CROWSHELL_SNAPSHOT_OVER").unwrap_or_default();
+        // `do:words`: the palette's first command with those words, once the command has run.
+        for words in over.split(',').filter_map(|w| w.strip_prefix("do:")) {
+            let all = cmds::all(&self.model.profiles);
+            if let Some(&i) = cmds::matching(&all, words).first() {
+                self.run(win, all[i].0);
+            }
+        }
         if over.split(',').any(|w| w == "mark") {
             self.run(win, Cmd::Mark);
             let shift = Mods {
