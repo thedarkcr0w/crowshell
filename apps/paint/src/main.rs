@@ -19,6 +19,7 @@
 //! ```text
 //! crowshell-paint [picture]
 //! crowshell-paint --snapshot out.png [picture]    # CROWSHELL_SNAPSHOT_DEMO=1 draws something
+//!                                                 # (=freeform, freeform-moved, inverted, ...)
 //! ```
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -4664,6 +4665,23 @@ fn snapshot(out: &str, file: Option<&String>) -> crow_win32::Result<()> {
                 d.drag(&[a, b]);
                 d.tell(Ev::Picked(C_INVERT_SEL));
             }
+            "freeform" | "freeform-moved" => {
+                // Round the yellow shape and a part of its neighbours, as a hand would.
+                d.tell(Ev::Picked(C_FREE_SEL));
+                let round: Vec<_> = (0..90)
+                    .map(|i| {
+                        let a = i as f32 / 90.0 * std::f32::consts::TAU;
+                        let k = 1.0 + 0.16 * (3.0 * a).sin() + 0.07 * (7.0 * a).cos();
+                        d.app
+                            .to_window((720.0 + a.cos() * 95.0 * k, 92.0 + a.sin() * 70.0 * k))
+                    })
+                    .collect();
+                d.drag(&round);
+                if demo == "freeform-moved" {
+                    let from = d.app.to_window((720.0, 92.0));
+                    d.drag(&[from, (from.0 + 60.0, from.1 + 150.0)]);
+                }
+            }
             "resize" | "resize-percent" => {
                 d.tell(Ev::Picked(C_RESIZE));
                 if demo == "resize-percent" {
@@ -5309,6 +5327,296 @@ mod tests {
             d.drag(&[away, away]);
             assert!(d.app.float.is_none());
             assert_ne!(all(d).data, blank);
+        });
+    }
+
+    const RED: pixels::Px = [0, 0, 255, 255];
+    const BLUE: pixels::Px = [255, 0, 0, 255];
+    const WHITE: pixels::Px = [255; 4];
+
+    /// The picture's part from 0, 0 to 120, 120 is red.
+    fn red_square(d: &mut app::Driver<'_, Paint>) {
+        let at = PxRect {
+            left: 0,
+            top: 0,
+            right: 120,
+            bottom: 120,
+        };
+        d.app.img.write(at, &RED.repeat(120 * 120));
+    }
+
+    /// Goes round the corners with the mouse (in pixels of the picture), a point every two.
+    fn lasso(d: &mut app::Driver<'_, Paint>, corners: &[(f32, f32)]) {
+        let _ = d.draw(); // where the grips of what was selected before are no more
+        let mut v = Vec::new();
+        for (i, a) in corners.iter().enumerate() {
+            let b = corners[(i + 1) % corners.len()];
+            let n = ((b.0 - a.0).abs().max((b.1 - a.1).abs()) / 2.0)
+                .ceil()
+                .max(1.0) as usize;
+            for k in 0..n {
+                let t = k as f32 / n as f32;
+                v.push(at(d, a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+        d.drag(&v);
+    }
+
+    /// From the top left corner, along the top and down the left side.
+    const TRIANGLE: [(f32, f32); 3] = [(10.0, 10.0), (110.0, 10.0), (10.0, 110.0)];
+
+    #[test]
+    fn a_free_form_selection_is_moved_and_taken_back() {
+        with(|d| {
+            let _ = d.draw();
+            red_square(d);
+            d.tell(Ev::Picked(C_FREE_SEL));
+            assert!(d.app.tool == Tool::Select && d.app.free);
+            lasso(d, &TRIANGLE);
+            let l = d.app.lasso().expect("selected");
+            assert!(l.contains(20, 20) && !l.contains(100, 100));
+            assert_eq!(d.app.sel, Some(l.at));
+            // Only what is inside goes, and leaves the second color.
+            let (a, b) = (at(d, 20.0, 20.0), at(d, 220.0, 20.0));
+            d.drag(&[a, b]);
+            assert!(d.app.free_float());
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 20, 20), Some(WHITE));
+            assert_eq!(pixels::at(&p, 100, 100), Some(RED));
+            d.tell(Ev::Key(VK_RETURN.0));
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 220, 20), Some(RED));
+            // The corner of its rectangle that was outside the shape left nothing.
+            assert_eq!(pixels::at(&p, 300, 100), Some(WHITE));
+            assert_eq!(pixels::at(&p, 100, 100), Some(RED));
+            // Lifting and putting down are one step, back and forth.
+            let moved = p.data;
+            ctrl(d, 'Z');
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 20, 20), Some(RED));
+            assert_eq!(pixels::at(&p, 220, 20), Some(WHITE));
+            ctrl(d, 'Y');
+            assert_eq!(all(d).data, moved);
+            ctrl(d, 'Z');
+            // Esc puts it back where it was.
+            lasso(d, &TRIANGLE);
+            let (a, b) = (at(d, 20.0, 20.0), at(d, 220.0, 20.0));
+            d.drag(&[a, b]);
+            d.tell(Ev::Key(VK_ESCAPE.0));
+            assert_eq!(pixels::at(&all(d), 20, 20), Some(RED));
+            assert!(d.app.float.is_none());
+            // Esc while it is drawn: nothing is selected.
+            let a = at(d, 10.0, 10.0);
+            d.tell(Ev::Down {
+                x: a.0,
+                y: a.1,
+                id: Some(SHEET),
+                button: Button::Left,
+                clicks: 1,
+            });
+            let b = at(d, 90.0, 60.0);
+            d.tell(Ev::Move { x: b.0, y: b.1 });
+            assert_eq!(d.app.drawing.len(), 2);
+            d.tell(Ev::Key(VK_ESCAPE.0));
+            d.tell(Ev::Up {
+                x: b.0,
+                y: b.1,
+                button: Button::Left,
+            });
+            assert!(d.app.sel.is_none() && d.app.drawing.is_empty());
+            // A click selects nothing.
+            d.drag(&[a, a]);
+            assert!(d.app.sel.is_none() && d.app.lasso().is_none());
+        });
+    }
+
+    #[test]
+    fn what_is_done_to_a_free_form_selection() {
+        with(|d| {
+            let _ = d.draw();
+            red_square(d);
+            d.tell(Ev::Picked(C_FREE_SEL));
+            let original = all(d).data;
+            d.app.colors[1] = Color::rgba(0, 0, 255, 1.0);
+            // Delete: the shape becomes the second color, the rest of its rectangle stays.
+            lasso(d, &TRIANGLE);
+            d.tell(Ev::Key(VK_DELETE.0));
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 20, 20), Some(BLUE));
+            assert_eq!(pixels::at(&p, 100, 100), Some(RED));
+            ctrl(d, 'Z');
+            assert_eq!(all(d).data, original);
+            // Invert colors: inside only.
+            lasso(d, &TRIANGLE);
+            d.tell(Ev::Picked(C_INVERT));
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 20, 20), Some([255, 255, 0, 255]));
+            assert_eq!(pixels::at(&p, 100, 100), Some(RED));
+            ctrl(d, 'Z');
+            assert_eq!(all(d).data, original);
+            // What is copied or cropped: its rectangle, the second color around the shape.
+            lasso(d, &TRIANGLE);
+            let c = d.app.chosen();
+            let s = d.app.sel.unwrap();
+            assert_eq!((c.width, c.height), (s.width() as u32, s.height() as u32));
+            assert_eq!(pixels::at(&c, 2, 2), Some(RED));
+            let corner = (c.width as i32 - 2, c.height as i32 - 2);
+            assert_eq!(pixels::at(&c, corner.0, corner.1), Some(BLUE));
+            d.tell(Ev::Picked(C_CROP));
+            assert_eq!(d.app.img.size(), (c.width, c.height));
+            assert_eq!(pixels::at(&all(d), corner.0, corner.1), Some(BLUE));
+            ctrl(d, 'Z');
+            assert_eq!(all(d).data, original);
+            // Mirrored, the outline with it: the shape's corner is at the right now.
+            lasso(d, &TRIANGLE);
+            d.tell(Ev::Picked(C_TURN + 3));
+            let f = d.app.float.as_ref().unwrap();
+            let What::Pixels {
+                outline: Some(o), ..
+            } = &f.kind
+            else {
+                panic!("not free-form");
+            };
+            assert!(o[0].0 > 0.9 && o[0].1 < 0.1, "{:?}", o[0]);
+            d.tell(Ev::Key(VK_RETURN.0));
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 100, 15), Some(RED));
+            assert_eq!(pixels::at(&p, 15, 100), Some(BLUE)); // where it was
+            ctrl(d, 'Z');
+            assert_eq!(all(d).data, original);
+            // Inside out: all but the shape.
+            lasso(d, &TRIANGLE);
+            let s = d.app.sel;
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            assert_eq!(d.app.hole(), s);
+            d.tell(Ev::Key(VK_DELETE.0));
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 20, 20), Some(RED));
+            assert_eq!(pixels::at(&p, 100, 100), Some(BLUE));
+            assert_eq!(pixels::at(&p, 500, 300), Some(BLUE));
+            ctrl(d, 'Z');
+            assert_eq!(all(d).data, original);
+            // A free-form selection that floats is turned inside out where it was put down.
+            lasso(d, &TRIANGLE);
+            let (a, b) = (at(d, 20.0, 20.0), at(d, 320.0, 220.0));
+            d.drag(&[a, b]);
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            let l = d.app.lasso().expect("still free-form");
+            assert!(l.contains(320, 220) && !l.contains(400, 300));
+            assert_eq!(d.app.hole(), Some(l.at));
+            ctrl(d, 'Z');
+            assert_eq!(all(d).data, original);
+            // See-through: the second color inside it shows what is below too.
+            d.app.colors[1] = Color::rgba(255, 0, 0, 1.0); // red
+            d.tell(Ev::Picked(C_SEE));
+            lasso(d, &TRIANGLE);
+            let (a, b) = (at(d, 20.0, 20.0), at(d, 520.0, 20.0));
+            d.drag(&[a, b]);
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert_eq!(pixels::at(&all(d), 520, 20), Some(WHITE));
+            d.tell(Ev::Picked(C_SEE));
+            ctrl(d, 'Z');
+            assert_eq!(all(d).data, original);
+            // Made larger, it keeps its shape.
+            d.app.colors[1] = Color::rgba(255, 255, 255, 1.0);
+            lasso(d, &TRIANGLE);
+            d.tell(Ev::Picked(C_RESIZE));
+            let _ = d.draw();
+            // Round to the width again, which is then all selected.
+            for _ in 0..RESIZE_STOPS {
+                d.tell(Ev::Key(VK_TAB.0));
+            }
+            d.type_text("200");
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert!(d.app.free_float());
+            assert!(d.app.float.as_ref().unwrap().rect().w >= 199.0);
+            d.tell(Ev::Key(VK_RETURN.0));
+            // Inside the shape made larger, where the picture was white; outside it.
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 150, 30), Some(RED));
+            assert_eq!(pixels::at(&p, 190, 190), Some(WHITE));
+            ctrl(d, 'Z');
+            assert_eq!(all(d).data, original);
+        });
+    }
+
+    /// Drawing round a large picture does nothing to its pixels until the mouse is let go,
+    /// and moving what was lifted from it does nothing to them either.
+    #[test]
+    fn a_large_picture_stays_quick() {
+        with(|d| {
+            let r = Renderer::new().unwrap();
+            let p = Pixels {
+                width: 4000,
+                height: 3000,
+                data: [200, 100, 50, 255].repeat(4000 * 3000),
+            };
+            let img = r.raster_from(&p).unwrap();
+            drop(p);
+            d.app.fresh(img, None);
+            d.app.zoom_fit();
+            let _ = d.draw();
+            d.tell(Ev::Picked(C_FREE_SEL));
+            let o = d.app.to_window((2000.0, 1500.0));
+            let round: Vec<_> = (0..2000)
+                .map(|i| {
+                    let a = i as f32 / 2000.0 * std::f32::consts::TAU * 1.05;
+                    (o.0 + a.cos() * 200.0, o.1 + a.sin() * 150.0)
+                })
+                .collect();
+            let (x, y) = round[0];
+            let (id, button) = (Some(SHEET), Button::Left);
+            d.tell(Ev::Down {
+                x,
+                y,
+                id,
+                button,
+                clicks: 1,
+            });
+            let t = std::time::Instant::now();
+            for &(x, y) in &round[1..] {
+                d.tell(Ev::Move { x, y });
+            }
+            let moving = t.elapsed();
+            let _ = d.draw();
+            let t = std::time::Instant::now();
+            d.tell(Ev::Up { x, y, button });
+            let let_go = t.elapsed();
+            let at = d.app.lasso().expect("selected").at;
+            assert!(at.width() > 2000 && at.height() > 1500, "{at:?}");
+            // A move is a point added: far less than a millisecond, even in a debug build.
+            let each = moving / round.len() as u32;
+            eprintln!("free-form on 4000 x 3000: {each:?} a move, {let_go:?} to let go");
+            assert!(
+                each < std::time::Duration::from_millis(2),
+                "{each:?} a move"
+            );
+            // Lifted once, then moved about.
+            let (x, y) = o;
+            d.tell(Ev::Down {
+                x,
+                y,
+                id,
+                button,
+                clicks: 1,
+            });
+            assert!(d.app.free_float());
+            let t = std::time::Instant::now();
+            for i in 0..500 {
+                let k = i as f32;
+                d.tell(Ev::Move {
+                    x: x + k * 0.3,
+                    y: y + k * 0.2,
+                });
+            }
+            let each = t.elapsed() / 500;
+            eprintln!("moving it: {each:?} a move");
+            assert!(
+                each < std::time::Duration::from_millis(2),
+                "{each:?} a move"
+            );
+            d.tell(Ev::Up { x, y, button });
+            let _ = d.draw();
         });
     }
 }
