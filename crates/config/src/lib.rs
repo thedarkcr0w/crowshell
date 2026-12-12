@@ -15,6 +15,7 @@ mod file;
 #[path = "../../../build/fuzz.rs"]
 mod fuzz;
 pub mod magnifier;
+pub mod photos;
 pub mod power;
 pub mod saver;
 pub mod snip;

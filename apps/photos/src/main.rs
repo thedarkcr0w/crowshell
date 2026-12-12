@@ -6,10 +6,10 @@
 //! 100 %, drag moves a zoomed picture, and drags one that isn't zoomed into other programs;
 //! the filmstrip and the arrows move through the folder.
 //! Keys: Left/Right (or PgUp/PgDn, Backspace/Space), PgUp/PgDn and Up/Down through the pages
-//! of a TIFF, Home/End, +/-, Ctrl+0 fit, Ctrl+1 100 %,
-//! R rotate (Shift+R or Ctrl+L to the left), I info, F11 or F fullscreen, F5 slideshow, Del to
-//! the Recycle Bin, Ctrl+O open, Ctrl+C copy (the file, and the picture for what takes no
-//! files), Alt+Enter its properties, Esc back or close.
+//! of a TIFF, Home/End, +/-, Ctrl+0 fit, Ctrl+1 100 %, R rotate (Shift+R or Ctrl+L to the
+//! left; Ctrl+. and Ctrl+, as in Windows Photo Viewer), I info, F11 or F fullscreen, F5
+//! slideshow, Del to the Recycle Bin, Ctrl+O open, Ctrl+C copy (the file, and the picture for
+//! what takes no files), Alt+Enter its properties, Esc back or close.
 //!
 //! A picture that another program changes, and what comes into its folder or goes, is shown
 //! once the window has the keyboard again.
@@ -17,13 +17,22 @@
 //! `crowshell-photos [--quick] [pictures or folder]` (`--quick`, from Files: Space closes it
 //! again) and `crowshell-photos --snapshot out.png [picture]` (`CROWSHELL_SNAPSHOT_INFO=1`
 //! with the info card, `CROWSHELL_SNAPSHOT_PAGE=2` a page, `CROWSHELL_SNAPSHOT_ZOOM=1` zoomed, `CROWSHELL_SNAPSHOT_EDIT=1|some|ask`
-//! edited).
+//! edited, `CROWSHELL_SNAPSHOT_MENU=picture|film|slides` the menu, `CROWSHELL_SNAPSHOT_FILMS=1`
+//! with the folder's films).
+//!
+//! The folder's films are shown too where the menu says so (`photos.ini`, off as in Windows
+//! Photo Viewer; Windows 10 and 11's Photos shows them): a picture Windows makes of each, with
+//! a play button; Enter, a click on it or a double-click plays it in the program that plays
+//! films. The slideshow passes them over.
+//!
+//! The slideshow's menu (right-click while it runs) pauses it, goes on or back, shuffles,
+//! loops or not, and has three speeds (`slides.rs`), as Windows Photo Viewer's did.
 //!
 //! E edits the picture (`editor.rs`): crop, turn, straighten, colors, size; it is saved as a
 //! copy beside it, or over it after a question.
 //!
-//! Known gaps: rotating is for viewing, until Ctrl+S saves it; moving pictures can't be
-//! edited. What WIC has no encoder for (HEIC, WebP, AVIF) is saved as a JPEG or PNG copy.
+//! Known gaps: rotating is for viewing, until Ctrl+S saves it (a JPEG without encoding it
+//! again, `lossless.rs`); moving pictures can't be edited. What WIC has no encoder for (HEIC, WebP, AVIF) is saved as a JPEG or PNG copy.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -34,7 +43,9 @@ extern crate crow_win32;
 mod edit;
 mod editor;
 mod loader;
+mod lossless;
 mod model;
+mod slides;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -72,7 +83,6 @@ const T_SLIDES: usize = 5;
 /// Nothing was drawn for a while.
 const T_REST: usize = 6;
 
-const SLIDE_MS: u32 = 4000;
 /// How long the bars stay over a fullscreen picture after the mouse moved.
 const CHROME_MS: u32 = 2200;
 const NOTE_MS: u32 = 2600;
@@ -93,6 +103,17 @@ const MI_PROPERTIES: usize = 7;
 const MI_DELETE: usize = 8;
 const MI_EDIT: usize = 9;
 const MI_PRINT: usize = 10;
+/// The slideshow's menu.
+const MI_PAUSE: usize = 11;
+const MI_NEXT: usize = 12;
+const MI_BACK: usize = 13;
+const MI_SHUFFLE: usize = 14;
+const MI_LOOP: usize = 15;
+const MI_END: usize = 16;
+const MI_PLAY: usize = 17;
+const MI_FILMS: usize = 18;
+/// And one for each of `slides::SPEEDS`.
+const MI_SPEED: usize = 20;
 
 /// What a one-off worker sends back.
 enum Event {
@@ -111,6 +132,8 @@ enum Event {
     Editing(PathBuf, Result<Box<Photo>, String>),
     /// It was saved: from which file, into which.
     Saved(PathBuf, Result<PathBuf, String>),
+    /// A JPEG was turned without encoding it again.
+    Turned(PathBuf, Result<(), String>),
 }
 
 /// When a file was written, and how large it is.
@@ -138,7 +161,9 @@ struct App {
     placement: Option<Placement>,
     /// The pointer in DIPs, to tell a real move from a repeated message.
     pointer: (f32, f32),
-    slides: bool,
+    slides: slides::Slides,
+    /// What is kept for the next window: the slideshow's ways, films shown or not.
+    kept: crow_config::photos::Photos,
     quick: bool,
     /// The picture whose details were asked for.
     detailed: Option<PathBuf>,
@@ -190,8 +215,8 @@ impl App {
         self.detailed = None;
         self.look(win, false);
         self.play(win);
-        if self.slides {
-            win.set_timer(T_SLIDES, SLIDE_MS);
+        if self.slides.on && !self.slides.paused {
+            win.set_timer(T_SLIDES, self.slides.ms());
         }
         self.refresh(win);
     }
@@ -202,8 +227,9 @@ impl App {
             return;
         };
         let folder = self.model.folder.clone().filter(|_| around);
+        let films = self.model.films;
         self.work(win, move || {
-            let there = folder.map_or_else(Vec::new, |d| model::pictures_in(&d));
+            let there = folder.map_or_else(Vec::new, |d| model::pictures_in(&d, films));
             Some(Event::Looked(p.clone(), stamp(&p), there))
         });
     }
@@ -253,11 +279,13 @@ impl App {
         }
         self.asked += 1;
         if files.iter().all(|p| model::near(p)) {
-            self.model.show_listing(model::listing(files));
+            self.model
+                .show_listing(model::listing(files, self.model.films));
         } else {
             // What is not on a drive of the PC's own is read on a thread: a folder on a share
             // takes a while, and one that is gone 20 s. Its pictures are shown meanwhile.
-            self.model.show_listing(model::at_once(files));
+            self.model
+                .show_listing(model::at_once(files, self.model.films));
             self.read_listing(win, files.to_vec());
         }
         self.model.start_over();
@@ -265,8 +293,10 @@ impl App {
     }
 
     fn read_listing(&self, win: Win, files: Vec<PathBuf>) {
-        let n = self.asked;
-        self.work(win, move || Some(Event::Listed(n, model::listing(&files))));
+        let (n, films) = (self.asked, self.model.films);
+        self.work(win, move || {
+            Some(Event::Listed(n, model::listing(&files, films)))
+        });
     }
 
     /// What was opened was read: the picture that is open stays. While it is edited, after.
@@ -381,6 +411,13 @@ impl App {
                 Event::Editing(p, Ok(small)) => self.start_editing(win, &p, *small),
                 Event::Editing(_, Err(e)) => self.note(win, e, true),
                 Event::Saved(from, Ok(to)) => self.saved(win, &from, to),
+                Event::Turned(p, Ok(())) => {
+                    self.stamp = None;
+                    self.model.changed(&p);
+                    self.note(win, "Saved turned, with no loss of quality", false);
+                    self.opened(win);
+                }
+                Event::Turned(_, Err(e)) => self.note(win, format!("Not saved: {e}"), true),
                 Event::Saved(_, Err(e)) => {
                     if let Some(ed) = &mut self.editor {
                         ed.busy = false;
@@ -418,10 +455,11 @@ impl App {
     }
 
     fn set_slides(&mut self, win: Win, on: bool) {
-        self.slides = on;
+        self.slides.on = on;
         if on {
+            self.slides.start();
             self.model.chrome = false;
-            win.set_timer(T_SLIDES, SLIDE_MS);
+            win.set_timer(T_SLIDES, self.slides.ms());
         } else {
             win.kill_timer(T_SLIDES);
         }
@@ -464,6 +502,9 @@ impl App {
         }
         if self.model.frame_ms().is_some() {
             return self.note(win, "Moving pictures can't be edited", true);
+        }
+        if self.model.film() {
+            return self.note(win, "Films can't be edited here", true);
         }
         self.set_fullscreen(win, false);
         self.work(win, move || {
@@ -590,6 +631,9 @@ impl App {
     }
 
     fn rotate(&mut self, win: Win, left: bool) {
+        if self.model.film() {
+            return self.note(win, "Films can't be turned here", true);
+        }
         for _ in 0..if left { 3 } else { 1 } {
             self.model.rotate();
         }
@@ -619,6 +663,20 @@ impl App {
             return self.note(win, "Moving pictures can't be edited", true);
         }
         self.work(win, move || {
+            // A JPEG keeps its picture as it is: only which way is up changes.
+            if lossless::is_jpeg(&p) {
+                let turned = std::fs::read(&p)
+                    .map_err(|e| e.to_string())
+                    .map(|b| lossless::turn(&b, turns));
+                match turned {
+                    Ok(Ok(b)) => {
+                        let r = crow_win32::saving::over_with(&p, &b).map_err(|e| e.to_string());
+                        return Some(Event::Turned(p, r));
+                    }
+                    Err(e) => return Some(Event::Turned(p, Err(e))),
+                    Ok(Err(why)) => eprintln!("not turned losslessly: {why:?}"),
+                }
+            }
             let edit = edit::Edit {
                 turns,
                 ..Default::default()
@@ -632,6 +690,9 @@ impl App {
         let Some(p) = self.model.current().cloned() else {
             return;
         };
+        if self.model.film() {
+            return self.copied(win, &p, None);
+        }
         let (turns, page) = (self.model.turns_of(&p), self.model.page_of(&p));
         self.work(win, move || {
             let picture = crow_render::Renderer::new()
@@ -659,7 +720,26 @@ impl App {
         }
     }
 
-    /// The picture's menu, at a screen point.
+    /// Plays the film that is open, in the program that plays films.
+    fn play_film(&mut self, win: Win) {
+        let Some(p) = self.model.current().cloned().filter(|_| self.model.film()) else {
+            return;
+        };
+        self.work(win, move || {
+            let r = crow_win32::shell::open(&p.to_string_lossy());
+            r.err()
+                .map(|e| Event::Note(format!("Can't play it: {}", e.message()), true))
+        });
+    }
+
+    /// Keeps what is kept for the next window.
+    fn keep(&self) {
+        if let Err(e) = self.kept.save() {
+            eprintln!("photos.ini not saved: {e}");
+        }
+    }
+
+    /// The picture's menu, at a screen point; while the slideshow runs, the slideshow's.
     fn open_menu(&mut self, win: Win, at: (i32, i32)) {
         if self.model.current().is_none() {
             return;
@@ -670,28 +750,12 @@ impl App {
         let Some((w, _, mailbox)) = &self.menu else {
             return;
         };
-        use menu::Entry::{Item, Separator};
-        let item = |id, glyph, label: &str, danger| Item {
-            id,
-            glyph,
-            label: label.into(),
-            danger,
-        };
         *mailbox.borrow_mut() = Some(menu::Request {
-            entries: vec![
-                item(MI_COPY, '\u{E8C8}', "Copy\tCtrl+C", false),
-                item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
-                item(MI_SHOW, '\u{E838}', "Show in Files", false),
-                item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false),
-                Separator,
-                item(MI_EDIT, '\u{E70F}', "Edit\tE", false),
-                item(MI_PRINT, '\u{E749}', "Print…\tCtrl+P", false),
-                item(MI_SLIDES, '\u{E786}', "Slideshow", false),
-                item(MI_WALLPAPER, '\u{E771}', "Set as wallpaper", false),
-                item(MI_PROPERTIES, '\u{E946}', "Properties\tAlt+Enter", false),
-                Separator,
-                item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
-            ],
+            entries: menu_entries(
+                self.slides.on.then_some(&self.slides),
+                self.model.film(),
+                self.model.films,
+            ),
             at,
             placement: menu::Placement::AtCursor,
             reply_to: win,
@@ -703,8 +767,18 @@ impl App {
         let Some(p) = self.model.current().cloned() else {
             return;
         };
+        if self.model.film() && matches!(id, MI_PRINT | MI_WALLPAPER) {
+            return self.note(win, "That is for pictures, not films", true);
+        }
         match id {
             MI_COPY => self.copy(win),
+            MI_PLAY => self.play_film(win),
+            MI_FILMS => {
+                self.kept.films = !self.kept.films;
+                self.model.films = self.kept.films;
+                self.keep();
+                self.look(win, true);
+            }
             MI_COPY_PATH => match crow_win32::clipboard::set_text(win, &p.to_string_lossy()) {
                 Ok(()) => self.note(win, "Path copied", false),
                 Err(e) => self.note(win, format!("Can't copy: {}", e.message()), true),
@@ -743,8 +817,52 @@ impl App {
                 }
             }
             MI_DELETE => self.delete(win),
+            MI_PAUSE => {
+                self.slides.paused = !self.slides.paused;
+                if self.slides.paused {
+                    win.kill_timer(T_SLIDES);
+                    self.note(win, "Slideshow paused", false);
+                } else {
+                    win.set_timer(T_SLIDES, self.slides.ms());
+                }
+            }
+            MI_NEXT => self.next_slide(win),
+            MI_BACK => self.prev(win),
+            MI_SHUFFLE => {
+                self.slides.set_shuffle(!self.slides.shuffle);
+                self.kept.shuffle = self.slides.shuffle;
+                self.keep();
+            }
+            MI_LOOP => {
+                self.slides.looping = !self.slides.looping;
+                self.kept.looping = self.slides.looping;
+                self.keep();
+            }
+            MI_END => self.set_fullscreen(win, false),
+            _ if (MI_SPEED..MI_SPEED + slides::SPEEDS.len()).contains(&id) => {
+                self.slides.speed = id - MI_SPEED;
+                self.kept.slide_speed = self.slides.speed as u8;
+                self.keep();
+                if self.slides.on && !self.slides.paused {
+                    win.set_timer(T_SLIDES, self.slides.ms());
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The slideshow's next picture; at the end of one that doesn't loop, it is over.
+    /// Films are passed over.
+    fn next_slide(&mut self, win: Win) {
+        let (mut at, len) = (self.model.index, self.model.pics.len());
+        for _ in 0..len {
+            match self.slides.next(at, len) {
+                Some(i) if self.model.pics.get(i).is_some_and(|p| model::is_film(p)) => at = i,
+                Some(i) => return self.go(win, i),
+                None => break,
+            }
+        }
+        self.set_fullscreen(win, false);
     }
 
     fn click(&mut self, win: Win, h: Hit) {
@@ -755,10 +873,8 @@ impl App {
             Hit::ZoomReset if self.model.fitted => self.model.zoom_actual(None, size),
             Hit::ZoomReset => self.model.zoom_fit(size),
             Hit::Edit => return self.edit(win),
-            Hit::Rotate => {
-                self.model.rotate();
-                self.turned(win);
-            }
+            Hit::Rotate => return self.rotate(win, false),
+            Hit::Play => return self.play_film(win),
             Hit::Delete => self.delete(win),
             Hit::Info => self.model.info = !self.model.info,
             Hit::Full => self.set_fullscreen(win, !self.model.fullscreen),
@@ -808,6 +924,7 @@ impl App {
             _ if vk == VK_HOME.0 => self.go(win, 0),
             _ if vk == VK_END.0 => self.go(win, self.model.pics.len().saturating_sub(1)),
             0x2E => self.delete(win),
+            _ if vk == VK_RETURN.0 && self.model.film() => self.play_film(win),
             0x43 if ctrl => self.copy(win),
             0x50 if ctrl => self.picked(win, MI_PRINT),
             0x30 | 0x60 if ctrl => {
@@ -824,8 +941,11 @@ impl App {
             0x45 => self.edit(win),                 // E, Ctrl+E
             0x52 => self.rotate(win, shift),        // R, Ctrl+R
             0x4C if ctrl => self.rotate(win, true), // Ctrl+L
-            0x53 if ctrl => self.save_turned(win),  // Ctrl+S
-            0x4F if ctrl => self.ask_open(win),     // Ctrl+O
+            // Windows Photo Viewer's: Ctrl+. clockwise, Ctrl+, the other way.
+            0xBE if ctrl => self.rotate(win, false),
+            0xBC if ctrl => self.rotate(win, true),
+            0x53 if ctrl => self.save_turned(win), // Ctrl+S
+            0x4F if ctrl => self.ask_open(win),    // Ctrl+O
             0x5D => {
                 // The menu key.
                 let (w, h) = win.client_size_px();
@@ -996,10 +1116,7 @@ impl App {
                     s.trim();
                 }
             }
-            T_SLIDES => {
-                let last = self.model.index + 1 >= self.model.pics.len();
-                self.go(win, if last { 0 } else { self.model.index + 1 });
-            }
+            T_SLIDES => self.next_slide(win),
             _ => {}
         }
     }
@@ -1165,6 +1282,7 @@ impl WindowHandler for App {
                 let size = self.size(win);
                 let at = Self::point(win, &m);
                 match self.model.hit(size, at.0, at.1) {
+                    Some(Hit::Stage) if self.model.film() => self.play_film(win),
                     Some(Hit::Stage) => {
                         self.model.zoom_toggle(at, size);
                         self.refresh(win);
@@ -1253,6 +1371,70 @@ fn details(p: &Path) -> Vec<(&'static str, String)> {
     v
 }
 
+/// The picture's menu, or with a slideshow the slideshow's, as Windows Photo Viewer had it.
+fn menu_entries(slides: Option<&slides::Slides>, film: bool, films: bool) -> Vec<menu::Entry> {
+    use menu::Entry::{Header, Item, Rich, Separator};
+    let item = |id, glyph, label: &str, danger| Item {
+        id,
+        glyph,
+        label: label.into(),
+        danger,
+    };
+    let mark = |id, label: &str, checked| Rich {
+        id,
+        glyph: '\0',
+        picture: None,
+        label: label.into(),
+        checked,
+        enabled: true,
+    };
+    let Some(s) = slides else {
+        let mut v = vec![
+            item(MI_COPY, '\u{E8C8}', "Copy\tCtrl+C", false),
+            item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
+            item(MI_SHOW, '\u{E838}', "Show in Files", false),
+            item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false),
+            Separator,
+        ];
+        if film {
+            v.push(item(MI_PLAY, '\u{E768}', "Play\tEnter", false));
+        } else {
+            v.push(item(MI_EDIT, '\u{E70F}', "Edit\tE", false));
+            v.push(item(MI_PRINT, '\u{E749}', "Print…\tCtrl+P", false));
+        }
+        v.push(item(MI_SLIDES, '\u{E786}', "Slideshow", false));
+        if !film {
+            v.push(item(MI_WALLPAPER, '\u{E771}', "Set as wallpaper", false));
+        }
+        v.extend([
+            item(MI_PROPERTIES, '\u{E946}', "Properties\tAlt+Enter", false),
+            mark(MI_FILMS, "Show the folder's films", films),
+            Separator,
+            item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
+        ]);
+        return v;
+    };
+    let mut v = vec![
+        match s.paused {
+            true => item(MI_PAUSE, '\u{E768}', "Play", false),
+            false => item(MI_PAUSE, '\u{E769}', "Pause", false),
+        },
+        item(MI_NEXT, '\u{E72A}', "Next\tRight", false),
+        item(MI_BACK, '\u{E72B}', "Back\tLeft", false),
+        Separator,
+        mark(MI_SHUFFLE, "Shuffle", s.shuffle),
+        mark(MI_LOOP, "Loop", s.looping),
+        Separator,
+        Header("Slideshow speed".into()),
+    ];
+    for (i, (name, _)) in slides::SPEEDS.iter().enumerate() {
+        v.push(mark(MI_SPEED + i, name, s.speed == i));
+    }
+    v.push(Separator);
+    v.push(item(MI_END, '\u{E711}', "Exit slideshow\tEsc", false));
+    v
+}
+
 fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
     let class = WindowClass::register(MENU_CLASS)?;
     let mailbox: menu::Mailbox = Default::default();
@@ -1293,7 +1475,9 @@ fn run(args: &[String], quick: bool) -> crow_win32::Result<()> {
         height_dips: 720.0,
         no_redirection_bitmap: false,
     };
+    let kept = crow_config::photos::Photos::load();
     let mut model = Model::new()?;
+    model.films = kept.films;
     model.smooth = crow_win32::access::animations();
     model.screen = crow_win32::monitor::all()
         .iter()
@@ -1307,9 +1491,9 @@ fn run(args: &[String], quick: bool) -> crow_win32::Result<()> {
     // What is not on a drive of the PC's own is read when the window is there.
     let mut unread = None;
     match asked.iter().all(|p| model::near(p)) {
-        true => model.show_listing(model::listing(&asked)),
+        true => model.show_listing(model::listing(&asked, model.films)),
         false => {
-            model.show_listing(model::at_once(&asked));
+            model.show_listing(model::at_once(&asked, model.films));
             unread = Some(asked);
         }
     }
@@ -1325,7 +1509,8 @@ fn run(args: &[String], quick: bool) -> crow_win32::Result<()> {
         dragging: false,
         placement: None,
         pointer: (0.0, 0.0),
-        slides: false,
+        slides: slides::Slides::from(&kept),
+        kept,
         quick,
         detailed: None,
         stamp: None,
@@ -1349,9 +1534,20 @@ fn snapshot(out: &str, path: &Path) -> crow_win32::Result<()> {
     let d = var("CROWSHELL_SNAPSHOT_DPI")
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
+    // The menu by itself: `picture`, or the slideshow's.
+    if let Some(which) = var("CROWSHELL_SNAPSHOT_MENU") {
+        let mut s = slides::Slides::default();
+        (s.shuffle, s.speed) = (true, 2);
+        let slides = (which == "slides").then_some(&s);
+        let film = which == "film";
+        crow_ui::menu::snapshot_of(out, menu_entries(slides, film, film), None)?;
+        println!("photos menu snapshot {out}");
+        return Ok(());
+    }
     let size = crow_ui::snapshot_size(SNAPSHOT_SIZE);
     let mut m = Model::new()?;
     (m.smooth, m.opaque) = (false, true);
+    m.films = var("CROWSHELL_SNAPSHOT_FILMS").is_some();
     m.dpr = d as f32 / 96.0;
     m.open(path);
     m.settle(size);

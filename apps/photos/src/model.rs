@@ -43,14 +43,22 @@ pub const PATTERNS: &str = "*.png;*.jpg;*.jpeg;*.jpe;*.jfif;*.gif;*.bmp;*.dib;*.
      *.webp;*.ico;*.heic;*.heif;*.avif;*.jxr;*.wdp;*.dds;*.jxl;*.cr2;*.cr3;*.nef;*.arw;*.dng;\
      *.orf;*.rw2";
 
-/// A folder's pictures, by name.
-pub fn pictures_in(dir: &Path) -> Vec<PathBuf> {
+/// Films, shown among the pictures when the user wants them (`Model::films`), as Windows 10
+/// and 11's Photos has them; they play in the program that plays them.
+const FILMS: &[&str] = &[
+    "mp4", "m4v", "mov", "wmv", "avi", "mkv", "webm", "3gp", "mpg", "mpeg", "m2ts", "mts", "asf",
+];
+/// The size of the play button over a film.
+const PLAY: f32 = 76.0;
+
+/// A folder's pictures (and films, with `films`), by name.
+pub fn pictures_in(dir: &Path, films: bool) -> Vec<PathBuf> {
     let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
         .map(|it| {
             it.flatten()
                 .map(|e| (e.file_type().is_ok_and(|t| t.is_file()), e.path()))
                 // A link to a picture is one too.
-                .filter(|(file, p)| is_picture(p) && (*file || p.is_file()))
+                .filter(|(file, p)| shown(p, films) && (*file || p.is_file()))
                 .map(|(_, p)| (name_of(&p).to_lowercase(), p))
                 .collect()
         })
@@ -71,12 +79,12 @@ pub struct Listing {
 /// Reads what opening these shows: one with all there are in its folder (for a folder, its
 /// first picture), or only these (of folders, what is in them). Reads the disk: what is not on
 /// a drive of the PC's own is read on a thread.
-pub fn listing(paths: &[PathBuf]) -> Listing {
+pub fn listing(paths: &[PathBuf], films: bool) -> Listing {
     let [path] = paths else {
         let pics = paths
             .iter()
             .flat_map(|p| match p.is_dir() {
-                true => pictures_in(p),
+                true => pictures_in(p, films),
                 false => vec![p.clone()],
             })
             .collect();
@@ -92,7 +100,7 @@ pub fn listing(paths: &[PathBuf]) -> Listing {
         path.parent().filter(|d| !d.as_os_str().is_empty())
     };
     let dir = dir.unwrap_or(Path::new("."));
-    let mut pics = pictures_in(dir);
+    let mut pics = pictures_in(dir, films);
     let mut index = 0;
     if path.is_file() {
         let want = name_of(path).to_lowercase();
@@ -111,10 +119,10 @@ pub fn listing(paths: &[PathBuf]) -> Listing {
 
 /// What can be shown of these before anything is read: the pictures among them, by their
 /// names.
-pub fn at_once(paths: &[PathBuf]) -> Listing {
+pub fn at_once(paths: &[PathBuf], films: bool) -> Listing {
     Listing {
         folder: None,
-        pics: paths.iter().filter(|p| is_picture(p)).cloned().collect(),
+        pics: paths.iter().filter(|p| shown(p, films)).cloned().collect(),
         index: 0,
     }
 }
@@ -129,6 +137,17 @@ pub fn is_picture(p: &Path) -> bool {
     p.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .is_some_and(|e| EXTENSIONS.contains(&e.as_str()))
+}
+
+pub fn is_film(p: &Path) -> bool {
+    p.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .is_some_and(|e| FILMS.contains(&e.as_str()))
+}
+
+/// Whether a file is among those shown.
+fn shown(p: &Path, films: bool) -> bool {
+    is_picture(p) || (films && is_film(p))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -148,6 +167,8 @@ pub enum Hit {
     Prev,
     Next,
     Thumb(usize),
+    /// The button over a film.
+    Play,
     Stage,
 }
 
@@ -247,6 +268,8 @@ pub struct Model {
     held: Option<Listing>,
     /// Motion is on (Windows' "Animation effects").
     pub smooth: bool,
+    /// The folder's films are shown too.
+    pub films: bool,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -300,12 +323,13 @@ impl Model {
             editing: false,
             held: None,
             smooth: true,
+            films: false,
         })
     }
 
     /// The pictures of `path`'s folder with `path` open; for a folder, its first picture.
     pub fn open(&mut self, path: &Path) {
-        self.show_listing(listing(&[path.to_path_buf()]));
+        self.show_listing(listing(&[path.to_path_buf()], self.films));
     }
 
     /// Shows what was read of what was opened.
@@ -372,6 +396,11 @@ impl Model {
 
     pub fn current(&self) -> Option<&PathBuf> {
         self.pics.get(self.index)
+    }
+
+    /// A film is open.
+    pub fn film(&self) -> bool {
+        self.current().is_some_and(|p| is_film(p))
     }
 
     fn slot(&self) -> Option<&Slot> {
@@ -978,7 +1007,19 @@ impl Model {
                 return Some(h);
             }
         }
+        if self.play_rect(&l).is_some_and(|r| r.contains(x, y)) {
+            return Some(Hit::Play);
+        }
         l.stage.contains(x, y).then_some(Hit::Stage)
+    }
+
+    /// The play button over a film, when there is a picture of it.
+    fn play_rect(&self, l: &Layout) -> Option<Rect> {
+        if self.editing || !self.film() || self.slot().is_none() {
+            return None;
+        }
+        let (cx, cy) = (l.stage.x + l.stage.w / 2.0, l.stage.y + l.stage.h / 2.0);
+        Some(Rect::new(cx - PLAY / 2.0, cy - PLAY / 2.0, PLAY, PLAY))
     }
 
     // --- drawing ----------------------------------------------------------------------------
@@ -1047,7 +1088,33 @@ impl Model {
                 c.photo(image, r, 1.0 - (1.0 - t).powi(2), shown >= 5.0);
             }
         });
-        let message = if let Some(e) = self.current().and_then(|p| self.failed.get(p)) {
+        if let Some(r) = self.play_rect(l) {
+            let hover = self.hover == Some(Hit::Play);
+            let a = if hover { 0.78 } else { 0.55 };
+            c.fill_round_rect(r, PLAY / 2.0, Color::rgba(0, 0, 0, a));
+            c.stroke_round_rect(
+                r.inset(1.0, 1.0),
+                PLAY / 2.0,
+                Color::rgba(255, 255, 255, 0.7),
+                2.0,
+            );
+            // The triangle looks centered a little to the right.
+            c.text(
+                &utf16("\u{E768}"),
+                &self.glyph_big,
+                r.offset(3.0, 0.0),
+                TEXT,
+            );
+        }
+        let failed = self.current().and_then(|p| Some((p, self.failed.get(p)?)));
+        let name = failed.map(|(p, _)| name_of(p)).unwrap_or_default();
+        let message = if failed.is_some_and(|(p, _)| is_film(p)) {
+            (
+                "\u{E714}",
+                name.as_str(),
+                "Windows has no picture of this film. Enter or a double-click plays it.",
+            )
+        } else if let Some((_, e)) = failed {
             ("\u{E7BA}", "This picture can't be opened", e.as_str())
         } else if self.pics.is_empty() {
             (
@@ -1192,6 +1259,16 @@ impl Model {
                 } else if !hover {
                     c.fill_round_rect(r, 8.0, Color::rgba(0, 0, 0, 0.35));
                 }
+                if is_film(&self.pics[i]) {
+                    let b = Rect::new(r.x + 4.0, r.bottom() - 22.0, 18.0, 18.0);
+                    c.fill_round_rect(b, 9.0, Color::rgba(0, 0, 0, 0.6));
+                    c.text(
+                        &utf16("\u{E768}"),
+                        &self.glyph_small,
+                        b.offset(1.0, 0.0),
+                        TEXT,
+                    );
+                }
             }
         });
     }
@@ -1206,7 +1283,8 @@ impl Model {
         c.stroke_round_rect(r.inset(0.5, 0.5), 10.0, wt::BORDER, 1.0);
         let Some(p) = self.current() else { return };
         let mut rows: Vec<(&str, String)> = vec![("Name", name_of(p))];
-        if let Some((pw, ph)) = self.pic() {
+        // Of a film, that is the size of its picture.
+        if let Some((pw, ph)) = self.pic().filter(|_| !self.film()) {
             let mp = f64::from(pw) * f64::from(ph) / 1e6;
             let mut text = format!("{pw} \u{D7} {ph}");
             if mp >= 1.0 {
@@ -1273,7 +1351,7 @@ mod tests {
         assert_eq!(m.current(), Some(&PathBuf::from("d/c.png")));
         // The folder can't be read: what is known stays.
         assert!(!m.listed(Vec::new()));
-        m.show_listing(listing(&pics(&["x.png", "y.png"])));
+        m.show_listing(listing(&pics(&["x.png", "y.png"]), false));
         assert!(!m.listed(pics(&["x.png"])));
     }
 
@@ -1286,7 +1364,7 @@ mod tests {
         let pics = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
         let _com = crow_win32::com::init_sta();
         let mut m = Model::new().unwrap();
-        m.show_listing(at_once(&pics(&["d/b.png"])));
+        m.show_listing(at_once(&pics(&["d/b.png"]), false));
         m.editing = true;
         let folder = Listing {
             folder: Some("d".into()),
@@ -1312,7 +1390,7 @@ mod tests {
         ];
         assert!(!near(&far[0]) && !near(Path::new("x.png")));
         let t = Instant::now();
-        let l = at_once(&far);
+        let l = at_once(&far, false);
         assert!(t.elapsed().as_millis() < 500);
         assert_eq!((l.folder, l.pics, l.index), (None, vec![far[0].clone()], 0));
         let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -1325,5 +1403,35 @@ mod tests {
         assert!(is_picture(Path::new("x.heic")));
         assert!(!is_picture(Path::new("notes.txt")));
         assert!(!is_picture(Path::new("png")));
+    }
+
+    #[test]
+    fn films_only_when_wanted() {
+        let dir = std::env::temp_dir().join(format!("crow-films-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["b.jpg", "a.MP4", "c.png", "d.txt", "e.mov"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let names = |films| {
+            let l = listing(&[dir.join("c.png")], films);
+            (
+                l.pics.iter().map(|p| name_of(p)).collect::<Vec<_>>(),
+                l.index,
+            )
+        };
+        assert_eq!(names(false), (vec!["b.jpg".into(), "c.png".into()], 1));
+        let all = ["a.MP4", "b.jpg", "c.png", "e.mov"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(names(true), (all, 2));
+        assert!(is_film(Path::new("x/Clip.M4V")) && !is_film(Path::new("a.jpg")));
+        let _com = crow_win32::com::init_sta();
+        let mut m = Model::new().unwrap();
+        m.show_listing(at_once(&[dir.join("e.mov")], true));
+        assert!(m.film());
+        let size = (1000.0, 700.0);
+        // No picture of it: nothing to click on but the stage, which plays it twice clicked.
+        assert_eq!(m.hit(size, 500.0, 380.0), Some(Hit::Stage));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

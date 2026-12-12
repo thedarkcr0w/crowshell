@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crow_render::{AnimationFrame, Photo, Renderer};
+use crow_render::{AnimationFrame, Photo, Pixels, Renderer};
 use crow_win32::shell::Bgra;
 use crow_win32::{Win, files};
 
@@ -193,6 +193,23 @@ fn unreadable(path: &std::path::Path) -> &'static str {
 
 pub fn decode(r: &Renderer, job: &Job) -> Result<Decoded, String> {
     let path = job.path.to_string_lossy();
+    // Of a film, the picture Windows makes of it.
+    if crate::model::is_film(&job.path) {
+        let px = job.max.0.max(job.max.1).min(1920);
+        let b = files::picture_in(&path, px).ok_or("Windows has no picture of this film")?;
+        let full = (b.width, b.height);
+        let pixels = Pixels {
+            width: b.width,
+            height: b.height,
+            data: b.data,
+        };
+        let photo = Photo { pixels, full };
+        return Ok(Decoded {
+            photo,
+            frames: Vec::new(),
+            pages: 1,
+        });
+    }
     let photo = r
         .decode_page(&path, job.page, job.max, job.turns)
         .map_err(|e| match e.code().0 as u32 {
