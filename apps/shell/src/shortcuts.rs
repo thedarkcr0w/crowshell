@@ -38,7 +38,7 @@ const HOOKS: i32 = 3100;
 const SHIFT: i32 = 256;
 /// Their keys; those of a window that is moved are left out, since none of an
 /// administrator's may be.
-const KEYS: &[u8] = b"EIANXVQSRDMUPKBTGWC0123456789\x09\xBE\xBA\x13\xBB\xBD\x6B\x6D";
+const KEYS: &[u8] = b"EIANXVQSRDMUPKBTGWCF0123456789\x09\xBE\xBA\x13\xBB\xBD\x6B\x6D";
 const SHIFT_KEYS: &[u8] = b"STRMVC\x09";
 /// VK_VOLUME_MUTE, _DOWN, _UP, by themselves.
 const VOLUME_KEYS: std::ops::RangeInclusive<i32> = 0xAD..=0xAF;

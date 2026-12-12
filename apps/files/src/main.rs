@@ -63,6 +63,7 @@
 //! ```text
 //! crowshell-files --desktop                  # the desktop (one per session)
 //! crowshell-files [folder]                   # open the window
+//! crowshell-files --search [folder]          # with the filter field to type in (Win+F)
 //! crowshell-files --snapshot out.png [folder] # render offscreen to a PNG and exit
 //! ```
 //!
@@ -7765,6 +7766,7 @@ fn main() -> ExitCode {
             std::process::exit(crow_win32::elevated::code_of(&done) as i32);
         }
         // A folder with something in it selected.
+        Some("--search") => run_searching(start_folder(args.get(1))),
         Some("--select") => {
             let item = args.get(1).map(PathBuf::from);
             let dir = item.as_deref().and_then(Path::parent);
@@ -7984,6 +7986,15 @@ fn run(start: PathBuf, select: Option<PathBuf>) -> crow_win32::Result<()> {
     if let Some(item) = select {
         model.select_path(&item);
     }
+    show(CLASS, model, (1120.0, 700.0))
+}
+
+/// A window whose filter field has the keyboard (Win+F, as in Windows 7): what is typed
+/// filters the folder, Enter looks in every folder below it too.
+fn run_searching(start: PathBuf) -> crow_win32::Result<()> {
+    WINDOW.store(true, Relaxed);
+    let mut model = Model::new(start)?;
+    model.begin_search();
     show(CLASS, model, (1120.0, 700.0))
 }
 

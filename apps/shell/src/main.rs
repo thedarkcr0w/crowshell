@@ -5045,6 +5045,9 @@ impl WindowHandler for App {
                     Some(Action::Launcher) => self.toggle_start(win),
                     Some(Action::Search) => self.toggle_launcher(win),
                     Some(Action::Files) => companion("crowshell-files.exe", "explorer.exe"),
+                    Some(Action::FindFiles) => {
+                        companion("crowshell-files.exe --search", "explorer.exe");
+                    }
                     Some(Action::Settings) => companion("crowshell-settings.exe", "ms-settings:"),
                     Some(Action::Tasks) => companion("crowshell-tasks.exe", "taskmgr.exe"),
                     Some(Action::QuickSettings) => self.toggle_quick(win),
