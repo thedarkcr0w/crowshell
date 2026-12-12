@@ -165,10 +165,38 @@ impl App {
         win.invalidate();
     }
 
-    /// Enter in the path bar.
+    /// Enter in the path bar. Where it leads is found out on a thread when that means asking
+    /// a network share or a drive that may keep one waiting (20 s for a share that is gone).
     pub(crate) fn go_to_typed(&mut self, win: Win, text: &str) {
         let here = self.model.cwd.clone();
-        let done = match goto::resolve(text, &here) {
+        if !goto::is_far(text, &here) {
+            return self.went(win, text, goto::resolve(text, &here));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = text.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("files-goto".into())
+            .spawn(move || {
+                let _com = crow_win32::com::init_sta();
+                let to = goto::resolve(&t, &here);
+                if tx.send((t, to)).is_ok() {
+                    win.post(crate::GOTO_READY, 0, 0);
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.going = Some(rx);
+                self.model.note = Some(("Looking for it…".into(), false));
+            }
+            Err(e) => self.model.note = Some((format!("Can't look for it: {e}"), true)),
+        }
+        win.invalidate();
+    }
+
+    /// Goes where what was typed leads.
+    pub(crate) fn went(&mut self, win: Win, text: &str, to: Option<goto::To>) {
+        let here = self.model.cwd.clone();
+        let done = match to {
             None => {
                 let t = text.trim().trim_matches('"');
                 if t.is_empty() {

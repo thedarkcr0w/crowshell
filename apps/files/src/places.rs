@@ -1,5 +1,7 @@
 //! The Recycle Bin and Recent. Windows' shell is asked for them, and takes its time the first
-//! time (Recent: almost two seconds for 300 shortcuts): they are read on a thread.
+//! time (Recent: almost two seconds for 300 shortcuts): they are read on a thread. So are
+//! folders that are not on a drive of the PC's own: a big one on a NAS takes seconds, a drive
+//! that sleeps takes seconds to wake, and of a share that is gone Windows says nothing for 20 s.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +29,8 @@ pub struct Found {
     bytes: Option<u64>,
     /// In Recent: the shortcut behind each entry.
     links: HashMap<PathBuf, PathBuf>,
+    /// Of a folder far away: what hears of its changes, started where it was read.
+    watch: Option<files::Watch>,
 }
 
 type Read = std::io::Result<Found>;
@@ -41,6 +45,8 @@ pub struct Reading {
     rx: Option<Receiver<Read>>,
     /// One came back to it, from here.
     back_from: Option<PathBuf>,
+    /// What hears of a far folder's changes, for the window to keep.
+    pub watch: Option<files::Watch>,
 }
 
 impl Reading {
@@ -73,21 +79,37 @@ pub fn is_one(p: &Path) -> bool {
     is_recycle_bin(p) || is_recent(p)
 }
 
+/// Whether a folder is not on a drive of the PC's own (a network share, a stick, a drive
+/// letter of a share): it is read on a thread.
+pub fn is_far(p: &Path) -> bool {
+    !files::is_on_fixed_drive(&p.to_string_lossy())
+}
+
 impl Model {
     /// One of them is opened.
     pub(crate) fn open_place(&mut self, dir: &Path) -> std::io::Result<Vec<Entry>> {
         if !WINDOW.load(Relaxed) {
             // Nobody is there to wait for it.
-            return read(dir).map(|f| self.know(f));
+            return read(dir, self.show_hidden, None).map(|f| self.know(f));
         }
         self.place = Reading::opened();
         Ok(Vec::new())
     }
 
+    /// Whether the folder `p` is read on a thread, as a place: one far away that is no place
+    /// of the shell's, no archive and not the desktop.
+    pub(crate) fn reads_far(&self, p: &Path) -> bool {
+        !self.desktop
+            && !crate::is_virtual(p)
+            && crate::archive::split(p).is_none()
+            && !crate::pc::is_server(p)
+            && is_far(p)
+    }
+
     /// The one shown is to be read again; `None` when that is done by a thread.
     pub(crate) fn read_place_again(&mut self) -> Option<std::io::Result<Vec<Entry>>> {
         if !WINDOW.load(Relaxed) {
-            return Some(read(&self.cwd).map(|f| self.know(f)));
+            return Some(read(&self.cwd, self.show_hidden, None).map(|f| self.know(f)));
         }
         self.place.wanted = true;
         None
@@ -102,6 +124,7 @@ impl Model {
     }
 
     fn know(&mut self, f: Found) -> Vec<Entry> {
+        self.place.watch = f.watch;
         self.recycled_from = f.from;
         self.recycle_bytes = f.bytes;
         self.recent_links = f.links;
@@ -128,6 +151,8 @@ impl Model {
                 self.relist(Ok(entries));
             }
             Err(e) if new => self.error = Some(format!("Can't open this folder: {e}")),
+            // A folder far away was deleted while it was shown.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.gone = true,
             // What was read before stays.
             Err(e) => eprintln!("not read again: {e}"),
         }
@@ -141,18 +166,21 @@ impl App {
     /// The place that is to be shown is read on a thread. One at a time: what changed while
     /// it was read is read after that.
     pub(crate) fn read_place(&mut self, win: Win) {
+        // A far folder's changes are heard of by what is started where it is read.
+        let unheard = self.watching != self.model.cwd || self.watch.is_none();
         let m = &mut self.model;
         if !m.place.wanted || m.place.rx.is_some() {
             return;
         }
         m.place.wanted = false;
         let (tx, rx) = channel();
-        let dir = m.cwd.clone();
+        let (dir, hidden) = (m.cwd.clone(), m.show_hidden);
+        let watch = (unheard && !is_one(&dir)).then_some(win);
         let spawned = std::thread::Builder::new()
             .name("files-place".into())
             .spawn(move || {
                 let _com = crow_win32::com::init_sta();
-                if tx.send(read(&dir)).is_ok() {
+                if tx.send(read(&dir, hidden, watch)).is_ok() {
                     win.post(PLACE_READY, 0, 0);
                 }
             });
@@ -162,17 +190,36 @@ impl App {
         if m.place.new
             && let Ok(read) = rx.recv_timeout(PATIENCE)
         {
-            return m.heard(read);
+            m.heard(read);
+            return self.keep_place_watch();
         }
         m.place.rx = Some(rx);
     }
+
+    /// What hears of a far folder's changes was started where it was read: it is kept.
+    pub(crate) fn keep_place_watch(&mut self) {
+        if let Some(w) = self.model.place.watch.take() {
+            self.watch = Some(w);
+            self.watching = self.model.cwd.clone();
+        }
+    }
 }
 
-fn read(dir: &Path) -> Read {
-    match is_recycle_bin(dir) {
-        true => recycle_bin(),
-        false => recent(),
+/// Reads a place, or a folder far away (`watch`: and has it heard of, by that window).
+fn read(dir: &Path, hidden: bool, watch: Option<Win>) -> Read {
+    if is_recycle_bin(dir) {
+        return recycle_bin();
     }
+    if is_recent(dir) {
+        return recent();
+    }
+    // Before it is read: what changes after that is heard of.
+    let watch = watch.and_then(|w| files::Watch::start(dir, w, crate::FOLDER_CHANGED).ok());
+    Ok(Found {
+        entries: crate::listing::read(dir, hidden)?,
+        watch,
+        ..Default::default()
+    })
 }
 
 /// The Recycle Bin: the original names, the deletion time as the date, and where things came
