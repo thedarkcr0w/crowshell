@@ -882,6 +882,7 @@ impl App {
         for (c, glyph, label) in [
             (Cmd::SplitRight, '\u{E745}', "Split to the right"),
             (Cmd::SplitDown, '\u{E744}', "Split down"),
+            (Cmd::SplitSame, '\u{E8C8}', "Duplicate pane"),
             (Cmd::Clear, '\u{E894}', "Clear everything"),
             (Cmd::Export, '\u{E74E}', "Save the text to a file"),
             (Cmd::ClosePane, '\u{E711}', "Close"),
@@ -915,10 +916,10 @@ impl App {
                 let what = self.same();
                 self.split(win, c == Cmd::SplitRight, what, here);
             }
-            Cmd::SplitOpen(i) => {
-                let pane = self.model.pane().and_then(|p| self.model.place_of(p.id));
-                let beside = pane.is_none_or(|r| r.w > r.h * 1.4);
-                self.split(win, beside, What::Profile(i), None);
+            Cmd::SplitOpen(i) => self.split(win, self.wider(), What::Profile(i), None),
+            Cmd::SplitSame => {
+                let what = self.same();
+                self.split(win, self.wider(), what, here);
             }
             Cmd::ClosePane => {
                 if let Some(id) = self.model.pane().map(|p| p.id) {
@@ -1078,6 +1079,13 @@ impl App {
             },
             None => What::Profile(self.model.usual()),
         }
+    }
+
+    /// Whether a new pane goes beside the active one rather than below it: where there is
+    /// more room.
+    fn wider(&self) -> bool {
+        let pane = self.model.pane().and_then(|p| self.model.place_of(p.id));
+        pane.is_none_or(|r| r.w > r.h * 1.4)
     }
 
     fn split(&mut self, win: Win, beside: bool, what: What, folder: Option<String>) {

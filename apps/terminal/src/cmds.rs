@@ -17,6 +17,8 @@ pub enum Cmd {
     CloseRight,
     SplitRight,
     SplitDown,
+    /// The same program beside or below, where there is more room.
+    SplitSame,
     /// A pane beside this one, of a profile.
     SplitOpen(usize),
     Focus(Side),
@@ -79,6 +81,7 @@ pub fn all(profiles: &[Profile]) -> Vec<(Cmd, String, String)> {
     add(Cmd::Duplicate, "Duplicate tab", "Ctrl+Shift+D");
     add(Cmd::SplitRight, "Split to the right", "Alt+Shift++");
     add(Cmd::SplitDown, "Split down", "Alt+Shift+-");
+    add(Cmd::SplitSame, "Duplicate pane", "Alt+Shift+D");
     for (i, p) in profiles.iter().enumerate().filter(|(_, p)| !p.hidden) {
         add(Cmd::SplitOpen(i), &format!("Split: {}", p.name), "");
     }
@@ -210,6 +213,7 @@ pub fn of_keys(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
         (false, true, true) => match vk {
             0xBB | 0x6B => Cmd::SplitRight,
             0xBD | 0x6D => Cmd::SplitDown,
+            0x44 => Cmd::SplitSame,
             _ => Cmd::Push(side()?),
         },
         (false, false, true) if vk == 0x0D => Cmd::Fullscreen,
