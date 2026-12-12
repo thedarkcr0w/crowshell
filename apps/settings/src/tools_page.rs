@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crow_win32::{Win, elevated, filesapp, shell};
 
-use crate::page::{Form, Group, Note, Row, Source, Typed, Worker, button};
+use crate::page::{Armed, Form, Group, Note, Row, Source, Typed, Worker, button};
 
 /// What a tool is.
 #[derive(Clone, Copy)]
@@ -142,16 +142,18 @@ pub struct ToolsPage {
     there: Vec<bool>,
     /// Explorer runs, for what opens only in its windows.
     explorer: bool,
+    /// Upgrading restarts the PC: it takes a second click.
+    armed: Armed,
 }
 
 /// Tool `i`'s row: what opens only with Explorer says so where Explorer doesn't run, and has
 /// no button that would start it. (Pure; unit tested.)
-fn row(i: usize, t: &Entry, explorer: bool, key: &Form<1>) -> Row {
+fn row(i: usize, t: &Entry, explorer: bool, key: &Form<1>, armed: &Armed) -> Row {
     if let Tool::Edition = t.tool {
         let field = key.field(0, "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX", KEY_BOX, 250.0);
         return Row::new(t.glyph, t.title, t.sub)
             .field(field)
-            .with(vec![button("Upgrade", i)]);
+            .with(vec![armed.button("Upgrade", i)]);
     }
     if t.tool.needs_explorer() && !explorer {
         let why = "Windows' Sync Center opens only with Explorer (Win+X, \"Bring Windows' \
@@ -173,19 +175,28 @@ impl ToolsPage {
             key: Form::default(),
             there: TOOLS.iter().map(|t| t.tool.there()).collect(),
             explorer: crow_win32::taskbar::primary().is_some(),
+            armed: Armed::default(),
         }
     }
 }
 
 impl ToolsPage {
+    fn typed_key(&self) -> Option<String> {
+        product_key(self.key.get(0))
+    }
+
+    fn ask_key(&mut self) -> Note {
+        self.key.focus = Some(0);
+        let m = "Type the key of the other edition, as XXXXX-XXXXX-XXXXX-XXXXX-XXXXX";
+        Some((m.into(), true))
+    }
+
     /// Hands the key typed to Windows, which upgrades and restarts when it is one of another
     /// edition. Without one, says where it goes.
     /// <https://learn.microsoft.com/en-us/windows/deployment/upgrade/windows-edition-upgrades>
     fn upgrade(&mut self) -> Note {
-        let Some(key) = product_key(self.key.get(0)) else {
-            self.key.focus = Some(0);
-            let m = "Type the key of the other edition, as XXXXX-XXXXX-XXXXX-XXXXX-XXXXX";
-            return Some((m.into(), true));
+        let Some(key) = self.typed_key() else {
+            return self.ask_key();
         };
         self.key.clear();
         let e = shell::windows_own(CHANGEPK, &format!("/ProductKey {key}")).err()?;
@@ -204,7 +215,7 @@ impl Source for ToolsPage {
                 .iter()
                 .enumerate()
                 .filter(|(i, t)| t.group == group && self.there[*i])
-                .map(|(i, t)| row(i, t, self.explorer, &self.key))
+                .map(|(i, t)| row(i, t, self.explorer, &self.key, &self.armed))
                 .collect::<Vec<_>>()
         };
         let mut out: Vec<Group> = GROUPS
@@ -228,7 +239,12 @@ impl Source for ToolsPage {
     fn typed(&mut self, c: char) -> Option<Note> {
         match self.key.typed(c) {
             Typed::Nothing => None,
-            Typed::Done => Some(self.upgrade()),
+            // Upgrading restarts the PC: the button asks for a second click.
+            Typed::Done if self.typed_key().is_some() => Some(Some((
+                "Click Upgrade to go on: Windows restarts".into(),
+                false,
+            ))),
+            Typed::Done => Some(self.ask_key()),
             _ => Some(None),
         }
     }
@@ -260,6 +276,10 @@ impl Source for ToolsPage {
                 None
             }
             Tool::Ours(exe, page) => crate::open_ours_with(exe, page),
+            Tool::Edition if self.typed_key().is_none() => self.ask_key(),
+            Tool::Edition if !self.armed.click(id, win) => {
+                Some(("Windows restarts to do it: click again".into(), false))
+            }
             Tool::Edition => self.upgrade(),
             Tool::Panel(f) => note(shell::control_panel(f)),
             Tool::Console(f) => note(shell::console(f)),
@@ -310,10 +330,10 @@ mod tests {
             .find(|(_, t)| matches!(t.tool, Tool::Program("mobsync.exe", _)))
             .unwrap();
         let key = Form::default();
-        let without = row(i, sync, false, &key);
+        let without = row(i, sync, false, &key, &Armed::default());
         assert!(without.buttons.is_empty());
         assert!(without.detail.contains("only with Explorer"));
-        assert_eq!(row(i, sync, true, &key).buttons.len(), 1);
+        assert_eq!(row(i, sync, true, &key, &Armed::default()).buttons.len(), 1);
         // Nothing else is touched.
         let others = TOOLS
             .iter()
@@ -321,7 +341,10 @@ mod tests {
             .filter(|(_, t)| !t.tool.needs_explorer());
         assert!(others.clone().count() == TOOLS.len() - 1);
         for (i, t) in others {
-            let (a, b) = (row(i, t, false, &key), row(i, t, true, &key));
+            let (a, b) = (
+                row(i, t, false, &key, &Armed::default()),
+                row(i, t, true, &key, &Armed::default()),
+            );
             assert_eq!(a.buttons.len(), b.buttons.len());
         }
     }
@@ -349,7 +372,7 @@ mod tests {
             .enumerate()
             .find(|(_, t)| matches!(t.tool, Tool::Edition))
             .unwrap();
-        let r = row(i, t, false, &Form::default());
+        let r = row(i, t, false, &Form::default(), &Armed::default());
         assert!(r.field.is_some() && r.buttons.len() == 1);
         // Nothing runs it without a key.
         assert!(
