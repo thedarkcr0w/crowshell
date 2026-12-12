@@ -307,6 +307,10 @@ struct Write {
     caret_on: bool,
     blink: u32,
     busy: bool,
+    /// A save is being written; and one asked for meanwhile, which waits for it (where it is
+    /// to be written, and whether what would be lost was asked about).
+    saving: bool,
+    again: Option<(PathBuf, bool)>,
     note: Option<(String, bool)>,
     done: (Sender<Done>, Receiver<Done>),
     thumb: Rect,
@@ -383,6 +387,8 @@ impl Write {
             caret_on: true,
             blink: 0,
             busy: false,
+            saving: false,
+            again: None,
             note: None,
             done: channel(),
             thumb: Rect::default(),
@@ -556,6 +562,12 @@ impl Write {
     }
 
     fn save_to(&mut self, cx: &mut Cx<'_>, path: PathBuf, sure: bool) {
+        // Two at once would both write the file, and the second would take the first for
+        // another program's change.
+        if self.saving {
+            self.again = Some((path, sure));
+            return;
+        }
         let same = self.path.as_deref() == Some(&path);
         let format = match file::is_text(&path) {
             false => Format::Rtf,
@@ -585,6 +597,7 @@ impl Write {
         let paras = self.paras();
         self.format = format;
         self.busy = true;
+        self.saving = true;
         // Another program's changes are not written over before that was said: that is looked
         // at where the file is written (a share that is gone keeps whoever looks waiting).
         let read = self.stamp.filter(|_| same);
@@ -643,6 +656,7 @@ impl Write {
                 Done::SaveTo(None) => self.then = None,
                 Done::Saved(path, version, Ok(stamp)) => {
                     self.busy = false;
+                    self.saving = false;
                     self.doc.saved(version);
                     // What was not kept is gone now, or another file has it.
                     self.lost.clear();
@@ -650,6 +664,11 @@ impl Write {
                     self.path = Some(path.clone());
                     self.remember(&path);
                     self.say(cx, "Saved", false);
+                    // Asked for again meanwhile: that one, and then what was to follow.
+                    if let Some((p, sure)) = self.again.take() {
+                        self.save_to(cx, p, sure);
+                        continue;
+                    }
                     // Not when more was written meanwhile.
                     if let Some(t) = self.then.take().filter(|_| !self.doc.dirty()) {
                         self.go_on(cx, t);
@@ -657,6 +676,8 @@ impl Write {
                 }
                 Done::Changed(now) => {
                     self.busy = false;
+                    self.saving = false;
+                    self.again = None;
                     self.stamp = Some(now);
                     self.then = None;
                     let text =
@@ -665,6 +686,8 @@ impl Write {
                 }
                 Done::Saved(_, _, Err(e)) => {
                     self.busy = false;
+                    self.saving = false;
+                    self.again = None;
                     self.then = None;
                     self.say(cx, format!("Not saved: {e}"), true);
                 }
@@ -2711,6 +2734,34 @@ mod tests {
             }
             assert_eq!(d.app.shown.ready(&p), Some(true));
         });
+    }
+
+    /// Saved again before the first was written (a file of pictures takes seconds): both are
+    /// written, one after the other, and the second is not taken for another program's.
+    #[test]
+    fn saving_twice_at_once() {
+        let dir = std::env::temp_dir().join(format!("crow-write-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("b.txt");
+        std::fs::write(&p, "one").unwrap();
+        with(|d| {
+            d.tell(Ev::Dropped(vec![p.clone()]));
+            d.tell(Ev::Ready);
+            d.type_text("a");
+            ctrl(d, b'S'.into());
+            d.type_text("b");
+            ctrl(d, b'S'.into());
+            d.tell(Ev::Ready);
+            d.tell(Ev::Ready);
+            assert!(
+                d.app.note.as_ref().is_some_and(|n| !n.1),
+                "{:?}",
+                d.app.note
+            );
+            assert!(!d.app.doc.dirty());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "abone");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
