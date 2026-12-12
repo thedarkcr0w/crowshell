@@ -1281,7 +1281,8 @@ impl Model {
         self.reload();
         self.marked.clear();
         self.select_path(path);
-        if self.selected.is_none() && !self.query.is_empty() {
+        // (Far away, when it is read: `places`.)
+        if self.selected.is_none() && self.place.select.is_none() && !self.query.is_empty() {
             self.query.clear();
             self.refresh_view();
             self.select_path(path);
@@ -1408,6 +1409,11 @@ impl Model {
     fn select_path(&mut self, path: &Path) {
         self.selected = self.view.iter().position(|&i| self.entries[i].path == path);
         self.into_view = true;
+        // A folder far away is read again on a thread: what was just renamed or made in it is
+        // selected once that is done.
+        if self.selected.is_none() && self.place.is_read() {
+            self.place.select = Some(path.to_path_buf());
+        }
     }
 
     /// Opens `dir` and selects `path` in it (from the disk usage view).

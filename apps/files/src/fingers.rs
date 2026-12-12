@@ -375,6 +375,45 @@ fn a_share_that_is_gone_is_looked_for_on_a_thread() {
     h.end();
 }
 
+/// A folder read on a thread (a share, a stick; here the same folder by its long name, which
+/// is not on a drive letter): what was renamed or made in it is selected once it is read
+/// again, as where it is read at once, so that the box to name the new folder in is seen.
+#[test]
+fn what_is_renamed_or_made_far_away_is_selected() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    crate::places::THREADS.with(|t| t.set(true));
+    let h = Hands::new("farsel", &["a.txt", "b.txt"]);
+    let far = PathBuf::from(format!(r"\\?\{}", h.dir.display()));
+    h.look(move |app, win| {
+        assert!(app.model.reads_far(&far));
+        app.model.open_dir(far, false);
+        // (Painting reads what is wanted; this window is never painted.)
+        app.read_place(win);
+    });
+    h.until(|app| !app.model.place.is_new() && app.model.view.len() == 2);
+    h.click(row(0));
+    h.key(0x71); // F2
+    h.text("c");
+    h.key(VK_RETURN.0);
+    h.look(|app, win| app.read_place(win));
+    h.until(|app| app.model.entries.iter().any(|e| e.name == "c.txt"));
+    h.look(|app, _| assert_eq!(chosen(app), ["c.txt"]));
+    // Ctrl+Shift+N: the new folder is selected, its name being typed.
+    h.step(Step::Hold(VK_CONTROL.0, true));
+    h.step(Step::Hold(VK_SHIFT.0, true));
+    h.key(b'N' as u16);
+    h.step(Step::Hold(VK_SHIFT.0, false));
+    h.step(Step::Hold(VK_CONTROL.0, false));
+    h.look(|app, win| app.read_place(win));
+    h.until(|app| app.model.entries.len() == 3);
+    h.look(|app, _| {
+        assert_eq!(chosen(app), ["New folder"]);
+        assert!(app.model.rename.is_some());
+    });
+    h.key(VK_ESCAPE.0);
+    h.end();
+}
+
 #[test]
 fn a_box_with_the_mouse() {
     let _com = crow_win32::com::init_ole().unwrap();
