@@ -3630,7 +3630,7 @@ struct App {
     /// The folder that is being read again on a thread, with its hidden items or without.
     fresh: Option<(PathBuf, bool, std::sync::mpsc::Receiver<fresh::Fresh>)>,
     /// Where what was typed leads, being found out on a thread: what was typed, and where.
-    going: Option<std::sync::mpsc::Receiver<(String, Option<goto::To>)>>,
+    going: Option<std::sync::mpsc::Receiver<(String, PathBuf, Option<goto::To>)>>,
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     /// What the open context menu is about: an entry, or `None` for the folder itself.
     menu_target: Option<PathBuf>,
@@ -6427,9 +6427,14 @@ impl WindowHandler for App {
                 Some(0)
             }
             GOTO_READY => {
-                if let Some((text, to)) = self.going.as_ref().and_then(|r| r.try_recv().ok()) {
+                if let Some((text, from, to)) = self.going.as_ref().and_then(|r| r.try_recv().ok())
+                {
                     self.going = None;
-                    self.went(win, &text, to);
+                    // Going elsewhere meanwhile ended what was asked, as in Explorer: the
+                    // window is not taken back, nor is a program run in another folder.
+                    if from == self.model.cwd {
+                        self.went(win, &text, to);
+                    }
                 }
                 Some(0)
             }
