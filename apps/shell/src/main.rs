@@ -3873,6 +3873,7 @@ impl App {
             self.tick(win);
         }
         self.numbers_back(win);
+        self.marks_back(win);
     }
 
     /// Starts or stops the seconds.
