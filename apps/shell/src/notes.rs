@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crow_render::{Align, Canvas, Color, Image, Pixels, Rect, Renderer, TextStyle};
 use crow_theme::*;
@@ -105,11 +105,16 @@ pub struct Found {
     done: Option<(u32, Result<(), String>)>,
 }
 
+/// How long an app is given to answer a click on its notification. Its activator may hang
+/// (a program that is stuck, a server that never answers): then the card says so, and its
+/// buttons can be clicked again; the worker that waits for it is left to itself.
+pub const TELL_LIMIT: Duration = Duration::from_secs(15);
+
 /// What a card says of a click on it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Said {
-    /// The app is being told.
-    Busy,
+    /// The app is being told, since then.
+    Busy(Instant),
     Failed(String),
     /// Put off until then.
     Later(Vec<u16>),
@@ -570,6 +575,34 @@ impl Notes {
         self.relayout(r, w);
     }
 
+    /// Cards whose app has not answered within [`TELL_LIMIT`] say that it didn't, and their
+    /// buttons work again. Whether one did.
+    pub fn unanswered(&mut self, now: Instant, r: &Renderer, w: f32) -> bool {
+        let late: Vec<u32> = (self.said.iter())
+            .filter(|(_, s)| matches!(s, Said::Busy(t) if now.saturating_duration_since(*t) >= TELL_LIMIT))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &late {
+            self.said
+                .insert(*id, Said::Failed("it did not answer".into()));
+            self.failed = Some(*id);
+        }
+        if !late.is_empty() {
+            self.relayout(r, w);
+        }
+        !late.is_empty()
+    }
+
+    /// How long until the next card that is telling its app runs out of time.
+    pub fn tell_due(&self, now: Instant) -> Option<Duration> {
+        (self.said.values())
+            .filter_map(|s| match s {
+                Said::Busy(t) => Some(TELL_LIMIT.saturating_sub(now.saturating_duration_since(*t))),
+                _ => None,
+            })
+            .min()
+    }
+
     /// A notification whose app could not be told, since this was last asked.
     pub fn failed_lately(&mut self) -> Option<u32> {
         self.failed.take()
@@ -608,7 +641,7 @@ impl Notes {
             &note.app
         };
         let said = self.said.get(&note.id).map(|s| match s {
-            Said::Busy => (utf16(&format!("Telling {app_name}\u{2026}")), MUTED),
+            Said::Busy(_) => (utf16(&format!("Telling {app_name}\u{2026}")), MUTED),
             Said::Failed(e) => {
                 let e = e.trim().trim_end_matches('.');
                 (utf16(&format!("{app_name} could not be told: {e}")), RED)
@@ -737,7 +770,7 @@ impl Notes {
 
     /// The app of notification `id` is being told of a click.
     pub fn is_busy(&self, id: u32) -> bool {
-        self.said.get(&id) == Some(&Said::Busy)
+        matches!(self.said.get(&id), Some(Said::Busy(_)))
     }
 
     /// A box is typed in.
@@ -1107,7 +1140,7 @@ impl Notes {
             c.text(&i.body, &self.body, at, TEXT.with_alpha(0.8));
         }
         let parts = i.parts(r);
-        let busy = self.said.get(&id) == Some(&Said::Busy);
+        let busy = self.is_busy(id);
         let button = |c: &mut Canvas<'_>, k: usize, b: Rect| {
             let hover = self.hover == Some(Hit::Button(id, k)) && !busy;
             c.fill_round_rect(b, 8.0, if hover { CARD_PRESSED } else { CARD_HOVER });
@@ -1424,6 +1457,36 @@ mod tests {
         assert_eq!(n.act(5, Some(0)).unwrap().inputs[0].1, "On my way 🐦");
         n.blur();
         assert!(!n.typing() && !n.char('x', None));
+    }
+
+    #[test]
+    fn an_app_that_does_not_answer_is_given_up_on() {
+        let r = Renderer::new().unwrap();
+        let mut n = Notes::new(&r).unwrap();
+        n.demo(&r, 330.0);
+        let h = n.card_height(5).unwrap();
+        let t = Instant::now();
+        n.say(5, Some(Said::Busy(t)), &r, 330.0);
+        assert!(n.is_busy(5));
+        assert_eq!(n.tell_due(t), Some(TELL_LIMIT));
+        let soon = t + Duration::from_secs(1);
+        assert!(!n.unanswered(soon, &r, 330.0) && n.is_busy(5));
+        assert_eq!(n.tell_due(soon), Some(TELL_LIMIT - Duration::from_secs(1)));
+        // Its activator hangs: the card says so, its buttons work again.
+        assert!(n.unanswered(t + TELL_LIMIT, &r, 330.0));
+        assert!(!n.is_busy(5) && n.tell_due(t + TELL_LIMIT).is_none());
+        assert_eq!(n.failed_lately(), Some(5));
+        assert!(matches!(&n.said[&5], Said::Failed(e) if e.contains("did not answer")));
+        assert_eq!(n.card_height(5), Some(h + 4.0 + SAID_H));
+        assert!(!n.unanswered(t + 2 * TELL_LIMIT, &r, 330.0));
+        // It answers after all, and well: the card says nothing more.
+        let found = Found {
+            notes: Ok(Some(n.items.iter().map(|i| i.note.clone()).collect())),
+            icons: Vec::new(),
+            done: Some((5, Ok(()))),
+        };
+        n.take(found, &r, 330.0);
+        assert!(!n.said.contains_key(&5));
     }
 
     #[test]
