@@ -815,7 +815,8 @@ impl Panel {
             return false;
         }
         self.keyed_notes();
-        self.eat = true;
+        // Not Delete's, which writes none: the next letter typed would be lost.
+        self.eat = writes_char(k);
         self.request_frame(win);
         true
     }
@@ -964,6 +965,12 @@ impl WindowHandler for Panel {
 }
 
 /// Renders the calendar for this month, for design review.
+/// Whether a key that went down is followed by its character (`WM_CHAR`): Tab, Enter and
+/// Space are, Delete is not. (Pure; unit tested.)
+fn writes_char(k: u16) -> bool {
+    k == VK_TAB.0 || k == VK_RETURN.0 || k == 0x20
+}
+
 pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut p = Panel::new(Default::default(), None)?;
     p.hover = Some(Hit::Next);
@@ -998,4 +1005,16 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     })?;
     println!("calendar snapshot {path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What Tab, Enter and Space write is not written; after Delete the next letter is.
+    #[test]
+    fn only_keys_that_write_have_their_character_eaten() {
+        assert!(writes_char(VK_TAB.0) && writes_char(VK_RETURN.0) && writes_char(0x20));
+        assert!(!writes_char(VK_DELETE.0));
+    }
 }

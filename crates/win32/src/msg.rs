@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::WAIT_TIMEOUT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, TranslateMessage, WM_QUIT, WaitMessage,
+    DispatchMessageW, GetMessageW, MSG, MWMO_INPUTAVAILABLE, MWMO_NONE,
+    MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_QS_SENDMESSAGE, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, QS_ALLINPUT, QS_SENDMESSAGE, TranslateMessage, WM_QUIT, WaitMessage,
 };
 
 pub use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -357,6 +358,24 @@ pub fn handle_waiting() -> Option<i32> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+/// Waits up to `most` for what other threads send to this one's windows (`SendMessage`), and
+/// answers what was sent meanwhile; what was posted, and input, stay in the queue. For a
+/// window's thread that waits on a worker which waits on it in turn: a preview handler's
+/// window lies in ours, and asks it something when it goes. (A handler that is busy hands
+/// such messages to `DefWindowProcW`.)
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-msgwaitformultipleobjectsex>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-peekmessagew>
+pub fn answer_sent(most: Duration) {
+    let ms = u32::try_from(most.as_millis()).unwrap_or(u32::MAX - 1);
+    let mut msg = MSG::default();
+    // SAFETY: no handles; `msg` outlives the call, which only answers sent messages and
+    // removes nothing from the queue.
+    unsafe {
+        let _ = MsgWaitForMultipleObjectsEx(None, ms, QS_SENDMESSAGE, MWMO_NONE);
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
     }
 }
 

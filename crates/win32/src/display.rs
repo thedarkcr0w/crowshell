@@ -713,7 +713,8 @@ pub fn log_pixels(percent: u32) -> u32 {
 }
 
 pub fn percent_of(log_pixels: u32) -> u32 {
-    (log_pixels * 100 + 48) / 96
+    let p = (u64::from(log_pixels) * 100 + 48) / 96;
+    u32::try_from(p).unwrap_or(u32::MAX)
 }
 
 /// The scale of all displays from the next sign-in, in percent; `None`: each display has its
@@ -767,6 +768,8 @@ mod tests {
             assert_eq!(percent_of(log_pixels(p)), p);
         }
         assert_eq!(percent_of(0), 0);
+        // Whatever another program wrote there: no overflow.
+        assert_eq!(percent_of(u32::MAX), u32::MAX);
     }
 
     fn m(width: u32, height: u32, hz: u32) -> Mode {

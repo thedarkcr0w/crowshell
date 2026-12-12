@@ -128,8 +128,9 @@ fn load(
     colors: Colors,
     still: &dyn Fn() -> bool,
 ) -> crate::Result<Loaded> {
-    // A file that can't be reached (a share that is gone) is handed to nobody.
-    if std::fs::metadata(path).is_err() || !still() {
+    // A file that can't be reached (a share that is gone) is handed to nobody, nor one from
+    // the internet.
+    if std::fs::metadata(path).is_err() || !may_show(path) || !still() {
         return Err(E_FAIL.into());
     }
     // SAFETY: a class id read from the registry; out of process only.
@@ -160,6 +161,15 @@ fn load(
         p.DoPreview()?;
     }
     Ok(loaded)
+}
+
+/// Whether a handler may be given the file: not one marked as coming from the internet (or a
+/// zone less trusted, `Zone.Identifier`), which Explorer's preview pane has not shown either
+/// since Windows' security update of October 2025: a handler that reads what such a file
+/// links to (a document's pictures on another server) hands that server the user's sign-in
+/// (NTLM).
+fn may_show(path: &Path) -> bool {
+    !crate::fileinfo::from_internet(path)
 }
 
 /// Gives the handler the file: as a stream where it takes one, else as a shell item, else as a
@@ -362,13 +372,22 @@ impl Host {
 
     /// As [`Host::clear`], and waits up to `within` for the handler to let go of the file: it
     /// is about to be renamed, moved or deleted, which a handler that holds it open prevents.
+    /// What the handler's window asks this thread's windows as it goes is answered meanwhile:
+    /// it would wait for that, and this for it.
     pub fn let_go(&mut self, within: Duration) {
         if self.asked.is_none() {
             return;
         }
         while self.cleared.try_recv().is_ok() {}
         self.clear();
-        let _ = self.cleared.recv_timeout(within);
+        let end = Instant::now() + within;
+        while self.cleared.try_recv().is_err() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            crate::msg::answer_sent(left.min(Duration::from_millis(5)));
+        }
     }
 
     /// Where the window goes in its parent (client pixels: left, top, right, bottom).
@@ -446,7 +465,15 @@ impl Drop for Host {
         self.window.win().hide();
         self.latest.store(u64::MAX, SeqCst);
         let _ = self.jobs.send(Job::Quit);
-        let _ = self.done.recv_timeout(Duration::from_millis(500));
+        // What its window asks ours as it goes is answered meanwhile ([`Host::let_go`]).
+        let end = Instant::now() + Duration::from_millis(500);
+        while self.done.try_recv().is_err() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            crate::msg::answer_sent(left.min(Duration::from_millis(5)));
+        }
     }
 }
 
@@ -666,6 +693,23 @@ mod tests {
         assert_eq!(clsid(""), None);
     }
 
+    /// A file downloaded from the internet is handed to no handler; the same file without
+    /// the mark is.
+    #[test]
+    fn nothing_from_the_internet_is_handed_over() {
+        let dir = std::env::temp_dir().join(format!("crow-preview-mark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("report.docx");
+        std::fs::write(&f, b"PK").unwrap();
+        assert!(may_show(&f));
+        crate::fileinfo::mark(&f, 3).unwrap();
+        let marked = may_show(&f);
+        crate::fileinfo::mark(&f, 2).unwrap();
+        let trusted = may_show(&f);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!marked && trusted);
+    }
+
     #[test]
     fn nothing_without_an_extension() {
         assert_eq!(handler_for(Path::new(r"C:\x\README")), None);
@@ -695,5 +739,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let p = p.expect("a picture");
         assert_eq!((p.width, p.height), (400, 300));
+    }
+
+    /// Tells what the host's thread posts.
+    struct Owner(std::rc::Rc<std::cell::Cell<Option<(usize, isize)>>>);
+
+    impl WindowHandler for Owner {
+        fn on_message(&mut self, _win: Win, m: Msg) -> Option<isize> {
+            if m.id == crate::msg::WM_APP + 77 {
+                self.0.set(Some((m.wparam, m.lparam)));
+                return Some(0);
+            }
+            None
+        }
+    }
+
+    /// The handler lets go of the file shown at once when it is to be renamed: its window,
+    /// in ours, asks ours something while it goes, which is answered meanwhile (it waited for
+    /// all of the time given before). In a window that is never shown.
+    #[test]
+    #[ignore = "starts prevhost.exe"]
+    fn the_handler_lets_go_at_once() {
+        let _sta = crate::com::init_sta();
+        let dir = std::env::temp_dir().join(format!("crow-let-go-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let font = dir.join("arial.ttf");
+        std::fs::copy(r"C:\Windows\Fonts\arial.ttf", &font).unwrap();
+        let h = handler_for(&font).expect("a handler for .ttf");
+        let class = WindowClass::register("CrowShell.LetGoTest").unwrap();
+        let opts = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredPopup, // created hidden, and stays so
+            width_dips: 400.0,
+            height_dips: 300.0,
+            no_redirection_bitmap: false,
+        };
+        let got = std::rc::Rc::new(std::cell::Cell::new(None));
+        let owner = Window::create(&class, &opts, Box::new(Owner(got.clone()))).unwrap();
+        owner.win().clip_children();
+        let colors = Colors {
+            back: 0,
+            text: 0x00FF_FFFF,
+        };
+        let mut host = Host::new(owner.win(), crate::msg::WM_APP + 77, colors).unwrap();
+        host.place(0, 0, 400, 300);
+        let ticket = host.ask(&font, h);
+        let until = Instant::now() + Duration::from_secs(10);
+        while got.get().is_none() && Instant::now() < until {
+            let _ = crate::msg::handle_waiting();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(got.get(), Some((ticket as usize, 1)), "shown");
+        assert!(host.arrived(ticket as usize, true));
+        let start = Instant::now();
+        host.let_go(Duration::from_secs(3));
+        let took = start.elapsed();
+        let moved = dir.join("moved.ttf");
+        let renamed = std::fs::rename(&font, &moved);
+        // Shown again, and the window closed: as soon.
+        got.set(None);
+        let ticket = host.ask(&moved, h);
+        let until = Instant::now() + Duration::from_secs(10);
+        while got.get().is_none() && Instant::now() < until {
+            let _ = crate::msg::handle_waiting();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let shown_again = got.get() == Some((ticket as usize, 1));
+        host.arrived(ticket as usize, true);
+        let start = Instant::now();
+        drop(host);
+        let closing = start.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        renamed.unwrap();
+        assert!(shown_again);
+        assert!(closing < Duration::from_millis(400), "{closing:?}");
     }
 }
