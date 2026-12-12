@@ -886,6 +886,7 @@ impl App {
             (Cmd::SplitSame, '\u{E8C8}', "Duplicate pane"),
             (Cmd::Clear, '\u{E894}', "Clear everything"),
             (Cmd::Export, '\u{E74E}', "Save the text to a file"),
+            (Cmd::OpenFolder, '\u{E838}', "Open the folder in Files"),
         ] {
             entries.push(self.item(c, glyph, label));
         }
@@ -1106,6 +1107,22 @@ impl App {
                 }
             }
             Cmd::Export => self.export(),
+            Cmd::OpenFolder => {
+                let Some(folder) = here.filter(|f| windows_path(f)) else {
+                    return false;
+                };
+                // Looked at on a thread: a share that is gone keeps Windows quiet for 20 s.
+                let _ = std::thread::Builder::new()
+                    .name("folder".into())
+                    .spawn(move || {
+                        let files = crow_win32::filesapp::companion("crowshell-files.exe");
+                        if let Some(files) = files
+                            && std::path::Path::new(&folder).is_dir()
+                        {
+                            let _ = std::process::Command::new(files).arg(folder).spawn();
+                        }
+                    });
+            }
         }
         true
     }
@@ -2366,6 +2383,12 @@ fn select((from, to): (At, At)) -> Select {
     }
 }
 
+/// A folder of Windows' ("C:\\x", "\\\\server\\share"), not one inside WSL ("/home").
+fn windows_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || p.starts_with("\\\\")
+}
+
 /// The paths of files that were dropped, as they are typed.
 fn dropped(files: &[std::path::PathBuf], wsl: bool) -> String {
     let text = files.iter().map(|f| {
@@ -2410,6 +2433,16 @@ fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_of_windows_are_told_from_others() {
+        assert!(windows_path("C:\\Users"));
+        assert!(windows_path("d:"));
+        assert!(windows_path("\\\\server\\share"));
+        assert!(!windows_path("/home/me"));
+        assert!(!windows_path("~"));
+        assert!(!windows_path(""));
+    }
 
     #[test]
     fn dropped_files_are_typed() {

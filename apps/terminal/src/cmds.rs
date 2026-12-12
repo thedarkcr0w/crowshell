@@ -57,6 +57,8 @@ pub enum Cmd {
     Palette,
     Settings,
     Export,
+    /// The folder the program is in, in Files.
+    OpenFolder,
     Elevated,
 }
 
@@ -107,6 +109,7 @@ pub fn all(profiles: &[Profile]) -> Vec<(Cmd, String, String)> {
     add(Cmd::Mark, "Select with the keyboard (mark)", "Ctrl+Shift+M");
     add(Cmd::Clear, "Clear everything", "Ctrl+Shift+K");
     add(Cmd::Export, "Save the text to a file", "");
+    add(Cmd::OpenFolder, "Open the folder in Files", "");
     add(Cmd::Rename, "Rename tab", "");
     for (i, (name, _)) in TAB_COLORS.iter().enumerate() {
         add(Cmd::Color(Some(i)), &format!("Color the tab: {name}"), "");
