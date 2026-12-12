@@ -39,6 +39,8 @@ pub enum Cmd {
     Copy,
     Paste,
     SelectAll,
+    /// Selecting with the keyboard, or no longer.
+    Mark,
     Clear,
     Bigger,
     Smaller,
@@ -90,7 +92,11 @@ pub fn all(profiles: &[Profile]) -> Vec<(Cmd, String, String)> {
         add(Cmd::SplitOpen(i), &format!("Split: {}", p.name), "");
     }
     add(Cmd::ClosePane, "Close", "Ctrl+Shift+W");
-    add(Cmd::Restart, "Start the program that ended again", "Ctrl+Shift+R");
+    add(
+        Cmd::Restart,
+        "Start the program that ended again",
+        "Ctrl+Shift+R",
+    );
     add(Cmd::CloseTab, "Close tab", "");
     add(Cmd::CloseOthers, "Close other tabs", "");
     add(Cmd::CloseRight, "Close the tabs to the right", "");
@@ -98,6 +104,7 @@ pub fn all(profiles: &[Profile]) -> Vec<(Cmd, String, String)> {
     add(Cmd::Copy, "Copy", "Ctrl+Shift+C");
     add(Cmd::Paste, "Paste", "Ctrl+V");
     add(Cmd::SelectAll, "Select all", "Ctrl+Shift+A");
+    add(Cmd::Mark, "Select with the keyboard (mark)", "Ctrl+Shift+M");
     add(Cmd::Clear, "Clear everything", "Ctrl+Shift+K");
     add(Cmd::Export, "Save the text to a file", "");
     add(Cmd::Rename, "Rename tab", "");
@@ -185,6 +192,7 @@ pub fn of_keys(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             0x46 => Cmd::Find,
             0x50 => Cmd::Palette,
             0x41 => Cmd::SelectAll,
+            0x4D => Cmd::Mark,
             0x4B => Cmd::Clear,
             0x43 => Cmd::Copy,
             0x56 => Cmd::Paste,

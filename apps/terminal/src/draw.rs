@@ -295,6 +295,11 @@ impl Model {
             if let Some((from, to)) = p.selection.and_then(|s| s.of_line(n, cols)) {
                 c.fill_rect(cells(from, to), ACCENT.with_alpha(0.38));
             }
+            // Where the keyboard is, in mark mode.
+            if let Some(s) = p.selection.filter(|s| p.marking && s.to.0 == n) {
+                let r = cells(s.to.1, s.to.1 + 1);
+                c.stroke_round_rect(r.inset(0.5, 0.5), 1.0, ACCENT, 1.0);
+            }
             let begin = finds.partition_point(|m| m.1.0 < n);
             for (i, m) in finds.iter().enumerate().skip(begin) {
                 if m.0.0 > n {
@@ -317,7 +322,8 @@ impl Model {
                 c.line((r.x, uy), (r.right(), uy), TEXT, 1.0);
             }
         }
-        if p.offset == 0 && p.term.modes.cursor_visible && !p.exited {
+        let marking = p.marking && p.selection.is_some();
+        if p.offset == 0 && p.term.modes.cursor_visible && !p.exited && !marking {
             let hidden = self.dark && active && self.focused;
             let (r, col) = p.term.cursor;
             let wide = p.term.view_line(r, 0).get(col).is_some_and(|c| c.wide == 1);

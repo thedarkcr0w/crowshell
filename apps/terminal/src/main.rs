@@ -18,7 +18,7 @@
 //!   started (`crow_win32::handoff`).
 //! - `--snapshot out.png [command line]` renders the window offscreen after the command has
 //!   run for a moment (`CROWSHELL_SNAPSHOT_MS`, default 2500; `CROWSHELL_SNAPSHOT_OVER` shows
-//!   something: `palette`, `find:text`, `name`, `ask`, `split`, `tabs`).
+//!   something: `palette`, `find:text`, `name`, `ask`, `split`, `tabs`, `mark`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -36,6 +36,7 @@ mod fuzz;
 #[cfg(test)]
 mod harness;
 mod keys;
+mod mark;
 mod model;
 mod over;
 mod panes;

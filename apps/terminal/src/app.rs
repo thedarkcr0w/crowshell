@@ -19,6 +19,7 @@ use crow_win32::{dpi, dwm, monitor};
 use crate::cmds::{self, Cmd};
 use crate::find::{self, At};
 use crate::keys::{self, Mods, MouseEvent};
+use crate::mark;
 use crate::model::{Change, Hit, Model, SYNC_MS, Select, What};
 use crate::over::{Find, Over, OverHit, Palette};
 use crate::panes::Divider;
@@ -472,7 +473,7 @@ impl App {
         match p.selected() {
             Some(s) => {
                 let _ = crow_win32::clipboard::set_text(win, &s);
-                p.selection = None;
+                (p.selection, p.marking) = (None, false);
                 win.invalidate();
                 true
             }
@@ -1037,6 +1038,27 @@ impl App {
                 }
                 win.invalidate();
             }
+            Cmd::Mark => {
+                let Some(p) = self.model.pane_mut() else {
+                    return false;
+                };
+                if p.marking && p.selection.is_some() {
+                    (p.selection, p.marking) = (None, false);
+                } else {
+                    // Where the cursor is, or the top of what is seen.
+                    let at = match p.offset {
+                        0 => (p.term.screen_line() + p.term.cursor.0, p.term.cursor.1),
+                        o => (p.term.screen_line().saturating_sub(o), 0),
+                    };
+                    p.selection.get_or_insert(Select {
+                        from: at,
+                        to: at,
+                        block: false,
+                    });
+                    p.marking = true;
+                }
+                win.invalidate();
+            }
             Cmd::Clear => {
                 let cmd = self.model.pane().is_some_and(|p| {
                     let line = p.profile.and_then(|i| self.model.profiles.get(i));
@@ -1163,6 +1185,10 @@ impl App {
         if vk == VK_F4 && k.alt {
             return false;
         }
+        if !k.alt && self.mark_key(win, vk, mods) {
+            self.skip_char = true;
+            return true;
+        }
         if !k.alt_gr
             && let Some(c) = cmds::of_keys(vk, k.ctrl, k.shift, k.alt)
             && self.run(win, c)
@@ -1199,6 +1225,50 @@ impl App {
         self.skip_char = matches!(vk, 0x08 | 0x1B | 0x09 | 0x0D | VK_SPACE);
         self.send(win, &b);
         true
+    }
+
+    /// A key in mark mode; whether it was taken. Moves go to the selection's end (and its start,
+    /// without Shift), Enter copies, Esc leaves; what is typed leaves and goes to the program.
+    fn mark_key(&mut self, win: Win, vk: u16, m: Mods) -> bool {
+        let Some(p) = self.model.pane_mut().filter(|p| p.marking) else {
+            return false;
+        };
+        let Some(s) = p.selection.as_mut() else {
+            p.marking = false;
+            return false;
+        };
+        if let Some(to) = mark::of_key(vk, m.ctrl).map(|mv| mark::moved(&p.term, s.to, mv)) {
+            s.to = to;
+            if !m.shift {
+                s.from = to;
+            }
+            p.show_line(to.0);
+            win.invalidate();
+            return true;
+        }
+        match vk {
+            v if v == VK_RETURN.0 => {
+                self.copy(win);
+                if let Some(p) = self.model.pane_mut() {
+                    (p.selection, p.marking) = (None, false);
+                }
+                win.invalidate();
+                true
+            }
+            v if v == VK_ESCAPE.0 => {
+                (p.selection, p.marking) = (None, false);
+                win.invalidate();
+                true
+            }
+            // Shift, Ctrl and Alt alone change nothing; with Ctrl, a command may be meant.
+            0x10..=0x12 => true,
+            _ if m.ctrl => false,
+            _ => {
+                (p.selection, p.marking) = (None, false);
+                win.invalidate();
+                false
+            }
+        }
     }
 
     /// Tells ConPTY of a key as it asked to be told: with all there is to it.
@@ -1408,6 +1478,7 @@ impl App {
         let Some(p) = self.model.pane_of_mut(id) else {
             return;
         };
+        p.marking = false;
         if mods.ctrl
             && let Some((_, _, uri)) = find::link(&p.term, at)
         {
@@ -1774,7 +1845,8 @@ impl App {
         }
     }
 
-    /// `CROWSHELL_SNAPSHOT_OVER=palette|find:text|name|ask|split|tabs`: what a snapshot shows.
+    /// `CROWSHELL_SNAPSHOT_OVER=palette|find:text|name|ask|split|tabs|mark`: what a snapshot
+    /// shows (`mark`: mark mode, two lines up and to their start selected with Shift).
     fn pose(&mut self, win: Win, what: &str) {
         for what in what.split(',') {
             match what.split_once(':').unwrap_or((what, "")) {
@@ -1809,6 +1881,8 @@ impl App {
                     self.switch(win, 0);
                 }
                 ("full", _) => self.model.fullscreen = true,
+                // Once the command has run (`take_snapshot`).
+                ("mark", _) => {}
                 _ => {}
             }
         }
@@ -1822,6 +1896,18 @@ impl App {
         }
         if matches!(self.model.over, Over::Find(_)) {
             self.model.search();
+        }
+        let over = std::env::var("CROWSHELL_SNAPSHOT_OVER").unwrap_or_default();
+        if over.split(',').any(|w| w == "mark") {
+            self.run(win, Cmd::Mark);
+            let shift = Mods {
+                shift: true,
+                alt: false,
+                ctrl: false,
+            };
+            for vk in [VK_UP.0, VK_UP.0, VK_HOME.0] {
+                self.mark_key(win, vk, shift);
+            }
         }
         if let Some(path) = self.model.snapshot.clone() {
             let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")

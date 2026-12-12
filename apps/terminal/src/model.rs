@@ -191,6 +191,8 @@ pub struct Pane {
     /// It goes when its program ends, as console windows do.
     pub passing: bool,
     pub selection: Option<Select>,
+    /// The selection is made with the keyboard (mark mode): its end moves with the arrows.
+    pub marking: bool,
     pub look: Look,
     pub fonts: Rc<Fonts>,
     /// The bell rang.
@@ -875,6 +877,7 @@ impl Model {
             offset: 0,
             passing,
             selection: None,
+            marking: false,
             look,
             fonts,
             flash: None,
