@@ -127,6 +127,12 @@ pub trait App: 'static {
     fn tabs(&self) -> bool {
         false
     }
+    /// Whether Tab stops at `id`, where it [goes through](App::tabs) what can be clicked:
+    /// not at what is drawn on with the mouse or dragged (a picture, a slider), whose
+    /// click would do what the user did not ask for.
+    fn stops(&self, _id: Id) -> bool {
+        true
+    }
     /// The pointer over what is at a place.
     fn cursor(&self, _x: f32, _y: f32, _over: Option<Id>) -> Cursor {
         Cursor::Arrow
@@ -639,13 +645,19 @@ fn click_at(hits: &[(Rect, Id)], (r, id): (Rect, Id)) -> Option<(f32, f32)> {
 
 /// What the keyboard goes to after `now` (or before it): the next thing that can be clicked,
 /// where a question is asked only of its answers. (Pure; unit tested.)
-fn next_stop(hits: &[(Rect, Id)], now: Option<Id>, back: bool) -> Option<Id> {
+fn next_stop(
+    hits: &[(Rect, Id)],
+    now: Option<Id>,
+    back: bool,
+    wanted: impl Fn(Id) -> bool,
+) -> Option<Id> {
     let asked = hits.iter().rposition(|h| h.1 == SCRIM).map_or(0, |i| i + 1);
     let mut stops: Vec<Id> = Vec::new();
     for (r, id) in &hits[asked..] {
         // Not what scrolls.
         let thin = r.w.min(r.h) <= 12.0;
-        if !thin && !stops.contains(id) && click_at(hits, (*r, *id)).is_some() {
+        let new = !stops.contains(id) && (asked > 0 || wanted(*id));
+        if !thin && new && click_at(hits, (*r, *id)).is_some() {
             stops.push(*id);
         }
     }
@@ -734,7 +746,9 @@ impl<A: App> Host<A> {
         }
         let k = m.vkey();
         if k == VK_TAB.0 {
-            self.keyed = next_stop(&self.hits, self.keyed, key_down(VK_SHIFT));
+            let app = &self.app;
+            let back = key_down(VK_SHIFT);
+            self.keyed = next_stop(&self.hits, self.keyed, back, |id| app.stops(id));
             win.invalidate();
             return true;
         }
@@ -1286,6 +1300,21 @@ impl<A: App> Driver<'_, A> {
         (wanted, cx.menu.map(|m| m.0))
     }
 
+    /// What Tab goes through as it was last drawn, in its order: nothing where the app has
+    /// Tab to itself.
+    pub fn stops(&self) -> Vec<Id> {
+        let mut all = Vec::new();
+        let app = &*self.app;
+        while app.tabs() {
+            let now = all.last().copied();
+            match next_stop(&self.hits, now, false, |id| app.stops(id)) {
+                Some(id) if !all.contains(&id) => all.push(id),
+                _ => break,
+            }
+        }
+        all
+    }
+
     /// The menu key, where nothing is reached by Tab: the menu it opens.
     pub fn menu_key(&mut self) -> Option<Vec<menu::Entry>> {
         let (x, y) = self.app.menu_at()?;
@@ -1495,7 +1524,7 @@ mod tests {
             (r(0.0, 70.0, 100.0, 30.0), id(2)),
             (r(290.0, 0.0, 12.0, 300.0), id(3)),
         ];
-        let go = |hits: &[(Rect, Id)], now, back| next_stop(hits, now, back);
+        let go = |hits: &[(Rect, Id)], now, back| next_stop(hits, now, back, |_| true);
         assert_eq!(go(&hits, None, false), Some(id(0)));
         assert_eq!(go(&hits, Some(id(0)), false), Some(id(1)));
         assert_eq!(go(&hits, Some(id(2)), false), Some(id(0)));
@@ -1510,6 +1539,11 @@ mod tests {
         hits.push((r(140.0, 200.0, 80.0, 34.0), id(8)));
         assert_eq!(go(&hits, Some(id(0)), false), Some(id(7)));
         assert_eq!(go(&hits, Some(id(8)), false), Some(id(7)));
+        // Not where the app says it doesn't stop; a question's answers always.
+        let not_1 = |h: &[(Rect, Id)], now| next_stop(h, now, false, |i| i != id(1));
+        assert_eq!(not_1(&hits[..4], Some(id(0))), Some(id(2)));
+        let not_7 = |h: &[(Rect, Id)], now| next_stop(h, now, false, |i| i != id(7));
+        assert_eq!(not_7(&hits, Some(id(8))), Some(id(7)));
         // A click lands on it, not on what covers its middle.
         let covered = [
             (r(0.0, 0.0, 100.0, 20.0), id(0)),
