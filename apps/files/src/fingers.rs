@@ -626,6 +626,23 @@ fn with_ops(app: &mut App, win: Win) {
 }
 
 #[test]
+fn letters_go_to_a_name_and_enter_opens_it() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("jump", &["apple/", "banana/", "berry/", "cherry.txt"]);
+    h.look(|app, _| app.model.options.jump = true);
+    h.text("be");
+    h.look(|app, _| assert_eq!(chosen(app), ["berry"]));
+    h.key(VK_RETURN.0);
+    h.look(|app, _| assert!(app.model.cwd.ends_with("berry")));
+    h.key(VK_BACK.0);
+    h.look(|app, _| assert_eq!(chosen(app), ["berry"]));
+    // What is typed in another folder begins a new name.
+    h.text("a");
+    h.look(|app, _| assert_eq!(chosen(app), ["apple"]));
+    h.end();
+}
+
+#[test]
 fn a_filter_then_down_and_enter() {
     let _com = crow_win32::com::init_ole().unwrap();
     let h = Hands::new("filter", &["apple/", "banana/", "berry/", "cherry.txt"]);

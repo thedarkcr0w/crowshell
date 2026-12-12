@@ -1182,6 +1182,7 @@ impl Model {
         }
         self.query.clear();
         self.searching = false;
+        self.jump = None;
         self.selected = None;
         self.marked.clear();
         self.anchor = None;
