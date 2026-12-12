@@ -10,6 +10,9 @@
 //! - Stars, as Windows Media Player gave them: in a song's menu, or clicked in its row where
 //!   songs have some. They are written into the file (`System.Rating`), where Windows and other
 //!   players see them; what plays is written to when it no longer does.
+//! - Lists the Player makes, as Windows Media Player's auto playlists: Recently added (when the
+//!   file came to this PC), Recently played and Most played (a song is heard at half of it, or
+//!   four minutes; `%LOCALAPPDATA%\CrowShell\player\plays`), Top rated (four and five stars).
 //!
 //! ```text
 //! crowshell-player [files or folders]   # plays them
@@ -69,7 +72,7 @@ use covers::Covers;
 use engine::{Engine, Order};
 use equalizer::{BANDS, MOST, PRESETS};
 use library::Song;
-use store::{Positions, Repeat, Store};
+use store::{Plays, Positions, Repeat, Store};
 use subtitles::{Cue, Pane};
 use visual::{KINDS, Visual};
 
@@ -110,6 +113,8 @@ const PRESET: u16 = 9;
 const DETAIL: u16 = 11;
 /// A row's stars: `row * 5 + stars - 1`.
 const STARS: u16 = 12;
+/// A list the Player makes ([`AUTOS`]).
+const AUTO: u16 = 13;
 const VISUAL: Id = (10, 0);
 const BACK: Id = (20, 0);
 const SEARCH: Id = (21, 0);
@@ -181,6 +186,26 @@ const NAVS: [(char, &str); 5] = [
     ('\u{E8B2}', "Films"),
 ];
 
+/// Lists the Player makes, as Windows Media Player's auto playlists; each is shown when it has
+/// songs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Auto {
+    Added,
+    Played,
+    Most,
+    Rated,
+}
+
+const AUTOS: [(Auto, char, &str); 4] = [
+    (Auto::Added, '\u{E710}', "Recently added"),
+    (Auto::Played, '\u{E81C}', "Recently played"),
+    (Auto::Most, '\u{EB51}', "Most played"),
+    (Auto::Rated, '\u{E734}', "Top rated"),
+];
+
+/// Songs in such a list, at most.
+const AUTO_MOST: usize = 100;
+
 #[derive(Clone, PartialEq, Debug)]
 enum View {
     Now,
@@ -192,6 +217,7 @@ enum View {
     Films,
     /// One of the user's lists.
     List(usize),
+    Auto(Auto),
 }
 
 impl View {
@@ -202,7 +228,7 @@ impl View {
             View::Artists | View::Artist(_) => Some(2),
             View::Songs => Some(3),
             View::Films => Some(4),
-            View::List(_) => None,
+            View::List(_) | View::Auto(_) => None,
         }
     }
 }
@@ -394,6 +420,9 @@ struct Player {
     unrated: Vec<Unwritten>,
     /// Files being written to on threads, which are not left half written.
     writing: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// How often songs were heard, and whether what plays was, yet.
+    plays: Plays,
+    counted: bool,
 }
 
 /// Stars to write into a file, and those being written.
@@ -512,6 +541,8 @@ impl Player {
             rated: HashMap::new(),
             unrated: Vec::new(),
             writing: Default::default(),
+            plays: Plays::load(),
+            counted: false,
         })
     }
 
@@ -639,6 +670,7 @@ impl Player {
                 };
                 files.map(song).collect()
             }),
+            View::Auto(a) => Some(self.auto(*a)),
             View::Songs => {
                 let mut v: Vec<Rc<Song>> =
                     self.songs.iter().filter(|s| !s.film()).cloned().collect();
@@ -683,6 +715,66 @@ impl Player {
         }
         self.rows = rows;
         self.selected = None;
+    }
+
+    /// The songs of a list the Player makes, the first first.
+    fn auto(&self, a: Auto) -> Vec<Rc<Song>> {
+        let music = self.songs.iter().filter(|s| !s.film());
+        let mut v: Vec<(u64, u64, &Rc<Song>)> = match a {
+            Auto::Added => music
+                .filter(|s| s.added > 0)
+                .map(|s| (s.added, 0, s))
+                .collect(),
+            Auto::Played | Auto::Most => music
+                .filter_map(|s| {
+                    let (n, last) = self.plays.of(&s.path);
+                    match a {
+                        _ if n == 0 => None,
+                        Auto::Most => Some((u64::from(n), last, s)),
+                        _ => Some((last, 0, s)),
+                    }
+                })
+                .collect(),
+            // Four and five stars, as Windows Media Player's list had them.
+            Auto::Rated => music
+                .filter_map(|s| {
+                    let n = library::stars(self.rating(s));
+                    (n >= 4).then_some((u64::from(n), 0, s))
+                })
+                .collect(),
+        };
+        // Of the same, the library's order.
+        v.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+        let most = if a == Auto::Rated {
+            usize::MAX
+        } else {
+            AUTO_MOST
+        };
+        v.into_iter().take(most).map(|t| t.2.clone()).collect()
+    }
+
+    /// Whether such a list has songs, to be shown.
+    fn has_auto(&self, a: Auto) -> bool {
+        let mut music = self.songs.iter().filter(|s| !s.film());
+        match a {
+            Auto::Added => music.any(|s| s.added > 0),
+            Auto::Played | Auto::Most => music.any(|s| self.plays.of(&s.path).0 > 0),
+            Auto::Rated => music.any(|s| library::stars(self.rating(s)) >= 4),
+        }
+    }
+
+    /// A song was heard: half of it, or four minutes.
+    fn count_play(&mut self) {
+        let Some(s) = self.running.clone().filter(|_| !self.counted && !self.demo) else {
+            return;
+        };
+        let (at, long) = self.time();
+        if heard(at, long) {
+            self.counted = true;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            self.plays.heard(&s.path, now.map_or(0, |d| d.as_secs()));
+            self.plays.save();
+        }
     }
 
     /// The library by its files, to find many of them in it.
@@ -855,6 +947,7 @@ impl Player {
         let Some(song) = self.now() else { return };
         self.remember();
         self.running = Some(song.clone());
+        self.counted = false;
         self.note = None;
         let left = match song.film() || song.seconds >= LONG {
             true => self.positions.of(&song.path),
@@ -1945,6 +2038,7 @@ impl Player {
                 self.go(v);
             }
             (LIST, i) => self.go(View::List(i)),
+            (AUTO, i) => self.go(View::Auto(AUTOS[i.min(AUTOS.len() - 1)].0)),
             (HEAD, i) => {
                 let c = [
                     Column::Number,
@@ -2309,6 +2403,11 @@ impl Player {
     }
 }
 
+/// Whether a song was heard, being at `at` of `long` seconds: half of it, or four minutes.
+fn heard(at: f64, long: f64) -> bool {
+    long > 0.0 && at >= (long / 2.0).min(240.0)
+}
+
 /// Writes stars into a file: a few times, as one that was played just now may be let go of
 /// a moment later. Worker threads with COM only, or the end.
 fn rate_file(path: &Path, rating: u32) -> Result<(), String> {
@@ -2375,10 +2474,22 @@ impl Player {
             line(ui, y, *glyph, label, (NAV, i), on == Some(i));
         }
         let top = TITLE_H + 6.0 + NAVS.len() as f32 * 38.0 + 10.0;
-        if !self.lists.is_empty() {
+        let autos: Vec<usize> = (0..AUTOS.len())
+            .filter(|i| self.has_auto(AUTOS[*i].0))
+            .collect();
+        if !self.lists.is_empty() || !autos.is_empty() {
             let r = Rect::new(20.0, top, SIDE_W - 30.0, 26.0);
             ui.text("Playlists", &st.small, r, FAINT);
         }
+        for (n, i) in autos.iter().enumerate() {
+            let y = top + 28.0 + n as f32 * 36.0;
+            if y + 34.0 > h - BAR_H {
+                break;
+            }
+            let (a, glyph, name) = AUTOS[*i];
+            line(ui, y, glyph, name, (AUTO, *i), self.view == View::Auto(a));
+        }
+        let top = top + autos.len() as f32 * 36.0;
         for (i, f) in self.lists.iter().enumerate() {
             let y = top + 28.0 + i as f32 * 36.0;
             if y + 34.0 > h - BAR_H {
@@ -2640,6 +2751,10 @@ impl Player {
                 }
                 None => return 0.0,
             },
+            View::Auto(a) => {
+                let name = AUTOS.iter().find(|n| n.0 == *a).map_or("", |n| n.2);
+                (name.into(), "Auto playlist".into(), false)
+            }
             View::Songs => ("Songs".into(), String::new(), false),
             _ => ("Films".into(), String::new(), false),
         };
@@ -3308,6 +3423,7 @@ impl App for Player {
             }
             Ev::Timer(T_TICK) => {
                 self.tick_subtitles(cx);
+                self.count_play();
                 if silent() {
                     let (at, long) = self.time();
                     let name = self.now().map_or(String::new(), |s| s.title.clone());
@@ -3421,6 +3537,7 @@ impl Player {
                         self.at = self.following();
                     }
                     self.running = self.now();
+                    self.counted = false;
                     self.after();
                     self.write_ratings(cx);
                     if let Some(s) = self.now() {
@@ -3575,6 +3692,16 @@ fn demo(p: &mut Player) {
             ..Default::default()
         });
     }
+    // Each album came a week after the one before; some songs were heard.
+    p.plays = Plays::default();
+    for (n, s) in songs.iter_mut().enumerate() {
+        s.added = 1_760_000_000 + (n as u64 / 8) * 604_800 + n as u64;
+    }
+    for (n, s) in songs.iter().enumerate().filter(|(n, _)| n % 7 == 3) {
+        for k in 0..(n % 5 + 1) {
+            p.plays.heard(&s.path, 1_765_000_000 + (n * 10 + k) as u64);
+        }
+    }
     p.learn(songs);
     p.lists = ["Evening", "Running"].map(PathBuf::from).into();
     p.queue = p.albums[2].songs.clone();
@@ -3593,6 +3720,7 @@ fn snapshot(out: &str, what: &str, r: &Renderer) -> crow_win32::Result<()> {
     let mut size = SIZE;
     match what {
         "artists" => p.go(View::Artists),
+        "most" => p.go(View::Auto(Auto::Most)),
         "songs" => p.go(View::Songs),
         "films" => p.go(View::Films),
         "album" => p.go(View::Album(3)),
@@ -3860,5 +3988,32 @@ mod tests {
         assert!(p.unrated.is_empty() && p.note.is_none(), "{:?}", p.note);
         assert_eq!(tags::read(&f).unwrap().rating, 75);
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn the_player_makes_lists_of_what_was_added_heard_and_liked() {
+        let mut p = player(0);
+        demo(&mut p);
+        let added = p.auto(Auto::Added);
+        assert_eq!(added.len(), AUTO_MOST.min(80));
+        assert_eq!(added[0].album, "Sun on Tiles");
+        let most = p.auto(Auto::Most);
+        let counts: Vec<u32> = most.iter().map(|s| p.plays.of(&s.path).0).collect();
+        assert!(
+            counts.windows(2).all(|w| w[0] >= w[1]) && counts[0] > 1,
+            "{counts:?}"
+        );
+        let rated = p.auto(Auto::Rated);
+        assert!(rated.iter().all(|s| library::stars(s.rating) >= 4));
+        assert_eq!(library::stars(rated[0].rating), 5);
+        assert!(AUTOS.iter().all(|a| p.has_auto(a.0)));
+        p.go(View::Auto(Auto::Played));
+        assert_eq!(p.rows.len(), most.len());
+        // Nothing heard: no such lists.
+        p.plays = Plays::default();
+        assert!(!p.has_auto(Auto::Played) && !p.has_auto(Auto::Most));
+        // Heard: half of it, or four minutes of a long one.
+        assert!(!heard(59.0, 120.0) && heard(60.0, 120.0) && heard(240.0, 3600.0));
+        assert!(!heard(10.0, 0.0));
     }
 }
