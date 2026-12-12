@@ -139,6 +139,11 @@ pub trait Tool {
     fn menu(&mut self, _id: Id, _cx: &Cx<'_>) -> Vec<menu::Entry> {
         Vec::new()
     }
+    /// What the menu key (and Shift+F10) opens the menu of, and where it is: what is
+    /// selected, if it is seen.
+    fn menu_key(&self) -> Option<(Id, (f32, f32))> {
+        None
+    }
     fn pick(&mut self, _id: usize, _cx: &Cx<'_>) {}
     fn key(&mut self, _vk: u16, _ctrl: bool, _shift: bool, _cx: &Cx<'_>) -> bool {
         false
@@ -483,9 +488,21 @@ impl App {
 
     fn show_menu(&mut self, win: Win, m: &Msg) {
         let at = Self::point(win, m);
-        let Some(id) = self.model.hit(at.0, at.1) else {
-            return;
-        };
+        if let Some(id) = self.model.hit(at.0, at.1) {
+            self.menu_for(win, id, at);
+        }
+    }
+
+    /// The menu key, or Shift+F10: the menu of what is selected.
+    fn menu_by_key(&mut self, win: Win) {
+        let t = self.model.tools[self.model.tool].as_ref();
+        if let Some((id, at)) = t.and_then(|t| t.menu_key()) {
+            self.menu_for(win, id, at);
+        }
+    }
+
+    /// The menu of `id`, at `at`.
+    fn menu_for(&mut self, win: Win, id: Id, at: (f32, f32)) {
         let entries = self.with_tool(win, at, |t, cx| t.menu(id, cx));
         let Some(entries) = entries.filter(|e| !e.is_empty()) else {
             return;
@@ -496,7 +513,8 @@ impl App {
         let Some((w, _, mailbox)) = &self.menu else {
             return;
         };
-        let (x, y) = m.point();
+        let d = win.dpi();
+        let (x, y) = (dpi::to_px(at.0, d), dpi::to_px(at.1, d));
         *mailbox.borrow_mut() = Some(menu::Request {
             entries,
             at: win.client_to_screen(x, y),
@@ -688,6 +706,11 @@ impl WindowHandler for App {
             }
             WM_RBUTTONUP => {
                 self.show_menu(win, &m);
+                Some(0)
+            }
+            // The menu key or Shift+F10, which Windows makes this of.
+            WM_CONTEXTMENU if m.lparam == -1 => {
+                self.menu_by_key(win);
                 Some(0)
             }
             WM_MOUSEWHEEL => {

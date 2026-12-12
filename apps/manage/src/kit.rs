@@ -551,6 +551,16 @@ impl Tree {
         (self.rows.len() as f32 * ROW_H - self.area.h).max(0.0)
     }
 
+    /// The selected row and a place in it, when it is seen whole: where the menu key opens
+    /// its menu.
+    pub fn menu_place(&self) -> Option<(Id, (f32, f32))> {
+        let i = self.selected_at()?;
+        let y = self.area.y + i as f32 * ROW_H - self.scroll;
+        let whole = y >= self.area.y && y + ROW_H <= self.area.bottom();
+        let at = (self.area.x + self.area.w / 2.0, y + ROW_H / 2.0);
+        whole.then_some((Id::Ctl(self.kind, i), at))
+    }
+
     pub fn wheel(&mut self, notches: f32, x: f32, y: f32) -> bool {
         if !self.area.contains(x, y) {
             return false;
@@ -1110,6 +1120,35 @@ pub const WARN: Color = AMBER;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_key_finds_the_selected_row() {
+        let mut t = Tree::new(TREES[0]);
+        let row = |i: usize| TreeRow {
+            key: i.to_string(),
+            depth: 0,
+            open: None,
+            glyph: None,
+            label: String::new(),
+            right: String::new(),
+            right_color: TEXT,
+            dim: false,
+        };
+        t.rows = (0..50).map(row).collect();
+        t.area = Rect::new(10.0, 100.0, 300.0, 200.0);
+        assert_eq!(t.menu_place(), None);
+        t.selected = Some("2".into());
+        let (id, (x, y)) = t.menu_place().unwrap();
+        assert_eq!(id, Id::Ctl(TREES[0], 2));
+        assert!(t.area.contains(x, y) && (y - 100.0 - 2.5 * ROW_H).abs() < 0.1);
+        // Out of sight, below or scrolled away above.
+        t.selected = Some("30".into());
+        assert_eq!(t.menu_place(), None);
+        t.reveal();
+        assert!(t.menu_place().is_some());
+        t.selected = Some("2".into());
+        assert_eq!(t.menu_place(), None);
+    }
 
     #[test]
     fn field_edits_text() {

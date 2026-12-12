@@ -532,6 +532,11 @@ impl Tool for Schedule {
         }
     }
 
+    fn menu_key(&self) -> Option<(Id, (f32, f32))> {
+        let (h, at) = self.table.selected_at(self.area)?;
+        Some((Id::Table(h), at))
+    }
+
     fn menu(&mut self, id: Id, _cx: &Cx<'_>) -> Vec<Entry> {
         let Id::Table(h @ table::Hit::Row(_)) = id else {
             return Vec::new();
