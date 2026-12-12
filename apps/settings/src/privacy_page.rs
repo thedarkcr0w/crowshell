@@ -493,7 +493,7 @@ fn encrypted(p: Option<Protection>) -> (String, Tone) {
     (text.into(), tone)
 }
 
-const ABOUT: [(May, char, &str, &str); 7] = [
+const ABOUT: [(May, char, &str, &str); 8] = [
     (
         May::AdvertisingId,
         '\u{E789}',
@@ -511,6 +511,12 @@ const ABOUT: [(May, char, &str, &str); 7] = [
         '\u{E81C}',
         "App starts",
         "Windows notes which apps you start, for its Start menu and search",
+    ),
+    (
+        May::Documents,
+        '\u{E8A5}',
+        "Files you open",
+        "Windows keeps a list of them: Recent in Files, and each app's list on the dock",
     ),
     (
         May::OnlineSpeech,
