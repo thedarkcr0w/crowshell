@@ -59,6 +59,72 @@ pub fn pictures_in(dir: &Path) -> Vec<PathBuf> {
     v.into_iter().map(|(_, p)| p).collect()
 }
 
+/// What opening paths shows: the pictures, which is open, and the folder they are of (none for
+/// pictures opened by themselves).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listing {
+    pub folder: Option<PathBuf>,
+    pub pics: Vec<PathBuf>,
+    pub index: usize,
+}
+
+/// Reads what opening these shows: one with all there are in its folder (for a folder, its
+/// first picture), or only these (of folders, what is in them). Reads the disk: what is not on
+/// a drive of the PC's own is read on a thread.
+pub fn listing(paths: &[PathBuf]) -> Listing {
+    let [path] = paths else {
+        let pics = paths
+            .iter()
+            .flat_map(|p| match p.is_dir() {
+                true => pictures_in(p),
+                false => vec![p.clone()],
+            })
+            .collect();
+        return Listing {
+            folder: None,
+            pics,
+            index: 0,
+        };
+    };
+    let dir = if path.is_dir() {
+        Some(path.as_path())
+    } else {
+        path.parent().filter(|d| !d.as_os_str().is_empty())
+    };
+    let dir = dir.unwrap_or(Path::new("."));
+    let mut pics = pictures_in(dir);
+    let mut index = 0;
+    if path.is_file() {
+        let want = name_of(path).to_lowercase();
+        match pics.iter().position(|p| name_of(p).to_lowercase() == want) {
+            Some(i) => index = i,
+            // A kind of file not known as a picture, opened by name: try it.
+            None => pics.insert(0, path.to_path_buf()),
+        }
+    }
+    Listing {
+        folder: Some(dir.to_path_buf()),
+        pics,
+        index,
+    }
+}
+
+/// What can be shown of these before anything is read: the pictures among them, by their
+/// names.
+pub fn at_once(paths: &[PathBuf]) -> Listing {
+    Listing {
+        folder: None,
+        pics: paths.iter().filter(|p| is_picture(p)).cloned().collect(),
+        index: 0,
+    }
+}
+
+/// Whether a path can be looked at on the window's thread: of a network share that is gone,
+/// a drive that sleeps or a stick being pulled out Windows says nothing for 20 s and more.
+pub fn near(p: &Path) -> bool {
+    files::is_on_fixed_drive(&p.to_string_lossy())
+}
+
 pub fn is_picture(p: &Path) -> bool {
     p.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -236,40 +302,15 @@ impl Model {
 
     /// The pictures of `path`'s folder with `path` open; for a folder, its first picture.
     pub fn open(&mut self, path: &Path) {
-        let dir = if path.is_dir() {
-            Some(path)
-        } else {
-            path.parent().filter(|d| !d.as_os_str().is_empty())
-        };
-        let dir = dir.unwrap_or(Path::new("."));
-        let mut pics = pictures_in(dir);
-        self.folder = Some(dir.to_path_buf());
-        let mut index = 0;
-        if path.is_file() {
-            let want = name_of(path).to_lowercase();
-            match pics.iter().position(|p| name_of(p).to_lowercase() == want) {
-                Some(i) => index = i,
-                // A kind of file not known as a picture, opened by name: try it.
-                None => pics.insert(0, path.to_path_buf()),
-            }
-        }
-        self.pics = pics;
-        self.index = index;
-        self.strip.go(index as f32, false);
+        self.show_listing(listing(&[path.to_path_buf()]));
     }
 
-    /// Opens these pictures, and no others. Of folders, what is in them.
-    pub fn open_these(&mut self, paths: &[PathBuf]) {
-        self.folder = None;
-        self.pics = paths
-            .iter()
-            .flat_map(|p| match p.is_dir() {
-                true => pictures_in(p),
-                false => vec![p.clone()],
-            })
-            .collect();
-        self.index = 0;
-        self.strip.go(0.0, false);
+    /// Shows what was read of what was opened.
+    pub fn show_listing(&mut self, l: Listing) {
+        self.folder = l.folder;
+        self.pics = l.pics;
+        self.index = l.index.min(self.pics.len().saturating_sub(1));
+        self.strip.go(self.index as f32, false);
     }
 
     /// Nothing is left of the picture that was open before another folder was.
@@ -1208,8 +1249,25 @@ mod tests {
         assert_eq!(m.current(), Some(&PathBuf::from("d/c.png")));
         // The folder can't be read: what is known stays.
         assert!(!m.listed(Vec::new()));
-        m.open_these(&pics(&["x.png", "y.png"]));
+        m.show_listing(listing(&pics(&["x.png", "y.png"])));
         assert!(!m.listed(pics(&["x.png"])));
+    }
+
+    /// A picture on a share that is gone is shown at once: nothing is asked of the share
+    /// before the window is there (Windows would say nothing for 20 s).
+    #[test]
+    fn far_away_nothing_is_read_at_once() {
+        let far = vec![
+            PathBuf::from(r"\\192.0.2.1\x\a.png"),
+            PathBuf::from(r"\\192.0.2.1\x\folder"),
+        ];
+        assert!(!near(&far[0]) && !near(Path::new("x.png")));
+        let t = Instant::now();
+        let l = at_once(&far);
+        assert!(t.elapsed().as_millis() < 500);
+        assert_eq!((l.folder, l.pics, l.index), (None, vec![far[0].clone()], 0));
+        let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        assert!(near(Path::new(&windows)));
     }
 
     #[test]
