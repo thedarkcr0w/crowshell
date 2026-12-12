@@ -5,10 +5,18 @@
 //!
 //! The dock posts [`CHECK`] when there may be something new, and [`BALLOON`] for a message an
 //! app shows at its tray icon, which is not one of Windows' notifications.
+//!
+//! The buttons a notification has are here (`notes`), and its box to answer in: a click in the
+//! box takes the keyboard (the window is activated then, and only then), Enter sends. The app
+//! is told on a worker; the card says "Telling ..." meanwhile, goes when that went well, and
+//! comes back saying why when it did not. Windows' Snooze is done here: the card comes back
+//! after the minutes chosen (a one-shot timer to the next one), as long as the notification is
+//! still there; [`SNOOZE`] asks for that from the Win+N panel.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use crow_render::{Canvas, Color, Image, LayeredSurface, Rect, Renderer};
 use crow_theme::*;
@@ -16,7 +24,9 @@ use crow_win32::msg::*;
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi, monitor};
 
 use crate::appear::Appear;
-use crate::notes::{self, Ask, Hit, Notes};
+use crate::notes::{self, Act, Ask, Hit, Notes, Said};
+use crow_ui::field::Typed;
+use crow_win32::toast::Does;
 
 /// `wparam` 1: something fills the display that banners are on.
 pub const CHECK: u32 = WM_APP + 140;
@@ -24,7 +34,10 @@ const NOTES: u32 = WM_APP + 141;
 pub const BALLOON: u32 = WM_APP + 142;
 /// To the dock: a balloon is gone. `wparam`: its icon; `lparam` 1: it was clicked.
 pub const BALLOON_GONE: u32 = WM_APP + 143;
+/// Show notification `wparam` again after `lparam` minutes.
+pub const SNOOZE: u32 = WM_APP + 144;
 const T_HIDE: usize = 1;
+const T_SNOOZE: usize = 2;
 
 const W: f32 = 350.0;
 const MARGIN: f32 = 18.0;
@@ -59,6 +72,9 @@ pub struct Banner {
     /// Something fills the display this is on, as the dock knows.
     covered: bool,
     channel: (Sender<notes::Found>, Receiver<notes::Found>),
+    /// Notifications put off, and when they come back.
+    snoozed: Vec<(u32, Instant)>,
+    halves: Halves,
 }
 
 /// The minute of the day.
@@ -88,6 +104,8 @@ impl Banner {
             tracking: false,
             covered: false,
             channel: channel(),
+            snoozed: Vec::new(),
+            halves: Halves::default(),
         })
     }
 
@@ -108,10 +126,19 @@ impl Banner {
         let may = |id: &u32| s.banner_from(app(*id), now, full);
         let news = self.notes.newest_unread().filter(may);
         self.notes.mark_seen();
-        if let Some(id) = news {
-            self.show(win, id);
+        // An app that could not be told: its card comes back to say why (the user just
+        // clicked it, so quiet hours don't keep it).
+        let failed = self.notes.failed_lately().filter(|id| self.notes.has(*id));
+        if let Some(id) = failed {
+            self.show(win, id, false);
+        } else if let Some(id) = news.filter(|_| !self.notes.typing()) {
+            // (Not over an answer being typed: the new one is in the Win+N panel.)
+            self.show(win, id, true);
         } else if self.shown.is_some_and(|id| !self.notes.has(id)) {
-            self.hide(win); // dismissed elsewhere
+            self.hide(win); // dismissed elsewhere, or done
+        } else if self.shown.is_some() {
+            self.place(win);
+            self.render(win);
         }
     }
 
@@ -138,7 +165,7 @@ impl Banner {
         self.balloon_gone(false);
         self.notes.add(note, b.image, &self.renderer, W);
         self.balloon = Some((id, b.icon, b.reply_to));
-        self.show(win, id);
+        self.show(win, id, true);
     }
 
     fn balloon_gone(&mut self, clicked: bool) {
@@ -153,14 +180,33 @@ impl Banner {
         Some(Rect::new(MARGIN, MARGIN, W, h))
     }
 
-    fn show(&mut self, win: Win, id: u32) {
+    fn show(&mut self, win: Win, id: u32, sound: bool) {
         if self.balloon.is_some_and(|b| b.0 != id) {
             self.balloon_gone(false);
         }
+        if self.shown != Some(id) {
+            self.notes.blur();
+        }
         self.shown = Some(id);
         self.notes.hover = None;
-        let (Some(card), Some(mon)) = (self.card(), monitor::primary()) else {
+        if !self.place(win) {
             return;
+        }
+        self.appear.begin(win, Default::default());
+        self.render(win);
+        win.set_visible(true);
+        let s = crow_config::Settings::load();
+        let silent = |app: &str| s.silent_apps.iter().any(|a| a == app);
+        if sound && s.sound_notify && !self.notes.app_id(id).is_some_and(silent) {
+            crow_win32::soundscheme::play_event(crow_win32::soundscheme::NOTIFICATION);
+        }
+        self.start_clock(win);
+    }
+
+    /// Where the card shown goes, as high as it is now: above the bottom right corner.
+    fn place(&mut self, win: Win) -> bool {
+        let (Some(card), Some(mon)) = (self.card(), monitor::primary()) else {
+            return false;
         };
         win.go_to_display((mon.work.left, mon.work.top));
         let d = win.dpi();
@@ -176,24 +222,21 @@ impl Banner {
             right,
             bottom,
         });
-        self.appear.begin(win, Default::default());
-        self.render(win);
-        win.set_visible(true);
-        let s = crow_config::Settings::load();
-        let silent = |app: &str| s.silent_apps.iter().any(|a| a == app);
-        if s.sound_notify && !self.notes.app_id(id).is_some_and(silent) {
-            crow_win32::soundscheme::play_event(crow_win32::soundscheme::NOTIFICATION);
-        }
-        self.start_clock(win);
+        true
     }
 
+    /// The card goes after a while, unless something is typed in it.
     fn start_clock(&self, win: Win) {
+        if self.notes.typing() {
+            return win.kill_timer(T_HIDE);
+        }
         let seconds = crow_win32::access::read().message_seconds.unwrap_or(5);
         win.kill_timer(T_HIDE);
         win.set_timer(T_HIDE, seconds.clamp(3, 300) * 1000);
     }
 
     fn hide(&mut self, win: Win) {
+        self.notes.blur();
         self.appear.stop(win);
         win.kill_timer(T_HIDE);
         self.balloon_gone(false);
@@ -226,8 +269,133 @@ impl Banner {
         };
         c.shadow(card, RADIUS, 6.0, 18.0, Color::rgba(0, 0, 0, 0.45));
         c.panel(card, RADIUS, SURFACE_SOLID);
-        self.notes.draw_one(c, id, card);
+        self.notes.draw_one(c, &self.renderer, id, card);
         c.stroke_round_rect(card.inset(0.5, 0.5), RADIUS - 0.5, BORDER, 1.0);
+    }
+
+    /// Does what a click on the card, or one of its buttons, does.
+    fn act(&mut self, win: Win, act: Act) {
+        let id = act.id;
+        match &act.what {
+            Does::Snooze(_) => {
+                self.snooze(win, id, Notes::snooze_minutes(&act));
+                self.hide(win);
+            }
+            Does::Goes => {
+                self.read(win, Ask::Remove(vec![id]));
+                self.hide(win);
+            }
+            // The card stays and says so until the app answered.
+            Does::App(_) if !act.opens => {
+                self.notes.blur();
+                self.notes.say(id, Some(Said::Busy), &self.renderer, W);
+                self.read(win, Ask::Do(act));
+                self.place(win);
+                self.render(win);
+                self.start_clock(win);
+            }
+            _ => {
+                self.read(win, Ask::Do(act));
+                self.hide(win);
+            }
+        }
+    }
+
+    /// Notification `id` comes again after `minutes`.
+    fn snooze(&mut self, win: Win, id: u32, minutes: u32) {
+        let at = Instant::now() + Duration::from_secs(u64::from(minutes) * 60);
+        self.snoozed.retain(|s| s.0 != id);
+        self.snoozed.push((id, at));
+        self.arm_snooze(win);
+    }
+
+    /// The one-shot timer to the next notification that comes back.
+    fn arm_snooze(&self, win: Win) {
+        win.kill_timer(T_SNOOZE);
+        if let Some(next) = self.snoozed.iter().map(|s| s.1).min() {
+            let ms = next.saturating_duration_since(Instant::now()).as_millis();
+            win.set_timer(T_SNOOZE, ms.clamp(10, u128::from(u32::MAX)) as u32);
+        }
+    }
+
+    /// Those whose time came come again; the newest of them is shown.
+    fn snoozed_back(&mut self, win: Win) {
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = self.snoozed.iter().partition(|s| s.1 <= now);
+        self.snoozed = later;
+        self.arm_snooze(win);
+        let back = due
+            .iter()
+            .map(|s| s.0)
+            .filter(|id| self.notes.has(*id))
+            .last();
+        if let Some(id) = back {
+            self.notes.say(id, None, &self.renderer, W);
+            self.show(win, id, true);
+        }
+    }
+
+    /// Clicks on the card: what is under the pointer.
+    fn clicked(&mut self, win: Win, hit: Hit) {
+        match hit {
+            _ if self.balloon.is_some() => {
+                self.balloon_gone(matches!(hit, Hit::Open(_)));
+                self.hide(win);
+            }
+            // Nothing more while the app is being told.
+            Hit::Open(id) | Hit::Button(id, _) if self.notes.is_busy(id) => {}
+            Hit::Open(id) | Hit::Button(id, _) if self.notes.act(id, hit.button()).is_some() => {
+                if let Some(act) = self.notes.act(id, hit.button()) {
+                    self.act(win, act);
+                }
+            }
+            Hit::Open(id) => {
+                if let Some(app) = self.notes.app_id(id)
+                    && let Err(e) = crate::opening::open_app(app)
+                {
+                    eprintln!("notification's app: {e}");
+                }
+                self.read(win, Ask::Remove(vec![id]));
+                self.hide(win);
+            }
+            Hit::Dismiss(id) => {
+                self.read(win, Ask::Remove(vec![id]));
+                self.hide(win);
+            }
+            _ => {}
+        }
+    }
+
+    /// A key typed while a box of the card is typed in.
+    fn typed(&mut self, win: Win, m: &Msg) -> bool {
+        if !self.notes.typing() {
+            return false;
+        }
+        if m.id == WM_CHAR {
+            if let Some(c) = char::from_u32(m.wparam as u32)
+                && self.notes.char(c, Some(win))
+            {
+                self.render(win);
+            }
+            return true;
+        }
+        let k = m.vkey();
+        if k == VK_RETURN.0 {
+            if let Some(hit) = self.notes.enter() {
+                self.clicked(win, hit);
+            }
+        } else if k == VK_ESCAPE.0 {
+            self.notes.blur();
+            self.render(win);
+            self.start_clock(win);
+        } else {
+            let (ctrl, shift) = (key_down(VK_CONTROL), key_down(VK_SHIFT));
+            match self.notes.key(k, ctrl, shift) {
+                Typed::No => return false,
+                _ => self.render(win),
+            }
+        }
+        true
     }
 
     fn hit(&self, win: Win, m: &Msg) -> Option<Hit> {
@@ -247,6 +415,7 @@ impl Banner {
 
 impl WindowHandler for Banner {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let m = self.halves.join(m)?;
         match m.id {
             // What is there already is not news.
             WM_CREATE => {
@@ -259,7 +428,37 @@ impl WindowHandler for Banner {
             }
             NOTES => self.found(win),
             BALLOON => self.show_balloon(win),
+            SNOOZE => self.snooze(win, m.wparam as u32, m.lparam as u32),
             WM_TIMER if m.wparam == T_HIDE => self.hide(win),
+            WM_TIMER if m.wparam == T_SNOOZE => self.snoozed_back(win),
+            WM_CHAR | WM_KEYDOWN if self.typed(win, &m) => {}
+            WM_CHAR | WM_KEYDOWN => return None,
+            // Clicked elsewhere: what was typed stays, and the card goes after a while.
+            WM_ACTIVATE => {
+                if (m.wparam & 0xFFFF) as u32 == WA_INACTIVE && self.notes.blur() {
+                    self.render(win);
+                    if !self.tracking {
+                        self.start_clock(win);
+                    }
+                }
+                return None;
+            }
+            WM_LBUTTONDOWN => {
+                let at = self.hit(win, &m);
+                if let Some(hit @ Hit::Input(..)) = at {
+                    let (x, y) = m.point();
+                    let d = win.dpi();
+                    let pt = (dpi::to_dips(x, d), dpi::to_dips(y, d));
+                    // Only a box to type in takes the keyboard.
+                    if self.notes.press(hit, pt, &self.renderer, Some(win)) {
+                        win.kill_timer(T_HIDE);
+                        if !win.hwnd().activate() {
+                            eprintln!("banner: activation refused");
+                        }
+                    }
+                    self.render(win);
+                }
+            }
             WM_TIMER if m.wparam == crate::appear::TIMER => {
                 self.appear.tick(win, self.surface.as_mut());
             }
@@ -280,34 +479,11 @@ impl WindowHandler for Banner {
                     self.start_clock(win);
                 }
             }
-            WM_LBUTTONUP => match self.hit(win, &m) {
-                Some(hit) if self.balloon.is_some() => {
-                    self.balloon_gone(matches!(hit, Hit::Open(_)));
-                    self.hide(win);
+            WM_LBUTTONUP => {
+                if let Some(hit) = self.hit(win, &m) {
+                    self.clicked(win, hit);
                 }
-                Some(hit @ (Hit::Open(id) | Hit::Button(id, _)))
-                    if self.notes.does(id, hit.button()).is_some() =>
-                {
-                    if let Some((app_id, what)) = self.notes.does(id, hit.button()) {
-                        self.read(win, Ask::Do { id, app_id, what });
-                    }
-                    self.hide(win);
-                }
-                Some(Hit::Open(id)) => {
-                    if let Some(app) = self.notes.app_id(id)
-                        && let Err(e) = crate::opening::open_app(app)
-                    {
-                        eprintln!("notification's app: {e}");
-                    }
-                    self.read(win, Ask::Remove(vec![id]));
-                    self.hide(win);
-                }
-                Some(Hit::Dismiss(id)) => {
-                    self.read(win, Ask::Remove(vec![id]));
-                    self.hide(win);
-                }
-                _ => {}
-            },
+            }
             _ => return None,
         }
         Some(0)
@@ -315,10 +491,36 @@ impl WindowHandler for Banner {
 }
 
 /// Renders a banner with a made-up notification, for design review.
+/// `CROWSHELL_SNAPSHOT_NOTE`: `buttons`, `reply` (an answer typed), `busy`, `failed`,
+/// `reminder`; else one with text alone.
 pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     let mut b = Banner::new(Mailbox::default())?;
     b.notes.demo(&b.renderer, W);
-    b.shown = Some(2);
+    let which = std::env::var("CROWSHELL_SNAPSHOT_NOTE").unwrap_or_default();
+    b.shown = Some(match which.as_str() {
+        "buttons" => 3,
+        "reminder" => 6,
+        "reply" | "busy" | "failed" => 5,
+        _ => 2,
+    });
+    if b.shown == Some(5) {
+        b.notes
+            .press(Hit::Input(5, 0), (0.0, 0.0), &b.renderer, None);
+        for c in "Sure, sending them now".chars() {
+            b.notes.char(c, None);
+        }
+        b.notes.hover = Some(Hit::Button(5, 0));
+        let said = match which.as_str() {
+            "busy" => Some(Said::Busy),
+            "failed" => Some(Said::Failed("Class not registered.".into())),
+            _ => None,
+        };
+        if said.is_some() {
+            b.notes.blur();
+            b.notes.hover = None;
+            b.notes.say(5, said, &b.renderer, W);
+        }
+    }
     let card = b.card().ok_or_else(crow_win32::Error::empty)?;
     let d = crate::snapshot_dpi();
     let (w, h) = (

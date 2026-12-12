@@ -22,8 +22,10 @@ use crow_win32::clock;
 use crow_win32::msg::*;
 use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi, files};
 
-use crate::notes::{self, Ask, Notes};
+use crate::notes::{self, Act, Ask, Notes, Said};
 use crate::place::Spot;
+use crow_ui::field::Typed;
+use crow_win32::toast::Does;
 
 pub const SHOW: u32 = WM_APP + 80;
 pub const PICKED: u32 = WM_APP + 81;
@@ -138,6 +140,7 @@ pub struct Panel {
     /// The messages of tray icons: how many there were, and whose they are.
     last_own: u32,
     programs: Vec<(u32, String)>,
+    halves: Halves,
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -186,6 +189,7 @@ impl Panel {
             year: now.year(),
             month: now.month(),
             frame_pending: false,
+            halves: Halves::default(),
         })
     }
 
@@ -380,15 +384,16 @@ impl Panel {
                 self.forget(win, vec![id]);
                 self.hide(win);
             }
+            // Nothing more while the app is being told.
+            notes::Hit::Open(id) | notes::Hit::Button(id, _) if self.notes.is_busy(id) => {}
             hit @ (notes::Hit::Open(id) | notes::Hit::Button(id, _))
-                if self.notes.does(id, hit.button()).is_some() =>
+                if self.notes.act(id, hit.button()).is_some() =>
             {
-                if let Some((app_id, what)) = self.notes.does(id, hit.button()) {
-                    self.read(win, Ask::Do { id, app_id, what });
+                if let Some(act) = self.notes.act(id, hit.button()) {
+                    self.act(win, act);
                 }
-                self.hide(win);
             }
-            notes::Hit::Button(..) => {}
+            notes::Hit::Button(..) | notes::Hit::Input(..) => {}
             notes::Hit::Open(id) => {
                 if let Some(app) = self.notes.app_id(id)
                     && let Err(e) = crate::opening::open_app(app)
@@ -407,6 +412,71 @@ impl Panel {
                 self.hide(win);
             }
         }
+    }
+
+    /// Does what a click on a notification, or one of its buttons, does. What tells its app
+    /// in the background keeps the panel, and the card says how that went.
+    fn act(&mut self, win: Win, act: Act) {
+        let id = act.id;
+        match &act.what {
+            Does::Snooze(_) => {
+                // The banners bring it back; without them there is nothing that would.
+                let minutes = Notes::snooze_minutes(&act);
+                let said = match crow_win32::Hwnd::find_by_class(crate::BANNER_CLASS) {
+                    Some(b) => {
+                        b.post(crate::banner::SNOOZE, id as usize, minutes as isize);
+                        Said::Later(notes::later(minutes))
+                    }
+                    None => Said::Failed("banners are not shown, so it would not come back".into()),
+                };
+                self.notes.say(id, Some(said), &self.renderer, W);
+            }
+            Does::Goes => self.forget(win, vec![id]),
+            Does::App(_) if !act.opens => {
+                self.notes.blur();
+                self.notes.say(id, Some(Said::Busy), &self.renderer, W);
+                self.read(win, Ask::Do(act));
+            }
+            _ => {
+                self.read(win, Ask::Do(act));
+                self.hide(win);
+                return;
+            }
+        }
+        if self.visible {
+            self.place(win);
+            self.request_frame(win);
+        }
+    }
+
+    /// A key, while a box of a notification is typed in.
+    fn typed(&mut self, win: Win, m: &Msg) -> bool {
+        if !self.notes.typing() {
+            return false;
+        }
+        if m.id == WM_CHAR {
+            if let Some(c) = char::from_u32(m.wparam as u32)
+                && self.notes.char(c, Some(win))
+            {
+                self.request_frame(win);
+            }
+            return true;
+        }
+        let k = m.vkey();
+        if k == VK_RETURN.0 {
+            if let Some(hit) = self.notes.enter() {
+                self.pick_note(win, hit);
+            }
+        } else if k == VK_ESCAPE.0 {
+            self.notes.blur();
+        } else {
+            let (ctrl, shift) = (key_down(VK_CONTROL), key_down(VK_SHIFT));
+            if self.notes.key(k, ctrl, shift) == Typed::No {
+                return false;
+            }
+        }
+        self.request_frame(win);
+        true
     }
 
     /// Removes notifications, Windows' and others.
@@ -504,7 +574,7 @@ impl Panel {
     pub fn draw(&self, c: &mut Canvas<'_>) {
         let p = self.notes_rect();
         Self::draw_glass(c, p);
-        self.notes.draw(c, p);
+        self.notes.draw(c, &self.renderer, p);
         c.set_origin(0.0, self.below());
         self.draw_calendar(c);
         c.set_origin(0.0, 0.0);
@@ -650,6 +720,7 @@ impl Panel {
 
 impl WindowHandler for Panel {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let m = self.halves.join(m)?;
         match m.id {
             WM_CREATE => {
                 self.listen(win);
@@ -705,6 +776,7 @@ impl WindowHandler for Panel {
                 }
                 None
             }
+            WM_CHAR | WM_KEYDOWN if self.typed(win, &m) => Some(0),
             WM_KEYDOWN => {
                 let k = m.vkey();
                 if k == VK_ESCAPE.0 {
@@ -753,6 +825,20 @@ impl WindowHandler for Panel {
                     };
                     self.request_frame(win);
                 }
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = self.point(win, &m);
+                let typing = match self.hit(x, y) {
+                    Some(Hit::Note(n @ notes::Hit::Input(..))) => {
+                        self.notes.press(n, (x, y), &self.renderer, Some(win))
+                    }
+                    _ => false,
+                };
+                if !typing {
+                    self.notes.blur();
+                }
+                self.request_frame(win);
                 Some(0)
             }
             WM_LBUTTONUP => {
