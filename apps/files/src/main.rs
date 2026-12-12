@@ -132,6 +132,7 @@ mod stamped;
 mod strip;
 mod thumbs;
 mod transfer;
+mod typed;
 mod worker;
 
 use std::cell::{Cell, RefCell};
@@ -451,6 +452,8 @@ enum Hit {
     PathField,
     /// The filter field.
     Search,
+    /// A line of what was typed into the path bar before ([`typed`]).
+    Typed(usize),
     /// The bar along the list.
     Scroll,
     /// The left edge of a column.
@@ -559,6 +562,8 @@ struct Model {
     note: Option<(String, bool)>,
     /// The path bar in edit mode.
     path_edit: Option<pathbar::PathEdit>,
+    /// What was typed into it before.
+    typed: typed::Typed,
     mode: ViewMode,
     /// Grid thumbnails by path; `None` when the shell had none. `pending` were requested.
     thumbs: HashMap<String, Option<Image>>,
@@ -781,6 +786,7 @@ impl Model {
             opaque: false,
             note: None,
             path_edit: None,
+            typed: Default::default(),
             mode: options.view,
             thumbs: HashMap::new(),
             thumb_looks: HashMap::new(),
@@ -2551,6 +2557,14 @@ impl Model {
                 .find(|&k| self.tile(k, size).contains(x, y))
                 .map(Hit::Row);
         }
+        if let Some(list) = self.typed_list(size)
+            && list.contains(x, y)
+        {
+            let row = ((y - list.y - 4.0) / typed::ROW_H).floor();
+            let i = self.typed.first_shown() + row.max(0.0) as usize;
+            let i = i.min(self.typed.first_shown() + self.typed.rows() - 1);
+            return Some(Hit::Typed(i));
+        }
         if self.disk_toggle(size).contains(x, y) {
             return Some(Hit::DiskUsage);
         }
@@ -2807,6 +2821,7 @@ impl Model {
         if let Some(a) = &self.analysis {
             a.draw(c, &self.renderer, self.analysis_area(size));
             self.draw_status(c, size);
+            self.draw_typed(c, size);
             return;
         }
 
@@ -2820,6 +2835,43 @@ impl Model {
             self.draw_strip(c, size);
         }
         self.draw_status(c, size);
+        self.draw_typed(c, size);
+    }
+
+    /// Where the list of what was typed into the path bar is, while it is open.
+    fn typed_list(&self, size: (f32, f32)) -> Option<Rect> {
+        let rows = self.typed.rows();
+        if self.path_edit.is_none() || self.typed.at.is_none() || rows == 0 {
+            return None;
+        }
+        let f = self.path_field(size);
+        let h = rows as f32 * typed::ROW_H + 8.0;
+        Some(Rect::new(f.x, f.bottom() + 4.0, f.w, h))
+    }
+
+    fn draw_typed(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
+        let Some(r) = self.typed_list(size) else {
+            return;
+        };
+        c.fill_round_rect(r, 10.0, BASE_OPAQUE);
+        c.fill_round_rect(r, 10.0, CARD);
+        c.stroke_round_rect(r.inset(0.5, 0.5), 9.5, BORDER, 1.0);
+        let first = self.typed.first_shown();
+        let shown = self.typed.list.iter().enumerate().skip(first);
+        for (row, (i, t)) in shown.take(self.typed.rows()).enumerate() {
+            let line = Rect::new(
+                r.x + 4.0,
+                r.y + 4.0 + row as f32 * typed::ROW_H,
+                r.w - 8.0,
+                typed::ROW_H,
+            );
+            if self.typed.at == Some(i) {
+                c.fill_round_rect(line, 7.0, SELECTED);
+            } else if self.hover == Some(Hit::Typed(i)) {
+                c.fill_round_rect(line, 7.0, CARD_HOVER);
+            }
+            c.text(&utf16(t), &self.st.crumb, line.inset(10.0, 0.0), TEXT);
+        }
     }
 
     fn draw_disk_toggle(&self, c: &mut Canvas<'_>, size: (f32, f32)) {
@@ -4450,6 +4502,7 @@ impl App {
     fn start_path_edit(&mut self) {
         let path = self.model.cwd.to_string_lossy().into_owned();
         self.model.path_edit = Some(pathbar::PathEdit::new(path));
+        self.model.typed.load();
     }
 
     /// A key while the path bar is being edited.
@@ -4458,13 +4511,26 @@ impl App {
         let Some(e) = self.model.path_edit.as_mut() else {
             return;
         };
+        let typed = &mut self.model.typed;
+        // What changes the text closes the list of what was typed before.
+        if k == VK_BACK.0 || k == 0x2E || ctrl && [0x56, 0x58].contains(&k) {
+            typed.at = None;
+        }
         match k {
             _ if k == VK_RETURN.0 => {
                 let text = e.text.clone();
                 return self.go_to_typed(win, &text);
             }
+            _ if k == VK_DOWN.0 || k == VK_UP.0 => {
+                if let Some(t) = typed.step(k == VK_DOWN.0, &e.text) {
+                    *e = pathbar::PathEdit::new(t);
+                }
+            }
             _ if k == VK_TAB.0 => e.go(e.text.len(), false),
-            _ if k == VK_ESCAPE.0 => self.model.path_edit = None,
+            _ if k == VK_ESCAPE.0 => match typed.close() {
+                Some(before) => *e = pathbar::PathEdit::new(before),
+                None => self.model.path_edit = None,
+            },
             _ if k == VK_LEFT.0 && ctrl => e.word_left(shift),
             _ if k == VK_RIGHT.0 && ctrl => e.word_right(shift),
             _ if k == VK_LEFT.0 => e.left(shift),
@@ -6839,6 +6905,12 @@ impl WindowHandler for App {
                     Some(Hit::Row(_) | Hit::Tick(_)) if down.is_none() => return Some(0),
                     hit => hit,
                 };
+                if let Some(Hit::Typed(i)) = hit {
+                    if let Some(t) = self.model.typed.list.get(i).cloned() {
+                        self.go_to_typed(win, &t);
+                    }
+                    return Some(0);
+                }
                 if hit != Some(Hit::PathField) && self.model.path_edit.take().is_some() {
                     win.invalidate();
                 }
@@ -6859,7 +6931,7 @@ impl WindowHandler for App {
                 match hit {
                     Some(Hit::Pick(id)) => self.click_pick(win, id),
                     Some(Hit::Search) => self.model.begin_search(),
-                    Some(Hit::Scroll | Hit::Edge(_)) => {}
+                    Some(Hit::Scroll | Hit::Edge(_) | Hit::Typed(_)) => {} // (Typed: above)
                     Some(Hit::PathField) => {
                         if self.model.path_edit.is_some() {
                             let at = self.model.path_caret_at(size, x);
@@ -7178,6 +7250,7 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_CHAR if self.model.path_edit.is_some() => {
+                self.model.typed.at = None;
                 if let Some(c) =
                     char::from_u32(m.wparam as u32).filter(|&c| c >= ' ' && c != '\u{7f}')
                     && let Some(e) = self.model.path_edit.as_mut()
@@ -8012,6 +8085,14 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
             e.insert(&v);
         }
         m.path_edit = Some(e);
+    }
+    // CROWSHELL_SNAPSHOT_TYPED="C:\a|D:\b": what was typed into the path bar before, the
+    // list open on the second line.
+    if let Ok(v) = std::env::var("CROWSHELL_SNAPSHOT_TYPED") {
+        m.typed.list = v.split('|').map(String::from).collect();
+        let at = m.typed.list.len().min(2) - 1;
+        m.typed.at = Some(at);
+        m.path_edit = Some(pathbar::PathEdit::new(m.typed.list[at].clone()));
     }
     if std::env::var_os("CROWSHELL_SNAPSHOT_GRID").is_some() {
         let name = std::env::var("CROWSHELL_SNAPSHOT_GRID").unwrap_or_default();

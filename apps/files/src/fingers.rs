@@ -212,6 +212,62 @@ fn alt_and_a_double_click_is_properties() {
 }
 
 #[test]
+fn what_was_typed_comes_again() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("typed", &["a/", "b/"]);
+    let (a, b) = (h.dir.join("a"), h.dir.join("b"));
+    let typed: Vec<String> = [&a, &b].map(|p| p.to_string_lossy().into()).to_vec();
+    h.look(move |app, _| app.model.typed.list = typed);
+    // F4, then Down twice and Up: the first one; Enter goes there.
+    h.key(0x73);
+    h.key(VK_DOWN.0);
+    h.key(VK_DOWN.0);
+    let shown = b.to_string_lossy().into_owned();
+    h.look(move |app, _| {
+        assert_eq!(app.model.path_edit.as_ref().unwrap().text, shown);
+        assert_eq!(app.model.typed.at, Some(1));
+    });
+    h.key(VK_UP.0);
+    h.key(VK_RETURN.0);
+    let to = a.clone();
+    h.look(move |app, _| {
+        assert_eq!(app.model.cwd, to);
+        assert!(app.model.path_edit.is_none());
+    });
+    // Esc puts back what was there, a second one ends editing.
+    h.key(0x73);
+    h.key(VK_DOWN.0);
+    h.key(VK_ESCAPE.0);
+    let here = a.to_string_lossy().into_owned();
+    h.look(move |app, _| {
+        assert_eq!(app.model.path_edit.as_ref().unwrap().text, here);
+        assert_eq!(app.model.typed.at, None);
+    });
+    h.key(VK_ESCAPE.0);
+    h.look(|app, _| assert!(app.model.path_edit.is_none()));
+    // A click on the second line of the list goes there. (Given at once: what the check
+    // posted would come after the next check.)
+    h.key(0x73);
+    h.key(VK_DOWN.0);
+    let to = b.clone();
+    h.look(move |app, win| {
+        let r = app
+            .model
+            .typed_list(App::size(win))
+            .expect("the list is open");
+        let at = (r.x + 30.0, r.y + 4.0 + 1.5 * crate::typed::ROW_H);
+        let d = win.dpi();
+        let (x, y) = (dpi::to_px(at.0, d) as isize, dpi::to_px(at.1, d) as isize);
+        for (id, wparam) in [(WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)] {
+            let lparam = y << 16 | x & 0xFFFF;
+            app.on_message(win, crow_win32::Msg { id, wparam, lparam });
+        }
+        assert_eq!(app.model.cwd, to);
+    });
+    h.end();
+}
+
+#[test]
 fn a_box_with_the_mouse() {
     let _com = crow_win32::com::init_ole().unwrap();
     let h = Hands::new("box", &["a.txt", "b.txt", "c.txt", "d.txt"]);
