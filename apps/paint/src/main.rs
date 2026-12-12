@@ -3294,6 +3294,11 @@ impl Paint {
             return true;
         }
         if alt {
+            // Alt+F: the File menu, as in Windows' Paint.
+            if vk == 0x46 && !ctrl && !shift {
+                self.file_menu(cx);
+                return true;
+            }
             return false;
         }
         let typing = self.text_box().is_some();
@@ -3435,6 +3440,43 @@ impl Paint {
     }
 
     /// A key for the card that is open.
+    /// The File menu, below its button.
+    fn file_menu(&mut self, cx: &mut Cx<'_>) {
+        let mut v = vec![
+            item(C_NEW, '\u{E710}', "New\tCtrl+N"),
+            item(C_OPEN, '\u{E8E5}', "Open…\tCtrl+O"),
+        ];
+        self.recent = self.of_late();
+        if !self.recent.is_empty() {
+            let name = |p: &PathBuf| {
+                let n = p.file_name().unwrap_or(p.as_os_str());
+                n.to_string_lossy().into_owned()
+            };
+            let all = self.recent.iter().enumerate();
+            v.push(Entry::Sub {
+                glyph: '\u{E823}',
+                picture: None,
+                label: "Recent".into(),
+                entries: all
+                    .map(|(i, p)| item(C_RECENT + i, '\u{EB9F}', &name(p)))
+                    .collect(),
+            });
+        }
+        v.extend([
+            Entry::Separator,
+            item(C_SAVE, '\u{E74E}', "Save\tCtrl+S"),
+            item(C_SAVE_AS, '\u{E792}', "Save as…\tCtrl+Shift+S"),
+            Entry::Separator,
+            item(C_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
+            item(C_COPY, '\u{E8C8}', "Copy\tCtrl+C"),
+            item(C_PRINT, '\u{E749}', "Print…\tCtrl+P"),
+            item(C_WALLPAPER, '\u{E771}', "Set as wallpaper"),
+            Entry::Separator,
+            item(C_EXIT, '\u{E711}', "Exit"),
+        ]);
+        cx.menu(v, (8.0, TITLE_H - 2.0));
+    }
+
     fn card_key(&mut self, cx: &mut Cx<'_>, vk: u16) -> bool {
         match &mut self.over {
             Over::None => false,
@@ -3900,41 +3942,7 @@ impl App for Paint {
                         };
                         self.set_color(cx.r, to, Color::rgba(r, g, b, 1.0));
                     }
-                    Some(FILE) => {
-                        let mut v = vec![
-                            item(C_NEW, '\u{E710}', "New\tCtrl+N"),
-                            item(C_OPEN, '\u{E8E5}', "Open…\tCtrl+O"),
-                        ];
-                        self.recent = self.of_late();
-                        if !self.recent.is_empty() {
-                            let name = |p: &PathBuf| {
-                                let n = p.file_name().unwrap_or(p.as_os_str());
-                                n.to_string_lossy().into_owned()
-                            };
-                            let all = self.recent.iter().enumerate();
-                            v.push(Entry::Sub {
-                                glyph: '\u{E823}',
-                                picture: None,
-                                label: "Recent".into(),
-                                entries: all
-                                    .map(|(i, p)| item(C_RECENT + i, '\u{EB9F}', &name(p)))
-                                    .collect(),
-                            });
-                        }
-                        v.extend([
-                            Entry::Separator,
-                            item(C_SAVE, '\u{E74E}', "Save\tCtrl+S"),
-                            item(C_SAVE_AS, '\u{E792}', "Save as…\tCtrl+Shift+S"),
-                            Entry::Separator,
-                            item(C_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
-                            item(C_COPY, '\u{E8C8}', "Copy\tCtrl+C"),
-                            item(C_PRINT, '\u{E749}', "Print…\tCtrl+P"),
-                            item(C_WALLPAPER, '\u{E771}', "Set as wallpaper"),
-                            Entry::Separator,
-                            item(C_EXIT, '\u{E711}', "Exit"),
-                        ]);
-                        cx.menu(v, (8.0, TITLE_H - 2.0));
-                    }
+                    Some(FILE) => self.file_menu(cx),
                     Some(SCRIM | CARD) => {}
                     _ => return false,
                 }
@@ -4439,6 +4447,21 @@ mod tests {
             d.app.undo(&r);
             assert_eq!(d.app.img.size(), NEW);
             assert!(!d.app.dirty());
+        });
+    }
+
+    #[test]
+    fn alt_f_opens_the_file_menu() {
+        with(|d| {
+            d.mods.alt = true;
+            let (wanted, menu) = d.tell_asking(Ev::Key(0x46));
+            d.mods.alt = false;
+            assert!(wanted);
+            assert!(menu.is_some_and(|m| m.len() > 5));
+            // Other letters with Alt are Windows'.
+            d.mods.alt = true;
+            assert!(!d.tell(Ev::Key(0x45)));
+            d.mods.alt = false;
         });
     }
 
