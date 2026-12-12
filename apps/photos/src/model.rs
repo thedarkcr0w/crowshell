@@ -243,6 +243,8 @@ pub struct Model {
     quarters: u32,
     /// The picture is being edited: the editor draws it, and what there is beside it.
     pub editing: bool,
+    /// What was opened, read on a thread, came while a picture was edited: shown after.
+    held: Option<Listing>,
     /// Motion is on (Windows' "Animation effects").
     pub smooth: bool,
 }
@@ -296,6 +298,7 @@ impl Model {
             screen: (2560, 1440),
             quarters: 4,
             editing: false,
+            held: None,
             smooth: true,
         })
     }
@@ -311,6 +314,27 @@ impl Model {
         self.pics = l.pics;
         self.index = l.index.min(self.pics.len().saturating_sub(1));
         self.strip.go(self.index as f32, false);
+    }
+
+    /// What was opened was read on a thread: it is shown, the picture that is open staying;
+    /// while that is edited it is kept for after ([`Model::edited`]). `None`: kept; else
+    /// whether the picture that is open is still the same.
+    pub fn read_listing(&mut self, l: Listing) -> Option<bool> {
+        if self.editing {
+            self.held = Some(l);
+            return None;
+        }
+        let same = self.current().is_some() && self.current() == l.pics.get(l.index);
+        self.show_listing(l);
+        Some(same)
+    }
+
+    /// The picture is no longer edited: what came meanwhile is shown, as
+    /// [`Model::read_listing`] says.
+    pub fn edited(&mut self) -> Option<bool> {
+        self.editing = false;
+        let l = self.held.take()?;
+        self.read_listing(l)
     }
 
     /// Nothing is left of the picture that was open before another folder was.
@@ -1255,6 +1279,31 @@ mod tests {
 
     /// A picture on a share that is gone is shown at once: nothing is asked of the share
     /// before the window is there (Windows would say nothing for 20 s).
+    /// The folder of a picture on a share comes while the picture is edited: the filmstrip
+    /// gets it after, not only the picture opened.
+    #[test]
+    fn what_comes_while_editing_is_shown_after() {
+        let pics = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let _com = crow_win32::com::init_sta();
+        let mut m = Model::new().unwrap();
+        m.show_listing(at_once(&pics(&["d/b.png"])));
+        m.editing = true;
+        let folder = Listing {
+            folder: Some("d".into()),
+            pics: pics(&["d/a.png", "d/b.png", "d/c.png"]),
+            index: 1,
+        };
+        assert_eq!(m.read_listing(folder), None);
+        assert_eq!(m.pics.len(), 1);
+        assert_eq!(m.edited(), Some(true));
+        assert_eq!((m.pics.len(), m.index, m.editing), (3, 1, false));
+        assert_eq!(m.current(), Some(&PathBuf::from("d/b.png")));
+        // Nothing came: nothing changes.
+        m.editing = true;
+        assert_eq!(m.edited(), None);
+        assert_eq!(m.pics.len(), 3);
+    }
+
     #[test]
     fn far_away_nothing_is_read_at_once() {
         let far = vec![

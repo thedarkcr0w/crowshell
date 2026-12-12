@@ -269,13 +269,17 @@ impl App {
         self.work(win, move || Some(Event::Listed(n, model::listing(&files))));
     }
 
-    /// What was opened was read: the picture that is open stays.
+    /// What was opened was read: the picture that is open stays. While it is edited, after.
     fn listed(&mut self, win: Win, n: u64, l: model::Listing) {
-        if n != self.asked || self.editor.is_some() {
+        if n != self.asked {
             return;
         }
-        let same = self.model.current().is_some() && self.model.current() == l.pics.get(l.index);
-        self.model.show_listing(l);
+        let shown = self.model.read_listing(l);
+        self.listing_shown(win, shown);
+    }
+
+    fn listing_shown(&mut self, win: Win, shown: Option<bool>) {
+        let Some(same) = shown else { return };
         if !same {
             self.model.start_over();
         }
@@ -493,7 +497,8 @@ impl App {
 
     fn stop_editing(&mut self, win: Win) {
         self.editor = None;
-        self.model.editing = false;
+        let shown = self.model.edited();
+        self.listing_shown(win, shown);
         win.invalidate();
     }
 
