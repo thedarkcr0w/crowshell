@@ -1096,3 +1096,27 @@ fn long_names() {
     h.look(|app, _| assert_eq!(chosen(app), ["N".repeat(200)]));
     h.end();
 }
+
+#[test]
+fn the_folder_shown_is_deleted() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("gone", &["sub/", "a.txt"]);
+    std::fs::write(h.dir.join("sub").join("in.txt"), "x").unwrap();
+    h.double_click(row(0));
+    h.look(|app, _| assert_eq!(shown(app), ["in.txt"]));
+    let dir = h.dir.clone();
+    h.look(move |_, _| {
+        std::fs::remove_dir_all(dir.join("sub")).unwrap();
+    });
+    h.until(|app| !app.model.cwd.ends_with("sub") || app.model.entries.is_empty());
+    h.look(|app, _| {
+        assert!(
+            !app.model.cwd.ends_with("sub"),
+            "{:?} {:?}",
+            app.model.cwd,
+            app.model.error
+        );
+        assert_eq!(shown(app), ["a.txt"]);
+    });
+    h.end();
+}

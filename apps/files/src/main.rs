@@ -540,6 +540,8 @@ struct Model {
     forward: Vec<PathBuf>,
     entries: Stamped<Vec<Entry>>,
     error: Option<String>,
+    /// The folder shown was found to be gone when it was read again.
+    gone: bool,
     view: Stamped<Vec<usize>>,
     /// All entries in the order they were last put in: the stamp of the entries, and how.
     sorted: Option<(u64, listing::Order, Vec<usize>)>,
@@ -767,6 +769,7 @@ impl Model {
             forward: Vec::new(),
             entries: Stamped::default(),
             error: None,
+            gone: false,
             view: Stamped::default(),
             sorted: None,
             query: String::new(),
@@ -1111,6 +1114,7 @@ impl Model {
     /// Reads `dir` and shows it; `record` pushes the current folder on the back stack.
     fn open_dir(&mut self, dir: PathBuf, record: bool) {
         self.remember_place();
+        self.gone = false;
         self.deep = None; // stops a search of the previous folder
         (self.phone, self.phone_wanted) = (None, None);
         // Recent's order is its own.
@@ -1495,6 +1499,7 @@ impl Model {
     fn relist(&mut self, read: std::io::Result<Vec<Entry>>) {
         let keep = self.selected_entry().map(|e| e.path.clone());
         let anchor = self.anchor.and_then(|k| self.path_at(k).cloned());
+        self.gone = matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         if let Ok(entries) = read {
             // Their order is known, if they are the same.
             if *self.entries != entries {
@@ -1516,6 +1521,23 @@ impl Model {
         if self.rename.as_ref().is_some_and(gone) {
             self.rename = None;
         }
+    }
+
+    /// The folder shown was deleted, or renamed, while it was shown: the nearest one above it
+    /// that is there is shown instead, as in Explorer.
+    fn leave_if_gone(&mut self) {
+        if !std::mem::take(&mut self.gone) || self.desktop || is_virtual(&self.cwd) {
+            return;
+        }
+        let Some(up) = self.cwd.ancestors().skip(1).find(|p| p.is_dir()) else {
+            return;
+        };
+        let what = fileops::file_name(&self.cwd);
+        self.open_dir(up.to_path_buf(), false);
+        self.note = Some((
+            format!("\u{201C}{what}\u{201D} isn't there any more"),
+            false,
+        ));
     }
 
     // --- selection --------------------------------------------------------------------------
@@ -4432,6 +4454,7 @@ impl App {
     fn navigate(&mut self, win: Win, f: impl FnOnce(&mut Model)) {
         self.model.path_edit = None;
         f(&mut self.model);
+        self.model.leave_if_gone();
         if let Some(p) = self.model.look_inside.take() {
             self.take_out(win, vec![p], After::Open);
         }
@@ -6275,6 +6298,9 @@ impl WindowHandler for App {
             }
             FRESH => {
                 self.hear_fresh();
+                if self.model.gone {
+                    self.navigate(win, |_| {});
+                }
                 win.invalidate();
                 Some(0)
             }
@@ -6502,6 +6528,9 @@ impl WindowHandler for App {
                 let began = std::time::Instant::now();
                 self.model.reload();
                 self.changes.looked(began.elapsed());
+                if self.model.gone {
+                    self.navigate(win, |_| {});
+                }
                 win.invalidate();
                 Some(0)
             }
