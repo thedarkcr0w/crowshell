@@ -193,7 +193,7 @@ pub fn background() -> crate::Result<Vec<Node>> {
 }
 
 /// What the shell's menu for files or folders (in one folder) has, as Explorer shows it:
-/// submenus and pictures included, Explorer's own commands for folders left out. Like
+/// submenus and pictures included, Explorer's own commands for folders left out.
 /// On a worker thread with a COM apartment.
 pub fn tree(paths: &[std::path::PathBuf]) -> crate::Result<Vec<Node>> {
     let built = build(paths)?;
