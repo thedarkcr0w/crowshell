@@ -296,6 +296,18 @@ impl Table {
             .clamp(0.0, max);
     }
 
+    /// The selected row and a place in it, when it is seen whole in a table drawn in `area`:
+    /// where the menu key opens its menu.
+    pub fn selected_at(&self, area: Rect) -> Option<(Hit, (f32, f32))> {
+        let k = self.selected.as_ref()?;
+        let i = self.view.iter().position(|&i| &self.rows[i].key == k)?;
+        let (t, _) = self.split(area);
+        let body = Rect::new(t.x, t.y + COLS_H, t.w, t.h - COLS_H);
+        let y = body.y + i as f32 * ROW_H - self.scroll;
+        let whole = y >= body.y && y + ROW_H <= body.bottom();
+        whole.then_some((Hit::Row(i), (t.x + t.w / 3.0, y + ROW_H / 2.0)))
+    }
+
     /// Moves the selection by `step` rows and keeps it in view.
     pub fn step(&mut self, step: isize, area: Rect) {
         if self.view.is_empty() {
@@ -522,5 +534,35 @@ mod tests {
         assert_eq!(widths(last(), 700.0), [200.0, 190.0, 310.0]);
         assert_eq!(widths(last(), 602.0), [200.0, 0.0, 402.0]);
         assert_eq!(widths(last(), 300.0), [200.0, 0.0, 100.0]);
+    }
+
+    #[test]
+    fn the_menu_key_finds_the_selected_row() {
+        let r = Renderer::new().unwrap();
+        let col = Col {
+            title: "",
+            width: 0.0,
+            right: false,
+            desc_first: false,
+        };
+        let mut t = Table::new(&r, vec![col], 0, false).unwrap();
+        t.own_pane = true;
+        let row = |i: usize| Row {
+            key: format!("{i:03}"),
+            cells: vec![format!("{i:03}")],
+            sort: vec![Key::Text(format!("{i:03}"))],
+            dot: None,
+            search: String::new(),
+            icon: None,
+        };
+        t.set_rows((0..100).map(row).collect());
+        let area = Rect::new(0.0, 0.0, 400.0, 300.0);
+        assert_eq!(t.selected_at(area), None);
+        t.step(3, area);
+        let (hit, (x, y)) = t.selected_at(area).unwrap();
+        assert_eq!(t.hit(area, None, x, y), Some(hit));
+        // Out of sight.
+        t.selected = Some("090".into());
+        assert_eq!(t.selected_at(area), None);
     }
 }
