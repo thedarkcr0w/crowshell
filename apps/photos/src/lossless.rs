@@ -307,6 +307,14 @@ pub fn is_jpeg(p: &std::path::Path) -> bool {
         .any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+/// Whether a picture turned by encoding it again is written over itself. Not a JPEG: one that
+/// could not be turned without loss (more pictures in it, as phones keep a depth map there,
+/// or an EXIF block that is full) would lose quality, and those pictures, for good: it gets a
+/// copy.
+pub fn turned_over(p: &std::path::Path) -> bool {
+    crow_render::can_write(p) && !is_jpeg(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +487,9 @@ mod tests {
         );
         let mpf = jpeg(&[(APP2, b"MPF\0II*\0")]);
         assert_eq!(turn(&mpf, 1), Err(Cannot::Pictures));
+        // Then it is turned into a copy, not over itself.
+        assert!(!turned_over(std::path::Path::new(r"C:\a\b.JPG")));
+        assert!(turned_over(std::path::Path::new(r"C:\a\b.png")));
         // With the tag there, the other pictures' places stay right.
         let mpf = jpeg(&[(APP1, &little(Some(1))), (APP2, b"MPF\0II*\0")]);
         assert_eq!(exif_of(&turn(&mpf, 1).unwrap()), 6);

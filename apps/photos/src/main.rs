@@ -681,7 +681,7 @@ impl App {
                 turns,
                 ..Default::default()
             };
-            let r = editor::save(&p, &edit, crow_render::can_write(&p));
+            let r = editor::save(&p, &edit, lossless::turned_over(&p));
             Some(Event::Saved(p, r))
         });
     }
