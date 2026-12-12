@@ -345,11 +345,16 @@ fn all_displays() -> PxRect {
     .unwrap_or_default()
 }
 
-/// `Pictures\Screenshots\Screenshot 2026-12-07 172233.png` (a number added if it exists).
-fn screenshot_path() -> Option<std::path::PathBuf> {
+/// `Pictures\Screenshots`.
+fn screenshots() -> Option<std::path::PathBuf> {
     let pictures = crow_win32::files::known_folder(crow_win32::files::Known::Pictures)?;
-    let dir = std::path::PathBuf::from(pictures).join("Screenshots");
-    std::fs::create_dir_all(&dir).ok()?;
+    Some(std::path::PathBuf::from(pictures).join("Screenshots"))
+}
+
+/// `<dir>\Screenshot 2026-12-07 172233.png` (a number added if it exists), the folder made if
+/// need be.
+fn screenshot_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::create_dir_all(dir).ok()?;
     let t = crow_win32::clock::now();
     let stem = format!(
         "Screenshot {:04}-{:02}-{:02} {:02}{:02}{:02}",
@@ -367,6 +372,33 @@ fn screenshot_path() -> Option<std::path::PathBuf> {
         n += 1;
     }
     Some(p)
+}
+
+/// Puts the picture saved at `from` into `dir` under a name of its own, and takes the one at
+/// `from` away; where it is now.
+fn move_into(from: &std::path::Path, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let to = screenshot_path(dir);
+    let moved = to.filter(|to| {
+        let copied = std::fs::copy(from, to).is_ok();
+        if !copied {
+            let _ = std::fs::remove_file(to);
+        }
+        copied
+    });
+    let _ = std::fs::remove_file(from);
+    moved
+}
+
+/// What is done after a picture was saved at `path` (or not): the card, and the dock told.
+fn saved(path: Option<&std::path::Path>, monitor: PxRect, reply_to: Option<Win>) {
+    let card = path.is_some_and(|p| {
+        Settings::load().shot_card
+            && helper(&format!("--shot \"{}\" {}", p.display(), numbers(monitor)))
+    });
+    if let Some(to) = reply_to {
+        let saved = usize::from(path.is_some());
+        to.post(SAVED, if card { SILENT } else { saved }, 0);
+    }
 }
 
 impl Snip {
@@ -591,16 +623,43 @@ impl Snip {
         if let Err(e) = crow_win32::clipboard::set_dib(win, &dib) {
             eprintln!("screenshot: not copied: {e}");
         }
-        let path = screenshot_path().filter(|p| self.save_png(part, p));
-        self.close(win, false);
-        let card = path.as_ref().is_some_and(|p| {
-            Settings::load().shot_card
-                && helper(&format!("--shot \"{}\" {}", p.display(), numbers(m)))
-        });
-        if let Some(to) = self.reply_to {
-            let saved = usize::from(path.is_some());
-            to.post(SAVED, if card { SILENT } else { saved }, 0);
+        let dir = screenshots();
+        // Pictures on a share (or a stick): Windows may not answer about it for 20 s and more,
+        // which the dock must not wait for. Saved beside it first, moved there on a thread.
+        if let Some(dir) = dir
+            .clone()
+            .filter(|d| !crow_win32::files::is_on_fixed_drive(&d.to_string_lossy()))
+        {
+            let temp = std::env::temp_dir().join(format!(
+                "crowshell-shot-{}.png",
+                crow_win32::procs::uptime_ms()
+            ));
+            let written = self.save_png(part, &temp);
+            self.close(win, false);
+            let to = self.reply_to;
+            let spawned = std::thread::Builder::new()
+                .name("screenshot".into())
+                .spawn(move || {
+                    let _com = crow_win32::com::init_sta();
+                    let path = match written {
+                        true => move_into(&temp, &dir),
+                        false => {
+                            let _ = std::fs::remove_file(&temp);
+                            None
+                        }
+                    };
+                    saved(path.as_deref(), m, to);
+                });
+            if let Err(e) = spawned {
+                eprintln!("screenshot: not saved: {e}");
+            }
+            return;
         }
+        let path = dir
+            .and_then(|d| screenshot_path(&d))
+            .filter(|p| self.save_png(part, p));
+        self.close(win, false);
+        saved(path.as_deref(), m, self.reply_to);
     }
 
     fn film_window(&mut self, win: Win, h: Hwnd) {
@@ -1069,6 +1128,34 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture saved beside a far Pictures folder is moved into it, under a name of its own.
+    #[test]
+    fn a_screenshot_is_moved_into_its_folder() {
+        let base = std::env::temp_dir().join(format!("crow-snip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let from = base.join("shot.png");
+        let dir = base.join("far").join("Screenshots");
+        std::fs::write(&from, b"one").unwrap();
+        let a = move_into(&from, &dir).unwrap();
+        assert!(a.starts_with(&dir), "{a:?}");
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("Screenshot ") && name.ends_with(".png"),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert!(!from.exists());
+        std::fs::write(&from, b"two").unwrap();
+        let b = move_into(&from, &dir).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&b).unwrap(), b"two");
+        // Nothing to move: nothing is left behind either.
+        assert_eq!(move_into(&from, &dir), None);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn gray(width: u32, height: u32, f: impl Fn(u32, u32) -> u8) -> Bgra {
         let mut data = Vec::new();

@@ -541,15 +541,21 @@ impl App {
                 });
         } else if lower.starts_with("file://")
             && let Some(p) = crate::vt::path_of_url(uri)
-            && std::path::Path::new(&p).exists()
         {
-            let files = crow_win32::filesapp::companion("crowshell-files.exe");
-            if let Some(files) = files {
-                let _ = std::process::Command::new(files)
-                    .arg("--select")
-                    .arg(p)
-                    .spawn();
-            }
+            // Looked at on a thread: of a share that is gone Windows says nothing for 20 s.
+            let _ = std::thread::Builder::new()
+                .name("link".into())
+                .spawn(move || {
+                    let files = crow_win32::filesapp::companion("crowshell-files.exe");
+                    if let Some(files) = files
+                        && std::path::Path::new(&p).exists()
+                    {
+                        let _ = std::process::Command::new(files)
+                            .arg("--select")
+                            .arg(p)
+                            .spawn();
+                    }
+                });
         }
     }
 

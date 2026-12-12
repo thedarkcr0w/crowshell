@@ -2,6 +2,7 @@
 //! shows is in memory, at the size it shows; the next is decoded on a worker when its time
 //! comes, and not at all while nobody can see it.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
@@ -53,6 +54,8 @@ struct Loaded {
     /// Which one it decoded, and how many could not be.
     at: usize,
     pixels: Option<Pixels>,
+    /// The folders in Pictures, when it is far (see [`choices`]) and it looked for pictures.
+    inside: Option<Vec<PathBuf>>,
 }
 
 pub struct Slides {
@@ -68,6 +71,10 @@ pub struct Slides {
     loading: Option<Receiver<Loaded>>,
     /// The folder was looked into.
     looked: bool,
+    /// The folders in Pictures where it is far, as a worker found them.
+    inside: Vec<PathBuf>,
+    /// The folders the menu offered, in its order.
+    offered: RefCell<Vec<PathBuf>>,
 }
 
 fn pictures_folder() -> PathBuf {
@@ -76,19 +83,48 @@ fn pictures_folder() -> PathBuf {
         .unwrap_or_default()
 }
 
-/// The folders to choose from: Pictures and what is in it, and others of the user's.
-fn choices() -> Vec<PathBuf> {
+/// Whether a folder is away from the PC's own drives (a share, a stick), where Windows may not
+/// answer for 20 s and more: it is looked into on a worker only.
+fn is_far(p: &Path) -> bool {
+    !files::is_on_fixed_drive(&p.to_string_lossy())
+}
+
+/// The folder of what was copied: itself, or the one it is in. Far away a picture is taken for
+/// a file and anything else for a folder, unasked: Windows may not answer for 20 s and more.
+fn copied_folder(p: PathBuf) -> Option<PathBuf> {
+    let folder = match is_far(&p) {
+        true => !pictures::is_picture(&p),
+        false => p.is_dir(),
+    };
+    match folder {
+        true => Some(p),
+        false => p.parent().map(Path::to_path_buf),
+    }
+}
+
+/// The first folders in a folder.
+fn folders_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(d) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut inside: Vec<PathBuf> = d
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    inside.sort();
+    inside.truncate(12);
+    inside
+}
+
+/// The folders to choose from: Pictures and what is in it (where Pictures is far, what a worker
+/// found in it: `far_inside`), and others of the user's.
+fn choices(far_inside: &[PathBuf]) -> Vec<PathBuf> {
     let pictures = pictures_folder();
     let mut v = vec![pictures.clone()];
-    if let Ok(d) = std::fs::read_dir(&pictures) {
-        let mut inside: Vec<PathBuf> = d
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.path())
-            .collect();
-        inside.sort();
-        inside.truncate(12);
-        v.extend(inside);
+    match is_far(&pictures) {
+        true => v.extend(far_inside.iter().cloned()),
+        false => v.extend(folders_in(&pictures)),
     }
     for k in [files::Known::Desktop, files::Known::Downloads] {
         v.extend(files::known_folder(k).map(PathBuf::from));
@@ -151,10 +187,15 @@ fn load(
         }
         at = if back { at + all.len() - 1 } else { at + 1 };
     }
+    let inside = found
+        .then(pictures_folder)
+        .filter(|p| is_far(p))
+        .map(|p| folders_in(&p));
     Loaded {
         all: found.then_some(all),
         at,
         pixels,
+        inside,
     }
 }
 
@@ -172,6 +213,8 @@ impl Slides {
             fading: None,
             loading: None,
             looked: false,
+            inside: Vec::new(),
+            offered: RefCell::default(),
         };
         s.read(opts);
         s
@@ -358,6 +401,9 @@ impl Gadget for Slides {
             self.all = all;
             self.looked = true;
         }
+        if let Some(inside) = l.inside {
+            self.inside = inside;
+        }
         self.at = l.at;
         cx.redraw = true;
         // A picture of the folder before this one, perhaps.
@@ -410,11 +456,13 @@ impl Gadget for Slides {
             .enumerate()
             .map(|(i, (s, name))| choice(M_EVERY + i, name, *s == self.every))
             .collect();
-        let mut folders: Vec<Entry> = choices()
+        let offered = choices(&self.inside);
+        let mut folders: Vec<Entry> = offered
             .iter()
             .enumerate()
             .map(|(i, p)| choice(M_FOLDER + i, &name(p), *p == self.folder))
             .collect();
+        *self.offered.borrow_mut() = offered;
         folders.push(Entry::Separator);
         folders.push(choice(M_COPIED, "The folder you copied", false));
         vec![
@@ -429,18 +477,13 @@ impl Gadget for Slides {
             M_SHUFFLE => cx.opts.set_on("shuffle", !self.shuffle),
             M_COPIED => {
                 let copied = clipboard::get_files(cx.win).and_then(|(v, _)| v.into_iter().next());
-                let folder = match copied {
-                    Some(p) if p.is_dir() => p,
-                    Some(p) => match p.parent() {
-                        Some(d) => d.to_path_buf(),
-                        None => return,
-                    },
-                    None => return,
+                let Some(folder) = copied.and_then(copied_folder) else {
+                    return;
                 };
                 cx.opts.set("folder", folder.to_string_lossy());
             }
             id if id >= M_FOLDER => {
-                let Some(p) = choices().into_iter().nth(id - M_FOLDER) else {
+                let Some(p) = self.offered.borrow().get(id - M_FOLDER).cloned() else {
                     return;
                 };
                 cx.opts.set("folder", p.to_string_lossy());
@@ -464,6 +507,30 @@ impl Gadget for Slides {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is copied on a share that is gone is not asked about (which would keep the gadget
+    /// waiting 20 s); on this PC's drives it is.
+    #[test]
+    fn the_folder_of_what_was_copied() {
+        let t = Instant::now();
+        let far = |p: &str| copied_folder(PathBuf::from(p));
+        assert_eq!(
+            far(r"\\192.0.2.1\x\Holiday"),
+            Some(r"\\192.0.2.1\x\Holiday".into())
+        );
+        assert_eq!(
+            far(r"\\192.0.2.1\x\Holiday\a.JPG"),
+            Some(r"\\192.0.2.1\x\Holiday".into())
+        );
+        assert!(t.elapsed().as_secs() < 2);
+        let here = std::env::temp_dir();
+        assert_eq!(copied_folder(here.clone()), Some(here.clone()));
+        let file = here.join(format!("crow-slides-{}.png", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(copied_folder(file.clone()), Some(here.clone()));
+        let _ = std::fs::remove_file(&file);
+        assert!(is_far(Path::new(r"\\192.0.2.1\x")) && !is_far(&here));
+    }
 
     #[test]
     fn mixes_without_losing_any() {

@@ -287,7 +287,9 @@ pub fn keep(dir: &Path, recent: &[PathBuf], zoom: f32) {
         s.push_str(&format!("recent={}\n", p.display()));
     }
     let _ = std::fs::create_dir_all(dir);
-    if let Err(e) = std::fs::write(dir.join("settings"), s) {
+    // By way of a file beside it: a write cut short (the power, a full disk) leaves the one
+    // that was there, not an empty one that forgets the recent files.
+    if let Err(e) = crow_win32::saving::whole_with(&dir.join("settings"), s.as_bytes()) {
         eprintln!("settings not kept: {e}");
     }
 }
@@ -347,6 +349,26 @@ mod tests {
         keep(&dir, std::slice::from_ref(&p), 1.5);
         let k = kept(&dir);
         assert_eq!((k.recent, k.zoom), (vec![p], 1.5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is kept is written whole or not at all: when it can't be written, what was there
+    /// stays.
+    #[test]
+    fn kept_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("crow-write-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.rtf");
+        keep(&dir, std::slice::from_ref(&p), 2.0);
+        // Where the new one would be written first there is a folder: nothing can be.
+        std::fs::create_dir_all(dir.join("settings.new")).unwrap();
+        keep(&dir, &[], 1.0);
+        let k = kept(&dir);
+        assert_eq!((k.recent, k.zoom), (vec![p], 2.0));
+        std::fs::remove_dir(dir.join("settings.new")).unwrap();
+        keep(&dir, &[], 1.0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(kept(&dir).recent.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

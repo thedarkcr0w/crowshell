@@ -44,6 +44,19 @@ fn find(program: &str, args: &str, ask: &Ask<'_>) -> Option<Instead> {
     {
         return Some(Instead { exe, args });
     }
+    // An internet shortcut to one of them ("URL=ms-settings:display"), or to a folder: what
+    // Windows does with its address goes to Explorer too.
+    if program
+        .trim()
+        .trim_matches('"')
+        .to_ascii_lowercase()
+        .ends_with(".url")
+        && let Some(to) = (ask.resolve)(program.trim().trim_matches('"'))
+        && !to.trim().to_ascii_lowercase().ends_with(".url")
+        && let Some(i) = find(&to, args, ask)
+    {
+        return Some(i);
+    }
     // A page of Windows' that Explorer is told to open: "explorer.exe ms-settings:display",
     // "explorer shell:::{26EE0668-...}" (Control Panel).
     let told = args.trim().trim_matches('"');
@@ -132,6 +145,8 @@ fn instead_of(program: &str, args: &str) -> crate::Result<Option<(String, String
         } else if lower.ends_with(".lnk") {
             let to = crate::files::link_target(Path::new(p))?;
             Some(to.to_string_lossy().into_owned())
+        } else if lower.ends_with(".url") {
+            url_of(Path::new(p))
         } else {
             folder_path(p)
         }
@@ -157,6 +172,55 @@ fn instead_of(program: &str, args: &str) -> crate::Result<Option<(String, String
             "it needs Explorer, which does not run",
         )),
     }
+}
+
+/// The address an internet shortcut (a `.url` file) leads to.
+fn url_of(file: &Path) -> Option<String> {
+    use std::io::Read;
+    if !file.is_absolute() {
+        return None;
+    }
+    // A few lines: what is much more is no shortcut.
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    url_in(&bytes)
+}
+
+/// The `URL=` of an internet shortcut's `[InternetShortcut]`. (Pure; unit tested.)
+fn url_in(bytes: &[u8]) -> Option<String> {
+    let text = match bytes {
+        [0xFF, 0xFE, rest @ ..] => {
+            let units: Vec<u16> = rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    let mut ours = false;
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches('\u{FEFF}');
+        if let Some(section) = line.strip_prefix('[') {
+            ours = section
+                .trim_end_matches(']')
+                .trim()
+                .eq_ignore_ascii_case("InternetShortcut");
+        } else if ours
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("URL")
+        {
+            let value = value.trim();
+            return (!value.is_empty()).then(|| value.to_string());
+        }
+    }
+    None
 }
 
 /// Kinds of files that are folders of Explorer's: archives, which Files shows as folders too.
@@ -730,6 +794,53 @@ mod tests {
         // It has a program of its own.
         assert_eq!(args(r"C:\a.vhd"), None);
         assert!(!in_files(r"C:\a.iso"));
+    }
+
+    /// An internet shortcut to a page of Windows' Settings opens CrowShell's; one to the web
+    /// as Windows opens it.
+    #[test]
+    fn internet_shortcuts() {
+        let text = "[{000214A0-0000-0000-C000-000000000046}]\r\nProp3=19,11\r\n\
+                    [InternetShortcut]\r\nIDList=\r\nurl = ms-settings:display\r\n";
+        assert_eq!(
+            url_in(text.as_bytes()).as_deref(),
+            Some("ms-settings:display")
+        );
+        let wide: Vec<u8> = [0xFEFF]
+            .into_iter()
+            .chain("[InternetShortcut]\nURL=ms-settings-wifi:".encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(url_in(&wide).as_deref(), Some("ms-settings-wifi:"));
+        // Only in its own part, and not empty.
+        assert_eq!(url_in(b"[Other]\nURL=ms-settings:display"), None);
+        assert_eq!(url_in(b"[InternetShortcut]\nURL=\n"), None);
+        assert_eq!(url_in(b"\xFF\xFE\x00"), None);
+
+        let resolve = |p: &str| match p {
+            r"C:\Display.url" => Some("ms-settings:display".to_string()),
+            r"C:\Wifi.url" => Some("ms-settings-wifi:".into()),
+            r"C:\Users.url" => Some("file:///C:/Users".into()),
+            r"C:\Web.url" => Some("https://example.com/".into()),
+            r"C:\Self.url" => Some("file:///C:/Self.url".into()),
+            _ => None,
+        };
+        let ask = Ask {
+            is_dir: &|p| p == r"C:\Users",
+            resolve: &resolve,
+            by_explorer: &|_| false,
+        };
+        let to = |p: &str| find(p, "", &ask).map(|i| format!("{} {}", i.exe, i.args));
+        let settings = |page: &str| Some(format!("crowshell-settings.exe {page}"));
+        assert_eq!(to(r"C:\Display.url"), settings("display"));
+        assert_eq!(to(r#""C:\Wifi.url""#), settings("wifi"));
+        assert_eq!(
+            to(r"C:\Users.url").as_deref(),
+            Some(r#"crowshell-files.exe "C:\Users""#)
+        );
+        assert_eq!(to(r"C:\Web.url"), None);
+        assert_eq!(to(r"C:\Self.url"), None);
+        assert_eq!(to(r"C:\Gone.url"), None);
     }
 
     #[test]

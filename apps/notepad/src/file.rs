@@ -130,17 +130,24 @@ fn looks_utf16(b: &[u8]) -> Option<Encoding> {
     }
 }
 
+/// UTF-16 as text. What is not (half of a pair, or a byte left over at the end of a file with
+/// an odd length) is U+FFFD, shown where it is: nothing is left out without a word.
 fn from_utf16(b: &[u8], big: bool) -> String {
-    let units = b.as_chunks::<2>().0.iter().map(|&c| {
+    let (pairs, odd) = b.as_chunks::<2>();
+    let units = pairs.iter().map(|&c| {
         if big {
             u16::from_be_bytes(c)
         } else {
             u16::from_le_bytes(c)
         }
     });
-    char::decode_utf16(units)
+    let mut s: String = char::decode_utf16(units)
         .map(|c| c.unwrap_or('\u{FFFD}'))
-        .collect()
+        .collect();
+    if !odd.is_empty() {
+        s.push('\u{FFFD}');
+    }
+    s
 }
 
 /// Works out what a file's bytes say.
@@ -302,6 +309,22 @@ mod tests {
         there_and_back(b"H\0e\0l\0l\0o\0", "Hello", Encoding::Utf16Le, Eol::Crlf);
         let (t, e, _) = decode(b"caf\xE9 ol\xE9".to_vec());
         assert_eq!((all(&t).chars().count(), e), (8, Encoding::Ansi));
+    }
+
+    /// A byte left over at the end of a UTF-16 file is shown, not dropped without a word.
+    #[test]
+    fn a_byte_left_over_is_shown() {
+        let (t, e, _) = decode(vec![0xFF, 0xFE, 0x41, 0, 0x42]);
+        assert_eq!((all(&t).as_str(), e), ("A\u{FFFD}", Encoding::Utf16Le));
+        let (t, e, _) = decode(vec![0xFE, 0xFF, 0, 0x41, 0x42]);
+        assert_eq!((all(&t).as_str(), e), ("A\u{FFFD}", Encoding::Utf16Be));
+        let (t, e, _) = decode(b"H\0e\0l\0l\0o\0!".to_vec());
+        assert_eq!((all(&t).as_str(), e), ("Hello\u{FFFD}", Encoding::Utf16Le));
+        // Saved, it is a character of its own, and read again the same.
+        let (t, e, l) = decode(vec![0xFF, 0xFE, 0x41, 0, 0x42]);
+        let mut out = Vec::new();
+        write(&t, e, l, &mut out).unwrap();
+        assert_eq!(out, [0xFF, 0xFE, 0x41, 0, 0xFD, 0xFF]);
     }
 
     #[test]
