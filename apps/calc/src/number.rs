@@ -245,6 +245,26 @@ impl Num {
             s
         }
     }
+
+    /// As it is kept in a file, to come back exactly: "1/3", or "r:" and a floating-point
+    /// number.
+    pub fn kept(self) -> String {
+        match self {
+            Num::Exact(n, d) => format!("{n}/{d}"),
+            Num::Real(v) => format!("r:{v:e}"),
+        }
+    }
+
+    /// What [`Num::kept`] wrote; nothing of what is not.
+    pub fn from_kept(s: &str) -> Option<Self> {
+        if let Some(v) = s.strip_prefix("r:") {
+            let v: f64 = v.trim().parse().ok()?;
+            return v.is_finite().then_some(Num::Real(v));
+        }
+        let (n, d) = s.split_once('/')?;
+        let (n, d): (i128, i128) = (n.trim().parse().ok()?, d.trim().parse().ok()?);
+        Self::fraction(n, d)
+    }
 }
 
 /// `n / d` with so many digits after the point, rounded.
@@ -356,5 +376,23 @@ mod tests {
         assert_eq!(g("-123"), "-123");
         assert_eq!(g("-1234"), "-1_234");
         assert_eq!(g("1e+21"), "1e+21");
+    }
+
+    #[test]
+    fn kept_and_back() {
+        let third = n("1").div(n("3")).unwrap();
+        let root = n("2").sqrt().unwrap();
+        for v in [third, root, n("-12.5"), Num::ZERO, n("1e300")] {
+            let back = Num::from_kept(&v.kept()).unwrap();
+            assert_eq!(back.kept(), v.kept());
+        }
+        assert_eq!(third.kept(), "1/3");
+        // A third times three is one again, as before it was kept.
+        let back = Num::from_kept("1/3").unwrap();
+        assert_eq!(back.mul(n("3")).show(20), "1");
+        assert_eq!(Num::from_kept("2/4").unwrap().kept(), "1/2");
+        for bad in ["", "1/0", "x/2", "r:inf", "r:NaN", "r:", "3"] {
+            assert!(Num::from_kept(bad).is_none(), "{bad}");
+        }
     }
 }

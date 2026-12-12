@@ -7,7 +7,7 @@
 //! that was typed last, Ctrl+C copies the answer, Ctrl+1 to 6 what kind of
 //! calculator (and Windows' Alt+1 to 5: standard, scientific, graphs, programmer's, dates;
 //! Windows 7's Ctrl+E dates and Ctrl+U units), Ctrl+H the history, Ctrl+M/R/P/Q/L memory (store, recall, add, subtract,
-//! clear), F9 the sign. Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
+//! clear; as in Windows 10 each MS keeps a number of its own, and M˅ lists them), F9 the sign. Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
 //!
 //! ```text
 //! crowshell-calc [standard|scientific|programmer|dates|units|graphs]
@@ -72,6 +72,13 @@ const TODAY: u16 = 14;
 const SIGN: Id = (15, 0);
 const COPY: u16 = 16;
 const MEM: u16 = 17;
+/// The side pane's two lists, and what is done to one number in memory.
+const PANE: u16 = 18;
+const MEM_ROW: u16 = 19;
+const MEM_DO: u16 = 20;
+
+/// So many numbers are kept in memory.
+const MEMORY: usize = 100;
 
 const T_NOTE: usize = 1;
 
@@ -157,6 +164,13 @@ enum Look {
 
 type Key = (&'static str, Act, Look);
 
+/// What the side pane lists: Windows 10's History and Memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pane {
+    History,
+    Memory,
+}
+
 struct Fonts {
     /// For the big number, from large to small.
     big: Vec<TextStyle>,
@@ -211,9 +225,12 @@ struct Calc {
     above: String,
     /// The answer so far, or what is wrong.
     below: Result<String, &'static str>,
-    memory: Option<Num>,
+    /// What is kept in memory, the newest first (MS adds one, as in Windows 10).
+    memory: Vec<Num>,
     history: Vec<(String, String)>,
+    /// The side pane is open, over the keys where the window is narrow.
     show_history: bool,
+    pane: Pane,
     history_scroll: f32,
     base: u32,
     word: u32,
@@ -297,9 +314,10 @@ impl Calc {
             again: None,
             above: String::new(),
             below: Ok(String::new()),
-            memory: None,
+            memory: Vec::new(),
             history: Vec::new(),
             show_history: false,
+            pane: Pane::History,
             history_scroll: 0.0,
             base: 10,
             word: 64,
@@ -346,6 +364,7 @@ impl Calc {
                         self.history.push((a.into(), b.into()));
                     }
                 }
+                "memory" if self.memory.len() < MEMORY => self.memory.extend(Num::from_kept(v)),
                 _ => {}
             }
         }
@@ -367,6 +386,9 @@ impl Calc {
         }
         for (a, b) in &self.history {
             s.push_str(&format!("past={a}\t{b}\n"));
+        }
+        for m in &self.memory {
+            s.push_str(&format!("memory={}\n", m.kept()));
         }
         s
     }
@@ -604,37 +626,76 @@ impl Calc {
         }
     }
 
-    /// Store, recall, add, subtract, clear.
+    /// Store, recall, add, subtract, clear: as Windows 10 does it, MS keeps a new number, M+
+    /// and M− change the newest, MR recalls it and MC forgets them all.
     fn memory(&mut self, what: char) {
         if !matches!(self.mode, Mode::Standard | Mode::Scientific) {
             return;
         }
         let now = self.result().map(|r| r.0);
-        match (what, now, self.memory) {
-            ('S', Ok(v), _) => self.memory = Some(v),
-            ('+' | '-', Ok(v), m) => {
-                let m = m.unwrap_or(Num::ZERO);
-                let sum = if what == '+' { m.add(v) } else { m.sub(v) };
-                // What is in memory stays when the sum is too large for any number.
-                if !sum.f64().is_finite() {
-                    self.below = Err("Too large");
+        match (what, now) {
+            ('S', Ok(v)) => {
+                self.memory.insert(0, v);
+                self.memory.truncate(MEMORY);
+            }
+            ('+' | '-', Ok(v)) => {
+                if !self.change_memory(0, what, v) {
                     return;
                 }
-                self.memory = Some(sum);
             }
-            ('R', _, Some(m)) => {
-                let s = pretty(&m.show(16));
-                if self.fresh {
-                    self.clear();
-                }
-                self.insert(&s);
-            }
-            ('C', ..) => self.memory = None,
+            ('R', _) => match self.memory.first() {
+                Some(&m) => self.recall(m),
+                None => return,
+            },
+            ('C', _) => self.memory.clear(),
             _ => return,
         }
         if "S+-".contains(what) && !self.field.text.is_empty() {
             // The next number is a new one.
             self.fresh = true;
+        }
+    }
+
+    /// Adds what is worked out to a number in memory, or takes it away; a new one when there
+    /// is none. What is in memory stays when the sum is too large for any number.
+    fn change_memory(&mut self, i: usize, what: char, v: Num) -> bool {
+        let m = self.memory.get(i).copied().unwrap_or(Num::ZERO);
+        let sum = if what == '+' { m.add(v) } else { m.sub(v) };
+        if !sum.f64().is_finite() {
+            self.below = Err("Too large");
+            return false;
+        }
+        match self.memory.get_mut(i) {
+            Some(m) => *m = sum,
+            None => self.memory.insert(0, sum),
+        }
+        true
+    }
+
+    /// Types a number of memory's.
+    fn recall(&mut self, m: Num) {
+        let s = pretty(&m.show(16));
+        if self.fresh {
+            self.clear();
+        }
+        self.insert(&s);
+    }
+
+    /// One number of the memory list: recalled (0), forgotten (1), added to (2) or taken from
+    /// (3).
+    fn memory_item(&mut self, i: usize, what: usize) {
+        let Some(&m) = self.memory.get(i) else { return };
+        match what {
+            0 => self.recall(m),
+            1 => {
+                self.memory.remove(i);
+            }
+            _ => {
+                if let Ok((v, _)) = self.result() {
+                    self.change_memory(i, if what == 2 { '+' } else { '-' }, v);
+                    self.fresh = !self.field.text.is_empty();
+                }
+            }
         }
     }
 
@@ -892,15 +953,26 @@ impl Calc {
             y = self.draw_bases(ui, Rect::new(area.x, y, area.w, 0.0));
         } else {
             let mut x = area.x;
-            for (i, label) in ["MC", "MR", "M+", "M−", "MS"].into_iter().enumerate() {
+            for (i, label) in ["MC", "MR", "M+", "M−", "MS", "M"].into_iter().enumerate() {
                 let r = Rect::new(x, y, 42.0, 24.0);
-                let on = i > 1 || self.memory.is_some();
-                let kind = if on { Kind::Flat(false) } else { Kind::Off };
+                let on = (2..5).contains(&i) || !self.memory.is_empty();
+                let open =
+                    i == 5 && self.show_history && self.pane == Pane::Memory && ui.size().0 < WIDE;
+                let kind = if on { Kind::Flat(open) } else { Kind::Off };
                 let c = ui.plate(r, 6.0, (MEM, i), kind);
-                ui.text(label, &st.small_c, r, if on { MUTED } else { c });
+                let c = if on { MUTED } else { c };
+                if i == 5 {
+                    // The list of what is in memory, as Windows 10's M˅.
+                    let t = Rect::new(r.x, r.y, r.w - 12.0, r.h);
+                    ui.text(label, &st.small_c, t, c);
+                    let g = Rect::new(r.right() - 18.0, r.y + 1.0, 12.0, r.h);
+                    ui.glyph('\u{E70D}', &st.glyph_small, g, c);
+                } else {
+                    ui.text(label, &st.small_c, r, c);
+                }
                 x += 44.0;
             }
-            if let Some(m) = self.memory {
+            if let Some(m) = self.memory.first() {
                 let r = Rect::new(x, y, inner.right() - x, 24.0);
                 let m = format!("M  {}", pretty(&grouped(&m.show(10))));
                 ui.text(&m, &st.small_r, r, MUTED);
@@ -964,6 +1036,14 @@ impl Calc {
         y + 6.0
     }
 
+    /// The list the side pane shows: memory only where there is one.
+    fn pane_shown(&self) -> Pane {
+        match self.mode {
+            Mode::Standard | Mode::Scientific => self.pane,
+            _ => Pane::History,
+        }
+    }
+
     fn draw_history(&mut self, ui: &mut Ui<'_, '_>, area: Rect, over: bool) {
         let st = ui.st;
         if over {
@@ -973,17 +1053,48 @@ impl Calc {
         } else {
             ui.c.fill_round_rect(area, 10.0, Color::rgba(0, 0, 0, 0.16));
         }
-        let t = Rect::new(area.x + 14.0, area.y + 8.0, 120.0, 28.0);
-        ui.text("History", &st.strong, t, TEXT);
-        if self.history.is_empty() {
+        let shown = self.pane_shown();
+        let memory_too = matches!(self.mode, Mode::Standard | Mode::Scientific);
+        let mut x = area.x + 14.0;
+        for (i, (pane, name)) in [(Pane::History, "History"), (Pane::Memory, "Memory")]
+            .into_iter()
+            .enumerate()
+            .take(if memory_too { 2 } else { 1 })
+        {
+            let tw = ui.width(name, &st.strong);
+            let t = Rect::new(x, area.y + 8.0, tw + 2.0, 28.0);
+            let on = shown == pane;
+            if memory_too {
+                ui.hit(t.inset(-6.0, 0.0), (PANE, i));
+                if on {
+                    let line = Rect::new(t.x, t.bottom() - 2.0, tw, 2.5);
+                    ui.c.fill_round_rect(line, 1.25, ACCENT);
+                }
+            }
+            let color = if on || ui.hot((PANE, i)) { TEXT } else { MUTED };
+            ui.text(name, &st.strong, t, color);
+            x += tw + 22.0;
+        }
+        let empty = match shown {
+            Pane::History => self.history.is_empty(),
+            Pane::Memory => self.memory.is_empty(),
+        };
+        if empty {
             let r = Rect::new(area.x, area.y + 60.0, area.w, 30.0);
-            ui.text("Nothing yet", &st.body_c, r, FAINT);
+            let text = match shown {
+                Pane::History => "Nothing yet",
+                Pane::Memory => "Nothing in memory",
+            };
+            ui.text(text, &st.body_c, r, FAINT);
             return;
         }
         let r = Rect::new(area.right() - 40.0, area.y + 8.0, 30.0, 28.0);
         let c = ui.plate(r, 7.0, FORGET, Kind::Flat(false));
         ui.glyph('\u{E74D}', &st.glyph_small, r, c);
         let list = Rect::new(area.x, area.y + 42.0, area.w, area.h - 48.0);
+        if shown == Pane::Memory {
+            return self.draw_memory(ui, list);
+        }
         const H: f32 = 54.0;
         let most = (self.history.len() as f32 * H - list.h).max(0.0);
         self.history_scroll = self.history_scroll.clamp(0.0, most);
@@ -1002,6 +1113,42 @@ impl Calc {
                 let w = ui.r.measure(&app::utf16(answer), &self.fonts.number);
                 let b = Rect::new((b.right() - w - 1.0).max(b.x), b.y, b.w, b.h);
                 ui.text(answer, &self.fonts.number, b, TEXT);
+            }
+        });
+    }
+
+    /// What is in memory, the newest on top: a click recalls one, and the mouse over it
+    /// shows MC, M+ and M− for that one alone.
+    fn draw_memory(&mut self, ui: &mut Ui<'_, '_>, list: Rect) {
+        let st = ui.st;
+        const H: f32 = 58.0;
+        let most = (self.memory.len() as f32 * H - list.h).max(0.0);
+        self.history_scroll = self.history_scroll.clamp(0.0, most);
+        let mut y = list.y - self.history_scroll;
+        ui.clip(list, |ui| {
+            for (i, m) in self.memory.iter().enumerate() {
+                let r = Rect::new(list.x + 6.0, y, list.w - 12.0, H - 2.0);
+                y += H;
+                if r.bottom() < list.y || r.y > list.bottom() {
+                    continue;
+                }
+                ui.plate(r, 7.0, (MEM_ROW, i), Kind::Flat(false));
+                let s = pretty(&grouped(&m.show(16)));
+                let w = ui.r.measure(&app::utf16(&s), &self.fonts.number);
+                let b = Rect::new(r.x + 10.0, r.y + 4.0, r.w - 20.0, 26.0);
+                let b = Rect::new((b.right() - w - 1.0).max(b.x), b.y, b.w, b.h);
+                ui.text(&s, &self.fonts.number, b, TEXT);
+                let buttons = [(1, "MC"), (2, "M+"), (3, "M−")];
+                let hot = ui.hot((MEM_ROW, i))
+                    || buttons.iter().any(|(k, _)| ui.hot((MEM_DO, i * 4 + k)));
+                if hot {
+                    for (n, (k, label)) in buttons.into_iter().enumerate() {
+                        let x = r.right() - 10.0 - (3 - n) as f32 * 40.0 + 4.0;
+                        let br = Rect::new(x, r.y + 31.0, 36.0, 20.0);
+                        let c = ui.plate(br, 5.0, (MEM_DO, i * 4 + k), Kind::Flat(false));
+                        ui.text(label, &st.small_c, br, c);
+                    }
+                }
             }
         });
     }
@@ -1394,7 +1541,10 @@ impl Calc {
         }
         match vk {
             0x31..=0x36 if ctrl => self.set_mode(Mode::ALL[(vk - 0x31) as usize].0),
-            0x48 if ctrl => self.show_history = !self.show_history,
+            0x48 if ctrl => {
+                self.pane = Pane::History;
+                self.show_history = !self.show_history;
+            }
             0x43 if ctrl => {
                 // Ctrl+C: part of the sum if that is selected, else the answer.
                 let part = self.current().is_some_and(|f| f.has_selection());
@@ -1493,8 +1643,35 @@ impl Calc {
                     _ => self.act(act),
                 }
             }
-            HISTORY => self.show_history = !self.show_history,
-            FORGET => self.history.clear(),
+            HISTORY => {
+                self.pane = Pane::History;
+                self.show_history = !self.show_history;
+            }
+            FORGET => match self.pane_shown() {
+                Pane::History => self.history.clear(),
+                Pane::Memory => self.memory.clear(),
+            },
+            (PANE, i) => {
+                self.pane = if i == 0 { Pane::History } else { Pane::Memory };
+                self.history_scroll = 0.0;
+            }
+            (MEM, 5) => {
+                // Opens the memory list, or closes it.
+                if self.pane == Pane::Memory {
+                    self.show_history = !self.show_history;
+                } else {
+                    self.show_history = true;
+                }
+                self.pane = Pane::Memory;
+                self.history_scroll = 0.0;
+            }
+            (MEM_ROW, i) => {
+                self.memory_item(i, 0);
+                if cx.size.0 < WIDE {
+                    self.show_history = false;
+                }
+            }
+            (MEM_DO, n) => self.memory_item(n / 4, n % 4),
             (PAST, usize::MAX) => {}
             (PAST, i) => {
                 if let Some((sum, answer)) = self.history.get(i).cloned() {
@@ -1592,7 +1769,8 @@ impl App for Calc {
         if self.mode.sums() && !wide {
             let x = w - crow_ui::caption::WIDTH - 40.0;
             let b = Rect::new(x, 5.0, 34.0, TITLE_H - 10.0);
-            ui.icon(b, '\u{E81C}', HISTORY, Kind::Flat(self.show_history));
+            let on = self.show_history && self.pane_shown() == Pane::History;
+            ui.icon(b, '\u{E81C}', HISTORY, Kind::Flat(on));
         }
         let side = if wide { HISTORY_W + M } else { 0.0 };
         let area = Rect::new(M, TITLE_H + 4.0, w - 2.0 * M - side, h - TITLE_H - 4.0 - M);
@@ -1783,6 +1961,11 @@ fn snapshot(out: &str, c: &mut Calc, r: &Renderer, args: &[String]) -> crow_win3
                 d.tell(Ev::Key(VK_RETURN.0));
             } else if a == "hex" {
                 d.app.set_base(16);
+            } else if let Some(k) = ["MC", "MR", "M+", "M-", "MS"].iter().position(|m| m == a) {
+                d.app.memory(['C', 'R', '+', '-', 'S'][k]);
+            } else if a == "memory" {
+                d.app.pane = Pane::Memory;
+                d.app.show_history = true;
             } else {
                 d.type_text(a);
             }
@@ -1937,7 +2120,7 @@ mod tests {
         assert_eq!(c.field.text, "−(2+3)");
         c.memory('S');
         c.memory('+');
-        assert_eq!(c.memory.unwrap().show(16), "-10");
+        assert_eq!(c.memory[0].show(16), "-10");
         c.clear();
         type_in(&mut c, "1/0=");
         assert_eq!(c.below, Err("Can't divide by zero"));
@@ -1949,7 +2132,51 @@ mod tests {
         assert_eq!(c.below, Err("Too large"));
         c.memory('-');
         c.memory('-');
-        assert_eq!(c.memory.unwrap().show(16), "-1e+308");
+        assert_eq!(c.memory[0].show(16), "-1e+308");
+    }
+
+    #[test]
+    fn memory_is_a_list() {
+        let mut c = calc();
+        // M+ with nothing in memory keeps a new number, as MS does.
+        type_in(&mut c, "4=");
+        c.memory('+');
+        type_in(&mut c, "1/3=");
+        c.memory('S');
+        type_in(&mut c, "2=");
+        c.memory('S');
+        let shown = |c: &Calc| c.memory.iter().map(|m| m.show(16)).collect::<Vec<_>>();
+        assert_eq!(shown(&c), ["2", "0.3333333333333333", "4"]);
+        // M+ and M− change the newest; MR recalls it.
+        type_in(&mut c, "3=");
+        c.memory('+');
+        assert_eq!(shown(&c)[0], "5");
+        c.memory('R');
+        assert_eq!(c.field.text, "5");
+        // One of them alone: the third is added to three times and is one.
+        c.clear();
+        type_in(&mut c, "1/3=");
+        c.memory_item(1, 2);
+        c.memory_item(1, 2);
+        assert_eq!(shown(&c)[1], "1");
+        c.memory_item(1, 3);
+        c.memory_item(2, 1);
+        assert_eq!(shown(&c), ["5", "0.6666666666666667"]);
+        c.clear();
+        c.memory_item(1, 0);
+        assert_eq!(c.field.text, "0.6666666666666667");
+        // Kept and back, exactly.
+        let mut d = calc();
+        d.load(&c.to_text());
+        assert_eq!(shown(&d), shown(&c));
+        d.memory[1] = d.memory[1].mul(Num::int(3));
+        assert_eq!(d.memory[1].show(16), "2");
+        c.memory('C');
+        assert!(c.memory.is_empty());
+        for _ in 0..MEMORY + 5 {
+            c.memory('S');
+        }
+        assert_eq!(c.memory.len(), MEMORY);
     }
 
     #[test]
