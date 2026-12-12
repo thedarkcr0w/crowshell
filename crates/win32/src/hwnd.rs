@@ -274,6 +274,30 @@ impl Hwnd {
         };
     }
 
+    /// Whether the window may be minimized (`WS_MINIMIZEBOX`).
+    pub fn can_minimize(self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::WS_MINIMIZEBOX;
+        self.style().contains(WS_MINIMIZEBOX)
+    }
+
+    /// Starts moving the window by the keyboard, as its menu's Move does (`WM_SYSCOMMAND` /
+    /// `SC_MOVE`, posted): the arrow keys move it, Enter puts it there. With `size`, its Size
+    /// (`SC_SIZE`). The window should be in front.
+    /// <https://learn.microsoft.com/en-us/windows/win32/menurc/wm-syscommand>
+    pub fn start_moving(self, size: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{SC_MOVE, SC_SIZE};
+        let sc = if size { SC_SIZE } else { SC_MOVE };
+        // SAFETY: posting copies the values; no pointers are transferred.
+        let _ = unsafe {
+            PostMessageW(
+                Some(self.raw()),
+                WM_SYSCOMMAND,
+                WPARAM(sc as usize),
+                LPARAM(0),
+            )
+        };
+    }
+
     /// Lets the window's process come to the front, when this one may (right after a click on
     /// one of ours).
     /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-allowsetforegroundwindow>

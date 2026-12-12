@@ -180,6 +180,7 @@ impl App {
             }
             Some(goto::To::Folder(p)) => {
                 self.model.unreadable = None;
+                self.model.typed.remember(text);
                 self.navigate(win, |m| m.open_dir(p, true));
                 return;
             }
@@ -192,7 +193,10 @@ impl App {
             }
         };
         match done {
-            Ok(()) => self.model.path_edit = None,
+            Ok(()) => {
+                self.model.typed.remember(text);
+                self.model.path_edit = None;
+            }
             Err((what, e)) => {
                 let t = format!("Can't open \u{201C}{what}\u{201D}: {}", e.message().trim());
                 self.model.note = Some((t, true));

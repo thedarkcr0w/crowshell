@@ -731,7 +731,8 @@ impl App {
 
     /// The menu of the dock's empty part and of cards without one, at a point of the bar.
     pub(crate) fn dock_menu(&mut self, win: Win, (x, y): (f32, f32)) {
-        let entries = menu(&self.settings);
+        self.forget_window_menu();
+        let entries = menu(&self.settings, self.arrange_entries());
         self.open_menu(win, Rect::new(x, y, 0.0, 0.0), entries);
     }
 
@@ -765,8 +766,8 @@ impl App {
     }
 }
 
-/// The menu of the dock's empty part.
-pub fn menu(s: &Settings) -> Vec<Entry> {
+/// The menu of the dock's empty part; `windows` arrange the windows (`cascade`).
+pub fn menu(s: &Settings, windows: Vec<Entry>) -> Vec<Entry> {
     let check = |id, label: &str, checked| Entry::Rich {
         id,
         glyph: '\0',
@@ -801,9 +802,13 @@ pub fn menu(s: &Settings) -> Vec<Entry> {
         sub('\u{E7B3}', "Show", show.collect()),
         sub('\u{E8D2}', "Beside the icons", names.collect()),
         Entry::Separator,
+    ];
+    entries.extend(windows);
+    entries.extend([
+        Entry::Separator,
         item(crate::MI_TASKS, '\u{E9D9}', "Tasks"),
         item(DOCK_SETTINGS, '\u{E713}', "Dock settings"),
-    ];
+    ]);
     // The clock's menu has it, where there is one.
     if !s.bar.cards.shows(Card::Clock) {
         entries.push(Entry::Separator);

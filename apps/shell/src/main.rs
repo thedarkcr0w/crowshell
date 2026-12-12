@@ -50,6 +50,7 @@ mod bar;
 mod batteries;
 mod calc;
 mod calendar_panel;
+mod cascade;
 mod classic;
 mod clip_history;
 mod clip_panel;
@@ -527,6 +528,7 @@ struct App {
     jump: jump::Jump,
     quick_launch: quick::Quick,
     tricks: tricks::Tricks,
+    cascade: cascade::Cascade,
     marks: marks::Marks,
     tray: tray_icons::Tray,
     keynav: keynav::KeyNav,
@@ -733,6 +735,7 @@ impl App {
             jump: Default::default(),
             quick_launch: Default::default(),
             tricks: Default::default(),
+            cascade: Default::default(),
             marks: Default::default(),
             tray: Default::default(),
             keynav: Default::default(),
@@ -2034,6 +2037,9 @@ impl App {
 
     fn on_menu_pick(&mut self, win: Win, id: usize) {
         if self.jump_pick(id) || self.folder_pick(id) || self.trick_pick(win, id) {
+            return;
+        }
+        if self.arrange_pick(id) {
             return;
         }
         if self.project_pick(id) || self.language_pick(win, id) || self.more_pick(win, id) {
@@ -4030,6 +4036,8 @@ impl App {
     fn press_right(&mut self, win: Win, hit: Hit) {
         match hit {
             Hit::Start => self.winx_menu(win),
+            // Shift: the window's own menu, as on the Windows taskbar.
+            Hit::App(i) if msg::key_down(VK_SHIFT) && self.window_menu_of_app(win, i) => {}
             Hit::App(i) => self.jump_list(win, i),
             Hit::TrayIcon(i) => self.click_tray_icon(i, Click::Right, None),
             Hit::Clock => self.clock_menu(win),
@@ -6122,9 +6130,14 @@ fn main() -> ExitCode {
         }
         // CROWSHELL_SNAPSHOT_MENU=1: the dock's own menu, with that entry open.
         Mode::SnapshotMenu(path) => match std::env::var("CROWSHELL_SNAPSHOT_MENU") {
+            // The menu of an app's windows (Shift and the right button).
+            Ok(open) if open == "windows" => {
+                menu::snapshot_of(&path, cascade::group_for_picture(), None).map(|()| 0)
+            }
             Ok(open) => {
-                menu::snapshot_of(&path, bar::menu(&snapshot_settings()), open.parse().ok())
-                    .map(|()| 0)
+                let windows = cascade::entries(Some(cascade::Kind::Cascade), false);
+                let entries = bar::menu(&snapshot_settings(), windows);
+                menu::snapshot_of(&path, entries, open.parse().ok()).map(|()| 0)
             }
             Err(_) => menu::snapshot(&path),
         },
