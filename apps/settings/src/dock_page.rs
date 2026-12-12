@@ -228,7 +228,8 @@ const SWITCHES: [Switch; 24] = [
 ];
 
 pub struct DockPage {
-    monitors: Vec<(MonitorRects, bool)>,
+    /// The displays, with the number Windows gives each.
+    monitors: Vec<(MonitorRects, String)>,
     sign_in: SignIn,
     /// Windows' time zones, once a clock is to be added.
     zones: Vec<Zone>,
@@ -263,6 +264,36 @@ fn switch(s: &Settings, i: usize) -> Row {
     Row::new(w.glyph, w.title, w.sub).switched(on, SWITCH + i)
 }
 
+/// Every display, with the number Windows gives it ("\\.\DISPLAY2" is 2, as on the Display
+/// page), or its place in the list.
+fn displays_now() -> Vec<(MonitorRects, String)> {
+    let all = monitor::all();
+    let devices = monitor::devices();
+    let same = devices.len() == all.len();
+    let number = |i: usize| -> String {
+        let device = devices.get(i).filter(|_| same).map_or("", |d| d.1.as_str());
+        let digits = device.len() - device.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        match digits {
+            0 => (i + 1).to_string(),
+            n => device[device.len() - n..].to_string(),
+        }
+    };
+    let all = all.into_iter().enumerate();
+    all.map(|(i, (m, _))| (m, number(i))).collect()
+}
+
+/// What the buttons for displays of these sizes say: the size, and where two have the same
+/// one, Windows' number for each.
+fn display_labels(sizes: &[(i32, i32, &str)]) -> Vec<String> {
+    let twice = |w, h| sizes.iter().filter(|s| (s.0, s.1) == (w, h)).count() > 1;
+    (sizes.iter())
+        .map(|&(w, h, n)| match twice(w, h) {
+            true => format!("{w}\u{D7}{h} ({n})"),
+            false => format!("{w}\u{D7}{h}"),
+        })
+        .collect()
+}
+
 /// "(UTC+09:00) Osaka, Sapporo, Tokyo" is a long name for a clock.
 fn short_name(display: &str) -> String {
     let places = display.split_once(')').map_or(display, |(_, p)| p).trim();
@@ -277,7 +308,7 @@ fn short_name(display: &str) -> String {
 impl DockPage {
     pub fn new() -> Self {
         Self {
-            monitors: monitor::all(),
+            monitors: displays_now(),
             sign_in: SignIn::new(),
             zones: Vec::new(),
             adding: false,
@@ -375,10 +406,11 @@ impl DockPage {
         ];
         // A choice only where there is one.
         if self.monitors.len() > 1 {
-            v.extend(self.monitors.iter().enumerate().map(|(i, (m, _))| {
-                let size = format!("{}×{}", m.monitor.width(), m.monitor.height());
-                (DockDisplay::Index(i), size)
-            }));
+            let sizes: Vec<_> = (self.monitors.iter())
+                .map(|(m, n)| (m.monitor.width(), m.monitor.height(), n.as_str()))
+                .collect();
+            let labels = display_labels(&sizes).into_iter().enumerate();
+            v.extend(labels.map(|(i, label)| (DockDisplay::Index(i), label)));
         }
         v
     }
@@ -433,7 +465,7 @@ impl Source for DockPage {
 
     fn refresh(&mut self) {
         self.items.refresh();
-        self.monitors = monitor::all();
+        self.monitors = displays_now();
         self.sign_in.refresh();
         self.tray = tray_apps(&Settings::load());
     }
@@ -704,6 +736,14 @@ mod tests {
             "Coordinated Universal Time"
         );
         assert_eq!(short_name("Mars"), "Mars");
+    }
+
+    #[test]
+    fn displays_of_one_size_are_told_apart() {
+        let two = display_labels(&[(2560, 1440, "2"), (2560, 1440, "1")]);
+        assert_eq!(two, ["2560\u{D7}1440 (2)", "2560\u{D7}1440 (1)"]);
+        let other = display_labels(&[(2560, 1440, "1"), (1920, 1080, "2")]);
+        assert_eq!(other, ["2560\u{D7}1440", "1920\u{D7}1080"]);
     }
 
     #[test]
