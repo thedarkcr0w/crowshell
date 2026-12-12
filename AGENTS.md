@@ -61,7 +61,7 @@ the kept pictures, `crow_render::kept`), `CROWSHELL_TRACE_START=1` (how long sta
 `CROWSHELL_NOTES_FILE`, `CROWSHELL_NOTEPAD_DIR`, `CROWSHELL_AGENT_DIR`, `CROWSHELL_GADGETS_FILE`
 (another place for what the program keeps), `CROWSHELL_HARNESS*` and `CROWSHELL_TERMINAL*`
 (Terminal's checks against real console hosts), `CROWSHELL_MEASURE_COPY`, `CROWSHELL_TEST_RECYCLE`,
-`CROWSHELL_STEPS` (opt-in machine-dependent tests), `CROWSHELL_SNAPSHOT_NOTE=buttons|reply|busy|failed|reminder` (a notification banner's buttons and reply box; the banner's Snooze is a one-shot timer). The dock's exit codes: 0 quit, 3 couldn't run, 4 signing out, 5
+`CROWSHELL_STEPS` (opt-in machine-dependent tests), `CROWSHELL_SNAPSHOT_TABS=n` (a view, the launcher or the calendar after n Tabs), `CROWSHELL_SNAPSHOT_NOTE=buttons|reply|busy|failed|reminder` (a notification banner's buttons and reply box; the banner's Snooze is a one-shot timer). The dock's exit codes: 0 quit, 3 couldn't run, 4 signing out, 5
 another is there; anything else is a crash, and it is started again. `build/fuzz.rs` feeds parsers damaged input in their tests (`CROWSHELL_FUZZ=1000 cargo test` goes that many times as far); tests run at normal priority only. What needs the launcher
 belongs in `start_later` step 3. The dock's private arguments: `--list-apps`,
 `--app-icons`, `--gpu-sensors`, `--emoji`, `--batteries` (helpers that end), `--await-explorer`,
