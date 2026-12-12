@@ -97,6 +97,7 @@ impl App {
             m.window.win().set_visible(!self.is_away(i + 1));
         }
         self.place_strips(win);
+        self.docks_back(win);
     }
 
     fn place_strips(&mut self, win: Win) {

@@ -56,6 +56,8 @@ pub struct Numbers {
     watch: Option<DisplayWatch>,
     /// The display is off.
     pub dark: bool,
+    /// The timer was stopped while nobody could see them ([`App::numbers_back`]).
+    resting: bool,
 }
 
 /// One number of the PC card.
@@ -435,16 +437,31 @@ impl App {
             // From now on.
             win.set_timer(crate::TIMER_PC, self.numbers.every.unwrap_or(crate::PC_MS));
         }
-        let mut docks = 0..=self.mirrors.len();
-        let unseen = self.numbers.dark || docks.all(|n| self.is_away(n));
+        let unseen = self.numbers.dark || !self.dock_seen();
         if unseen && !self.monitor_open {
+            // Not woken for them while a game fills the screen: they rest until a dock
+            // can be seen again.
+            win.kill_timer(crate::TIMER_PC);
+            self.numbers.resting = true;
             return;
+        }
+        if std::mem::take(&mut self.numbers.resting) {
+            win.set_timer(crate::TIMER_PC, self.numbers.every.unwrap_or(crate::PC_MS));
         }
         let before = self.reads_more().then(|| self.dock.said());
         if pc {
             self.sample_pc(win);
         }
         self.read_numbers(win, before);
+    }
+
+    /// A dock can be seen again, or the system monitor opened: the numbers go on if they
+    /// rested.
+    pub(crate) fn numbers_back(&mut self, win: Win) {
+        let on = self.settings.pc_info || self.shows_speed();
+        if self.numbers.resting && on && (!self.numbers.dark || self.monitor_open) {
+            self.numbers_due(win);
+        }
     }
 
     /// The speed is read, or of the PC what its card didn't always have.
