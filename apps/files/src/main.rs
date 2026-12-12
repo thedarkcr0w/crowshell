@@ -1219,9 +1219,7 @@ impl Model {
         };
         match std::fs::create_dir(&path) {
             Ok(()) => {
-                self.reload();
-                self.marked.clear();
-                self.select_path(&path);
+                self.show_new(&path);
                 self.undo.push(fileops::Undo::Created(path.clone()));
                 // Ready to be named, as in Explorer.
                 self.rename = Some(self.renaming(path, true));
@@ -1237,9 +1235,7 @@ impl Model {
         }
         match t.make(&self.cwd) {
             Ok(path) => {
-                self.reload();
-                self.marked.clear();
-                self.select_path(&path);
+                self.show_new(&path);
                 self.undo.push(fileops::Undo::Created(path.clone()));
                 self.rename = Some(self.renaming(path, false));
             }
@@ -1259,13 +1255,24 @@ impl Model {
             .open(&path)
         {
             Ok(_) => {
-                self.reload();
-                self.marked.clear();
-                self.select_path(&path);
+                self.show_new(&path);
                 self.undo.push(fileops::Undo::Created(path.clone()));
                 self.rename = Some(self.renaming(path, false));
             }
             Err(e) => self.note = Some((format!("Can't create a file here: {e}"), true)),
+        }
+    }
+
+    /// What was just made here, selected: seen also where a filter is typed that it doesn't
+    /// fit, since it is to be named.
+    fn show_new(&mut self, path: &Path) {
+        self.reload();
+        self.marked.clear();
+        self.select_path(path);
+        if self.selected.is_none() && !self.query.is_empty() {
+            self.query.clear();
+            self.refresh_view();
+            self.select_path(path);
         }
     }
 

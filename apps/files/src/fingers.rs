@@ -1135,3 +1135,27 @@ fn a_file_renamed_by_another_program_stays_selected() {
     h.look(|app, _| assert_eq!(chosen(app), ["d.txt"]));
     h.end();
 }
+
+#[test]
+fn a_new_folder_while_a_filter_is_typed() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("newfilter", &["a.txt", "b.txt"]);
+    h.text("b");
+    h.look(|app, _| assert_eq!(shown(app), ["b.txt"]));
+    h.step(Step::Hold(VK_SHIFT.0, true));
+    h.with(VK_CONTROL.0, b'N' as u16);
+    h.step(Step::Hold(VK_SHIFT.0, false));
+    // It is seen while it is named.
+    h.look(|app, _| {
+        assert!(app.model.rename.is_some());
+        assert_eq!(chosen(app), ["New folder"]);
+    });
+    h.text("Mine");
+    h.key(VK_RETURN.0);
+    let dir = h.dir.clone();
+    h.look(move |app, _| {
+        assert!(dir.join("Mine").is_dir());
+        assert_eq!(chosen(app), ["Mine"]);
+    });
+    h.end();
+}
