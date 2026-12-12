@@ -94,6 +94,7 @@ mod desk_menu;
 mod desktop;
 mod drag;
 mod facts;
+mod fields;
 mod fileops;
 #[cfg(test)]
 mod fingers;
@@ -191,6 +192,8 @@ const SEND: u32 = WM_APP + 12;
 const TEMPLATES: u32 = WM_APP + 13;
 /// Something was found out about files ([`facts`]).
 const FACTS_READY: u32 = WM_APP + 11;
+/// The details strip's fields were read or written (`fields`).
+const FIELDS_READY: u32 = WM_APP + 29;
 /// Posted when the drives have been read again.
 const DRIVES_READY: u32 = WM_APP + 10;
 /// A drive was ejected, or not: what [`EJECTED_NOTE`] says.
@@ -472,6 +475,10 @@ enum Hit {
     Scroll,
     /// The left edge of a column.
     Edge(usize),
+    /// A value in the details strip that can be changed ([`fields`]).
+    Field(usize),
+    /// Star 1 to 5 of a rating there.
+    Star(usize, u32),
 }
 
 /// A tab that is not shown: where it was, so switching back restores it.
@@ -525,6 +532,8 @@ struct Styles {
     side_head: TextStyle,
     glyph: TextStyle,
     glyph_small: TextStyle,
+    /// The stars of a rating.
+    star: TextStyle,
     crumb: TextStyle,
     search: TextStyle,
     col: TextStyle,
@@ -675,6 +684,8 @@ struct Model {
     options: Options,
     /// What took a moment to find out about files.
     facts: facts::Facts,
+    /// What the details strip says of the selection that can be changed.
+    fields: fields::Fields,
     /// Where the rows begin, the groups' headings among them, and how long the list is.
     tops: Vec<f32>,
     heads: Vec<(f32, String)>,
@@ -764,6 +775,7 @@ impl Model {
             side_head: r.text_style(FONT, 11.0, S, Align::Leading)?,
             glyph: r.text_style(FONT_ICONS, 14.0, N, Align::Center)?,
             glyph_small: r.text_style(FONT_ICONS, 10.0, N, Align::Center)?,
+            star: r.text_style(FONT_ICONS, 11.5, N, Align::Center)?,
             crumb: r.text_style(FONT, 12.5, N, Align::Leading)?,
             search: r.text_style(FONT, 12.5, N, Align::Leading)?,
             col: r.text_style(FONT, 11.5, S, Align::Leading)?,
@@ -855,6 +867,7 @@ impl Model {
             pick: None,
             options,
             facts: facts::Facts::new(),
+            fields: fields::Fields::default(),
             tops: Vec::new(),
             heads: Vec::new(),
             height: 0.0,
@@ -2795,6 +2808,9 @@ impl Model {
         if self.on_scrollbar(size, x, y) {
             return Some(Hit::Scroll);
         }
+        if let Some(h) = self.strip_hit(size, x, y) {
+            return h;
+        }
         if let Some(a) = &self.analysis {
             return a.hit(self.analysis_area(size), x, y).map(Hit::Analyze);
         }
@@ -3340,10 +3356,21 @@ impl Model {
 
     /// The in-place rename field: a box with the name, selected or with a caret.
     fn draw_rename(&self, c: &mut Canvas<'_>, f: Rect, e: &pathbar::PathEdit) {
-        let style = &self.st.cell;
+        self.draw_edit(c, f, e, &self.st.cell, 8.0);
+    }
+
+    /// A box with a line of text being typed, `pad` from its edges.
+    fn draw_edit(
+        &self,
+        c: &mut Canvas<'_>,
+        f: Rect,
+        e: &pathbar::PathEdit,
+        style: &TextStyle,
+        pad: f32,
+    ) {
         c.fill_round_rect(f, 6.0, BASE_OPAQUE);
         c.stroke_round_rect(f.inset(0.5, 0.5), 5.5, ACCENT, 1.0);
-        let tr = f.inset(8.0, 0.0);
+        let tr = f.inset(pad, 0.0);
         let text = utf16(&e.text);
         let full = self.renderer.measure(&text, style);
         let caret_x = self.renderer.measure(&utf16(&e.text[..e.caret]), style);
@@ -3360,7 +3387,7 @@ impl Model {
             }
             c.text(
                 &text,
-                &self.st.cell,
+                style,
                 Rect::new(tr.x - shift, f.y, full + 40.0, f.h),
                 TEXT,
             );
@@ -4563,6 +4590,7 @@ impl App {
             st.zones = self.model.drop_zones(size, win.dpi(), dragged);
             self.model.drop_hover = st.hover.clone();
         }
+        self.model.update_fields();
         if let (Some((key, path)), Some(t)) = (self.model.update_preview(win.dpi()), &self.thumbs) {
             t.request_keyed(
                 key,
@@ -5730,6 +5758,91 @@ impl App {
         win.invalidate();
     }
 
+    /// A click on a value of the details strip: it is typed into, or the caret goes there.
+    fn click_field(&mut self, win: Win, i: usize, size: (f32, f32), x: f32) {
+        if self
+            .model
+            .fields
+            .editing
+            .as_ref()
+            .is_some_and(|e| e.field == i)
+        {
+            let at = self.model.field_caret_at(size, x);
+            if let Some(e) = self.model.fields.editing.as_mut() {
+                e.edit.set_caret(at);
+            }
+        } else {
+            self.model.rename = None;
+            self.model.path_edit = None;
+            self.model.fields.edit(i);
+        }
+        win.invalidate();
+    }
+
+    /// Ends typing a value of the details strip, keeping it or not.
+    fn end_field(&mut self, win: Win, keep: bool) {
+        if let Err(t) = self.model.fields.finish(keep) {
+            self.model.note = Some((t, true));
+        }
+        win.invalidate();
+    }
+
+    /// A key while a value of the details strip is typed.
+    fn field_key(&mut self, win: Win, k: u16) {
+        let (ctrl, shift) = (msg::key_down(VK_CONTROL), msg::key_down(VK_SHIFT));
+        if k == VK_TAB.0 && !ctrl {
+            // On to the next one that is shown, the value kept.
+            let size = Self::size(win);
+            let Some(from) = self.model.fields.editing.as_ref().map(|e| e.field) else {
+                return;
+            };
+            self.end_field(win, true);
+            if self.model.fields.editing.is_some() {
+                return; // it wasn't taken
+            }
+            let cells = self.model.strip_cells(size);
+            let shown: Vec<usize> = cells.iter().filter_map(|c| c.field).collect();
+            let mut at = from;
+            while let Some(next) = self.model.fields.next(at, shift) {
+                if shown.contains(&next) {
+                    self.model.fields.edit(next);
+                    break;
+                }
+                at = next;
+            }
+            return;
+        }
+        let Some(e) = self.model.fields.editing.as_mut().map(|f| &mut f.edit) else {
+            return;
+        };
+        match k {
+            _ if k == VK_RETURN.0 => return self.end_field(win, true),
+            _ if k == VK_ESCAPE.0 => return self.end_field(win, false),
+            _ if k == VK_UP.0 || k == VK_HOME.0 => e.home(shift),
+            _ if k == VK_DOWN.0 || k == VK_END.0 => e.end(shift),
+            _ if k == VK_LEFT.0 && ctrl => e.word_left(shift),
+            _ if k == VK_RIGHT.0 && ctrl => e.word_right(shift),
+            _ if k == VK_LEFT.0 => e.left(shift),
+            _ if k == VK_RIGHT.0 => e.right(shift),
+            _ if k == VK_BACK.0 => e.backspace(),
+            0x2E => e.delete(),
+            0x41 if ctrl => e.select_all(),
+            0x43 | 0x58 if ctrl => {
+                let _ = crow_win32::clipboard::set_text(win, e.copied());
+                if k == 0x58 {
+                    e.cut();
+                }
+            }
+            0x56 if ctrl => {
+                if let Some(t) = crow_win32::clipboard::get_text(win) {
+                    e.insert(t.lines().next().unwrap_or(""));
+                }
+            }
+            _ => return,
+        }
+        win.invalidate();
+    }
+
     /// A key while renaming in place.
     fn rename_key(&mut self, win: Win, k: u16) {
         let (ctrl, shift) = (msg::key_down(VK_CONTROL), msg::key_down(VK_SHIFT));
@@ -6416,6 +6529,8 @@ impl WindowHandler for App {
                 if self.model.desktop {
                     self.place_desktop(win);
                 }
+                // (Its thread starts with the first file selected: never on this one.)
+                self.model.fields.start(win, FIELDS_READY);
                 // The rest once there is something to see.
                 win.set_timer(TIMER_SETTLE, 1000);
                 Some(0)
@@ -6496,6 +6611,13 @@ impl WindowHandler for App {
                 if let Some(t) = self.templates_rx.take().and_then(|r| r.try_recv().ok()) {
                     self.templates = t;
                 }
+                Some(0)
+            }
+            FIELDS_READY => {
+                if let Some(t) = self.model.fields.take() {
+                    self.model.note = Some((t, true));
+                }
+                win.invalidate();
                 Some(0)
             }
             FACTS_READY => {
@@ -7202,6 +7324,12 @@ impl WindowHandler for App {
                 if std::mem::replace(&mut self.model.searching, search) != search {
                     win.invalidate();
                 }
+                // A click elsewhere keeps the value typed in the details strip, as Enter does.
+                if let Some(e) = &self.model.fields.editing
+                    && hit != Some(Hit::Field(e.field))
+                {
+                    self.end_field(win, true);
+                }
                 // A click anywhere ends an in-place rename with the name typed, as in Explorer
                 // (on the desktop, pressing the button did).
                 if self.model.rename.is_some() && !self.model.desktop && !self.end_rename(win, true)
@@ -7213,6 +7341,11 @@ impl WindowHandler for App {
                         p.what == crow_win32::filesapp::Pick::Save && hit != Some(Hit::PathField);
                 }
                 match hit {
+                    Some(Hit::Field(i)) => self.click_field(win, i, size, x),
+                    Some(Hit::Star(i, n)) => {
+                        self.model.fields.rate(i, n);
+                        win.invalidate();
+                    }
                     Some(Hit::Pick(id)) => self.click_pick(win, id),
                     Some(Hit::Search) => self.model.begin_search(),
                     Some(Hit::Scroll | Hit::Edge(_) | Hit::Typed(_)) => {} // (Typed: above)
@@ -7437,6 +7570,7 @@ impl WindowHandler for App {
             WM_KEYDOWN
                 if m.vkey() == 0x5D
                     && self.model.rename.is_none()
+                    && self.model.fields.editing.is_none()
                     && self.model.path_edit.is_none() =>
             {
                 self.menu_by_key(win);
@@ -7532,6 +7666,20 @@ impl WindowHandler for App {
                             && [b'W' as u16, b'T' as u16, b'L' as u16, VK_TAB.0]
                                 .contains(&m.vkey()))) =>
             {
+                Some(0)
+            }
+            WM_KEYDOWN if self.model.fields.editing.is_some() => {
+                self.field_key(win, m.vkey());
+                Some(0)
+            }
+            WM_CHAR if self.model.fields.editing.is_some() => {
+                if let Some(c) =
+                    char::from_u32(m.wparam as u32).filter(|&c| c >= ' ' && c != '\u{7f}')
+                    && let Some(e) = self.model.fields.editing.as_mut()
+                {
+                    e.edit.insert(c.encode_utf8(&mut [0; 4]));
+                    win.invalidate();
+                }
                 Some(0)
             }
             WM_KEYDOWN if self.model.rename.is_some() => {
@@ -8458,6 +8606,50 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         m.selected = Some(2);
         m.hover = Some(Hit::Row(4));
         m.update_preview(d);
+    }
+    // CROWSHELL_SNAPSHOT_FIELDS=n: the details strip of item n (with "Details strip = yes" in
+    // CROWSHELL_SNAPSHOT_OPTIONS), "n-m" of items n to m; _FIELD_EDIT=k: its field k typed
+    // into, _FIELD_TEXT: that typed; _FIELD_HOVER=k: the mouse over field k ("k*n": star n).
+    if let Ok(v) = std::env::var("CROWSHELL_SNAPSHOT_FIELDS") {
+        let (from, to) = v.split_once('-').unwrap_or((&v, &v));
+        let last = m.view.len().saturating_sub(1);
+        let (from, to): (usize, usize) = (
+            from.parse::<usize>().unwrap_or(0).min(last),
+            to.parse::<usize>().unwrap_or(0).min(last),
+        );
+        m.selected = Some(from);
+        m.hover = None;
+        if to > from {
+            for k in from..=to {
+                if let Some(p) = m.path_at(k).cloned() {
+                    m.marked.insert(p);
+                }
+            }
+        }
+        if let Some((key, path)) = m.update_preview(d) {
+            let t = files::thumbnail(&path, dpi::to_px(preview::THUMB, d) as u32);
+            m.set_preview_thumb(&key, t);
+        }
+        m.update_fields();
+        let number = |name: &str| std::env::var(name).ok()?.parse::<usize>().ok();
+        if let Some(k) = number("CROWSHELL_SNAPSHOT_FIELD_EDIT")
+            && m.fields.edit(k)
+            && let Ok(t) = std::env::var("CROWSHELL_SNAPSHOT_FIELD_TEXT")
+            && let Some(e) = m.fields.editing.as_mut()
+        {
+            e.edit.insert(&t);
+        }
+        if let Ok(h) = std::env::var("CROWSHELL_SNAPSHOT_FIELD_HOVER") {
+            m.hover = match h.split_once('*') {
+                Some((k, n)) => k
+                    .parse()
+                    .ok()
+                    .zip(n.parse().ok())
+                    .map(|(k, n)| Hit::Star(k, n)),
+                None => h.parse().ok().map(Hit::Field),
+            };
+        }
+        println!("fields: {:#?}", m.fields.list);
     }
     // CROWSHELL_SNAPSHOT_TABS: two more tabs (Downloads, Pictures) behind this one.
     if std::env::var_os("CROWSHELL_SNAPSHOT_TABS").is_some() {
