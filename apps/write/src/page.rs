@@ -5,17 +5,29 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
-use crow_render::{Align as TextAlign, Color, Rect, Renderer, RichAlign, RichText, Run, TextStyle};
+use std::sync::Arc;
+
+use crow_render::{
+    Align as TextAlign, Color, Rect, Renderer, RichAlign, RichText, Room, Run, TextStyle,
+};
 use crow_theme::ACCENT;
 use crow_ui::app::field::{to_byte, to_unit};
 use crow_ui::app::{Ui, utf16};
 
 use crate::model::{Align, Doc, List, Para, Pos, Rgb, Style};
+use crate::picture::{OBJECT, Picture};
+use crate::shown::Shown;
+
+/// How far from a selected picture's corner its handle can be taken, in DIPs.
+pub const HANDLE: f32 = 6.0;
 
 /// A sheet as wide as A4, and its margins.
 const SHEET: f32 = 794.0;
 const MARGIN: f32 = 76.0;
 const TOP: f32 = 56.0;
+/// How wide a picture is at most when it is put in, in twips: as the sheet between its
+/// margins.
+pub const ROOM: i32 = ((SHEET - 2.0 * MARGIN) * 15.0) as i32;
 pub const BLACK: Color = Color::rgba(20, 20, 24, 1.0);
 
 struct Laid {
@@ -249,9 +261,35 @@ impl Page {
         self.scroll = self.scroll.clamp(0.0, self.most());
     }
 
-    pub fn draw(&mut self, ui: &mut Ui<'_, '_>, d: &Doc, caret: bool) {
+    /// Where a picture's place is in the window, when it is laid out.
+    pub fn picture_box(&self, d: &Doc, at: Pos) -> Option<Rect> {
+        let (text, _) = self.get(d, at.p)?;
+        let para = &d.paras[at.p];
+        let u = to_unit(&para.text, at.o);
+        let (_, r) = text.rooms().into_iter().find(|(k, _)| *k == u)?;
+        let (left, _) = self.across(para);
+        let y = self.top() + self.tops.get(at.p)?;
+        Some(Rect::new(left + r.x, y + r.y, r.w, r.h))
+    }
+
+    /// The picture at a point of the window, if there is one.
+    pub fn picture_at(&self, d: &Doc, x: f32, y: f32) -> Option<Pos> {
+        let at = self.at(d, x, y);
+        // The point is on its left half or its right one: the place before it or after it.
+        let before = Pos::new(at.p, d.paras[at.p].prev(at.o));
+        [at, before].into_iter().find(|&p| {
+            d.picture_at(p).is_some()
+                && self
+                    .picture_box(d, p)
+                    .is_some_and(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
+        })
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui<'_, '_>, d: &Doc, caret: bool, shown: &Shown) {
         self.settle(ui.r, d);
         let (a, b) = d.selection();
+        // A picture by itself has a frame for it instead.
+        let marked = a < b && d.picture_selected().is_none();
         let area = self.area;
         let top = self.top();
         let sheet = Rect::new(self.sheet.x, top, self.sheet.w, self.height);
@@ -282,7 +320,7 @@ impl Page {
                 };
                 let (x, _) = self.across(para);
                 ui.c.rich_back(&text, x, y);
-                if a < b && a.p <= p && p <= b.p {
+                if marked && a.p <= p && p <= b.p {
                     let from = if a.p == p { a.o } else { 0 };
                     let to = if b.p == p { b.o } else { para.text.len() };
                     let u = |o| to_unit(&para.text, o);
@@ -297,6 +335,20 @@ impl Page {
                     }
                 }
                 ui.c.rich_text(&text, x, y);
+                let rooms = text.rooms();
+                if !rooms.is_empty() {
+                    for (u, o, pict) in pictures(para) {
+                        let Some((_, r)) = rooms.iter().find(|(k, _)| *k == u) else {
+                            continue;
+                        };
+                        let r = Rect::new(x + r.x, y + r.y, r.w, r.h);
+                        shown.draw(ui.c, ui.r, pict, r);
+                        let at = Pos::new(p, o);
+                        if marked && a <= at && at < b {
+                            ui.c.fill_rect(r, ACCENT.with_alpha(0.35));
+                        }
+                    }
+                }
                 if para.look.list != List::None {
                     let st = para.style_at(0);
                     let size = points(st.size) * self.zoom;
@@ -323,11 +375,61 @@ impl Page {
                     }
                 }
             }
-            if caret && let Some(c) = self.caret(d, d.caret) {
+            let picked = d.picture_selected();
+            if let Some(r) = picked.and_then(|(at, _)| self.picture_box(d, at)) {
+                // A frame, and a handle at each corner to make it larger or smaller by.
+                let line = Color::rgba(60, 60, 66, 1.0);
+                ui.c.stroke_round_rect(r.inset(-0.5, -0.5), 0.0, line, 1.0);
+                for (hx, hy) in corners(r) {
+                    let h = Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0);
+                    ui.c.fill_rect(h, Color::rgba(255, 255, 255, 1.0));
+                    ui.c.stroke_round_rect(h.inset(0.5, 0.5), 0.0, line, 1.0);
+                }
+            } else if caret && let Some(c) = self.caret(d, d.caret) {
                 ui.c.fill_rect(Rect::new(c.x.round(), c.y, 1.5, c.h), BLACK);
             }
         });
         self.marks = marks;
+    }
+}
+
+/// The corners of a picture: top left, top right, bottom right, bottom left.
+pub fn corners(r: Rect) -> [(f32, f32); 4] {
+    [
+        (r.x, r.y),
+        (r.right(), r.y),
+        (r.right(), r.bottom()),
+        (r.x, r.bottom()),
+    ]
+}
+
+/// The pictures of a paragraph: the unit each is at, the byte, and the picture.
+pub fn pictures(p: &Para) -> Vec<(usize, usize, &Arc<Picture>)> {
+    let mut v = Vec::new();
+    let (mut at, mut unit) = (0, 0);
+    for s in &p.spans {
+        let text = &p.text[at..at + s.len];
+        if let Some(pict) = &s.style.pict {
+            for (i, c) in text.char_indices() {
+                if c == OBJECT {
+                    v.push((unit + text[..i].encode_utf16().count(), at + i, pict));
+                }
+            }
+        }
+        unit += text.encode_utf16().count();
+        at += s.len;
+    }
+    v
+}
+
+/// How large a picture is on the page: as it is, or as wide as the page and no wider.
+pub fn picture_size(p: &Picture, w: f32, zoom: f32) -> (f32, f32) {
+    let (tw, th) = p.size();
+    let (pw, ph) = (dips(tw) * zoom, dips(th) * zoom);
+    if pw > w && w > 1.0 {
+        (w, ph * w / pw)
+    } else {
+        (pw, ph)
     }
 }
 
@@ -371,7 +473,14 @@ pub fn lay(r: &Renderer, p: &Para, w: f32, zoom: f32) -> crow_render::Result<(Ri
         Align::Justify => RichAlign::Justify,
     };
     let spacing = f32::from(p.look.spacing) / 100.0;
-    let text = r.rich_text(&utf16(&p.text), &runs, w, align, spacing)?;
+    let rooms: Vec<Room> = pictures(p)
+        .into_iter()
+        .map(|(at, _, pict)| {
+            let (w, h) = picture_size(pict, w, zoom);
+            Room { at, w, h }
+        })
+        .collect();
+    let text = r.rich_text_with(&utf16(&p.text), &runs, &rooms, w, align, spacing)?;
     let (_, h) = text.layout.size();
     Ok((text, h))
 }

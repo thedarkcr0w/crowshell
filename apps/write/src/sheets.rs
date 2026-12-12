@@ -1,14 +1,17 @@
 //! The document on paper, for the print page (`crow_ui::print`).
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crow_render::{Align, Canvas, Rect, Renderer, RichText, TextStyle, WEIGHT_NORMAL};
+use crow_render::{
+    Align, Canvas, Color, Image, Rect, Renderer, RichText, TextStyle, WEIGHT_NORMAL,
+};
 use crow_ui::app::utf16;
 use crow_ui::print::{Area, Document, Look, Pages, Sort};
 
 use crate::model::{List, Para};
-use crate::page::{BLACK, dips, lay, points, rgb};
+use crate::page::{BLACK, dips, lay, pictures, points, rgb};
 
 pub struct Sheets {
     pub name: String,
@@ -70,6 +73,8 @@ impl Document for Sheets {
         let mut items = Vec::new();
         let mut rooms = Vec::new();
         let mut number = 0;
+        // Each picture once, however often it is there; finer than on the screen.
+        let mut decoded: HashMap<usize, Option<Rc<Image>>> = HashMap::new();
         for p in &self.paras {
             let p = Rc::new(p.clone());
             let indent = dips(p.look.indent).clamp(0.0, area.inner.w * 0.7);
@@ -94,10 +99,20 @@ impl Document for Sheets {
             rooms.push((before, tops, h, after));
             let size = points(p.style_at(0).size);
             let style = r.text_style("Segoe UI", size, WEIGHT_NORMAL, Align::Trailing)?;
+            let mut images = Vec::new();
+            for (unit, _, pict) in pictures(&p) {
+                let key = pict.data.as_ptr() as usize;
+                let image = decoded.entry(key).or_insert_with(|| {
+                    let px = crate::shown::decode(r, pict, 4000)?;
+                    r.image_from_pixels(&px, 96.0).ok().map(Rc::new)
+                });
+                images.push((unit, image.clone()));
+            }
             items.push(Item {
                 x: area.inner.x + indent,
                 text,
                 mark: mark.map(|m| (m, style)),
+                images,
                 para: p,
             });
         }
@@ -118,6 +133,8 @@ struct Item {
     x: f32,
     text: RichText,
     mark: Option<(String, TextStyle)>,
+    /// Its pictures: the unit each is at, and the picture (none: a box).
+    images: Vec<(usize, Option<Rc<Image>>)>,
     para: Rc<Para>,
 }
 
@@ -142,6 +159,21 @@ impl Pages for OnSheets {
                 let text = &item.text;
                 c.rich_back(text, item.x, y - s.top);
                 c.rich_text(text, item.x, y - s.top);
+                for (u, r) in text.rooms() {
+                    let at = Rect::new(item.x + r.x, y - s.top + r.y, r.w, r.h);
+                    match item
+                        .images
+                        .iter()
+                        .find(|i| i.0 == u)
+                        .and_then(|i| i.1.as_ref())
+                    {
+                        Some(image) => c.image(image, at, 1.0),
+                        None => {
+                            let edge = Color::rgba(160, 160, 166, 1.0);
+                            c.stroke_round_rect(at.inset(0.5, 0.5), 0.0, edge, 1.0);
+                        }
+                    }
+                }
                 if let (Some((mark, style)), true) = (&item.mark, s.top == 0.0) {
                     let row = text.layout.caret(0);
                     let color = item.para.style_at(0).color.map_or(BLACK, rgb);

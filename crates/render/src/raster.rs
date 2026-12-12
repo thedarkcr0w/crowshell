@@ -4,11 +4,13 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/direct2d/supported-pixel-formats-and-alpha-modes>
 //! - <https://learn.microsoft.com/en-us/windows/win32/wic/-wic-bitmapsources-howto-modifypixels>
 //! - <https://learn.microsoft.com/en-us/windows/win32/wic/-wic-creating-encoder>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-createstreamonhglobal>
 
 use core::cell::{Cell, RefCell};
 
 use crow_win32::PxRect;
 use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_U, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
@@ -34,6 +36,8 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapPaletteTypeCustom, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
     WICRect,
 };
+use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
 use windows::core::{Interface, PCWSTR};
 
 use crate::image::Image;
@@ -272,7 +276,51 @@ impl Renderer {
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        let (container, mut format) = match ext.as_str() {
+        let tmp = path.with_extension(format!("{ext}.new"));
+        // What could not be written whole goes again, and the file there stays as it was.
+        let write = || -> Result<()> {
+            let name = crow_win32::wide(&tmp.to_string_lossy());
+            // SAFETY: the name outlives the call; the stream is released when this ends,
+            // before the file is renamed.
+            let stream = unsafe {
+                let stream = wic.CreateStream()?;
+                stream.InitializeFromFilename(PCWSTR(name.as_ptr()), GENERIC_WRITE.0)?;
+                stream.cast::<IStream>()?
+            };
+            self.encode_into(&stream, &ext, p)
+        };
+        let done = write().and_then(|()| Ok(std::fs::rename(&tmp, path)?));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        done
+    }
+
+    /// A picture as the bytes of a file of a kind (`png`, `jpg` ...: as [`Self::save_picture`]
+    /// goes by the name), in memory.
+    pub fn encode_picture(&self, p: &Pixels, kind: &str) -> Result<Vec<u8>> {
+        // SAFETY: a stream of its own in memory, freed with it; `stat` outlives its call and
+        // `data` has room for all that is read into it.
+        unsafe {
+            let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+            self.encode_into(&stream, &kind.to_lowercase(), p)?;
+            let mut stat = STATSTG::default();
+            stream.Stat(&mut stat, STATFLAG_NONAME)?;
+            let n = u32::try_from(stat.cbSize).map_err(|_| crow_win32::Error::empty())?;
+            stream.Seek(0, STREAM_SEEK_SET, None)?;
+            let mut data = vec![0u8; n as usize];
+            let mut read = 0;
+            stream
+                .Read(data.as_mut_ptr().cast(), n, Some(&mut read))
+                .ok()?;
+            data.truncate(read as usize);
+            Ok(data)
+        }
+    }
+
+    fn encode_into(&self, stream: &IStream, ext: &str, p: &Pixels) -> Result<()> {
+        let wic = self.wic()?;
+        let (container, mut format) = match ext {
             "jpg" | "jpeg" | "jpe" | "jfif" => {
                 (GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR)
             }
@@ -288,53 +336,41 @@ impl Renderer {
             opaque = on_white(&p.data);
             &opaque
         };
-        let tmp = path.with_extension(format!("{ext}.new"));
-        // What could not be written whole goes again, and the file there stays as it was.
-        let mut write = || -> Result<()> {
-            // SAFETY: the source buffer is as `Pixels` says; strings and structs outlive their
-            // calls; all objects are released when this ends, before the file is renamed.
-            unsafe {
-                let src = wic.CreateBitmapFromMemory(
-                    p.width,
-                    p.height,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    p.width * 4,
-                    data,
-                )?;
-                let name = crow_win32::wide(&tmp.to_string_lossy());
-                let stream = wic.CreateStream()?;
-                stream.InitializeFromFilename(PCWSTR(name.as_ptr()), GENERIC_WRITE.0)?;
-                let encoder = wic.CreateEncoder(&container, core::ptr::null())?;
-                encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-                let mut frame: Option<IWICBitmapFrameEncode> = None;
-                encoder.CreateNewFrame(&mut frame, core::ptr::null_mut())?;
-                let frame = frame.ok_or_else(crow_win32::Error::empty)?;
-                frame.Initialize(None)?;
-                frame.SetSize(p.width, p.height)?;
-                frame.SetPixelFormat(&mut format)?;
-                let c = wic.CreateFormatConverter()?;
-                let mut dither = WICBitmapDitherTypeNone;
-                let (mut palette, mut kind) = (None, WICBitmapPaletteTypeMedianCut);
-                if container == GUID_ContainerFormatGif {
-                    let p = wic.CreatePalette()?;
-                    p.InitializeFromBitmap(&src, 256, false)?;
-                    frame.SetPalette(&p)?;
-                    dither = WICBitmapDitherTypeErrorDiffusion;
-                    (palette, kind) = (Some(p), WICBitmapPaletteTypeCustom);
-                }
-                c.Initialize(&src, &format, dither, palette.as_ref(), 0.0, kind)?;
-                let source: IWICBitmapSource = c.cast()?;
-                frame.WriteSource(&source, core::ptr::null())?;
-                frame.Commit()?;
-                encoder.Commit()?;
+        // SAFETY: the source buffer is as `Pixels` says; strings and structs outlive their
+        // calls; all objects are released when this ends.
+        unsafe {
+            let src = wic.CreateBitmapFromMemory(
+                p.width,
+                p.height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                p.width * 4,
+                data,
+            )?;
+            let encoder = wic.CreateEncoder(&container, core::ptr::null())?;
+            encoder.Initialize(stream, WICBitmapEncoderNoCache)?;
+            let mut frame: Option<IWICBitmapFrameEncode> = None;
+            encoder.CreateNewFrame(&mut frame, core::ptr::null_mut())?;
+            let frame = frame.ok_or_else(crow_win32::Error::empty)?;
+            frame.Initialize(None)?;
+            frame.SetSize(p.width, p.height)?;
+            frame.SetPixelFormat(&mut format)?;
+            let c = wic.CreateFormatConverter()?;
+            let mut dither = WICBitmapDitherTypeNone;
+            let (mut palette, mut kind) = (None, WICBitmapPaletteTypeMedianCut);
+            if container == GUID_ContainerFormatGif {
+                let p = wic.CreatePalette()?;
+                p.InitializeFromBitmap(&src, 256, false)?;
+                frame.SetPalette(&p)?;
+                dither = WICBitmapDitherTypeErrorDiffusion;
+                (palette, kind) = (Some(p), WICBitmapPaletteTypeCustom);
             }
-            Ok(())
-        };
-        let done = write().and_then(|()| Ok(std::fs::rename(&tmp, path)?));
-        if done.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            c.Initialize(&src, &format, dither, palette.as_ref(), 0.0, kind)?;
+            let source: IWICBitmapSource = c.cast()?;
+            frame.WriteSource(&source, core::ptr::null())?;
+            frame.Commit()?;
+            encoder.Commit()?;
         }
-        done
+        Ok(())
     }
 }
 
@@ -727,6 +763,24 @@ mod tests {
         let big = r.resized(&all, 8, 6, false).unwrap();
         assert_eq!((big.width, big.height, big.data.len()), (8, 6, 192));
         assert_eq!(&big.data[..4], &[1, 2, 3, 255]);
+    }
+
+    /// A picture as a file's bytes, without a file.
+    #[test]
+    fn written_in_memory() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let p = Pixels {
+            width: 3,
+            height: 2,
+            data: [10, 20, 30, 255].repeat(6),
+        };
+        let png = r.encode_picture(&p, "png").unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        assert_eq!(r.decode_bytes(&png, 100).unwrap().data, p.data);
+        let jpg = r.encode_picture(&p, "JPG").unwrap();
+        assert!(jpg.starts_with(&[0xFF, 0xD8]));
+        assert_eq!(r.decode_bytes(&jpg, 100).unwrap().width, 3);
     }
 
     #[test]

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use crow_ui::draft::Draft;
 use crow_win32::codepage;
 
-use crate::model::{Doc, Look, Para, Pos, Style};
+use crate::model::{Doc, Look, Para, Style};
+use crate::picture::OBJECT_STR;
 use crate::rtf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -168,14 +169,20 @@ fn lines(text: &str) -> Vec<Para> {
         .collect()
 }
 
-/// A document as it is in a file.
-pub fn bytes(d: &Doc, f: Format) -> Vec<u8> {
+/// A document as it is in a file. (Its paragraphs, which a worker can write.)
+pub fn bytes(paras: &[impl AsRef<Para>], f: Format) -> Vec<u8> {
     let text = |lf: bool| {
-        let t = d.text((Pos::default(), d.end()));
-        if lf { t.replace("\r\n", "\n") } else { t }
+        let all: Vec<&str> = paras.iter().map(|p| p.as_ref().text.as_str()).collect();
+        // A picture is not text.
+        let t = all.join(if lf { "\n" } else { "\r\n" });
+        if t.contains(OBJECT_STR) {
+            t.replace(OBJECT_STR, "")
+        } else {
+            t
+        }
     };
     match f {
-        Format::Rtf => rtf::write(&d.paras).into_bytes(),
+        Format::Rtf => rtf::write(paras).into_bytes(),
         Format::Utf8 { lf, bom } => {
             let mark = if bom { "\u{FEFF}" } else { "" };
             format!("{mark}{}", text(lf)).into_bytes()
@@ -238,7 +245,7 @@ pub fn suggestion(d: &Doc) -> String {
         .iter()
         .map(|p| p.text.trim())
         .find(|t| !t.is_empty());
-    let bad = |c: char| c.is_control() || "<>:\"/\\|?*".contains(c);
+    let bad = |c: char| c.is_control() || c == crate::picture::OBJECT || "<>:\"/\\|?*".contains(c);
     let name: String = first
         .unwrap_or_default()
         .chars()
@@ -324,7 +331,7 @@ mod tests {
         for b in cases {
             let (t, f) = decode(b.to_vec());
             let d = Doc::of(lines(&t));
-            assert_eq!(bytes(&d, f), b, "{f:?}");
+            assert_eq!(bytes(&d.paras, f), b, "{f:?}");
             assert!(d.plain());
             // Letters, not letters and zeros.
             assert!(!t.contains('\0'), "{f:?}");

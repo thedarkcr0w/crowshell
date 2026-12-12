@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crow_win32::codepage;
 
 use crate::model::{Align, List, Look, Para, Rgb, Style};
+use crate::picture::{self, Kind, OBJECT, OBJECT_STR, Picture};
 
 pub struct Read {
     pub paras: Vec<Para>,
@@ -28,6 +29,24 @@ enum Into {
     Mark,
     /// What a list is (the older way).
     Pn,
+    /// A picture's bytes and what it is.
+    Pict,
+}
+
+/// A picture as it is read.
+#[derive(Default)]
+struct Pict {
+    data: Vec<u8>,
+    /// Half a byte read, waiting for the other half.
+    half: Option<u8>,
+    png: bool,
+    jpeg: bool,
+    /// The words that say what else it is, to be written back as they came.
+    kept: String,
+    own: (i32, i32),
+    goal: (i32, i32),
+    scale: (i32, i32),
+    cropped: bool,
 }
 
 #[derive(Clone)]
@@ -71,9 +90,11 @@ struct Reader<'a> {
     para: Para,
     paras: Vec<Para>,
     lost: Vec<&'static str>,
+    pict: Option<Pict>,
 }
 
 const PICTURES: &str = "pictures";
+const CROPS: &str = "how pictures were cropped";
 const TABLES: &str = "tables (their text stays)";
 const HEADERS: &str = "headers and footers";
 const NOTES: &str = "footnotes and comments";
@@ -147,6 +168,7 @@ pub fn read(data: &[u8]) -> Option<Read> {
         para: Para::new(style, Look::default()),
         paras: Vec::new(),
         lost: Vec::new(),
+        pict: None,
     };
     r.all();
     Some(Read {
@@ -210,8 +232,66 @@ impl Reader<'_> {
                     self.s.look.list = l;
                 }
             }
+            Into::Pict => self.picture(),
             _ => {}
         }
+    }
+
+    /// A picture's group ended: it is a character of the text.
+    fn picture(&mut self) {
+        let Some(p) = self.pict.take() else { return };
+        if self.s.hidden || self.s.into != Into::Text {
+            return;
+        }
+        let kind = match (p.png, p.jpeg) {
+            (true, _) => Kind::Png,
+            (_, true) => Kind::Jpeg,
+            _ if !p.kept.is_empty() => Kind::Kept(p.kept.as_str().into()),
+            _ => return self.lose(PICTURES),
+        };
+        let measured = picture::measure(&p.data);
+        let own = match (&kind, measured) {
+            (Kind::Png | Kind::Jpeg, Some((k, px))) if k == kind => (px.0 as i32, px.1 as i32),
+            (Kind::Png | Kind::Jpeg, _) => return self.lose(PICTURES),
+            _ => p.own,
+        };
+        if p.data.is_empty() || own.0 <= 0 || own.1 <= 0 {
+            return self.lose(PICTURES);
+        }
+        if p.cropped {
+            self.lose(CROPS);
+        }
+        // Without its size in twips: pixels at 96 per inch, or hundredths of a millimetre.
+        let pixels = !p.kept.starts_with("\\wmetafile")
+            && !p.kept.starts_with("\\emfblip")
+            && !p.kept.starts_with("\\pmmetafile")
+            && !p.kept.starts_with("\\macpict");
+        let goal = |g: i32, own: i32| {
+            let own = i64::from(own);
+            let g = match g {
+                1.. => i64::from(g),
+                _ if pixels => own * 15,
+                _ => own * 1440 / 2540,
+            };
+            g.clamp(1, 1_000_000) as i32
+        };
+        let goal = (goal(p.goal.0, own.0), goal(p.goal.1, own.1));
+        let scale = |s: i32| match s {
+            1.. => s.min(i32::from(picture::MOST_SCALE)) as u16,
+            _ => 100,
+        };
+        let pict = Picture {
+            data: p.data.into(),
+            kind,
+            own,
+            goal,
+            scale: (scale(p.scale.0), scale(p.scale.1)),
+        };
+        let style = Style {
+            pict: Some(Arc::new(pict)),
+            ..self.s.style.clone()
+        };
+        self.para.push(OBJECT_STR, &style);
     }
 
     fn lose(&mut self, what: &'static str) {
@@ -224,6 +304,15 @@ impl Reader<'_> {
     fn byte(&mut self, c: u8) {
         if self.skip > 0 {
             self.skip -= 1;
+            return;
+        }
+        if self.s.into == Into::Pict {
+            if let (Some(p), Some(d)) = (&mut self.pict, hex(c)) {
+                match p.half.take() {
+                    Some(h) => p.data.push(h << 4 | d),
+                    None => p.half = Some(d),
+                }
+            }
             return;
         }
         self.bytes.push(c);
@@ -281,7 +370,7 @@ impl Reader<'_> {
                     self.colors.push(c);
                 }
             }
-            Into::Nowhere | Into::Pn => {}
+            Into::Nowhere | Into::Pn | Into::Pict => {}
         }
     }
 
@@ -354,7 +443,13 @@ impl Reader<'_> {
     fn word(&mut self, w: &str, n: Option<i32>) {
         if w == "bin" {
             let n = usize::try_from(n.unwrap_or(0)).unwrap_or(0);
-            self.i = (self.i + n).min(self.b.len());
+            let end = self.i.saturating_add(n).min(self.b.len());
+            if self.s.into == Into::Pict
+                && let Some(p) = &mut self.pict
+            {
+                p.data.extend_from_slice(&self.b[self.i..end]);
+            }
+            self.i = end;
             return;
         }
         if w == "u" {
@@ -407,6 +502,15 @@ impl Reader<'_> {
                 // Its looks are not the text's.
                 if w == "f" {
                     self.s.font = n.unwrap_or(0);
+                }
+                return;
+            }
+            Into::Pict => {
+                if star {
+                    // `\*\picprop`, `\*\blipuid` and the like.
+                    self.s.into = Into::Nowhere;
+                } else if let Some(p) = &mut self.pict {
+                    p.word(w, n);
                 }
                 return;
             }
@@ -504,9 +608,14 @@ impl Reader<'_> {
             "pn" => Into::Pn,
             // The same again, for others.
             "nonshppict" | "nonesttables" => Into::Nowhere,
-            "pict" | "shppict" => {
-                self.lose(PICTURES);
-                Into::Nowhere
+            // Word's picture: one in it.
+            "shppict" => return true,
+            "pict" => {
+                self.pict = Some(Pict {
+                    scale: (100, 100),
+                    ..Pict::default()
+                });
+                Into::Pict
             }
             "objdata" | "shp" | "shpinst" | "do" => {
                 self.lose(OBJECTS);
@@ -584,6 +693,32 @@ impl Reader<'_> {
             self.text(c.encode_utf8(&mut [0; 4]));
         }
         self.skip = self.s.uc;
+    }
+}
+
+impl Pict {
+    fn word(&mut self, w: &str, n: Option<i32>) {
+        let v = n.unwrap_or(0);
+        match w {
+            "pngblip" => self.png = true,
+            "jpegblip" => self.jpeg = true,
+            "picw" => self.own.0 = v,
+            "pich" => self.own.1 = v,
+            "picwgoal" => self.goal.0 = v,
+            "pichgoal" => self.goal.1 = v,
+            "picscalex" => self.scale.0 = v,
+            "picscaley" => self.scale.1 = v,
+            "piccropl" | "piccropr" | "piccropt" | "piccropb" if v != 0 => self.cropped = true,
+            "wmetafile" | "pmmetafile" | "dibitmap" | "wbitmap" | "wbmbitspixel" | "wbmplanes"
+            | "wbmwidthbytes" | "emfblip" | "macpict" | "picbmp" | "picbpp" => {
+                self.kept.push('\\');
+                self.kept.push_str(w);
+                if let Some(n) = n {
+                    self.kept.push_str(&n.to_string());
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -710,13 +845,49 @@ pub fn write(paras: &[impl AsRef<Para>]) -> String {
                 }
             }
             o.push(' ');
-            escape(&mut o, &p.text[at..at + s.len]);
+            let text = &p.text[at..at + s.len];
+            match &y.pict {
+                Some(pict) => {
+                    for _ in text.chars().filter(|c| *c == OBJECT) {
+                        write_picture(&mut o, pict);
+                    }
+                }
+                None => escape(&mut o, text),
+            }
             at += s.len;
         }
         o.push_str("\\par\r\n");
     }
     o.push('}');
     o
+}
+
+/// A picture as Word and WordPad read it: `{\\pict\\pngblip\\picw..\\pich.. hex}`.
+fn write_picture(o: &mut String, p: &Picture) {
+    use std::fmt::Write as _;
+    let kind: &str = match &p.kind {
+        Kind::Png => "\\pngblip",
+        Kind::Jpeg => "\\jpegblip",
+        Kind::Kept(words) => words,
+    };
+    let _ = write!(
+        o,
+        "{{\\pict{kind}\\picw{}\\pich{}\\picwgoal{}\\pichgoal{}",
+        p.own.0, p.own.1, p.goal.0, p.goal.1
+    );
+    if p.scale != (100, 100) {
+        let _ = write!(o, "\\picscalex{}\\picscaley{}", p.scale.0, p.scale.1);
+    }
+    o.reserve(p.data.len() * 2 + p.data.len() / 32 + 4);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for line in p.data.chunks(64) {
+        o.push_str("\r\n");
+        for b in line {
+            o.push(char::from(HEX[usize::from(b >> 4)]));
+            o.push(char::from(HEX[usize::from(b & 15)]));
+        }
+    }
+    o.push('}');
 }
 
 /// For lists of paragraphs of one's own and of shared ones.
@@ -778,6 +949,73 @@ mod tests {
             assert!(r.lost.contains(&l), "{l}");
         }
         assert_eq!(r.lost.len(), 5);
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Pictures as Word writes them (in `\shppict`, again as a metafile for others) and as
+    /// WordPad does, read, written and read again.
+    #[test]
+    fn pictures_there_and_back() {
+        use crate::picture::tests::{jpeg, png};
+        let (png, jpg) = (png(4, 2), jpeg(3, 2));
+        let f = format!(
+            r"{{\rtf1\ansi{{\fonttbl{{\f0 Calibri;}}}}\f0\fs22 a{{\*\shppict{{\pict{{\*\picprop{{\sp{{\sn wzName}}{{\sv x}}}}}}\picscalex50\picscaley50\piccropl0\picw4\pich2\picwgoal60\pichgoal30\pngblip\bliptag1{{\*\blipuid 0123}}
+{}}}}}{{\nonshppict{{\pict\wmetafile8\picw4\pich2 0100}}}}b{{\pict\jpegblip\picw3\pich2 {}}}\par}}",
+            hex(&png),
+            hex(&jpg)
+        );
+        let r = read(f.as_bytes()).unwrap();
+        assert!(r.lost.is_empty(), "{:?}", r.lost);
+        assert_eq!(texts(&r), ["a\u{FFFC}b\u{FFFC}"]);
+        let picts: Vec<&Picture> = r.paras[0]
+            .spans
+            .iter()
+            .filter_map(|s| s.style.pict.as_deref())
+            .collect();
+        let (a, b) = (picts[0], picts[1]);
+        assert_eq!(
+            (&a.kind, a.own, a.goal, a.scale),
+            (&Kind::Png, (4, 2), (60, 30), (50, 50))
+        );
+        assert_eq!(&*a.data, &png[..]);
+        assert_eq!(
+            (&b.kind, b.own, b.goal, b.scale),
+            (&Kind::Jpeg, (3, 2), (45, 30), (100, 100))
+        );
+        assert_eq!(&*b.data, &jpg[..]);
+        assert_eq!(r.paras[0].spans[0].style.size, 22);
+        let again = read(write(&r.paras).as_bytes()).unwrap();
+        assert_eq!(again.paras, r.paras);
+        assert!(again.lost.is_empty());
+        // WordPad's: a metafile, kept as it came and written back the same.
+        let w = br"{\rtf1 x{\pict{\*\picprop}\wmetafile8\picw2117\pich1270\picwgoal1200\pichgoal720 0100090000
+03}\par}";
+        let r = read(w).unwrap();
+        let p = r.paras[0].spans[1].style.pict.clone().unwrap();
+        assert_eq!(p.kind, Kind::Kept("\\wmetafile8".into()));
+        assert_eq!(
+            (p.own, p.goal, &*p.data),
+            ((2117, 1270), (1200, 720), &[1, 0, 9, 0, 0, 3][..])
+        );
+        assert!(p.shown());
+        let out = write(&r.paras);
+        assert!(out.contains(
+            "{\\pict\\wmetafile8\\picw2117\\pich1270\\picwgoal1200\\pichgoal720\r\n010009000003}"
+        ));
+        assert_eq!(read(out.as_bytes()).unwrap().paras, r.paras);
+        // Bytes as they are (`\bin`), a size the file does not say, and what is not one.
+        let mut b = br"{\rtf1{\pict\pngblip\bin".to_vec();
+        b.extend(format!("{} ", png.len()).bytes());
+        b.extend(&png);
+        b.extend(br"}{\pict\pngblip 0102}{\pict 00}{\pict\emfblip}{\v{\pict\jpegblip ffd8}}\par}");
+        let r = read(&b).unwrap();
+        assert_eq!(texts(&r), ["\u{FFFC}"]);
+        let p = r.paras[0].spans[0].style.pict.clone().unwrap();
+        assert_eq!((p.own, p.goal, &*p.data), ((4, 2), (60, 30), &png[..]));
+        assert_eq!(r.lost, [PICTURES, EFFECTS]);
     }
 
     #[test]
@@ -918,6 +1156,7 @@ mod tests {
             strike: true,
             color: Some([1, 2, 3]),
             back: Some([255, 255, 0]),
+            pict: None,
         };
         let mut a = Para::new(plain.clone(), Look::default());
         a.push("Plain {\\} ", &plain);

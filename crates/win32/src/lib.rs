@@ -107,6 +107,7 @@ pub mod loopback;
 pub mod magnify;
 pub mod media;
 pub mod memory;
+pub mod metafile;
 pub mod monitor;
 pub mod msg;
 pub mod mtp;

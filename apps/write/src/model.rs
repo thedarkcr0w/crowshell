@@ -6,6 +6,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::picture::{OBJECT, OBJECT_STR, Picture};
+
 pub type Rgb = [u8; 3];
 
 /// How letters look.
@@ -22,6 +24,16 @@ pub struct Style {
     pub color: Option<Rgb>,
     /// What is behind it.
     pub back: Option<Rgb>,
+    /// A picture, which each character of the span (all of them [`OBJECT`]) is.
+    pub pict: Option<Arc<Picture>>,
+}
+
+impl Style {
+    /// The same, for letters: what is typed beside a picture is no picture.
+    pub fn letters(mut self) -> Self {
+        self.pict = None;
+        self
+    }
 }
 
 impl Default for Style {
@@ -35,6 +47,7 @@ impl Default for Style {
             strike: false,
             color: None,
             back: None,
+            pict: None,
         }
     }
 }
@@ -105,7 +118,10 @@ impl Para {
     pub fn new(style: Style, look: Look) -> Self {
         Self {
             text: String::new(),
-            spans: vec![Span { len: 0, style }],
+            spans: vec![Span {
+                len: 0,
+                style: style.letters(),
+            }],
             look,
         }
     }
@@ -128,6 +144,7 @@ impl Para {
         if self.text.is_empty() {
             self.spans.truncate(1);
             self.spans[0].len = 0;
+            self.spans[0].style.pict = None;
             return;
         }
         self.spans.retain(|s| s.len > 0);
@@ -517,7 +534,7 @@ impl Doc {
         } else {
             a.o
         };
-        p.style_at(at).clone()
+        p.style_at(at).clone().letters()
     }
 
     pub fn look(&self) -> Look {
@@ -623,7 +640,7 @@ impl Doc {
         if a == b {
             return;
         }
-        let style = self.paras[a.p].style_at(a.o).clone();
+        let style = self.paras[a.p].style_at(a.o).clone().letters();
         self.begin(how);
         self.cut_out(a, b);
         self.done(how);
@@ -689,6 +706,74 @@ impl Doc {
             }
             l.list = to;
         });
+    }
+
+    /// Puts a picture in place of what is selected; it is selected after.
+    pub fn insert_picture(&mut self, pict: Picture) {
+        let style = Style {
+            pict: Some(Arc::new(pict)),
+            ..self.style()
+        };
+        self.begin(How::Other);
+        let (a, b) = self.selection();
+        if a != b {
+            self.cut_out(a, b);
+        }
+        let at = self.caret;
+        self.para(at.p).insert(at.o, OBJECT_STR, &style);
+        self.done(How::Other);
+        self.anchor = at;
+        self.caret = Pos::new(at.p, at.o + OBJECT.len_utf8());
+    }
+
+    /// The picture at a place (that the character after it is), if there is one.
+    pub fn picture_at(&self, at: Pos) -> Option<&Arc<Picture>> {
+        let p = self.paras.get(at.p)?;
+        if !p.text.get(at.o..)?.starts_with(OBJECT) {
+            return None;
+        }
+        p.style_at(at.o + OBJECT.len_utf8()).pict.as_ref()
+    }
+
+    /// The picture that is selected, and no more: where it is.
+    pub fn picture_selected(&self) -> Option<(Pos, &Arc<Picture>)> {
+        let (a, b) = self.selection();
+        let one = a.p == b.p && b.o == a.o + OBJECT.len_utf8();
+        one.then(|| Some((a, self.picture_at(a)?))).flatten()
+    }
+
+    /// Shows the picture at a place in another size: one change, to take back as one.
+    pub fn resize_picture(&mut self, at: Pos, to: Picture) {
+        if self.picture_at(at).is_none_or(|p| **p == to) {
+            return;
+        }
+        self.begin(How::Other);
+        let to = Arc::new(to);
+        let end = at.o + OBJECT.len_utf8();
+        self.para(at.p)
+            .restyle(at.o, end, &|s| s.pict = Some(to.clone()));
+        self.anchor = at;
+        self.caret = Pos::new(at.p, end);
+        self.last = None;
+        self.next = None;
+    }
+
+    /// Each picture there is, with where it is.
+    pub fn pictures(&self) -> impl Iterator<Item = (Pos, &Arc<Picture>)> {
+        self.paras.iter().enumerate().flat_map(|(i, p)| {
+            let mut at = 0;
+            p.spans.iter().flat_map(move |s| {
+                let from = at;
+                at += s.len;
+                let pict = s.style.pict.as_ref();
+                let n = if pict.is_some() {
+                    s.len / OBJECT.len_utf8()
+                } else {
+                    0
+                };
+                (0..n).filter_map(move |k| Some((Pos::new(i, from + k * OBJECT.len_utf8()), pict?)))
+            })
+        })
     }
 
     // --- Reading ---
@@ -815,7 +900,7 @@ impl Doc {
         // From the end, so that the places before stay where they are.
         for (a, b) in all.iter().rev() {
             let para = self.para(a.p);
-            let style = para.style_at(para.next(a.o)).clone();
+            let style = para.style_at(para.next(a.o)).clone().letters();
             para.remove(a.o, b.o);
             para.insert(a.o, with, &style);
             self.caret = Pos::new(a.p, a.o + with.len());
@@ -853,10 +938,9 @@ impl Doc {
             return known;
         }
         let all = self.paras.iter().fold((0, 0), |(w, c), p| {
-            (
-                w + p.text.split_whitespace().count(),
-                c + p.text.chars().count(),
-            )
+            let words = p.text.split_whitespace().filter(|w| *w != OBJECT_STR);
+            let chars = p.text.chars().filter(|c| *c != OBJECT);
+            (w + words.count(), c + chars.count())
         });
         self.counted.set((self.version, all));
         all
@@ -1028,6 +1112,57 @@ mod tests {
         }
         assert!(d.undo.len() == n && !d.can_redo());
         assert!(d.paras[0].text.starts_with("xy"));
+    }
+
+    /// A picture is a character: put in, made smaller, copied, deleted and taken back as one.
+    #[test]
+    fn pictures_are_characters() {
+        use crate::picture::tests::png;
+        let mut d = Doc::default();
+        d.insert("ab", How::Type);
+        d.go(Pos::new(0, 1), false);
+        let p = Picture::of(png(100, 50), 9000).unwrap();
+        d.insert_picture(p.clone());
+        assert_eq!(d.paras[0].text, "a\u{FFFC}b");
+        let (at, got) = d.picture_selected().unwrap();
+        assert_eq!((at, &**got), (Pos::new(0, 1), &p));
+        assert_eq!(d.count(), (1, 2));
+        // What is typed after it is letters, not another picture.
+        d.go(Pos::new(0, 4), false);
+        assert!(d.style().pict.is_none());
+        d.insert("x", How::Type);
+        assert_eq!(d.paras[0].text, "a\u{FFFC}xb");
+        assert_eq!(d.pictures().count(), 1);
+        assert!(d.picture_at(Pos::new(0, 4)).is_none());
+        // Smaller, and back.
+        d.resize_picture(at, p.width(750));
+        assert_eq!(d.picture_at(at).unwrap().size(), (750, 375));
+        assert_eq!(d.picture_selected().unwrap().0, at);
+        d.undo();
+        assert_eq!(d.picture_at(at).unwrap().size(), (1500, 750));
+        d.redo();
+        assert_eq!(d.picture_at(at).unwrap().scale, (50, 50));
+        // Copied and put in again.
+        let parts = d.parts((at, Pos::new(0, 4)));
+        d.go(d.end(), false);
+        d.insert_paras(&parts);
+        assert_eq!(d.pictures().count(), 2);
+        assert_eq!(d.text((Pos::default(), d.end())), "a\u{FFFC}xb\u{FFFC}");
+        // Deleted as a letter is.
+        d.erase(d.left(d.caret), How::Erase);
+        d.go(Pos::new(0, 4), false);
+        d.erase(d.left(d.caret), How::Erase);
+        assert_eq!(d.paras[0].text, "axb");
+        assert_eq!(d.pictures().count(), 0);
+        d.undo();
+        assert_eq!(d.pictures().count(), 1);
+        while d.can_undo() {
+            d.undo();
+        }
+        assert_eq!(d.paras[0].text, "");
+        // Nothing to make smaller where there is none.
+        d.resize_picture(Pos::new(0, 0), p.width(10));
+        assert!(!d.can_undo());
     }
 
     /// Whatever was done: the document is sound, and all of it undone is what there was.

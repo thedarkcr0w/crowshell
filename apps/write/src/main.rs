@@ -1,8 +1,11 @@
 //! CrowShell Write: what WordPad was for. Letters and other short texts, with fonts, sizes,
-//! colors, alignment and lists, in .rtf files (and plain .txt ones).
+//! colors, alignment, lists and pictures, in .rtf files (and plain .txt ones).
 //!
-//! What a file has that Write does not keep (pictures, tables) is told before it is saved
-//! over.
+//! What a file has that Write does not keep (tables, headers) is told before it is saved
+//! over. Pictures (PNG, JPEG, BMP, GIF, TIFF; pasted, dropped or put in with the toolbar's
+//! button) are characters of the text: a click selects one, its corners make it larger or
+//! smaller, and they are saved in the .rtf as PNG or JPEG. Windows metafiles (what WordPad
+//! saved pictures as) are drawn by GDI and kept as they came.
 //!
 //! Keys: Ctrl+B/I/U bold, italic, underline; Ctrl+L/E/R/J alignment; Ctrl+Shift+L a list;
 //! Ctrl+Shift+, and . the size; Ctrl+F find, F3 next, Ctrl+H replace; Ctrl+N/O/S, Shift+S (or
@@ -14,8 +17,8 @@
 //! crowshell-write --snapshot out.png [file]    # CROWSHELL_SNAPSHOT_DEMO=1 writes something
 //! ```
 //!
-//! Known gaps: no pictures, tables or page breaks; a first line's indent is kept but not shown;
-//! no .docx.
+//! Known gaps: no tables or page breaks; pictures of Macs and OS/2 are kept and saved but shown
+//! as boxes; a first line's indent is kept but not shown; no .docx.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -30,11 +33,14 @@ mod fuzz;
 mod html;
 mod model;
 mod page;
+mod picture;
 mod rtf;
 mod sheets;
+mod shown;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crow_render::{Backend, Color, Rect, Renderer};
@@ -51,6 +57,8 @@ use crow_win32::{console, dpi};
 use file::{Format, Loaded};
 use model::{Align, Doc, How, List, Pos, Rgb, STEP};
 use page::Page;
+use picture::Picture;
+use shown::Shown;
 
 const CLASS: &str = "CrowShell.Write";
 const SIZE: (f32, f32) = (980.0, 760.0);
@@ -102,6 +110,9 @@ const C_BACK: usize = 29;
 const C_LARGER: usize = 30;
 const C_SMALLER: usize = 31;
 const C_DATE: usize = 32;
+const C_PICTURE: usize = 33;
+/// The selected picture as large as it is.
+const C_PICTURE_SIZE: usize = 34;
 const C_SPACING: usize = 40;
 const C_FONT: usize = 100;
 const C_POINTS: usize = 200;
@@ -194,6 +205,8 @@ enum Done {
     Saved(PathBuf, u64, Result<Option<std::time::SystemTime>, String>),
     /// Not saved: another program wrote the file since it was read (when).
     Changed(std::time::SystemTime),
+    /// A picture to put in, read from a file or the clipboard.
+    Picture(Result<Picture, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -203,6 +216,14 @@ enum Drag {
     Select(Pos, Pos),
     Scroll(f32),
     Field,
+    /// A picture's corner, taken to make it larger or smaller: where it is, which corner,
+    /// where it was and where it would be now.
+    Resize {
+        at: Pos,
+        corner: usize,
+        from: Rect,
+        to: Rect,
+    },
 }
 
 /// What colors are chosen for.
@@ -216,6 +237,7 @@ enum Colors {
 struct Write {
     doc: Doc,
     page: Page,
+    shown: Shown,
     path: Option<PathBuf>,
     /// When the file was written last, as far as is known.
     stamp: Option<std::time::SystemTime>,
@@ -294,6 +316,7 @@ impl Write {
         Self {
             doc: Doc::default(),
             page,
+            shown: Shown::new(None),
             path: None,
             stamp: None,
             format: Format::Rtf,
@@ -373,15 +396,22 @@ impl Write {
         let Some(d) = self.draft.clone() else { return };
         self.drafts += 1;
         self.drafted = Some(self.doc.version());
-        let (n, bytes) = (self.drafts, file::bytes(&self.doc, Format::Rtf));
+        let n = self.drafts;
         if now {
-            d.keep(n, &bytes);
+            d.keep(n, &file::bytes(&self.doc.paras, Format::Rtf));
         } else {
+            // Written there: the pictures in it are megabytes of letters.
+            let paras = self.paras();
             cx.work(&self.done.0, move || {
-                d.keep(n, &bytes);
+                d.keep(n, &file::bytes(&paras, Format::Rtf));
                 None
             });
         }
+    }
+
+    /// A copy of the paragraphs for a worker (the pictures in them are shared).
+    fn paras(&self) -> Vec<model::Para> {
+        self.doc.paras.iter().map(|p| (**p).clone()).collect()
     }
 
     /// Nothing is unsaved any more.
@@ -432,6 +462,7 @@ impl Write {
         self.told = false;
         self.page.scroll = 0.0;
         self.goal = None;
+        self.shown.clear();
     }
 
     fn open(&mut self, cx: &mut Cx<'_>, path: PathBuf) {
@@ -496,7 +527,7 @@ impl Write {
         };
         if !sure {
             let gone = if format != Format::Rtf && !self.doc.plain() {
-                Some("A text file has no fonts, sizes, colors or lists. Only the text would be saved.".into())
+                Some("A text file has no fonts, sizes, colors, lists or pictures. Only the text would be saved.".into())
             } else if same && !self.told && !self.lost.is_empty() {
                 Some(format!(
                     "This file has things Write does not keep: {}. They would be gone from it.",
@@ -511,7 +542,7 @@ impl Write {
             }
         }
         let version = self.doc.version();
-        let bytes = file::bytes(&self.doc, format);
+        let paras = self.paras();
         self.format = format;
         self.busy = true;
         // Another program's changes are not written over before that was said: that is looked
@@ -524,6 +555,7 @@ impl Write {
             {
                 return Some(Done::Changed(now));
             }
+            let bytes = file::bytes(&paras, format);
             let r = file::save(&path, &bytes).map(|()| written(&path));
             Some(Done::Saved(path, version, r))
         });
@@ -549,12 +581,15 @@ impl Write {
                     self.busy = false;
                     match r {
                         Ok(l) => {
-                            if !l.lost.is_empty() {
-                                let what = l.lost.join(", ");
-                                self.say(cx, format!("Not shown: {what}"), true);
+                            let doc = Doc::of(l.paras);
+                            let mut what = l.lost.clone();
+                            if doc.pictures().any(|(_, p)| !p.shown()) {
+                                what.push("pictures of Macs and OS/2 (kept, shown as boxes)");
                             }
-                            let (paras, format, lost) = (l.paras, l.format, l.lost);
-                            self.become_(Doc::of(paras), Some(path.clone()), format, lost, l.stamp);
+                            if !what.is_empty() {
+                                self.say(cx, format!("Not shown: {}", what.join(", ")), true);
+                            }
+                            self.become_(doc, Some(path.clone()), l.format, l.lost, l.stamp);
                             self.remember(&path);
                         }
                         Err(e) => {
@@ -593,9 +628,95 @@ impl Write {
                     self.then = None;
                     self.say(cx, format!("Not saved: {e}"), true);
                 }
+                Done::Picture(Ok(p)) => {
+                    self.busy = false;
+                    self.doc.insert_picture(p);
+                    self.moved(cx);
+                }
+                Done::Picture(Err(e)) => {
+                    self.busy = false;
+                    self.say(cx, e, true);
+                }
             }
         }
+        self.shown.take(cx.r);
         self.retitle(cx);
+    }
+
+    // --- Pictures ---
+
+    /// Asks for a picture file, and puts it in.
+    fn ask_picture(&mut self, cx: &Cx<'_>) {
+        let owner = cx.win.map(|w| w.hwnd());
+        let folder = crow_win32::files::known_folder(Known::Pictures).map(PathBuf::from);
+        cx.work(&self.done.0, move || {
+            let kinds = [
+                (
+                    "Pictures",
+                    "*.png;*.jpg;*.jpeg;*.jfif;*.bmp;*.dib;*.gif;*.tif;*.tiff;*.ico;*.heic;*.webp",
+                ),
+                ("All files", "*.*"),
+            ];
+            let f = crow_win32::pick::open(owner, &kinds, folder.as_deref(), false);
+            let path = f.into_iter().next()?;
+            Some(Done::Picture(picture_file(&path)))
+        });
+    }
+
+    /// Puts in a picture file (one that was dropped).
+    fn put_picture(&mut self, cx: &Cx<'_>, path: PathBuf) {
+        self.busy = true;
+        cx.work(&self.done.0, move || {
+            Some(Done::Picture(picture_file(&path)))
+        });
+    }
+
+    /// The picture on the clipboard, put in; whether there was one.
+    fn paste_picture(&mut self, cx: &Cx<'_>, win: crow_win32::window::Win) -> bool {
+        let Some(dib) = crow_win32::clipboard::get_dib(win) else {
+            return false;
+        };
+        self.busy = true;
+        cx.work(&self.done.0, move || {
+            let r = Renderer::new().map_err(|e| e.to_string());
+            let p = r.and_then(|r| {
+                let px = r
+                    .decode_dib(&dib)
+                    .map_err(|_| "The picture on the clipboard can't be read")?;
+                let png = r.encode_picture(&px, "png").map_err(|e| e.to_string())?;
+                Picture::of(png, page::ROOM).ok_or_else(|| "The picture can't be read".into())
+            });
+            Some(Done::Picture(p))
+        });
+        true
+    }
+
+    /// The handle of the selected picture at a point: where the picture is, which corner, and
+    /// the picture's place.
+    fn handle_at(&self, x: f32, y: f32) -> Option<(Pos, usize, Rect)> {
+        let (at, _) = self.doc.picture_selected()?;
+        let r = self.page.picture_box(&self.doc, at)?;
+        let near =
+            |(hx, hy): (f32, f32)| (x - hx).abs() <= page::HANDLE && (y - hy).abs() <= page::HANDLE;
+        let corner = page::corners(r).into_iter().position(near)?;
+        Some((at, corner, r))
+    }
+
+    /// Where a picture would be with its corner taken to a point: as wide and high as goes
+    /// with each other, the corner across from it where it was.
+    fn resized(from: Rect, corner: usize, x: f32, y: f32) -> Rect {
+        let (fx, fy) = page::corners(from)[(corner + 2) % 4];
+        let k = ((x - fx).abs() / from.w.max(1.0))
+            .max((y - fy).abs() / from.h.max(1.0))
+            .max(8.0 / from.w.max(1.0).min(from.h.max(1.0)));
+        let (w, h) = (from.w * k, from.h * k);
+        let left = if corner == 0 || corner == 3 {
+            fx - w
+        } else {
+            fx
+        };
+        let top = if corner < 2 { fy - h } else { fy };
+        Rect::new(left, top, w, h)
     }
 
     // --- Editing ---
@@ -623,9 +744,24 @@ impl Write {
         }
         let Some(win) = cx.win else { return false };
         let sel = self.doc.selection();
-        let text = self.doc.text(sel);
+        let text = self.doc.text(sel).replace(picture::OBJECT_STR, "");
         let rtf = rtf::write(&self.doc.parts(sel));
-        let ok = crow_win32::clipboard::set_rich(win, &text, &rtf).is_ok();
+        // A picture by itself goes also as one, for Paint and the like.
+        let dib = self.doc.picture_selected().and_then(|(_, p)| {
+            let px = self.shown.pixels(p)?;
+            let data = crow_render::on_white(&px.data);
+            let (width, height) = (px.width, px.height);
+            let bgra = crow_win32::shell::Bgra {
+                width,
+                height,
+                data,
+            };
+            Some(crow_win32::capture::to_dib(&bgra))
+        });
+        let ok = match dib {
+            Some(dib) => crow_win32::clipboard::set_rich_picture(win, &text, &rtf, &dib).is_ok(),
+            None => crow_win32::clipboard::set_rich(win, &text, &rtf).is_ok(),
+        };
         if !ok {
             self.say(cx, "The clipboard is in use by another program", true);
         }
@@ -643,6 +779,12 @@ impl Write {
             if !r.lost.is_empty() {
                 self.say(cx, format!("Not pasted: {}", r.lost.join(", ")), false);
             }
+        } else if !plain
+            && crow_win32::clipboard::get_text(win).is_none_or(|t| t.trim().is_empty())
+            && self.paste_picture(cx, win)
+        {
+            // A picture alone (a screenshot, Paint's): put in when it is read.
+            return;
         } else if !plain
             && let Some(h) = crow_win32::clipboard::get_html(win)
             && let Some(paras) = html::read(&h, &self.doc.style())
@@ -736,6 +878,19 @@ impl Write {
             C_ALL => {
                 self.doc.select_all();
                 return;
+            }
+            C_PICTURE => {
+                self.ask_picture(cx);
+                return;
+            }
+            C_PICTURE_SIZE => {
+                if let Some((at, p)) = self.doc.picture_selected() {
+                    let own = Picture {
+                        scale: (100, 100),
+                        ..(**p).clone()
+                    };
+                    self.doc.resize_picture(at, own);
+                }
             }
             C_DATE => {
                 let t = crow_win32::clock::now();
@@ -1044,6 +1199,9 @@ impl Write {
             ui.c.fill_polygon(&[(p, m), (q, m - t), (q, m + t)], color);
             x += 35.0;
         }
+        gap(ui, &mut x);
+        let r = Rect::new(x, y, h, h);
+        ui.icon(r, '\u{EB9F}', (DO, C_PICTURE), Kind::Flat(false));
     }
 
     /// The colors to choose from.
@@ -1217,6 +1375,7 @@ impl Write {
             item(C_FIND, '\u{E721}', "Find\tCtrl+F"),
             item(C_REPLACE, '\u{E8AB}', "Replace\tCtrl+H"),
             item(C_DATE, '\u{E787}', "Time and date\tF5"),
+            item(C_PICTURE, '\u{EB9F}', "Picture…"),
             Entry::Sub {
                 glyph: '\u{E8FD}',
                 picture: None,
@@ -1247,7 +1406,7 @@ impl Write {
             checked: false,
             enabled: sel,
         };
-        let v = vec![
+        let mut v = vec![
             maybe(C_CUT, '\u{E8C6}', "Cut\tCtrl+X"),
             maybe(C_COPY, '\u{E8C8}', "Copy\tCtrl+C"),
             item(C_PASTE, '\u{E77F}', "Paste\tCtrl+V"),
@@ -1259,7 +1418,18 @@ impl Write {
             maybe(C_DELETE, '\u{E74D}', "Delete\tDel"),
             Entry::Separator,
             item(C_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
+            item(C_PICTURE, '\u{EB9F}', "Insert a picture…"),
         ];
+        if let Some((_, p)) = self.doc.picture_selected() {
+            v.push(Entry::Rich {
+                id: C_PICTURE_SIZE,
+                glyph: '\u{E740}',
+                picture: None,
+                label: "Picture at its own size".into(),
+                checked: false,
+                enabled: p.scale != (100, 100),
+            });
+        }
         cx.menu(v, at);
     }
 
@@ -1299,13 +1469,39 @@ impl Write {
             (PAPER, Button::Right) => {
                 let at = self.page.at(&self.doc, x, y);
                 let (a, b) = self.doc.selection();
-                if !(a <= at && at < b) {
-                    self.doc.go(at, false);
+                match self.page.picture_at(&self.doc, x, y) {
+                    // The picture's menu is for it.
+                    Some(p) if !(a <= p && p < b) => {
+                        self.doc.go(p, false);
+                        self.doc.go(self.doc.right(p), true);
+                    }
+                    Some(_) => {}
+                    None if !(a <= at && at < b) => self.doc.go(at, false),
+                    None => {}
                 }
                 self.edit_menu(cx, (x, y));
             }
             (PAPER, Button::Left) => {
                 self.find = self.find.take().filter(|f| !f.text.is_empty());
+                if let Some((at, corner, from)) = self.handle_at(x, y) {
+                    let to = from;
+                    self.drag = Drag::Resize {
+                        at,
+                        corner,
+                        from,
+                        to,
+                    };
+                    return true;
+                }
+                // A click on a picture selects it.
+                let picture = self.page.picture_at(&self.doc, x, y);
+                if let Some(at) = picture.filter(|_| !cx.mods.shift && clicks < 3) {
+                    self.doc.go(at, false);
+                    self.doc.go(self.doc.right(at), true);
+                    self.drag = Drag::None;
+                    self.goal = None;
+                    return true;
+                }
                 let at = self.page.at(&self.doc, x, y);
                 if cx.mods.shift && clicks == 1 {
                     self.doc.go(at, true);
@@ -1582,7 +1778,14 @@ impl App for Write {
         self.page.area = area;
         ui.hit(area, PAPER);
         let caret = self.focused && self.caret_on && self.find.is_none() && self.ask.is_none();
-        self.page.draw(ui, &self.doc, caret);
+        self.page.draw(ui, &self.doc, caret, &self.shown);
+        self.shown.start();
+        if let Drag::Resize { to, .. } = self.drag {
+            ui.clip(area, |ui| {
+                let line = Color::rgba(40, 40, 46, 0.9);
+                ui.c.stroke_round_rect(to.inset(0.5, 0.5), 0.0, line, 1.0);
+            });
+        }
         let (at, shown) = self.page.bar();
         self.thumb = ui.scrollbar(
             Rect::new(area.x, area.y, area.w - 2.0, area.h),
@@ -1618,9 +1821,19 @@ impl App for Write {
         }
     }
 
-    fn cursor(&self, _x: f32, _y: f32, over: Option<Id>) -> Cursor {
+    fn cursor(&self, x: f32, y: f32, over: Option<Id>) -> Cursor {
+        let corner = match self.drag {
+            Drag::Resize { corner, .. } => Some(corner),
+            Drag::None if over == Some(PAPER) => self.handle_at(x, y).map(|h| h.1),
+            _ => None,
+        };
         match over {
+            _ if corner.is_some() => match corner {
+                Some(0 | 2) => Cursor::Falling,
+                _ => Cursor::Rising,
+            },
             _ if matches!(self.drag, Drag::Select(..)) => Cursor::Text,
+            Some(PAPER) if self.page.picture_at(&self.doc, x, y).is_some() => Cursor::Arrow,
             Some(PAPER | FIND | WITH) => Cursor::Text,
             _ => Cursor::Arrow,
         }
@@ -1629,6 +1842,10 @@ impl App for Write {
     fn on(&mut self, ev: Ev, cx: &mut Cx<'_>) -> bool {
         match ev {
             Ev::Start => {
+                let tell = cx
+                    .win
+                    .map(|w| -> shown::Tell { Arc::new(move || w.post(app::READY, 0, 0)) });
+                self.shown = Shown::new(tell);
                 self.draft = self
                     .dir
                     .as_deref()
@@ -1652,7 +1869,12 @@ impl App for Write {
                 // waiting. Reading it says.
                 let near = |p: &PathBuf| crow_win32::files::is_on_fixed_drive(&p.to_string_lossy());
                 if let Some(p) = files.into_iter().find(|p| !near(p) || p.is_file()) {
-                    self.first_save(cx, Then::Open(p));
+                    // A picture goes into the text, as in WordPad.
+                    if is_picture(&p) {
+                        self.put_picture(cx, p);
+                    } else {
+                        self.first_save(cx, Then::Open(p));
+                    }
                 }
             }
             Ev::Focus(on) => {
@@ -1710,13 +1932,38 @@ impl App for Write {
                 }
                 Drag::Scroll(_) => self.scroll_bar(y),
                 Drag::Field => return self.field().is_some_and(|f| f.moved(x, cx)),
+                Drag::Resize {
+                    at,
+                    corner,
+                    from,
+                    to: _,
+                } => {
+                    let to = Self::resized(from, corner, x, y);
+                    self.drag = Drag::Resize {
+                        at,
+                        corner,
+                        from,
+                        to,
+                    };
+                }
             },
             Ev::Up { .. } | Ev::Leave => {
                 cx.stop(T_DRAG);
                 if let Some(f) = self.field() {
                     f.release();
                 }
-                if std::mem::replace(&mut self.drag, Drag::None) == Drag::None {
+                let drag = std::mem::replace(&mut self.drag, Drag::None);
+                if let Drag::Resize { at, from, to, .. } = drag
+                    && to != from
+                    && let Some(p) = self.doc.picture_at(at)
+                {
+                    // In twips, as it is on the page.
+                    let w = (to.w / self.page.zoom * 15.0).round() as i32;
+                    let p = p.width(w);
+                    self.doc.resize_picture(at, p);
+                    self.moved(cx);
+                }
+                if drag == Drag::None {
                     return false;
                 }
             }
@@ -1754,6 +2001,71 @@ impl App for Write {
             _ => return false,
         }
         true
+    }
+}
+
+/// Whether a file is a picture, to go into the text, by its name.
+fn is_picture(p: &Path) -> bool {
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase());
+    let known = [
+        "png", "jpg", "jpeg", "jfif", "jpe", "bmp", "dib", "gif", "tif", "tiff", "ico", "heic",
+        "webp",
+    ];
+    ext.is_some_and(|e| known.contains(&e.as_str()))
+}
+
+/// The largest picture file that is put in.
+const MOST_PICTURE: u64 = 100 << 20;
+
+/// A picture file as it goes into the text: PNG and JPEG as they are, others as PNG. (On a
+/// worker.)
+fn picture_file(path: &Path) -> Result<Picture, String> {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
+    if meta.len() > MOST_PICTURE {
+        return Err(format!("{name} is too large for Write"));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+    picture_bytes(bytes).ok_or_else(|| format!("{name} is no picture Write can read"))
+}
+
+fn picture_bytes(bytes: Vec<u8>) -> Option<Picture> {
+    if picture::measure(&bytes).is_some() {
+        return Picture::of(bytes, page::ROOM);
+    }
+    let r = Renderer::new().ok()?;
+    let px = r.decode_bytes(&bytes, 16_384).ok()?;
+    let png = r.encode_picture(&px, "png").ok()?;
+    Picture::of(png, page::ROOM)
+}
+
+/// A picture to look at: a sky, a sun and hills.
+fn landscape(w: u32, h: u32) -> crow_render::Pixels {
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            let hill = 0.62 + 0.12 * (fx * 7.0).sin() * (fx * 2.3 + 0.5).cos();
+            let sun = ((fx - 0.72).powi(2) + (fy * h as f32 / w as f32 - 0.18).powi(2)).sqrt();
+            let [r, g, b] = if fy > hill {
+                let k = 1.0 - (fy - hill) * 1.4;
+                [60.0 * k, 140.0 * k + 30.0, 70.0 * k]
+            } else if sun < 0.07 {
+                [255.0, 214.0, 90.0]
+            } else {
+                [120.0 + 100.0 * fy, 170.0 + 60.0 * fy, 235.0]
+            };
+            data.extend([b as u8, g as u8, r as u8, 255]);
+        }
+    }
+    crow_render::Pixels {
+        width: w,
+        height: h,
+        data,
     }
 }
 
@@ -1814,7 +2126,13 @@ fn demo(d: &mut app::Driver<'_, Write>) {
     w.doc.insert("up to two", How::Type);
     w.doc.enter();
     w.doc.enter();
-    w.doc.insert("The end", How::Type);
+    w.doc.insert("The end, and a picture: ", How::Type);
+    if let Ok(r) = Renderer::new()
+        && let Ok(png) = r.encode_picture(&landscape(320, 180), "png")
+        && let Some(p) = Picture::of(png, page::ROOM)
+    {
+        w.doc.insert_picture(p);
+    }
     w.doc.go(Pos::new(1, 20), false);
     w.doc.go(Pos::new(1, 130), true);
 }
@@ -1839,6 +2157,17 @@ fn snapshot(out: &str, path: Option<&String>) -> crow_win32::Result<()> {
             Ok("ask") => {
                 demo(d);
                 d.tell(Ev::Close);
+            }
+            Ok("picture") => {
+                demo(d);
+                let doc = &mut d.app.doc;
+                let first = doc.pictures().next().map(|(at, _)| at);
+                if let Some(at) = first {
+                    let end = doc.right(at);
+                    doc.go(at, false);
+                    doc.go(end, true);
+                    d.app.page.scroll = 1.0e6;
+                }
             }
             Ok(_) => demo(d),
             Err(_) => {}
@@ -1912,7 +2241,7 @@ fn main() -> ExitCode {
                 class: CLASS,
                 title: "Write".into(),
                 size: SIZE,
-                min: (820.0, 420.0),
+                min: (850.0, 420.0),
                 caption: TITLE_H,
                 backend: Backend::Software,
             };
@@ -2042,6 +2371,154 @@ mod tests {
             assert_eq!(d.app.doc.caret, Pos::new(1, 0));
             ctrl(d, VK_UP.0);
             assert_eq!(d.app.doc.caret, Pos::new(0, 0));
+        });
+    }
+
+    fn down(d: &mut app::Driver<'_, Write>, (x, y): (f32, f32), clicks: u32) {
+        d.tell(Ev::Down {
+            x,
+            y,
+            id: Some(PAPER),
+            button: Button::Left,
+            clicks,
+        });
+    }
+
+    /// A picture is selected with a click, made smaller by its corner and that taken back,
+    /// deleted with the key, and saved and read again.
+    #[test]
+    fn a_picture_by_the_mouse() {
+        with(|d| {
+            let r = Renderer::new().unwrap();
+            let png = r.encode_picture(&landscape(200, 100), "png").unwrap();
+            d.type_text("ab");
+            d.tell(Ev::Key(VK_LEFT.0));
+            d.app
+                .doc
+                .insert_picture(Picture::of(png, page::ROOM).unwrap());
+            d.tell(Ev::Key(VK_RIGHT.0));
+            let _ = d.draw();
+            let at = Pos::new(0, 1);
+            let b = d.app.page.picture_box(&d.app.doc, at).unwrap();
+            assert_eq!((b.w, b.h), (200.0, 100.0));
+            // Drawn as it is, there and then: without a window it is decoded where it is drawn.
+            let p = d.app.doc.picture_at(at).unwrap().clone();
+            assert_eq!(d.app.shown.ready(&p), Some(true));
+            down(d, (b.x + 50.0, b.y + 50.0), 1);
+            assert_eq!(d.app.doc.picture_selected().map(|s| s.0), Some(at));
+            // The bottom right corner, taken halfway in.
+            let (hx, hy) = (b.right() - 1.0, b.bottom() - 1.0);
+            assert_eq!(d.app.cursor(hx, hy, Some(PAPER)), Cursor::Falling);
+            down(d, (hx, hy), 1);
+            d.tell(Ev::Move {
+                x: b.x + 100.0,
+                y: b.y + 20.0,
+            });
+            d.tell(Ev::Up {
+                x: b.x + 100.0,
+                y: b.y + 20.0,
+                button: Button::Left,
+            });
+            let _ = d.draw();
+            let small = d.app.page.picture_box(&d.app.doc, at).unwrap();
+            assert_eq!((small.w.round(), small.h.round()), (100.0, 50.0));
+            assert_eq!(d.app.doc.picture_at(at).unwrap().scale, (50, 50));
+            ctrl(d, b'Z'.into());
+            assert_eq!(d.app.doc.picture_at(at).unwrap().scale, (100, 100));
+            ctrl(d, b'Y'.into());
+            // Its own size again, from the menu.
+            d.tell(Ev::Picked(C_PICTURE_SIZE));
+            assert_eq!(d.app.doc.picture_at(at).unwrap().scale, (100, 100));
+            // Saved in the file, and read again.
+            let dir = std::env::temp_dir().join(format!("crow-write-pic-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = dir.join("p.rtf");
+            d.app.path = Some(f.clone());
+            ctrl(d, b'S'.into());
+            d.tell(Ev::Ready);
+            assert!(!d.app.doc.dirty());
+            let back = file::load(&f).unwrap();
+            assert!(back.lost.is_empty());
+            let doc = Doc::of(back.paras);
+            let (_, q) = doc.pictures().next().unwrap();
+            assert!(**q == *p && q.kind == picture::Kind::Png);
+            let _ = std::fs::remove_dir_all(&dir);
+            // Deleted as a letter is, and back.
+            d.tell(Ev::Key(VK_DELETE.0));
+            assert_eq!(all(d), "ab");
+            ctrl(d, b'Z'.into());
+            assert_eq!(d.app.doc.pictures().count(), 1);
+            // A right click on its right half selects it, for its menu.
+            d.tell(Ev::Key(VK_END.0));
+            let _ = d.draw();
+            d.tell(Ev::Down {
+                x: b.x + 150.0,
+                y: b.y + 50.0,
+                id: Some(PAPER),
+                button: Button::Right,
+                clicks: 1,
+            });
+            assert_eq!(d.app.doc.picture_selected().map(|s| s.0), Some(at));
+        });
+    }
+
+    /// A picture of 20 MB is decoded on a thread of its own: typing goes on meanwhile.
+    #[test]
+    fn a_large_picture_keeps_nobody_waiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        with(|d| {
+            let r = Renderer::new().unwrap();
+            // Noise, which no PNG makes smaller.
+            let (w, h) = (2600u32, 2400u32);
+            let mut x = 0x2545_F491u32;
+            let mut data = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..w * h {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                data.extend([x as u8, (x >> 8) as u8, (x >> 16) as u8, 255]);
+            }
+            let px = crow_render::Pixels {
+                width: w,
+                height: h,
+                data,
+            };
+            let png = r.encode_picture(&px, "png").unwrap();
+            drop(px);
+            assert!(png.len() > 20 << 20, "{}", png.len());
+            let told = Arc::new(AtomicUsize::new(0));
+            let t = told.clone();
+            d.app.shown = Shown::new(Some(Arc::new(move || {
+                t.fetch_add(1, Ordering::SeqCst);
+            })));
+            d.app
+                .doc
+                .insert_picture(Picture::of(png, page::ROOM).unwrap());
+            let start = Instant::now();
+            let _ = d.draw();
+            let p = d.app.doc.pictures().next().unwrap().1.clone();
+            // Not decoded where it is drawn: a box is there until it is.
+            assert_eq!(d.app.shown.ready(&p), None);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            let mut slowest = Duration::ZERO;
+            for c in "typing goes on".chars() {
+                let t = Instant::now();
+                d.type_text(&c.to_string());
+                let _ = d.draw();
+                slowest = slowest.max(t.elapsed());
+            }
+            assert!(all(d).ends_with("typing goes on"));
+            assert!(slowest < Duration::from_secs(1), "{slowest:?}");
+            // And then it is there.
+            let until = Instant::now() + Duration::from_secs(60);
+            while d.app.shown.ready(&p).is_none() && Instant::now() < until {
+                if told.load(Ordering::SeqCst) > 0 {
+                    d.tell(Ev::Ready);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(d.app.shown.ready(&p), Some(true));
         });
     }
 
