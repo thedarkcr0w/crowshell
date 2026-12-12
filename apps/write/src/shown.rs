@@ -24,7 +24,7 @@ enum Seen {
 
 struct Entry {
     /// Keeps the bytes, so that no other picture gets their address.
-    _data: Arc<[u8]>,
+    data: Arc<[u8]>,
     seen: Seen,
 }
 
@@ -40,8 +40,9 @@ pub struct Shown {
     done: (Sender<Decoded>, Receiver<Decoded>),
 }
 
-/// A picture's pixels, by its key; key 0 says the thread is done.
-type Decoded = (usize, Option<Pixels>);
+/// A picture's pixels, by its bytes (which are kept until they are taken, so that no other
+/// picture is at their address meanwhile); none says the thread is done.
+type Decoded = (Option<Arc<[u8]>>, Option<Pixels>);
 
 fn key(p: &Picture) -> usize {
     p.data.as_ptr() as usize
@@ -123,7 +124,7 @@ impl Shown {
                 },
             };
             Entry {
-                _data: p.data.clone(),
+                data: p.data.clone(),
                 seen: now,
             }
         });
@@ -162,12 +163,12 @@ impl Shown {
                 let r = Renderer::new().ok();
                 for p in all {
                     let px = r.as_ref().and_then(|r| decode(r, &p, MOST));
-                    if tx.send((key(&p), px)).is_err() {
+                    if tx.send((Some(p.data.clone()), px)).is_err() {
                         return;
                     }
                     tell();
                 }
-                let _ = tx.send((0, None));
+                let _ = tx.send((None, None));
                 tell();
             });
         if let Err(e) = spawned {
@@ -179,13 +180,17 @@ impl Shown {
     /// Takes what was decoded; whether anything was.
     pub fn take(&mut self, r: &Renderer) -> bool {
         let mut any = false;
-        while let Ok((k, px)) = self.done.1.try_recv() {
-            if k == 0 {
+        while let Ok((data, px)) = self.done.1.try_recv() {
+            let Some(data) = data else {
                 self.busy = false;
                 continue;
-            }
+            };
             any = true;
-            if let Some(e) = self.seen.get_mut().get_mut(&k) {
+            // Not one of another document's, which went meanwhile.
+            let k = data.as_ptr() as usize;
+            if let Some(e) = self.seen.get_mut().get_mut(&k)
+                && Arc::ptr_eq(&e.data, &data)
+            {
                 e.seen = match px.and_then(|px| image(r, &px)) {
                     Some(i) => Seen::Ready(i),
                     None => Seen::Not,
