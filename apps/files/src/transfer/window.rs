@@ -1022,6 +1022,15 @@ impl View for Transfers {
         true
     }
 
+    fn stops(&self, _id: Id) -> bool {
+        true
+    }
+
+    /// The password's line takes the keys; it is always where they go while it is asked.
+    fn tabbed(&mut self, id: Id, _cx: &Cx<'_>) -> bool {
+        id.1 == Part::Field
+    }
+
     fn message(&mut self, m: &Msg, cx: &Cx<'_>) -> Option<isize> {
         match m.id {
             UPDATE => self.update(cx),

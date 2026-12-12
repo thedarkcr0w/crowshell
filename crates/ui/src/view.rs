@@ -63,6 +63,59 @@ pub trait View {
     fn close(&mut self, _cx: &Cx<'_>) -> bool {
         true
     }
+
+    /// Whether Tab stops at `id`, as it does in Windows' dialogs: then the window goes
+    /// through what it stops at, in the order they are seen, and Enter and Space click it.
+    /// What it passes by (the rows of a list) the arrows go through. Views that say no to
+    /// everything have Tab to themselves.
+    fn stops(&self, _id: Self::Id) -> bool {
+        false
+    }
+
+    /// Tab came to `id`: whether it takes the keys itself, as a line of text does, which is
+    /// then where they are written.
+    fn tabbed(&mut self, _id: Self::Id, _cx: &Cx<'_>) -> bool {
+        false
+    }
+}
+
+/// What Tab goes through: what `stops` says yes to and can be clicked, from the top and the
+/// left, each once. (Pure; unit tested.)
+fn tab_order<I: Copy + PartialEq>(hits: &[(Rect, I)], stops: impl Fn(I) -> bool) -> Vec<I> {
+    let seen = |x: f32, y: f32, id: I| {
+        let top = hits.iter().rev().find(|(r, _)| r.contains(x, y));
+        top.is_some_and(|t| t.1 == id)
+    };
+    let mut all: Vec<(Rect, I)> = Vec::new();
+    for &(r, id) in hits {
+        let (mx, my) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let clickable = [mx, r.x + 4.0, r.right() - 4.0]
+            .into_iter()
+            .any(|x| seen(x, my, id));
+        let thin = r.w.min(r.h) <= 12.0;
+        if stops(id) && clickable && !thin && !all.iter().any(|a| a.1 == id) {
+            all.push((r, id));
+        }
+    }
+    // Rows from the top, each from the left; a row is what begins within a few DIPs.
+    all.sort_by(|a, b| {
+        let row = |r: &Rect| (r.y / 6.0).round() as i32;
+        row(&a.0).cmp(&row(&b.0)).then(a.0.x.total_cmp(&b.0.x))
+    });
+    all.into_iter().map(|a| a.1).collect()
+}
+
+/// The one after `now` (or before it), round and round; the first (or last) if `now` is
+/// not among them.
+fn tab_next<I: Copy + PartialEq>(order: &[I], now: Option<I>, back: bool) -> Option<I> {
+    let n = order.len();
+    let i = match now.and_then(|id| order.iter().position(|s| *s == id)) {
+        Some(i) if back => (i + n - 1) % n,
+        Some(i) => (i + 1) % n,
+        None if back => n.checked_sub(1)?,
+        None => 0,
+    };
+    order.get(i).copied()
 }
 
 /// The window around a view. When it is destroyed, the thread's message loop ends.
@@ -81,6 +134,12 @@ pub struct Host<V: View> {
     opaque: bool,
     /// The first half of a character that comes in two (an emoji).
     halves: Halves,
+    /// Where Tab is, since it was last pressed: framed, and what Enter and Space click.
+    keyed: Option<V::Id>,
+    /// Whether that takes the keys itself (a line of text).
+    writing: bool,
+    /// The key that went down was Tab's, or clicked: its character is not the view's.
+    eaten: bool,
 }
 
 impl<V: View> Host<V> {
@@ -99,7 +158,52 @@ impl<V: View> Host<V> {
             tracking: false,
             opaque: false,
             halves: Halves::default(),
+            keyed: None,
+            writing: false,
+            eaten: false,
         })
+    }
+
+    /// Tab, Shift+Tab, and Enter and Space on what Tab is at: whether the key was one of
+    /// these.
+    fn stop_key(&mut self, win: Win, vk: u16, repeated: bool) -> bool {
+        if msg::key_down(VK_CONTROL) || msg::key_down(VK_MENU) {
+            return false;
+        }
+        if vk == VK_TAB.0 {
+            let order = tab_order(&self.hits, |id| self.view.stops(id));
+            let back = msg::key_down(VK_SHIFT);
+            let Some(to) = tab_next(&order, self.keyed, back) else {
+                return false;
+            };
+            self.keyed = Some(to);
+            self.writing = self.with(win, |v, cx| v.tabbed(to, cx));
+            return true;
+        }
+        // Return and Space.
+        if vk != 0x0D && vk != 0x20 || self.writing {
+            return false;
+        }
+        let Some(id) = self.keyed else {
+            return false;
+        };
+        // Held down, it would do again what may have asked a question.
+        if !repeated {
+            self.with(win, |v, cx| {
+                v.press(Some(id), false, cx);
+                v.release(cx);
+                v.click(id, cx);
+            });
+        }
+        true
+    }
+
+    /// The mouse is used: Tab starts again from the beginning.
+    fn unkey(&mut self, win: Win) {
+        if self.keyed.take().is_some() {
+            self.writing = false;
+            win.invalidate();
+        }
     }
 
     fn find(&self) -> Option<V::Id> {
@@ -140,6 +244,11 @@ impl<V: View> Host<V> {
         self.hits.clear();
         let mut ui = Ui::new(c, &self.renderer, &self.st, self.hover, &mut self.hits);
         self.view.draw(&mut ui);
+        if let Some(k) = self.keyed.filter(|_| !self.writing)
+            && let Some((r, _)) = self.hits.iter().rev().find(|h| h.1 == k)
+        {
+            crate::stops::draw(c, *r);
+        }
     }
 
     fn paint(&mut self, win: Win) {
@@ -228,6 +337,7 @@ impl<V: View> WindowHandler for Host<V> {
                 }
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                self.unkey(win);
                 self.mouse_at(win, m.point());
                 let id = self.find();
                 self.pressed = Some(id);
@@ -264,14 +374,27 @@ impl<V: View> WindowHandler for Host<V> {
             WM_KEYDOWN => {
                 let (ctrl, shift) = (msg::key_down(VK_CONTROL), msg::key_down(VK_SHIFT));
                 let vk = m.vkey();
+                self.eaten = self.stop_key(win, vk, m.repeated());
+                if self.eaten {
+                    win.invalidate();
+                    return Some(0);
+                }
                 let used = self.with(win, |v, cx| v.key(vk, ctrl, shift, cx));
+                // Whatever was done last is what Enter does.
+                if used && !self.writing {
+                    self.unkey(win);
+                }
                 return used.then_some(0);
             }
             WM_SYSKEYDOWN => {
                 let vk = m.vkey();
                 return self.with(win, |v, cx| v.alt_key(vk, cx)).then_some(0);
             }
+            WM_CHAR if std::mem::take(&mut self.eaten) => {}
             WM_CHAR => {
+                if m.wparam >= 0x20 && !self.writing {
+                    self.unkey(win);
+                }
                 if let Some(c) = char::from_u32(m.wparam as u32) {
                     self.with(win, |v, cx| v.char(c, cx));
                 }
@@ -328,8 +451,164 @@ pub fn snapshot<V: View>(path: &str, size: (f32, f32), view: V) -> crow_win32::R
     let (w, ht) = (dpi::to_px(size.0, d) as u32, dpi::to_px(size.1, d) as u32);
     let r = h.renderer.clone();
     // Once to learn how big things are, once for the picture.
-    for _ in 0..2 {
-        r.snapshot(w, ht, d, path, |c| h.draw(c))?;
+    r.snapshot(w, ht, d, path, |c| h.draw(c))?;
+    // `CROWSHELL_SNAPSHOT_TABS=n`: Tab pressed so many times.
+    let tabs: usize = std::env::var("CROWSHELL_SNAPSHOT_TABS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let st = h.st.clone();
+    let cx = Cx {
+        win: None,
+        r: &r,
+        st: &st,
+        at: (0.0, 0.0),
+        size,
+    };
+    for _ in 0..tabs {
+        let order = tab_order(&h.hits, |id| h.view.stops(id));
+        h.keyed = tab_next(&order, h.keyed, false);
+        if let Some(k) = h.keyed {
+            h.writing = h.view.tabbed(k, &cx);
+        }
     }
+    r.snapshot(w, ht, d, path, |c| h.draw(c))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::new(x, y, w, h)
+    }
+
+    #[test]
+    fn tab_goes_as_one_reads() {
+        // Drawn: a list's rows, a line of text, OK and Cancel at the bottom, a button at the
+        // bottom left drawn last, a scroll bar, and a check box hidden under another.
+        let hits = [
+            (r(0.0, 100.0, 300.0, 30.0), 1),
+            (r(0.0, 130.0, 300.0, 30.0), 2),
+            (r(0.0, 50.0, 300.0, 34.0), 3),
+            (r(200.0, 300.0, 80.0, 32.0), 4),
+            (r(290.0, 300.0, 80.0, 32.0), 5),
+            (r(10.0, 302.0, 120.0, 32.0), 6),
+            (r(300.0, 100.0, 8.0, 200.0), 7),
+            (r(10.0, 200.0, 40.0, 40.0), 8),
+            (r(0.0, 190.0, 300.0, 60.0), 9),
+        ];
+        let order = tab_order(&hits, |id| id != 1 && id != 2);
+        assert_eq!(order, [3, 9, 6, 4, 5]);
+        assert_eq!(tab_next(&order, None, false), Some(3));
+        assert_eq!(tab_next(&order, None, true), Some(5));
+        assert_eq!(tab_next(&order, Some(5), false), Some(3));
+        assert_eq!(tab_next(&order, Some(3), true), Some(5));
+        assert_eq!(tab_next(&order, Some(6), false), Some(4));
+        // What is gone: from the start.
+        assert_eq!(tab_next(&order, Some(1), false), Some(3));
+        assert_eq!(tab_next::<u8>(&[], None, false), None);
+    }
+
+    /// A line of text and two buttons.
+    struct Few {
+        said: Rc<RefCell<String>>,
+        writing: bool,
+    }
+
+    impl View for Few {
+        type Id = u8;
+
+        fn draw(&mut self, ui: &mut Ui<'_, '_, u8>) {
+            ui.hit(r(20.0, 50.0, 200.0, 30.0), 0);
+            ui.hit(r(20.0, 100.0, 90.0, 32.0), 1);
+            ui.hit(r(120.0, 100.0, 90.0, 32.0), 2);
+        }
+
+        fn click(&mut self, id: u8, _: &Cx<'_>) {
+            self.said.borrow_mut().push_str(&format!("click {id} "));
+        }
+
+        fn key(&mut self, vk: u16, _: bool, _: bool, _: &Cx<'_>) -> bool {
+            let said = match vk {
+                k if k == VK_RETURN.0 => "enter ",
+                k if k == VK_TAB.0 => "tab ",
+                _ => return false,
+            };
+            self.said.borrow_mut().push_str(said);
+            true
+        }
+
+        fn char(&mut self, c: char, _: &Cx<'_>) {
+            if self.writing && !c.is_control() {
+                self.said.borrow_mut().push(c);
+            }
+        }
+
+        fn stops(&self, _: u8) -> bool {
+            true
+        }
+
+        fn tabbed(&mut self, id: u8, _: &Cx<'_>) -> bool {
+            self.writing = id == 0;
+            self.said.borrow_mut().push_str(&format!("at {id} "));
+            self.writing
+        }
+    }
+
+    #[test]
+    fn dialogs_are_used_by_the_keyboard() {
+        let said = Rc::new(RefCell::new(String::new()));
+        let view = Few {
+            said: said.clone(),
+            writing: false,
+        };
+        let class = WindowClass::register("CrowShell.ViewTabsTest").unwrap();
+        // Never shown.
+        let opts = WindowOptions {
+            title: String::new(),
+            kind: crow_win32::WindowKind::LayeredPopup,
+            width_dips: 300.0,
+            height_dips: 200.0,
+            no_redirection_bitmap: false,
+        };
+        let w = Window::create(&class, &opts, Box::new(Host::new(view).unwrap())).unwrap();
+        let win = w.win();
+        win.post(WM_PAINT, 0, 0);
+        msg::handle_waiting();
+        // The message loop makes their characters, as for keys typed.
+        let key = |k: u16| {
+            win.post(WM_KEYDOWN, k as usize, 1);
+            win.post(WM_PAINT, 0, 0);
+            msg::handle_waiting();
+            said.take()
+        };
+        // Nothing yet: Enter is the window's.
+        assert_eq!(key(VK_RETURN.0), "enter ");
+        // Into the line of text: what is typed is written there, Enter is the window's.
+        assert_eq!(key(VK_TAB.0), "at 0 ");
+        assert_eq!(key(0x20), " ");
+        assert_eq!(key(VK_RETURN.0), "enter ");
+        // On to the buttons: Enter and Space click them, and nothing is written.
+        assert_eq!(key(VK_TAB.0), "at 1 ");
+        assert_eq!(key(VK_RETURN.0), "click 1 ");
+        assert_eq!(key(VK_TAB.0), "at 2 ");
+        assert_eq!(key(0x20), "click 2 ");
+        // Round to the first again, and back.
+        assert_eq!(key(VK_TAB.0), "at 0 ");
+        msg::pretend_key(VK_SHIFT.0, true);
+        let back = key(VK_TAB.0);
+        msg::pretend_key(VK_SHIFT.0, false);
+        assert_eq!(back, "at 2 ");
+        // The mouse: Tab begins again, Enter is the window's.
+        win.post(WM_LBUTTONDOWN, 0, 0);
+        win.post(WM_LBUTTONUP, 0, 0);
+        msg::handle_waiting();
+        said.take();
+        assert_eq!(key(VK_RETURN.0), "enter ");
+        drop(w);
+        msg::handle_waiting();
+    }
 }

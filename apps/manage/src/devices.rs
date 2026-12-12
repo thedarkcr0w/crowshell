@@ -583,6 +583,10 @@ impl Tool for Devices {
         }
     }
 
+    fn menu_key(&self) -> Option<(Id, (f32, f32))> {
+        self.tree.menu_place()
+    }
+
     fn menu(&mut self, id: Id, cx: &Cx<'_>) -> Vec<Entry> {
         let Id::Ctl(k, i) = id else {
             return Vec::new();

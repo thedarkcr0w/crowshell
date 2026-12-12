@@ -131,6 +131,11 @@ pub trait App: 'static {
     fn cursor(&self, _x: f32, _y: f32, _over: Option<Id>) -> Cursor {
         Cursor::Arrow
     }
+    /// Where the menu key (and Shift+F10) right-clicks, when the app has no use of its own
+    /// for it: what is selected, if it is seen. Where Tab is, comes first.
+    fn menu_at(&self) -> Option<(f32, f32)> {
+        None
+    }
 }
 
 /// What an app has to work with when something happens.
@@ -754,6 +759,28 @@ impl<A: App> Host<A> {
         true
     }
 
+    /// The menu key, or Shift+F10: a right click where the keyboard is. Whether it was one.
+    fn menu_key(&mut self, win: Win, m: &Msg) -> bool {
+        let k = m.vkey();
+        let shift = key_down(VK_SHIFT);
+        if !(k == VK_APPS.0 && !key_down(VK_MENU) || k == VK_F10.0 && shift) || m.repeated() {
+            return false;
+        }
+        let keyed = self.keyed.filter(|_| self.app.tabs());
+        let keyed = keyed.and_then(|k| self.hits.iter().rev().find(|h| h.1 == k).copied());
+        let Some(at) = keyed
+            .and_then(|h| click_at(&self.hits, h))
+            .or(self.app.menu_at())
+        else {
+            return false;
+        };
+        let keyed = self.keyed;
+        self.down(win, at, Button::Right);
+        self.up(win, at, Button::Right);
+        self.keyed = keyed;
+        true
+    }
+
     fn open_menu(&mut self, win: Win, entries: Vec<menu::Entry>, at: (f32, f32)) {
         if entries.is_empty() {
             return;
@@ -1035,6 +1062,9 @@ impl<A: App> WindowHandler for Host<A> {
                     return Some(0);
                 }
                 let wanted = self.answered || self.tell(win, Ev::Key(m.vkey()));
+                if !wanted && self.menu_key(win, &m) {
+                    return Some(0);
+                }
                 self.with_alt = wanted && m.id == WM_SYSKEYDOWN;
                 // Ctrl+H is a backspace too, Ctrl+M an Enter: not when it was wanted already.
                 self.with_ctrl = wanted && key_down(VK_CONTROL);
@@ -1237,6 +1267,11 @@ impl<A: App> Driver<'_, A> {
     }
 
     pub fn tell(&mut self, ev: Ev) -> bool {
+        self.tell_asking(ev).0
+    }
+
+    /// The same, and the menu it asked for.
+    pub fn tell_asking(&mut self, ev: Ev) -> (bool, Option<Vec<menu::Entry>>) {
         let mut cx = Cx {
             win: None,
             r: self.r,
@@ -1247,7 +1282,24 @@ impl<A: App> Driver<'_, A> {
             hover: self.hover,
             menu: None,
         };
-        self.app.on(ev, &mut cx)
+        let wanted = self.app.on(ev, &mut cx);
+        (wanted, cx.menu.map(|m| m.0))
+    }
+
+    /// The menu key, where nothing is reached by Tab: the menu it opens.
+    pub fn menu_key(&mut self) -> Option<Vec<menu::Entry>> {
+        let (x, y) = self.app.menu_at()?;
+        let (id, button) = (find(&self.hits, x, y), Button::Right);
+        let down = Ev::Down {
+            x,
+            y,
+            id,
+            button,
+            clicks: 1,
+        };
+        let (_, first) = self.tell_asking(down);
+        let (_, then) = self.tell_asking(Ev::Up { x, y, button });
+        first.or(then)
     }
 
     pub fn type_text(&mut self, text: &str) {
@@ -1336,6 +1388,11 @@ mod tests {
                 Ev::Click((1, i)) => said.push_str(&format!("click {i} ")),
                 Ev::Char(c) => said.push(c),
                 Ev::Key(k) if k == VK_RETURN.0 => said.push_str("enter "),
+                Ev::Down {
+                    id: Some((_, i)),
+                    button: Button::Right,
+                    ..
+                } => said.push_str(&format!("menu {i} ")),
                 // The line takes the press itself, as fields do.
                 Ev::Down { id, .. } => return id == Some((2, 0)),
                 _ => return false,
@@ -1345,6 +1402,11 @@ mod tests {
 
         fn tabs(&self) -> bool {
             true
+        }
+
+        /// The second button is what is selected.
+        fn menu_at(&self) -> Option<(f32, f32)> {
+            Some((80.0, 127.0))
         }
     }
 
@@ -1403,10 +1465,13 @@ mod tests {
             msg::handle_waiting();
             said.take()
         };
-        // Before Tab they are the app's.
+        // Before Tab they are the app's; the menu key is for what is selected.
         assert!(key(VK_RETURN.0).starts_with("enter"));
+        assert_eq!(key(VK_APPS.0), "menu 1 ");
         assert_eq!(key(VK_TAB.0), "");
         assert_eq!(key(VK_RETURN.0), "click 0 ");
+        // Then for what Tab is at.
+        assert_eq!(key(VK_APPS.0), "menu 0 ");
         assert_eq!(key(VK_TAB.0), "");
         assert_eq!(key(0x20), "click 1 ");
         assert_eq!(key(0x20), "click 1 ");

@@ -139,6 +139,11 @@ impl View for Ask {
         }
     }
 
+    /// The choices are one place for Tab, which the arrows go through.
+    fn stops(&self, id: Id) -> bool {
+        !matches!(id, Id::Choice(_))
+    }
+
     fn key(&mut self, vk: u16, _ctrl: bool, _shift: bool, cx: &Cx<'_>) -> bool {
         match vk {
             k if k == VK_ESCAPE.0 => close(cx),

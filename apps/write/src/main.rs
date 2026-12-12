@@ -1582,6 +1582,11 @@ impl Write {
             return true;
         }
         if alt {
+            // Alt+F: the File menu, as in WordPad.
+            if vk == 0x46 && !ctrl && !shift {
+                self.file_menu(cx);
+                return true;
+            }
             return false;
         }
         let letter = vk as u8 as char;
@@ -2341,6 +2346,17 @@ mod tests {
             let _ = d.draw();
             d.click((ASK, 2));
             assert!(d.app.ask.is_none());
+        });
+    }
+
+    #[test]
+    fn alt_f_opens_the_file_menu() {
+        with(|d| {
+            d.mods.alt = true;
+            let (wanted, menu) = d.tell_asking(Ev::Key(0x46));
+            d.mods.alt = false;
+            assert!(wanted);
+            assert!(menu.is_some_and(|m| m.len() > 5));
         });
     }
 

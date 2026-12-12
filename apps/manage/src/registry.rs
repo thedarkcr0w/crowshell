@@ -1299,6 +1299,10 @@ impl Tool for Registry {
         }
     }
 
+    fn menu_key(&self) -> Option<(Id, (f32, f32))> {
+        self.tree.menu_place()
+    }
+
     fn menu(&mut self, id: Id, cx: &Cx<'_>) -> Vec<Entry> {
         let key = match id {
             Id::Ctl(k, i) if k == TREE || k == TREE + 1 => self.keys.get(i).cloned(),

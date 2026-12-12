@@ -1477,6 +1477,10 @@ impl WindowHandler for Sticker {
                 return Some(1);
             }
             WM_KEYDOWN => return self.key(win, m.vkey()).then_some(0),
+            // Shift+F10 is the menu key too.
+            WM_SYSKEYDOWN if m.vkey() == VK_F10.0 && key_down(VK_SHIFT) => {
+                return self.key(win, VK_APPS.0).then_some(0);
+            }
             WM_CHAR => self.char(win, m.wparam as u16),
             WM_ACTIVATE => {
                 let on = (m.wparam & 0xFFFF) as u32 != WA_INACTIVE;

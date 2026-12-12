@@ -5,7 +5,8 @@
 //!
 //! Keys: Enter or = the answer (once more: the last step again), Esc clear, Del only the number
 //! that was typed last, Ctrl+C copies the answer, Ctrl+1 to 6 what kind of
-//! calculator, Ctrl+H the history, Ctrl+M/R/P/Q/L memory (store, recall, add, subtract,
+//! calculator (and Windows' Alt+1 to 5: standard, scientific, graphs, programmer's, dates;
+//! Windows 7's Ctrl+E dates and Ctrl+U units), Ctrl+H the history, Ctrl+M/R/P/Q/L memory (store, recall, add, subtract,
 //! clear), F9 the sign. Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
 //!
 //! ```text
@@ -111,6 +112,23 @@ impl Mode {
     fn sums(self) -> bool {
         matches!(self, Self::Standard | Self::Scientific | Self::Programmer)
     }
+}
+
+/// The kind of calculator Windows' keys choose: Alt+1 to 5 as in Windows 10 and 11, Ctrl+E
+/// and Ctrl+U as in Windows 7. (Pure; unit tested.)
+fn windows_mode(vk: u16, m: app::Mods) -> Option<Mode> {
+    let alt = m.alt && !m.ctrl && !m.shift;
+    let ctrl = m.ctrl && !m.alt && !m.shift;
+    Some(match vk {
+        0x31 | 0x61 if alt => Mode::Standard,
+        0x32 | 0x62 if alt => Mode::Scientific,
+        0x33 | 0x63 if alt => Mode::Graphs,
+        0x34 | 0x64 if alt => Mode::Programmer,
+        0x35 | 0x65 if alt => Mode::Dates,
+        0x45 if ctrl => Mode::Dates,
+        0x55 if ctrl => Mode::Units,
+        _ => return None,
+    })
 }
 
 /// What a key on the screen does.
@@ -1370,6 +1388,10 @@ impl Calc {
 
     fn key(&mut self, vk: u16, cx: &mut Cx<'_>) -> bool {
         let (ctrl, shift) = (cx.mods.ctrl, cx.mods.shift);
+        if let Some(mode) = windows_mode(vk, cx.mods) {
+            self.set_mode(mode);
+            return true;
+        }
         match vk {
             0x31..=0x36 if ctrl => self.set_mode(Mode::ALL[(vk - 0x31) as usize].0),
             0x48 if ctrl => self.show_history = !self.show_history,
@@ -1811,6 +1833,36 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_keys_choose_the_kind() {
+        let (alt, ctrl) = (
+            app::Mods {
+                alt: true,
+                ..Default::default()
+            },
+            app::Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        let kinds = [0x31, 0x32, 0x33, 0x34, 0x35].map(|vk| windows_mode(vk, alt));
+        let want = [
+            Mode::Standard,
+            Mode::Scientific,
+            Mode::Graphs,
+            Mode::Programmer,
+            Mode::Dates,
+        ];
+        assert_eq!(kinds, want.map(Some));
+        assert_eq!(windows_mode(0x62, alt), Some(Mode::Scientific));
+        assert_eq!(windows_mode(0x45, ctrl), Some(Mode::Dates));
+        assert_eq!(windows_mode(0x55, ctrl), Some(Mode::Units));
+        // Ctrl and a number stay what they were; Alt+6 and plain keys are nothing of this.
+        assert_eq!(windows_mode(0x31, ctrl), None);
+        assert_eq!(windows_mode(0x36, alt), None);
+        assert_eq!(windows_mode(0x45, app::Mods::default()), None);
+    }
 
     fn calc() -> Calc {
         let _com = crow_win32::com::init_sta();

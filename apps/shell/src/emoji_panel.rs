@@ -6,6 +6,9 @@
 //!
 //! Its own window and handler: the dock posts [`SHOW`] with the target window in the
 //! [`Mailbox`]; the panel posts [`CLOSED`] back.
+//!
+//! Keys: the arrows, Page Up and Page Down, Home and End go through the emoji; Tab and
+//! Shift+Tab from group to group; Enter types the one selected, Esc clears or closes.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -541,6 +544,43 @@ impl Panel {
         }
     }
 
+    /// Tab and Shift+Tab: to the first emoji of the next group, or of the one before, with its
+    /// title at the top, as the category buttons go there.
+    fn jump(&mut self, back: bool) {
+        // Each group: where its title is, and its first emoji; and the selected one's group.
+        let (mut groups, mut now): (Vec<(f32, usize)>, Option<usize>) = (Vec::new(), None);
+        let mut title = None;
+        for p in self.layout() {
+            match p {
+                Placed::Header(_, r) => title = Some(r.y),
+                Placed::Cell(i, _) => {
+                    if let Some(y) = title.take() {
+                        groups.push((y, i));
+                    }
+                    if now.is_none() && self.selected == Some(i) {
+                        now = groups.len().checked_sub(1);
+                    }
+                }
+            }
+        }
+        let Some(last) = groups.len().checked_sub(1) else {
+            return;
+        };
+        let area = Self::grid_area();
+        let now = now.unwrap_or_else(|| {
+            let top = area.y + self.scroll + 1.0;
+            groups.iter().rposition(|g| g.0 <= top).unwrap_or(0)
+        });
+        let to = match back {
+            true => now.saturating_sub(1),
+            false => (now + 1).min(last),
+        };
+        let (y, first) = groups[to];
+        self.selected = Some(first);
+        self.scroll = y - area.y;
+        self.clamp_scroll();
+    }
+
     fn requery(&mut self, win: Win) {
         self.scroll = 0.0;
         self.selected = self.cells().first().map(|c| c.0);
@@ -617,6 +657,15 @@ impl WindowHandler for Panel {
                     _ if k == VK_RIGHT.0 => self.step(1, 0),
                     _ if k == VK_UP.0 => self.step(0, -1),
                     _ if k == VK_DOWN.0 => self.step(0, 1),
+                    _ if k == VK_TAB.0 => self.jump(key_down(VK_SHIFT)),
+                    _ if k == VK_HOME.0 => self.step(isize::MIN / 2, 0),
+                    _ if k == VK_END.0 => self.step(isize::MAX / 2, 0),
+                    _ if k == VK_PRIOR.0 || k == VK_NEXT.0 => {
+                        let rows = (Self::grid_area().h / CELL).floor().max(1.0) as usize;
+                        for _ in 0..rows {
+                            self.step(0, if k == VK_NEXT.0 { 1 } else { -1 });
+                        }
+                    }
                     _ if k == VK_BACK.0 => {
                         if self.query.pop().is_some() {
                             self.requery(win);
@@ -719,4 +768,32 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     })?;
     println!("emoji snapshot {path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_goes_from_group_to_group() {
+        let mut p = Panel::new(Default::default()).unwrap();
+        let last = EMOJI.len() - 1;
+        p.recent = vec![last];
+        let first_of = |c: usize| EMOJI.iter().position(|e| e.0 as usize == c);
+        p.jump(false);
+        assert_eq!(p.selected, first_of(0));
+        assert!(p.scroll > 0.0);
+        p.jump(false);
+        assert_eq!(p.selected, first_of(1));
+        p.jump(true);
+        p.jump(true);
+        assert_eq!((p.selected, p.scroll), (Some(last), 0.0));
+        p.jump(true);
+        assert_eq!(p.selected, Some(last));
+        // Nothing found: nowhere to go.
+        p.query = "no emoji is called this".into();
+        p.selected = None;
+        p.jump(false);
+        assert_eq!(p.selected, None);
+    }
 }

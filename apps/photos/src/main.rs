@@ -1109,6 +1109,10 @@ impl WindowHandler for App {
                 return None;
             }
             WM_KEYDOWN => return self.key(win, m.vkey()).then_some(0),
+            // Shift+F10 is the menu key too.
+            WM_SYSKEYDOWN if m.vkey() == VK_F10.0 && msg::key_down(VK_SHIFT) => {
+                return self.key(win, VK_APPS.0).then_some(0);
+            }
             WM_SYSKEYDOWN if m.vkey() == VK_RETURN.0 => self.picked(win, MI_PROPERTIES),
             // Windows would beep.
             WM_SYSCHAR if m.wparam == usize::from(VK_RETURN.0) => {}

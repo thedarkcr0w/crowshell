@@ -339,6 +339,7 @@ impl WindowHandler for Flyout {
                     0x61..=0x69 => self.number(win, usize::from(k - 0x61)),
                     _ => {
                         let by = match k {
+                            _ if k == VK_TAB.0 && key_down(VK_SHIFT) => -1,
                             _ if k == VK_RIGHT.0 || k == VK_DOWN.0 || k == VK_TAB.0 => 1,
                             _ if k == VK_LEFT.0 || k == VK_UP.0 => -1,
                             _ => return Some(0),

@@ -813,6 +813,19 @@ pub struct Model {
     /// This PC can hibernate, and that is on.
     hibernates: bool,
     foot_hover: Option<Foot>,
+    /// The button at the foot Tab went to: framed, and what Enter and Space press.
+    foot_key: Option<Foot>,
+}
+
+/// Where Tab goes among `n` buttons from `now` (`None`: the apps), or Shift+Tab: past
+/// either end back to the apps. (Pure; unit tested.)
+fn foot_step(now: Option<usize>, n: usize, back: bool) -> Option<usize> {
+    match (now, back) {
+        (None, false) => (n > 0).then_some(0),
+        (None, true) => n.checked_sub(1),
+        (Some(i), false) => Some(i + 1).filter(|i| *i < n),
+        (Some(i), true) => i.checked_sub(1),
+    }
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -856,6 +869,7 @@ impl Model {
             power_open: false,
             hibernates: false,
             foot_hover: None,
+            foot_key: None,
         };
         m.add_pages();
         Ok(m)
@@ -1253,6 +1267,9 @@ impl Model {
                 }
                 c.text(&utf16(&f.glyph().to_string()), &self.styles.glyph, r, TEXT);
             }
+            if self.foot_key == Some(f) {
+                crow_ui::stops::draw(c, r);
+            }
         }
     }
 
@@ -1377,7 +1394,8 @@ impl Model {
             }
             let t = at(t);
             let Some(app) = self.item(i) else { continue };
-            let selected = i == self.selected;
+            // While Tab is at the foot, Enter is not for the app.
+            let selected = i == self.selected && self.foot_key.is_none();
             if self.hover == Some(i) {
                 c.fill_round_rect(t, TILE_RADIUS, CARD_HOVER);
             } else if selected {
@@ -1441,6 +1459,8 @@ pub struct Launcher {
     tracking_leave: bool,
     pressed: Option<usize>,
     context: context::Context,
+    /// Space pressed a button at the foot: its character is not typed.
+    eat_space: bool,
 }
 
 impl Launcher {
@@ -1468,6 +1488,7 @@ impl Launcher {
                 frame_pending: false,
                 tracking_leave: false,
                 pressed: None,
+                eat_space: false,
                 context: Default::default(),
             },
             StartLoad {
@@ -1628,6 +1649,7 @@ impl Launcher {
         self.fresh = false;
         self.model.power_open = false;
         self.model.foot_hover = None;
+        self.model.foot_key = None;
         self.visible = true;
         self.appear.begin(win, spot.edge);
         self.render(win); // draw before showing, so the first frame is complete
@@ -1679,6 +1701,53 @@ impl Launcher {
             Ok(_) => {}
             Err(e) => eprintln!("launcher draw failed: {e}"),
         }
+    }
+
+    /// Tab and Shift+Tab go to the buttons at the foot (and back to the apps past either
+    /// end), as in Windows' Start; there Enter and Space press them, the arrows go along and
+    /// Esc goes back. Whether the key was one of these.
+    fn foot_key(&mut self, win: Win, k: u16) -> bool {
+        let shift = key_down(VK_SHIFT);
+        let row: Vec<Foot> = self.model.footer().into_iter().map(|f| f.0).collect();
+        let now = self
+            .model
+            .foot_key
+            .and_then(|f| row.iter().position(|r| *r == f));
+        let to = match now {
+            _ if k == VK_TAB.0 && !key_down(VK_CONTROL) => foot_step(now, row.len(), shift),
+            None => return false,
+            Some(i) if k == VK_RIGHT.0 => Some((i + 1).min(row.len() - 1)),
+            Some(i) if k == VK_LEFT.0 => Some(i.saturating_sub(1)),
+            Some(i) if k == VK_RETURN.0 || k == 0x20 => {
+                let f = row[i];
+                self.eat_space = k == 0x20;
+                self.footer_action(win, f);
+                // On to what came of it: the power row, or the power button again.
+                self.model.foot_key = match f {
+                    Foot::Power => self.model.footer().first().map(|f| f.0),
+                    Foot::Back => Some(Foot::Power),
+                    _ => None,
+                };
+                self.request_frame(win);
+                return true;
+            }
+            Some(_) if k == VK_ESCAPE.0 && self.model.power_open => {
+                self.model.power_open = false;
+                self.model.foot_key = Some(Foot::Power);
+                self.request_frame(win);
+                return true;
+            }
+            Some(_) if (0x10..=0x12).contains(&k) => return false,
+            Some(_) => {
+                // Back to the apps: the key is theirs.
+                self.model.foot_key = None;
+                self.request_frame(win);
+                return false;
+            }
+        };
+        self.model.foot_key = to.and_then(|i| row.get(i).copied());
+        self.request_frame(win);
+        true
     }
 
     fn footer_action(&mut self, win: Win, f: Foot) {
@@ -1970,6 +2039,7 @@ impl WindowHandler for Launcher {
                 }
                 None
             }
+            WM_CHAR if std::mem::take(&mut self.eat_space) && m.wparam == 0x20 => Some(0),
             WM_CHAR => {
                 let ch = m.wparam as u32;
                 let all = self.model.all_selected;
@@ -2029,6 +2099,7 @@ impl WindowHandler for Launcher {
                 }
                 Some(0)
             }
+            WM_KEYDOWN if self.foot_key(win, m.vkey()) => Some(0),
             WM_KEYDOWN => {
                 let k = m.vkey();
                 if k == VK_INSERT.0 && key_down(VK_SHIFT) {
@@ -2201,6 +2272,12 @@ pub fn snapshot(path: &str, query: &str) -> crow_win32::Result<i32> {
             std::env::var("CROWSHELL_SNAPSHOT_POWER").is_ok_and(|v| v == "hibernate");
         model.foot_hover = Some(Foot::Restart);
     }
+    // CROWSHELL_SNAPSHOT_TABS=n: Tab pressed so many times.
+    let tabs = std::env::var("CROWSHELL_SNAPSHOT_TABS").ok();
+    if let Some(n) = tabs.and_then(|v| v.parse::<usize>().ok()) {
+        let row = model.footer();
+        model.foot_key = n.checked_sub(1).and_then(|i| row.get(i)).map(|f| f.0);
+    }
     let w = dpi::to_px(PANEL_W + 2.0 * M_SIDE, d);
     let h = dpi::to_px(PANEL_H + M_SIDE + M_BOTTOM, d);
     let rect = PxRect {
@@ -2285,8 +2362,19 @@ fn one_line(t: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Model, encoded, one_line};
+    use super::{Model, encoded, foot_step, one_line};
     use crow_win32::shell::AppEntry;
+
+    #[test]
+    fn tab_goes_along_the_foot_and_back_to_the_apps() {
+        assert_eq!(foot_step(None, 3, false), Some(0));
+        assert_eq!(foot_step(Some(0), 3, false), Some(1));
+        assert_eq!(foot_step(Some(2), 3, false), None);
+        assert_eq!(foot_step(None, 3, true), Some(2));
+        assert_eq!(foot_step(Some(0), 3, true), None);
+        assert_eq!(foot_step(None, 0, false), None);
+        assert_eq!(foot_step(None, 0, true), None);
+    }
 
     #[test]
     fn words_in_an_address() {

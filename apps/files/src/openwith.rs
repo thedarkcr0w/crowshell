@@ -570,6 +570,15 @@ impl View for OpenWith {
         }
         Some(0)
     }
+
+    /// The list is one place for Tab: the arrows go through it.
+    fn stops(&self, id: Id) -> bool {
+        !matches!(id, Id::Row(_))
+    }
+
+    fn tabbed(&mut self, id: Id, _cx: &Cx<'_>) -> bool {
+        id == Id::Search
+    }
 }
 
 impl OpenWith {
