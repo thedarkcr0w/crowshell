@@ -282,6 +282,7 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Certificates", "trusted root authorities certmgr", SEC_PASSWORDS),
     ("Time zone", "clock region", SEC_TIME),
     ("Daylight saving", "summer time clock", SEC_TIME),
+    ("Set the time zone by itself", "automatically location travel tzautoupdate", SEC_TIME),
     ("Set the clock", "time date change sync internet timedate", SEC_TIME),
     ("Time server", "ntp internet synchronize clock automatically", SEC_TIME),
     ("Language", "display locale intl translate", SEC_REGION),

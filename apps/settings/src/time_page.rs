@@ -2,7 +2,7 @@
 //! it), the time zone (with Windows' whole list to pick from) and the automatic daylight
 //! saving adjustment (`crow_win32::timezone`), and the internet's server the clock is set from.
 //! Setting the clock needs an administrator: this program runs itself elevated for it
-//! (`--set-clock`, `--sync-clock`, `--time-server`).
+//! (`--set-clock`, `--sync-clock`, `--time-server`, `--zone-by-itself`).
 
 use crow_win32::timezone::{self, Source as From, Zone};
 use crow_win32::{Win, clock, elevated, services};
@@ -21,6 +21,8 @@ const REGION: usize = 7;
 const AUTO: usize = 8;
 const OWN: usize = 9;
 const DOCK: usize = 13;
+const ZONE_AUTO: usize = 14;
+const PERMISSIONS: usize = 15;
 const BOX: usize = 10;
 const SERVER: usize = 20;
 const ZONE: usize = 100;
@@ -29,6 +31,26 @@ const TIME: usize = 0;
 const DATE: usize = 1;
 /// The box for another time server.
 const OTHER: usize = 2;
+
+/// Windows' service that sets the time zone from where the PC is ("Set time zone
+/// automatically"): Windows' page lets it start when needed (manual, by its triggers), or turns
+/// it off. <https://learn.microsoft.com/en-us/windows-server/security/windows-services/security-guidelines-for-disabling-system-services-in-windows-server>
+const ZONE_SERVICE: &str = "tzautoupdate";
+
+/// Whether the time zone is set by itself; `None` where the service isn't there or can't be
+/// read. (Pure; unit tested.)
+fn zone_by_itself(start: Option<services::StartType>) -> Option<bool> {
+    use services::StartType as S;
+    match start? {
+        S::Manual | S::Automatic | S::AutomaticDelayed => Some(true),
+        S::Disabled => Some(false),
+        _ => None,
+    }
+}
+
+fn read_zone_by_itself() -> Option<bool> {
+    zone_by_itself(services::config(ZONE_SERVICE).ok()?.start)
+}
 
 /// Time servers to choose from.
 const SERVERS: [(&str, &str); 3] = [
@@ -45,6 +67,8 @@ pub struct TimePage {
     setting: bool,
     form: Form<3>,
     from: Option<From>,
+    /// The time zone is set by itself.
+    zone_auto: Option<bool>,
     worker: Worker<Note>,
 }
 
@@ -87,6 +111,7 @@ impl TimePage {
             setting: false,
             form: Form::default(),
             from: timezone::source(),
+            zone_auto: read_zone_by_itself(),
             worker: Worker::new(win),
         }
     }
@@ -173,8 +198,20 @@ impl TimePage {
             };
         }
         let label = if self.open { "Close" } else { "Change" };
-        let mut rows =
-            vec![Row::new('\u{E774}', "Time zone", sub).with(vec![button(label, ZONES)])];
+        let mut rows = Vec::new();
+        if let Some(on) = self.zone_auto {
+            let row = Row::new(
+                '\u{E81D}',
+                "Set the time zone by itself",
+                "From where this PC is, when the location may be used",
+            );
+            rows.push(
+                row.detail(asks(""))
+                    .switched(on, ZONE_AUTO)
+                    .with(vec![button("Location", PERMISSIONS)]),
+            );
+        }
+        rows.push(Row::new('\u{E774}', "Time zone", sub).with(vec![button(label, ZONES)]));
         if self.open {
             let q = self.search.0.to_lowercase();
             rows.extend(
@@ -208,11 +245,14 @@ impl Source for TimePage {
     fn refresh(&mut self) {
         self.current = timezone::current();
         self.from = timezone::source();
+        self.zone_auto = read_zone_by_itself();
     }
 
     fn woke(&mut self) -> Note {
         let note = self.worker.take().pop();
         self.from = timezone::source();
+        self.zone_auto = read_zone_by_itself();
+        self.current = timezone::current();
         note?
     }
 
@@ -286,6 +326,16 @@ impl Source for TimePage {
                 return self.set_zone(&key, !auto);
             }
             REGION => crate::go(win, crate::SEC_REGION),
+            PERMISSIONS => crate::go(win, crate::SEC_PERMISSIONS),
+            ZONE_AUTO => {
+                let on = !self.zone_auto?;
+                let args = format!("--zone-by-itself {}", if on { "on" } else { "off" });
+                let good = match on {
+                    true => "Windows sets the time zone from now on",
+                    false => "The time zone stays as you set it",
+                };
+                self.run(args, good);
+            }
             DOCK => crate::go(win, crate::SEC_DOCK),
             AUTO => {
                 let to = match self.from {
@@ -368,6 +418,22 @@ pub fn sync_command() -> u32 {
     }
 }
 
+/// `--zone-by-itself on|off`, run elevated: Windows' service that sets the time zone may start
+/// when it is needed (and starts now, to look), or is turned off. The exit code.
+pub fn zone_command(to: &str) -> u32 {
+    use services::StartType as S;
+    let r = match to {
+        "on" => services::set_start(ZONE_SERVICE, S::Manual).map(|()| {
+            let _ = services::start(ZONE_SERVICE); // it may run already
+        }),
+        "off" => services::set_start(ZONE_SERVICE, S::Disabled).map(|()| {
+            let _ = services::stop(ZONE_SERVICE); // it may not run
+        }),
+        _ => return 87, // ERROR_INVALID_PARAMETER
+    };
+    elevated::code_of(&r)
+}
+
 /// `--time-server NAME`, run elevated: Windows' time service sets the clock from that server,
 /// or from none when the name is empty. The exit code.
 /// <https://learn.microsoft.com/en-us/windows-server/networking/windows-time-service/windows-time-service-tools-and-settings>
@@ -392,6 +458,16 @@ pub fn server_command(name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_whether_the_zone_is_set_by_itself() {
+        use services::StartType as S;
+        assert_eq!(zone_by_itself(Some(S::Manual)), Some(true));
+        assert_eq!(zone_by_itself(Some(S::Automatic)), Some(true));
+        assert_eq!(zone_by_itself(Some(S::Disabled)), Some(false));
+        assert_eq!(zone_by_itself(Some(S::Other(9))), None);
+        assert_eq!(zone_by_itself(None), None);
+    }
 
     #[test]
     fn reads_times_and_dates() {

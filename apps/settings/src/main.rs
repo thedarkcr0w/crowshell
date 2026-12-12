@@ -1973,6 +1973,9 @@ fn main() -> ExitCode {
         [flag, server] if flag == "--time-server" => {
             std::process::exit(time_page::server_command(server) as i32);
         }
+        [flag, to] if flag == "--zone-by-itself" => {
+            std::process::exit(time_page::zone_command(to) as i32);
+        }
         [flag, what, language] if flag == "--region" => {
             std::process::exit(region_page::command(what, language) as i32);
         }
