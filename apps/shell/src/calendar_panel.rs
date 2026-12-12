@@ -840,6 +840,11 @@ impl WindowHandler for Panel {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         let m = self.halves.join(m)?;
         match m.id {
+            // Alt+F4 while it has the keyboard, or a program closing it: as Esc does.
+            _ if m.is_close() => {
+                self.hide(win);
+                Some(0)
+            }
             WM_CREATE => {
                 self.listen(win);
                 None

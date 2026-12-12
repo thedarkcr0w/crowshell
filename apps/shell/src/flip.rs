@@ -461,6 +461,8 @@ impl Flip {
 impl WindowHandler for Flip {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            // Alt+F4 while it has the keyboard, or a program closing it: as Esc does.
+            _ if m.is_close() => self.close(win, false),
             SHOW => self.show(win),
             HIDE => self.close(win, false),
             STEP => self.step(win, m.wparam == 1),

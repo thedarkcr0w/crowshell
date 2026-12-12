@@ -41,6 +41,8 @@ struct Handler {
 impl WindowHandler for Handler {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            // The dock's edge goes only with the dock.
+            _ if m.is_close() => Some(0),
             WM_MOUSEMOVE => {
                 self.dock.post(TOUCHED, self.number, 0);
                 Some(0)

@@ -449,6 +449,8 @@ impl WindowHandler for Banner {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         let m = self.halves.join(m)?;
         match m.id {
+            // Alt+F4 while a reply is typed, or a program closing it: the banner goes.
+            _ if m.is_close() => self.hide(win),
             // What is there already is not news.
             WM_CREATE => {
                 self.read(win, Ask::Read);

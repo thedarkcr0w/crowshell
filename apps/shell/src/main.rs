@@ -374,7 +374,6 @@ const EXPLORER_MS: u32 = 250;
 /// Explorer is closed, when the dock runs without it (`dock.without_explorer`): soon after
 /// the dock starts, but not before Explorer had time to start the sign-in's startup apps.
 const TIMER_CLOSE: usize = 13;
-const SC_CLOSE: usize = 0xF060;
 /// The next wallpaper, while the user lets it change by itself.
 const TIMER_WALLPAPER: usize = 14;
 /// One-shot: windows were minimized, and have arrived where Windows puts them.
@@ -6344,6 +6343,7 @@ fn create_preview() -> crow_win32::Result<(Window, WindowClass, preview::Mailbox
         &opts,
         Box::new(preview::Preview::new(mailbox.clone())?),
     )?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     Ok((window, class, mailbox))
 }
 
@@ -6359,6 +6359,7 @@ fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(menu::Menu::new(mailbox.clone())?))?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     Ok((window, class, mailbox))
 }
 
@@ -6374,6 +6375,7 @@ fn create_launcher(dpi_now: u32) -> crow_win32::Result<(Window, WindowClass)> {
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(handler))?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     load.start(window.win(), dpi_now);
     Ok((window, class))
 }
@@ -6389,6 +6391,7 @@ fn create_classic(dock: Win) -> crow_win32::Result<(Window, WindowClass)> {
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(classic::Classic::new(dock)?))?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     Ok((window, class))
 }
 
@@ -6865,6 +6868,7 @@ fn create_tray_panel() -> crow_win32::Result<(Window, WindowClass, tray_panel::M
         &opts,
         Box::new(tray_panel::Panel::new(mailbox.clone())?),
     )?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     Ok((window, class, mailbox))
 }
 
@@ -6941,6 +6945,7 @@ fn create_panel<H: WindowHandler + 'static, M: Default + Clone>(
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(make(mailbox.clone())?))?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     Ok((window, class, mailbox))
 }
 
@@ -6957,6 +6962,7 @@ fn create_banner() -> crow_win32::Result<(Window, WindowClass, banner::Mailbox)>
     let mailbox = banner::Mailbox::default();
     let handler = banner::Banner::new(mailbox.clone())?;
     let window = Window::create(&class, &opts, Box::new(handler))?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     Ok((window, class, mailbox))
 }
 
@@ -6972,6 +6978,7 @@ fn create_osd() -> crow_win32::Result<(Window, WindowClass, osd::Mailbox)> {
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(osd::Osd::new(mailbox.clone())?))?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     Ok((window, class, mailbox))
 }
 
@@ -6987,6 +6994,7 @@ fn create_snip() -> crow_win32::Result<(Window, WindowClass, snip::Mailbox)> {
         no_redirection_bitmap: false,
     };
     let window = Window::create(&class, &opts, Box::new(snip::Snip::new(mailbox.clone())?))?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     Ok((window, class, mailbox))
 }
 
@@ -7006,6 +7014,7 @@ fn create_switcher() -> crow_win32::Result<(Window, WindowClass, switcher::Mailb
         &opts,
         Box::new(switcher::Switcher::new(mailbox.clone())?),
     )?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     Ok((window, class, mailbox))
 }
 
@@ -7024,6 +7033,7 @@ fn create_monitor() -> crow_win32::Result<(Window, WindowClass, monitor_panel::M
         &opts,
         Box::new(monitor_panel::Panel::new(mailbox.clone())?),
     )?;
+    window.win().hide_on_close(); // Alt+F4 hides it: it is made only once
     Ok((window, class, mailbox))
 }
 
@@ -7100,6 +7110,25 @@ fn snapshot_tray(path: &str) -> crow_win32::Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    /// Alt+F4 on a panel, or a program closing it, hides it: it is there to open again.
+    #[test]
+    fn closing_a_panel_hides_it() {
+        use crow_win32::msg;
+        let (window, _class, _) = super::create_panel("CrowShell.CloseTest", "Run", |mb| {
+            super::run_box::RunBox::new(mb, None)
+        })
+        .unwrap();
+        let win = window.win();
+        win.set_rect_px(-32000, -32000, -31999, -31999); // never given pixels either
+        for (id, wparam) in [(msg::WM_SYSCOMMAND, msg::SC_CLOSE), (msg::WM_CLOSE, 0)] {
+            win.set_visible(true);
+            win.post(id, wparam, 0);
+            assert_eq!(msg::handle_waiting(), None);
+            assert!(win.hwnd().is_window(), "{id:#x} destroyed it");
+            assert!(!win.hwnd().is_visible());
+        }
+    }
+
     /// Two things that did not open, one after the other: the first banner goes when the second
     /// comes (the banner says so, not clicked), and a click on the second opens what it offers.
     #[test]
