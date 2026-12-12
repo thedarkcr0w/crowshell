@@ -3501,6 +3501,9 @@ struct DeskItem {
 
 struct App {
     model: Model,
+    /// What Properties were asked for, in the tests (which never open a window).
+    #[cfg(test)]
+    asked_properties: Vec<PathBuf>,
     surface: Option<Surface>,
     /// The title bar; none on the desktop.
     caption: Option<Caption>,
@@ -3633,6 +3636,8 @@ impl App {
     fn new(model: Model, caption: Option<Caption>) -> Self {
         Self {
             model,
+            #[cfg(test)]
+            asked_properties: Vec::new(),
             surface: None,
             caption,
             layered: None,
@@ -5269,6 +5274,11 @@ impl App {
 
     /// Alt+Enter: the properties of files, in a window of their own.
     fn show_properties(&mut self, win: Win, items: Vec<PathBuf>) {
+        #[cfg(test)]
+        if !items.is_empty() {
+            self.asked_properties = items;
+            return;
+        }
         let shown = match items.as_slice() {
             // What is no file: Windows knows about it.
             [] => Err("Properties are not available here".into()),
@@ -5293,6 +5303,18 @@ impl App {
             self.model.note = Some((e, true));
         }
         win.invalidate();
+    }
+
+    /// Alt and a double click on row `k`: its Properties, as in Explorer since Windows 95.
+    /// (Not while files are chosen for another app.)
+    fn alt_double_click(&mut self, win: Win, k: usize) {
+        if self.model.pick.is_some() {
+            return;
+        }
+        self.model.select_only(k);
+        if let Some(p) = self.model.selected_entry().map(|e| e.path.clone()) {
+            self.show_properties(win, vec![p]);
+        }
     }
 
     /// Ctrl+N: another Files window on the folder shown.
@@ -7014,6 +7036,10 @@ impl WindowHandler for App {
                     return Some(0);
                 }
                 if let Some(Hit::Row(k)) = self.model.hit(Self::size(win), x, y)
+                    && msg::key_down(VK_MENU)
+                {
+                    self.alt_double_click(win, k);
+                } else if let Some(Hit::Row(k)) = self.model.hit(Self::size(win), x, y)
                     && (self.model.desktop || !self.model.options.single_click)
                 {
                     self.model.select_only(k);

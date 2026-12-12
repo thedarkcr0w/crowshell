@@ -197,6 +197,21 @@ fn backspace_goes_up_or_back() {
 }
 
 #[test]
+fn alt_and_a_double_click_is_properties() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("alt", &["a/", "b.txt"]);
+    let dir = h.dir.clone();
+    // (Alt can't be held down for a posted message: what it does is asked for at once.)
+    h.look(move |app, win| {
+        app.alt_double_click(win, 1);
+        assert_eq!(app.asked_properties, [dir.join("b.txt")]);
+        assert_eq!(chosen(app), ["b.txt"]);
+        assert_eq!(app.model.cwd, dir, "nothing was opened");
+    });
+    h.end();
+}
+
+#[test]
 fn a_box_with_the_mouse() {
     let _com = crow_win32::com::init_ole().unwrap();
     let h = Hands::new("box", &["a.txt", "b.txt", "c.txt", "d.txt"]);
