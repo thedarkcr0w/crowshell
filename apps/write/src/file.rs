@@ -12,9 +12,11 @@ use crate::rtf;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
     Rtf,
-    /// Text, whose lines end with a line feed only or not.
+    /// Text, whose lines end with a line feed only or not, and that begins with a byte order
+    /// mark or not.
     Utf8 {
         lf: bool,
+        bom: bool,
     },
     Utf16 {
         lf: bool,
@@ -84,10 +86,10 @@ fn decode(b: Vec<u8>) -> (String, Format) {
             (String::from_utf16_lossy(&u), |lf| Format::Utf16 { lf })
         }
         _ => match String::from_utf8(b) {
-            Ok(s) => {
-                let s = s.strip_prefix('\u{FEFF}').map(String::from).unwrap_or(s);
-                (s, |lf| Format::Utf8 { lf })
-            }
+            Ok(s) => match s.strip_prefix('\u{FEFF}') {
+                Some(s) => (s.to_string(), |lf| Format::Utf8 { lf, bom: true }),
+                None => (s, |lf| Format::Utf8 { lf, bom: false }),
+            },
             Err(e) => (codepage::decode(codepage::ansi(), e.as_bytes()), |lf| {
                 Format::Ansi { lf }
             }),
@@ -121,7 +123,10 @@ pub fn bytes(d: &Doc, f: Format) -> Vec<u8> {
     };
     match f {
         Format::Rtf => rtf::write(&d.paras).into_bytes(),
-        Format::Utf8 { lf } => text(lf).into_bytes(),
+        Format::Utf8 { lf, bom } => {
+            let mark = if bom { "\u{FEFF}" } else { "" };
+            format!("{mark}{}", text(lf)).into_bytes()
+        }
         Format::Utf16 { lf } => "\u{FEFF}"
             .encode_utf16()
             .chain(text(lf).encode_utf16())
@@ -245,8 +250,9 @@ mod tests {
 
     #[test]
     fn text_stays_as_it_was() {
-        let cases: [&[u8]; 5] = [
+        let cases: [&[u8]; 6] = [
             b"one\r\ntwo\r\n",
+            b"\xEF\xBB\xBFcsv;caf\xC3\xA9\r\n",
             b"one\ntwo",
             "caf\u{e9} \u{1F600}\n".as_bytes(),
             b"\xFF\xFEa\0\r\0\n\0b\0",
