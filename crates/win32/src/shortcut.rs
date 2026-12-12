@@ -92,6 +92,27 @@ pub fn read(lnk: &Path) -> crate::Result<Shortcut> {
     }
 }
 
+/// What a shortcut that leads to no file opens, by the shell's name of it
+/// ("::{3080F90D-D7AD-11D9-BD98-0000947B0257}", Show desktop); `None` for files.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-getidlist>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shgetnamefromidlist>
+pub fn shell_object(lnk: &Path) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{ILFree, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
+    let (link, _) = load(lnk).ok()?;
+    // SAFETY: a live interface; the item list it gives is ours, freed once with ILFree after
+    // the name was read; the name is CoTaskMemAlloc'd, read once and freed once.
+    unsafe {
+        let pidl = link.GetIDList().ok().filter(|p| !p.is_null())?;
+        let name = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+        ILFree(Some(pidl));
+        let name = name.ok()?;
+        let text = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
+        text.filter(|t| t.starts_with("::"))
+    }
+}
+
 /// The app (its application user model ID) whose windows a shortcut's are, where it says so:
 /// those of web apps do.
 pub fn app_id(lnk: &Path) -> Option<String> {

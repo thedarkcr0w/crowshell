@@ -621,6 +621,8 @@ struct App {
     hotkey: Option<HotKey>,
     taskbar_created: u32,
     ping: u32,
+    /// What Explorer's taskbar did, asked of the dock ([`crow_win32::shell::DOCK_DOES`]).
+    dock_does: u32,
     /// Settings asks to forget what was copied.
     forget_copies: u32,
     /// Explorer is running; its taskbar window.
@@ -796,6 +798,7 @@ impl App {
             hotkey: None,
             taskbar_created: crow_win32::taskbar::taskbar_created_message(),
             ping: msg::register(PING),
+            dock_does: msg::register(crow_win32::shell::DOCK_DOES),
             forget_copies: msg::register(crow_config::FORGET_COPIES_MESSAGE),
             explorer: true,
             explorer_tray: None,
@@ -4366,6 +4369,20 @@ impl WindowHandler for App {
                 Some(0)
             }
             id if id == self.ping && id != 0 => Some(ALIVE),
+            // The Quick Launch's Show desktop and Switch between windows.
+            id if id == self.dock_does && id != 0 && self.measure.is_none() => {
+                use crow_win32::shell::DockDoes;
+                use crow_win32::winkey::Action;
+                let a = match DockDoes::from_wparam(m.wparam) {
+                    Some(DockDoes::ShowDesktop) => Some(Action::ShowDesktop),
+                    Some(DockDoes::Switch) => Some(Action::TaskView),
+                    None => None,
+                };
+                if let Some(a) = a {
+                    win.post(NOTIFY_WINKEY, a.to_wparam(), 0);
+                }
+                Some(0)
+            }
             id if id == self.forget_copies && id != 0 => {
                 self.clip.borrow_mut().clear();
                 Some(0)

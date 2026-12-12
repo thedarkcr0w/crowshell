@@ -677,10 +677,15 @@ impl App {
                     self.note(win, format!("Can't open Files: {e}"), true);
                 }
             }
-            MI_OPEN_WITH => self.work(win, move || {
-                let r = crow_win32::defaults::open_with(None, &p);
-                r.err().map(|e| Event::Note(e.message(), true))
-            }),
+            // Files' window, as Files has it: Windows' own needs Explorer.
+            MI_OPEN_WITH => {
+                if crow_win32::filesapp::open_with(&p).is_err() {
+                    self.work(win, move || {
+                        let r = crow_win32::defaults::open_with(None, &p);
+                        r.err().map(|e| Event::Note(e.message(), true))
+                    });
+                }
+            }
             MI_WALLPAPER => self.work(win, move || {
                 Some(match crow_win32::wallpaper::set_all(&p.to_string_lossy()) {
                     Ok(()) => Event::Note("Wallpaper set".into(), false),
@@ -695,7 +700,10 @@ impl App {
             }
             MI_SLIDES => self.start_slides(win),
             MI_PROPERTIES => {
-                files::properties(win, &p.to_string_lossy());
+                let ours = crow_win32::filesapp::properties(std::slice::from_ref(&p));
+                if ours.is_err() && !files::properties(win, &p.to_string_lossy()) {
+                    self.note(win, "Properties are not available here", true);
+                }
             }
             MI_DELETE => self.delete(win),
             _ => {}

@@ -242,6 +242,8 @@ fn fix_alpha(data: &mut [u8]) {
     }
 }
 
+pub use crate::explorerless::{DOCK_DOES, DockDoes};
+
 /// Starts an app by the parsing name from [`installed_apps`].
 pub fn open_app(parsing: &str) -> crate::Result<()> {
     open(&app_target(parsing))
@@ -294,6 +296,10 @@ pub fn opens_in_ours(target: &str) -> bool {
 /// program may ask for elevation itself. Nothing that is run or opened starts Explorer:
 /// `explorerless` says what opens instead.
 pub fn run(program: &str, args: &str) -> crate::Result<()> {
+    // What Explorer's taskbar did (the Quick Launch's Show desktop): the dock's.
+    if let Some(told) = crate::explorerless::tell_dock(program, args) {
+        return told;
+    }
     if args.is_empty() && is_document(program, &std::env::temp_dir()) {
         remember(program);
     }
@@ -444,6 +450,19 @@ pub fn console(file: &str) -> crate::Result<()> {
     let file = crate::elevated::system32(file);
     let program = crate::elevated::system32("mmc.exe");
     execute(w!("open"), &program, &format!("\"{file}\""), QUIET)
+}
+
+/// Runs one of Windows' own programs of System32 ("colorcpl.exe") itself, where [`run`] would
+/// show what CrowShell has in its place: for what is offered as Windows' own. Never Explorer.
+pub fn windows_own(file: &str, args: &str) -> crate::Result<()> {
+    let program = crate::elevated::system32(file);
+    if crate::explorerless::is_explorer(&program) {
+        return Err(crate::Error::new(
+            windows::Win32::Foundation::E_INVALIDARG,
+            "Explorer is started only for Windows' desktop",
+        ));
+    }
+    execute(w!("open"), &program, args, QUIET)
 }
 
 /// Starts Explorer, which becomes the shell when there is no other desktop. Only for a user who

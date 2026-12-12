@@ -187,7 +187,8 @@ impl Source for ToolsPage {
                 });
                 None
             }
-            Tool::Program(f, args) => note(shell::run(&elevated::system32(f), args)),
+            // Windows' own, also where CrowShell has a page of its in their place.
+            Tool::Program(f, args) => note(shell::windows_own(f, args)),
         }
     }
 }
@@ -205,5 +206,18 @@ mod tests {
                 assert!(!f.contains("explorer") && !args.contains("ms-settings"));
             }
         }
+    }
+
+    /// Opening Color Management as programs are opened shows CrowShell's Display page: the
+    /// tools are opened as they are.
+    #[test]
+    fn windows_tools_are_windows_own() {
+        let colors = elevated::system32("colorcpl.exe");
+        assert!(crow_win32::instead::stands_for_file(&colors));
+        assert!(
+            TOOLS
+                .iter()
+                .any(|t| matches!(t.tool, Tool::Program("colorcpl.exe", _)))
+        );
     }
 }
