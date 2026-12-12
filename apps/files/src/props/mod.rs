@@ -747,6 +747,12 @@ impl View for Props {
         }
         self.focus.is_some()
     }
+
+    /// The keyboard is at the name (or else at what comes first), its text chosen, as in
+    /// Windows' Properties.
+    fn starts_keyed(&self) -> bool {
+        true
+    }
 }
 
 impl Props {
