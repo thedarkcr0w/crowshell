@@ -108,6 +108,12 @@ impl ZoneClock {
     pub fn now(&self) -> crate::clock::LocalTime {
         crate::clock::now_in(&self.0).unwrap_or_else(crate::clock::now)
     }
+
+    /// The time there at a moment (seconds since 1970, UTC), with the daylight saving time
+    /// of that moment.
+    pub fn at(&self, t: u64) -> Option<crate::clock::LocalTime> {
+        crate::clock::unix_in(&self.0, t)
+    }
 }
 
 /// The current zone's key, and whether daylight saving is adjusted automatically.
@@ -215,6 +221,23 @@ mod tests {
         assert!(!is_server("a b") && !is_server("") && !is_server("x\"/y") && !is_server("-x"));
         eprintln!("{:?}", source());
     }
+    /// A moment in a zone, in summer and in winter (reads Windows' zones, changes nothing).
+    #[test]
+    fn a_moment_elsewhere() {
+        let Some(berlin) = ZoneClock::new("W. Europe Standard Time") else {
+            return; // a Windows without its zones
+        };
+        // 2026-07-01 and 2026-01-01, 12:00 UTC.
+        let summer = berlin.at(1_782_907_200).unwrap();
+        let winter = berlin.at(1_767_268_800).unwrap();
+        assert_eq!((summer.month(), summer.day(), summer.hour()), (7, 1, 14));
+        assert_eq!(
+            (winter.year(), winter.hour(), winter.minute()),
+            (2026, 13, 0)
+        );
+        assert!(berlin.at(u64::MAX).is_none());
+    }
+
     /// Reads the zones and the current one (machine dependent, changes nothing).
     #[test]
     #[ignore]

@@ -47,6 +47,33 @@ pub(crate) fn now_in(
     Some(LocalTime(local))
 }
 
+/// A moment (seconds since 1970, UTC) in a time zone of Windows', its daylight saving time
+/// of then included.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/timezoneapi/nf-timezoneapi-filetimetosystemtime>
+/// <https://learn.microsoft.com/en-us/windows/win32/api/timezoneapi/nf-timezoneapi-systemtimetotzspecificlocaltimeex>
+pub(crate) fn unix_in(
+    zone: &windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION,
+    t: u64,
+) -> Option<LocalTime> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
+    let ft = t
+        .checked_mul(10_000_000)?
+        .checked_add(116_444_736_000_000_000)?;
+    let ft = FILETIME {
+        dwLowDateTime: ft as u32,
+        dwHighDateTime: (ft >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: in and out structures outlive the calls.
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTimeEx(Some(zone), &utc, &mut local).ok()?;
+    }
+    Some(LocalTime(local))
+}
+
 pub fn now() -> LocalTime {
     // SAFETY: no arguments; returns the structure by value.
     LocalTime(unsafe { GetLocalTime() })

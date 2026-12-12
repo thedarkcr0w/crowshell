@@ -7,7 +7,7 @@
 //! ```text
 //! crowshell-clock [stopwatch|timer|alarm|world|focus]
 //! crowshell-clock --ring          what the dock starts: rings what is due, or ends at once
-//! crowshell-clock --snapshot out.png [page]
+//! crowshell-clock --snapshot out.png [page] [ring | compare | a city]
 //! ```
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -1623,6 +1623,7 @@ impl App for Clock {
                 }
             }
             Ev::Wheel { notches, .. } => match cx.hover {
+                Some(world::TRACK) => self.world.shift_by(notches.signum() as i32),
                 Some((PART, p)) => {
                     self.turn(p % 10, notches.signum() as i32);
                     self.save();
@@ -1651,6 +1652,14 @@ impl App for Clock {
             }
             Ev::Down {
                 x,
+                id: Some(world::TRACK),
+                ..
+            } => {
+                self.world.sliding = true;
+                self.world.slide(x);
+            }
+            Ev::Down {
+                x,
                 id: Some(NAME),
                 clicks,
                 ..
@@ -1659,11 +1668,13 @@ impl App for Clock {
                 self.name.press(x, clicks, cx);
             }
             Ev::Move { x, .. } if self.naming => return self.name.moved(x, cx),
+            Ev::Move { x, .. } if self.world.sliding => self.world.slide(x),
             Ev::Move { x, .. } => {
                 let f = self.world.find.as_mut();
                 return f.is_some_and(|f| f.moved(x, cx));
             }
             Ev::Up { .. } => {
+                self.world.sliding = false;
                 self.name.release();
                 if let Some(f) = &mut self.world.find {
                     f.release();
@@ -1684,6 +1695,28 @@ impl App for Clock {
                     let wanted = self.name.key(vk, cx);
                     self.take_name();
                     return wanted;
+                }
+                // Comparing: the arrows go an hour (with Shift a quarter), Esc back to now.
+                if self.page == Page::World
+                    && self.world.compare.is_some()
+                    && self.world.find.is_none()
+                    && !self.asking
+                {
+                    let steps = if cx.mods.shift { 1 } else { 4 };
+                    let by = match vk {
+                        k if k == VK_LEFT.0 => Some(-steps),
+                        k if k == VK_RIGHT.0 => Some(steps),
+                        k if k == VK_ESCAPE.0 && self.ringing.is_none() => Some(0),
+                        _ => None,
+                    };
+                    match by {
+                        Some(0) => self.world.compare = None,
+                        Some(by) => self.world.shift_by(by),
+                        None => {}
+                    }
+                    if by.is_some() {
+                        return true;
+                    }
                 }
                 if self.page == Page::World && self.world.find.is_some() && !self.asking {
                     let (wanted, changed) = self.world.key(vk, cx);
@@ -1819,7 +1852,9 @@ fn main() -> ExitCode {
             }
             c.open_alarm(Some(0));
             return app::snapshot(&out, SIZE, &r, &mut c, |d| {
-                if page == Page::World && args.len() > 1 {
+                if page == Page::World && args.get(1).is_some_and(|a| a == "compare") {
+                    d.app.world.compare = Some(210);
+                } else if page == Page::World && args.len() > 1 {
                     d.click((23, 0));
                     d.type_text(&args[1]);
                 }
