@@ -1663,3 +1663,52 @@ mod tree {
         h.end();
     }
 }
+
+/// Windows' preview handler for a font, in a window that is never shown: it is asked for, it
+/// shows the font, goes when something else is selected, and lets go of the file before it
+/// is renamed.
+#[test]
+#[ignore = "starts Windows' preview handler host, prevhost.exe"]
+fn a_font_is_shown_by_its_preview_handler() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("handler", &["a.txt", "b.ttf"]);
+    let font = h.dir.join("b.ttf");
+    std::fs::copy(r"C:\Windows\Fonts\arial.ttf", &font).unwrap();
+    h.look(|app, _| app.model.preview_on = true);
+    h.click(row(1));
+    h.post(WM_PAINT, 0, (0.0, 0.0));
+    let f = font.clone();
+    h.look(move |app, _| {
+        let p = app.model.preview.as_ref().expect("a preview");
+        assert_eq!(p.path, f);
+        assert!(p.handler.is_some(), "Windows' font previewer is registered");
+    });
+    let f = font.clone();
+    let shown = move |app: &mut App| matches!(&app.rich, Some(Ok(r)) if r.shows(&f));
+    h.until(shown.clone());
+    // Text is ours: the handler's window goes at once.
+    h.click(row(0));
+    h.post(WM_PAINT, 0, (0.0, 0.0));
+    h.look(|app, _| {
+        let Some(Ok(r)) = &app.rich else {
+            panic!("the host stays");
+        };
+        assert!(!r.busy());
+        assert!(app.model.preview.as_ref().unwrap().handler.is_none());
+    });
+    // Back to the font, and it is renamed: the handler lets go of it first.
+    h.click(row(1));
+    h.post(WM_PAINT, 0, (0.0, 0.0));
+    h.until(shown);
+    let f = font.clone();
+    h.look(move |app, _| {
+        app.let_go_of(std::slice::from_ref(&f));
+        let Some(Ok(r)) = &app.rich else {
+            panic!("the host stays");
+        };
+        assert!(!r.busy());
+        let to = f.with_file_name("c.ttf");
+        std::fs::rename(&f, &to).expect("not in use");
+    });
+    h.end();
+}

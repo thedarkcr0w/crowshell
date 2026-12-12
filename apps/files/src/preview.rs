@@ -1,6 +1,12 @@
 //! The preview pane: a large thumbnail (or icon) of the selected item with its details, the
 //! first lines of text files, image dimensions, and what a folder holds. Read when the
 //! selection changes; the thumbnail comes from the thumbnail worker.
+//!
+//! Where Windows has a preview handler for a kind of file that this pane shows nothing better
+//! of (a font, a document, mail, a song: not pictures, text it reads or folders), the handler
+//! draws the file in a larger part of the pane ([`rich_area`]), as in Explorer's preview pane:
+//! `crow_win32::previewhost`, in a window of its own that the window places there. Until it
+//! has drawn, and where it fails, this pane's own preview stays.
 
 use std::path::{Path, PathBuf};
 
@@ -78,6 +84,33 @@ pub struct Info {
     /// The thumbnail was asked for and is not back yet.
     pub thumb_pending: bool,
     pub icon: Option<Image>,
+    /// Windows' preview handler for it, where it is to show it.
+    pub handler: Option<crow_win32::previewhost::Handler>,
+    /// The handler shows it now, in its window over [`rich_area`].
+    pub rich: bool,
+    /// What the handler showed, as a picture (snapshots).
+    pub rich_picture: Option<Image>,
+}
+
+/// Room below the handler's part: the name and three facts.
+const BELOW: f32 = 14.0 + 44.0 + 3.0 * 38.0;
+/// How far the handler's window keeps from the edges of its part, inside its round corners.
+pub const INSET: f32 = 4.0;
+
+/// The part of the pane `r` a preview handler draws in (its window is [`INSET`] inside):
+/// as tall as there is room for above the name and three facts, at least as the thumbnail.
+pub fn rich_area(r: Rect) -> Rect {
+    let w = (r.w - 32.0).max(0.0);
+    let h = (r.h - 32.0 - BELOW)
+        .max(THUMB.min(w))
+        .min((r.h - 32.0).max(0.0));
+    Rect::new(r.x + 16.0, r.y + 16.0, w, h)
+}
+
+/// Whether Windows' preview handler is to show `p` rather than this pane: what it can read
+/// itself (a picture, text) it shows better or as well.
+pub fn wants_handler(p: &Path) -> bool {
+    !is_image(p) && !TEXT_EXTS.contains(&ext(p).as_str())
 }
 
 fn ext(p: &Path) -> String {
@@ -190,6 +223,9 @@ impl Info {
             thumb: None,
             thumb_pending: false,
             icon,
+            handler: None,
+            rich: false,
+            rich_picture: None,
         }
     }
 
@@ -255,10 +291,26 @@ pub fn draw(
     };
     let x = r.x + 16.0;
     let w = r.w - 32.0;
-    // Picture: the thumbnail fitted in a square, else the item's icon.
-    let pic = Rect::new(x, r.y + 16.0, w, THUMB.min(w));
+    // Picture: the thumbnail fitted in a square, else the item's icon; or the handler's
+    // window, in a larger part.
+    let rich = i.rich || i.rich_picture.is_some();
+    let pic = match rich {
+        true => rich_area(r),
+        false => Rect::new(x, r.y + 16.0, w, THUMB.min(w)),
+    };
     c.fill_round_rect(pic, 10.0, Color::rgba(0, 0, 0, 0.18));
     match (&i.thumb, &i.icon) {
+        _ if rich => {
+            if let Some(p) = &i.rich_picture {
+                let inner = Rect::new(
+                    pic.x + INSET,
+                    pic.y + INSET,
+                    pic.w - 2.0 * INSET,
+                    pic.h - 2.0 * INSET,
+                );
+                c.image(p, inner, 1.0);
+            }
+        }
         (Some(t), _) => {
             let (tw, th) = t.size();
             let (tw, th) = (tw.max(1) as f32, th.max(1) as f32);
