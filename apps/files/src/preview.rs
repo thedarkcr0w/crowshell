@@ -86,6 +86,8 @@ pub struct Info {
     pub icon: Option<Image>,
     /// Windows' preview handler for it, where it is to show it.
     pub handler: Option<crow_win32::previewhost::Handler>,
+    /// The handler was looked for (once: one that let go of the file is not asked again).
+    pub looked: bool,
     /// The handler shows it now, in its window over [`rich_area`].
     pub rich: bool,
     /// What the handler showed, as a picture (snapshots).
@@ -224,8 +226,17 @@ impl Info {
             thumb_pending: false,
             icon,
             handler: None,
+            looked: false,
             rich: false,
             rich_picture: None,
+        }
+    }
+
+    /// Finds Windows' preview handler for it, where one is to show it rather than this pane.
+    pub fn look_for_handler(&mut self) {
+        self.looked = true;
+        if !self.is_dir && wants_handler(&self.path) {
+            self.handler = crow_win32::previewhost::handler_for(&self.path);
         }
     }
 

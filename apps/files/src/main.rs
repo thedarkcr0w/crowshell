@@ -2429,7 +2429,12 @@ impl Model {
             self.preview = None;
             return None;
         };
-        if self.preview.as_ref().is_some_and(|p| p.path == e.path) {
+        // Windows' preview handler is looked for where the pane shows it (not the strip).
+        let rich = !e.is_dir && !self.elsewhere() && !self.desktop && self.preview_shown();
+        if let Some(p) = self.preview.as_mut().filter(|p| p.path == e.path) {
+            if rich && !p.looked {
+                p.look_for_handler();
+            }
             return None;
         }
         let px = dpi::to_px(96.0, d).max(32) as u32;
@@ -2457,8 +2462,8 @@ impl Model {
             icon,
         );
         let on_disk = !e.is_dir && !self.elsewhere();
-        if on_disk && self.preview_shown() && !self.desktop && preview::wants_handler(&e.path) {
-            info.handler = crow_win32::previewhost::handler_for(&e.path);
+        if rich {
+            info.look_for_handler();
         }
         let want = on_disk.then(|| (info.key(), e.path.to_string_lossy().into_owned()));
         info.thumb_pending = want.is_some();
