@@ -387,6 +387,8 @@ pub struct Notes {
     icons: HashMap<String, Option<Image>>,
     scroll: f32,
     pub hover: Option<Hit>,
+    /// Where Tab is in the notification center: its card shows its ✕, as under the mouse.
+    pub keyed: Option<Hit>,
     /// The newest notification the user has seen here, as a file time; `None` before the
     /// first reading.
     seen: Option<u64>,
@@ -463,6 +465,7 @@ impl Notes {
             icons: HashMap::new(),
             scroll: 0.0,
             hover: None,
+            keyed: None,
             seen: None,
             seen_own: 0,
             head: r.text_style(FONT, 13.5, S, Align::Leading)?,
@@ -1047,12 +1050,16 @@ impl Notes {
         );
     }
 
+    /// Whether notification `id`'s card is under the mouse, or Tab is in it: then it shows its
+    /// ✕ where its time is, which is otherwise there to be clicked but not seen.
+    fn is_over(&self, id: u32) -> bool {
+        let of = |h: Option<Hit>| matches!(h, Some(Hit::Open(h) | Hit::Dismiss(h) | Hit::Button(h, _) | Hit::Input(h, _)) if h == id);
+        of(self.hover) || of(self.keyed)
+    }
+
     fn draw_card(&self, c: &mut Canvas<'_>, renderer: &Renderer, i: &Item, r: Rect, now: u64) {
         let id = i.note.id;
-        let over = matches!(
-            self.hover,
-            Some(Hit::Open(h) | Hit::Dismiss(h) | Hit::Button(h, _) | Hit::Input(h, _)) if h == id
-        );
+        let over = self.is_over(id);
         c.fill_round_rect(r, 10.0, if over { CARD_HOVER } else { CARD });
         let x = r.x + INSET;
         let w = r.w - 2.0 * INSET;
@@ -1322,6 +1329,23 @@ mod tests {
         assert_eq!(n.hit(p, p.right() - 40.0, 40.0), Some(Hit::Clear));
         let x = p.right() - SIDE - 20.0;
         assert_eq!(n.hit(p, x, first + 15.0), Some(Hit::Dismiss(30)));
+    }
+
+    #[test]
+    fn the_hidden_dismiss_shows_where_tab_is() {
+        let r = Renderer::new().unwrap();
+        let mut n = Notes::new(&r).unwrap();
+        n.take(found(&[30, 20]), &r, 330.0);
+        // It is there to be clicked, and to be reached by Tab, but not seen.
+        assert!(!n.is_over(30));
+        // Tab at the card, or at its ✕: seen; the other card's stays hidden.
+        n.keyed = Some(Hit::Open(30));
+        assert!(n.is_over(30) && !n.is_over(20));
+        n.keyed = Some(Hit::Dismiss(30));
+        assert!(n.is_over(30));
+        n.keyed = None;
+        n.hover = Some(Hit::Button(20, 0));
+        assert!(n.is_over(20) && !n.is_over(30));
     }
 
     #[test]

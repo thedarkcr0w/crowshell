@@ -77,6 +77,12 @@ pub trait View {
     fn tabbed(&mut self, _id: Self::Id, _cx: &Cx<'_>) -> bool {
         false
     }
+
+    /// Whether the keyboard is at the first stop when the window opens, as a dialog's first
+    /// control has the focus in Windows: as if Tab had come to it ([`View::tabbed`] is told).
+    fn starts_keyed(&self) -> bool {
+        false
+    }
 }
 
 /// What Tab goes through: what `stops` says yes to and can be clicked, from the top and the
@@ -140,6 +146,8 @@ pub struct Host<V: View> {
     writing: bool,
     /// The key that went down was Tab's, or clicked: its character is not the view's.
     eaten: bool,
+    /// Not yet drawn, and the keyboard is to be at the first stop then.
+    opening: bool,
 }
 
 impl<V: View> Host<V> {
@@ -149,7 +157,6 @@ impl<V: View> Host<V> {
             st: Rc::new(Styles::new(&renderer)?),
             caption: Caption::new(&renderer, view.bar())?,
             renderer,
-            view,
             surface: None,
             hits: Vec::new(),
             hover: None,
@@ -161,7 +168,21 @@ impl<V: View> Host<V> {
             keyed: None,
             writing: false,
             eaten: false,
+            opening: view.starts_keyed(),
+            view,
         })
+    }
+
+    /// The keyboard goes to the first stop, as the window opens. (Once it was drawn: what
+    /// there is to stop at is known then.)
+    fn first_stop(&mut self, cx: &Cx<'_>) {
+        if std::mem::take(&mut self.opening) && self.keyed.is_none() {
+            let order = tab_order(&self.hits, |id| self.view.stops(id));
+            self.keyed = order.first().copied();
+            if let Some(k) = self.keyed {
+                self.writing = self.view.tabbed(k, cx);
+            }
+        }
     }
 
     /// Tab, Shift+Tab, and Enter and Space on what Tab is at: whether the key was one of
@@ -301,7 +322,24 @@ impl<V: View> WindowHandler for Host<V> {
                 self.with(win, |v, cx| v.start(cx));
             }
             WM_ERASEBKGND => return Some(1),
-            WM_PAINT => self.paint(win),
+            WM_PAINT => {
+                self.paint(win);
+                if self.opening && !self.hits.is_empty() {
+                    // Drawn again, with the keyboard there.
+                    let (w, h) = win.client_size_px();
+                    let d = win.dpi();
+                    let (renderer, st) = (self.renderer.clone(), self.st.clone());
+                    let cx = Cx {
+                        win: Some(win),
+                        r: &renderer,
+                        st: &st,
+                        at: self.at,
+                        size: (dpi::to_dips(w as i32, d), dpi::to_dips(h as i32, d)),
+                    };
+                    self.first_stop(&cx);
+                    win.invalidate();
+                }
+            }
             WM_SIZE if m.wparam == msg::SIZE_MINIMIZED => {
                 if let Some(s) = &mut self.surface {
                     s.release();
@@ -465,6 +503,7 @@ pub fn snapshot<V: View>(path: &str, size: (f32, f32), view: V) -> crow_win32::R
         at: (0.0, 0.0),
         size,
     };
+    h.first_stop(&cx);
     for _ in 0..tabs {
         let order = tab_order(&h.hits, |id| h.view.stops(id));
         h.keyed = tab_next(&order, h.keyed, false);
@@ -516,6 +555,8 @@ mod tests {
     struct Few {
         said: Rc<RefCell<String>>,
         writing: bool,
+        /// The keyboard is at the line of text when the window opens.
+        starts: bool,
     }
 
     impl View for Few {
@@ -556,17 +597,21 @@ mod tests {
             self.said.borrow_mut().push_str(&format!("at {id} "));
             self.writing
         }
+
+        fn starts_keyed(&self) -> bool {
+            self.starts
+        }
     }
 
-    #[test]
-    fn dialogs_are_used_by_the_keyboard() {
+    /// A window that is never shown, and what it is told.
+    fn few(starts: bool, class: &str) -> (Window, Rc<RefCell<String>>) {
         let said = Rc::new(RefCell::new(String::new()));
         let view = Few {
             said: said.clone(),
             writing: false,
+            starts,
         };
-        let class = WindowClass::register("CrowShell.ViewTabsTest").unwrap();
-        // Never shown.
+        let class = WindowClass::register(class).unwrap();
         let opts = WindowOptions {
             title: String::new(),
             kind: crow_win32::WindowKind::LayeredPopup,
@@ -575,6 +620,32 @@ mod tests {
             no_redirection_bitmap: false,
         };
         let w = Window::create(&class, &opts, Box::new(Host::new(view).unwrap())).unwrap();
+        (w, said)
+    }
+
+    #[test]
+    fn a_dialog_opens_with_the_keyboard_at_its_first_stop() {
+        let (w, said) = few(true, "CrowShell.ViewFirstStopTest");
+        let win = w.win();
+        win.post(WM_PAINT, 0, 0);
+        msg::handle_waiting();
+        // Where Tab would have gone first: the line of text, which takes what is typed.
+        assert_eq!(said.take(), "at 0 ");
+        win.post(WM_CHAR, 'a' as usize, 0);
+        msg::handle_waiting();
+        assert_eq!(said.take(), "a");
+        // Tab goes on from there, and it happens once only.
+        win.post(WM_KEYDOWN, VK_TAB.0 as usize, 1);
+        win.post(WM_PAINT, 0, 0);
+        msg::handle_waiting();
+        assert_eq!(said.take(), "at 1 ");
+        drop(w);
+        msg::handle_waiting();
+    }
+
+    #[test]
+    fn dialogs_are_used_by_the_keyboard() {
+        let (w, said) = few(false, "CrowShell.ViewTabsTest");
         let win = w.win();
         win.post(WM_PAINT, 0, 0);
         msg::handle_waiting();

@@ -315,6 +315,7 @@ impl Panel {
         self.visible = true;
         self.hover = None;
         self.keyed = None;
+        self.notes.keyed = None;
         self.appear.begin(win, self.spot.edge);
         self.render(win);
         self.read(win, Ask::Read);
@@ -813,9 +814,18 @@ impl Panel {
         } else {
             return false;
         }
+        self.keyed_notes();
         self.eat = true;
         self.request_frame(win);
         true
+    }
+
+    /// The notifications are told where Tab is: a card shows its ✕ then.
+    fn keyed_notes(&mut self) {
+        self.notes.keyed = match self.keyed {
+            Some((Hit::Note(n), _)) => Some(n),
+            _ => None,
+        };
     }
 
     fn point(&self, win: Win, m: &Msg) -> (f32, f32) {
@@ -938,6 +948,7 @@ impl WindowHandler for Panel {
             }
             WM_LBUTTONDOWN => {
                 self.keyed = None;
+                self.notes.keyed = None;
                 let (x, y) = self.point(win, &m);
                 self.press_at(win, x, y);
                 Some(0)
@@ -978,6 +989,7 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     for _ in 0..tabs.and_then(|t| t.parse().ok()).unwrap_or(0) {
         let all = p.stops_in(W + 2.0 * MARGIN, p.below() + H + 2.0 * MARGIN);
         p.keyed = stops::next(&all, p.keyed, false);
+        p.keyed_notes();
     }
     p.renderer.snapshot(w, h, d, path, |c| {
         let (cw, ch) = c.size();

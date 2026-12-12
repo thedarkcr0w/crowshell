@@ -1,7 +1,9 @@
 //! Clipboard history (replaces Windows' Win+V panel): what was copied since the dock started,
 //! as cards with the text or a picture, newest first and pinned items first. Typing filters,
 //! Up/Down select, Enter or a click pastes into the window the user came from, Delete removes,
-//! the pin keeps an item (and saves pinned text), Clear all empties the rest.
+//! the pin keeps an item (and saves pinned text), Clear all empties the rest. The menu key,
+//! Shift+F10 or a right click opens a card's menu (paste, pin, delete, clear all), as the "…"
+//! of Windows' cards does.
 //!
 //! Its own window and handler. The history is shared with the dock ([`Shared`]); each side
 //! borrows it only briefly inside its own handler. The dock posts [`SHOW`]; the panel posts
@@ -14,8 +16,9 @@ use std::time::Instant;
 
 use crow_render::{Align, Canvas, Color, Image, LayeredSurface, Rect, Renderer, TextStyle};
 use crow_theme::*;
+use crow_ui::menu::{self, Entry};
 use crow_win32::msg::*;
-use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi};
+use crow_win32::{Hwnd, Msg, PxRect, Win, Window, WindowClass, WindowHandler, dpi, monitor};
 
 use crate::clip_history::{Content, History, Item};
 
@@ -38,6 +41,15 @@ const FOOT_H: f32 = 34.0;
 const TEXT_CARD: f32 = 58.0;
 const IMAGE_CARD: f32 = 132.0;
 const GAP: f32 = 8.0;
+
+const MENU_CLASS: &str = "CrowShell.ClipboardMenu";
+/// While a card's menu is open: whether the user went elsewhere from there.
+const T_MENU: usize = 7;
+const MENU_MS: u32 = 250;
+const MI_PASTE: usize = 1;
+const MI_PIN: usize = 2;
+const MI_DELETE: usize = 3;
+const MI_CLEAR: usize = 4;
 
 pub type Shared = Rc<RefCell<History>>;
 
@@ -88,6 +100,51 @@ pub struct Panel {
     frame_pending: bool,
     /// Where "now" is for "3 min ago" (fixed in snapshots).
     now: Option<Instant>,
+    /// A card's menu, made when it is first wanted.
+    menu: Option<(Window, WindowClass, menu::Mailbox)>,
+    /// The card whose menu is open.
+    menu_for: Option<u64>,
+}
+
+/// A card's menu, as Windows' "…" has it.
+fn entries(item: &Item) -> Vec<Entry> {
+    let entry = |id, glyph, label: &str, danger| Entry::Item {
+        id,
+        glyph,
+        label: label.into(),
+        danger,
+    };
+    vec![
+        entry(MI_PASTE, '\u{E77F}', "Paste", false),
+        match item.pinned {
+            true => entry(MI_PIN, '\u{E77A}', "Unpin", false),
+            false => entry(MI_PIN, '\u{E718}', "Pin", false),
+        },
+        entry(MI_DELETE, '\u{E74D}', "Delete", false),
+        Entry::Separator,
+        entry(MI_CLEAR, '\u{E894}', "Clear all", true),
+    ]
+}
+
+/// What a card's menu does to the history, but for pasting: whether the pinned text changed
+/// and is to be saved. (Pure; unit tested.)
+fn apply(h: &mut History, id: u64, what: usize) -> bool {
+    match what {
+        MI_PIN => {
+            h.toggle_pin(id);
+            true
+        }
+        MI_DELETE => {
+            let pinned = h.get(id).is_some_and(|i| i.pinned);
+            h.remove(id);
+            pinned
+        }
+        MI_CLEAR => {
+            h.clear();
+            false
+        }
+        _ => false,
+    }
 }
 
 fn utf16(s: &str) -> Vec<u16> {
@@ -150,6 +207,8 @@ impl Panel {
             thumbs: HashMap::new(),
             frame_pending: false,
             now: None,
+            menu: None,
+            menu_for: None,
         })
     }
 
@@ -508,6 +567,98 @@ impl Panel {
         self.clamp_scroll();
         self.request_frame(win);
     }
+
+    /// The selected card's menu, beside its pin, as the menu key opens it.
+    fn menu_of_selected(&mut self, win: Win) {
+        let Some(&id) = self.view_ids().get(self.selected) else {
+            return;
+        };
+        self.keep_selected_visible();
+        let card = {
+            let history = self.history.borrow();
+            let items = history.view(&self.query);
+            self.layout(&items).get(self.selected).map(|(_, r)| *r)
+        };
+        let (Some(card), Some(rect)) = (card, self.rect) else {
+            return;
+        };
+        let d = win.dpi();
+        let at = (
+            rect.left + dpi::to_px(card.right() - 60.0, d),
+            rect.top + dpi::to_px(card.y + 34.0, d),
+        );
+        self.request_frame(win);
+        self.open_menu(win, id, at);
+    }
+
+    /// A card's menu at a point of the screen.
+    fn open_menu(&mut self, win: Win, id: u64, at: (i32, i32)) {
+        let Some(entries) = self.history.borrow().get(id).map(entries) else {
+            return;
+        };
+        if self.menu.is_none() {
+            let made = crate::create_panel(MENU_CLASS, "CrowShell clipboard menu", menu::Menu::new);
+            match made {
+                Ok(m) => self.menu = Some(m),
+                Err(e) => eprintln!("clipboard: no menu: {e}"),
+            }
+        }
+        let Some((w, _, mailbox)) = &self.menu else {
+            return;
+        };
+        *mailbox.borrow_mut() = Some(menu::Request {
+            entries,
+            at,
+            placement: menu::Placement::AtCursor,
+            reply_to: win,
+        });
+        self.menu_for = Some(id);
+        w.win().post(menu::SHOW, 0, 0);
+        win.set_timer(T_MENU, MENU_MS);
+    }
+
+    /// Whether this window is the menu, which is open over the panel.
+    fn is_menu(&self, h: Option<Hwnd>) -> bool {
+        let menu = self.menu.as_ref().map(|(w, _, _)| w.win().hwnd());
+        self.menu_for.is_some() && h.is_some() && h == menu
+    }
+
+    /// The menu is gone: so is the panel, unless the user is back in it.
+    fn watch_menu(&mut self, win: Win) {
+        let menu = self.menu.as_ref();
+        if !menu.is_some_and(|(w, _, _)| w.win().hwnd().is_visible()) {
+            win.kill_timer(T_MENU);
+            self.menu_for = None;
+            if crow_win32::hwnd::foreground() != Some(win.hwnd()) {
+                self.hide(win);
+            }
+        }
+    }
+
+    fn menu_picked(&mut self, win: Win, what: usize) {
+        win.kill_timer(T_MENU);
+        let Some(id) = self.menu_for.take() else {
+            return;
+        };
+        if what == MI_PASTE {
+            return self.paste(win, id);
+        }
+        let changed = apply(&mut self.history.borrow_mut(), id, what);
+        if changed {
+            self.save_pins();
+        }
+        // Where the card is now, after pinning moved it.
+        if let Some(i) = self.view_ids().iter().position(|&i| i == id) {
+            self.selected = i;
+            self.keep_selected_visible();
+        }
+        self.after_change(win);
+        // The keyboard comes back here, as it does to Windows' panel.
+        let here = crow_win32::hwnd::foreground() == Some(win.hwnd());
+        if self.visible && !here && !win.show_and_activate() {
+            self.hide(win);
+        }
+    }
 }
 
 /// Where pinned text is kept.
@@ -558,10 +709,28 @@ impl WindowHandler for Panel {
                 Some(0)
             }
             WM_ACTIVATE => {
-                if (m.wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                let to = Hwnd::from_param(m.lparam as usize);
+                if (m.wparam & 0xFFFF) as u32 == WA_INACTIVE && !self.is_menu(to) {
                     self.hide(win);
                 }
                 None
+            }
+            WM_TIMER if m.wparam == T_MENU => {
+                self.watch_menu(win);
+                Some(0)
+            }
+            menu::PICKED => {
+                self.menu_picked(win, m.wparam);
+                Some(0)
+            }
+            // The menu key, and Shift+F10.
+            WM_KEYDOWN | WM_SYSKEYDOWN
+                if m.vkey() == 0x5D || m.vkey() == VK_F10.0 && key_down(VK_SHIFT) =>
+            {
+                if !m.repeated() {
+                    self.menu_of_selected(win);
+                }
+                Some(0)
             }
             WM_KEYDOWN => {
                 let k = m.vkey();
@@ -629,6 +798,19 @@ impl WindowHandler for Panel {
                 if h != self.hover {
                     self.hover = h;
                     self.request_frame(win);
+                }
+                Some(0)
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = self.point(win, &m);
+                if let Some(Hit::Card(id) | Hit::Pin(id) | Hit::Remove(id)) = self.hit(x, y)
+                    && let Some(at) = monitor::cursor()
+                {
+                    if let Some(i) = self.view_ids().iter().position(|&i| i == id) {
+                        self.selected = i;
+                    }
+                    self.request_frame(win);
+                    self.open_menu(win, id, at);
                 }
                 Some(0)
             }
@@ -721,4 +903,40 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     })?;
     println!("clipboard snapshot {path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crow_win32::clipboard::Clip;
+
+    #[test]
+    fn a_cards_menu_pins_and_deletes() {
+        let mut h = History::new();
+        h.add(Clip::Text("first".into()));
+        h.add(Clip::Text("second".into()));
+        let id = |h: &History, t: &str| h.view(t)[0].id;
+        let first = id(&h, "first");
+        let pin = |e: &[Entry]| match &e[1] {
+            Entry::Item { id, label, .. } => (*id, label.clone()),
+            _ => panic!("no pin"),
+        };
+        assert_eq!(pin(&entries(h.get(first).unwrap())), (MI_PIN, "Pin".into()));
+        // Pinned: saved, first in the list, and the menu says Unpin.
+        assert!(apply(&mut h, first, MI_PIN));
+        assert!(h.get(first).unwrap().pinned);
+        assert_eq!(h.view("")[0].id, first);
+        assert_eq!(
+            pin(&entries(h.get(first).unwrap())),
+            (MI_PIN, "Unpin".into())
+        );
+        // Clear all keeps it; deleting it changes what is saved.
+        let second = id(&h, "second");
+        assert!(!apply(&mut h, second, MI_CLEAR));
+        assert!(h.get(second).is_none());
+        assert!(apply(&mut h, first, MI_DELETE));
+        assert!(h.is_empty());
+        // What is gone is nothing to save.
+        assert!(!apply(&mut h, first, MI_DELETE));
+    }
 }
