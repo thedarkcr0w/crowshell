@@ -1491,9 +1491,12 @@ impl App {
     }
 
     /// Starts or stops the Windows key hook to match the setting (only with a launcher to open).
+    /// It also runs, but leaves every key to Windows, where only games have the key off.
     fn apply_win_key(&mut self, win: Win) {
-        let want = self.settings.win_key && self.launcher.is_some();
+        let s = &self.settings;
+        let want = (s.win_key || s.win_off_in_games) && self.launcher.is_some();
         crow_win32::winkey::set_print_screen(self.settings.print_screen);
+        crow_win32::winkey::set_off_in_games(self.settings.win_off_in_games);
         crow_win32::winkey::set_color_picker(self.settings.color_picker);
         crow_win32::winkey::set_terminal(crow_config::terminal::Terminal::load().quake);
         match (&self.win_key, want) {
@@ -1508,6 +1511,9 @@ impl App {
             },
             (Some(_), false) => self.win_key = None,
             _ => {}
+        }
+        if let Some(k) = &self.win_key {
+            k.set_enabled(self.settings.win_key);
         }
     }
 

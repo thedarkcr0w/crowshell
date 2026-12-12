@@ -25,7 +25,7 @@
 //! so Windows never waits on it (a slow low-level hook is skipped and then removed).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -772,6 +772,35 @@ pub fn set_media(on: bool) {
 
 static LOCK_KEYS: AtomicBool = AtomicBool::new(false);
 
+/// The Windows key does nothing while a game is in front.
+static GAMES_NO_WIN: AtomicBool = AtomicBool::new(false);
+/// What became of the press of each Windows key (left, right): [`lock_win`]'s `held`.
+static WIN_HELD: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+
+/// The Windows keys do nothing while a fullscreen game is in front (`keys.win_off_in_games`),
+/// Win+ shortcuts included, as keyboards' game mode does; else the game and Windows have them.
+pub fn set_off_in_games(on: bool) {
+    GAMES_NO_WIN.store(on, Ordering::SeqCst);
+}
+
+/// Whether a press or release of a Windows key is swallowed (pure; unit tested). `game`: it
+/// is off in the game in front. `held` is what became of its press (0 none, 1 passed on, 2
+/// swallowed): a release goes where its press went, and a repeat as the first press did, so
+/// Windows never sees the key go down without coming up again.
+fn lock_win(pressed: bool, game: bool, held: &mut u8) -> bool {
+    match (pressed, *held) {
+        (true, 0) => {
+            *held = if game { 2 } else { 1 };
+            game
+        }
+        (true, h) => h == 2,
+        (false, h) => {
+            *held = 0;
+            h == 2
+        }
+    }
+}
+
 /// Tells when Caps Lock or Num Lock is pressed ([`Action::LockKey`]).
 pub fn set_lock_keys(on: bool) {
     LOCK_KEYS.store(on, Ordering::SeqCst);
@@ -1083,6 +1112,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         if info.dwExtraInfo != OWN_INPUT {
             let pressed = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let tid = HOOK_THREAD.load(Ordering::SeqCst);
+            // The Windows keys, off in a game: before anything else looks at them.
+            if info.vkCode == VK_LWIN || info.vkCode == VK_RWIN {
+                let side = &WIN_HELD[usize::from(info.vkCode == VK_RWIN)];
+                let game = GAMES_NO_WIN.load(Ordering::SeqCst)
+                    && FULLSCREEN.load(Ordering::SeqCst)
+                    && dock_responding();
+                let mut held = side.load(Ordering::SeqCst);
+                let swallow = lock_win(pressed, game, &mut held);
+                side.store(held, Ordering::SeqCst);
+                if swallow {
+                    return LRESULT(1);
+                }
+            }
             // Ctrl and Alt: the mouse is listened to until one of them is let go.
             let code = info.vkCode;
             let (ctrl, alt) = (
@@ -1496,6 +1538,28 @@ fn replay(w: usize, l: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_windows_key_is_off_in_games_and_never_stays_down() {
+        let mut held = 0;
+        // In a game: press, repeats and release are all swallowed.
+        assert!(lock_win(true, true, &mut held));
+        assert!(lock_win(true, true, &mut held));
+        assert!(lock_win(false, true, &mut held));
+        assert_eq!(held, 0);
+        // Elsewhere: nothing is.
+        assert!(!lock_win(true, false, &mut held));
+        assert!(!lock_win(false, false, &mut held));
+        // Pressed before the game came in front: its repeats and release go on to Windows,
+        // which saw it go down.
+        assert!(!lock_win(true, false, &mut held));
+        assert!(!lock_win(true, true, &mut held));
+        assert!(!lock_win(false, true, &mut held));
+        // Pressed in the game, let go after it: Windows never saw it, nor sees it go up.
+        assert!(lock_win(true, true, &mut held));
+        assert!(lock_win(false, false, &mut held));
+        assert_eq!(held, 0);
+    }
 
     #[test]
     fn alt_tab_opens_steps_and_commits() {

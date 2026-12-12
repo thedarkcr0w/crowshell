@@ -74,8 +74,9 @@ const COLOR_PICKER: usize = 20;
 const FOLDERS: usize = 21;
 const WINDOWS_APPS: usize = 22;
 const WEB: usize = 23;
+const WIN_GAMES: usize = 24;
 
-const SWITCHES: [Switch; 24] = [
+const SWITCHES: [Switch; 25] = [
     Switch {
         glyph: '\u{E7F4}',
         title: "Dock on every display",
@@ -224,6 +225,13 @@ const SWITCHES: [Switch; 24] = [
         title: "Search the web from Start",
         sub: "A tile beside what was found opens the browser; nothing is sent before",
         flag: |s| &mut s.web,
+    },
+    Switch {
+        glyph: '\u{E7FC}',
+        title: "Windows key off in games",
+        sub: "While a game fills the screen it does nothing, Win+ shortcuts too; off: the game \
+              and Windows have it",
+        flag: |s| &mut s.win_off_in_games,
     },
 ];
 
@@ -546,6 +554,7 @@ impl Source for DockPage {
         let mut start = vec![
             switch(&s, CLASSIC),
             switch(&s, WIN_KEY),
+            switch(&s, WIN_GAMES),
             switch(&s, RUN_BOX),
             switch(&s, WEB),
         ];
