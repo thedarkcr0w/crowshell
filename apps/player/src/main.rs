@@ -19,7 +19,7 @@
 //! ```text
 //! crowshell-player [files or folders]   # plays them
 //! crowshell-player --snapshot out.png [albums|album|artists|songs|films|now|equalizer|queue|
-//!                                      details|subtitles|small]
+//!                                      drag|details|subtitles|small|most]
 //! ```
 //!
 //! Space (or Ctrl+P) plays and pauses, Ctrl+S stops, Ctrl+Left (or Ctrl+B) and Ctrl+Right
@@ -261,6 +261,8 @@ enum Drag {
     Volume,
     Band(usize),
     Scroll,
+    /// A song of the queue, by its place in the order, to where the mouse is.
+    Queue(usize, f32),
 }
 
 struct Album {
@@ -429,6 +431,9 @@ struct Player {
     counted: bool,
     /// Buttons in the window's preview on the taskbar.
     thumbs: Option<Thumbs>,
+    /// Where the queue's rows were drawn: the top, the place in the order of the first, and
+    /// how many.
+    queue_rows: (f32, usize, usize),
 }
 
 /// The song before, play or pause, and the next, in the window's preview on the taskbar, as
@@ -600,6 +605,7 @@ impl Player {
             plays: Plays::load(),
             counted: false,
             thumbs: None,
+            queue_rows: (0.0, 0, 0),
         })
     }
 
@@ -2079,6 +2085,32 @@ impl Player {
         self.after();
     }
 
+    /// The place in the order of the queue's row at a height.
+    fn queue_place(&self, y: f32) -> Option<usize> {
+        let (top, from, shown) = self.queue_rows;
+        let n = ((y - top) / 46.0)
+            .floor()
+            .clamp(0.0, shown.saturating_sub(1) as f32);
+        let place = from + n as usize;
+        (shown > 0).then_some(place.min(self.order.len().checked_sub(1)?))
+    }
+
+    /// Moves a song of the queue to another place in the order, as it was dragged.
+    fn move_in_queue(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.order.len() || to >= self.order.len() {
+            return;
+        }
+        let i = self.order.remove(from);
+        self.order.insert(to, i);
+        self.at = self.at.map(|at| match at {
+            at if at == from => to,
+            at if from < at && to >= at => at - 1,
+            at if from > at && to <= at => at + 1,
+            at => at,
+        });
+        self.after();
+    }
+
     fn take_off(&mut self, i: usize, cx: &Cx<'_>) {
         let Some(place) = self.order.iter().position(|o| *o == i) else {
             return;
@@ -2270,6 +2302,7 @@ impl Player {
                 let k = ((y - r.y) / r.h.max(1.0)).clamp(0.0, 1.0);
                 self.scroll = k * (self.tall - r.h).max(0.0);
             }
+            Some(Drag::Queue(p, _)) => self.drag = Some(Drag::Queue(p, y)),
             None => {}
         }
     }
@@ -2337,6 +2370,12 @@ impl Player {
             (Button::Left, Some((QUEUE, i))) if n == 2 => {
                 self.at = self.order.iter().position(|o| *o == i);
                 self.begin(cx);
+            }
+            // Dragged to another place, as in Windows Media Player's list.
+            (Button::Left, Some((QUEUE, i))) => {
+                if let Some(p) = self.order.iter().position(|o| *o == i) {
+                    self.drag = Some(Drag::Queue(p, y));
+                }
             }
             (Button::Right, Some((ROW, i))) => {
                 self.selected = Some(i);
@@ -2994,6 +3033,12 @@ impl Player {
         let at = self.at.unwrap_or(0);
         let last = self.order.len().saturating_sub(shown);
         let from = at.saturating_sub(1).min(last);
+        self.queue_rows = (area.y, from, shown.min(self.order.len() - from));
+        // Where what is dragged would go.
+        let moving = match self.drag {
+            Some(Drag::Queue(p, y)) => self.queue_place(y).map(|to| (p, to)),
+            _ => None,
+        };
         for (n, place) in (from..self.order.len()).take(shown).enumerate() {
             let i = self.order[place];
             let Some(s) = self.queue.get(i).cloned() else {
@@ -3002,6 +3047,20 @@ impl Player {
             let row = Rect::new(area.x, area.y + n as f32 * 46.0, area.w, 44.0);
             let on = self.at == Some(place);
             ui.plate(row, 8.0, (QUEUE, i), Kind::Flat(on));
+            match moving {
+                Some((p, _)) if p == place => ui.c.fill_round_rect(row, 8.0, SELECTED),
+                Some((p, to)) if to == place && p != to => {
+                    // Above it, or below it when it goes down.
+                    let y = if to < p {
+                        row.y - 1.5
+                    } else {
+                        row.bottom() + 0.5
+                    };
+                    let line = Rect::new(row.x + 4.0, y, row.w - 8.0, 2.0);
+                    ui.c.fill_round_rect(line, 1.0, ACCENT);
+                }
+                _ => {}
+            }
             let pic = Rect::new(row.x + 5.0, row.y + 5.0, 34.0, 34.0);
             self.covers.draw(ui, &s.path, named(&s), pic, 6.0);
             let x = pic.right() + 10.0;
@@ -3466,6 +3525,11 @@ impl App for Player {
                         self.seek(f64::from(p) * long);
                     }
                     Some(Drag::Volume | Drag::Band(_)) => self.store.save(),
+                    Some(Drag::Queue(p, y)) => {
+                        if let Some(to) = self.queue_place(y) {
+                            self.move_in_queue(p, to);
+                        }
+                    }
                     _ => return false,
                 }
             }
@@ -3837,7 +3901,7 @@ fn snapshot(out: &str, what: &str, r: &Renderer) -> crow_win32::Result<()> {
             p.panel = Panel::Equalizer;
             p.store.equalizer = true;
         }
-        "queue" => p.panel = Panel::Queue,
+        "queue" | "drag" => p.panel = Panel::Queue,
         "details" => {
             p.speed = 1.5;
             p.go(View::Album(3));
@@ -3865,7 +3929,13 @@ fn snapshot(out: &str, what: &str, r: &Renderer) -> crow_win32::Result<()> {
         "small" => size = SMALL,
         _ => {}
     }
-    app::snapshot(out, size, r, &mut p, |_| ())
+    app::snapshot(out, size, r, &mut p, |d| {
+        // The second song dragged below the fourth.
+        if what == "drag" {
+            let top = d.app.queue_rows.0;
+            d.app.drag = Some(Drag::Queue(1, top + 3.0 * 46.0 + 20.0));
+        }
+    })
 }
 
 fn main() -> ExitCode {
@@ -4144,5 +4214,34 @@ mod tests {
         if let Some(out) = std::env::var_os("CROWSHELL_PLAYER_THUMB") {
             r.save(&p, &out.to_string_lossy()).unwrap();
         }
+    }
+
+    #[test]
+    fn songs_are_dragged_to_another_place_in_the_queue() {
+        let mut p = player(5);
+        p.arrange(2);
+        let titles = |p: &Player| -> String {
+            let all = p.order.iter().map(|i| p.queue[*i].title.as_str());
+            all.collect::<Vec<_>>().join("")
+        };
+        // What plays goes along.
+        p.move_in_queue(2, 4);
+        assert_eq!((titles(&p), p.at), ("01342".into(), Some(4)));
+        p.move_in_queue(0, 4);
+        assert_eq!((titles(&p), p.at), ("13420".into(), Some(3)));
+        p.move_in_queue(4, 0);
+        assert_eq!((titles(&p), p.at), ("01342".into(), Some(4)));
+        p.move_in_queue(1, 9);
+        assert_eq!(titles(&p), "01342");
+        assert_eq!(p.now().unwrap().title, "2");
+        // Rows of 46 from 100 on, the first being the second in the order.
+        p.queue_rows = (100.0, 1, 3);
+        let at = |y| p.queue_place(y);
+        assert_eq!(
+            [at(90.0), at(120.0), at(150.0), at(500.0)],
+            [Some(1), Some(1), Some(2), Some(3)]
+        );
+        p.queue_rows = (100.0, 0, 0);
+        assert_eq!(p.queue_place(120.0), None);
     }
 }
