@@ -1039,6 +1039,23 @@ impl App {
                 }
                 win.invalidate();
             }
+            Cmd::SelectCommand => {
+                let Some(p) = self.model.pane_mut() else {
+                    return false;
+                };
+                let Some((from, to)) = find::last_command(&p.term) else {
+                    return false;
+                };
+                p.selection = Some(Select {
+                    from,
+                    to,
+                    block: false,
+                });
+                p.marking = false;
+                p.show_line(from.0);
+                self.copy_selected(win, true);
+                win.invalidate();
+            }
             Cmd::Mark => {
                 let Some(p) = self.model.pane_mut() else {
                     return false;

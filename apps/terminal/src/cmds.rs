@@ -39,6 +39,8 @@ pub enum Cmd {
     Copy,
     Paste,
     SelectAll,
+    /// The last command and what it wrote.
+    SelectCommand,
     /// Selecting with the keyboard, or no longer.
     Mark,
     Clear,
@@ -106,6 +108,11 @@ pub fn all(profiles: &[Profile]) -> Vec<(Cmd, String, String)> {
     add(Cmd::Copy, "Copy", "Ctrl+Shift+C");
     add(Cmd::Paste, "Paste", "Ctrl+V");
     add(Cmd::SelectAll, "Select all", "Ctrl+Shift+A");
+    add(
+        Cmd::SelectCommand,
+        "Select the last command and what it wrote",
+        "",
+    );
     add(Cmd::Mark, "Select with the keyboard (mark)", "Ctrl+Shift+M");
     add(Cmd::Clear, "Clear everything", "Ctrl+Shift+K");
     add(Cmd::Export, "Save the text to a file", "");
