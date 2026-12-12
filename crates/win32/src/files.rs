@@ -655,7 +655,10 @@ impl DirReader {
     }
 }
 
-/// Compares names so that "file2" sorts before "file10", as Explorer does.
+/// Compares names so that "file2" sorts before "file10", and "colibri" before "Windows", as
+/// Explorer does. (Case is told apart only in letters of ASCII: names that are to be in order
+/// in any script are best compared in lowercase. Names that differ only in case, or in the
+/// zeros a number begins with, are then in the order of their bytes.)
 pub fn natural(a: &str, b: &str) -> core::cmp::Ordering {
     use core::cmp::Ordering;
     /// A number, without the zeros it begins with, and what comes after it.
@@ -667,8 +670,13 @@ pub fn natural(a: &str, b: &str) -> core::cmp::Ordering {
     }
     // UTF-8 is in the order of its characters. What both begin with is skipped, but not half
     // a number.
-    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
-    let mut same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (whole_a, whole_b) = (a.as_bytes(), b.as_bytes());
+    let (mut a, mut b) = (whole_a, whole_b);
+    let mut same = a
+        .iter()
+        .zip(b)
+        .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
+        .count();
     while same > 0 && a[same - 1].is_ascii_digit() {
         same -= 1;
     }
@@ -683,9 +691,13 @@ pub fn natural(a: &str, b: &str) -> core::cmp::Ordering {
                 }
                 (a, b) = (ra, rb);
             }
-            ([x, ra @ ..], [y, rb @ ..]) if x == y => (a, b) = (ra, rb),
+            ([x, ra @ ..], [y, rb @ ..]) if x.eq_ignore_ascii_case(y) => (a, b) = (ra, rb),
+            ([], []) => return whole_a.cmp(whole_b),
             // The end of one comes first.
-            _ => return a.first().cmp(&b.first()),
+            _ => {
+                let lower = |c: &u8| c.to_ascii_lowercase();
+                return a.first().map(lower).cmp(&b.first().map(lower));
+            }
         }
     }
 }
@@ -777,7 +789,11 @@ mod tests {
             ("file2", "file10", Less),
             ("file10", "file9", Greater),
             ("12x", "1y", Greater),
-            ("a007", "a7", Equal),
+            // Told apart by their bytes at last, so that the order is the same each time.
+            ("a007", "a7", Less),
+            ("Windows", "colibri", Greater),
+            ("Report", "report", Less),
+            ("Report2", "report10", Less),
             ("a007b", "a7a", Greater),
             ("a", "a1", Less),
             ("a1", "a1", Equal),
