@@ -758,6 +758,26 @@ impl Win {
         Win(h).dpi()
     }
 
+    /// Keeps the window above all that are not, or no more, where and as large as it is, without
+    /// activating it ("Keep on top").
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos>
+    pub fn keep_on_top(self, on: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE};
+        let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        // SAFETY: valid owned window; z-order only.
+        let _ = unsafe {
+            SetWindowPos(
+                self.0.raw(),
+                Some(after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+    }
+
     /// Puts an always-on-top window over the other ones of its kind, without activating it.
     pub fn raise_topmost(self) {
         use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE};

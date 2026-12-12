@@ -1,16 +1,19 @@
-//! CrowShell Calculator: standard, scientific, programmer's, dates, units and graphs.
+//! CrowShell Calculator: standard, scientific, programmer's, dates, units, graphs and Windows
+//! 7's statistics.
 //!
 //! What is typed is a whole sum, shown as it is typed and worked out along the way; Enter
 //! keeps it in the history. The keys on the screen type the same things.
 //!
 //! Keys: Enter or = the answer (once more: the last step again), Esc clear, Del only the number
-//! that was typed last, Ctrl+C copies the answer, Ctrl+1 to 6 what kind of
+//! that was typed last, Ctrl+C copies the answer, Ctrl+1 to 7 what kind of
 //! calculator (and Windows' Alt+1 to 5: standard, scientific, graphs, programmer's, dates;
 //! Windows 7's Ctrl+E dates and Ctrl+U units), Ctrl+H the history, Ctrl+M/R/P/Q/L memory (store, recall, add, subtract,
-//! clear), F9 the sign. Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
+//! clear; as in Windows 10 each MS keeps a number of its own, and M˅ lists them), F9 the sign,
+//! Alt+Up keeps the window on top and Alt+Down no more (the pin in the title bar).
+//! A right click on a line of the history or of memory copies it or takes it away. Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
 //!
 //! ```text
-//! crowshell-calc [standard|scientific|programmer|dates|units|graphs]
+//! crowshell-calc [standard|scientific|programmer|dates|units|graphs|statistics]
 //! crowshell-calc --snapshot out.png [kind] [what to type]
 //! ```
 
@@ -24,6 +27,7 @@ mod dates;
 mod eval;
 mod graph;
 mod number;
+mod stats;
 mod units;
 
 use std::path::PathBuf;
@@ -72,12 +76,29 @@ const TODAY: u16 = 14;
 const SIGN: Id = (15, 0);
 const COPY: u16 = 16;
 const MEM: u16 = 17;
+/// The side pane's two lists, and what is done to one number in memory.
+const PANE: u16 = 18;
+const MEM_ROW: u16 = 19;
+const MEM_DO: u16 = 20;
+const ON_TOP: Id = (21, 0);
+/// Statistics: a number of the list, taking it away, and one of what is said of them.
+const STAT_ROW: u16 = 22;
+const STAT_GONE: u16 = 23;
+const STAT: u16 = 24;
+const STAT_ADD: Id = (25, 0);
+/// So many numbers are kept for statistics.
+const STATS: usize = 1000;
+
+/// So many numbers are kept in memory.
+const MEMORY: usize = 100;
 
 const T_NOTE: usize = 1;
 
 const PICK_MODE: usize = 1;
 const PICK_KIND: usize = 20;
 const PICK_UNIT: usize = 60;
+/// A number of the history's or memory's menu: copied, its sum copied, taken away.
+const PICK_ITEM: usize = 10_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -87,16 +108,18 @@ enum Mode {
     Dates,
     Units,
     Graphs,
+    Statistics,
 }
 
 impl Mode {
-    const ALL: [(Self, &'static str, char); 6] = [
+    const ALL: [(Self, &'static str, char); 7] = [
         (Self::Standard, "Standard", '\u{E8EF}'),
         (Self::Scientific, "Scientific", '\u{E9D9}'),
         (Self::Programmer, "Programmer", '\u{E943}'),
         (Self::Dates, "Dates", '\u{E787}'),
         (Self::Units, "Units", '\u{ECC6}'),
         (Self::Graphs, "Graphs", '\u{E9D2}'),
+        (Self::Statistics, "Statistics", '\u{E8FD}'),
     ];
 
     fn name(self) -> &'static str {
@@ -144,6 +167,9 @@ enum Act {
     Word,
     /// 1 divided by what is there.
     Over,
+    /// Statistics: the number typed goes into the list; the list is emptied.
+    Add,
+    ClearAll,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -156,6 +182,13 @@ enum Look {
 }
 
 type Key = (&'static str, Act, Look);
+
+/// What the side pane lists: Windows 10's History and Memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pane {
+    History,
+    Memory,
+}
 
 struct Fonts {
     /// For the big number, from large to small.
@@ -211,9 +244,16 @@ struct Calc {
     above: String,
     /// The answer so far, or what is wrong.
     below: Result<String, &'static str>,
-    memory: Option<Num>,
+    /// What is kept in memory, the newest first (MS adds one, as in Windows 10).
+    memory: Vec<Num>,
     history: Vec<(String, String)>,
+    /// The side pane is open, over the keys where the window is narrow.
     show_history: bool,
+    pane: Pane,
+    /// Above the other windows, as Windows 10's "Keep on top".
+    on_top: bool,
+    /// The line of the history or of memory whose menu is open.
+    menu_for: Option<(Pane, usize)>,
     history_scroll: f32,
     base: u32,
     word: u32,
@@ -223,6 +263,10 @@ struct Calc {
     amount: Field,
     graph: Graph,
     rows_scroll: f32,
+    /// Statistics: the numbers, and the one being typed.
+    stats: Vec<Num>,
+    stat: Field,
+    stat_scroll: f32,
     /// Two dates, and years, months, days: each a number.
     seg: [i32; 9],
     seg_on: usize,
@@ -297,9 +341,12 @@ impl Calc {
             again: None,
             above: String::new(),
             below: Ok(String::new()),
-            memory: None,
+            memory: Vec::new(),
             history: Vec::new(),
             show_history: false,
+            pane: Pane::History,
+            on_top: false,
+            menu_for: None,
             history_scroll: 0.0,
             base: 10,
             word: 64,
@@ -309,6 +356,9 @@ impl Calc {
             amount: Field::with("1"),
             graph: Graph::default(),
             rows_scroll: 0.0,
+            stats: Vec::new(),
+            stat: Field::default(),
+            stat_scroll: 0.0,
             seg: [y, m, day, y, 12, 31, 0, 1, 0],
             seg_on: 5,
             seg_typed: String::new(),
@@ -346,6 +396,8 @@ impl Calc {
                         self.history.push((a.into(), b.into()));
                     }
                 }
+                "memory" if self.memory.len() < MEMORY => self.memory.extend(Num::from_kept(v)),
+                "number" if self.stats.len() < STATS => self.stats.extend(Num::from_kept(v)),
                 _ => {}
             }
         }
@@ -367,6 +419,12 @@ impl Calc {
         }
         for (a, b) in &self.history {
             s.push_str(&format!("past={a}\t{b}\n"));
+        }
+        for m in &self.memory {
+            s.push_str(&format!("memory={}\n", m.kept()));
+        }
+        for v in &self.stats {
+            s.push_str(&format!("number={}\n", v.kept()));
         }
         s
     }
@@ -548,6 +606,8 @@ impl Calc {
                 self.update();
             }
             Act::Inverse => self.inverse = !self.inverse,
+            // Statistics' own.
+            Act::Add | Act::ClearAll => {}
             Act::Angle => {
                 self.angle = match self.angle {
                     Angle::Degrees => Angle::Radians,
@@ -597,6 +657,13 @@ impl Calc {
         match self.mode {
             Mode::Programmer => eval::in_base(self.value, self.base, self.word),
             Mode::Dates => self.dates_answer().0,
+            Mode::Statistics => stats::summary(&self.stats).map_or_else(String::new, |s| {
+                let line = |(name, v): (&str, Option<Num>)| {
+                    let v = v.map_or_else(|| "-".into(), |v| v.show(16));
+                    format!("{}\t{}\r\n", name.replace("  ", " "), pretty(&v))
+                };
+                s.lines().into_iter().map(line).collect()
+            }),
             _ => self
                 .result()
                 .map(|(v, _)| v.show(16))
@@ -604,32 +671,28 @@ impl Calc {
         }
     }
 
-    /// Store, recall, add, subtract, clear.
+    /// Store, recall, add, subtract, clear: as Windows 10 does it, MS keeps a new number, M+
+    /// and M− change the newest, MR recalls it and MC forgets them all.
     fn memory(&mut self, what: char) {
         if !matches!(self.mode, Mode::Standard | Mode::Scientific) {
             return;
         }
         let now = self.result().map(|r| r.0);
-        match (what, now, self.memory) {
-            ('S', Ok(v), _) => self.memory = Some(v),
-            ('+' | '-', Ok(v), m) => {
-                let m = m.unwrap_or(Num::ZERO);
-                let sum = if what == '+' { m.add(v) } else { m.sub(v) };
-                // What is in memory stays when the sum is too large for any number.
-                if !sum.f64().is_finite() {
-                    self.below = Err("Too large");
+        match (what, now) {
+            ('S', Ok(v)) => {
+                self.memory.insert(0, v);
+                self.memory.truncate(MEMORY);
+            }
+            ('+' | '-', Ok(v)) => {
+                if !self.change_memory(0, what, v) {
                     return;
                 }
-                self.memory = Some(sum);
             }
-            ('R', _, Some(m)) => {
-                let s = pretty(&m.show(16));
-                if self.fresh {
-                    self.clear();
-                }
-                self.insert(&s);
-            }
-            ('C', ..) => self.memory = None,
+            ('R', _) => match self.memory.first() {
+                Some(&m) => self.recall(m),
+                None => return,
+            },
+            ('C', _) => self.memory.clear(),
             _ => return,
         }
         if "S+-".contains(what) && !self.field.text.is_empty() {
@@ -638,9 +701,262 @@ impl Calc {
         }
     }
 
+    /// Adds what is worked out to a number in memory, or takes it away; a new one when there
+    /// is none. What is in memory stays when the sum is too large for any number.
+    fn change_memory(&mut self, i: usize, what: char, v: Num) -> bool {
+        let m = self.memory.get(i).copied().unwrap_or(Num::ZERO);
+        let sum = if what == '+' { m.add(v) } else { m.sub(v) };
+        if !sum.f64().is_finite() {
+            self.below = Err("Too large");
+            return false;
+        }
+        match self.memory.get_mut(i) {
+            Some(m) => *m = sum,
+            None => self.memory.insert(0, sum),
+        }
+        true
+    }
+
+    /// Types a number of memory's.
+    fn recall(&mut self, m: Num) {
+        let s = pretty(&m.show(16));
+        if self.fresh {
+            self.clear();
+        }
+        self.insert(&s);
+    }
+
+    /// One number of the memory list: recalled (0), forgotten (1), added to (2) or taken from
+    /// (3).
+    fn memory_item(&mut self, i: usize, what: usize) {
+        let Some(&m) = self.memory.get(i) else { return };
+        match what {
+            0 => self.recall(m),
+            1 => {
+                self.memory.remove(i);
+            }
+            _ => {
+                if let Ok((v, _)) = self.result() {
+                    self.change_memory(i, if what == 2 { '+' } else { '-' }, v);
+                    self.fresh = !self.field.text.is_empty();
+                }
+            }
+        }
+    }
+
+    /// What was picked in the menu of a line of the history or of memory; what to say of it.
+    fn item_picked(&mut self, what: usize, cx: &Cx<'_>) -> Option<&'static str> {
+        let (pane, i) = self.menu_for.take()?;
+        match (pane, what) {
+            (Pane::History, 2) if i < self.history.len() => {
+                self.history.remove(i);
+                None
+            }
+            (Pane::Memory, 2) if i < self.memory.len() => {
+                self.memory.remove(i);
+                None
+            }
+            (Pane::History, _) => {
+                let (sum, answer) = self.history.get(i)?;
+                let text = match what {
+                    1 => format!("{sum} = {answer}"),
+                    _ => answer.clone(),
+                };
+                cx.copy(&text).then_some("Copied")
+            }
+            (Pane::Memory, _) => {
+                let m = self.memory.get(i)?;
+                cx.copy(&pretty(&m.show(16))).then_some("Copied")
+            }
+        }
+    }
+
+    /// Keeps the window above the others, or no more.
+    fn keep_on_top(&mut self, cx: &Cx<'_>, on: bool) {
+        self.on_top = on;
+        if let Some(w) = cx.win {
+            w.keep_on_top(on);
+        }
+    }
+
     fn say(&mut self, cx: &Cx<'_>, s: &str) {
         self.note = Some(s.into());
         cx.timer(T_NOTE, 1800);
+    }
+
+    // --- Statistics ---
+
+    /// What became of adding: said below the numbers when it went wrong.
+    fn told(&mut self, r: Result<(), &'static str>) {
+        self.below = r.map(|()| String::new());
+    }
+
+    /// What is typed goes into the list, when it is a number (or a sum: its answer).
+    fn add_number(&mut self) -> Result<(), &'static str> {
+        let text = self.stat.text.trim().to_string();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let (good, bad) = stats::numbers(&text);
+        if good.len() + bad.len() > 1 {
+            return self.add_numbers(&good, &bad);
+        }
+        match eval::eval(&text, self.angle, self.ans) {
+            Ok((v, _)) => {
+                self.push_number(v)?;
+                self.stat.clear();
+                Ok(())
+            }
+            Err(Wrong::Unfinished) => Err("Something is missing"),
+            Err(w) => Err(w.text()),
+        }
+    }
+
+    /// Many at once, as pasted from a table; what is no number stays in the field.
+    fn add_numbers(&mut self, good: &[String], bad: &[String]) -> Result<(), &'static str> {
+        let mut left: Vec<&str> = bad.iter().map(String::as_str).collect();
+        for g in good {
+            match eval::eval(g, self.angle, self.ans) {
+                Ok((v, _)) => self.push_number(v)?,
+                Err(_) => left.push(g),
+            }
+        }
+        self.stat.set(&left.join(" "));
+        self.stat.to_end();
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err("Not all of it was a number")
+        }
+    }
+
+    fn push_number(&mut self, v: Num) -> Result<(), &'static str> {
+        if self.stats.len() >= STATS {
+            return Err("The list is full");
+        }
+        self.stats.push(v);
+        self.stat_scroll = f32::MAX; // the newest is seen
+        Ok(())
+    }
+
+    /// A key on the screen, of Statistics.
+    fn stat_act(&mut self, a: Act) -> Result<(), &'static str> {
+        match a {
+            Act::Type(s) => self.stat.insert(s),
+            Act::Clear => self.stat.clear(),
+            Act::Back => {
+                self.stat.char('\u{8}', None);
+            }
+            Act::Add => return self.add_number(),
+            Act::ClearAll => {
+                self.stats.clear();
+                self.stat_scroll = 0.0;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn draw_stats(&mut self, ui: &mut Ui<'_, '_>, area: Rect) {
+        let st = ui.st;
+        let pad_h = if area.h >= 560.0 { 172.0 } else { 0.0 };
+        const ROW_H: f32 = 30.0;
+        let results_h = 5.0 * ROW_H + 6.0;
+        let entry_h = 48.0;
+        let list = Rect::new(
+            area.x,
+            area.y,
+            area.w,
+            (area.h - entry_h - results_h - pad_h - 24.0).max(ROW_H),
+        );
+        // The numbers.
+        ui.c.fill_round_rect(list, 10.0, Color::rgba(0, 0, 0, 0.16));
+        const H: f32 = 28.0;
+        let inner = list.inset(4.0, 4.0);
+        let most = (self.stats.len() as f32 * H - inner.h).max(0.0);
+        self.stat_scroll = self.stat_scroll.clamp(0.0, most);
+        if self.stats.is_empty() {
+            let r = Rect::new(list.x, list.y + list.h / 2.0 - 30.0, list.w, 24.0);
+            ui.text("Type a number, then Enter or Add", &st.body_c, r, FAINT);
+            let r = Rect::new(list.x, r.bottom(), list.w, 24.0);
+            ui.text("Many at once can be pasted", &st.small_c, r, FAINT);
+        }
+        let scroll = self.stat_scroll;
+        let stats = &self.stats;
+        let number = &self.fonts.number;
+        ui.clip(inner, |ui| {
+            for (i, v) in stats.iter().enumerate() {
+                let r = Rect::new(inner.x, inner.y + i as f32 * H - scroll, inner.w, H - 2.0);
+                if r.bottom() < inner.y || r.y > inner.bottom() {
+                    continue;
+                }
+                ui.plate(r, 6.0, (STAT_ROW, i), Kind::Flat(false));
+                let n = Rect::new(r.x + 10.0, r.y, 60.0, r.h);
+                ui.text(&format!("{}", i + 1), &st.small, n, FAINT);
+                let hot = ui.hot((STAT_ROW, i)) || ui.hot((STAT_GONE, i));
+                let right = r.right() - if hot { 38.0 } else { 10.0 };
+                let s = pretty(&grouped(&v.show(16)));
+                let w = ui.r.measure(&app::utf16(&s), number);
+                let x = (right - w).max(r.x + 50.0);
+                ui.text(&s, number, Rect::new(x, r.y, right - x + 2.0, r.h), TEXT);
+                if hot {
+                    let b = Rect::new(r.right() - 32.0, r.y + 2.0, 28.0, r.h - 4.0);
+                    let c = ui.plate(b, 6.0, (STAT_GONE, i), Kind::Flat(false));
+                    ui.glyph('\u{E711}', &st.glyph_small, b, c);
+                }
+            }
+        });
+        // What is typed, and Add.
+        let mut y = list.bottom() + 8.0;
+        let line = Rect::new(area.x + 8.0, y, area.w - 100.0, entry_h);
+        ui.hit(line, INPUT);
+        let style = &self.fonts.big[2];
+        if self.stat.text.is_empty() {
+            let w = ui.r.measure(&app::utf16("0"), style);
+            let at = Rect::new(line.right() - w - 2.0, line.y, w + 2.0, line.h);
+            ui.text("0", style, at, FAINT);
+        }
+        self.stat.paint(ui, line, style, self.focused, true);
+        let b = Rect::new(area.right() - 84.0, y + 7.0, 84.0, 34.0);
+        let kind = if self.stat.text.trim().is_empty() {
+            Kind::Off
+        } else {
+            Kind::Primary
+        };
+        ui.button(b, "Add", STAT_ADD, kind);
+        y += entry_h + 8.0;
+        // What can be said of them; a click copies one.
+        let summary = stats::summary(&self.stats);
+        let lines = summary.as_ref().map(|s| s.lines());
+        let names = lines.unwrap_or_else(|| stats::Summary::NAMES.map(|n| (n, None)));
+        let cw = (area.w - 6.0) / 2.0;
+        for (i, (name, v)) in names.into_iter().enumerate() {
+            let (col, row) = ((i % 2) as f32, (i / 2) as f32);
+            let r = Rect::new(area.x + col * (cw + 6.0), y + row * ROW_H, cw, ROW_H - 3.0);
+            if v.is_some() {
+                ui.plate(r, 6.0, (STAT, i), Kind::Flat(false));
+            }
+            let t = Rect::new(r.x + 10.0, r.y, r.w - 20.0, r.h);
+            let s = v.map_or_else(String::new, |v| pretty(&grouped(&v.show(10))));
+            ui.text(&s, &st.body_r, t, TEXT);
+            // The name gives way to a long number.
+            let room = (t.w - ui.width(&s, &st.body_r) - 8.0).max(0.0);
+            ui.clip(Rect::new(t.x, t.y, room, t.h), |ui| {
+                ui.text(name, &st.small, t, MUTED);
+            });
+        }
+        y += results_h;
+        if let Some(n) = &self.note {
+            let r = Rect::new(area.x, y - 2.0, area.w, 18.0);
+            ui.text(n, &st.small_c, r, MUTED);
+        } else if let Err(e) = &self.below {
+            let r = Rect::new(area.x, y - 2.0, area.w, 18.0);
+            ui.text(e, &st.small_c, r, AMBER);
+        }
+        if pad_h > 0.0 {
+            let pad = Rect::new(area.x, area.bottom() - pad_h, area.w, pad_h);
+            self.draw_keys(ui, pad);
+        }
     }
 
     // --- The keys ---
@@ -807,6 +1123,27 @@ impl Calc {
                     d("."),
                 ],
             ),
+            Mode::Statistics => (
+                4,
+                vec![
+                    d("7"),
+                    d("8"),
+                    d("9"),
+                    back,
+                    d("4"),
+                    d("5"),
+                    d("6"),
+                    ("C", Clear, Quiet),
+                    d("1"),
+                    d("2"),
+                    d("3"),
+                    ("−", Type("−"), Digit),
+                    d("0"),
+                    d("."),
+                    ("Clear all", Act::ClearAll, Quiet),
+                    ("Add", Act::Add, Main),
+                ],
+            ),
             Mode::Dates | Mode::Graphs => (1, Vec::new()),
         }
     }
@@ -892,15 +1229,26 @@ impl Calc {
             y = self.draw_bases(ui, Rect::new(area.x, y, area.w, 0.0));
         } else {
             let mut x = area.x;
-            for (i, label) in ["MC", "MR", "M+", "M−", "MS"].into_iter().enumerate() {
+            for (i, label) in ["MC", "MR", "M+", "M−", "MS", "M"].into_iter().enumerate() {
                 let r = Rect::new(x, y, 42.0, 24.0);
-                let on = i > 1 || self.memory.is_some();
-                let kind = if on { Kind::Flat(false) } else { Kind::Off };
+                let on = (2..5).contains(&i) || !self.memory.is_empty();
+                let open =
+                    i == 5 && self.show_history && self.pane == Pane::Memory && ui.size().0 < WIDE;
+                let kind = if on { Kind::Flat(open) } else { Kind::Off };
                 let c = ui.plate(r, 6.0, (MEM, i), kind);
-                ui.text(label, &st.small_c, r, if on { MUTED } else { c });
+                let c = if on { MUTED } else { c };
+                if i == 5 {
+                    // The list of what is in memory, as Windows 10's M˅.
+                    let t = Rect::new(r.x, r.y, r.w - 12.0, r.h);
+                    ui.text(label, &st.small_c, t, c);
+                    let g = Rect::new(r.right() - 18.0, r.y + 1.0, 12.0, r.h);
+                    ui.glyph('\u{E70D}', &st.glyph_small, g, c);
+                } else {
+                    ui.text(label, &st.small_c, r, c);
+                }
                 x += 44.0;
             }
-            if let Some(m) = self.memory {
+            if let Some(m) = self.memory.first() {
                 let r = Rect::new(x, y, inner.right() - x, 24.0);
                 let m = format!("M  {}", pretty(&grouped(&m.show(10))));
                 ui.text(&m, &st.small_r, r, MUTED);
@@ -964,6 +1312,14 @@ impl Calc {
         y + 6.0
     }
 
+    /// The list the side pane shows: memory only where there is one.
+    fn pane_shown(&self) -> Pane {
+        match self.mode {
+            Mode::Standard | Mode::Scientific => self.pane,
+            _ => Pane::History,
+        }
+    }
+
     fn draw_history(&mut self, ui: &mut Ui<'_, '_>, area: Rect, over: bool) {
         let st = ui.st;
         if over {
@@ -973,17 +1329,48 @@ impl Calc {
         } else {
             ui.c.fill_round_rect(area, 10.0, Color::rgba(0, 0, 0, 0.16));
         }
-        let t = Rect::new(area.x + 14.0, area.y + 8.0, 120.0, 28.0);
-        ui.text("History", &st.strong, t, TEXT);
-        if self.history.is_empty() {
+        let shown = self.pane_shown();
+        let memory_too = matches!(self.mode, Mode::Standard | Mode::Scientific);
+        let mut x = area.x + 14.0;
+        for (i, (pane, name)) in [(Pane::History, "History"), (Pane::Memory, "Memory")]
+            .into_iter()
+            .enumerate()
+            .take(if memory_too { 2 } else { 1 })
+        {
+            let tw = ui.width(name, &st.strong);
+            let t = Rect::new(x, area.y + 8.0, tw + 2.0, 28.0);
+            let on = shown == pane;
+            if memory_too {
+                ui.hit(t.inset(-6.0, 0.0), (PANE, i));
+                if on {
+                    let line = Rect::new(t.x, t.bottom() - 2.0, tw, 2.5);
+                    ui.c.fill_round_rect(line, 1.25, ACCENT);
+                }
+            }
+            let color = if on || ui.hot((PANE, i)) { TEXT } else { MUTED };
+            ui.text(name, &st.strong, t, color);
+            x += tw + 22.0;
+        }
+        let empty = match shown {
+            Pane::History => self.history.is_empty(),
+            Pane::Memory => self.memory.is_empty(),
+        };
+        if empty {
             let r = Rect::new(area.x, area.y + 60.0, area.w, 30.0);
-            ui.text("Nothing yet", &st.body_c, r, FAINT);
+            let text = match shown {
+                Pane::History => "Nothing yet",
+                Pane::Memory => "Nothing in memory",
+            };
+            ui.text(text, &st.body_c, r, FAINT);
             return;
         }
         let r = Rect::new(area.right() - 40.0, area.y + 8.0, 30.0, 28.0);
         let c = ui.plate(r, 7.0, FORGET, Kind::Flat(false));
         ui.glyph('\u{E74D}', &st.glyph_small, r, c);
         let list = Rect::new(area.x, area.y + 42.0, area.w, area.h - 48.0);
+        if shown == Pane::Memory {
+            return self.draw_memory(ui, list);
+        }
         const H: f32 = 54.0;
         let most = (self.history.len() as f32 * H - list.h).max(0.0);
         self.history_scroll = self.history_scroll.clamp(0.0, most);
@@ -1002,6 +1389,42 @@ impl Calc {
                 let w = ui.r.measure(&app::utf16(answer), &self.fonts.number);
                 let b = Rect::new((b.right() - w - 1.0).max(b.x), b.y, b.w, b.h);
                 ui.text(answer, &self.fonts.number, b, TEXT);
+            }
+        });
+    }
+
+    /// What is in memory, the newest on top: a click recalls one, and the mouse over it
+    /// shows MC, M+ and M− for that one alone.
+    fn draw_memory(&mut self, ui: &mut Ui<'_, '_>, list: Rect) {
+        let st = ui.st;
+        const H: f32 = 58.0;
+        let most = (self.memory.len() as f32 * H - list.h).max(0.0);
+        self.history_scroll = self.history_scroll.clamp(0.0, most);
+        let mut y = list.y - self.history_scroll;
+        ui.clip(list, |ui| {
+            for (i, m) in self.memory.iter().enumerate() {
+                let r = Rect::new(list.x + 6.0, y, list.w - 12.0, H - 2.0);
+                y += H;
+                if r.bottom() < list.y || r.y > list.bottom() {
+                    continue;
+                }
+                ui.plate(r, 7.0, (MEM_ROW, i), Kind::Flat(false));
+                let s = pretty(&grouped(&m.show(16)));
+                let w = ui.r.measure(&app::utf16(&s), &self.fonts.number);
+                let b = Rect::new(r.x + 10.0, r.y + 4.0, r.w - 20.0, 26.0);
+                let b = Rect::new((b.right() - w - 1.0).max(b.x), b.y, b.w, b.h);
+                ui.text(&s, &self.fonts.number, b, TEXT);
+                let buttons = [(1, "MC"), (2, "M+"), (3, "M−")];
+                let hot = ui.hot((MEM_ROW, i))
+                    || buttons.iter().any(|(k, _)| ui.hot((MEM_DO, i * 4 + k)));
+                if hot {
+                    for (n, (k, label)) in buttons.into_iter().enumerate() {
+                        let x = r.right() - 10.0 - (3 - n) as f32 * 40.0 + 4.0;
+                        let br = Rect::new(x, r.y + 31.0, 36.0, 20.0);
+                        let c = ui.plate(br, 5.0, (MEM_DO, i * 4 + k), Kind::Flat(false));
+                        ui.text(label, &st.small_c, br, c);
+                    }
+                }
             }
         });
     }
@@ -1309,6 +1732,7 @@ impl Calc {
         match self.mode {
             Mode::Dates => None,
             Mode::Units => Some(&mut self.amount),
+            Mode::Statistics => Some(&mut self.stat),
             Mode::Graphs => self.graph.field(),
             _ => Some(&mut self.field),
         }
@@ -1329,9 +1753,10 @@ impl Calc {
             if pasted && self.fresh {
                 self.field.clear();
             }
+            let statistics = self.mode == Mode::Statistics;
             let Some(f) = self.current() else { return };
             if f.char(c, cx.win) {
-                if pasted {
+                if pasted && !statistics {
                     let t = f.text.replace(['\u{202F}', '\u{A0}', ' '], "");
                     f.set(&pretty(&t));
                     f.to_end();
@@ -1340,11 +1765,23 @@ impl Calc {
                 if self.mode.sums() {
                     self.update();
                 }
+                // Many numbers pasted at once go into the list at once.
+                if pasted && statistics {
+                    let (good, bad) = stats::numbers(&self.stat.text);
+                    if good.len() + bad.len() > 1 {
+                        let r = self.add_numbers(&good, &bad);
+                        self.told(r);
+                    }
+                }
             }
             return;
         }
         let programmer = self.mode == Mode::Programmer;
         let s: &str = match c {
+            '=' if self.mode == Mode::Statistics => {
+                let r = self.add_number();
+                return self.told(r);
+            }
             '=' if self.mode != Mode::Graphs => return self.equals(),
             '*' => "×",
             '/' => "÷",
@@ -1380,6 +1817,11 @@ impl Calc {
             if c.is_ascii_digit() || "+-*/.,()^%".contains(c) {
                 self.amount.insert(s);
             }
+        } else if self.mode == Mode::Statistics {
+            if c.is_ascii_digit() || "+-*/.,()^%eE ;".contains(c) {
+                self.stat.insert(s);
+                self.below = Ok(String::new());
+            }
         } else {
             let s = s.to_string();
             self.insert(&s);
@@ -1393,8 +1835,14 @@ impl Calc {
             return true;
         }
         match vk {
-            0x31..=0x36 if ctrl => self.set_mode(Mode::ALL[(vk - 0x31) as usize].0),
-            0x48 if ctrl => self.show_history = !self.show_history,
+            0x31..=0x37 if ctrl => self.set_mode(Mode::ALL[(vk - 0x31) as usize].0),
+            0x48 if ctrl => {
+                self.pane = Pane::History;
+                self.show_history = !self.show_history;
+            }
+            k if (k == VK_UP.0 || k == VK_DOWN.0) && cx.mods.alt && !ctrl => {
+                self.keep_on_top(cx, k == VK_UP.0);
+            }
             0x43 if ctrl => {
                 // Ctrl+C: part of the sum if that is selected, else the answer.
                 let part = self.current().is_some_and(|f| f.has_selection());
@@ -1416,6 +1864,8 @@ impl Calc {
                     self.show_history = false;
                 } else if self.mode == Mode::Units {
                     self.amount.clear();
+                } else if self.mode == Mode::Statistics {
+                    self.stat.clear();
                 } else if self.mode.sums() {
                     self.clear();
                 }
@@ -1423,6 +1873,9 @@ impl Calc {
             k if k == VK_RETURN.0 => {
                 if self.mode.sums() {
                     self.equals();
+                } else if self.mode == Mode::Statistics {
+                    let r = self.add_number();
+                    self.told(r);
                 }
             }
             k if self.mode == Mode::Dates => match k {
@@ -1490,11 +1943,65 @@ impl Calc {
                 match (self.mode, act) {
                     (Mode::Units, Act::Type(s)) => self.amount.insert(s),
                     (Mode::Units, Act::Clear) => self.amount.clear(),
+                    (Mode::Statistics, a) => {
+                        let r = self.stat_act(a);
+                        self.told(r);
+                    }
                     _ => self.act(act),
                 }
             }
-            HISTORY => self.show_history = !self.show_history,
-            FORGET => self.history.clear(),
+            STAT_ADD => {
+                let r = self.add_number();
+                self.told(r);
+            }
+            (STAT_GONE, i) if i < self.stats.len() => {
+                self.stats.remove(i);
+            }
+            (STAT_ROW, i) => {
+                if let Some(v) = self.stats.get(i)
+                    && cx.copy(&v.show(16))
+                {
+                    self.say(cx, "Copied");
+                }
+            }
+            (STAT, i) => {
+                let v = stats::summary(&self.stats).and_then(|s| s.lines().get(i)?.1);
+                if let Some(v) = v
+                    && cx.copy(&v.show(16))
+                {
+                    self.say(cx, "Copied");
+                }
+            }
+            ON_TOP => self.keep_on_top(cx, !self.on_top),
+            HISTORY => {
+                self.pane = Pane::History;
+                self.show_history = !self.show_history;
+            }
+            FORGET => match self.pane_shown() {
+                Pane::History => self.history.clear(),
+                Pane::Memory => self.memory.clear(),
+            },
+            (PANE, i) => {
+                self.pane = if i == 0 { Pane::History } else { Pane::Memory };
+                self.history_scroll = 0.0;
+            }
+            (MEM, 5) => {
+                // Opens the memory list, or closes it.
+                if self.pane == Pane::Memory {
+                    self.show_history = !self.show_history;
+                } else {
+                    self.show_history = true;
+                }
+                self.pane = Pane::Memory;
+                self.history_scroll = 0.0;
+            }
+            (MEM_ROW, i) => {
+                self.memory_item(i, 0);
+                if cx.size.0 < WIDE {
+                    self.show_history = false;
+                }
+            }
+            (MEM_DO, n) => self.memory_item(n / 4, n % 4),
             (PAST, usize::MAX) => {}
             (PAST, i) => {
                 if let Some((sum, answer)) = self.history.get(i).cloned() {
@@ -1589,17 +2096,23 @@ impl App for Calc {
         ui.text(name, &self.fonts.title, t, TEXT);
 
         let wide = w >= WIDE && self.mode.sums();
+        let mut x = w - crow_ui::caption::WIDTH - 40.0;
         if self.mode.sums() && !wide {
-            let x = w - crow_ui::caption::WIDTH - 40.0;
             let b = Rect::new(x, 5.0, 34.0, TITLE_H - 10.0);
-            ui.icon(b, '\u{E81C}', HISTORY, Kind::Flat(self.show_history));
+            let on = self.show_history && self.pane_shown() == Pane::History;
+            ui.icon(b, '\u{E81C}', HISTORY, Kind::Flat(on));
+            x -= 38.0;
         }
+        // Keep on top (Alt+Up, and Alt+Down no more, as Windows' keys are).
+        let b = Rect::new(x, 5.0, 34.0, TITLE_H - 10.0);
+        ui.icon(b, '\u{E718}', ON_TOP, Kind::Flat(self.on_top));
         let side = if wide { HISTORY_W + M } else { 0.0 };
         let area = Rect::new(M, TITLE_H + 4.0, w - 2.0 * M - side, h - TITLE_H - 4.0 - M);
         match self.mode {
             Mode::Dates => self.draw_dates(ui, area),
             Mode::Units => self.draw_units(ui, area),
             Mode::Graphs => self.graph.draw(ui, area),
+            Mode::Statistics => self.draw_stats(ui, area),
             _ => self.draw_sums(ui, area),
         }
         if wide {
@@ -1644,12 +2157,14 @@ impl App for Calc {
                         mode,
                         field,
                         amount,
+                        stat,
                         fonts,
                         input,
                         ..
                     } = self;
                     let (f, i) = match mode {
                         Mode::Units => (amount, 0),
+                        Mode::Statistics => (stat, 2),
                         _ => (field, *input),
                     };
                     f.press_in(x, clicks, cx, &fonts.big[i]);
@@ -1699,16 +2214,45 @@ impl App for Calc {
                 Some((SEG, i)) => self.go_to_seg(i),
                 _ => return false,
             },
+            // A line of the history, or of memory: copy it, or take it away (Windows 10's menu).
+            Ev::Down {
+                x,
+                y,
+                id: Some((list @ (PAST | MEM_ROW), i)),
+                button: Button::Right,
+                ..
+            } if i != usize::MAX => {
+                let pane = if list == PAST {
+                    Pane::History
+                } else {
+                    Pane::Memory
+                };
+                self.menu_for = Some((pane, i));
+                let item = |k: usize, glyph: char, label: &str| Entry::Item {
+                    id: PICK_ITEM + k,
+                    glyph,
+                    label: label.into(),
+                    danger: false,
+                };
+                let mut v = vec![item(0, '\u{E8C8}', "Copy")];
+                if pane == Pane::History {
+                    v.push(item(1, '\u{E8C8}', "Copy with the sum"));
+                }
+                v.push(item(2, '\u{E74D}', "Delete"));
+                cx.menu(v, (x, y));
+            }
             Ev::Down { .. } => return false,
             Ev::Move { x, .. } if self.mode != Mode::Graphs => {
                 let Calc {
                     mode,
                     field,
                     amount,
+                    stat,
                     ..
                 } = self;
                 let f = match mode {
                     Mode::Units => amount,
+                    Mode::Statistics => stat,
                     _ => field,
                 };
                 return f.moved(x, cx);
@@ -1716,6 +2260,7 @@ impl App for Calc {
             Ev::Up { .. } | Ev::Leave => {
                 self.field.release();
                 self.amount.release();
+                self.stat.release();
                 return false;
             }
             Ev::Click(id) => self.click(id, cx),
@@ -1724,18 +2269,25 @@ impl App for Calc {
                     self.turn_seg(i, notches.signum() as i32);
                 } else if self.mode == Mode::Units {
                     self.rows_scroll -= crow_win32::wheel::by(notches, 60.0, cx.size.1 - 200.0);
+                } else if self.mode == Mode::Statistics {
+                    self.stat_scroll -= crow_win32::wheel::by(notches, 84.0, cx.size.1 - 400.0);
                 } else if x > cx.size.0 - HISTORY_W || self.show_history {
                     self.history_scroll -= crow_win32::wheel::by(notches, 60.0, cx.size.1 - 200.0);
                 }
             }
             Ev::Picked(i) => match i {
+                _ if i >= PICK_ITEM => {
+                    if let Some(said) = self.item_picked(i - PICK_ITEM, cx) {
+                        self.say(cx, said);
+                    }
+                }
                 _ if i >= PICK_UNIT => self.unit = i - PICK_UNIT,
                 _ if i >= PICK_KIND => {
                     self.kind = i - PICK_KIND;
                     self.unit = 0;
                     self.rows_scroll = 0.0;
                 }
-                _ => self.set_mode(Mode::ALL[(i - PICK_MODE).min(5)].0),
+                _ => self.set_mode(Mode::ALL[(i - PICK_MODE).min(Mode::ALL.len() - 1)].0),
             },
             Ev::Key(vk) => return self.key(vk, cx),
             Ev::Char(c) => self.char(c, cx),
@@ -1779,10 +2331,17 @@ fn snapshot(out: &str, c: &mut Calc, r: &Renderer, args: &[String]) -> crow_win3
             if let Some(m) = Mode::by_name(a) {
                 d.app.set_mode(m);
                 let _ = d.draw();
-            } else if a == "+" && d.app.mode == Mode::Graphs {
+            } else if a == "+" && matches!(d.app.mode, Mode::Graphs | Mode::Statistics) {
                 d.tell(Ev::Key(VK_RETURN.0));
             } else if a == "hex" {
                 d.app.set_base(16);
+            } else if let Some(k) = ["MC", "MR", "M+", "M-", "MS"].iter().position(|m| m == a) {
+                d.app.memory(['C', 'R', '+', '-', 'S'][k]);
+            } else if a == "ontop" {
+                d.app.on_top = true;
+            } else if a == "memory" {
+                d.app.pane = Pane::Memory;
+                d.app.show_history = true;
             } else {
                 d.type_text(a);
             }
@@ -1937,7 +2496,7 @@ mod tests {
         assert_eq!(c.field.text, "−(2+3)");
         c.memory('S');
         c.memory('+');
-        assert_eq!(c.memory.unwrap().show(16), "-10");
+        assert_eq!(c.memory[0].show(16), "-10");
         c.clear();
         type_in(&mut c, "1/0=");
         assert_eq!(c.below, Err("Can't divide by zero"));
@@ -1949,7 +2508,117 @@ mod tests {
         assert_eq!(c.below, Err("Too large"));
         c.memory('-');
         c.memory('-');
-        assert_eq!(c.memory.unwrap().show(16), "-1e+308");
+        assert_eq!(c.memory[0].show(16), "-1e+308");
+    }
+
+    #[test]
+    fn statistics() {
+        let mut c = calc();
+        c.set_mode(Mode::Statistics);
+        for n in ["2", "4", "4", "4", "5", "5", "7", "2×4.5"] {
+            c.stat.insert(n);
+            assert_eq!(c.add_number(), Ok(()));
+        }
+        assert!(c.stat.text.is_empty());
+        assert_eq!(c.stats.last().unwrap().show(16), "9");
+        let s = stats::summary(&c.stats).unwrap();
+        assert_eq!(
+            (s.mean.show(16), s.deviation.unwrap().show(16)),
+            ("5".into(), "2".into())
+        );
+        assert!(c.answer().starts_with("Count n\t8\r\nSum Σx\t40\r\n"));
+        // What is not finished stays; many at once go in, what is no number stays.
+        c.stat.insert("3+");
+        assert_eq!(c.add_number(), Err("Something is missing"));
+        assert_eq!(c.stat.text, "3+");
+        c.stat.set("1 2,5 x");
+        assert_eq!(c.add_number(), Err("Not all of it was a number"));
+        assert_eq!((c.stats.len(), c.stat.text.as_str()), (10, "x"));
+        // Kept and back; the keys on the screen.
+        let mut d = calc();
+        d.load(&c.to_text());
+        assert_eq!(d.stats.len(), 10);
+        assert_eq!(d.stats[9].show(16), "2.5");
+        assert_eq!(c.stat_act(Act::ClearAll), Ok(()));
+        assert!(c.stats.is_empty());
+        assert_eq!(Mode::by_name("statistics"), Some(Mode::Statistics));
+    }
+
+    #[test]
+    fn lines_have_a_menu() {
+        let _com = crow_win32::com::init_sta(); // the picture is written by WIC
+        let mut c = calc();
+        type_in(&mut c, "1+1=");
+        type_in(&mut c, "2*3=");
+        c.memory('S');
+        let r = Renderer::new().unwrap();
+        let out = std::env::temp_dir().join(format!("crow-calc-menu-{}.png", std::process::id()));
+        app::snapshot(out.to_str().unwrap(), SIZE, &r, &mut c, |d| {
+            let down = |id| Ev::Down {
+                x: 10.0,
+                y: 10.0,
+                id: Some(id),
+                button: Button::Right,
+                clicks: 1,
+            };
+            let (_, menu) = d.tell_asking(down((PAST, 0)));
+            assert_eq!(menu.map(|m| m.len()), Some(3));
+            d.tell(Ev::Picked(PICK_ITEM + 2));
+            let (_, menu) = d.tell_asking(down((MEM_ROW, 0)));
+            assert_eq!(menu.map(|m| m.len()), Some(2));
+            d.tell(Ev::Picked(PICK_ITEM + 2));
+            // The overlay itself has none.
+            let (_, menu) = d.tell_asking(down((PAST, usize::MAX)));
+            assert!(menu.is_none());
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(c.history, [("2×3".into(), "6".into())]);
+        assert!(c.memory.is_empty());
+    }
+
+    #[test]
+    fn memory_is_a_list() {
+        let mut c = calc();
+        // M+ with nothing in memory keeps a new number, as MS does.
+        type_in(&mut c, "4=");
+        c.memory('+');
+        type_in(&mut c, "1/3=");
+        c.memory('S');
+        type_in(&mut c, "2=");
+        c.memory('S');
+        let shown = |c: &Calc| c.memory.iter().map(|m| m.show(16)).collect::<Vec<_>>();
+        assert_eq!(shown(&c), ["2", "0.3333333333333333", "4"]);
+        // M+ and M− change the newest; MR recalls it.
+        type_in(&mut c, "3=");
+        c.memory('+');
+        assert_eq!(shown(&c)[0], "5");
+        c.memory('R');
+        assert_eq!(c.field.text, "5");
+        // One of them alone: the third is added to three times and is one.
+        c.clear();
+        type_in(&mut c, "1/3=");
+        c.memory_item(1, 2);
+        c.memory_item(1, 2);
+        assert_eq!(shown(&c)[1], "1");
+        c.memory_item(1, 3);
+        c.memory_item(2, 1);
+        assert_eq!(shown(&c), ["5", "0.6666666666666667"]);
+        c.clear();
+        c.memory_item(1, 0);
+        assert_eq!(c.field.text, "0.6666666666666667");
+        // Kept and back, exactly.
+        let mut d = calc();
+        d.load(&c.to_text());
+        assert_eq!(shown(&d), shown(&c));
+        d.memory[1] = d.memory[1].mul(Num::int(3));
+        assert_eq!(d.memory[1].show(16), "2");
+        c.memory('C');
+        assert!(c.memory.is_empty());
+        for _ in 0..MEMORY + 5 {
+            c.memory('S');
+        }
+        assert_eq!(c.memory.len(), MEMORY);
     }
 
     #[test]

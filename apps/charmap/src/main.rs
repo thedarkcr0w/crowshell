@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! crowshell-charmap
-//! crowshell-charmap --snapshot out.png [search | --fonts]
+//! crowshell-charmap --snapshot out.png [search | --fonts]   # CROWSHELL_SNAPSHOT_FONT=Wingdings
 //! crowshell-charmap font.ttf                     # a font's file: how it looks, and Install
 //! crowshell-charmap --snapshot out.png font.ttf [chars]
 //! ```
@@ -126,8 +126,9 @@ struct Window {
     note: Option<String>,
     /// What is typed into the window behind, and which one that is.
     insert: Option<(Hwnd, String)>,
-    /// The font in the grid and in the preview.
-    cell: Option<(String, TextStyle, TextStyle)>,
+    /// The font in the grid, in the preview, and in the line of what was collected (as
+    /// charmap.exe's "Characters to copy" is in the font chosen).
+    cell: Option<(String, TextStyle, TextStyle, TextStyle)>,
     // From the last frame:
     columns: usize,
     grid: Rect,
@@ -442,7 +443,7 @@ impl Window {
             let r = Rect::new(area.x, area.y + 60.0, area.w, 30.0);
             return ui.text(text, &st.body_c, r, FAINT);
         }
-        let Some((_, font, _)) = &self.cell else {
+        let Some((_, font, ..)) = &self.cell else {
             return;
         };
         let columns = self.columns;
@@ -484,7 +485,7 @@ impl Window {
         let w = PANE - 20.0;
         let card = Rect::new(x, top, w, 168.0);
         ui.c.fill_round_rect(card, 14.0, Color::rgba(0, 0, 0, 0.22));
-        if let Some((_, _, big)) = &self.cell {
+        if let Some((_, _, big, _)) = &self.cell {
             let mut b = [0u16; 2];
             let t = c.encode_utf16(&mut b);
             ui.clip(card, |ui| ui.c.text(t, big, card, TEXT));
@@ -602,11 +603,12 @@ impl App for Window {
                 &self.kept.font
             };
             let make = |size| ui.r.text_style(family, size, WEIGHT_NORMAL, Align::Center);
+            let line = ui.r.text_style(family, 16.0, WEIGHT_NORMAL, Align::Leading);
             self.cell = make(22.0)
                 .and_then(|s| s.untrimmed())
-                .and_then(|a| Ok((a, make(88.0)?.untrimmed()?)))
+                .and_then(|a| Ok((a, make(88.0)?.untrimmed()?, line?)))
                 .ok()
-                .map(|(a, b)| (self.kept.font.clone(), a, b));
+                .map(|(a, b, c)| (self.kept.font.clone(), a, b, c));
         }
         let t = Rect::new(18.0, 4.0, 180.0, 36.0);
         ui.text("Character map", &st.heading, t, TEXT);
@@ -644,7 +646,12 @@ impl App for Window {
         let field = Rect::new(SIDE + 8.0, y, (w - SIDE - 300.0).max(60.0), 36.0);
         let focused = self.focus == Focus::Text && self.chooser.is_none();
         let hint = "Double-click characters to collect them here";
-        self.text.draw(ui, field, TEXT_FIELD, focused, hint);
+        match &self.cell {
+            Some((.., line)) => self
+                .text
+                .draw_in(ui, field, TEXT_FIELD, focused, hint, line),
+            None => self.text.draw(ui, field, TEXT_FIELD, focused, hint),
+        }
         let kind = |k| {
             if self.text.text.is_empty() {
                 Kind::Off
@@ -759,7 +766,10 @@ impl App for Window {
                 }
                 TEXT_FIELD => {
                     self.focus = Focus::Text;
-                    self.text.press(x, clicks, cx);
+                    match &self.cell {
+                        Some((.., line)) => self.text.press_in(x, clicks, cx, line),
+                        None => self.text.press(x, clicks, cx),
+                    }
                 }
                 FONT_FIELD => {
                     if let Some(c) = &mut self.chooser {
@@ -788,9 +798,11 @@ impl App for Window {
                     return true;
                 }
                 let chooser = self.chooser.as_mut().map(|c| c.field.moved(x, cx));
-                return self.find.moved(x, cx)
-                    || self.text.moved(x, cx)
-                    || chooser.unwrap_or(false);
+                let text = match &self.cell {
+                    Some((.., line)) => self.text.moved_in(x, cx, line),
+                    None => self.text.moved(x, cx),
+                };
+                return self.find.moved(x, cx) || text || chooser.unwrap_or(false);
             }
             Ev::Up { .. } | Ev::Leave => {
                 self.bar = None;
@@ -996,6 +1008,12 @@ fn main() -> ExitCode {
             let mut a = Window::new(&r, Kept::default());
             a.kept.favorites = vec!['\u{20AC}'];
             a.text = Field::with("\u{2192}\u{20AC}\u{00BD}");
+            // Another font, and what was collected of it.
+            if let Ok(font) = std::env::var("CROWSHELL_SNAPSHOT_FONT") {
+                a.set_font(&r, font);
+                let some: String = a.all.iter().skip(30).take(8).collect();
+                a.text = Field::with(&some);
+            }
             a.text.to_end();
             let what = args.join(" ");
             return app::snapshot(&out, SIZE, &r, &mut a, |d| match what.as_str() {
