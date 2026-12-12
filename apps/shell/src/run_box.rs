@@ -76,15 +76,67 @@ fn history_file() -> Option<PathBuf> {
     )
 }
 
+/// Ours, then what was run in Windows' own Run box and is not in ours.
 fn load_history() -> Vec<String> {
     let text = history_file().and_then(|f| std::fs::read_to_string(f).ok());
-    text.unwrap_or_default()
+    let mut v: Vec<String> = text
+        .unwrap_or_default()
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .take(KEPT)
         .map(String::from)
-        .collect()
+        .collect();
+    for w in windows_history() {
+        if !v.iter().any(|h| h.eq_ignore_ascii_case(&w)) {
+            v.push(w);
+        }
+    }
+    v.truncate(KEPT);
+    v
+}
+
+/// Where Explorer keeps what was typed in its Run box.
+const RUN_MRU: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU";
+
+/// What was run in Windows' own Run box, newest first, so that what was typed there for years
+/// is there in this one too. Only read: Windows' list stays as it is.
+fn windows_history() -> Vec<String> {
+    use crow_win32::registry::{self, Key, Root};
+    let Ok(values) = registry::values(&Key::new(Root::CurrentUser, RUN_MRU)) else {
+        return Vec::new();
+    };
+    let pairs: Vec<(String, String)> = values
+        .into_iter()
+        .filter_map(|v| Some((v.name.clone(), v.texts().into_iter().next()?)))
+        .collect();
+    from_mru(&pairs)
+}
+
+/// The commands of a `RunMRU` key's values: `MRUList` gives the order by their names ("dba"),
+/// each ends in `\1`.
+fn from_mru(values: &[(String, String)]) -> Vec<String> {
+    let Some((_, order)) = values
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("MRUList"))
+    else {
+        return Vec::new();
+    };
+    let mut v: Vec<String> = Vec::new();
+    for c in order.chars() {
+        let Some((_, text)) = values
+            .iter()
+            .find(|(n, _)| n.len() == c.len_utf8() && n.starts_with(c))
+        else {
+            continue;
+        };
+        let text = text.strip_suffix("\\1").unwrap_or(text).trim();
+        if !text.is_empty() && !v.iter().any(|h| h.eq_ignore_ascii_case(text)) {
+            v.push(text.to_string());
+        }
+    }
+    v.truncate(KEPT);
+    v
 }
 
 /// `text` becomes the newest line of the history.
@@ -703,6 +755,31 @@ mod tests {
         // What is typed in full is not suggested again.
         assert_eq!(suggest("cmd", &h, &p), ["cmd"]);
         assert!(suggest("zzz", &h, &p).is_empty());
+    }
+
+    #[test]
+    fn windows_run_box_is_read_in_its_order() {
+        let v = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect();
+            from_mru(&pairs)
+        };
+        let mru = [
+            ("a", "notepad\\1"),
+            ("b", "cmd /k dir\\1"),
+            ("c", "  \\1"),
+            ("d", "NOTEPAD\\1"),
+            ("MRUList", "dbcaz"),
+        ];
+        // Newest first, the empty one and a letter with no value left out, once each.
+        assert_eq!(v(&mru), ["NOTEPAD", "cmd /k dir"]);
+        // No order: nothing, rather than a guess.
+        assert!(v(&[("a", "notepad\\1")]).is_empty());
+        assert!(v(&[]).is_empty());
+        // Without the ending Windows writes, as it is.
+        assert_eq!(v(&[("a", "calc"), ("MRUList", "a")]), ["calc"]);
     }
 
     #[test]
