@@ -1,12 +1,12 @@
 //! The shell's own context menu for files and folders: every command Explorer's right-click
 //! menu has, including the ones apps add (7-Zip, "Open with Code", Git, antivirus scans).
 //!
-//! [`items`] asks the items' context menu handler (`IContextMenu`, as Explorer gets it) to fill
-//! a menu that is never shown, and reads its commands (submenus flattened as
-//! "Parent: Item"). [`invoke`] builds the same menu again and runs the chosen command by its
-//! id. Nothing here shows a menu or runs a modal loop of ours, but handlers run their own
-//! code (some open dialogs), so call both on a worker thread with a COM apartment, never in a
-//! window handler. The two calls must get the same paths for the ids to match.
+//! [`tree`] asks the items' context menu handler (`IContextMenu`, as Explorer gets it) to fill
+//! a menu that is never shown, and reads its commands, submenus and pictures. [`invoke_tree`]
+//! builds the same menu again and runs the chosen command, only where the id still has the
+//! labels and verb that were shown ([`Picked`]). Nothing here shows a menu or runs a modal loop
+//! of ours, but handlers run their own code (some open dialogs), so call both on a worker
+//! thread with a COM apartment, never in a window handler.
 //!
 //! Microsoft Learn:
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-icontextmenu-querycontextmenu>
@@ -48,17 +48,6 @@ pub struct Node {
 /// The first command id handed to the handler; ids run up from here.
 const FIRST: u32 = 1;
 const LAST: u32 = 0x7FFF;
-/// At most this many commands are read (a menu taller than the screen helps nobody).
-const MAX_ITEMS: usize = 40;
-
-/// One command of the shell menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Item {
-    /// Pass to [`invoke`].
-    pub id: u32,
-    pub label: String,
-}
-
 /// A menu label without its access-key ampersands and keyboard hint ("&Open\tEnter" is
 /// "Open"; "&&" stays one "&"). Pure; unit tested.
 pub fn clean_label(raw: &str) -> String {
@@ -187,101 +176,6 @@ fn verb_of(menu: &IContextMenu, id: u32) -> String {
     String::from_utf16_lossy(&verb[..end])
 }
 
-/// Reads one menu level into `out`, submenus as "Parent: Item". Only one level of
-/// submenus is flattened: deeper ones (7-Zip's checksum list) would bury the useful commands.
-fn read_menu(
-    menu: &IContextMenu,
-    folders: bool,
-    menu2: Option<&IContextMenu2>,
-    hmenu: HMENU,
-    prefix: &str,
-    out: &mut Vec<Item>,
-    depth: u32,
-) {
-    // SAFETY: `hmenu` is a live menu filled by the handler; each item's text is read into a
-    // buffer whose length is passed with it.
-    let n = unsafe { GetMenuItemCount(Some(hmenu)) };
-    for i in 0..n.max(0) as u32 {
-        if out.len() >= MAX_ITEMS {
-            return;
-        }
-        let mut buf = [0u16; 260];
-        let mut mii = MENUITEMINFOW {
-            cbSize: size_of::<MENUITEMINFOW>() as u32,
-            fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU,
-            dwTypeData: PWSTR(buf.as_mut_ptr()),
-            cch: buf.len() as u32,
-            ..Default::default()
-        };
-        // SAFETY: as above.
-        if unsafe { GetMenuItemInfoW(hmenu, i, true, &mut mii) }.is_err() {
-            continue;
-        }
-        if mii.fType.0 & (MFT_SEPARATOR.0 | MFT_OWNERDRAW.0) != 0
-            || mii.fState.0 & MFS_DISABLED.0 != 0
-        {
-            continue;
-        }
-        let n = (mii.cch as usize).min(buf.len());
-        let label = clean_label(&String::from_utf16_lossy(&buf[..n]));
-        if label.is_empty() {
-            continue;
-        }
-        let full = if prefix.is_empty() {
-            label
-        } else {
-            format!("{prefix}: {label}")
-        };
-        if !mii.hSubMenu.is_invalid() {
-            if depth >= 1 {
-                continue;
-            }
-            // Some handlers fill a submenu only when it is about to open.
-            if let Some(m2) = menu2 {
-                // SAFETY: the documented message for a submenu about to open; the menu stays
-                // valid for the call.
-                let _ = unsafe {
-                    m2.HandleMenuMsg(
-                        WM_INITMENUPOPUP,
-                        WPARAM(mii.hSubMenu.0 as usize),
-                        LPARAM(i as isize),
-                    )
-                };
-            }
-            read_menu(menu, folders, menu2, mii.hSubMenu, &full, out, depth + 1);
-        } else if (FIRST..=LAST).contains(&mii.wID) {
-            // Those would start Explorer.
-            if folders && EXPLORERS.contains(&verb_of(menu, mii.wID).as_str()) {
-                continue;
-            }
-            out.push(Item {
-                id: mii.wID,
-                label: full,
-            });
-        }
-    }
-}
-
-/// The shell menu's commands for `paths` (files or folders in one folder).
-pub fn items(paths: &[std::path::PathBuf]) -> crate::Result<Vec<Item>> {
-    let built = build(paths)?;
-    let menu2: Option<IContextMenu2> = built.menu.cast().ok();
-    let mut out = Vec::new();
-    let folders = paths
-        .iter()
-        .any(|p| p.is_dir() || crate::shell::opens_in_files(&p.to_string_lossy()));
-    read_menu(
-        &built.menu,
-        folders,
-        menu2.as_ref(),
-        built.hmenu,
-        "",
-        &mut out,
-        0,
-    );
-    Ok(out)
-}
-
 /// The menu Explorer gets for a right-click on the desktop itself, with what apps add to it
 /// (NVIDIA Control Panel), submenus and pictures included.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellfolder-createviewobject>
@@ -300,7 +194,7 @@ pub fn background() -> crate::Result<Vec<Node>> {
 
 /// What the shell's menu for files or folders (in one folder) has, as Explorer shows it:
 /// submenus and pictures included, Explorer's own commands for folders left out. Like
-/// [`items`], on a worker thread with a COM apartment.
+/// On a worker thread with a COM apartment.
 pub fn tree(paths: &[std::path::PathBuf]) -> crate::Result<Vec<Node>> {
     let built = build(paths)?;
     let menu2: Option<IContextMenu2> = built.menu.cast().ok();
@@ -777,30 +671,6 @@ fn registry_icon(value: &str) -> Option<crate::shell::Bgra> {
     crate::files::icon(file, 16)
 }
 
-/// Runs command `id` (from [`items`] for the same paths). Handlers may show their own
-/// windows, owned by `owner`.
-pub fn invoke(
-    owner: Option<crate::Hwnd>,
-    paths: &[std::path::PathBuf],
-    id: u32,
-) -> crate::Result<()> {
-    let built = build(paths)?;
-    if let Some(m2) = built.menu.cast::<IContextMenu2>().ok().as_ref() {
-        // Let handlers that fill submenus lazily do so, so the ids exist again.
-        let mut ignored = Vec::new();
-        read_menu(
-            &built.menu,
-            false,
-            Some(m2),
-            built.hmenu,
-            "",
-            &mut ignored,
-            0,
-        );
-    }
-    run(&built, owner, id)
-}
-
 fn run(built: &Built, owner: Option<crate::Hwnd>, id: u32) -> crate::Result<()> {
     let info = CMINVOKECOMMANDINFO {
         cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
@@ -956,16 +826,5 @@ mod tests {
         let v = super::background().unwrap();
         println!("{:?}", t.elapsed());
         show(&v, 0);
-    }
-
-    /// Reads the shell menu of a real folder (machine dependent; shows nothing, runs nothing).
-    #[test]
-    #[ignore]
-    fn reads_a_shell_menu() {
-        let _com = crate::com::init_sta().unwrap();
-        let p = std::env::temp_dir();
-        for it in super::items(&[p]).unwrap() {
-            println!("{:>4}  {}", it.id, it.label);
-        }
     }
 }
