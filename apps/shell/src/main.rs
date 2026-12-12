@@ -660,7 +660,7 @@ struct App {
     /// Drives and phones that are in, and what is done about new ones.
     plugged: plugged::Plugged,
     /// What the banner of something that did not open offers in its place.
-    offered: Option<String>,
+    offered: Offers,
     /// The keys of shortcuts.
     shortcut_keys: shortcut_keys::Keys,
     /// The hour the drives' space was looked at last.
@@ -827,7 +827,7 @@ impl App {
             own_work: Vec::new(),
             banner: None,
             plugged: Default::default(),
-            offered: None,
+            offered: Offers::default(),
             shortcut_keys: Default::default(),
             space_hour: None,
             batteries: Default::default(),
@@ -4997,8 +4997,7 @@ impl WindowHandler for App {
             }
             NOT_OPENED => {
                 if let Some((text, offer)) = FAILURE.lock().ok().and_then(|mut f| f.take()) {
-                    let icon = if offer.is_some() { OFFERED } else { 0 };
-                    self.offered = offer;
+                    let icon = self.offered.offer(offer);
                     self.show_banner(banner::Balloon {
                         icon,
                         app: "CrowShell".into(),
@@ -5046,8 +5045,8 @@ impl WindowHandler for App {
                 self.plug_news(win);
                 Some(0)
             }
-            banner::BALLOON_GONE if m.wparam as u64 == OFFERED => {
-                if let Some(t) = self.offered.take().filter(|_| m.lparam != 0)
+            banner::BALLOON_GONE if Offers::is_one(m.wparam as u64) => {
+                if let Some(t) = self.offered.gone(m.wparam as u64, m.lparam != 0)
                     && let Err(e) = open_companion_args(&t, "")
                 {
                     failed(&t, &e);
@@ -6620,6 +6619,46 @@ static FAILURE: std::sync::Mutex<Option<(String, Option<String>)>> = std::sync::
 /// The "icon" of that banner when a click on it opens what is offered: no tray icon has it.
 const OFFERED: u64 = 1 << 59;
 
+/// What banners of things that did not open offer in their place. Each such banner has an icon
+/// of its own: when the next comes, the banner tells that the one before went (not clicked),
+/// and that takes nothing of what the next offers.
+#[derive(Default)]
+struct Offers {
+    /// How many were offered (counted in the icons), and what the last one offers.
+    n: u64,
+    now: Option<(u64, String)>,
+}
+
+/// Where the count is in the icon: above the 32 bits that the banner's note is known by.
+const OFFER_COUNT: u64 = 0xFFFF << 32;
+
+impl Offers {
+    /// A banner offers `what` (or nothing): the icon it is shown with.
+    fn offer(&mut self, what: Option<String>) -> u64 {
+        let Some(what) = what else {
+            self.now = None;
+            return 0;
+        };
+        self.n = (self.n + 1) & 0xFFFF;
+        let icon = OFFERED | self.n << 32;
+        self.now = Some((icon, what));
+        icon
+    }
+
+    /// Whether a banner of this icon is one of these.
+    fn is_one(icon: u64) -> bool {
+        icon & !OFFER_COUNT == OFFERED
+    }
+
+    /// The banner of `icon` went, `clicked` or not: what is to be opened.
+    fn gone(&mut self, icon: u64, clicked: bool) -> Option<String> {
+        if self.now.as_ref().is_none_or(|(i, _)| *i != icon) {
+            return None; // one before, whose offer is gone already
+        }
+        self.now.take().map(|(_, t)| t).filter(|_| clicked)
+    }
+}
+
 /// Says in a banner that `what` (a program, file or address) could not be opened.
 pub(crate) fn failed(what: &str, e: &crow_win32::Error) {
     eprintln!("could not open {what}: {e}");
@@ -7012,6 +7051,28 @@ fn snapshot_tray(path: &str) -> crow_win32::Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    /// Two things that did not open, one after the other: the first banner goes when the second
+    /// comes (the banner says so, not clicked), and a click on the second opens what it offers.
+    #[test]
+    fn the_next_banner_keeps_what_it_offers() {
+        use super::Offers;
+        let mut o = Offers::default();
+        let first = o.offer(Some("crowshell-player.exe".into()));
+        let second = o.offer(Some("crowshell-settings.exe sound".into()));
+        assert!(Offers::is_one(first) && Offers::is_one(second));
+        assert_eq!(o.gone(first, false), None);
+        assert_eq!(
+            o.gone(second, true).as_deref(),
+            Some("crowshell-settings.exe sound")
+        );
+        // Once only, and nothing for a banner that offered nothing.
+        assert_eq!(o.gone(second, true), None);
+        let third = o.offer(Some("crowshell-photos.exe".into()));
+        assert_eq!(o.offer(None), 0);
+        assert_eq!(o.gone(third, true), None);
+        assert!(!Offers::is_one(0) && !Offers::is_one(1 << 60));
+    }
+
     #[test]
     fn what_did_not_open_is_said_with_what_crowshell_has() {
         use super::not_opened;
