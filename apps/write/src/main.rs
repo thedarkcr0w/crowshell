@@ -1469,8 +1469,15 @@ impl Write {
             (PAPER, Button::Right) => {
                 let at = self.page.at(&self.doc, x, y);
                 let (a, b) = self.doc.selection();
-                if !(a <= at && at < b) {
-                    self.doc.go(at, false);
+                match self.page.picture_at(&self.doc, x, y) {
+                    // The picture's menu is for it.
+                    Some(p) if !(a <= p && p < b) => {
+                        self.doc.go(p, false);
+                        self.doc.go(self.doc.right(p), true);
+                    }
+                    Some(_) => {}
+                    None if !(a <= at && at < b) => self.doc.go(at, false),
+                    None => {}
                 }
                 self.edit_menu(cx, (x, y));
             }
@@ -2441,6 +2448,17 @@ mod tests {
             assert_eq!(all(d), "ab");
             ctrl(d, b'Z'.into());
             assert_eq!(d.app.doc.pictures().count(), 1);
+            // A right click on its right half selects it, for its menu.
+            d.tell(Ev::Key(VK_END.0));
+            let _ = d.draw();
+            d.tell(Ev::Down {
+                x: b.x + 150.0,
+                y: b.y + 50.0,
+                id: Some(PAPER),
+                button: Button::Right,
+                clicks: 1,
+            });
+            assert_eq!(d.app.doc.picture_selected().map(|s| s.0), Some(at));
         });
     }
 
