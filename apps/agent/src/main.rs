@@ -152,6 +152,8 @@ struct Helper {
     dragging: bool,
     /// The item a menu is for; the conversations it lists.
     about: Option<usize>,
+    /// The part of the newest message that is seen: where the menu key opens its menu.
+    newest_at: Option<Rect>,
     listed: Vec<PathBuf>,
     clearing: bool,
     words: (Sender<Word>, Receiver<Word>),
@@ -180,6 +182,7 @@ impl Helper {
             tall: (0.0, 0.0),
             dragging: false,
             about: None,
+            newest_at: None,
             listed: Vec::new(),
             clearing: false,
             words: channel(),
@@ -639,6 +642,12 @@ impl Helper {
         let mut y = view.y + 10.0 - self.scroll;
         let st = ui.st;
         let (items, busy, dots) = (&self.items, &self.busy, self.dots);
+        let mut newest = None;
+        let mut text = |r: Rect| {
+            if r.bottom() > view.y && r.y < view.bottom() {
+                newest = Some(app::intersect(r, view));
+            }
+        };
         ui.clip(view, |ui| {
             for (i, item) in items.iter().enumerate() {
                 let top = y;
@@ -649,11 +658,13 @@ impl Helper {
                         ui.c.fill_round_rect(b, 14.0, ACCENT.with_alpha(0.32));
                         t.draw(ui, looks, b.x + 14.0, b.y + 8.0, view);
                         ui.hit(b, (TEXT_AT, i));
+                        text(b);
                         y += t.height + 18.0 + 14.0;
                     }
                     Item::Helper(_, Some(t)) => {
                         t.draw(ui, looks, x, y, view);
                         ui.hit(Rect::new(x, y, w, t.height), (TEXT_AT, i));
+                        text(Rect::new(x, y, w, t.height));
                         y += t.height + 14.0;
                     }
                     Item::Small(t, bad) => {
@@ -685,6 +696,7 @@ impl Helper {
                 ui.text(b, &st.small, at, MUTED);
             }
         });
+        self.newest_at = newest;
         if most > 0.0 {
             ui.scrollbar(view, self.scroll / most, view.h / all, BAR);
         }
@@ -794,6 +806,11 @@ impl App for Helper {
         true
     }
 
+    /// The menu of the newest message that is seen (Copy), where Tab is not at one.
+    fn menu_at(&self) -> Option<(f32, f32)> {
+        self.newest_at.map(|r| (r.x + 8.0, r.y + r.h / 2.0))
+    }
+
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
         let st = ui.st;
         let (w, h) = ui.size();
@@ -817,6 +834,7 @@ impl App for Helper {
         ui.text(&who, &st.small, t, MUTED);
 
         let view = Rect::new(0.0, TITLE_H, w, (h - TITLE_H - INPUT_H).max(0.0));
+        self.newest_at = None;
         match self.items.is_empty() && self.busy.is_none() {
             true => self.draw_empty(ui, view),
             false => self.draw_talk(ui, view),
@@ -1154,5 +1172,33 @@ fn main() -> ExitCode {
             eprintln!("fatal: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_menu_key_copies_the_newest_message() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut h = Helper::new(&r).unwrap();
+        let out = std::env::temp_dir().join(format!("crow-agent-menu-{}.png", std::process::id()));
+        let mut asked = Vec::new();
+        app::snapshot(&out.to_string_lossy(), SIZE, &r, &mut h, |d| {
+            // Nothing was said: there is no message to copy.
+            asked.push(d.menu_key().map(|m| m.len()));
+            made_up(d.app, "");
+            let _ = d.draw();
+            asked.push(d.menu_key().map(|m| m.len()));
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(asked, [None, Some(1)]);
+        // The menu is about the last answer.
+        let last = h.items.len() - 1;
+        assert_eq!(h.about, Some(last));
+        assert!(h.text_of(last).is_some_and(|t| t.contains("svchost")));
     }
 }
